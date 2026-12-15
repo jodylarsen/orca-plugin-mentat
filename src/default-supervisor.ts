@@ -5,7 +5,7 @@ You are the autonomous Orca supervisor. Reconcile all projects and agents across
 1. Discover state using Orca CLI (--json):
    - Projects & hosts: \`orca project list --json\` (and paired hosts via \`--environment <host>\` when configured).
    - Live agents & terminals: \`orca agent list --json\`, \`orca terminal list --json\`.
-   - Issue trackers (if connected): \`orca jira list --filter all --json\` and \`orca linear list --filter open --json\`.
+   - Issue trackers (if connected): \`orca jira list --filter assigned --json\` and \`orca linear list --filter assigned --json\` (only work tickets assigned to the user).
    - Orchestration inbox: \`orca orchestration inbox --json\`.
 
 2. Reconcile & inspect:

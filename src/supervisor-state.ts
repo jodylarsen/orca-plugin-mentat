@@ -849,7 +849,7 @@ export async function refreshOpenProjectIndex(
     const connRaw = await cli(['jira', 'connection', '--json'])
     const conn = JSON.parse(connRaw || '{}')
     if (conn?.ok && conn?.result?.connected) {
-      const listRaw = await cli(['jira', 'list', '--filter', 'all', '--limit', '100', '--json'])
+      const listRaw = await cli(['jira', 'list', '--filter', 'assigned', '--limit', '100', '--json'])
       const list = JSON.parse(listRaw || '{}')
       const issues = list?.result?.issues || list?.issues || []
       for (const it of issues) {
@@ -870,7 +870,7 @@ export async function refreshOpenProjectIndex(
     const teamRaw = await cli(['linear', 'team', 'list', '--json'])
     const teamRes = JSON.parse(teamRaw || '{}')
     if (teamRes?.ok) {
-      const listRaw = await cli(['linear', 'list', '--filter', 'open', '--limit', '100', '--json'])
+      const listRaw = await cli(['linear', 'list', '--filter', 'assigned', '--limit', '100', '--json'])
       const list = JSON.parse(listRaw || '{}')
       const issues = list?.result?.issues || list?.issues || []
       for (const it of issues) {
