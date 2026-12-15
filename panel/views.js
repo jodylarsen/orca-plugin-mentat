@@ -12,15 +12,16 @@ function fmtTime(ms) {
 
 export function renderSupervisorView(container, snap) {
   const c = snap.clock
+  const shortPromptLabel = (s) => String(s || '').replace(/^supervisor-prompt-/i, '')
   const promptVersions = Array.isArray(c.promptVersions) ? c.promptVersions : []
   const promptOptionsHtml = promptVersions.length
     ? promptVersions
         .map(
           (v) =>
-            `<option value="${esc(v.name)}" ${v.label === c.activePromptVersion ? 'selected' : ''}>${esc(v.label)}</option>`
+            `<option value="${esc(v.name)}" ${v.label === c.activePromptVersion ? 'selected' : ''}>${esc(shortPromptLabel(v.label))}</option>`
         )
         .join('')
-    : `<option value="">${esc(c.activePromptVersion || 'none')}</option>`
+    : `<option value="">${esc(shortPromptLabel(c.activePromptVersion) || 'none')}</option>`
 
   const supNode = snap.nodes?.['supervisor:main']
   const canOpenSup = Boolean(supNode && (supNode.terminalHandle || supNode.workspaceId))
@@ -63,7 +64,7 @@ export function renderSupervisorView(container, snap) {
           <span class="ins-k">Last Run</span><span class="ins-v">${fmtTime(c.lastTickAt)} — ${esc(c.lastTickMessage)}</span>
         </div>
         <div class="ins-actions">
-          <button type="button" class="mm-btn" data-tick="auto">Run Now</button>
+          <button type="button" class="mm-btn" data-tick="auto" ${c.cycleRunning || (c.activeSupervisors && c.activeSupervisors.length > 0) ? 'disabled' : ''}>${c.cycleRunning || (c.activeSupervisors && c.activeSupervisors.length > 0) ? '<span class="mm-spinner" aria-label="Running"></span>' : 'Run Now'}</button>
           <button type="button" class="mm-btn" data-tick="self-review">Self-Review</button>
           <button type="button" class="mm-btn" data-action="refresh-op">Refresh Issues</button>
         </div>
@@ -71,7 +72,7 @@ export function renderSupervisorView(container, snap) {
 
       <section class="card">
         <div class="card-title">
-          <span>Active Prompt (${esc(c.activePromptVersion)})</span>
+          <span>Active Prompt (${esc(shortPromptLabel(c.activePromptVersion))})</span>
           <div class="ins-actions">
             <select id="prompt-version-select" class="theme-select">
               ${promptOptionsHtml}
@@ -218,7 +219,7 @@ export function renderCoverageView(container, snap) {
     </div>
 
       <section class="card">
-        <div class="card-title"><span>Multi-Host Project Coverage (${snap.hosts.join(', ')})</span></div>
+        <div class="card-title"><span>Multi-Host Project Coverage (${snap.hosts.map(esc).join(', ')})</span></div>
         <table class="tbl">
           <thead><tr><th>Project</th><th>Hosts</th><th>Status</th><th>Working</th><th>Waiting</th><th>Idle</th></tr></thead>
           <tbody>${covRows}</tbody>

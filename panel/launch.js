@@ -77,16 +77,18 @@ export function launchCard() {
     update(message, notify || isError)
   }
   async function load(notify = false) {
-    ++revision
+    const current = ++revision
     save.disabled = true
     for (const field of [agent, model, effort]) fill(field, [])
     status.textContent = 'Loading Orca tools…'
     try {
       const { selection, agents } = await request('launchSettings')
+      if (revision !== current) return
       defaultTool = agents.find(a => a.default)?.id
       fill(agent, agents.map(a => [a.id, a.name]), selection.agent)
       await loadModels(selection, notify)
     } catch (err) {
+      if (revision !== current) return
       emitStatus('Could not load Orca tools. ' + err.message, true)
     }
   }

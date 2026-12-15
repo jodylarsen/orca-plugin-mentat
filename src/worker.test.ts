@@ -408,7 +408,7 @@ describe('worker integration', () => {
       paths
     )
     assert.equal(clock.activePromptVersion, 'supervisor-prompt-default (built-in)')
-    assert.equal(clock.activePromptText, DEFAULT_SUPERVISOR_PROMPT.trim().slice(0, 2000))
+    assert.equal(clock.activePromptText, DEFAULT_SUPERVISOR_PROMPT.trim())
     assert.deepEqual(
       clock.promptVersions.map((v) => ({ name: v.name, label: v.label })),
       [{ name: '__builtin__', label: 'supervisor-prompt-default (built-in)' }]
@@ -586,5 +586,156 @@ describe('Supervisor auto-launch', () => {
     assert.ok(launchedCalls[0].includes('path:/tmp/alpha'))
     assert.ok(launchedCalls[0].includes('--agent') && launchedCalls[0].includes('codex'))
     assert.equal(readCount(paths.requestedPath), 1)
+  })
+
+  it('skips offline self-review/compact and skips launch when selected project has no worktree', async () => {
+    const paths = makeTempPaths()
+    const launchedCalls: string[][] = []
+    const mockCli = async (args: string[]) => {
+      if (args[0] === 'project' && args[1] === 'list') return { projects: [] }
+      if (args[0] === 'worktree' && args[1] === 'list') return { worktrees: [] }
+      if (args[0] === 'agent' && args[1] === 'list') return { agents: [] }
+      if (args[0] === 'terminal' && args[1] === 'list') return { terminals: [] }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        launchedCalls.push(args)
+        return {}
+      }
+      return {}
+    }
+
+    const sr = await executeSupervisorTick({ ...TEST_SETTINGS, supervisorTerminal: '', automationId: '' }, 'self-review', {
+      paths,
+      cli: mockCli,
+      skipLockCheck: true
+    })
+    assert.equal(sr.action, 'skipped')
+    assert.equal(launchedCalls.length, 0)
+
+    const missingWt = await executeSupervisorTick(
+      { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorProject: 'missing-proj' },
+      'auto',
+      { paths, cli: mockCli, skipLockCheck: true }
+    )
+    assert.equal(missingWt.action, 'skipped')
+    assert.equal(launchedCalls.length, 0)
+  })
+})
+
+describe('Ticket transition safety', () => {
+  it('uses --to for Jira/Linear close and does not close on "do not close" or hold', async () => {
+    const paths = makeTempPaths()
+    fs.mkdirSync(paths.briefingsDir, { recursive: true })
+    fs.writeFileSync(
+      paths.openprojectIndexPath,
+      JSON.stringify({
+        'ALPHA-1': ['ALPHA-1', 'Bug', 'In Progress', 'User', '', '', 'jira', 'site-1'],
+        'LIN-9': ['LIN-9', 'Task', 'Todo', 'User', '', '', 'linear', 'ws-1']
+      })
+    )
+    const calls: string[][] = []
+    const mockCli = async (args: string[]) => {
+      calls.push(args)
+      return { ok: true }
+    }
+
+    const noClose = await updateOpenProjectTicketsOnAnswer(['ALPHA-1'], 'Please do not close this yet', paths, mockCli)
+    assert.deepEqual(noClose, ['ALPHA-1->commented'])
+    assert.ok(!calls.some((c) => c[1] === 'status'))
+
+    const held = await updateOpenProjectTicketsOnAnswer(['ALPHA-1'], 'Keep on hold', paths, mockCli, 'hold')
+    assert.deepEqual(held, [])
+
+    const closed = await updateOpenProjectTicketsOnAnswer(['ALPHA-1', 'LIN-9'], 'Close ticket', paths, mockCli, 'close')
+    assert.deepEqual(closed, ['ALPHA-1->Done', 'LIN-9->Done'])
+    assert.ok(calls.some((c) => c[0] === 'jira' && c[1] === 'status' && c.includes('--to') && !c.includes('--status')))
+    assert.ok(calls.some((c) => c[0] === 'linear' && c[1] === 'status' && c.includes('--to') && !c.includes('--status')))
+  })
+})
+
+describe('Collector real CLI & state resilience', () => {
+  it('matches agents without terminalHandle via paneKey, passes --limit 2000 and --from to gate-list, and strips host suffix', async () => {
+    const paths = makeTempPaths()
+    const calls: string[][] = []
+    const mockCli = async (args: string[]) => {
+      calls.push(args)
+      if (args[0] === 'project' && args[1] === 'list') {
+        return { projects: [{ id: 'p1', name: 'alpha', kind: 'git', sourceRepoIds: ['r1'] }] }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return {
+          agents: [
+            { orcaSessionId: 's_sup', title: 'Orca Backlog Supervisor', paneKey: 'tab0:leaf0', state: 'working', agent: 'claude' },
+            { orcaSessionId: 's_a1', title: 'Worker A', paneKey: 'tab1:leaf1', worktreeId: 'r1::/tmp/alpha', state: 'working', agent: 'codex' }
+          ]
+        }
+      }
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return {
+          terminals: [
+            { handle: 'term_sup', tabId: 'tab0', leafId: 'leaf0', connected: true, writable: true },
+            { handle: 'term_a1', tabId: 'tab1', leafId: 'leaf1', connected: true, writable: true, worktreePath: '/tmp/alpha' }
+          ]
+        }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return {
+          messages: [
+            { id: 'm1', from_handle: 'term_sup', to_handle: 'term_a1 on admin-01', type: 'dispatch', subject: 'Run task', created_at: new Date().toISOString() }
+          ]
+        }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'gate-list') {
+        return { gates: [] }
+      }
+      return {}
+    }
+
+    const res = await collectOrcaMindMap({ ...TEST_SETTINGS, supervisorTerminal: '', includePairedHosts: false }, [], 1, mockCli)
+    assert.equal(res.discoveredSupervisorTerminal, 'term_sup')
+    assert.ok(calls.some((c) => c[0] === 'terminal' && c.includes('--limit') && c.includes('2000')))
+    assert.ok(calls.some((c) => c[0] === 'orchestration' && c[1] === 'gate-list' && c.includes('--from') && c.includes('term_sup')))
+    const agentNode = Object.values(res.nodes).find((n) => n.sessionId === 's_a1')
+    assert.ok(agentNode)
+    assert.equal(agentNode.worktreePath, '/tmp/alpha')
+    assert.ok(res.relationships.some((r) => r.toId === agentNode.id))
+  })
+
+  it('handles corrupt mentat-launch.json and rejects custom prompts missing placeholders', () => {
+    const paths = makeTempPaths()
+    fs.mkdirSync(paths.stateDir, { recursive: true })
+    fs.writeFileSync(path.join(paths.stateDir, 'mentat-launch.json'), '{bad json', 'utf8')
+    assert.deepEqual(readSelection(paths), { agent: '', model: '', effort: '' })
+    assert.throws(() => createCustomPromptVersion('No placeholders here', paths), /\{cycle\}/)
+  })
+
+  it('surfaces done agents with explicit blocker messages as blocked in collectOrcaMindMap', async () => {
+    const mockCli = async (args: string[]) => {
+      if (args[0] === 'project') {
+        return { projects: [{ id: 'p1', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r1'] }] }
+      }
+      if (args[0] === 'terminal') {
+        return { terminals: [{ handle: 't1', tabId: 'tab1', leafId: 'leaf1', connected: true, writable: true }] }
+      }
+      if (args[0] === 'agent') {
+        return {
+          agents: [
+            {
+              orcaSessionId: 's1',
+              agent: 'codex',
+              state: 'done',
+              worktreeId: 'r1::/a',
+              paneKey: 'tab1:leaf1',
+              title: 'Blocked worker',
+              lastAssistantMessage: 'Cannot proceed: missing credentials for staging deploy.'
+            }
+          ]
+        }
+      }
+      return {}
+    }
+    const res = await collectOrcaMindMap({ ...TEST_SETTINGS, includePairedHosts: false }, [], 1, mockCli)
+    const node = Object.values(res.nodes).find((n) => n.sessionId === 's1')
+    assert.ok(node)
+    assert.equal(node.state, 'blocked')
   })
 })

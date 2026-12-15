@@ -12,6 +12,8 @@ function esc(val) {
 
 let docPayload = null
 const resolvedThisSession = new Map() // id -> { detail, title }
+let sessionOrderProject = null
+let sessionBlockerOrder = []
 
 function showToast(msg, ok = true) {
   const el = $('ed-toast')
@@ -230,10 +232,23 @@ function render(data) {
     return esc(id)
   }
 
-  const submittedBlockers = Array.from(resolvedThisSession.values())
-    .map((info) => info.blocker)
-    .filter((b) => b && !(data.blockers || []).some((cur) => cur.id === b.id))
-  const allBlockersToShow = [...(data.blockers || []), ...submittedBlockers]
+  if (sessionOrderProject !== data.project) {
+    sessionOrderProject = data.project
+    sessionBlockerOrder = []
+  }
+  const blockerById = new Map()
+  for (const b of data.blockers || []) {
+    if (!b?.id) continue
+    blockerById.set(b.id, b)
+    if (!sessionBlockerOrder.includes(b.id)) sessionBlockerOrder.push(b.id)
+  }
+  for (const [id, info] of resolvedThisSession.entries()) {
+    if (info?.blocker && !blockerById.has(id)) {
+      blockerById.set(id, info.blocker)
+      if (!sessionBlockerOrder.includes(id)) sessionBlockerOrder.push(id)
+    }
+  }
+  const allBlockersToShow = sessionBlockerOrder.map((id) => blockerById.get(id)).filter(Boolean)
 
   const blockerCards = allBlockersToShow
     .map((b, idx) => {
@@ -263,16 +278,16 @@ function render(data) {
         .map(
           (o, oIdx) => `
           <label class="ed-opt">
-            <span class="ed-opt-top"><input type="radio" name="choice" value="${esc(o.label)}" ${chosenVal ? (chosenVal === o.label ? 'checked' : '') : (!b.triageComment && oIdx === 0 ? 'checked' : '')} ${disabledAttr} /> ${esc(o.label)}</span>
+            <span class="ed-opt-top"><input type="radio" name="choice" value="${esc(o.label)}" data-action="${esc(o.action || '')}" ${chosenVal === o.label ? 'checked' : ''} ${disabledAttr} /> ${esc(o.label)}</span>
             <div class="ed-proscons"><span class="ed-pro">+ Pros: ${esc(o.pros)}</span><span class="ed-con">− Cons: ${esc(o.cons)}</span></div>
           </label>`
         )
         .join('')
       return `
-      <form class="ed-card blocker ${isSubmitted ? 'ed-submitted' : ''}" data-item-id="${esc(b.id)}" data-project="${esc(data.project)}">
+      <form class="ed-card blocker ${isSubmitted ? 'ed-submitted' : ''}" data-item-id="${esc(b.id)}" data-project="${esc(data.project)}" data-provider="${esc(b.provider || '')}" data-site="${esc(b.site || '')}">
         <div class="ed-card-head">
           <span class="ed-q">${titleHtml}</span>
-          <span class="ed-pill ${isSubmitted ? '' : 'warn'}">${isSubmitted ? 'SUBMITTED' : `BLOCKED · ${conf}% confidence (estimated)`}</span>
+          <span class="ed-pill ${isSubmitted ? '' : 'warn'}">${isSubmitted ? 'SUBMITTED' : `BLOCKED · ${esc(String(conf))}% confidence (estimated)`}</span>
         </div>
         <div class="ed-ctx">${highlightRefs(b.plainSummary || b.detail, descs)}</div>
         <details><summary class="ed-muted">Technical note</summary><div class="ed-ctx">${highlightRefs(b.detail, descs)}</div></details>
@@ -404,7 +419,11 @@ async function load() {
     const text = doc?.content?.kind === 'text' ? doc.content.text : ''
     if (text && text.trim()) {
       try {
-        render(JSON.parse(text))
+        const parsed = JSON.parse(text)
+        if (!parsed || typeof parsed !== 'object' || typeof parsed.project !== 'string' || !Array.isArray(parsed.blockers)) {
+          throw new Error('Unexpected .mentat document structure')
+        }
+        render(parsed)
         return true
       } catch (err) {
         showToast(`Invalid blocker file: ${err?.message || err}`, false)
@@ -415,7 +434,6 @@ async function load() {
   }
 
   api?.document?.onDidChange?.((doc) => {
-    if (resolvedThisSession.size > 0) return
     handleDoc(doc)
   })
 
@@ -443,6 +461,7 @@ document.addEventListener('click', async (ev) => {
   if (ev.target.closest('#ed-refresh') && docPayload?.project) {
     try {
       resolvedThisSession.clear()
+      sessionBlockerOrder = []
       const res = await api.plugin.request('supervisor.openBlockerEditor', { project: docPayload.project, open: false })
       if (res?.data) render(res.data)
       showToast('Refreshed from live supervisor state', true)
@@ -467,13 +486,26 @@ document.addEventListener('submit', async (ev) => {
   ev.preventDefault()
   const project = form.dataset.project
   const id = form.dataset.itemId
-  const selected = form.querySelector('input[name="choice"]:checked')?.value
+  if (resolvedThisSession.has(id)) {
+    showToast(`Decision for ${id} was already submitted.`, false)
+    return
+  }
+  const checkedRadio = form.querySelector('input[name="choice"]:checked')
+  const selected = checkedRadio?.value
+  if (!selected) {
+    showToast('Please select a decision option before submitting.', false)
+    return
+  }
   const otherText = form.querySelector('input[name="otherText"]')?.value?.trim()
   const detail = selected === '__other__' ? otherText : selected
   if (!detail) {
     showToast('Please enter a custom response for Other.', false)
     return
   }
+  const action =
+    selected === '__other__'
+      ? 'custom'
+      : checkedRadio?.dataset?.action || (/\bkeep\b.*\bon hold\b/i.test(detail) ? 'hold' : 'proceed')
   const submitBtn = form.querySelector('button[type="submit"]')
   const origBtnHtml = submitBtn ? submitBtn.innerHTML : 'Submit'
   if (submitBtn) {
@@ -485,7 +517,7 @@ document.addEventListener('submit', async (ev) => {
     const context = form.querySelector('.ed-ctx')?.textContent || ''
     const recommendation = form.querySelector('.ed-rec')?.textContent || ''
     const blockerObj = (docPayload?.blockers || []).find((b) => b.id === id) || null
-    await api.plugin.request('supervisor.briefingAction', { project, cmd: 'answer', ids: [id], detail })
+    await api.plugin.request('supervisor.briefingAction', { project, cmd: 'answer', ids: [id], detail, action })
     resolvedThisSession.set(id, { title, context, recommendation, detail, blocker: blockerObj, selected, otherText })
     form.classList.add('ed-submitted')
     for (const el of form.querySelectorAll('input, select, textarea, button')) {
@@ -502,7 +534,11 @@ document.addEventListener('submit', async (ev) => {
       pill.textContent = 'SUBMITTED'
     }
     showToast(`Recorded decision for ${id}`, true)
-    await api.plugin.request('supervisor.openBlockerEditor', { project, open: false })
+    try {
+      await api.plugin.request('supervisor.openBlockerEditor', { project, open: false })
+    } catch (refreshErr) {
+      showToast(`Decision recorded for ${id}, but editor refresh failed: ${refreshErr?.message || refreshErr}`, false)
+    }
   } catch (err) {
     if (submitBtn) {
       submitBtn.disabled = false

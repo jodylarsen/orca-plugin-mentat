@@ -10,6 +10,7 @@ const STORAGE_STATE = 'supervisor.uiState'
 let snapshot = null
 let activeTab = 'mindmap'
 let initializedExpansion = false
+let activeTickMode = null
 
 const mmState = {
   expanded: new Set(),
@@ -126,6 +127,14 @@ function renderAll(force = false) {
     else if (activeTab === 'briefings') renderBriefingsView(main, snapshot)
     else if (activeTab === 'coverage') renderCoverageView(main, snapshot)
 
+    if (activeTickMode) {
+      const tickBtn = main.querySelector(`button[data-tick="${CSS.escape(activeTickMode)}"]`)
+      if (tickBtn) {
+        tickBtn.disabled = true
+        tickBtn.innerHTML = '<span class="mm-spinner" aria-label="Running"></span>'
+      }
+    }
+
     const nextVp = main.querySelector('.mm-viewport')
     if (nextVp && prevScroll) {
       nextVp.scrollTop = prevScroll.top
@@ -144,7 +153,7 @@ async function loadSnapshot(refresh = false) {
     const method = refresh ? 'supervisor.refresh' : 'supervisor.snapshot'
     snapshot = await api.plugin.request(method)
     initDefaultExpansion(snapshot)
-    renderAll(true)
+    renderAll(refresh)
   } catch (err) {
     showToast(`Failed to load snapshot: ${err?.message || err}`, true)
   }
@@ -172,7 +181,12 @@ document.addEventListener('click', async (ev) => {
     const next = !snapshot?.clock?.builtInClockRunning
     try {
       snapshot = await api.plugin.request('supervisor.toggleClock', { enabled: next })
-      showToast(`Supervisor clock ${next ? 'started' : 'paused'}`)
+      const running = Boolean(snapshot?.clock?.builtInClockRunning)
+      if (next && !running) {
+        showToast(snapshot?.clock?.lastTickMessage || 'Could not start clock (lock held externally)', true)
+      } else {
+        showToast(`Supervisor clock ${running ? 'started' : 'paused'}`)
+      }
       renderAll(true)
     } catch (err) {
       showToast(`Clock toggle failed: ${err?.message || err}`, true)
@@ -261,26 +275,22 @@ document.addEventListener('click', async (ev) => {
   }
 
   if (target.dataset.tick) {
+    const mode = target.dataset.tick
+    const origHtml = target.innerHTML
+    activeTickMode = mode
+    target.disabled = true
+    target.innerHTML = '<span class="mm-spinner" aria-label="Running"></span>'
     try {
-      const res = await api.plugin.request('supervisor.tick', { mode: target.dataset.tick })
+      const res = await api.plugin.request('supervisor.tick', { mode })
       if (res?.snapshot) snapshot = res.snapshot
       showToast(res?.message || 'Tick completed')
-      renderAll(true)
     } catch (err) {
       showToast(`Tick failed: ${err?.message || err}`, true)
-    }
-    return
-  }
-
-  if (target.dataset.toggleClock !== undefined) {
-    const enabled = target.dataset.toggleClock === 'true'
-    if (enabled && !window.confirm('Enable built-in 10-minute supervisor clock inside this plugin?')) return
-    try {
-      snapshot = await api.plugin.request('supervisor.toggleClock', { enabled })
-      showToast(`Built-in clock ${enabled ? 'enabled' : 'disabled'}`)
+    } finally {
+      activeTickMode = null
+      target.disabled = false
+      target.innerHTML = origHtml
       renderAll(true)
-    } catch (err) {
-      showToast(`Clock toggle failed: ${err?.message || err}`, true)
     }
     return
   }
@@ -345,7 +355,7 @@ document.addEventListener('click', async (ev) => {
         version,
         text: editor ? editor.value : ''
       })
-      showToast(`Active prompt set to ${snapshot?.clock?.activePromptVersion || version.replace(/\.txt$/i, '')}`)
+      showToast(`Active prompt set to ${(snapshot?.clock?.activePromptVersion || version.replace(/\.txt$/i, '')).replace(/^supervisor-prompt-/i, '')}`)
       renderAll(true)
     } catch (err) {
       showToast(`Failed to switch prompt: ${err?.message || err}`, true)
@@ -409,15 +419,34 @@ document.addEventListener('change', async (ev) => {
   }
 })
 
+function confirmSubmitButton(form, label) {
+  const btn = form.querySelector('button[type="submit"]')
+  if (!btn) return true
+  if (btn.dataset.confirmed === '1') {
+    delete btn.dataset.confirmed
+    return true
+  }
+  const orig = btn.textContent
+  btn.dataset.confirmed = '1'
+  btn.textContent = label
+  setTimeout(() => {
+    if (btn.dataset.confirmed === '1') {
+      delete btn.dataset.confirmed
+      btn.textContent = orig
+    }
+  }, 4000)
+  return false
+}
+
 document.addEventListener('submit', async (ev) => {
   const form = ev.target
   if (form.matches('.ins-form[data-mail-to]')) {
     ev.preventDefault()
+    if (!confirmSubmitButton(form, 'Confirm Send')) return
     const to = form.dataset.mailTo
     const host = form.dataset.mailHost || 'local'
     const subject = form.querySelector('[name="subject"]').value
     const body = form.querySelector('[name="body"]').value
-    if (!window.confirm(`Send dispatch to ${to} (${host})?`)) return
     try {
       const res = await api.plugin.request('supervisor.sendMail', { to, host, subject, body, type: 'dispatch' })
       if (res?.snapshot) snapshot = res.snapshot
@@ -432,7 +461,7 @@ document.addEventListener('submit', async (ev) => {
     const cmd = form.querySelector('[name="cmd"]').value
     const ids = form.querySelector('[name="ids"]').value
     const detail = form.querySelector('[name="detail"]').value
-    if ((cmd === 'answer' || cmd === 'block') && !window.confirm(`Record '${cmd}' for ${project} (${ids})?`)) return
+    if ((cmd === 'answer' || cmd === 'block') && !confirmSubmitButton(form, `Confirm ${cmd}`)) return
     try {
       const res = await api.plugin.request('supervisor.briefingAction', { project, cmd, ids, detail })
       if (res?.snapshot) snapshot = res.snapshot

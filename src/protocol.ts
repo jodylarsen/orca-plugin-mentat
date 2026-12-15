@@ -13,6 +13,7 @@ export interface MindMapNode {
   agentType?: string
   workspaceId?: string
   workspaceName?: string
+  worktreePath?: string
   branch?: string
   terminalHandle?: string
   paneKey?: string
@@ -128,6 +129,7 @@ export interface ClockStatus {
   lastTickMessage: string
   automationEnabled: boolean
   automationLastRunAt: number | null
+  cycleRunning?: boolean
 }
 
 export interface OrchestrationMessageSummary {

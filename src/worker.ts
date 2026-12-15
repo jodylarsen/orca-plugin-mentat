@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import pathMod from 'node:path'
 import { models, readSelection, saveSelection, tools } from './launch'
 import type { ChildProcess } from 'node:child_process'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -42,7 +44,7 @@ const DEFAULT_SETTINGS: PluginSettings = {
 
 const HANDLE_RE = /^[\w:.-]{1,120}$/
 const HOST_RE = /^[\w:.-]{1,80}$/
-const VALID_MAIL_TYPES = new Set(['dispatch', 'handoff', 'question', 'note'])
+const VALID_MAIL_TYPES = new Set(['dispatch', 'handoff', 'question'])
 const NOTIFIED_STORAGE_KEY = 'supervisor.notifiedBlockers'
 
 export interface WorkerDeps {
@@ -82,7 +84,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   let lastPanelPing = 0
   let lastTickAt: number | null = null
   let lastTickMessage = 'Ready'
-  let lastReviewSentAtMs = 0
+  const lastReviewFile = pathMod.join(paths.stateDir, 'last-review-at')
+  let lastReviewSentAtMs = (() => {
+    try {
+      const n = Number(fs.readFileSync(lastReviewFile, 'utf8').trim())
+      return Number.isFinite(n) && n > 0 ? n : 0
+    } catch {
+      return 0
+    }
+  })()
   let lastNotifiedKey: string | null = null
   let tickInFlight = false
   let opIndexInFlight = false
@@ -241,6 +251,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     )
 
     const collected = await collectOrcaMindMap(settings, briefings, preClock.requested, cli)
+    if (!settings.supervisorTerminal && collected.discoveredSupervisorTerminal) {
+      settings.supervisorTerminal = collected.discoveredSupervisorTerminal
+      void orca.settings.set('supervisorTerminal', collected.discoveredSupervisorTerminal).catch(() => {})
+    }
     const clock = readClockState(
       settings,
       {
@@ -256,6 +270,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         automationLastRunAt: collected.automationLastRunAt
       },
       paths
+    )
+    clock.cycleRunning = Boolean(
+      tickInFlight ||
+        clock.requested > clock.completed ||
+        collected.activeSupervisors.length > 0 ||
+        clock.supervisorAgentState === 'working' ||
+        clock.supervisorAgentState === 'running'
     )
 
     const activeCoverage = collected.coverage.filter((c) => !c.excluded)
@@ -469,21 +490,29 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return cleanSnapshot
   }
 
+  let buildSeq = 0
   const buildSnapshot = async (forceFresh = false): Promise<SupervisorSnapshot> => {
+    const targetSeq = forceFresh ? ++buildSeq : buildSeq
     if (inFlight) {
       if (forceFresh) rebuildQueued = true
       const first = await inFlight
-      if (!forceFresh || !rebuildQueued) return first
+      if (!forceFresh) return first
     }
-    do {
+    while ((inFlight || rebuildQueued || buildSeq >= targetSeq) && !disposed) {
+      if (inFlight) {
+        await inFlight
+        continue
+      }
       rebuildQueued = false
+      const currentSeq = ++buildSeq
       inFlight = buildSnapshotOnce()
       try {
         latestSnapshot = await inFlight
       } finally {
         inFlight = null
       }
-    } while (rebuildQueued && !disposed)
+      if (!rebuildQueued && currentSeq >= targetSeq) break
+    }
     return latestSnapshot!
   }
 
@@ -506,22 +535,49 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       return { action: 'skipped', message: 'A supervisor tick is already in progress.' }
     }
     tickInFlight = true
+    if (latestSnapshot?.clock) {
+      latestSnapshot.clock.cycleRunning = true
+      try {
+        orca.panels.post('supervisor.changed', { generatedAt: Date.now() })
+      } catch {
+        // ignore if no panels open
+      }
+    }
+    let tempLock: ChildProcess | null = null
     try {
+      if (!skipLockCheck && !clockLockHolder) {
+        try {
+          tempLock = await acquireLock(paths)
+        } catch (err: any) {
+          return { action: 'skipped', message: err?.message || 'External clock holds clock.lock; skipping.' }
+        }
+      }
       const res = await executeSupervisorTick(settings, mode, {
         paths,
         cli,
         lastReviewSentAtMs,
-        skipLockCheck
+        skipLockCheck: true
       })
-      if (res.reviewSentAtMs) lastReviewSentAtMs = res.reviewSentAtMs
+      if (res.reviewSentAtMs) {
+        lastReviewSentAtMs = res.reviewSentAtMs
+        try {
+          fs.mkdirSync(paths.stateDir, { recursive: true })
+          fs.writeFileSync(lastReviewFile, String(lastReviewSentAtMs), 'utf8')
+        } catch {
+          // ignore
+        }
+      }
       if (res.launchedHandle) {
         settings.supervisorTerminal = res.launchedHandle
         void orca.settings.set('supervisorTerminal', res.launchedHandle).catch(() => {})
       }
-      lastTickAt = Date.now()
-      lastTickMessage = res.message
+      if (!((mode === 'self-review' || mode === 'compact') && res.action === 'skipped')) {
+        lastTickAt = Date.now()
+        lastTickMessage = res.message
+      }
       return res
     } finally {
+      releaseLock(tempLock)
       tickInFlight = false
     }
   }
@@ -539,71 +595,104 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     clockLockHolder = null
   }
 
-  const syncClockLoop = async () => {
-    if (disposed || deps.disableTimers) return
-    if (!settings.clockEnabled) {
-      stopClockLoop()
-      return
-    }
-    if (!clockLockHolder) {
-      try {
-        clockLockHolder = await acquireLock(paths)
-      } catch (err: any) {
-        lastTickAt = Date.now()
-        lastTickMessage = err?.message || 'clock.lock held externally'
-        orca.log(`Cannot start built-in clock: ${lastTickMessage}`)
-        settings.clockEnabled = false
-        void orca.settings.set('clockEnabled', false).catch(() => {})
+  let clockSyncQueue: Promise<void> = Promise.resolve()
+  const syncClockLoop = () => {
+    clockSyncQueue = clockSyncQueue.then(async () => {
+      if (disposed || deps.disableTimers) return
+      if (!settings.clockEnabled) {
+        stopClockLoop()
         return
       }
-    }
-
-    if (!clockTimer) {
-      const ms = settings.intervalSeconds * 1000
-      clockTimer = setInterval(() => {
-        if (disposed) return
-        void runSafeTick('auto', true)
-          .then((res) => {
-            orca.log(`Clock tick (${res.action}): ${res.message}`)
-            return buildSnapshot(true)
-          })
-          .catch((err) => {
-            lastTickAt = Date.now()
-            lastTickMessage = `Error: ${err?.message || err}`
-            orca.log(`Clock tick error: ${err?.message || err}`)
-          })
-      }, ms)
-      clockTimer.unref?.()
-    }
-
-    if (!maintenanceTimer) {
-      // 5s maintenance poll matching orca-supervisor-tick.py for 6th-cycle review -> 30s grace -> /compact
-      maintenanceTimer = setInterval(() => {
-        if (disposed || tickInFlight) return
+      if (!clockLockHolder) {
+        let acquired: ChildProcess
         try {
-          if (isSelfReviewDue(paths)) {
-            void runSafeTick('self-review', true)
-              .then(() => buildSnapshot(true))
-              .catch(() => {})
-          } else if (isCompactionDue(paths, lastReviewSentAtMs)) {
-            void runSafeTick('compact', true)
-              .then(() => buildSnapshot(true))
-              .catch(() => {})
-          }
-        } catch {
-          // ignore read errors in maintenance poll
+          acquired = await acquireLock(paths)
+        } catch (err: any) {
+          lastTickAt = Date.now()
+          lastTickMessage = err?.message || 'clock.lock held externally'
+          orca.log(`Cannot start built-in clock: ${lastTickMessage}`)
+          settings.clockEnabled = false
+          void orca.settings.set('clockEnabled', false).catch(() => {})
+          return
         }
-      }, 5000)
-      maintenanceTimer.unref?.()
-    }
+        if (disposed || !settings.clockEnabled) {
+          releaseLock(acquired)
+          stopClockLoop()
+          return
+        }
+        clockLockHolder = acquired
+      }
+
+      if (!clockTimer) {
+        const ms = settings.intervalSeconds * 1000
+        clockTimer = setInterval(() => {
+          if (disposed || !settings.clockEnabled) return
+          void runSafeTick('auto', true)
+            .then((res) => {
+              orca.log(`Clock tick (${res.action}): ${res.message}`)
+              return buildSnapshot(true)
+            })
+            .catch((err) => {
+              lastTickAt = Date.now()
+              lastTickMessage = `Error: ${err?.message || err}`
+              orca.log(`Clock tick error: ${err?.message || err}`)
+            })
+        }, ms)
+        clockTimer.unref?.()
+      }
+
+      let maintenanceSkipCount = 0
+      let maintenanceNextAt = 0
+      if (!maintenanceTimer) {
+        // 5s maintenance poll matching orca-supervisor-tick.py for 6th-cycle review -> 30s grace -> /compact
+        maintenanceTimer = setInterval(() => {
+          if (disposed || !settings.clockEnabled || tickInFlight || Date.now() < maintenanceNextAt) return
+          try {
+            const dueMode = isSelfReviewDue(paths)
+              ? 'self-review'
+              : isCompactionDue(paths, lastReviewSentAtMs)
+                ? 'compact'
+                : null
+            if (!dueMode) {
+              maintenanceSkipCount = 0
+              maintenanceNextAt = 0
+              return
+            }
+            void runSafeTick(dueMode, true)
+              .then((res) => {
+                if (res.action === 'skipped') {
+                  maintenanceSkipCount = Math.min(maintenanceSkipCount + 1, 3)
+                  const backoffMs = maintenanceSkipCount === 1 ? 15_000 : maintenanceSkipCount === 2 ? 30_000 : 60_000
+                  maintenanceNextAt = Date.now() + backoffMs
+                  return
+                }
+                maintenanceSkipCount = 0
+                maintenanceNextAt = 0
+                return buildSnapshot(true)
+              })
+              .catch(() => {})
+          } catch {
+            // ignore read errors in maintenance poll
+          }
+        }, 5000)
+        maintenanceTimer.unref?.()
+      }
+    })
+    return clockSyncQueue
   }
 
   // Panel Request Handlers
   orca.panels.handle('supervisor.launchSettings', async () => ({
     selection: readSelection(paths), agents: await tools(cli)
   }))
-  orca.panels.handle('supervisor.models', async (input: any) => models(cli, input.agent))
-  orca.panels.handle('supervisor.saveLaunch', async (input: any) => saveSelection(paths, cli, input))
+  orca.panels.handle('supervisor.models', async (input: any) => models(cli, String(input?.agent || '')))
+  orca.panels.handle('supervisor.saveLaunch', async (input: any) =>
+    saveSelection(paths, cli, {
+      agent: String(input?.agent || ''),
+      model: String(input?.model || ''),
+      effort: String(input?.effort || '')
+    })
+  )
 
   const settingsReady = deps.disableTimers ? Promise.resolve() : loadSettings()
 
@@ -688,20 +777,22 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean)
+    const action = typeof input?.action === 'string' ? input.action : undefined
     const res = await recordBriefingAction(
       {
         cmd: cmd as any,
         project: String(input?.project || ''),
         ids,
         detail: String(input?.detail || ''),
+        action,
         excludedProjects: settings.excludedProjects,
         supervisorTerminal: settings.supervisorTerminal
       },
       paths,
       cli
     )
-    if (cmd === 'answer') {
-      const opUpdated = await updateOpenProjectTicketsOnAnswer(ids, String(input?.detail || ''), paths, cli)
+    if (cmd === 'answer' && action !== 'hold') {
+      const opUpdated = await updateOpenProjectTicketsOnAnswer(ids, String(input?.detail || ''), paths, cli, action)
       if (opUpdated.length > 0) {
         res.message = `${res.message ? res.message + ' · ' : ''}Issues updated: ${opUpdated.join(', ')}`
       }
@@ -725,6 +816,40 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
   })
 
+  let cachedHomeWsId = ''
+  const resolveHomeWorkspaceId = async (): Promise<string> => {
+    if (cachedHomeWsId) return cachedHomeWsId
+    try {
+      const wtRes = await cli(['worktree', 'list', '--environment', 'local', '--limit', '2000'])
+      const homeWt = (wtRes?.worktrees || []).find((w: any) => w.path === paths.home && w.id)
+      if (homeWt?.id) {
+        cachedHomeWsId = String(homeWt.id)
+        return cachedHomeWsId
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const res = await cli(['project', 'list', '--environment', 'local'])
+      const folderProj = (res?.projects || []).find(
+        (p: any) =>
+          p.kind === 'folder' && (p.folderPath === paths.home || p.displayName === '~' || p.name === '~')
+      )
+      if (folderProj) {
+        const repoId = Array.isArray(folderProj.sourceRepoIds) && folderProj.sourceRepoIds[0]
+          ? String(folderProj.sourceRepoIds[0])
+          : String(folderProj.id || '').replace(/^repo:/, '')
+        if (repoId) {
+          cachedHomeWsId = `${repoId}::${paths.home}`
+          return cachedHomeWsId
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return `folder:${paths.home}`
+  }
+
   orca.panels.handle('supervisor.openBlockerEditor', async (input: any) => {
     lastPanelPing = Date.now()
     const project = String(input?.project || '')
@@ -737,7 +862,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     const fs = await import('node:fs')
     const pathMod = await import('node:path')
-    const { execFileSync } = await import('node:child_process')
+    const { execFile } = await import('node:child_process')
 
     let opIndex: Record<string, any[]> = {}
     try {
@@ -899,8 +1024,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           const assignee = row[3] ? `, Assignee: ${row[3]}` : ''
           taskDescriptions[refId] = `OpenProject ticket #${dashNum}: "${row[1]}" (Status: ${row[2]}${assignee})`
         } else if (refId.includes('-')) {
-          const parts = refId.split('-')
-          const kwHit = planLines.find((line) => parts.every((p) => new RegExp(`\\b${p}\\b`, 'i').test(line)))
+          const parts = refId.split('-').map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).filter(Boolean)
+          const kwHit = parts.length
+            ? planLines.find((line) => parts.every((p) => new RegExp(`\\b${p}\\b`, 'i').test(line)))
+            : undefined
           if (kwHit) {
             taskDescriptions[refId] = kwHit.replace(/^[\s#*-]+/, '').trim().slice(0, 360)
           }
@@ -908,21 +1035,32 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     }
 
+    if (hexCommits.size > 0 && fs.existsSync(repoDir)) {
+      const hashes = Array.from(hexCommits)
+      await Promise.all(
+        hashes.map(
+          (hash) =>
+            new Promise<void>((resolve) => {
+              execFile(
+                'git',
+                ['-C', repoDir, 'log', '-1', '--format=%h: %s (%ar)', hash],
+                { timeout: 1500, encoding: 'utf8' },
+                (err, stdout) => {
+                  const out = !err && stdout ? stdout.trim() : ''
+                  taskDescriptions[hash] = out
+                    ? `Git commit ${out}`
+                    : `Short identifier ${hash} (agent session or commit reference).`
+                  resolve()
+                }
+              )
+            })
+        )
+      )
+    }
     for (const hash of hexCommits) {
-      let resolved = ''
-      if (fs.existsSync(repoDir)) {
-        try {
-          const out = execFileSync('git', ['-C', repoDir, 'log', '-1', '--format=%h: %s (%ar)', hash], {
-            timeout: 1500,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore']
-          }).trim()
-          if (out) resolved = `Git commit ${out}`
-        } catch {
-          // not a commit in this repo
-        }
+      if (!taskDescriptions[hash]) {
+        taskDescriptions[hash] = `Short identifier ${hash} (agent session or commit reference).`
       }
-      taskDescriptions[hash] = resolved || `Short identifier ${hash} (agent session or commit reference).`
     }
 
     // Build a plain business-language summary for each blocker (no commit hashes, markdown, or code jargon)
@@ -1178,21 +1316,23 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
             cons: 'Proceeds without waiting for the prerequisite check to complete.'
           }
         ]
-      } else if (/deploy|deployment|release|publish|rollout/.test(combined)) {
-        businessTitle = shortTitle || 'Deployment Approval'
-        confidence = 80
-        sentences.push(`Task: ${itemSummary}. Implementation and testing are complete; awaiting your approval to deploy to live systems.`)
-        recommendation = `Approve deployment of "${shortTopic}" to live systems if you are ready for the rollout window.`
+      } else if (/deploy|deployment|release|publish|rollout/.test(combined) && !/\b(?:fail|failed|error|broken|do not|don't|never|block|hold|pending|incomplete)\b/.test(combined)) {
+        businessTitle = shortTitle || 'Deployment Gate'
+        confidence = 65
+        sentences.push(`Task: ${itemSummary}. Work is paused at a deployment or release gate; review the technical note before proceeding.`)
+        recommendation = `Review the readiness of "${shortTopic}" before approving deployment, or keep it on hold.`
         options = [
           {
-            label: `Approve deployment of "${shortTopic}" to live systems`,
-            pros: `Releases verified work for "${shortTopic}" immediately.`,
-            cons: 'Applies changes directly to live infrastructure.'
+            label: `Hold deployment of "${shortTopic}" until verified`,
+            action: 'hold',
+            pros: 'Prevents premature changes to live systems.',
+            cons: `Delays release of "${shortTopic}".`
           },
           {
-            label: `Hold deployment of "${shortTopic}" and keep changes staged`,
-            pros: 'Prevents live changes until you are ready.',
-            cons: `Delays release of "${shortTopic}".`
+            label: `Approve deployment of "${shortTopic}" to live systems`,
+            action: 'proceed',
+            pros: `Releases "${shortTopic}" immediately.`,
+            cons: 'Applies changes directly to live infrastructure.'
           }
         ]
       } else if (/approval|approve|permission|credential|secret|access/.test(combined)) {
@@ -1361,11 +1501,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     fs.mkdirSync(paths.briefingsDir, { recursive: true })
     const filePath = pathMod.join(paths.briefingsDir, `${project}.mentat`)
-    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8')
+    const tmpMentat = `${filePath}.${process.pid}.${Date.now()}.tmp`
+    fs.writeFileSync(tmpMentat, JSON.stringify(payload, null, 2), 'utf8')
+    fs.renameSync(tmpMentat, filePath)
 
     // Open in Orca's editor pane if requested (path must be relative to the target workspace)
     if (input?.open !== false) {
-      const homeWs = `4aecb138-0f60-4db0-bb4e-1023004b232c::${paths.home}`
+      const homeWs = await resolveHomeWorkspaceId()
       const relPath = pathMod.relative(paths.home, filePath)
       await orca.host.call('editor.open', { workspaceId: homeWs, path: relPath })
     }
@@ -1386,8 +1528,6 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
 
     if (rawTarget.includes('..')) throw new Error('Invalid relative path')
-    const fs = await import('node:fs')
-    const pathMod = await import('node:path')
 
     let absPath = rawTarget
     if (absPath.startsWith('~/')) {
@@ -1400,25 +1540,54 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       ].filter(Boolean)
       absPath = candidates.find((c) => fs.existsSync(c)) || candidates[0]
     }
+    absPath = pathMod.resolve(absPath)
 
     if (!fs.existsSync(absPath)) {
       throw new Error(`File not found: ${absPath}`)
     }
 
-    // Find an Orca workspace containing absPath, or fall back to home workspace
     const snap = latestSnapshot ?? (await buildSnapshot(false))
-    let workspaceId = `4aecb138-0f60-4db0-bb4e-1023004b232c::${paths.home}`
-    let relPath = pathMod.relative(paths.home, absPath)
+    const allowedRoots = [
+      paths.plansDir,
+      paths.briefingsDir,
+      pathMod.join(paths.home, 'reports'),
+      pathMod.join(paths.home, 'Developer')
+    ]
+    for (const n of Object.values(snap.nodes)) {
+      if (n.worktreePath) allowedRoots.push(n.worktreePath)
+      if (n.workspaceId && n.workspaceId.includes('::')) allowedRoots.push(n.workspaceId.split('::')[1])
+    }
+    const realAbs = fs.realpathSync(absPath)
+    const isAllowed = allowedRoots.some((root) => {
+      try {
+        const realRoot = fs.realpathSync(root)
+        return realAbs === realRoot || realAbs.startsWith(realRoot + pathMod.sep)
+      } catch {
+        return false
+      }
+    })
+    if (!isAllowed) {
+      throw new Error(`Path outside allowed workspaces/reports: ${rawTarget}`)
+    }
+
+    // Find the longest matching Orca workspace containing absPath, or fall back to home workspace
+    let workspaceId = ''
+    let relPath = ''
+    let bestPrefixLen = -1
 
     for (const n of Object.values(snap.nodes)) {
       if (n.workspaceId && n.workspaceId.includes('::')) {
-        const wsPath = n.workspaceId.split('::')[1]
-        if (absPath.startsWith(wsPath + pathMod.sep)) {
+        const wsPath = pathMod.resolve(n.workspaceId.split('::')[1])
+        if ((absPath === wsPath || absPath.startsWith(wsPath + pathMod.sep)) && wsPath.length > bestPrefixLen) {
+          bestPrefixLen = wsPath.length
           workspaceId = n.workspaceId
           relPath = pathMod.relative(wsPath, absPath)
-          break
         }
       }
+    }
+    if (!workspaceId) {
+      workspaceId = await resolveHomeWorkspaceId()
+      relPath = pathMod.relative(paths.home, absPath)
     }
 
     if (!relPath.startsWith('..') && !pathMod.isAbsolute(relPath)) {
@@ -1484,22 +1653,21 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (!VALID_MAIL_TYPES.has(type)) throw new Error(`Invalid mail type: ${type}`)
     if (!body.trim()) throw new Error('Message body is required')
 
-    // Verify recipient exists in current snapshot
-    const knownHandles = new Set<string>([settings.supervisorTerminal])
+    // Verify recipient exists in current snapshot on the target host
+    const knownHandles = new Set<string>([`local:${settings.supervisorTerminal}`])
     if (latestSnapshot) {
       for (const n of Object.values(latestSnapshot.nodes)) {
-        if (n.terminalHandle) knownHandles.add(n.terminalHandle)
+        if (n.terminalHandle) knownHandles.add(`${n.host || 'local'}:${n.terminalHandle}`)
       }
     }
-    if (!knownHandles.has(to)) {
-      throw new Error(`Unknown recipient handle: ${to}`)
+    if (!knownHandles.has(`${host}:${to}`)) {
+      throw new Error(`Unknown recipient handle on ${host}: ${to}`)
     }
 
     const args = [
       'orchestration',
       'send',
-      '--environment',
-      host,
+      ...(host !== 'local' ? ['--on', host] : ['--environment', 'local']),
       '--from',
       settings.supervisorTerminal,
       '--to',

@@ -19,21 +19,27 @@ function parse(input: Selection): Selection {
 
 export function readSelection(paths: SupervisorPaths): Selection {
   if (!fs.existsSync(file(paths))) return { agent: '', model: '', effort: '' }
-  return parse(JSON.parse(fs.readFileSync(file(paths), 'utf8')))
+  try {
+    return parse(JSON.parse(fs.readFileSync(file(paths), 'utf8')))
+  } catch {
+    return { agent: '', model: '', effort: '' }
+  }
 }
 
 export async function tools(cli: CliRunner): Promise<Tool[]> {
   const result = await cli(['agent', 'installed', '--environment', 'local'])
-  return result.agents.filter((a: Tool) => valid(a.id))
+  const list = Array.isArray(result?.agents) ? result.agents : []
+  return list.filter((a: Tool) => valid(a?.id))
     .map((a: Tool) => ({ id: a.id, name: a.name || a.id, default: a.default === true }))
 }
 
 export async function models(cli: CliRunner, agent: string): Promise<Model[]> {
   if (!valid(agent)) throw new Error('No Orca agent available')
   const result = await cli(['agent', 'models', '--agent', agent, '--environment', 'local'])
-  return result.models.filter((m: Model) => valid(m.id)).map((m: Model) => ({
+  const list = Array.isArray(result?.models) ? result.models : []
+  return list.filter((m: Model) => valid(m?.id)).map((m: Model) => ({
     id: m.id, label: m.label || m.id,
-    efforts: (m.efforts ?? []).filter(e => valid(e.value)).map(e => ({ value: e.value, label: e.label || e.value }))
+    efforts: (Array.isArray(m.efforts) ? m.efforts : []).filter(e => valid(e?.value)).map(e => ({ value: e.value, label: e.label || e.value }))
   }))
 }
 

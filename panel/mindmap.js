@@ -68,7 +68,7 @@ export function buildVisibleTree(snapshot, state) {
     } else if (nearestVisible) {
       collapsedAncestors.set(id, nearestVisible)
     }
-    const expanded = state.expanded.has(id) || Boolean(search)
+    const expanded = state.expanded.has(id) || Boolean((state.search || '').trim()) || Boolean(search)
     const nextVisibleParent = shouldShow ? id : nearestVisible
     for (const cid of n.childrenIds || []) {
       walk(cid, nextVisibleParent, shouldShow && expanded, depth + 1)
@@ -255,7 +255,9 @@ function remoteHostPills(node) {
 }
 
 function isInheritedPause(n, snapshot) {
-  if (!snapshot?.clock?.builtInClockRunning) return 'Paused because supervisor clock is paused'
+  if (!snapshot?.clock?.builtInClockRunning && !snapshot?.clock?.externalLockActive) {
+    return 'Paused because supervisor clock is paused'
+  }
   const nodes = snapshot?.nodes || {}
   let cur = n.parentId ? nodes[n.parentId] : null
   const seen = new Set([n.id])
@@ -324,10 +326,11 @@ export function renderMindMap(container, snapshot, state) {
   `
 
   const selectedNode = state.selectedId && nodes[state.selectedId] ? nodes[state.selectedId] : nodes[snapshot.rootId]
+  const inspectorHtml = state.selectedId && nodes[state.selectedId] ? renderInspector(selectedNode, snapshot) : ''
 
   if (mode === 'outline') {
     const outlineHtml = renderOutlineTree(snapshot, visibleIds, rels, state)
-    container.innerHTML = `${toolbarHtml}<div class="mm-layout"><div class="mm-viewport outline-mode" role="tree">${outlineHtml}</div></div>`
+    container.innerHTML = `${toolbarHtml}<div class="mm-layout"><div class="mm-viewport outline-mode" role="tree">${outlineHtml}</div>${inspectorHtml}</div>`
     return
   }
 
@@ -359,7 +362,7 @@ export function renderMindMap(container, snapshot, state) {
       const pos = layout.positions[id]
       if (!n || !pos) return ''
       const hasChildren = (n.childrenIds || []).length > 0
-      const expanded = state.expanded.has(id)
+      const expanded = state.expanded.has(id) || Boolean((state.search || '').trim())
       const selected = selectedNode && selectedNode.id === id
       const pulse = !n.paused && (n.state === 'working' || n.state === 'waiting' || n.state === 'blocked') ? 'pulse' : ''
       const toggleLabel = expanded ? '−' : `+ ${n.childrenIds.length}`
@@ -395,6 +398,7 @@ export function renderMindMap(container, snapshot, state) {
           ${nodeCardsHtml}
         </div>
       </div>
+      ${inspectorHtml}
     </div>
   `
 
@@ -430,7 +434,7 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
     if (!n) return ''
     const children = (n.childrenIds || []).filter((cid) => visibleIds.has(cid))
     const hasChildren = (n.childrenIds || []).length > 0
-    const expanded = state.expanded.has(id)
+    const expanded = state.expanded.has(id) || Boolean((state.search || '').trim())
     const selected = state.selectedId === id
     const nodeRels = relsByNode.get(id) || []
     const relPills = nodeRels

@@ -94,7 +94,10 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 /* Mind-map toolbar & canvas */
 .mm-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; background: var(--pan); border: 1px solid var(--riga2); border-radius: 4px; font-size: 11px; }
 .mm-btn { padding: 3px 7px; border: 1px solid var(--riga); border-radius: 3px; color: var(--testo2); background: var(--pan2); transition: border-color 120ms, color 120ms; }
+.mm-spinner { width: 11px; height: 11px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; display: inline-block; vertical-align: -1px; animation: mm-spin 0.7s linear infinite; }
+@keyframes mm-spin { to { transform: rotate(360deg); } }
 .mm-btn:hover { border-color: var(--menta); color: var(--menta); }
+.mm-btn:disabled { opacity: 0.45; cursor: not-allowed; pointer-events: none; }
 .mm-btn.active { border-color: var(--menta); color: var(--inchiostro); background: var(--menta); font-weight: 600; }
 .mm-search { flex: 1; min-width: 120px; max-width: 220px; padding: 3px 7px; background: var(--bg); border: 1px solid var(--riga2); border-radius: 3px; color: var(--testo); }
 .mm-spacer { flex: 1; }
@@ -111,6 +114,7 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 .mm-edge-rel { fill: none; stroke-width: 1.6; stroke-dasharray: 5 4; pointer-events: none; }
 .mm-edge-rel.mail { stroke: var(--menta2); opacity: 0.75; }
 .mm-edge-rel.dispatch { stroke: var(--blu); opacity: 0.85; }
+.mm-edge-rel.gate { stroke: var(--rosso); opacity: 0.9; }
 .mm-edge-rel.blocker { stroke: var(--ambra); opacity: 0.95; stroke-width: 2; }
 .mm-edge-rel.active { animation: dashflow 1.4s linear infinite; opacity: 1; }
 @keyframes dashflow { to { stroke-dashoffset: -18; } }

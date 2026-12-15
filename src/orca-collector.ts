@@ -11,6 +11,14 @@ import type {
 import { defaultCliRunner, mergeExcludedProjects, type CliRunner } from './supervisor-state'
 
 const WAIT_RE = /\b(?:waiting for|awaiting|needs?|requires?|pending)\s+(?:your |user |manual )?(?:approval|permission|confirmation)\b/i
+const EXPLICIT_BLOCKER_RE =
+  /\b(?:blocked on|blocker:|cannot proceed|unable to proceed|missing (?:credentials?|token|access|permission)|awaiting your decision)\b/i
+const NO_BLOCKER_RE = /\b(?:nothing (?:was |is )?blocked|not blocked|no blockers?)\b/i
+
+export function isExplicitAgentBlocker(lastMsg?: string | null): boolean {
+  if (!lastMsg) return false
+  return EXPLICIT_BLOCKER_RE.test(lastMsg) && !NO_BLOCKER_RE.test(lastMsg)
+}
 
 export function normalizeAgentState(rawState: string | undefined, lastMsg?: string | null): AgentState {
   const s = String(rawState || '').toLowerCase()
@@ -46,6 +54,7 @@ export interface CollectedOrcaData {
   terminalConnected: boolean
   terminalWritable: boolean
   supervisorAgentState: string
+  discoveredSupervisorTerminal?: string
   activeSupervisors: string[]
   automationEnabled: boolean
   automationLastRunAt: number | null
@@ -93,7 +102,7 @@ export async function collectOrcaMindMap(
       const [projRes, agentRes, termRes, inboxRes] = await Promise.all([
         tryCall(['project', 'list', '--environment', host], `${host} project list`),
         tryCall(['agent', 'list', '--environment', host], `${host} agent list`),
-        tryCall(['terminal', 'list', '--environment', host], `${host} terminal list`),
+        tryCall(['terminal', 'list', '--environment', host, '--limit', '2000'], `${host} terminal list`),
         tryCall(['orchestration', 'inbox', '--environment', host, '--limit', '80', '--full'], `${host} inbox`)
       ])
       for (const p of safeArray(projRes?.projects)) allProjects.push({ ...p, _host: host })
@@ -103,10 +112,9 @@ export async function collectOrcaMindMap(
     })
   )
 
-  const [runRes, workerRes, gateRes, autoRes, runsRes] = await Promise.all([
+  const [runRes, workerRes, autoRes, runsRes] = await Promise.all([
     tryCall(['orchestration', 'run-list', '--environment', 'local', '--full'], 'run-list'),
     tryCall(['orchestration', 'worker-list', '--environment', 'local', '--include-remote', '--full'], 'worker-list'),
-    tryCall(['orchestration', 'gate-list', '--environment', 'local', '--full'], 'gate-list'),
     settings.automationId
       ? tryCall(['automations', 'list', '--environment', 'local'], 'automations list')
       : Promise.resolve(null),
@@ -115,9 +123,31 @@ export async function collectOrcaMindMap(
       : Promise.resolve(null)
   ])
 
-  const runs = safeArray(runRes?.runs)
-  const workers = safeArray(workerRes?.workers)
-  const gates = safeArray(gateRes?.gates)
+  const runs = [...safeArray(runRes?.runs)]
+  let runCursor = runRes?.nextCursor
+  for (let page = 0; page < 4 && runCursor; page++) {
+    const nextRunRes = await tryCall(
+      ['orchestration', 'run-list', '--environment', 'local', '--full', '--cursor', String(runCursor)],
+      'run-list'
+    )
+    runs.push(...safeArray(nextRunRes?.runs))
+    runCursor = nextRunRes?.nextCursor
+  }
+
+  const workers = [...safeArray(workerRes?.workers)]
+  let workerPage = 2
+  while (workerPage <= 5 && workerRes?.hasMore && workers.length < Number(workerRes?.total || 0)) {
+    const nextWorkerRes = await tryCall(
+      ['orchestration', 'worker-list', '--environment', 'local', '--include-remote', '--full', '--page', String(workerPage)],
+      'worker-list'
+    )
+    const batch = safeArray(nextWorkerRes?.workers)
+    if (batch.length === 0) break
+    workers.push(...batch)
+    if (!nextWorkerRes?.hasMore) break
+    workerPage += 1
+  }
+
   const automations = safeArray(autoRes?.automations)
   const autoRuns = safeArray(runsRes?.runs)
 
@@ -139,6 +169,15 @@ export async function collectOrcaMindMap(
       supTerm = allTerminals.find((t) => t._host === 'local' && `${t.tabId}:${t.leafId}` === fallbackSup.paneKey)
     }
   }
+  const resolvedSupHandle = String(supTerm?.handle || settings.supervisorTerminal || '')
+  const isSupervisorHandle = (h?: string) => Boolean(h && resolvedSupHandle && h === resolvedSupHandle)
+
+  const gateRes = resolvedSupHandle
+    ? await tryCall(['orchestration', 'gate-list', '--environment', 'local', '--from', resolvedSupHandle, '--full'], 'gate-list')
+    : runs[0]?.id
+      ? await tryCall(['orchestration', 'gate-list', '--environment', 'local', '--run', String(runs[0].id), '--full'], 'gate-list')
+      : null
+  const gates = safeArray(gateRes?.gates)
   const terminalConnected = Boolean(supTerm?.connected)
   const terminalWritable = Boolean(supTerm?.writable)
   const supPane = supTerm ? `${supTerm.tabId}:${supTerm.leafId}` : null
@@ -244,7 +283,7 @@ export async function collectOrcaMindMap(
   for (const a of allAgents) {
     const term = a.paneKey ? terminalByPane.get(`${a._host}:${a.paneKey}`) : null
     const handle = String(term?.handle || a.terminalHandle || '')
-    if (handle === settings.supervisorTerminal || a.role === 'supervisor') continue
+    if (isSupervisorHandle(handle) || a.role === 'supervisor') continue
 
     const wtId = String(a.worktreeId || '')
     const repoId = wtId.includes('::') ? wtId.split('::')[0] : ''
@@ -287,8 +326,8 @@ export async function collectOrcaMindMap(
     subtitle: `Cycle #${completedCycle} · ${hosts.join(', ')}`,
     state: normalizeAgentState(supervisorAgentState),
     host: 'local',
-    agentType: supAgent?.agent || 'codex',
-    terminalHandle: settings.supervisorTerminal,
+    agentType: supAgent?.agent || undefined,
+    terminalHandle: resolvedSupHandle || undefined,
     paneKey: supPane || undefined,
     lastMessage: capText(supAgent?.lastAssistantMessage, 320),
     updatedAt: supAgent?.updatedAt,
@@ -311,7 +350,10 @@ export async function collectOrcaMindMap(
     let nodeId = `agent:${a._host}:${stableKey}`
     if (nodes[nodeId]) nodeId = `${nodeId}:${index}`
 
-    const state = normalizeAgentState(a.state, a.lastAssistantMessage)
+    let state = normalizeAgentState(a.state, a.lastAssistantMessage)
+    if ((state === 'done' || state === 'idle') && isExplicitAgentBlocker(a.lastAssistantMessage)) {
+      state = 'blocked'
+    }
     const wInfo = handle ? workerByTerminal.get(handle) : null
     const role = a.role || wInfo?.projection?.role || (wInfo ? 'worker' : 'agent')
     const branch = term?.branch || a.branch || undefined
@@ -327,6 +369,7 @@ export async function collectOrcaMindMap(
       agentType: a.agent || undefined,
       workspaceId: a.worktreeId || undefined,
       workspaceName: a.workspace || undefined,
+      worktreePath: term?.worktreePath || a.worktreePath || a.path || undefined,
       branch,
       terminalHandle: handle || undefined,
       paneKey: a.paneKey || undefined,
@@ -373,8 +416,8 @@ export async function collectOrcaMindMap(
     const brief = briefingByProject.get(proj.slug) || briefingByProject.get(proj.name.toLowerCase())
     const projectAgents = proj.agents.filter((a) => {
       const term = a.paneKey ? terminalByPane.get(`${a._host}:${a.paneKey}`) : null
-      const h = term?.handle || a.terminalHandle
-      return h !== settings.supervisorTerminal && a.role !== 'supervisor'
+      const h = String(term?.handle || a.terminalHandle || '')
+      return !isSupervisorHandle(h) && a.role !== 'supervisor'
     })
 
     const states = projectAgents.map((a) => normalizeAgentState(a.state, a.lastAssistantMessage))
@@ -524,10 +567,11 @@ export async function collectOrcaMindMap(
 
   // Resolve handles in orchestration inbox (--full schema)
   const resolveNodeId = (rawHandle: string, host: string, paneKey?: string): string | undefined => {
-    if (!rawHandle && !paneKey) return undefined
-    if (rawHandle === settings.supervisorTerminal) return supNodeId
-    const clean = rawHandle.startsWith('dispatch:') ? terminalByDispatch.get(rawHandle.slice(9)) || rawHandle : rawHandle
-    if (clean === settings.supervisorTerminal) return supNodeId
+    const stripped = String(rawHandle || '').replace(/\s+on\s+[\w.-]+$/i, '').trim()
+    if (!stripped && !paneKey) return undefined
+    if (isSupervisorHandle(stripped)) return supNodeId
+    const clean = stripped.startsWith('dispatch:') ? terminalByDispatch.get(stripped.slice(9)) || stripped : stripped
+    if (isSupervisorHandle(clean)) return supNodeId
     return (
       agentNodeByHostTerminal.get(`${host}:${clean}`) ||
       agentNodeByTerminal.get(clean) ||
@@ -577,8 +621,9 @@ export async function collectOrcaMindMap(
       }
       const edgeKind: RelationshipEdge['kind'] =
         msgType === 'decision_gate' ? 'gate' : 'dispatch'
-      const labelUnit = msgType === 'worker_done' ? 'completed' : 'pending_dispatch'
-      const key = `${fromId}->${toId}:${labelUnit}`
+      const labelUnit =
+        msgType === 'decision_gate' ? 'gate' : msgType === 'worker_done' ? 'completed' : 'pending_dispatch'
+      const key = `${fromId}->${toId}:${edgeKind}:${labelUnit}`
       const isRecent = at > 0 && Date.now() - at < 30 * 60 * 1000
       const existing = edgeAgg.get(key)
       if (existing) {
@@ -589,16 +634,23 @@ export async function collectOrcaMindMap(
           existing.subject = subject
         }
         existing.label =
-          labelUnit === 'completed'
-            ? `${existing.count} task${existing.count > 1 ? 's' : ''} completed`
-            : `${existing.count} unreceived dispatch${existing.count > 1 ? 'es' : ''}`
+          labelUnit === 'gate'
+            ? `${existing.count} decision gate${existing.count > 1 ? 's' : ''}`
+            : labelUnit === 'completed'
+              ? `${existing.count} task${existing.count > 1 ? 's' : ''} completed`
+              : `${existing.count} unreceived dispatch${existing.count > 1 ? 'es' : ''}`
       } else {
         edgeAgg.set(key, {
           id: `rel:${key}`,
           fromId,
           toId,
           kind: edgeKind,
-          label: labelUnit === 'completed' ? '1 task completed' : '1 unreceived dispatch',
+          label:
+            labelUnit === 'gate'
+              ? '1 decision gate'
+              : labelUnit === 'completed'
+                ? '1 task completed'
+                : '1 unreceived dispatch',
           count: 1,
           active: isRecent,
           lastAt: at,
@@ -617,7 +669,7 @@ export async function collectOrcaMindMap(
     const target = g.taskId ? `gate:${g.id}` : undefined
     if (target) {
       const fromId = g.requestedBy ? resolveNodeId(String(g.requestedBy), 'local') : supNodeId
-      if (fromId) {
+      if (fromId && fromId !== rootId) {
         relationships.push({
           id: target,
           fromId,
@@ -664,6 +716,7 @@ export async function collectOrcaMindMap(
     terminalConnected,
     terminalWritable,
     supervisorAgentState,
+    discoveredSupervisorTerminal: supTerm?.handle || undefined,
     activeSupervisors,
     automationEnabled,
     automationLastRunAt,

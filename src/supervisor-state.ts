@@ -153,7 +153,11 @@ export function mergeExcludedProjects(excludedProjectsRaw?: string): Set<string>
   return excluded
 }
 
-export function readPausedState(paths: SupervisorPaths = defaultPaths()): { projects: string[]; agents: string[] } {
+export function readPausedState(paths: SupervisorPaths = defaultPaths()): {
+  projects: string[]
+  agents: string[]
+  error?: string
+} {
   try {
     if (!fs.existsSync(paths.pausedPath)) return { projects: [], agents: [] }
     const raw = JSON.parse(fs.readFileSync(paths.pausedPath, 'utf8'))
@@ -161,8 +165,8 @@ export function readPausedState(paths: SupervisorPaths = defaultPaths()): { proj
       projects: Array.isArray(raw?.projects) ? raw.projects.map(String) : [],
       agents: Array.isArray(raw?.agents) ? raw.agents.map(String) : []
     }
-  } catch {
-    return { projects: [], agents: [] }
+  } catch (err: any) {
+    return { projects: [], agents: [], error: `Corrupt paused.json: ${err?.message || err}` }
   }
 }
 
@@ -514,11 +518,13 @@ export async function updateOpenProjectTicketsOnAnswer(
   ids: string[],
   detail: string,
   paths: SupervisorPaths = defaultPaths(),
-  cli: CliRunner = defaultCliRunner
+  cli: CliRunner = defaultCliRunner,
+  action?: string
 ): Promise<string[]> {
-  if (/\bkeep\b.*\bon hold\b/i.test(detail)) return []
-  const wantClose = /\bclose\b|\bskip\b|\bno\s*[—–-]\s*do not\b/i.test(detail)
+  if (action === 'hold' || /\bkeep\b.*\bon hold\b/i.test(detail)) return []
+  const wantClose = action === 'close'
   const updated: string[] = []
+  const errors: string[] = []
 
   let opIndex: Record<string, any[]> = {}
   try {
@@ -534,96 +540,120 @@ export async function updateOpenProjectTicketsOnAnswer(
   for (const key of trackerKeys) {
     const row = opIndex[key]
     const provider = Array.isArray(row) ? String(row[6] || '') : ''
+    const scopeSite = Array.isArray(row) ? String(row[7] || '') : ''
     if (provider === 'jira') {
       try {
         await cli(['jira', 'comment', 'add', key, '--body', `Mentat decision: ${detail}`])
+        let closedOk = false
         if (wantClose) {
-          await cli(['jira', 'status', 'set', key, '--status', 'Done']).catch(() => {})
+          const statusArgs = ['jira', 'status', 'set', key, '--to', 'Done']
+          if (scopeSite) statusArgs.push('--site', scopeSite)
+          const statusRes = await cli(statusArgs)
+          closedOk = statusRes?.ok !== false
         }
-        if (Array.isArray(opIndex[key])) {
-          opIndex[key][2] = wantClose ? 'Done' : 'In Progress'
+        if (Array.isArray(opIndex[key]) && closedOk) {
+          opIndex[key][2] = 'Done'
           opIndex[key][4] = new Date().toISOString()
         }
-        updated.push(`${key}->${wantClose ? 'Done' : 'commented'}`)
-      } catch {
-        // ignore individual Jira failure
+        updated.push(`${key}->${closedOk ? 'Done' : 'commented'}`)
+      } catch (err: any) {
+        errors.push(`${key}: ${err?.message || err}`)
       }
     } else if (provider === 'linear') {
       try {
         await cli(['linear', 'comment', 'add', key, '--body', `Mentat decision: ${detail}`])
+        let closedOk = false
         if (wantClose) {
-          await cli(['linear', 'status', 'set', key, '--status', 'Done']).catch(() => {})
+          const statusArgs = ['linear', 'status', 'set', key, '--to', 'Done']
+          if (scopeSite) statusArgs.push('--workspace', scopeSite)
+          const statusRes = await cli(statusArgs)
+          closedOk = statusRes?.ok !== false
         }
-        if (Array.isArray(opIndex[key])) {
-          opIndex[key][2] = wantClose ? 'Done' : 'In Progress'
+        if (Array.isArray(opIndex[key]) && closedOk) {
+          opIndex[key][2] = 'Done'
           opIndex[key][4] = new Date().toISOString()
         }
-        updated.push(`${key}->${wantClose ? 'Done' : 'commented'}`)
-      } catch {
-        // ignore individual Linear failure
+        updated.push(`${key}->${closedOk ? 'Done' : 'commented'}`)
+      } catch (err: any) {
+        errors.push(`${key}: ${err?.message || err}`)
       }
     }
   }
 
-  // 2. Update OpenProject work packages if configured
+  // 2. Update OpenProject work packages if configured and indexed
   const opNums = ids
     .map((id) => id.match(/^OP(\d+)$/i)?.[1])
     .filter((n): n is string => Boolean(n))
   if (opNums.length > 0 && fs.existsSync(paths.opScriptPath)) {
-    const targetStatusHref = wantClose ? '/api/v3/statuses/12' : '/api/v3/statuses/6'
-    const targetStatusTitle = wantClose ? 'Closed' : 'Scheduled'
     for (const num of opNums) {
+      if (!Array.isArray(opIndex[num])) continue
       try {
-        const wpRaw = await new Promise<string>((resolve, reject) => {
-          execFile(paths.opScriptPath, ['get', `/work_packages/${num}`], { timeout: 10_000 }, (err, stdout, stderr) => {
-            if (err) reject(new Error(stderr || err.message))
-            else resolve(stdout)
+        if (wantClose) {
+          const wpRaw = await new Promise<string>((resolve, reject) => {
+            execFile(paths.opScriptPath, ['get', `/work_packages/${num}`], { timeout: 10_000 }, (err, stdout, stderr) => {
+              if (err) reject(new Error(stderr || err.message))
+              else resolve(stdout)
+            })
           })
-        })
-        const wp = JSON.parse(wpRaw)
-        const body = JSON.stringify({
-          lockVersion: wp.lockVersion,
-          _links: { status: { href: targetStatusHref } }
-        })
-        await new Promise<void>((resolve, reject) => {
-          execFile(paths.opScriptPath, ['patch', `/work_packages/${num}`, body], { timeout: 10_000 }, (err, _stdout, stderr) => {
-            if (err) reject(new Error(stderr || err.message))
-            else resolve()
+          const wp = JSON.parse(wpRaw)
+          const body = JSON.stringify({
+            lockVersion: wp.lockVersion,
+            _links: { status: { href: '/api/v3/statuses/12' } }
           })
-        })
-        try {
-          const commentBody = JSON.stringify({ comment: { raw: `Mentat decision: ${detail}` } })
-          await new Promise<void>((resolve) => {
-            execFile(
-              paths.opScriptPath,
-              ['post', `/work_packages/${num}/activities`, commentBody],
-              { timeout: 10_000 },
-              () => resolve()
-            )
+          await new Promise<void>((resolve, reject) => {
+            execFile(paths.opScriptPath, ['patch', `/work_packages/${num}`, body], { timeout: 10_000 }, (err, _stdout, stderr) => {
+              if (err) reject(new Error(stderr || err.message))
+              else resolve()
+            })
           })
-        } catch {
-          // comment failure is non-fatal
-        }
-        if (Array.isArray(opIndex[num])) {
-          opIndex[num][2] = targetStatusTitle
+          opIndex[num][2] = 'Closed'
           opIndex[num][4] = new Date().toISOString()
         }
-        updated.push(`OP${num}->${targetStatusTitle}`)
-      } catch {
-        // ignore individual OP failure
+        const commentBody = JSON.stringify({ comment: { raw: `Mentat decision: ${detail}` } })
+        await new Promise<void>((resolve, reject) => {
+          execFile(
+            paths.opScriptPath,
+            ['post', `/work_packages/${num}/activities`, commentBody],
+            { timeout: 10_000 },
+            (err, _stdout, stderr) => {
+              if (err) reject(new Error(stderr || err.message))
+              else resolve()
+            }
+          )
+        })
+        updated.push(`OP${num}->${wantClose ? 'Closed' : 'commented'}`)
+      } catch (err: any) {
+        errors.push(`OP${num}: ${err?.message || err}`)
       }
     }
   }
 
   if (updated.length > 0 && fs.existsSync(paths.openprojectIndexPath)) {
-    try {
-      tmpCounter += 1
-      const tmp = `${paths.openprojectIndexPath}.${process.pid}.${tmpCounter}`
-      fs.writeFileSync(tmp, JSON.stringify(opIndex, null, 2), 'utf8')
-      fs.renameSync(tmp, paths.openprojectIndexPath)
-    } catch {
-      // ignore index write failure
-    }
+    await withFlock(paths.ledgerLockPath, async () => {
+      try {
+        let freshIndex: Record<string, any[]> = {}
+        try {
+          freshIndex = JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))
+        } catch {
+          freshIndex = opIndex
+        }
+        for (const key of Object.keys(opIndex)) {
+          if (Array.isArray(opIndex[key]) && Array.isArray(freshIndex[key])) {
+            freshIndex[key][2] = opIndex[key][2]
+            freshIndex[key][4] = opIndex[key][4]
+          }
+        }
+        tmpCounter += 1
+        const tmp = `${paths.openprojectIndexPath}.${process.pid}.${tmpCounter}`
+        fs.writeFileSync(tmp, JSON.stringify(freshIndex, null, 2), 'utf8')
+        fs.renameSync(tmp, paths.openprojectIndexPath)
+      } catch {
+        // ignore index write failure
+      }
+    })
+  }
+  if (errors.length > 0 && updated.length === 0) {
+    throw new Error(`Tracker update failed: ${errors.join('; ')}`)
   }
   return updated
 }
@@ -634,6 +664,7 @@ export async function recordBriefingAction(
     project: string
     ids: string[]
     detail: string
+    action?: string
     excludedProjects?: string
     supervisorTerminal?: string
   },
@@ -649,7 +680,9 @@ export async function recordBriefingAction(
     throw new Error(`Invalid briefing command: ${cmd}`)
   }
 
-  return await withFlock(paths.ledgerLockPath, async () => {
+  let pendingEvaluator: { event: LedgerEvent; receiptPath: string; prompt: string } | null = null
+
+  const lockResult = await withFlock(paths.ledgerLockPath, async () => {
     const excluded = mergeExcludedProjects(params.excludedProjects)
     const validProjects = readProjectList(paths, excluded)
     if (!validProjects.includes(project)) {
@@ -709,47 +742,62 @@ export async function recordBriefingAction(
         `permissions or destructive actions. Read latest coverage and scoped backlog, ` +
         `verify current evidence. Mail ${supHandle} via Orca with results, missing sources and any verified decision blockers. Do not stop after acknowledgment.`
 
-      try {
-        const res = await cli(
-          [
-            'agent',
-            'launch',
-            '--environment',
-            'local',
-            '--worktree',
-            `path:${paths.evaluatorWorktreePath}`,
-            '--surface',
-            'terminal',
-            ...await launchArgs(cli, readSelection(paths)),
-            '--prompt',
-            prompt
-          ],
-          { timeoutMs: 25000 }
-        )
-        fs.mkdirSync(paths.plansDir, { recursive: true })
-        fs.writeFileSync(receiptPath, JSON.stringify({ ok: true, result: res }, null, 2), 'utf8')
-        return { event, auditLaunched: true, message: 'Blocker logged & independent evaluator launched' }
-      } catch (err: any) {
-        fs.mkdirSync(paths.plansDir, { recursive: true })
-        fs.writeFileSync(
-          receiptPath,
-          JSON.stringify({ ok: false, error: err?.message || String(err), at: new Date().toISOString() }, null, 2),
-          'utf8'
-        )
-        return {
-          event,
-          auditLaunched: false,
-          message: `Blocker logged; evaluator launch failed (receipt saved): ${err?.message || err}`
-        }
-      }
+      pendingEvaluator = { event, receiptPath, prompt }
+      return { event, auditLaunched: false, message: 'Blocker logged' }
     }
 
     if (ids.length === 0 || ids.some((id) => !/^[A-Za-z0-9_.-]+$/.test(id))) {
       throw new Error(`At least one valid ID is required for ${cmd}`)
     }
+    if (cmd === 'answer') {
+      const dupes = ids.filter((id) => answered.has(id))
+      if (dupes.length > 0) {
+        throw new Error(`Already answered: ${dupes.join(', ')}`)
+      }
+      if (params.action === 'hold' || /\bkeep\b.*\bon hold\b/i.test(detail)) {
+        const event = appendLedger(paths, 'reported', project, ids, `Held: ${detail.trim()}`)
+        return { event, message: `Kept on hold for ${project}` }
+      }
+    }
     const event = appendLedger(paths, cmd, project, ids, detail.trim())
     return { event, message: `Recorded ${cmd} for ${project}` }
   })
+
+  if (!pendingEvaluator) return lockResult
+  const { event, receiptPath, prompt } = pendingEvaluator
+  try {
+    const res = await cli(
+      [
+        'agent',
+        'launch',
+        '--environment',
+        'local',
+        '--worktree',
+        `path:${paths.evaluatorWorktreePath}`,
+        '--surface',
+        'terminal',
+        ...(await launchArgs(cli, readSelection(paths))),
+        '--prompt',
+        prompt
+      ],
+      { timeoutMs: 25000 }
+    )
+    fs.mkdirSync(paths.plansDir, { recursive: true })
+    fs.writeFileSync(receiptPath, JSON.stringify({ ok: true, result: res }, null, 2), 'utf8')
+    return { event, auditLaunched: true, message: 'Blocker logged & independent evaluator launched' }
+  } catch (err: any) {
+    fs.mkdirSync(paths.plansDir, { recursive: true })
+    fs.writeFileSync(
+      receiptPath,
+      JSON.stringify({ ok: false, error: err?.message || String(err), at: new Date().toISOString() }, null, 2),
+      'utf8'
+    )
+    return {
+      event,
+      auditLaunched: false,
+      message: `Blocker logged; evaluator launch failed (receipt saved): ${err?.message || err}`
+    }
+  }
 }
 
 export function getPlanCoverage(
@@ -1003,7 +1051,7 @@ export function readClockState(
   const builtinVersion = {
     name: '__builtin__',
     label: 'supervisor-prompt-default (built-in)',
-    text: DEFAULT_SUPERVISOR_PROMPT.trim().slice(0, 2000)
+    text: DEFAULT_SUPERVISOR_PROMPT.trim().slice(0, 16384)
   }
   let activePromptVersion = builtinVersion.label
   let activePromptText = builtinVersion.text
@@ -1023,7 +1071,7 @@ export function readClockState(
   try {
     if (fs.existsSync(paths.promptFile)) {
       activePromptVersion = path.basename(fs.realpathSync(paths.promptFile)).replace(/\.txt$/i, '')
-      activePromptText = fs.readFileSync(paths.promptFile, 'utf8').trim().slice(0, 2000)
+      activePromptText = fs.readFileSync(paths.promptFile, 'utf8').trim().slice(0, 16384)
     }
   } catch {
     // ignore
@@ -1039,7 +1087,7 @@ export function readClockState(
         let text = ''
         try {
           if (fs.statSync(fullPath).isFile()) {
-            text = fs.readFileSync(fullPath, 'utf8').trim().slice(0, 2000)
+            text = fs.readFileSync(fullPath, 'utf8').trim().slice(0, 16384)
           } else {
             continue
           }
@@ -1149,6 +1197,9 @@ export function createCustomPromptVersion(text: string, paths: SupervisorPaths =
   if (raw.trim().length === 0) {
     throw new Error('Prompt text cannot be empty')
   }
+  if (!raw.includes('{cycle}') || !raw.includes('{completed_path}')) {
+    throw new Error('Prompt text must include {cycle} and {completed_path} placeholders')
+  }
   fs.mkdirSync(paths.promptDir, { recursive: true })
   let maxN = 0
   for (const file of fs.readdirSync(paths.promptDir)) {
@@ -1198,13 +1249,20 @@ export async function runSupervisorPrecheck(
   if (fs.existsSync(path.join(paths.plansDir, 'projects')) && !fs.existsSync(paths.backlogReportPath)) {
     return { ok: false, active: [], reason: `Backlog report missing (${paths.backlogReportPath})` }
   }
-  const [agentRes, runsRes] = await Promise.all([
+  const [agentRes, termRes, runsRes] = await Promise.all([
     cli(['agent', 'list', '--environment', 'local']),
+    settings.supervisorTerminal
+      ? cli(['terminal', 'list', '--environment', 'local', '--limit', '2000']).catch(() => ({ terminals: [] }))
+      : Promise.resolve({ terminals: [] }),
     settings.automationId
       ? cli(['automations', 'runs', '--id', settings.automationId, '--environment', 'local']).catch(() => ({ runs: [] }))
       : Promise.resolve({ runs: [] })
   ])
   const agents: any[] = agentRes?.agents || []
+  const supTermRow = settings.supervisorTerminal
+    ? (termRes?.terminals || []).find((t: any) => t.handle === settings.supervisorTerminal)
+    : undefined
+  const supPaneKey = supTermRow ? `${supTermRow.tabId}:${supTermRow.leafId}` : undefined
   const runs: any[] = runsRes?.runs || []
   const runPanes = new Set(runs.map((r) => r.terminalPaneKey).filter(Boolean))
   const active = agents
@@ -1212,10 +1270,9 @@ export async function runSupervisorPrecheck(
       (a) =>
         (a.state === 'working' || a.state === 'running') &&
         (runPanes.has(a.paneKey) ||
+          (supPaneKey && a.paneKey === supPaneKey) ||
           (settings.supervisorTerminal && a.terminalHandle === settings.supervisorTerminal) ||
-          String(a.title || '')
-            .toLowerCase()
-            .startsWith('orca backlog supervisor run '))
+          /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i.test(String(a.title || '')))
     )
     .map((a) => String(a.title || a.paneKey || 'supervisor'))
   if (active.length > 0) {
@@ -1267,8 +1324,15 @@ export async function executeSupervisorTick(
       : DEFAULT_SUPERVISOR_PROMPT.trim()
     let body = formatPromptTemplate(template, cycle, paths.completedPath) + '\n\n' + launchNote(paths)
     const pausedState = readPausedState(paths)
-    if (pausedState.projects.length > 0 || pausedState.agents.length > 0) {
+    if (pausedState.error) {
+      throw new Error(pausedState.error)
+    }
+    const excludedList = Array.from(mergeExcludedProjects(settings.excludedProjects))
+    if (pausedState.projects.length > 0 || pausedState.agents.length > 0 || excludedList.length > 0) {
       const notes: string[] = []
+      if (excludedList.length > 0) {
+        notes.push(`Excluded projects (out of scope, do not supervise): ${excludedList.join(', ')}.`)
+      }
       if (pausedState.projects.length > 0) {
         notes.push(`Paused projects (do not dispatch or disturb): ${pausedState.projects.join(', ')}.`)
       }
@@ -1280,7 +1344,7 @@ export async function executeSupervisorTick(
     return body
   }
 
-  const termRes = await cli(['terminal', 'list', '--environment', 'local'])
+  const termRes = await cli(['terminal', 'list', '--environment', 'local', '--limit', '2000'])
   const terminals: any[] = termRes?.terminals || []
   const agentRes = await cli(['agent', 'list', '--environment', 'local'])
   const agents: any[] = agentRes?.agents || []
@@ -1293,7 +1357,14 @@ export async function executeSupervisorTick(
       term = terminals.find((t) => `${t.tabId}:${t.leafId}` === fallbackAgent.paneKey)
     }
   }
+  const discoveredHandle = !supervisor && term?.handle ? String(term.handle) : undefined
   if (!term || !term.connected || !term.writable) {
+    if (mode === 'self-review' || mode === 'compact') {
+      return { action: 'skipped', message: `Supervisor terminal is offline; skipping ${mode}.` }
+    }
+    if (termRes?.truncated) {
+      return { action: 'skipped', message: 'Terminal list was truncated; skipping auto-launch.' }
+    }
     const completed = readCount(paths.completedPath)
     const requested = readCount(paths.requestedPath)
     if (requested > completed && mode === 'auto') {
@@ -1303,30 +1374,32 @@ export async function executeSupervisorTick(
     let targetLabel = '~'
     const wanted = String(settings.supervisorProject || '').trim().toLowerCase()
     if (wanted) {
-      try {
-        const [projRes, wtRes] = await Promise.all([
-          cli(['project', 'list', '--environment', 'local']),
-          cli(['worktree', 'list', '--environment', 'local'])
-        ])
-        const projs = (projRes?.projects || []).filter((p: any) => p.kind !== 'folder')
-        const wts: any[] = wtRes?.worktrees || []
-        const chosenProj = projs.find((p: any) => {
-          const name = String(p.displayName || p.name || '').toLowerCase()
-          return name === wanted || name.replace(/[^a-z0-9-]+/g, '-') === wanted
-        })
-        if (chosenProj) {
-          const repoIds = new Set((chosenProj.sourceRepoIds || []).map(String))
-          const matchWt =
-            wts.find((w) => w.isMainWorktree && (w.projectId === chosenProj.id || repoIds.has(String(w.repoId)))) ||
-            wts.find((w) => w.projectId === chosenProj.id || repoIds.has(String(w.repoId)))
-          if (matchWt?.path) {
-            targetWorktree = `path:${matchWt.path}`
-            targetLabel = String(chosenProj.displayName || chosenProj.name || matchWt.path)
-          }
-        }
-      } catch {
-        // fall back to ~ if project/worktree lookup fails
+      const [projRes, wtRes] = await Promise.all([
+        cli(['project', 'list', '--environment', 'local']),
+        cli(['worktree', 'list', '--environment', 'local', '--limit', '2000'])
+      ])
+      if (wtRes?.truncated) {
+        return { action: 'skipped', message: 'Worktree list was truncated; skipping auto-launch.' }
       }
+      const projs = (projRes?.projects || []).filter((p: any) => p.kind !== 'folder')
+      const wts: any[] = wtRes?.worktrees || []
+      const chosenProj = projs.find((p: any) => {
+        const name = String(p.displayName || p.name || '').toLowerCase()
+        return name === wanted || name.replace(/[^a-z0-9-]+/g, '-') === wanted
+      })
+      const repoIds = new Set((chosenProj?.sourceRepoIds || []).map(String))
+      const matchWt = chosenProj
+        ? wts.find((w) => w.isMainWorktree && (w.projectId === chosenProj.id || repoIds.has(String(w.repoId)))) ||
+          wts.find((w) => w.projectId === chosenProj.id || repoIds.has(String(w.repoId)))
+        : undefined
+      if (!chosenProj || !matchWt?.path) {
+        return {
+          action: 'skipped',
+          message: `Selected supervisor project "${settings.supervisorProject}" has no local worktree; skipping launch.`
+        }
+      }
+      targetWorktree = `path:${matchWt.path}`
+      targetLabel = String(chosenProj.displayName || chosenProj.name || matchWt.path)
     }
 
     const cycle = completed + 1
@@ -1427,7 +1500,7 @@ export async function executeSupervisorTick(
     if (nowMs - lastReviewSentAtMs < REVIEW_GRACE_SECONDS * 1000) {
       return { action: 'skipped', message: `Waiting ${REVIEW_GRACE_SECONDS}s self-review grace period before /compact.` }
     }
-    await cli(['terminal', 'send', '--environment', 'local', '--terminal', supervisor, '--text', '/compact', '--enter'])
+    await cli(['terminal', 'send', '--environment', 'local', '--terminal', activeHandle, '--text', '/compact', '--enter'])
     writeCount(paths.compactedPath, completed)
     return { action: 'compact', message: `Sent /compact after completed check ${completed}` }
   }
@@ -1469,5 +1542,9 @@ export async function executeSupervisorTick(
     { stdin: body }
   )
   writeCount(paths.requestedPath, cycle)
-  return { action: 'tick', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})` }
+  return {
+    action: 'tick',
+    message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})`,
+    ...(discoveredHandle ? { launchedHandle: discoveredHandle } : {})
+  }
 }
