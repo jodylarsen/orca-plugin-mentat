@@ -549,3 +549,32 @@ describe('Jira and Linear integration', () => {
     assert.ok(calls.some((c) => c[0] === 'linear' && c[1] === 'comment' && c[3] === 'LIN-9'))
   })
 })
+
+describe('Supervisor auto-launch', () => {
+  it('launches a new supervisor agent in ~ when no supervisor terminal exists', async () => {
+    const paths = makeTempPaths()
+    const launchedCalls: string[][] = []
+    const mockCli = async (args: string[]) => {
+      if (args[0] === 'agent' && args[1] === 'list') return { agents: [] }
+      if (args[0] === 'terminal' && args[1] === 'list') return { terminals: [] }
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }] }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        launchedCalls.push(args)
+        return { outcome: { kind: 'terminal', handle: 'term_new_sup' } }
+      }
+      return {}
+    }
+
+    const res = await executeSupervisorTick({ ...TEST_SETTINGS, supervisorTerminal: '', automationId: '' }, 'auto', {
+      paths,
+      cli: mockCli,
+      skipLockCheck: true
+    })
+    assert.equal(res.action, 'tick')
+    assert.equal(res.launchedHandle, 'term_new_sup')
+    assert.equal(launchedCalls.length, 1)
+    assert.ok(launchedCalls[0].includes(`path:${paths.home}`))
+    assert.ok(launchedCalls[0].includes('--agent') && launchedCalls[0].includes('codex'))
+    assert.equal(readCount(paths.requestedPath), 1)
+  })
+})

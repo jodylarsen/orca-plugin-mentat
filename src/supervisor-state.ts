@@ -1248,7 +1248,7 @@ export async function executeSupervisorTick(
     nowMs?: number
     skipLockCheck?: boolean
   } = {}
-): Promise<{ action: string; message: string; reviewSentAtMs?: number }> {
+): Promise<{ action: string; message: string; reviewSentAtMs?: number; launchedHandle?: string }> {
   const paths = opts.paths ?? defaultPaths()
   const cli = opts.cli ?? defaultCliRunner
   const nowMs = opts.nowMs ?? Date.now()
@@ -1262,6 +1262,25 @@ export async function executeSupervisorTick(
   const precheck = await runSupervisorPrecheck(settings, paths, cli)
   if (!precheck.ok) {
     return { action: 'skipped', message: precheck.reason || 'Precheck blocked dispatch.' }
+  }
+
+  const buildTickBody = (cycle: number): string => {
+    const template = fs.existsSync(paths.promptFile)
+      ? fs.readFileSync(paths.promptFile, 'utf8').trim()
+      : DEFAULT_SUPERVISOR_PROMPT.trim()
+    let body = formatPromptTemplate(template, cycle, paths.completedPath) + '\n\n' + launchNote(paths)
+    const pausedState = readPausedState(paths)
+    if (pausedState.projects.length > 0 || pausedState.agents.length > 0) {
+      const notes: string[] = []
+      if (pausedState.projects.length > 0) {
+        notes.push(`Paused projects (do not dispatch or disturb): ${pausedState.projects.join(', ')}.`)
+      }
+      if (pausedState.agents.length > 0) {
+        notes.push(`Paused agents (skip supervision): ${pausedState.agents.join(', ')}.`)
+      }
+      body = `${body}\n\n${notes.join(' ')}`
+    }
+    return body
   }
 
   const termRes = await cli(['terminal', 'list', '--environment', 'local'])
@@ -1278,7 +1297,34 @@ export async function executeSupervisorTick(
     }
   }
   if (!term || !term.connected || !term.writable) {
-    return { action: 'skipped', message: 'Designated supervisor terminal is unavailable. Set supervisorTerminal in plugin settings.' }
+    const completed = readCount(paths.completedPath)
+    const requested = readCount(paths.requestedPath)
+    if (requested > completed && mode === 'auto') {
+      return { action: 'skipped', message: `Check ${requested} is already requested (completed=${completed}).` }
+    }
+    const cycle = completed + 1
+    const body = buildTickBody(cycle)
+    const args = await launchArgs(cli, readSelection(paths))
+    const launched = await cli([
+      'agent',
+      'launch',
+      '--environment',
+      'local',
+      '--worktree',
+      `path:${paths.home}`,
+      '--surface',
+      'terminal',
+      ...args,
+      '--prompt',
+      body
+    ])
+    const launchedHandle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
+    writeCount(paths.requestedPath, cycle)
+    return {
+      action: 'tick',
+      launchedHandle: launchedHandle || undefined,
+      message: `Launched supervisor (${args[1] || 'default'}) in ~ and dispatched check ${cycle}`
+    }
   }
   const activeHandle = String(term.handle)
   const pane = `${term.tabId}:${term.leafId}`
@@ -1374,21 +1420,7 @@ export async function executeSupervisorTick(
   }
 
   const cycle = completed + 1
-  const template = fs.existsSync(paths.promptFile)
-    ? fs.readFileSync(paths.promptFile, 'utf8').trim()
-    : DEFAULT_SUPERVISOR_PROMPT.trim()
-  let body = formatPromptTemplate(template, cycle, paths.completedPath) + '\n\n' + launchNote(paths)
-  const pausedState = readPausedState(paths)
-  if (pausedState.projects.length > 0 || pausedState.agents.length > 0) {
-    const notes: string[] = []
-    if (pausedState.projects.length > 0) {
-      notes.push(`Paused projects (do not dispatch or disturb): ${pausedState.projects.join(', ')}.`)
-    }
-    if (pausedState.agents.length > 0) {
-      notes.push(`Paused agents (skip supervision): ${pausedState.agents.join(', ')}.`)
-    }
-    body = `${body}\n\n${notes.join(' ')}`
-  }
+  const body = buildTickBody(cycle)
 
   const res = await cli(
     [

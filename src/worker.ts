@@ -494,6 +494,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         skipLockCheck
       })
       if (res.reviewSentAtMs) lastReviewSentAtMs = res.reviewSentAtMs
+      if (res.launchedHandle) {
+        settings.supervisorTerminal = res.launchedHandle
+        void orca.settings.set('supervisorTerminal', res.launchedHandle).catch(() => {})
+      }
       lastTickAt = Date.now()
       lastTickMessage = res.message
       return res
