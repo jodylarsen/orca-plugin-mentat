@@ -422,7 +422,7 @@ describe('worker integration', () => {
     })
     assert.equal(tickRes.action, 'tick')
     assert.equal(sentPayloads.length, 1)
-    assert.ok(sentPayloads[0].stdin?.includes('Orca Supervisor check #1.'))
+    assert.ok(sentPayloads[0].stdin?.includes('Scheduled backlog check #1.'))
     assert.ok(sentPayloads[0].stdin?.includes(paths.completedPath))
 
     const reviewRes = await executeSupervisorTick(TEST_SETTINGS, 'self-review', {
