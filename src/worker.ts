@@ -36,7 +36,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   intervalSeconds: 600,
   includePairedHosts: true,
   refreshSeconds: 15,
-  excludedProjects: ''
+  excludedProjects: '',
+  supervisorProject: ''
 }
 
 const HANDLE_RE = /^[\w:.-]{1,120}$/
@@ -135,7 +136,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           typeof raw.includePairedHosts === 'boolean' ? raw.includePairedHosts : DEFAULT_SETTINGS.includePairedHosts,
         refreshSeconds: clampInt(raw.refreshSeconds, DEFAULT_SETTINGS.refreshSeconds, 5, 120),
         excludedProjects:
-          typeof raw.excludedProjects === 'string' ? raw.excludedProjects : DEFAULT_SETTINGS.excludedProjects
+          typeof raw.excludedProjects === 'string' ? raw.excludedProjects : DEFAULT_SETTINGS.excludedProjects,
+        supervisorProject:
+          typeof raw.supervisorProject === 'string' ? raw.supervisorProject : DEFAULT_SETTINGS.supervisorProject
       }
     } catch {
       // keep defaults
@@ -244,12 +247,19 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       paths
     )
 
+    const activeCoverage = collected.coverage.filter((c) => !c.excluded)
+    const firstProject = activeCoverage[0]?.project || ''
+    const selectedSupervisorProject =
+      settings.supervisorProject && activeCoverage.some((c) => c.project === settings.supervisorProject)
+        ? settings.supervisorProject
+        : firstProject
+    clock.supervisorProject = selectedSupervisorProject
+
     const agentNodes = Object.values(collected.nodes).filter((n) => n.kind === 'agent')
     const working = agentNodes.filter((n) => n.state === 'working').length
     const waiting = agentNodes.filter((n) => n.state === 'waiting' || n.state === 'blocked').length
     const idle = agentNodes.filter((n) => n.state === 'done' || n.state === 'idle').length
     const errors = agentNodes.filter((n) => n.state === 'error').length
-    const activeCoverage = collected.coverage.filter((c) => !c.excluded)
     const projectsCovered = activeCoverage.filter((c) => c.working > 0).length
     const pendingDecisions = briefings.reduce((acc, b) => acc + b.pendingDrafts.length, 0)
     const activeBlockers = briefings.reduce((acc, b) => acc + b.activeBlockers.length, 0)
@@ -623,6 +633,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     await orca.settings.set('clockEnabled', next)
     settings.clockEnabled = next
     await syncClockLoop()
+    return (await buildSnapshot(true)) as any
+  })
+
+  orca.panels.handle('supervisor.setSupervisorProject', async (input: any) => {
+    lastPanelPing = Date.now()
+    const project = String(input?.project || '').trim()
+    await orca.settings.set('supervisorProject', project)
+    settings.supervisorProject = project
     return (await buildSnapshot(true)) as any
   })
 

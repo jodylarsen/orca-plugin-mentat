@@ -551,10 +551,16 @@ describe('Jira and Linear integration', () => {
 })
 
 describe('Supervisor auto-launch', () => {
-  it('launches a new supervisor agent in ~ when no supervisor terminal exists', async () => {
+  it('launches a new supervisor agent in the first project when no supervisor terminal exists', async () => {
     const paths = makeTempPaths()
     const launchedCalls: string[][] = []
     const mockCli = async (args: string[]) => {
+      if (args[0] === 'project' && args[1] === 'list') {
+        return { projects: [{ id: 'proj_1', displayName: 'alpha', kind: 'git', sourceRepoIds: ['repo_1'] }] }
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return { worktrees: [{ projectId: 'proj_1', repoId: 'repo_1', isMainWorktree: true, path: '/tmp/alpha' }] }
+      }
       if (args[0] === 'agent' && args[1] === 'list') return { agents: [] }
       if (args[0] === 'terminal' && args[1] === 'list') return { terminals: [] }
       if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }] }
@@ -573,7 +579,7 @@ describe('Supervisor auto-launch', () => {
     assert.equal(res.action, 'tick')
     assert.equal(res.launchedHandle, 'term_new_sup')
     assert.equal(launchedCalls.length, 1)
-    assert.ok(launchedCalls[0].includes(`path:${paths.home}`))
+    assert.ok(launchedCalls[0].includes('path:/tmp/alpha'))
     assert.ok(launchedCalls[0].includes('--agent') && launchedCalls[0].includes('codex'))
     assert.equal(readCount(paths.requestedPath), 1)
   })

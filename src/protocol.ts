@@ -122,6 +122,7 @@ export interface ClockStatus {
   supervisorAgentState: string
   activePromptVersion: string
   activePromptText: string
+  supervisorProject?: string
   promptVersions: Array<{ name: string; label: string; text: string }>
   lastTickAt: number | null
   lastTickMessage: string
@@ -213,4 +214,5 @@ export interface PluginSettings {
   includePairedHosts: boolean
   refreshSeconds: number
   excludedProjects: string
+  supervisorProject?: string
 }

@@ -1302,6 +1302,37 @@ export async function executeSupervisorTick(
     if (requested > completed && mode === 'auto') {
       return { action: 'skipped', message: `Check ${requested} is already requested (completed=${completed}).` }
     }
+    let targetWorktree = `path:${paths.home}`
+    let targetLabel = '~'
+    try {
+      const [projRes, wtRes] = await Promise.all([
+        cli(['project', 'list', '--environment', 'local']),
+        cli(['worktree', 'list', '--environment', 'local'])
+      ])
+      const projs = (projRes?.projects || []).filter((p: any) => p.kind !== 'folder')
+      const wts: any[] = wtRes?.worktrees || []
+      const wanted = String(settings.supervisorProject || '').trim().toLowerCase()
+      const chosenProj =
+        (wanted
+          ? projs.find((p: any) => {
+              const name = String(p.displayName || p.name || '').toLowerCase()
+              return name === wanted || name.replace(/[^a-z0-9-]+/g, '-') === wanted
+            })
+          : undefined) || projs[0]
+      if (chosenProj) {
+        const repoIds = new Set((chosenProj.sourceRepoIds || []).map(String))
+        const matchWt =
+          wts.find((w) => w.isMainWorktree && (w.projectId === chosenProj.id || repoIds.has(String(w.repoId)))) ||
+          wts.find((w) => w.projectId === chosenProj.id || repoIds.has(String(w.repoId)))
+        if (matchWt?.path) {
+          targetWorktree = `path:${matchWt.path}`
+          targetLabel = String(chosenProj.displayName || chosenProj.name || matchWt.path)
+        }
+      }
+    } catch {
+      // fall back to ~ if project/worktree lookup fails
+    }
+
     const cycle = completed + 1
     const body = buildTickBody(cycle)
     const args = await launchArgs(cli, readSelection(paths))
@@ -1311,7 +1342,7 @@ export async function executeSupervisorTick(
       '--environment',
       'local',
       '--worktree',
-      `path:${paths.home}`,
+      targetWorktree,
       '--surface',
       'terminal',
       ...args,
@@ -1323,7 +1354,7 @@ export async function executeSupervisorTick(
     return {
       action: 'tick',
       launchedHandle: launchedHandle || undefined,
-      message: `Launched supervisor (${args[1] || 'default'}) in ~ and dispatched check ${cycle}`
+      message: `Launched supervisor (${args[1] || 'default'}) in ${targetLabel} and dispatched check ${cycle}`
     }
   }
   const activeHandle = String(term.handle)

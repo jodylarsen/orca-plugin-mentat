@@ -35,6 +35,14 @@ export function renderSupervisorView(container, snap) {
     : '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.5" height="8" fill="currentColor"/><rect x="6" y="1" width="2.5" height="8" fill="currentColor"/></svg>'
   const clockBtnHtml = `<button type="button" class="mm-pause-btn ${!clockRunning ? 'is-paused' : ''}" data-supervisor-clock="true" title="${clockRunning ? 'Pause Mentat clock' : 'Start Mentat clock'}">${clockIconSvg}</button>`
 
+  const projectList = (snap.coverage || []).filter((r) => !r.excluded).map((r) => r.project)
+  const selectedProject = c.supervisorProject && projectList.includes(c.supervisorProject) ? c.supervisorProject : (projectList[0] || '')
+  const projectOptionsHtml = projectList.length
+    ? projectList
+        .map((p) => `<option value="${esc(p)}" ${p === selectedProject ? 'selected' : ''}>${esc(p)}</option>`)
+        .join('')
+    : '<option value="">~ (default)</option>'
+
   container.innerHTML = `
     <div class="grid-2">
       <section class="card">
@@ -43,6 +51,8 @@ export function renderSupervisorView(container, snap) {
           ${clockBtnHtml}
         </div>
         <div class="ins-kv">
+          <span class="ins-k">Project</span>
+          <span class="ins-v"><select id="supervisor-project-select" class="theme-select">${projectOptionsHtml}</select></span>
           <span class="ins-k">Cycle</span><span class="ins-v">${c.requested}</span>
           <span class="ins-k">Terminal</span><span class="ins-v">${c.terminalConnected ? 'connected' : 'offline'}${c.terminalWritable ? ', writable' : ''}, state=${esc(c.supervisorAgentState === 'done' ? 'idle' : c.supervisorAgentState)}</span>
           <span class="ins-k">Active Run</span><span class="ins-v">${activeRunHtml}</span>

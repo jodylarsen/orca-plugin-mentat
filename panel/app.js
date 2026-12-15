@@ -360,7 +360,18 @@ document.addEventListener('input', (ev) => {
   }
 })
 
-document.addEventListener('change', (ev) => {
+document.addEventListener('change', async (ev) => {
+  if (ev.target.id === 'supervisor-project-select') {
+    const project = ev.target.value
+    try {
+      snapshot = await api.plugin.request('supervisor.setSupervisorProject', { project })
+      showToast(`Supervisor project set to ${project || 'default'}`)
+      renderAll(true)
+    } catch (err) {
+      showToast(`Failed to set project: ${err?.message || err}`, true)
+    }
+    return
+  }
   if (ev.target.id === 'prompt-version-select') {
     const val = ev.target.value
     const editor = $('prompt-editor')
