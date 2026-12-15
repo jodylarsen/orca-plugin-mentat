@@ -614,6 +614,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
     const res = await runSafeTick(mode as any, Boolean(clockLockHolder))
     const snap = await buildSnapshot(true)
+    if (res.action === 'tick' && !deps.disableTimers && !disposed) {
+      const followUp = setTimeout(() => {
+        if (!disposed) void buildSnapshot(true).catch(() => {})
+      }, 2000)
+      followUp.unref?.()
+    }
     return { ...res, snapshot: snap } as any
   })
 

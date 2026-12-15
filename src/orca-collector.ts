@@ -126,24 +126,37 @@ export async function collectOrcaMindMap(
   const automationLastRunAt = typeof supervisorAuto?.lastRunAt === 'number' ? supervisorAuto.lastRunAt : null
 
   const runPanes = new Set(autoRuns.map((r) => r.terminalPaneKey).filter(Boolean))
-  const activeSupervisors = allAgents
-    .filter(
+  let supTerm = settings.supervisorTerminal
+    ? allTerminals.find((t) => t.handle === settings.supervisorTerminal && t._host === 'local')
+    : undefined
+  if (!supTerm) {
+    const fallbackSup = allAgents.find(
       (a) =>
         a._host === 'local' &&
-        (a.state === 'working' || a.state === 'running') &&
-        (runPanes.has(a.paneKey) ||
-          String(a.title || '')
-            .toLowerCase()
-            .startsWith('orca backlog supervisor run '))
+        /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i.test(String(a.title || ''))
     )
-    .map((a) => String(a.title || a.paneKey || 'supervisor'))
-
-  const supTerm = allTerminals.find((t) => t.handle === settings.supervisorTerminal && t._host === 'local')
+    if (fallbackSup?.paneKey) {
+      supTerm = allTerminals.find((t) => t._host === 'local' && `${t.tabId}:${t.leafId}` === fallbackSup.paneKey)
+    }
+  }
   const terminalConnected = Boolean(supTerm?.connected)
   const terminalWritable = Boolean(supTerm?.writable)
   const supPane = supTerm ? `${supTerm.tabId}:${supTerm.leafId}` : null
   const supAgent = supPane ? allAgents.find((a) => a.paneKey === supPane && a._host === 'local') : null
   const supervisorAgentState = supAgent?.state || (supTerm ? 'shell' : 'offline')
+
+  const activeSupervisors = allAgents
+    .filter(
+      (a) =>
+        a._host === 'local' &&
+        (a.state === 'working' || a.state === 'running') &&
+        ((supPane && a.paneKey === supPane) ||
+          runPanes.has(a.paneKey) ||
+          String(a.title || '')
+            .toLowerCase()
+            .startsWith('orca backlog supervisor run '))
+    )
+    .map((a) => String(a.title || a.paneKey || 'supervisor'))
 
   // Build project index matching orca_coverage.py
   const projectMeta = new Map<
