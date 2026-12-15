@@ -1,0 +1,216 @@
+export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | 'error' | 'unknown'
+
+export type MindMapNodeKind = 'root' | 'supervisor' | 'project' | 'run' | 'agent'
+
+export interface MindMapNode {
+  id: string
+  parentId: string | null
+  kind: MindMapNodeKind
+  label: string
+  subtitle: string
+  state: AgentState
+  host: string
+  agentType?: string
+  workspaceId?: string
+  workspaceName?: string
+  branch?: string
+  terminalHandle?: string
+  paneKey?: string
+  sessionId?: string
+  role?: string
+  lastMessage?: string
+  updatedAt?: number
+  badge?: string
+  paused?: boolean
+  metrics?: {
+    openDrafts?: number
+    blockers?: number
+    messages?: number
+    workingChildren?: number
+    waitingChildren?: number
+    doneChildren?: number
+    totalChildren?: number
+  }
+  childrenIds: string[]
+}
+
+export interface RelationshipEdge {
+  id: string
+  fromId: string
+  toId: string
+  kind: 'dispatch' | 'mail' | 'blocker' | 'gate'
+  label: string
+  count: number
+  active: boolean
+  lastAt?: number
+  subject?: string
+}
+
+export interface DecisionDraft {
+  id: string
+  tasks: string | string[]
+  evidence: string
+  question: string
+  options: string[] | Record<string, unknown>
+  recommendation: string
+  impact: string
+  parallel: string
+}
+
+export interface LedgerEvent {
+  kind: 'sent' | 'answer' | 'block' | 'reported'
+  project: string
+  ids: string[]
+  detail: string
+  at: number // epoch ms
+}
+
+export interface ProjectBriefingStatus {
+  project: string
+  hasPlan: boolean
+  cooldownUntil: number
+  eligible: boolean
+  pendingDrafts: DecisionDraft[]
+  unreportedAudits: string[]
+  activeBlockers: string[]
+  recentEvents: LedgerEvent[]
+  error?: string
+}
+
+export interface CoverageRow {
+  project: string
+  identity: string
+  hosts: string[]
+  status: 'working' | 'likely approval wait' | 'idle' | 'unknown'
+  working: number
+  waiting: number
+  idle: number
+  unknown: number
+  duplicate: boolean
+  excluded: boolean
+}
+
+export interface UnmappedAgent {
+  host: string
+  session: string | null
+  repo: string | null
+  repoId: string | null
+  state: string
+}
+
+export interface PlanCoverageSummary {
+  awaitingPlans: string[]
+  totalOpenProject: number
+  mappedOpenProject: number
+  unmappedByScope: Record<string, string[]>
+  crossProjectRefs: Record<string, string[]>
+  error?: string
+}
+
+export interface ClockStatus {
+  completed: number
+  requested: number
+  reviewed: number
+  compacted: number
+  intervalSeconds: number
+  builtInClockRunning: boolean
+  externalLockActive: boolean
+  activeSupervisors: string[]
+  supervisorTerminal: string
+  terminalConnected: boolean
+  terminalWritable: boolean
+  supervisorAgentState: string
+  activePromptVersion: string
+  activePromptText: string
+  promptVersions: Array<{ name: string; label: string; text: string }>
+  lastTickAt: number | null
+  lastTickMessage: string
+  automationEnabled: boolean
+  automationLastRunAt: number | null
+}
+
+export interface OrchestrationMessageSummary {
+  id: string
+  from: string
+  to: string
+  type: string
+  subject: string
+  body: string
+  at: number
+  runId?: string
+}
+
+export interface HourlySummary {
+  lastHour: {
+    activeAgents: number
+    completedAgents: number
+    messageCount: number
+    ledgerEvents: number
+    highlights: string[]
+  }
+  nextHour: {
+    inFlightCount: number
+    eligibleBriefings: number
+    pendingDecisions: number
+    activeBlockers: number
+    uncoveredProjects: string[]
+    highlights: string[]
+  }
+}
+
+export interface TicketItem {
+  id: string
+  project: string
+  rawScope: string
+  title: string
+  status: string
+  owner: string
+  updatedAt?: string | null
+  url?: string | null
+  source: 'openproject' | 'jira' | 'linear' | 'other'
+}
+
+export interface SupervisorSnapshot {
+  generatedAt: number
+  hosts: string[]
+  nodes: Record<string, MindMapNode>
+  rootId: string
+  relationships: RelationshipEdge[]
+  unlinkedMessageCount: number
+  messages: OrchestrationMessageSummary[]
+  clock: ClockStatus
+  paused: {
+    projects: string[]
+    agents: string[]
+  }
+  briefings: ProjectBriefingStatus[]
+  hourlySummary: HourlySummary
+  coverage: CoverageRow[]
+  unmappedAgents: UnmappedAgent[]
+  ignoredFolderAgents: number
+  planCoverage: PlanCoverageSummary
+  latestReview: string
+  tickets?: TicketItem[]
+  summary: {
+    totalAgents: number
+    working: number
+    waiting: number
+    idle: number
+    errors: number
+    projectsCovered: number
+    projectsTotal: number
+    pendingDecisions: number
+    activeBlockers: number
+  }
+  errors: string[]
+}
+
+export interface PluginSettings {
+  supervisorTerminal: string
+  automationId: string
+  clockEnabled: boolean
+  intervalSeconds: number
+  includePairedHosts: boolean
+  refreshSeconds: number
+  excludedProjects: string
+}

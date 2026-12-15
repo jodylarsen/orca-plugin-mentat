@@ -1,0 +1,124 @@
+{
+  "manifestVersion": 2,
+  "id": "supervisor",
+  "name": "Mentat",
+  "version": "0.1.0",
+  "description": "Self-contained Orca supervisor control room: manages supervisor clock (clock.lock), briefings (ledger.jsonl), blockers & read-only evaluators, OpenProject coverage, and visualizes all agents and their relationships in an expandable vertical mind-map. Uses local Orca CLI and reads/writes ~/.local/state/orca-supervisor and ~/reports/orca-plans.",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "supervisor",
+        "title": "Mentat",
+        "icon": "layers",
+        "entry": "panel/index.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "blocker-decisions",
+        "title": "Blockers & Decisions",
+        "extensions": [
+          ".mentat"
+        ],
+        "entry": "editor/index.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "show",
+        "title": "Mentat: show control room",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "status",
+        "text": "Mentat",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "Mentat: agent mind-map & backlog supervision",
+        "command": "show"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ],
+    "settings": [
+      {
+        "key": "supervisorTerminal",
+        "title": "Supervisor terminal handle",
+        "description": "Terminal handle of the designated Orca supervisor session.",
+        "type": "string",
+        "default": "term_2571f90d-c30a-4376-8d8f-464ce8bd1e66",
+        "maxLength": 120
+      },
+      {
+        "key": "automationId",
+        "title": "Supervisor automation ID",
+        "description": "Orca automation ID for the scheduled backlog supervisor.",
+        "type": "string",
+        "default": "3fe8e776-bc68-4915-958e-33cedd205e5a",
+        "maxLength": 120
+      },
+      {
+        "key": "clockEnabled",
+        "title": "Enable built-in supervisor clock",
+        "description": "Run the 10-minute supervisor tick loop inside this plugin worker (enforces flock on clock.lock so it never collides with an external clock).",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "intervalSeconds",
+        "title": "Supervisor tick interval (seconds)",
+        "description": "Seconds between automatic supervisor checks when the built-in clock is enabled.",
+        "type": "integer",
+        "default": 600,
+        "minimum": 60,
+        "maximum": 3600
+      },
+      {
+        "key": "includePairedHosts",
+        "title": "Include paired Orca hosts",
+        "description": "Collect agents, workspaces, and orchestration data from paired hosts (e.g. admin-01).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "refreshSeconds",
+        "title": "Panel refresh interval (seconds)",
+        "description": "How often the panel snapshot refreshes while open.",
+        "type": "integer",
+        "default": 15,
+        "minimum": 5,
+        "maximum": 120
+      },
+      {
+        "key": "excludedProjects",
+        "title": "Excluded projects",
+        "description": "Optional comma-separated project slugs to exclude from supervision.",
+        "type": "string",
+        "default": "",
+        "maxLength": 300
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "workspace:write" },
+    { "kind": "notifications:show" }
+  ]
+}

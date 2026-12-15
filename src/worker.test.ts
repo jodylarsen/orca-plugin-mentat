@@ -1,0 +1,482 @@
+import { launchArgs, launchNote, readSelection, saveSelection } from './launch'
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { mockHost, mountWorker } from 'orca/testing'
+import { collectOrcaMindMap, normalizeAgentState } from './orca-collector'
+import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
+import type { PluginSettings } from './protocol'
+import {
+  acquireClockLock,
+  createCustomPromptVersion,
+  defaultPaths,
+  executeSupervisorTick,
+  getBriefingStatuses,
+  getPlanCoverage,
+  probeClockLock,
+  readClockState,
+  readCount,
+  readLedger,
+  recordBriefingAction,
+  releaseClockLock,
+  runSupervisorPrecheck,
+  switchPromptVersion,
+  type SupervisorPaths
+} from './supervisor-state'
+import activate, { deactivate } from './worker'
+
+const tempDirs: string[] = []
+
+function makeTempPaths(): SupervisorPaths {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-sup-test-'))
+  tempDirs.push(dir)
+  const paths = defaultPaths(dir)
+  fs.mkdirSync(paths.briefingsDir, { recursive: true })
+  fs.mkdirSync(path.join(paths.plansDir, 'decisions'), { recursive: true })
+  fs.mkdirSync(path.join(paths.plansDir, 'audits'), { recursive: true })
+  fs.mkdirSync(paths.promptDir, { recursive: true })
+  fs.mkdirSync(path.dirname(paths.backlogReportPath), { recursive: true })
+  fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'alpha beta itmc\n', 'utf8')
+  fs.writeFileSync(path.join(paths.plansDir, 'alpha.md'), '# Alpha Plan\nOP-101\n', 'utf8')
+  fs.writeFileSync(paths.backlogReportPath, '# Backlog\n', 'utf8')
+  fs.writeFileSync(paths.promptFile, 'Check {cycle} write to {completed_path}', 'utf8')
+  return paths
+}
+
+const TEST_SETTINGS: PluginSettings = {
+  supervisorTerminal: 'term_sup',
+  automationId: 'auto_1',
+  clockEnabled: false,
+  intervalSeconds: 600,
+  includePairedHosts: false,
+  refreshSeconds: 15,
+  excludedProjects: 'itmc'
+}
+
+afterEach(() => {
+  deactivate()
+  while (tempDirs.length) {
+    const d = tempDirs.pop()!
+    fs.rmSync(d, { recursive: true, force: true })
+  }
+})
+
+describe('supervisor-state', () => {
+  it('fails closed on corrupt count and ledger files', () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.completedPath, 'corrupt', 'utf8')
+    assert.throws(() => readCount(paths.completedPath))
+
+    fs.writeFileSync(paths.ledgerPath, '{"kind":"sent"}\nnot-json\n', 'utf8')
+    assert.throws(() => readLedger(paths), /Corrupt ledger/)
+  })
+
+  it('enforces real flock on clock.lock', async () => {
+    const paths = makeTempPaths()
+    assert.equal(await probeClockLock(paths), false)
+    const holder = await acquireClockLock(paths)
+    try {
+      assert.equal(await probeClockLock(paths), true)
+      await assert.rejects(() => acquireClockLock(paths), /already held/)
+    } finally {
+      releaseClockLock(holder)
+    }
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(await probeClockLock(paths), false)
+  })
+
+  it('enforces self-review 30s grace period before /compact and precheck', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.completedPath, '6\n', 'utf8')
+    fs.writeFileSync(paths.requestedPath, '6\n', 'utf8')
+
+    const mockCli = async (args: string[]) => {
+      if (args[0] === 'automations' && args[1] === 'runs') return { runs: [] }
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return { terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }] }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return { agents: [{ paneKey: 't1:l1', state: 'done', title: 'Supervisor' }] }
+      }
+      return { messageId: 'msg_1' }
+    }
+
+    const r1 = await executeSupervisorTick(TEST_SETTINGS, 'auto', { paths, cli: mockCli, nowMs: 100_000, skipLockCheck: true })
+    assert.equal(r1.action, 'self-review')
+
+    const r2 = await executeSupervisorTick(TEST_SETTINGS, 'auto', {
+      paths,
+      cli: mockCli,
+      lastReviewSentAtMs: 100_000,
+      nowMs: 110_000,
+      skipLockCheck: true
+    })
+    assert.equal(r2.action, 'skipped')
+
+    const r3 = await executeSupervisorTick(TEST_SETTINGS, 'auto', {
+      paths,
+      cli: mockCli,
+      lastReviewSentAtMs: 100_000,
+      nowMs: 135_000,
+      skipLockCheck: true
+    })
+    assert.equal(r3.action, 'compact')
+  })
+
+  it('validates briefing drafts, U+2028 escaping, and block deduplication', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(
+      path.join(paths.plansDir, 'decisions/alpha.json'),
+      JSON.stringify([
+        {
+          id: 'D1',
+          tasks: ['T1'],
+          evidence: 'ev',
+          question: 'q?',
+          options: ['A', 'B'],
+          recommendation: 'A',
+          impact: 'low',
+          parallel: 'yes'
+        }
+      ])
+    )
+    const r = await recordBriefingAction(
+      { cmd: 'sent', project: 'alpha', ids: ['D1'], detail: 'Line\u2028break' },
+      paths
+    )
+    assert.equal(r.event.kind, 'sent')
+    const raw = fs.readFileSync(paths.ledgerPath, 'utf8')
+    assert.ok(raw.includes('\\u2028'))
+    assert.ok(!raw.includes('\u2028'))
+
+    await assert.rejects(
+      () => recordBriefingAction({ cmd: 'sent', project: 'alpha', ids: ['D1'], detail: 'again' }, paths),
+      /cooldown/i
+    )
+
+    await recordBriefingAction({ cmd: 'block', project: 'alpha', ids: ['INC-1'], detail: 'blocked' }, paths)
+    await recordBriefingAction({ cmd: 'answer', project: 'alpha', ids: ['INC-1'], detail: 'resolved' }, paths)
+    await assert.rejects(
+      () => recordBriefingAction({ cmd: 'block', project: 'alpha', ids: ['INC-1'], detail: 'again' }, paths),
+      /already logged/
+    )
+  })
+
+  it('computes plan coverage with exclusions', () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(
+      paths.openprojectIndexPath,
+      JSON.stringify({
+        '101': ['alpha', 'Subj', 'New', null, '2026-12-14'],
+        '102': ['beta', 'Unmapped', 'New', null, '2026-12-14']
+      })
+    )
+    const pc = getPlanCoverage('itmc', paths)
+    assert.equal(pc.mappedOpenProject, 1)
+    assert.equal(pc.totalOpenProject, 2)
+    assert.deepEqual(pc.unmappedByScope.beta, ['102'])
+    assert.deepEqual(pc.awaitingPlans, ['beta'])
+  })
+})
+
+describe('orca-collector', () => {
+  it('classifies done before WAIT_RE and resolves full inbox + worker nesting', async () => {
+    assert.equal(normalizeAgentState('done', 'waiting for your approval'), 'done')
+    assert.equal(normalizeAgentState('working', 'waiting for your approval'), 'waiting')
+
+    const mockCli = async (args: string[]) => {
+      if (args[0] === 'project') {
+        return {
+          projects: [
+            { id: 'p1', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r1'] },
+            { id: 'p2', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r2'] },
+            { id: 'f1', displayName: '~', kind: 'folder', sourceRepoIds: ['rf'] }
+          ]
+        }
+      }
+      if (args[0] === 'terminal') {
+        return {
+          terminals: [
+            { handle: 'term_lead', tabId: 't1', leafId: 'l1', branch: 'main', connected: true, writable: true },
+            { handle: 'term_child', tabId: 't2', leafId: 'l2', branch: 'feat', connected: true, writable: true }
+          ]
+        }
+      }
+      if (args[0] === 'agent') {
+        return {
+          agents: [
+            { orcaSessionId: 's1', agent: 'codex', state: 'working', worktreeId: 'r1::/a', paneKey: 't1:l1', title: 'Lead' },
+            {
+              orcaSessionId: 's2',
+              agent: 'claude',
+              state: 'done',
+              worktreeId: 'r1::/a2',
+              paneKey: 't2:l2',
+              title: 'Child',
+              lastAssistantMessage: 'waiting for your approval'
+            },
+            { orcaSessionId: 's3', agent: 'codex', state: 'done', worktreeId: 'rf::~', paneKey: 't3:l3', title: 'Folder' },
+            { orcaSessionId: 's4', agent: 'codex', state: 'working', worktreeId: 'rx::/unmapped', paneKey: 't4:l4', title: 'Unmapped' }
+          ]
+        }
+      }
+      if (args[1] === 'worker-list') {
+        return { workers: [{ dispatchId: 'ctx_1', terminal: 'term_child', coordinatedFrom: 'term_lead' }] }
+      }
+      if (args[1] === 'inbox') {
+        return {
+          messages: [
+            {
+              id: 'm1',
+              from_handle: 'term_lead',
+              to_handle: 'dispatch:ctx_1',
+              type: 'dispatch',
+              subject: 'Do task',
+              created_at: '2026-12-14T18:00:00Z'
+            }
+          ]
+        }
+      }
+      return { runs: [], gates: [], automations: [] }
+    }
+
+    const res = await collectOrcaMindMap(TEST_SETTINGS, [], 5, mockCli)
+    assert.equal(res.coverage.length, 2)
+    assert.equal(res.ignoredFolderAgents, 1)
+    assert.equal(res.unmappedAgents.length, 1)
+    const child = Object.values(res.nodes).find((n) => n.terminalHandle === 'term_child')
+    const lead = Object.values(res.nodes).find((n) => n.terminalHandle === 'term_lead')
+    assert.equal(child?.parentId, lead?.id)
+    assert.equal(child?.state, 'done')
+    assert.ok(res.relationships.some((r) => r.fromId === lead?.id && r.toId === child?.id))
+  })
+})
+
+describe('worker integration', () => {
+  it('mounts cleanly with zero host refusals and handles requests', async () => {
+    const paths = makeTempPaths()
+    const host = mockHost({
+      settings: { supervisorTerminal: 'term_sup', clockEnabled: false }
+    })
+    const mockCli = async () => ({ projects: [], agents: [], terminals: [], messages: [], runs: [], workers: [], gates: [], automations: [] })
+
+    const w = await mountWorker(
+      {
+        default: (orca) => activate(orca, { paths, cli: mockCli, probeLock: async () => false, disableTimers: true }),
+        deactivate
+      },
+      { host }
+    )
+    const snap: any = await w.request('supervisor.snapshot')
+    assert.equal(snap.rootId, 'supervisor:main')
+    assert.equal(snap.clock.completed, 0)
+    assert.ok(snap.hourlySummary && snap.hourlySummary.lastHour && snap.hourlySummary.nextHour)
+    assert.deepEqual(host.refusals, [])
+    await w.deactivate()
+  })
+
+  it('lists prompt versions without .txt, switches symlink atomically, and handles setPromptVersion', async () => {
+    const paths = makeTempPaths()
+    fs.rmSync(paths.promptFile, { force: true })
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v1.txt'), 'Prompt v1', 'utf8')
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt'), 'Prompt v2', 'utf8')
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v10.txt'), 'Prompt v10', 'utf8')
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt.tmp.1'), 'Ignore tmp', 'utf8')
+    fs.symlinkSync('supervisor-prompt-v2.txt', paths.promptFile)
+
+    const clock = readClockState(
+      TEST_SETTINGS,
+      {
+        builtInClockRunning: false,
+        externalLockActive: false,
+        activeSupervisors: [],
+        terminalConnected: false,
+        terminalWritable: false,
+        supervisorAgentState: 'done',
+        lastTickAt: null,
+        lastTickMessage: 'Ready',
+        automationEnabled: false,
+        automationLastRunAt: null
+      },
+      paths
+    )
+    assert.equal(clock.activePromptVersion, 'supervisor-prompt-v2')
+    assert.equal(clock.activePromptText, 'Prompt v2')
+    assert.deepEqual(
+      clock.promptVersions.map((v) => v.label),
+      ['supervisor-prompt-v10', 'supervisor-prompt-v2', 'supervisor-prompt-v1', 'supervisor-prompt-default (built-in)']
+    )
+
+    assert.equal(switchPromptVersion('supervisor-prompt-v1', paths), 'supervisor-prompt-v1')
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
+    assert.equal(switchPromptVersion('__builtin__', paths), 'supervisor-prompt-default (built-in)')
+    assert.equal(fs.existsSync(paths.promptFile), false)
+    assert.equal(switchPromptVersion('supervisor-prompt-v1', paths), 'supervisor-prompt-v1')
+    assert.throws(() => switchPromptVersion('../evil', paths), /Invalid prompt version/)
+    assert.throws(() => switchPromptVersion('missing-v99', paths), /not found/)
+
+    const host = mockHost({ settings: { supervisorTerminal: 'term_sup', clockEnabled: false } })
+    const mockCli = async () => ({ projects: [], agents: [], terminals: [], messages: [], runs: [], workers: [], gates: [], automations: [] })
+    const w = await mountWorker(
+      {
+        default: (orca) => activate(orca, { paths, cli: mockCli, probeLock: async () => false, disableTimers: true }),
+        deactivate
+      },
+      { host }
+    )
+    const snap: any = await w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v10.txt' })
+    assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v10')
+    assert.equal(snap.clock.activePromptText, 'Prompt v10')
+    await w.deactivate()
+  })
+
+  it('creates custom prompt versions atomically and rejects blank text', () => {
+    const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-sup-custom-prompt-'))
+    tempDirs.push(emptyHome)
+    const paths = defaultPaths(emptyHome)
+
+    assert.throws(() => createCustomPromptVersion('   \n\t  ', paths), /cannot be empty/i)
+
+    // Empty dir -> supervisor-prompt-v1
+    assert.equal(createCustomPromptVersion('Custom prompt 1 {cycle} {completed_path}', paths), 'supervisor-prompt-v1')
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
+    assert.equal(
+      fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v1.txt'), 'utf8').trim(),
+      'Custom prompt 1 {cycle} {completed_path}'
+    )
+
+    // Existing v4 -> supervisor-prompt-v5
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v4.txt'), 'Prompt v4', 'utf8')
+    assert.equal(createCustomPromptVersion('Custom prompt 5 {cycle} {completed_path}', paths), 'supervisor-prompt-v5')
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v5.txt')
+    assert.equal(
+      fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v5.txt'), 'utf8').trim(),
+      'Custom prompt 5 {cycle} {completed_path}'
+    )
+  })
+
+  it('boots, passes precheck, runs tick with inline default prompt, and lists built-in in empty $HOME', async () => {
+    const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-sup-empty-'))
+    tempDirs.push(emptyHome)
+    const paths = defaultPaths(emptyHome)
+
+    // No prompts/, no reports/, no backlog.md
+    assert.equal(fs.existsSync(paths.promptDir), false)
+    assert.equal(fs.existsSync(paths.plansDir), false)
+    assert.equal(fs.existsSync(paths.backlogReportPath), false)
+
+    // getBriefingStatuses returns [] gracefully when plans/projects is missing
+    assert.deepEqual(getBriefingStatuses(undefined, paths), [])
+
+    const sentPayloads: Array<{ args: string[]; stdin?: string }> = []
+    const mockCli = async (args: string[], options?: { stdin?: string }) => {
+      if (args[0] === 'automations' && args[1] === 'runs') return { runs: [] }
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return { terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }] }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return { agents: [{ paneKey: 't1:l1', state: 'done', title: 'Supervisor' }] }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'send') {
+        sentPayloads.push({ args, stdin: options?.stdin })
+        return { messageId: 'msg_builtin_1' }
+      }
+      return { projects: [], agents: [], terminals: [], messages: [], runs: [], workers: [], gates: [], automations: [] }
+    }
+
+    const precheck = await runSupervisorPrecheck(TEST_SETTINGS, paths, mockCli)
+    assert.equal(precheck.ok, true)
+
+    const clock = readClockState(
+      TEST_SETTINGS,
+      {
+        builtInClockRunning: false,
+        externalLockActive: false,
+        activeSupervisors: [],
+        terminalConnected: true,
+        terminalWritable: true,
+        supervisorAgentState: 'done',
+        lastTickAt: null,
+        lastTickMessage: 'Ready',
+        automationEnabled: false,
+        automationLastRunAt: null
+      },
+      paths
+    )
+    assert.equal(clock.activePromptVersion, 'supervisor-prompt-default (built-in)')
+    assert.equal(clock.activePromptText, DEFAULT_SUPERVISOR_PROMPT.trim().slice(0, 2000))
+    assert.deepEqual(
+      clock.promptVersions.map((v) => ({ name: v.name, label: v.label })),
+      [{ name: '__builtin__', label: 'supervisor-prompt-default (built-in)' }]
+    )
+
+    const tickRes = await executeSupervisorTick(TEST_SETTINGS, 'auto', {
+      paths,
+      cli: mockCli,
+      nowMs: 100_000,
+      skipLockCheck: true
+    })
+    assert.equal(tickRes.action, 'tick')
+    assert.equal(sentPayloads.length, 1)
+    assert.ok(sentPayloads[0].stdin?.includes('Orca Supervisor check #1.'))
+    assert.ok(sentPayloads[0].stdin?.includes(paths.completedPath))
+
+    const reviewRes = await executeSupervisorTick(TEST_SETTINGS, 'self-review', {
+      paths,
+      cli: mockCli,
+      nowMs: 200_000,
+      skipLockCheck: true
+    })
+    assert.equal(reviewRes.action, 'self-review')
+    assert.equal(sentPayloads.length, 2)
+    assert.ok(sentPayloads[1].stdin?.includes(DEFAULT_SELF_REVIEW_INSTRUCTIONS.slice(0, 40)))
+    assert.ok(!sentPayloads[1].stdin?.includes('~/reports/orca-backlog.md'))
+
+    const host = mockHost({ settings: { supervisorTerminal: 'term_sup', clockEnabled: false } })
+    const w = await mountWorker(
+      {
+        default: (orca) => activate(orca, { paths, cli: mockCli, probeLock: async () => false, disableTimers: true }),
+        deactivate
+      },
+      { host }
+    )
+    const snap: any = await w.request('supervisor.snapshot')
+    assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-default (built-in)')
+    assert.deepEqual(host.refusals, [])
+    await w.deactivate()
+  })
+})
+
+describe('Mentat launch settings', () => {
+  let preferred = 'alpha'
+  const cli = async (args: string[]) => args[1] === 'installed'
+    ? { agents: ['alpha', 'beta'].map(id => ({ id, default: id === preferred })) }
+    : { models: [{ id: args[3] + '/one', efforts: [{ value: 'high' }] }] }
+
+  it('follows changing Orca defaults without pinning a model or effort', async () => {
+    const paths = makeTempPaths()
+    const selection = readSelection(paths)
+    assert.deepEqual(await launchArgs(cli, selection), ['--agent', 'alpha'])
+    preferred = 'beta'
+    assert.deepEqual(await launchArgs(cli, selection), ['--agent', 'beta'])
+    preferred = 'alpha'
+    assert.match(launchNote(paths), /default ID/)
+  })
+
+  it('persists validated launch flags and supports resetting to Default', async () => {
+    const paths = makeTempPaths()
+    const selection = { agent: 'beta', model: 'beta/one', effort: 'high' }
+    await saveSelection(paths, cli, selection)
+    const flags = ['--agent', 'beta', '--model', 'beta/one', '--effort', 'high']
+    assert.deepEqual(await launchArgs(cli, readSelection(paths)), flags)
+    assert.ok(launchNote(paths).includes(flags.join(' ')))
+    for (const change of [{ agent: 'alpha' }, { effort: 'unknown' }, { model: '' }, { model: 'one;exit' }]) {
+      await assert.rejects(saveSelection(paths, cli, { ...selection, ...change }))
+      assert.deepEqual(readSelection(paths), selection)
+    }
+    await saveSelection(paths, cli, { agent: '', model: '', effort: '' })
+    assert.deepEqual(await launchArgs(cli, readSelection(paths)), ['--agent', 'alpha'])
+  })
+})

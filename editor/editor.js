@@ -1,0 +1,515 @@
+const api = globalThis.orca
+const $ = (id) => document.getElementById(id)
+
+function esc(val) {
+  return String(val ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+}
+
+let docPayload = null
+const resolvedThisSession = new Map() // id -> { detail, title }
+
+function showToast(msg, ok = true) {
+  const el = $('ed-toast')
+  el.textContent = msg
+  el.classList.toggle('ok', ok)
+  el.hidden = false
+}
+
+function normalizeOption(opt, idx, recText, impactText) {
+  if (opt && typeof opt === 'object') {
+    return {
+      label: String(opt.label || opt.title || `Option ${idx + 1}`),
+      confidence: opt.confidence ? String(opt.confidence) : null,
+      pros: String(opt.pros || 'Aligns with option scope.'),
+      cons: String(opt.cons || 'May require follow-up validation.')
+    }
+  }
+  const label = String(opt)
+  const isRec = recText && label.toLowerCase().includes(recText.toLowerCase().split(/[.,]/)[0].trim())
+  return {
+    label,
+    confidence: isRec ? 'Recommended' : null,
+    pros: isRec ? `Recommended path: ${recText}` : `Alternative approach: ${label}`,
+    cons: isRec ? `Impact note: ${impactText || 'Verify downstream tasks.'}` : `Diverges from primary recommendation (${impactText || 'check dependencies'}).`
+  }
+}
+
+function findGlossaryForText(text, descriptions) {
+  if (!text || !descriptions) return []
+  const matches = []
+  const seen = new Set()
+  for (const [key, desc] of Object.entries(descriptions)) {
+    if (seen.has(key)) continue
+    const opNum = key.match(/^OP(\d+)$/i)?.[1]
+    const found =
+      text.includes(key) ||
+      (opNum && new RegExp(`\\b(?:OP|WP)?[ #:-]*${opNum}\\b|/${opNum}\\b`, 'i').test(text))
+    if (found) {
+      seen.add(key)
+      matches.push(`${key}: ${desc}`)
+    }
+  }
+  return matches
+}
+
+function highlightRefs(text, descriptions) {
+  const raw = String(text ?? '')
+  const tokenRe =
+    /https?:\/\/[^\s<>)"']+|(?:~\/|\/home\/)[a-zA-Z0-9_./-]+|\b[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.[a-zA-Z0-9]{1,8}\b|\b(?:OP|WP)[ #:-]*\d+(?:\/\d+)*\b|\bPR[ #:-]*\d+\b|\b(?:G\d+|B\d+|T\d+|[A-Z]{2,}-[A-Z0-9-]+)\b|#\d+\b|§\s*\d+|\b[0-9a-f]{7,12}\b|\b(?:Omni|strix|nongpu|tier1|tier2|tier3|etcd|PXE|PBS|CRDB|ET|VM|QA|UI|DB|WIP|CI|NO-GO)\b/gi
+  let out = ''
+  let last = 0
+  for (const m of raw.matchAll(tokenRe)) {
+    const idx = m.index ?? 0
+    const token = m[0]
+    out += esc(raw.slice(last, idx))
+
+    if (/^https?:\/\//i.test(token)) {
+      out += `<a href="#" class="ed-link" data-open-target="${esc(token)}">${esc(token)}</a>`
+      last = idx + token.length
+      continue
+    }
+
+    if (/^(?:~\/|\/home\/)/.test(token) || /\.[a-zA-Z0-9]{1,8}$/.test(token)) {
+      out += `<a href="#" class="ed-link" data-open-target="${esc(token)}">${esc(token)}</a>`
+      last = idx + token.length
+      continue
+    }
+
+    if (!descriptions || Object.keys(descriptions).length === 0) {
+      out += esc(token)
+      last = idx + token.length
+      continue
+    }
+    // Resolve token (or slash-separated OP448/449)
+    let desc = descriptions[token] || descriptions[token.toUpperCase()]
+    if (!desc) {
+      const opSlash = token.match(/^(?:OP|WP)[ #:-]*(\d+(?:\/\d+)+)$/i)
+      if (opSlash) {
+        const parts = opSlash[1]
+          .split('/')
+          .map((n) => descriptions[`OP${n}`] || descriptions[`#${n}`])
+          .filter(Boolean)
+        if (parts.length) desc = parts.join(' | ')
+      }
+    }
+    const opNum = token.match(/^(?:OP|WP)[ #:-]*(\d+)$/i)?.[1]
+    if (!desc && opNum) {
+      desc = descriptions[`OP${opNum}`] || descriptions[`#${opNum}`]
+    }
+    const opUrl = opNum && docPayload?.openprojectUrl
+      ? `${String(docPayload.openprojectUrl).replace(/\/+$/, '')}/work_packages/${opNum}`
+      : ''
+    if (opUrl && desc) {
+      out += `<a href="#" class="ed-link ed-ref" data-open-target="${esc(opUrl)}" tabindex="0">${esc(token)}<span class="ed-ref-pop" role="tooltip"><b>${esc(token)}</b><br/>${esc(desc)}</span></a>`
+    } else if (opUrl) {
+      out += `<a href="#" class="ed-link" data-open-target="${esc(opUrl)}">${esc(token)}</a>`
+    } else if (desc) {
+      out += `<span class="ed-ref" tabindex="0">${esc(token)}<span class="ed-ref-pop" role="tooltip"><b>${esc(token)}</b><br/>${esc(desc)}</span></span>`
+    } else {
+      out += esc(token)
+    }
+    last = idx + token.length
+  }
+  out += esc(raw.slice(last))
+  return out
+}
+
+function extractConfidence(text) {
+  const m = String(text || '').match(/(\d{1,3})\s*%\s*confidence/i)
+  return m ? `${m[1]}% confidence` : '75% confidence (estimated)'
+}
+
+function formatRefList(ids, descriptions) {
+  const arr = Array.isArray(ids) ? ids : String(ids || '').split(',').map((s) => s.trim()).filter(Boolean)
+  return arr
+    .map((id) => {
+      const desc = descriptions?.[id]
+      return desc ? `${id} — ${desc}` : id
+    })
+    .join('\n  • ')
+}
+
+function kindIcon(kind) {
+  switch (String(kind || '').toLowerCase()) {
+    case 'answer':
+      return '✓'
+    case 'sent':
+      return '↗'
+    case 'block':
+    case 'blocker':
+      return '⚠'
+    case 'reported':
+      return '✔'
+    case 'dispatch':
+      return '▶'
+    case 'handoff':
+      return '⇄'
+    case 'worker_done':
+      return '★'
+    default:
+      return '•'
+  }
+}
+
+function render(data) {
+  docPayload = data
+  const descs = data.taskDescriptions || {}
+  $('ed-title').textContent = `Mentat · ${data.project}`
+  $('ed-sub').textContent = `${data.blockers?.length || 0} active blocker(s) · ${data.decisions?.length || 0} pending decision(s) · ${data.hasPlan ? 'implementation plan present' : 'planning in progress'}`
+
+  const recapSections = []
+  if (data.recentAgents?.length) {
+    const items = data.recentAgents
+      .slice(0, 6)
+      .map(
+        (a) =>
+          `<li class="ed-recap-item"><span class="ed-recap-icon">•</span><span>${highlightRefs(a.label, descs)} [${esc(a.state)}]</span></li>`
+      )
+      .join('')
+    recapSections.push(
+      `<div class="ed-recap-group"><div class="ed-recap-label">Agents (${data.recentAgents.length})</div><ul class="ed-recap-list">${items}</ul></div>`
+    )
+  }
+  if (data.recentMessages?.length) {
+    const items = data.recentMessages
+      .slice(0, 5)
+      .map(
+        (m) =>
+          `<li class="ed-recap-item"><span class="ed-recap-icon">${kindIcon(m.type)}</span><span>${highlightRefs(m.subject, descs)}</span></li>`
+      )
+      .join('')
+    recapSections.push(
+      `<div class="ed-recap-group"><div class="ed-recap-label">Recent work &amp; messages</div><ul class="ed-recap-list">${items}</ul></div>`
+    )
+  }
+  if (data.recentLedger?.length) {
+    const items = data.recentLedger
+      .slice(0, 4)
+      .map(
+        (e) =>
+          `<li class="ed-recap-item"><span class="ed-recap-icon">${kindIcon(e.kind)}</span><span>${highlightRefs(e.ids.join(', '), descs)}: ${highlightRefs(e.detail, descs)}</span></li>`
+      )
+      .join('')
+    recapSections.push(
+      `<div class="ed-recap-group"><div class="ed-recap-label">Recent supervisor decisions &amp; logs</div><ul class="ed-recap-list">${items}</ul></div>`
+    )
+  }
+
+  const summaryHtml = Array.isArray(data.projectSummary) && data.projectSummary.length
+    ? data.projectSummary.map((line) => `<p class="ed-summary-p">${esc(line)}</p>`).join('')
+    : '<p class="ed-summary-p">No recent activity recorded.</p>'
+
+  const techDetailsHtml = recapSections.length
+    ? `<details style="margin-top:8px"><summary class="ed-muted">Technical activity log</summary>${recapSections.join('')}</details>`
+    : ''
+
+  const recapCard = `
+    <section class="ed-card">
+      <div class="ed-card-head">
+        <span class="ed-q">Project Context &amp; Recent Work Recap</span>
+        <span class="ed-pill">${esc(data.project)}</span>
+      </div>
+      <div class="ed-ctx">${summaryHtml}${techDetailsHtml}</div>
+    </section>
+  `
+
+  const opLinkHtml = (id, explicitUrl) => {
+    if (explicitUrl) {
+      return `<a href="#" class="ed-link" data-open-target="${esc(explicitUrl)}">${esc(id)}</a>`
+    }
+    const m = String(id || '').match(/^(?:OP|WP)[ #:-]*(\d+)$/i)
+    if (m && data.openprojectUrl) {
+      const url = `${String(data.openprojectUrl).replace(/\/+$/, '')}/work_packages/${m[1]}`
+      return `<a href="#" class="ed-link" data-open-target="${esc(url)}">${esc(id)}</a>`
+    }
+    return esc(id)
+  }
+
+  const submittedBlockers = Array.from(resolvedThisSession.values())
+    .map((info) => info.blocker)
+    .filter((b) => b && !(data.blockers || []).some((cur) => cur.id === b.id))
+  const allBlockersToShow = [...(data.blockers || []), ...submittedBlockers]
+
+  const blockerCards = allBlockersToShow
+    .map((b, idx) => {
+      const resolvedInfo = resolvedThisSession.get(b.id)
+      const isSubmitted = Boolean(resolvedInfo)
+      const disabledAttr = isSubmitted ? 'disabled' : ''
+      const idHtml = opLinkHtml(b.id, b.url)
+      const titleHtml = b.businessTitle ? `${esc(b.businessTitle)} (${idHtml})` : idHtml
+      const conf = b.confidence || 75
+      const recText = b.recommendation || 'Choose one of the actions below so the team can either resume work or close this item.'
+      const opts = Array.isArray(b.options) && b.options.length
+        ? b.options
+        : [
+            {
+              label: 'Proceed with the recommended action',
+              pros: 'Unblocks the assigned owner to continue.',
+              cons: 'Uses the current plan scope.'
+            },
+            {
+              label: 'Keep on hold and focus on other work',
+              pros: 'Keeps parallel work moving.',
+              cons: 'Leaves this item paused.'
+            }
+          ]
+      const chosenVal = resolvedInfo?.selected
+      const optsHtml = opts
+        .map(
+          (o, oIdx) => `
+          <label class="ed-opt">
+            <span class="ed-opt-top"><input type="radio" name="choice" value="${esc(o.label)}" ${chosenVal ? (chosenVal === o.label ? 'checked' : '') : (!b.triageComment && oIdx === 0 ? 'checked' : '')} ${disabledAttr} /> ${esc(o.label)}</span>
+            <div class="ed-proscons"><span class="ed-pro">+ Pros: ${esc(o.pros)}</span><span class="ed-con">− Cons: ${esc(o.cons)}</span></div>
+          </label>`
+        )
+        .join('')
+      return `
+      <form class="ed-card blocker ${isSubmitted ? 'ed-submitted' : ''}" data-item-id="${esc(b.id)}" data-project="${esc(data.project)}">
+        <div class="ed-card-head">
+          <span class="ed-q">${titleHtml}</span>
+          <span class="ed-pill ${isSubmitted ? '' : 'warn'}">${isSubmitted ? 'SUBMITTED' : `BLOCKED · ${conf}% confidence (estimated)`}</span>
+        </div>
+        <div class="ed-ctx">${highlightRefs(b.plainSummary || b.detail, descs)}</div>
+        <details><summary class="ed-muted">Technical note</summary><div class="ed-ctx">${highlightRefs(b.detail, descs)}</div></details>
+        <div class="ed-rec"><b>Recommendation:</b> ${esc(recText)}</div>
+        <div class="ed-opts">
+          ${optsHtml}
+          <label class="ed-opt">
+            <span class="ed-opt-top"><input type="radio" name="choice" value="__other__" ${!chosenVal && b.triageComment ? 'checked' : chosenVal === '__other__' ? 'checked' : ''} ${disabledAttr} /> ${b.triageComment ? 'Provide requested information' : 'Other (custom decision)'}</span>
+            <input type="text" class="ed-other-input" name="otherText" value="${esc(resolvedInfo?.otherText || '')}" placeholder="${b.triageComment ? 'Enter the requested answers/information…' : 'Enter custom decision or instructions…'}" ${disabledAttr} />
+          </label>
+        </div>
+        <div><button type="submit" class="ed-btn primary" ${disabledAttr}>${isSubmitted ? 'Submitted' : 'Submit'}</button></div>
+      </form>`
+    })
+    .join('')
+
+  const decisionCards = (data.decisions || [])
+    .map((d, idx) => {
+      const conf = extractConfidence(d.recommendation)
+      const qDesc = descs[d.id] ? ` — ${descs[d.id]}` : ''
+      const taskText = formatRefList(d.tasks, descs)
+      const opts = Array.isArray(d.options) ? d.options : Object.values(d.options || {})
+      const optsHtml = opts
+        .map((o, oidx) => {
+          const norm = normalizeOption(o, oidx, d.recommendation, d.impact)
+          return `
+            <label class="ed-opt">
+              <span class="ed-opt-top">
+                <input type="radio" name="choice" value="${esc(norm.label)}" ${oidx === 0 ? 'checked' : ''} />
+                <span>${esc(norm.label)}</span>
+                ${norm.confidence ? `<span class="ed-pill">${esc(norm.confidence)}</span>` : ''}
+              </span>
+              <div class="ed-proscons">
+                <span class="ed-pro">+ Pros: ${esc(norm.pros)}</span>
+                <span class="ed-con">− Cons: ${esc(norm.cons)}</span>
+              </div>
+            </label>`
+        })
+        .join('')
+
+      return `
+        <form class="ed-card" data-item-id="${esc(d.id)}" data-project="${esc(data.project)}">
+          <div class="ed-card-head">
+            <span class="ed-q">Question ${idx + 1} [${highlightRefs(d.id, descs)}${esc(qDesc)}]: ${highlightRefs(d.question, descs)}</span>
+            <span class="ed-pill">${esc(conf)}</span>
+          </div>
+          <div class="ed-ctx">Affected tasks:
+  • ${highlightRefs(taskText, descs)}
+Evidence: ${highlightRefs(d.evidence, descs)}
+Impact: ${highlightRefs(d.impact, descs)}
+Parallel work: ${highlightRefs(d.parallel, descs)}</div>
+          <div class="ed-rec"><b>Recommendation (${esc(conf)}):</b> ${highlightRefs(d.recommendation, descs)}</div>
+          <div class="ed-opts">
+            ${optsHtml}
+            <label class="ed-opt">
+              <span class="ed-opt-top"><input type="radio" name="choice" value="__other__" /> Other (custom decision)</span>
+              <input type="text" class="ed-other-input" name="otherText" placeholder="Enter custom decision or rationale…" />
+            </label>
+          </div>
+          <div><button type="submit" class="ed-btn primary">Submit Decision</button></div>
+        </form>`
+    })
+    .join('')
+
+  const resolvedCards = Array.from(resolvedThisSession.entries())
+    .filter(([, info]) => !info.blocker)
+    .map(
+      ([id, info]) => `
+      <details class="ed-card ed-resolved">
+        <summary class="ed-resolved-summary">
+          <span>✓ ${esc(info.title || id)}</span>
+          <span class="ed-pill">Resolved: ${esc(info.detail.slice(0, 60))}${info.detail.length > 60 ? '…' : ''}</span>
+        </summary>
+        <div class="ed-resolved-body">
+          <div class="ed-q">${esc(info.title || id)}</div>
+          ${info.context ? `<div class="ed-ctx">${esc(info.context)}</div>` : ''}
+          ${info.recommendation ? `<div class="ed-rec">${esc(info.recommendation)}</div>` : ''}
+          <div class="ed-rec"><b>Submitted decision:</b> ${esc(info.detail)}</div>
+        </div>
+      </details>`
+    )
+    .join('')
+
+  const roadmap = data.roadmap || { inFlight: [], backlog: [] }
+  const renderRoadmapRows = (items) =>
+    items
+      .map(
+        (it) => `
+        <li class="ed-rm-item">
+          <span class="ed-pill ${/working|progress|active|scheduled/i.test(it.status) ? '' : 'warn'}">${esc(it.status)}</span>
+          <span class="ed-rm-title">${/^(?:OP\d+|[A-Z][A-Z0-9]+-\d+)$/i.test(it.id) ? `${opLinkHtml(it.id, it.url)} · ` : ''}${highlightRefs(it.title, descs)}</span>
+          <span class="ed-muted">${esc(it.owner)}</span>
+        </li>`
+      )
+      .join('')
+
+  const roadmapCard = `
+    <section class="ed-card">
+      <div class="ed-card-head">
+        <span class="ed-q">Project Roadmap · In-Flight &amp; Backlog</span>
+        <span class="ed-pill">${roadmap.inFlight.length} in-flight · ${roadmap.backlog.length} backlog</span>
+      </div>
+      ${
+        roadmap.inFlight.length
+          ? `<div class="ed-recap-group"><div class="ed-recap-label">In-Flight (${roadmap.inFlight.length})</div><ul class="ed-rm-list">${renderRoadmapRows(roadmap.inFlight)}</ul></div>`
+          : '<div class="ed-muted">No items currently in-flight.</div>'
+      }
+      ${
+        roadmap.backlog.length
+          ? `<div class="ed-recap-group"><div class="ed-recap-label">Backlog (${roadmap.backlog.length})</div><ul class="ed-rm-list">${renderRoadmapRows(roadmap.backlog)}</ul></div>`
+          : '<div class="ed-muted">No open backlog items indexed for this project.</div>'
+      }
+    </section>
+  `
+
+  $('ed-main').innerHTML =
+    recapCard +
+    (blockerCards || '') +
+    (decisionCards || '') +
+    (resolvedCards || '') +
+    (!blockerCards && !decisionCards && !resolvedCards
+      ? '<section class="ed-card"><p class="ed-muted">All blockers and decisions for this project are resolved.</p></section>'
+      : '') +
+    roadmapCard
+}
+
+async function load() {
+  const handleDoc = (doc) => {
+    const text = doc?.content?.kind === 'text' ? doc.content.text : ''
+    if (text && text.trim()) {
+      try {
+        render(JSON.parse(text))
+        return true
+      } catch (err) {
+        showToast(`Invalid blocker file: ${err?.message || err}`, false)
+        return true
+      }
+    }
+    return false
+  }
+
+  api?.document?.onDidChange?.((doc) => {
+    if (resolvedThisSession.size > 0) return
+    handleDoc(doc)
+  })
+
+  try {
+    const doc = await api?.document?.get?.()
+    if (handleDoc(doc)) return
+  } catch {
+    // fall through
+  }
+  showToast('Waiting for blocker document…', false)
+}
+
+document.addEventListener('click', async (ev) => {
+  const link = ev.target.closest('a.ed-link[data-open-target]')
+  if (link) {
+    ev.preventDefault()
+    const target = link.dataset.openTarget
+    try {
+      await api.plugin.request('supervisor.openFile', { target, project: docPayload?.project || '' })
+    } catch (err) {
+      showToast(`Could not open ${target}: ${err?.message || err}`, false)
+    }
+    return
+  }
+  if (ev.target.closest('#ed-refresh') && docPayload?.project) {
+    try {
+      resolvedThisSession.clear()
+      const res = await api.plugin.request('supervisor.openBlockerEditor', { project: docPayload.project, open: false })
+      if (res?.data) render(res.data)
+      showToast('Refreshed from live supervisor state', true)
+    } catch (err) {
+      showToast(`Refresh failed: ${err?.message || err}`, false)
+    }
+  }
+})
+
+document.addEventListener('input', (ev) => {
+  const input = ev.target
+  if (!input.matches('input.ed-other-input')) return
+  const radio = input.closest('label.ed-opt')?.querySelector('input[type="radio"][value="__other__"]')
+  if (radio && input.value.length > 0) {
+    radio.checked = true
+  }
+})
+
+document.addEventListener('submit', async (ev) => {
+  const form = ev.target
+  if (!form.matches('form[data-item-id]')) return
+  ev.preventDefault()
+  const project = form.dataset.project
+  const id = form.dataset.itemId
+  const selected = form.querySelector('input[name="choice"]:checked')?.value
+  const otherText = form.querySelector('input[name="otherText"]')?.value?.trim()
+  const detail = selected === '__other__' ? otherText : selected
+  if (!detail) {
+    showToast('Please enter a custom response for Other.', false)
+    return
+  }
+  const submitBtn = form.querySelector('button[type="submit"]')
+  const origBtnHtml = submitBtn ? submitBtn.innerHTML : 'Submit'
+  if (submitBtn) {
+    submitBtn.disabled = true
+    submitBtn.innerHTML = '<span class="ed-spinner" aria-label="Submitting"></span>'
+  }
+  try {
+    const title = form.querySelector('.ed-q')?.textContent || id
+    const context = form.querySelector('.ed-ctx')?.textContent || ''
+    const recommendation = form.querySelector('.ed-rec')?.textContent || ''
+    const blockerObj = (docPayload?.blockers || []).find((b) => b.id === id) || null
+    await api.plugin.request('supervisor.briefingAction', { project, cmd: 'answer', ids: [id], detail })
+    resolvedThisSession.set(id, { title, context, recommendation, detail, blocker: blockerObj, selected, otherText })
+    form.classList.add('ed-submitted')
+    for (const el of form.querySelectorAll('input, select, textarea, button')) {
+      el.disabled = true
+    }
+    if (submitBtn) {
+      submitBtn.disabled = true
+      submitBtn.setAttribute('disabled', 'disabled')
+      submitBtn.innerHTML = 'Submitted'
+    }
+    const pill = form.querySelector('.ed-card-head .ed-pill')
+    if (pill) {
+      pill.classList.remove('warn')
+      pill.textContent = 'SUBMITTED'
+    }
+    showToast(`Recorded decision for ${id}`, true)
+    await api.plugin.request('supervisor.openBlockerEditor', { project, open: false })
+  } catch (err) {
+    if (submitBtn) {
+      submitBtn.disabled = false
+      submitBtn.innerHTML = origBtnHtml
+    }
+    showToast(`Failed to record decision: ${err?.message || err}`, false)
+  }
+})
+
+void load()
