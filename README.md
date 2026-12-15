@@ -1,6 +1,6 @@
 # Orca Supervisor Plugin (`local.supervisor`)
 
-Self-contained Orca plugin that handles all backlog supervisor workflows and visualizes all agents and their relationships in a Regia-inspired **expandable vertical mind-map**.
+Self-contained Orca plugin that handles all backlog supervisor workflows and visualizes all agents and their relationships in an **expandable vertical mind-map** following the active Orca theme.
 
 ## New agents
 
@@ -23,6 +23,3 @@ Mentat saves these choices in `~/.local/state/orca-supervisor/mentat-launch.json
   - Copyable consolidated hourly digest
   - Read-only evaluator launch on new blockers
   - Multi-host (`local` + paired hosts) coverage & OpenProject plan mapping
-
-## Credits
-Visual design tokens and theme system inspired by [Regia](https://github.com/cryptosecco/orca-regia-plugin) (MIT License).
