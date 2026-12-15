@@ -189,7 +189,8 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 .ins-title { font-weight: 700; font-size: 12.5px; color: var(--testo); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ins-kv { display: grid; grid-template-columns: 78px 1fr; gap: 3px 6px; font-size: 11px; }
 .ins-k { color: var(--tenue); }
-.ins-v { color: var(--testo2); word-break: break-word; }
+.ins-v { color: var(--testo2); word-break: break-word; min-width: 0; }
+.proj-select { max-width: 100%; width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ins-link { background: none; border: 0; padding: 0; font: inherit; color: var(--menta); text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 2px; cursor: pointer; text-align: left; }
 .ins-link:hover { color: var(--testo); text-decoration-style: solid; }
 .ins-msg { background: var(--bg); border: 1px solid var(--riga2); border-radius: 3px; padding: 6px; font-size: 10.5px; color: var(--testo2); max-height: 130px; overflow-y: auto; white-space: pre-wrap; }

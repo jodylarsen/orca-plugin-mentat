@@ -248,11 +248,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     )
 
     const activeCoverage = collected.coverage.filter((c) => !c.excluded)
-    const firstProject = activeCoverage[0]?.project || ''
     const selectedSupervisorProject =
       settings.supervisorProject && activeCoverage.some((c) => c.project === settings.supervisorProject)
         ? settings.supervisorProject
-        : firstProject
+        : ''
     clock.supervisorProject = selectedSupervisorProject
 
     const agentNodes = Object.values(collected.nodes).filter((n) => n.kind === 'agent')

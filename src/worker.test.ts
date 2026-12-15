@@ -551,7 +551,7 @@ describe('Jira and Linear integration', () => {
 })
 
 describe('Supervisor auto-launch', () => {
-  it('launches a new supervisor agent in the first project when no supervisor terminal exists', async () => {
+  it('launches a new supervisor agent in the selected project (or ~ when unset)', async () => {
     const paths = makeTempPaths()
     const launchedCalls: string[][] = []
     const mockCli = async (args: string[]) => {
@@ -571,11 +571,15 @@ describe('Supervisor auto-launch', () => {
       return {}
     }
 
-    const res = await executeSupervisorTick({ ...TEST_SETTINGS, supervisorTerminal: '', automationId: '' }, 'auto', {
-      paths,
-      cli: mockCli,
-      skipLockCheck: true
-    })
+    const res = await executeSupervisorTick(
+      { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorProject: 'alpha' },
+      'auto',
+      {
+        paths,
+        cli: mockCli,
+        skipLockCheck: true
+      }
+    )
     assert.equal(res.action, 'tick')
     assert.equal(res.launchedHandle, 'term_new_sup')
     assert.equal(launchedCalls.length, 1)
