@@ -66,7 +66,7 @@ export function defaultPaths(homeDir = os.homedir()): SupervisorPaths {
     reviewLogPath: path.join(homeDir, 'reports/orca-supervisor-reviews.md'),
     backlogReportPath: path.join(homeDir, 'reports/orca-backlog.md'),
     opScriptPath: path.join(homeDir, '.claude/skills/openproject/scripts/op'),
-    evaluatorWorktreePath: path.join(homeDir, 'orca/workspaces/chief-of-staff/backlog-next')
+    evaluatorWorktreePath: process.env.MENTAT_EVALUATOR_WORKTREE || ''
   }
 }
 
@@ -407,9 +407,6 @@ export function opScopeMatchesProject(scope: string, project: string): boolean {
   const s = scope.trim().toLowerCase()
   if (!s) return false
   if (s === project) return true
-  if (project === 'lucentworks-infra' && (s === 'ops' || s === 'security' || s === 'aws-migration')) return true
-  if (project === 'ai-image-gen' && s === 'imagegen-llm') return true
-  if (project === 'agentic-dev' && s.includes('agentic')) return true
   return s.replace(/[^a-z0-9-]+/g, '-') === project
 }
 
@@ -697,17 +694,17 @@ export async function recordBriefingAction(
       if (fs.existsSync(receiptPath)) {
         return { event, auditLaunched: false, message: `Blocker logged; evaluator receipt already exists` }
       }
-      if (!fs.existsSync(paths.evaluatorWorktreePath)) {
+      if (!paths.evaluatorWorktreePath || !fs.existsSync(paths.evaluatorWorktreePath)) {
         return { event, auditLaunched: false, message: `Blocker logged; evaluator worktree missing` }
       }
 
-      const supHandle = params.supervisorTerminal || 'term_2571f90d-c30a-4376-8d8f-464ce8bd1e66'
+      const supHandle = params.supervisorTerminal || 'the supervisor terminal'
       const prompt =
         `Independent read-only review of user blocker ${project} ${key}. ` +
-        `Read the matching incident and prior briefing in ~/.local/state/orca-supervisor/briefings/ledger.jsonl ` +
+        `Read the matching incident and prior briefing in ${paths.ledgerPath} ` +
         `plus project plan, decisions and verified evidence. Diagnose why it was not handled earlier, what was knowable, ` +
-        `and recommend concrete prevention to next briefing. Write only audits/${project}-${key}.md under ~/reports/orca-plans. ` +
-        `Read ~/reports/orca-plans/README.md first and follow it. Planning/audit only. No repo edits, publication, live operations, ` +
+        `and recommend concrete prevention to next briefing. Write only audits/${project}-${key}.md under ${paths.plansDir}. ` +
+        `Read ${path.join(paths.plansDir, 'README.md')} first and follow it. Planning/audit only. No repo edits, publication, live operations, ` +
         `workflow triggers, direct questions to the user, other agents, or changes outside assigned reports. No spending, credentials, ` +
         `permissions or destructive actions. Read latest coverage and scoped backlog, ` +
         `verify current evidence. Mail ${supHandle} via Orca with results, missing sources and any verified decision blockers. Do not stop after acknowledgment.`
@@ -1199,7 +1196,7 @@ export async function runSupervisorPrecheck(
   cli: CliRunner = defaultCliRunner
 ): Promise<{ ok: boolean; active: string[]; reason?: string }> {
   if (fs.existsSync(path.join(paths.plansDir, 'projects')) && !fs.existsSync(paths.backlogReportPath)) {
-    return { ok: false, active: [], reason: 'Backlog report missing (~/reports/orca-backlog.md)' }
+    return { ok: false, active: [], reason: `Backlog report missing (${paths.backlogReportPath})` }
   }
   const [agentRes, runsRes] = await Promise.all([
     cli(['agent', 'list', '--environment', 'local']),

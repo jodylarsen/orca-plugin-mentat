@@ -10,7 +10,7 @@ Mentat saves these choices in `~/.local/state/orca-supervisor/mentat-launch.json
 
 ## Features
 - **Expandable Vertical Mind-Map**:
-  - Hierarchy: `Jody -> Orca Backlog Supervisor -> Projects -> Coordinators / Agents -> Supervised Workers`
+  - Hierarchy: `User -> Orca Backlog Supervisor -> Projects -> Coordinators / Agents -> Supervised Workers`
   - Responsive layout: top-down vertical SVG/HTML graph in wide panels and indented outline tree in narrow sidebars
   - Relationship arcs: live `dispatch`, `mail`, `decision_gate`, and `blocker` edges with collapsed-node edge bubbling
   - Node inspector with quick `Focus in Orca` and `Send dispatch / mail`

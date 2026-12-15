@@ -793,16 +793,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const taskDescriptions: Record<string, string> = {}
     const planPath = pathMod.join(paths.plansDir, `${project}.md`)
     const planLines = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8').split(/\r?\n/) : []
-    const repoDir = pathMod.join(paths.home, 'Developer', project)
+    const worktreeDir =
+      projNode?.worktreePath ||
+      (projNode?.childrenIds || []).map((id) => snap.nodes[id]?.worktreePath).find(Boolean) ||
+      ''
+    const repoDir = worktreeDir || pathMod.join(paths.home, 'Developer', project)
 
     const BUILTIN_TERMS: Record<string, string> = {
       'NO-GO': 'Stop / do not proceed: safety or verification gates have not been cleared.',
-      Omni: 'Legacy cluster/control-plane environment being decommissioned.',
-      strix: 'Strix GPU/compute cluster node group.',
-      nongpu: 'Non-GPU general compute cluster node group.',
-      tier1: 'Tier 1 infrastructure (core control-plane / critical services).',
-      tier2: 'Tier 2 infrastructure (Strix compute workloads).',
-      tier3: 'Tier 3 infrastructure (non-GPU general workloads).',
       etcd: 'Distributed key-value store used by Kubernetes for cluster state.',
       PXE: 'Preboot Execution Environment (network-boot provisioning for bare-metal servers).',
       PBS: 'Proxmox Backup Server (encrypted incremental VM/host backups).',
@@ -983,7 +981,6 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         const cleaned = stripDecisionPrefix(humanizeTech(text))
           .replace(/^backlog:\s*/i, '')
           .replace(/^\[[^\]]+\]\s*/g, '')
-          .replace(/\bjody\b/gi, '')
           .replace(/['’]s\b/gi, '')
           .replace(/[()?:;"'.,/\\]+/g, ' ')
           .trim()
@@ -1139,29 +1136,22 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
             }
           ]
         }
-      } else if (
-        /\b(?:omni|identity-preserving|rebuild)\b.*\b(?:conflict|disagree|order|identity)\b|\b(?:conflict|disagree)\b.*\b(?:order|identity)\b/i.test(
-          combined
-        )
-      ) {
+      } else if (/\b(?:conflict|disagree)\b.*\b(?:order|identity)\b/i.test(combined)) {
         businessTitle = shortTitle || 'Order & Identity Conflict'
         confidence = 75
         sentences.push(`Task: ${itemSummary}.`)
         sentences.push(
-          'Competing Plan A (lucentworks-infra PR #316 / docs/plans/omni-decommission.md): preserve existing server identities and migrate nongpu (tier3) before strix (tier2).'
+          'Two plans disagree on the order of changes or whether existing identities should be preserved. Choose which approach to follow so work can resume safely.'
         )
-        sentences.push(
-          'Competing Plan B (OpenProject OP442): rebuild nongpu (tier3) and strix (tier2) from scratch with fresh server identities.'
-        )
-        recommendation = `Follow Plan A (PR #316 — preserve existing identities, nongpu before strix) unless you explicitly want a full clean rebuild (OP442).`
+        recommendation = `Preserve existing identities unless you explicitly want a clean rebuild.`
         options = [
           {
-            label: `Follow Plan A: preserve existing identities (PR #316, nongpu before strix)`,
-            pros: 'Avoids breaking services that depend on current server identities.',
-            cons: 'Carries forward existing node identities rather than starting fresh.'
+            label: `Preserve existing identities and follow the incremental plan`,
+            pros: 'Avoids breaking services that depend on current identities.',
+            cons: 'Carries forward existing state rather than starting fresh.'
           },
           {
-            label: `Follow Plan B: rebuild server identities from scratch (OP442)`,
+            label: `Rebuild from scratch with fresh identities`,
             pros: 'Produces a uniform setup with no legacy identity baggage.',
             cons: 'Risks disrupting dependent services unless they are updated together.'
           }

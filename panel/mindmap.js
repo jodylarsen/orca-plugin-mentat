@@ -244,6 +244,16 @@ function displayState(state) {
   return state === 'done' ? 'idle' : state
 }
 
+function remoteHostPills(node) {
+  if (node.kind !== 'project' || !node.host) return ''
+  return node.host
+    .split(',')
+    .map((h) => h.trim())
+    .filter((h) => h && h !== 'local')
+    .map((h) => `<span class="mm-badge">${esc(h)}</span>`)
+    .join('')
+}
+
 function isInheritedPause(n, snapshot) {
   if (!snapshot?.clock?.builtInClockRunning) return 'Paused because supervisor clock is paused'
   const nodes = snapshot?.nodes || {}
@@ -358,6 +368,7 @@ export function renderMindMap(container, snapshot, state) {
           <div class="mm-node-head">
             <span class="mm-dot ${pulse}"></span>
             <span class="mm-title" title="${esc(n.label)}">${esc(n.label)}</span>
+            ${remoteHostPills(n)}
             ${n.badge ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
             ${pauseButtonHtml(n, snapshot)}
           </div>
@@ -437,8 +448,9 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
           }
           <span class="mm-dot ${!n.paused && (n.state === 'working' || n.state === 'waiting') ? 'pulse' : ''}"></span>
           <span class="mm-title">${esc(n.label)}</span>
-          <span class="mm-state-pill">${esc(displayState(n.state))}</span>
+          ${remoteHostPills(n)}
           ${n.badge ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
+          <span class="mm-state-pill">${esc(displayState(n.state))}</span>
           ${pauseButtonHtml(n, snapshot)}
           ${relPills}
         </div>

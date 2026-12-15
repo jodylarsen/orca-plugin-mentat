@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mentat",
   "name": "Mentat",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "repository": "https://github.com/jodylarsen/orca-plugin-mentat",
   "description": "Mentat: autonomous Orca agent supervision, expandable vertical mind-map, blocker triage, and Jira/Linear/OpenProject issue coverage.",
@@ -92,7 +92,7 @@
       {
         "key": "includePairedHosts",
         "title": "Include paired Orca hosts",
-        "description": "Collect agents, workspaces, and orchestration data from paired hosts (e.g. admin-01).",
+        "description": "Collect agents, workspaces, and orchestration data from paired hosts (e.g. remote servers).",
         "type": "boolean",
         "default": true
       },
