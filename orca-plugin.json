@@ -1,9 +1,11 @@
 {
   "manifestVersion": 2,
-  "id": "supervisor",
+  "id": "mentat",
   "name": "Mentat",
   "version": "0.1.0",
-  "description": "Self-contained Orca supervisor control room: manages supervisor clock (clock.lock), briefings (ledger.jsonl), blockers & read-only evaluators, OpenProject coverage, and visualizes all agents and their relationships in an expandable vertical mind-map. Uses local Orca CLI and reads/writes ~/.local/state/orca-supervisor and ~/reports/orca-plans.",
+  "license": "MIT",
+  "repository": "https://github.com/jodylarsen/orca-plugin-mentat",
+  "description": "Mentat: autonomous Orca agent supervision, expandable vertical mind-map, blocker triage, and Jira/Linear/OpenProject issue coverage.",
   "engines": {
     "orca": ">=1.4.291"
   },
@@ -13,7 +15,7 @@
   "contributes": {
     "panels": [
       {
-        "id": "supervisor",
+        "id": "mentat",
         "title": "Mentat",
         "icon": "layers",
         "entry": "panel/index.html",

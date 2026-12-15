@@ -1,4 +1,4 @@
-# Orca Supervisor Plugin (`local.supervisor`)
+# Mentat (`local.mentat`)
 
 Self-contained Orca plugin that handles all backlog supervisor workflows and visualizes all agents and their relationships in an **expandable vertical mind-map** following the active Orca theme.
 
