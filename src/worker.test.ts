@@ -20,9 +20,11 @@ import {
   readCount,
   readLedger,
   recordBriefingAction,
+  refreshOpenProjectIndex,
   releaseClockLock,
   runSupervisorPrecheck,
   switchPromptVersion,
+  updateOpenProjectTicketsOnAnswer,
   type SupervisorPaths
 } from './supervisor-state'
 import activate, { deactivate } from './worker'
@@ -478,5 +480,72 @@ describe('Mentat launch settings', () => {
     }
     await saveSelection(paths, cli, { agent: '', model: '', effort: '' })
     assert.deepEqual(await launchArgs(cli, readSelection(paths)), ['--agent', 'alpha'])
+  })
+})
+
+describe('Jira and Linear integration', () => {
+  it('refreshes assigned Jira/Linear tickets without OpenProject, surfaces blockers, and updates on answer', async () => {
+    const paths = makeTempPaths()
+    // Ensure OpenProject script does not exist in temp home
+    assert.equal(fs.existsSync(paths.opScriptPath), false)
+    fs.writeFileSync(path.join(paths.plansDir, 'alpha.md'), '# Alpha\nTracks ALPHA-1 and LIN-9\n', 'utf8')
+
+    const calls: string[][] = []
+    const mockCli = async (args: string[]) => {
+      calls.push(args)
+      if (args[0] === 'jira' && args[1] === 'connection') return { connected: true }
+      if (args[0] === 'jira' && args[1] === 'list') {
+        assert.ok(args.includes('--filter') && args.includes('assigned'))
+        return {
+          issues: [
+            {
+              key: 'ALPHA-1',
+              summary: 'Fix auth token refresh',
+              status: { name: 'On hold' },
+              project: { key: 'ALPHA', name: 'alpha' },
+              assignee: { displayName: 'Test User' },
+              updated: '2026-12-14T22:00:00Z',
+              url: 'https://example.atlassian.net/browse/ALPHA-1'
+            }
+          ]
+        }
+      }
+      if (args[0] === 'linear' && args[1] === 'team') return { teams: [{ id: 't1', key: 'LIN' }] }
+      if (args[0] === 'linear' && args[1] === 'list') {
+        assert.ok(args.includes('--filter') && args.includes('assigned'))
+        return {
+          issues: [
+            {
+              identifier: 'LIN-9',
+              title: 'Add webhook retry backoff',
+              state: { name: 'Blocked' },
+              project: { name: 'alpha' },
+              team: { key: 'LIN' },
+              assignee: { name: 'Test User' },
+              updatedAt: '2026-12-14T22:05:00Z',
+              url: 'https://linear.app/test/issue/LIN-9'
+            }
+          ]
+        }
+      }
+      return {}
+    }
+
+    const res = await refreshOpenProjectIndex(paths, mockCli)
+    assert.equal(res.count, 2)
+
+    const briefings = getBriefingStatuses(undefined, paths)
+    const alpha = briefings.find((b) => b.project === 'alpha')
+    assert.ok(alpha)
+    assert.deepEqual(alpha.activeBlockers.sort(), ['ALPHA-1', 'LIN-9'])
+
+    const pc = getPlanCoverage(undefined, paths)
+    assert.equal(pc.totalOpenProject, 2)
+    assert.equal(pc.mappedOpenProject, 2)
+
+    const updated = await updateOpenProjectTicketsOnAnswer(['ALPHA-1', 'LIN-9'], 'Proceed with fix', paths, mockCli)
+    assert.deepEqual(updated, ['ALPHA-1->commented', 'LIN-9->commented'])
+    assert.ok(calls.some((c) => c[0] === 'jira' && c[1] === 'comment' && c[3] === 'ALPHA-1'))
+    assert.ok(calls.some((c) => c[0] === 'linear' && c[1] === 'comment' && c[3] === 'LIN-9'))
   })
 })

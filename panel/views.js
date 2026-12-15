@@ -184,7 +184,7 @@ export function renderCoverageView(container, snap) {
   container.innerHTML = `
     <div class="grid-2">
       <section class="card">
-        <div class="card-title"><span>OpenProject Plan Coverage</span></div>
+        <div class="card-title"><span>Issue Plan Coverage</span></div>
         <div class="ins-kv">
           <span class="ins-k">Mapped</span><span class="ins-v">${pc.mappedOpenProject ?? 0} of ${pc.totalOpenProject ?? 0}</span>
           <span class="ins-k">Awaiting Plans</span><span class="ins-v">${pc.awaitingPlans?.length ? esc(pc.awaitingPlans.join(', ')) : 'none'}</span>
@@ -193,7 +193,7 @@ export function renderCoverageView(container, snap) {
         ${
           unmappedEntries.length
             ? `<div class="pre-box">${unmappedEntries.map(([scope, ids]) => `${esc(scope)}: ${esc(ids.join(', '))}`).join('\n')}</div>`
-            : '<div class="ins-k">All OpenProject IDs mapped.</div>'
+            : '<div class="ins-k">All issue IDs mapped.</div>'
         }
       </section>
 

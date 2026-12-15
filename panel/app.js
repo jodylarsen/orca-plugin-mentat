@@ -317,13 +317,13 @@ document.addEventListener('click', async (ev) => {
     renderAll(true)
   } else if (action === 'refresh-op') {
     try {
-      showToast('Refreshing OpenProject index…')
+      showToast('Refreshing issue index…')
       const res = await api.plugin.request('supervisor.refreshOpenProject', undefined, { timeoutMs: 120000 })
       if (res?.snapshot) snapshot = res.snapshot
-      showToast(`OpenProject index refreshed (${res?.count ?? 0} work packages)`)
+      showToast(`Issues refreshed (${res?.count ?? 0} items)`)
       renderAll(true)
     } catch (err) {
-      showToast(`OpenProject refresh failed: ${err?.message || err}`, true)
+      showToast(`Issue refresh failed: ${err?.message || err}`, true)
     }
   } else if (action === 'apply-prompt-version') {
     const sel = $('prompt-version-select')

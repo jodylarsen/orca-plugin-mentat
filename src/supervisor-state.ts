@@ -790,14 +790,21 @@ export function getPlanCoverage(
         continue
       }
       const text = fs.readFileSync(planPath, 'utf8')
-      const matches = text.matchAll(/(?:work_packages\/|(?:OP|OpenProject|WP)[ #:-]*)([0-9]+)\b/gi)
       const seen = new Set<string>()
-      for (const m of matches) {
+      for (const m of text.matchAll(/(?:work_packages\/|(?:OP|OpenProject|WP)[ #:-]*)([0-9]+)\b/gi)) {
         const task = m[1]
         if (!seen.has(task) && task in index) {
           seen.add(task)
           if (!found[task]) found[task] = []
           found[task].push(project)
+        }
+      }
+      for (const m of text.matchAll(/\b([A-Z][A-Z0-9]+-\d+)\b/g)) {
+        const key = m[1]
+        if (!seen.has(key) && key in index) {
+          seen.add(key)
+          if (!found[key]) found[key] = []
+          found[key].push(project)
         }
       }
     }
@@ -846,12 +853,10 @@ export async function refreshOpenProjectIndex(
 
   // 1. Native Orca Jira connector (if connected)
   try {
-    const connRaw = await cli(['jira', 'connection', '--json'])
-    const conn = JSON.parse(connRaw || '{}')
-    if (conn?.ok && conn?.result?.connected) {
-      const listRaw = await cli(['jira', 'list', '--filter', 'assigned', '--limit', '100', '--json'])
-      const list = JSON.parse(listRaw || '{}')
-      const issues = list?.result?.issues || list?.issues || []
+    const conn = await cli(['jira', 'connection'])
+    if (conn?.connected) {
+      const list = await cli(['jira', 'list', '--filter', 'assigned', '--limit', '100'])
+      const issues = list?.issues || list?.items || (Array.isArray(list) ? list : [])
       for (const it of issues) {
         const key = String(it.key || '')
         if (!key || !it.summary) continue
@@ -867,12 +872,10 @@ export async function refreshOpenProjectIndex(
 
   // 2. Native Orca Linear connector (if connected)
   try {
-    const teamRaw = await cli(['linear', 'team', 'list', '--json'])
-    const teamRes = JSON.parse(teamRaw || '{}')
-    if (teamRes?.ok) {
-      const listRaw = await cli(['linear', 'list', '--filter', 'assigned', '--limit', '100', '--json'])
-      const list = JSON.parse(listRaw || '{}')
-      const issues = list?.result?.issues || list?.issues || []
+    const teamRes = await cli(['linear', 'team', 'list'])
+    if (teamRes) {
+      const list = await cli(['linear', 'list', '--filter', 'assigned', '--limit', '100'])
+      const issues = list?.issues || list?.items || (Array.isArray(list) ? list : [])
       for (const it of issues) {
         const key = String(it.identifier || it.key || '')
         if (!key || !it.title) continue

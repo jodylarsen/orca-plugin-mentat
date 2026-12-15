@@ -660,7 +660,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (cmd === 'answer') {
       const opUpdated = await updateOpenProjectTicketsOnAnswer(ids, String(input?.detail || ''), paths, cli)
       if (opUpdated.length > 0) {
-        res.message = `${res.message ? res.message + ' · ' : ''}OpenProject updated: ${opUpdated.join(', ')}`
+        res.message = `${res.message ? res.message + ' · ' : ''}Issues updated: ${opUpdated.join(', ')}`
       }
     }
     const snap = await buildSnapshot(true)
@@ -670,7 +670,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   orca.panels.handle('supervisor.refreshOpenProject', async () => {
     lastPanelPing = Date.now()
     if (opIndexInFlight) {
-      throw new Error('OpenProject index refresh is already running')
+      throw new Error('Issue index refresh is already running')
     }
     opIndexInFlight = true
     try {
