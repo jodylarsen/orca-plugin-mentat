@@ -112,6 +112,14 @@
         "type": "string",
         "default": "",
         "maxLength": 300
+      },
+      {
+        "key": "supervisorProject",
+        "title": "Supervisor project",
+        "description": "Project workspace to launch a new supervisor terminal in when none is running.",
+        "type": "string",
+        "default": "",
+        "maxLength": 200
       }
     ]
   },

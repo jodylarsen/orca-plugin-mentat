@@ -120,7 +120,19 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   const loadSettings = async () => {
     try {
       const res = await orca.settings.get()
-      const raw = res?.settings && typeof res.settings === 'object' && !Array.isArray(res.settings) ? res.settings : {}
+      const raw =
+        res?.settings && typeof res.settings === 'object' && !Array.isArray(res.settings)
+          ? res.settings
+          : res && typeof res === 'object' && !Array.isArray(res)
+            ? res
+            : {}
+      const storedProject = await orca.storage.get('supervisor.project').catch(() => undefined)
+      const nextSupervisorProject =
+        typeof raw.supervisorProject === 'string' && raw.supervisorProject
+          ? raw.supervisorProject
+          : typeof storedProject === 'string'
+            ? storedProject
+            : settings.supervisorProject || DEFAULT_SETTINGS.supervisorProject
       settings = {
         supervisorTerminal:
           typeof raw.supervisorTerminal === 'string' && HANDLE_RE.test(raw.supervisorTerminal)
@@ -137,8 +149,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         refreshSeconds: clampInt(raw.refreshSeconds, DEFAULT_SETTINGS.refreshSeconds, 5, 120),
         excludedProjects:
           typeof raw.excludedProjects === 'string' ? raw.excludedProjects : DEFAULT_SETTINGS.excludedProjects,
-        supervisorProject:
-          typeof raw.supervisorProject === 'string' ? raw.supervisorProject : DEFAULT_SETTINGS.supervisorProject
+        supervisorProject: nextSupervisorProject
       }
     } catch {
       // keep defaults
@@ -644,8 +655,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   orca.panels.handle('supervisor.setSupervisorProject', async (input: any) => {
     lastPanelPing = Date.now()
     const project = String(input?.project || '').trim()
-    await orca.settings.set('supervisorProject', project)
     settings.supervisorProject = project
+    await orca.storage.set('supervisor.project', project).catch(() => {})
+    await orca.settings.set('supervisorProject', project).catch(() => {})
     return (await buildSnapshot(true)) as any
   })
 
