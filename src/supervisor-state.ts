@@ -1200,7 +1200,9 @@ export async function runSupervisorPrecheck(
   }
   const [agentRes, runsRes] = await Promise.all([
     cli(['agent', 'list', '--environment', 'local']),
-    cli(['automations', 'runs', '--id', settings.automationId, '--environment', 'local'])
+    settings.automationId
+      ? cli(['automations', 'runs', '--id', settings.automationId, '--environment', 'local']).catch(() => ({ runs: [] }))
+      : Promise.resolve({ runs: [] })
   ])
   const agents: any[] = agentRes?.agents || []
   const runs: any[] = runsRes?.runs || []
@@ -1210,6 +1212,7 @@ export async function runSupervisorPrecheck(
       (a) =>
         (a.state === 'working' || a.state === 'running') &&
         (runPanes.has(a.paneKey) ||
+          (settings.supervisorTerminal && a.terminalHandle === settings.supervisorTerminal) ||
           String(a.title || '')
             .toLowerCase()
             .startsWith('orca backlog supervisor run '))
@@ -1260,13 +1263,22 @@ export async function executeSupervisorTick(
 
   const termRes = await cli(['terminal', 'list', '--environment', 'local'])
   const terminals: any[] = termRes?.terminals || []
-  const term = terminals.find((t) => t.handle === supervisor)
-  if (!term || !term.connected || !term.writable) {
-    return { action: 'skipped', message: 'Designated supervisor terminal is unavailable.' }
-  }
-  const pane = `${term.tabId}:${term.leafId}`
   const agentRes = await cli(['agent', 'list', '--environment', 'local'])
   const agents: any[] = agentRes?.agents || []
+  let term = supervisor ? terminals.find((t) => t.handle === supervisor) : undefined
+  if (!term) {
+    const fallbackAgent = agents.find((a) =>
+      /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i.test(String(a.title || ''))
+    )
+    if (fallbackAgent?.paneKey) {
+      term = terminals.find((t) => `${t.tabId}:${t.leafId}` === fallbackAgent.paneKey)
+    }
+  }
+  if (!term || !term.connected || !term.writable) {
+    return { action: 'skipped', message: 'Designated supervisor terminal is unavailable. Set supervisorTerminal in plugin settings.' }
+  }
+  const activeHandle = String(term.handle)
+  const pane = `${term.tabId}:${term.leafId}`
   const agent = agents.find((a) => a.paneKey === pane)
   if (!agent || (agent.state !== 'done' && agent.state !== 'idle')) {
     return {
@@ -1315,9 +1327,9 @@ export async function executeSupervisorTick(
         '--environment',
         'local',
         '--from',
-        supervisor,
+        activeHandle,
         '--to',
-        supervisor,
+        activeHandle,
         '--type',
         'dispatch',
         '--subject',
@@ -1382,9 +1394,9 @@ export async function executeSupervisorTick(
       '--environment',
       'local',
       '--from',
-      supervisor,
+      activeHandle,
       '--to',
-      supervisor,
+      activeHandle,
       '--type',
       'dispatch',
       '--subject',

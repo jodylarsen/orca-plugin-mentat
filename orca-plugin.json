@@ -60,7 +60,7 @@
         "title": "Supervisor terminal handle",
         "description": "Terminal handle of the designated Orca supervisor session.",
         "type": "string",
-        "default": "term_2571f90d-c30a-4376-8d8f-464ce8bd1e66",
+        "default": "",
         "maxLength": 120
       },
       {
@@ -68,7 +68,7 @@
         "title": "Supervisor automation ID",
         "description": "Orca automation ID for the scheduled backlog supervisor.",
         "type": "string",
-        "default": "3fe8e776-bc68-4915-958e-33cedd205e5a",
+        "default": "",
         "maxLength": 120
       },
       {

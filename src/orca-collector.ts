@@ -107,8 +107,12 @@ export async function collectOrcaMindMap(
     tryCall(['orchestration', 'run-list', '--environment', 'local', '--full'], 'run-list'),
     tryCall(['orchestration', 'worker-list', '--environment', 'local', '--include-remote', '--full'], 'worker-list'),
     tryCall(['orchestration', 'gate-list', '--environment', 'local', '--full'], 'gate-list'),
-    tryCall(['automations', 'list', '--environment', 'local'], 'automations list'),
-    tryCall(['automations', 'runs', '--id', settings.automationId, '--environment', 'local'], 'automations runs')
+    settings.automationId
+      ? tryCall(['automations', 'list', '--environment', 'local'], 'automations list')
+      : Promise.resolve(null),
+    settings.automationId
+      ? tryCall(['automations', 'runs', '--id', settings.automationId, '--environment', 'local'], 'automations runs')
+      : Promise.resolve(null)
   ])
 
   const runs = safeArray(runRes?.runs)

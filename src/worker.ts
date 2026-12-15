@@ -30,8 +30,8 @@ import {
 } from './supervisor-state'
 
 const DEFAULT_SETTINGS: PluginSettings = {
-  supervisorTerminal: 'term_2571f90d-c30a-4376-8d8f-464ce8bd1e66',
-  automationId: '3fe8e776-bc68-4915-958e-33cedd205e5a',
+  supervisorTerminal: '',
+  automationId: '',
   clockEnabled: false,
   intervalSeconds: 600,
   includePairedHosts: true,
