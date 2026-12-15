@@ -1,0 +1,34 @@
+# AGENTS.md — Mentat Orca Plugin (`orca-plugin-mentat`)
+
+## Overview
+Mentat is an Orca plugin (`id: "mentat"`, `execution: "trusted-worker"`) providing autonomous backlog supervision, a multi-host agent/project mind-map & outline panel, ticket coverage/triage, and a `.mentat` custom editor for resolving blockers and decisions.
+
+## Project Structure
+- `orca-plugin.json` — Plugin manifest, capabilities, settings schema, panel, and `.mentat` custom editor registration.
+- `src/worker.ts` — Worker entrypoint, panel/editor RPC handlers, snapshot coalescing (`buildSeq`), built-in clock & maintenance loops, and file/workspace/mail actions.
+- `src/supervisor-state.ts` — `flock` locking (`clock.lock`, `ledger.lock`), `ledger.jsonl` & briefing parsing, Jira/Linear/OpenProject index refresh & transitions, prompt versioning, precheck, and tick execution.
+- `src/orca-collector.ts` — Collects projects, agents, terminals, worktrees, runs, workers, gates, and orchestration inbox across `local` and paired hosts.
+- `src/launch.ts` — Reads/validates/persists agent tool, model, and reasoning effort overrides (`mentat-launch.json`).
+- `src/default-supervisor.ts` — Built-in default supervisor and self-review prompts.
+- `src/protocol.ts` — Shared TypeScript interfaces between worker, panel, and editor.
+- `src/worker.test.ts` — Unit and integration test suite.
+- `panel/` — HTML/CSS/ES-module UI (`index.html`, `app.js`, `views.js`, `mindmap.js`, `launch.js`, `supervisor.css`).
+- `editor/` — `.mentat` custom editor UI (`index.html`, `editor.js`, `editor.css`).
+
+## Verification Commands
+Run these from the repo root after any change:
+- `orca plugin check .` — Validate manifest and custom editor loading.
+- `orca plugin test .` — Run the full test suite (`src/worker.test.ts`).
+- `orca plugin dev reload .` — Reload the dev plugin in the running Orca instance.
+- `orca plugin validate .` / `orca plugin inspect .` — Verify manifest schema and permissions.
+
+## Engineering Conventions & Guardrails
+- **Portability:** Never hardcode usernames, local `/home/...` paths, machine-specific workspace UUIDs, hostnames, or org-specific project names. Resolve home/worktree IDs dynamically via Orca CLI.
+- **Security & UI safety:** Escape all dynamic strings with `esc()` before inserting into `innerHTML`. Never use `window.confirm()` / `alert()` / `prompt()` (disabled in Orca plugin webviews); use in-DOM confirmation instead.
+- **Orca CLI usage:**
+  - Pass `--limit 2000` to `terminal list` and `worktree list` to avoid silent 200-item truncation.
+  - Use `--to` (never `--status`) for `orca jira status set` and `orca linear status set`.
+  - Use `--on <host>` (not `--environment`) when sending orchestration mail to paired remote hosts, and `--from <handle>` when calling `orchestration gate-list`.
+- **Ticket & ledger safety:** Only close external tickets when `action === 'close'` is explicitly selected; never infer ticket closure from free-text substrings. Keep slow CLI/git calls outside `withFlock` and write state/index/`.mentat` files atomically via temp file + rename.
+- **Prompts:** Any supervisor prompt must preserve the `{cycle}` and `{completed_path}` placeholders.
+- **Releases:** Bump `"version"` in `orca-plugin.json`, run `orca plugin check .` and `orca plugin test .`, commit, push `main`, and tag `v<version>`.

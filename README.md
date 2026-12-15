@@ -2,9 +2,11 @@
 
 Self-contained Orca plugin that handles all backlog supervisor workflows and visualizes all agents and their relationships in an **expandable vertical mind-map** following the active Orca theme.
 
+![Mentat Orca Plugin UI](docs/screenshot.png)
+
 ## New agents
 
-On the Mentat tab, select an agent tool, model and reasoning effort, then choose **Save**. **Default** follows Orca at launch. Custom effort requires an explicit model. Changing tools resets both dependent choices. **Reload** discards unsaved changes and refreshes the installed tools and models.
+On the Mentat tab, select an agent tool, model and reasoning effort, then choose **Save**. **Default** follows Orca at launch. Custom effort requires an explicit model. Changing tools resets both dependent choices. Use the top-right refresh button to reload installed tools and models.
 
 Mentat saves these choices in `~/.local/state/orca-supervisor/mentat-launch.json`. It passes the flags directly to new local blocker evaluators and includes them in built-in clock dispatches for the supervisor to apply on the target host. Existing sessions and independent schedulers keep their settings.
 
