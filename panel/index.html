@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mentat</title>
+    <link rel="stylesheet" href="./supervisor.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="testa">
+        <div class="barra">
+          <i></i><i></i><i></i>
+          <h1>Mentat - Agent Supervision</h1>
+          <button class="aggiorna" id="btn-refresh" type="button" title="Re-read all sources now" aria-label="Refresh"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg></button>
+        </div>
+        <nav class="viste" role="tablist" aria-label="Views" id="tabs"></nav>
+        <div class="tabellone" id="glance" role="group" aria-label="Fleet at a glance"></div>
+      </header>
+      <main id="main-view">
+        <p class="scheletro">loading supervisor state…</p>
+      </main>
+      <div class="piede-dock">
+        <div class="avviso piede-toast" id="toast" role="status" hidden></div>
+        <footer class="piede">
+          <div class="scr"><b>#</b><span id="footer-status">initializing</span><i></i></div>
+          <span class="orol" id="footer-clock"></span>
+        </footer>
+      </div>
+    </div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
