@@ -17,7 +17,7 @@ async function reconcileMentatFile(
   paths: SupervisorPaths,
   blockedAgentHandles?: Set<string>
 ): Promise<{ changed: boolean; data: any }> {
-  return reconcileFile(project, paths, undefined, Date.now, blockedAgentHandles)
+  return reconcileFile(project, paths, undefined, { blockedAgentHandles })
 }
 
 afterEach(() => {

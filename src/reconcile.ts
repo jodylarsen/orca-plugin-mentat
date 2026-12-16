@@ -31,7 +31,7 @@ interface DecisionEntry {
   [key: string]: unknown
 }
 
-/** The JSON written to `<briefingsDir>/<project>.mentat`. Unknown fields are carried through. */
+/** The JSON of a project's `.mentat` briefing. Unknown fields are carried through. */
 export interface MentatPayload {
   project: string
   projectSummary?: string[]
@@ -263,7 +263,7 @@ function writeAtomic(filePath: string, payload: MentatPayload): void {
 }
 
 /**
- * Reconcile `<briefingsDir>/<project>.mentat` against the ledger under the ledger flock, and
+ * Reconcile a project's `.mentat` briefing against the ledger under the ledger flock, and
  * rewrite it atomically when anything changed. When the canonical file does not exist, the
  * caller's `fallback` payload (the document the editor has open) is reconciled but not written.
  * Throws on any unreadable source so callers never present unreconciled data as current.
@@ -272,11 +272,17 @@ export async function reconcileMentatFile(
   project: string,
   paths: SupervisorPaths,
   fallback?: unknown,
-  now: () => number = Date.now,
-  blockedAgentHandles?: Set<string>
+  opts: {
+    now?: () => number
+    /** Terminal handles of agents that currently report a blocker; omit when unknown. */
+    blockedAgentHandles?: Set<string>
+    /** The briefing's location; defaults to `<briefingsDir>/<project>.mentat`. */
+    filePath?: string
+  } = {}
 ): Promise<ReconcileResult> {
   if (!PROJECT_RE.test(project)) throw new Error(`Invalid project name: ${project}`)
-  const filePath = path.join(paths.briefingsDir, `${project}.mentat`)
+  const { now = Date.now, blockedAgentHandles } = opts
+  const filePath = opts.filePath ?? path.join(paths.briefingsDir, `${project}.mentat`)
   return withFlock(paths.ledgerLockPath, () => {
     const events = readLedger(paths)
     const { index, updatedAt } = readTicketIndex(paths)

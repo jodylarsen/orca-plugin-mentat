@@ -285,7 +285,17 @@ describe('worker integration', () => {
       settings: { supervisorTerminal: 'term_sup', clockEnabled: false },
       results: { 'editor.open': { opened: true }, 'workspace.open': { opened: true } }
     })
-    const mockCli = async () => ({ projects: [], agents: [], terminals: [], messages: [], runs: [], workers: [], gates: [], automations: [], worktrees: [] })
+    const repoDir = path.join(paths.home, 'src', 'demo-proj')
+    fs.mkdirSync(path.join(repoDir, '.git', 'info'), { recursive: true })
+    const mockCli = async (args: string[]) => {
+      if (args[0] === 'project' && args[1] === 'list') {
+        return { projects: [{ id: 'github:o/demo', displayName: 'demo-proj', kind: 'git', sourceRepoIds: ['repo_1'] }] }
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return { worktrees: [{ id: `repo_1::${repoDir}`, repoId: 'repo_1', projectId: 'github:o/demo', isMainWorktree: true, hostId: 'local', path: repoDir }] }
+      }
+      return { agents: [], terminals: [], messages: [], runs: [], workers: [], gates: [], automations: [] }
+    }
     const w = await mountWorker(
       {
         default: (orca) => activate(orca, { paths, cli: mockCli, probeLock: async () => false, disableTimers: true }),
@@ -295,12 +305,35 @@ describe('worker integration', () => {
     )
     const res: any = await w.request('supervisor.openBlockerEditor', { project: 'demo-proj', open: true })
     assert.equal(res.ok, true)
+    assert.equal(res.path, path.join(repoDir, '.mentat', 'demo-proj.mentat'))
+    assert.ok(fs.existsSync(res.path))
+    assert.match(fs.readFileSync(path.join(repoDir, '.git', 'info', 'exclude'), 'utf8'), /^\/\.mentat\/$/m)
+    assert.deepEqual(host.callsOf('editor.open')[0], { workspaceId: `repo_1::${repoDir}`, path: path.join('.mentat', 'demo-proj.mentat') })
     const order = host.calls.map((c) => c.method).filter((m) => m === 'editor.open' || m === 'workspace.open')
     assert.deepEqual(order, ['editor.open', 'workspace.open'])
     const editorCall = host.callsOf('editor.open')[0] as { workspaceId: string }
     const wsCall = host.callsOf('workspace.open')[0] as { workspaceId: string }
     assert.equal(wsCall.workspaceId, editorCall.workspaceId)
     assert.deepEqual(host.refusals, [])
+    await w.deactivate()
+  })
+
+  it('explains, instead of guessing a workspace, when no Orca workspace contains the briefing', async () => {
+    const paths = makeTempPaths()
+    const host = mockHost({ settings: { supervisorTerminal: 'term_sup', clockEnabled: false } })
+    const mockCli = async () => ({ projects: [], agents: [], terminals: [], messages: [], runs: [], workers: [], gates: [], automations: [], worktrees: [] })
+    const w = await mountWorker(
+      {
+        default: (orca) => activate(orca, { paths, cli: mockCli, probeLock: async () => false, disableTimers: true }),
+        deactivate
+      },
+      { host }
+    )
+    await assert.rejects(
+      () => w.request('supervisor.openBlockerEditor', { project: 'demo-proj', open: true }),
+      /no Orca workspace on this machine contains it: add demo-proj's repository to Orca/
+    )
+    assert.deepEqual(host.callsOf('editor.open'), [])
     await w.deactivate()
   })
 

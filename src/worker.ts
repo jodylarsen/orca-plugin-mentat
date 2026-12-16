@@ -8,6 +8,7 @@ import { computeBlockerState } from './blocker-state'
 import { collectOrcaMindMap } from './orca-collector'
 import { buildBlockerView, draftForAgent, referencedMessageIds, verifySources, type AgentRef } from './blocker-brief'
 import { gitCommitExists, loadAgentMessages, loadSourceMessages, sourceFileExists } from './brief-sources'
+import { containingWorkspace, ensureGitExcluded, findProject, mentatLocation, type MentatLocation } from './mentat-location'
 import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
@@ -859,38 +860,17 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
   })
 
-  let cachedHomeWsId = ''
-  const resolveHomeWorkspaceId = async (): Promise<string> => {
-    if (cachedHomeWsId) return cachedHomeWsId
-    try {
-      const wtRes = await cli(['worktree', 'list', '--environment', 'local', '--limit', '2000'])
-      const homeWt = (wtRes?.worktrees || []).find((w: any) => w.path === paths.home && w.id)
-      if (homeWt?.id) {
-        cachedHomeWsId = String(homeWt.id)
-        return cachedHomeWsId
-      }
-    } catch {
-      // ignore
-    }
-    try {
-      const res = await cli(['project', 'list', '--environment', 'local'])
-      const folderProj = (res?.projects || []).find(
-        (p: any) =>
-          p.kind === 'folder' && (p.folderPath === paths.home || p.displayName === '~' || p.name === '~')
-      )
-      if (folderProj) {
-        const repoId = Array.isArray(folderProj.sourceRepoIds) && folderProj.sourceRepoIds[0]
-          ? String(folderProj.sourceRepoIds[0])
-          : String(folderProj.id || '').replace(/^repo:/, '')
-        if (repoId) {
-          cachedHomeWsId = `${repoId}::${paths.home}`
-          return cachedHomeWsId
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return `folder:${paths.home}`
+  const listLocalWorktrees = async (): Promise<unknown[]> => {
+    const res = await cli(['worktree', 'list', '--environment', 'local', '--limit', '2000'])
+    return Array.isArray(res?.worktrees) ? res.worktrees : []
+  }
+
+
+  /** Where `project`'s briefing lives: in its main checkout when Orca lists one on this machine. */
+  const locateMentat = async (project: string): Promise<MentatLocation> => {
+    const res = await cli(['project', 'list', '--environment', 'local'])
+    const projectRef = findProject(Array.isArray(res?.projects) ? res.projects : [], project)
+    return mentatLocation(project, paths.briefingsDir, await listLocalWorktrees(), projectRef)
   }
 
   /** editor.open only adds the tab; workspace.open brings that workspace into view. */
@@ -928,6 +908,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const projNode = Object.values(snap.nodes).find(
       (n) => n.kind === 'project' && n.label.toLowerCase().replace(/[^a-z0-9-]+/g, '-') === project
     )
+    const location = await locateMentat(project)
     const recentAgents = (projNode?.childrenIds || [])
       .map((id) => snap.nodes[id])
       .filter(Boolean)
@@ -948,7 +929,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       projNode?.worktreePath ||
       (projNode?.childrenIds || []).map((id) => snap.nodes[id]?.worktreePath).find(Boolean) ||
       ''
-    const repoDir = worktreeDir || pathMod.join(paths.home, 'Developer', project)
+    const repoDir = location.repoDir || worktreeDir || pathMod.join(paths.home, 'Developer', project)
 
     const BUILTIN_TERMS: Record<string, string> = {
       'NO-GO': 'Stop / do not proceed: safety or verification gates have not been cleared.',
@@ -1224,13 +1205,19 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     }
 
-    fs.mkdirSync(paths.briefingsDir, { recursive: true })
-    const filePath = pathMod.join(paths.briefingsDir, `${project}.mentat`)
+    const filePath = location.filePath
+    fs.mkdirSync(pathMod.dirname(filePath), { recursive: true })
+    if (location.repoDir && !ensureGitExcluded(location.repoDir)) {
+      orca.log(`openBlockerEditor: ${location.repoDir} has no git directory; .mentat/ is not excluded from git`)
+    }
     // Evidence for anything the previous briefing listed that this one no longer does.
+    // Briefings written before they moved into the project checkout are read from the state folder.
+    const legacyPath = pathMod.join(paths.briefingsDir, `${project}.mentat`)
+    const prevPath = fs.existsSync(filePath) ? filePath : fs.existsSync(legacyPath) ? legacyPath : ''
     let resolvedSinceLastBriefing: ReturnType<typeof droppedSince> = []
     try {
-      if (fs.existsSync(filePath)) {
-        const prev = JSON.parse(fs.readFileSync(filePath, 'utf8')) as MentatPayload
+      if (prevPath) {
+        const prev = JSON.parse(fs.readFileSync(prevPath, 'utf8')) as MentatPayload
         resolvedSinceLastBriefing = droppedSince(
           prev,
           {
@@ -1271,8 +1258,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     // Open in Orca's editor pane if requested (path must be relative to the target workspace)
     if (input?.open !== false) {
-      const homeWs = await resolveHomeWorkspaceId()
-      await openEditorTab(homeWs, pathMod.relative(paths.home, filePath))
+      if (!location.workspace || !location.relPath) {
+        throw new Error(
+          `Wrote ${filePath}, but no Orca workspace on this machine contains it: add ${project}'s repository to Orca to open its briefing.`
+        )
+      }
+      await openEditorTab(location.workspace.id, location.relPath)
     }
     return JSON.parse(JSON.stringify({ ok: true, path: filePath, data: payload })) as any
   })
@@ -1292,7 +1283,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
               .map((n) => String(n.terminalHandle))
           )
         : undefined
-      const res = await reconcileMentatFile(project, paths, input?.payload, Date.now, blockedAgentHandles)
+      const { filePath } = await locateMentat(project)
+      const res = await reconcileMentatFile(project, paths, input?.payload, { blockedAgentHandles, filePath })
       return JSON.parse(JSON.stringify({ ok: true, changed: res.changed, written: res.written, data: res.data })) as any
     } catch (err: any) {
       const reason = String(err?.message || err)
@@ -1373,8 +1365,11 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     }
     if (!workspaceId) {
-      workspaceId = await resolveHomeWorkspaceId()
-      relPath = pathMod.relative(paths.home, absPath)
+      const container = containingWorkspace(await listLocalWorktrees(), absPath)
+      if (container) {
+        workspaceId = container.id
+        relPath = pathMod.relative(container.path, absPath)
+      }
     }
 
     if (!relPath.startsWith('..') && !pathMod.isAbsolute(relPath)) {
