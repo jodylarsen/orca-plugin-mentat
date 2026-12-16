@@ -120,6 +120,124 @@
         "type": "string",
         "default": "",
         "maxLength": 200
+      },
+      {
+        "key": "prReviewForgeApiUrl",
+        "title": "PR review: forge API URL",
+        "description": "Forgejo/Gitea API base for `mentat-pr-review`, e.g. https://forge.example/api/v1. https only (http for localhost). Empty disables the tool.",
+        "type": "string",
+        "default": "",
+        "maxLength": 300
+      },
+      {
+        "key": "prReviewTokenFile",
+        "title": "PR review: token file",
+        "description": "Absolute or ~/ path to a file holding the forge API token. The tool reads it in-process and never prints or writes it.",
+        "type": "string",
+        "default": "",
+        "maxLength": 400
+      },
+      {
+        "key": "prReviewCodexCommand",
+        "title": "PR review: Codex command",
+        "description": "Codex CLI executable (bare name or absolute path). Empty disables the Codex reviewer.",
+        "type": "string",
+        "default": "",
+        "maxLength": 200
+      },
+      {
+        "key": "prReviewCodexModel",
+        "title": "PR review: Codex model",
+        "description": "Model passed to Codex with --model. Empty uses the CLI's default.",
+        "type": "string",
+        "default": "",
+        "maxLength": 100
+      },
+      {
+        "key": "prReviewClaudeCommand",
+        "title": "PR review: Claude command",
+        "description": "Claude Code CLI executable (bare name or absolute path). Empty disables the Claude reviewer.",
+        "type": "string",
+        "default": "",
+        "maxLength": 200
+      },
+      {
+        "key": "prReviewClaudeModel",
+        "title": "PR review: Claude model",
+        "description": "Model passed to Claude with --model. Empty uses the CLI's default.",
+        "type": "string",
+        "default": "",
+        "maxLength": 100
+      },
+      {
+        "key": "prReviewGoogleCommand",
+        "title": "PR review: Google command",
+        "description": "Google agent CLI executable (agy-compatible flags; bare name or absolute path). Empty disables the Google reviewer.",
+        "type": "string",
+        "default": "",
+        "maxLength": 200
+      },
+      {
+        "key": "prReviewGoogleModel",
+        "title": "PR review: Google model",
+        "description": "Model passed to the Google CLI with --model. Empty uses the CLI's default.",
+        "type": "string",
+        "default": "",
+        "maxLength": 100
+      },
+      {
+        "key": "prReviewSlots",
+        "title": "PR review: concurrent reviews",
+        "description": "Reviews that may run at once on this machine, across all agents.",
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 8
+      },
+      {
+        "key": "prReviewCiWaitMinutes",
+        "title": "PR review: CI wait (minutes)",
+        "description": "How long to wait for pending CI on the PR head before reporting a timeout.",
+        "type": "integer",
+        "default": 45,
+        "minimum": 1,
+        "maximum": 240
+      },
+      {
+        "key": "prReviewNoCiGraceMinutes",
+        "title": "PR review: no-CI grace (minutes)",
+        "description": "How long a head with no CI statuses waits before the review proceeds with a no-CI note.",
+        "type": "integer",
+        "default": 5,
+        "minimum": 0,
+        "maximum": 60
+      },
+      {
+        "key": "prReviewCiPollSeconds",
+        "title": "PR review: CI poll interval (seconds)",
+        "description": "Seconds between CI status checks.",
+        "type": "integer",
+        "default": 30,
+        "minimum": 5,
+        "maximum": 300
+      },
+      {
+        "key": "prReviewReviewerTimeoutMinutes",
+        "title": "PR review: reviewer timeout (minutes)",
+        "description": "Each reviewer CLI is killed after this long and counted as an error.",
+        "type": "integer",
+        "default": 15,
+        "minimum": 1,
+        "maximum": 60
+      },
+      {
+        "key": "prReviewMaxDiffKb",
+        "title": "PR review: diff size cap (KiB)",
+        "description": "Diffs larger than this are not sent to reviewers.",
+        "type": "integer",
+        "default": 300,
+        "minimum": 10,
+        "maximum": 2000
       }
     ]
   },

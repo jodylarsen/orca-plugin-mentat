@@ -1,0 +1,739 @@
+/**
+ * Self-serve PR review for owner agents: wait for CI on a PR's live head, then
+ * ask each configured reviewer CLI for a read-only, tool-free review of the
+ * base...head diff, and report CLEAN only when every reviewer says "No findings."
+ *
+ * This module is imported both by the plugin worker (to mirror settings into a
+ * config file) and by `pr-review-cli.ts`, which Node runs directly with type
+ * stripping. It must therefore import only `node:` builtins and use erasable
+ * TypeScript syntax only.
+ *
+ * The forge token is read from the configured file inside the CLI process and
+ * is never printed, logged, written or passed to a reviewer.
+ */
+import { spawn, type ChildProcess } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+export type ReviewerName = 'codex' | 'claude' | 'google'
+export const REVIEWER_NAMES: readonly ReviewerName[] = ['codex', 'claude', 'google']
+
+export interface ReviewerSpec {
+  name: ReviewerName
+  command: string
+  model: string
+}
+
+export interface PrReviewConfig {
+  forgeApiUrl: string
+  tokenFile: string
+  reviewers: ReviewerSpec[]
+  slots: number
+  ciWaitMinutes: number
+  noCiGraceMinutes: number
+  ciPollSeconds: number
+  reviewerTimeoutMinutes: number
+  maxDiffKb: number
+}
+
+interface IntSetting {
+  key: string
+  field: 'slots' | 'ciWaitMinutes' | 'noCiGraceMinutes' | 'ciPollSeconds' | 'reviewerTimeoutMinutes' | 'maxDiffKb'
+  fallback: number
+  min: number
+  max: number
+}
+
+const INT_SETTINGS: readonly IntSetting[] = [
+  { key: 'prReviewSlots', field: 'slots', fallback: 3, min: 1, max: 8 },
+  { key: 'prReviewCiWaitMinutes', field: 'ciWaitMinutes', fallback: 45, min: 1, max: 240 },
+  { key: 'prReviewNoCiGraceMinutes', field: 'noCiGraceMinutes', fallback: 5, min: 0, max: 60 },
+  { key: 'prReviewCiPollSeconds', field: 'ciPollSeconds', fallback: 30, min: 5, max: 300 },
+  { key: 'prReviewReviewerTimeoutMinutes', field: 'reviewerTimeoutMinutes', fallback: 15, min: 1, max: 60 },
+  { key: 'prReviewMaxDiffKb', field: 'maxDiffKb', fallback: 300, min: 10, max: 2000 }
+]
+
+const REVIEWER_KEYS: Record<ReviewerName, { command: string; model: string }> = {
+  codex: { command: 'prReviewCodexCommand', model: 'prReviewCodexModel' },
+  claude: { command: 'prReviewClaudeCommand', model: 'prReviewClaudeModel' },
+  google: { command: 'prReviewGoogleCommand', model: 'prReviewGoogleModel' }
+}
+
+export const PR_REVIEW_SETTING_KEYS: readonly string[] = [
+  'prReviewForgeApiUrl',
+  'prReviewTokenFile',
+  ...REVIEWER_NAMES.flatMap((n) => [REVIEWER_KEYS[n].command, REVIEWER_KEYS[n].model]),
+  ...INT_SETTINGS.map((s) => s.key)
+]
+
+/** A bare executable name, an absolute path, or a `~/` path. No spaces or shell syntax. */
+const COMMAND_RE = /^(?:~\/|\/)?[A-Za-z0-9_.+\-/]{1,200}$/
+const MODEL_RE = /^[A-Za-z0-9_.:@+\-/]{1,100}$/
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+function str(raw: Record<string, unknown>, key: string): string {
+  const v = raw[key]
+  return typeof v === 'string' ? v.trim() : ''
+}
+
+function parseForgeUrl(value: string, errors: string[]): string {
+  if (!value) return ''
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    errors.push('prReviewForgeApiUrl is not a valid URL')
+    return ''
+  }
+  const secure = url.protocol === 'https:' || (url.protocol === 'http:' && LOCAL_HOSTS.has(url.hostname))
+  if (!secure) {
+    errors.push('prReviewForgeApiUrl must use https (http is allowed only for localhost)')
+    return ''
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    errors.push('prReviewForgeApiUrl must not contain credentials, a query or a fragment')
+    return ''
+  }
+  if (!url.pathname.endsWith('/')) url.pathname += '/'
+  return url.toString()
+}
+
+function parsePathSetting(key: string, value: string, errors: string[]): string {
+  if (!value) return ''
+  if (value.includes('\0') || value.length > 400 || !(value.startsWith('/') || value.startsWith('~/'))) {
+    errors.push(`${key} must be an absolute or ~/ path`)
+    return ''
+  }
+  return value
+}
+
+function readIntSetting(raw: Record<string, unknown>, s: IntSetting, errors: string[]): number {
+  const v = raw[s.key]
+  if (v === undefined || v === null || v === '') return s.fallback
+  if (typeof v !== 'number' || !Number.isInteger(v)) {
+    errors.push(`${s.key} must be an integer; using ${s.fallback}`)
+    return s.fallback
+  }
+  if (v < s.min || v > s.max) {
+    const clamped = Math.max(s.min, Math.min(s.max, v))
+    errors.push(`${s.key} must be between ${s.min} and ${s.max}; using ${clamped}`)
+    return clamped
+  }
+  return v
+}
+
+/** Validate the raw plugin settings. Invalid values fall back to safe defaults and are reported. */
+export function parsePrReviewSettings(raw: Record<string, unknown>): { config: PrReviewConfig; errors: string[] } {
+  const errors: string[] = []
+  const reviewers: ReviewerSpec[] = []
+  for (const name of REVIEWER_NAMES) {
+    const keys = REVIEWER_KEYS[name]
+    const command = str(raw, keys.command)
+    const model = str(raw, keys.model)
+    if (!command) continue
+    const relativeWithSlash = command.includes('/') && !command.startsWith('/') && !command.startsWith('~/')
+    if (!COMMAND_RE.test(command) || relativeWithSlash || command.split('/').includes('..')) {
+      errors.push(`${keys.command} must be a bare executable name or an absolute path; ${name} reviewer disabled`)
+      continue
+    }
+    if (model && !MODEL_RE.test(model)) {
+      errors.push(`${keys.model} contains unsupported characters; ${name} reviewer disabled`)
+      continue
+    }
+    reviewers.push({ name, command, model })
+  }
+  const config: PrReviewConfig = {
+    forgeApiUrl: parseForgeUrl(str(raw, 'prReviewForgeApiUrl'), errors),
+    tokenFile: parsePathSetting('prReviewTokenFile', str(raw, 'prReviewTokenFile'), errors),
+    reviewers,
+    slots: 0,
+    ciWaitMinutes: 0,
+    noCiGraceMinutes: 0,
+    ciPollSeconds: 0,
+    reviewerTimeoutMinutes: 0,
+    maxDiffKb: 0
+  }
+  for (const s of INT_SETTINGS) config[s.field] = readIntSetting(raw, s, errors)
+  return { config, errors }
+}
+
+/** What must still be configured before a review can run. */
+export function configProblems(config: PrReviewConfig): string[] {
+  const problems: string[] = []
+  if (!config.forgeApiUrl) problems.push('set prReviewForgeApiUrl (the forge API base, e.g. https://forge.example/api/v1)')
+  if (!config.tokenFile) problems.push('set prReviewTokenFile (a file holding the forge API token)')
+  if (!config.reviewers.length) problems.push('set at least one reviewer command (prReviewCodexCommand, prReviewClaudeCommand or prReviewGoogleCommand)')
+  return problems
+}
+
+export function expandHome(p: string, home = os.homedir()): string {
+  return p.startsWith('~/') ? path.join(home, p.slice(2)) : p
+}
+
+// ---------------------------------------------------------------------------
+// Config file + shell shim written by the worker
+// ---------------------------------------------------------------------------
+
+export const PR_REVIEW_CONFIG_FILE = 'pr-review.json'
+export const PR_REVIEW_SHIM = path.join('bin', 'mentat-pr-review')
+
+function writeAtomic(file: string, content: string, mode: number): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  fs.writeFileSync(tmp, content, { mode })
+  fs.chmodSync(tmp, mode)
+  fs.renameSync(tmp, file)
+}
+
+function shQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * Mirror the PR review settings into `<stateDir>/pr-review.json` (no secrets: the
+ * token is a file path) and, when the CLI's location is known, write the
+ * `<stateDir>/bin/mentat-pr-review` shim that any agent shell can run.
+ */
+export function writePrReviewConfig(
+  stateDir: string,
+  rawSettings: Record<string, unknown>,
+  cliPath: string | null
+): { configPath: string; shimPath: string | null; errors: string[] } {
+  const settings: Record<string, string | number> = {}
+  for (const key of PR_REVIEW_SETTING_KEYS) {
+    const v = rawSettings[key]
+    if (typeof v === 'string' || typeof v === 'number') settings[key] = v
+  }
+  const { errors } = parsePrReviewSettings(settings)
+  const configPath = path.join(stateDir, PR_REVIEW_CONFIG_FILE)
+  writeAtomic(configPath, JSON.stringify({ version: 1, cli: cliPath, settings }, null, 2) + '\n', 0o600)
+  let shimPath: string | null = null
+  if (cliPath) {
+    shimPath = path.join(stateDir, PR_REVIEW_SHIM)
+    const shim = [
+      '#!/bin/sh',
+      '# Generated by the Mentat Orca plugin from its settings; do not edit.',
+      `exec "\${MENTAT_NODE:-node}" --use-system-ca ${shQuote(cliPath)} --config ${shQuote(configPath)} "$@"`,
+      ''
+    ].join('\n')
+    writeAtomic(shimPath, shim, 0o700)
+  }
+  return { configPath, shimPath, errors }
+}
+
+export function readPrReviewConfig(configPath: string): { config: PrReviewConfig; errors: string[] } {
+  let parsed: any
+  try {
+    parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'))
+  } catch (err: any) {
+    throw new Error(`cannot read ${configPath} (${err?.code || 'invalid JSON'}); open Mentat in Orca so it writes its settings`)
+  }
+  const settings = parsed && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings) ? parsed.settings : {}
+  return parsePrReviewSettings(settings)
+}
+
+/** Read the forge token inside this process. Errors never include the file's content. */
+export function readTokenFile(tokenFile: string): string {
+  const p = expandHome(tokenFile)
+  let st: fs.Stats
+  try {
+    st = fs.statSync(p)
+  } catch {
+    throw new Error(`token file ${p} does not exist`)
+  }
+  if (!st.isFile() || st.size > 4096) throw new Error(`token file ${p} is not a regular file under 4 KiB`)
+  const token = fs.readFileSync(p, 'utf8').trim()
+  if (!/^[\x21-\x7e]{8,512}$/.test(token)) throw new Error(`token file ${p} does not hold a single token`)
+  return token
+}
+
+// ---------------------------------------------------------------------------
+// Secret scan and size cap
+// ---------------------------------------------------------------------------
+
+const SECRET_RULES: readonly { name: string; re: RegExp }[] = [
+  { name: 'private key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  { name: 'GitHub token', re: /\bgh[pousr]_[A-Za-z0-9]{30,}/ },
+  { name: 'GitHub fine-grained token', re: /\bgithub_pat_[A-Za-z0-9_]{40,}/ },
+  { name: 'AWS access key', re: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/ },
+  { name: 'OpenAI/Anthropic API key', re: /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{30,}/ },
+  { name: 'Slack token', re: /\bxox[abposr]-[A-Za-z0-9-]{10,}/ },
+  { name: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{35}/ }
+]
+
+/**
+ * Check text before it leaves this machine for a reviewer. Reports rule names
+ * only, never the matched text.
+ */
+export function scanForSecrets(text: string, maxBytes: number, knownSecrets: readonly string[] = []): string[] {
+  const problems: string[] = []
+  if (!text.trim()) problems.push('the diff is empty')
+  const bytes = Buffer.byteLength(text, 'utf8')
+  if (bytes > maxBytes) problems.push(`the review input is ${bytes} bytes, over the ${maxBytes}-byte cap`)
+  for (const rule of SECRET_RULES) if (rule.re.test(text)) problems.push(`it contains a ${rule.name}-shaped string`)
+  if (knownSecrets.some((s) => s.length >= 8 && text.includes(s))) problems.push('it contains the forge token')
+  return problems
+}
+
+// ---------------------------------------------------------------------------
+// Verdicts
+// ---------------------------------------------------------------------------
+
+export type ReviewVerdict = 'clean' | 'findings' | 'error'
+
+export interface ReviewerResult {
+  name: string
+  verdict: ReviewVerdict
+  text: string
+  detail?: string
+}
+
+const ATX_HEADING_RE = /^\s{0,3}#{1,6}(?:\s|$)/
+const BOLD_LINE_RE = /^\s*(?:\*\*|__)[^*_]+(?:\*\*|__)\s*:?\s*$/
+const SETEXT_RE = /^\s{0,3}(?:=+|-+)\s*$/
+const MAX_SKIPPED_HEADINGS = 3
+
+function startsClean(line: string): boolean {
+  return /^no findings(?:\b|$)/i.test(line.replace(/^[\s>#*_`~-]+/, ''))
+}
+
+/** Tool names reviewers have been seen to write out as text when they wanted a tool they do not have. */
+const TOOL_NAME_LINE_RE =
+  /^\s*(?:Bash|Read|Write|Edit|MultiEdit|Grep|Glob|LS|WebFetch|WebSearch|Task|NotebookEdit|TodoWrite|read_file|read_many_files|run_shell_command|shell|write_file|replace|list_directory|glob|search_file_content|google_web_search|web_fetch)\s*$/
+const JSON_ARGS_LINE_RE = /^\s*\{\s*"[A-Za-z_]+"\s*:/
+const XML_TOOL_RE = /<(?:function_calls|invoke\s+name=|tool_use\b|tool_call\b)/
+const INTENT_ONLY_RE = /^(?:let me|let's|i(?:'ll| will| need to| would need to| am going to|'m going to)|first,? i)\b/i
+const SEVERITY_RE = /\b(?:critical|high|medium|low|severity)\b/i
+const INTENT_ONLY_MAX_CHARS = 300
+
+function hasPseudoToolCall(text: string): boolean {
+  if (XML_TOOL_RE.test(text)) return true
+  const lines = text.split(/\r?\n/).filter((l) => l.trim())
+  return lines.some((line, i) => TOOL_NAME_LINE_RE.test(line) && i + 1 < lines.length && JSON_ARGS_LINE_RE.test(lines[i + 1]))
+}
+
+/**
+ * Why an answer is not a review at all, or null when it is one. Attempted tool
+ * use is rejected even beside "No findings.", like the codex tool-use guard.
+ */
+export function answerProblem(text: string): string | null {
+  if (typeof text !== 'string' || !text.trim()) return 'returned an empty answer'
+  if (hasPseudoToolCall(text)) return 'attempted tool use instead of reviewing the diff'
+  const t = text.trim()
+  if (t.length <= INTENT_ONLY_MAX_CHARS && INTENT_ONLY_RE.test(t) && !SEVERITY_RE.test(t)) {
+    return 'gave no review, only a statement of what it would do'
+  }
+  return null
+}
+
+/**
+ * Classify a reviewer's answer. An answer that is empty, attempts tool use or
+ * holds no review is an error, never clean and never findings. A clean answer
+ * starts with "No findings", optionally after up to three heading lines.
+ */
+export function classifyAnswer(text: string): ReviewVerdict {
+  if (answerProblem(text) !== null) return 'error'
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/)
+  let skipped = 0
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!line.trim()) continue
+    if (startsClean(line)) return 'clean'
+    if (skipped >= MAX_SKIPPED_HEADINGS) return 'findings'
+    if (ATX_HEADING_RE.test(line) || BOLD_LINE_RE.test(line)) {
+      skipped++
+      continue
+    }
+    if (i + 1 < lines.length && SETEXT_RE.test(lines[i + 1])) {
+      skipped++
+      i++
+      continue
+    }
+    return 'findings'
+  }
+  return 'findings'
+}
+
+export interface ProcessOutcome {
+  code: number | null
+  stdout: string
+  stderr: string
+  timedOut: boolean
+  spawnError?: string
+}
+
+const CODEX_TOOL_ITEMS = new Set(['command_execution', 'mcp_tool_call', 'file_change', 'web_search'])
+const GOOGLE_ALLOWED_TOOLS = new Set(['read_file'])
+
+function errorResult(name: string, detail: string, text = ''): ReviewerResult {
+  return { name, verdict: 'error', text, detail }
+}
+
+function parseCodex(stdout: string): { text: string } | { error: string } {
+  const messages: string[] = []
+  for (const line of stdout.split('\n')) {
+    if (!line.trim()) continue
+    let ev: any
+    try {
+      ev = JSON.parse(line)
+    } catch {
+      return { error: 'unparseable codex JSONL output' }
+    }
+    if (ev?.type === 'error' || ev?.type === 'turn.failed') return { error: `codex reported ${ev.type}` }
+    const item = ev?.item
+    if (item && CODEX_TOOL_ITEMS.has(item.type)) return { error: `review rejected: codex used a tool (${item.type})` }
+    if (item?.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) messages.push(item.text)
+  }
+  // The final agent message is the answer; earlier ones are progress notes.
+  return { text: messages.length ? messages[messages.length - 1] : '' }
+}
+
+function parseClaude(stdout: string): { text: string } | { error: string } {
+  let out: any
+  try {
+    out = JSON.parse(stdout)
+  } catch {
+    return { error: 'unparseable claude JSON output' }
+  }
+  if (out?.is_error === true || (typeof out?.subtype === 'string' && out.subtype !== 'success')) {
+    return { error: `claude reported an error (${out?.subtype || 'is_error'})` }
+  }
+  if (typeof out?.result !== 'string') return { error: 'claude output has no result text' }
+  return { text: out.result }
+}
+
+function parseGoogle(stdout: string): { text: string } | { error: string } {
+  let out: any
+  try {
+    out = JSON.parse(stdout)
+  } catch {
+    return { error: 'unparseable google JSON output' }
+  }
+  if (out?.error) return { error: 'google reported an error' }
+  const byName = out?.stats?.tools?.byName
+  if (byName && typeof byName === 'object') {
+    for (const [tool, stats] of Object.entries<any>(byName)) {
+      const calls = typeof stats === 'number' ? stats : Number(stats?.count ?? stats?.calls ?? 0)
+      if (calls > 0 && !GOOGLE_ALLOWED_TOOLS.has(tool)) return { error: `review rejected: google used a tool (${tool})` }
+    }
+  }
+  if (typeof out?.response !== 'string') return { error: 'google output has no response text' }
+  return { text: out.response }
+}
+
+/** Turn a reviewer process outcome into a verdict. Anything but a well-formed answer is an error. */
+export function parseReviewerOutput(name: ReviewerName, outcome: ProcessOutcome): ReviewerResult {
+  if (outcome.spawnError) return errorResult(name, `could not start ${name}: ${outcome.spawnError}`)
+  if (outcome.timedOut) return errorResult(name, `${name} timed out`)
+  if (outcome.code !== 0) return errorResult(name, `${name} exited ${outcome.code}`)
+  const parsed = name === 'codex' ? parseCodex(outcome.stdout) : name === 'claude' ? parseClaude(outcome.stdout) : parseGoogle(outcome.stdout)
+  if ('error' in parsed) return errorResult(name, parsed.error)
+  const problem = answerProblem(parsed.text)
+  if (problem) return errorResult(name, `${name} ${problem}`, parsed.text)
+  return { name, verdict: classifyAnswer(parsed.text), text: parsed.text }
+}
+
+/** findings beat error (they are actionable), error beats clean, and no reviewers is an error. */
+export function overallVerdict(results: readonly ReviewerResult[]): ReviewVerdict {
+  if (!results.length) return 'error'
+  if (results.some((r) => r.verdict === 'findings')) return 'findings'
+  if (results.some((r) => r.verdict === 'error')) return 'error'
+  return 'clean'
+}
+
+// ---------------------------------------------------------------------------
+// Reviewer invocation
+// ---------------------------------------------------------------------------
+
+export interface ReviewerInvocation {
+  command: string
+  args: string[]
+  stdin: string
+  files: { name: string; content: string }[]
+}
+
+const GOOGLE_INSTRUCTION =
+  'Read only review.txt via read_file, in chunks as needed, then complete the review it asks for. ' +
+  'No shell, writes, other files, network or other tools.'
+
+export function reviewerInvocation(spec: ReviewerSpec, prompt: string, timeoutMinutes: number): ReviewerInvocation {
+  const model = spec.model ? ['--model', spec.model] : []
+  const command = expandHome(spec.command)
+  if (spec.name === 'codex') {
+    return {
+      command,
+      args: ['exec', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check', '--sandbox', 'read-only',
+        '-c', 'features.shell_tool=false', ...model, '--json', '-'],
+      stdin: prompt,
+      files: []
+    }
+  }
+  if (spec.name === 'claude') {
+    return {
+      command,
+      args: ['-p', ...model, '--tools', '', '--no-session-persistence', '--disable-slash-commands',
+        '--strict-mcp-config', '--output-format', 'json'],
+      stdin: prompt,
+      files: []
+    }
+  }
+  return {
+    command,
+    args: ['--sandbox', '--disable-slash-commands', ...model, '--print-timeout', `${Math.max(1, timeoutMinutes - 2)}m`,
+      '--output-format', 'json', '-p', GOOGLE_INSTRUCTION],
+    stdin: '',
+    files: [{ name: 'review.txt', content: prompt }]
+  }
+}
+
+const MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+
+export function runProcess(
+  command: string,
+  args: string[],
+  opts: { cwd: string; stdin: string; timeoutMs: number }
+): Promise<ProcessOutcome> {
+  return new Promise((resolve) => {
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    let settled = false
+    const finish = (o: ProcessOutcome) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(o)
+    }
+    const child = spawn(command, args, { cwd: opts.cwd, stdio: ['pipe', 'pipe', 'pipe'] })
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill('SIGKILL')
+    }, opts.timeoutMs)
+    child.stdout.on('data', (c) => {
+      if (stdout.length < MAX_CAPTURE_BYTES) stdout += c.toString()
+    })
+    child.stderr.on('data', (c) => {
+      if (stderr.length < MAX_CAPTURE_BYTES) stderr += c.toString()
+    })
+    child.on('error', (err: any) => finish({ code: null, stdout, stderr, timedOut, spawnError: err?.code || String(err) }))
+    child.on('close', (code) => finish({ code, stdout, stderr, timedOut }))
+    child.stdin.on('error', () => {})
+    child.stdin.end(opts.stdin)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Forge client (Forgejo / Gitea API v1)
+// ---------------------------------------------------------------------------
+
+export type FetchFn = (url: string, init: { headers: Record<string, string>; signal?: AbortSignal; redirect?: 'error' }) => Promise<{
+  ok: boolean
+  status: number
+  json(): Promise<any>
+  text(): Promise<string>
+}>
+
+export class ForgeHttpError extends Error {
+  status: number
+  constructor(status: number, apiPath: string) {
+    super(`forge API returned HTTP ${status} for ${apiPath}`)
+    this.status = status
+  }
+}
+
+export interface ForgeClient {
+  json(apiPath: string): Promise<any>
+  text(apiPath: string): Promise<string>
+}
+
+export function createForgeClient(apiUrl: string, token: string, fetchFn: FetchFn, timeoutMs = 45_000): ForgeClient {
+  const call = async (apiPath: string, accept: string) => {
+    const res = await fetchFn(new URL(apiPath, apiUrl).toString(), {
+      headers: { Authorization: `token ${token}`, Accept: accept },
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'error'
+    })
+    if (!res.ok) throw new ForgeHttpError(res.status, apiPath)
+    return res
+  }
+  return {
+    json: async (p) => (await call(p, 'application/json')).json(),
+    text: async (p) => (await call(p, 'text/plain')).text()
+  }
+}
+
+const REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/
+
+export function repoPath(full: string): string {
+  if (!REPO_RE.test(full) || full.split('/').some((p) => p === '.' || p === '..')) {
+    throw new Error(`repository must look like OWNER/REPO, got ${JSON.stringify(full)}`)
+  }
+  const [owner, repo] = full.split('/')
+  return `repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+}
+
+// ---------------------------------------------------------------------------
+// CI state machine
+// ---------------------------------------------------------------------------
+
+export type CiOutcome = 'success' | 'warning' | 'failure' | 'error' | 'none' | 'timeout'
+
+export interface CiStatus {
+  state: string
+  count: number
+}
+
+export interface CiWaitOptions {
+  waitMs: number
+  graceMs: number
+  pollMs: number
+  now: () => number
+  sleep: (ms: number) => Promise<void>
+  maxConsecutiveErrors?: number
+  onPoll?: (status: CiStatus | null, elapsedMs: number) => void
+}
+
+const SETTLED_CI = new Set(['success', 'warning', 'failure', 'error'])
+
+/**
+ * Poll the combined commit status until it settles. A head with no statuses
+ * after the grace period is 'none'; one still pending after waitMs is 'timeout'.
+ * An unknown settled state counts as 'error'. Up to maxConsecutiveErrors fetch
+ * failures in a row are retried.
+ */
+export async function waitForCi(getStatus: () => Promise<CiStatus>, opts: CiWaitOptions): Promise<CiOutcome> {
+  const start = opts.now()
+  const maxErrors = opts.maxConsecutiveErrors ?? 3
+  let errors = 0
+  for (;;) {
+    let status: CiStatus | null = null
+    try {
+      status = await getStatus()
+      errors = 0
+    } catch (err) {
+      errors++
+      if (errors >= maxErrors) throw err
+    }
+    const elapsed = opts.now() - start
+    opts.onPoll?.(status, elapsed)
+    if (status && status.count > 0 && status.state && status.state !== 'pending') {
+      return SETTLED_CI.has(status.state) ? (status.state as CiOutcome) : 'error'
+    }
+    if (status && status.count === 0 && elapsed >= opts.graceMs) return 'none'
+    if (elapsed >= opts.waitMs) return 'timeout'
+    await opts.sleep(opts.pollMs)
+  }
+}
+
+export function ciBlocksReview(outcome: CiOutcome): boolean {
+  return outcome === 'failure' || outcome === 'error' || outcome === 'timeout'
+}
+
+export async function fetchCiStatus(forge: ForgeClient, repo: string, sha: string): Promise<CiStatus> {
+  const st = await forge.json(`${repoPath(repo)}/commits/${encodeURIComponent(sha)}/status`)
+  const statuses = Array.isArray(st?.statuses) ? st.statuses : []
+  const count = statuses.length || (Number.isInteger(st?.total_count) ? st.total_count : 0)
+  return { state: typeof st?.state === 'string' ? st.state : '', count }
+}
+
+const LOG_TAIL_LINES = 120
+
+function listOf(v: any, key: string): any[] {
+  if (Array.isArray(v)) return v
+  return Array.isArray(v?.[key]) ? v[key] : []
+}
+
+/** Failing status contexts plus the tails of failing job logs for this head. Best effort. */
+export async function failingCiReport(forge: ForgeClient, repo: string, sha: string): Promise<string> {
+  const base = repoPath(repo)
+  const out: string[] = []
+  try {
+    const st = await forge.json(`${base}/commits/${encodeURIComponent(sha)}/status`)
+    for (const s of listOf(st, 'statuses')) {
+      if (s?.status === 'success' || s?.state === 'success') continue
+      out.push(`status ${s?.context ?? '?'}: ${s?.status ?? s?.state ?? '?'} ${s?.description ?? ''} ${s?.target_url ?? ''}`.trim())
+    }
+  } catch (err: any) {
+    out.push(`(statuses unavailable: ${err?.message || err})`)
+  }
+  try {
+    const runs = listOf(await forge.json(`${base}/actions/runs?limit=50`), 'workflow_runs')
+    for (const run of runs) {
+      if (run?.head_sha !== sha || !Number.isInteger(run?.id)) continue
+      const jobs = listOf(await forge.json(`${base}/actions/runs/${run.id}/jobs`), 'jobs')
+      for (const j of jobs) {
+        const state = j?.conclusion || j?.status
+        if (state === 'success' || state === 'skipped' || !Number.isInteger(j?.id)) continue
+        let log: string
+        try {
+          log = (await forge.text(`${base}/actions/jobs/${j.id}/logs`)).split('\n').slice(-LOG_TAIL_LINES).join('\n')
+        } catch (err: any) {
+          log = `(log unavailable: ${err?.message || err})`
+        }
+        out.push(`===== job ${j?.name ?? j.id} (${state})\n${log}`)
+      }
+    }
+  } catch (err: any) {
+    out.push(`(job logs unavailable: ${err?.message || err})`)
+  }
+  return out.join('\n') || '(no failing statuses or job logs found for this head; check the run list)'
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency slots (flock), shared by every agent on this machine
+// ---------------------------------------------------------------------------
+
+function tryFlock(file: string): Promise<ChildProcess | null> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('flock', ['-n', '-x', file, 'sh', '-c', 'echo LOCKED; exec cat'], { stdio: ['pipe', 'pipe', 'ignore'] })
+    let buf = ''
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL')
+      resolve(null)
+    }, 5000)
+    child.stdout?.on('data', (c) => {
+      buf += c.toString()
+      if (buf.includes('LOCKED')) {
+        clearTimeout(timer)
+        resolve(child)
+      }
+    })
+    child.on('error', (err) => {
+      clearTimeout(timer)
+      reject(err)
+    })
+    child.on('exit', () => {
+      clearTimeout(timer)
+      if (!buf.includes('LOCKED')) resolve(null)
+    })
+  })
+}
+
+/** Wait for one of `slots` lock files under dir; the returned function releases it. */
+export async function acquireSlot(
+  dir: string,
+  slots: number,
+  sleep: (ms: number) => Promise<void>,
+  onWait?: () => void,
+  pollMs = 20_000
+): Promise<() => void> {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  for (;;) {
+    for (let i = 0; i < slots; i++) {
+      const holder = await tryFlock(path.join(dir, `.slot${i}`))
+      if (holder) {
+        return () => {
+          holder.stdin?.end()
+          holder.kill('SIGTERM')
+        }
+      }
+    }
+    onWait?.()
+    await sleep(pollMs)
+  }
+}
