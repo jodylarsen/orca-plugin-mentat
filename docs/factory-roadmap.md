@@ -10,6 +10,40 @@ This document merges two inputs into one roadmap:
    needs, open questions, and an issue report about blockers never appearing
    in the panel.
 
+## Progress
+
+Updated 2026-12-15 (branch `feat/mentat-owner-briefs`).
+
+Done:
+
+- **Owner briefs written by the supervisor (5.7, "decision briefings from
+  structured options").** The default prompt's step 5 tells the supervisor to
+  write a verified brief for every item waiting on the owner in
+  `decisions/<project>.json`: summary, context, question, real options with
+  pros and cons, recommendation, sources and `verified_at`, with no fabricated
+  content. Custom prompt versions get the rules appended to each tick, and
+  each tick lists briefs that are missing or incomplete. The blocker editor
+  shows briefs verbatim, checks cited messages, commits, files and tickets,
+  and no longer generates templated text, options or confidence figures.
+- **Forge references as sources** (OpenProject #533): `owner/repo#N` and
+  `owner/repo!N` count as ticket references instead of missing files.
+- **Editor opens into view:** project clicks call `workspace.open` after
+  `editor.open`, so the blocker pane is shown.
+
+Partly done:
+
+- **2.1 Waiting-on-owner items:** the decisions file is now the documented,
+  supervisor-writable route, and the tick names items without a brief. Still
+  open: a CLI or file entry point for recording `block` and `answer` events
+  under the ledger lock, the setup warning when the projects file is missing,
+  and a structured "question for owner" tag. Branch
+  `feat/user-waits-are-blockers` (another session, unmerged) changes the
+  prompt for the same problem.
+- **2.2 Close action:** an option can now carry `"action": "close"`, set only
+  by the brief. Nothing in the editor infers it.
+
+Not started: 2.3, 2.4 and sections 5.1 to 5.9 except as noted above.
+
 ## 1. Scope and constraints
 
 One person supervises many coding agents through Orca, on the local machine
