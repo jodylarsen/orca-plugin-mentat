@@ -279,6 +279,31 @@ describe('worker integration', () => {
     await w.deactivate()
   })
 
+  it('opens the blocker editor tab and shows its workspace so the pane comes into view', async () => {
+    const paths = makeTempPaths()
+    const host = mockHost({
+      settings: { supervisorTerminal: 'term_sup', clockEnabled: false },
+      results: { 'editor.open': { opened: true }, 'workspace.open': { opened: true } }
+    })
+    const mockCli = async () => ({ projects: [], agents: [], terminals: [], messages: [], runs: [], workers: [], gates: [], automations: [], worktrees: [] })
+    const w = await mountWorker(
+      {
+        default: (orca) => activate(orca, { paths, cli: mockCli, probeLock: async () => false, disableTimers: true }),
+        deactivate
+      },
+      { host }
+    )
+    const res: any = await w.request('supervisor.openBlockerEditor', { project: 'demo-proj', open: true })
+    assert.equal(res.ok, true)
+    const order = host.calls.map((c) => c.method).filter((m) => m === 'editor.open' || m === 'workspace.open')
+    assert.deepEqual(order, ['editor.open', 'workspace.open'])
+    const editorCall = host.callsOf('editor.open')[0] as { workspaceId: string }
+    const wsCall = host.callsOf('workspace.open')[0] as { workspaceId: string }
+    assert.equal(wsCall.workspaceId, editorCall.workspaceId)
+    assert.deepEqual(host.refusals, [])
+    await w.deactivate()
+  })
+
   it('lists prompt versions without .txt, switches symlink atomically, and handles setPromptVersion', async () => {
     const paths = makeTempPaths()
     fs.rmSync(paths.promptFile, { force: true })

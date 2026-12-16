@@ -853,6 +853,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return `folder:${paths.home}`
   }
 
+  /** editor.open only adds the tab; workspace.open brings that workspace into view. */
+  const openEditorTab = async (workspaceId: string, relPath: string): Promise<void> => {
+    await orca.host.call('editor.open', { workspaceId, path: relPath })
+    await orca.host.call('workspace.open', { workspaceId })
+  }
+
   orca.panels.handle('supervisor.openBlockerEditor', async (input: any) => {
     lastPanelPing = Date.now()
     const project = String(input?.project || '')
@@ -1210,8 +1216,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     // Open in Orca's editor pane if requested (path must be relative to the target workspace)
     if (input?.open !== false) {
       const homeWs = await resolveHomeWorkspaceId()
-      const relPath = pathMod.relative(paths.home, filePath)
-      await orca.host.call('editor.open', { workspaceId: homeWs, path: relPath })
+      await openEditorTab(homeWs, pathMod.relative(paths.home, filePath))
     }
     return JSON.parse(JSON.stringify({ ok: true, path: filePath, data: payload })) as any
   })
@@ -1293,7 +1298,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
 
     if (!relPath.startsWith('..') && !pathMod.isAbsolute(relPath)) {
-      await orca.host.call('editor.open', { workspaceId, path: relPath })
+      await openEditorTab(workspaceId, relPath)
       return { ok: true, kind: 'editor', path: relPath }
     }
 
