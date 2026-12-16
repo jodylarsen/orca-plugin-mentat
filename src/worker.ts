@@ -4,8 +4,17 @@ import { fileURLToPath } from 'node:url'
 import { models, readSelection, saveSelection, tools } from './launch'
 import type { ChildProcess } from 'node:child_process'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { computeBlockerState } from './blocker-state'
 import { collectOrcaMindMap } from './orca-collector'
 import { writePrReviewConfig } from './pr-review'
+import {
+  blockerCountLine,
+  describeBlocker,
+  droppedSince,
+  reconcileMentatFile,
+  topBlockedLine,
+  type MentatPayload
+} from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
 import {
   acquireClockLock,
@@ -880,7 +889,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       .replace(/[^a-z0-9-]+/g, '-')
     if (!project) throw new Error('Project name is required')
     const snap = latestSnapshot ?? (await buildSnapshot(false))
-    const brief = snap.briefings.find((b) => b.project === project)
+    // Re-read briefing state from disk: the cached snapshot can predate the latest ledger answers.
+    const brief = getBriefingStatuses(settings.excludedProjects, paths).find((b) => b.project === project)
     const ledgerEvents = readLedger(paths).filter((e) => e.project === project)
 
     const fs = await import('node:fs')
@@ -896,31 +906,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       // ignore
     }
 
-    const blockers = (brief?.activeBlockers || []).map((bid) => {
-      const ev = ledgerEvents.find((e) => e.kind === 'block' && (e.ids || []).includes(bid))
-      if (ev?.detail) return { id: bid, detail: ev.detail }
-      if (/^OP\d+$/i.test(bid)) {
-        const row = opIndex[bid.slice(2)]
-        if (Array.isArray(row)) {
-          return {
-            id: bid,
-            url: typeof row[5] === 'string' ? row[5] : undefined,
-            triageComment: typeof row[7] === 'string' ? row[7] : undefined,
-            detail: `${String(row[1] || bid)} (OpenProject #${bid.slice(2)}, status: ${String(row[2] || 'On hold')})`
-          }
-        }
-      } else if (Array.isArray(opIndex[bid])) {
-        const row = opIndex[bid]
-        const provider = String(row[6] || 'Tracker')
-        return {
-          id: bid,
-          url: typeof row[5] === 'string' ? row[5] : undefined,
-          triageComment: typeof row[7] === 'string' ? row[7] : undefined,
-          detail: `${String(row[1] || bid)} (${provider} ${bid}, status: ${String(row[2] || 'On hold')})`
-        }
-      }
-      return { id: bid, detail: 'Blocked (no ledger detail)' }
-    })
+    const blockers = (brief?.activeBlockers || []).map((bid) => describeBlocker(bid, ledgerEvents, opIndex))
 
     const projNode = Object.values(snap.nodes).find(
       (n) => n.kind === 'project' && n.label.toLowerCase().replace(/[^a-z0-9-]+/g, '-') === project
@@ -1417,7 +1403,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         confidence,
         recommendation,
         options,
-        plainSummary: sentences.join(' ')
+        plainSummary: sentences.join(' '),
+        summaryTitle: stripTech(
+          businessTitle === 'Decision Required' ? b.detail.replace(/\s*\(OpenProject #\d+.*?\)/i, '') : businessTitle
+        )
       }
     })
 
@@ -1466,29 +1455,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       `${project} currently has ${workingAgents.length} active workstream${workingAgents.length === 1 ? '' : 's'}, ` +
         `${waitingAgents.length} waiting for input, and ${completedAgents.length} completed session${completedAgents.length === 1 ? '' : 's'}.`
     )
-    if (enrichedBlockers.length > 0 || (brief?.pendingDrafts.length || 0) > 0) {
-      businessLines.push(
-        `There ${enrichedBlockers.length === 1 ? 'is' : 'are'} ${enrichedBlockers.length} blocked item${enrichedBlockers.length === 1 ? '' : 's'} ` +
-          `and ${brief?.pendingDrafts.length || 0} pending decision${(brief?.pendingDrafts.length || 0) === 1 ? '' : 's'} awaiting your review.`
-      )
-    } else {
-      businessLines.push('There are currently no blocked items or pending decisions requiring your sign-off.')
-    }
+    businessLines.push(blockerCountLine(enrichedBlockers.length, brief?.pendingDrafts.length || 0))
     if (roadmapInFlight.length > 0) {
       const topInFlight = roadmapInFlight.slice(0, 3).map((r) => stripTech(r.title)).filter(Boolean)
       if (topInFlight.length > 0) {
         businessLines.push(`Active priorities underway: ${topInFlight.join('; ')}.`)
       }
     }
-    if (enrichedBlockers.length > 0) {
-      const topBlocked = enrichedBlockers
-        .slice(0, 3)
-        .map((b) => stripTech(b.businessTitle === 'Decision Required' ? b.detail.replace(/\s*\(OpenProject #\d+.*?\)/i, '') : b.businessTitle))
-        .filter(Boolean)
-      if (topBlocked.length > 0) {
-        businessLines.push(`Top items on hold or blocked: ${topBlocked.join('; ')}.`)
-      }
-    }
+    const topBlocked = topBlockedLine(enrichedBlockers.map((b) => b.summaryTitle))
+    if (topBlocked) businessLines.push(topBlocked)
 
     let openprojectUrl = (process.env.OPENPROJECT_URL || '').trim().replace(/\/+$/, '').replace(/\/api\/v3$/i, '')
     if (!openprojectUrl) {
@@ -1505,6 +1480,28 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     }
 
+    fs.mkdirSync(paths.briefingsDir, { recursive: true })
+    const filePath = pathMod.join(paths.briefingsDir, `${project}.mentat`)
+    // Evidence for anything the previous briefing listed that this one no longer does.
+    let resolvedSinceLastBriefing: ReturnType<typeof droppedSince> = []
+    try {
+      if (fs.existsSync(filePath)) {
+        const prev = JSON.parse(fs.readFileSync(filePath, 'utf8')) as MentatPayload
+        resolvedSinceLastBriefing = droppedSince(
+          prev,
+          {
+            blockerIds: new Set(enrichedBlockers.map((b) => b.id)),
+            decisionIds: new Set((brief?.pendingDrafts || []).map((d) => String(d.id)))
+          },
+          ledgerEvents,
+          computeBlockerState(ledgerEvents, opIndex, project),
+          Date.now()
+        )
+      }
+    } catch (err: any) {
+      orca.log(`openBlockerEditor: previous ${project}.mentat unreadable, no resolved list: ${err?.message || err}`)
+    }
+
     const payload = {
       project,
       hasPlan: brief?.hasPlan ?? false,
@@ -1519,11 +1516,11 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       taskDescriptions,
       recentAgents,
       recentMessages,
-      recentLedger: ledgerEvents.slice(-8).reverse()
+      recentLedger: ledgerEvents.slice(-8).reverse(),
+      resolvedSinceLastBriefing,
+      reconciledAt: Date.now()
     }
 
-    fs.mkdirSync(paths.briefingsDir, { recursive: true })
-    const filePath = pathMod.join(paths.briefingsDir, `${project}.mentat`)
     const tmpMentat = `${filePath}.${process.pid}.${Date.now()}.tmp`
     fs.writeFileSync(tmpMentat, JSON.stringify(payload, null, 2), 'utf8')
     fs.renameSync(tmpMentat, filePath)
@@ -1535,6 +1532,22 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       await orca.host.call('editor.open', { workspaceId: homeWs, path: relPath })
     }
     return JSON.parse(JSON.stringify({ ok: true, path: filePath, data: payload })) as any
+  })
+
+  // Called by the .mentat editor whenever it loads a document: never show a stale briefing as current.
+  orca.panels.handle('supervisor.reconcileBriefing', async (input: any) => {
+    lastPanelPing = Date.now()
+    const project = String(input?.project || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+    try {
+      const res = await reconcileMentatFile(project, paths, input?.payload)
+      return JSON.parse(JSON.stringify({ ok: true, changed: res.changed, written: res.written, data: res.data })) as any
+    } catch (err: any) {
+      const reason = String(err?.message || err)
+      orca.log(`reconcileBriefing(${project}) failed: ${reason}`)
+      return { ok: false, reason } as any
+    }
   })
 
   orca.panels.handle('supervisor.openFile', async (input: any) => {

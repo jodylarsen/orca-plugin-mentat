@@ -50,6 +50,8 @@ button, input, textarea { font: inherit; color: inherit; }
 @keyframes ed-spin { to { transform: rotate(360deg); } }
 .ed-toast { padding: 8px 10px; border: 1px solid var(--ambra); border-radius: 4px; background: var(--pan); color: var(--ambra); }
 .ed-toast.ok { border-color: var(--verde); color: var(--verde); }
+.ed-reconcile { padding: 8px 10px; border: 1px solid var(--ambra); border-radius: 4px; background: var(--pan); color: var(--ambra); font-weight: 600; }
+.ed-reconcile.pending { font-weight: 400; opacity: 0.85; }
 .ed-main { display: flex; flex-direction: column; gap: 14px; }
 .ed-card { background: var(--pan); border: 1px solid var(--riga2); border-radius: 5px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .ed-card.blocker { border-left: 3px solid var(--ambra); }

@@ -1,3 +1,5 @@
+import { reconcileBanner, resolvedSinceHtml } from './reconcile-view.js'
+
 const api = globalThis.orca
 const $ = (id) => document.getElementById(id)
 
@@ -14,6 +16,33 @@ let docPayload = null
 const resolvedThisSession = new Map() // id -> { detail, title }
 let sessionOrderProject = null
 let sessionBlockerOrder = []
+
+let reconcileSeq = 0
+
+function setReconcileBanner(banner) {
+  const el = $('ed-reconcile')
+  el.hidden = !banner
+  el.textContent = banner ? banner.text : ''
+  el.classList.toggle('pending', banner?.kind === 'pending')
+}
+
+/** Show the document, then replace it with the ledger-reconciled briefing (or flag why not). */
+async function renderReconciled(parsed) {
+  const seq = ++reconcileSeq
+  render(parsed)
+  setReconcileBanner({ kind: 'pending', text: 'Reconciling with the ledger… showing the last saved briefing.' })
+  let result = null
+  let error = null
+  try {
+    result = await api.plugin.request('supervisor.reconcileBriefing', { project: parsed.project, payload: parsed })
+  } catch (err) {
+    error = err
+  }
+  if (seq !== reconcileSeq) return
+  const banner = reconcileBanner(result, error)
+  if (!banner && result?.data) render(result.data)
+  setReconcileBanner(banner)
+}
 
 function showToast(msg, ok = true) {
   const el = $('ed-toast')
@@ -411,6 +440,7 @@ Parallel work: ${highlightRefs(d.parallel, descs)}</div>
     (!blockerCards && !decisionCards && !resolvedCards
       ? '<section class="ed-card"><p class="ed-muted">All blockers and decisions for this project are resolved.</p></section>'
       : '') +
+    resolvedSinceHtml(data.resolvedSinceLastBriefing, esc) +
     roadmapCard
 }
 
@@ -423,7 +453,7 @@ async function load() {
         if (!parsed || typeof parsed !== 'object' || typeof parsed.project !== 'string' || !Array.isArray(parsed.blockers)) {
           throw new Error('Unexpected .mentat document structure')
         }
-        render(parsed)
+        void renderReconciled(parsed)
         return true
       } catch (err) {
         showToast(`Invalid blocker file: ${err?.message || err}`, false)
@@ -463,7 +493,11 @@ document.addEventListener('click', async (ev) => {
       resolvedThisSession.clear()
       sessionBlockerOrder = []
       const res = await api.plugin.request('supervisor.openBlockerEditor', { project: docPayload.project, open: false })
-      if (res?.data) render(res.data)
+      if (res?.data) {
+        reconcileSeq += 1
+        render(res.data)
+        setReconcileBanner(null)
+      }
       showToast('Refreshed from live supervisor state', true)
     } catch (err) {
       showToast(`Refresh failed: ${err?.message || err}`, false)
