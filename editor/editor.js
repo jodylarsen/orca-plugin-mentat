@@ -1,3 +1,5 @@
+import { reconcileBanner, resolvedSinceHtml } from './reconcile-view.js'
+
 const api = globalThis.orca
 const $ = (id) => document.getElementById(id)
 
@@ -14,6 +16,33 @@ let docPayload = null
 const resolvedThisSession = new Map() // id -> { detail, title }
 let sessionOrderProject = null
 let sessionBlockerOrder = []
+
+let reconcileSeq = 0
+
+function setReconcileBanner(banner) {
+  const el = $('ed-reconcile')
+  el.hidden = !banner
+  el.textContent = banner ? banner.text : ''
+  el.classList.toggle('pending', banner?.kind === 'pending')
+}
+
+/** Show the document, then replace it with the ledger-reconciled briefing (or flag why not). */
+async function renderReconciled(parsed) {
+  const seq = ++reconcileSeq
+  render(parsed)
+  setReconcileBanner({ kind: 'pending', text: 'Reconciling with the ledger… showing the last saved briefing.' })
+  let result = null
+  let error = null
+  try {
+    result = await api.plugin.request('supervisor.reconcileBriefing', { project: parsed.project, payload: parsed })
+  } catch (err) {
+    error = err
+  }
+  if (seq !== reconcileSeq) return
+  const banner = reconcileBanner(result, error)
+  if (!banner && result?.data) render(result.data)
+  setReconcileBanner(banner)
+}
 
 function showToast(msg, ok = true) {
   const el = $('ed-toast')
@@ -153,7 +182,9 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
   const isSubmitted = Boolean(resolvedInfo)
   const disabledAttr = isSubmitted ? 'disabled' : ''
   const chosenVal = resolvedInfo?.selected
-  const firstLine = String(b.blockDetail || '').split(/\r?\n/)[0]
+  // Entries the worker adds on reconcile, before the next full briefing, are raw: `detail` and plain-string options.
+  const note = b.blockDetail || b.detail || ''
+  const firstLine = String(note).split(/\r?\n/)[0]
   const isAgent = b.kind === 'agent' && b.agent
   const heading = b.title || b.question || (isAgent ? b.agent.label : '') || firstLine || b.id
   const kindLabel = b.kind === 'decision' ? 'DECISION' : isAgent && b.agent.state === 'waiting' ? 'WAITING' : 'BLOCKED'
@@ -182,6 +213,7 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
     : ''
 
   const optsHtml = (b.options || [])
+    .map((o) => (typeof o === 'string' ? { label: o } : o))
     .map((o, i) => {
       const pc = o.pros || o.cons
         ? `<div class="ed-proscons">${o.pros ? `<span class="ed-pro">+ ${esc(o.pros)}</span>` : '<span></span>'}${o.cons ? `<span class="ed-con">− ${esc(o.cons)}</span>` : '<span></span>'}</div>`
@@ -196,14 +228,15 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
 
   const sourcesHtml = (b.sources || []).length
     ? `<div class="ed-field"><div class="ed-field-label">Sources${b.verifiedAt ? ` · verified by the supervisor at ${esc(b.verifiedAt)}` : ''}</div><ul class="ed-src-list">${b.sources
+        .map((src) => (typeof src === 'string' ? { ref: src, status: 'unchecked' } : src))
         .map((src) => `<li class="ed-src ${esc(src.status)}"><span class="ed-src-badge">${esc(SOURCE_BADGE[src.status] || src.status)}</span> ${highlightRefs(src.ref, descs)}</li>`)
         .join('')}</ul></div>`
     : ''
 
-  const noteHtml = b.blockDetail
-    ? b.briefStatus === 'missing'
-      ? textBlock('Blocker note (as recorded in the ledger)', b.blockDetail, descs)
-      : `<details><summary class="ed-muted">Blocker note as recorded</summary><div class="ed-ctx">${highlightRefs(b.blockDetail, descs)}</div></details>`
+  const noteHtml = note
+    ? b.briefStatus === 'missing' || !b.briefStatus
+      ? textBlock('Blocker note (as recorded in the ledger)', note, descs)
+      : `<details><summary class="ed-muted">Blocker note as recorded</summary><div class="ed-ctx">${highlightRefs(note, descs)}</div></details>`
     : ''
 
   const messagesHtml = (b.sourceMessages || [])
@@ -406,6 +439,7 @@ function render(data) {
     (!blockerCards && !decisionCards && !resolvedCards
       ? '<section class="ed-card"><p class="ed-muted">All blockers and decisions for this project are resolved.</p></section>'
       : '') +
+    resolvedSinceHtml(data.resolvedSinceLastBriefing, esc) +
     roadmapCard
 }
 
@@ -418,7 +452,7 @@ async function load() {
         if (!parsed || typeof parsed !== 'object' || typeof parsed.project !== 'string' || !Array.isArray(parsed.blockers)) {
           throw new Error('Unexpected .mentat document structure')
         }
-        render(parsed)
+        void renderReconciled(parsed)
         return true
       } catch (err) {
         showToast(`Invalid blocker file: ${err?.message || err}`, false)
@@ -458,7 +492,11 @@ document.addEventListener('click', async (ev) => {
       resolvedThisSession.clear()
       sessionBlockerOrder = []
       const res = await api.plugin.request('supervisor.openBlockerEditor', { project: docPayload.project, open: false })
-      if (res?.data) render(res.data)
+      if (res?.data) {
+        reconcileSeq += 1
+        render(res.data)
+        setReconcileBanner(null)
+      }
       showToast('Refreshed from live supervisor state', true)
     } catch (err) {
       showToast(`Refresh failed: ${err?.message || err}`, false)

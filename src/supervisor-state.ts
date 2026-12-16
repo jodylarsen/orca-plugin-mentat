@@ -1,3 +1,4 @@
+import { computeBlockerState, opScopeMatchesProject } from './blocker-state'
 import { launchArgs, launchNote, readSelection } from './launch'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import * as fs from 'node:fs'
@@ -417,12 +418,7 @@ function seenIds(events: LedgerEvent[], kind: LedgerEvent['kind']): Set<string> 
   return set
 }
 
-export function opScopeMatchesProject(scope: string, project: string): boolean {
-  const s = scope.trim().toLowerCase()
-  if (!s) return false
-  if (s === project) return true
-  return s.replace(/[^a-z0-9-]+/g, '-') === project
-}
+export { opScopeMatchesProject }
 
 export function getBriefingStatuses(
   excludedProjectsRaw?: string,
@@ -456,7 +452,6 @@ export function getBriefingStatuses(
     const { drafts, error } = readDecisionDrafts(paths, project)
     const sent = seenIds(es, 'sent')
     const answered = seenIds(es, 'answer')
-    const blocked = seenIds(es, 'block')
     const reported = seenIds(es, 'reported')
 
     const pendingDrafts = error ? [] : drafts.filter((d) => !sent.has(String(d.id)) && !answered.has(String(d.id)))
@@ -471,18 +466,7 @@ export function getBriefingStatuses(
     }
     unreportedAudits.sort()
 
-    for (const [opId, row] of Object.entries(opIndex)) {
-      if (!Array.isArray(row)) continue
-      const scope = String(row[0] || '')
-      const status = String(row[2] || '')
-      if (/hold|block/i.test(status) && opScopeMatchesProject(scope, project)) {
-        blocked.add(/^\d+$/.test(opId) ? `OP${opId}` : opId)
-      }
-    }
-
-    const activeBlockers = Array.from(blocked)
-      .filter((id) => !answered.has(id))
-      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+    const activeBlockers = computeBlockerState(es, opIndex, project).active
     const cooldownUntil = es
       .filter((e) => e.kind === 'sent')
       .reduce((max, e) => Math.max(max, e.at + 3600_000), 0)
