@@ -1,3 +1,5 @@
+import { briefInstructions } from './blocker-brief'
+
 export const DEFAULT_SUPERVISOR_PROMPT = `Scheduled backlog check #{cycle}.
 
 You are the only supervisor. Review all supervised agents and projects across local and any paired Orca hosts, keeping unblocked work moving to completion.
@@ -27,8 +29,10 @@ You are the only supervisor. Review all supervised agents and projects across lo
    - Monitor local CPU and memory consumption each cycle (e.g., \`free -m\` and \`nproc\` / \`/proc/loadavg\`): while both CPU and memory are under 90%, fan out more parallel dispatches to idle agents with unblocked/dirty/unmerged work; stagger heavy builds and tests only when CPU or memory reaches 90%+.
    - Coordinate with active workers via \`orca orchestration send\` and avoid duplicate dispatches.
 
-5. Report & complete:
-   - Summarize material changes, blockers, and decisions needed.
+5. ${briefInstructions('{decisions_dir}')}
+
+6. Report & complete:
+   - Summarize material changes, blockers, and decisions needed. Every item waiting on the owner must have a brief written under step 5.
    - Before finishing, atomically write \`{cycle}\` followed by a newline to \`{completed_path}\` (e.g., write a temp file and rename it into place).`
 
 export const DEFAULT_SELF_REVIEW_INSTRUCTIONS = `Scheduled supervisor self-review after completed check #{completed}.

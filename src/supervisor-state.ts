@@ -5,6 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
+import { BRIEF_RULES_MARKER, briefInstructions, briefProblems, formatBriefGapNote, type BriefGap } from './blocker-brief'
 import type {
   ClockStatus,
   DecisionDraft,
@@ -373,7 +374,7 @@ function isNonEmptyField(v: unknown): boolean {
   return Boolean(v)
 }
 
-function readDecisionDrafts(paths: SupervisorPaths, project: string): { drafts: DecisionDraft[]; error?: string } {
+export function readDecisionDrafts(paths: SupervisorPaths, project: string): { drafts: DecisionDraft[]; error?: string } {
   const filePath = path.join(paths.plansDir, 'decisions', `${project}.json`)
   if (!fs.existsSync(filePath)) return { drafts: [] }
   try {
@@ -1281,15 +1282,46 @@ export async function runSupervisorPrecheck(
   return { ok: true, active: [] }
 }
 
-export function formatPromptTemplate(template: string, cycle: number, completedPath: string): string {
+export function decisionsDir(paths: SupervisorPaths): string {
+  return path.join(paths.plansDir, 'decisions')
+}
+
+export function formatPromptTemplate(
+  template: string,
+  cycle: number,
+  completedPath: string,
+  decisionsPath = '<decisions directory>'
+): string {
   // Match Python str.format({cycle}, {completed_path}) behavior including {{ -> {
   return template
     .replaceAll('{{', '\x00LBRACE\x00')
     .replaceAll('}}', '\x00RBRACE\x00')
     .replaceAll('{cycle}', String(cycle))
     .replaceAll('{completed_path}', completedPath)
+    .replaceAll('{decisions_dir}', decisionsPath)
     .replaceAll('\x00LBRACE\x00', '{')
     .replaceAll('\x00RBRACE\x00', '}')
+}
+
+/** Owner items (active blockers and unsent decisions) whose brief is missing or incomplete. */
+export function collectBriefGaps(paths: SupervisorPaths, excludedProjectsRaw?: string): BriefGap[] {
+  let statuses: ProjectBriefingStatus[]
+  try {
+    statuses = getBriefingStatuses(excludedProjectsRaw, paths)
+  } catch {
+    return []
+  }
+  const gaps: BriefGap[] = []
+  for (const st of statuses) {
+    const { drafts } = readDecisionDrafts(paths, st.project)
+    const byId = new Map(drafts.map((d) => [String(d.id), d]))
+    const ids = new Set([...st.activeBlockers, ...st.pendingDrafts.map((d) => String(d.id))])
+    for (const id of ids) {
+      const problems = briefProblems(byId.get(id))
+      if (problems.length > 0) gaps.push({ project: st.project, id, problems })
+    }
+  }
+  return gaps
 }
 
 export async function executeSupervisorTick(
@@ -1322,7 +1354,13 @@ export async function executeSupervisorTick(
     const template = fs.existsSync(paths.promptFile)
       ? fs.readFileSync(paths.promptFile, 'utf8').trim()
       : DEFAULT_SUPERVISOR_PROMPT.trim()
-    let body = formatPromptTemplate(template, cycle, paths.completedPath) + '\n\n' + launchNote(paths)
+    let body = formatPromptTemplate(template, cycle, paths.completedPath, decisionsDir(paths)) + '\n\n' + launchNote(paths)
+    if (!template.includes(BRIEF_RULES_MARKER)) {
+      // Custom prompt versions written before the brief rules still get them.
+      body = `${body}\n\n${briefInstructions(decisionsDir(paths))}`
+    }
+    const gapNote = formatBriefGapNote(collectBriefGaps(paths, settings.excludedProjects))
+    if (gapNote) body = `${body}\n\n${gapNote}`
     const pausedState = readPausedState(paths)
     if (pausedState.error) {
       throw new Error(pausedState.error)
