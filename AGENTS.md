@@ -23,6 +23,7 @@ Run these from the repo root after any change:
 - `orca plugin validate .` / `orca plugin inspect .` — Verify manifest schema and permissions.
 
 ## Engineering Conventions & Guardrails
+- **Cross-platform:** The plugin must run on Windows, Linux and macOS. Do not spawn POSIX-only tools (`flock`, `sh`, `free`, `/proc/*`) or shell scripts; implement locking, system metrics and file handling in Node, use per-OS state directories, and handle `.cmd` launchers and rename retries on Windows.
 - **Portability:** Never hardcode usernames, local `/home/...` paths, machine-specific workspace UUIDs, hostnames, or org-specific project names. Resolve home/worktree IDs dynamically via Orca CLI.
 - **Security & UI safety:** Escape all dynamic strings with `esc()` before inserting into `innerHTML`. Never use `window.confirm()` / `alert()` / `prompt()` (disabled in Orca plugin webviews); use in-DOM confirmation instead.
 - **Orca CLI usage:**
