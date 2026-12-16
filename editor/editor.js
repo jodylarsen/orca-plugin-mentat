@@ -172,7 +172,9 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
       : `<span class="ed-pill warn">${kindLabel} · ${b.briefStatus === 'missing' ? 'no brief yet' : 'brief incomplete'}</span>`
 
   const problemsHtml = (b.problems || []).length
-    ? `<div class="ed-warn"><b>${b.briefStatus === 'missing' ? 'No brief has been written for this item.' : 'This brief is incomplete.'}</b> ${esc(b.problems.join('; '))}. Mentat asks the supervisor to fix this at its next check.</div>`
+    ? b.briefStatus === 'missing'
+      ? '<div class="ed-warn"><b>No brief has been written for this item.</b> Mentat asks the supervisor to write one at its next check.</div>'
+      : `<div class="ed-warn"><b>This brief is incomplete:</b> ${esc(b.problems.join('; '))}. Mentat asks the supervisor to fix this at its next check.</div>`
     : ''
 
   const factsHtml = (b.facts || []).length

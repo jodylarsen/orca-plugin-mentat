@@ -191,8 +191,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       // ignore in headless/test hosts
     }
 
-    const notifyKey = snap.briefings
-      .flatMap((b) => b.activeBlockers.map((id) => `${b.project}:${id}`))
+    const notifyKey = [
+      ...snap.briefings.flatMap((b) => b.activeBlockers.map((id) => `${b.project}:${id}`)),
+      ...Object.values(snap.nodes)
+        .filter((n) => n.kind === 'agent' && n.state === 'blocked')
+        .map((n) => `agent:${n.host || 'local'}:${n.terminalHandle || n.id}`)
+    ]
       .sort()
       .join(',')
 
@@ -291,12 +295,23 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     const agentNodes = Object.values(collected.nodes).filter((n) => n.kind === 'agent')
     const working = agentNodes.filter((n) => n.state === 'working').length
-    const waiting = agentNodes.filter((n) => n.state === 'waiting' || n.state === 'blocked').length
+    // Blocked agents are counted under activeBlockers below, so the two counts do not overlap.
+    const waiting = agentNodes.filter((n) => n.state === 'waiting').length
     const idle = agentNodes.filter((n) => n.state === 'done' || n.state === 'idle').length
     const errors = agentNodes.filter((n) => n.state === 'error').length
     const projectsCovered = activeCoverage.filter((c) => c.working > 0).length
     const pendingDecisions = briefings.reduce((acc, b) => acc + b.pendingDrafts.length, 0)
-    const activeBlockers = briefings.reduce((acc, b) => acc + b.activeBlockers.length, 0)
+    // Agents reporting themselves blocked count too, unless a brief already links them to a ledger blocker.
+    const linkedAgentHandles = new Set<string>()
+    for (const b of briefings) {
+      for (const d of readDecisionDrafts(paths, b.project).drafts) {
+        if (d.terminal && b.activeBlockers.includes(String(d.id))) linkedAgentHandles.add(String(d.terminal))
+      }
+    }
+    const unlinkedBlockedAgents = agentNodes.filter(
+      (n) => n.state === 'blocked' && !(n.terminalHandle && linkedAgentHandles.has(n.terminalHandle))
+    ).length
+    const activeBlockers = briefings.reduce((acc, b) => acc + b.activeBlockers.length, 0) + unlinkedBlockedAgents
 
     const nowMs = Date.now()
     const hourAgoMs = nowMs - 3600_000
