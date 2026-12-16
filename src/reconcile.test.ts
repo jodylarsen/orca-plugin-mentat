@@ -246,6 +246,19 @@ describe('reconciling agent-reported blockers and briefs', () => {
     assert.equal(res.data.decisions[0].summary, 'kept')
   })
 
+  it('does not list a brief again as a decision when it is already shown as a blocker', async () => {
+    const paths = makePaths()
+    writeLedger(paths, [])
+    writeDrafts(paths, ['D1', 'TFS-PERF'])
+    const filePath = withAgentItem(paths)
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    data.blockers[0].id = 'TFS-PERF'
+    fs.writeFileSync(filePath, JSON.stringify(data), 'utf8')
+    const res = await reconcileMentatFile('alpha', paths, new Set(['term_a']))
+    assert.deepEqual(res.data.blockers.map((b: any) => b.id), ['TFS-PERF'])
+    assert.deepEqual(res.data.decisions.map((d: any) => d.id), ['D1'])
+  })
+
   it('keeps agent items when the caller does not know agent state', async () => {
     const paths = makePaths()
     writeLedger(paths, [])

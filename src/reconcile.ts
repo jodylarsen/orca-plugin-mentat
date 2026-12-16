@@ -178,7 +178,9 @@ export function reconcilePayload(prev: MentatPayload, sources: ReconcileSources)
   ]
 
   const settled = new Set([...lastEventIndexById(events, 'sent').keys(), ...lastEventIndexById(events, 'answer').keys()])
-  const pendingDrafts = sources.drafts.filter((d) => !settled.has(String(d.id)))
+  const blockerIds = new Set(idList(blockers))
+  // A brief shown as a blocker (an agent-reported item linked to its brief) is not a separate decision.
+  const pendingDrafts = sources.drafts.filter((d) => !settled.has(String(d.id)) && !blockerIds.has(String(d.id)))
   const prevDecisions = Array.isArray(prev.decisions) ? prev.decisions : []
   // Keep the briefing's own entries (they carry the verified brief view); add new drafts as written.
   const prevDecisionById = new Map(prevDecisions.map((d) => [String(d.id), d]))
