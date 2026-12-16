@@ -1,0 +1,466 @@
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import {
+  classifyAnswer,
+  configProblems,
+  overallVerdict,
+  parsePrReviewSettings,
+  parseReviewerOutput,
+  readPrReviewConfig,
+  readTokenFile,
+  reviewerInvocation,
+  scanForSecrets,
+  waitForCi,
+  writePrReviewConfig,
+  type CiStatus,
+  type FetchFn,
+  type ProcessOutcome,
+  type ReviewerInvocation
+} from './pr-review'
+import { EXIT, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
+import { prReviewCliPath } from './worker'
+
+const tempDirs: string[] = []
+function tempDir(): string {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-test-'))
+  tempDirs.push(d)
+  return d
+}
+afterEach(() => {
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+const ok = (stdout: string): ProcessOutcome => ({ code: 0, stdout, stderr: '', timedOut: false })
+const claudeOut = (result: unknown, extra: Record<string, unknown> = {}) => ok(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result, ...extra }))
+const codexOut = (...items: unknown[]) =>
+  ok([{ type: 'thread.started' }, ...items.map((item) => ({ type: 'item.completed', item })), { type: 'turn.completed' }].map((x) => JSON.stringify(x)).join('\n'))
+const googleOut = (response: unknown, extra: Record<string, unknown> = {}) => ok(JSON.stringify({ response, ...extra }))
+
+// Secret-shaped fixtures are assembled at runtime so this file never holds a literal match.
+const FAKE = {
+  github: 'gh' + 'p_' + 'A'.repeat(36),
+  aws: 'AK' + 'IA' + 'B'.repeat(16),
+  key: '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----',
+  sk: 's' + 'k-ant-' + 'c'.repeat(40),
+  slack: 'xo' + 'xb-' + '1234567890-abc',
+  google: 'AI' + 'za' + 'D'.repeat(35)
+}
+
+describe('pr-review verdicts', () => {
+  it('classifies clean answers, including after leading headings', () => {
+    assert.equal(classifyAnswer('No findings.'), 'clean')
+    assert.equal(classifyAnswer('  no findings — PR #1 head abcd1234'), 'clean')
+    assert.equal(classifyAnswer('**No findings.**'), 'clean')
+    assert.equal(classifyAnswer('# Review of PR #353\n\nNo findings.'), 'clean')
+    assert.equal(classifyAnswer('## Review\n### PR #353 head abcd\nNo findings.'), 'clean')
+    assert.equal(classifyAnswer('**Code review: PR #353**\nNo findings.'), 'clean')
+    assert.equal(classifyAnswer('Review\n======\nNo findings.'), 'clean')
+    assert.equal(classifyAnswer('﻿\n\n> No findings.'), 'clean')
+  })
+
+  it('classifies anything else with text as findings', () => {
+    assert.equal(classifyAnswer('1. HIGH src/a.ts foo(): crash. No findings otherwise.'), 'findings')
+    assert.equal(classifyAnswer('# Review\nI found two issues.\nNo findings.'), 'findings')
+    assert.equal(classifyAnswer('# a\n# b\n# c\n# d\nNo findings.'), 'findings')
+    assert.equal(classifyAnswer('No findingsXYZ'), 'findings')
+  })
+
+  it('classifies an empty or blank answer as error, never clean or findings', () => {
+    assert.equal(classifyAnswer(''), 'error')
+    assert.equal(classifyAnswer('  \n\t\n'), 'error')
+  })
+
+  it('reproduces lucentworks-infra #353: an empty Claude answer is ERROR, not FINDINGS', () => {
+    const results = [
+      parseReviewerOutput('codex', codexOut({ type: 'agent_message', text: 'No findings.' })),
+      parseReviewerOutput('claude', claudeOut('')),
+      parseReviewerOutput('google', googleOut('No findings.'))
+    ]
+    assert.deepEqual(results.map((r) => r.verdict), ['clean', 'error', 'clean'])
+    assert.match(results[1].detail!, /empty answer/)
+    assert.equal(overallVerdict(results), 'error')
+  })
+
+  it('turns failed, timed-out, unstartable or unparseable runs into errors', () => {
+    assert.equal(parseReviewerOutput('claude', { code: 1, stdout: '', stderr: 'x', timedOut: false }).verdict, 'error')
+    assert.equal(parseReviewerOutput('claude', { code: null, stdout: '', stderr: '', timedOut: true }).verdict, 'error')
+    assert.equal(parseReviewerOutput('codex', { code: null, stdout: '', stderr: '', timedOut: false, spawnError: 'ENOENT' }).verdict, 'error')
+    assert.equal(parseReviewerOutput('claude', ok('not json')).verdict, 'error')
+    assert.equal(parseReviewerOutput('claude', ok('{"result": 42}')).verdict, 'error')
+    assert.equal(parseReviewerOutput('claude', claudeOut('No findings.', { is_error: true })).verdict, 'error')
+    assert.equal(parseReviewerOutput('claude', claudeOut('No findings.', { subtype: 'error_max_turns' })).verdict, 'error')
+    assert.equal(parseReviewerOutput('codex', ok('{"type":"thread.started"}\ngarbage')).verdict, 'error')
+    assert.equal(parseReviewerOutput('codex', ok(JSON.stringify({ type: 'turn.failed' }))).verdict, 'error')
+    assert.equal(parseReviewerOutput('codex', codexOut()).verdict, 'error')
+    assert.equal(parseReviewerOutput('google', ok('{}')).verdict, 'error')
+    assert.equal(parseReviewerOutput('google', googleOut('No findings.', { error: { message: 'quota' } })).verdict, 'error')
+  })
+
+  it('rejects a codex run that used a tool even when it says No findings', () => {
+    for (const type of ['command_execution', 'mcp_tool_call', 'file_change', 'web_search']) {
+      const r = parseReviewerOutput('codex', codexOut({ type, command: 'cat x' }, { type: 'agent_message', text: 'No findings.' }))
+      assert.equal(r.verdict, 'error', type)
+      assert.match(r.detail!, /codex used a tool/)
+    }
+  })
+
+  it('uses the final codex agent message as the answer', () => {
+    const r = parseReviewerOutput('codex', codexOut({ type: 'agent_message', text: 'Reviewing the diff now.' }, { type: 'reasoning', text: 'x' }, { type: 'agent_message', text: 'No findings.' }))
+    assert.equal(r.verdict, 'clean')
+  })
+
+  it('rejects a google run that used a tool other than read_file', () => {
+    const okRun = googleOut('No findings.', { stats: { tools: { byName: { read_file: { count: 3 } } } } })
+    assert.equal(parseReviewerOutput('google', okRun).verdict, 'clean')
+    const bad = googleOut('No findings.', { stats: { tools: { byName: { read_file: { count: 1 }, run_shell_command: { count: 1 } } } } })
+    assert.match(parseReviewerOutput('google', bad).detail!, /google used a tool \(run_shell_command\)/)
+  })
+
+  it('aggregates: findings beat errors, errors beat clean, no reviewers is error', () => {
+    const c = { name: 'a', verdict: 'clean' as const, text: 'No findings.' }
+    const f = { name: 'b', verdict: 'findings' as const, text: 'bug' }
+    const e = { name: 'c', verdict: 'error' as const, text: '' }
+    assert.equal(overallVerdict([c, c]), 'clean')
+    assert.equal(overallVerdict([c, e]), 'error')
+    assert.equal(overallVerdict([e, f, c]), 'findings')
+    assert.equal(overallVerdict([]), 'error')
+  })
+})
+
+describe('pr-review settings', () => {
+  it('defaults to empty and reports what is missing', () => {
+    const { config, errors } = parsePrReviewSettings({})
+    assert.deepEqual(errors, [])
+    assert.equal(config.forgeApiUrl, '')
+    assert.equal(config.tokenFile, '')
+    assert.deepEqual(config.reviewers, [])
+    assert.deepEqual([config.slots, config.ciWaitMinutes, config.noCiGraceMinutes, config.ciPollSeconds], [3, 45, 5, 30])
+    assert.equal(configProblems(config).length, 3)
+  })
+
+  it('accepts a complete configuration and normalizes the URL', () => {
+    const { config, errors } = parsePrReviewSettings({
+      prReviewForgeApiUrl: 'https://forge.example/api/v1',
+      prReviewTokenFile: '~/.config/forge/token',
+      prReviewCodexCommand: 'codex',
+      prReviewCodexModel: 'some-model-1.0',
+      prReviewClaudeCommand: '/usr/local/bin/claude',
+      prReviewSlots: 2,
+      prReviewCiWaitMinutes: 10
+    })
+    assert.deepEqual(errors, [])
+    assert.equal(config.forgeApiUrl, 'https://forge.example/api/v1/')
+    assert.deepEqual(config.reviewers.map((r) => [r.name, r.command, r.model]), [
+      ['codex', 'codex', 'some-model-1.0'],
+      ['claude', '/usr/local/bin/claude', '']
+    ])
+    assert.deepEqual([config.slots, config.ciWaitMinutes], [2, 10])
+    assert.deepEqual(configProblems(config), [])
+  })
+
+  it('rejects insecure or credential-bearing forge URLs', () => {
+    for (const url of ['http://forge.example/api/v1', 'ftp://forge.example', 'https://u:p@forge.example/api', 'https://f.example/api?x=1', 'not a url']) {
+      const { config, errors } = parsePrReviewSettings({ prReviewForgeApiUrl: url })
+      assert.equal(config.forgeApiUrl, '', url)
+      assert.equal(errors.length, 1, url)
+    }
+    assert.equal(parsePrReviewSettings({ prReviewForgeApiUrl: 'http://localhost:3000/api/v1' }).config.forgeApiUrl, 'http://localhost:3000/api/v1/')
+  })
+
+  it('disables reviewers with unsafe commands or models', () => {
+    for (const cmd of ['codex --yolo', 'bin/codex', '/opt/../codex', 'codex;rm', '$(x)']) {
+      const { config, errors } = parsePrReviewSettings({ prReviewCodexCommand: cmd })
+      assert.deepEqual(config.reviewers, [], cmd)
+      assert.equal(errors.length, 1, cmd)
+    }
+    const bad = parsePrReviewSettings({ prReviewClaudeCommand: 'claude', prReviewClaudeModel: 'x y' })
+    assert.deepEqual(bad.config.reviewers, [])
+    assert.match(bad.errors[0], /prReviewClaudeModel/)
+  })
+
+  it('rejects relative token paths and clamps or defaults bad integers', () => {
+    assert.equal(parsePrReviewSettings({ prReviewTokenFile: 'token.txt' }).config.tokenFile, '')
+    const r = parsePrReviewSettings({ prReviewSlots: 99, prReviewCiWaitMinutes: 2.5, prReviewMaxDiffKb: '300' })
+    assert.equal(r.config.slots, 8)
+    assert.equal(r.config.ciWaitMinutes, 45)
+    assert.equal(r.config.maxDiffKb, 300)
+    assert.equal(r.errors.length, 3)
+  })
+
+  it('writes a secret-free 0600 config and an executable shim that round-trip', () => {
+    const dir = tempDir()
+    const tokenFile = path.join(dir, 'token')
+    fs.writeFileSync(tokenFile, 'super-secret-token-value\n', { mode: 0o600 })
+    const res = writePrReviewConfig(dir, {
+      prReviewForgeApiUrl: 'https://forge.example/api/v1',
+      prReviewTokenFile: tokenFile,
+      prReviewClaudeCommand: 'claude',
+      supervisorTerminal: 'term_x',
+      prReviewCodexCommand: { evil: true }
+    }, "/plugins/it's here/src/pr-review-cli.ts")
+    const text = fs.readFileSync(res.configPath, 'utf8')
+    assert.equal(fs.statSync(res.configPath).mode & 0o777, 0o600)
+    assert.ok(!text.includes('super-secret-token-value'))
+    assert.ok(!text.includes('supervisorTerminal'))
+    assert.ok(!text.includes('evil'))
+    const shim = fs.readFileSync(res.shimPath!, 'utf8')
+    assert.equal(fs.statSync(res.shimPath!).mode & 0o777, 0o700)
+    assert.match(shim, /^#!\/bin\/sh\n/)
+    assert.ok(shim.includes(`'/plugins/it'\\''s here/src/pr-review-cli.ts' --config '${res.configPath}' "$@"`))
+    const back = readPrReviewConfig(res.configPath)
+    assert.deepEqual(back.errors, [])
+    assert.equal(back.config.tokenFile, tokenFile)
+    assert.deepEqual(back.config.reviewers.map((r) => r.name), ['claude'])
+    assert.equal(writePrReviewConfig(tempDir(), {}, null).shimPath, null)
+  })
+
+  it('locates the CLI next to the worker', () => {
+    const cli = prReviewCliPath()
+    assert.ok(cli && cli.endsWith(path.join('src', 'pr-review-cli.ts')) && fs.existsSync(cli))
+  })
+
+  it('reads the token without ever echoing its content in errors', () => {
+    const dir = tempDir()
+    const f = path.join(dir, 't')
+    assert.throws(() => readTokenFile(f), /does not exist/)
+    fs.writeFileSync(f, 'two words here')
+    assert.throws(() => readTokenFile(f), (e: Error) => !e.message.includes('words'))
+    fs.writeFileSync(f, '  abcdef0123456789\n')
+    assert.equal(readTokenFile(f), 'abcdef0123456789')
+  })
+
+  it('builds read-only, tool-free reviewer invocations with optional models', () => {
+    const codex = reviewerInvocation({ name: 'codex', command: 'codex', model: '' }, 'P', 15)
+    assert.ok(codex.args.includes('read-only') && codex.args.includes('features.shell_tool=false'))
+    assert.ok(!codex.args.includes('--model'))
+    assert.equal(codex.stdin, 'P')
+    const claude = reviewerInvocation({ name: 'claude', command: 'claude', model: 'm1' }, 'P', 15)
+    assert.deepEqual(claude.args.slice(claude.args.indexOf('--tools'), claude.args.indexOf('--tools') + 2), ['--tools', ''])
+    assert.deepEqual(claude.args.slice(1, 3), ['--model', 'm1'])
+    const google = reviewerInvocation({ name: 'google', command: '~/bin/agy', model: '' }, 'P', 15)
+    assert.equal(google.command, path.join(os.homedir(), 'bin/agy'))
+    assert.deepEqual(google.files, [{ name: 'review.txt', content: 'P' }])
+    assert.equal(google.stdin, '')
+  })
+})
+
+describe('pr-review secret scan', () => {
+  const clean = 'diff --git a/x b/x\n+const a = 1\n'
+
+  it('passes an ordinary diff', () => {
+    assert.deepEqual(scanForSecrets(clean, 1000, ['forge-token-123']), [])
+  })
+
+  it('flags each secret shape by rule name without echoing the match', () => {
+    for (const [name, secret] of Object.entries(FAKE)) {
+      const problems = scanForSecrets(`${clean}+x = "${secret}"\n`, 10_000)
+      assert.equal(problems.length, 1, name)
+      assert.ok(!problems[0].includes(secret), name)
+    }
+  })
+
+  it('flags the forge token itself, an empty diff and an oversized diff', () => {
+    assert.deepEqual(scanForSecrets(`${clean}+t = forge-token-123\n`, 1000, ['forge-token-123']), ['it contains the forge token'])
+    assert.deepEqual(scanForSecrets('  \n', 1000), ['the diff is empty'])
+    assert.match(scanForSecrets('x'.repeat(2001), 2000)[0], /over the 2000-byte cap/)
+  })
+})
+
+describe('pr-review CI state machine', () => {
+  function clock() {
+    let t = 0
+    return { now: () => t, sleep: async (ms: number) => { t += ms } }
+  }
+  const opts = (c: ReturnType<typeof clock>) => ({ waitMs: 600_000, graceMs: 120_000, pollMs: 30_000, ...c })
+  const seq = (...states: (CiStatus | Error)[]) => {
+    let i = 0
+    return async () => {
+      const s = states[Math.min(i++, states.length - 1)]
+      if (s instanceof Error) throw s
+      return s
+    }
+  }
+
+  it('waits through pending to success or failure', async () => {
+    assert.equal(await waitForCi(seq({ state: 'pending', count: 2 }, { state: 'pending', count: 2 }, { state: 'success', count: 2 }), opts(clock())), 'success')
+    assert.equal(await waitForCi(seq({ state: 'pending', count: 1 }, { state: 'failure', count: 1 }), opts(clock())), 'failure')
+    assert.equal(await waitForCi(seq({ state: 'error', count: 1 }), opts(clock())), 'error')
+    assert.equal(await waitForCi(seq({ state: 'warning', count: 1 }), opts(clock())), 'warning')
+  })
+
+  it('reports none after the grace period and timeout after the wait', async () => {
+    const c1 = clock()
+    assert.equal(await waitForCi(seq({ state: '', count: 0 }), opts(c1)), 'none')
+    assert.equal(c1.now(), 120_000)
+    const c2 = clock()
+    assert.equal(await waitForCi(seq({ state: 'pending', count: 0 }, { state: 'pending', count: 3 }), opts(c2)), 'timeout')
+    assert.equal(c2.now(), 600_000)
+  })
+
+  it('treats an unknown settled state as error', async () => {
+    assert.equal(await waitForCi(seq({ state: 'mystery', count: 1 }), opts(clock())), 'error')
+  })
+
+  it('retries transient fetch errors but gives up after three in a row', async () => {
+    assert.equal(await waitForCi(seq(new Error('x'), new Error('y'), { state: 'success', count: 1 }), opts(clock())), 'success')
+    await assert.rejects(waitForCi(seq(new Error('a'), new Error('b'), new Error('c')), opts(clock())), /c/)
+  })
+})
+
+describe('pr-review run', () => {
+  const TOKEN = 'forge-token-abcdef123456'
+  const HEAD = 'a'.repeat(40)
+  const BASE = 'b'.repeat(40)
+  const DIFF = 'diff --git a/x.ts b/x.ts\n+export const x = 1\n'
+
+  interface World {
+    ciStates: string[]
+    heads?: string[]
+    diff?: string
+    calls: string[]
+    authHeaders: string[]
+  }
+
+  function mockFetch(w: World): FetchFn {
+    let ciCall = 0
+    let pullCall = 0
+    return async (url, init) => {
+      const u = new URL(url)
+      w.calls.push(u.pathname + u.search)
+      w.authHeaders.push(init.headers.Authorization)
+      const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) })
+      const p = u.pathname.replace('/api/v1/', '')
+      if (p === 'repos/o/r/pulls/7') {
+        const heads = w.heads ?? [HEAD]
+        const head = heads[Math.min(pullCall++, heads.length - 1)]
+        return json({ state: 'open', title: 'T', body: 'B', base: { sha: BASE, ref: 'main' }, head: { sha: head } })
+      }
+      if (p === 'repos/o/r/pulls/7.diff') return { ok: true, status: 200, json: async () => ({}), text: async () => w.diff ?? DIFF }
+      if (p === `repos/o/r/commits/${HEAD}/status`) {
+        const state = w.ciStates[Math.min(ciCall++, w.ciStates.length - 1)]
+        return json({ state, statuses: [{ context: 'ci/test', status: state, target_url: 'https://forge.example/run/1' }] })
+      }
+      if (p === 'repos/o/r/actions/runs') return json({ workflow_runs: [{ id: 11, head_sha: HEAD }, { id: 12, head_sha: 'c'.repeat(40) }] })
+      if (p === 'repos/o/r/actions/runs/11/jobs') return json({ jobs: [{ id: 21, name: 'test', conclusion: 'failure' }, { id: 22, name: 'lint', conclusion: 'success' }] })
+      if (p === 'repos/o/r/actions/jobs/21/logs') return { ok: true, status: 200, json: async () => ({}), text: async () => 'line1\nFAILED: test_x\n' }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '' }
+    }
+  }
+
+  function setup(answers: Record<string, ProcessOutcome>, w: Partial<World> = {}) {
+    const world: World = { ciStates: ['success'], calls: [], authHeaders: [], ...w }
+    const printed: string[] = []
+    const invoked: ReviewerInvocation[] = []
+    let t = 0
+    const stateDir = tempDir()
+    const { config } = parsePrReviewSettings({
+      prReviewForgeApiUrl: 'https://forge.example/api/v1',
+      prReviewTokenFile: '/unused',
+      prReviewCodexCommand: 'codex',
+      prReviewClaudeCommand: 'claude',
+      prReviewGoogleCommand: 'agy'
+    })
+    const deps: RunDeps = {
+      config,
+      readToken: () => TOKEN,
+      fetch: mockFetch(world),
+      now: () => t,
+      sleep: async (ms) => { t += ms },
+      print: (l) => printed.push(l),
+      stateDir,
+      acquireSlot: async () => () => {},
+      runReviewer: async (inv) => {
+        invoked.push(inv)
+        return answers[inv.command] ?? { code: 1, stdout: '', stderr: '', timedOut: false }
+      }
+    }
+    return { deps, world, printed, invoked, stateDir }
+  }
+
+  const args = { repo: 'o/r', number: 7, ciOnly: false }
+  const allClean = { codex: codexOut({ type: 'agent_message', text: 'No findings.' }), claude: claudeOut('# Review\nNo findings.'), agy: googleOut('No findings.') }
+
+  it('exits 0 and writes every answer when all reviewers are clean', async () => {
+    const s = setup(allClean, { ciStates: ['pending', 'success'] })
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.clean)
+    assert.equal(s.invoked.length, 3)
+    assert.ok(s.invoked[0].stdin.includes(DIFF) && s.invoked[0].stdin.includes('No findings.'))
+    for (const n of ['codex', 'claude', 'google']) {
+      const f = path.join(r.outDir!, `${n}.md`)
+      assert.equal(fs.statSync(f).mode & 0o777, 0o600)
+    }
+    assert.ok(r.outDir!.startsWith(path.join(s.stateDir, 'pr-review', 'o__r-7-')))
+    assert.match(s.printed.at(-1)!, /^\nVERDICT CLEAN o\/r#7/)
+    assert.ok(s.world.authHeaders.every((h) => h === `token ${TOKEN}`))
+    assert.ok(!s.printed.join('\n').includes(TOKEN))
+  })
+
+  it('exits 3 on the #353 pattern instead of reporting findings', async () => {
+    const s = setup({ ...allClean, claude: claudeOut('') })
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.reviewerError)
+    assert.match(s.printed.join('\n'), /claude: ERROR: claude returned an empty answer/)
+    assert.match(fs.readFileSync(path.join(r.outDir!, 'claude.md'), 'utf8'), /review error/)
+  })
+
+  it('exits 1 on findings', async () => {
+    const s = setup({ ...allClean, agy: googleOut('HIGH src/x.ts: bug') })
+    assert.equal((await runPrReview(args, s.deps)).exitCode, EXIT.findings)
+  })
+
+  it('exits 2 with failing job log tails and runs no reviewer when CI fails', async () => {
+    const s = setup(allClean, { ciStates: ['pending', 'failure'] })
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.ci)
+    assert.equal(s.invoked.length, 0)
+    const out = s.printed.join('\n')
+    assert.match(out, /CI: failure/)
+    assert.match(out, /status ci\/test: failure/)
+    assert.match(out, /===== job test \(failure\)\nline1\nFAILED: test_x/)
+    assert.ok(!out.includes('job lint'))
+  })
+
+  it('stops after CI with --ci-only', async () => {
+    const s = setup(allClean)
+    assert.equal((await runPrReview({ ...args, ciOnly: true }, s.deps)).exitCode, EXIT.clean)
+    assert.equal(s.invoked.length, 0)
+  })
+
+  it('refuses to send a diff holding a secret or the token, or one over the cap', async () => {
+    for (const diff of [`${DIFF}+k = "${FAKE.github}"\n`, `${DIFF}+t = ${TOKEN}\n`, DIFF + '+'.repeat(400 * 1024)]) {
+      const s = setup(allClean, { diff })
+      const r = await runPrReview(args, s.deps)
+      assert.equal(r.exitCode, EXIT.cannotRun)
+      assert.equal(s.invoked.length, 0)
+      assert.match(s.printed.at(-1)!, /not sending this PR to reviewers/)
+      assert.ok(!s.printed.join('\n').includes(TOKEN))
+    }
+  })
+
+  it('refuses when the head moves during the CI wait', async () => {
+    const s = setup(allClean, { heads: [HEAD, 'd'.repeat(40)] })
+    assert.equal((await runPrReview(args, s.deps)).exitCode, EXIT.cannotRun)
+    assert.match(s.printed.at(-1)!, /head moved/)
+  })
+
+  it('refuses to run until it is configured', async () => {
+    const s = setup(allClean)
+    const r = await runPrReview(args, { ...s.deps, config: parsePrReviewSettings({}).config })
+    assert.equal(r.exitCode, EXIT.cannotRun)
+    assert.match(s.printed[0], /not configured/)
+    assert.equal(s.world.calls.length, 0)
+  })
+
+  it('parses command-line arguments strictly', () => {
+    assert.deepEqual(parseRunArgs(['o/r', '7', '--ci-only', '--context', 'c.md']), { repo: 'o/r', number: 7, ciOnly: true, contextFile: 'c.md' })
+    assert.throws(() => parseRunArgs(['o/r']))
+    assert.throws(() => parseRunArgs(['o/r', '0']))
+    assert.throws(() => parseRunArgs(['../r', '1']))
+    assert.throws(() => parseRunArgs(['o/r', '1', '--context']))
+    assert.throws(() => parseRunArgs(['o/r', '1', '--bogus']))
+  })
+})

@@ -1,9 +1,11 @@
 import fs from 'node:fs'
 import pathMod from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { models, readSelection, saveSelection, tools } from './launch'
 import type { ChildProcess } from 'node:child_process'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { collectOrcaMindMap } from './orca-collector'
+import { writePrReviewConfig } from './pr-review'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
 import {
   acquireClockLock,
@@ -54,6 +56,16 @@ export interface WorkerDeps {
   acquireLock?: (paths: SupervisorPaths) => Promise<ChildProcess>
   releaseLock?: (holder: ChildProcess | null) => void
   disableTimers?: boolean
+}
+
+/** Absolute path of the PR review CLI next to this file, or null when Orca loads the worker from a non-file URL. */
+export function prReviewCliPath(): string | null {
+  try {
+    const url = new URL('./pr-review-cli.ts', import.meta.url)
+    return url.protocol === 'file:' ? fileURLToPath(url) : null
+  } catch {
+    return null
+  }
 }
 
 let activeCleanup: (() => void) | null = null
@@ -161,8 +173,19 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           typeof raw.excludedProjects === 'string' ? raw.excludedProjects : DEFAULT_SETTINGS.excludedProjects,
         supervisorProject: nextSupervisorProject
       }
+      syncPrReviewConfig(raw)
     } catch {
       // keep defaults
+    }
+  }
+
+  const syncPrReviewConfig = (raw: Record<string, unknown>) => {
+    try {
+      const res = writePrReviewConfig(paths.stateDir, raw, prReviewCliPath())
+      for (const e of res.errors) orca.log(`PR review setting: ${e}`)
+      if (!res.shimPath) orca.log('PR review: worker location unknown; run src/pr-review-cli.ts from the plugin folder with --config')
+    } catch (err: any) {
+      orca.log(`PR review config write failed: ${err?.message || err}`)
     }
   }
 
