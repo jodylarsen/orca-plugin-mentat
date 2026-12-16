@@ -336,3 +336,15 @@ describe('blockedAgentRefs', () => {
     assert.equal(refs[0].message, 'Blocked on the owner’s calibration.')
   })
 })
+
+describe('separateDecisionCount', () => {
+  it('does not count a brief written for an active blocker as a separate decision', async () => {
+    const { separateDecisionCount } = await import('./blocker-brief')
+    const briefings = [
+      { activeBlockers: ['TFS-PERF'], pendingDrafts: [{ id: 'TFS-PERF' }, { id: 'TFS-Q9' }] },
+      { activeBlockers: [], pendingDrafts: [{ id: 'A-1' }] },
+      { activeBlockers: ['B-1'], pendingDrafts: [] }
+    ]
+    assert.equal(separateDecisionCount(briefings), 2)
+  })
+})

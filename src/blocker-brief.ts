@@ -320,3 +320,13 @@ export function formatBriefGapNote(gaps: BriefGap[], max = 20): string {
   const more = gaps.length > max ? `\n- and ${gaps.length - max} more` : ''
   return `Owner briefs missing or incomplete. Write or fix these this cycle, following "${BRIEF_RULES_MARKER}":\n${lines.join('\n')}${more}`
 }
+
+/** Pending decisions that are not the brief of an active blocker with the same id. */
+export function separateDecisionCount(
+  briefings: Array<{ activeBlockers: string[]; pendingDrafts: Array<{ id?: unknown }> }>
+): number {
+  return briefings.reduce(
+    (acc, b) => acc + b.pendingDrafts.filter((d) => !b.activeBlockers.includes(String(d.id))).length,
+    0
+  )
+}

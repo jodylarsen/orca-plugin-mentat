@@ -6,7 +6,14 @@ import type { ChildProcess } from 'node:child_process'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { computeBlockerState } from './blocker-state'
 import { collectOrcaMindMap } from './orca-collector'
-import { buildBlockerView, draftForAgent, referencedMessageIds, verifySources, type AgentRef } from './blocker-brief'
+import {
+  buildBlockerView,
+  draftForAgent,
+  referencedMessageIds,
+  separateDecisionCount,
+  verifySources,
+  type AgentRef
+} from './blocker-brief'
 import { gitCommitExists, loadAgentMessages, loadSourceMessages, sourceFileExists } from './brief-sources'
 import { containingWorkspace, ensureGitExcluded, findProject, mentatLocation, type MentatLocation } from './mentat-location'
 import { writePrReviewConfig } from './pr-review'
@@ -326,7 +333,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const idle = agentNodes.filter((n) => n.state === 'done' || n.state === 'idle').length
     const errors = agentNodes.filter((n) => n.state === 'error').length
     const projectsCovered = activeCoverage.filter((c) => c.working > 0).length
-    const pendingDecisions = briefings.reduce((acc, b) => acc + b.pendingDrafts.length, 0)
+    // A draft with an active blocker's id is that blocker's brief, already counted as a blocker.
+    const pendingDecisions = separateDecisionCount(briefings)
     // Agents reporting themselves blocked count too, unless a brief already links them to a ledger blocker.
     const linkedAgentHandles = new Set<string>()
     for (const b of briefings) {
