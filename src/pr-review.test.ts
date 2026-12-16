@@ -20,8 +20,10 @@ import {
   type ProcessOutcome,
   type ReviewerInvocation
 } from './pr-review'
-import { EXIT, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
+import { EXIT, buildPrompt, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
 import { prReviewCliPath } from './worker'
+
+const PSEUDO_TOOL_FIXTURE = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'claude-pseudo-tool-calls.md'), 'utf8')
 
 const tempDirs: string[] = []
 function tempDir(): string {
@@ -73,7 +75,7 @@ describe('pr-review verdicts', () => {
     assert.equal(classifyAnswer('  \n\t\n'), 'error')
   })
 
-  it('reproduces lucentworks-infra #353: an empty Claude answer is ERROR, not FINDINGS', () => {
+  it('reproduces #353 (prototype): an empty Claude answer is ERROR, not FINDINGS', () => {
     const results = [
       parseReviewerOutput('codex', codexOut({ type: 'agent_message', text: 'No findings.' })),
       parseReviewerOutput('claude', claudeOut('')),
@@ -82,6 +84,33 @@ describe('pr-review verdicts', () => {
     assert.deepEqual(results.map((r) => r.verdict), ['clean', 'error', 'clean'])
     assert.match(results[1].detail!, /empty answer/)
     assert.equal(overallVerdict(results), 'error')
+  })
+
+  it('reproduces #353 (live run): a Claude answer of only pseudo tool calls is ERROR, not FINDINGS', () => {
+    assert.equal(classifyAnswer(PSEUDO_TOOL_FIXTURE), 'error')
+    const r = parseReviewerOutput('claude', claudeOut(PSEUDO_TOOL_FIXTURE))
+    assert.equal(r.verdict, 'error')
+    assert.match(r.detail!, /attempted tool use/)
+    assert.equal(r.text, PSEUDO_TOOL_FIXTURE)
+  })
+
+  it('rejects any attempted tool call in an answer, even beside No findings', () => {
+    assert.equal(classifyAnswer('No findings.\n\nBash\n{"command":"ls"}'), 'error')
+    assert.equal(classifyAnswer('Read\n{"file_path": "/repo/main.tf"}\n'), 'error')
+    assert.equal(classifyAnswer('<function_calls>\n<invoke name="Bash">\n</invoke>\n</function_calls>'), 'error')
+    assert.equal(classifyAnswer('read_file\n{"path": "review.txt"}\nNo findings.'), 'error')
+  })
+
+  it('treats an answer that only announces what it will do as no review', () => {
+    assert.equal(classifyAnswer("Let me look at the full omni-vm.tf file first."), 'error')
+    assert.equal(classifyAnswer("I'll start by finding the repository checkout."), 'error')
+    assert.equal(classifyAnswer('I need to see the complete file to review this change.'), 'error')
+  })
+
+  it('does not mistake real findings that mention shells or JSON for tool use', () => {
+    assert.equal(classifyAnswer('HIGH deploy/run.sh main(): the Bash script expands $1 unquoted; quote it.'), 'findings')
+    assert.equal(classifyAnswer('MEDIUM api.ts parse(): input {"command":"x"} is passed to exec; validate it first.'), 'findings')
+    assert.equal(classifyAnswer("Let me be direct: HIGH src/a.ts foo() dereferences null when the list is empty. Repro: foo([]). Fix: guard the empty case."), 'findings')
   })
 
   it('turns failed, timed-out, unstartable or unparseable runs into errors', () => {
@@ -209,6 +238,7 @@ describe('pr-review settings', () => {
     const shim = fs.readFileSync(res.shimPath!, 'utf8')
     assert.equal(fs.statSync(res.shimPath!).mode & 0o777, 0o700)
     assert.match(shim, /^#!\/bin\/sh\n/)
+    assert.match(shim, /--use-system-ca /)
     assert.ok(shim.includes(`'/plugins/it'\\''s here/src/pr-review-cli.ts' --config '${res.configPath}' "$@"`))
     const back = readPrReviewConfig(res.configPath)
     assert.deepEqual(back.errors, [])
@@ -405,6 +435,33 @@ describe('pr-review run', () => {
     assert.equal(r.exitCode, EXIT.reviewerError)
     assert.match(s.printed.join('\n'), /claude: ERROR: claude returned an empty answer/)
     assert.match(fs.readFileSync(path.join(r.outDir!, 'claude.md'), 'utf8'), /review error/)
+  })
+
+  it('exits 3, not 1, when Claude answers only with pseudo tool calls (#353 live run)', async () => {
+    const s = setup({ ...allClean, claude: claudeOut(PSEUDO_TOOL_FIXTURE) })
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.reviewerError)
+    assert.match(s.printed.join('\n'), /claude: ERROR: claude attempted tool use/)
+  })
+
+  it('names the underlying network error, such as an untrusted CA', async () => {
+    const s = setup(allClean)
+    const err = new TypeError('fetch failed', { cause: Object.assign(new Error('self-signed certificate in certificate chain'), { code: 'SELF_SIGNED_CERT_IN_CHAIN' }) })
+    const r = await runPrReview(args, { ...s.deps, fetch: async () => { throw err } })
+    assert.equal(r.exitCode, EXIT.cannotRun)
+    assert.match(s.printed.at(-1)!, /fetch failed \(SELF_SIGNED_CERT_IN_CHAIN: self-signed certificate in certificate chain\)/)
+    assert.ok(!s.printed.join('\n').includes(TOKEN))
+  })
+
+  it('tells reviewers the diff is all they get, before and after the diff', () => {
+    const p = buildPrompt({ repo: 'o/r', number: 7, title: 'T', base: BASE, head: HEAD, ciNote: '', context: '', diff: DIFF })
+    const [before, after] = p.split(DIFF)
+    for (const part of [before, after]) {
+      assert.match(part, /no tools/i)
+      assert.match(part, /only the diff/i)
+    }
+    assert.match(before, /no repository/i)
+    assert.match(after, /No findings\./)
   })
 
   it('exits 1 on findings', async () => {

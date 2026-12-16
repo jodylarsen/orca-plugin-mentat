@@ -1,12 +1,13 @@
 /**
  * Shell entry point for the self-serve PR review. Mentat writes a shim at
  * ~/.local/state/orca-supervisor/bin/mentat-pr-review that runs this file with
- * Node (22.18+ / 23.6+, which strips types natively) and passes --config.
+ * Node (22.18+ / 23.6+, which strips types natively) with --use-system-ca, so
+ * forges behind an internal CA in the OS trust store work, and passes --config.
  */
 import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
-import { EXIT, USAGE, parseRunArgs, runPrReview } from './pr-review-run.ts'
+import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
 
 async function main(argv: string[]): Promise<number> {
   if (argv.includes('--help') || argv.includes('-h')) {
@@ -45,7 +46,7 @@ async function main(argv: string[]): Promise<number> {
 main(process.argv.slice(2)).then(
   (code) => process.exit(code),
   (err) => {
-    process.stderr.write(`cannot review: ${err?.message || err}\n`)
+    process.stderr.write(`cannot review: ${describeError(err)}\n`)
     process.exit(EXIT.cannotRun)
   }
 )
