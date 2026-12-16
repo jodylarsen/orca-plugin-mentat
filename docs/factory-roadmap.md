@@ -25,14 +25,14 @@ Done:
   each tick lists briefs that are missing or incomplete. The blocker editor
   shows briefs verbatim, checks cited messages, commits, files and tickets,
   and no longer generates templated text, options or confidence figures.
-- **Forge references as sources** (OpenProject #533): `owner/repo#N` and
+- **Forge references as sources** (OpenProject #533, Developed): `owner/repo#N` and
   `owner/repo!N` count as ticket references instead of missing files.
 - **Editor opens into view:** project clicks call `workspace.open` after
   `editor.open`, so the blocker pane is shown.
 
 Partly done:
 
-- **2.1 Waiting-on-owner items:** the decisions file is now the documented,
+- **2.1 Waiting-on-owner items** (remainder tracked in OpenProject #536): the decisions file is now the documented,
   supervisor-writable route, and the tick names items without a brief. Still
   open: a CLI or file entry point for recording `block` and `answer` events
   under the ledger lock, the setup warning when the projects file is missing,
@@ -42,7 +42,8 @@ Partly done:
 - **2.2 Close action:** an option can now carry `"action": "close"`, set only
   by the brief. Nothing in the editor infers it.
 
-Not started: 2.3, 2.4 and sections 5.1 to 5.9 except as noted above.
+Not started: 2.3 (OpenProject #535), 2.4 (OpenProject #534) and sections 5.1
+to 5.9 except as noted above.
 
 ## 1. Scope and constraints
 
