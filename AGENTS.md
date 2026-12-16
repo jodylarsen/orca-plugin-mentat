@@ -10,8 +10,11 @@ Mentat is an Orca plugin (`id: "mentat"`, `execution: "trusted-worker"`) providi
 - `src/orca-collector.ts` — Collects projects, agents, terminals, worktrees, runs, workers, gates, and orchestration inbox across `local` and paired hosts.
 - `src/launch.ts` — Reads/validates/persists agent tool, model, and reasoning effort overrides (`mentat-launch.json`).
 - `src/default-supervisor.ts` — Built-in default supervisor and self-review prompts.
+- `src/pr-review.ts` — Self-serve PR review core: `prReview*` settings validation, config/shim writer, secret scan, verdict classification, reviewer invocations, forge client, CI state machine, flock slots. Imports only `node:` builtins (Node runs it directly).
+- `src/pr-review-run.ts` / `src/pr-review-cli.ts` — One review run with injectable I/O, and the shell entry the `mentat-pr-review` shim executes.
 - `src/protocol.ts` — Shared TypeScript interfaces between worker, panel, and editor.
 - `src/worker.test.ts` — Unit and integration test suite.
+- `src/pr-review.test.ts` — PR review tests (verdicts, settings, secret scan, CI state machine, mocked-fetch runs).
 - `panel/` — HTML/CSS/ES-module UI (`index.html`, `app.js`, `views.js`, `mindmap.js`, `launch.js`, `supervisor.css`).
 - `editor/` — `.mentat` custom editor UI (`index.html`, `editor.js`, `editor.css`).
 
@@ -30,5 +33,6 @@ Run these from the repo root after any change:
   - Use `--to` (never `--status`) for `orca jira status set` and `orca linear status set`.
   - Use `--on <host>` (not `--environment`) when sending orchestration mail to paired remote hosts, and `--from <handle>` when calling `orchestration gate-list`.
 - **Ticket & ledger safety:** Only close external tickets when `action === 'close'` is explicitly selected; never infer ticket closure from free-text substrings. Keep slow CLI/git calls outside `withFlock` and write state/index/`.mentat` files atomically via temp file + rename.
+- **PR review tool:** `pr-review*.ts` must stay erasable TypeScript with `.ts`-suffixed relative imports and no imports of other plugin modules, because Node runs them without Orca's loader. Never print, log or persist the forge token, and keep empty/failed reviewer answers as `error`, never `clean` or `findings`.
 - **Prompts:** Any supervisor prompt must preserve the `{cycle}` and `{completed_path}` placeholders.
 - **Releases:** Bump `"version"` in `orca-plugin.json`, run `orca plugin check .` and `orca plugin test .`, commit, push `main`, and tag `v<version>`.

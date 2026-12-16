@@ -10,6 +10,20 @@ On the Mentat tab, select an agent tool, model and reasoning effort, then choose
 
 Mentat saves these choices in `~/.local/state/orca-supervisor/mentat-launch.json`. It passes the flags directly to new local blocker evaluators and includes them in built-in clock dispatches for the supervisor to apply on the target host. Existing sessions and independent schedulers keep their settings.
 
+## Self-serve PR review (`mentat-pr-review`)
+
+Owner agents can run their own CI check and review loop from any worktree shell:
+
+```sh
+~/.local/state/orca-supervisor/bin/mentat-pr-review OWNER/REPO PR_NUMBER [--context FILE] [--ci-only] [--out DIR]
+```
+
+1. It waits for CI on the PR's live head. If CI fails, errors or times out, it prints the failing statuses and job log tails and exits **2**.
+2. It fetches the base...head diff from the forge, refuses to send it if it is empty, over the size cap, or contains a secret-shaped string or the forge token (exit **4**), then runs each configured reviewer read-only with no tools.
+3. It writes each answer to `~/.local/state/orca-supervisor/pr-review/<owner>__<repo>-<n>-<head12>/<reviewer>.md` and exits **0** only when every reviewer's answer starts with "No findings." (a leading heading line is allowed), **1** on findings, and **3** when a reviewer failed, used a tool, or returned an empty or unparseable answer. An error is never counted as clean or as findings.
+
+Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Gitea API URL, the path to a token file, and the command (and optional model) of each reviewer CLI you want (Codex, Claude Code, and an agy-compatible Google CLI). Empty reviewer commands are disabled. Concurrency slots, CI wait, no-CI grace, poll interval, reviewer timeout and diff cap have defaults. Mentat mirrors these settings into `~/.local/state/orca-supervisor/pr-review.json` (mode 0600, no secrets) and writes the shim each time its settings load. The token is read inside the review process only. The shim needs Node 22.18+ on `PATH`, or set `MENTAT_NODE`.
+
 ## Features
 - **Expandable Vertical Mind-Map**:
   - Hierarchy: `User -> Orca Backlog Supervisor -> Projects -> Coordinators / Agents -> Supervised Workers`
