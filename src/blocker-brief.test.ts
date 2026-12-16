@@ -86,6 +86,26 @@ describe('findMessageIds and classifySource', () => {
     assert.equal(classifySource('reports/queue/a.md'), 'file')
     assert.equal(classifySource('the owner'), 'other')
   })
+
+  it('classifies forge PR and issue references as tickets, not files', () => {
+    assert.equal(classifySource('lucentworks/lucentworks-infra#349'), 'ticket')
+    assert.equal(classifySource('owner/repo!12'), 'ticket')
+    assert.equal(classifySource('my.org/my_repo#7'), 'ticket')
+  })
+
+  it('leaves forge references unchecked rather than not found', async () => {
+    const result = await verifySources(['lucentworks/lucentworks-infra#342'], {
+      messageExists: () => false,
+      commitExists: async () => false,
+      fileExists: () => false,
+      ticketExists: () => false
+    })
+    assert.equal(result.get('lucentworks/lucentworks-infra#342'), 'unchecked')
+  })
+
+  it('tells the supervisor which reference forms are accepted', () => {
+    assert.match(briefInstructions('/x'), /owner\/repo#N/)
+  })
 })
 
 describe('normalizeOptions', () => {
