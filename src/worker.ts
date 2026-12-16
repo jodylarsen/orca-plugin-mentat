@@ -4,6 +4,8 @@ import { models, readSelection, saveSelection, tools } from './launch'
 import type { ChildProcess } from 'node:child_process'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { collectOrcaMindMap } from './orca-collector'
+import { buildBlockerView, referencedMessageIds, verifySources } from './blocker-brief'
+import { gitCommitExists, loadSourceMessages, sourceFileExists } from './brief-sources'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
 import {
   acquireClockLock,
@@ -19,6 +21,7 @@ import {
   opScopeMatchesProject,
   probeClockLock,
   readClockState,
+  readDecisionDrafts,
   readLedger,
   readPausedState,
   recordBriefingAction,
@@ -1063,340 +1066,45 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     }
 
-    // Build a plain business-language summary for each blocker (no commit hashes, markdown, or code jargon)
-    const stripTech = (s: string) =>
-      s
-        .replace(/[*`|]/g, '')
-        .replace(/\b[0-9a-f]{7,12}\b/gi, '')
-        .replace(/§\s*\d+/g, '')
-        .replace(/\s{2,}/g, ' ')
-        .trim()
+    // Owner briefs are written by the supervisor LLM (decisions/<project>.json).
+    // Mentat shows them as written and only verifies their cited sources.
+    const { drafts: allDrafts } = readDecisionDrafts(paths, project)
+    const draftById = new Map(allDrafts.map((d) => [String(d.id), d]))
+    const viewInputs = [
+      ...blockers.map((b) => ({
+        id: b.id,
+        kind: 'blocker' as const,
+        draft: draftById.get(b.id),
+        blockDetail: b.detail,
+        url: (b as { url?: string }).url,
+        triageComment: (b as { triageComment?: string }).triageComment,
+        ledgerEvents
+      })),
+      ...(brief?.pendingDrafts || [])
+        .filter((d) => !blockers.some((b) => b.id === String(d.id)))
+        .map((d) => ({ id: String(d.id), kind: 'decision' as const, draft: d, ledgerEvents }))
+    ]
 
-    const enrichedBlockers = blockers.map((b) => {
-      const ticketNums = new Set<string>()
-      if (/^OP\d+$/i.test(b.id)) ticketNums.add(b.id.slice(2))
-      for (const m of b.detail.matchAll(/\b(?:OP|WP|OpenProject)[ #:-]*(\d+(?:\/\d+)*)\b/gi)) {
-        const rawNums = m[1] || ''
-        for (const n of rawNums.split('/')) {
-          if (n) ticketNums.add(n)
-        }
-      }
-
-      const ticketDetails: string[] = []
-      const assignees = new Set<string>()
-      for (const n of ticketNums) {
-        if (opIndex[n]?.[1]) {
-          const title = String(opIndex[n][1])
-          const status = opIndex[n][2] ? ` (${opIndex[n][2]})` : ''
-          ticketDetails.push(`${title}${status}`)
-          if (opIndex[n][3]) assignees.add(String(opIndex[n][3]))
-        }
-      }
-
-      const humanizeTech = (text: string): string =>
-        stripTech(text)
-          .replace(/\bPRs?\b/g, 'change request')
-          .replace(/\bCI\b/g, 'automated build checks')
-          .replace(/\bfmt,\s*clippy\b/gi, 'formatting and code-quality checks')
-          .replace(/\bdisposition\b/gi, 'final decision')
-          .replace(/\bmain\b/g, 'the main codebase')
-          .replace(/\s*\(OpenProject #\d+.*?\)/gi, '')
-          .replace(/\s*\(On hold\)/gi, '')
-          .trim()
-
-      const planReasonRaw = findPlanNote(b.id)
-      const combined = `${b.detail} ${planReasonRaw}`.toLowerCase()
-      const sentences: string[] = []
-      let businessTitle = b.id
-      let confidence = 75
-      let recommendation = ''
-      let options: Array<{ label: string; pros: string; cons: string }> = []
-
-      const stripDecisionPrefix = (text: string): string =>
-        text.replace(/^\s*decision\s*(?:\([^)]*\))?\s*:\s*/i, '').trim()
-
-      const makeShortBusinessTitle = (text: string): string => {
-        const cleaned = stripDecisionPrefix(humanizeTech(text))
-          .replace(/^backlog:\s*/i, '')
-          .replace(/^\[[^\]]+\]\s*/g, '')
-          .replace(/['’]s\b/gi, '')
-          .replace(/[()?:;"'.,/\\]+/g, ' ')
-          .trim()
-        const stop = new Set([
-          'the', 'a', 'an', 'and', 'or', 'for', 'of', 'to', 'in', 'on', 'at', 'by',
-          'from', 'with', 'is', 'are', 'was', 'were', 'be', 'been', 'does', 'do',
-          'did', 'should', 'would', 'could', 'can', 'will', 'also', 'after', 'before',
-          'into', 'under', 'over', 'about', 'that', 'this', 'these', 'those', 'its', 'it'
-        ])
-        const words = cleaned.split(/\s+/).filter(Boolean)
-        const meaningful = words.filter((w) => !stop.has(w.toLowerCase()))
-        const chosen = (meaningful.length >= 3 ? meaningful : words).slice(0, 5)
-        if (chosen.length === 0) return 'Blocked Item'
-        return chosen
-          .map((w) => (w.length <= 3 && /^[A-Z0-9-]+$/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
-          .join(' ')
-      }
-
-      const ownerLabel = assignees.size > 0 ? Array.from(assignees).join(', ') : 'the assigned engineer'
-      const rawTopic = stripDecisionPrefix(
-        ticketDetails.length > 0
-          ? humanizeTech(ticketDetails[0])
-          : planReasonRaw
-            ? humanizeTech(planReasonRaw).slice(0, 140)
-            : humanizeTech(b.detail).slice(0, 140)
-      )
-      const shortTopic = rawTopic.length > 100 ? `${rawTopic.slice(0, 97)}...` : rawTopic
-      const shortTitle = makeShortBusinessTitle(rawTopic)
-      const itemSummary = stripDecisionPrefix(
-        ticketDetails.length > 0
-          ? humanizeTech(ticketDetails.slice(0, 3).join('; '))
-          : planReasonRaw
-            ? humanizeTech(planReasonRaw).slice(0, 240)
-            : taskDescriptions[b.id]
-              ? humanizeTech(taskDescriptions[b.id]).slice(0, 220)
-              : shortTopic
-      )
-      const isDecisionQuestion = /\bdecision\s*(?:\([^)]*\))?\s*:/i.test(b.detail) || /\?\s*$/.test(rawTopic)
-
-      const triageRaw = typeof (b as any).triageComment === 'string' ? (b as any).triageComment.trim() : ''
-      const triageClean = triageRaw ? humanizeTech(triageRaw.replace(/\*\*/g, '')) : ''
-      const isTriageInfoRequest =
-        Boolean(triageClean) &&
-        /\b(?:must answer|still has to decide|need(?:s)? (?:your|human|owner|an?) (?:answer|decision|input|confirmation)|provide|specify|clarify|\(a\)|\(1\)|\?)\b/i.test(
-          triageRaw
-        )
-
-      if (isTriageInfoRequest) {
-        businessTitle = shortTitle
-        confidence = 80
-        sentences.push(`Task: ${itemSummary}.`)
-        sentences.push(`Triage information requested: ${triageClean}`)
-        recommendation = `Provide the requested information in the response field below so ${ownerLabel} can proceed.`
-        options = [
-          {
-            label: `Keep "${shortTopic}" on hold until the requested information is provided`,
-            pros: 'Prevents guessing or acting on incomplete requirements.',
-            cons: `Leaves "${shortTopic}" paused until you supply the requested details.`
-          }
-        ]
-      } else if (/archive access|closed .*pr|late findings|cursor/.test(combined)) {
-        businessTitle = 'Archive Access for Past Reviews'
-        confidence = 80
-        sentences.push(
-          'An automated code-review tool left late comments on a previously closed change, and the team needs to check whether any of those issues still affect the live product.'
-        )
-        sentences.push(
-          'Work is blocked because the team does not currently have access to the historical archive where those review comments are stored.'
-        )
-        sentences.push(
-          'Decide whether to grant archive access so an engineer can complete the check, or close this follow-up as no longer needed.'
-        )
-        recommendation = `Grant archive access (or export the review comments) so ${ownerLabel} can verify whether any late findings still affect the live product.`
-        options = [
-          {
-            label: 'Grant archive access and audit the past review comments',
-            pros: 'Confirms whether any unreviewed comments found bugs still present in the live product.',
-            cons: 'Requires granting or exporting archive access before work can resume.'
-          },
-          {
-            label: 'Close this follow-up without checking the historical archive',
-            pros: 'Clears the blocker immediately with no extra access setup.',
-            cons: 'Leaves any unverified comments from the closed change unchecked.'
-          }
-        ]
-      } else if (/ci job fails|pass locally|reopen diagnosis|leave disposition/.test(combined)) {
-        businessTitle = 'Verify Merged Server Build Failure'
-        confidence = 80
-        sentences.push(
-          'A code change passed all checks on the developer’s machine and was merged, but an automated server build check failed and the tracking item is still on hold.'
-        )
-        sentences.push(
-          'Decide whether the team should re-open an investigation into the server build failure or close this item as resolved.'
-        )
-        recommendation = `Close this item as resolved if the merged code is working, or re-open the investigation if you want ${ownerLabel} to verify why the server build check failed.`
-        options = [
-          {
-            label: 'Close as resolved (keep the merged change, skip re-investigation)',
-            pros: 'Clears the hold immediately since the fix passed local checks and is already merged.',
-            cons: 'Does not investigate why the automated server build check failed.'
-          },
-          {
-            label: 'Re-open investigation into the server build check failure',
-            pros: 'Identifies and fixes any underlying build or environment issue on the server.',
-            cons: 'Spends engineering time investigating an already-merged change.'
-          }
-        ]
-      } else if (isDecisionQuestion) {
-        businessTitle = shortTitle
-        confidence = 75
-        const cleanQ = rawTopic.replace(/\?+$/, '').trim()
-        const capQ = cleanQ.charAt(0).toUpperCase() + cleanQ.slice(1)
-        sentences.push(`Question for you: ${capQ}?`)
-        if (planReasonRaw) {
-          sentences.push(`Context: ${humanizeTech(planReasonRaw).slice(0, 220)}.`)
-        }
-        if (/\bcover\b|\bapply\b|\binclude\b/i.test(cleanQ)) {
-          recommendation = `Yes — apply the rule consistently unless you want an explicit exception for ${ownerLabel}.`
-          options = [
-            {
-              label: `Yes — ${cleanQ} (enforce the rule)`,
-              pros: 'Keeps policy enforcement consistent and avoids unapproved exceptions.',
-              cons: 'May require extra setup (such as mirroring images internally) before work resumes.'
-            },
-            {
-              label: `No — exempt this case (${cleanQ} does not apply)`,
-              pros: `Unblocks ${ownerLabel} to proceed directly without extra mirroring or workarounds.`,
-              cons: 'Leaves this case outside the restriction.'
-            },
-            {
-              label: `Keep "${shortTopic}" on hold for now`,
-              pros: 'Defers the policy call until you have more context.',
-              cons: `Leaves ${ownerLabel} paused on this item.`
-            }
-          ]
-        } else {
-          recommendation = `Approve "${cleanQ}" if you want ${ownerLabel} to proceed, or choose No to close it without making the change.`
-          options = [
-            {
-              label: `Yes — ${cleanQ}`,
-              pros: `Authorizes the change and unblocks ${ownerLabel} to execute it.`,
-              cons: 'Applies the change as proposed.'
-            },
-            {
-              label: `No — do not ${cleanQ} (close without changing)`,
-              pros: 'Leaves the current environment untouched and clears the ticket.',
-              cons: 'Skips the proposed change.'
-            },
-            {
-              label: `Keep "${shortTopic}" on hold for now`,
-              pros: 'Defers the decision while other independent work continues.',
-              cons: `Leaves ${ownerLabel} paused on this item.`
-            }
-          ]
-        }
-      } else if (/\b(?:conflict|disagree)\b.*\b(?:order|identity)\b/i.test(combined)) {
-        businessTitle = shortTitle || 'Order & Identity Conflict'
-        confidence = 75
-        sentences.push(`Task: ${itemSummary}.`)
-        sentences.push(
-          'Two plans disagree on the order of changes or whether existing identities should be preserved. Choose which approach to follow so work can resume safely.'
-        )
-        recommendation = `Preserve existing identities unless you explicitly want a clean rebuild.`
-        options = [
-          {
-            label: `Preserve existing identities and follow the incremental plan`,
-            pros: 'Avoids breaking services that depend on current identities.',
-            cons: 'Carries forward existing state rather than starting fresh.'
-          },
-          {
-            label: `Rebuild from scratch with fresh identities`,
-            pros: 'Produces a uniform setup with no legacy identity baggage.',
-            cons: 'Risks disrupting dependent services unless they are updated together.'
-          }
-        ]
-      } else if (/\bhold until\b|\bwait(?:ing)? (?:for|on|until)\b|\buntil\b.*\bpasses?\b/i.test(b.detail)) {
-        businessTitle = shortTitle
-        confidence = 75
-        sentences.push(`Task: ${itemSummary}.`)
-        if (planReasonRaw) {
-          sentences.push(`Blocker status: ${humanizeTech(planReasonRaw).slice(0, 220)}.`)
-        } else {
-          sentences.push('This item is waiting on the stated prerequisite or verification run to pass before proceeding.')
-        }
-        recommendation = `Keep "${shortTopic}" on hold until the required check passes, or release the hold if you have already verified it.`
-        options = [
-          {
-            label: `Keep "${shortTopic}" on hold until the prerequisite passes`,
-            pros: 'Prevents premature changes while waiting on the required verification run.',
-            cons: `Leaves "${shortTopic}" paused until the check completes.`
-          },
-          {
-            label: `Release hold and proceed with "${shortTopic}" now`,
-            pros: `Unblocks ${ownerLabel} to continue immediately.`,
-            cons: 'Proceeds without waiting for the prerequisite check to complete.'
-          }
-        ]
-      } else if (/deploy|deployment|release|publish|rollout/.test(combined) && !/\b(?:fail|failed|error|broken|do not|don't|never|block|hold|pending|incomplete)\b/.test(combined)) {
-        businessTitle = shortTitle || 'Deployment Gate'
-        confidence = 65
-        sentences.push(`Task: ${itemSummary}. Work is paused at a deployment or release gate; review the technical note before proceeding.`)
-        recommendation = `Review the readiness of "${shortTopic}" before approving deployment, or keep it on hold.`
-        options = [
-          {
-            label: `Hold deployment of "${shortTopic}" until verified`,
-            action: 'hold',
-            pros: 'Prevents premature changes to live systems.',
-            cons: `Delays release of "${shortTopic}".`
-          },
-          {
-            label: `Approve deployment of "${shortTopic}" to live systems`,
-            action: 'proceed',
-            pros: `Releases "${shortTopic}" immediately.`,
-            cons: 'Applies changes directly to live infrastructure.'
-          }
-        ]
-      } else if (/approval|approve|permission|credential|secret|access/.test(combined)) {
-        businessTitle = shortTitle || 'Authorization Required'
-        confidence = 75
-        sentences.push(`Task: ${itemSummary}. Work is paused pending your permission, credential approval, or policy sign-off.`)
-        if (planReasonRaw && ticketDetails.length > 0) {
-          sentences.push(`Next step once unblocked: ${humanizeTech(planReasonRaw).slice(0, 220)}.`)
-        }
-        recommendation = `Approve "${shortTopic}" (permission, access, or sign-off) so ${ownerLabel} can continue.`
-        options = [
-          {
-            label: `Approve "${shortTopic}" and resume work`,
-            pros: `Unblocks ${ownerLabel} to complete "${shortTopic}".`,
-            cons: 'Grants the requested permission, access, or credential scope.'
-          },
-          {
-            label: `Keep "${shortTopic}" on hold and continue other independent work`,
-            pros: 'Maintains strict access boundaries until reviewed.',
-            cons: `Leaves "${shortTopic}" paused.`
-          }
-        ]
-      } else {
-        businessTitle = shortTitle
-        if (ticketDetails.length > 0) {
-          sentences.push(`This item is on hold: ${humanizeTech(ticketDetails.slice(0, 3).join('; '))}.`)
-        } else if (planReasonRaw) {
-          sentences.push(`This item is on hold: ${humanizeTech(planReasonRaw).slice(0, 240)}.`)
-        } else if (taskDescriptions[b.id]) {
-          sentences.push(`This item is on hold: ${humanizeTech(taskDescriptions[b.id]).slice(0, 220)}.`)
-        } else {
-          sentences.push('This item is paused and awaiting your decision.')
-        }
-        if (planReasonRaw && ticketDetails.length > 0) {
-          sentences.push(`Next step once unblocked: ${humanizeTech(planReasonRaw).slice(0, 220)}.`)
-        }
-        recommendation = `Approve "${shortTopic}" to unblock ${ownerLabel}, or keep it on hold while other work continues.`
-        options = [
-          {
-            label: `Proceed with "${shortTopic}"`,
-            pros: `Unblocks ${ownerLabel} to execute "${shortTopic}".`,
-            cons: 'Proceeds under the current plan scope without further changes.'
-          },
-          {
-            label: `Keep "${shortTopic}" on hold and focus on other work`,
-            pros: 'Keeps parallel work moving while deferring this item.',
-            cons: `Leaves "${shortTopic}" paused until you revisit it.`
-          }
-        ]
-      }
-
-      if (assignees.size > 0) {
-        sentences.push(`Assigned to: ${Array.from(assignees).join(', ')}.`)
-      }
-
-      return {
-        ...b,
-        businessTitle,
-        confidence,
-        recommendation,
-        options,
-        plainSummary: sentences.join(' ')
+    const messages = await loadSourceMessages(
+      [
+        ...viewInputs.flatMap((v) => referencedMessageIds(v)),
+        ...viewInputs.flatMap((v) => (Array.isArray(v.draft?.sources) ? v.draft.sources.map(String) : []))
+      ],
+      cli
+    )
+    const citedRefs = viewInputs.flatMap((v) => (Array.isArray(v.draft?.sources) ? v.draft.sources.map(String) : []))
+    const sourceStatus = await verifySources(citedRefs, {
+      messageExists: (id) => messages.has(id),
+      commitExists: (sha) => gitCommitExists(repoDir, sha),
+      fileExists: (p) => sourceFileExists(p, repoDir, paths.home),
+      ticketExists: (ref) => {
+        const num = ref.match(/^(?:OP|WP)[ #:-]*(\d+)$/i)?.[1]
+        return Boolean((num && opIndex[num]) || opIndex[ref])
       }
     })
+    const views = viewInputs.map((v) => buildBlockerView({ ...v, messages, sourceStatus }))
+    const blockerViews = views.filter((v) => v.kind === 'blocker')
+    const decisionViews = views.filter((v) => v.kind === 'decision')
 
     // Build Roadmap (In-Flight & Backlog) from live agents + OpenProject index for this project
     const roadmapInFlight: Array<{ id: string; title: string; status: string; owner: string }> = []
@@ -1443,27 +1151,21 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       `${project} currently has ${workingAgents.length} active workstream${workingAgents.length === 1 ? '' : 's'}, ` +
         `${waitingAgents.length} waiting for input, and ${completedAgents.length} completed session${completedAgents.length === 1 ? '' : 's'}.`
     )
-    if (enrichedBlockers.length > 0 || (brief?.pendingDrafts.length || 0) > 0) {
+    const ownerItems = blockerViews.length + decisionViews.length
+    const withoutBrief = views.filter((v) => v.briefStatus !== 'complete').length
+    if (ownerItems > 0) {
       businessLines.push(
-        `There ${enrichedBlockers.length === 1 ? 'is' : 'are'} ${enrichedBlockers.length} blocked item${enrichedBlockers.length === 1 ? '' : 's'} ` +
-          `and ${brief?.pendingDrafts.length || 0} pending decision${(brief?.pendingDrafts.length || 0) === 1 ? '' : 's'} awaiting your review.`
+        `There ${blockerViews.length === 1 ? 'is' : 'are'} ${blockerViews.length} blocked item${blockerViews.length === 1 ? '' : 's'} ` +
+          `and ${decisionViews.length} pending decision${decisionViews.length === 1 ? '' : 's'} awaiting your review` +
+          (withoutBrief > 0 ? `; ${withoutBrief} still need${withoutBrief === 1 ? 's' : ''} a complete brief from the supervisor.` : '.')
       )
     } else {
       businessLines.push('There are currently no blocked items or pending decisions requiring your sign-off.')
     }
     if (roadmapInFlight.length > 0) {
-      const topInFlight = roadmapInFlight.slice(0, 3).map((r) => stripTech(r.title)).filter(Boolean)
+      const topInFlight = roadmapInFlight.slice(0, 3).map((r) => r.title.trim()).filter(Boolean)
       if (topInFlight.length > 0) {
         businessLines.push(`Active priorities underway: ${topInFlight.join('; ')}.`)
-      }
-    }
-    if (enrichedBlockers.length > 0) {
-      const topBlocked = enrichedBlockers
-        .slice(0, 3)
-        .map((b) => stripTech(b.businessTitle === 'Decision Required' ? b.detail.replace(/\s*\(OpenProject #\d+.*?\)/i, '') : b.businessTitle))
-        .filter(Boolean)
-      if (topBlocked.length > 0) {
-        businessLines.push(`Top items on hold or blocked: ${topBlocked.join('; ')}.`)
       }
     }
 
@@ -1487,8 +1189,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       hasPlan: brief?.hasPlan ?? false,
       openprojectUrl,
       projectSummary: businessLines,
-      blockers: enrichedBlockers,
-      decisions: brief?.pendingDrafts || [],
+      blockers: blockerViews,
+      decisions: decisionViews,
       roadmap: {
         inFlight: roadmapInFlight,
         backlog: roadmapBacklog

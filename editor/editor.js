@@ -22,25 +22,6 @@ function showToast(msg, ok = true) {
   el.hidden = false
 }
 
-function normalizeOption(opt, idx, recText, impactText) {
-  if (opt && typeof opt === 'object') {
-    return {
-      label: String(opt.label || opt.title || `Option ${idx + 1}`),
-      confidence: opt.confidence ? String(opt.confidence) : null,
-      pros: String(opt.pros || 'Aligns with option scope.'),
-      cons: String(opt.cons || 'May require follow-up validation.')
-    }
-  }
-  const label = String(opt)
-  const isRec = recText && label.toLowerCase().includes(recText.toLowerCase().split(/[.,]/)[0].trim())
-  return {
-    label,
-    confidence: isRec ? 'Recommended' : null,
-    pros: isRec ? `Recommended path: ${recText}` : `Alternative approach: ${label}`,
-    cons: isRec ? `Impact note: ${impactText || 'Verify downstream tasks.'}` : `Diverges from primary recommendation (${impactText || 'check dependencies'}).`
-  }
-}
-
 function findGlossaryForText(text, descriptions) {
   if (!text || !descriptions) return []
   const matches = []
@@ -121,11 +102,6 @@ function highlightRefs(text, descriptions) {
   return out
 }
 
-function extractConfidence(text) {
-  const m = String(text || '').match(/(\d{1,3})\s*%\s*confidence/i)
-  return m ? `${m[1]}% confidence` : '75% confidence (estimated)'
-}
-
 function formatRefList(ids, descriptions) {
   const arr = Array.isArray(ids) ? ids : String(ids || '').split(',').map((s) => s.trim()).filter(Boolean)
   return arr
@@ -156,6 +132,110 @@ function kindIcon(kind) {
     default:
       return '•'
   }
+}
+
+const SOURCE_BADGE = { found: '✓ found', 'not-found': '✗ not found', unchecked: '– not checked' }
+
+function fmtTime(ms) {
+  return ms ? new Date(ms).toLocaleString() : ''
+}
+
+function textBlock(label, value, descs) {
+  return value ? `<div class="ed-field"><div class="ed-field-label">${esc(label)}</div><div class="ed-ctx">${highlightRefs(value, descs)}</div></div>` : ''
+}
+
+/**
+ * One blocker or decision card. Every sentence shown comes from the brief the
+ * supervisor wrote, the ledger, or the original message: nothing is generated here.
+ */
+function renderBriefCard(b, project, descs, opLinkHtml) {
+  const resolvedInfo = resolvedThisSession.get(b.id)
+  const isSubmitted = Boolean(resolvedInfo)
+  const disabledAttr = isSubmitted ? 'disabled' : ''
+  const chosenVal = resolvedInfo?.selected
+  const firstLine = String(b.blockDetail || '').split(/\r?\n/)[0]
+  const heading = b.title || b.question || firstLine || b.id
+  const kindLabel = b.kind === 'decision' ? 'DECISION' : 'BLOCKED'
+  const statusPill = isSubmitted
+    ? '<span class="ed-pill">SUBMITTED</span>'
+    : b.briefStatus === 'complete'
+      ? `<span class="ed-pill warn">${kindLabel}</span>`
+      : `<span class="ed-pill warn">${kindLabel} · ${b.briefStatus === 'missing' ? 'no brief yet' : 'brief incomplete'}</span>`
+
+  const problemsHtml = (b.problems || []).length
+    ? `<div class="ed-warn"><b>${b.briefStatus === 'missing' ? 'No brief has been written for this item.' : 'This brief is incomplete.'}</b> ${esc(b.problems.join('; '))}. Mentat asks the supervisor to fix this at its next check.</div>`
+    : ''
+
+  const factsHtml = (b.facts || []).length
+    ? `<dl class="ed-facts">${b.facts.map((f) => `<dt>${esc(f.label)}</dt><dd>${highlightRefs(f.text, descs)}</dd>`).join('')}</dl>`
+    : ''
+
+  const optsHtml = (b.options || [])
+    .map((o, i) => {
+      const pc = o.pros || o.cons
+        ? `<div class="ed-proscons">${o.pros ? `<span class="ed-pro">+ ${esc(o.pros)}</span>` : '<span></span>'}${o.cons ? `<span class="ed-con">− ${esc(o.cons)}</span>` : '<span></span>'}</div>`
+        : ''
+      return `
+          <label class="ed-opt">
+            <span class="ed-opt-top"><input type="radio" name="choice" value="${esc(o.label)}" data-action="${esc(o.action || 'proceed')}" ${chosenVal === o.label ? 'checked' : ''} ${disabledAttr} /> <span>${i + 1}. ${esc(o.label)}</span>${o.recommended ? '<span class="ed-pill">Recommended</span>' : ''}${o.action === 'close' ? '<span class="ed-pill warn">closes issue</span>' : ''}</span>
+            ${pc}
+          </label>`
+    })
+    .join('')
+
+  const sourcesHtml = (b.sources || []).length
+    ? `<div class="ed-field"><div class="ed-field-label">Sources${b.verifiedAt ? ` · verified by the supervisor at ${esc(b.verifiedAt)}` : ''}</div><ul class="ed-src-list">${b.sources
+        .map((src) => `<li class="ed-src ${esc(src.status)}"><span class="ed-src-badge">${esc(SOURCE_BADGE[src.status] || src.status)}</span> ${highlightRefs(src.ref, descs)}</li>`)
+        .join('')}</ul></div>`
+    : ''
+
+  const noteHtml = b.blockDetail
+    ? b.briefStatus === 'missing'
+      ? textBlock('Blocker note (as recorded in the ledger)', b.blockDetail, descs)
+      : `<details><summary class="ed-muted">Blocker note as recorded</summary><div class="ed-ctx">${highlightRefs(b.blockDetail, descs)}</div></details>`
+    : ''
+
+  const messagesHtml = (b.sourceMessages || [])
+    .map(
+      (m) => `<details ${b.briefStatus === 'missing' ? 'open' : ''}><summary class="ed-muted">Original message ${esc(m.id)} · ${esc(m.subject)} · ${esc(fmtTime(m.at))}</summary><div class="ed-ctx">${highlightRefs(m.body, descs)}</div></details>`
+    )
+    .join('')
+
+  const historyHtml = (b.history || []).length
+    ? `<details><summary class="ed-muted">Ledger history (${b.history.length})</summary><ul class="ed-recap-list">${b.history
+        .map((h) => `<li class="ed-recap-item"><span class="ed-recap-icon">${kindIcon(h.kind)}</span><span>${esc(fmtTime(h.at))} · ${highlightRefs(h.detail, descs)}</span></li>`)
+        .join('')}</ul></details>`
+    : ''
+
+  return `
+      <form class="ed-card ${b.kind === 'blocker' ? 'blocker' : ''} ${isSubmitted ? 'ed-submitted' : ''}" data-item-id="${esc(b.id)}" data-project="${esc(project)}">
+        <div class="ed-card-head">
+          <span class="ed-q">${highlightRefs(heading, descs)} (${opLinkHtml(b.id, b.url)})</span>
+          ${statusPill}
+        </div>
+        ${problemsHtml}
+        ${textBlock('What the issue is', b.summary, descs)}
+        ${textBlock('Context', b.context, descs)}
+        ${textBlock('Question for you', b.question, descs)}
+        ${factsHtml}
+        ${textBlock('Requested by triage', b.triageComment, descs)}
+        ${b.recommendation ? `<div class="ed-rec"><b>Supervisor recommendation:</b> ${highlightRefs(b.recommendation, descs)}</div>` : ''}
+        ${sourcesHtml}
+        ${noteHtml}
+        ${messagesHtml}
+        ${historyHtml}
+        <div class="ed-opts">
+          ${optsHtml}
+          <label class="ed-opt">
+            <span class="ed-opt-top"><input type="radio" name="choice" value="Not now: keep on hold" data-action="hold" ${chosenVal === 'Not now: keep on hold' ? 'checked' : ''} ${disabledAttr} /> Not now: keep on hold</span>
+          </label>
+          <label class="ed-opt">
+            <span class="ed-opt-top"><input type="radio" name="choice" value="__other__" ${chosenVal === '__other__' ? 'checked' : ''} ${disabledAttr} /> ${b.options?.length ? 'Other answer' : 'Your answer'}</span>
+            <input type="text" class="ed-other-input" name="otherText" value="${esc(resolvedInfo?.otherText || '')}" placeholder="Write your decision or the information requested…" ${disabledAttr} />
+          </label>
+        </div>
+        <div><button type="submit" class="ed-btn primary" ${disabledAttr}>${isSubmitted ? 'Submitted' : 'Submit'}</button></div>
+      </form>`
 }
 
 function render(data) {
@@ -250,107 +330,8 @@ function render(data) {
   }
   const allBlockersToShow = sessionBlockerOrder.map((id) => blockerById.get(id)).filter(Boolean)
 
-  const blockerCards = allBlockersToShow
-    .map((b, idx) => {
-      const resolvedInfo = resolvedThisSession.get(b.id)
-      const isSubmitted = Boolean(resolvedInfo)
-      const disabledAttr = isSubmitted ? 'disabled' : ''
-      const idHtml = opLinkHtml(b.id, b.url)
-      const titleHtml = b.businessTitle ? `${esc(b.businessTitle)} (${idHtml})` : idHtml
-      const conf = b.confidence || 75
-      const recText = b.recommendation || 'Choose one of the actions below so the team can either resume work or close this item.'
-      const opts = Array.isArray(b.options) && b.options.length
-        ? b.options
-        : [
-            {
-              label: 'Proceed with the recommended action',
-              pros: 'Unblocks the assigned owner to continue.',
-              cons: 'Uses the current plan scope.'
-            },
-            {
-              label: 'Keep on hold and focus on other work',
-              pros: 'Keeps parallel work moving.',
-              cons: 'Leaves this item paused.'
-            }
-          ]
-      const chosenVal = resolvedInfo?.selected
-      const optsHtml = opts
-        .map(
-          (o, oIdx) => `
-          <label class="ed-opt">
-            <span class="ed-opt-top"><input type="radio" name="choice" value="${esc(o.label)}" data-action="${esc(o.action || '')}" ${chosenVal === o.label ? 'checked' : ''} ${disabledAttr} /> ${esc(o.label)}</span>
-            <div class="ed-proscons"><span class="ed-pro">+ Pros: ${esc(o.pros)}</span><span class="ed-con">− Cons: ${esc(o.cons)}</span></div>
-          </label>`
-        )
-        .join('')
-      return `
-      <form class="ed-card blocker ${isSubmitted ? 'ed-submitted' : ''}" data-item-id="${esc(b.id)}" data-project="${esc(data.project)}" data-provider="${esc(b.provider || '')}" data-site="${esc(b.site || '')}">
-        <div class="ed-card-head">
-          <span class="ed-q">${titleHtml}</span>
-          <span class="ed-pill ${isSubmitted ? '' : 'warn'}">${isSubmitted ? 'SUBMITTED' : `BLOCKED · ${esc(String(conf))}% confidence (estimated)`}</span>
-        </div>
-        <div class="ed-ctx">${highlightRefs(b.plainSummary || b.detail, descs)}</div>
-        <details><summary class="ed-muted">Technical note</summary><div class="ed-ctx">${highlightRefs(b.detail, descs)}</div></details>
-        <div class="ed-rec"><b>Recommendation:</b> ${esc(recText)}</div>
-        <div class="ed-opts">
-          ${optsHtml}
-          <label class="ed-opt">
-            <span class="ed-opt-top"><input type="radio" name="choice" value="__other__" ${!chosenVal && b.triageComment ? 'checked' : chosenVal === '__other__' ? 'checked' : ''} ${disabledAttr} /> ${b.triageComment ? 'Provide requested information' : 'Other (custom decision)'}</span>
-            <input type="text" class="ed-other-input" name="otherText" value="${esc(resolvedInfo?.otherText || '')}" placeholder="${b.triageComment ? 'Enter the requested answers/information…' : 'Enter custom decision or instructions…'}" ${disabledAttr} />
-          </label>
-        </div>
-        <div><button type="submit" class="ed-btn primary" ${disabledAttr}>${isSubmitted ? 'Submitted' : 'Submit'}</button></div>
-      </form>`
-    })
-    .join('')
-
-  const decisionCards = (data.decisions || [])
-    .map((d, idx) => {
-      const conf = extractConfidence(d.recommendation)
-      const qDesc = descs[d.id] ? ` — ${descs[d.id]}` : ''
-      const taskText = formatRefList(d.tasks, descs)
-      const opts = Array.isArray(d.options) ? d.options : Object.values(d.options || {})
-      const optsHtml = opts
-        .map((o, oidx) => {
-          const norm = normalizeOption(o, oidx, d.recommendation, d.impact)
-          return `
-            <label class="ed-opt">
-              <span class="ed-opt-top">
-                <input type="radio" name="choice" value="${esc(norm.label)}" ${oidx === 0 ? 'checked' : ''} />
-                <span>${esc(norm.label)}</span>
-                ${norm.confidence ? `<span class="ed-pill">${esc(norm.confidence)}</span>` : ''}
-              </span>
-              <div class="ed-proscons">
-                <span class="ed-pro">+ Pros: ${esc(norm.pros)}</span>
-                <span class="ed-con">− Cons: ${esc(norm.cons)}</span>
-              </div>
-            </label>`
-        })
-        .join('')
-
-      return `
-        <form class="ed-card" data-item-id="${esc(d.id)}" data-project="${esc(data.project)}">
-          <div class="ed-card-head">
-            <span class="ed-q">Question ${idx + 1} [${highlightRefs(d.id, descs)}${esc(qDesc)}]: ${highlightRefs(d.question, descs)}</span>
-            <span class="ed-pill">${esc(conf)}</span>
-          </div>
-          <div class="ed-ctx">Affected tasks:
-  • ${highlightRefs(taskText, descs)}
-Evidence: ${highlightRefs(d.evidence, descs)}
-Impact: ${highlightRefs(d.impact, descs)}
-Parallel work: ${highlightRefs(d.parallel, descs)}</div>
-          <div class="ed-rec"><b>Recommendation (${esc(conf)}):</b> ${highlightRefs(d.recommendation, descs)}</div>
-          <div class="ed-opts">
-            ${optsHtml}
-            <label class="ed-opt">
-              <span class="ed-opt-top"><input type="radio" name="choice" value="__other__" /> Other (custom decision)</span>
-              <input type="text" class="ed-other-input" name="otherText" placeholder="Enter custom decision or rationale…" />
-            </label>
-          </div>
-          <div><button type="submit" class="ed-btn primary">Submit Decision</button></div>
-        </form>`
-    })
-    .join('')
+  const blockerCards = allBlockersToShow.map((b) => renderBriefCard(b, data.project, descs, opLinkHtml)).join('')
+  const decisionCards = (data.decisions || []).map((d) => renderBriefCard(d, data.project, descs, opLinkHtml)).join('')
 
   const resolvedCards = Array.from(resolvedThisSession.entries())
     .filter(([, info]) => !info.blocker)
@@ -502,10 +483,7 @@ document.addEventListener('submit', async (ev) => {
     showToast('Please enter a custom response for Other.', false)
     return
   }
-  const action =
-    selected === '__other__'
-      ? 'custom'
-      : checkedRadio?.dataset?.action || (/\bkeep\b.*\bon hold\b/i.test(detail) ? 'hold' : 'proceed')
+  const action = selected === '__other__' ? 'custom' : checkedRadio?.dataset?.action || 'proceed'
   const submitBtn = form.querySelector('button[type="submit"]')
   const origBtnHtml = submitBtn ? submitBtn.innerHTML : 'Submit'
   if (submitBtn) {
@@ -516,7 +494,7 @@ document.addEventListener('submit', async (ev) => {
     const title = form.querySelector('.ed-q')?.textContent || id
     const context = form.querySelector('.ed-ctx')?.textContent || ''
     const recommendation = form.querySelector('.ed-rec')?.textContent || ''
-    const blockerObj = (docPayload?.blockers || []).find((b) => b.id === id) || null
+    const blockerObj = [...(docPayload?.blockers || []), ...(docPayload?.decisions || [])].find((b) => b.id === id) || null
     await api.plugin.request('supervisor.briefingAction', { project, cmd: 'answer', ids: [id], detail, action })
     resolvedThisSession.set(id, { title, context, recommendation, detail, blocker: blockerObj, selected, otherText })
     form.classList.add('ed-submitted')
