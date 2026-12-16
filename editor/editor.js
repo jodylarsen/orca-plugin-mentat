@@ -154,8 +154,17 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
   const disabledAttr = isSubmitted ? 'disabled' : ''
   const chosenVal = resolvedInfo?.selected
   const firstLine = String(b.blockDetail || '').split(/\r?\n/)[0]
-  const heading = b.title || b.question || firstLine || b.id
-  const kindLabel = b.kind === 'decision' ? 'DECISION' : 'BLOCKED'
+  const isAgent = b.kind === 'agent' && b.agent
+  const heading = b.title || b.question || (isAgent ? b.agent.label : '') || firstLine || b.id
+  const kindLabel = b.kind === 'decision' ? 'DECISION' : isAgent && b.agent.state === 'waiting' ? 'WAITING' : 'BLOCKED'
+  const hasBrief = b.briefStatus !== 'missing'
+  const agentHtml = isAgent
+    ? `<div class="ed-field"><div class="ed-field-label">Reported by agent · ${esc(b.agent.label)} · ${esc(b.agent.handle)}${b.agent.host && b.agent.host !== 'local' ? ` on ${esc(b.agent.host)}` : ''}</div>${
+        hasBrief
+          ? `<details><summary class="ed-muted">Agent's latest message</summary><div class="ed-ctx">${highlightRefs(b.agent.message, descs)}</div></details>`
+          : `<div class="ed-ctx">${highlightRefs(b.agent.message || '(no message recorded)', descs)}</div>`
+      }</div>`
+    : ''
   const statusPill = isSubmitted
     ? '<span class="ed-pill">SUBMITTED</span>'
     : b.briefStatus === 'complete'
@@ -208,12 +217,15 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
     : ''
 
   return `
-      <form class="ed-card ${b.kind === 'blocker' ? 'blocker' : ''} ${isSubmitted ? 'ed-submitted' : ''}" data-item-id="${esc(b.id)}" data-project="${esc(project)}">
+      <form class="ed-card ${b.kind === 'decision' ? '' : 'blocker'} ${isSubmitted ? 'ed-submitted' : ''}" data-item-id="${esc(b.id)}" data-project="${esc(project)}"${
+        isAgent ? ` data-agent-handle="${esc(b.agent.handle)}" data-agent-host="${esc(b.agent.host || 'local')}" data-has-brief="${hasBrief ? '1' : ''}"` : ''
+      }>
         <div class="ed-card-head">
           <span class="ed-q">${highlightRefs(heading, descs)} (${opLinkHtml(b.id, b.url)})</span>
           ${statusPill}
         </div>
         ${problemsHtml}
+        ${agentHtml}
         ${textBlock('What the issue is', b.summary, descs)}
         ${textBlock('Context', b.context, descs)}
         ${textBlock('Question for you', b.question, descs)}
@@ -230,7 +242,7 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
             <span class="ed-opt-top"><input type="radio" name="choice" value="Not now: keep on hold" data-action="hold" ${chosenVal === 'Not now: keep on hold' ? 'checked' : ''} ${disabledAttr} /> Not now: keep on hold</span>
           </label>
           <label class="ed-opt">
-            <span class="ed-opt-top"><input type="radio" name="choice" value="__other__" ${chosenVal === '__other__' ? 'checked' : ''} ${disabledAttr} /> ${b.options?.length ? 'Other answer' : 'Your answer'}</span>
+            <span class="ed-opt-top"><input type="radio" name="choice" value="__other__" ${chosenVal === '__other__' ? 'checked' : ''} ${disabledAttr} /> ${b.options?.length ? 'Other answer' : 'Your answer'}${isAgent ? ' (sent to the agent)' : ''}</span>
             <input type="text" class="ed-other-input" name="otherText" value="${esc(resolvedInfo?.otherText || '')}" placeholder="Write your decision or the information requested…" ${disabledAttr} />
           </label>
         </div>
@@ -495,7 +507,20 @@ document.addEventListener('submit', async (ev) => {
     const context = form.querySelector('.ed-ctx')?.textContent || ''
     const recommendation = form.querySelector('.ed-rec')?.textContent || ''
     const blockerObj = [...(docPayload?.blockers || []), ...(docPayload?.decisions || [])].find((b) => b.id === id) || null
-    await api.plugin.request('supervisor.briefingAction', { project, cmd: 'answer', ids: [id], detail, action })
+    const agentHandle = form.dataset.agentHandle
+    const ledgerTracked = !agentHandle || form.dataset.hasBrief === '1'
+    if (agentHandle && action !== 'hold') {
+      await api.plugin.request('supervisor.sendMail', {
+        to: agentHandle,
+        host: form.dataset.agentHost || 'local',
+        type: 'dispatch',
+        subject: ledgerTracked ? `Owner answer: ${id}` : 'Owner answer to your blocker',
+        body: detail
+      })
+    }
+    if (ledgerTracked) {
+      await api.plugin.request('supervisor.briefingAction', { project, cmd: 'answer', ids: [id], detail, action })
+    }
     resolvedThisSession.set(id, { title, context, recommendation, detail, blocker: blockerObj, selected, otherText })
     form.classList.add('ed-submitted')
     for (const el of form.querySelectorAll('input, select, textarea, button')) {
@@ -511,7 +536,14 @@ document.addEventListener('submit', async (ev) => {
       pill.classList.remove('warn')
       pill.textContent = 'SUBMITTED'
     }
-    showToast(`Recorded decision for ${id}`, true)
+    showToast(
+      agentHandle
+        ? action === 'hold'
+          ? `Left ${id} on hold${ledgerTracked ? ' (recorded)' : '; nothing sent'}`
+          : `Answer sent to the agent${ledgerTracked ? ` and recorded for ${id}` : ''}`
+        : `Recorded decision for ${id}`,
+      true
+    )
     try {
       await api.plugin.request('supervisor.openBlockerEditor', { project, open: false })
     } catch (refreshErr) {

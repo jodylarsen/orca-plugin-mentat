@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  agentBlockerGaps,
   BRIEF_RULES_MARKER,
   briefInstructions,
   briefProblems,
@@ -259,5 +260,79 @@ describe('formatBriefGapNote', () => {
     const note = formatBriefGapNote([{ project: 'demo-proj', id: 'DEMO-42-B1', problems: ['no summary', 'no sources'] }])
     assert.match(note, /demo-proj DEMO-42-B1: no summary; no sources/)
     assert.ok(note.includes(BRIEF_RULES_MARKER))
+  })
+})
+
+describe('agent-reported blockers', () => {
+  const AGENT = {
+    handle: 'term_cc9c12e5',
+    host: 'local',
+    label: 'the-farther-shore backlog implementation',
+    state: 'blocked' as const,
+    message: 'PR #31 cleared the runner failure.\n\n**Blocked on the owner\u2019s TFS-PERF calibration** (see msg_b907b003f594).'
+  }
+
+  it('shows a blocked agent without a brief as missing, with its own message verbatim', () => {
+    const view = buildBlockerView({
+      id: `agent-${AGENT.handle}`,
+      kind: 'agent',
+      agent: AGENT,
+      ledgerEvents: [],
+      messages: new Map([[MESSAGE.id, MESSAGE]])
+    })
+    assert.equal(view.kind, 'agent')
+    assert.equal(view.briefStatus, 'missing')
+    assert.deepEqual(view.options, [])
+    assert.equal(view.agent?.message, AGENT.message)
+    assert.deepEqual(view.sourceMessages.map((m) => m.id), ['msg_b907b003f594'])
+  })
+
+  it('uses a brief linked to the agent by terminal handle', () => {
+    const draft = { ...(FULL_BRIEF as any), id: 'TFS-PERF', terminal: AGENT.handle } as DecisionDraft
+    const view = buildBlockerView({ id: 'TFS-PERF', kind: 'agent', agent: AGENT, draft, ledgerEvents: [], messages: new Map() })
+    assert.equal(view.id, 'TFS-PERF')
+    assert.equal(view.briefStatus, 'complete')
+    assert.equal(view.summary, (FULL_BRIEF as any).summary)
+    assert.equal(view.agent?.handle, AGENT.handle)
+  })
+
+  it('lists blocked agents that no brief names, and skips linked or waiting ones', () => {
+    const gaps = agentBlockerGaps(
+      [
+        AGENT,
+        { ...AGENT, handle: 'term_linked', label: 'linked' },
+        { ...AGENT, handle: 'term_wait', state: 'waiting' as const }
+      ],
+      [{ ...(FULL_BRIEF as any), terminal: 'term_linked' } as DecisionDraft]
+    )
+    assert.equal(gaps.length, 1)
+    assert.equal(gaps[0].id, 'term_cc9c12e5')
+    assert.match(gaps[0].problems.join(' '), /reports it is blocked/)
+    assert.match(gaps[0].problems.join(' '), /"terminal"/)
+  })
+
+  it('tells the supervisor to link agent briefs by terminal handle', () => {
+    assert.match(briefInstructions('/x'), /"terminal"/)
+  })
+})
+
+describe('blockedAgentRefs', () => {
+  it('finds blocked agents by state or their own message, excluding the supervisor', async () => {
+    const { blockedAgentRefs } = await import('./supervisor-state')
+    const terminals = [
+      { tabId: 't1', leafId: 'l1', handle: 'term_a' },
+      { tabId: 't2', leafId: 'l2', handle: 'term_b' },
+      { tabId: 't3', leafId: 'l3', handle: 'term_sup' },
+      { tabId: 't4', leafId: 'l4', handle: 'term_c' }
+    ]
+    const agents = [
+      { paneKey: 't1:l1', title: 'worker A', state: 'done', lastAssistantMessage: 'Blocked on the owner’s calibration.' },
+      { paneKey: 't2:l2', title: 'worker B', state: 'working', lastAssistantMessage: 'Running tests.' },
+      { paneKey: 't3:l3', title: 'Orca backlog supervisor', state: 'done', lastAssistantMessage: 'Blocked on Jody for B1.' },
+      { paneKey: 't4:l4', title: 'worker C', state: 'blocked', lastAssistantMessage: 'Need input.' }
+    ]
+    const refs = blockedAgentRefs(agents, terminals, 'term_sup')
+    assert.deepEqual(refs.map((r) => r.handle), ['term_a', 'term_c'])
+    assert.equal(refs[0].message, 'Blocked on the owner’s calibration.')
   })
 })

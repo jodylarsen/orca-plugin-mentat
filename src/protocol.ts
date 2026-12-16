@@ -76,6 +76,8 @@ export interface DecisionDraft {
   since?: string
   sources?: string[]
   verified_at?: string
+  /** Terminal handle of the agent that raised the item, when an agent reported the blocker. */
+  terminal?: string
 }
 
 export interface LedgerEvent {

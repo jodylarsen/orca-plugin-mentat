@@ -4,8 +4,8 @@ import { models, readSelection, saveSelection, tools } from './launch'
 import type { ChildProcess } from 'node:child_process'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { collectOrcaMindMap } from './orca-collector'
-import { buildBlockerView, referencedMessageIds, verifySources } from './blocker-brief'
-import { gitCommitExists, loadSourceMessages, sourceFileExists } from './brief-sources'
+import { buildBlockerView, draftForAgent, referencedMessageIds, verifySources, type AgentRef } from './blocker-brief'
+import { gitCommitExists, loadAgentMessages, loadSourceMessages, sourceFileExists } from './brief-sources'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
 import {
   acquireClockLock,
@@ -1076,8 +1076,28 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     // Mentat shows them as written and only verifies their cited sources.
     const { drafts: allDrafts } = readDecisionDrafts(paths, project)
     const draftById = new Map(allDrafts.map((d) => [String(d.id), d]))
+
+    // Agents the mind-map shows as blocked or waiting: owner items even without a ledger entry.
+    const attentionNodes = (projNode?.childrenIds || [])
+      .map((id) => snap.nodes[id])
+      .filter((n) => n && n.kind === 'agent' && (n.state === 'blocked' || n.state === 'waiting') && n.terminalHandle)
+    const agentMessages = await loadAgentMessages(attentionNodes, cli)
+    const agentInputs = attentionNodes.map((n) => {
+      const agent: AgentRef = {
+        handle: String(n.terminalHandle),
+        host: n.host || 'local',
+        label: n.label,
+        state: n.state === 'waiting' ? 'waiting' : 'blocked',
+        message: agentMessages.get(n.id) ?? n.lastMessage ?? ''
+      }
+      const draft = draftForAgent(allDrafts, agent.handle)
+      return { id: draft ? String(draft.id) : `agent-${agent.handle}`, kind: 'agent' as const, agent, draft, ledgerEvents }
+    })
+    const agentItemIds = new Set(agentInputs.map((a) => a.id))
+
     const viewInputs = [
-      ...blockers.map((b) => ({
+      ...agentInputs,
+      ...blockers.filter((b) => !agentItemIds.has(b.id)).map((b) => ({
         id: b.id,
         kind: 'blocker' as const,
         draft: draftById.get(b.id),
@@ -1087,7 +1107,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         ledgerEvents
       })),
       ...(brief?.pendingDrafts || [])
-        .filter((d) => !blockers.some((b) => b.id === String(d.id)))
+        .filter((d) => !blockers.some((b) => b.id === String(d.id)) && !agentItemIds.has(String(d.id)))
         .map((d) => ({ id: String(d.id), kind: 'decision' as const, draft: d, ledgerEvents }))
     ]
 
@@ -1109,7 +1129,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     })
     const views = viewInputs.map((v) => buildBlockerView({ ...v, messages, sourceStatus }))
-    const blockerViews = views.filter((v) => v.kind === 'blocker')
+    const blockerViews = views.filter((v) => v.kind === 'blocker' || v.kind === 'agent')
     const decisionViews = views.filter((v) => v.kind === 'decision')
 
     // Build Roadmap (In-Flight & Backlog) from live agents + OpenProject index for this project

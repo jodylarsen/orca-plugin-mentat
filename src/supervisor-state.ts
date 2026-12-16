@@ -5,7 +5,16 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
-import { BRIEF_RULES_MARKER, briefInstructions, briefProblems, formatBriefGapNote, type BriefGap } from './blocker-brief'
+import {
+  agentBlockerGaps,
+  BRIEF_RULES_MARKER,
+  briefInstructions,
+  briefProblems,
+  formatBriefGapNote,
+  type AgentRef,
+  type BriefGap
+} from './blocker-brief'
+import { isExplicitAgentBlocker, normalizeAgentState } from './orca-collector'
 import type {
   ClockStatus,
   DecisionDraft,
@@ -1304,7 +1313,11 @@ export function formatPromptTemplate(
 }
 
 /** Owner items (active blockers and unsent decisions) whose brief is missing or incomplete. */
-export function collectBriefGaps(paths: SupervisorPaths, excludedProjectsRaw?: string): BriefGap[] {
+export function collectBriefGaps(
+  paths: SupervisorPaths,
+  excludedProjectsRaw?: string,
+  blockedAgents: AgentRef[] = []
+): BriefGap[] {
   let statuses: ProjectBriefingStatus[]
   try {
     statuses = getBriefingStatuses(excludedProjectsRaw, paths)
@@ -1312,8 +1325,10 @@ export function collectBriefGaps(paths: SupervisorPaths, excludedProjectsRaw?: s
     return []
   }
   const gaps: BriefGap[] = []
+  const everyDraft: DecisionDraft[] = []
   for (const st of statuses) {
     const { drafts } = readDecisionDrafts(paths, st.project)
+    everyDraft.push(...drafts)
     const byId = new Map(drafts.map((d) => [String(d.id), d]))
     const ids = new Set([...st.activeBlockers, ...st.pendingDrafts.map((d) => String(d.id))])
     for (const id of ids) {
@@ -1321,7 +1336,28 @@ export function collectBriefGaps(paths: SupervisorPaths, excludedProjectsRaw?: s
       if (problems.length > 0) gaps.push({ project: st.project, id, problems })
     }
   }
-  return gaps
+  return [...gaps, ...agentBlockerGaps(blockedAgents, everyDraft)]
+}
+
+const SUPERVISOR_TITLE_RE = /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i
+
+/** Local agents, other than the supervisor, whose state or own latest message says they are blocked. */
+export function blockedAgentRefs(agents: any[], terminals: any[], supervisorHandle = ''): AgentRef[] {
+  const handleByPane = new Map(terminals.map((t) => [`${t.tabId}:${t.leafId}`, String(t.handle || '')]))
+  return agents
+    .filter((a) => !SUPERVISOR_TITLE_RE.test(String(a.title || '')))
+    .filter((a) => {
+      const state = normalizeAgentState(a.state, a.lastAssistantMessage)
+      return state === 'blocked' || ((state === 'done' || state === 'idle') && isExplicitAgentBlocker(a.lastAssistantMessage))
+    })
+    .map((a) => ({
+      handle: handleByPane.get(String(a.paneKey)) || String(a.terminalHandle || ''),
+      host: 'local',
+      label: String(a.title || a.paneKey || 'agent'),
+      state: 'blocked' as const,
+      message: String(a.lastAssistantMessage || '')
+    }))
+    .filter((a) => a.handle && a.handle !== supervisorHandle)
 }
 
 export async function executeSupervisorTick(
@@ -1350,6 +1386,7 @@ export async function executeSupervisorTick(
     return { action: 'skipped', message: precheck.reason || 'Precheck blocked dispatch.' }
   }
 
+  let blockedAgents: AgentRef[] = []
   const buildTickBody = (cycle: number): string => {
     const template = fs.existsSync(paths.promptFile)
       ? fs.readFileSync(paths.promptFile, 'utf8').trim()
@@ -1359,7 +1396,7 @@ export async function executeSupervisorTick(
       // Custom prompt versions written before the brief rules still get them.
       body = `${body}\n\n${briefInstructions(decisionsDir(paths))}`
     }
-    const gapNote = formatBriefGapNote(collectBriefGaps(paths, settings.excludedProjects))
+    const gapNote = formatBriefGapNote(collectBriefGaps(paths, settings.excludedProjects, blockedAgents))
     if (gapNote) body = `${body}\n\n${gapNote}`
     const pausedState = readPausedState(paths)
     if (pausedState.error) {
@@ -1386,6 +1423,7 @@ export async function executeSupervisorTick(
   const terminals: any[] = termRes?.terminals || []
   const agentRes = await cli(['agent', 'list', '--environment', 'local'])
   const agents: any[] = agentRes?.agents || []
+  blockedAgents = blockedAgentRefs(agents, terminals, supervisor)
   let term = supervisor ? terminals.find((t) => t.handle === supervisor) : undefined
   if (!term) {
     const fallbackAgent = agents.find((a) =>

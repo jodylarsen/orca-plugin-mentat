@@ -18,6 +18,7 @@ Every item waiting on the owner (a decision, approval, access, review, missing i
 - Fields: "id"; "title" (at most 10 plain words); "summary" (2-4 sentences: what is blocked, why it cannot proceed without the owner, what waits on it); "context" (the background needed to decide without opening anything else: current state, what was already tried or decided, constraints); "question" (the one decision or action asked of the owner); "options" (2-4 real alternatives, each {"label", "pros", "cons"}; add "action": "close" only to an option that closes the tracker issue); "recommendation" (which option and why, starting "Option N:"); "tasks"; "impact"; "parallel" (what continues meanwhile); "evidence"; "waiting_on"; "since" (ISO 8601); "sources" (every message id, commit SHA, PR or issue reference, file path and URL the facts come from; write each as a bare value: msg_<id>, a commit SHA, owner/repo#N or owner/repo!N, a tracker key such as OP123 or ABC-12, a path, or a full URL); "verified_at" (ISO 8601 time you checked them).
 - No fabricated content. Every statement must come from a source you read this cycle and list in "sources". If something is unknown, write "unknown" and what would establish it. Do not invent options, pros, cons, deadlines or confidence figures. Do not add a "keep on hold" option; Mentat always offers one.
 - Verify before writing: re-read each cited message, commit, PR, issue and file, and confirm the item is still waiting (no answer in the ledger, not resolved upstream). Mentat checks that cited message ids, commits and files exist and flags any it cannot find.
+- For an item raised by an agent that reports it is blocked or waiting on the owner, add "terminal" with that agent's terminal handle so Mentat links the brief to the agent.
 - Write the brief no later than the cycle in which you record the blocker or send the question. Mentat lists items whose brief is missing or incomplete at the start of each check; fix those first.`
 }
 
@@ -54,9 +55,19 @@ export interface BriefFact {
 
 export type BriefStatus = 'complete' | 'incomplete' | 'missing'
 
+export interface AgentRef {
+  handle: string
+  host: string
+  label: string
+  state: 'blocked' | 'waiting'
+  /** The agent's own latest message, as written. */
+  message: string
+}
+
 export interface BlockerView {
   id: string
-  kind: 'blocker' | 'decision'
+  kind: 'blocker' | 'decision' | 'agent'
+  agent?: AgentRef
   briefStatus: BriefStatus
   problems: string[]
   title?: string
@@ -176,7 +187,8 @@ export function briefProblems(draft: DecisionDraft | undefined): string[] {
 
 export interface BuildViewInput {
   id: string
-  kind?: 'blocker' | 'decision'
+  kind?: 'blocker' | 'decision' | 'agent'
+  agent?: AgentRef
   draft?: DecisionDraft
   blockDetail?: string
   url?: string
@@ -192,6 +204,7 @@ export function referencedMessageIds(input: Omit<BuildViewInput, 'messages'>): s
   const related = input.ledgerEvents.filter((e) => (e.ids || []).map(String).includes(input.id))
   const haystack = [
     input.blockDetail ?? '',
+    input.agent?.message ?? '',
     stringList(d.sources).join(' '),
     text(d.evidence) ?? '',
     ...related.map((e) => e.detail)
@@ -208,6 +221,7 @@ export function buildBlockerView(input: BuildViewInput): BlockerView {
   const base = {
     id: input.id,
     kind: input.kind ?? 'blocker',
+    agent: input.agent,
     blockDetail: input.blockDetail,
     sourceMessages,
     history: related.map((e) => ({ kind: e.kind, at: e.at, detail: e.detail })),
@@ -281,6 +295,22 @@ export interface BriefGap {
   project: string
   id: string
   problems: string[]
+}
+
+/** The brief linked to an agent by its terminal handle, if any. */
+export function draftForAgent(drafts: DecisionDraft[], handle: string): DecisionDraft | undefined {
+  return drafts.find((d) => text((d as unknown as Record<string, unknown>).terminal) === handle)
+}
+
+/** Agents that report they are blocked but that no brief names by terminal handle. */
+export function agentBlockerGaps(agents: AgentRef[], drafts: DecisionDraft[]): BriefGap[] {
+  return agents
+    .filter((a) => a.state === 'blocked' && !draftForAgent(drafts, a.handle))
+    .map((a) => ({
+      project: `agent "${a.label}"`,
+      id: a.handle,
+      problems: ['reports it is blocked', 'no brief written; add one with "terminal" set to this handle']
+    }))
 }
 
 /** Prompt note listing owner items whose brief is missing or incomplete; empty when none. */

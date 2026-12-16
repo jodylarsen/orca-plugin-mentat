@@ -63,3 +63,34 @@ export function sourceFileExists(ref: string, repoDir: string, homeDir: string):
     : [repoDir ? path.join(repoDir, expanded) : '', path.join(homeDir, expanded)].filter(Boolean)
   return candidates.some((c) => fs.existsSync(c))
 }
+
+/**
+ * Full latest messages of the given agent nodes (snapshot copies are truncated),
+ * keyed by node id. Node ids are `agent:<host>:<paneKey>` with an optional `:<n>` suffix.
+ */
+export async function loadAgentMessages(
+  nodes: Array<{ id: string; host?: string }>,
+  cli: CliRunner
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  const hosts = Array.from(new Set(nodes.map((n) => n.host || 'local')))
+  await Promise.all(
+    hosts.map(async (host) => {
+      try {
+        const res = await cli(['agent', 'list', '--environment', host], { timeoutMs: 15000 })
+        const agents: unknown[] = Array.isArray(res?.agents) ? res.agents : []
+        for (const node of nodes.filter((n) => (n.host || 'local') === host)) {
+          const match = agents.find((raw) => {
+            const a = raw as { paneKey?: unknown }
+            const base = `agent:${host}:${String(a.paneKey ?? '')}`
+            return Boolean(a.paneKey) && (node.id === base || node.id.startsWith(`${base}:`))
+          }) as { lastAssistantMessage?: unknown } | undefined
+          if (typeof match?.lastAssistantMessage === 'string') out.set(node.id, match.lastAssistantMessage)
+        }
+      } catch {
+        // Fall back to the snapshot's shortened message.
+      }
+    })
+  )
+  return out
+}
