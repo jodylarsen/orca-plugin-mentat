@@ -27,6 +27,11 @@ Done:
   and no longer generates templated text, options or confidence figures.
 - **Forge references as sources** (OpenProject #533, Developed): `owner/repo#N` and
   `owner/repo!N` count as ticket references instead of missing files.
+- **Agent-reported blockers:** agents the mind-map shows as blocked or waiting
+  appear in the `.mentat` editor with their full latest message, linked to a
+  brief by `"terminal"`; answers go to the agent. The pane's blocker count and
+  the blocker notification include them, and each tick lists blocked agents
+  with no brief.
 - **Editor opens into view:** project clicks call `workspace.open` after
   `editor.open`, so the blocker pane is shown.
 
