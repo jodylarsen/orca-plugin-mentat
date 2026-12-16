@@ -32,6 +32,9 @@ Done:
   brief by `"terminal"`; answers go to the agent. The pane's blocker count and
   the blocker notification include them, and each tick lists blocked agents
   with no brief.
+- **Briefings live in their repositories:** each project's `.mentat` file is
+  written to `<main checkout>/.mentat/` (locally git-excluded) and opens in that
+  checkout's workspace, so opening no longer depends on a home-folder workspace.
 - **Editor opens into view:** project clicks call `workspace.open` after
   `editor.open`, so the blocker pane is shown.
 

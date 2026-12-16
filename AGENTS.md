@@ -12,6 +12,7 @@ Mentat is an Orca plugin (`id: "mentat"`, `execution: "trusted-worker"`) providi
 - `src/default-supervisor.ts` — Built-in default supervisor and self-review prompts.
 - `src/pr-review.ts` — Self-serve PR review core: `prReview*` settings validation, config/shim writer, secret scan, verdict classification, reviewer invocations, forge client, CI state machine, flock slots. Imports only `node:` builtins (Node runs it directly).
 - `src/pr-review-run.ts` / `src/pr-review-cli.ts` — One review run with injectable I/O, and the shell entry the `mentat-pr-review` shim executes.
+- `src/mentat-location.ts` — Where a project's briefing lives: `<main checkout>/.mentat/<project>.mentat`, excluded from git through the repository's local `.git/info/exclude`.
 - `src/protocol.ts` — Shared TypeScript interfaces between worker, panel, and editor.
 - `src/worker.test.ts` — Unit and integration test suite.
 - `src/pr-review.test.ts` — PR review tests (verdicts, settings, secret scan, CI state machine, mocked-fetch runs).
