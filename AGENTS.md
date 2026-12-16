@@ -12,6 +12,7 @@ Mentat is an Orca plugin (`id: "mentat"`, `execution: "trusted-worker"`) providi
 - `src/default-supervisor.ts` — Built-in default supervisor and self-review prompts.
 - `src/pr-review.ts` — Self-serve PR review core: `prReview*` settings validation, config/shim writer, secret scan, verdict classification, reviewer invocations, forge client, CI state machine, flock slots. Imports only `node:` builtins (Node runs it directly).
 - `src/pr-review-run.ts` / `src/pr-review-cli.ts` — One review run with injectable I/O, and the shell entry the `mentat-pr-review` shim executes.
+- `src/mentat-location.ts` — Where a project's briefing lives: `<main checkout>/.mentat/<project>.mentat`, excluded from git through the repository's local `.git/info/exclude`.
 - `src/protocol.ts` — Shared TypeScript interfaces between worker, panel, and editor.
 - `src/worker.test.ts` — Unit and integration test suite.
 - `src/pr-review.test.ts` — PR review tests (verdicts, settings, secret scan, CI state machine, mocked-fetch runs).
@@ -26,6 +27,7 @@ Run these from the repo root after any change:
 - `orca plugin validate .` / `orca plugin inspect .` — Verify manifest schema and permissions.
 
 ## Engineering Conventions & Guardrails
+- **Cross-platform:** The plugin must run on Windows, Linux and macOS. Do not spawn POSIX-only tools (`flock`, `sh`, `free`, `/proc/*`) or shell scripts; implement locking, system metrics and file handling in Node, use per-OS state directories, and handle `.cmd` launchers and rename retries on Windows.
 - **Portability:** Never hardcode usernames, local `/home/...` paths, machine-specific workspace UUIDs, hostnames, or org-specific project names. Resolve home/worktree IDs dynamically via Orca CLI.
 - **Security & UI safety:** Escape all dynamic strings with `esc()` before inserting into `innerHTML`. Never use `window.confirm()` / `alert()` / `prompt()` (disabled in Orca plugin webviews); use in-DOM confirmation instead.
 - **Orca CLI usage:**

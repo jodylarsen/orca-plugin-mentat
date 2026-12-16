@@ -47,15 +47,37 @@ export interface RelationshipEdge {
   subject?: string
 }
 
+export interface DecisionOption {
+  label: string
+  pros?: string
+  cons?: string
+  action?: 'close'
+  recommended?: boolean
+}
+
+/**
+ * Owner brief, written by the supervisor LLM into decisions/<project>.json.
+ * The first eight fields are the original decision-draft schema; the rest are
+ * the brief fields required by the supervisor prompt's brief rules.
+ */
 export interface DecisionDraft {
   id: string
   tasks: string | string[]
   evidence: string
   question: string
-  options: string[] | Record<string, unknown>
+  options: Array<string | DecisionOption> | Record<string, unknown>
   recommendation: string
   impact: string
   parallel: string
+  title?: string
+  summary?: string
+  context?: string
+  waiting_on?: string
+  since?: string
+  sources?: string[]
+  verified_at?: string
+  /** Terminal handle of the agent that raised the item, when an agent reported the blocker. */
+  terminal?: string
 }
 
 export interface LedgerEvent {

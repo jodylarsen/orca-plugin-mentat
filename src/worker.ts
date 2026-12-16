@@ -6,15 +6,18 @@ import type { ChildProcess } from 'node:child_process'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { computeBlockerState } from './blocker-state'
 import { collectOrcaMindMap } from './orca-collector'
-import { writePrReviewConfig } from './pr-review'
 import {
-  blockerCountLine,
-  describeBlocker,
-  droppedSince,
-  reconcileMentatFile,
-  topBlockedLine,
-  type MentatPayload
-} from './reconcile'
+  buildBlockerView,
+  draftForAgent,
+  referencedMessageIds,
+  separateDecisionCount,
+  verifySources,
+  type AgentRef
+} from './blocker-brief'
+import { gitCommitExists, loadAgentMessages, loadSourceMessages, sourceFileExists } from './brief-sources'
+import { containingWorkspace, ensureGitExcluded, findProject, mentatLocation, type MentatLocation } from './mentat-location'
+import { writePrReviewConfig } from './pr-review'
+import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
 import {
   acquireClockLock,
@@ -30,6 +33,7 @@ import {
   opScopeMatchesProject,
   probeClockLock,
   readClockState,
+  readDecisionDrafts,
   readLedger,
   readPausedState,
   recordBriefingAction,
@@ -220,8 +224,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       // ignore in headless/test hosts
     }
 
-    const notifyKey = snap.briefings
-      .flatMap((b) => b.activeBlockers.map((id) => `${b.project}:${id}`))
+    const notifyKey = [
+      ...snap.briefings.flatMap((b) => b.activeBlockers.map((id) => `${b.project}:${id}`)),
+      ...Object.values(snap.nodes)
+        .filter((n) => n.kind === 'agent' && n.state === 'blocked')
+        .map((n) => `agent:${n.host || 'local'}:${n.terminalHandle || n.id}`)
+    ]
       .sort()
       .join(',')
 
@@ -320,12 +328,24 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     const agentNodes = Object.values(collected.nodes).filter((n) => n.kind === 'agent')
     const working = agentNodes.filter((n) => n.state === 'working').length
-    const waiting = agentNodes.filter((n) => n.state === 'waiting' || n.state === 'blocked').length
+    // Blocked agents are counted under activeBlockers below, so the two counts do not overlap.
+    const waiting = agentNodes.filter((n) => n.state === 'waiting').length
     const idle = agentNodes.filter((n) => n.state === 'done' || n.state === 'idle').length
     const errors = agentNodes.filter((n) => n.state === 'error').length
     const projectsCovered = activeCoverage.filter((c) => c.working > 0).length
-    const pendingDecisions = briefings.reduce((acc, b) => acc + b.pendingDrafts.length, 0)
-    const activeBlockers = briefings.reduce((acc, b) => acc + b.activeBlockers.length, 0)
+    // A draft with an active blocker's id is that blocker's brief, already counted as a blocker.
+    const pendingDecisions = separateDecisionCount(briefings)
+    // Agents reporting themselves blocked count too, unless a brief already links them to a ledger blocker.
+    const linkedAgentHandles = new Set<string>()
+    for (const b of briefings) {
+      for (const d of readDecisionDrafts(paths, b.project).drafts) {
+        if (d.terminal && b.activeBlockers.includes(String(d.id))) linkedAgentHandles.add(String(d.terminal))
+      }
+    }
+    const unlinkedBlockedAgents = agentNodes.filter(
+      (n) => n.state === 'blocked' && !(n.terminalHandle && linkedAgentHandles.has(n.terminalHandle))
+    ).length
+    const activeBlockers = briefings.reduce((acc, b) => acc + b.activeBlockers.length, 0) + unlinkedBlockedAgents
 
     const nowMs = Date.now()
     const hourAgoMs = nowMs - 3600_000
@@ -848,38 +868,23 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
   })
 
-  let cachedHomeWsId = ''
-  const resolveHomeWorkspaceId = async (): Promise<string> => {
-    if (cachedHomeWsId) return cachedHomeWsId
-    try {
-      const wtRes = await cli(['worktree', 'list', '--environment', 'local', '--limit', '2000'])
-      const homeWt = (wtRes?.worktrees || []).find((w: any) => w.path === paths.home && w.id)
-      if (homeWt?.id) {
-        cachedHomeWsId = String(homeWt.id)
-        return cachedHomeWsId
-      }
-    } catch {
-      // ignore
-    }
-    try {
-      const res = await cli(['project', 'list', '--environment', 'local'])
-      const folderProj = (res?.projects || []).find(
-        (p: any) =>
-          p.kind === 'folder' && (p.folderPath === paths.home || p.displayName === '~' || p.name === '~')
-      )
-      if (folderProj) {
-        const repoId = Array.isArray(folderProj.sourceRepoIds) && folderProj.sourceRepoIds[0]
-          ? String(folderProj.sourceRepoIds[0])
-          : String(folderProj.id || '').replace(/^repo:/, '')
-        if (repoId) {
-          cachedHomeWsId = `${repoId}::${paths.home}`
-          return cachedHomeWsId
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return `folder:${paths.home}`
+  const listLocalWorktrees = async (): Promise<unknown[]> => {
+    const res = await cli(['worktree', 'list', '--environment', 'local', '--limit', '2000'])
+    return Array.isArray(res?.worktrees) ? res.worktrees : []
+  }
+
+
+  /** Where `project`'s briefing lives: in its main checkout when Orca lists one on this machine. */
+  const locateMentat = async (project: string): Promise<MentatLocation> => {
+    const res = await cli(['project', 'list', '--environment', 'local'])
+    const projectRef = findProject(Array.isArray(res?.projects) ? res.projects : [], project)
+    return mentatLocation(project, paths.briefingsDir, await listLocalWorktrees(), projectRef)
+  }
+
+  /** editor.open only adds the tab; workspace.open brings that workspace into view. */
+  const openEditorTab = async (workspaceId: string, relPath: string): Promise<void> => {
+    await orca.host.call('editor.open', { workspaceId, path: relPath })
+    await orca.host.call('workspace.open', { workspaceId })
   }
 
   orca.panels.handle('supervisor.openBlockerEditor', async (input: any) => {
@@ -911,6 +916,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const projNode = Object.values(snap.nodes).find(
       (n) => n.kind === 'project' && n.label.toLowerCase().replace(/[^a-z0-9-]+/g, '-') === project
     )
+    const location = await locateMentat(project)
     const recentAgents = (projNode?.childrenIds || [])
       .map((id) => snap.nodes[id])
       .filter(Boolean)
@@ -931,7 +937,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       projNode?.worktreePath ||
       (projNode?.childrenIds || []).map((id) => snap.nodes[id]?.worktreePath).find(Boolean) ||
       ''
-    const repoDir = worktreeDir || pathMod.join(paths.home, 'Developer', project)
+    const repoDir = location.repoDir || worktreeDir || pathMod.join(paths.home, 'Developer', project)
 
     const BUILTIN_TERMS: Record<string, string> = {
       'NO-GO': 'Stop / do not proceed: safety or verification gates have not been cleared.',
@@ -1072,343 +1078,65 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     }
 
-    // Build a plain business-language summary for each blocker (no commit hashes, markdown, or code jargon)
-    const stripTech = (s: string) =>
-      s
-        .replace(/[*`|]/g, '')
-        .replace(/\b[0-9a-f]{7,12}\b/gi, '')
-        .replace(/§\s*\d+/g, '')
-        .replace(/\s{2,}/g, ' ')
-        .trim()
+    // Owner briefs are written by the supervisor LLM (decisions/<project>.json).
+    // Mentat shows them as written and only verifies their cited sources.
+    const { drafts: allDrafts } = readDecisionDrafts(paths, project)
+    const draftById = new Map(allDrafts.map((d) => [String(d.id), d]))
 
-    const enrichedBlockers = blockers.map((b) => {
-      const ticketNums = new Set<string>()
-      if (/^OP\d+$/i.test(b.id)) ticketNums.add(b.id.slice(2))
-      for (const m of b.detail.matchAll(/\b(?:OP|WP|OpenProject)[ #:-]*(\d+(?:\/\d+)*)\b/gi)) {
-        const rawNums = m[1] || ''
-        for (const n of rawNums.split('/')) {
-          if (n) ticketNums.add(n)
-        }
+    // Agents the mind-map shows as blocked or waiting: owner items even without a ledger entry.
+    const attentionNodes = (projNode?.childrenIds || [])
+      .map((id) => snap.nodes[id])
+      .filter((n) => n && n.kind === 'agent' && (n.state === 'blocked' || n.state === 'waiting') && n.terminalHandle)
+    const agentMessages = await loadAgentMessages(attentionNodes, cli)
+    const agentInputs = attentionNodes.map((n) => {
+      const agent: AgentRef = {
+        handle: String(n.terminalHandle),
+        host: n.host || 'local',
+        label: n.label,
+        state: n.state === 'waiting' ? 'waiting' : 'blocked',
+        message: agentMessages.get(n.id) ?? n.lastMessage ?? ''
       }
+      const draft = draftForAgent(allDrafts, agent.handle)
+      return { id: draft ? String(draft.id) : `agent-${agent.handle}`, kind: 'agent' as const, agent, draft, ledgerEvents }
+    })
+    const agentItemIds = new Set(agentInputs.map((a) => a.id))
 
-      const ticketDetails: string[] = []
-      const assignees = new Set<string>()
-      for (const n of ticketNums) {
-        if (opIndex[n]?.[1]) {
-          const title = String(opIndex[n][1])
-          const status = opIndex[n][2] ? ` (${opIndex[n][2]})` : ''
-          ticketDetails.push(`${title}${status}`)
-          if (opIndex[n][3]) assignees.add(String(opIndex[n][3]))
-        }
-      }
+    const viewInputs = [
+      ...agentInputs,
+      ...blockers.filter((b) => !agentItemIds.has(b.id)).map((b) => ({
+        id: b.id,
+        kind: 'blocker' as const,
+        draft: draftById.get(b.id),
+        blockDetail: b.detail,
+        url: (b as { url?: string }).url,
+        triageComment: (b as { triageComment?: string }).triageComment,
+        ledgerEvents
+      })),
+      ...(brief?.pendingDrafts || [])
+        .filter((d) => !blockers.some((b) => b.id === String(d.id)) && !agentItemIds.has(String(d.id)))
+        .map((d) => ({ id: String(d.id), kind: 'decision' as const, draft: d, ledgerEvents }))
+    ]
 
-      const humanizeTech = (text: string): string =>
-        stripTech(text)
-          .replace(/\bPRs?\b/g, 'change request')
-          .replace(/\bCI\b/g, 'automated build checks')
-          .replace(/\bfmt,\s*clippy\b/gi, 'formatting and code-quality checks')
-          .replace(/\bdisposition\b/gi, 'final decision')
-          .replace(/\bmain\b/g, 'the main codebase')
-          .replace(/\s*\(OpenProject #\d+.*?\)/gi, '')
-          .replace(/\s*\(On hold\)/gi, '')
-          .trim()
-
-      const planReasonRaw = findPlanNote(b.id)
-      const combined = `${b.detail} ${planReasonRaw}`.toLowerCase()
-      const sentences: string[] = []
-      let businessTitle = b.id
-      let confidence = 75
-      let recommendation = ''
-      let options: Array<{ label: string; pros: string; cons: string }> = []
-
-      const stripDecisionPrefix = (text: string): string =>
-        text.replace(/^\s*decision\s*(?:\([^)]*\))?\s*:\s*/i, '').trim()
-
-      const makeShortBusinessTitle = (text: string): string => {
-        const cleaned = stripDecisionPrefix(humanizeTech(text))
-          .replace(/^backlog:\s*/i, '')
-          .replace(/^\[[^\]]+\]\s*/g, '')
-          .replace(/['’]s\b/gi, '')
-          .replace(/[()?:;"'.,/\\]+/g, ' ')
-          .trim()
-        const stop = new Set([
-          'the', 'a', 'an', 'and', 'or', 'for', 'of', 'to', 'in', 'on', 'at', 'by',
-          'from', 'with', 'is', 'are', 'was', 'were', 'be', 'been', 'does', 'do',
-          'did', 'should', 'would', 'could', 'can', 'will', 'also', 'after', 'before',
-          'into', 'under', 'over', 'about', 'that', 'this', 'these', 'those', 'its', 'it'
-        ])
-        const words = cleaned.split(/\s+/).filter(Boolean)
-        const meaningful = words.filter((w) => !stop.has(w.toLowerCase()))
-        const chosen = (meaningful.length >= 3 ? meaningful : words).slice(0, 5)
-        if (chosen.length === 0) return 'Blocked Item'
-        return chosen
-          .map((w) => (w.length <= 3 && /^[A-Z0-9-]+$/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
-          .join(' ')
-      }
-
-      const ownerLabel = assignees.size > 0 ? Array.from(assignees).join(', ') : 'the assigned engineer'
-      const rawTopic = stripDecisionPrefix(
-        ticketDetails.length > 0
-          ? humanizeTech(ticketDetails[0])
-          : planReasonRaw
-            ? humanizeTech(planReasonRaw).slice(0, 140)
-            : humanizeTech(b.detail).slice(0, 140)
-      )
-      const shortTopic = rawTopic.length > 100 ? `${rawTopic.slice(0, 97)}...` : rawTopic
-      const shortTitle = makeShortBusinessTitle(rawTopic)
-      const itemSummary = stripDecisionPrefix(
-        ticketDetails.length > 0
-          ? humanizeTech(ticketDetails.slice(0, 3).join('; '))
-          : planReasonRaw
-            ? humanizeTech(planReasonRaw).slice(0, 240)
-            : taskDescriptions[b.id]
-              ? humanizeTech(taskDescriptions[b.id]).slice(0, 220)
-              : shortTopic
-      )
-      const isDecisionQuestion = /\bdecision\s*(?:\([^)]*\))?\s*:/i.test(b.detail) || /\?\s*$/.test(rawTopic)
-
-      const triageRaw = typeof (b as any).triageComment === 'string' ? (b as any).triageComment.trim() : ''
-      const triageClean = triageRaw ? humanizeTech(triageRaw.replace(/\*\*/g, '')) : ''
-      const isTriageInfoRequest =
-        Boolean(triageClean) &&
-        /\b(?:must answer|still has to decide|need(?:s)? (?:your|human|owner|an?) (?:answer|decision|input|confirmation)|provide|specify|clarify|\(a\)|\(1\)|\?)\b/i.test(
-          triageRaw
-        )
-
-      if (isTriageInfoRequest) {
-        businessTitle = shortTitle
-        confidence = 80
-        sentences.push(`Task: ${itemSummary}.`)
-        sentences.push(`Triage information requested: ${triageClean}`)
-        recommendation = `Provide the requested information in the response field below so ${ownerLabel} can proceed.`
-        options = [
-          {
-            label: `Keep "${shortTopic}" on hold until the requested information is provided`,
-            pros: 'Prevents guessing or acting on incomplete requirements.',
-            cons: `Leaves "${shortTopic}" paused until you supply the requested details.`
-          }
-        ]
-      } else if (/archive access|closed .*pr|late findings|cursor/.test(combined)) {
-        businessTitle = 'Archive Access for Past Reviews'
-        confidence = 80
-        sentences.push(
-          'An automated code-review tool left late comments on a previously closed change, and the team needs to check whether any of those issues still affect the live product.'
-        )
-        sentences.push(
-          'Work is blocked because the team does not currently have access to the historical archive where those review comments are stored.'
-        )
-        sentences.push(
-          'Decide whether to grant archive access so an engineer can complete the check, or close this follow-up as no longer needed.'
-        )
-        recommendation = `Grant archive access (or export the review comments) so ${ownerLabel} can verify whether any late findings still affect the live product.`
-        options = [
-          {
-            label: 'Grant archive access and audit the past review comments',
-            pros: 'Confirms whether any unreviewed comments found bugs still present in the live product.',
-            cons: 'Requires granting or exporting archive access before work can resume.'
-          },
-          {
-            label: 'Close this follow-up without checking the historical archive',
-            pros: 'Clears the blocker immediately with no extra access setup.',
-            cons: 'Leaves any unverified comments from the closed change unchecked.'
-          }
-        ]
-      } else if (/ci job fails|pass locally|reopen diagnosis|leave disposition/.test(combined)) {
-        businessTitle = 'Verify Merged Server Build Failure'
-        confidence = 80
-        sentences.push(
-          'A code change passed all checks on the developer’s machine and was merged, but an automated server build check failed and the tracking item is still on hold.'
-        )
-        sentences.push(
-          'Decide whether the team should re-open an investigation into the server build failure or close this item as resolved.'
-        )
-        recommendation = `Close this item as resolved if the merged code is working, or re-open the investigation if you want ${ownerLabel} to verify why the server build check failed.`
-        options = [
-          {
-            label: 'Close as resolved (keep the merged change, skip re-investigation)',
-            pros: 'Clears the hold immediately since the fix passed local checks and is already merged.',
-            cons: 'Does not investigate why the automated server build check failed.'
-          },
-          {
-            label: 'Re-open investigation into the server build check failure',
-            pros: 'Identifies and fixes any underlying build or environment issue on the server.',
-            cons: 'Spends engineering time investigating an already-merged change.'
-          }
-        ]
-      } else if (isDecisionQuestion) {
-        businessTitle = shortTitle
-        confidence = 75
-        const cleanQ = rawTopic.replace(/\?+$/, '').trim()
-        const capQ = cleanQ.charAt(0).toUpperCase() + cleanQ.slice(1)
-        sentences.push(`Question for you: ${capQ}?`)
-        if (planReasonRaw) {
-          sentences.push(`Context: ${humanizeTech(planReasonRaw).slice(0, 220)}.`)
-        }
-        if (/\bcover\b|\bapply\b|\binclude\b/i.test(cleanQ)) {
-          recommendation = `Yes — apply the rule consistently unless you want an explicit exception for ${ownerLabel}.`
-          options = [
-            {
-              label: `Yes — ${cleanQ} (enforce the rule)`,
-              pros: 'Keeps policy enforcement consistent and avoids unapproved exceptions.',
-              cons: 'May require extra setup (such as mirroring images internally) before work resumes.'
-            },
-            {
-              label: `No — exempt this case (${cleanQ} does not apply)`,
-              pros: `Unblocks ${ownerLabel} to proceed directly without extra mirroring or workarounds.`,
-              cons: 'Leaves this case outside the restriction.'
-            },
-            {
-              label: `Keep "${shortTopic}" on hold for now`,
-              pros: 'Defers the policy call until you have more context.',
-              cons: `Leaves ${ownerLabel} paused on this item.`
-            }
-          ]
-        } else {
-          recommendation = `Approve "${cleanQ}" if you want ${ownerLabel} to proceed, or choose No to close it without making the change.`
-          options = [
-            {
-              label: `Yes — ${cleanQ}`,
-              pros: `Authorizes the change and unblocks ${ownerLabel} to execute it.`,
-              cons: 'Applies the change as proposed.'
-            },
-            {
-              label: `No — do not ${cleanQ} (close without changing)`,
-              pros: 'Leaves the current environment untouched and clears the ticket.',
-              cons: 'Skips the proposed change.'
-            },
-            {
-              label: `Keep "${shortTopic}" on hold for now`,
-              pros: 'Defers the decision while other independent work continues.',
-              cons: `Leaves ${ownerLabel} paused on this item.`
-            }
-          ]
-        }
-      } else if (/\b(?:conflict|disagree)\b.*\b(?:order|identity)\b/i.test(combined)) {
-        businessTitle = shortTitle || 'Order & Identity Conflict'
-        confidence = 75
-        sentences.push(`Task: ${itemSummary}.`)
-        sentences.push(
-          'Two plans disagree on the order of changes or whether existing identities should be preserved. Choose which approach to follow so work can resume safely.'
-        )
-        recommendation = `Preserve existing identities unless you explicitly want a clean rebuild.`
-        options = [
-          {
-            label: `Preserve existing identities and follow the incremental plan`,
-            pros: 'Avoids breaking services that depend on current identities.',
-            cons: 'Carries forward existing state rather than starting fresh.'
-          },
-          {
-            label: `Rebuild from scratch with fresh identities`,
-            pros: 'Produces a uniform setup with no legacy identity baggage.',
-            cons: 'Risks disrupting dependent services unless they are updated together.'
-          }
-        ]
-      } else if (/\bhold until\b|\bwait(?:ing)? (?:for|on|until)\b|\buntil\b.*\bpasses?\b/i.test(b.detail)) {
-        businessTitle = shortTitle
-        confidence = 75
-        sentences.push(`Task: ${itemSummary}.`)
-        if (planReasonRaw) {
-          sentences.push(`Blocker status: ${humanizeTech(planReasonRaw).slice(0, 220)}.`)
-        } else {
-          sentences.push('This item is waiting on the stated prerequisite or verification run to pass before proceeding.')
-        }
-        recommendation = `Keep "${shortTopic}" on hold until the required check passes, or release the hold if you have already verified it.`
-        options = [
-          {
-            label: `Keep "${shortTopic}" on hold until the prerequisite passes`,
-            pros: 'Prevents premature changes while waiting on the required verification run.',
-            cons: `Leaves "${shortTopic}" paused until the check completes.`
-          },
-          {
-            label: `Release hold and proceed with "${shortTopic}" now`,
-            pros: `Unblocks ${ownerLabel} to continue immediately.`,
-            cons: 'Proceeds without waiting for the prerequisite check to complete.'
-          }
-        ]
-      } else if (/deploy|deployment|release|publish|rollout/.test(combined) && !/\b(?:fail|failed|error|broken|do not|don't|never|block|hold|pending|incomplete)\b/.test(combined)) {
-        businessTitle = shortTitle || 'Deployment Gate'
-        confidence = 65
-        sentences.push(`Task: ${itemSummary}. Work is paused at a deployment or release gate; review the technical note before proceeding.`)
-        recommendation = `Review the readiness of "${shortTopic}" before approving deployment, or keep it on hold.`
-        options = [
-          {
-            label: `Hold deployment of "${shortTopic}" until verified`,
-            action: 'hold',
-            pros: 'Prevents premature changes to live systems.',
-            cons: `Delays release of "${shortTopic}".`
-          },
-          {
-            label: `Approve deployment of "${shortTopic}" to live systems`,
-            action: 'proceed',
-            pros: `Releases "${shortTopic}" immediately.`,
-            cons: 'Applies changes directly to live infrastructure.'
-          }
-        ]
-      } else if (/approval|approve|permission|credential|secret|access/.test(combined)) {
-        businessTitle = shortTitle || 'Authorization Required'
-        confidence = 75
-        sentences.push(`Task: ${itemSummary}. Work is paused pending your permission, credential approval, or policy sign-off.`)
-        if (planReasonRaw && ticketDetails.length > 0) {
-          sentences.push(`Next step once unblocked: ${humanizeTech(planReasonRaw).slice(0, 220)}.`)
-        }
-        recommendation = `Approve "${shortTopic}" (permission, access, or sign-off) so ${ownerLabel} can continue.`
-        options = [
-          {
-            label: `Approve "${shortTopic}" and resume work`,
-            pros: `Unblocks ${ownerLabel} to complete "${shortTopic}".`,
-            cons: 'Grants the requested permission, access, or credential scope.'
-          },
-          {
-            label: `Keep "${shortTopic}" on hold and continue other independent work`,
-            pros: 'Maintains strict access boundaries until reviewed.',
-            cons: `Leaves "${shortTopic}" paused.`
-          }
-        ]
-      } else {
-        businessTitle = shortTitle
-        if (ticketDetails.length > 0) {
-          sentences.push(`This item is on hold: ${humanizeTech(ticketDetails.slice(0, 3).join('; '))}.`)
-        } else if (planReasonRaw) {
-          sentences.push(`This item is on hold: ${humanizeTech(planReasonRaw).slice(0, 240)}.`)
-        } else if (taskDescriptions[b.id]) {
-          sentences.push(`This item is on hold: ${humanizeTech(taskDescriptions[b.id]).slice(0, 220)}.`)
-        } else {
-          sentences.push('This item is paused and awaiting your decision.')
-        }
-        if (planReasonRaw && ticketDetails.length > 0) {
-          sentences.push(`Next step once unblocked: ${humanizeTech(planReasonRaw).slice(0, 220)}.`)
-        }
-        recommendation = `Approve "${shortTopic}" to unblock ${ownerLabel}, or keep it on hold while other work continues.`
-        options = [
-          {
-            label: `Proceed with "${shortTopic}"`,
-            pros: `Unblocks ${ownerLabel} to execute "${shortTopic}".`,
-            cons: 'Proceeds under the current plan scope without further changes.'
-          },
-          {
-            label: `Keep "${shortTopic}" on hold and focus on other work`,
-            pros: 'Keeps parallel work moving while deferring this item.',
-            cons: `Leaves "${shortTopic}" paused until you revisit it.`
-          }
-        ]
-      }
-
-      if (assignees.size > 0) {
-        sentences.push(`Assigned to: ${Array.from(assignees).join(', ')}.`)
-      }
-
-      return {
-        ...b,
-        businessTitle,
-        confidence,
-        recommendation,
-        options,
-        plainSummary: sentences.join(' '),
-        summaryTitle: stripTech(
-          businessTitle === 'Decision Required' ? b.detail.replace(/\s*\(OpenProject #\d+.*?\)/i, '') : businessTitle
-        )
+    const messages = await loadSourceMessages(
+      [
+        ...viewInputs.flatMap((v) => referencedMessageIds(v)),
+        ...viewInputs.flatMap((v) => (Array.isArray(v.draft?.sources) ? v.draft.sources.map(String) : []))
+      ],
+      cli
+    )
+    const citedRefs = viewInputs.flatMap((v) => (Array.isArray(v.draft?.sources) ? v.draft.sources.map(String) : []))
+    const sourceStatus = await verifySources(citedRefs, {
+      messageExists: (id) => messages.has(id),
+      commitExists: (sha) => gitCommitExists(repoDir, sha),
+      fileExists: (p) => sourceFileExists(p, repoDir, paths.home),
+      ticketExists: (ref) => {
+        const num = ref.match(/^(?:OP|WP)[ #:-]*(\d+)$/i)?.[1]
+        return Boolean((num && opIndex[num]) || opIndex[ref])
       }
     })
+    const views = viewInputs.map((v) => buildBlockerView({ ...v, messages, sourceStatus }))
+    const blockerViews = views.filter((v) => v.kind === 'blocker' || v.kind === 'agent')
+    const decisionViews = views.filter((v) => v.kind === 'decision')
 
     // Build Roadmap (In-Flight & Backlog) from live agents + OpenProject index for this project
     const roadmapInFlight: Array<{ id: string; title: string; status: string; owner: string }> = []
@@ -1455,14 +1183,19 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       `${project} currently has ${workingAgents.length} active workstream${workingAgents.length === 1 ? '' : 's'}, ` +
         `${waitingAgents.length} waiting for input, and ${completedAgents.length} completed session${completedAgents.length === 1 ? '' : 's'}.`
     )
-    businessLines.push(blockerCountLine(enrichedBlockers.length, brief?.pendingDrafts.length || 0))
+    const withoutBrief = views.filter((v) => v.briefStatus !== 'complete').length
+    businessLines.push(blockerCountLine(blockerViews.length, decisionViews.length))
+    if (withoutBrief > 0) {
+      businessLines.push(`${withoutBrief} of them still need${withoutBrief === 1 ? 's' : ''} a complete brief from the supervisor.`)
+    }
     if (roadmapInFlight.length > 0) {
-      const topInFlight = roadmapInFlight.slice(0, 3).map((r) => stripTech(r.title)).filter(Boolean)
+      const topInFlight = roadmapInFlight.slice(0, 3).map((r) => r.title.trim()).filter(Boolean)
       if (topInFlight.length > 0) {
         businessLines.push(`Active priorities underway: ${topInFlight.join('; ')}.`)
       }
     }
-    const topBlocked = topBlockedLine(enrichedBlockers.map((b) => b.summaryTitle))
+    // Titles come from the supervisor's briefs; items without one are named by id.
+    const topBlocked = topBlockedLine(blockerViews.map((v) => v.title || v.id))
     if (topBlocked) businessLines.push(topBlocked)
 
     let openprojectUrl = (process.env.OPENPROJECT_URL || '').trim().replace(/\/+$/, '').replace(/\/api\/v3$/i, '')
@@ -1480,18 +1213,24 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     }
 
-    fs.mkdirSync(paths.briefingsDir, { recursive: true })
-    const filePath = pathMod.join(paths.briefingsDir, `${project}.mentat`)
+    const filePath = location.filePath
+    fs.mkdirSync(pathMod.dirname(filePath), { recursive: true })
+    if (location.repoDir && !ensureGitExcluded(location.repoDir)) {
+      orca.log(`openBlockerEditor: ${location.repoDir} has no git directory; .mentat/ is not excluded from git`)
+    }
     // Evidence for anything the previous briefing listed that this one no longer does.
+    // Briefings written before they moved into the project checkout are read from the state folder.
+    const legacyPath = pathMod.join(paths.briefingsDir, `${project}.mentat`)
+    const prevPath = fs.existsSync(filePath) ? filePath : fs.existsSync(legacyPath) ? legacyPath : ''
     let resolvedSinceLastBriefing: ReturnType<typeof droppedSince> = []
     try {
-      if (fs.existsSync(filePath)) {
-        const prev = JSON.parse(fs.readFileSync(filePath, 'utf8')) as MentatPayload
+      if (prevPath) {
+        const prev = JSON.parse(fs.readFileSync(prevPath, 'utf8')) as MentatPayload
         resolvedSinceLastBriefing = droppedSince(
           prev,
           {
-            blockerIds: new Set(enrichedBlockers.map((b) => b.id)),
-            decisionIds: new Set((brief?.pendingDrafts || []).map((d) => String(d.id)))
+            blockerIds: new Set(blockerViews.map((v) => v.id)),
+            decisionIds: new Set(decisionViews.map((v) => v.id))
           },
           ledgerEvents,
           computeBlockerState(ledgerEvents, opIndex, project),
@@ -1507,8 +1246,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       hasPlan: brief?.hasPlan ?? false,
       openprojectUrl,
       projectSummary: businessLines,
-      blockers: enrichedBlockers,
-      decisions: brief?.pendingDrafts || [],
+      blockers: blockerViews,
+      decisions: decisionViews,
       roadmap: {
         inFlight: roadmapInFlight,
         backlog: roadmapBacklog
@@ -1527,9 +1266,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     // Open in Orca's editor pane if requested (path must be relative to the target workspace)
     if (input?.open !== false) {
-      const homeWs = await resolveHomeWorkspaceId()
-      const relPath = pathMod.relative(paths.home, filePath)
-      await orca.host.call('editor.open', { workspaceId: homeWs, path: relPath })
+      if (!location.workspace || !location.relPath) {
+        throw new Error(
+          `Wrote ${filePath}, but no Orca workspace on this machine contains it: add ${project}'s repository to Orca to open its briefing.`
+        )
+      }
+      await openEditorTab(location.workspace.id, location.relPath)
     }
     return JSON.parse(JSON.stringify({ ok: true, path: filePath, data: payload })) as any
   })
@@ -1541,7 +1283,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, '-')
     try {
-      const res = await reconcileMentatFile(project, paths, input?.payload)
+      // Agents the latest snapshot shows as blocked or waiting; unknown (undefined) before the first snapshot.
+      const blockedAgentHandles = latestSnapshot
+        ? new Set(
+            Object.values(latestSnapshot.nodes)
+              .filter((n) => n.kind === 'agent' && (n.state === 'blocked' || n.state === 'waiting') && n.terminalHandle)
+              .map((n) => String(n.terminalHandle))
+          )
+        : undefined
+      const { filePath } = await locateMentat(project)
+      const res = await reconcileMentatFile(project, paths, input?.payload, { blockedAgentHandles, filePath })
       return JSON.parse(JSON.stringify({ ok: true, changed: res.changed, written: res.written, data: res.data })) as any
     } catch (err: any) {
       const reason = String(err?.message || err)
@@ -1622,12 +1373,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     }
     if (!workspaceId) {
-      workspaceId = await resolveHomeWorkspaceId()
-      relPath = pathMod.relative(paths.home, absPath)
+      const container = containingWorkspace(await listLocalWorktrees(), absPath)
+      if (container) {
+        workspaceId = container.id
+        relPath = pathMod.relative(container.path, absPath)
+      }
     }
 
     if (!relPath.startsWith('..') && !pathMod.isAbsolute(relPath)) {
-      await orca.host.call('editor.open', { workspaceId, path: relPath })
+      await openEditorTab(workspaceId, relPath)
       return { ok: true, kind: 'editor', path: relPath }
     }
 

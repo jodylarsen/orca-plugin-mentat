@@ -31,7 +31,7 @@ interface DecisionEntry {
   [key: string]: unknown
 }
 
-/** The JSON written to `<briefingsDir>/<project>.mentat`. Unknown fields are carried through. */
+/** The JSON of a project's `.mentat` briefing. Unknown fields are carried through. */
 export interface MentatPayload {
   project: string
   projectSummary?: string[]
@@ -48,6 +48,8 @@ export interface ReconcileSources {
   ticketIndexUpdatedAt: number
   drafts: DecisionDraft[]
   now: number
+  /** Terminal handles of agents that currently report a blocker; omit when agent state is unknown. */
+  blockedAgentHandles?: Set<string>
 }
 
 export interface ReconcileResult {
@@ -76,7 +78,7 @@ export function topBlockedLine(titles: string[]): string | null {
 export function recountSummary(lines: string[], blockers: BlockerEntry[], decisionCount: number): string[] {
   const rest = lines.filter((l) => !COUNT_LINE_RE.test(l) && !TOP_LINE_RE.test(l))
   const insertAt = Math.min(1, rest.length)
-  const top = topBlockedLine(blockers.map((b) => String(b.summaryTitle || b.businessTitle || b.id)))
+  const top = topBlockedLine(blockers.map((b) => String(b.title || b.summaryTitle || b.businessTitle || b.id)))
   const out = [...rest.slice(0, insertAt), blockerCountLine(blockers.length, decisionCount), ...rest.slice(insertAt)]
   return top ? [...out, top] : out
 }
@@ -147,6 +149,13 @@ export function droppedSince(
   ]
 }
 
+/** Terminal handle of an agent-reported item, or undefined for ledger and tracker items. */
+function agentHandleOf(entry: BlockerEntry): string | undefined {
+  if (entry.kind !== 'agent') return undefined
+  const agent = entry.agent as { handle?: unknown } | undefined
+  return typeof agent?.handle === 'string' ? agent.handle : undefined
+}
+
 /** Pure reconciliation of a briefing against the current ledger, ticket index and drafts. */
 export function reconcilePayload(prev: MentatPayload, sources: ReconcileSources): { payload: MentatPayload; changed: boolean } {
   const { project } = prev
@@ -156,19 +165,44 @@ export function reconcilePayload(prev: MentatPayload, sources: ReconcileSources)
 
   const prevBlockers = Array.isArray(prev.blockers) ? prev.blockers : []
   const prevBlockerIds = new Set(idList(prevBlockers))
+  // Agent-reported items are not in the ledger: they stay while the agent still reports a blocker.
+  const agentStillBlocked = (b: BlockerEntry): boolean => {
+    const handle = agentHandleOf(b)
+    if (handle === undefined) return false
+    return !sources.blockedAgentHandles || sources.blockedAgentHandles.has(handle)
+  }
+  const keptAgentIds = new Set(prevBlockers.filter(agentStillBlocked).map((b) => String(b.id)))
   const blockers = [
-    ...prevBlockers.filter((b) => activeSet.has(String(b.id))),
+    ...prevBlockers.filter((b) => activeSet.has(String(b.id)) || keptAgentIds.has(String(b.id))),
     ...state.active.filter((id) => !prevBlockerIds.has(id)).map((id) => describeBlocker(id, events, sources.ticketIndex))
   ]
 
   const settled = new Set([...lastEventIndexById(events, 'sent').keys(), ...lastEventIndexById(events, 'answer').keys()])
-  const decisions = sources.drafts.filter((d) => !settled.has(String(d.id))) as unknown as DecisionEntry[]
-  const decisionIds = new Set(idList(decisions))
+  const blockerIds = new Set(idList(blockers))
+  // A brief shown as a blocker (an agent-reported item linked to its brief) is not a separate decision.
+  const pendingDrafts = sources.drafts.filter((d) => !settled.has(String(d.id)) && !blockerIds.has(String(d.id)))
   const prevDecisions = Array.isArray(prev.decisions) ? prev.decisions : []
+  // Keep the briefing's own entries (they carry the verified brief view); add new drafts as written.
+  const prevDecisionById = new Map(prevDecisions.map((d) => [String(d.id), d]))
+  const decisions = pendingDrafts.map(
+    (d) => prevDecisionById.get(String(d.id)) ?? (d as unknown as DecisionEntry)
+  )
+  const decisionIds = new Set(idList(decisions))
 
-  const dropped = droppedSince(prev, { blockerIds: activeSet, decisionIds }, events, state, sources.now)
+  const agentItemIds = new Set(prevBlockers.filter((b) => agentHandleOf(b) !== undefined).map((b) => String(b.id)))
+  const dropped = droppedSince(
+    prev,
+    { blockerIds: new Set([...activeSet, ...keptAgentIds]), decisionIds },
+    events,
+    state,
+    sources.now
+  ).map((r) =>
+    agentItemIds.has(r.id) && r.resolvedBy === 'no-longer-reported'
+      ? { ...r, detail: 'The agent no longer reports a blocker' }
+      : r
+  )
   const droppedIds = new Set(dropped.map((r) => r.id))
-  const stillListed = new Set([...activeSet, ...decisionIds])
+  const stillListed = new Set([...activeSet, ...keptAgentIds, ...decisionIds])
   const prevResolved = Array.isArray(prev.resolvedSinceLastBriefing) ? prev.resolvedSinceLastBriefing : []
   const resolvedSinceLastBriefing = [
     ...prevResolved.filter((r) => !stillListed.has(r.id) && !droppedIds.has(r.id)),
@@ -231,7 +265,7 @@ function writeAtomic(filePath: string, payload: MentatPayload): void {
 }
 
 /**
- * Reconcile `<briefingsDir>/<project>.mentat` against the ledger under the ledger flock, and
+ * Reconcile a project's `.mentat` briefing against the ledger under the ledger flock, and
  * rewrite it atomically when anything changed. When the canonical file does not exist, the
  * caller's `fallback` payload (the document the editor has open) is reconciled but not written.
  * Throws on any unreadable source so callers never present unreconciled data as current.
@@ -240,10 +274,17 @@ export async function reconcileMentatFile(
   project: string,
   paths: SupervisorPaths,
   fallback?: unknown,
-  now: () => number = Date.now
+  opts: {
+    now?: () => number
+    /** Terminal handles of agents that currently report a blocker; omit when unknown. */
+    blockedAgentHandles?: Set<string>
+    /** The briefing's location; defaults to `<briefingsDir>/<project>.mentat`. */
+    filePath?: string
+  } = {}
 ): Promise<ReconcileResult> {
   if (!PROJECT_RE.test(project)) throw new Error(`Invalid project name: ${project}`)
-  const filePath = path.join(paths.briefingsDir, `${project}.mentat`)
+  const { now = Date.now, blockedAgentHandles } = opts
+  const filePath = opts.filePath ?? path.join(paths.briefingsDir, `${project}.mentat`)
   return withFlock(paths.ledgerLockPath, () => {
     const events = readLedger(paths)
     const { index, updatedAt } = readTicketIndex(paths)
@@ -265,7 +306,8 @@ export async function reconcileMentatFile(
       ticketIndex: index,
       ticketIndexUpdatedAt: updatedAt,
       drafts,
-      now: now()
+      now: now(),
+      blockedAgentHandles
     })
     const written = changed && onDisk
     if (written) writeAtomic(filePath, payload)

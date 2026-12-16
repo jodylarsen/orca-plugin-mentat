@@ -12,8 +12,12 @@ import activate, { deactivate } from './worker'
 const tempDirs: string[] = []
 
 // Assertions read optional payload fields freely.
-async function reconcileMentatFile(project: string, paths: SupervisorPaths): Promise<{ changed: boolean; data: any }> {
-  return reconcileFile(project, paths)
+async function reconcileMentatFile(
+  project: string,
+  paths: SupervisorPaths,
+  blockedAgentHandles?: Set<string>
+): Promise<{ changed: boolean; data: any }> {
+  return reconcileFile(project, paths, undefined, { blockedAgentHandles })
 }
 
 afterEach(() => {
@@ -210,6 +214,72 @@ describe('reconcileMentatFile', () => {
     const before = fs.readFileSync(filePath, 'utf8')
     await assert.rejects(() => reconcileMentatFile('alpha', paths), /Corrupt ledger/)
     assert.equal(fs.readFileSync(filePath, 'utf8'), before)
+  })
+})
+
+describe('reconciling agent-reported blockers and briefs', () => {
+  function withAgentItem(paths: SupervisorPaths): string {
+    const filePath = staleMentat(paths, [], ['D1'])
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    data.blockers = [
+      {
+        id: 'agent-term_a',
+        kind: 'agent',
+        title: 'Calibrate perf budget',
+        briefStatus: 'missing',
+        agent: { handle: 'term_a', host: 'local', label: 'worker', state: 'blocked', message: 'Blocked on the owner.' }
+      }
+    ]
+    data.decisions = [{ id: 'D1', kind: 'decision', briefStatus: 'complete', question: 'Decide D1?', summary: 'kept' }]
+    fs.writeFileSync(filePath, JSON.stringify(data), 'utf8')
+    return filePath
+  }
+
+  it('keeps an agent item while the agent still reports a blocker, and keeps brief fields', async () => {
+    const paths = makePaths()
+    writeLedger(paths, [])
+    writeDrafts(paths, ['D1'])
+    withAgentItem(paths)
+    const res = await reconcileMentatFile('alpha', paths, new Set(['term_a']))
+    assert.deepEqual(res.data.blockers.map((b: any) => b.id), ['agent-term_a'])
+    assert.deepEqual(res.data.resolvedSinceLastBriefing ?? [], [])
+    assert.equal(res.data.decisions[0].summary, 'kept')
+  })
+
+  it('does not list a brief again as a decision when it is already shown as a blocker', async () => {
+    const paths = makePaths()
+    writeLedger(paths, [])
+    writeDrafts(paths, ['D1', 'TFS-PERF'])
+    const filePath = withAgentItem(paths)
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    data.blockers[0].id = 'TFS-PERF'
+    fs.writeFileSync(filePath, JSON.stringify(data), 'utf8')
+    const res = await reconcileMentatFile('alpha', paths, new Set(['term_a']))
+    assert.deepEqual(res.data.blockers.map((b: any) => b.id), ['TFS-PERF'])
+    assert.deepEqual(res.data.decisions.map((d: any) => d.id), ['D1'])
+  })
+
+  it('keeps agent items when the caller does not know agent state', async () => {
+    const paths = makePaths()
+    writeLedger(paths, [])
+    writeDrafts(paths, ['D1'])
+    withAgentItem(paths)
+    const res = await reconcileMentatFile('alpha', paths)
+    assert.deepEqual(res.data.blockers.map((b: any) => b.id), ['agent-term_a'])
+  })
+
+  it('drops an agent item once the agent no longer reports a blocker', async () => {
+    const paths = makePaths()
+    writeLedger(paths, [])
+    writeDrafts(paths, ['D1'])
+    withAgentItem(paths)
+    const res = await reconcileMentatFile('alpha', paths, new Set())
+    assert.deepEqual(res.data.blockers, [])
+    assert.deepEqual(
+      res.data.resolvedSinceLastBriefing.map((r: any) => [r.id, r.resolvedBy, r.detail]),
+      [['agent-term_a', 'no-longer-reported', 'The agent no longer reports a blocker']]
+    )
+    assert.equal(res.data.projectSummary[1], blockerCountLine(0, 1))
   })
 })
 
