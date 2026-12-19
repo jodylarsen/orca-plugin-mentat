@@ -279,6 +279,42 @@ describe('worker integration', () => {
     await w.deactivate()
   })
 
+  it('sends every UI-facing worker and client error to errors.jsonl, once while it persists', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(path.join(paths.plansDir, 'decisions', 'alpha.json'), '{not json', 'utf8')
+    fs.writeFileSync(paths.pausedPath, '{broken', 'utf8')
+    const host = mockHost({ settings: { supervisorTerminal: 'term_sup', clockEnabled: false } })
+    const mockCli = async (args: string[]) => {
+      if (args[0] === 'agent' && args[1] === 'list') throw new Error('agent list timed out')
+      if (args[0] === 'terminal' && args[1] === 'list') return { terminals: [], truncated: true }
+      return { projects: [], agents: [], terminals: [], messages: [], runs: [], workers: [], gates: [], automations: [] }
+    }
+    const w = await mountWorker(
+      {
+        default: (orca) => activate(orca, { paths, cli: mockCli, probeLock: async () => false, disableTimers: true }),
+        deactivate
+      },
+      { host }
+    )
+    const snap: any = await w.request('supervisor.snapshot')
+    await w.request('supervisor.refresh')
+    await w.request('mentat.logClientError', { source: 'panel:open-project', message: 'Could not open project editor: no workspace' })
+    await w.deactivate()
+
+    const file = path.join(paths.stateDir, 'errors.jsonl')
+    const entries = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const text = entries.map((e) => `${e.source} ${e.message}`)
+    for (const e of snap.errors) assert.ok(text.includes(`snapshot ${e}`), `snapshot error not logged: ${e}`)
+    assert.ok(snap.errors.some((e: string) => /agent list/.test(e)), 'collector CLI failure is a snapshot error')
+    assert.ok(snap.errors.some((e: string) => /truncated/.test(e)), 'truncated snapshot is a snapshot error')
+    assert.ok(snap.errors.some((e: string) => /Corrupt paused\.json/.test(e)), 'corrupt paused.json is a snapshot error')
+    const alpha = snap.briefings.find((b: any) => b.project === 'alpha')
+    assert.ok(alpha?.error, 'alpha has a briefing error')
+    assert.ok(text.includes(`briefing:alpha ${alpha.error}`))
+    assert.ok(text.includes('client:panel:open-project Could not open project editor: no workspace'))
+    assert.equal(new Set(text).size, text.length, 'a persisting error is logged once, not on every refresh')
+  })
+
   it('opens the blocker editor tab and shows its workspace so the pane comes into view', async () => {
     const paths = makeTempPaths()
     const host = mockHost({
