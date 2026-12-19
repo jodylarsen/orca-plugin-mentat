@@ -18,9 +18,9 @@ Owner agents can run their own CI check and review loop from any worktree shell:
 ~/.local/state/orca-supervisor/bin/mentat-pr-review OWNER/REPO PR_NUMBER [--context FILE] [--ci-only] [--out DIR]
 ```
 
-1. It waits for CI on the PR's live head. If CI fails, errors or times out, it prints the failing statuses and job log tails and exits **2**.
+1. It waits for CI on the PR's live head. If CI fails, errors or times out, it prints the failing statuses and job log tails and exits **2**. Action runs are matched to the head by `commit_sha` (Forgejo) or `head_sha` (Gitea).
 2. It fetches the base...head diff from the forge, refuses to send it if it is empty, over the size cap, or contains a secret-shaped string or the forge token (exit **4**), then runs each configured reviewer read-only with no tools.
-3. It writes each answer to `~/.local/state/orca-supervisor/pr-review/<owner>__<repo>-<n>-<head12>/<reviewer>.md` and exits **0** only when every reviewer's answer starts with "No findings." (a leading heading line is allowed), **1** on findings, and **3** when a reviewer failed, used or attempted a tool (including tool calls written out as text), gave no actual review, or returned an empty or unparseable answer. An error is never counted as clean or as findings.
+3. It writes each answer to `~/.local/state/orca-supervisor/pr-review/<owner>__<repo>-<n>-<head12>/<reviewer>.md` and exits **0** only when every reviewer's answer starts with "No findings." (a leading heading line is allowed), **1** on findings, and **3** when a reviewer failed, used or attempted a tool (including tool calls written out as text), gave no actual review, or returned an empty or unparseable answer. A reviewer whose answer is not a review is retried once before it counts as an error (timeouts and reviewers that cannot start are not retried). An error is never counted as clean or as findings.
 
 Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Gitea API URL, the path to a token file, and the command (and optional model) of each reviewer CLI you want (Codex, Claude Code, and an agy-compatible Google CLI). Empty reviewer commands are disabled. Concurrency slots, CI wait, no-CI grace, poll interval, reviewer timeout and diff cap have defaults. Mentat mirrors these settings into `~/.local/state/orca-supervisor/pr-review.json` (mode 0600, no secrets) and writes the shim each time its settings load. The token is read inside the review process only. The shim needs Node 22.18+ on `PATH` (or set `MENTAT_NODE`) and runs it with `--use-system-ca`, so a forge behind an internal CA in the OS trust store works.
 
@@ -39,3 +39,12 @@ Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Git
   - Copyable consolidated hourly digest
   - Read-only evaluator launch on new blockers
   - Multi-host (`local` + paired hosts) coverage & OpenProject plan mapping
+
+## Error log
+
+Every error the panel or the `.mentat` editor shows, and every snapshot warning
+(Orca CLI failures, truncated lists, unreadable briefing or decision files, a
+corrupt `paused.json`), goes to `orca plugin logs local.mentat` and to
+`~/.local/state/orca-supervisor/errors.jsonl` as `{at, source, message}`.
+The file rotates at 512 KiB, keeping one older file (`errors.1.jsonl`). A
+warning that every refresh reports again is logged once until it clears.
