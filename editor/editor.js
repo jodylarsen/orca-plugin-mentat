@@ -1,4 +1,5 @@
 import { reconcileBanner, resolvedSinceHtml } from './reconcile-view.js'
+import { reportError } from './report-error.js'
 
 const api = globalThis.orca
 const $ = (id) => document.getElementById(id)
@@ -36,6 +37,7 @@ async function renderReconciled(parsed) {
   try {
     result = await api.plugin.request('supervisor.reconcileBriefing', { project: parsed.project, payload: parsed })
   } catch (err) {
+    reportError('editor:reconcile', err)
     error = err
   }
   if (seq !== reconcileSeq) return
@@ -455,6 +457,7 @@ async function load() {
         void renderReconciled(parsed)
         return true
       } catch (err) {
+        reportError('editor:parse', err)
         showToast(`Invalid blocker file: ${err?.message || err}`, false)
         return true
       }
@@ -469,8 +472,9 @@ async function load() {
   try {
     const doc = await api?.document?.get?.()
     if (handleDoc(doc)) return
-  } catch {
-    // fall through
+  } catch (err) {
+    // fall through to waiting for the document
+    reportError('editor:get-document', err)
   }
   showToast('Waiting for blocker document…', false)
 }
@@ -483,6 +487,7 @@ document.addEventListener('click', async (ev) => {
     try {
       await api.plugin.request('supervisor.openFile', { target, project: docPayload?.project || '' })
     } catch (err) {
+      reportError('editor:open-file', err)
       showToast(`Could not open ${target}: ${err?.message || err}`, false)
     }
     return
@@ -499,6 +504,7 @@ document.addEventListener('click', async (ev) => {
       }
       showToast('Refreshed from live supervisor state', true)
     } catch (err) {
+      reportError('editor:refresh', err)
       showToast(`Refresh failed: ${err?.message || err}`, false)
     }
   }
@@ -587,9 +593,11 @@ document.addEventListener('submit', async (ev) => {
     try {
       await api.plugin.request('supervisor.openBlockerEditor', { project, open: false })
     } catch (refreshErr) {
+      reportError('editor:refresh-after-submit', refreshErr)
       showToast(`Decision recorded for ${id}, but editor refresh failed: ${refreshErr?.message || refreshErr}`, false)
     }
   } catch (err) {
+    reportError('editor:submit', err)
     if (submitBtn) {
       submitBtn.disabled = false
       submitBtn.innerHTML = origBtnHtml
