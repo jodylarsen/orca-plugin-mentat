@@ -350,6 +350,8 @@ describe('pr-review run', () => {
     ciStates: string[]
     heads?: string[]
     diff?: string
+    /** Body of GET actions/runs; defaults to a Gitea-shaped list keyed by head_sha. */
+    runs?: unknown
     calls: string[]
     authHeaders: string[]
   }
@@ -373,7 +375,7 @@ describe('pr-review run', () => {
         const state = w.ciStates[Math.min(ciCall++, w.ciStates.length - 1)]
         return json({ state, statuses: [{ context: 'ci/test', status: state, target_url: 'https://forge.example/run/1' }] })
       }
-      if (p === 'repos/o/r/actions/runs') return json({ workflow_runs: [{ id: 11, head_sha: HEAD }, { id: 12, head_sha: 'c'.repeat(40) }] })
+      if (p === 'repos/o/r/actions/runs') return json(w.runs ?? { workflow_runs: [{ id: 11, head_sha: HEAD }, { id: 12, head_sha: 'c'.repeat(40) }] })
       if (p === 'repos/o/r/actions/runs/11/jobs') return json({ jobs: [{ id: 21, name: 'test', conclusion: 'failure' }, { id: 22, name: 'lint', conclusion: 'success' }] })
       if (p === 'repos/o/r/actions/jobs/21/logs') return { ok: true, status: 200, json: async () => ({}), text: async () => 'line1\nFAILED: test_x\n' }
       return { ok: false, status: 404, json: async () => ({}), text: async () => '' }
@@ -479,6 +481,31 @@ describe('pr-review run', () => {
     assert.match(out, /status ci\/test: failure/)
     assert.match(out, /===== job test \(failure\)\nline1\nFAILED: test_x/)
     assert.ok(!out.includes('job lint'))
+  })
+
+  it('finds the failing run in a Forgejo runs payload, which names the head commit_sha', async () => {
+    // Shape of Forgejo's GET /repos/{owner}/{repo}/actions/runs: commit_sha, no head_sha.
+    const runs = {
+      total_count: 2,
+      workflow_runs: [
+        { id: 12, index_in_repo: 4, title: 'older', commit_sha: 'c'.repeat(40), status: 'success', event: 'pull_request', prettyref: 'refs/pull/7/head', trigger_event: 'pull_request' },
+        { id: 11, index_in_repo: 5, title: 'T', commit_sha: HEAD, status: 'failure', event: 'pull_request', prettyref: 'refs/pull/7/head', trigger_event: 'pull_request', html_url: 'https://forge.example/o/r/actions/runs/5' }
+      ]
+    }
+    const s = setup(allClean, { ciStates: ['failure'], runs })
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.ci)
+    assert.ok(s.world.calls.includes('/api/v1/repos/o/r/actions/runs/11/jobs'))
+    assert.ok(!s.world.calls.includes('/api/v1/repos/o/r/actions/runs/12/jobs'))
+    assert.match(s.printed.join('\n'), /===== job test \(failure\)\nline1\nFAILED: test_x/)
+  })
+
+  it('prefers commit_sha over head_sha when a run carries both', async () => {
+    const runs = { workflow_runs: [{ id: 12, commit_sha: 'c'.repeat(40), head_sha: HEAD }, { id: 11, commit_sha: HEAD, head_sha: 'd'.repeat(40) }] }
+    const s = setup(allClean, { ciStates: ['failure'], runs })
+    await runPrReview(args, s.deps)
+    assert.ok(s.world.calls.includes('/api/v1/repos/o/r/actions/runs/11/jobs'))
+    assert.ok(!s.world.calls.includes('/api/v1/repos/o/r/actions/runs/12/jobs'))
   })
 
   it('stops after CI with --ci-only', async () => {
