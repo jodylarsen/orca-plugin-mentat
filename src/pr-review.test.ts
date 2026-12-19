@@ -508,6 +508,34 @@ describe('pr-review run', () => {
     assert.ok(!s.world.calls.includes('/api/v1/repos/o/r/actions/runs/12/jobs'))
   })
 
+  it('retries a reviewer once after an empty answer and counts it on success', async () => {
+    const s = setup(allClean)
+    const answers = [claudeOut(''), claudeOut('No findings.')]
+    const run = s.deps.runReviewer!
+    s.deps.runReviewer = async (inv, cwd, ms) => (inv.command === 'claude' ? (s.invoked.push(inv), answers.shift()!) : run(inv, cwd, ms))
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.clean)
+    assert.equal(s.invoked.filter((i) => i.command === 'claude').length, 2)
+    assert.match(s.printed.join('\n'), /claude returned an empty answer; retrying once/)
+  })
+
+  it('reports an empty or unparseable answer as incomplete (exit 3) after one retry, never clean or findings', async () => {
+    for (const bad of [claudeOut(''), claudeOut('   \n'), ok('not json at all')]) {
+      const s = setup({ ...allClean, claude: bad })
+      const r = await runPrReview(args, s.deps)
+      assert.equal(r.exitCode, EXIT.reviewerError)
+      assert.equal(r.verdict, 'error')
+      assert.equal(s.invoked.filter((i) => i.command === 'claude').length, 2)
+    }
+  })
+
+  it('does not retry a reviewer that timed out', async () => {
+    const s = setup({ ...allClean, claude: { code: null, stdout: '', stderr: '', timedOut: true } })
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.reviewerError)
+    assert.equal(s.invoked.filter((i) => i.command === 'claude').length, 1)
+  })
+
   it('stops after CI with --ci-only', async () => {
     const s = setup(allClean)
     assert.equal((await runPrReview({ ...args, ciOnly: true }, s.deps)).exitCode, EXIT.clean)
