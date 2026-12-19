@@ -35,7 +35,7 @@ Done:
 - **Briefings live in their repositories:** each project's `.mentat` file is
   written to `<main checkout>/.mentat/` (locally git-excluded) and opens in that
   checkout's workspace, so opening no longer depends on a home-folder workspace.
-- **Error log** (branch `fix/pr-review-runs-and-error-logging`): every error
+- **Error log** (OpenProject #556, branch `fix/pr-review-runs-and-error-logging`): every error
   the panel or editor shows, and every snapshot warning, goes to `orca.log`
   and a rotated `errors.jsonl`. The PR review tool now finds Forgejo action
   runs by `commit_sha` and retries an empty or unparseable answer once.
