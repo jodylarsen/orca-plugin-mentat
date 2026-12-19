@@ -6,6 +6,7 @@ function fmtTime(ms) {
   try {
     return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   } catch {
+    // not an error: an unformattable time shows as a dash
     return '—'
   }
 }
