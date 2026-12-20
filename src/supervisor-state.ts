@@ -6,6 +6,16 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
+import {
+  agentBlockerGaps,
+  BRIEF_RULES_MARKER,
+  briefInstructions,
+  briefProblems,
+  formatBriefGapNote,
+  type AgentRef,
+  type BriefGap
+} from './blocker-brief'
+import { isExplicitAgentBlocker, normalizeAgentState } from './orca-collector'
 import type {
   ClockStatus,
   DecisionDraft,
@@ -1265,15 +1275,73 @@ export async function runSupervisorPrecheck(
   return { ok: true, active: [] }
 }
 
-export function formatPromptTemplate(template: string, cycle: number, completedPath: string): string {
+export function decisionsDir(paths: SupervisorPaths): string {
+  return path.join(paths.plansDir, 'decisions')
+}
+
+export function formatPromptTemplate(
+  template: string,
+  cycle: number,
+  completedPath: string,
+  decisionsPath = '<decisions directory>'
+): string {
   // Match Python str.format({cycle}, {completed_path}) behavior including {{ -> {
   return template
     .replaceAll('{{', '\x00LBRACE\x00')
     .replaceAll('}}', '\x00RBRACE\x00')
     .replaceAll('{cycle}', String(cycle))
     .replaceAll('{completed_path}', completedPath)
+    .replaceAll('{decisions_dir}', decisionsPath)
     .replaceAll('\x00LBRACE\x00', '{')
     .replaceAll('\x00RBRACE\x00', '}')
+}
+
+/** Owner items (active blockers and unsent decisions) whose brief is missing or incomplete. */
+export function collectBriefGaps(
+  paths: SupervisorPaths,
+  excludedProjectsRaw?: string,
+  blockedAgents: AgentRef[] = []
+): BriefGap[] {
+  let statuses: ProjectBriefingStatus[]
+  try {
+    statuses = getBriefingStatuses(excludedProjectsRaw, paths)
+  } catch {
+    return []
+  }
+  const gaps: BriefGap[] = []
+  const everyDraft: DecisionDraft[] = []
+  for (const st of statuses) {
+    const { drafts } = readDecisionDrafts(paths, st.project)
+    everyDraft.push(...drafts)
+    const byId = new Map(drafts.map((d) => [String(d.id), d]))
+    const ids = new Set([...st.activeBlockers, ...st.pendingDrafts.map((d) => String(d.id))])
+    for (const id of ids) {
+      const problems = briefProblems(byId.get(id))
+      if (problems.length > 0) gaps.push({ project: st.project, id, problems })
+    }
+  }
+  return [...gaps, ...agentBlockerGaps(blockedAgents, everyDraft)]
+}
+
+const SUPERVISOR_TITLE_RE = /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i
+
+/** Local agents, other than the supervisor, whose state or own latest message says they are blocked. */
+export function blockedAgentRefs(agents: any[], terminals: any[], supervisorHandle = ''): AgentRef[] {
+  const handleByPane = new Map(terminals.map((t) => [`${t.tabId}:${t.leafId}`, String(t.handle || '')]))
+  return agents
+    .filter((a) => !SUPERVISOR_TITLE_RE.test(String(a.title || '')))
+    .filter((a) => {
+      const state = normalizeAgentState(a.state, a.lastAssistantMessage)
+      return state === 'blocked' || ((state === 'done' || state === 'idle') && isExplicitAgentBlocker(a.lastAssistantMessage))
+    })
+    .map((a) => ({
+      handle: handleByPane.get(String(a.paneKey)) || String(a.terminalHandle || ''),
+      host: 'local',
+      label: String(a.title || a.paneKey || 'agent'),
+      state: 'blocked' as const,
+      message: String(a.lastAssistantMessage || '')
+    }))
+    .filter((a) => a.handle && a.handle !== supervisorHandle)
 }
 
 export async function executeSupervisorTick(
@@ -1302,11 +1370,18 @@ export async function executeSupervisorTick(
     return { action: 'skipped', message: precheck.reason || 'Precheck blocked dispatch.' }
   }
 
+  let blockedAgents: AgentRef[] = []
   const buildTickBody = (cycle: number): string => {
     const template = fs.existsSync(paths.promptFile)
       ? fs.readFileSync(paths.promptFile, 'utf8').trim()
       : DEFAULT_SUPERVISOR_PROMPT.trim()
-    let body = formatPromptTemplate(template, cycle, paths.completedPath) + '\n\n' + launchNote(paths)
+    let body = formatPromptTemplate(template, cycle, paths.completedPath, decisionsDir(paths)) + '\n\n' + launchNote(paths)
+    if (!template.includes(BRIEF_RULES_MARKER)) {
+      // Custom prompt versions written before the brief rules still get them.
+      body = `${body}\n\n${briefInstructions(decisionsDir(paths))}`
+    }
+    const gapNote = formatBriefGapNote(collectBriefGaps(paths, settings.excludedProjects, blockedAgents))
+    if (gapNote) body = `${body}\n\n${gapNote}`
     const pausedState = readPausedState(paths)
     if (pausedState.error) {
       throw new Error(pausedState.error)
@@ -1332,6 +1407,7 @@ export async function executeSupervisorTick(
   const terminals: any[] = termRes?.terminals || []
   const agentRes = await cli(['agent', 'list', '--environment', 'local'])
   const agents: any[] = agentRes?.agents || []
+  blockedAgents = blockedAgentRefs(agents, terminals, supervisor)
   let term = supervisor ? terminals.find((t) => t.handle === supervisor) : undefined
   if (!term) {
     const fallbackAgent = agents.find((a) =>
