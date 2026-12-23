@@ -48,3 +48,18 @@ jobs:
         run: '"$ORCA_CLI" plugin check .'
       - name: Test
         run: '"$ORCA_CLI" plugin test .'
+      - name: Type check
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tools" --no-audit --no-fund --save-exact typescript@5.9.3 @types/node@24
+          "$ORCA_CLI" plugin types .
+          cat > tsconfig.ci.json <<JSON
+          {
+            "extends": "./.orca/types/tsconfig.json",
+            "compilerOptions": {
+              "typeRoots": ["./.orca/types", "$RUNNER_TEMP/tools/node_modules/@types"],
+              "types": ["orca", "orca-host", "orca-frame", "orca-worker", "orca-services", "orca-testing", "node"]
+            },
+            "include": ["src"]
+          }
+          JSON
+          "$RUNNER_TEMP/tools/node_modules/.bin/tsc" -p tsconfig.ci.json
