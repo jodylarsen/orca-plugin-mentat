@@ -16,6 +16,7 @@ import {
 } from './blocker-brief'
 import { gitCommitExists, loadAgentMessages, loadSourceMessages, sourceFileExists } from './brief-sources'
 import { containingWorkspace, ensureGitExcluded, findProject, mentatLocation, type MentatLocation } from './mentat-location'
+import { createErrorLogger } from './error-log'
 import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
@@ -101,6 +102,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   const probeLock = deps.probeLock ?? probeClockLock
   const acquireLock = deps.acquireLock ?? acquireClockLock
   const releaseLock = deps.releaseLock ?? releaseClockLock
+  /** Every error the panel or editor shows goes through here: orca.log plus errors.jsonl. */
+  const errorLog = createErrorLogger({ dir: paths.stateDir, log: (line) => orca.log(line) })
+  const logError = (source: string, err: unknown) => errorLog.logError(source, err)
 
   let settings: PluginSettings = { ...DEFAULT_SETTINGS }
   let latestSnapshot: SupervisorSnapshot | null = null
@@ -195,10 +199,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   const syncPrReviewConfig = (raw: Record<string, unknown>) => {
     try {
       const res = writePrReviewConfig(paths.stateDir, raw, prReviewCliPath())
-      for (const e of res.errors) orca.log(`PR review setting: ${e}`)
+      for (const e of res.errors) logError('pr-review', `PR review setting: ${e}`)
       if (!res.shimPath) orca.log('PR review: worker location unknown; run src/pr-review-cli.ts from the plugin folder with --config')
     } catch (err: any) {
-      orca.log(`PR review config write failed: ${err?.message || err}`)
+      logError('pr-review', `PR review config write failed: ${err?.message || err}`)
     }
   }
 
@@ -257,6 +261,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       lastNotifiedKey = ''
       void orca.storage.set(NOTIFIED_STORAGE_KEY, '').catch(() => {})
     }
+  }
+
+  /** Log the snapshot's warnings, per-project briefing errors and plan coverage error once each while they last. */
+  const reportSnapshotErrors = (snap: SupervisorSnapshot) => {
+    errorLog.reportCurrent('snapshot', snap.errors)
+    for (const b of snap.briefings ?? []) errorLog.reportCurrent(`briefing:${b.project}`, b.error ? [b.error] : [])
+    errorLog.reportCurrent('plan-coverage', snap.planCoverage?.error ? [snap.planCoverage.error] : [])
   }
 
   const buildSnapshotOnce = async (): Promise<SupervisorSnapshot> => {
@@ -389,6 +400,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     const workingNodes = agentNodes.filter((n) => n.state === 'working')
     const pausedState = readPausedState(paths)
+    if (pausedState.error) snapshotErrors.push(pausedState.error)
     const pausedProjectSet = new Set(pausedState.projects)
     const pausedAgentSet = new Set(pausedState.agents)
 
@@ -532,6 +544,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     const cleanSnapshot: SupervisorSnapshot = JSON.parse(JSON.stringify(snapshot))
     latestSnapshot = cleanSnapshot
+    reportSnapshotErrors(cleanSnapshot)
     await updateStatusBar(cleanSnapshot)
     try {
       // Post small signal only (stay well below 256 KiB post limit)
@@ -576,7 +589,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     refreshTimer = setTimeout(() => {
       if (disposed) return
       void buildSnapshot(false)
-        .catch((err) => orca.log(`Refresh failed: ${err?.message || err}`))
+        .catch((err) => logError('snapshot', `Refresh failed: ${err?.message || err}`))
         .finally(() => scheduleRefresh())
     }, delayMs)
     refreshTimer.unref?.()
@@ -662,7 +675,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         } catch (err: any) {
           lastTickAt = Date.now()
           lastTickMessage = err?.message || 'clock.lock held externally'
-          orca.log(`Cannot start built-in clock: ${lastTickMessage}`)
+          logError('clock', `Cannot start built-in clock: ${lastTickMessage}`)
           settings.clockEnabled = false
           void orca.settings.set('clockEnabled', false).catch(() => {})
           return
@@ -687,7 +700,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
             .catch((err) => {
               lastTickAt = Date.now()
               lastTickMessage = `Error: ${err?.message || err}`
-              orca.log(`Clock tick error: ${err?.message || err}`)
+              logError('clock', `Clock tick error: ${err?.message || err}`)
             })
         }, ms)
         clockTimer.unref?.()
@@ -747,6 +760,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   )
 
   const settingsReady = deps.disableTimers ? Promise.resolve() : loadSettings()
+
+  // Panels and the .mentat editor report every error they show to the owner here.
+  orca.panels.handle('mentat.logClientError', async (input: any) => {
+    const source = typeof input?.source === 'string' ? input.source : 'unknown'
+    logError(`client:${source}`, input?.message)
+    return { ok: true } as any
+  })
 
   orca.panels.handle('supervisor.snapshot', async () => {
     lastPanelPing = Date.now()
@@ -1296,7 +1316,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       return JSON.parse(JSON.stringify({ ok: true, changed: res.changed, written: res.written, data: res.data })) as any
     } catch (err: any) {
       const reason = String(err?.message || err)
-      orca.log(`reconcileBriefing(${project}) failed: ${reason}`)
+      logError('reconcile', `reconcileBriefing(${project}) failed: ${reason}`)
       return { ok: false, reason } as any
     }
   })
@@ -1520,7 +1540,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   if (!deps.disableTimers) {
     void settingsReady.then(async () => {
       await syncClockLoop()
-      void buildSnapshot(false).catch((err) => orca.log(`Initial snapshot error: ${err?.message || err}`))
+      void buildSnapshot(false).catch((err) => logError('snapshot', `Initial snapshot error: ${err?.message || err}`))
       scheduleRefresh()
     })
   }

@@ -1,4 +1,5 @@
 import { esc, renderMindMap } from './mindmap.js'
+import { reportError } from './report-error.js'
 import { reloadLaunchCard } from './launch.js'
 import { renderBriefingsView, renderCoverageView, renderSupervisorView, renderTicketsView } from './views.js'
 
@@ -52,7 +53,7 @@ function saveUiState() {
       zoom: mmState.zoom,
       expanded: Array.from(mmState.expanded)
     })
-    .catch(() => {})
+    .catch((err) => reportError('panel:save-ui-state', err))
 }
 
 function initDefaultExpansion(snap) {
@@ -155,6 +156,7 @@ async function loadSnapshot(refresh = false) {
     initDefaultExpansion(snapshot)
     renderAll(refresh)
   } catch (err) {
+    reportError('panel:snapshot', err)
     showToast(`Failed to load snapshot: ${err?.message || err}`, true)
   }
 }
@@ -189,6 +191,7 @@ document.addEventListener('click', async (ev) => {
       }
       renderAll(true)
     } catch (err) {
+      reportError('panel:clock-toggle', err)
       showToast(`Clock toggle failed: ${err?.message || err}`, true)
     }
     return
@@ -205,6 +208,7 @@ document.addEventListener('click', async (ev) => {
       showToast(`${res?.paused ? 'Paused' : 'Resumed'} supervision for ${target.dataset.pauseId}`)
       renderAll(true)
     } catch (err) {
+      reportError('panel:toggle-pause', err)
       showToast(`Could not toggle pause: ${err?.message || err}`, true)
     }
     return
@@ -224,6 +228,7 @@ document.addEventListener('click', async (ev) => {
     try {
       await api.plugin.request('supervisor.openBlockerEditor', { project: target.dataset.openBlockers, open: true })
     } catch (err) {
+      reportError('panel:open-blocker-editor', err)
       showToast(`Could not open blocker editor: ${err?.message || err}`, true)
     }
     return
@@ -238,7 +243,10 @@ document.addEventListener('click', async (ev) => {
       const slug = (n.label || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-')
       void api.plugin
         .request('supervisor.openBlockerEditor', { project: slug, open: true })
-        .catch((err) => showToast(`Could not open project editor: ${err?.message || err}`, true))
+        .catch((err) => {
+          reportError('panel:open-project-editor', err)
+          showToast(`Could not open project editor: ${err?.message || err}`, true)
+        })
       return
     }
     if (n && (n.kind === 'agent' || n.kind === 'supervisor') && (n.terminalHandle || n.workspaceId)) {
@@ -247,7 +255,10 @@ document.addEventListener('click', async (ev) => {
       if (n.terminalHandle) payload.terminalHandle = n.terminalHandle
       void api.plugin
         .request('supervisor.openWorkspace', payload)
-        .catch((err) => showToast(`Could not switch to tab: ${err?.message || err}`, true))
+        .catch((err) => {
+          reportError('panel:switch-tab', err)
+          showToast(`Could not switch to tab: ${err?.message || err}`, true)
+        })
     }
     return
   }
@@ -256,7 +267,10 @@ document.addEventListener('click', async (ev) => {
     ev.preventDefault()
     void api.plugin
       .request('supervisor.openFile', { target: target.dataset.openUrl, project: '' })
-      .catch((err) => showToast(`Could not open ticket link: ${err?.message || err}`, true))
+      .catch((err) => {
+        reportError('panel:open-ticket', err)
+        showToast(`Could not open ticket link: ${err?.message || err}`, true)
+      })
     return
   }
 
@@ -269,6 +283,7 @@ document.addEventListener('click', async (ev) => {
     try {
       await api.plugin.request('supervisor.openWorkspace', payload)
     } catch (err) {
+      reportError('panel:focus', err)
       showToast(`Could not focus in Orca: ${err?.message || err}`, true)
     }
     return
@@ -285,6 +300,7 @@ document.addEventListener('click', async (ev) => {
       if (res?.snapshot) snapshot = res.snapshot
       showToast(res?.message || 'Tick completed')
     } catch (err) {
+      reportError('panel:tick', err)
       showToast(`Tick failed: ${err?.message || err}`, true)
     } finally {
       activeTickMode = null
@@ -343,6 +359,7 @@ document.addEventListener('click', async (ev) => {
       showToast(`Issues refreshed (${res?.count ?? 0} items)`)
       renderAll(true)
     } catch (err) {
+      reportError('panel:issue-refresh', err)
       showToast(`Issue refresh failed: ${err?.message || err}`, true)
     }
   } else if (action === 'apply-prompt-version') {
@@ -358,6 +375,7 @@ document.addEventListener('click', async (ev) => {
       showToast(`Active prompt set to ${(snapshot?.clock?.activePromptVersion || version.replace(/\.txt$/i, '')).replace(/^supervisor-prompt-/i, '')}`)
       renderAll(true)
     } catch (err) {
+      reportError('panel:prompt-version', err)
       showToast(`Failed to switch prompt: ${err?.message || err}`, true)
     }
   }
@@ -388,6 +406,7 @@ document.addEventListener('change', async (ev) => {
       showToast(`Supervisor project set to ${project || 'default'}`)
       renderAll(true)
     } catch (err) {
+      reportError('panel:set-project', err)
       showToast(`Failed to set project: ${err?.message || err}`, true)
     }
     return
@@ -453,6 +472,7 @@ document.addEventListener('submit', async (ev) => {
       showToast(`Sent dispatch to ${to}`)
       renderAll(true)
     } catch (err) {
+      reportError('panel:send-mail', err)
       showToast(`Send failed: ${err?.message || err}`, true)
     }
   } else if (form.matches('.brief-form[data-brief-project]')) {
@@ -468,6 +488,7 @@ document.addEventListener('submit', async (ev) => {
       showToast(res?.message || `Recorded ${cmd}`)
       renderAll(true)
     } catch (err) {
+      reportError('panel:briefing-action', err)
       showToast(`Briefing action failed: ${err?.message || err}`, true)
     }
   }
@@ -487,8 +508,9 @@ async function boot() {
         initializedExpansion = true
       }
     }
-  } catch {
-    // ignore storage errors
+  } catch (err) {
+    // the panel still works with default view state
+    reportError('panel:load-ui-state', err)
   }
 
   api?.plugin?.on?.('supervisor.changed', () => {

@@ -12,7 +12,7 @@ This document merges two inputs into one roadmap:
 
 ## Progress
 
-Updated 2026-12-15 (branch `feat/mentat-owner-briefs`).
+Updated 2026-12-19 (branches `feat/mentat-owner-briefs` and `fix/pr-review-runs-and-error-logging`).
 
 Done:
 
@@ -35,6 +35,10 @@ Done:
 - **Briefings live in their repositories:** each project's `.mentat` file is
   written to `<main checkout>/.mentat/` (locally git-excluded) and opens in that
   checkout's workspace, so opening no longer depends on a home-folder workspace.
+- **Error log** (OpenProject #556, branch `fix/pr-review-runs-and-error-logging`): every error
+  the panel or editor shows, and every snapshot warning, goes to `orca.log`
+  and a rotated `errors.jsonl`. The PR review tool now finds Forgejo action
+  runs by `commit_sha` and retries an empty or unparseable answer once.
 - **Editor opens into view:** project clicks call `workspace.open` after
   `editor.open`, so the blocker pane is shown.
 

@@ -116,16 +116,29 @@ async function defaultRunReviewer(inv: ReviewerInvocation, cwd: string, timeoutM
   return runProcess(inv.command, inv.args, { cwd, stdin: inv.stdin, timeoutMs })
 }
 
-async function runOneReviewer(spec: ReviewerSpec, prompt: string, deps: RunDeps, workRoot: string): Promise<ReviewerResult> {
+async function attemptReview(spec: ReviewerSpec, prompt: string, deps: RunDeps, workRoot: string): Promise<{ result: ReviewerResult; retryable: boolean }> {
   const cwd = fs.mkdtempSync(path.join(workRoot, `${spec.name}-`))
   const timeoutMs = deps.config.reviewerTimeoutMinutes * 60_000
   const inv = reviewerInvocation(spec, prompt, deps.config.reviewerTimeoutMinutes)
   try {
     const outcome = await (deps.runReviewer ?? defaultRunReviewer)(inv, cwd, timeoutMs)
-    return parseReviewerOutput(spec.name, outcome)
+    // A timeout or a reviewer that cannot start would fail the same way again.
+    return { result: parseReviewerOutput(spec.name, outcome), retryable: !outcome.timedOut && !outcome.spawnError }
   } catch (err: any) {
-    return { name: spec.name, verdict: 'error', text: '', detail: `${spec.name} failed: ${err?.message || err}` }
+    return { result: { name: spec.name, verdict: 'error', text: '', detail: `${spec.name} failed: ${err?.message || err}` }, retryable: false }
   }
+}
+
+/**
+ * Run one reviewer. An answer that is empty, unparseable or otherwise not a
+ * review is incomplete: it is retried once, and if it is still not a review it
+ * is reported as an error, never as clean or findings.
+ */
+async function runOneReviewer(spec: ReviewerSpec, prompt: string, deps: RunDeps, workRoot: string): Promise<ReviewerResult> {
+  const first = await attemptReview(spec, prompt, deps, workRoot)
+  if (first.result.verdict !== 'error' || !first.retryable) return first.result
+  deps.print(`${first.result.detail}; retrying once`)
+  return (await attemptReview(spec, prompt, deps, workRoot)).result
 }
 
 function readContext(file: string | undefined): string {
@@ -229,7 +242,7 @@ export const USAGE = `Usage: mentat-pr-review OWNER/REPO PR_NUMBER [--context FI
 Waits for CI on the PR's live head (prints failing job log tails and exits 2 on
 failure), then runs each reviewer configured in Mentat's settings read-only on
 the base...head diff. Exit 0 when every reviewer answers "No findings.",
-1 on findings, 3 when a reviewer errored or answered empty, 4 when the review
+1 on findings, 3 when a reviewer errored or answered empty (after one retry), 4 when the review
 could not run.`
 
 export { CannotRun }

@@ -648,6 +648,12 @@ function listOf(v: any, key: string): any[] {
   return Array.isArray(v?.[key]) ? v[key] : []
 }
 
+/** The commit a run tested: Forgejo names it commit_sha, Gitea head_sha. */
+export function runCommitSha(run: any): string | undefined {
+  const sha = run?.commit_sha ?? run?.head_sha
+  return typeof sha === 'string' ? sha : undefined
+}
+
 /** Failing status contexts plus the tails of failing job logs for this head. Best effort. */
 export async function failingCiReport(forge: ForgeClient, repo: string, sha: string): Promise<string> {
   const base = repoPath(repo)
@@ -664,7 +670,7 @@ export async function failingCiReport(forge: ForgeClient, repo: string, sha: str
   try {
     const runs = listOf(await forge.json(`${base}/actions/runs?limit=50`), 'workflow_runs')
     for (const run of runs) {
-      if (run?.head_sha !== sha || !Number.isInteger(run?.id)) continue
+      if (runCommitSha(run) !== sha || !Number.isInteger(run?.id)) continue
       const jobs = listOf(await forge.json(`${base}/actions/runs/${run.id}/jobs`), 'jobs')
       for (const j of jobs) {
         const state = j?.conclusion || j?.status

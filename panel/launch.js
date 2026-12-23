@@ -1,3 +1,5 @@
+import { reportError } from './report-error.js'
+
 // Keep the form (including unsaved edits) across periodic snapshot renders.
 let card
 let reloadFn = null
@@ -66,6 +68,7 @@ export function launchCard() {
     try {
       results = await request('models', { agent: agent.value || defaultTool })
     } catch (err) {
+      reportError('launch:models', err)
       message = 'Model list unavailable. ' + err.message
       isError = true
     }
@@ -89,6 +92,7 @@ export function launchCard() {
       await loadModels(selection, notify)
     } catch (err) {
       if (revision !== current) return
+      reportError('launch:tools', err)
       emitStatus('Could not load Orca tools. ' + err.message, true)
     }
   }
@@ -104,6 +108,7 @@ export function launchCard() {
       await request('saveLaunch', { agent: agent.value, model: model.value, effort: effort.value })
       emitStatus('Saved for new agents.')
     } catch (err) {
+      reportError('launch:save', err)
       emitStatus('Could not save. ' + err.message, true)
     } finally {
       controls.forEach(el => { el.disabled = false })
