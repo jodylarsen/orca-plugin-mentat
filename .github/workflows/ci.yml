@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The tests import `orca` and `orca/testing`, which only an Orca install provides.
+  ORCA_VERSION: 1.4.315
+  ORCA_SHA256: 32274d2cb241986455f40035e042d986fb5c41808389eb304e6da96cd59483b8
+
+jobs:
+  plugin:
+    name: Validate and test plugin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        id: orca
+        with:
+          path: ${{ runner.temp }}/orca.deb
+          key: orca-deb-${{ env.ORCA_VERSION }}-${{ env.ORCA_SHA256 }}
+      - name: Download Orca
+        if: steps.orca.outputs.cache-hit != 'true'
+        run: >-
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/orca.deb"
+          "https://github.com/stablyai/orca/releases/download/v$ORCA_VERSION/orca-ide_${ORCA_VERSION}_amd64.deb"
+      - name: Unpack Orca CLI
+        run: |
+          echo "$ORCA_SHA256  $RUNNER_TEMP/orca.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/orca.deb" "$RUNNER_TEMP/orca"
+          echo "ORCA_CLI=$RUNNER_TEMP/orca/opt/Orca/resources/bin/orca-ide" >> "$GITHUB_ENV"
+      - name: Validate manifest
+        run: '"$ORCA_CLI" plugin validate .'
+      - name: Check panel and custom editor
+        run: '"$ORCA_CLI" plugin check .'
+      - name: Test
+        run: '"$ORCA_CLI" plugin test .'
