@@ -31,7 +31,9 @@ export function isSessionNode(node) {
 
 /** The word the session list shows for a state. Anything that is not a state of the machine is shown as it is. */
 export function stateLabel(machine, state) {
-  const found = machine?.states?.find((s) => s.id === state)
+  // A snapshot from an older worker has no definition: keep the one label that differed from its state.
+  if (!machine?.states?.length) return state === 'done' ? 'idle' : String(state ?? '')
+  const found = machine.states.find((s) => s.id === state)
   return found ? found.label : String(state ?? '')
 }
 

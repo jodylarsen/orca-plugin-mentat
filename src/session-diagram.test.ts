@@ -39,6 +39,13 @@ describe('state labels in the panel', () => {
     assert.equal(stateLabel(undefined, 'working'), 'working')
   })
 
+  it('keeps the old labels when the snapshot has no definition (an older worker still running)', () => {
+    for (const state of [...stateIds, 'shell', '']) assert.equal(stateLabel(undefined, state), oldDisplayState(state), state)
+    const snap = fixtureSnapshot('done')
+    delete snap.sessionStateMachine
+    assert.ok(renderOutline(snap, null).includes('<span class="mm-state-pill">idle</span>'))
+  })
+
   it('shows the same pill text in the session list as before', () => {
     for (const state of stateIds) {
       const html = renderOutline(fixtureSnapshot(state as MindMapNode['state']), null)
