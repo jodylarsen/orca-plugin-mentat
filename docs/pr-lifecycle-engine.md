@@ -761,7 +761,7 @@ classifier, which already keeps empty or failed answers as `error`.
 | `review_findings` | `fix-review` | Triage each finding into fix, file (pre-existing, post-cap Medium/Low, or in a delta review outside the changed lines) or propose decline. Write `findings.json` (id, provider, severity, `file:line` at `head` where the finding has one, resolution, issue link or evidence). Fix the "fix" items test first: for each one that changes behaviour, commit a test that reproduces it, run it and record the red receipt, then fix it and record green and full receipts (§3.2.6). Push and file the issues | Decide a decline alone. A proposed decline goes to the supervisor through `resolveFinding`. Change code for a behaviour finding before its reproducing test is committed |
 | `conflict` | `resolve-conflict` | Merge the base into the branch (no rebase, so no force-push), resolve, run the full suite and record a full receipt, push | Rebase or force-push |
 | `testing` with a passing receipt (not now: G12, §15) | `open-pr` | Open the draft PR with a real title and body | Open one beyond the PR cap or the stack depth |
-| A stalled pre-PR state whose owning session is gone (not now: G13, §15) | `resume-<phase>` | Continue the work from the recorded phase, artifacts and branch, record evidence through the CLI | Skip a phase of the track, rewrite a finished phase's artifact without saying so, write code before the red step (§3.2.6), open a PR before a passing full receipt |
+| A stalled pre-PR state whose owning session is gone (G13, granted 2026-12-24 17:37 for every pre-PR phase, §15) | `resume-<phase>` | Continue the work from the recorded phase, artifacts and branch, record evidence through the CLI | Skip a phase of the track, rewrite a finished phase's artifact without saying so, write code before the red step (§3.2.6), open a PR before a passing full receipt |
 
 How a dispatch runs:
 
@@ -1352,7 +1352,7 @@ or empty until the owner grants them (§15).
 | `prLifecycleNoCiDocsOnly` **A** | bool | false | G10, with reviewer approval and a bot merge |
 | `prLifecycleNoCiDocsPatterns` | list | `LICENSE*,COPYING*,*.md,docs/**` | What counts as docs-only. Anything else is code |
 | `prLifecycleCloseVerifiedDuplicates` **A** | bool | false | N1 |
-| `prLifecycleDispatchPrePr` **A** | bool | false | G13 (not granted) |
+| `prLifecycleDispatchPrePr` **A** | bool | false | G13 (granted 2026-12-24 17:37, every pre-PR phase) |
 | `prLifecycleMaxDispatches` / `…PerRepo` | int | 1 / 1 (owner: 1 at first) | G4 cap |
 | `prLifecycleDispatchTimeoutMinutes` | int | 90 | |
 | `prLifecycleReuseOwner` | bool | true | |
@@ -1602,7 +1602,7 @@ widening of the rules themselves.
 | **G10** | Granted 2026-12-23 17:24; **reworked** by the G3 answer | Docs-only or licence-only PR with no CI and a clean three-provider review: reviewer approval, then merge as the bot. If the bot is not on the merge whitelist, a gate; never the owner's identity | `prLifecycleNoCiDocsOnly`, `prLifecycleNoCiDocsPatterns` |
 | **G11** | Superseded 2026-12-23 22:38 | (was a one-off diff cap raise) | The review cap is 1 MB; `diff-too-large` fires only above it |
 | **G12** | **NOT NOW** 09:19 | Engine-opened draft PRs | Revisit if the observe phase finds pushed branches with no PR. Observe mode counts them |
-| **G13** | **NEW, not yet asked** (2026-12-24) | Dispatch an agent to resume pre-PR work (planning to testing) when the record stalls and its owning session is gone | `prLifecycleDispatchPrePr` **A**, off. Without it, a stalled pre-PR record raises an alarm only (§12). G4 covers only red CI, findings and conflicts |
+| **G13** | **GRANTED, all pre-PR phases** 17:37 | Dispatch an agent to resume pre-PR work, from planning to testing, when the record stalls and its owning session is gone. The build-phases-only option was offered and not chosen | `prLifecycleDispatchPrePr` **A**, off until the owner turns it on after the observe phase. The `resume-<phase>` dispatch shares the G4 cap and may not skip a phase or write code before the red step (§4.2, §3.2.6). Until it is on, a stalled pre-PR record raises an alarm only (§12) |
 
 Granted on 2026-12-24. The design relies on these as they are and does not widen them:
 
@@ -1665,7 +1665,7 @@ Open questions for the owner, to be batched in the digest rather than asked now:
    `full` track (`prLifecyclePhaseSignoff`)? This design says no: the artifacts are reviewed
    with the PR.
 5. Is `full` the right default track, or should registration have to name one?
-6. G13: may the engine dispatch an agent to resume stalled pre-PR work?
+6. Answered 2026-12-24 17:37: G13 is granted for every pre-PR phase (§15).
 7. Should acceptance criteria carry IDs that the tests must name
    (`prLifecycleCriteriaTrace`)? This design proposes `off`, because the review already
    reads the criteria and the tests together.
