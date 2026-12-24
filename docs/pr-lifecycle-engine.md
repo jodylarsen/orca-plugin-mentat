@@ -178,7 +178,7 @@ still follows the live facts while a hold is in place.
 | `merged` | The forge reports the PR merged, whoever merged it | The local checkout of the target branch contains the merge commit, or no local checkout has the target branch and `git fetch origin <target>:<target>` succeeded | `cleanup` |
 | `cleanup` | Merged and pulled; worktree and branches remain | The worktree is removed or kept with a recorded reason. The local branch is deleted (`git branch -d`, never `-D`) or kept with a reason. The remote head branch is gone (deleted by the forge or by the engine) or kept with a reason | `done` |
 | `done` | Terminal | Archived 7 days after entering `done` | |
-| `closed` | Closed without merging | Terminal. The worktree and branches are kept, because the work did not land. The engine never reopens or closes PRs | |
+| `closed` | Closed without merging | Terminal. The worktree and branches are kept, because the work did not land. The engine never reopens a PR. It closes one only under the 2026-12-24 verified-duplicate grant (§4.1, N1) | |
 
 A change of `head` from any non-terminal state sends the record back to `ci_pending`. Every
 fact is keyed on `head`, so nothing carries over from the old head except the review round
@@ -192,8 +192,11 @@ item maps to a clause of the owner's auto-merge rule, and each threshold is a se
 
 1. The PR is open, not draft and not WIP. (Rule: "not a draft or WIP".)
 2. CI on the exact `head` is success: no failed, pending or missing required checks. (Rule:
-   "CI on the exact head SHA is success".) A repository with no CI does not meet this. Such a
-   PR is held with `no-ci` (see P5 in §15).
+   "CI on the exact head SHA is success".) A repository with no CI does not meet this, with
+   one exception the owner granted on 2026-12-23 at 17:24: a licence-only or docs-only PR may
+   merge as the owner on a clean three-provider review. "Docs-only" is decided mechanically:
+   every changed path matches `prLifecycleNoCiDocsPatterns`. A PR that changes code or
+   scripts needs green CI first. Any other PR with no CI is held with `no-ci` (G10 in §15).
 3. The three-provider review of the exact `head` is clean. Alternatively, every finding was
    resolved and the new head was re-reviewed clean (§3.5). (Rule: "three-provider review …
    of that exact head is clean, or every finding was fixed and the new head re-reviewed
@@ -264,15 +267,16 @@ classifier, which already keeps empty or failed answers as `error`.
 |---|---|---|---|
 | Adopt a PR | Create a record for an open AI-authored PR in a managed repository | none (read only) | Yes (read only) |
 | Run the review | Run the review tool as a child process: `node pr-review-cli.ts OWNER/REPO N`, not the POSIX shell shim | CI success on `head`; no verdict for `(head, diffHash)`; review slots free | Yes: owners run it today. The engine being the one to start it is covered by the tool's purpose |
-| Leave draft | Remove the WIP prefix (Forgejo) or call `gh pr ready` (GitHub) | Clean on `head`; no `keep-draft` hold; `policy.autoMerge` | **No: G2** |
+| Leave draft | Remove the WIP prefix (Forgejo) or call `gh pr ready` (GitHub) | Clean on `head`; no `keep-draft` hold; `policy.autoMerge` | Owner sessions do it in the supervisor prompt's ready-for-approval step. Engine: **G2** |
 | Approve | Post an approval on `head` as the identity the rule names for that repository | §9.1 | Partly: sessions only. **G1, G3** |
 | Merge | Merge with the repository's default style, passing `head` (Forgejo `head_commit_id`, GitHub `sha`) | §3.3 re-read | Sessions only. **G1** |
 | Pull the target | `git fetch origin`, then `git merge --ff-only origin/<target>` in the checkout that has the target branch checked out, or `git fetch origin <target>:<target>` | Fast-forward only. Uncommitted changes: save a patch, pull, reapply, report. Diverged: stop and report | Yes ("Pull the target branch after a merge") |
-| Retarget a child | Change a stacked PR's base to its parent's base after the parent merged | Parent merged; forge did not retarget | **No: G7** |
-| Remove the worktree | `orca worktree rm` (or `git worktree remove`) after the checks in §4.4 | §4.4 | Only in the supervisor prompt's hourly cleanup. **G5** |
-| Delete the local branch | `git branch -d` | Branch tip is contained in the target | **G5** |
-| Delete the remote branch | Forge API | Only where the forge did not already delete it on merge | Forgejo: the repository setting does it (owner, 2026-12-23). GitHub: **G6** |
-| Mark manually merged | Forgejo `Do: manually-merged` | Head is an ancestor of the base; the repository already allows manual merge | Once, for leftover stack PRs (2026-12-23). **G8** |
+| Retarget a child | Change a stacked PR's base to its parent's base after the parent merged | Parent merged; forge did not retarget | Partly, in the prompt's hourly cleanup step 6 (collapsed stacks). Otherwise **G7** |
+| Remove the worktree | `orca worktree rm` (or `git worktree remove`) after the checks in §4.4 | §4.4 | Forgejo repositories: yes, for the supervisor, in the prompt's hourly cleanup steps 1 to 3. Engine, and GitHub repositories: **G5** |
+| Delete the local branch | `git branch -d` | Branch tip is contained in the target | As above. **G5** |
+| Delete the remote branch | Forge API | Only where the forge did not already delete it on merge | Forgejo: the repository setting (2026-12-23) and the prompt's hourly cleanup step 4. Engine, and GitHub: **G6** |
+| Mark manually merged | Forgejo `Do: manually-merged` | Head is an ancestor of the base; the repository already allows manual merge | Decided 2026-12-23 18:39 for leftover stack PRs. Engine: **G8** |
+| Close a verified no-op PR | Close with a comment naming the base commit that carries the change; keep the branch | Applying the PR to its base gives a tree identical to the base tree (`git merge-tree --write-tree`), checked on the live base tip right before closing. Partial overlaps go to the owner (gate `partial-overlap`) | Granted to agents 2026-12-24 08:51 (N1). Engine: through **G1** |
 | Re-run failed CI once | Forge re-run API for the failed job | Same `head`, first failure, `prLifecycleCiRerun` on | **G9** |
 | Raise an owner gate | Append a ledger `block` (§8) | One-shot | Yes (ledger route exists) |
 | Raise an alarm | Panel, notification, journal | Once per `(record, state, head)` | Yes |
@@ -339,9 +343,14 @@ worktree only when all of these hold:
 - its branch tip is contained in the target branch (or, after a squash merge, the trees are
   equal by `git cherry`);
 - no Orca terminal is open in it;
-- it is on this machine (paired-host worktrees are listed, not touched, in v1).
+- it is on this machine (paired-host worktrees are listed, not touched, in v1);
+- it contains no other worktree. A nested worktree that passes every other check is removed
+  first, innermost first, and then its parent is checked again (owner rule change,
+  2026-12-24 08:54).
 
-A worktree that fails a check is kept with the reason recorded. After
+The checks are the same as steps 1 to 3 of the supervisor prompt's hourly cleanup. That
+section was added in prompt v39 and is still in the live prompt. It also preserves local
+files by hard-linking them into the main checkout before removal. A worktree that fails a check is kept with the reason recorded. After
 `prLifecycleCleanupStallHours` it raises one alarm. Files in the main checkout that only exist
 locally (for example `.mentat/`) are never touched.
 
@@ -593,9 +602,13 @@ The engine does not add a second way of asking. It uses the ask policy on
 2. **Brief.** The engine writes no owner-facing prose. Briefs are written by the supervisor
    and verified, never templated. The tick already lists blockers with no brief, so the
    supervisor writes one in `decisions/<project>.json`.
-3. **When it is asked.** The ask digest decides. A gate is held for the daily digest unless
-   it is urgent under the policy (a security exposure, a risk of data loss, a live outage or
-   a deadline today). Only `secrets-in-diff` is urgent among the gate kinds below.
+3. **When it is asked.** The ask digest decides. Since the owner's 2026-12-24 08:50 answer,
+   batches go out hourly between 07:30 and 22:30 local time (PR #10 at 920c5c5: settings
+   `askDigestStart`, `askDigestEnd` and `askDigestIntervalMinutes`). Anything that arises
+   overnight waits for the 07:30 batch. A gate goes into the next batch unless it is urgent
+   under the policy (a security exposure, a risk of data loss, a live outage or a deadline
+   today). Urgent items are asked at any hour. Only `secrets-in-diff` is urgent among the
+   gate kinds below.
 4. **Answer.** The owner answers in the `.mentat` editor as today, which records an `answer`
    event. The engine reads it:
 
@@ -603,7 +616,7 @@ The engine does not add a second way of asking. It uses the ask policy on
    |---|---|
    | `proceed` | Applies the gate's stated action once and records `gateApplied` |
    | `hold` | Sets a hold until a fact the gate is bound to changes |
-   | `close` | Sets a hold and tells the supervisor. **The engine never closes a PR** |
+   | `close` | Sets a hold and tells the supervisor. The engine closes a PR only under the verified-duplicate grant (N1), never on an answer |
    | `custom` | Leaves the record held until the supervisor records a structured follow-up |
 
 ### 8.2 One-shot
@@ -620,14 +633,15 @@ The engine does not add a second way of asking. It uses the ask policy on
 
 | Gate kind | Raised when | `proceed` means | Head-bound |
 |---|---|---|---|
-| `no-ci` | No status on `head` after the grace period, and the repository is not on the P5 list (§15) | Merge this head without CI (only if the owner's rules allow it) | yes |
-| `diff-too-large` | The review tool refused the diff size | Run once with a raised cap (audit P1) | yes |
+| `no-ci` | No status on `head` after the grace period, and the PR is not docs-only (§3.3) | The owner's choice (add CI, or merge as an exception) | yes |
+| `diff-too-large` | The diff is over the review tool's cap, which is 1 MB for this owner since 2026-12-23 22:38 (`prReviewMaxDiffKb` = 1024) | The owner's choice, for example splitting the PR. There is no one-off cap raise any more | yes |
 | `secrets-in-diff` (urgent) | The review tool's secret scan refused the diff | Nothing automatic. The supervisor handles it | yes |
 | `round-ceiling` | The review round reached `prLifecycleReviewRoundCeiling` | One more round, or the owner's choice | no |
 | `dispatch-failed` | Two dispatch attempts produced no new head | Dispatch again with a different agent or model | no |
 | `history-rewritten` | The new head is not a descendant of the old one | Accept the new history and continue | no |
 | `approval-not-official` | An approval was posted but the forge counts it as not official (whitelist reset) | Nothing automatic. Permissions are the owner's to change | no |
 | `landed-unmarked` | Head is an ancestor of the base, the PR is open, and G8 is not granted | Mark it manually merged | no |
+| `partial-overlap` | Some, but not all, of the PR's changes are already in the base | Nothing automatic: the 2026-12-24 grant leaves partial overlaps to the owner | yes |
 
 ### 8.3 Grants are not standing defaults
 
@@ -698,8 +712,15 @@ cleanup, and logs "marked merged by the forge" (not "merged by the engine") in t
 
 The reverse case is a PR whose head is already an ancestor of its base but which is still
 open, as with the 135 leftover stack PRs on 2026-12-23. That PR goes to the `landed-unmarked`
-gate. If G8 is granted and the repository already allows manual merge, the engine marks it
-merged (`Do: manually-merged`, `merge_commit_id` = the base commit that contains the head).
+gate. With G8 granted, and only where the repository already allows manual merge, the engine
+marks it merged (`Do: manually-merged`, `merge_commit_id` = the base commit that contains the
+head). This applies the owner's 2026-12-23 18:39 decision. That decision's procedure turns
+on `allow_manual_merge` where needed; the engine leaves that settings change to the
+supervisor.
+
+A PR that is not an ancestor of its base but whose whole change is already there (it was
+cherry-picked or squashed, so the tree is identical) is closed with a comment under the
+2026-12-24 grant (N1). A partial overlap goes to the owner.
 
 ### 9.5 Optional extra reviewer (GitHub)
 
@@ -731,7 +752,9 @@ It never replaces the three-provider review.
   - Forgejo retargets children on merge when its retarget option is on. Check this on the
     running Forgejo version before act mode.
   - If neither happened, the engine retargets the child to the parent's base (G7), not to
-    whatever branch the parent used.
+    whatever branch the parent used. The prompt's hourly cleanup step 6 already retargets
+    for collapsed stacks deeper than 5. It retargets the top PR to the trunk and then each
+    lower PR, so that Forgejo marks them merged.
   - The child's verdict carries over only if `diffHash` is unchanged (§3.4). A squash-merged
     parent usually changes it, which forces a new review round.
 - **Merge into a merged base:** the rule allows "a branch already merged below it". The
@@ -776,12 +799,14 @@ or empty until the owner grants them (§15).
 | `prLifecycleOwnerApprove` **A** | bool | false | Owner-identity approve and merge for PRs that meet the rule with CI (2026-12-23); G3 |
 | `prLifecycleOwnerMergeRepos` **A** | list | empty; the owner fills in the repositories whose merge whitelist excludes the bot (2026-12-22) | Merge as the owner once the rule is met and a valid approval exists |
 | `prLifecycleDispatch` **A** | `none` \| `stack-lowest-findings` \| `all` | `stack-lowest-findings` | 2026-12-20 grant; `all` is G4 |
-| `prLifecycleCleanup` **A** | bool | false | G5 |
-| `prLifecycleDeleteRemoteBranch` **A** | bool | false | G6 |
+| `prLifecycleCleanup` **A** | bool | false | G5 (the supervisor's hourly cleanup covers Forgejo today) |
+| `prLifecycleDeleteRemoteBranch` **A** | bool | false | G6 (same) |
 | `prLifecycleRetargetChildren` **A** | bool | false | G7 |
 | `prLifecycleMarkManuallyMerged` **A** | bool | false | G8 |
 | `prLifecycleCiRerun` **A** | bool | false | G9 |
-| `prLifecycleNoCiDocsRepos` **A** | list | empty | Audit P5 |
+| `prLifecycleNoCiDocsOnly` **A** | bool | true (granted 2026-12-23 17:24); effective only with G1 and G3(b), because the merge is as the owner | G10 |
+| `prLifecycleNoCiDocsPatterns` | list | `LICENSE*,COPYING*,*.md,docs/**` | What counts as docs-only. Anything else is code |
+| `prLifecycleCloseVerifiedDuplicates` **A** | bool | true (granted to agents 2026-12-24 08:51); effective only with G1 | N1 |
 | `prLifecycleMaxDispatches` / `…PerRepo` | int | 4 / 2 | Load |
 | `prLifecycleDispatchTimeoutMinutes` | int | 90 | |
 | `prLifecycleReuseOwner` | bool | true | |
@@ -805,11 +830,13 @@ an unparseable exclusion list could otherwise exclude nothing.
 | `mergeable` unknown just after a push | `null` or "checking" | Wait one pass |
 | CI pending for ever | Past `ciWaitMinutes` | Stall clock only, never "failed". Alarm at the threshold |
 | CI flake | `ci_red` | With G9: one re-run of the failed job. Otherwise dispatch `fix-ci`, whose brief says to check for a flake first |
-| Repository has no CI | No statuses after the grace period | Hold `no-ci`. Gate `no-ci` once per head unless the repository is on the P5 list |
+| Repository has no CI | No statuses after the grace period | A docs-only PR goes on to merge under G10. Any other PR is held with `no-ci`, and gate `no-ci` is raised once per head |
 | Reviewer out of quota | `verdict.json` error kind `quota` | Quota fallback if on. Otherwise wait for the reset (parsed from the provider error if present, else back off 30 min). No dispatch, no gate |
 | Reviewer error (not quota) | error kind | Retry the round once. A second error on the same head raises an alarm |
 | Review refused: secrets | Tool exit 4 with the secret-scan reason | Urgent gate `secrets-in-diff`. No dispatch. Agents are never sent the matching text |
-| Review refused: diff too large | Tool exit 4 with the size reason | Gate `diff-too-large` (audit P1) |
+| Review refused: diff too large | Tool exit 4 with the size reason (over the configured cap, 1 MB for this owner) | Gate `diff-too-large` |
+| Stalled CI runner or reviewer service | CI pending past the threshold on every PR in a repository, or every review in a provider erroring | One alarm to the supervisor. The engine restarts nothing. The supervisor may restart a stateless service once under the 2026-12-24 grant (N3) |
+| A rotation PR for an exposed credential | Ordinary PR | Ordinary lifecycle. The deploy step and the choice to rotate stay with agents under the 2026-12-24 grant (N2). Admin, root and backup credentials go to the owner |
 | Findings loop | `round` reaches the ceiling | Gate `round-ceiling` |
 | Dispatched agent never pushes | Dispatch timeout | One retry, then alarm and gate `dispatch-failed` |
 | Agent force-pushes or rewrites history | New head not a descendant of the old one | Hold `history-rewritten` and gate. The engine never accepts a rewritten history on its own |
@@ -857,7 +884,8 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
    - never merge a draft;
    - never merge without CI;
    - never approve on GitHub;
-   - never close;
+   - never close, except a verified duplicate (tree identical to the base) with a comment naming the carrying commit; a partial overlap is never closed;
+   - never merge a no-CI PR that touches a path outside the docs patterns;
    - never `branch -D`;
    - never touch the main checkout;
    - never raise a gate twice.
@@ -869,6 +897,7 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
    - fork PR (observe-only);
    - a PR auto-marked merged;
    - `landed-unmarked`;
+   - a verified duplicate (tree identical) and a partial overlap;
    - `mergeable: null` then `true`;
    - whitelist reset making an approval non-official;
    - the head guard refusing a merge (409).
@@ -919,30 +948,50 @@ is reversible by setting the mode back.
 
 ## 15. GRANT-NEEDED
 
-Each item below would give the engine authority it does not have today. None is on by
-default. Each one needs the owner to grant it in their own rules, after which the owner sets
-the matching **A** setting. Standing-defaults files cannot grant these, by design (§8.3).
+Revised 2026-12-24 against the owner's standing rules. The sources are:
 
-| # | Transition | Why it needs a grant | Evidence it would help |
-|---|---|---|---|
-| **G1** | The engine itself (a Mentat process, not a supervisor or PR-owner session) merges PRs that meet the auto-merge rule, as the bot identity | The rule names "a supervisor or PR owner" as the actor | Every post-draft stall in §1.2 ended with a session having to be alive to merge |
-| **G2** | Take a PR out of draft (drop the WIP prefix, or `gh pr ready`) when CI is success and the review is clean on the exact head, with no keep-draft hold and the record's policy allowing merge | The rule requires non-draft but no rule lets an agent undraft on its own. Some drafts are deliberate (the audit's "leave sensitive PR as draft") | No stall measured on this step alone: today a session undrafts. Every clean PR passes through it, so without the grant each one still needs a live session |
-| **G3** | The engine posts approvals: (a) as the reviewer account on the repositories already granted, and (b) as the owner identity under the 2026-12-23 grant, which means the engine process reads the owner-identity token | Both grants were given to supervisor sessions, not to a plugin process. (b) also puts an owner credential in the engine's reach | A PR waited about 5.7 hours for an approver identity (2026-12-22); 12 per-PR approval questions before the grant |
-| **G4** | Dispatch fix agents without asking for red CI, for review findings on any PR (not only the lowest unmerged PR of a stack), and for merge conflicts. This includes re-dispatching after a host restart killed the agent. Capped by `prLifecycleMaxDispatches` | Today only "relaunch the lowest unmerged owner per stack with review findings" (2026-12-20) is granted. The audit's suggestion to resume owners after a restart is a proposal, not a grant | 85 findings not routed after owners exited (2026-12-20); about 26.5 h with no check after a reboot; 19 unowned PRs on 2026-12-23 |
-| **G5** | Remove merged worktrees and delete merged local branches (`git branch -d`) after the §4.4 checks, without asking | Covered today only by the supervisor prompt's hourly cleanup, which is the supervisor's, not the engine's. It was asked again on 2026-12-23 ("Remove all 23") | 23 worktrees, 75 branches in one day |
-| **G6** | Delete the remote head branch after merge where the forge does not (GitHub repositories with `delete_branch_on_merge` off) | Deleting branches is reserved. The 2026-12-23 change covered Forgejo by repository setting only | |
-| **G7** | Retarget a stacked child PR to its parent's base after the parent merged, when the forge did not | It changes a PR's target. It is covered in spirit by the 2026-12-20 bottom-up stack approval but is not written as a rule | Child PRs "retargeted to develop … still draft" by hand during the 2026-12-20 stack landing |
-| **G8** | Mark an open PR as manually merged when its head is already an ancestor of its base, in repositories where manual merge is already allowed. The engine never turns that repository setting on | Granted once for leftover stack PRs (2026-12-23), not as a standing rule. Related to audit P2 | 135 PRs marked by hand on 2026-12-23 |
-| **G9** | Re-run a failed CI job once on the same head before dispatching a fix | Not covered by any rule. Low risk, but it spends runner time | |
-| **G10** (existing proposal, audit P5) | Merge a documentation-only PR in a repository with no CI when the three-provider review is clean (`prLifecycleNoCiDocsRepos`) | The rule requires CI. The 2026-12-23 owner-identity grant explicitly does not cover no-CI PRs | 5 no-CI PRs held on 2026-12-23 |
-| **G11** (existing proposal, audit P1) | Raise the review diff cap once for a PR that grew only from review fixes | Already listed by the audit | 3 asks, all answered "yes" |
-| **G12** (optional) | Open the draft PR for registered work (`open-pr` dispatch, or the engine with a body built from the commits), within the PR cap and stack depth | Agents open PRs today. The engine opening them is a new actor | None measured: the one count of pushed branches with no PR was overstated (each had a PR) |
+- the backlog's DECISION entries;
+- the live supervisor prompt (its hourly cleanup section was added in v39 and is unchanged
+  in the current version);
+- PR #10.
+
+An item marked **GRANT-NEEDED** gives the engine authority it does not have today. It needs
+the owner to grant it in their own rules, after which the owner sets the matching **A**
+setting. Standing-defaults files cannot grant these, by design (§8.3).
+
+The main point is G1. Most standing rules already cover a transition, but they name a
+supervisor, a PR owner or "an agent" as the actor. The engine is none of those. Several items
+are therefore not new authority. They move authority that already exists from a prompt or a
+session into the engine.
+
+| # | Status | Transition | Why, and what already covers it | Evidence it would help |
+|---|---|---|---|---|
+| **G1** | GRANT-NEEDED | The engine (a Mentat process, not a session) counts as an actor under the standing rules that today name a supervisor, PR owner or agent. First, merging under the auto-merge rule as the bot. Then applying the other granted rules below (docs-only merge, verified-duplicate close, manual-merge marking, cleanup), each behind its own **A** setting | The auto-merge rule names "a supervisor or PR owner". The 2026-12-24 grants name "agents" | Every post-draft stall in §1.2 needed a live session to take the next step |
+| **G2** | GRANT-NEEDED, narrowed | The engine takes a PR out of draft (drops the WIP prefix, or `gh pr ready`) when CI is success and the review is clean on the exact head, with no keep-draft hold and the record's policy allowing merge | Owner sessions already remove WIP when they reach ready-for-approval (live prompt, operating note (c), v29). The grant moves that into the engine. Deliberate drafts stay (the audit's "leave sensitive PR as draft", `keep-draft`) | Every clean PR passes through this step |
+| **G3** | GRANT-NEEDED | The engine posts approvals: (a) as the reviewer account on the repositories already granted (2026-12-22, 2026-12-24); (b) as the owner identity under the 2026-12-23 grant, which means the engine process reads the owner-identity token | Both grants were given to sessions. (b) also puts an owner credential in the engine's reach. G10 depends on (b), because docs-only merges are as the owner | A PR waited about 5.7 h for an approver identity (2026-12-22); 12 per-PR approval questions before the grant |
+| **G4** | GRANT-NEEDED | Dispatch fix agents without asking for red CI, for review findings on any PR (not only the lowest unmerged PR of a stack) and for merge conflicts, including re-dispatch after a restart killed the agent. Capped by `prLifecycleMaxDispatches` | Only "relaunch the lowest unmerged owner per stack with review findings" (2026-12-20) is granted | 85 findings not routed after owners exited (2026-12-20); about 26.5 h with no check after a reboot; 19 unowned PRs (2026-12-23) |
+| **G5** | GRANT-NEEDED, narrowed | (a) Move the hourly cleanup's worktree steps 1 to 3 from the supervisor prompt into the engine: merged, clean worktrees removed after the same checks, local files preserved, `git branch -d`, nested worktrees innermost first (2026-12-24 08:54). (b) Apply the same steps to GitHub repositories, which the hourly cleanup does not cover (it runs for Forgejo repositories only) | Already granted to the supervisor: the owner's 2026-12-23 approval of the hourly cleanup, steps 1 to 4 | 23 worktrees removed after one question on 2026-12-23 |
+| **G6** | GRANT-NEEDED, narrowed | (a) Move the hourly cleanup's step 4 into the engine: delete remote branches as the bot when they are head of a merged PR at the same tip, or have no commit the default branch lacks, are older than 24 h, are not `backlog-next` and are not in a live worktree, after writing a restore record. (b) On GitHub, delete the head branch after merge where `delete_branch_on_merge` is off | Already granted to the supervisor, Forgejo only (step 4, 2026-12-23). Forgejo repositories also delete on merge by repository setting | 75 merged branches deleted by hand in one review (2026-12-23) |
+| **G7** | GRANT-NEEDED, narrowed | Retarget a stacked child PR to its parent's base after the parent merged, when the forge did not | The hourly cleanup step 6 already retargets for collapsed stacks deeper than 5. A normal bottom-up landing is covered only in spirit by the 2026-12-20 approval | Child PRs retargeted by hand during the 2026-12-20 stack landing |
+| **G8** | Decided; engine needs G1 | Mark an open PR as manually merged when its head is already an ancestor of its base. The engine only marks PRs where manual merge is already allowed, and leaves the repository setting to the supervisor | Owner decision 2026-12-23 18:39: leftover stack PRs whose heads are in the trunk are marked "manually merged". Open point: whether the decision also covers a non-stack PR whose head is in its base | 135 PRs marked by hand on 2026-12-23 |
+| **G9** | GRANT-NEEDED | Re-run a failed CI job once on the same head before dispatching a fix | Not covered by any rule. Low risk, but it spends runner time | |
+| **G10** | ALREADY GRANTED; engine needs G1 and G3(b) | Merge a licence-only or docs-only PR with no CI on a clean three-provider review, as the owner. Code and scripts still need green CI | Owner decision 2026-12-23 17:24. Docs-only is decided mechanically by `prLifecycleNoCiDocsPatterns` | 5 no-CI PRs held on 2026-12-23; 3 licence PRs merged under it the same minute |
+| **G11** | SUPERSEDED | (was: raise the review diff cap once per PR) | The cap was raised permanently to 1 MB (`prReviewMaxDiffKb` = 1024) on 2026-12-23 at 22:38. The `diff-too-large` gate stays only for diffs over the configured cap | |
+| **G12** | GRANT-NEEDED (optional) | Open the draft PR for registered work (`open-pr` dispatch, or the engine with a body built from the commits), within the PR cap and stack depth | Agents open PRs today. The engine opening them is a new actor | None measured: the one count of pushed branches with no PR was overstated (each had a PR) |
+
+Granted on 2026-12-24. The design relies on these as they are and does not widen them:
+
+| # | Grant (owner, ask-question answers) | Where the engine uses it |
+|---|---|---|
+| **N1** | 08:51. An agent may close an open PR when applying it to its base gives a tree identical to the base, with a comment naming the commit that carries the change. The branch is kept. Partial overlaps go to the owner | The "close a verified no-op PR" action (§4.1, §9.4) and the `partial-overlap` gate. Done by the engine only with G1 |
+| **N2** | 08:45. Rotate a credential known to be exposed without asking, only via a PR that passes CI and the three-provider review, then the normal deploy, and report afterwards. Admin, root and backup credentials, and anything with no PR path, still go to the owner | None beyond running the rotation PR through the ordinary lifecycle. The engine does not deploy, and `secrets-in-diff` stays an urgent gate |
+| **N3** | 08:52. Restart a stalled stateless service once per incident, after a read-only diagnosis, and report it. The owner's listed infrastructure and any second restart still go to the owner | None directly. The engine reports a stalled CI runner or reviewer service to the supervisor (§12), which may apply N3 |
 
 Not proposed, because the evidence points the other way:
 
 - declining a reviewer's High finding and merging (the owner chose "fix" in 4 of 5 cases);
 - changing branch protection, whitelists or repository settings;
-- closing PRs;
+- closing PRs other than verified duplicates (N1);
 - force-pushing.
 
 ---
