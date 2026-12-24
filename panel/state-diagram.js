@@ -20,6 +20,8 @@ const EMPHASIS_OFFSET = 3.5
 const LABEL_CHAR_W = 5.5
 const LABEL_PAD_X = 4
 const LABEL_H = 13
+// Room kept clear around a placed label, so two labels side by side do not read as one.
+const LABEL_GAP = 4
 // Where a label may sit: a fraction of the way along its arrow, and a distance to one side of it
 // (for arrows too short to carry their label between two states).
 const LABEL_SPOTS = [0.64, 0.74, 0.54, 0.84, 0.44, 0.34, 0.24]
@@ -153,7 +155,7 @@ export function buildDiagramModel(machine, { current, previous } = {}) {
   const labelBoxes = new Map()
   for (const e of edges.filter((edge) => edge.kind === 'next').sort((a, b) => span(a) - span(b))) {
     const box = placeLabel(e.label, e, { width, height }, takenByLabels)
-    takenByLabels.push(box)
+    takenByLabels.push({ x: box.x - LABEL_GAP, y: box.y - LABEL_GAP, w: box.w + 2 * LABEL_GAP, h: box.h + 2 * LABEL_GAP })
     labelBoxes.set(e, box)
   }
   const labelledEdges = edges.map((e) => (labelBoxes.has(e) ? { ...e, labelBox: labelBoxes.get(e) } : e))

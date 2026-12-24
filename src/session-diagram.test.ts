@@ -21,6 +21,8 @@ function count(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1
 }
 
+const LABEL_GAP = 4
+
 function overlaps(a: DiagramBox, b: DiagramBox): boolean {
   return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
@@ -138,7 +140,9 @@ describe('state diagram model', () => {
         for (const [i, a] of labels.entries()) {
           assert.ok(inside(a), `label ${a.id} inside the frame (current ${current})`)
           for (const n of model.nodes) assert.ok(!overlaps(a, n), `label ${a.id} covers state ${n.id} (current ${current})`)
-          for (const b of labels.slice(i + 1)) assert.ok(!overlaps(a, b), `labels ${a.id} and ${b.id} overlap (current ${current})`)
+          // Labels keep a clear gap between them, so two side by side do not read as one.
+          const roomy = { ...a, x: a.x - LABEL_GAP, y: a.y - LABEL_GAP, w: a.w + 2 * LABEL_GAP, h: a.h + 2 * LABEL_GAP }
+          for (const b of labels.slice(i + 1)) assert.ok(!overlaps(roomy, b), `labels ${a.id} and ${b.id} crowd (current ${current})`)
         }
       }
     }
