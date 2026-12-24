@@ -238,7 +238,10 @@ piece of work goes through. It is set at registration and journalled:
 | `change` | `planning`, `implementation`, `testing`, then the PR phases | Bounded changes that need a plan but no new requirements or architecture |
 | `fix` | `implementation`, `testing`, then the PR phases | Bug fixes, docs and follow-ups filed from a review |
 
-`prLifecycleDefaultTrack` (default `full`) applies when registration names none. A lighter
+`prLifecycleDefaultTrack` (default `full`, confirmed by the owner 2026-12-24 17:42) applies
+when registration names none. Registering the same branch again with a lighter track and a
+reason replaces the track, as long as no phase evidence has been recorded yet; the change is
+journalled. A lighter
 track needs a `--reason`, which is journalled and shown to the supervisor. Skipped phases are
 recorded as `skipped` with that reason. A PR that was never registered is adopted at
 `pr_submitted`, and its earlier phases are recorded as `unknown`, not as missing. Roadmap
@@ -1313,7 +1316,7 @@ or empty until the owner grants them (§15).
 | `prLifecycleMode` | `off` \| `observe` \| `act` \| `act+dispatch` | `observe` | Rollout (§14) |
 | `prLifecycleObserveMerges` | int 1–100 | 10 | Each repository observes until this many merges have been watched (§14; owner, 2026-12-24 17:40, replacing G1's 7 days) |
 | `prLifecycleRepos` | list | empty (opt-in per repository) | Which repositories this machine manages |
-| `prLifecycleDefaultTrack` | `full` \| `change` \| `fix` | `full` | SDLC phases (§3.2.2): the owner's development workflow plans non-trivial work first |
+| `prLifecycleDefaultTrack` | `full` \| `change` \| `fix` | `full` | SDLC phases (§3.2.2): the owner's development workflow plans non-trivial work first. Confirmed 2026-12-24 17:42 |
 | `prLifecycleTracks` | map of track → phases | as in §3.2.2 | Which phases each track includes |
 | `prLifecyclePhaseEvidence` | `branch` \| `branch-or-url` | `branch` | Where phase artifacts may live (§3.2.1) |
 | `prLifecyclePhaseEvidenceMode` | `warn` \| `block` | `warn` (proposed during rollout) | Missing evidence when the PR opens |
@@ -1681,7 +1684,8 @@ Open questions for the owner, to be batched in the digest rather than asked now:
 4. Should any SDLC phase end only on the owner's sign-off, for example requirements on the
    `full` track (`prLifecyclePhaseSignoff`)? This design says no: the artifacts are reviewed
    with the PR.
-5. Is `full` the right default track, or should registration have to name one?
+5. Answered 2026-12-24 17:42: `full` stays the default, and a lighter track needs a reason
+   (§3.2.2).
 6. Answered 2026-12-24 17:37: G13 is granted for every pre-PR phase (§15).
 7. Should acceptance criteria carry IDs that the tests must name
    (`prLifecycleCriteriaTrace`)? This design proposes `off`, because the review already
