@@ -46,8 +46,8 @@ All 12 re-asks fell on 2026-12-23, the day several supervisor tabs were
 running at once.
 
 **Avoidable without new authority: 38 of 108 (35%)** = Re-ask 12 + Rule 8 +
-Routine 18. A further 5 reminders do not need an interrupt and can go in a daily
-digest. That leaves 65 questions (Grant 34, Judgment 31) that the owner must see.
+Routine 18. A further 5 reminders do not need an interrupt and can go in the next
+batch. That leaves 65 questions (Grant 34, Judgment 31) that the owner must see.
 
 ### What the classes show
 
@@ -212,11 +212,15 @@ Built, all within authority the owner already granted (see `README.md`,
 | Re-ask | 12 | Look-up step before any ask (whole ledger and briefs, by ID and by the PRs and tickets named); each check lists possible earlier answers; one asker |
 | Rule | 8 | Decide and report when a rule, earlier answer or standing default settles the choice |
 | Routine | 18 | Decide and report; owner-written standing defaults per project; no ask when the recommendation is to wait |
-| Reminder | 5 | Daily digest carries reminders whose date has come |
-| Grant, Judgment | 65 | Unchanged: still asked, but batched into the daily digest unless urgent. Recommendations calibrated (thorough option first for hardening scope; fix rather than ask to decline) |
+| Reminder | 5 | The next batch carries reminders whose time has come |
+| Grant, Judgment | 65 | Unchanged: still asked, but in hourly batches between 07:30 and 22:30 local time unless urgent. Recommendations calibrated (thorough option first for hardening scope; fix rather than ask to decline) |
 
-Settings: `askDigestEnabled` (default on), `askDigestHour` (default 9, local
-time), `askPolicyForCustomPrompts` (default on). The self-review now looks for
+Settings: `askDigestEnabled` (default on), `askDigestStart` and `askDigestEnd`
+(default 07:30 and 22:30, local time), `askDigestIntervalMinutes` (default 60),
+`askPolicyForCustomPrompts` (default on). These follow the owner's decisions
+of 2026-12-24: keep the policy on for custom prompts, and batch hourly inside
+the window, not once a day; questions arising after 22:30 wait for 07:30, and
+urgent ones still interrupt at any time. The self-review now looks for
 avoidable questions and may propose standing defaults for the owner to add.
 
 ## Proposals that need a grant
@@ -280,10 +284,11 @@ Suggestions only; this change does not touch any deployed prompt.
    standing default settles a choice, act, log the rule as the reason, and put
    it in the report instead of asking. When the recommended option is to wait
    or do nothing, record that and report it; do not ask.
-5. **Daily digest.** Replace interrupts for non-urgent asks with one batched
-   question set at a fixed hour, including due reminders ("remind me
-   tomorrow"). Keep interrupts for urgent items only: a security exposure,
-   risk of data loss, a live outage, or a deadline today.
+5. **Hourly batches.** Replace interrupts for non-urgent asks with one
+   batched question set each hour from 07:30 to 22:30 local time, including
+   reminders whose time has come ("remind me tomorrow"). After 22:30 hold
+   them for 07:30. Keep interrupts for urgent items only, at any hour: a
+   security exposure, risk of data loss, a live outage, or a deadline today.
 6. **Recommendation calibration.** For hardening scope, lead with the thorough
    option; for "decline a High or fix it", fix it and do not ask unless the
    review-round cap applies.

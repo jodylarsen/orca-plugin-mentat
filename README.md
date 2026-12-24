@@ -73,10 +73,18 @@ off:
 - **Decide and report.** When an existing rule, an earlier answer or a
   standing default settles a choice, or the only sensible option is to wait,
   the supervisor acts within that authority and reports the rule it used.
-- **One daily digest.** Non-urgent questions wait for one batched set a day
-  (`askDigestEnabled`, `askDigestHour`, local time). Urgent items (security
-  exposure, data-loss risk, live outage, a deadline today) are asked at once.
-  The check that carries the digest records the date in
+- **Batched questions.** Non-urgent questions wait for the next batch. By
+  default batches go out hourly from 07:30 to 22:30 local time (07:30, 08:30,
+  ..., 22:30); anything arising after the last batch waits for 07:30 the next
+  day. Urgent items (security exposure, data-loss risk, live outage, a
+  deadline today) are asked at once, at any hour. Settings: `askDigestEnabled`,
+  `askDigestStart` and `askDigestEnd` (`HH:MM`, 24-hour, local time; the end
+  must be later than the start), `askDigestIntervalMinutes` (15-720). Times
+  are local wall-clock times, so they stay put across daylight-saving changes.
+  A batch goes out with the first check in its grace period (at least 15
+  minutes, or one clock interval if longer, never more than the batch
+  interval); a batch no check reached in time is skipped, not sent late. The
+  check that carries a batch records it in
   `~/.local/state/orca-supervisor/ask-digest`.
 - **One asker.** Other sessions send their questions to the supervisor.
 
