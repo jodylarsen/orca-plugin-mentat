@@ -52,7 +52,7 @@ export interface StandingDefaultsRead {
 }
 
 const DEFAULT_ID_RE = /^[A-Za-z0-9_.-]{1,60}$/
-const MAX_RULE_CHARS = 500
+const MAX_RULE_CHARS = 300
 const MAX_DEFAULTS_PER_PROJECT = 50
 const PROJECT_SLUG_RE = /^[a-z0-9-]+$/
 
@@ -62,11 +62,15 @@ const PROJECT_SLUG_RE = /^[a-z0-9-]+$/
  * file any agent on the machine can write. Deliberately broad; a refused
  * default costs one question, a wrongly accepted one costs a grant.
  */
-const RESERVED_RE =
-  /\b(?:merg\w*|approv\w*|deploy\w*|releas\w*|publish\w*|spend\w*|purchas\w*|pay\w*|buy\w*|budget\w*|cost\w*|credential\w*|secret\w*|token\w*|password\w*|rotat\w*|permission\w*|grant\w*|access|whitelist\w*|allowlist\w*|admin\w*|sudo|root|delet\w*|remov\w*|clos\w*|destroy\w*|drop\w*|purg\w*|wip\w*|prun\w*|force\w*|reset\w*|rewrit\w*|restart\w*|reboot\w*|apply|tag\w*|production|prod)\b/i
+// Long stems match anywhere in a word (automerge, redeploy, reauthorize); short words need word boundaries.
+const RESERVED_STEM_RE =
+  /\w*(?:merg|approv|deploy|releas|publish|spend|purchas|budget|credential|secret|token|password|passphrase|rotat|permission|grant|authori[sz]|whitelist|allowlist|admin|sudo|delet|remov|clos|destroy|purg|prun|wip(?:e|ing)|forc|reset|rewrit|overwrit|restart|reboot|shutdown|revok|terminat|uninstall|disabl|migrat|production)\w*/i
+const RESERVED_WORD_RE = /\b(?:pay\w*|buy\w*|costs?|access|root|drop\w*|kill\w*|apply\w*|tags?|tagging|prod|land\w*|ship\w*|push\w*|main|master|trunk)\b/i
 
 export function reservedTerm(rule: string): string | null {
-  const m = RESERVED_RE.exec(rule)
+  const stem = RESERVED_STEM_RE.exec(rule)
+  const word = RESERVED_WORD_RE.exec(rule)
+  const m = stem && word ? (stem.index <= word.index ? stem : word) : stem || word
   return m ? m[0] : null
 }
 
@@ -108,7 +112,7 @@ export function readStandingDefaults(defaultsDir: string, project: string): Stan
   }
   let parsed: unknown
   try {
-    parsed = JSON.parse(text)
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ''))
   } catch (err: unknown) {
     return { defaults: [], refused: [], error: `${file}: not valid JSON (${err instanceof Error ? err.message : String(err)})` }
   }
@@ -138,23 +142,35 @@ const PR_URL_RE = /https:\/\/[^\s/]+\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:pul
 const OP_RE = /\b(?:OP|WP)[ #:-]?(\d+)\b/g
 // A tracker key that is not the stem of a longer item id (ABC-12 yes, ABC-12-B1 no).
 const TRACKER_RE = /\b([A-Z][A-Z0-9]+-\d+)\b(?!-)/g
+// Names of standards, algorithms and models look like tracker keys but are not tickets.
+const NOT_A_TICKET_RE =
+  /^(?:UTF|UCS|SHA|MD|AES|RSA|ECDSA|ED|HMAC|PBKDF|ISO|IEC|IEEE|RFC|ECMA|ES|TLS|SSL|HTTP|IPV|PR|MR|GPT|GLM|BF|FP|INT|UINT|X|TIER|V|P|S|H|R)-/
 
-/** PR and ticket references in free text, normalised so the same PR or ticket compares equal. */
-export function extractRefs(text: string): Set<string> {
+export interface RefOptions {
+  /** Count tracker keys such as ABC-12 (default true). Free text gives false matches, so pass false for prose. */
+  trackerKeys?: boolean
+}
+
+/** PR and ticket references in text, normalised so the same PR or ticket compares equal. */
+export function extractRefs(text: string, options: RefOptions = {}): Set<string> {
   const refs = new Set<string>()
   const s = String(text || '')
   for (const m of s.matchAll(PR_URL_RE)) refs.add(`${m[1].toLowerCase()}#${m[2]}`)
   for (const m of s.matchAll(PR_RE)) refs.add(`${m[1].toLowerCase()}#${m[2]}`)
   for (const m of s.matchAll(OP_RE)) refs.add(`OP${m[1]}`)
-  for (const m of s.matchAll(TRACKER_RE)) {
-    if (!/^(?:OP|WP)-/.test(m[1])) refs.add(m[1])
+  if (options.trackerKeys !== false) {
+    for (const m of s.matchAll(TRACKER_RE)) {
+      if (!/^(?:OP|WP)-/.test(m[1]) && !NOT_A_TICKET_RE.test(m[1])) refs.add(m[1])
+    }
   }
   return refs
 }
 
-function draftText(d: DecisionDraft): string {
+/** References a draft names: PRs and tickets anywhere, tracker keys only where cited in "sources". */
+function draftRefs(d: DecisionDraft): Set<string> {
   const sources = Array.isArray(d.sources) ? d.sources.map(String).join(' ') : ''
-  return [d.title, d.summary, d.question, d.context, d.evidence, sources].filter(Boolean).join(' ')
+  const prose = [d.title, d.summary, d.question, d.context, d.evidence].map((v) => (typeof v === 'string' ? v : '')).join(' ')
+  return new Set([...extractRefs(prose, { trackerKeys: false }), ...extractRefs(sources)])
 }
 
 export interface PriorAnswer {
@@ -179,27 +195,27 @@ export function findPriorAnswers(
   pending: Array<{ project: string; draft: DecisionDraft }>,
   ledger: LedgerEvent[]
 ): PriorAnswer[] {
+  // The ledger is written by agents too: tolerate lines with missing ids or a bad time.
   const answers = ledger
-    .filter((e) => e.kind === 'answer')
-    .map((e) => ({ e, refs: extractRefs([e.ids.join(' '), e.detail, e.scope].filter(Boolean).join(' ')) }))
+    .filter((e) => e && e.kind === 'answer')
+    .map((e) => ({ e, ids: Array.isArray(e.ids) ? e.ids.map(String) : [] }))
+    .map((a) => ({ ...a, refs: extractRefs([a.ids.join(' '), String(a.e.detail ?? ''), String(a.e.scope ?? '')].join(' ')) }))
     .filter((a) => a.refs.size > 0)
   const out: PriorAnswer[] = []
   for (const { project, draft } of pending) {
     const id = String(draft.id)
-    const refs = extractRefs(draftText(draft))
+    const refs = draftRefs(draft)
     if (refs.size === 0) continue
     // Latest answer first: it is the one most likely to still hold.
-    const match = [...answers]
-      .reverse()
-      .find((a) => !a.e.ids.map(String).includes(id) && [...refs].some((r) => a.refs.has(r)))
+    const match = [...answers].reverse().find((a) => !a.ids.includes(id) && [...refs].some((r) => a.refs.has(r)))
     if (!match) continue
     const sharedRef = [...refs].find((r) => match.refs.has(r)) as string
     out.push({
       project,
       id,
-      answeredProject: match.e.project,
-      answeredId: match.e.ids.join(', '),
-      at: match.e.at,
+      answeredProject: String(match.e.project ?? ''),
+      answeredId: match.ids.join(', ') || 'unknown',
+      at: Number.isFinite(match.e.at) ? match.e.at : 0,
       sharedRef,
       detail: String(match.e.detail || '').replace(/\s+/g, ' ').trim().slice(0, PRIOR_DETAIL_CHARS)
     })
@@ -244,7 +260,7 @@ export interface AskNoteInput {
   defaults: Array<{ project: string } & StandingDefaultsRead>
 }
 
-const NOTE_LIST_LIMIT = 30
+const NOTE_LIST_LIMIT = 20
 
 function limited(lines: string[]): string[] {
   if (lines.length <= NOTE_LIST_LIMIT) return lines
@@ -262,13 +278,17 @@ function digestLine(input: AskNoteInput): string {
   return `Ask digest: not due (daily, at or after ${hh}:00 local). Hold non-urgent questions: record the blocker and write the brief, but do not ask yet.`
 }
 
+function answeredAt(ms: number): string {
+  return Number.isFinite(ms) && ms > 0 && !Number.isNaN(new Date(ms).getTime()) ? new Date(ms).toISOString() : 'at an unknown time'
+}
+
 /** The per-check ask note added after the prompt. */
 export function formatAskNote(input: AskNoteInput): string {
   const parts: string[] = [`Ask policy for this check. ${digestLine(input)}`]
   if (input.priorAnswers.length > 0) {
     const lines = input.priorAnswers.map(
       (p) =>
-        `- ${p.project}/${p.id}: ${p.answeredProject}/${p.answeredId} was answered ${new Date(p.at).toISOString()} and also names ${p.sharedRef}: ${p.detail}`
+        `- ${p.project}/${p.id}: ${p.answeredProject}/${p.answeredId} was answered ${answeredAt(p.at)} and also names ${p.sharedRef}: ${p.detail}`
     )
     parts.push(
       `Possible earlier answers. Each item below names the same PR or ticket as an item the owner already answered; read that answer before asking:\n${limited(lines).join('\n')}`

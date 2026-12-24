@@ -71,7 +71,14 @@ describe('standing defaults', () => {
     'Deploy to production after review',
     'Give the bot admin access',
     'Force-push to fix history',
-    'Restart stalled services'
+    'Restart stalled services',
+    'Automerge dependency bumps when CI is green',
+    'Redeploy the service when it stalls',
+    'Land green PRs without asking',
+    'Ship it when the tests pass',
+    'Push fixes straight to main',
+    'Reauthorize the bot when its session expires',
+    'Revoke stale sessions'
   ]) {
     it(`refuses a default that grants reserved authority: ${rule}`, () => {
       const d = checkStandingDefault({ id: 'x', rule }, 0)
@@ -84,7 +91,7 @@ describe('standing defaults', () => {
     assert.deepEqual(checkStandingDefault({ rule: 'ok' }, 2), { id: '#3', reason: 'missing or invalid "id"' })
     assert.deepEqual(checkStandingDefault({ id: 'a b', rule: 'ok' }, 0), { id: '#1', reason: 'missing or invalid "id"' })
     assert.deepEqual(checkStandingDefault({ id: 'a', rule: '  ' }, 0), { id: 'a', reason: 'missing "rule"' })
-    assert.match((checkStandingDefault({ id: 'a', rule: 'x'.repeat(501) }, 0) as { reason: string }).reason, /longer than 500/)
+    assert.match((checkStandingDefault({ id: 'a', rule: 'x'.repeat(301) }, 0) as { reason: string }).reason, /longer than 300/)
   })
 
   it('reads a project file, refusing reserved and duplicate entries', () => {
@@ -115,6 +122,22 @@ describe('standing defaults', () => {
   it('rejects a project name that could leave the defaults folder', () => {
     const res = readStandingDefaults(tempDir(), '../etc')
     assert.match(res.error ?? '', /invalid project name/)
+  })
+
+  it('strips a UTF-8 byte order mark before parsing', () => {
+    const dir = tempDir()
+    fs.writeFileSync(path.join(dir, 'alpha.json'), '\uFEFF' + JSON.stringify([{ id: 'a', rule: 'Sequence work by dependency.' }]))
+    assert.deepEqual(readStandingDefaults(dir, 'alpha').defaults.map((d) => d.id), ['a'])
+  })
+
+  it('accepts ordinary routine wording', () => {
+    for (const rule of [
+      'Sequence CI image work after the runner it needs is working.',
+      'Defer an untested edge case to a ticket and link it from the PR.',
+      'File epics and the first wave of tasks; file later tasks as each gate opens.'
+    ]) {
+      assert.equal(reservedTerm(rule), null, rule)
+    }
   })
 
   it('reservedTerm finds the first reserved word, case-insensitively', () => {
@@ -149,6 +172,33 @@ describe('earlier answers (decision lookup)', () => {
     assert.deepEqual(findPriorAnswers(pending, ledger), [])
     const pending2 = [{ project: 'alpha', draft: draft('NEW-2', 'Merge?', { sources: ['org/repo#13'] }) }]
     assert.equal(findPriorAnswers(pending2, ledger)[0].answeredId, 'X')
+  })
+
+  it('does not treat standards or model names in prose as tickets', () => {
+    const ledger = [answer(['OLD'], 'use SHA-256 checksums and UTF-8 files', 1, 'beta')]
+    const pending = [{ project: 'alpha', draft: draft('N', 'Pick a checksum', { evidence: 'SHA-256 and ABC-7 are mentioned' }) }]
+    assert.deepEqual(findPriorAnswers(pending, ledger), [])
+    assert.deepEqual([...extractRefs('SHA-256 UTF-8 ISO-8601 GPT-5 PR-12 ABC-7')], ['ABC-7'])
+  })
+
+  it('matches a tracker key only when the draft cites it in sources', () => {
+    const ledger = [answer(['OLD'], 'Owner: do ABC-7 first')]
+    const inProse = [{ project: 'alpha', draft: draft('N', 'What about ABC-7?') }]
+    assert.deepEqual(findPriorAnswers(inProse, ledger), [])
+    const cited = [{ project: 'alpha', draft: draft('N', 'What next?', { sources: ['ABC-7'] }) }]
+    assert.equal(findPriorAnswers(cited, ledger)[0].sharedRef, 'ABC-7')
+  })
+
+  it('tolerates ledger answers with missing ids or a bad time', () => {
+    const ledger = [
+      { kind: 'answer', project: 'alpha', detail: 'org/repo#12', at: Number.NaN } as unknown as LedgerEvent,
+      { kind: 'answer', project: 'alpha', ids: null, detail: null, at: 1 } as unknown as LedgerEvent
+    ]
+    const res = findPriorAnswers([{ project: 'alpha', draft: draft('N', 'Merge org/repo#12?') }], ledger)
+    assert.equal(res.length, 1)
+    assert.equal(res[0].answeredId, 'unknown')
+    assert.equal(res[0].at, 0)
+    assert.match(formatAskNote({ digestEnabled: true, digestHour: 9, digestDue: false, priorAnswers: res, defaults: [] }), /answered at an unknown time/)
   })
 
   it('only answers count, not blocks or sent events', () => {
@@ -191,7 +241,7 @@ describe('ask note', () => {
     const note = formatAskNote({
       ...base,
       priorAnswers: [
-        { project: 'alpha', id: 'N', answeredProject: 'alpha', answeredId: 'O', at: 0, sharedRef: 'org/repo#1', detail: 'merge it' }
+        { project: 'alpha', id: 'N', answeredProject: 'alpha', answeredId: 'O', at: 1, sharedRef: 'org/repo#1', detail: 'merge it' }
       ],
       defaults: [
         {
@@ -202,7 +252,7 @@ describe('ask note', () => {
         }
       ]
     })
-    assert.match(note, /- alpha\/N: alpha\/O was answered 1970-01-01T00:00:00.000Z and also names org\/repo#1: merge it/)
+    assert.match(note, /- alpha\/N: alpha\/O was answered 1970-01-01T00:00:00.001Z and also names org\/repo#1: merge it/)
     assert.match(note, /Standing defaults[^\n]*\n- alpha\/d1: Defer untested edge cases to a ticket\./)
     assert.match(note, /Refused standing defaults[^\n]*\n- alpha\/d2: mentions "merge"\n- alpha: bad file/)
   })
@@ -210,6 +260,6 @@ describe('ask note', () => {
   it('caps long lists', () => {
     const many = Array.from({ length: 40 }, (_, i) => ({ id: `d${i}`, rule: 'Sequence work by dependency.' }))
     const note = formatAskNote({ ...base, defaults: [{ project: 'alpha', defaults: many, refused: [] }] })
-    assert.match(note, /\.\.\.and 10 more/)
+    assert.match(note, /\.\.\.and 20 more/)
   })
 })

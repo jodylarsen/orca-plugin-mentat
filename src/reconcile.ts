@@ -38,6 +38,8 @@ export interface MentatPayload {
   blockers: BlockerEntry[]
   decisions?: DecisionEntry[]
   resolvedSinceLastBriefing?: ResolvedItem[]
+  /** Earlier-answer hints (ask policy) for pending decisions. */
+  priorAnswers?: Array<{ id: string; [key: string]: unknown }>
   reconciledAt?: number
   [key: string]: unknown
 }
@@ -209,7 +211,13 @@ export function reconcilePayload(prev: MentatPayload, sources: ReconcileSources)
     ...dropped
   ]
 
+  // Earlier-answer hints only for decisions the document still lists.
+  const listedDecisionIds = new Set(idList(decisions))
+  const prevPrior = Array.isArray(prev.priorAnswers) ? prev.priorAnswers : []
+  const priorAnswers = prevPrior.filter((p) => p && listedDecisionIds.has(String(p.id)))
+
   const changed =
+    priorAnswers.length !== prevPrior.length ||
     JSON.stringify(idList(blockers)) !== JSON.stringify(idList(prevBlockers)) ||
     JSON.stringify(idList(decisions)) !== JSON.stringify(idList(prevDecisions)) ||
     JSON.stringify(resolvedSinceLastBriefing) !== JSON.stringify(prevResolved)
@@ -222,6 +230,7 @@ export function reconcilePayload(prev: MentatPayload, sources: ReconcileSources)
       blockers,
       decisions,
       resolvedSinceLastBriefing,
+      ...(Array.isArray(prev.priorAnswers) ? { priorAnswers } : {}),
       projectSummary: recountSummary(Array.isArray(prev.projectSummary) ? prev.projectSummary : [], blockers, decisions.length),
       reconciledAt: sources.now
     }
