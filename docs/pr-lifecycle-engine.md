@@ -566,11 +566,20 @@ a reason and shown to the supervisor, to the reviewers and in the merge note:
 | Refactor: behaviour unchanged | The agent records `tested --kind baseline --reason refactor` | A **baseline receipt**: exit code 0 on a commit before the first code change. Then green at the tip as usual. Recorded as `tdd: "refactor"` |
 | Anything else, such as generated code, a spike, or a repository with no test harness | Only the supervisor: `skip --phase red --reason` | Recorded as `tdd: "skipped"` with the reason |
 
-**Several cycles.** TDD is usually many small red and green cycles. With
-`prLifecycleTddCycles = first` (the default), the engine checks the first cycle as above.
-With `every`, it also checks the whole history when `testing` ends: every commit in
-`base..tip` that changes a code path needs a red receipt since the previous green receipt,
-on an earlier commit that changes a test path.
+**Every cycle.** TDD is usually many small cycles: red, green, refactor. With
+`prLifecycleTddCycles = every` (the default, owner, 2026-12-24 17:48), the engine checks the
+whole history when `testing` ends, not only the first cycle. Every commit C in `base..tip`
+that changes a code path must be one of:
+
+- **a green step**: there is a red receipt on an earlier commit that changes a test path,
+  recorded after the previous green receipt, so each new piece of code follows its own
+  failing test;
+- **a refactor**: C changes no test path, and there is a green receipt on C's parent and a
+  green receipt on C itself. The behaviour is pinned by tests that passed before and after.
+
+A code commit that is neither keeps the work in `testing`, and the journal names the commit.
+The same per-commit rule applies inside every range pushed after the PR opens. With `first`,
+the engine checks only the first cycle, as above, and the review sees the rest.
 
 **After the PR opens.** Fixes keep the same order. The engine checks each pushed range
 `oldHead..newHead` that changes a code path, and records the result in `tddRanges` (§5.2):
@@ -1401,7 +1410,7 @@ or empty until the owner grants them (§15).
 | `prLifecycleDesignReview` | list of tracks | `full,change` | Three-provider review of the design documents before the first test (§3.2.7; owner, 2026-12-24 17:45) |
 | `prLifecycleDesignSignoff` | list of tracks | `full,change` | The owner's sign-off through the ask policy after a clean design review (§3.2.7; owner, 2026-12-24 17:45). A track listed here must also be in `prLifecycleDesignReview` |
 | `prLifecycleTdd` | `off` \| `warn` \| `block` | `block` | Test-driven development (§3.2.6; owner, 2026-12-24 17:31, and the owner's testing rule) |
-| `prLifecycleTddCycles` | `first` \| `every` | `first` (proposed) | How many red and green cycles are checked. Open question 8 |
+| `prLifecycleTddCycles` | `first` \| `every` | `every` | Every code commit is a green step after its own red receipt, or a refactor with green before and after (§3.2.6; owner, 2026-12-24 17:48) |
 | `prLifecycleTestPaths` | glob list | `**/test/**,**/tests/**,**/__tests__/**,**/tests.*,*.test.*,*.spec.*,*_test.*,*_tests.*,test_*.py` | What counts as a test path |
 | `prLifecycleTddExemptPaths` | glob list | `*.lock,package-lock.json,.github/**,.forgejo/**` | Paths that need no test first, besides `prLifecycleNoCiDocsPatterns` |
 | `prLifecycleCoverageMin` | int 0–100 or `none` | 80 | "Minimum Test Coverage: 80%", checked when a full receipt reports coverage |
@@ -1571,7 +1580,9 @@ rollout phase shows red and then green commits.
      receipt with no code change since R stays in `implementing`; a green tip missing a test
      file from R stays in `implementing`; a docs-only branch is `n/a`; a refactor needs a
      baseline receipt before the first code change; `every` refuses a code commit with no
-     red receipt since the last green; a pushed fix range with code and no red step gets
+     red receipt since the last green, accepts a refactor commit with green receipts on its
+     parent and on itself and no test change, and refuses one that also changes a test path;
+     `every` applies inside each pushed range; a pushed fix range with code and no red step gets
      `tdd-evidence-missing` under `block` and one alarm under `warn`; a `fix-ci` range counts
      the failed CI as red; a test path pattern with no `/` matches the file name in any
      folder; with `off`, `test_first` is skipped;
@@ -1731,6 +1742,7 @@ Owner rules recorded after the list:
 | **Delta review after round 3** | 2026-12-24 12:20, recorded as a backlog DECISION and written into the owner's global agent instructions the same minute | Whole-PR rounds stop at the round cap. Later heads get delta reviews keyed on `(fromHead, head, deltaHash)`. Only a Critical or High in the changed lines blocks; everything else is filed and linked. The merge note names the delta. Settings `prLifecycleDeltaReview`, `prLifecycleDeltaFrom`, `prLifecycleDeltaFullTextExclude`; review tool delta mode in Phase 0 (f) (§3.4, §3.5, §11, §13, §14) |
 | **Observe by merges, not days** | 2026-12-24 17:40, answering open question 2 (it replaced the offered options of 7 days per repository, one phase for the rollout, or 2 days for later repositories) | Each repository observes until the engine has watched its first 10 merges, each one predicted, with no clause-violating would-merge. G1's "7-day observe phase" is read this way. Setting `prLifecycleObserveMerges`, default 10 (§3.3, §11, §14) |
 | **Design review and owner sign-off** | 2026-12-24 17:45, answering open question 4 (it combined the offered options of an automated design review and an owner sign-off) | On `full` and `change`, the design documents get a three-provider review, then the gate `design-signoff`, before `test_first`. States `design_review`, `design_signoff`; hold `signoff-missing`; settings `prLifecycleDesignReview`, `prLifecycleDesignSignoff`, replacing `prLifecyclePhaseSignoff`; review tool branch mode in Phase 0 (h) (§3.2.7, §8.2, §11, §14) |
+| **Every TDD cycle checked** | 2026-12-24 17:48, answering open question 8 (first cycle only, and every commit with no refactor allowance, were offered and not chosen) | `prLifecycleTddCycles = every`: each code commit follows its own red receipt, or is a refactor (no test change, green on its parent and on itself). Also inside each range pushed after the PR opens (§3.2.6, §11) |
 | **Engine follows the supervisor clock** | 2026-12-24 17:38, answering open question 1. Keeping the engine separate from the clock was offered and not chosen | The engine's passes run only while the supervisor clock is on. Clock off: no actions, no stall alarms, no heartbeat alarm. Setting `prLifecycleRunWithClockOff`, default off (§6.1, §7.2, §14) |
 | **Test-driven development** | 2026-12-24 17:31, to this design's session. The owner's testing rule already makes TDD mandatory | `implementation` has a red state (`test_first`) and a green state (`implementing`), and `testing` takes a full-suite receipt with coverage. Fixes after the PR opens keep the same order per pushed range. Hold `tdd-evidence-missing` and merge clause 11. Settings `prLifecycleTdd`, `prLifecycleTddCycles`, `prLifecycleTestPaths`, `prLifecycleTddExemptPaths`, `prLifecycleCoverageMin`, `prLifecycleCriteriaTrace`, `prLifecycleCriteriaIdPattern`; review tool Phase 0 (g) (§3.2.6, §3.3, §11, §13, §14) |
 
@@ -1784,5 +1796,5 @@ Open questions for the owner, to be batched in the digest rather than asked now:
 7. Should acceptance criteria carry IDs that the tests must name
    (`prLifecycleCriteriaTrace`)? This design proposes `off`, because the review already
    reads the criteria and the tests together.
-8. Is checking the first red and green cycle enough (`prLifecycleTddCycles = first`), or
-   should every code commit need its own red step (`every`)?
+8. Answered 2026-12-24 17:48: every code commit is checked, and refactor commits with green
+   receipts before and after count (§3.2.6).
