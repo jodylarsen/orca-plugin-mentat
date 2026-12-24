@@ -1,3 +1,4 @@
+import { ASK_POLICY_MARKER } from './ask-policy'
 import { launchArgs, launchNote, readSelection, saveSelection } from './launch'
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
@@ -1579,6 +1580,97 @@ describe('worker: tick warnings', () => {
     )
     assert.equal(warnings.length, 1)
     await w.deactivate()
+  })
+})
+
+describe('worker: ask settings reach the supervisor check', () => {
+  const idleWorld = (): FakeWorld => ({
+    terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }],
+    agents: [{ orcaSessionId: 's1', agent: 'claude', state: 'idle', title: 'Orca backlog supervisor', paneKey: 't1:l1' }]
+  })
+
+  async function dispatchedBody(settings: Record<string, string | boolean | number>, promptText?: string): Promise<string> {
+    const paths = makeTempPaths()
+    if (promptText) {
+      fs.mkdirSync(paths.promptDir, { recursive: true })
+      fs.writeFileSync(paths.promptFile, promptText, 'utf8')
+    }
+    const calls: CliCall[] = []
+    const { w } = await mountWith(paths, worldCli(idleWorld(), calls), { supervisorTerminal: 'term_sup', ...settings })
+    // With timers off the worker reads its settings on the first snapshot.
+    await w.request('supervisor.snapshot')
+    const res: any = await w.request('supervisor.tick', { mode: 'tick' })
+    await w.deactivate()
+    assert.equal(res.action, 'tick', res.message)
+    const send = callsOf(calls, 'orchestration', 'send').find((c) => c.args.some((a) => a.startsWith('Scheduled backlog check')))
+    return String(send?.stdin)
+  }
+
+  it('turns the digest off from settings', async () => {
+    assert.match(await dispatchedBody({ askDigestEnabled: false }), /Ask digest: off/)
+  })
+
+  it('reads the batch window and clamps the interval', async () => {
+    const body = await dispatchedBody({ askDigestStart: '08:00', askDigestEnd: '20:00', askDigestIntervalMinutes: 5 })
+    assert.match(body, /every 15 minutes from 08:00 to 20:00 local time/)
+  })
+
+  it('an invalid window time falls back to the default', async () => {
+    assert.match(await dispatchedBody({ askDigestStart: '7am' }), /hourly from 07:30 to 22:30 local time/)
+  })
+
+  it('a non-boolean digest switch keeps the default (on)', async () => {
+    assert.doesNotMatch(await dispatchedBody({ askDigestEnabled: 'no' }), /Ask digest: off/)
+  })
+
+  it('leaves the policy out of a custom prompt when switched off', async () => {
+    const custom = 'Custom {cycle} {completed_path}'
+    assert.ok((await dispatchedBody({}, custom)).includes(ASK_POLICY_MARKER))
+    assert.ok(!(await dispatchedBody({ askPolicyForCustomPrompts: false }, custom)).includes(ASK_POLICY_MARKER))
+  })
+})
+
+describe('worker: ask sections in the .mentat briefing', () => {
+  it('lists earlier answers for pending decisions and the standing defaults', async () => {
+    const paths = makeTempPaths()
+    fs.appendFileSync(
+      paths.ledgerPath,
+      JSON.stringify({ kind: 'answer', project: 'beta', ids: ['OLD-1'], detail: 'merge org/repo#5', at: 10 }) + '\n'
+    )
+    fs.writeFileSync(
+      path.join(paths.plansDir, 'decisions', 'alpha.json'),
+      JSON.stringify([
+        {
+          id: 'NEW-1',
+          question: 'Merge org/repo#5?',
+          options: ['Merge', 'Hold'],
+          tasks: ['merge'],
+          evidence: 'CI green',
+          recommendation: 'Option 1: merge',
+          impact: 'lands',
+          parallel: 'other work'
+        }
+      ])
+    )
+    fs.mkdirSync(path.join(paths.plansDir, 'defaults'), { recursive: true })
+    fs.writeFileSync(
+      path.join(paths.plansDir, 'defaults', 'alpha.json'),
+      JSON.stringify([
+        { id: 'order', rule: 'Sequence follow-up work by dependency.' },
+        { id: 'bad', rule: 'Delete stale branches.' }
+      ])
+    )
+    const { w } = await mountWith(paths, worldCli({}, []))
+    const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+    await w.deactivate()
+
+    assert.deepEqual(
+      doc.data.priorAnswers.map((p: any) => [p.id, p.answeredId, p.sharedRef]),
+      [['NEW-1', 'OLD-1', 'org/repo#5']]
+    )
+    assert.equal(doc.data.standingDefaults.path, path.join(paths.plansDir, 'defaults', 'alpha.json'))
+    assert.deepEqual(doc.data.standingDefaults.defaults.map((d: any) => d.id), ['order'])
+    assert.deepEqual(doc.data.standingDefaults.refused.map((d: any) => d.id), ['bad'])
   })
 })
 

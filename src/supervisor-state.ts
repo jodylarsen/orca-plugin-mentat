@@ -5,6 +5,20 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
+import {
+  ASK_POLICY_MARKER,
+  askPolicyInstructions,
+  findPriorAnswers,
+  formatAskNote,
+  digestStatus,
+  digestWindow,
+  readDigestSlot,
+  readStandingDefaults,
+  standingDefaultsPath,
+  writeDigestSlot,
+  type PriorAnswer,
+  type StandingDefaultsRead
+} from './ask-policy'
 import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
 import {
   agentBlockerGaps,
@@ -57,6 +71,8 @@ export interface SupervisorPaths {
   backlogReportPath: string
   opScriptPath: string
   evaluatorWorktreePath: string
+  /** Key ("YYYY-MM-DD HH:MM", local) of the last ask batch a dispatched check carried. */
+  askDigestPath: string
 }
 
 export function defaultPaths(homeDir = os.homedir()): SupervisorPaths {
@@ -82,7 +98,8 @@ export function defaultPaths(homeDir = os.homedir()): SupervisorPaths {
     reviewLogPath: path.join(homeDir, 'reports/orca-supervisor-reviews.md'),
     backlogReportPath: path.join(homeDir, 'reports/orca-backlog.md'),
     opScriptPath: path.join(homeDir, '.claude/skills/openproject/scripts/op'),
-    evaluatorWorktreePath: process.env.MENTAT_EVALUATOR_WORKTREE || ''
+    evaluatorWorktreePath: process.env.MENTAT_EVALUATOR_WORKTREE || '',
+    askDigestPath: path.join(stateDir, 'ask-digest')
   }
 }
 
@@ -1628,11 +1645,17 @@ export function decisionsDir(paths: SupervisorPaths): string {
   return path.join(paths.plansDir, 'decisions')
 }
 
+/** Owner-written standing defaults, one `<project>.json` per project. */
+export function defaultsDir(paths: SupervisorPaths): string {
+  return path.join(paths.plansDir, 'defaults')
+}
+
 export function formatPromptTemplate(
   template: string,
   cycle: number,
   completedPath: string,
-  decisionsPath = '<decisions directory>'
+  decisionsPath = '<decisions directory>',
+  defaultsPath = '<defaults directory>'
 ): string {
   // Match Python str.format({cycle}, {completed_path}) behavior including {{ -> {
   return template
@@ -1641,6 +1664,7 @@ export function formatPromptTemplate(
     .replaceAll('{cycle}', String(cycle))
     .replaceAll('{completed_path}', completedPath)
     .replaceAll('{decisions_dir}', decisionsPath)
+    .replaceAll('{defaults_dir}', defaultsPath)
     .replaceAll('\x00LBRACE\x00', '{')
     .replaceAll('\x00RBRACE\x00', '}')
 }
@@ -1683,6 +1707,49 @@ export function collectBriefGaps(
   return [...gaps, ...agentBlockerGaps(blockedAgents, everyDraft)]
 }
 
+export interface AskNote {
+  note: string
+  /** Key of the ask batch this check carries, when one is due. */
+  digestSlot?: string
+}
+
+/**
+ * The per-check ask note: batch timing, earlier answers that name the same
+ * PR or ticket as an item about to be asked, and each project's standing
+ * defaults. Unreadable briefs or ledger give an empty lookup, never a failed tick.
+ */
+export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings, nowMs: number): AskNote {
+  const digestEnabled = settings.askDigestEnabled !== false
+  const window = digestWindow(settings.askDigestStart, settings.askDigestEnd, settings.askDigestIntervalMinutes)
+  const status = digestStatus(nowMs, window, readDigestSlot(paths.askDigestPath), settings.intervalSeconds)
+  let statuses: ProjectBriefingStatus[] = []
+  try {
+    statuses = getBriefingStatuses(settings.excludedProjects, paths)
+  } catch {
+    // A broken briefing folder is reported by the brief-gap note; the lookup just has nothing to match.
+    statuses = []
+  }
+  const ledger = readLedgerDetailed(paths).events
+  const pending = statuses.flatMap((st) => st.pendingDrafts.map((draft) => ({ project: st.project, draft })))
+  const defaults = statuses.map((st) => ({ project: st.project, ...readStandingDefaults(defaultsDir(paths), st.project) }))
+  const note = formatAskNote({ digestEnabled, window, status, priorAnswers: findPriorAnswers(pending, ledger), defaults })
+  return { note, digestSlot: digestEnabled && status.due ? status.slotKey : undefined }
+}
+
+export interface BriefingAskSections {
+  priorAnswers: PriorAnswer[]
+  standingDefaults: StandingDefaultsRead & { path: string }
+}
+
+/** The ask-policy sections of a project's `.mentat` briefing: earlier answers and standing defaults. */
+export function briefingAskSections(paths: SupervisorPaths, project: string, pendingDrafts: DecisionDraft[]): BriefingAskSections {
+  const ledger = readLedgerDetailed(paths).events
+  return {
+    priorAnswers: findPriorAnswers(pendingDrafts.map((draft) => ({ project, draft })), ledger),
+    standingDefaults: { path: standingDefaultsPath(defaultsDir(paths), project), ...readStandingDefaults(defaultsDir(paths), project) }
+  }
+}
+
 const SUPERVISOR_TITLE_RE = /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i
 
 /** Local agents, other than the supervisor, whose state or own latest message says they are blocked. */
@@ -1702,6 +1769,16 @@ export function blockedAgentRefs(agents: any[], terminals: any[], supervisorHand
       message: String(a.lastAssistantMessage || '')
     }))
     .filter((a) => a.handle && a.handle !== supervisorHandle)
+}
+
+/** Record that an ask batch went out with a dispatched check. A failed write only means it is due again. */
+function markDigestSent(paths: SupervisorPaths, slotKey: string | undefined): void {
+  if (!slotKey) return
+  try {
+    writeDigestSlot(paths.askDigestPath, slotKey)
+  } catch {
+    // Not fatal: the next check carries the digest again, which errs towards asking, not towards silence.
+  }
 }
 
 export async function executeSupervisorTick(
@@ -1733,15 +1810,25 @@ export async function executeSupervisorTick(
   }
 
   let blockedAgents: AgentRef[] = []
+  let digestCarried: string | undefined
   const buildTickBody = (cycle: number): string => {
     const template = fs.existsSync(paths.promptFile)
       ? fs.readFileSync(paths.promptFile, 'utf8').trim()
       : DEFAULT_SUPERVISOR_PROMPT.trim()
-    let body = formatPromptTemplate(template, cycle, paths.completedPath, decisionsDir(paths)) + '\n\n' + launchNote(paths)
+    let body =
+      formatPromptTemplate(template, cycle, paths.completedPath, decisionsDir(paths), defaultsDir(paths)) +
+      '\n\n' +
+      launchNote(paths)
     if (!template.includes(BRIEF_RULES_MARKER)) {
       // Custom prompt versions written before the brief rules still get them.
       body = `${body}\n\n${briefInstructions(decisionsDir(paths))}`
     }
+    if (!template.includes(ASK_POLICY_MARKER) && settings.askPolicyForCustomPrompts !== false) {
+      body = `${body}\n\n${askPolicyInstructions(defaultsDir(paths))}`
+    }
+    const ask = collectAskNote(paths, settings, nowMs)
+    digestCarried = ask.digestSlot
+    body = `${body}\n\n${ask.note}`
     const gapNote = formatBriefGapNote(collectBriefGaps(paths, settings.excludedProjects, blockedAgents))
     if (gapNote) body = `${body}\n\n${gapNote}`
     const pausedState = readPausedState(paths)
@@ -1848,6 +1935,7 @@ export async function executeSupervisorTick(
     ])
     const launchedHandle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
     writeCount(paths.requestedPath, cycle)
+    markDigestSent(paths, digestCarried)
     return {
       action: 'tick',
       launchedHandle: launchedHandle || undefined,
@@ -1885,7 +1973,9 @@ export async function executeSupervisorTick(
         `Review the last 6 cycles using ${paths.ledgerPath}${backlogNote} and current agent states. Identify: ` +
         `(1) improper handling or missed parallel work (idle agents when independent unblocked tasks existed, duplicate work, or skipped verification), ` +
         `(2) avoidable delays due to blockers, and ` +
-        `(3) LLM/token efficiency improvements (redundant tool calls, context bloat, or model-tiering opportunities). ` +
+        `(3) LLM/token efficiency improvements (redundant tool calls, context bloat, or model-tiering opportunities), and ` +
+        `(4) questions put to the owner that the ask policy should have avoided: re-asks of an answered item, choices an existing rule or standing default already settled, and routine choices with only one sensible option. ` +
+        `For a kind of choice the owner keeps answering the same way, propose a standing default in a brief for the owner to add; never write one yourself, and never propose one that grants reserved authority. ` +
         `Append a concise dated summary to ${paths.reviewLogPath}. ` +
         `If a clear prompt improvement is warranted, write a new versioned file named supervisor-prompt-v<N>.txt in ${paths.promptDir} ` +
         `(current active file is ${active}; preserve {cycle} and {completed_path} placeholders), ` +
@@ -1971,5 +2061,6 @@ export async function executeSupervisorTick(
     { stdin: body }
   )
   writeCount(paths.requestedPath, cycle)
+  markDigestSent(paths, digestCarried)
   return found({ action: 'tick', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})` })
 }

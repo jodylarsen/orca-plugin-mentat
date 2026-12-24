@@ -130,6 +130,45 @@
         "maxLength": 500
       },
       {
+        "key": "askDigestEnabled",
+        "title": "Batch questions to the owner",
+        "description": "Hold non-urgent questions to the owner for batches inside the window below instead of asking as they arise. Outside the window they wait for its first batch. Urgent items (security exposure, data-loss risk, live outage, deadline today) are asked at once, at any hour.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "askDigestStart",
+        "title": "Question batches: first batch (local time)",
+        "description": "Local time, as HH:MM (24-hour), of the first batch of the day. An invalid value uses 07:30.",
+        "type": "string",
+        "default": "07:30",
+        "maxLength": 5
+      },
+      {
+        "key": "askDigestEnd",
+        "title": "Question batches: last batch (local time)",
+        "description": "Local time, as HH:MM (24-hour), of the last batch of the day; must be later than the first. Anything arising after it waits for the next day's first batch. An invalid value uses 22:30.",
+        "type": "string",
+        "default": "22:30",
+        "maxLength": 5
+      },
+      {
+        "key": "askDigestIntervalMinutes",
+        "title": "Question batches: minutes between batches",
+        "description": "Minutes between batches inside the window, from the first batch on.",
+        "type": "integer",
+        "default": 60,
+        "minimum": 15,
+        "maximum": 720
+      },
+      {
+        "key": "askPolicyForCustomPrompts",
+        "title": "Add the ask policy to custom prompts",
+        "description": "Append Mentat's ask policy (look up earlier answers, read standing defaults, decide and report within existing rules, batch questions) to custom prompt versions that do not already contain it. It never widens what the supervisor may do.",
+        "type": "boolean",
+        "default": true
+      },
+      {
         "key": "prReviewForgeApiUrl",
         "title": "PR review: forge API URL",
         "description": "Forgejo/Gitea API base for `mentat-pr-review`, e.g. https://forge.example/api/v1. https only (http for localhost). Empty disables the tool.",

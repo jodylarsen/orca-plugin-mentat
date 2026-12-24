@@ -269,4 +269,14 @@ export interface PluginSettings {
   supervisorProject?: string
   /** Comma-separated extra hosts (`host` or `host:port`) `supervisor.openFile` may open links to. */
   allowedLinkHosts?: string
+  /** Hold non-urgent owner questions for batches inside a local-time window (default true). */
+  askDigestEnabled?: boolean
+  /** Local time ("HH:MM") of the first ask batch of the day (default "07:30"). */
+  askDigestStart?: string
+  /** Local time ("HH:MM") of the last ask batch of the day (default "22:30"). */
+  askDigestEnd?: string
+  /** Minutes between ask batches (15-720, default 60). */
+  askDigestIntervalMinutes?: number
+  /** Add the ask policy to custom prompt versions that lack it (default true). */
+  askPolicyForCustomPrompts?: boolean
 }

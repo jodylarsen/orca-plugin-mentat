@@ -36,6 +36,7 @@ import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } 
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
   acquireClockLock,
+  briefingAskSections,
   defaultCliRunner,
   createCustomPromptVersion,
   defaultPaths,
@@ -73,7 +74,12 @@ const DEFAULT_SETTINGS: PluginSettings = {
   refreshSeconds: 15,
   excludedProjects: '',
   supervisorProject: '',
-  allowedLinkHosts: ''
+  allowedLinkHosts: '',
+  askDigestEnabled: true,
+  askDigestStart: '07:30',
+  askDigestEnd: '22:30',
+  askDigestIntervalMinutes: 60,
+  askPolicyForCustomPrompts: true
 }
 
 const HANDLE_RE = /^[\w:.-]{1,120}$/
@@ -309,7 +315,17 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           typeof raw.excludedProjects === 'string' ? raw.excludedProjects : DEFAULT_SETTINGS.excludedProjects,
         supervisorProject: nextSupervisorProject,
         allowedLinkHosts:
-          typeof raw.allowedLinkHosts === 'string' ? raw.allowedLinkHosts : DEFAULT_SETTINGS.allowedLinkHosts
+          typeof raw.allowedLinkHosts === 'string' ? raw.allowedLinkHosts : DEFAULT_SETTINGS.allowedLinkHosts,
+        askDigestEnabled:
+          typeof raw.askDigestEnabled === 'boolean' ? raw.askDigestEnabled : DEFAULT_SETTINGS.askDigestEnabled,
+        // Window values are validated where they are used (digestWindow); an invalid one uses the default.
+        askDigestStart: typeof raw.askDigestStart === 'string' ? raw.askDigestStart : DEFAULT_SETTINGS.askDigestStart,
+        askDigestEnd: typeof raw.askDigestEnd === 'string' ? raw.askDigestEnd : DEFAULT_SETTINGS.askDigestEnd,
+        askDigestIntervalMinutes: clampInt(raw.askDigestIntervalMinutes, DEFAULT_SETTINGS.askDigestIntervalMinutes ?? 60, 15, 720),
+        askPolicyForCustomPrompts:
+          typeof raw.askPolicyForCustomPrompts === 'boolean'
+            ? raw.askPolicyForCustomPrompts
+            : DEFAULT_SETTINGS.askPolicyForCustomPrompts
       }
       syncPrReviewConfig(raw)
     } catch (err: unknown) {
@@ -1696,6 +1712,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       recentMessages,
       recentLedger: ledgerEvents.slice(-8).reverse(),
       resolvedSinceLastBriefing,
+      ...briefingAskSections(paths, project, brief?.pendingDrafts || []),
       reconciledAt: Date.now()
     }
 

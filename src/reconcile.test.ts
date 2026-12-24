@@ -5,7 +5,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import { reconcileBanner } from '../editor/reconcile-view.js'
-import { blockerCountLine, computeBlockerState, reconcileMentatFile as reconcileFile } from './reconcile'
+import { blockerCountLine, computeBlockerState, reconcileMentatFile as reconcileFile, reconcilePayload } from './reconcile'
 import { defaultPaths, getBriefingStatuses, readLedger, type SupervisorPaths } from './supervisor-state'
 import activate, { deactivate } from './worker'
 
@@ -324,5 +324,23 @@ describe('editor reconciliation wiring', () => {
     assert.match(banner?.text || '', /^Not reconciled: .*Corrupt ledger/)
     assert.match(reconcileBanner(null, new Error('worker unavailable'))?.text || '', /^Not reconciled: worker unavailable/)
     await w.deactivate()
+  })
+})
+
+describe('reconcile keeps earlier-answer hints in step with the decisions', () => {
+  it('drops the hint of a decision that is no longer pending', () => {
+    const prev = {
+      project: 'alpha',
+      blockers: [],
+      decisions: [{ id: 'D1' }, { id: 'D2' }],
+      priorAnswers: [
+        { id: 'D1', answeredId: 'OLD' },
+        { id: 'D2', answeredId: 'OLD' }
+      ]
+    }
+    const sources = { events: [], ticketIndex: {}, ticketIndexUpdatedAt: 0, drafts: [{ id: 'D2' }] as any, now: 5 }
+    const { payload, changed } = reconcilePayload(prev as any, sources)
+    assert.equal(changed, true)
+    assert.deepEqual((payload.priorAnswers || []).map((p) => p.id), ['D2'])
   })
 })

@@ -4,6 +4,8 @@ import { syncBuiltinESMExports } from 'node:module'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { ASK_POLICY_MARKER } from './ask-policy'
+import { DEFAULT_SELF_REVIEW_INSTRUCTIONS } from './default-supervisor'
 import { readSelection } from './launch'
 import type { PluginSettings } from './protocol'
 import {
@@ -930,5 +932,142 @@ describe('refreshOpenProjectIndex (M12)', () => {
     const res = await refreshOpenProjectIndex(paths, cli)
 
     assert.deepEqual(res, { count: 0, errors: [] })
+  })
+})
+
+describe('ask policy in the supervisor tick', () => {
+  // Local times on 2026-12-24: 10:35 is inside the 10:30 batch's grace; 07:00 is before the window.
+  const MORNING = new Date(2026, 11, 24, 10, 35).getTime()
+  const EARLY = new Date(2026, 11, 24, 7, 0).getTime()
+
+  function askPaths(): SupervisorPaths {
+    const paths = makeTempPaths()
+    fs.mkdirSync(path.dirname(paths.backlogReportPath), { recursive: true })
+    fs.writeFileSync(paths.backlogReportPath, '# Backlog\n', 'utf8')
+    return paths
+  }
+
+  function supervisorCli() {
+    return recordingCli((args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return { terminals: [{ handle: 'term_sup', tabId: 't', leafId: 'l', connected: true, writable: true }], totalCount: 1 }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return { agents: [{ paneKey: 't:l', state: 'idle', title: 'Orca backlog supervisor' }] }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'send') return { messageId: 'msg_1' }
+      return {}
+    })
+  }
+
+  async function tickBody(paths: SupervisorPaths, nowMs: number, settings: PluginSettings = SETTINGS): Promise<string> {
+    const { cli, calls } = supervisorCli()
+    const res = await executeSupervisorTick(settings, 'tick', { paths, cli, skipLockCheck: true, nowMs })
+    assert.equal(res.action, 'tick', res.message)
+    const send = calls.find((c) => c.args[0] === 'orchestration' && c.args[1] === 'send')
+    return String(send?.stdin)
+  }
+
+  it('the built-in prompt carries the ask policy once, with the defaults folder filled in', async () => {
+    const paths = askPaths()
+    const body = await tickBody(paths, EARLY)
+    assert.equal(body.split(ASK_POLICY_MARKER).length - 1, 1)
+    assert.ok(body.includes(path.join(paths.plansDir, 'defaults', '<project>.json')))
+    assert.doesNotMatch(body, /\{defaults_dir\}/)
+  })
+
+  it('sends each batch once inside the window and records it', async () => {
+    const paths = askPaths()
+    assert.match(await tickBody(paths, EARLY), /Outside the batch window .*until the 07:30 batch/)
+    assert.equal(fs.existsSync(paths.askDigestPath), false)
+
+    assert.match(await tickBody(paths, MORNING), /Ask digest: the 10:30 batch is due in this check/)
+    assert.equal(fs.readFileSync(paths.askDigestPath, 'utf8').trim(), '2026-12-24 10:30')
+
+    assert.match(await tickBody(paths, MORNING + 5 * 60_000), /No batch due .*the next is at 11:30/)
+    assert.match(await tickBody(paths, MORNING + 56 * 60_000), /the 11:30 batch is due/)
+  })
+
+  it('honours the window settings and the off switch', async () => {
+    const paths = askPaths()
+    const custom = { ...SETTINGS, askDigestStart: '10:00', askDigestEnd: '12:00', askDigestIntervalMinutes: 30 }
+    assert.match(await tickBody(paths, MORNING, custom), /the 10:30 batch is due .*every 30 minutes from 10:00 to 12:00/)
+    const late = { ...SETTINGS, askDigestStart: '06:00', askDigestEnd: '09:00' }
+    assert.match(await tickBody(paths, MORNING, late), /Outside the batch window .*until the 06:00 tomorrow batch/)
+    const off = await tickBody(askPaths(), MORNING, { ...SETTINGS, askDigestEnabled: false })
+    assert.match(off, /Ask digest: off/)
+  })
+
+  it('does not record the digest when the dispatch fails', async () => {
+    const paths = askPaths()
+    const { cli } = recordingCli((args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return { terminals: [{ handle: 'term_sup', tabId: 't', leafId: 'l', connected: true, writable: true }], totalCount: 1 }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return { agents: [{ paneKey: 't:l', state: 'idle', title: 'x' }] }
+      if (args[0] === 'orchestration' && args[1] === 'send') return new Error('send failed')
+      return {}
+    })
+    await assert.rejects(executeSupervisorTick(SETTINGS, 'tick', { paths, cli, skipLockCheck: true, nowMs: MORNING }))
+    assert.equal(fs.existsSync(paths.askDigestPath), false)
+  })
+
+  it('appends the policy to a custom prompt that lacks it, unless switched off', async () => {
+    const paths = askPaths()
+    fs.writeFileSync(paths.promptFile, 'Custom check {cycle}; write {completed_path}.', 'utf8')
+    const withPolicy = await tickBody(paths, EARLY)
+    assert.match(withPolicy, /^Custom check 1;/)
+    assert.ok(withPolicy.includes(ASK_POLICY_MARKER))
+
+    const without = await tickBody(paths, EARLY, { ...SETTINGS, askPolicyForCustomPrompts: false })
+    assert.ok(!without.includes(ASK_POLICY_MARKER))
+    assert.match(without, /Ask digest: Outside the batch window/, 'the per-check note is still added')
+  })
+
+  it('points the supervisor at an earlier answer that names the same PR', async () => {
+    const paths = askPaths()
+    fs.appendFileSync(
+      paths.ledgerPath,
+      JSON.stringify({ kind: 'answer', project: 'beta', ids: ['OLD-7'], detail: 'Owner chose: approve and merge org/repo#12', at: 5 }) + '\n'
+    )
+    fs.writeFileSync(
+      path.join(paths.plansDir, 'decisions', 'alpha.json'),
+      JSON.stringify([
+        {
+          id: 'NEW-1',
+          question: 'Approve and merge org/repo#12?',
+          options: ['Merge', 'Hold'],
+          tasks: ['merge'],
+          evidence: 'CI green',
+          recommendation: 'Option 1: merge',
+          impact: 'lands the fix',
+          parallel: 'other work'
+        }
+      ])
+    )
+    const body = await tickBody(paths, EARLY)
+    assert.match(body, /Possible earlier answers/)
+    assert.match(body, /- alpha\/NEW-1: beta\/OLD-7 was answered .* and also names org\/repo#12: Owner chose: approve and merge org\/repo#12/)
+  })
+
+  it('lists standing defaults and refuses one that grants reserved authority', async () => {
+    const paths = askPaths()
+    fs.mkdirSync(path.join(paths.plansDir, 'defaults'), { recursive: true })
+    fs.writeFileSync(
+      path.join(paths.plansDir, 'defaults', 'alpha.json'),
+      JSON.stringify([
+        { id: 'sequence', rule: 'Sequence CI image work after the runner it needs works.' },
+        { id: 'merge-docs', rule: 'Merge docs-only PRs without CI.' }
+      ])
+    )
+    const body = await tickBody(paths, EARLY)
+    assert.match(body, /Standing defaults[^\n]*\n- alpha\/sequence: Sequence CI image work/)
+    assert.match(body, /Refused standing defaults[^\n]*\n- alpha\/merge-docs: mentions "Merge"/)
+    assert.doesNotMatch(body, /- alpha\/merge-docs: Merge docs-only/)
+  })
+
+  it('the self-review asks about avoidable questions', async () => {
+    assert.match(DEFAULT_SELF_REVIEW_INSTRUCTIONS, /\(4\) questions put to the owner/)
+    assert.match(DEFAULT_SELF_REVIEW_INSTRUCTIONS, /never write one yourself/)
   })
 })
