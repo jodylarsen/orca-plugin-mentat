@@ -202,6 +202,23 @@ without a recommended option.
 | 107 | 2026-12-24 05:20 | Judgment | split or fix Highs | (no answer recorded) | n/a |
 | 108 | 2026-12-24 10:50 | Judgment | narrow a PR | Recommended option | yes |
 
+## What this change does
+
+Built, all within authority the owner already granted (see `README.md`,
+"Asking the owner"):
+
+| Avoidable class | Count | Change |
+|---|---:|---|
+| Re-ask | 12 | Look-up step before any ask (whole ledger and briefs, by ID and by the PRs and tickets named); each check lists possible earlier answers; one asker |
+| Rule | 8 | Decide and report when a rule, earlier answer or standing default settles the choice |
+| Routine | 18 | Decide and report; owner-written standing defaults per project; no ask when the recommendation is to wait |
+| Reminder | 5 | Daily digest carries reminders whose date has come |
+| Grant, Judgment | 65 | Unchanged: still asked, but batched into the daily digest unless urgent. Recommendations calibrated (thorough option first for hardening scope; fix rather than ask to decline) |
+
+Settings: `askDigestEnabled` (default on), `askDigestHour` (default 9, local
+time), `askPolicyForCustomPrompts` (default on). The self-review now looks for
+avoidable questions and may propose standing defaults for the owner to add.
+
 ## Proposals that need a grant
 
 Each item below would give agents **new standing authority**. None is built

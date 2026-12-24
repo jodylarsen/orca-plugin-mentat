@@ -60,6 +60,49 @@ It validates the manifest, syntax-checks the panel and editor scripts and runs t
 - A **Close** is refused when the generated blocker document did not offer it for that item, and when Mentat cannot read its record of what the document offered. Refresh the blocker document and try again.
 - Sending mail, answering and blocking need a second press on the same button, at least 0.7 s after the first.
 
+## Asking the owner
+
+Mentat tries to ask the owner fewer questions without letting the supervisor
+do anything more. The built-in prompt carries an **ask policy** (step 6), and
+custom prompt versions get it appended unless `askPolicyForCustomPrompts` is
+off:
+
+- **Look up before asking.** Search the whole ledger and every brief for the
+  item and for each PR, branch and ticket it names. Act on an earlier answer
+  instead of asking again; re-ask only when a fact changed, under `<ID>-R2`.
+- **Decide and report.** When an existing rule, an earlier answer or a
+  standing default settles a choice, or the only sensible option is to wait,
+  the supervisor acts within that authority and reports the rule it used.
+- **One daily digest.** Non-urgent questions wait for one batched set a day
+  (`askDigestEnabled`, `askDigestHour`, local time). Urgent items (security
+  exposure, data-loss risk, live outage, a deadline today) are asked at once.
+  The check that carries the digest records the date in
+  `~/.local/state/orca-supervisor/ask-digest`.
+- **One asker.** Other sessions send their questions to the supervisor.
+
+Each check also lists **possible earlier answers**: pending decisions that name
+the same PR (`owner/repo#N` or a PR URL) or ticket (`OP123`, `ABC-12`) as an
+item the owner already answered. The `.mentat` briefing shows the same list.
+
+### Standing defaults
+
+The owner can write per-project defaults for routine choices they always answer
+the same way, in `~/reports/orca-plans/defaults/<project>.json`:
+
+```json
+[
+  { "id": "ticket-waves", "rule": "File epics and the first wave of tasks; file later tasks as each gate opens.", "since": "2026-12-23" },
+  { "id": "ci-image-order", "rule": "Sequence CI image work after the runner it needs is working." }
+]
+```
+
+Each check and the `.mentat` briefing list them. A default whose rule mentions
+a reserved kind of authority (merging, approving, deploying, spending,
+credentials, permissions, deleting, closing, restarting and similar) is
+**refused** and reported, never applied: that authority belongs in the owner's
+own rules, not in a file any agent on the machine can write. The supervisor is
+told never to write or edit defaults itself, only to propose them in a brief.
+
 ## Error log
 
 Every error the panel or the `.mentat` editor shows, and every snapshot warning
