@@ -231,15 +231,23 @@ describe('session status logic uses the definition without changing behaviour', 
 })
 
 describe('session state history', () => {
-  const node = (id: string, state: AgentState, kind: MindMapNode['kind'] = 'agent'): MindMapNode => ({
-    id,
+  // Agent nodes get the id the collector gives a session with a pane: agent:<host>:<paneKey>.
+  const node = (
+    id: string,
+    state: AgentState,
+    kind: MindMapNode['kind'] = 'agent',
+    over: Partial<MindMapNode> = {}
+  ): MindMapNode => ({
+    id: kind === 'agent' ? `agent:local:${id}` : id,
     parentId: null,
     kind,
     label: id,
     subtitle: '',
     state,
     host: 'local',
-    childrenIds: []
+    ...(kind === 'agent' ? { paneKey: id } : {}),
+    childrenIds: [],
+    ...over
   })
 
   it('records when a session was first seen and leaves the input untouched', () => {
@@ -283,6 +291,46 @@ describe('session state history', () => {
 
     const longGone = trackSessionStates(first.history, {}, 1000 + 2 * 3600_000)
     assert.equal(longGone.history.has('a'), false)
+  })
+
+  it('starts again when another session or another agent takes over the pane', () => {
+    const first = trackSessionStates(new Map(), { a: node('a', 'working', 'agent', { sessionId: 's1', agentType: 'claude' }) }, 1000)
+    const newSession = trackSessionStates(first.history, { a: node('a', 'done', 'agent', { sessionId: 's2', agentType: 'claude' }) }, 2000)
+    assert.equal(newSession.nodes.a.previousState, undefined, 'the new session never was working')
+    assert.equal(newSession.nodes.a.stateSince, 2000)
+
+    const newAgent = trackSessionStates(first.history, { a: node('a', 'working', 'agent', { sessionId: 's1', agentType: 'codex' }) }, 3000)
+    assert.equal(newAgent.nodes.a.stateSince, 3000)
+    assert.equal(newAgent.nodes.a.previousState, undefined)
+
+    // The same session carries on, and a snapshot that lacks a value does not break the history.
+    const same = trackSessionStates(first.history, { a: node('a', 'done', 'agent', { sessionId: 's1', agentType: 'claude' }) }, 4000)
+    assert.equal(same.nodes.a.previousState, 'working')
+    const unnamed = trackSessionStates(first.history, { a: node('a', 'done') }, 5000)
+    assert.equal(unnamed.nodes.a.previousState, 'working')
+    // ...and the known session is still remembered after it, so a newcomer is noticed.
+    const later = trackSessionStates(unnamed.history, { a: node('a', 'idle', 'agent', { sessionId: 's9', agentType: 'claude' }) }, 6000)
+    assert.equal(later.nodes.a.previousState, undefined)
+    // With no value ever seen on the earlier side there is nothing to compare, and the history carries on.
+    const bare = trackSessionStates(new Map(), { a: node('a', 'working') }, 1000)
+    const named = trackSessionStates(bare.history, { a: node('a', 'idle', 'agent', { sessionId: 's9', agentType: 'codex' }) }, 7000)
+    assert.equal(named.nodes.a.previousState, 'working')
+  })
+
+  it('records nothing for a session whose id is only its place in the list', () => {
+    const byIndex = node('x', 'working', 'agent', { id: 'agent:local:3', paneKey: undefined })
+    const suffixed = node('y', 'working', 'agent', { id: 'agent:local:y:4' })
+    const first = trackSessionStates(new Map(), { x: byIndex, y: suffixed }, 1000)
+    assert.equal(first.nodes.x.stateSince, undefined)
+    assert.equal(first.nodes.y.stateSince, undefined)
+    assert.equal(first.history.size, 0)
+    const second = trackSessionStates(first.history, { x: { ...byIndex, state: 'done' }, y: { ...suffixed, state: 'done' } }, 2000)
+    assert.equal(second.nodes.x.previousState, undefined)
+    assert.equal(second.nodes.y.previousState, undefined)
+
+    // A session without a pane is still followed by its session id.
+    const bySession = node('z', 'working', 'agent', { id: 'agent:local:s7', paneKey: undefined, sessionId: 's7' })
+    assert.equal(trackSessionStates(new Map(), { z: bySession }, 1000).nodes.z.stateSince, 1000)
   })
 })
 

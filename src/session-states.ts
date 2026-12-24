@@ -193,6 +193,9 @@ export interface SessionStateRecord {
   previous?: AgentState
   /** When the session was last in a snapshot. */
   seenAt: number
+  /** Who held the node id, to notice another session or agent taking over the same pane. */
+  sessionId?: string
+  agentType?: string
 }
 
 /** How long a session missing from snapshots (a failed Orca call, a restart) keeps its record. */
@@ -202,6 +205,22 @@ const SESSION_KINDS: ReadonlySet<MindMapNode['kind']> = new Set(['agent', 'super
 
 export function isSessionNode(node: Pick<MindMapNode, 'kind'>): boolean {
   return SESSION_KINDS.has(node.kind)
+}
+
+/**
+ * Whether a node id follows one session from snapshot to snapshot. The collector builds an agent's
+ * id from its pane or session; without either, or when two agents collide, it falls back to the
+ * agent's place in the list, which another session can hold in the next snapshot.
+ */
+function hasStableId(node: MindMapNode): boolean {
+  if (node.kind !== 'agent') return true
+  const key = node.paneKey || node.sessionId
+  return Boolean(key) && node.id === `agent:${node.host}:${key}`
+}
+
+/** True when both values are known and differ. */
+function differs(a: string | undefined, b: string | undefined): boolean {
+  return Boolean(a) && Boolean(b) && a !== b
 }
 
 /**
@@ -216,16 +235,22 @@ export function trackSessionStates(
   const nextHistory = new Map<string, SessionStateRecord>()
   const nextNodes: Record<string, MindMapNode> = {}
   for (const [id, node] of Object.entries(nodes)) {
-    if (!isSessionNode(node)) {
+    if (!isSessionNode(node) || !hasStableId(node)) {
       nextNodes[id] = node
       continue
     }
-    const before = history.get(id)
+    const known = history.get(id)
+    // Another session or agent in the same pane starts with no history of its own.
+    const before = known && (differs(known.sessionId, node.sessionId) || differs(known.agentType, node.agentType)) ? undefined : known
+    const who = {
+      ...(node.sessionId || before?.sessionId ? { sessionId: node.sessionId || before?.sessionId } : {}),
+      ...(node.agentType || before?.agentType ? { agentType: node.agentType || before?.agentType } : {})
+    }
     const record: SessionStateRecord = !before
-      ? { state: node.state, since: now, seenAt: now }
+      ? { state: node.state, since: now, seenAt: now, ...who }
       : before.state === node.state
-        ? { ...before, seenAt: now }
-        : { state: node.state, since: now, previous: before.state, seenAt: now }
+        ? { ...before, seenAt: now, ...who }
+        : { state: node.state, since: now, previous: before.state, seenAt: now, ...who }
     nextHistory.set(id, record)
     nextNodes[id] = { ...node, stateSince: record.since, previousState: record.previous }
   }
