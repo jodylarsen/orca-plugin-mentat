@@ -1,8 +1,8 @@
 # PR lifecycle engine
 
 Status: design draft, 2026-12-24, revised the same day for the owner's delta review rule
-(§3.5), for SDLC phases in the state machine (§3.2) and for test-driven development
-(§3.2.6). Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
+(§3.5), for SDLC phases in the state machine (§3.2) for test-driven development
+(§3.2.6) and for design review with the owner's sign-off (§3.2.7). Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
 
 This document designs a deterministic engine inside Mentat. The engine takes every piece of
 agent work through the same SDLC phases (§3.2):
@@ -97,6 +97,8 @@ session still being alive and still remembering the step.
 - Work registered before it has a PR is tracked from planning onward, with the evidence each
   phase left behind (§3.2). So a session that exits during planning or implementation leaves
   a record that says where the work stopped.
+- On the `full` and `change` tracks, the design documents get a three-provider review and
+  then the owner's sign-off before the first test is written (§3.2.7).
 - Implementation is test first. The engine checks from commits and test receipts that a
   test failed before the code that makes it pass was written, and it holds the merge when a
   change has no such step (§3.2.6).
@@ -174,14 +176,16 @@ SHA it was read for.
 The state machine has two levels. The **phase** is the SDLC phase the work is in, and it is
 what the panel, the supervisor summary and the journal show first. The **state** is the
 exact position inside the phase, and it is what `decide()` works on. Each state belongs to
-exactly one phase, so the phase is always derived from the state and is never stored on its
-own.
+exactly one phase, with one exception: the two design-gate states `design_review` and
+`design_signoff` (§3.2.7) belong to the last design phase of the record's track,
+`architecture` on `full` and `planning` on `change`. So the phase is always derived from the
+state and the track, and is never stored on its own.
 
 | Phase | States | Entered when | Left when (live facts and recorded evidence) |
 |---|---|---|---|
-| `planning` | `planning` | Work is registered with the `full` or `change` track (§5.4) | A plan artifact is recorded and present (§3.2.1) |
+| `planning` | `planning` (and the design gates on `change`) | Work is registered with the `full` or `change` track (§5.4) | A plan artifact is recorded and present (§3.2.1). On `change`, which ends its design here, also a clean design review and the owner's sign-off (§3.2.7) |
 | `requirements` | `requirements` | Planning is done or skipped | A requirements artifact with at least one acceptance criterion is recorded |
-| `architecture` | `architecture` | Requirements are done or skipped | An architecture artifact is recorded, or the track skips this phase |
+| `architecture` | `architecture`, `design_review`, `design_signoff` | Requirements are done or skipped | An architecture artifact is recorded, the design review is clean and the owner has signed off (§3.2.7), or the track skips this phase |
 | `implementation` | `test_first`, `implementing` | The phases before it are done or skipped, or work is registered with the `fix` track | Test first: a red receipt on a commit that adds tests and no code, then a green receipt after the code (§3.2.6) |
 | `testing` | `testing` | Implementation is done | A passing full-suite receipt for the exact branch tip, with a clean worktree, and coverage at the minimum when the receipt reports it (§3.2.6). A failing receipt keeps the work here |
 | `pr_submitted` | `ci_pending`, `ci_red` | A PR is open whose head is the registered branch (normally a draft) | CI is success on `head` |
@@ -264,10 +268,12 @@ still follows the live facts while a hold is in place.
 
 | State | Meaning | Exit conditions (checked against live facts for the current `head`) | Next |
 |---|---|---|---|
-| `planning` | Work registered (repo, branch, worktree, track). No PR yet | Plan evidence recorded (§3.2.1), or the track skips it. A PR opening at any pre-PR state → `ci_pending` (§3.2.2) | `requirements`, `test_first`, `ci_pending` |
+| `planning` | Work registered (repo, branch, worktree, track). No PR yet | Plan evidence recorded (§3.2.1), or the track skips it. A PR opening at any pre-PR state → `ci_pending` (§3.2.2) | `requirements`, `design_review`, `test_first`, `ci_pending` |
 | `requirements` | Plan done or skipped | Requirements evidence with an acceptance criterion, or skipped | `architecture`, `ci_pending` |
-| `architecture` | Requirements done or skipped | Architecture evidence, or skipped | `test_first`, `ci_pending` |
-| `test_first` | Design phases done or skipped, or the `fix` track. No red step yet | A red receipt that passes the check in §3.2.6, a baseline receipt (refactor) or a supervisor skip → `implementing`. A green receipt on a branch that changes no code path → `testing` (TDD not applicable) | `implementing`, `testing`, `ci_pending` |
+| `architecture` | Requirements done or skipped | Architecture evidence, or skipped | `design_review`, `test_first`, `ci_pending` |
+| `design_review` | The track's design phases have their evidence. The three-provider review of the design documents is due, or has findings | A clean design review on the tip → `design_signoff`. Findings: the owning agent revises the documents and commits, and the new tip is reviewed (§3.2.7) | `design_signoff`, `ci_pending` |
+| `design_signoff` | Design review clean; waiting on the owner's answer to the gate `design-signoff` | `proceed` → `test_first`. Changes requested → the design phase the supervisor records, then `design_review` again | `test_first`, `planning`, `requirements`, `architecture`, `ci_pending` |
+| `test_first` | Design signed off (§3.2.7), design phases skipped, or the `fix` track. No red step yet | A red receipt that passes the check in §3.2.6, a baseline receipt (refactor) or a supervisor skip → `implementing`. A green receipt on a branch that changes no code path → `testing` (TDD not applicable) | `implementing`, `testing`, `ci_pending` |
 | `implementing` | Red step checked; the code that makes the tests pass is being written | A green receipt on the tip after a code change, with the new tests still present (§3.2.6) | `testing`, `ci_pending` |
 | `testing` | Implementation done; no passing full receipt on the tip | A passing full receipt on the tip with a clean worktree (§3.2.6) → ready for the PR (opened by the agent; the engine opens none while G12 is not granted). A new commit clears the receipt | `ci_pending` |
 | `ci_pending` | PR open; CI on `head` not settled | All required contexts present, none pending, all success → `review_due`. Any failure or error → `ci_red`. No status at all after `noCiGraceMinutes` → hold `no-ci`. Still pending after `ciWaitMinutes` → stall clock only, never treated as a failure | `review_due`, `ci_red` |
@@ -312,15 +318,16 @@ stateDiagram-v2
 
     state "Before the PR" as pre {
         planning --> requirements: plan checked, full track
-        planning --> implementation: plan checked, change track
+        planning --> implementation: plan checked, reviewed and signed off, change track
         requirements --> architecture: acceptance criteria checked
-        architecture --> implementation: design checked or skipped
+        architecture --> implementation: design checked, reviewed clean and signed off, or skipped
         implementation --> testing: a test fails first, then passes after the code
         testing --> testing: new commit clears the receipt, or a failing receipt
     }
     note right of pre
         reopen goes back to any earlier phase of the track,
-        by an agent or the supervisor, with a reason
+        by an agent or the supervisor, with a reason,
+        also when the owner asks for changes at sign-off
     end note
 
     pre --> pr_submitted: a PR opens for the branch, normally after testing
@@ -422,9 +429,13 @@ that is not in the table is a bug. The engine then keeps the old state, raises o
 | From | To | Trigger | Caused by |
 |---|---|---|---|
 | (new record) | `planning` / `test_first` / `ci_pending` | Registered on a `full` or `change` track / registered on the `fix` track / an unregistered open PR adopted | Agent, engine |
-| `planning` | `requirements` (full), `test_first` (change) | Plan evidence checked | Engine check of agent evidence |
+| `planning` | `requirements` (full), `design_review` (change), `test_first` (change, not in `prLifecycleDesignReview`) | Plan evidence checked | Engine check of agent evidence |
 | `requirements` | `architecture` | Acceptance criteria checked | Same |
-| `architecture` | `test_first` | Design evidence checked, or the phase skipped | Same |
+| `architecture` | `design_review`, or `test_first` when the track is not in `prLifecycleDesignReview` | Design evidence checked, or the phase skipped | Same |
+| `design_review` | `design_review` | Findings; the revised documents give a new tip | Agent, review tool |
+| `design_review` | `design_signoff` | The design review is clean on the tip | Review tool |
+| `design_signoff` | `test_first` | The owner answers `proceed` (§3.2.7) | Owner |
+| `design_signoff` | `planning`, `requirements` or `architecture` | The owner asks for changes, and the supervisor records the phase to reopen | Owner, supervisor |
 | `test_first` | `implementing` | A checked red receipt, a baseline receipt (refactor) or a supervisor skip (§3.2.6) | Agent and engine check, or supervisor |
 | `test_first` | `testing` | A green receipt on a branch that changes no code path (TDD not applicable) | Agent and engine check |
 | `test_first`, `implementing` | the same state | A receipt that fails its check (§3.2.6) | Agent |
@@ -460,6 +471,7 @@ Adding or lifting a hold is not in this table, because it does not change the st
 | `no-ci` | No CI on a PR that is not docs-only (§3.3) | merge | CI appears on `head`, or the gate's answer |
 | `history-rewritten` | The new head does not descend from the old one | merge | The owner's answer accepts the new history |
 | `phase-evidence-missing` | `block` mode and a phase has no evidence (§3.2.2) | merge | The evidence is recorded or the phase is skipped |
+| `signoff-missing` | A PR is open on a track in `prLifecycleDesignSignoff` and the design has no `proceed` from the owner (§3.2.7) | merge | The owner signs off through the gate `design-signoff` |
 | `tdd-evidence-missing` | `prLifecycleTdd = block` and a range that changes code has no test-first step (§3.2.6) | merge | The evidence is recorded for that range, or the supervisor records a skip |
 | `answer-hold` | The owner answered `hold` to a gate | merge | A fact the gate is bound to changes |
 | `keep-draft` | `policy.keepDraft` | undraft | The policy changes |
@@ -534,7 +546,7 @@ reviewers' prompt (Phase 0 (g), §14).
 stateDiagram-v2
     direction TB
     state "testing (phase testing)" as full
-    [*] --> test_first: design done or skipped, or fix track
+    [*] --> test_first: design signed off or skipped, or fix track
     test_first --> test_first: receipt fails the red check, or green while code changed
     test_first --> implementing: red receipt, tests changed and no code yet
     test_first --> implementing: baseline receipt (refactor) or supervisor skip
@@ -589,6 +601,66 @@ criterion (§3.2.1) that carries an ID matching `prLifecycleCriteriaIdPattern` (
 `AC-` and a number) must be named in at least one test path at the tip. The engine checks
 this with a text search. `warn` raises an alarm, and `block` adds `tdd-evidence-missing`.
 The default is `off` (open question 7).
+
+#### 3.2.7 Design review and owner sign-off
+
+On a track listed in `prLifecycleDesignReview` (default `full,change`), the design phases end
+in two gates before the first test is written (owner, 2026-12-24 17:45: "three-provider
+review of plan/requirements/architecture. human signoff required to proceed after"):
+
+1. **Design review.** When the last design phase of the track has its evidence, the engine
+   runs the three-provider review on the design documents. The input is the full text of
+   every recorded artifact (plan, requirements, architecture) at the branch tip, plus their
+   diff since the last design review. No PR exists yet, so this uses the review tool's
+   branch mode (Phase 0 (h), §14). A verdict is keyed `(repo, branch, tip, designHash)`,
+   where `designHash` is the SHA-256 of the exact review input. The round rules of §3.5
+   apply: after the round cap only Critical and High findings block, and later rounds review
+   the delta. Every other finding gets a recorded resolution: fixed, or written into the
+   design document's open issues, or filed. The owning agent revises the documents and
+   commits, and the new tip is reviewed. If the owning session is gone, the stall rules and
+   G13 apply (§7.1, §4.2).
+2. **Owner sign-off.** When the design review is clean, the engine raises the gate
+   `design-signoff` through the ask policy (§8), bound to the tip and `designHash`. The gate
+   ID hashes the record key, which is `forge:repo@branch` before a PR exists. The
+   supervisor writes the brief: what the work is, the acceptance criteria, the main
+   architecture choice and the review result. The engine writes no owner-facing prose
+   (§8.1). The gate goes into the next digest batch. It is not urgent.
+   - `proceed`: the work moves to `test_first`. The answer, the tip and `designHash` are
+     recorded in `phases.signoff` (§5.2).
+   - Changes requested (a `custom` answer): the record is held until the supervisor records
+     which design phase to reopen. The owner's words go into the agent's brief. The work goes
+     back to that phase, then through the design review again, and the gate is asked again
+     as `-R2`, because the design it was bound to changed. A third round is never asked
+     (`-R3`, §8.2). The record holds, and the supervisor takes it up with the owner.
+   - `hold`: the hold `answer-hold` until the design changes.
+
+While the record waits for the answer, no `resume-<phase>` dispatch starts and no stall alarm
+is raised beyond the waiting-on-others class (§7.1).
+
+```mermaid
+stateDiagram-v2
+    direction TB
+    state "earlier design phase, as the supervisor records" as revise
+    [*] --> design_review: the track's last design phase has its evidence
+    design_review --> design_review: findings, documents revised, new tip reviewed
+    design_review --> design_signoff: clean on the tip
+    design_signoff --> test_first: owner answers proceed
+    design_signoff --> revise: owner asks for changes
+    revise --> design_review: evidence checked again, then the gate is asked as R2
+    test_first --> [*]
+```
+
+The sign-off covers the design as it was reviewed. A later change to a signed-off document is
+journalled, shown to the supervisor and named in the PR's merge note, and the PR's own review
+reads it. It does not ask the owner again.
+
+Code cannot slip in ahead of the sign-off unnoticed. Code committed before it fails the red
+check of §3.2.6, because `base..R` then changes a code path. A PR opened before the sign-off
+goes to `ci_pending` like any other (§3.2.2) and gets the hold `signoff-missing` (scope merge)
+whatever `prLifecyclePhaseEvidenceMode` says, because the owner made the sign-off a
+requirement. CI and reviews go on, and the hold lifts when the owner answers `proceed`.
+
+The `fix` track has no design phases, so neither gate applies to it.
 
 ### 3.3 The merge condition
 
@@ -742,6 +814,7 @@ classifier, which already keeps empty or failed answers as `error`.
 | Step | Action | Guard | Covered by a standing rule today? |
 |---|---|---|---|
 | Adopt a PR | Create a record for an open AI-authored PR in a managed repository | none (read only) | Yes (read only) |
+| Run the design review | Run the review tool in branch mode on the design documents (§3.2.7; Phase 0 (h)) | The last design phase's evidence checked; no verdict on this tip and `designHash`; review slots free | Not under a standing rule: the owner chose it on 2026-12-24 17:45. It writes nothing to the forge |
 | Run the review | Run the review tool as a child process: `node pr-review-cli.ts OWNER/REPO N`, or with `--delta-from <fromHead>` after the round cap (§3.5; Phase 0 (f)), not the POSIX shell shim | CI success on `head`; no verdict of the due kind on this head (§3.5); review slots free | Yes: owners run it today. The engine being the one to start it is covered by the tool's purpose |
 | Leave draft | Remove the WIP prefix (Forgejo) or call `gh pr ready` (GitHub) | Clean on `head`; no `keep-draft` hold; `policy.autoMerge` | **G2** granted 2026-12-24 09:13 |
 | Approve | Post an approval on `head` as the reviewer account (Forgejo only) | §9.1 | **G3 (a)** granted 2026-12-24 09:10. Never as the owner |
@@ -881,6 +954,9 @@ the ledger. Losing a record therefore loses only history.
     "implementation": { "status": "done", "tdd": "red-green",     // "red-green" | "refactor" | "n/a" | "skipped" (§3.2.6)
                         "red":   { "kind": "red", "command": "…", "exit": 1, "tip": "<sha>", "failing": ["…"], "at": "…" },
                         "green": { "kind": "green", "command": "…", "exit": 0, "tip": "<sha>", "at": "…" } },
+    "designReview": { "tip": "<sha>", "designHash": "<sha256>", "verdict": "clean", "round": 1, "runDir": "…" },
+    "signoff":      { "gate": "PRL-DESIGNSIGNOFF-3f9a2c", "answer": "proceed", "tip": "<sha>", "designHash": "<sha256>", "at": "…" },
+                                             // both only on tracks in prLifecycleDesignReview / …Signoff (§3.2.7)
     "testing":      { "status": "done", "receipt": { "kind": "full", "command": "…", "exit": 0, "tip": "<sha>", "coverage": 84.2, "at": "…" } }
   },                                         // a phase with no entry yet is "pending"; adopted PRs: "unknown"
                                              // "phase" itself is not stored: it is derived from "state" (§3.2)
@@ -1075,12 +1151,12 @@ threshold for its state class. The thresholds are proposed defaults (settings, �
 
 | Class | States | Default |
 |---|---|---|
-| Design (pre-PR) | `planning`, `requirements`, `architecture` | 24 h with no evidence recorded and no commit on the branch |
+| Design (pre-PR) | `planning`, `requirements`, `architecture`, `design_review` | 24 h with no evidence recorded and no commit on the branch |
 | Building (pre-PR) | `test_first`, `implementing`, `testing` | 48 h with no new commit and no receipt |
 | Mechanical | `review_due`, `ready_draft`, `merge_ready`, `merged`, `cleanup` | 2 h (should be minutes; hours means something is broken) |
 | Waiting on CI | `ci_pending` | 2 h after `ciWaitMinutes` |
 | Waiting on an agent | `ci_red`, `review_findings`, `conflict` | 6 h |
-| Waiting on others | `awaiting_approval`, `wait_base`, holds | 24 h |
+| Waiting on others | `design_signoff`, `awaiting_approval`, `wait_base`, holds | 24 h |
 
 A stall raises **one** alarm per `(record, state, head)`, and it cannot repeat. The alarm goes
 to the panel, to an Orca notification and to the journal. It is not a question to the owner.
@@ -1162,6 +1238,7 @@ The engine does not add a second way of asking. It uses the ask policy on
 | `no-ci` | No status on `head` after the grace period, and the PR is not docs-only (§3.3) | The owner's choice (add CI, or merge as an exception) | yes |
 | `diff-too-large` | The diff is over the review tool's cap, which is 1 MB for this owner since 2026-12-23 22:38 (`prReviewMaxDiffKb` = 1024) | The owner's choice, for example splitting the PR. There is no one-off cap raise any more | yes |
 | `secrets-in-diff` (urgent) | The review tool's secret scan refused the diff | Nothing automatic. The supervisor handles it | yes |
+| `design-signoff` | The design review is clean on a track in `prLifecycleDesignSignoff` (§3.2.7) | Move to `test_first` | bound to `designHash`: asked again once as `-R2` after changes the owner asked for |
 | `round-ceiling` | The review round reached `prLifecycleReviewRoundCeiling` | One more round, or the owner's choice | no |
 | `dispatch-failed` | Two dispatch attempts produced no new head | Dispatch again with a different agent or model | no |
 | `history-rewritten` | The new head is not a descendant of the old one | Accept the new history and continue | no |
@@ -1321,7 +1398,8 @@ or empty until the owner grants them (§15).
 | `prLifecyclePhaseEvidence` | `branch` \| `branch-or-url` | `branch` | Where phase artifacts may live (§3.2.1) |
 | `prLifecyclePhaseEvidenceMode` | `warn` \| `block` | `warn` (proposed during rollout) | Missing evidence when the PR opens |
 | `prLifecycleRequirementsHeading` | text | `Acceptance criteria` | The requirements check |
-| `prLifecyclePhaseSignoff` | list of phases | empty (proposed) | Phases that end only on an owner answer through the ask policy (§8). Open question 4 |
+| `prLifecycleDesignReview` | list of tracks | `full,change` | Three-provider review of the design documents before the first test (§3.2.7; owner, 2026-12-24 17:45) |
+| `prLifecycleDesignSignoff` | list of tracks | `full,change` | The owner's sign-off through the ask policy after a clean design review (§3.2.7; owner, 2026-12-24 17:45). A track listed here must also be in `prLifecycleDesignReview` |
 | `prLifecycleTdd` | `off` \| `warn` \| `block` | `block` | Test-driven development (§3.2.6; owner, 2026-12-24 17:31, and the owner's testing rule) |
 | `prLifecycleTddCycles` | `first` \| `every` | `first` (proposed) | How many red and green cycles are checked. Open question 8 |
 | `prLifecycleTestPaths` | glob list | `**/test/**,**/tests/**,**/__tests__/**,**/tests.*,*.test.*,*.spec.*,*_test.*,*_tests.*,test_*.py` | What counts as a test path |
@@ -1408,6 +1486,10 @@ an unparseable exclusion list could otherwise exclude nothing.
 | A PR opens with a phase's evidence missing | `phases` of a registered track | `warn`: journal and one alarm. `block`: hold `phase-evidence-missing` (§3.2.2) |
 | A finished phase's artifact changes | Blob SHA at the tip differs from the recorded one | Journal and show to the supervisor. No automatic move back |
 | A stale test receipt | The receipt's tip is not the branch tip | `testing` again with no receipt. A receipt is never carried to a new tip |
+| Design review never clean | The design round reaches `prLifecycleReviewRoundCeiling` | Gate `round-ceiling`, as for a PR |
+| Sign-off not answered | Gate `design-signoff` open | Waiting-on-others stall class. No re-ask; the digest keeps listing it |
+| PR opened before the sign-off | A PR on a track in `prLifecycleDesignSignoff` with no `proceed` | Hold `signoff-missing`. CI and reviews go on |
+| Code written before the sign-off | The red check finds a code path in `base..R` | Stays in `test_first` after the sign-off, as for code written before the test |
 | Code written before the test | The red receipt's `base..R` changes a code path | Stays in `test_first`, journalled. With a PR open and `block`: hold `tdd-evidence-missing` |
 | Green with no code change | `R..T` changes no code path | Stays in `implementing`. The journal says "green without code" |
 | The new test deleted to get green | A test path changed in `base..R` is missing at T | Stays in `implementing`. One alarm |
@@ -1478,6 +1560,13 @@ rollout phase shows red and then green commits.
      work in `testing`;
    - a PR opening during `planning` goes to `ci_pending`, and the missing phases are
      handled per `warn` and `block`;
+   - design gates: the last design phase's evidence leads to `design_review` only on tracks
+     in `prLifecycleDesignReview`; a clean verdict for another tip or `designHash` does not
+     count; on `change` the gate states map to `planning`, on `full` to `architecture`;
+     `proceed` moves to `test_first`; changes requested reopen the recorded phase and the
+     gate is asked again once as `-R2`, never `-R3`; a PR opened before the sign-off gets
+     `signoff-missing` under both `warn` and `block`; the `fix` track never enters either
+     gate;
    - TDD: a red receipt whose commit also changes code stays in `test_first`; a green
      receipt with no code change since R stays in `implementing`; a green tip missing a test
      file from R stays in `implementing`; a docs-only branch is `n/a`; a refactor needs a
@@ -1519,6 +1608,8 @@ rollout phase shows red and then green commits.
    - never accept a receipt for a dirty worktree, or for a commit that was not the tip when
      the receipt was recorded;
    - never merge with `tdd-evidence-missing` open while `prLifecycleTdd = block`;
+   - never enter `test_first` on a track in `prLifecycleDesignSignoff` without a recorded
+     `proceed`, and never write owner-facing text for the sign-off gate;
    - never dispatch pre-PR work without G13.
 3. **Review tool delta mode** (Phase 0 (f)), against a fixture repository:
    - the input holds every changed line and the full text of each non-excluded changed file;
@@ -1527,7 +1618,10 @@ rollout phase shows red and then green commits.
    - `verdict.json` has `kind: "delta"` and the hunk ranges;
    - the review tool's output for a whole-PR run is unchanged;
    - Phase 0 (g): with `--tdd-red <sha>` the prompt holds the test diff `R..head` and the
-     failing test names, and without it the input is unchanged.
+     failing test names, and without it the input is unchanged;
+   - Phase 0 (h): branch mode reviews the full text of the named artifacts at the tip with no
+     PR, keys the verdict on `designHash`, and runs the secret scan and the size cap on that
+     input.
 4. **Settings:** validation and fallback for every key, and refusal of act mode when the
    exclusion list does not parse.
 5. **Fake forges:** an in-process Forgejo and an in-process GitHub, driven by mocked fetch.
@@ -1576,7 +1670,7 @@ rollout phase shows red and then green commits.
 
 | Phase | Mode | What runs | Exit criteria to go on |
 |---|---|---|---|
-| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened (§3.2.6) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
+| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened (§3.2.6). (h) A branch mode in the review tool, `--branch B --artifacts PATH[#HEADING]…`, that reviews the full text of the design documents at the tip, and their diff since the last design review, with no PR (§3.2.7) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
 | 1. Observe | `observe` | Full reconcile, records, journal with `would` actions, stall alarms, the summary in supervisor checks. **No** forge writes, no dispatches, no ledger gates (gates are listed as "would raise"). Also counts pushed branches with no PR, for the G12 review | Per repository, its first `prLifecycleObserveMerges` merges (default 10), not a number of days (owner, 2026-12-24 17:40). A merge counts when the PR merged in that repository while the engine was watching it and the engine had predicted it: a would-merge on the merged head before or at the merge. An unpredicted merge does not count and raises one alarm. A would-merge that violates a clause, found by an independent read-only check, restarts the count at 0. Stall times measured and compared with §1.2 |
 | 2. Mechanical | `act` | Review runs, target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. A repository can only get here after its observe phase: 10 counted merges (G1). Start with this repository (GitHub) and one Forgejo repository | 7 days with no rule violation, no double action, and each alarm explained |
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | 7 days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured |
@@ -1636,6 +1730,7 @@ Owner rules recorded after the list:
 |---|---|---|
 | **Delta review after round 3** | 2026-12-24 12:20, recorded as a backlog DECISION and written into the owner's global agent instructions the same minute | Whole-PR rounds stop at the round cap. Later heads get delta reviews keyed on `(fromHead, head, deltaHash)`. Only a Critical or High in the changed lines blocks; everything else is filed and linked. The merge note names the delta. Settings `prLifecycleDeltaReview`, `prLifecycleDeltaFrom`, `prLifecycleDeltaFullTextExclude`; review tool delta mode in Phase 0 (f) (§3.4, §3.5, §11, §13, §14) |
 | **Observe by merges, not days** | 2026-12-24 17:40, answering open question 2 (it replaced the offered options of 7 days per repository, one phase for the rollout, or 2 days for later repositories) | Each repository observes until the engine has watched its first 10 merges, each one predicted, with no clause-violating would-merge. G1's "7-day observe phase" is read this way. Setting `prLifecycleObserveMerges`, default 10 (§3.3, §11, §14) |
+| **Design review and owner sign-off** | 2026-12-24 17:45, answering open question 4 (it combined the offered options of an automated design review and an owner sign-off) | On `full` and `change`, the design documents get a three-provider review, then the gate `design-signoff`, before `test_first`. States `design_review`, `design_signoff`; hold `signoff-missing`; settings `prLifecycleDesignReview`, `prLifecycleDesignSignoff`, replacing `prLifecyclePhaseSignoff`; review tool branch mode in Phase 0 (h) (§3.2.7, §8.2, §11, §14) |
 | **Engine follows the supervisor clock** | 2026-12-24 17:38, answering open question 1. Keeping the engine separate from the clock was offered and not chosen | The engine's passes run only while the supervisor clock is on. Clock off: no actions, no stall alarms, no heartbeat alarm. Setting `prLifecycleRunWithClockOff`, default off (§6.1, §7.2, §14) |
 | **Test-driven development** | 2026-12-24 17:31, to this design's session. The owner's testing rule already makes TDD mandatory | `implementation` has a red state (`test_first`) and a green state (`implementing`), and `testing` takes a full-suite receipt with coverage. Fixes after the PR opens keep the same order per pushed range. Hold `tdd-evidence-missing` and merge clause 11. Settings `prLifecycleTdd`, `prLifecycleTddCycles`, `prLifecycleTestPaths`, `prLifecycleTddExemptPaths`, `prLifecycleCoverageMin`, `prLifecycleCriteriaTrace`, `prLifecycleCriteriaIdPattern`; review tool Phase 0 (g) (§3.2.6, §3.3, §11, §13, §14) |
 
@@ -1660,7 +1755,7 @@ The proposed modules follow the flat `src/` layout:
 | `src/pr-lifecycle-dispatch.ts` | Briefs, `worker-start`, receipts, caps | Uses `launch.ts` for the agent and model |
 | `src/pr-lifecycle-gates.ts` | Gate IDs, ledger raise and read, ask-policy hooks | Depends on `ask-policy.ts` once `feat/fewer-questions` lands |
 | `src/pr-lifecycle-cli.ts` | `mentat-pr-lifecycle register`, `evidence`, `tested`, `advance`, `skip`, `reopen`, `abandon` | Run by Node directly, so the same rule as `pr-review*.ts` applies: erasable TypeScript, `.ts`-suffixed relative imports, `node:` built-ins only, and imports only of other files that follow the same rule |
-| `src/pr-review-run.ts`, `src/pr-review-cli.ts` (existing) | Phase 0: `verdict.json`; delta mode `--delta-from <sha>` with the coverage check; `--tdd-red <sha>` | The `pr-review*.ts` rules. The delta comes from the record's worktree, or else a cache clone under `<stateDir>/pr-lifecycle/git/`, using the remote's existing git auth. `git` is spawned with `execFile` and an argument list, never a shell, and the token is never put on a command line. Building the delta with the forges' compare APIs instead is not checked yet and is not relied on |
+| `src/pr-review-run.ts`, `src/pr-review-cli.ts` (existing) | Phase 0: `verdict.json`; delta mode `--delta-from <sha>` with the coverage check; `--tdd-red <sha>`; branch mode for the design review | The `pr-review*.ts` rules. The delta comes from the record's worktree, or else a cache clone under `<stateDir>/pr-lifecycle/git/`, using the remote's existing git auth. `git` is spawned with `execFile` and an argument list, never a shell, and the token is never put on a command line. Building the delta with the forges' compare APIs instead is not checked yet and is not relied on |
 | `src/worker.ts` | Loop wiring (§6.1), RPCs, snapshot field | |
 | `src/protocol.ts` | `PrLifecycleView` in `SupervisorSnapshot` | |
 | `panel/` | A work view grouped by SDLC phase, then by state: holds, gates, alarms, phase evidence, the journal tail | Every dynamic string through `esc()`; no `window.confirm` |
@@ -1681,9 +1776,8 @@ Open questions for the owner, to be batched in the digest rather than asked now:
    number of days (§14).
 3. If observe mode finds pushed branches with no PR, should G12 be granted (owner,
    2026-12-24 09:19: revisit then)?
-4. Should any SDLC phase end only on the owner's sign-off, for example requirements on the
-   `full` track (`prLifecyclePhaseSignoff`)? This design says no: the artifacts are reviewed
-   with the PR.
+4. Answered 2026-12-24 17:45: on `full` and `change`, a three-provider review of the design
+   documents, then the owner's sign-off, before the first test (§3.2.7).
 5. Answered 2026-12-24 17:42: `full` stays the default, and a lighter track needs a reason
    (§3.2.2).
 6. Answered 2026-12-24 17:37: G13 is granted for every pre-PR phase (§15).
