@@ -8,31 +8,13 @@ import type {
   RelationshipEdge,
   UnmappedAgent
 } from './protocol'
+import { deriveSessionState, isExplicitAgentBlocker, normalizeAgentState } from './session-states'
 import { defaultCliRunner, mergeExcludedProjects, type CliRunner } from './supervisor-state'
 
 const TERMINAL_LIST_LIMIT = '2000'
 
-const WAIT_RE = /\b(?:waiting for|awaiting|needs?|requires?|pending)\s+(?:your |user |manual )?(?:approval|permission|confirmation)\b/i
-const EXPLICIT_BLOCKER_RE =
-  /\b(?:blocked on|blocker:|cannot proceed|unable to proceed|missing (?:credentials?|token|access|permission)|awaiting your decision)\b/i
-const NO_BLOCKER_RE = /\b(?:nothing (?:was |is )?blocked|not blocked|no blockers?)\b/i
-
-export function isExplicitAgentBlocker(lastMsg?: string | null): boolean {
-  if (!lastMsg) return false
-  return EXPLICIT_BLOCKER_RE.test(lastMsg) && !NO_BLOCKER_RE.test(lastMsg)
-}
-
-export function normalizeAgentState(rawState: string | undefined, lastMsg?: string | null): AgentState {
-  const s = String(rawState || '').toLowerCase()
-  if (s === 'done') return 'done'
-  if (s === 'idle' || s === 'completed') return 'idle'
-  if (s === 'blocked') return 'blocked'
-  if (s === 'waiting' || s === 'approval' || s === 'waiting_for_approval' || s === 'awaiting_approval') return 'waiting'
-  if (s === 'error' || s === 'failed') return 'error'
-  if (lastMsg && WAIT_RE.test(lastMsg)) return 'waiting'
-  if (s === 'working' || s === 'running') return 'working'
-  return 'unknown'
-}
+// Kept as exports of this module for its existing importers; the definition lives in session-states.
+export { isExplicitAgentBlocker, normalizeAgentState }
 
 function safeArray(val: any): any[] {
   return Array.isArray(val) ? val : []
@@ -490,10 +472,7 @@ export async function collectOrcaMindMap(
     let nodeId = `agent:${a._host}:${stableKey}`
     if (nodes[nodeId]) nodeId = `${nodeId}:${index}`
 
-    let state = normalizeAgentState(a.state, a.lastAssistantMessage)
-    if ((state === 'done' || state === 'idle') && isExplicitAgentBlocker(a.lastAssistantMessage)) {
-      state = 'blocked'
-    }
+    const state = deriveSessionState(a.state, a.lastAssistantMessage)
     const wInfo = handle ? workerByTerminal.get(handle) : null
     const role = a.role || wInfo?.projection?.role || (wInfo ? 'worker' : 'agent')
     const branch = term?.branch || a.branch || undefined
