@@ -936,8 +936,8 @@ describe('refreshOpenProjectIndex (M12)', () => {
 })
 
 describe('ask policy in the supervisor tick', () => {
-  // 2026-12-24 at 10:30 local: after the default 09:00 digest hour.
-  const MORNING = new Date(2026, 11, 24, 10, 30).getTime()
+  // Local times on 2026-12-24: 10:35 is inside the 10:30 batch's grace; 07:00 is before the window.
+  const MORNING = new Date(2026, 11, 24, 10, 35).getTime()
   const EARLY = new Date(2026, 11, 24, 7, 0).getTime()
 
   function askPaths(): SupervisorPaths {
@@ -976,22 +976,26 @@ describe('ask policy in the supervisor tick', () => {
     assert.doesNotMatch(body, /\{defaults_dir\}/)
   })
 
-  it('sends the digest once a day, after the digest hour, and records it', async () => {
+  it('sends each batch once inside the window and records it', async () => {
     const paths = askPaths()
-    assert.match(await tickBody(paths, EARLY), /Ask digest: not due \(daily, at or after 09:00 local\)/)
+    assert.match(await tickBody(paths, EARLY), /Outside the batch window .*until the 07:30 batch/)
     assert.equal(fs.existsSync(paths.askDigestPath), false)
 
-    assert.match(await tickBody(paths, MORNING), /Ask digest: due in this check/)
-    assert.equal(fs.readFileSync(paths.askDigestPath, 'utf8').trim(), '2026-12-24')
+    assert.match(await tickBody(paths, MORNING), /Ask digest: the 10:30 batch is due in this check/)
+    assert.equal(fs.readFileSync(paths.askDigestPath, 'utf8').trim(), '2026-12-24 10:30')
 
-    assert.match(await tickBody(paths, MORNING + 3600_000), /Ask digest: not due/)
+    assert.match(await tickBody(paths, MORNING + 5 * 60_000), /No batch due .*the next is at 11:30/)
+    assert.match(await tickBody(paths, MORNING + 56 * 60_000), /the 11:30 batch is due/)
   })
 
-  it('honours the digest hour and the off switch', async () => {
+  it('honours the window settings and the off switch', async () => {
     const paths = askPaths()
-    assert.match(await tickBody(paths, MORNING, { ...SETTINGS, askDigestHour: 11 }), /Ask digest: not due \(daily, at or after 11:00 local\)/)
-    assert.match(await tickBody(paths, MORNING, { ...SETTINGS, askDigestEnabled: false }), /Ask digest: off/)
-    assert.equal(fs.existsSync(paths.askDigestPath), false)
+    const custom = { ...SETTINGS, askDigestStart: '10:00', askDigestEnd: '12:00', askDigestIntervalMinutes: 30 }
+    assert.match(await tickBody(paths, MORNING, custom), /the 10:30 batch is due .*every 30 minutes from 10:00 to 12:00/)
+    const late = { ...SETTINGS, askDigestStart: '06:00', askDigestEnd: '09:00' }
+    assert.match(await tickBody(paths, MORNING, late), /Outside the batch window .*until the 06:00 tomorrow batch/)
+    const off = await tickBody(askPaths(), MORNING, { ...SETTINGS, askDigestEnabled: false })
+    assert.match(off, /Ask digest: off/)
   })
 
   it('does not record the digest when the dispatch fails', async () => {
@@ -1017,7 +1021,7 @@ describe('ask policy in the supervisor tick', () => {
 
     const without = await tickBody(paths, EARLY, { ...SETTINGS, askPolicyForCustomPrompts: false })
     assert.ok(!without.includes(ASK_POLICY_MARKER))
-    assert.match(without, /Ask digest: not due/, 'the per-check note is still added')
+    assert.match(without, /Ask digest: Outside the batch window/, 'the per-check note is still added')
   })
 
   it('points the supervisor at an earlier answer that names the same PR', async () => {

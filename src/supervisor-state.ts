@@ -10,12 +10,12 @@ import {
   askPolicyInstructions,
   findPriorAnswers,
   formatAskNote,
-  isDigestDue,
-  localDate,
-  readDigestDate,
+  digestStatus,
+  digestWindow,
+  readDigestSlot,
   readStandingDefaults,
   standingDefaultsPath,
-  writeDigestDate,
+  writeDigestSlot,
   type PriorAnswer,
   type StandingDefaultsRead
 } from './ask-policy'
@@ -71,7 +71,7 @@ export interface SupervisorPaths {
   backlogReportPath: string
   opScriptPath: string
   evaluatorWorktreePath: string
-  /** Local date (YYYY-MM-DD) of the last check that carried the ask digest. */
+  /** Key ("YYYY-MM-DD HH:MM", local) of the last ask batch a dispatched check carried. */
   askDigestPath: string
 }
 
@@ -1707,24 +1707,21 @@ export function collectBriefGaps(
   return [...gaps, ...agentBlockerGaps(blockedAgents, everyDraft)]
 }
 
-export const DEFAULT_ASK_DIGEST_HOUR = 9
-
 export interface AskNote {
   note: string
-  /** True when this check carries the daily ask digest. */
-  digestDue: boolean
+  /** Key of the ask batch this check carries, when one is due. */
+  digestSlot?: string
 }
 
 /**
- * The per-check ask note: digest timing, earlier answers that name the same
+ * The per-check ask note: batch timing, earlier answers that name the same
  * PR or ticket as an item about to be asked, and each project's standing
  * defaults. Unreadable briefs or ledger give an empty lookup, never a failed tick.
  */
 export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings, nowMs: number): AskNote {
   const digestEnabled = settings.askDigestEnabled !== false
-  const rawHour = Number(settings.askDigestHour)
-  const digestHour = Number.isInteger(rawHour) && rawHour >= 0 && rawHour <= 23 ? rawHour : DEFAULT_ASK_DIGEST_HOUR
-  const digestDue = digestEnabled && isDigestDue(nowMs, digestHour, readDigestDate(paths.askDigestPath))
+  const window = digestWindow(settings.askDigestStart, settings.askDigestEnd, settings.askDigestIntervalMinutes)
+  const status = digestStatus(nowMs, window, readDigestSlot(paths.askDigestPath), settings.intervalSeconds)
   let statuses: ProjectBriefingStatus[] = []
   try {
     statuses = getBriefingStatuses(settings.excludedProjects, paths)
@@ -1735,8 +1732,8 @@ export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings,
   const ledger = readLedgerDetailed(paths).events
   const pending = statuses.flatMap((st) => st.pendingDrafts.map((draft) => ({ project: st.project, draft })))
   const defaults = statuses.map((st) => ({ project: st.project, ...readStandingDefaults(defaultsDir(paths), st.project) }))
-  const note = formatAskNote({ digestEnabled, digestHour, digestDue, priorAnswers: findPriorAnswers(pending, ledger), defaults })
-  return { note, digestDue }
+  const note = formatAskNote({ digestEnabled, window, status, priorAnswers: findPriorAnswers(pending, ledger), defaults })
+  return { note, digestSlot: digestEnabled && status.due ? status.slotKey : undefined }
 }
 
 export interface BriefingAskSections {
@@ -1774,11 +1771,11 @@ export function blockedAgentRefs(agents: any[], terminals: any[], supervisorHand
     .filter((a) => a.handle && a.handle !== supervisorHandle)
 }
 
-/** Record that today's digest went out with a dispatched check. A failed write only means it is due again. */
-function markDigestSent(paths: SupervisorPaths, carried: boolean, nowMs: number): void {
-  if (!carried) return
+/** Record that an ask batch went out with a dispatched check. A failed write only means it is due again. */
+function markDigestSent(paths: SupervisorPaths, slotKey: string | undefined): void {
+  if (!slotKey) return
   try {
-    writeDigestDate(paths.askDigestPath, localDate(nowMs))
+    writeDigestSlot(paths.askDigestPath, slotKey)
   } catch {
     // Not fatal: the next check carries the digest again, which errs towards asking, not towards silence.
   }
@@ -1813,7 +1810,7 @@ export async function executeSupervisorTick(
   }
 
   let blockedAgents: AgentRef[] = []
-  let digestCarried = false
+  let digestCarried: string | undefined
   const buildTickBody = (cycle: number): string => {
     const template = fs.existsSync(paths.promptFile)
       ? fs.readFileSync(paths.promptFile, 'utf8').trim()
@@ -1830,7 +1827,7 @@ export async function executeSupervisorTick(
       body = `${body}\n\n${askPolicyInstructions(defaultsDir(paths))}`
     }
     const ask = collectAskNote(paths, settings, nowMs)
-    digestCarried = ask.digestDue
+    digestCarried = ask.digestSlot
     body = `${body}\n\n${ask.note}`
     const gapNote = formatBriefGapNote(collectBriefGaps(paths, settings.excludedProjects, blockedAgents))
     if (gapNote) body = `${body}\n\n${gapNote}`
@@ -1938,7 +1935,7 @@ export async function executeSupervisorTick(
     ])
     const launchedHandle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
     writeCount(paths.requestedPath, cycle)
-    markDigestSent(paths, digestCarried, nowMs)
+    markDigestSent(paths, digestCarried)
     return {
       action: 'tick',
       launchedHandle: launchedHandle || undefined,
@@ -2064,6 +2061,6 @@ export async function executeSupervisorTick(
     { stdin: body }
   )
   writeCount(paths.requestedPath, cycle)
-  markDigestSent(paths, digestCarried, nowMs)
+  markDigestSent(paths, digestCarried)
   return found({ action: 'tick', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})` })
 }

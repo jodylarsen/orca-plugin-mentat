@@ -10,12 +10,16 @@ import {
   extractRefs,
   findPriorAnswers,
   formatAskNote,
-  isDigestDue,
+  DEFAULT_DIGEST_WINDOW,
+  digestSlots,
+  digestStatus,
+  digestWindow,
   localDate,
-  readDigestDate,
+  parseClock,
+  readDigestSlot,
   readStandingDefaults,
   reservedTerm,
-  writeDigestDate
+  writeDigestSlot
 } from './ask-policy'
 import type { DecisionDraft, LedgerEvent } from './protocol'
 
@@ -198,7 +202,7 @@ describe('earlier answers (decision lookup)', () => {
     assert.equal(res.length, 1)
     assert.equal(res[0].answeredId, 'unknown')
     assert.equal(res[0].at, 0)
-    assert.match(formatAskNote({ digestEnabled: true, digestHour: 9, digestDue: false, priorAnswers: res, defaults: [] }), /answered at an unknown time/)
+    assert.match(formatAskNote({ digestEnabled: true, window: DEFAULT_DIGEST_WINDOW, status: { due: false, next: '09:30', outsideWindow: false }, priorAnswers: res, defaults: [] }), /answered at an unknown time/)
   })
 
   it('only answers count, not blocks or sent events', () => {
@@ -207,34 +211,106 @@ describe('earlier answers (decision lookup)', () => {
   })
 })
 
-describe('ask digest timing', () => {
-  const at = (h: number, day = 24): number => new Date(2026, 11, day, h, 30).getTime()
+describe('ask batch schedule', () => {
+  // Local wall-clock times on 2026-12-24 unless a day is given.
+  const at = (h: number, m: number, day = 24, month = 11): number => new Date(2026, month, day, h, m).getTime()
+  const W = DEFAULT_DIGEST_WINDOW
 
-  it('is due at or after the hour when today has not been sent', () => {
-    assert.equal(isDigestDue(at(8), 9, ''), false)
-    assert.equal(isDigestDue(at(9), 9, ''), true)
-    assert.equal(isDigestDue(at(15), 9, '2026-12-23'), true)
-    assert.equal(isDigestDue(at(15), 9, '2026-12-24'), false)
-    assert.equal(localDate(at(0, 1)), '2026-12-01')
+  it('defaults to hourly batches from 07:30 to 22:30', () => {
+    const slots = digestSlots(W)
+    assert.equal(slots.length, 16)
+    assert.equal(slots[0], 7 * 60 + 30)
+    assert.equal(slots[15], 22 * 60 + 30)
   })
 
-  it('round-trips the digest date atomically and ignores junk', () => {
+  it('parses HH:MM and falls back on bad window settings', () => {
+    assert.equal(parseClock('07:30'), 450)
+    assert.equal(parseClock('7:30'), null)
+    assert.equal(parseClock('24:00'), null)
+    assert.deepEqual(digestWindow('08:00', '18:00', 120), { start: 480, end: 1080, interval: 120 })
+    assert.deepEqual(digestWindow('bad', '18:00', 60), { start: 450, end: 1080, interval: 60 })
+    assert.deepEqual(digestWindow('22:00', '06:00', 30), { ...W, interval: 30 }, 'an end before the start gives the default window')
+    assert.deepEqual(digestWindow('08:00', '18:00', 5), { start: 480, end: 1080, interval: 60 })
+  })
+
+  it('window edges: nothing before 07:30, the first batch at 07:30, the last at 22:30', () => {
+    assert.deepEqual(digestStatus(at(7, 29), W, ''), { due: false, next: '07:30', outsideWindow: true })
+    assert.deepEqual(digestStatus(at(7, 30), W, ''), { due: true, slotKey: '2026-12-24 07:30', next: '08:30', outsideWindow: false })
+    assert.equal(digestStatus(at(22, 30), W, '').slotKey, '2026-12-24 22:30')
+    assert.equal(digestStatus(at(22, 30), W, '').next, '07:30 tomorrow')
+  })
+
+  it('sends each batch once and the next one on the hour after', () => {
+    assert.equal(digestStatus(at(8, 35), W, '2026-12-24 08:30').due, false)
+    assert.equal(digestStatus(at(8, 35), W, '2026-12-24 08:30').next, '09:30')
+    assert.equal(digestStatus(at(9, 31), W, '2026-12-24 08:30').slotKey, '2026-12-24 09:30')
+  })
+
+  it('a batch no check reached in its grace is skipped, not sent late', () => {
+    // Grace is 15 minutes with a 10-minute clock: at 09:50 the 09:30 batch has passed.
+    assert.deepEqual(digestStatus(at(9, 50), W, '2026-12-24 08:30'), { due: false, next: '10:30', outsideWindow: false })
+    // A slow clock widens the grace, never past the batch interval.
+    assert.equal(digestStatus(at(9, 55), W, '', 1800).slotKey, '2026-12-24 09:30')
+    assert.equal(digestStatus(at(10, 29), W, '', 3600).slotKey, '2026-12-24 09:30')
+  })
+
+  it('overnight hold: after the last batch nothing is due until 07:30', () => {
+    for (const [h, m] of [[22, 46], [23, 59], [0, 0], [3, 0], [7, 0]]) {
+      const day = h < 12 ? 25 : 24
+      const st = digestStatus(at(h, m, day), W, '2026-12-24 22:30')
+      assert.equal(st.due, false, `${h}:${m}`)
+      assert.equal(st.outsideWindow, true, `${h}:${m}`)
+    }
+    assert.equal(digestStatus(at(23, 0), W, '').next, '07:30 tomorrow')
+    assert.equal(digestStatus(at(3, 0, 25), W, '').next, '07:30')
+    assert.equal(digestStatus(at(7, 30, 25), W, '2026-12-24 22:30').slotKey, '2026-12-25 07:30')
+  })
+
+  it('uses local wall-clock time across a DST change', () => {
+    // Whatever the machine's zone, slots are built from local date parts, so 07:30 stays 07:30.
+    for (const [day, month] of [[8, 2], [1, 10], [29, 2], [25, 9]]) {
+      const st = digestStatus(at(7, 30, day, month), W, '')
+      assert.equal(st.due, true)
+      assert.equal(st.slotKey?.slice(11), '07:30')
+      assert.equal(new Date(at(7, 30, day, month)).getHours(), 7)
+    }
+  })
+
+  it('round-trips the last batch key atomically and ignores junk or the old date-only format', () => {
     const file = path.join(tempDir(), 'sub', 'ask-digest')
-    assert.equal(readDigestDate(file), '')
-    writeDigestDate(file, '2026-12-24')
-    assert.equal(readDigestDate(file), '2026-12-24')
-    fs.writeFileSync(file, 'garbage')
-    assert.equal(readDigestDate(file), '')
+    assert.equal(readDigestSlot(file), '')
+    writeDigestSlot(file, '2026-12-24 07:30')
+    assert.equal(readDigestSlot(file), '2026-12-24 07:30')
+    fs.writeFileSync(file, '2026-12-24')
+    assert.equal(readDigestSlot(file), '')
+    assert.equal(localDate(at(0, 1, 1)), '2026-12-01')
   })
 })
 
 describe('ask note', () => {
-  const base = { digestEnabled: true, digestHour: 9, digestDue: false, priorAnswers: [], defaults: [] }
+  const base = {
+    digestEnabled: true,
+    window: DEFAULT_DIGEST_WINDOW,
+    status: { due: false, next: '09:30', outsideWindow: false },
+    priorAnswers: [],
+    defaults: []
+  }
 
-  it('says whether the digest is due, not due, or off', () => {
-    assert.match(formatAskNote(base), /Ask digest: not due \(daily, at or after 09:00 local\)/)
-    assert.match(formatAskNote({ ...base, digestDue: true }), /Ask digest: due in this check/)
+  it('says whether a batch is due, held inside or outside the window, or off', () => {
+    assert.match(formatAskNote(base), /No batch due \(batches go out hourly from 07:30 to 22:30 local time; the next is at 09:30\)/)
+    const due = { due: true, slotKey: '2026-12-24 08:30', next: '09:30', outsideWindow: false }
+    assert.match(formatAskNote({ ...base, status: due }), /Ask digest: the 08:30 batch is due in this check/)
+    const night = { due: false, next: '07:30 tomorrow', outsideWindow: true }
+    assert.match(formatAskNote({ ...base, status: night }), /Outside the batch window .*hold every non-urgent question until the 07:30 tomorrow batch/)
     assert.match(formatAskNote({ ...base, digestEnabled: false }), /Ask digest: off/)
+    assert.match(formatAskNote({ ...base, window: { start: 480, end: 1080, interval: 30 } }), /every 30 minutes from 08:00 to 18:00/)
+  })
+
+  it('urgent items bypass the hold at any hour', () => {
+    const night = { due: false, next: '07:30 tomorrow', outsideWindow: true }
+    assert.match(formatAskNote({ ...base, status: night }), /Urgent items \(a security exposure, a risk of data loss, a live outage, a deadline today\) are asked at once, at any hour/)
+    assert.match(formatAskNote(base), /asked at once, at any hour/)
+    assert.match(askPolicyInstructions('/d'), /Interrupt at once, at any hour and inside or outside the window, only for an urgent item/)
   })
 
   it('lists earlier answers, defaults and refused defaults', () => {

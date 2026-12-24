@@ -1610,9 +1610,13 @@ describe('worker: ask settings reach the supervisor check', () => {
     assert.match(await dispatchedBody({ askDigestEnabled: false }), /Ask digest: off/)
   })
 
-  it('clamps an out-of-range digest hour to 23', async () => {
-    const body = await dispatchedBody({ askDigestHour: 30 })
-    assert.match(body, /Ask digest: (?:not due \(daily, at or after 23:00 local\)|due in this check)/)
+  it('reads the batch window and clamps the interval', async () => {
+    const body = await dispatchedBody({ askDigestStart: '08:00', askDigestEnd: '20:00', askDigestIntervalMinutes: 5 })
+    assert.match(body, /every 15 minutes from 08:00 to 20:00 local time/)
+  })
+
+  it('an invalid window time falls back to the default', async () => {
+    assert.match(await dispatchedBody({ askDigestStart: '7am' }), /hourly from 07:30 to 22:30 local time/)
   })
 
   it('a non-boolean digest switch keeps the default (on)', async () => {

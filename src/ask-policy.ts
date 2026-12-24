@@ -8,7 +8,8 @@
  *   read from `<defaults dir>/<project>.json`. A default that reads as a grant
  *   of reserved authority (merge, deploy, spend, credentials, deletion, ...) is
  *   refused and reported, never applied;
- * - the daily ask digest: non-urgent questions wait for one batched set a day.
+ * - ask batches: non-urgent questions wait for the next batch slot inside a
+ *   local-time window (by default hourly, 07:30 to 22:30); urgent ones do not wait.
  *
  * Nothing here decides anything. It finds facts and states rules; the
  * supervisor still has to stay inside the authority the owner granted.
@@ -25,7 +26,7 @@ export function askPolicyInstructions(defaultsDir: string): string {
 - Look up before you ask. Search the whole decision ledger and every project's briefs for the item's ID and for each PR, branch, commit and ticket the question names, including answers given in other sessions. If the owner already answered it, act on that answer after re-checking live state, and do not ask again. If a question on the same item is still open, add to it instead of opening another. Re-ask only when a fact the answer rested on has changed: say what changed and use a new ID (<ID>-R2).
 - Read the standing defaults. Each project may have owner-written defaults in ${defaultsDir}/<project>.json; Mentat lists them, and any it refused, in each check. A default settles routine choices of the kind it describes and nothing else. Never write or edit a standing default yourself: propose one in a brief and let the owner add it.
 - Decide and report. When an existing rule, an earlier answer or a standing default settles the choice, or the only sensible option is to wait or do nothing, do not ask: act within that authority, name the rule or answer you relied on in the ledger detail and in your report, and move on.
-- Batch the rest. Follow the ask-digest line Mentat adds to each check. While the digest is not due, record the blocker and write the brief as usual but do not interrupt the owner. When it is due, put every open question into one batched set, each labelled with its ID, and include reminders whose date has come. Interrupt at once only for an urgent item: a security exposure, a risk of data loss, a live outage, or a deadline today.
+- Batch the rest. Follow the ask-digest line Mentat adds to each check. While no batch is due, record the blocker and write the brief as usual but do not interrupt the owner. When a batch is due, put every open question into one batched set, each labelled with its ID, and include reminders whose date has come. Outside the batch window nothing non-urgent is asked; it waits for the first batch of the next window. Interrupt at once, at any hour and inside or outside the window, only for an urgent item: a security exposure, a risk of data loss, a live outage, or a deadline today.
 - One asker. Only you ask the owner. A question another session or agent wants answered comes to you and joins the digest; do not let two sessions ask the same item.
 - Recommend what the owner is likely to choose. For hardening or safety scope, lead with the thorough option. When the only cost of fixing a reviewer's finding is another review round, fix it instead of asking whether to decline it.`
 }
@@ -230,32 +231,114 @@ export function localDate(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
-/** The digest is due once a day, at or after `hour` local time, if today's has not been sent. */
-export function isDigestDue(nowMs: number, hour: number, lastDigestDate: string): boolean {
-  return new Date(nowMs).getHours() >= hour && lastDigestDate !== localDate(nowMs)
+/** A batch window in local time, as minutes after midnight, and the minutes between batches. */
+export interface DigestWindow {
+  start: number
+  end: number
+  interval: number
 }
 
-export function readDigestDate(file: string): string {
+export const DEFAULT_DIGEST_WINDOW: DigestWindow = { start: 7 * 60 + 30, end: 22 * 60 + 30, interval: 60 }
+export const MIN_DIGEST_INTERVAL = 15
+export const MAX_DIGEST_INTERVAL = 720
+/** How long after its time a batch can still go out, at least: checks run on a clock, not exactly on the slot. */
+const MIN_SLOT_GRACE_MINUTES = 15
+
+const CLOCK_RE = /^([01]\d|2[0-3]):([0-5]\d)$/
+
+/** "HH:MM" (24-hour) to minutes after midnight, or null when it is not one. */
+export function parseClock(raw: unknown): number | null {
+  const m = typeof raw === 'string' ? CLOCK_RE.exec(raw.trim()) : null
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null
+}
+
+export function formatClock(minutes: number): string {
+  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
+}
+
+/**
+ * The batch window from settings. A window must start before it ends on the
+ * same day; anything invalid falls back to the default for that part, and an
+ * end that is not after the start gives the whole default window.
+ */
+export function digestWindow(startRaw: unknown, endRaw: unknown, intervalRaw: unknown): DigestWindow {
+  const start = parseClock(startRaw) ?? DEFAULT_DIGEST_WINDOW.start
+  const end = parseClock(endRaw) ?? DEFAULT_DIGEST_WINDOW.end
+  const n = Number(intervalRaw)
+  const interval =
+    Number.isInteger(n) && n >= MIN_DIGEST_INTERVAL && n <= MAX_DIGEST_INTERVAL ? n : DEFAULT_DIGEST_WINDOW.interval
+  if (end <= start) return { ...DEFAULT_DIGEST_WINDOW, interval }
+  return { start, end, interval }
+}
+
+/** Batch times of one day, in minutes after midnight: start, start + interval, ... up to end. */
+export function digestSlots(w: DigestWindow): number[] {
+  const out: number[] = []
+  for (let m = w.start; m <= w.end; m += w.interval) out.push(m)
+  return out
+}
+
+/** Local wall-clock time on the calendar day of `dayMs`; the Date constructor applies DST for that day. */
+function atLocal(dayMs: number, minutes: number): number {
+  const d = new Date(dayMs)
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), Math.floor(minutes / 60), minutes % 60).getTime()
+}
+
+export interface DigestStatus {
+  due: boolean
+  /** Key of the batch this check carries ("YYYY-MM-DD HH:MM", local), when due. */
+  slotKey?: string
+  /** When the next batch goes out: "HH:MM" today or "HH:MM tomorrow". */
+  next: string
+  /** True outside the batch window, when non-urgent questions wait for the next window. */
+  outsideWindow: boolean
+}
+
+/**
+ * Whether this check carries a batch. A batch is due from its time until the
+ * grace runs out (the larger of 15 minutes and one clock interval, never more
+ * than the batch interval), unless that batch was already sent. A batch that
+ * no check reached in time is skipped, never sent late at night.
+ */
+export function digestStatus(nowMs: number, w: DigestWindow, lastSlotKey: string, clockIntervalSeconds = 600): DigestStatus {
+  const graceMinutes = Math.min(w.interval, Math.max(MIN_SLOT_GRACE_MINUTES, Math.ceil(clockIntervalSeconds / 60)))
+  const slots = digestSlots(w)
+  const today = localDate(nowMs)
+  const times = slots.map((m) => ({ m, at: atLocal(nowMs, m) }))
+  const current = [...times].reverse().find((t) => t.at <= nowMs)
+  const upcoming = times.find((t) => t.at > nowMs)
+  const next = upcoming ? formatClock(upcoming.m) : `${formatClock(slots[0])} tomorrow`
+  const lastAt = times[times.length - 1].at
+  const outsideWindow = nowMs < times[0].at || nowMs >= lastAt + graceMinutes * 60_000
+  if (current && nowMs < current.at + graceMinutes * 60_000) {
+    const slotKey = `${today} ${formatClock(current.m)}`
+    if (slotKey !== lastSlotKey) return { due: true, slotKey, next, outsideWindow: false }
+  }
+  return { due: false, next, outsideWindow }
+}
+
+/** Key of the last batch sent ("YYYY-MM-DD HH:MM"), or '' when none or unreadable. */
+export function readDigestSlot(file: string): string {
   try {
     const v = fs.readFileSync(file, 'utf8').trim()
-    return /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : ''
+    return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(v) ? v : ''
   } catch {
-    // No digest sent yet: an empty date makes the next one due.
+    // No batch sent yet: an empty key makes the current batch due.
     return ''
   }
 }
 
-export function writeDigestDate(file: string, date: string): void {
+export function writeDigestSlot(file: string, slotKey: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const tmp = `${file}.${process.pid}.tmp`
-  fs.writeFileSync(tmp, `${date}\n`, 'utf8')
+  fs.writeFileSync(tmp, `${slotKey}\n`, 'utf8')
   fs.renameSync(tmp, file)
 }
 
 export interface AskNoteInput {
   digestEnabled: boolean
-  digestHour: number
-  digestDue: boolean
+  window: DigestWindow
+  status: DigestStatus
   priorAnswers: PriorAnswer[]
   defaults: Array<{ project: string } & StandingDefaultsRead>
 }
@@ -267,15 +350,27 @@ function limited(lines: string[]): string[] {
   return [...lines.slice(0, NOTE_LIST_LIMIT), `- ...and ${lines.length - NOTE_LIST_LIMIT} more`]
 }
 
+function scheduleText(w: DigestWindow): string {
+  const every = w.interval === 60 ? 'hourly' : `every ${w.interval} minutes`
+  return `${every} from ${formatClock(w.start)} to ${formatClock(w.end)} local time`
+}
+
+const URGENT_TEXT =
+  'Urgent items (a security exposure, a risk of data loss, a live outage, a deadline today) are asked at once, at any hour.'
+
 function digestLine(input: AskNoteInput): string {
-  const hh = String(input.digestHour).padStart(2, '0')
   if (!input.digestEnabled) {
     return 'Ask digest: off. Ask an open question when it arises, after the lookup step.'
   }
-  if (input.digestDue) {
-    return "Ask digest: due in this check. Put every open owner question into one batched question set, each labelled with its ID, plus any reminders whose date has come. This is today's only batch."
+  const { status } = input
+  if (status.due) {
+    const at = status.slotKey ? status.slotKey.slice(11) : ''
+    return `Ask digest: the ${at} batch is due in this check. Put every open owner question into one batched question set, each labelled with its ID, plus any reminders whose time has come. Batches go out ${scheduleText(input.window)}.`
   }
-  return `Ask digest: not due (daily, at or after ${hh}:00 local). Hold non-urgent questions: record the blocker and write the brief, but do not ask yet.`
+  const hold = status.outsideWindow
+    ? `Outside the batch window (${scheduleText(input.window)}): hold every non-urgent question until the ${status.next} batch.`
+    : `No batch due (batches go out ${scheduleText(input.window)}; the next is at ${status.next}): hold non-urgent questions.`
+  return `Ask digest: ${hold} Record the blocker and write the brief, but do not ask yet. ${URGENT_TEXT}`
 }
 
 function answeredAt(ms: number): string {

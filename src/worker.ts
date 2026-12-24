@@ -75,7 +75,9 @@ const DEFAULT_SETTINGS: PluginSettings = {
   supervisorProject: '',
   allowedLinkHosts: '',
   askDigestEnabled: true,
-  askDigestHour: 9,
+  askDigestStart: '07:30',
+  askDigestEnd: '22:30',
+  askDigestIntervalMinutes: 60,
   askPolicyForCustomPrompts: true
 }
 
@@ -315,7 +317,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           typeof raw.allowedLinkHosts === 'string' ? raw.allowedLinkHosts : DEFAULT_SETTINGS.allowedLinkHosts,
         askDigestEnabled:
           typeof raw.askDigestEnabled === 'boolean' ? raw.askDigestEnabled : DEFAULT_SETTINGS.askDigestEnabled,
-        askDigestHour: clampInt(raw.askDigestHour, DEFAULT_SETTINGS.askDigestHour ?? 9, 0, 23),
+        // Window values are validated where they are used (digestWindow); an invalid one uses the default.
+        askDigestStart: typeof raw.askDigestStart === 'string' ? raw.askDigestStart : DEFAULT_SETTINGS.askDigestStart,
+        askDigestEnd: typeof raw.askDigestEnd === 'string' ? raw.askDigestEnd : DEFAULT_SETTINGS.askDigestEnd,
+        askDigestIntervalMinutes: clampInt(raw.askDigestIntervalMinutes, DEFAULT_SETTINGS.askDigestIntervalMinutes ?? 60, 15, 720),
         askPolicyForCustomPrompts:
           typeof raw.askPolicyForCustomPrompts === 'boolean'
             ? raw.askPolicyForCustomPrompts
