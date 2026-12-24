@@ -1,7 +1,8 @@
 # PR lifecycle engine
 
 Status: design draft, 2026-12-24, revised the same day for the owner's delta review rule
-(§3.5) and for SDLC phases in the state machine (§3.2). Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
+(§3.5), for SDLC phases in the state machine (§3.2) and for test-driven development
+(§3.2.6). Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
 
 This document designs a deterministic engine inside Mentat. The engine takes every piece of
 agent work through the same SDLC phases (§3.2):
@@ -96,6 +97,9 @@ session still being alive and still remembering the step.
 - Work registered before it has a PR is tracked from planning onward, with the evidence each
   phase left behind (§3.2). So a session that exits during planning or implementation leaves
   a record that says where the work stopped.
+- Implementation is test first. The engine checks from commits and test receipts that a
+  test failed before the code that makes it pass was written, and it holds the merge when a
+  change has no such step (§3.2.6).
 
 ---
 
@@ -178,8 +182,8 @@ own.
 | `planning` | `planning` | Work is registered with the `full` or `change` track (§5.4) | A plan artifact is recorded and present (§3.2.1) |
 | `requirements` | `requirements` | Planning is done or skipped | A requirements artifact with at least one acceptance criterion is recorded |
 | `architecture` | `architecture` | Requirements are done or skipped | An architecture artifact is recorded, or the track skips this phase |
-| `implementation` | `implementing` | The phases before it are done or skipped, or work is registered with the `fix` track | The branch has at least one commit beyond its base, and the agent records a test run or advances the phase |
-| `testing` | `testing` | Implementation is done | A passing test receipt for the exact branch tip, with a clean worktree. A failing receipt keeps the work here |
+| `implementation` | `test_first`, `implementing` | The phases before it are done or skipped, or work is registered with the `fix` track | Test first: a red receipt on a commit that adds tests and no code, then a green receipt after the code (§3.2.6) |
+| `testing` | `testing` | Implementation is done | A passing full-suite receipt for the exact branch tip, with a clean worktree, and coverage at the minimum when the receipt reports it (§3.2.6). A failing receipt keeps the work here |
 | `pr_submitted` | `ci_pending`, `ci_red` | A PR is open whose head is the registered branch (normally a draft) | CI is success on `head` |
 | `reviewing` | `review_due`, `review_findings`, `conflict`, `ready_draft`, `awaiting_approval` | CI is success on `head` | The review is clean on `head` (§3.5), the PR is out of draft, and the approvals are present on `head` (Forgejo) or not needed (GitHub) |
 | `pr_approved` | `merge_ready`, `wait_base` | Every merge condition in §3.3 holds except the merge itself | The forge reports the PR merged |
@@ -209,8 +213,8 @@ facts it can read deterministically:
 | `planning` | A path on the branch, optionally `path#heading` | The file is committed at the branch tip and the file or section is not empty |
 | `requirements` | A path or `path#heading` | As above, and the section has at least one list item under a heading matching `prLifecycleRequirementsHeading` (default `Acceptance criteria`) |
 | `architecture` | A path or `path#heading` | As for planning |
-| `implementation` | The branch | `git rev-list --count <base>..<branch>` is at least 1 |
-| `testing` | A test receipt: command, exit code, tip SHA, time, optional log path | Exit code 0; the tip SHA equals the branch tip now; `git status --porcelain` in the worktree is empty |
+| `implementation` | A red receipt, then a green receipt (§3.2.6) | The red receipt's commit changes test paths and no code path. The green receipt's tip adds code after it and keeps the new tests. With `prLifecycleTdd = off`: `git rev-list --count <base>..<branch>` is at least 1 |
+| `testing` | A full receipt: command, exit code, tip SHA, time, optional coverage and log path | Exit code 0; the tip SHA equals the branch tip now; `git status --porcelain` in the worktree is empty; reported coverage is at least `prLifecycleCoverageMin` |
 
 One document can serve several phases through `path#heading`, for example one design doc with
 "Plan", "Acceptance criteria" and "Architecture" sections, as this document does. The engine
@@ -257,11 +261,12 @@ still follows the live facts while a hold is in place.
 
 | State | Meaning | Exit conditions (checked against live facts for the current `head`) | Next |
 |---|---|---|---|
-| `planning` | Work registered (repo, branch, worktree, track). No PR yet | Plan evidence recorded (§3.2.1), or the track skips it. A PR opening at any pre-PR state → `ci_pending` (§3.2.2) | `requirements`, `implementing`, `ci_pending` |
+| `planning` | Work registered (repo, branch, worktree, track). No PR yet | Plan evidence recorded (§3.2.1), or the track skips it. A PR opening at any pre-PR state → `ci_pending` (§3.2.2) | `requirements`, `test_first`, `ci_pending` |
 | `requirements` | Plan done or skipped | Requirements evidence with an acceptance criterion, or skipped | `architecture`, `ci_pending` |
-| `architecture` | Requirements done or skipped | Architecture evidence, or skipped | `implementing`, `ci_pending` |
-| `implementing` | Design phases done or skipped | A commit beyond the base, and a test receipt or an `advance` | `testing`, `ci_pending` |
-| `testing` | Implementation done; no passing receipt on the tip | A passing receipt on the tip with a clean worktree → ready for the PR (opened by the agent; the engine opens none while G12 is not granted). A new commit clears the receipt | `ci_pending` |
+| `architecture` | Requirements done or skipped | Architecture evidence, or skipped | `test_first`, `ci_pending` |
+| `test_first` | Design phases done or skipped, or the `fix` track. No red step yet | A red receipt that passes the check in §3.2.6, a baseline receipt (refactor) or a supervisor skip → `implementing`. A green receipt on a branch that changes no code path → `testing` (TDD not applicable) | `implementing`, `testing`, `ci_pending` |
+| `implementing` | Red step checked; the code that makes the tests pass is being written | A green receipt on the tip after a code change, with the new tests still present (§3.2.6) | `testing`, `ci_pending` |
+| `testing` | Implementation done; no passing full receipt on the tip | A passing full receipt on the tip with a clean worktree (§3.2.6) → ready for the PR (opened by the agent; the engine opens none while G12 is not granted). A new commit clears the receipt | `ci_pending` |
 | `ci_pending` | PR open; CI on `head` not settled | All required contexts present, none pending, all success → `review_due`. Any failure or error → `ci_red`. No status at all after `noCiGraceMinutes` → hold `no-ci`. Still pending after `ciWaitMinutes` → stall clock only, never treated as a failure | `review_due`, `ci_red` |
 | `ci_red` | CI failed on `head` | `head` changes (a fix was pushed) → `ci_pending`. CI on the same `head` turns success (a re-run) → `review_due` | `ci_pending`, `review_due` |
 | `review_due` | CI success on `head`; no verdict of the kind §3.5 calls for on this head: whole-PR `(head, diffHash)` up to the round cap, delta `(fromHead, head, deltaHash)` after it | Verdict written: `clean` → `ready_draft` or `awaiting_approval` or `merge_ready`; `findings` → `review_findings`; `error` → §12 (quota wait, one retry, then alarm). `head` changes → `ci_pending` | as listed |
@@ -307,7 +312,7 @@ stateDiagram-v2
         planning --> implementation: plan checked, change track
         requirements --> architecture: acceptance criteria checked
         architecture --> implementation: design checked or skipped
-        implementation --> testing: commit beyond base, then a receipt or advance
+        implementation --> testing: a test fails first, then passes after the code
         testing --> testing: new commit clears the receipt, or a failing receipt
     }
     note right of pre
@@ -413,11 +418,14 @@ that is not in the table is a bug. The engine then keeps the old state, raises o
 
 | From | To | Trigger | Caused by |
 |---|---|---|---|
-| (new record) | `planning` / `implementing` / `ci_pending` | Registered on a `full` or `change` track / registered on the `fix` track / an unregistered open PR adopted | Agent, engine |
-| `planning` | `requirements` (full), `implementing` (change) | Plan evidence checked | Engine check of agent evidence |
+| (new record) | `planning` / `test_first` / `ci_pending` | Registered on a `full` or `change` track / registered on the `fix` track / an unregistered open PR adopted | Agent, engine |
+| `planning` | `requirements` (full), `test_first` (change) | Plan evidence checked | Engine check of agent evidence |
 | `requirements` | `architecture` | Acceptance criteria checked | Same |
-| `architecture` | `implementing` | Design evidence checked, or the phase skipped | Same |
-| `implementing` | `testing` | A commit beyond the base, then a receipt or `advance` | Agent and engine check |
+| `architecture` | `test_first` | Design evidence checked, or the phase skipped | Same |
+| `test_first` | `implementing` | A checked red receipt, a baseline receipt (refactor) or a supervisor skip (§3.2.6) | Agent and engine check, or supervisor |
+| `test_first` | `testing` | A green receipt on a branch that changes no code path (TDD not applicable) | Agent and engine check |
+| `test_first`, `implementing` | the same state | A receipt that fails its check (§3.2.6) | Agent |
+| `implementing` | `testing` | A checked green receipt after the code | Agent and engine check |
 | `testing` | `testing` | A new commit (clears the receipt), or a failing receipt | Agent |
 | any pre-PR state | an earlier pre-PR state of the track | `reopen --phase P --reason` | Agent or supervisor |
 | any pre-PR state | `ci_pending` | A PR opens for the branch | Forge |
@@ -449,6 +457,7 @@ Adding or lifting a hold is not in this table, because it does not change the st
 | `no-ci` | No CI on a PR that is not docs-only (§3.3) | merge | CI appears on `head`, or the gate's answer |
 | `history-rewritten` | The new head does not descend from the old one | merge | The owner's answer accepts the new history |
 | `phase-evidence-missing` | `block` mode and a phase has no evidence (§3.2.2) | merge | The evidence is recorded or the phase is skipped |
+| `tdd-evidence-missing` | `prLifecycleTdd = block` and a range that changes code has no test-first step (§3.2.6) | merge | The evidence is recorded for that range, or the supervisor records a skip |
 | `answer-hold` | The owner answered `hold` to a gate | merge | A fact the gate is bound to changes |
 | `keep-draft` | `policy.keepDraft` | undraft | The policy changes |
 
@@ -479,6 +488,104 @@ record can be blocked like any other.
 
 **Closed** is terminal for the engine, but not against the facts. If a person reopens the
 PR, the record goes back to `ci_pending` and is journalled with `actor: "forge"`.
+
+#### 3.2.6 Test-driven development
+
+The owner's process is test driven (owner, 2026-12-24 17:31; the owner's testing rule already
+makes it mandatory): write a test, watch it fail, write the code that makes it pass, then
+refactor with the tests green. The engine cannot see how an agent works, but each of those
+steps leaves facts it can check: a commit, a receipt recorded for that commit, and the paths
+each commit changes. So the `implementation` phase has two states, and each ends on a checked
+receipt:
+
+| Step | State | Ends when (checked by the engine) |
+|---|---|---|
+| Red | `test_first` | A **red receipt**: exit code not 0, recorded on commit R while R was the worktree's tip and the worktree was clean. `base..R` changes at least one test path and no code path |
+| Green | `implementing` | A **green receipt**: exit code 0 on the tip T. R is an ancestor of T, `R..T` changes at least one code path, and every test path changed in `base..R` still exists at T |
+| Refactor and full suite | `testing` (phase `testing`) | A **full receipt**: the repository's whole suite, exit code 0, on the exact tip, with a clean worktree. Coverage is at least `prLifecycleCoverageMin` when the receipt reports it |
+
+On the `fix` track the red test is the one that reproduces the bug.
+
+Paths are classed mechanically. A **test path** matches `prLifecycleTestPaths`. A path that
+matches `prLifecycleNoCiDocsPatterns` or `prLifecycleTddExemptPaths` is neither a test path
+nor a code path. Every other path is a **code path**, scripts and configuration included. A
+pattern with no `/` is matched against the file name in any folder, and any other pattern
+against the whole path.
+
+What each check rules out:
+
+- no code path in `base..R`: the code was written first and the test after it;
+- a code path in `R..T`: a test that fails and then passes with no code change failed for
+  another reason, such as a missing dependency or a flaky run. The work stays in
+  `implementing`, and the journal says "green without code";
+- the test paths of R still present at T: deleting the new test to get a green run.
+
+A receipt is the agent's statement that it ran a command. The engine checks the commit and
+the worktree, not that the command ran (§3.2.1). Two things cannot be checked mechanically:
+that the red run failed because of the new test, and that the test was not weakened between
+R and T. Both are judgment, so they go to the review. The engine passes R to the review
+tool, which adds the test diff `R..head` and the red receipt's failing test names to the
+reviewers' prompt (Phase 0 (g), §14).
+
+```mermaid
+stateDiagram-v2
+    direction TB
+    state "testing (phase testing)" as full
+    [*] --> test_first: design done or skipped, or fix track
+    test_first --> test_first: receipt fails the red check, or green while code changed
+    test_first --> implementing: red receipt, tests changed and no code yet
+    test_first --> implementing: baseline receipt (refactor) or supervisor skip
+    test_first --> full: green receipt, no code path changed (not applicable)
+    implementing --> implementing: failing receipt, green without code, or a new test missing
+    implementing --> full: green receipt after the code, new tests still present
+    full --> full: new commit, failing full run, or coverage below the minimum
+    full --> [*]: full receipt on the tip, then the PR (phase pr_submitted)
+```
+
+**Exemptions.** They are decided from paths where possible. Otherwise they are recorded with
+a reason and shown to the supervisor, to the reviewers and in the merge note:
+
+| Case | How it is decided | What replaces the red receipt |
+|---|---|---|
+| No code path changes (docs, tests only, exempt paths) | `base..tip` changes no code path. Mechanical | Nothing. The phase records `tdd: "n/a"`, and a green receipt on the tip moves the work to `testing` |
+| Refactor: behaviour unchanged | The agent records `tested --kind baseline --reason refactor` | A **baseline receipt**: exit code 0 on a commit before the first code change. Then green at the tip as usual. Recorded as `tdd: "refactor"` |
+| Anything else, such as generated code, a spike, or a repository with no test harness | Only the supervisor: `skip --phase red --reason` | Recorded as `tdd: "skipped"` with the reason |
+
+**Several cycles.** TDD is usually many small red and green cycles. With
+`prLifecycleTddCycles = first` (the default), the engine checks the first cycle as above.
+With `every`, it also checks the whole history when `testing` ends: every commit in
+`base..tip` that changes a code path needs a red receipt since the previous green receipt,
+on an earlier commit that changes a test path.
+
+**After the PR opens.** Fixes keep the same order. The engine checks each pushed range
+`oldHead..newHead` that changes a code path, and records the result in `tddRanges` (§5.2):
+
+- `fix-ci`: the failed CI on `oldHead` is the red step. A failing required check is a red
+  run on the forge, so no local red receipt is needed;
+- `fix-review` and any other push: a red receipt on a commit in the range that changes a
+  test path and comes before the range's first code change. The `fix-review` brief asks for
+  one reproducing test per finding that changes behaviour (§4.2);
+- `resolve-conflict`: a merge of the base into the branch is exempt. It needs a full receipt
+  on the new head;
+- a range that changes no code path is exempt.
+
+A PR opened before the red step is checked the same way over `base..head`.
+
+**Enforcement.** `prLifecycleTdd` says what a missing step does:
+
+- `block` (the default for this owner): before the PR, the state does not move on. With a PR
+  open, the record gets the hold `tdd-evidence-missing` (scope merge, §3.2.5). The hold lifts
+  when the evidence for that range is recorded or the supervisor records a skip. CI, reviews
+  and fixes go on in the meantime;
+- `warn`: one alarm per range, and a journal entry. Nothing waits;
+- `off`: `test_first` is skipped, and `implementing` ends as before TDD: a commit beyond the
+  base, then a receipt or an `advance`.
+
+**Acceptance criteria as tests.** With `prLifecycleCriteriaTrace` on, every acceptance
+criterion (§3.2.1) that carries an ID matching `prLifecycleCriteriaIdPattern` (default
+`AC-` and a number) must be named in at least one test path at the tip. The engine checks
+this with a text search. `warn` raises an alarm, and `block` adds `tdd-evidence-missing`.
+The default is `off` (open question 7).
 
 ### 3.3 The merge condition
 
@@ -516,13 +623,17 @@ item maps to a clause of the owner's auto-merge rule, and each threshold is a se
 9. Stack depth is within the cap (§10).
 10. The action's **A** setting is on, and the repository has finished its 7-day observe
     phase (G1, owner, 2026-12-24 09:08; §14).
+11. With `prLifecycleTdd = block`, every range of `base..head` that changes a code path has
+    its test-first evidence or a recorded exemption, so no `tdd-evidence-missing` hold is
+    open (§3.2.6; owner, 2026-12-24 17:31).
 
 After merging, the engine appends one line to the merge log (default: the owner's backlog
 report) with repo, number, head, merge commit, identity and the rule clauses checked. That
 matches the rule's "log each merge". When the merge rests on a delta review, the log line,
 the merge commit message and the Forgejo approval body each say so and name the reviewed
 range `fromHead..head` (rule: "Say in the approval or merge note that the merge rests on a
-delta review").
+delta review"). The log line also names the test-first evidence: the red commit of each
+range, or the exemption and its reason (§3.2.6).
 
 ### 3.4 Review verdict identity
 
@@ -646,11 +757,11 @@ classifier, which already keeps empty or failed answers as `error`.
 
 | Trigger state | Dispatch kind | The agent must | The agent must not |
 |---|---|---|---|
-| `ci_red` | `fix-ci` | Reproduce locally, fix, run the tests, commit in ECC format, push to the same branch (or the same AGit topic) | Force-push, merge, change the draft state, touch other branches, edit CI to skip checks |
-| `review_findings` | `fix-review` | Triage each finding into fix, file (pre-existing, post-cap Medium/Low, or in a delta review outside the changed lines) or propose decline. Write `findings.json` (id, provider, severity, `file:line` at `head` where the finding has one, resolution, issue link or evidence). Fix the "fix" items, push and file the issues | Decide a decline alone. A proposed decline goes to the supervisor through `resolveFinding` |
-| `conflict` | `resolve-conflict` | Merge the base into the branch (no rebase, so no force-push), resolve, test, push | Rebase or force-push |
+| `ci_red` | `fix-ci` | Reproduce locally (the failed CI on the old head is the red step, §3.2.6), fix, run the full suite and record a full receipt, commit in ECC format, push to the same branch (or the same AGit topic) | Force-push, merge, change the draft state, touch other branches, edit CI to skip checks |
+| `review_findings` | `fix-review` | Triage each finding into fix, file (pre-existing, post-cap Medium/Low, or in a delta review outside the changed lines) or propose decline. Write `findings.json` (id, provider, severity, `file:line` at `head` where the finding has one, resolution, issue link or evidence). Fix the "fix" items test first: for each one that changes behaviour, commit a test that reproduces it, run it and record the red receipt, then fix it and record green and full receipts (§3.2.6). Push and file the issues | Decide a decline alone. A proposed decline goes to the supervisor through `resolveFinding`. Change code for a behaviour finding before its reproducing test is committed |
+| `conflict` | `resolve-conflict` | Merge the base into the branch (no rebase, so no force-push), resolve, run the full suite and record a full receipt, push | Rebase or force-push |
 | `testing` with a passing receipt (not now: G12, §15) | `open-pr` | Open the draft PR with a real title and body | Open one beyond the PR cap or the stack depth |
-| A stalled pre-PR state whose owning session is gone (not now: G13, §15) | `resume-<phase>` | Continue the work from the recorded phase, artifacts and branch, record evidence through the CLI | Skip a phase of the track, rewrite a finished phase's artifact without saying so, open a PR before a passing receipt |
+| A stalled pre-PR state whose owning session is gone (not now: G13, §15) | `resume-<phase>` | Continue the work from the recorded phase, artifacts and branch, record evidence through the CLI | Skip a phase of the track, rewrite a finished phase's artifact without saying so, write code before the red step (§3.2.6), open a PR before a passing full receipt |
 
 How a dispatch runs:
 
@@ -763,8 +874,10 @@ the ledger. Losing a record therefore loses only history.
     "planning":     { "status": "done", "evidence": "docs/thing.md#Plan", "blob": "<sha>", "at": "…", "by": "term_…" },
     "requirements": { "status": "done", "evidence": "docs/thing.md#Acceptance criteria", "blob": "<sha>", "at": "…" },
     "architecture": { "status": "skipped", "reason": "…", "at": "…" },
-    "implementation": { "status": "done", "at": "…" },
-    "testing":      { "status": "done", "receipt": { "command": "…", "exit": 0, "tip": "<sha>", "at": "…" } }
+    "implementation": { "status": "done", "tdd": "red-green",     // "red-green" | "refactor" | "n/a" | "skipped" (§3.2.6)
+                        "red":   { "kind": "red", "command": "…", "exit": 1, "tip": "<sha>", "failing": ["…"], "at": "…" },
+                        "green": { "kind": "green", "command": "…", "exit": 0, "tip": "<sha>", "at": "…" } },
+    "testing":      { "status": "done", "receipt": { "kind": "full", "command": "…", "exit": 0, "tip": "<sha>", "coverage": 84.2, "at": "…" } }
   },                                         // a phase with no entry yet is "pending"; adopted PRs: "unknown"
                                              // "phase" itself is not stored: it is derived from "state" (§3.2)
   "registeredBy": { "handle": "term_…", "dispatchId": null },   // who registered the work, if anyone
@@ -789,6 +902,9 @@ the ledger. Losing a record therefore loses only history.
     "observedAt": "…"
   },
   "follows": null,                          // key of a done record this work reverts or fixes (§3.2.5)
+  "tddRanges": [ { "from": "<sha>", "to": "<sha>", "evidence": "red-receipt", "red": "<sha>" } ],
+                                             // one per pushed range with the PR open (§3.2.6):
+                                             // "red-receipt" | "red-ci" | "n/a" | "skipped" | "missing"
   "resolutions": [ { "finding": "codex-3@<head12>", "kind": "filed", "ref": "owner/repo#45", "by": "supervisor", "at": "…" } ],
   "intent": null,                            // { action, head, requestKey, startedAt }: §6.4
   "dispatch": null,                          // { kind, head, requestKey, requestId, dispatchId, startedAt, attempts }
@@ -818,10 +934,13 @@ small Node-run CLI that follows the same rules as `pr-review-cli.ts` (§16):
 - `mentat-pr-lifecycle evidence --key K --phase P --artifact PATH[#HEADING]|URL`: records a
   phase's evidence. The engine checks it (§3.2.1) on its next pass, and the phase is done
   only when the check passes;
-- `mentat-pr-lifecycle tested --key K --command TEXT --exit N [--log PATH]`: records a test
-  receipt for the current tip;
-- `mentat-pr-lifecycle advance --key K` (ends `implementing`) and `skip --key K --phase P
-  --reason TEXT` (only for a phase the track skips, or by the supervisor);
+- `mentat-pr-lifecycle tested --key K --kind red|green|baseline|full --command TEXT --exit N
+  [--failing NAME…] [--coverage PCT] [--reason TEXT] [--log PATH]`: records a receipt for
+  the worktree's current tip, and refuses when the worktree is not clean. `--kind` defaults
+  to `full`, and `baseline` needs `--reason` (§3.2.6);
+- `mentat-pr-lifecycle advance --key K` (ends `implementing`, only with `prLifecycleTdd =
+  off`) and `skip --key K --phase P --reason TEXT` (only for a phase the track skips, or by
+  the supervisor). The supervisor alone may skip the red step with `--phase red`;
 - `mentat-pr-lifecycle reopen --key K --phase P --reason TEXT`: goes back to an earlier
   pre-PR phase of the track, for example when the architecture work finds a missing
   requirement. Not allowed once a PR is open: from then on, design changes are fixed inside
@@ -949,7 +1068,7 @@ threshold for its state class. The thresholds are proposed defaults (settings, �
 | Class | States | Default |
 |---|---|---|
 | Design (pre-PR) | `planning`, `requirements`, `architecture` | 24 h with no evidence recorded and no commit on the branch |
-| Building (pre-PR) | `implementing`, `testing` | 48 h with no new commit and no receipt |
+| Building (pre-PR) | `test_first`, `implementing`, `testing` | 48 h with no new commit and no receipt |
 | Mechanical | `review_due`, `ready_draft`, `merge_ready`, `merged`, `cleanup` | 2 h (should be minutes; hours means something is broken) |
 | Waiting on CI | `ci_pending` | 2 h after `ciWaitMinutes` |
 | Waiting on an agent | `ci_red`, `review_findings`, `conflict` | 6 h |
@@ -1193,6 +1312,13 @@ or empty until the owner grants them (§15).
 | `prLifecyclePhaseEvidenceMode` | `warn` \| `block` | `warn` (proposed during rollout) | Missing evidence when the PR opens |
 | `prLifecycleRequirementsHeading` | text | `Acceptance criteria` | The requirements check |
 | `prLifecyclePhaseSignoff` | list of phases | empty (proposed) | Phases that end only on an owner answer through the ask policy (§8). Open question 4 |
+| `prLifecycleTdd` | `off` \| `warn` \| `block` | `block` | Test-driven development (§3.2.6; owner, 2026-12-24 17:31, and the owner's testing rule) |
+| `prLifecycleTddCycles` | `first` \| `every` | `first` (proposed) | How many red and green cycles are checked. Open question 8 |
+| `prLifecycleTestPaths` | glob list | `**/test/**,**/tests/**,**/__tests__/**,**/tests.*,*.test.*,*.spec.*,*_test.*,*_tests.*,test_*.py` | What counts as a test path |
+| `prLifecycleTddExemptPaths` | glob list | `*.lock,package-lock.json,.github/**,.forgejo/**` | Paths that need no test first, besides `prLifecycleNoCiDocsPatterns` |
+| `prLifecycleCoverageMin` | int 0–100 or `none` | 80 | "Minimum Test Coverage: 80%", checked when a full receipt reports coverage |
+| `prLifecycleCriteriaTrace` | `off` \| `warn` \| `block` | `off` (proposed) | Every acceptance criterion with an ID is named in a test. Open question 7 |
+| `prLifecycleCriteriaIdPattern` | regex | `AC-[0-9]+` | The criterion ID |
 | `prLifecycleExcludedRepos` | list | the four repositories the owner's rule excludes | Auto-merge exclusions |
 | `prLifecycleIntervalSeconds` | int 30–3600 | 120 | |
 | `prLifecycleAllowedBases` | list | `main,develop` | "its base is main, develop, or a branch already merged below it" |
@@ -1268,6 +1394,12 @@ an unparseable exclusion list could otherwise exclude nothing.
 | A PR opens with a phase's evidence missing | `phases` of a registered track | `warn`: journal and one alarm. `block`: hold `phase-evidence-missing` (§3.2.2) |
 | A finished phase's artifact changes | Blob SHA at the tip differs from the recorded one | Journal and show to the supervisor. No automatic move back |
 | A stale test receipt | The receipt's tip is not the branch tip | `testing` again with no receipt. A receipt is never carried to a new tip |
+| Code written before the test | The red receipt's `base..R` changes a code path | Stays in `test_first`, journalled. With a PR open and `block`: hold `tdd-evidence-missing` |
+| Green with no code change | `R..T` changes no code path | Stays in `implementing`. The journal says "green without code" |
+| The new test deleted to get green | A test path changed in `base..R` is missing at T | Stays in `implementing`. One alarm |
+| A test weakened between red and green | Not mechanical | The reviewers get the test diff `R..head` (Phase 0 (g)) |
+| A fix pushed with no red step | A range `oldHead..newHead` changes a code path and has no red evidence | `block`: hold `tdd-evidence-missing`. `warn`: one alarm |
+| The refactor exemption used for a behaviour change | Not mechanical | Named in the review prompt and the merge note, so the review judges it |
 | Delta start not an ancestor | `git merge-base --is-ancestor <fromHead> <head>` fails | Hold `history-rewritten` and its gate. No delta review runs, and no whole-PR round replaces it |
 | Delta coverage check fails | `verdict.json` coverage result | Verdict `error`: retry once, then an alarm. Never `clean` |
 | Delta input too large | Tool exit 4 with the size reason | Gate `diff-too-large`, with the same cap as a whole-PR review |
@@ -1299,6 +1431,10 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
 `pr-review.test.ts`, fixtures under `src/fixtures/`. Coverage target: 80%, with `decide()` at
 100% of branches.
 
+The engine is built test first, as it asks of the work it tracks (§3.2.6). Each test below
+is committed and seen failing before the code that makes it pass, and each PR that builds a
+rollout phase shows red and then green commits.
+
 1. **`decide()` table tests**, one row per transition in §3.2, with negative rows for each
    §3.3 clause:
    - head moved;
@@ -1328,6 +1464,14 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
      work in `testing`;
    - a PR opening during `planning` goes to `ci_pending`, and the missing phases are
      handled per `warn` and `block`;
+   - TDD: a red receipt whose commit also changes code stays in `test_first`; a green
+     receipt with no code change since R stays in `implementing`; a green tip missing a test
+     file from R stays in `implementing`; a docs-only branch is `n/a`; a refactor needs a
+     baseline receipt before the first code change; `every` refuses a code commit with no
+     red receipt since the last green; a pushed fix range with code and no red step gets
+     `tdd-evidence-missing` under `block` and one alarm under `warn`; a `fix-ci` range counts
+     the failed CI as red; a test path pattern with no `/` matches the file name in any
+     folder; with `off`, `test_first` is skipped;
    - an adopted PR's earlier phases are `unknown` and block nothing;
    - transitions: a property test drives random fact sequences through `decide()` and
      asserts every (old, new) pair is in `TRANSITIONS` (§3.2.4); `done` never leaves; adding
@@ -1357,13 +1501,18 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
    - never touch the main checkout;
    - never raise a gate twice;
    - never mark a phase done from a CLI call alone, without the engine's own check;
+   - never accept a receipt for a dirty worktree, or for a commit that was not the tip when
+     the receipt was recorded;
+   - never merge with `tdd-evidence-missing` open while `prLifecycleTdd = block`;
    - never dispatch pre-PR work without G13.
 3. **Review tool delta mode** (Phase 0 (f)), against a fixture repository:
    - the input holds every changed line and the full text of each non-excluded changed file;
    - `deltaHash` is stable for the same input and changes with the full-text settings;
    - the secret scan and the size cap run on the delta input;
    - `verdict.json` has `kind: "delta"` and the hunk ranges;
-   - the review tool's output for a whole-PR run is unchanged.
+   - the review tool's output for a whole-PR run is unchanged;
+   - Phase 0 (g): with `--tdd-red <sha>` the prompt holds the test diff `R..head` and the
+     failing test names, and without it the input is unchanged.
 4. **Settings:** validation and fallback for every key, and refusal of act mode when the
    exclusion list does not parse.
 5. **Fake forges:** an in-process Forgejo and an in-process GitHub, driven by mocked fetch.
@@ -1410,7 +1559,7 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
 
 | Phase | Mode | What runs | Exit criteria to go on |
 |---|---|---|---|
-| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24) | Tests green; the review tool's output is unchanged apart from the new file and the new flag |
+| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened (§3.2.6) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
 | 1. Observe | `observe` | Full reconcile, records, journal with `would` actions, stall alarms, the summary in supervisor checks. **No** forge writes, no dispatches, no ledger gates (gates are listed as "would raise"). Also counts pushed branches with no PR, for the G12 review | At least 7 days. Every would-merge, compared with the rule by an independent read-only check: zero that violate a clause. Every real merge in that window predicted by the engine. Stall times measured and compared with §1.2 |
 | 2. Mechanical | `act` | Review runs, target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. A repository can only get here after its 7-day observe phase (G1). Start with this repository (GitHub) and one Forgejo repository | 7 days with no rule violation, no double action, and each alarm explained |
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | 7 days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured |
@@ -1468,6 +1617,7 @@ Owner rules recorded after the list:
 | Rule | Owner answer (EST) | Design consequence |
 |---|---|---|
 | **Delta review after round 3** | 2026-12-24 12:20, recorded as a backlog DECISION and written into the owner's global agent instructions the same minute | Whole-PR rounds stop at the round cap. Later heads get delta reviews keyed on `(fromHead, head, deltaHash)`. Only a Critical or High in the changed lines blocks; everything else is filed and linked. The merge note names the delta. Settings `prLifecycleDeltaReview`, `prLifecycleDeltaFrom`, `prLifecycleDeltaFullTextExclude`; review tool delta mode in Phase 0 (f) (§3.4, §3.5, §11, §13, §14) |
+| **Test-driven development** | 2026-12-24 17:31, to this design's session. The owner's testing rule already makes TDD mandatory | `implementation` has a red state (`test_first`) and a green state (`implementing`), and `testing` takes a full-suite receipt with coverage. Fixes after the PR opens keep the same order per pushed range. Hold `tdd-evidence-missing` and merge clause 11. Settings `prLifecycleTdd`, `prLifecycleTddCycles`, `prLifecycleTestPaths`, `prLifecycleTddExemptPaths`, `prLifecycleCoverageMin`, `prLifecycleCriteriaTrace`, `prLifecycleCriteriaIdPattern`; review tool Phase 0 (g) (§3.2.6, §3.3, §11, §13, §14) |
 
 Not proposed, because the evidence points the other way:
 
@@ -1490,7 +1640,7 @@ The proposed modules follow the flat `src/` layout:
 | `src/pr-lifecycle-dispatch.ts` | Briefs, `worker-start`, receipts, caps | Uses `launch.ts` for the agent and model |
 | `src/pr-lifecycle-gates.ts` | Gate IDs, ledger raise and read, ask-policy hooks | Depends on `ask-policy.ts` once `feat/fewer-questions` lands |
 | `src/pr-lifecycle-cli.ts` | `mentat-pr-lifecycle register`, `evidence`, `tested`, `advance`, `skip`, `reopen`, `abandon` | Run by Node directly, so the same rule as `pr-review*.ts` applies: erasable TypeScript, `.ts`-suffixed relative imports, `node:` built-ins only, and imports only of other files that follow the same rule |
-| `src/pr-review-run.ts`, `src/pr-review-cli.ts` (existing) | Phase 0: `verdict.json`; delta mode `--delta-from <sha>` with the coverage check | The `pr-review*.ts` rules. The delta comes from the record's worktree, or else a cache clone under `<stateDir>/pr-lifecycle/git/`, using the remote's existing git auth. `git` is spawned with `execFile` and an argument list, never a shell, and the token is never put on a command line. Building the delta with the forges' compare APIs instead is not checked yet and is not relied on |
+| `src/pr-review-run.ts`, `src/pr-review-cli.ts` (existing) | Phase 0: `verdict.json`; delta mode `--delta-from <sha>` with the coverage check; `--tdd-red <sha>` | The `pr-review*.ts` rules. The delta comes from the record's worktree, or else a cache clone under `<stateDir>/pr-lifecycle/git/`, using the remote's existing git auth. `git` is spawned with `execFile` and an argument list, never a shell, and the token is never put on a command line. Building the delta with the forges' compare APIs instead is not checked yet and is not relied on |
 | `src/worker.ts` | Loop wiring (§6.1), RPCs, snapshot field | |
 | `src/protocol.ts` | `PrLifecycleView` in `SupervisorSnapshot` | |
 | `panel/` | A work view grouped by SDLC phase, then by state: holds, gates, alarms, phase evidence, the journal tail | Every dynamic string through `esc()`; no `window.confirm` |
@@ -1516,3 +1666,8 @@ Open questions for the owner, to be batched in the digest rather than asked now:
    with the PR.
 5. Is `full` the right default track, or should registration have to name one?
 6. G13: may the engine dispatch an agent to resume stalled pre-PR work?
+7. Should acceptance criteria carry IDs that the tests must name
+   (`prLifecycleCriteriaTrace`)? This design proposes `off`, because the review already
+   reads the criteria and the tests together.
+8. Is checking the first red and green cycle enough (`prLifecycleTddCycles = first`), or
+   should every code commit need its own red step (`every`)?
