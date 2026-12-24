@@ -621,8 +621,9 @@ item maps to a clause of the owner's auto-merge rule, and each threshold is a se
    Otherwise the engine raises the `merge-whitelist` gate. It never falls back to the
    owner's identity.
 9. Stack depth is within the cap (§10).
-10. The action's **A** setting is on, and the repository has finished its 7-day observe
-    phase (G1, owner, 2026-12-24 09:08; §14).
+10. The action's **A** setting is on, and the repository has finished its observe phase:
+    its first 10 merges watched (G1, owner, 2026-12-24 09:08, and 17:40 for the merge
+    count; §14).
 11. With `prLifecycleTdd = block`, every range of `base..head` that changes a code path has
     its test-first evidence or a recorded exemption, so no `tdd-evidence-missing` hold is
     open (§3.2.6; owner, 2026-12-24 17:31).
@@ -1310,6 +1311,7 @@ or empty until the owner grants them (§15).
 | Setting | Type | Default for this owner | Rule it carries |
 |---|---|---|---|
 | `prLifecycleMode` | `off` \| `observe` \| `act` \| `act+dispatch` | `observe` | Rollout (§14) |
+| `prLifecycleObserveMerges` | int 1–100 | 10 | Each repository observes until this many merges have been watched (§14; owner, 2026-12-24 17:40, replacing G1's 7 days) |
 | `prLifecycleRepos` | list | empty (opt-in per repository) | Which repositories this machine manages |
 | `prLifecycleDefaultTrack` | `full` \| `change` \| `fix` | `full` | SDLC phases (§3.2.2): the owner's development workflow plans non-trivial work first |
 | `prLifecycleTracks` | map of track → phases | as in §3.2.2 | Which phases each track includes |
@@ -1367,8 +1369,11 @@ or empty until the owner grants them (§15).
 
 Every **A** setting is off by default. Each one is the owner's switch for one granted action
 (G1: "each action behind its own off-by-default setting, only after the 7-day observe
-phase"). The engine ignores an **A** setting for a repository until that repository has
-completed 7 days in observe mode (§14), and says so in the panel.
+phase"). On 2026-12-24 at 17:40 the owner replaced the 7 days with a merge count: each
+repository observes until it has watched its first `prLifecycleObserveMerges` merges
+(default 10), counted as in §14, not for a number of calendar days. The engine ignores an
+**A** setting for a repository until that repository has finished its observe phase, and
+the panel shows the count, for example "observe: 4 of 10 merges".
 
 The settings are parsed and validated in the same style as `parsePrReviewSettings`: invalid
 values fall back to the safe default (off or empty for **A** settings) and are reported. In
@@ -1494,7 +1499,8 @@ rollout phase shows red and then green commits.
    - never merge without CI;
    - never approve on GitHub;
    - never approve or merge as the owner, and never open the owner's token file (assert on file reads);
-   - never use an **A** action before the repository's 7-day observe phase is complete;
+   - never use an **A** action before the repository's observe phase is complete (fewer
+     than `prLifecycleObserveMerges` counted merges, however many days have passed);
    - never retarget when the diff would change, and never count CI or a verdict made before a retarget;
    - never close, except a verified duplicate (tree identical to the base) with a comment naming the carrying commit; a partial overlap is never closed;
    - never merge a no-CI PR that touches a path outside the docs patterns;
@@ -1557,8 +1563,9 @@ rollout phase shows red and then green commits.
 14. **Secrets:** the token never appears in the journal, records, briefs, errors or log
     output (assert with a planted token value).
 15. **End to end, before act mode is enabled on real repositories:** a scratch GitHub
-    repository and a scratch Forgejo repository. Run observe mode for a week, then act mode
-    on them alone, and check each transition by hand against the journal.
+    repository and a scratch Forgejo repository. Run observe mode while 10 PRs are merged by
+    hand on each, then act mode on them alone, and check each transition by hand against the
+    journal.
 
 ---
 
@@ -1567,8 +1574,8 @@ rollout phase shows red and then green commits.
 | Phase | Mode | What runs | Exit criteria to go on |
 |---|---|---|---|
 | 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened (§3.2.6) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
-| 1. Observe | `observe` | Full reconcile, records, journal with `would` actions, stall alarms, the summary in supervisor checks. **No** forge writes, no dispatches, no ledger gates (gates are listed as "would raise"). Also counts pushed branches with no PR, for the G12 review | At least 7 days. Every would-merge, compared with the rule by an independent read-only check: zero that violate a clause. Every real merge in that window predicted by the engine. Stall times measured and compared with §1.2 |
-| 2. Mechanical | `act` | Review runs, target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. A repository can only get here after its 7-day observe phase (G1). Start with this repository (GitHub) and one Forgejo repository | 7 days with no rule violation, no double action, and each alarm explained |
+| 1. Observe | `observe` | Full reconcile, records, journal with `would` actions, stall alarms, the summary in supervisor checks. **No** forge writes, no dispatches, no ledger gates (gates are listed as "would raise"). Also counts pushed branches with no PR, for the G12 review | Per repository, its first `prLifecycleObserveMerges` merges (default 10), not a number of days (owner, 2026-12-24 17:40). A merge counts when the PR merged in that repository while the engine was watching it and the engine had predicted it: a would-merge on the merged head before or at the merge. An unpredicted merge does not count and raises one alarm. A would-merge that violates a clause, found by an independent read-only check, restarts the count at 0. Stall times measured and compared with §1.2 |
+| 2. Mechanical | `act` | Review runs, target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. A repository can only get here after its observe phase: 10 counted merges (G1). Start with this repository (GitHub) and one Forgejo repository | 7 days with no rule violation, no double action, and each alarm explained |
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | 7 days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured |
 | 4. Widen | `act+dispatch` | Add repositories to `prLifecycleRepos` one at a time | |
 
@@ -1589,8 +1596,8 @@ Revised 2026-12-24 against the owner's standing rules. The sources are:
 
 The owner answered the list on 2026-12-24 between 09:08 and 09:19 EST, through the ask
 queue. The answers are recorded below. A granted item takes effect only when the owner turns
-on its **A** setting, and only for a repository that has finished its 7-day observe phase
-(G1). Standing-defaults files cannot grant any of these, by design (§8.3).
+on its **A** setting, and only for a repository that has finished its observe phase (G1),
+which is counted in merges, not days, since 2026-12-24 17:40 (§14). Standing-defaults files cannot grant any of these, by design (§8.3).
 
 G1 was the main point. Most standing rules already covered a transition, but named a
 supervisor, a PR owner or "an agent" as the actor. G1 makes the engine such an actor, with no
@@ -1625,6 +1632,7 @@ Owner rules recorded after the list:
 | Rule | Owner answer (EST) | Design consequence |
 |---|---|---|
 | **Delta review after round 3** | 2026-12-24 12:20, recorded as a backlog DECISION and written into the owner's global agent instructions the same minute | Whole-PR rounds stop at the round cap. Later heads get delta reviews keyed on `(fromHead, head, deltaHash)`. Only a Critical or High in the changed lines blocks; everything else is filed and linked. The merge note names the delta. Settings `prLifecycleDeltaReview`, `prLifecycleDeltaFrom`, `prLifecycleDeltaFullTextExclude`; review tool delta mode in Phase 0 (f) (§3.4, §3.5, §11, §13, §14) |
+| **Observe by merges, not days** | 2026-12-24 17:40, answering open question 2 (it replaced the offered options of 7 days per repository, one phase for the rollout, or 2 days for later repositories) | Each repository observes until the engine has watched its first 10 merges, each one predicted, with no clause-violating would-merge. G1's "7-day observe phase" is read this way. Setting `prLifecycleObserveMerges`, default 10 (§3.3, §11, §14) |
 | **Engine follows the supervisor clock** | 2026-12-24 17:38, answering open question 1. Keeping the engine separate from the clock was offered and not chosen | The engine's passes run only while the supervisor clock is on. Clock off: no actions, no stall alarms, no heartbeat alarm. Setting `prLifecycleRunWithClockOff`, default off (§6.1, §7.2, §14) |
 | **Test-driven development** | 2026-12-24 17:31, to this design's session. The owner's testing rule already makes TDD mandatory | `implementation` has a red state (`test_first`) and a green state (`implementing`), and `testing` takes a full-suite receipt with coverage. Fixes after the PR opens keep the same order per pushed range. Hold `tdd-evidence-missing` and merge clause 11. Settings `prLifecycleTdd`, `prLifecycleTddCycles`, `prLifecycleTestPaths`, `prLifecycleTddExemptPaths`, `prLifecycleCoverageMin`, `prLifecycleCriteriaTrace`, `prLifecycleCriteriaIdPattern`; review tool Phase 0 (g) (§3.2.6, §3.3, §11, §13, §14) |
 
@@ -1666,8 +1674,8 @@ The repository conventions apply throughout:
 Open questions for the owner, to be batched in the digest rather than asked now:
 
 1. Answered 2026-12-24 17:38: the engine runs only while the supervisor clock is on (§6.1).
-2. Should observe mode be the default for every new repository, or only for the first
-   rollout?
+2. Answered 2026-12-24 17:40: every repository observes for its first 10 merges, not for a
+   number of days (§14).
 3. If observe mode finds pushed branches with no PR, should G12 be granted (owner,
    2026-12-24 09:19: revisit then)?
 4. Should any SDLC phase end only on the owner's sign-off, for example requirements on the
