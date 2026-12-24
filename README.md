@@ -6,7 +6,7 @@ Self-contained Orca plugin that handles all backlog supervisor workflows and vis
 
 ## New agents
 
-On the Mentat tab, select an agent tool, model and reasoning effort, then choose **Save**. **Default** follows Orca at launch. Custom effort requires an explicit model. Changing tools resets both dependent choices. Use the top-right refresh button to reload installed tools and models.
+On the Mentat tab, select an agent tool, model and reasoning effort, then choose **Save**. **Default** follows Orca at launch. Custom effort requires an explicit model. Changing tools resets both dependent choices. The header refresh button discards unsaved changes and refreshes the installed tools and models.
 
 Mentat saves these choices in `~/.local/state/orca-supervisor/mentat-launch.json`. It passes the flags directly to new local blocker evaluators and includes them in built-in clock dispatches for the supervisor to apply on the target host. Existing sessions and independent schedulers keep their settings.
 
@@ -39,6 +39,26 @@ Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Git
   - Copyable consolidated hourly digest
   - Read-only evaluator launch on new blockers
   - Multi-host (`local` + paired hosts) coverage & OpenProject plan mapping
+- **Opening links and files** (panel and `.mentat` editor):
+  - Links open only over https, on github.com, tracker hosts, or hosts listed in the `allowedLinkHosts` setting (`host`, or `host:port` for a non-default port)
+  - Files open only from local Orca workspace folders, `~/Developer/<project>` of a project Mentat knows, and the plans, briefings, reports and prompt folders; other files under `~` (for example `~/Notes`) are refused
+
+## Before reloading
+
+Orca loads a development plugin straight from its folder, so an error in the working tree stops the running supervisor clock. Run the check before reloading or merging into the folder Orca has loaded:
+
+```bash
+./scripts/check.sh
+```
+
+It validates the manifest, syntax-checks the panel and editor scripts and runs the tests (which load `src/worker.ts` and call `activate()`). It does not talk to the Orca app.
+
+## Answers and tickets
+
+- A tracker ticket is commented on only when an answer carries the explicit action **Proceed** or **Close**, and its status changes only on **Close**. Free text never changes a ticket.
+- A ticket can be updated from a project when its tracker scope matches that project, or when that project's ledger holds a `block` for that exact id.
+- A **Close** is refused when the generated blocker document did not offer it for that item, and when Mentat cannot read its record of what the document offered. Refresh the blocker document and try again.
+- Sending mail, answering and blocking need a second press on the same button, at least 0.7 s after the first.
 
 ## Error log
 

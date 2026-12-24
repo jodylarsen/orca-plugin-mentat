@@ -9,7 +9,7 @@ import {
   type TicketIndex
 } from './blocker-state'
 import type { DecisionDraft, LedgerEvent } from './protocol'
-import { readDecisionDrafts, readLedger, withFlock, type SupervisorPaths } from './supervisor-state'
+import { ledgerWarning, readDecisionDrafts, readLedgerDetailed, withFlock, type SupervisorPaths } from './supervisor-state'
 
 export { computeBlockerState, type BlockerState, type ResolvedItem } from './blocker-state'
 
@@ -286,7 +286,11 @@ export async function reconcileMentatFile(
   const { now = Date.now, blockedAgentHandles } = opts
   const filePath = opts.filePath ?? path.join(paths.briefingsDir, `${project}.mentat`)
   return withFlock(paths.ledgerLockPath, () => {
-    const events = readLedger(paths)
+    // Reconciling drops items the ledger shows as resolved, so an unreadable ledger must stop it.
+    const ledger = readLedgerDetailed(paths)
+    const corrupt = ledgerWarning(ledger)
+    if (corrupt) throw new Error(`Corrupt ledger: ${corrupt}`)
+    const events = ledger.events
     const { index, updatedAt } = readTicketIndex(paths)
     const { drafts, error } = readDecisionDrafts(paths, project)
     if (error) throw new Error(`Decision drafts unreadable: ${error}`)

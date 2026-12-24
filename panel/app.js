@@ -1,6 +1,8 @@
 import { esc, renderMindMap } from './mindmap.js'
 import { reportError } from './report-error.js'
 import { reloadLaunchCard } from './launch.js'
+import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
+import { buildBriefingRequest, promptHint, promptRestoreState, sanitizeUiState, ZOOM_MAX, ZOOM_MIN } from './logic.js'
 import { renderBriefingsView, renderCoverageView, renderSupervisorView, renderTicketsView } from './views.js'
 
 const api = globalThis.orca
@@ -24,6 +26,12 @@ const mmState = {
 }
 
 let toastTimer = null
+let promptRequestSeq = 0
+// Version select value whose editor content is currently shown; restored when a load fails.
+let shownPromptVersion = ''
+// Editor state of the last selection that finished loading, and whether a load is still running.
+let settledPrompt = { text: '', readOnly: true, version: '' }
+let promptLoadPending = false
 
 function showToast(msg, isError = false) {
   const el = $('toast')
@@ -37,6 +45,86 @@ function showToast(msg, isError = false) {
     toastTimer = null
   }, 5000)
 }
+
+// --- Two-step confirmation (window.confirm() is dead: Orca disables dialogs) ---
+const gate = createConfirmGate()
+let armedForm = null
+let armTimer = null
+let renderPending = false
+
+function resetArmedVisuals(form) {
+  if (!form || !form.isConnected) return
+  const btn = form.querySelector('button[type="submit"]')
+  if (btn && btn.dataset.idleLabel !== undefined) {
+    btn.textContent = btn.dataset.idleLabel
+    delete btn.dataset.idleLabel
+    btn.classList.remove('is-armed')
+  }
+  const msg = form.querySelector('.confirm-msg')
+  if (msg) {
+    msg.textContent = ''
+    msg.classList.remove('is-armed')
+  }
+}
+
+function disarm(rerender = true) {
+  gate.reset()
+  if (armTimer) {
+    clearTimeout(armTimer)
+    armTimer = null
+  }
+  const form = armedForm
+  armedForm = null
+  resetArmedVisuals(form)
+  if (rerender && renderPending) {
+    renderPending = false
+    renderAll(false)
+  }
+}
+
+/** Returns true when this submit is the confirming (second) press. */
+function confirmTwice(form, key, desc) {
+  if (armedForm && armedForm !== form) disarm()
+  const step = confirmStep(gate, key)
+  if (step === 'confirm') {
+    disarm(false)
+    return true
+  }
+  if (step === 'ignore') return false
+  armedForm = form
+  const btn = form.querySelector('button[type="submit"]')
+  if (btn) {
+    if (btn.dataset.idleLabel === undefined) btn.dataset.idleLabel = btn.textContent
+    btn.textContent = desc.button
+    btn.classList.add('is-armed')
+  }
+  let msg = form.querySelector('.confirm-msg')
+  if (!msg) {
+    msg = document.createElement('div')
+    msg.className = 'confirm-msg'
+    msg.setAttribute('role', 'status')
+    msg.setAttribute('aria-live', 'polite')
+    form.appendChild(msg)
+  }
+  msg.textContent = desc.message
+  msg.classList.add('is-armed')
+  if (armTimer) clearTimeout(armTimer)
+  armTimer = setTimeout(() => {
+    armTimer = null
+    disarm()
+  }, CONFIRM_TTL_MS)
+  return false
+}
+
+function formKey(form) {
+  return JSON.stringify(Array.from(new FormData(form).entries()))
+}
+
+function disarmOnEdit(ev) {
+  if (armedForm && armedForm.contains(ev.target)) disarm()
+}
+document.addEventListener('input', disarmOnEdit)
+document.addEventListener('change', disarmOnEdit)
 
 document.addEventListener('mentat:status', (ev) => {
   const detail = ev.detail || {}
@@ -107,6 +195,7 @@ function renderGlance(snap) {
 
 function renderAll(force = false) {
   if (!snapshot) return
+  if (force && armedForm) disarm(false)
   renderTabs(snapshot)
   renderGlance(snapshot)
 
@@ -118,7 +207,10 @@ function renderAll(force = false) {
     main.contains(activeEl) &&
     (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT')
 
-  if (!isTyping) {
+  const armed = !force && Boolean(armedForm && armedForm.isConnected)
+  if (armed) renderPending = true
+
+  if (!isTyping && !armed) {
     const vp = main.querySelector('.mm-viewport')
     const prevScroll = vp ? { top: vp.scrollTop, left: vp.scrollLeft } : null
 
@@ -344,11 +436,11 @@ document.addEventListener('click', async (ev) => {
     saveUiState()
     renderAll(true)
   } else if (action === 'zoom-in') {
-    mmState.zoom = Math.min(1.5, Math.round((mmState.zoom + 0.1) * 10) / 10)
+    mmState.zoom = Math.min(ZOOM_MAX, Math.round((mmState.zoom + 0.1) * 10) / 10)
     saveUiState()
     renderAll(true)
   } else if (action === 'zoom-out') {
-    mmState.zoom = Math.max(0.5, Math.round((mmState.zoom - 0.1) * 10) / 10)
+    mmState.zoom = Math.max(ZOOM_MIN, Math.round((mmState.zoom - 0.1) * 10) / 10)
     saveUiState()
     renderAll(true)
   } else if (action === 'refresh-op') {
@@ -362,11 +454,22 @@ document.addEventListener('click', async (ev) => {
       reportError('panel:issue-refresh', err)
       showToast(`Issue refresh failed: ${err?.message || err}`, true)
     }
+  } else if (action === 'prompt-from-active') {
+    const editor = $('prompt-editor')
+    if (editor && !editor.readOnly) {
+      editor.value = snapshot?.clock?.activePromptText || ''
+      editor.focus()
+      updatePromptControls()
+    }
   } else if (action === 'apply-prompt-version') {
     const sel = $('prompt-version-select')
     const editor = $('prompt-editor')
     const version = sel ? sel.value : ''
     if (!version) return
+    if (editor && !editor.readOnly && promptHint(editor.value)) {
+      updatePromptControls()
+      return
+    }
     try {
       snapshot = await api.plugin.request('supervisor.setPromptVersion', {
         version,
@@ -381,24 +484,48 @@ document.addEventListener('click', async (ev) => {
   }
 })
 
+const SEARCH_DEBOUNCE_MS = 150
+let searchTimer = null
+
+function applySearch(selStart, selEnd) {
+  searchTimer = null
+  renderAll(true)
+  const input = $('mm-search')
+  if (input) {
+    input.focus()
+    input.setSelectionRange(selStart, selEnd)
+  }
+}
+
+function updatePromptControls() {
+  const editor = $('prompt-editor')
+  const applyBtn = $('btn-apply-prompt')
+  const hint = $('prompt-hint')
+  if (!editor || !applyBtn) return
+  const text = editor.value
+  const custom = !editor.readOnly
+  const problem = custom ? promptHint(text) : ''
+  applyBtn.disabled = !text.trim() || Boolean(problem)
+  if (hint) hint.textContent = problem
+}
+
 document.addEventListener('input', (ev) => {
   if (ev.target.id === 'mm-search') {
     mmState.search = ev.target.value
-    renderAll(true)
-    const input = $('mm-search')
-    if (input) {
-      input.focus()
-      input.setSelectionRange(input.value.length, input.value.length)
-    }
+    const { selectionStart, selectionEnd } = ev.target
+    if (searchTimer) clearTimeout(searchTimer)
+    searchTimer = setTimeout(() => applySearch(selectionStart, selectionEnd), SEARCH_DEBOUNCE_MS)
   } else if (ev.target.id === 'prompt-editor') {
-    const applyBtn = $('btn-apply-prompt')
-    if (applyBtn) {
-      applyBtn.disabled = !ev.target.value.trim()
-    }
+    updatePromptControls()
   }
 })
 
 document.addEventListener('change', async (ev) => {
+  if (ev.target.name === 'cmd' && ev.target.closest('.brief-form')) {
+    const holder = ev.target.closest('.brief-form').querySelector('.brief-action')
+    if (holder) holder.hidden = ev.target.value !== 'answer'
+    return
+  }
   if (ev.target.id === 'supervisor-project-select') {
     const project = ev.target.value
     try {
@@ -413,59 +540,87 @@ document.addEventListener('change', async (ev) => {
   }
   if (ev.target.id === 'prompt-version-select') {
     const val = ev.target.value
-    const editor = $('prompt-editor')
-    const applyBtn = $('btn-apply-prompt')
+    const startBtn = $('btn-start-from-active')
+    const myReq = ++promptRequestSeq
+    const prevEditor = $('prompt-editor')
+    const prev = promptRestoreState({
+      pending: promptLoadPending,
+      current: { text: prevEditor ? prevEditor.value : '', readOnly: prevEditor ? prevEditor.readOnly : true, version: shownPromptVersion },
+      settled: settledPrompt
+    })
+    promptLoadPending = false
     if (val === '__custom__') {
+      shownPromptVersion = val
+      settledPrompt = { text: '', readOnly: false, version: val }
+      const editor = $('prompt-editor')
       if (editor) {
         editor.readOnly = false
         editor.value = ''
         editor.focus()
       }
-      if (applyBtn) {
-        applyBtn.disabled = true
+      if (startBtn) startBtn.hidden = false
+      updatePromptControls()
+      return
+    }
+    if (startBtn) startBtn.hidden = true
+    const editor = $('prompt-editor')
+    const applyBtn = $('btn-apply-prompt')
+    const hint = $('prompt-hint')
+    if (hint) hint.textContent = ''
+    if (editor) {
+      editor.readOnly = true
+      editor.value = val ? 'Loading…' : snapshot?.clock?.activePromptText || ''
+    }
+    if (!val) {
+      shownPromptVersion = val
+      settledPrompt = { text: editor ? editor.value : '', readOnly: true, version: val }
+      updatePromptControls()
+      return
+    }
+    if (applyBtn) applyBtn.disabled = true
+    settledPrompt = prev
+    promptLoadPending = true
+    try {
+      const res = await api.plugin.request('supervisor.promptText', { version: val })
+      if (myReq !== promptRequestSeq) return // a newer selection superseded this response
+      const ed = $('prompt-editor')
+      if (ed) ed.value = typeof res?.text === 'string' ? res.text : ''
+      shownPromptVersion = val
+      promptLoadPending = false
+      settledPrompt = { text: ed ? ed.value : '', readOnly: true, version: val }
+      updatePromptControls()
+    } catch (err) {
+      if (myReq !== promptRequestSeq) return
+      reportError('panel:prompt-load', err)
+      promptLoadPending = false
+      const ed = $('prompt-editor')
+      if (ed) {
+        ed.value = prev.text
+        ed.readOnly = prev.readOnly
       }
-    } else {
-      const found = (snapshot?.clock?.promptVersions || []).find((v) => v.name === val)
-      const text = found ? found.text || '' : snapshot?.clock?.activePromptText || ''
-      if (editor) {
-        editor.readOnly = true
-        editor.value = text
-      }
-      if (applyBtn) {
-        applyBtn.disabled = !text.trim()
-      }
+      const sel = $('prompt-version-select')
+      if (sel) sel.value = prev.version
+      shownPromptVersion = prev.version
+      updatePromptControls()
+      showToast(`Could not load prompt text: ${err?.message || err}`, true)
     }
   }
 })
 
-function confirmSubmitButton(form, label) {
-  const btn = form.querySelector('button[type="submit"]')
-  if (!btn) return true
-  if (btn.dataset.confirmed === '1') {
-    delete btn.dataset.confirmed
-    return true
-  }
-  const orig = btn.textContent
-  btn.dataset.confirmed = '1'
-  btn.textContent = label
-  setTimeout(() => {
-    if (btn.dataset.confirmed === '1') {
-      delete btn.dataset.confirmed
-      btn.textContent = orig
-    }
-  }, 4000)
-  return false
-}
+// Key auto-repeat on Enter must not submit (and so confirm) a form again.
+document.addEventListener('keydown', (ev) => {
+  if (ev.repeat && ev.key === 'Enter' && ev.target?.tagName !== 'TEXTAREA' && ev.target?.closest?.('form')) ev.preventDefault()
+})
 
 document.addEventListener('submit', async (ev) => {
   const form = ev.target
   if (form.matches('.ins-form[data-mail-to]')) {
     ev.preventDefault()
-    if (!confirmSubmitButton(form, 'Confirm Send')) return
     const to = form.dataset.mailTo
     const host = form.dataset.mailHost || 'local'
     const subject = form.querySelector('[name="subject"]').value
     const body = form.querySelector('[name="body"]').value
+    if (!confirmTwice(form, formKey(form), describeConfirm('mail', { to, host }))) return
     try {
       const res = await api.plugin.request('supervisor.sendMail', { to, host, subject, body, type: 'dispatch' })
       if (res?.snapshot) snapshot = res.snapshot
@@ -481,11 +636,18 @@ document.addEventListener('submit', async (ev) => {
     const cmd = form.querySelector('[name="cmd"]').value
     const ids = form.querySelector('[name="ids"]').value
     const detail = form.querySelector('[name="detail"]').value
-    if ((cmd === 'answer' || cmd === 'block') && !confirmSubmitButton(form, `Confirm ${cmd}`)) return
+    const action = form.querySelector('[name="action"]')?.value
+    const scope = form.querySelector('[name="scope"]')?.value
+    if (cmd === 'answer' || cmd === 'block') {
+      const desc = describeConfirm('brief', { project, cmd, ids, action })
+      if (!confirmTwice(form, formKey(form), desc)) return
+    }
     try {
-      const res = await api.plugin.request('supervisor.briefingAction', { project, cmd, ids, detail })
+      const res = await api.plugin.request('supervisor.briefingAction', buildBriefingRequest({ project, cmd, ids, detail, action, scope }))
       if (res?.snapshot) snapshot = res.snapshot
-      showToast(res?.message || `Recorded ${cmd}`)
+      const trackerErrors = Array.isArray(res?.trackerErrors) ? res.trackerErrors : []
+      if (trackerErrors.length) showToast(`${res?.message || `Recorded ${cmd}`} (tracker errors: ${trackerErrors.join('; ')})`, true)
+      else showToast(res?.message || `Recorded ${cmd}`)
       renderAll(true)
     } catch (err) {
       reportError('panel:briefing-action', err)
@@ -497,16 +659,15 @@ document.addEventListener('submit', async (ev) => {
 async function boot() {
   try {
     const savedUi = await api?.storage?.get(STORAGE_STATE)
-    if (savedUi && typeof savedUi === 'object') {
-      if (typeof savedUi.activeTab === 'string') activeTab = savedUi.activeTab
-      if (typeof savedUi.showActive === 'boolean') mmState.showActive = savedUi.showActive
-      if (typeof savedUi.showRelationships === 'boolean') mmState.showRelationships = savedUi.showRelationships
-      if (typeof savedUi.layoutMode === 'string') mmState.layoutMode = savedUi.layoutMode
-      if (typeof savedUi.zoom === 'number') mmState.zoom = savedUi.zoom
-      if (Array.isArray(savedUi.expanded)) {
-        mmState.expanded = new Set(savedUi.expanded)
-        initializedExpansion = true
-      }
+    const ui = sanitizeUiState(savedUi)
+    if (ui.activeTab) activeTab = ui.activeTab
+    if (ui.showActive !== undefined) mmState.showActive = ui.showActive
+    if (ui.showRelationships !== undefined) mmState.showRelationships = ui.showRelationships
+    if (ui.layoutMode) mmState.layoutMode = ui.layoutMode
+    if (ui.zoom !== undefined) mmState.zoom = ui.zoom
+    if (ui.expanded) {
+      mmState.expanded = new Set(ui.expanded)
+      initializedExpansion = true
     }
   } catch (err) {
     // the panel still works with default view state

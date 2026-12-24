@@ -17,26 +17,38 @@ function parse(input: Selection): Selection {
   return { agent, model, effort }
 }
 
+const EMPTY_SELECTION: Selection = { agent: '', model: '', effort: '' }
+let tmpCounter = 0
+
+/** Strict read: throws on unreadable or invalid content. */
+export function readSelectionStrict(paths: SupervisorPaths): Selection {
+  if (!fs.existsSync(file(paths))) return { ...EMPTY_SELECTION }
+  const raw: unknown = JSON.parse(fs.readFileSync(file(paths), 'utf8'))
+  if (!raw || typeof raw !== 'object') throw new Error('Launch selection must be a JSON object')
+  const { agent = '', model = '', effort = '' } = raw as Partial<Selection>
+  return parse({ agent, model, effort })
+}
+
+/** Tolerant read used by ticks and launches: a corrupt file means "Orca defaults". */
 export function readSelection(paths: SupervisorPaths): Selection {
-  if (!fs.existsSync(file(paths))) return { agent: '', model: '', effort: '' }
   try {
-    return parse(JSON.parse(fs.readFileSync(file(paths), 'utf8')))
+    return readSelectionStrict(paths)
   } catch {
-    return { agent: '', model: '', effort: '' }
+    return { ...EMPTY_SELECTION }
   }
 }
 
 export async function tools(cli: CliRunner): Promise<Tool[]> {
   const result = await cli(['agent', 'installed', '--environment', 'local'])
-  const list = Array.isArray(result?.agents) ? result.agents : []
-  return list.filter((a: Tool) => valid(a?.id))
+  const agents: Tool[] = Array.isArray(result?.agents) ? result.agents : []
+  return agents.filter((a: Tool) => valid(a?.id))
     .map((a: Tool) => ({ id: a.id, name: a.name || a.id, default: a.default === true }))
 }
 
 export async function models(cli: CliRunner, agent: string): Promise<Model[]> {
   if (!valid(agent)) throw new Error('No Orca agent available')
   const result = await cli(['agent', 'models', '--agent', agent, '--environment', 'local'])
-  const list = Array.isArray(result?.models) ? result.models : []
+  const list: Model[] = Array.isArray(result?.models) ? result.models : []
   return list.filter((m: Model) => valid(m?.id)).map((m: Model) => ({
     id: m.id, label: m.label || m.id,
     efforts: (Array.isArray(m.efforts) ? m.efforts : []).filter(e => valid(e?.value)).map(e => ({ value: e.value, label: e.label || e.value }))
@@ -62,7 +74,8 @@ export async function saveSelection(paths: SupervisorPaths, cli: CliRunner, inpu
   const selection = parse(input)
   if (selection.agent || selection.model) await launchArgs(cli, selection)
   fs.mkdirSync(paths.stateDir, { recursive: true })
-  const tmp = file(paths) + '.tmp.' + process.pid
+  tmpCounter += 1
+  const tmp = `${file(paths)}.tmp.${process.pid}.${tmpCounter}.${Math.random().toString(36).slice(2, 8)}`
   fs.writeFileSync(tmp, JSON.stringify(selection) + '\n', 'utf8')
   fs.renameSync(tmp, file(paths))
   return selection

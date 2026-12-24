@@ -32,6 +32,11 @@ export const REVIEW_GRACE_SECONDS = 30
 
 let tmpCounter = 0
 
+export function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message
+  return String(err)
+}
+
 export interface SupervisorPaths {
   home: string
   stateDir: string
@@ -225,32 +230,76 @@ export function writeCount(filePath: string, value: number): void {
   fs.renameSync(tmp, filePath)
 }
 
-export function readLedger(paths: SupervisorPaths = defaultPaths()): LedgerEvent[] {
-  if (!fs.existsSync(paths.ledgerPath)) return []
-  const raw = fs.readFileSync(paths.ledgerPath, 'utf8')
-  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0)
-  const events: LedgerEvent[] = []
-  for (let i = 0; i < lines.length; i++) {
-    try {
-      const parsed = JSON.parse(lines[i]) as LedgerEvent
-      if (!parsed || typeof parsed !== 'object' || typeof parsed.kind !== 'string') {
-        throw new Error('Malformed ledger event object')
-      }
-      events.push({
-        ...parsed,
-        at: typeof parsed.at === 'number' && parsed.at < 1e12 ? parsed.at * 1000 : Number(parsed.at || 0)
-      })
-    } catch (err: any) {
-      throw new Error(`Corrupt ledger.jsonl at line ${i + 1}: ${err?.message || err}`)
-    }
-  }
-  return events
+export interface LedgerReadResult {
+  events: LedgerEvent[]
+  /** Number of lines that could not be parsed and were skipped. */
+  skipped: number
+  /** 1-based line numbers of the skipped lines (first 20). */
+  skippedLines: number[]
 }
 
-function appendLedger(paths: SupervisorPaths, kind: LedgerEvent['kind'], project: string, ids: string[], detail: string): LedgerEvent {
+function parseLedgerLine(line: string): LedgerEvent | null {
+  try {
+    const parsed = JSON.parse(line) as LedgerEvent
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.kind !== 'string') return null
+    return {
+      ...parsed,
+      at: typeof parsed.at === 'number' && parsed.at < 1e12 ? parsed.at * 1000 : Number(parsed.at || 0)
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Read the ledger, skipping (and counting) unparseable lines instead of failing the whole read. */
+export function readLedgerDetailed(paths: SupervisorPaths = defaultPaths()): LedgerReadResult {
+  if (!fs.existsSync(paths.ledgerPath)) return { events: [], skipped: 0, skippedLines: [] }
+  const lines = fs.readFileSync(paths.ledgerPath, 'utf8').split(/\r?\n/)
+  const events: LedgerEvent[] = []
+  const skippedLines: number[] = []
+  let skipped = 0
+  lines.forEach((line, i) => {
+    if (line.trim().length === 0) return
+    const event = parseLedgerLine(line)
+    if (event) {
+      events.push(event)
+      return
+    }
+    skipped += 1
+    if (skippedLines.length < 20) skippedLines.push(i + 1)
+  })
+  return { events, skipped, skippedLines }
+}
+
+export function readLedger(paths: SupervisorPaths = defaultPaths()): LedgerEvent[] {
+  return readLedgerDetailed(paths).events
+}
+
+export function ledgerWarning(result: LedgerReadResult): string | undefined {
+  if (result.skipped === 0) return undefined
+  return `ledger.jsonl has ${result.skipped} unreadable line(s) (line ${result.skippedLines.join(', ')}); they were skipped`
+}
+
+interface LedgerExtras {
+  action?: string
+  scope?: string
+}
+
+function appendLedger(
+  paths: SupervisorPaths,
+  kind: LedgerEvent['kind'],
+  project: string,
+  ids: string[],
+  detail: string,
+  extras: LedgerExtras = {}
+): LedgerEvent {
   fs.mkdirSync(paths.briefingsDir, { recursive: true })
   const stampSec = Date.now() / 1000
-  const recordObj = { kind, project, ids, detail, at: stampSec }
+  const optional: LedgerExtras = {
+    ...(extras.action ? { action: extras.action } : {}),
+    ...(extras.scope ? { scope: extras.scope } : {})
+  }
+  const recordObj = { kind, project, ids, detail, at: stampSec, ...optional }
   const fd = fs.openSync(paths.ledgerPath, 'a')
   try {
     fs.writeSync(fd, escapeNonAsciiJson(recordObj) + '\n')
@@ -258,52 +307,89 @@ function appendLedger(paths: SupervisorPaths, kind: LedgerEvent['kind'], project
   } finally {
     fs.closeSync(fd)
   }
-  return { kind, project, ids, detail, at: stampSec * 1000 }
+  return { kind, project, ids, detail, at: stampSec * 1000, ...optional }
+}
+
+const LOCK_KILL_GRACE_MS = 500
+
+/**
+ * Spawn `flock` holding the lock while `cat` waits on stdin. The holder runs in its own
+ * process group because flock's child (sh/cat) inherits the lock fd and must die too.
+ */
+function spawnLockHolder(flockArgs: string[], lockPath: string): ChildProcess {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true })
+  const child = spawn('flock', [...flockArgs, lockPath, 'sh', '-c', 'echo LOCKED; exec cat'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: true
+  })
+  // EPIPE on the holder's stdin only means the holder already exited, which is the goal.
+  child.stdin?.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code !== 'EPIPE') child.emit('error', err)
+  })
+  return child
+}
+
+function signalLockGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
+  try {
+    process.kill(-child.pid, signal)
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') return
+    child.kill(signal)
+  }
+}
+
+/** End a lock holder: close stdin so `cat` exits, SIGTERM the group, then SIGKILL after a grace period. */
+export function endLockHolder(child: ChildProcess | null): void {
+  if (!child) return
+  child.stdin?.end()
+  signalLockGroup(child, 'SIGTERM')
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const killTimer = setTimeout(() => signalLockGroup(child, 'SIGKILL'), LOCK_KILL_GRACE_MS)
+  killTimer.unref()
+  child.once('exit', () => clearTimeout(killTimer))
+}
+
+function waitForLockHolder(child: ChildProcess, timeoutMs: number, timeoutMessage: string, exitMessage: (code: number | null) => string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let buf = ''
+    let settled = false
+    const settle = (err?: Error): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) {
+        endLockHolder(child)
+        reject(err)
+      } else {
+        resolve()
+      }
+    }
+    const timer = setTimeout(() => settle(new Error(timeoutMessage)), timeoutMs)
+    child.stdout?.on('data', (chunk) => {
+      buf += chunk.toString()
+      if (buf.includes('LOCKED')) settle()
+    })
+    child.on('error', (err) => settle(err))
+    child.on('exit', (code) => {
+      if (!buf.includes('LOCKED')) settle(new Error(exitMessage(code)))
+    })
+  })
 }
 
 /** Acquire OS-level flock on a lockfile while running an async function. */
 export async function withFlock<T>(lockPath: string, fn: () => Promise<T> | T, timeoutMs = 10000): Promise<T> {
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true })
-  const child = spawn('flock', ['-x', lockPath, 'sh', '-c', 'echo LOCKED; cat'], {
-    stdio: ['pipe', 'pipe', 'pipe']
-  })
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL')
-      reject(new Error(`Timed out waiting for lock ${path.basename(lockPath)}`))
-    }, timeoutMs)
-    let buf = ''
-    child.stdout?.on('data', (chunk) => {
-      buf += chunk.toString()
-      if (buf.includes('LOCKED')) {
-        clearTimeout(timer)
-        resolve()
-      }
-    })
-    child.on('error', (err) => {
-      clearTimeout(timer)
-      reject(err)
-    })
-    child.on('exit', (code) => {
-      if (!buf.includes('LOCKED')) {
-        clearTimeout(timer)
-        reject(new Error(`flock exited with code ${code}`))
-      }
-    })
-  })
+  const child = spawnLockHolder(['-x'], lockPath)
+  await waitForLockHolder(
+    child,
+    timeoutMs,
+    `Timed out after ${timeoutMs} ms waiting for lock ${path.basename(lockPath)}`,
+    (code) => `flock exited with code ${code}`
+  )
   try {
     return await fn()
   } finally {
-    try {
-      child.stdin?.end()
-    } catch {
-      // ignore
-    }
-    try {
-      child.kill('SIGTERM')
-    } catch {
-      // ignore
-    }
+    endLockHolder(child)
   }
 }
 
@@ -319,49 +405,18 @@ export async function probeClockLock(paths: SupervisorPaths = defaultPaths()): P
 
 /** Hold an exclusive non-blocking flock on clock.lock for the lifetime of the built-in clock. */
 export async function acquireClockLock(paths: SupervisorPaths = defaultPaths()): Promise<ChildProcess> {
-  fs.mkdirSync(path.dirname(paths.clockLockPath), { recursive: true })
-  const child = spawn('flock', ['-n', '-x', paths.clockLockPath, 'sh', '-c', 'echo LOCKED; cat'], {
-    stdio: ['pipe', 'pipe', 'pipe']
-  })
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL')
-      reject(new Error('Timed out acquiring clock.lock'))
-    }, 3000)
-    let buf = ''
-    child.stdout?.on('data', (chunk) => {
-      buf += chunk.toString()
-      if (buf.includes('LOCKED')) {
-        clearTimeout(timer)
-        resolve()
-      }
-    })
-    child.on('error', (err) => {
-      clearTimeout(timer)
-      reject(err)
-    })
-    child.on('exit', (code) => {
-      if (!buf.includes('LOCKED')) {
-        clearTimeout(timer)
-        reject(new Error(`clock.lock is already held by another supervisor clock (exit ${code})`))
-      }
-    })
-  })
+  const child = spawnLockHolder(['-n', '-x'], paths.clockLockPath)
+  await waitForLockHolder(
+    child,
+    3000,
+    'Timed out acquiring clock.lock',
+    (code) => `clock.lock is already held by another supervisor clock (exit ${code})`
+  )
   return child
 }
 
 export function releaseClockLock(holder: ChildProcess | null): void {
-  if (!holder) return
-  try {
-    holder.stdin?.end()
-  } catch {
-    // ignore
-  }
-  try {
-    holder.kill('SIGTERM')
-  } catch {
-    // ignore
-  }
+  endLockHolder(holder)
 }
 
 export function readProjectList(paths: SupervisorPaths, excluded: Set<string>): string[] {
@@ -426,7 +481,9 @@ export function getBriefingStatuses(
 ): ProjectBriefingStatus[] {
   const excluded = mergeExcludedProjects(excludedProjectsRaw)
   const projectsFile = path.join(paths.plansDir, 'projects')
-  const events = readLedger(paths)
+  const ledger = readLedgerDetailed(paths)
+  const events = ledger.events
+  const ledgerError = ledgerWarning(ledger)
   if (!fs.existsSync(projectsFile)) {
     return []
   }
@@ -449,12 +506,13 @@ export function getBriefingStatuses(
 
   return valid.map((project) => {
     const es = events.filter((e) => e.project === project)
-    const { drafts, error } = readDecisionDrafts(paths, project)
+    const { drafts, error: draftError } = readDecisionDrafts(paths, project)
+    const error = [draftError, ledgerError].filter(Boolean).join('; ') || undefined
     const sent = seenIds(es, 'sent')
     const answered = seenIds(es, 'answer')
     const reported = seenIds(es, 'reported')
 
-    const pendingDrafts = error ? [] : drafts.filter((d) => !sent.has(String(d.id)) && !answered.has(String(d.id)))
+    const pendingDrafts = draftError ? [] : drafts.filter((d) => !sent.has(String(d.id)) && !answered.has(String(d.id)))
 
     const unreportedAudits: string[] = []
     for (const file of auditFiles) {
@@ -486,280 +544,411 @@ export function getBriefingStatuses(
   })
 }
 
-export function buildBriefingDigest(statuses: ProjectBriefingStatus[]): string {
-  const lines: string[] = []
-  for (const s of statuses) {
-    if (s.error) {
-      lines.push(`${s.project}: ERROR ${s.error}`)
-      continue
-    }
-    if (s.pendingDrafts.length === 0 && s.activeBlockers.length === 0 && s.unreportedAudits.length === 0) {
-      continue
-    }
-    const when = s.eligible ? 'eligible' : new Date(s.cooldownUntil).toISOString().slice(0, 19)
-    const draftIds = s.pendingDrafts.map((d) => d.id)
-    lines.push(
-      `## ${s.project} (${when}) | drafts=${JSON.stringify(draftIds)} | blocked=${JSON.stringify(s.activeBlockers)} | audits=${JSON.stringify(s.unreportedAudits)}`
-    )
-    for (const d of s.pendingDrafts) {
-      lines.push(`  - [${d.id}] ${d.question} -> Rec: ${d.recommendation}`)
-    }
-  }
-  return lines.join('\n') || 'No pending decision drafts, active blockers, or unreported audits.'
+/** Status name Jira/Linear tickets are moved to when the owner explicitly closes them. */
+const TRACKER_CLOSED_STATUS = 'Done'
+/** OpenProject status name used for an explicit close; resolved to an href via GET /statuses. */
+const OPENPROJECT_CLOSED_STATUS = 'Closed'
+const OP_SCRIPT_TIMEOUT_MS = 10_000
+const OP_LIST_TIMEOUT_MS = 35_000
+/** Exact tracker key (Jira/Linear), e.g. LWI-337. `LWI-337-ttl` does not match. */
+const TRACKER_KEY_RE = /^[A-Z][A-Z0-9]+-\d+$/
+/** Exact OpenProject blocker id, e.g. OP334. */
+const OPENPROJECT_ID_RE = /^OP(\d+)$/
+
+export interface TicketUpdateResult {
+  updated: string[]
+  errors: string[]
 }
 
+type IndexRow = unknown[]
+type TrackerIndex = Record<string, IndexRow>
+
+function indexLockPath(paths: SupervisorPaths): string {
+  return path.join(paths.briefingsDir, 'openproject.lock')
+}
+
+function readTrackerIndex(paths: SupervisorPaths): TrackerIndex {
+  if (!fs.existsSync(paths.openprojectIndexPath)) return {}
+  const raw: unknown = JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('openproject.json is not a JSON object')
+  }
+  return raw as TrackerIndex
+}
+
+function writeJsonAtomic(filePath: string, value: unknown, indent: number): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  tmpCounter += 1
+  const tmp = `${filePath}.tmp.${process.pid}.${tmpCounter}`
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value, null, indent), 'utf8')
+    fs.renameSync(tmp, filePath)
+  } catch (err) {
+    fs.rmSync(tmp, { force: true })
+    throw err
+  }
+}
+
+async function runOpScript(paths: SupervisorPaths, args: string[], timeoutMs = OP_SCRIPT_TIMEOUT_MS): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(paths.opScriptPath, args, { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 })
+    return stdout
+  } catch (err: unknown) {
+    const stderr = String((err as { stderr?: unknown })?.stderr || '').trim()
+    throw new Error(`op ${args.slice(0, 2).join(' ')}: ${stderr.split('\n')[0] || errorMessage(err)}`)
+  }
+}
+
+async function resolveOpenProjectStatusHref(paths: SupervisorPaths, name: string): Promise<string> {
+  const data = JSON.parse(await runOpScript(paths, ['get', '/statuses']))
+  const elements: any[] = data?._embedded?.elements || []
+  const match = elements.find((e) => String(e?.name || '').toLowerCase() === name.toLowerCase())
+  const href = match?._links?.self?.href
+  if (!href) throw new Error(`OpenProject status "${name}" not found`)
+  return String(href)
+}
+
+async function updateTrackerTicket(
+  key: string,
+  row: IndexRow,
+  detail: string,
+  close: boolean,
+  cli: CliRunner
+): Promise<string> {
+  const provider = String(row[6] || '')
+  const scopeSite = String(row[7] || '')
+  if (provider !== 'jira' && provider !== 'linear') return ''
+  const scopeFlag = provider === 'jira' ? '--site' : '--workspace'
+  await cli([provider, 'comment', 'add', key, '--body', `Mentat decision: ${detail}`])
+  if (!close) return `${key}->commented`
+  const statusArgs = [provider, 'status', 'set', key, '--to', TRACKER_CLOSED_STATUS]
+  if (scopeSite) statusArgs.push(scopeFlag, scopeSite)
+  try {
+    await cli(statusArgs)
+  } catch (err: unknown) {
+    throw new Error(`commented, but status change failed: ${errorMessage(err)}`)
+  }
+  return `${key}->${TRACKER_CLOSED_STATUS}`
+}
+
+async function updateOpenProjectWorkPackage(
+  num: string,
+  detail: string,
+  closedHref: string | null,
+  paths: SupervisorPaths
+): Promise<{ label: string; commentError?: string }> {
+  if (closedHref) {
+    const wp = JSON.parse(await runOpScript(paths, ['get', `/work_packages/${num}`]))
+    const body = JSON.stringify({ lockVersion: wp.lockVersion, _links: { status: { href: closedHref } } })
+    await runOpScript(paths, ['patch', `/work_packages/${num}`, body])
+  }
+  const commentBody = JSON.stringify({ comment: { raw: `Mentat decision: ${detail}` } })
+  try {
+    await runOpScript(paths, ['post', `/work_packages/${num}/activities`, commentBody])
+  } catch (err: unknown) {
+    if (!closedHref) throw err
+    return { label: `OP${num}->${OPENPROJECT_CLOSED_STATUS}`, commentError: `closed, but comment failed: ${errorMessage(err)}` }
+  }
+  return { label: `OP${num}->${closedHref ? OPENPROJECT_CLOSED_STATUS : 'commented'}` }
+}
+
+/** Re-read the index under its lock and apply only the status changes, so a concurrent refresh is not clobbered. */
+async function persistIndexStatuses(paths: SupervisorPaths, changes: Record<string, string>): Promise<void> {
+  if (Object.keys(changes).length === 0) return
+  await withFlock(indexLockPath(paths), () => {
+    if (!fs.existsSync(paths.openprojectIndexPath)) return
+    const index = readTrackerIndex(paths)
+    const stamp = new Date().toISOString()
+    const next: TrackerIndex = { ...index }
+    for (const [key, status] of Object.entries(changes)) {
+      const row = index[key]
+      if (!Array.isArray(row)) continue
+      const copy = [...row]
+      copy[2] = status
+      copy[4] = stamp
+      next[key] = copy
+    }
+    writeJsonAtomic(paths.openprojectIndexPath, next, 2)
+  })
+}
+
+/**
+ * Apply the owner's answer to indexed Jira/Linear/OpenProject tickets.
+ * Only an explicit action changes anything: `close` comments and closes, `proceed` only comments.
+ * A missing, `custom`, `hold` or unknown action makes no tracker call at all.
+ * IDs must match exactly (no prefixes, no numbers taken from the free-text detail).
+ * A ticket is updated only for `project`: its index scope names the project, or the project's own
+ * ledger logged a `block` for that exact id (a Jira/Linear scope is the tracker's project key, which
+ * often differs from the repo slug).
+ */
 export async function updateOpenProjectTicketsOnAnswer(
   ids: string[],
   detail: string,
   paths: SupervisorPaths = defaultPaths(),
   cli: CliRunner = defaultCliRunner,
-  action?: string
-): Promise<string[]> {
-  if (action === 'hold' || /\bkeep\b.*\bon hold\b/i.test(detail)) return []
-  const wantClose = action === 'close'
+  action?: string,
+  project?: string
+): Promise<TicketUpdateResult> {
+  const close = action === 'close'
+  if (!close && action !== 'proceed') return { updated: [], errors: [] }
+  if (!project) return { updated: [], errors: ['project not provided; ticket update skipped'] }
   const updated: string[] = []
   const errors: string[] = []
+  const statusChanges: Record<string, string> = {}
 
-  let opIndex: Record<string, any[]> = {}
+  let index: TrackerIndex
   try {
-    if (fs.existsSync(paths.openprojectIndexPath)) {
-      opIndex = JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))
-    }
-  } catch {
-    // ignore corrupt index
+    index = readTrackerIndex(paths)
+  } catch (err: unknown) {
+    return { updated, errors: [`Tracker index unreadable: ${errorMessage(err)}`] }
   }
 
-  // 1. Update Jira / Linear issues via Orca native CLI
-  const trackerKeys = ids.filter((id) => /^[A-Z][A-Z0-9]+-\d+$/i.test(id))
-  for (const key of trackerKeys) {
-    const row = opIndex[key]
-    const provider = Array.isArray(row) ? String(row[6] || '') : ''
-    const scopeSite = Array.isArray(row) ? String(row[7] || '') : ''
-    if (provider === 'jira') {
-      try {
-        await cli(['jira', 'comment', 'add', key, '--body', `Mentat decision: ${detail}`])
-        let closedOk = false
-        if (wantClose) {
-          const statusArgs = ['jira', 'status', 'set', key, '--to', 'Done']
-          if (scopeSite) statusArgs.push('--site', scopeSite)
-          const statusRes = await cli(statusArgs)
-          closedOk = statusRes?.ok !== false
-        }
-        if (Array.isArray(opIndex[key]) && closedOk) {
-          opIndex[key][2] = 'Done'
-          opIndex[key][4] = new Date().toISOString()
-        }
-        updated.push(`${key}->${closedOk ? 'Done' : 'commented'}`)
-      } catch (err: any) {
-        errors.push(`${key}: ${err?.message || err}`)
-      }
-    } else if (provider === 'linear') {
-      try {
-        await cli(['linear', 'comment', 'add', key, '--body', `Mentat decision: ${detail}`])
-        let closedOk = false
-        if (wantClose) {
-          const statusArgs = ['linear', 'status', 'set', key, '--to', 'Done']
-          if (scopeSite) statusArgs.push('--workspace', scopeSite)
-          const statusRes = await cli(statusArgs)
-          closedOk = statusRes?.ok !== false
-        }
-        if (Array.isArray(opIndex[key]) && closedOk) {
-          opIndex[key][2] = 'Done'
-          opIndex[key][4] = new Date().toISOString()
-        }
-        updated.push(`${key}->${closedOk ? 'Done' : 'commented'}`)
-      } catch (err: any) {
-        errors.push(`${key}: ${err?.message || err}`)
-      }
+  const uniqueIds = [...new Set(ids.map((id) => id.trim()))]
+  let blockedHere = new Set<string>()
+  try {
+    blockedHere = seenIds(readLedger(paths).filter((e) => e.project === project), 'block')
+  } catch (err: unknown) {
+    errors.push(`Ledger unreadable; only index scopes are used: ${errorMessage(err)}`)
+  }
+  const rowBelongs = (key: string, answeredId: string, provider: (p: string) => boolean): string | null => {
+    const row = index[key]
+    if (!Array.isArray(row)) return null
+    if (!opScopeMatchesProject(String(row[0] ?? ''), project) && !blockedHere.has(answeredId)) {
+      errors.push(`${key}: belongs to scope '${row[0]}', not project ${project}; not updated`)
+      return null
+    }
+    if (!provider(rowProvider(row))) {
+      errors.push(`${key}: tracker provider '${rowProvider(row)}' does not match the ticket kind; not updated`)
+      return null
+    }
+    return key
+  }
+
+  for (const key of uniqueIds.filter((id) => TRACKER_KEY_RE.test(id))) {
+    if (!rowBelongs(key, key, (p) => p === 'jira' || p === 'linear')) continue
+    const row = index[key]
+    try {
+      const label = await updateTrackerTicket(key, row, detail, close, cli)
+      if (!label) continue
+      updated.push(label)
+      if (close) statusChanges[key] = TRACKER_CLOSED_STATUS
+    } catch (err: unknown) {
+      errors.push(`${key}: ${errorMessage(err)}`)
     }
   }
 
-  // 2. Update OpenProject work packages if configured and indexed
-  const opNums = ids
-    .map((id) => id.match(/^OP(\d+)$/i)?.[1])
-    .filter((n): n is string => Boolean(n))
-  if (opNums.length > 0 && fs.existsSync(paths.opScriptPath)) {
-    for (const num of opNums) {
-      if (!Array.isArray(opIndex[num])) continue
-      try {
-        if (wantClose) {
-          const wpRaw = await new Promise<string>((resolve, reject) => {
-            execFile(paths.opScriptPath, ['get', `/work_packages/${num}`], { timeout: 10_000 }, (err, stdout, stderr) => {
-              if (err) reject(new Error(stderr || err.message))
-              else resolve(stdout)
-            })
-          })
-          const wp = JSON.parse(wpRaw)
-          const body = JSON.stringify({
-            lockVersion: wp.lockVersion,
-            _links: { status: { href: '/api/v3/statuses/12' } }
-          })
-          await new Promise<void>((resolve, reject) => {
-            execFile(paths.opScriptPath, ['patch', `/work_packages/${num}`, body], { timeout: 10_000 }, (err, _stdout, stderr) => {
-              if (err) reject(new Error(stderr || err.message))
-              else resolve()
-            })
-          })
-          opIndex[num][2] = 'Closed'
-          opIndex[num][4] = new Date().toISOString()
-        }
-        const commentBody = JSON.stringify({ comment: { raw: `Mentat decision: ${detail}` } })
-        await new Promise<void>((resolve, reject) => {
-          execFile(
-            paths.opScriptPath,
-            ['post', `/work_packages/${num}/activities`, commentBody],
-            { timeout: 10_000 },
-            (err, _stdout, stderr) => {
-              if (err) reject(new Error(stderr || err.message))
-              else resolve()
-            }
-          )
-        })
-        updated.push(`OP${num}->${wantClose ? 'Closed' : 'commented'}`)
-      } catch (err: any) {
-        errors.push(`OP${num}: ${err?.message || err}`)
-      }
-    }
-  }
-
-  if (updated.length > 0 && fs.existsSync(paths.openprojectIndexPath)) {
-    await withFlock(paths.ledgerLockPath, async () => {
-      try {
-        let freshIndex: Record<string, any[]> = {}
+  const opNums = uniqueIds
+    .map((id) => id.match(OPENPROJECT_ID_RE)?.[1])
+    .filter((n): n is string => Boolean(n) && Array.isArray(index[n as string]))
+    .filter((n) => rowBelongs(n, `OP${n}`, (p) => p === 'openproject') !== null)
+  if (opNums.length > 0) {
+    if (!fs.existsSync(paths.opScriptPath)) {
+      errors.push(`OpenProject script missing (${paths.opScriptPath}); not updated: ${opNums.map((n) => `OP${n}`).join(', ')}`)
+    } else {
+      let closedHref: string | null = null
+      let resolveError = ''
+      if (close) {
         try {
-          freshIndex = JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))
-        } catch {
-          freshIndex = opIndex
+          closedHref = await resolveOpenProjectStatusHref(paths, OPENPROJECT_CLOSED_STATUS)
+        } catch (err: unknown) {
+          resolveError = errorMessage(err)
         }
-        for (const key of Object.keys(opIndex)) {
-          if (Array.isArray(opIndex[key]) && Array.isArray(freshIndex[key])) {
-            freshIndex[key][2] = opIndex[key][2]
-            freshIndex[key][4] = opIndex[key][4]
-          }
-        }
-        tmpCounter += 1
-        const tmp = `${paths.openprojectIndexPath}.${process.pid}.${tmpCounter}`
-        fs.writeFileSync(tmp, JSON.stringify(freshIndex, null, 2), 'utf8')
-        fs.renameSync(tmp, paths.openprojectIndexPath)
-      } catch {
-        // ignore index write failure
       }
-    })
+      for (const num of opNums) {
+        if (resolveError) {
+          errors.push(`OP${num}: ${resolveError}`)
+          continue
+        }
+        try {
+          const result = await updateOpenProjectWorkPackage(num, detail, closedHref, paths)
+          updated.push(result.label)
+          if (result.commentError) errors.push(`OP${num}: ${result.commentError}`)
+          if (closedHref) statusChanges[num] = OPENPROJECT_CLOSED_STATUS
+        } catch (err: unknown) {
+          errors.push(`OP${num}: ${errorMessage(err)}`)
+        }
+      }
+    }
   }
-  if (errors.length > 0 && updated.length === 0) {
-    throw new Error(`Tracker update failed: ${errors.join('; ')}`)
+
+  try {
+    await persistIndexStatuses(paths, statusChanges)
+  } catch (err: unknown) {
+    errors.push(`Tracker index not updated: ${errorMessage(err)}`)
   }
-  return updated
+  return { updated, errors }
 }
 
-export async function recordBriefingAction(
-  params: {
-    cmd: 'sent' | 'answer' | 'block' | 'reported'
-    project: string
-    ids: string[]
-    detail: string
-    action?: string
-    excludedProjects?: string
-    supervisorTerminal?: string
-  },
-  paths: SupervisorPaths = defaultPaths(),
-  cli: CliRunner = defaultCliRunner
-): Promise<{ event: LedgerEvent; auditLaunched?: boolean; message?: string }> {
-  const { cmd, project, detail } = params
-  const ids = params.ids.map((s) => s.trim()).filter(Boolean)
-  if (!detail || !detail.trim()) {
-    throw new Error('Detail / evidence is required')
+export interface BriefingActionParams {
+  cmd: 'sent' | 'answer' | 'block' | 'reported'
+  project: string
+  ids: string[]
+  detail: string
+  action?: string
+  /** Full, verbatim text of the decision being answered. Stored on the ledger line, never truncated. */
+  scope?: string
+  excludedProjects?: string
+  supervisorTerminal?: string
+}
+
+export interface BriefingActionResult {
+  event: LedgerEvent
+  auditLaunched?: boolean
+  message?: string
+}
+
+const SAFE_ACTION_RE = /^[A-Za-z0-9_-]{1,40}$/
+const EVALUATOR_LAUNCH_TIMEOUT_MS = 25000
+
+/** IDs an answer may name: active blockers (as getBriefingStatuses shows them) and unanswered decision drafts. */
+function answerableIds(project: string, excludedProjects: string | undefined, paths: SupervisorPaths): Set<string> {
+  const status = getBriefingStatuses(excludedProjects, paths).find((s) => s.project === project)
+  const answerable = new Set<string>(status?.activeBlockers ?? [])
+  const { drafts, error } = readDecisionDrafts(paths, project)
+  if (error) return answerable
+  const answered = seenIds(readLedger(paths).filter((e) => e.project === project), 'answer')
+  for (const d of drafts) {
+    const id = String(d.id)
+    if (!answered.has(id)) answerable.add(id)
   }
-  if (!['sent', 'answer', 'block', 'reported'].includes(cmd)) {
-    throw new Error(`Invalid briefing command: ${cmd}`)
+  return answerable
+}
+
+function recordAnswer(
+  params: BriefingActionParams,
+  ids: string[],
+  answered: Set<string>,
+  paths: SupervisorPaths
+): BriefingActionResult {
+  const { project } = params
+  const detail = params.detail.trim()
+  const dupes = ids.filter((id) => answered.has(id))
+  if (dupes.length > 0) {
+    throw new Error(`Already answered: ${dupes.join(', ')}`)
+  }
+  const answerable = answerableIds(project, params.excludedProjects, paths)
+  const unknown = ids.filter((id) => !answerable.has(id))
+  if (unknown.length > 0) {
+    throw new Error(`Not an active blocker or open decision for ${project}: ${unknown.join(', ')}`)
+  }
+  if (params.action !== undefined && params.action !== '' && !SAFE_ACTION_RE.test(params.action)) {
+    throw new Error(`Invalid answer action: ${params.action}`)
+  }
+  const extras: LedgerExtras = { action: params.action || undefined, scope: params.scope?.trim() ? params.scope : undefined }
+  const implicitHold = (!params.action || params.action === 'custom') && /\bkeep\b.*\bon hold\b/i.test(detail)
+  if (params.action === 'hold' || implicitHold) {
+    const event = appendLedger(paths, 'reported', project, ids, `Held: ${detail}`, extras)
+    return { event, message: `Kept on hold for ${project}` }
+  }
+  const event = appendLedger(paths, 'answer', project, ids, detail, extras)
+  return { event, message: `Recorded answer for ${project}` }
+}
+
+function recordSent(
+  project: string,
+  ids: string[],
+  detail: string,
+  es: LedgerEvent[],
+  paths: SupervisorPaths
+): BriefingActionResult {
+  const sent = seenIds(es, 'sent')
+  const answered = seenIds(es, 'answer')
+  const cooldownUntil = es
+    .filter((e) => e.kind === 'sent')
+    .reduce((max, e) => Math.max(max, e.at + 3600_000), 0)
+  if (cooldownUntil > Date.now()) {
+    throw new Error('Rolling 1-hour cooldown is still active for this project')
+  }
+  if (!fs.existsSync(path.join(paths.plansDir, `${project}.md`))) {
+    throw new Error(`Plan missing for ${project}`)
+  }
+  const { drafts, error } = readDecisionDrafts(paths, project)
+  if (error) throw new Error(`Invalid decision drafts for ${project}: ${error}`)
+  const pending = new Set(drafts.map((d) => String(d.id)).filter((id) => !sent.has(id) && !answered.has(id)))
+  if (ids.length === 0 || new Set(ids).size !== ids.length || ids.some((id) => !pending.has(id))) {
+    throw new Error('Unknown, already answered, duplicate, or repeated decision ID')
+  }
+  const event = appendLedger(paths, 'sent', project, ids, detail)
+  return { event, message: `Recorded sent batch for ${project}` }
+}
+
+type LockedOutcome = BriefingActionResult & { launchEvaluator?: { key: string; receiptPath: string } }
+
+function recordUnderLedgerLock(params: BriefingActionParams, ids: string[], paths: SupervisorPaths): LockedOutcome {
+  const { cmd, project } = params
+  const detail = params.detail.trim()
+  const validProjects = readProjectList(paths, mergeExcludedProjects(params.excludedProjects))
+  if (!validProjects.includes(project)) {
+    throw new Error(`Unknown or excluded project: ${project}`)
+  }
+  const es = readLedger(paths).filter((e) => e.project === project)
+
+  if (cmd === 'sent') return recordSent(project, ids, detail, es, paths)
+
+  if (cmd === 'block') {
+    if (ids.length !== 1 || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(ids[0])) {
+      throw new Error('One safe incident ID is required for block')
+    }
+    const key = ids[0]
+    if (seenIds(es, 'block').has(key)) {
+      throw new Error(`Blocker ${key} is already logged (inspect launch receipt)`)
+    }
+    const event = appendLedger(paths, 'block', project, [key], detail)
+    const receiptPath = path.join(paths.plansDir, `audit-${project}-${key}.launch`)
+    if (fs.existsSync(receiptPath)) {
+      return { event, auditLaunched: false, message: 'Blocker logged; evaluator receipt already exists' }
+    }
+    if (!paths.evaluatorWorktreePath || !fs.existsSync(paths.evaluatorWorktreePath)) {
+      return { event, auditLaunched: false, message: 'Blocker logged; evaluator worktree missing' }
+    }
+    return { event, launchEvaluator: { key, receiptPath } }
   }
 
-  let pendingEvaluator: { event: LedgerEvent; receiptPath: string; prompt: string } | null = null
+  if (ids.length === 0 || ids.some((id) => !/^[A-Za-z0-9_.-]+$/.test(id))) {
+    throw new Error(`At least one valid ID is required for ${cmd}`)
+  }
+  if (cmd === 'answer') return recordAnswer(params, ids, seenIds(es, 'answer'), paths)
+  const event = appendLedger(paths, cmd, project, ids, detail)
+  return { event, message: `Recorded ${cmd} for ${project}` }
+}
 
-  const lockResult = await withFlock(paths.ledgerLockPath, async () => {
-    const excluded = mergeExcludedProjects(params.excludedProjects)
-    const validProjects = readProjectList(paths, excluded)
-    if (!validProjects.includes(project)) {
-      throw new Error(`Unknown or excluded project: ${project}`)
-    }
-    const events = readLedger(paths)
-    const es = events.filter((e) => e.project === project)
-    const sent = seenIds(es, 'sent')
-    const answered = seenIds(es, 'answer')
-    const blocked = seenIds(es, 'block')
+function buildEvaluatorPrompt(project: string, key: string, supervisorTerminal: string | undefined, paths: SupervisorPaths): string {
+  const auditFile = `audits/${project}-${key}.md`
+  const reportLine = supervisorTerminal
+    ? `Mail ${supervisorTerminal} via Orca with results, missing sources and any verified decision blockers.`
+    : `No supervisor terminal is configured, so do not mail anyone: put results, missing sources and any verified decision blockers in ${auditFile}.`
+  return (
+    `Independent read-only review of user blocker ${project} ${key}. ` +
+    `Read the matching incident and prior briefing in ${paths.ledgerPath} ` +
+    `plus project plan, decisions and verified evidence. Diagnose why it was not handled earlier, what was knowable, ` +
+    `and recommend concrete prevention to next briefing. Write only ${auditFile} under ${paths.plansDir}. ` +
+    `Read ${path.join(paths.plansDir, 'README.md')} first and follow it. Planning/audit only. No repo edits, publication, live operations, ` +
+    `workflow triggers, direct questions to the user, other agents, or changes outside assigned reports. No spending, credentials, ` +
+    `permissions or destructive actions. Read latest coverage and scoped backlog, ` +
+    `verify current evidence. ${reportLine} Do not stop after acknowledgment.`
+  )
+}
 
-    if (cmd === 'sent') {
-      const cooldownUntil = es
-        .filter((e) => e.kind === 'sent')
-        .reduce((max, e) => Math.max(max, e.at + 3600_000), 0)
-      if (cooldownUntil > Date.now()) {
-        throw new Error('Rolling 1-hour cooldown is still active for this project')
-      }
-      if (!fs.existsSync(path.join(paths.plansDir, `${project}.md`))) {
-        throw new Error(`Plan missing for ${project}`)
-      }
-      const { drafts, error } = readDecisionDrafts(paths, project)
-      if (error) throw new Error(`Invalid decision drafts for ${project}: ${error}`)
-      const pending = new Set(drafts.map((d) => String(d.id)).filter((id) => !sent.has(id) && !answered.has(id)))
-      if (ids.length === 0 || new Set(ids).size !== ids.length || ids.some((id) => !pending.has(id))) {
-        throw new Error('Unknown, already answered, duplicate, or repeated decision ID')
-      }
-      const event = appendLedger(paths, 'sent', project, ids, detail.trim())
-      return { event, message: `Recorded sent batch for ${project}` }
-    }
-
-    if (cmd === 'block') {
-      if (ids.length !== 1 || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(ids[0])) {
-        throw new Error('One safe incident ID is required for block')
-      }
-      const key = ids[0]
-      if (blocked.has(key)) {
-        throw new Error(`Blocker ${key} is already logged (inspect launch receipt)`)
-      }
-      const event = appendLedger(paths, 'block', project, [key], detail.trim())
-      const receiptPath = path.join(paths.plansDir, `audit-${project}-${key}.launch`)
-      if (fs.existsSync(receiptPath)) {
-        return { event, auditLaunched: false, message: `Blocker logged; evaluator receipt already exists` }
-      }
-      if (!paths.evaluatorWorktreePath || !fs.existsSync(paths.evaluatorWorktreePath)) {
-        return { event, auditLaunched: false, message: `Blocker logged; evaluator worktree missing` }
-      }
-
-      const supHandle = params.supervisorTerminal || 'the supervisor terminal'
-      const prompt =
-        `Independent read-only review of user blocker ${project} ${key}. ` +
-        `Read the matching incident and prior briefing in ${paths.ledgerPath} ` +
-        `plus project plan, decisions and verified evidence. Diagnose why it was not handled earlier, what was knowable, ` +
-        `and recommend concrete prevention to next briefing. Write only audits/${project}-${key}.md under ${paths.plansDir}. ` +
-        `Read ${path.join(paths.plansDir, 'README.md')} first and follow it. Planning/audit only. No repo edits, publication, live operations, ` +
-        `workflow triggers, direct questions to the user, other agents, or changes outside assigned reports. No spending, credentials, ` +
-        `permissions or destructive actions. Read latest coverage and scoped backlog, ` +
-        `verify current evidence. Mail ${supHandle} via Orca with results, missing sources and any verified decision blockers. Do not stop after acknowledgment.`
-
-      pendingEvaluator = { event, receiptPath, prompt }
-      return { event, auditLaunched: false, message: 'Blocker logged' }
-    }
-
-    if (ids.length === 0 || ids.some((id) => !/^[A-Za-z0-9_.-]+$/.test(id))) {
-      throw new Error(`At least one valid ID is required for ${cmd}`)
-    }
-    if (cmd === 'answer') {
-      const dupes = ids.filter((id) => answered.has(id))
-      if (dupes.length > 0) {
-        throw new Error(`Already answered: ${dupes.join(', ')}`)
-      }
-      if (params.action === 'hold' || /\bkeep\b.*\bon hold\b/i.test(detail)) {
-        const event = appendLedger(paths, 'reported', project, ids, `Held: ${detail.trim()}`)
-        return { event, message: `Kept on hold for ${project}` }
-      }
-    }
-    const event = appendLedger(paths, cmd, project, ids, detail.trim())
-    return { event, message: `Recorded ${cmd} for ${project}` }
-  })
-
-  if (!pendingEvaluator) return lockResult
-  const { event, receiptPath, prompt } = pendingEvaluator
+function writeReceipt(receiptPath: string, value: unknown): string {
   try {
+    writeJsonAtomic(receiptPath, value, 2)
+    return ''
+  } catch (err: unknown) {
+    return ` (receipt not saved: ${errorMessage(err)})`
+  }
+}
+
+/** Runs outside the ledger lock: the block is already recorded whatever happens here. */
+async function launchBlockEvaluator(
+  recorded: LockedOutcome,
+  params: BriefingActionParams,
+  paths: SupervisorPaths,
+  cli: CliRunner
+): Promise<BriefingActionResult> {
+  const { key, receiptPath } = recorded.launchEvaluator!
+  const prompt = buildEvaluatorPrompt(params.project, key, params.supervisorTerminal, paths)
+  try {
+    const args = await launchArgs(cli, readSelection(paths))
     const res = await cli(
       [
         'agent',
@@ -770,28 +959,42 @@ export async function recordBriefingAction(
         `path:${paths.evaluatorWorktreePath}`,
         '--surface',
         'terminal',
-        ...(await launchArgs(cli, readSelection(paths))),
+        ...args,
         '--prompt',
         prompt
       ],
-      { timeoutMs: 25000 }
+      { timeoutMs: EVALUATOR_LAUNCH_TIMEOUT_MS }
     )
-    fs.mkdirSync(paths.plansDir, { recursive: true })
-    fs.writeFileSync(receiptPath, JSON.stringify({ ok: true, result: res }, null, 2), 'utf8')
-    return { event, auditLaunched: true, message: 'Blocker logged & independent evaluator launched' }
-  } catch (err: any) {
-    fs.mkdirSync(paths.plansDir, { recursive: true })
-    fs.writeFileSync(
-      receiptPath,
-      JSON.stringify({ ok: false, error: err?.message || String(err), at: new Date().toISOString() }, null, 2),
-      'utf8'
-    )
+    const receiptNote = writeReceipt(receiptPath, { ok: true, result: res })
+    return { event: recorded.event, auditLaunched: true, message: `Blocker logged & independent evaluator launched${receiptNote}` }
+  } catch (err: unknown) {
+    const receiptNote = writeReceipt(receiptPath, { ok: false, error: errorMessage(err), at: new Date().toISOString() })
     return {
-      event,
+      event: recorded.event,
       auditLaunched: false,
-      message: `Blocker logged; evaluator launch failed (receipt saved): ${err?.message || err}`
+      message: `Blocker logged; evaluator launch failed: ${errorMessage(err)}${receiptNote}`
     }
   }
+}
+
+export async function recordBriefingAction(
+  params: BriefingActionParams,
+  paths: SupervisorPaths = defaultPaths(),
+  cli: CliRunner = defaultCliRunner
+): Promise<BriefingActionResult> {
+  const ids = params.ids.map((s) => s.trim()).filter(Boolean)
+  if (!params.detail || !params.detail.trim()) {
+    throw new Error('Detail / evidence is required')
+  }
+  if (!['sent', 'answer', 'block', 'reported'].includes(params.cmd)) {
+    throw new Error(`Invalid briefing command: ${params.cmd}`)
+  }
+  const recorded = await withFlock(paths.ledgerLockPath, () => recordUnderLedgerLock(params, ids, paths))
+  if (!recorded.launchEvaluator) {
+    const { launchEvaluator: _unused, ...result } = recorded
+    return result
+  }
+  return await launchBlockEvaluator(recorded, params, paths, cli)
 }
 
 export function getPlanCoverage(
@@ -884,136 +1087,187 @@ export function getPlanCoverage(
   }
 }
 
+type TrackerSource = 'jira' | 'linear' | 'openproject'
+
+/** Rows from one source, or `unavailable` when the source is not configured/connected. */
+type SourceFetch = { rows: TrackerIndex } | { unavailable: true; reason: string }
+
+async function fetchJiraRows(cli: CliRunner): Promise<SourceFetch> {
+  let conn: any
+  try {
+    conn = await cli(['jira', 'connection'])
+  } catch (err: unknown) {
+    return { unavailable: true, reason: errorMessage(err) }
+  }
+  if (!conn?.connected) return { unavailable: true, reason: 'not connected' }
+  const rows: TrackerIndex = {}
+  const list = await cli(['jira', 'list', '--filter', 'assigned', '--limit', '100'])
+  const issues = list?.issues || list?.items || (Array.isArray(list) ? list : [])
+  for (const it of issues) {
+    const key = String(it.key || '')
+    if (!key || !it.summary) continue
+    const scope = String(it.project?.key || it.project?.name || key.split('-')[0] || 'jira').toLowerCase()
+    const status = String(it.status?.name || it.status || 'Open')
+    const assignee = it.assignee?.displayName || it.assignee?.name || null
+    rows[key] = [scope, it.summary, status, assignee, it.updated || it.updatedAt || null, it.url || null, 'jira']
+  }
+  return { rows }
+}
+
+async function fetchLinearRows(cli: CliRunner): Promise<SourceFetch> {
+  let teamRes: unknown
+  try {
+    teamRes = await cli(['linear', 'team', 'list'])
+  } catch (err: unknown) {
+    return { unavailable: true, reason: errorMessage(err) }
+  }
+  if (!teamRes) return { unavailable: true, reason: 'not connected' }
+  const rows: TrackerIndex = {}
+  const list = await cli(['linear', 'list', '--filter', 'assigned', '--limit', '100'])
+  const issues = list?.issues || list?.items || (Array.isArray(list) ? list : [])
+  for (const it of issues) {
+    const key = String(it.identifier || it.key || '')
+    if (!key || !it.title) continue
+    const scope = String(it.project?.name || it.team?.key || key.split('-')[0] || 'linear').toLowerCase()
+    const status = String(it.state?.name || it.state || 'Open')
+    const assignee = it.assignee?.name || it.assignee?.displayName || null
+    rows[key] = [scope, it.title, status, assignee, it.updatedAt || null, it.url || null, 'linear']
+  }
+  return { rows }
+}
+
+async function fetchOpenProjectRows(paths: SupervisorPaths): Promise<SourceFetch> {
+  if (!fs.existsSync(paths.opScriptPath)) return { unavailable: true, reason: 'op script missing' }
+  const rows: TrackerIndex = {}
+  const projects: Record<string, string> = {}
+  for (let page = 1; page <= 100; page++) {
+    const data = JSON.parse(await runOpScript(paths, ['get', '/projects', 'pageSize=100', `offset=${page}`], OP_LIST_TIMEOUT_MS))
+    for (const item of data._embedded?.elements || []) {
+      const name = String(item.identifier || '')
+      if (item.active !== false && !/^void-/i.test(`${name} ${item.name}`)) {
+        projects[item._links.self.href] = name
+      }
+    }
+    if (page * data.pageSize >= data.total) break
+  }
+  const opBlockedIds: string[] = []
+  for (const project of Object.values(projects)) {
+    let finished = false
+    for (let page = 1; page <= 100; page++) {
+      const data = JSON.parse(
+        await runOpScript(paths, ['get', `/projects/${project}/work_packages`, 'pageSize=100', `offset=${page}`], OP_LIST_TIMEOUT_MS)
+      )
+      for (const t of data._embedded?.elements || []) {
+        if (!t.subject) continue
+        const a = t._links || {}
+        const source = projects[a.project?.href]
+        const statusTitle = String(a.status?.title || '')
+        if (source) {
+          rows[String(t.id)] = [source, t.subject, statusTitle, a.assignee?.title ?? null, t.updatedAt, null, 'openproject', null]
+          if (/hold|block/i.test(statusTitle)) {
+            opBlockedIds.push(String(t.id))
+          }
+        }
+      }
+      if (page * data.pageSize >= data.total) {
+        finished = true
+        break
+      }
+    }
+    if (!finished) {
+      throw new Error(`Pagination exceeded 100 pages for project ${project}`)
+    }
+  }
+
+  // Fetch latest triage comment for held/blocked OpenProject items (bounded concurrency & time budget)
+  const triageDeadline = Date.now() + 15_000
+  for (let i = 0; i < opBlockedIds.length && Date.now() < triageDeadline; i += 20) {
+    const chunk = opBlockedIds.slice(i, i + 20)
+    await Promise.all(
+      chunk.map(async (id) => {
+        try {
+          const { stdout } = await execFileAsync(
+            paths.opScriptPath,
+            ['get', `/work_packages/${id}/activities`],
+            { timeout: 8000, maxBuffer: 4 * 1024 * 1024 }
+          )
+          const act = JSON.parse(stdout)
+          const comments = (act._embedded?.elements || [])
+            .map((e: any) => String(e?.comment?.raw || '').trim())
+            .filter((c: string) => c.length > 0 && !c.startsWith('Mentat decision:'))
+          if (comments.length > 0) {
+            rows[id][7] = comments[comments.length - 1].slice(0, 900)
+          }
+        } catch {
+          // non-fatal if activities unavailable
+        }
+      })
+    )
+  }
+  return { rows }
+}
+
+const LEGACY_ROW_PROVIDER: TrackerSource = 'openproject'
+
+// Rows written before the provider column existed came only from OpenProject
+function rowProvider(row: unknown): string {
+  return Array.isArray(row) ? String(row[6] || LEGACY_ROW_PROVIDER) : ''
+}
+
+function previousRowsFor(previous: TrackerIndex, source: TrackerSource): TrackerIndex {
+  return Object.fromEntries(Object.entries(previous).filter(([, row]) => rowProvider(row) === source))
+}
+
+/**
+ * Rebuild the tracker index. Each source succeeds or fails on its own: a failed source keeps its
+ * previous rows and is reported in `errors`; successful sources replace theirs (an empty result
+ * clears them). The index is always rewritten, atomically, under openproject.lock.
+ */
 export async function refreshOpenProjectIndex(
   paths: SupervisorPaths = defaultPaths(),
   cli: CliRunner = defaultCliRunner
-): Promise<{ count: number }> {
-  const rows: Record<string, unknown[]> = {}
-
-  // 1. Native Orca Jira connector (if connected)
-  try {
-    const conn = await cli(['jira', 'connection'])
-    if (conn?.connected) {
-      const list = await cli(['jira', 'list', '--filter', 'assigned', '--limit', '100'])
-      const issues = list?.issues || list?.items || (Array.isArray(list) ? list : [])
-      for (const it of issues) {
-        const key = String(it.key || '')
-        if (!key || !it.summary) continue
-        const scope = String(it.project?.key || it.project?.name || key.split('-')[0] || 'jira').toLowerCase()
-        const status = String(it.status?.name || it.status || 'Open')
-        const assignee = it.assignee?.displayName || it.assignee?.name || null
-        rows[key] = [scope, it.summary, status, assignee, it.updated || it.updatedAt || null, it.url || null, 'jira']
+): Promise<{ count: number; errors: string[] }> {
+  const fetchers: Array<[TrackerSource, string, () => Promise<SourceFetch>]> = [
+    ['jira', 'Jira', () => fetchJiraRows(cli)],
+    ['linear', 'Linear', () => fetchLinearRows(cli)],
+    ['openproject', 'OpenProject', () => fetchOpenProjectRows(paths)]
+  ]
+  const outcomes = await Promise.all(
+    fetchers.map(async ([source, label, fetch]) => {
+      try {
+        return { source, label, result: await fetch() }
+      } catch (err: unknown) {
+        return { source, label, failure: errorMessage(err) }
       }
+    })
+  )
+  return await withFlock(indexLockPath(paths), () => {
+    const errors: string[] = []
+    let previous: TrackerIndex = {}
+    try {
+      previous = readTrackerIndex(paths)
+    } catch (err: unknown) {
+      errors.push(`Previous index unreadable, not kept: ${errorMessage(err)}`)
     }
-  } catch {
-    // Jira not configured or unavailable
-  }
-
-  // 2. Native Orca Linear connector (if connected)
-  try {
-    const teamRes = await cli(['linear', 'team', 'list'])
-    if (teamRes) {
-      const list = await cli(['linear', 'list', '--filter', 'assigned', '--limit', '100'])
-      const issues = list?.issues || list?.items || (Array.isArray(list) ? list : [])
-      for (const it of issues) {
-        const key = String(it.identifier || it.key || '')
-        if (!key || !it.title) continue
-        const scope = String(it.project?.name || it.team?.key || key.split('-')[0] || 'linear').toLowerCase()
-        const status = String(it.state?.name || it.state || 'Open')
-        const assignee = it.assignee?.name || it.assignee?.displayName || null
-        rows[key] = [scope, it.title, status, assignee, it.updatedAt || null, it.url || null, 'linear']
-      }
-    }
-  } catch {
-    // Linear not configured or unavailable
-  }
-
-  // 3. OpenProject (optional, if local script is installed)
-  if (fs.existsSync(paths.opScriptPath)) {
-    const projects: Record<string, string> = {}
-    for (let page = 1; page <= 100; page++) {
-      const { stdout } = await execFileAsync(paths.opScriptPath, ['get', '/projects', 'pageSize=100', `offset=${page}`], {
-        timeout: 35000,
-        maxBuffer: 32 * 1024 * 1024
-      })
-      const data = JSON.parse(stdout)
-      for (const item of data._embedded?.elements || []) {
-        const name = String(item.identifier || '')
-        if (item.active !== false && !/^void-/i.test(`${name} ${item.name}`)) {
-          projects[item._links.self.href] = name
+    let rows: TrackerIndex = {}
+    for (const outcome of outcomes) {
+      const kept = previousRowsFor(previous, outcome.source)
+      if ('failure' in outcome) {
+        errors.push(`${outcome.label}: ${outcome.failure} (kept ${Object.keys(kept).length} previous rows)`)
+        rows = { ...rows, ...kept }
+      } else if ('unavailable' in outcome.result) {
+        // Not configured is normal; only report it when this source had rows before.
+        if (Object.keys(kept).length > 0) {
+          errors.push(`${outcome.label} unavailable: ${outcome.result.reason} (kept ${Object.keys(kept).length} previous rows)`)
         }
-      }
-      if (page * data.pageSize >= data.total) break
-    }
-    const opBlockedIds: string[] = []
-    for (const project of Object.values(projects)) {
-      let finished = false
-      for (let page = 1; page <= 100; page++) {
-        const { stdout } = await execFileAsync(
-          paths.opScriptPath,
-          ['get', `/projects/${project}/work_packages`, 'pageSize=100', `offset=${page}`],
-          { timeout: 35000, maxBuffer: 32 * 1024 * 1024 }
-        )
-        const data = JSON.parse(stdout)
-        for (const t of data._embedded?.elements || []) {
-          if (!t.subject) continue
-          const a = t._links || {}
-          const source = projects[a.project?.href]
-          const statusTitle = String(a.status?.title || '')
-          if (source) {
-            rows[String(t.id)] = [source, t.subject, statusTitle, a.assignee?.title ?? null, t.updatedAt, null, 'openproject', null]
-            if (/hold|block/i.test(statusTitle)) {
-              opBlockedIds.push(String(t.id))
-            }
-          }
-        }
-        if (page * data.pageSize >= data.total) {
-          finished = true
-          break
-        }
-      }
-      if (!finished) {
-        throw new Error(`Pagination exceeded 100 pages for project ${project}`)
+        rows = { ...rows, ...kept }
+      } else {
+        rows = { ...rows, ...outcome.result.rows }
       }
     }
-
-    // Fetch latest triage comment for held/blocked OpenProject items (bounded concurrency & time budget)
-    const triageDeadline = Date.now() + 15_000
-    for (let i = 0; i < opBlockedIds.length && Date.now() < triageDeadline; i += 20) {
-      const chunk = opBlockedIds.slice(i, i + 20)
-      await Promise.all(
-        chunk.map(async (id) => {
-          try {
-            const { stdout } = await execFileAsync(
-              paths.opScriptPath,
-              ['get', `/work_packages/${id}/activities`],
-              { timeout: 8000, maxBuffer: 4 * 1024 * 1024 }
-            )
-            const act = JSON.parse(stdout)
-            const comments = (act._embedded?.elements || [])
-              .map((e: any) => String(e?.comment?.raw || '').trim())
-              .filter((c: string) => c.length > 0 && !c.startsWith('Mentat decision:'))
-            if (comments.length > 0) {
-              rows[id][7] = comments[comments.length - 1].slice(0, 900)
-            }
-          } catch {
-            // non-fatal if activities unavailable
-          }
-        })
-      )
-    }
-  }
-
-  if (Object.keys(rows).length === 0) {
-    return { count: 0 }
-  }
-
-  fs.mkdirSync(paths.briefingsDir, { recursive: true })
-  tmpCounter += 1
-  const tmp = `${paths.openprojectIndexPath}.${process.pid}.${tmpCounter}`
-  fs.writeFileSync(tmp, JSON.stringify(rows, null, 1), 'utf8')
-  fs.renameSync(tmp, paths.openprojectIndexPath)
-  return { count: Object.keys(rows).length }
+    writeJsonAtomic(paths.openprojectIndexPath, rows, 1)
+    return { count: Object.keys(rows).length, errors }
+  })
 }
 
 export function getLatestReviewLog(paths: SupervisorPaths = defaultPaths()): string {
@@ -1042,30 +1296,34 @@ export function readClockState(
   },
   paths: SupervisorPaths = defaultPaths()
 ): ClockStatus {
+  const builtinText = DEFAULT_SUPERVISOR_PROMPT.trim()
   const builtinVersion = {
-    name: '__builtin__',
-    label: 'supervisor-prompt-default (built-in)',
-    text: DEFAULT_SUPERVISOR_PROMPT.trim().slice(0, 16384)
+    name: BUILTIN_PROMPT_NAME,
+    label: BUILTIN_PROMPT_LABEL,
+    text: promptPreview(builtinText)
   }
   let activePromptVersion = builtinVersion.label
-  let activePromptText = builtinVersion.text
+  let activePromptText = builtinText
   const promptVersions: Array<{ name: string; label: string; text: string }> = []
-  let completed = 0
-  let requested = 0
-  let reviewed = 0
-  let compacted = 0
-  try {
-    completed = readCount(paths.completedPath)
-    requested = readCount(paths.requestedPath)
-    reviewed = readCount(paths.reviewedPath)
-    compacted = readCount(paths.compactedPath)
-  } catch {
-    // surfaced separately if needed
+  const stateErrors: string[] = []
+  const countOrReport = (filePath: string): number => {
+    try {
+      return readCount(filePath)
+    } catch (err: unknown) {
+      stateErrors.push(errorMessage(err))
+      return 0
+    }
   }
+  const completed = countOrReport(paths.completedPath)
+  const requested = countOrReport(paths.requestedPath)
+  const reviewed = countOrReport(paths.reviewedPath)
+  const compacted = countOrReport(paths.compactedPath)
+  const paused = readPausedState(paths)
+  if (paused.error) stateErrors.push(paused.error)
   try {
     if (fs.existsSync(paths.promptFile)) {
       activePromptVersion = path.basename(fs.realpathSync(paths.promptFile)).replace(/\.txt$/i, '')
-      activePromptText = fs.readFileSync(paths.promptFile, 'utf8').trim().slice(0, 16384)
+      activePromptText = fs.readFileSync(paths.promptFile, 'utf8').trim()
     }
   } catch {
     // ignore
@@ -1081,7 +1339,7 @@ export function readClockState(
         let text = ''
         try {
           if (fs.statSync(fullPath).isFile()) {
-            text = fs.readFileSync(fullPath, 'utf8').trim().slice(0, 16384)
+            text = promptPreview(fs.readFileSync(fullPath, 'utf8').trim())
           } else {
             continue
           }
@@ -1141,13 +1399,60 @@ export function readClockState(
     lastTickAt: effectiveLastTickAt,
     lastTickMessage: effectiveLastTickMsg,
     automationEnabled: runtime.automationEnabled,
-    automationLastRunAt: runtime.automationLastRunAt
+    automationLastRunAt: runtime.automationLastRunAt,
+    ...(stateErrors.length > 0 ? { stateError: stateErrors.join('; ') } : {})
   }
+}
+
+const BUILTIN_PROMPT_NAME = '__builtin__'
+const BUILTIN_PROMPT_LABEL = 'supervisor-prompt-default (built-in)'
+export const PROMPT_PREVIEW_CHARS = 300
+const MAX_PROMPT_VERSION_ATTEMPTS = 1000
+
+function promptPreview(text: string): string {
+  return text.length <= PROMPT_PREVIEW_CHARS ? text : `${text.slice(0, PROMPT_PREVIEW_CHARS - 1)}…`
+}
+
+function isBuiltinPromptName(raw: string): boolean {
+  return raw === BUILTIN_PROMPT_NAME || raw === BUILTIN_PROMPT_LABEL
+}
+
+/** Validate a stored prompt version name and return its file name; rejects traversal and current.txt. */
+function promptVersionFileName(versionName: string): string {
+  const raw = String(versionName || '').trim()
+  if (!raw || raw.includes('..') || !/^[A-Za-z0-9_.-]+$/.test(raw)) {
+    throw new Error(`Invalid prompt version name: ${versionName}`)
+  }
+  const fileName = /\.txt$/i.test(raw) ? raw : `${raw}.txt`
+  if (fileName.toLowerCase() === 'current.txt') {
+    throw new Error('Cannot point current.txt to itself')
+  }
+  return fileName
+}
+
+function promptVersionPath(fileName: string, paths: SupervisorPaths): string {
+  const targetPath = path.join(paths.promptDir, fileName)
+  if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+    throw new Error(`Prompt version not found: ${fileName}`)
+  }
+  const realDir = fs.realpathSync(paths.promptDir)
+  if (path.dirname(fs.realpathSync(targetPath)) !== realDir) {
+    throw new Error(`Prompt version resolves outside the prompt directory: ${fileName}`)
+  }
+  return targetPath
+}
+
+/** Full text of a stored prompt version (or the built-in default). */
+export function readPromptVersionText(versionName: string, paths: SupervisorPaths = defaultPaths()): string {
+  const raw = String(versionName || '').trim()
+  if (isBuiltinPromptName(raw)) return DEFAULT_SUPERVISOR_PROMPT.trim()
+  const fileName = promptVersionFileName(raw)
+  return fs.readFileSync(promptVersionPath(fileName, paths), 'utf8').trim()
 }
 
 export function switchPromptVersion(versionName: string, paths: SupervisorPaths = defaultPaths()): string {
   const raw = String(versionName || '').trim()
-  if (raw === '__builtin__' || raw === 'supervisor-prompt-default (built-in)') {
+  if (isBuiltinPromptName(raw)) {
     try {
       const stat = fs.lstatSync(paths.promptFile)
       if (stat.isSymbolicLink()) {
@@ -1156,19 +1461,10 @@ export function switchPromptVersion(versionName: string, paths: SupervisorPaths 
     } catch (err: any) {
       if (err?.code !== 'ENOENT') throw err
     }
-    return 'supervisor-prompt-default (built-in)'
+    return BUILTIN_PROMPT_LABEL
   }
-  if (!raw || raw.includes('..') || !/^[A-Za-z0-9_.-]+$/.test(raw)) {
-    throw new Error(`Invalid prompt version name: ${versionName}`)
-  }
-  const fileName = /\.txt$/i.test(raw) ? raw : `${raw}.txt`
-  if (fileName.toLowerCase() === 'current.txt') {
-    throw new Error('Cannot point current.txt to itself')
-  }
-  const targetPath = path.join(paths.promptDir, fileName)
-  if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
-    throw new Error(`Prompt version not found: ${fileName}`)
-  }
+  const fileName = promptVersionFileName(raw)
+  promptVersionPath(fileName, paths)
   fs.mkdirSync(paths.promptDir, { recursive: true })
   tmpCounter += 1
   const tmpLink = path.join(paths.promptDir, `.current.txt.tmp.${process.pid}.${tmpCounter}`)
@@ -1176,74 +1472,132 @@ export function switchPromptVersion(versionName: string, paths: SupervisorPaths 
     fs.symlinkSync(fileName, tmpLink)
     fs.renameSync(tmpLink, paths.promptFile)
   } catch (err) {
-    try {
-      if (fs.existsSync(tmpLink)) fs.unlinkSync(tmpLink)
-    } catch {
-      // ignore cleanup error
-    }
+    fs.rmSync(tmpLink, { force: true })
     throw err
   }
   return fileName.replace(/\.txt$/i, '')
 }
 
+/** Placeholders the clock substitutes; a prompt without them stalls the clock. */
+export function missingPromptPlaceholders(text: string): string[] {
+  // Same escaping rule as formatPromptTemplate: {{ and }} are literal braces, not placeholders.
+  const masked = text.replaceAll('{{', '\x00').replaceAll('}}', '\x00')
+  return ['{cycle}', '{completed_path}'].filter((p) => !masked.includes(p))
+}
+
+function highestPromptVersion(promptDir: string): number {
+  let maxN = 0
+  for (const file of fs.readdirSync(promptDir)) {
+    const match = file.match(/^(?:supervisor-prompt-)?v(\d+)\.txt$/i)
+    const n = match ? Number(match[1]) : 0
+    if (Number.isFinite(n) && n > maxN) maxN = n
+  }
+  return maxN
+}
+
+/**
+ * Store a new supervisor-prompt-v<N>.txt and make it current. The file is written to a temp
+ * name and hard-linked into place, which fails if another creator took N first; then N+1 is tried.
+ */
 export function createCustomPromptVersion(text: string, paths: SupervisorPaths = defaultPaths()): string {
   const raw = String(text || '')
   if (raw.trim().length === 0) {
     throw new Error('Prompt text cannot be empty')
   }
-  if (!raw.includes('{cycle}') || !raw.includes('{completed_path}')) {
-    throw new Error('Prompt text must include {cycle} and {completed_path} placeholders')
+  const missing = missingPromptPlaceholders(raw)
+  if (missing.length > 0) {
+    throw new Error(`Prompt must contain ${missing.join(' and ')} so the clock can fill in the cycle and completion file`)
   }
   fs.mkdirSync(paths.promptDir, { recursive: true })
-  let maxN = 0
-  for (const file of fs.readdirSync(paths.promptDir)) {
-    const match = file.match(/^(?:supervisor-prompt-)?v(\d+)\.txt$/i)
-    if (match) {
-      const n = Number(match[1])
-      if (Number.isFinite(n) && n > maxN) {
-        maxN = n
-      }
-    }
-  }
-  const nextN = maxN + 1
-  const fileName = `supervisor-prompt-v${nextN}.txt`
-  const targetPath = path.join(paths.promptDir, fileName)
   tmpCounter += 1
-  const tmpFile = path.join(paths.promptDir, `.${fileName}.tmp.${process.pid}.${tmpCounter}`)
+  const tmpFile = path.join(paths.promptDir, `.custom-prompt.tmp.${process.pid}.${tmpCounter}`)
   fs.writeFileSync(tmpFile, `${raw.trimEnd()}\n`, 'utf8')
-  fs.renameSync(tmpFile, targetPath)
-  return switchPromptVersion(fileName, paths)
+  try {
+    let n = highestPromptVersion(paths.promptDir) + 1
+    for (let attempt = 0; attempt < MAX_PROMPT_VERSION_ATTEMPTS; attempt++, n++) {
+      const fileName = `supervisor-prompt-v${n}.txt`
+      try {
+        fs.linkSync(tmpFile, path.join(paths.promptDir, fileName))
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') continue
+        throw err
+      }
+      return switchPromptVersion(fileName, paths)
+    }
+    throw new Error('Could not allocate a new prompt version number')
+  } finally {
+    fs.rmSync(tmpFile, { force: true })
+  }
 }
 
+/** Polled from a timer: never throws; unreadable counters mean "not due". */
 export function isSelfReviewDue(paths: SupervisorPaths = defaultPaths()): boolean {
-  const completed = readCount(paths.completedPath)
-  return completed > 0 && completed % 6 === 0 && readCount(paths.reviewedPath) < completed
+  try {
+    const completed = readCount(paths.completedPath)
+    return completed > 0 && completed % 6 === 0 && readCount(paths.reviewedPath) < completed
+  } catch {
+    return false
+  }
 }
 
+/** Polled from a timer: never throws; unreadable counters mean "not due". */
 export function isCompactionDue(
   paths: SupervisorPaths = defaultPaths(),
   lastReviewSentAtMs = 0,
   nowMs = Date.now()
 ): boolean {
-  const completed = readCount(paths.completedPath)
-  return (
-    completed > 0 &&
-    completed % 6 === 0 &&
-    readCount(paths.reviewedPath) >= completed &&
-    readCount(paths.compactedPath) < completed &&
-    nowMs - lastReviewSentAtMs >= REVIEW_GRACE_SECONDS * 1000
-  )
+  try {
+    const completed = readCount(paths.completedPath)
+    return (
+      completed > 0 &&
+      completed % 6 === 0 &&
+      readCount(paths.reviewedPath) >= completed &&
+      readCount(paths.compactedPath) < completed &&
+      nowMs - lastReviewSentAtMs >= REVIEW_GRACE_SECONDS * 1000
+    )
+  } catch {
+    return false
+  }
+}
+
+/** `terminal list` pages at 200 rows by default; ask for everything so the supervisor is never missed. */
+export const TERMINAL_LIST_LIMIT = 2000
+const WORKTREE_LIST_LIMIT = '2000'
+
+interface TerminalListResult {
+  terminals: any[]
+  truncated: boolean
+  totalCount: number | null
+}
+
+export async function listAllTerminals(cli: CliRunner): Promise<TerminalListResult> {
+  const res = await cli(['terminal', 'list', '--environment', 'local', '--limit', String(TERMINAL_LIST_LIMIT)])
+  return {
+    terminals: Array.isArray(res?.terminals) ? res.terminals : [],
+    truncated: res?.truncated === true,
+    totalCount: typeof res?.totalCount === 'number' ? res.totalCount : null
+  }
+}
+
+function paneKeyOf(terminal: { tabId?: unknown; leafId?: unknown } | undefined): string | undefined {
+  if (!terminal || terminal.tabId === undefined || terminal.leafId === undefined) return undefined
+  return `${terminal.tabId}:${terminal.leafId}`
 }
 
 export async function runSupervisorPrecheck(
   settings: PluginSettings,
   paths: SupervisorPaths = defaultPaths(),
-  cli: CliRunner = defaultCliRunner
+  cli: CliRunner = defaultCliRunner,
+  terminals?: any[]
 ): Promise<{ ok: boolean; active: string[]; reason?: string }> {
   if (fs.existsSync(path.join(paths.plansDir, 'projects')) && !fs.existsSync(paths.backlogReportPath)) {
     return { ok: false, active: [], reason: `Backlog report missing (${paths.backlogReportPath})` }
   }
-  const [agentRes, termRes, runsRes] = await Promise.all([
+  const terminalRows = settings.supervisorTerminal && !terminals ? (await listAllTerminals(cli)).terminals : terminals ?? []
+  const supervisorPane = settings.supervisorTerminal
+    ? paneKeyOf(terminalRows.find((t) => t.handle === settings.supervisorTerminal))
+    : undefined
+  const [agentRes, runsRes] = await Promise.all([
     cli(['agent', 'list', '--environment', 'local']),
     settings.supervisorTerminal
       ? cli(['terminal', 'list', '--environment', 'local', '--limit', '2000']).catch(() => ({ terminals: [] }))
@@ -1252,21 +1606,16 @@ export async function runSupervisorPrecheck(
       ? cli(['automations', 'runs', '--id', settings.automationId, '--environment', 'local']).catch(() => ({ runs: [] }))
       : Promise.resolve({ runs: [] })
   ])
-  const agents: any[] = agentRes?.agents || []
-  const supTermRow = settings.supervisorTerminal
-    ? (termRes?.terminals || []).find((t: any) => t.handle === settings.supervisorTerminal)
-    : undefined
-  const supPaneKey = supTermRow ? `${supTermRow.tabId}:${supTermRow.leafId}` : undefined
-  const runs: any[] = runsRes?.runs || []
+  const agents: any[] = Array.isArray(agentRes?.agents) ? agentRes.agents : []
+  const runs: any[] = Array.isArray(runsRes?.runs) ? runsRes.runs : []
   const runPanes = new Set(runs.map((r) => r.terminalPaneKey).filter(Boolean))
   const active = agents
     .filter(
       (a) =>
         (a.state === 'working' || a.state === 'running') &&
         (runPanes.has(a.paneKey) ||
-          (supPaneKey && a.paneKey === supPaneKey) ||
-          (settings.supervisorTerminal && a.terminalHandle === settings.supervisorTerminal) ||
-          /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i.test(String(a.title || '')))
+          (supervisorPane !== undefined && a.paneKey === supervisorPane) ||
+          SUPERVISOR_TITLE_RE.test(String(a.title || '')))
     )
     .map((a) => String(a.title || a.paneKey || 'supervisor'))
   if (active.length > 0) {
@@ -1294,6 +1643,17 @@ export function formatPromptTemplate(
     .replaceAll('{decisions_dir}', decisionsPath)
     .replaceAll('\x00LBRACE\x00', '{')
     .replaceAll('\x00RBRACE\x00', '}')
+}
+
+export interface SupervisorTickResult {
+  action: string
+  message: string
+  reviewSentAtMs?: number
+  launchedHandle?: string
+  /** Handle of the connected supervisor terminal this tick identified (by setting or title fallback). */
+  supervisorHandle?: string
+  /** True when the tick could not proceed for a reason the owner must see. */
+  warning?: boolean
 }
 
 /** Owner items (active blockers and unsent decisions) whose brief is missing or incomplete. */
@@ -1354,7 +1714,7 @@ export async function executeSupervisorTick(
     nowMs?: number
     skipLockCheck?: boolean
   } = {}
-): Promise<{ action: string; message: string; reviewSentAtMs?: number; launchedHandle?: string }> {
+): Promise<SupervisorTickResult> {
   const paths = opts.paths ?? defaultPaths()
   const cli = opts.cli ?? defaultCliRunner
   const nowMs = opts.nowMs ?? Date.now()
@@ -1365,7 +1725,9 @@ export async function executeSupervisorTick(
     return { action: 'skipped', message: 'External clock holds clock.lock; skipping.' }
   }
 
-  const precheck = await runSupervisorPrecheck(settings, paths, cli)
+  const termList = await listAllTerminals(cli)
+  const terminals = termList.terminals
+  const precheck = await runSupervisorPrecheck(settings, paths, cli, terminals)
   if (!precheck.ok) {
     return { action: 'skipped', message: precheck.reason || 'Precheck blocked dispatch.' }
   }
@@ -1403,8 +1765,6 @@ export async function executeSupervisorTick(
     return body
   }
 
-  const termRes = await cli(['terminal', 'list', '--environment', 'local', '--limit', '2000'])
-  const terminals: any[] = termRes?.terminals || []
   const agentRes = await cli(['agent', 'list', '--environment', 'local'])
   const agents: any[] = agentRes?.agents || []
   blockedAgents = blockedAgentRefs(agents, terminals, supervisor)
@@ -1417,13 +1777,21 @@ export async function executeSupervisorTick(
       term = terminals.find((t) => `${t.tabId}:${t.leafId}` === fallbackAgent.paneKey)
     }
   }
-  const discoveredHandle = !supervisor && term?.handle ? String(term.handle) : undefined
+  if (!term && termList.truncated) {
+    return {
+      action: 'skipped',
+      warning: true,
+      message:
+        `Terminal list was truncated (${terminals.length} of ${termList.totalCount ?? 'unknown'} rows) and the supervisor ` +
+        'terminal was not in it; not launching another supervisor.'
+    }
+  }
   if (!term || !term.connected || !term.writable) {
     if (mode === 'self-review' || mode === 'compact') {
       return { action: 'skipped', message: `Supervisor terminal is offline; skipping ${mode}.` }
     }
-    if (termRes?.truncated) {
-      return { action: 'skipped', message: 'Terminal list was truncated; skipping auto-launch.' }
+    if (termList.truncated) {
+      return { action: 'skipped', warning: true, message: 'Terminal list was truncated; skipping auto-launch.' }
     }
     const completed = readCount(paths.completedPath)
     const requested = readCount(paths.requestedPath)
@@ -1436,7 +1804,7 @@ export async function executeSupervisorTick(
     if (wanted) {
       const [projRes, wtRes] = await Promise.all([
         cli(['project', 'list', '--environment', 'local']),
-        cli(['worktree', 'list', '--environment', 'local', '--limit', '2000'])
+        cli(['worktree', 'list', '--environment', 'local', '--limit', WORKTREE_LIST_LIMIT])
       ])
       if (wtRes?.truncated) {
         return { action: 'skipped', message: 'Worktree list was truncated; skipping auto-launch.' }
@@ -1487,13 +1855,14 @@ export async function executeSupervisorTick(
     }
   }
   const activeHandle = String(term.handle)
+  const found = (result: SupervisorTickResult): SupervisorTickResult => ({ ...result, supervisorHandle: activeHandle })
   const pane = `${term.tabId}:${term.leafId}`
   const agent = agents.find((a) => a.paneKey === pane)
   if (!agent || (agent.state !== 'done' && agent.state !== 'idle')) {
-    return {
+    return found({
       action: 'skipped',
       message: `Supervisor is currently ${agent?.state || 'unknown'}. No prompt queued.`
-    }
+    })
   }
 
   const completed = readCount(paths.completedPath)
@@ -1549,20 +1918,20 @@ export async function executeSupervisorTick(
       { stdin: body }
     )
     writeCount(paths.reviewedPath, completed)
-    return {
+    return found({
       action: 'self-review',
       message: `Requested 6-cycle self-review (${res?.messageId || 'sent'})`,
       reviewSentAtMs: nowMs
-    }
+    })
   }
 
   if (mode === 'compact' || (mode === 'auto' && isCompactionDue(paths, lastReviewSentAtMs, nowMs))) {
     if (nowMs - lastReviewSentAtMs < REVIEW_GRACE_SECONDS * 1000) {
-      return { action: 'skipped', message: `Waiting ${REVIEW_GRACE_SECONDS}s self-review grace period before /compact.` }
+      return found({ action: 'skipped', message: `Waiting ${REVIEW_GRACE_SECONDS}s self-review grace period before /compact.` })
     }
     await cli(['terminal', 'send', '--environment', 'local', '--terminal', activeHandle, '--text', '/compact', '--enter'])
     writeCount(paths.compactedPath, completed)
-    return { action: 'compact', message: `Sent /compact after completed check ${completed}` }
+    return found({ action: 'compact', message: `Sent /compact after completed check ${completed}` })
   }
 
   if (
@@ -1572,11 +1941,11 @@ export async function executeSupervisorTick(
     readCount(paths.reviewedPath) >= completed &&
     readCount(paths.compactedPath) < completed
   ) {
-    return { action: 'skipped', message: `Waiting ${REVIEW_GRACE_SECONDS}s self-review grace period before /compact.` }
+    return found({ action: 'skipped', message: `Waiting ${REVIEW_GRACE_SECONDS}s self-review grace period before /compact.` })
   }
 
   if (requested > completed && mode === 'auto') {
-    return { action: 'skipped', message: `Check ${requested} is already requested (completed=${completed}).` }
+    return found({ action: 'skipped', message: `Check ${requested} is already requested (completed=${completed}).` })
   }
 
   const cycle = completed + 1
@@ -1602,9 +1971,5 @@ export async function executeSupervisorTick(
     { stdin: body }
   )
   writeCount(paths.requestedPath, cycle)
-  return {
-    action: 'tick',
-    message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})`,
-    ...(discoveredHandle ? { launchedHandle: discoveredHandle } : {})
-  }
+  return found({ action: 'tick', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})` })
 }

@@ -100,7 +100,6 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 .mm-btn:disabled { opacity: 0.45; cursor: not-allowed; pointer-events: none; }
 .mm-btn.active { border-color: var(--menta); color: var(--inchiostro); background: var(--menta); font-weight: 600; }
 .mm-search { flex: 1; min-width: 120px; max-width: 220px; padding: 3px 7px; background: var(--bg); border: 1px solid var(--riga2); border-radius: 3px; color: var(--testo); }
-.mm-spacer { flex: 1; }
 
 .mm-layout { display: flex; flex: 1; gap: 10px; min-height: 460px; position: relative; }
 .mm-viewport { flex: 1; overflow: auto; border: 1px solid var(--riga2); border-radius: 4px; background: var(--sup); position: relative; min-height: 440px; }
@@ -200,6 +199,9 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 .ins-link:hover { color: var(--testo); text-decoration-style: solid; }
 .ins-msg { background: var(--bg); border: 1px solid var(--riga2); border-radius: 3px; padding: 6px; font-size: 10.5px; color: var(--testo2); max-height: 130px; overflow-y: auto; white-space: pre-wrap; }
 .ins-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.mm-btn.is-armed { border-color: var(--ambra); color: var(--inchiostro); background: var(--ambra); font-weight: 600; }
+.confirm-msg:empty { display: none; }
+.confirm-msg.is-armed { color: var(--ambra); font-size: 11.5px; }
 .ins-form { display: flex; flex-direction: column; gap: 5px; border-top: 1px solid var(--riga2); padding-top: 8px; }
 .ins-input { background: var(--bg); border: 1px solid var(--riga2); border-radius: 3px; padding: 4px 6px; font-size: 11px; color: var(--testo); width: 100%; }
 

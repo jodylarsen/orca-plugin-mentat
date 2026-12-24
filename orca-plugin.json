@@ -76,7 +76,7 @@
       {
         "key": "clockEnabled",
         "title": "Enable built-in supervisor clock",
-        "description": "Run the 10-minute supervisor tick loop inside this plugin worker (enforces flock on clock.lock so it never collides with an external clock).",
+        "description": "Run the supervisor tick loop inside this plugin worker, at the interval set below (enforces flock on clock.lock so it never collides with an external clock).",
         "type": "boolean",
         "default": false
       },
@@ -120,6 +120,14 @@
         "type": "string",
         "default": "",
         "maxLength": 200
+      },
+      {
+        "key": "allowedLinkHosts",
+        "title": "Allowed link hosts",
+        "description": "Optional comma-separated extra hosts whose https links Mentat may open, as host or host:port (a port must be listed to be allowed; tracker hosts and github.com are always allowed).",
+        "type": "string",
+        "default": "",
+        "maxLength": 500
       },
       {
         "key": "prReviewForgeApiUrl",

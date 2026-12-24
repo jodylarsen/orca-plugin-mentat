@@ -1,0 +1,934 @@
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { readSelection } from './launch'
+import type { PluginSettings } from './protocol'
+import {
+  createCustomPromptVersion,
+  defaultPaths,
+  executeSupervisorTick,
+  runSupervisorPrecheck,
+  getBriefingStatuses,
+  isCompactionDue,
+  isSelfReviewDue,
+  readClockState,
+  readLedger,
+  readLedgerDetailed,
+  readPromptVersionText,
+  recordBriefingAction,
+  refreshOpenProjectIndex,
+  updateOpenProjectTicketsOnAnswer,
+  withFlock,
+  type SupervisorPaths
+} from './supervisor-state'
+
+const tempDirs: string[] = []
+
+const SETTINGS: PluginSettings = {
+  supervisorTerminal: 'term_sup',
+  automationId: '',
+  clockEnabled: false,
+  intervalSeconds: 600,
+  includePairedHosts: false,
+  refreshSeconds: 15,
+  excludedProjects: ''
+}
+
+const RUNTIME = {
+  builtInClockRunning: false,
+  externalLockActive: false,
+  activeSupervisors: [],
+  terminalConnected: false,
+  terminalWritable: false,
+  supervisorAgentState: 'done',
+  lastTickAt: null,
+  lastTickMessage: 'Ready',
+  automationEnabled: false,
+  automationLastRunAt: null
+}
+
+function makeTempPaths(projects = 'alpha beta lucentworks-infra'): SupervisorPaths {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-state-test-'))
+  tempDirs.push(dir)
+  const paths = defaultPaths(dir)
+  fs.mkdirSync(paths.briefingsDir, { recursive: true })
+  fs.mkdirSync(path.join(paths.plansDir, 'decisions'), { recursive: true })
+  fs.mkdirSync(path.join(paths.plansDir, 'audits'), { recursive: true })
+  fs.mkdirSync(paths.promptDir, { recursive: true })
+  fs.writeFileSync(path.join(paths.plansDir, 'projects'), `${projects}\n`, 'utf8')
+  return paths
+}
+
+type CliCall = { args: string[]; stdin?: string }
+
+/** Stub CLI runner that records every call and answers from a handler. Never reaches a real tracker. */
+function recordingCli(handler: (args: string[]) => unknown = () => ({})) {
+  const calls: CliCall[] = []
+  const cli = async (args: string[], options?: { stdin?: string }) => {
+    calls.push({ args, stdin: options?.stdin })
+    const res = handler(args)
+    if (res instanceof Error) throw res
+    return res
+  }
+  return { cli, calls }
+}
+
+function writeIndex(paths: SupervisorPaths, index: Record<string, unknown[]>): void {
+  fs.writeFileSync(paths.openprojectIndexPath, JSON.stringify(index), 'utf8')
+}
+
+/** Install a stub OpenProject `op` script inside the temp HOME; it logs its args and returns canned JSON. */
+function installStubOpScript(paths: SupervisorPaths, opts: { failPost?: boolean; failAll?: boolean } = {}): string {
+  const logPath = path.join(path.dirname(paths.opScriptPath), 'calls.log')
+  fs.mkdirSync(path.dirname(paths.opScriptPath), { recursive: true })
+  const script = `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> '${logPath}'
+${opts.failAll ? 'echo "op: stub failure" >&2; exit 1' : ''}
+case "$1 $2" in
+  "get /statuses") echo '{"_embedded":{"elements":[{"name":"New","_links":{"self":{"href":"/api/v3/statuses/1"}}},{"name":"Closed","_links":{"self":{"href":"/api/v3/statuses/99"}}}]}}' ;;
+  "get /work_packages/"*) echo '{"lockVersion":3}' ;;
+  post*) ${opts.failPost ? 'echo "op: post refused" >&2; exit 1' : "echo '{}'"} ;;
+  *) echo '{}' ;;
+esac
+`
+  fs.writeFileSync(paths.opScriptPath, script, { mode: 0o755 })
+  return logPath
+}
+
+function opCalls(logPath: string): string[] {
+  return fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean) : []
+}
+
+afterEach(() => {
+  while (tempDirs.length) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('corrupt state files', () => {
+  it('readSelection returns the empty selection for a corrupt mentat-launch.json', () => {
+    // Arrange
+    const paths = makeTempPaths()
+    fs.mkdirSync(paths.stateDir, { recursive: true })
+    fs.writeFileSync(path.join(paths.stateDir, 'mentat-launch.json'), '{not json', 'utf8')
+
+    // Act
+    const selection = readSelection(paths)
+
+    // Assert
+    assert.deepEqual(selection, { agent: '', model: '', effort: '' })
+  })
+
+  it('one corrupt ledger line does not hide the other events and is reported', () => {
+    // Arrange
+    const paths = makeTempPaths()
+    const good = (id: string) => JSON.stringify({ kind: 'block', project: 'alpha', ids: [id], detail: 'x', at: 1 })
+    fs.writeFileSync(paths.ledgerPath, `${good('INC-1')}\n{broken\n${good('INC-2')}\n`, 'utf8')
+
+    // Act
+    const detailed = readLedgerDetailed(paths)
+    const alpha = getBriefingStatuses(undefined, paths).find((b) => b.project === 'alpha')
+
+    // Assert
+    assert.equal(readLedger(paths).length, 2)
+    assert.equal(detailed.skipped, 1)
+    assert.deepEqual(detailed.skippedLines, [2])
+    assert.deepEqual(alpha?.activeBlockers, ['INC-1', 'INC-2'])
+    assert.match(alpha?.error || '', /1 unreadable line/)
+  })
+  it('a corrupt counter yields stateError and never throws from the due checks', () => {
+    // Arrange
+    const paths = makeTempPaths()
+    fs.mkdirSync(paths.stateDir, { recursive: true })
+    fs.writeFileSync(paths.completedPath, 'six\n', 'utf8')
+    fs.writeFileSync(paths.requestedPath, '7\n', 'utf8')
+
+    // Act
+    const clock = readClockState(SETTINGS, RUNTIME, paths)
+
+    // Assert
+    assert.match(clock.stateError || '', /Invalid counter value in completed/)
+    assert.equal(clock.requested, 7)
+    assert.equal(isSelfReviewDue(paths), false)
+    assert.equal(isCompactionDue(paths, 0, Date.now()), false)
+  })
+
+  it('healthy state has no stateError', () => {
+    const paths = makeTempPaths()
+    const clock = readClockState(SETTINGS, RUNTIME, paths)
+    assert.equal(clock.stateError, undefined)
+  })
+})
+
+describe('withFlock', () => {
+  it('runs overlapping holders of one lock strictly one after another', async () => {
+    // Arrange
+    const paths = makeTempPaths()
+    const log: string[] = []
+    const holder = (name: string, ms: number) => async () => {
+      log.push(`${name}:start`)
+      await new Promise((r) => setTimeout(r, ms))
+      log.push(`${name}:end`)
+      return name
+    }
+
+    // Act
+    const results = await Promise.all([
+      withFlock(paths.ledgerLockPath, holder('a', 150)),
+      withFlock(paths.ledgerLockPath, holder('b', 10))
+    ])
+
+    // Assert
+    assert.deepEqual(results, ['a', 'b'])
+    assert.equal(log.length, 4)
+    assert.ok(log[0].endsWith(':start') && log[1] === log[0].replace('start', 'end'), log.join(','))
+    assert.ok(log[2].endsWith(':start') && log[3] === log[2].replace('start', 'end'), log.join(','))
+  })
+
+  it('a waiter times out with a clear error while the holder still completes, and the lock is freed', async () => {
+    // Arrange
+    const paths = makeTempPaths()
+    let release: () => void = () => {}
+    const gate = new Promise<void>((r) => { release = r })
+    let entered: () => void = () => {}
+    const holding = new Promise<void>((r) => { entered = r })
+    const holder = withFlock(paths.ledgerLockPath, async () => {
+      entered()
+      await gate
+      return 'held'
+    })
+    await holding
+
+    // Act
+    const waiter = withFlock(paths.ledgerLockPath, () => 'never', 200)
+
+    // Assert
+    await assert.rejects(waiter, /Timed out after 200 ms waiting for lock ledger\.lock/)
+    release()
+    assert.equal(await holder, 'held')
+    assert.equal(await withFlock(paths.ledgerLockPath, () => 'next', 2000), 'next')
+  })
+})
+
+const AMBIGUOUS_REPLIES = [
+  'We should not yet close this',
+  'user asked us not to close',
+  'cannot close until QA passes',
+  "won't close",
+  'close to done, proceed',
+  'Approved, skip the audit step'
+]
+
+describe('updateOpenProjectTicketsOnAnswer (H5)', () => {
+  const index = {
+    'ALPHA-1': ['alpha', 'Bug', 'In Progress', 'User', '', '', 'jira', 'site-1'],
+    'LIN-9': ['alpha', 'Task', 'Todo', 'User', '', '', 'linear', 'ws-1'],
+    '334': ['alpha', 'WP', 'On hold', null, '', null, 'openproject', null]
+  }
+
+  for (const action of [undefined, 'custom', 'hold', 'unknown-action']) {
+    for (const reply of AMBIGUOUS_REPLIES) {
+      it(`makes no tracker call for "${reply}" with action ${String(action)}`, async () => {
+        // Arrange
+        const paths = makeTempPaths()
+        writeIndex(paths, index)
+        const opLog = installStubOpScript(paths)
+        const { cli, calls } = recordingCli()
+
+        // Act
+        const res = await updateOpenProjectTicketsOnAnswer(['ALPHA-1', 'LIN-9', 'OP334'], reply, paths, cli, action, 'alpha')
+
+        // Assert
+        assert.deepEqual(res, { updated: [], errors: [] })
+        assert.equal(calls.length, 0)
+        assert.deepEqual(opCalls(opLog), [])
+        assert.equal(JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))['ALPHA-1'][2], 'In Progress')
+      })
+    }
+  }
+
+  it('closes an exactly matching indexed key exactly once with action close', async () => {
+    // Arrange
+    const paths = makeTempPaths()
+    writeIndex(paths, index)
+    const { cli, calls } = recordingCli()
+
+    // Act
+    const res = await updateOpenProjectTicketsOnAnswer(['ALPHA-1'], 'close it', paths, cli, 'close', 'alpha')
+
+    // Assert
+    const statusCalls = calls.filter((c) => c.args[1] === 'status')
+    assert.equal(statusCalls.length, 1)
+    assert.deepEqual(statusCalls[0].args, ['jira', 'status', 'set', 'ALPHA-1', '--to', 'Done', '--site', 'site-1'])
+    assert.deepEqual(res, { updated: ['ALPHA-1->Done'], errors: [] })
+    assert.equal(JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))['ALPHA-1'][2], 'Done')
+  })
+
+  it('proceed only comments and never changes status', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, index)
+    const opLog = installStubOpScript(paths)
+    const { cli, calls } = recordingCli()
+
+    const res = await updateOpenProjectTicketsOnAnswer(['LIN-9', 'OP334'], 'go ahead', paths, cli, 'proceed', 'alpha')
+
+    assert.deepEqual(res.updated, ['LIN-9->commented', 'OP334->commented'])
+    assert.deepEqual(calls.map((c) => c.args.slice(0, 2).join(' ')), ['linear comment'])
+    assert.equal(opCalls(opLog).length, 1)
+    assert.match(opCalls(opLog)[0], /^post \/work_packages\/334\/activities/)
+  })
+
+  it('reports a failed transition as an error, not as updated', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, index)
+    const { cli } = recordingCli((args) => (args[1] === 'status' ? new Error('transition not allowed') : {}))
+
+    const res = await updateOpenProjectTicketsOnAnswer(['ALPHA-1'], 'close', paths, cli, 'close', 'alpha')
+
+    assert.deepEqual(res.updated, [])
+    assert.equal(res.errors.length, 1)
+    assert.match(res.errors[0], /ALPHA-1: commented, but status change failed: transition not allowed/)
+    assert.equal(JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))['ALPHA-1'][2], 'In Progress')
+  })
+
+  it('closes an OpenProject work package by resolving the Closed status by name', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, index)
+    const opLog = installStubOpScript(paths)
+    const { cli } = recordingCli()
+
+    const res = await updateOpenProjectTicketsOnAnswer(['OP334'], 'close', paths, cli, 'close', 'alpha')
+
+    assert.deepEqual(res, { updated: ['OP334->Closed'], errors: [] })
+    const log = opCalls(opLog)
+    assert.equal(log[0], 'get /statuses')
+    assert.ok(log.some((l) => l.startsWith('patch /work_packages/334') && l.includes('/api/v3/statuses/99')), log.join('|'))
+    assert.equal(JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))['334'][2], 'Closed')
+  })
+
+  it('collects an OpenProject failure into errors', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, index)
+    installStubOpScript(paths, { failAll: true })
+    const { cli } = recordingCli()
+
+    const res = await updateOpenProjectTicketsOnAnswer(['OP334'], 'close', paths, cli, 'close', 'alpha')
+
+    assert.deepEqual(res.updated, [])
+    assert.match(res.errors.join(' '), /OP334: .*stub failure/)
+  })
+
+  it('never shortens, prefix-matches or reads ids from the detail text', async () => {
+    // Arrange
+    const paths = makeTempPaths()
+    writeIndex(paths, {
+      'LWI-337': ['lucentworks-infra', 'Unrelated', 'In Progress', null, '', null, 'jira', ''],
+      '334': ['lucentworks-infra', 'WP 334', 'On hold', null, '', null, 'openproject', null],
+      '337': ['lucentworks-infra', 'WP 337', 'On hold', null, '', null, 'openproject', null]
+    })
+    const opLog = installStubOpScript(paths)
+    const { cli, calls } = recordingCli()
+
+    // Act
+    const res = await updateOpenProjectTicketsOnAnswer(
+      ['LWI-337-ttl', 'lwi-337', 'OP334x', '334', 'xOP337'],
+      'Approve #334 green, #337 merged, LWI-337 too',
+      paths,
+      cli,
+      'close',
+      'lucentworks-infra'
+    )
+
+    // Assert
+    assert.deepEqual(res, { updated: [], errors: [] })
+    assert.equal(calls.length, 0)
+    assert.deepEqual(opCalls(opLog), [])
+  })
+})
+
+describe('updateOpenProjectTicketsOnAnswer project scoping', () => {
+  const scoped = {
+    'ALPHA-1': ['alpha', 'Bug', 'In Progress', null, '', '', 'jira', 'site-1'],
+    'BETA-9': ['beta', 'Other', 'Todo', null, '', '', 'jira', 'site-1'],
+    '337': ['beta', 'WP beta', 'On hold', null, '', null, 'openproject', null],
+    '338': ['alpha', 'WP alpha', 'On hold', null, '', null, 'openproject', null]
+  }
+
+  it('touches nothing in another project and reports each foreign id as an error', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, scoped)
+    const opLog = installStubOpScript(paths)
+    const { cli, calls } = recordingCli()
+
+    const res = await updateOpenProjectTicketsOnAnswer(['OP337', 'BETA-9', 'BETA-9'], 'close', paths, cli, 'close', 'alpha')
+
+    assert.deepEqual(res.updated, [])
+    assert.equal(calls.length, 0)
+    assert.deepEqual(opCalls(opLog), [])
+    assert.equal(res.errors.length, 2)
+    assert.ok(res.errors.some((e) => e.startsWith('BETA-9:')))
+    assert.ok(res.errors.some((e) => e.startsWith('337:')))
+  })
+
+  it('closes a correctly scoped ticket once even when the id is duplicated', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, scoped)
+    const { cli, calls } = recordingCli()
+
+    const res = await updateOpenProjectTicketsOnAnswer(['ALPHA-1', ' ALPHA-1 ', 'ALPHA-1'], 'close', paths, cli, 'close', 'alpha')
+
+    assert.deepEqual(res, { updated: ['ALPHA-1->Done'], errors: [] })
+    assert.equal(calls.filter((c) => c.args[1] === 'status').length, 1)
+  })
+
+  it('closes a scoped OpenProject work package once for a duplicated id', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, scoped)
+    const opLog = installStubOpScript(paths)
+    const { cli } = recordingCli()
+
+    const res = await updateOpenProjectTicketsOnAnswer(['OP338', 'OP338'], 'close', paths, cli, 'close', 'alpha')
+
+    assert.deepEqual(res, { updated: ['OP338->Closed'], errors: [] })
+    assert.equal(opCalls(opLog).filter((l) => l.startsWith('patch ')).length, 1)
+  })
+
+  it("updates a ticket whose tracker scope differs from the repo when this project's ledger blocked it", async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, { ...scoped, 'LWI-7': ['lwi', 'Key differs', 'On hold', null, '', '', 'jira', 'site-1'] })
+    const block = (project: string, id: string) => JSON.stringify({ kind: 'block', project, ids: [id], detail: 'needs owner', at: 1 })
+    fs.writeFileSync(paths.ledgerPath, `${block('alpha', 'LWI-7')}\n${block('beta', 'BETA-9')}\n`)
+    const { cli, calls } = recordingCli()
+
+    const res = await updateOpenProjectTicketsOnAnswer(['LWI-7', 'BETA-9'], 'go', paths, cli, 'proceed', 'alpha')
+
+    assert.deepEqual(res.updated.length, 1)
+    assert.ok(calls.some((c) => c.args.includes('LWI-7')))
+    assert.ok(!calls.some((c) => c.args.includes('BETA-9')), "another project's ledger block does not count")
+    assert.ok(res.errors.some((e) => e.startsWith('BETA-9:')))
+  })
+
+  it('closes a legacy five-column OpenProject row once when this project\'s ledger blocked it', async () => {
+    // Arrange: rows written before the provider column existed, scoped to the tracker project
+    const paths = makeTempPaths()
+    writeIndex(paths, { '337': ['ops', 'NanoKVM setup', 'On hold', 'owner', '2026-12-14'] })
+    const block = JSON.stringify({ kind: 'block', project: 'lucentworks-infra', ids: ['OP337'], detail: 'needs owner', at: 1 })
+    fs.writeFileSync(paths.ledgerPath, `${block}\n`)
+    const opLog = installStubOpScript(paths)
+    const { cli } = recordingCli()
+
+    // Act
+    const res = await updateOpenProjectTicketsOnAnswer(['OP337', 'OP337'], 'close it', paths, cli, 'close', 'lucentworks-infra')
+
+    // Assert
+    assert.deepEqual(res, { updated: ['OP337->Closed'], errors: [] })
+    assert.equal(opCalls(opLog).filter((l) => l.startsWith('patch ')).length, 1)
+  })
+
+  it('refuses a legacy OpenProject row that neither matches the project scope nor was blocked by it', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, { '337': ['ops', 'NanoKVM setup', 'On hold', 'owner', '2026-12-14'] })
+    const opLog = installStubOpScript(paths)
+    const { cli, calls } = recordingCli()
+
+    const res = await updateOpenProjectTicketsOnAnswer(['OP337'], 'close it', paths, cli, 'close', 'lucentworks-infra')
+
+    assert.deepEqual(res.updated, [])
+    assert.ok(res.errors.some((e) => e.startsWith('337:')))
+    assert.equal(calls.length, 0)
+    assert.deepEqual(opCalls(opLog), [])
+  })
+
+  it('never sends a Jira-indexed row through the OpenProject branch', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, { '337': ['alpha', 'Mislabelled', 'Open', null, '', '', 'jira', 'site-1'] })
+    const opLog = installStubOpScript(paths)
+    const { cli } = recordingCli()
+
+    const res = await updateOpenProjectTicketsOnAnswer(['OP337'], 'close it', paths, cli, 'close', 'alpha')
+
+    assert.deepEqual(res.updated, [])
+    assert.deepEqual(opCalls(opLog), [])
+  })
+
+  it('makes zero calls and reports an error when the project is omitted', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, scoped)
+    const opLog = installStubOpScript(paths)
+    const { cli, calls } = recordingCli()
+
+    const res = await updateOpenProjectTicketsOnAnswer(['ALPHA-1', 'OP338'], 'close', paths, cli, 'close')
+
+    assert.deepEqual(res, { updated: [], errors: ['project not provided; ticket update skipped'] })
+    assert.equal(calls.length, 0)
+    assert.deepEqual(opCalls(opLog), [])
+  })
+})
+
+function ledgerLines(paths: SupervisorPaths): Record<string, unknown>[] {
+  return fs.readFileSync(paths.ledgerPath, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+}
+
+describe('answer scope and stable ids (LWI-337-ttl incident)', () => {
+  const LONG_DETAIL =
+    'Approve "/ / ai-sys-admin-01 · DNS hold · #334 green at awaits review. #337 merged externally at before in' +
+    ' the previous window" and resume work. ' + 'Context that must not be cut. '.repeat(40)
+  const SCOPE = 'Decision LWI-337-ttl: lower the DNS TTL on the lucentworks-infra zone before the cutover? ' + 'x'.repeat(600)
+
+  function arrangeIncident(): SupervisorPaths {
+    const paths = makeTempPaths()
+    fs.writeFileSync(
+      paths.ledgerPath,
+      JSON.stringify({ kind: 'block', project: 'lucentworks-infra', ids: ['LWI-337-ttl'], detail: 'TTL blocker', at: 1 }) + '\n',
+      'utf8'
+    )
+    writeIndex(paths, {
+      'LWI-337': ['lucentworks-infra', 'Unrelated ticket', 'In Progress', null, '', null, 'jira', ''],
+      '334': ['lucentworks-infra', 'WP 334', 'On hold', null, '', null, 'openproject', null],
+      '337': ['lucentworks-infra', 'WP 337', 'In progress', null, '', null, 'openproject', null]
+    })
+    return paths
+  }
+
+  it('records the full detail, exact id, action and scope and makes zero tracker calls', async () => {
+    // Arrange
+    const paths = arrangeIncident()
+    const opLog = installStubOpScript(paths)
+    const { cli, calls } = recordingCli()
+
+    // Act: same sequence as the worker's briefingAction handler
+    const res = await recordBriefingAction(
+      { cmd: 'answer', project: 'lucentworks-infra', ids: ['LWI-337-ttl'], detail: LONG_DETAIL, action: 'custom', scope: SCOPE },
+      paths,
+      cli
+    )
+    const tickets = await updateOpenProjectTicketsOnAnswer(['LWI-337-ttl'], LONG_DETAIL, paths, cli, 'custom', 'lucentworks-infra')
+
+    // Assert
+    assert.equal(res.event.kind, 'answer')
+    assert.deepEqual(tickets, { updated: [], errors: [] })
+    assert.equal(calls.length, 0)
+    assert.deepEqual(opCalls(opLog), [])
+    const last = ledgerLines(paths).at(-1)!
+    assert.deepEqual(last.ids, ['LWI-337-ttl'])
+    assert.equal(last.detail, LONG_DETAIL.trim())
+    assert.equal(last.action, 'custom')
+    assert.equal(last.scope, SCOPE)
+  })
+
+  it('also makes zero tracker calls for an explicit close of LWI-337-ttl (no prefix match to LWI-337)', async () => {
+    const paths = arrangeIncident()
+    const opLog = installStubOpScript(paths)
+    const { cli, calls } = recordingCli()
+
+    await recordBriefingAction(
+      { cmd: 'answer', project: 'lucentworks-infra', ids: ['LWI-337-ttl'], detail: LONG_DETAIL, action: 'close' },
+      paths,
+      cli
+    )
+    const tickets = await updateOpenProjectTicketsOnAnswer(['LWI-337-ttl'], LONG_DETAIL, paths, cli, 'close', 'lucentworks-infra')
+
+    assert.deepEqual(tickets, { updated: [], errors: [] })
+    assert.equal(calls.length, 0)
+    assert.deepEqual(opCalls(opLog), [])
+  })
+
+  it('omits action and scope keys when they are not provided', async () => {
+    const paths = arrangeIncident()
+
+    await recordBriefingAction({ cmd: 'answer', project: 'lucentworks-infra', ids: ['LWI-337-ttl'], detail: 'ok' }, paths)
+
+    const last = ledgerLines(paths).at(-1)!
+    assert.deepEqual(Object.keys(last).sort(), ['at', 'detail', 'ids', 'kind', 'project'])
+  })
+
+  it('rejects an answer for an id that is not an active item, naming the id', async () => {
+    const paths = arrangeIncident()
+    const before = fs.readFileSync(paths.ledgerPath, 'utf8')
+
+    await assert.rejects(
+      recordBriefingAction({ cmd: 'answer', project: 'lucentworks-infra', ids: ['LWI-337'], detail: 'close it', action: 'close' }, paths),
+      /Not an active blocker or open decision for lucentworks-infra: LWI-337$/
+    )
+    assert.equal(fs.readFileSync(paths.ledgerPath, 'utf8'), before)
+  })
+
+  it('accepts an OpenProject blocker shown by the index and a sent-but-unanswered draft', async () => {
+    const paths = arrangeIncident()
+    fs.writeFileSync(
+      path.join(paths.plansDir, 'decisions', 'lucentworks-infra.json'),
+      JSON.stringify([{ id: 'D7', tasks: ['t'], evidence: 'e', question: 'q', options: ['a'], recommendation: 'a', impact: 'i', parallel: 'p' }])
+    )
+    fs.appendFileSync(paths.ledgerPath, JSON.stringify({ kind: 'sent', project: 'lucentworks-infra', ids: ['D7'], detail: 'sent', at: 2 }) + '\n')
+
+    const res = await recordBriefingAction({ cmd: 'answer', project: 'lucentworks-infra', ids: ['OP334', 'D7'], detail: 'go' }, paths)
+
+    assert.deepEqual(res.event.ids, ['OP334', 'D7'])
+  })
+
+  it('a hold answer stays active and records its action', async () => {
+    const paths = arrangeIncident()
+
+    const res = await recordBriefingAction(
+      { cmd: 'answer', project: 'lucentworks-infra', ids: ['LWI-337-ttl'], detail: 'wait for QA', action: 'hold', scope: SCOPE },
+      paths
+    )
+
+    assert.equal(res.event.kind, 'reported')
+    const last = ledgerLines(paths).at(-1)!
+    assert.equal(last.action, 'hold')
+    assert.equal(last.scope, SCOPE)
+    const infra = getBriefingStatuses(undefined, paths).find((b) => b.project === 'lucentworks-infra')
+    assert.ok(infra?.activeBlockers.includes('LWI-337-ttl'))
+  })
+})
+
+describe('block evaluator launch (M6)', () => {
+  function evaluatorPaths(): SupervisorPaths {
+    const base = makeTempPaths()
+    const worktree = path.join(base.home, 'evaluator-wt')
+    fs.mkdirSync(worktree, { recursive: true })
+    return { ...base, evaluatorWorktreePath: worktree }
+  }
+
+  it('releases the ledger lock before launching the evaluator', async () => {
+    // Arrange
+    const paths = evaluatorPaths()
+    let lockTakenDuringLaunch = false
+    const { cli, calls } = recordingCli()
+    const launchingCli = async (args: string[], options?: { stdin?: string; timeoutMs?: number }) => {
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }] }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        lockTakenDuringLaunch = await withFlock(paths.ledgerLockPath, () => true, 1000)
+        return { outcome: { handle: 'term_eval' } }
+      }
+      return cli(args, options)
+    }
+
+    // Act
+    const res = await recordBriefingAction(
+      { cmd: 'block', project: 'alpha', ids: ['INC-9'], detail: 'stuck', supervisorTerminal: '' },
+      paths,
+      launchingCli
+    )
+
+    // Assert
+    assert.equal(lockTakenDuringLaunch, true)
+    assert.equal(res.auditLaunched, true)
+    assert.equal(calls.length, 0)
+    const receipt = JSON.parse(fs.readFileSync(path.join(paths.plansDir, 'audit-alpha-INC-9.launch'), 'utf8'))
+    assert.equal(receipt.ok, true)
+  })
+
+  it('a failing launch still leaves the block recorded and says so', async () => {
+    // Arrange
+    const paths = evaluatorPaths()
+    let prompt = ''
+    const failingCli = async (args: string[]) => {
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }] }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        prompt = args[args.indexOf('--prompt') + 1]
+        throw new Error('launch refused')
+      }
+      return {}
+    }
+
+    // Act
+    const res = await recordBriefingAction(
+      { cmd: 'block', project: 'alpha', ids: ['INC-10'], detail: 'stuck', supervisorTerminal: '' },
+      paths,
+      failingCli
+    )
+
+    // Assert
+    assert.equal(res.auditLaunched, false)
+    assert.match(res.message || '', /Blocker logged; evaluator launch failed: launch refused/)
+    assert.ok(ledgerLines(paths).some((l) => l.kind === 'block' && (l.ids as string[])[0] === 'INC-10'))
+    assert.match(prompt, /do not mail anyone/)
+    assert.doesNotMatch(prompt, /Mail the supervisor terminal/)
+    const receipt = JSON.parse(fs.readFileSync(path.join(paths.plansDir, 'audit-alpha-INC-10.launch'), 'utf8'))
+    assert.equal(receipt.ok, false)
+  })
+})
+
+describe('supervisor tick with more than 200 terminals (H2)', () => {
+  const TOTAL = 335
+
+  function terminalRows(withSupervisor: boolean) {
+    return Array.from({ length: TOTAL }, (_, i) => {
+      const isSup = withSupervisor && i === 299
+      return {
+        handle: isSup ? 'term_sup' : `term_${i}`,
+        tabId: `tab${i}`,
+        leafId: `leaf${i}`,
+        connected: true,
+        writable: true,
+        title: isSup ? 'Orca backlog supervisor' : `shell ${i}`
+      }
+    })
+  }
+
+  /** Mimics Orca 1.4.309: 200 rows + truncated unless --limit covers every terminal. */
+  function pagedTerminalCli(opts: { withSupervisor: boolean; alwaysTruncate?: boolean; supervisorState?: string }) {
+    const rows = terminalRows(opts.withSupervisor)
+    return recordingCli((args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        const limitAt = args.indexOf('--limit')
+        const limit = limitAt >= 0 ? Number(args[limitAt + 1]) : 200
+        const full = !opts.alwaysTruncate && limit >= rows.length
+        return { terminals: full ? rows : rows.slice(0, 200), totalCount: rows.length, truncated: !full }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return opts.withSupervisor
+          ? { agents: [{ paneKey: 'tab299:leaf299', state: opts.supervisorState ?? 'idle', title: 'Orca backlog supervisor' }] }
+          : { agents: [] }
+      }
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }] }
+      if (args[0] === 'orchestration' && args[1] === 'send') return { messageId: 'msg_1' }
+      return {}
+    })
+  }
+
+  function tickPaths(): SupervisorPaths {
+    const paths = makeTempPaths()
+    fs.mkdirSync(path.dirname(paths.backlogReportPath), { recursive: true })
+    fs.writeFileSync(paths.backlogReportPath, '# Backlog\n', 'utf8')
+    return paths
+  }
+
+  it('finds the supervisor at row 300, dispatches, and returns supervisorHandle', async () => {
+    // Arrange
+    const paths = tickPaths()
+    const { cli, calls } = pagedTerminalCli({ withSupervisor: true })
+
+    // Act
+    const res = await executeSupervisorTick(SETTINGS, 'auto', { paths, cli, skipLockCheck: true })
+
+    // Assert
+    assert.equal(res.action, 'tick', res.message)
+    assert.equal(res.supervisorHandle, 'term_sup')
+    assert.equal(res.warning, undefined)
+    const sends = calls.filter((c) => c.args[0] === 'orchestration' && c.args[1] === 'send')
+    assert.equal(sends.length, 1)
+    assert.ok(sends[0].args.includes('term_sup'))
+    assert.ok(calls.filter((c) => c.args[1] === 'list' && c.args[0] === 'terminal').every((c) => c.args.includes('2000')))
+  })
+
+  it('finds the supervisor by title fallback when the setting is empty', async () => {
+    const paths = tickPaths()
+    const { cli } = pagedTerminalCli({ withSupervisor: true })
+
+    const res = await executeSupervisorTick({ ...SETTINGS, supervisorTerminal: '' }, 'auto', { paths, cli, skipLockCheck: true })
+
+    assert.equal(res.action, 'tick', res.message)
+    assert.equal(res.supervisorHandle, 'term_sup')
+  })
+
+  it('skips with a warning and never launches when the list stays truncated', async () => {
+    // Arrange
+    const paths = tickPaths()
+    const { cli, calls } = pagedTerminalCli({ withSupervisor: false, alwaysTruncate: true })
+
+    // Act
+    const res = await executeSupervisorTick(SETTINGS, 'auto', { paths, cli, skipLockCheck: true })
+
+    // Assert
+    assert.equal(res.action, 'skipped')
+    assert.equal(res.warning, true)
+    assert.match(res.message, /truncated/)
+    assert.equal(calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'launch').length, 0)
+  })
+
+  it('precheck matches a working supervisor by paneKey, not terminalHandle', async () => {
+    const paths = tickPaths()
+    const { cli } = pagedTerminalCli({ withSupervisor: true, supervisorState: 'working' })
+
+    const res = await runSupervisorPrecheck({ ...SETTINGS, automationId: '' }, paths, cli)
+
+    assert.equal(res.ok, false)
+    assert.deepEqual(res.active, ['Orca backlog supervisor'])
+  })
+})
+
+describe('custom prompt versions (M9)', () => {
+  it('rejects a custom prompt without {completed_path} or with only escaped placeholders', () => {
+    const paths = makeTempPaths()
+
+    assert.throws(() => createCustomPromptVersion('Check {cycle} only', paths), /must contain \{completed_path\}/)
+    assert.throws(() => createCustomPromptVersion('Check {{cycle}} {{completed_path}}', paths), /\{cycle\} and \{completed_path\}/)
+    assert.equal(fs.existsSync(paths.promptFile), false)
+  })
+
+  it('takes the next free number when another creator already used it', () => {
+    // Arrange: a concurrent creator wrote v2 after v1 existed
+    const paths = makeTempPaths()
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v1.txt'), 'one {cycle} {completed_path}')
+    const cjsFs = process.getBuiltinModule('node:fs') as typeof fs
+    const realReaddir = cjsFs.readdirSync
+    let injected = false
+    cjsFs.readdirSync = ((dir: fs.PathLike, ...rest: unknown[]) => {
+      const listing = (realReaddir as (...a: unknown[]) => string[])(dir, ...rest)
+      if (!injected && String(dir) === paths.promptDir) {
+        injected = true
+        fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt'), 'theirs {cycle} {completed_path}')
+      }
+      return listing
+    }) as typeof fs.readdirSync
+    syncBuiltinESMExports()
+
+    // Act
+    let created: string
+    try {
+      created = createCustomPromptVersion('mine {cycle} {completed_path}', paths)
+    } finally {
+      cjsFs.readdirSync = realReaddir
+      syncBuiltinESMExports()
+    }
+
+    // Assert
+    assert.equal(injected, true)
+    assert.equal(created, 'supervisor-prompt-v3')
+    assert.match(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt'), 'utf8'), /^theirs/)
+    assert.match(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v3.txt'), 'utf8'), /^mine/)
+    assert.deepEqual(fs.readdirSync(paths.promptDir).filter((f) => f.includes('.tmp')), [])
+  })
+
+  it('readPromptVersionText returns the full 6000-char text; the clock shows full active text and short previews', () => {
+    // Arrange
+    const paths = makeTempPaths()
+    const longText = `Check {cycle} {completed_path} ${'y'.repeat(6000)}`
+    const name = createCustomPromptVersion(longText, paths)
+
+    // Act
+    const full = readPromptVersionText(name, paths)
+    const clock = readClockState(SETTINGS, RUNTIME, paths)
+
+    // Assert
+    assert.equal(full, longText)
+    assert.equal(readPromptVersionText(`${name}.txt`, paths), longText)
+    assert.equal(clock.activePromptText, longText)
+    assert.ok(clock.promptVersions.every((v) => v.text.length <= 300))
+  })
+
+  it('readPromptVersionText rejects traversal and unknown names', () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(path.join(paths.home, 'secret.txt'), 'secret')
+
+    assert.throws(() => readPromptVersionText('../x', paths), /Invalid prompt version name/)
+    assert.throws(() => readPromptVersionText('../../secret', paths), /Invalid prompt version name/)
+    assert.throws(() => readPromptVersionText('current', paths), /current\.txt/)
+    assert.throws(() => readPromptVersionText('missing-v9', paths), /not found/)
+  })
+
+  it('readPromptVersionText rejects a version symlinked outside the prompt directory', () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(path.join(paths.home, 'outside.txt'), 'outside')
+    fs.symlinkSync(path.join(paths.home, 'outside.txt'), path.join(paths.promptDir, 'sneaky.txt'))
+
+    assert.throws(() => readPromptVersionText('sneaky', paths), /outside the prompt directory/)
+  })
+})
+
+describe('refreshOpenProjectIndex (M12)', () => {
+  const jiraCli = (issues: unknown[]) =>
+    recordingCli((args) => {
+      if (args[0] === 'jira' && args[1] === 'connection') return { connected: true }
+      if (args[0] === 'jira' && args[1] === 'list') return { issues }
+      if (args[0] === 'linear' && args[1] === 'team') return null
+      return {}
+    })
+  const JIRA_ISSUE = { key: 'ALPHA-1', summary: 'Fix auth', status: { name: 'Open' }, project: { key: 'ALPHA' } }
+
+  it('keeps fresh Jira rows and previous OpenProject rows when the OpenProject source fails', async () => {
+    // Arrange
+    const paths = makeTempPaths()
+    writeIndex(paths, {
+      'OLD-1': ['alpha', 'Stale Jira', 'Open', null, '', null, 'jira'],
+      '334': ['alpha', 'WP 334', 'On hold', null, '', null, 'openproject', null]
+    })
+    installStubOpScript(paths, { failAll: true })
+    const { cli } = jiraCli([JIRA_ISSUE])
+
+    // Act
+    const res = await refreshOpenProjectIndex(paths, cli)
+
+    // Assert
+    const index = JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))
+    assert.deepEqual(Object.keys(index).sort(), ['334', 'ALPHA-1'])
+    assert.equal(res.count, 2)
+    assert.equal(res.errors.length, 1)
+    assert.match(res.errors[0], /^OpenProject: op get \/projects: op: stub failure \(kept 1 previous rows\)$/)
+  })
+
+  it('writes an empty index when every source succeeded with nothing, clearing stale rows', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, { 'OLD-1': ['alpha', 'Stale Jira', 'Open', null, '', null, 'jira'] })
+    const { cli } = jiraCli([])
+
+    const res = await refreshOpenProjectIndex(paths, cli)
+
+    assert.deepEqual(res, { count: 0, errors: [] })
+    assert.deepEqual(JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8')), {})
+  })
+
+  it('keeps previous Jira rows when the Jira list call fails', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, { 'OLD-1': ['alpha', 'Kept Jira', 'Open', null, '', null, 'jira'] })
+    const { cli } = recordingCli((args) => {
+      if (args[0] === 'jira' && args[1] === 'connection') return { connected: true }
+      if (args[0] === 'jira' && args[1] === 'list') return new Error('jira down')
+      return null
+    })
+
+    const res = await refreshOpenProjectIndex(paths, cli)
+
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))), ['OLD-1'])
+    assert.match(res.errors.join(' '), /Jira: jira down/)
+  })
+
+  it('keeps previous Jira rows and reports it when Jira is disconnected', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, { 'OLD-1': ['alpha', 'Kept Jira', 'Open', null, '', null, 'jira'] })
+    const { cli } = recordingCli((args) => (args[0] === 'jira' && args[1] === 'connection' ? { connected: false } : null))
+
+    const res = await refreshOpenProjectIndex(paths, cli)
+
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))), ['OLD-1'])
+    assert.match(res.errors.join(' '), /Jira unavailable: not connected \(kept 1 previous rows\)/)
+  })
+
+  it('keeps previous OpenProject rows and reports it when the op script is missing', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, { '334': ['alpha', 'WP 334', 'On hold', null, '', null, 'openproject', null] })
+    const { cli } = jiraCli([])
+
+    const res = await refreshOpenProjectIndex(paths, cli)
+
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))), ['334'])
+    assert.match(res.errors.join(' '), /OpenProject unavailable: op script missing \(kept 1 previous rows\)/)
+  })
+
+  it('keeps legacy five-column OpenProject rows when the op script is missing', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, { '337': ['ops', 'NanoKVM setup', 'On hold', 'owner', '2026-12-14'] })
+    const { cli } = jiraCli([])
+
+    const res = await refreshOpenProjectIndex(paths, cli)
+
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))), ['337'])
+    assert.match(res.errors.join(' '), /OpenProject unavailable: op script missing \(kept 1 previous rows\)/)
+  })
+
+  it('stays silent when a source is unavailable and had no previous rows', async () => {
+    const paths = makeTempPaths()
+    writeIndex(paths, {})
+    const { cli } = recordingCli((args) => (args[0] === 'jira' && args[1] === 'connection' ? { connected: false } : null))
+
+    const res = await refreshOpenProjectIndex(paths, cli)
+
+    assert.deepEqual(res, { count: 0, errors: [] })
+  })
+})
