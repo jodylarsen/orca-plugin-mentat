@@ -228,13 +228,26 @@ so each one needs the owner to grant it in their own rules first.
 
 | # | Proposal | Evidence in this window | Status |
 |---|---|---|---|
-| P1 | Raise the review tool's diff cap for one PR, once, up to twice the default, when the PR grew only from review fixes; log it | 3 asks, recommendation taken 3 of 3; once the owner chose to split the PR instead | **GRANT-NEEDED** |
 | P2 | Close a PR whose whole content is verified merged elsewhere (equal tree hash), as an exception to the never-close rule | 2 asks, recommendation taken 2 of 2 | **GRANT-NEEDED** |
-| P3 | Delete a branch whose content is fully in the default branch, after creating an archive tag at the exact tip | 3 distinct asks (one asked twice in two tabs), taken 3 of 3 | **GRANT-NEEDED** |
 | P4 | Rotate a credential that is known to have been exposed, through the normal PR and deploy path, and report it | 1 item asked in two tabs, taken both times | **GRANT-NEEDED** |
 | P5 | Restart a stalled stateless service (no data, no schema change) after a read-only diagnosis, and report it | 1 multi-select ask; the owner allowed one of the two restarts offered | **GRANT-NEEDED** (weak evidence) |
 
-Already granted, so not a proposal: merging a licence-only or docs-only PR in
+Superseded (was P1): a per-PR raise of the review tool's diff cap. The owner raised the
+cap permanently to 1 MB on 2026-12-23 at 22:38 EST (`prReviewMaxDiffKb` 1024),
+and does not want a standing per-PR raise above that. All three diff-cap asks in
+this window came before (16:44, 19:06 and 22:35 EST), so their classes stand.
+
+Already granted (was P3), so not a proposal: deleting a remote branch that has no commit
+the default branch lacks, older than 24 hours, not in a live worktree and not
+reserved, after writing a restore record. This is step (4) of the hourly branch
+and worktree cleanup in the deployed prompt (v39, approved by the owner on
+2026-12-23; the time is not recorded). Of the three branch asks in this window,
+two concern one branch asked in two tabs. That branch still held commits the
+default branch lacked (superseded, not merged), so step (4) would not cover it,
+and those two stay a Grant and a Re-ask. The third, a branch at a merged head,
+is already counted as Rule. No class count changes.
+
+Already granted (listed as P5 in the first draft), so not a proposal: merging a licence-only or docs-only PR in
 a repository with no CI on a clean three-provider review. The owner decided it
 on 2026-12-23 at 17:24 EST; PRs that change code or scripts still need green
 CI first. Both questions in this window that it would cover were asked before
