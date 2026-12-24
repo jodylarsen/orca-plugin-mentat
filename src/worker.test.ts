@@ -1,3 +1,4 @@
+import { ASK_POLICY_MARKER } from './ask-policy'
 import { launchArgs, launchNote, readSelection, saveSelection } from './launch'
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
@@ -1579,6 +1580,49 @@ describe('worker: tick warnings', () => {
     )
     assert.equal(warnings.length, 1)
     await w.deactivate()
+  })
+})
+
+describe('worker: ask settings reach the supervisor check', () => {
+  const idleWorld = (): FakeWorld => ({
+    terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }],
+    agents: [{ orcaSessionId: 's1', agent: 'claude', state: 'idle', title: 'Orca backlog supervisor', paneKey: 't1:l1' }]
+  })
+
+  async function dispatchedBody(settings: Record<string, string | boolean | number>, promptText?: string): Promise<string> {
+    const paths = makeTempPaths()
+    if (promptText) {
+      fs.mkdirSync(paths.promptDir, { recursive: true })
+      fs.writeFileSync(paths.promptFile, promptText, 'utf8')
+    }
+    const calls: CliCall[] = []
+    const { w } = await mountWith(paths, worldCli(idleWorld(), calls), { supervisorTerminal: 'term_sup', ...settings })
+    // With timers off the worker reads its settings on the first snapshot.
+    await w.request('supervisor.snapshot')
+    const res: any = await w.request('supervisor.tick', { mode: 'tick' })
+    await w.deactivate()
+    assert.equal(res.action, 'tick', res.message)
+    const send = callsOf(calls, 'orchestration', 'send').find((c) => c.args.some((a) => a.startsWith('Scheduled backlog check')))
+    return String(send?.stdin)
+  }
+
+  it('turns the digest off from settings', async () => {
+    assert.match(await dispatchedBody({ askDigestEnabled: false }), /Ask digest: off/)
+  })
+
+  it('clamps an out-of-range digest hour to 23', async () => {
+    const body = await dispatchedBody({ askDigestHour: 30 })
+    assert.match(body, /Ask digest: (?:not due \(daily, at or after 23:00 local\)|due in this check)/)
+  })
+
+  it('a non-boolean digest switch keeps the default (on)', async () => {
+    assert.doesNotMatch(await dispatchedBody({ askDigestEnabled: 'no' }), /Ask digest: off/)
+  })
+
+  it('leaves the policy out of a custom prompt when switched off', async () => {
+    const custom = 'Custom {cycle} {completed_path}'
+    assert.ok((await dispatchedBody({}, custom)).includes(ASK_POLICY_MARKER))
+    assert.ok(!(await dispatchedBody({ askPolicyForCustomPrompts: false }, custom)).includes(ASK_POLICY_MARKER))
   })
 })
 

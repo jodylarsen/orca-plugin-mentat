@@ -130,6 +130,29 @@
         "maxLength": 500
       },
       {
+        "key": "askDigestEnabled",
+        "title": "Ask the owner in one daily digest",
+        "description": "Hold non-urgent questions to the owner for one batched set a day instead of asking as they arise. Urgent items (security exposure, data-loss risk, live outage, deadline today) are still asked at once.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "askDigestHour",
+        "title": "Ask digest hour (local time)",
+        "description": "Hour of the day (0-23, local time) at or after which the daily ask digest is due.",
+        "type": "integer",
+        "default": 9,
+        "minimum": 0,
+        "maximum": 23
+      },
+      {
+        "key": "askPolicyForCustomPrompts",
+        "title": "Add the ask policy to custom prompts",
+        "description": "Append Mentat's ask policy (look up earlier answers, read standing defaults, decide and report within existing rules, batch questions) to custom prompt versions that do not already contain it. It never widens what the supervisor may do.",
+        "type": "boolean",
+        "default": true
+      },
+      {
         "key": "prReviewForgeApiUrl",
         "title": "PR review: forge API URL",
         "description": "Forgejo/Gitea API base for `mentat-pr-review`, e.g. https://forge.example/api/v1. https only (http for localhost). Empty disables the tool.",
