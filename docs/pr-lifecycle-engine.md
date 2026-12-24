@@ -143,7 +143,7 @@ What the loop does not give us, and how the design covers it:
 |---|---|
 | Timers that survive restarts | A stored timestamp per record (`stateSince`, `lastProgressAt`), compared with the clock on every pass |
 | Exactly-once activities | Head-guarded forge calls, intents written before acting (§6.4), Orca request receipts |
-| Visibility and history | An append-only `journal.jsonl` per machine, plus the panel view |
+| Visibility and history | An append-only `journal.jsonl` per machine, plus the Lifecycle subtab of the `.mentat` editor (§16.1) |
 | Retries with backoff | Per-record backoff fields and the stall alarm |
 
 ### 2.1 The software-factory pattern, in deterministic code
@@ -1847,7 +1847,7 @@ the gate once.
 
 | Phase | Mode | What runs | Exit criteria to go on |
 |---|---|---|---|
-| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened, and lists the acceptance criteria that opted out of a test with their reasons (§3.2.6). (i) The test runner module (`pr-lifecycle-test.ts`, §16): spawn with an argument list, timeout and tree kill on every OS, environment allowlist, log cap and secret scan, coverage regex. (h) A branch mode in the review tool, `--branch B --artifacts PATH[#HEADING]…`, that reviews the full text of the design documents at the tip, and their diff since the last design review, with no PR (§3.2.7) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
+| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The Lifecycle subtab of the `.mentat` editor and the pane's summary (§16.1). (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened, and lists the acceptance criteria that opted out of a test with their reasons (§3.2.6). (i) The test runner module (`pr-lifecycle-test.ts`, §16): spawn with an argument list, timeout and tree kill on every OS, environment allowlist, log cap and secret scan, coverage regex. (h) A branch mode in the review tool, `--branch B --artifacts PATH[#HEADING]…`, that reviews the full text of the design documents at the tip, and their diff since the last design review, with no PR (§3.2.7) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
 | 1. Observe | `observe` | Full reconcile, records, journal with `would` actions, stall alarms, the summary in supervisor checks. **No** forge writes, no dispatches, no ledger gates (gates are listed as "would raise"). Also counts pushed branches with no PR, for the G12 review | Per repository, its first `prLifecycleObserveMerges` merges (default 10), not a number of days (owner, 2026-12-24 17:40). A merge counts when the PR merged in that repository while the engine was watching it and the engine had predicted it: a would-merge on the merged head before or at the merge. An unpredicted merge does not count and raises one alarm. A would-merge that violates a clause, found by an independent read-only check, restarts the count at 0. Stall times measured and compared with §1.2 |
 | 2. Mechanical | `act` | Review runs, target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. `prLifecycleTestRunner = full` is one of them, and in this stage the engine's receipt is compared with the agent's and with CI on the same head, and any disagreement is journalled. Mode `all` follows only after the repository's first `prLifecycleActMerges` merges with `full` and no unexplained disagreement. A repository can only get here after its observe phase: 10 counted merges (G1). Start with this repository (GitHub) and one Forgejo repository | Per repository, the engine's own first `prLifecycleActMerges` merges (default 10), not a number of days, with no rule violation, no double action, and each alarm explained (owner, 2026-12-24 18:03) |
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | Per repository, the first `prLifecycleDispatchCompletions` finished dispatches (default 10), each of which pushed a new head, not a number of days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured (owner, 2026-12-24 18:03) |
@@ -1940,7 +1940,8 @@ The proposed modules follow the flat `src/` layout:
 | `src/pr-review-run.ts`, `src/pr-review-cli.ts` (existing) | Phase 0: `verdict.json`; delta mode `--delta-from <sha>` with the coverage check; `--tdd-red <sha>`; branch mode for the design review | The `pr-review*.ts` rules. The delta comes from the record's worktree, or else a cache clone under `<stateDir>/pr-lifecycle/git/`, using the remote's existing git auth. `git` is spawned with `execFile` and an argument list, never a shell, and the token is never put on a command line. Building the delta with the forges' compare APIs instead is not checked yet and is not relied on |
 | `src/worker.ts` | Loop wiring (§6.1), RPCs, snapshot field | |
 | `src/protocol.ts` | `PrLifecycleView` in `SupervisorSnapshot` | |
-| `panel/` | A work view grouped by SDLC phase, then by state: holds, gates, alarms, phase evidence, the journal tail | Every dynamic string through `esc()`; no `window.confirm` |
+| `editor/` | A **Lifecycle** subtab next to the existing Blockers & Decisions view: the state diagram, phase strip, record list and record detail for the project the `.mentat` file belongs to (§16.1) | Every dynamic string through `esc()`; no `window.confirm`; errors through `reportError`; the drawing is `panel/state-diagram.js`, imported and not copied |
+| `panel/` | Only a summary: counts per phase, holds and alarms for every project, and a link that opens the project's `.mentat` file on the Lifecycle subtab | Same escaping and dialog rules |
 
 The repository conventions apply throughout:
 
@@ -1950,6 +1951,50 @@ The repository conventions apply throughout:
 - `--limit 2000` on `terminal list` and `worktree list`;
 - every UI-facing error goes through `createErrorLogger` and `reportError`;
 - releases follow AGENTS.md.
+
+### 16.1 The state diagram: a subtab of the `.mentat` editor
+
+Owner decision, 2026-12-24: the visual of where work is in the state machine goes in the
+`.mentat` editor as a subtab, because it needs more room than the control-room pane has. The
+editor today has no tabs (`editor/index.html` is one header and one `<main>`), so this adds a
+tab bar with two tabs: **Blockers & Decisions** (unchanged, the default) and **Lifecycle**.
+
+What follows from that:
+
+- **Scope is one project.** A `.mentat` file belongs to one project, so the Lifecycle subtab
+  shows the records whose `project` field matches (§5.2), across that project's repositories.
+  The machine-wide view is the summary in the pane (above), which counts records per phase
+  for every project and opens the right file on the right subtab.
+- **Data comes from the worker, not the file.** The `.mentat` document stays a briefing. The
+  subtab calls a new RPC, `prLifecycle.view`, with the project, and gets a `PrLifecycleView`
+  (the same type the pane's summary uses, `src/protocol.ts`). It polls while the editor is
+  visible and stops when it is hidden, and it does not touch the document or the reconcile
+  banner.
+- **One definition of the machine.** `src/pr-lifecycle.ts` exports the machine in the shape of
+  `StateMachineView` (as `src/session-states.ts` does for sessions), so `renderStateDiagramSvg`
+  draws it unchanged and nothing in `editor/` or `panel/` names a state. The editor imports
+  `../panel/state-diagram.js`. If the plugin's packaging does not allow that path, the module
+  moves to a shared folder and both import it from there, with no copy.
+- **Layout.** A phase strip across the top (nine phases, a count in each, a mark on any with a
+  hold or alarm). Below it, the record list on the left and the selected record's detail on
+  the right: the diagram with the current state, the last change and the allowed next states
+  marked, then the phase evidence (artifacts, red, green and full receipts with their
+  `source`, the engine's test log tail, the review verdict, CI), the holds and alarms, and
+  the journal tail. A narrow editor stacks the list above the detail.
+- **Large machine.** The diagram has about a dozen states, and the editor gives it the width
+  the pane does not. If it still crowds, the diagram shows the selected record's current
+  phase only, and the strip carries the overview.
+- **Gates stay in the first tab.** An owner gate the engine raises (`design-signoff`,
+  `tests-failing`, `round-ceiling`) is an ordinary ledger entry. The Lifecycle subtab links
+  to it in Blockers & Decisions and does not duplicate the answer flow or its confirm step.
+- **Read only.** The subtab shows state and offers no actions. Registration, `skip`,
+  `reopen` and `abandon` stay in the CLI and the supervisor (§5.4).
+- **Tests.** Pure functions in a new `editor/lifecycle-view.js`, tested as `ask-view.js` is
+  (`editor/lifecycle-view.test.js`): the phase strip counts, the list order, the detail
+  rendering for each state, escaping of every dynamic string, the empty state for a project
+  with no records, and the diagram marking the current state from a fixture.
+
+Phase 0 (d) in §14 is read as this subtab plus the pane summary.
 
 Open questions for the owner, to be batched in the digest rather than asked now:
 
