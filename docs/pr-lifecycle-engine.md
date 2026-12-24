@@ -1,13 +1,18 @@
 # PR lifecycle engine
 
 Status: design draft, 2026-12-24, revised the same day for the owner's delta review rule
-(§3.5). Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
+(§3.5) and for SDLC phases in the state machine (§3.2). Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
 
 This document designs a deterministic engine inside Mentat. The engine takes every piece of
-agent work through the same steps:
+agent work through the same SDLC phases (§3.2):
 
-> work done → tests pass → draft PR → CI green → three-provider review clean → out of draft →
-> approval under the standing rule → merge → pull the target branch → remove the worktree and branch
+> planning → requirements → architecture → implementation → testing → PR submitted →
+> reviewing → PR approved → merged
+
+Inside the last four phases the steps are:
+
+> draft PR → CI green → three-provider review clean → out of draft → approval under the
+> standing rule → merge → pull the target branch → remove the worktree and branch
 
 Today an agent session carries those steps in its own context. When the session exits, goes
 idle, is compacted or loses its host to a restart, the PR stops wherever it was. The engine
@@ -88,6 +93,9 @@ session still being alive and still remembering the step.
   red CI, review findings and conflicts. The engine does not wait for a sweep to find the
   PR.
 - A record that does not advance raises one alarm.
+- Work registered before it has a PR is tracked from planning onward, with the evidence each
+  phase left behind (§3.2). So a session that exits during planning or implementation leaves
+  a record that says where the work stopped.
 
 ---
 
@@ -157,7 +165,90 @@ SHA it was read for.
 | `ledger` | `ledger.jsonl` | Owner gates and their answers (§8) |
 | `paused` | `paused.json` (global and per project) | Existing pause state |
 
-### 3.2 States
+### 3.2 SDLC phases and states
+
+The state machine has two levels. The **phase** is the SDLC phase the work is in, and it is
+what the panel, the supervisor summary and the journal show first. The **state** is the
+exact position inside the phase, and it is what `decide()` works on. Each state belongs to
+exactly one phase, so the phase is always derived from the state and is never stored on its
+own.
+
+| Phase | States | Entered when | Left when (live facts and recorded evidence) |
+|---|---|---|---|
+| `planning` | `planning` | Work is registered with the `full` or `change` track (§5.4) | A plan artifact is recorded and present (§3.2.1) |
+| `requirements` | `requirements` | Planning is done or skipped | A requirements artifact with at least one acceptance criterion is recorded |
+| `architecture` | `architecture` | Requirements are done or skipped | An architecture artifact is recorded, or the track skips this phase |
+| `implementation` | `implementing` | The phases before it are done or skipped, or work is registered with the `fix` track | The branch has at least one commit beyond its base, and the agent records a test run or advances the phase |
+| `testing` | `testing` | Implementation is done | A passing test receipt for the exact branch tip, with a clean worktree. A failing receipt keeps the work here |
+| `pr_submitted` | `ci_pending`, `ci_red` | A PR is open whose head is the registered branch (normally a draft) | CI is success on `head` |
+| `reviewing` | `review_due`, `review_findings`, `conflict`, `ready_draft`, `awaiting_approval` | CI is success on `head` | The review is clean on `head` (§3.5), the PR is out of draft, and the approvals are present on `head` (Forgejo) or not needed (GitHub) |
+| `pr_approved` | `merge_ready`, `wait_base` | Every merge condition in §3.3 holds except the merge itself | The forge reports the PR merged |
+| `merged` | `merged`, `cleanup`, `done` | The forge reports the PR merged, whoever merged it | `done`, then archived |
+
+`closed` (closed without merging) is outside the nine phases. It is terminal, and the panel
+shows it as **abandoned**.
+
+Phases move forward in order. They move back only on facts:
+
+- a new `head` on an open PR returns the work to `pr_submitted` (state `ci_pending`);
+- a new commit on the branch before the PR opens returns `testing` to `testing` with no
+  receipt, because a receipt is bound to the tip it was made on;
+- a change to an artifact of a finished phase does not move the work back. Whether a changed
+  plan means more work is a judgment. The engine journals the change and shows it to the
+  supervisor.
+
+#### 3.2.1 Phase evidence
+
+The engine does not judge whether a plan, a requirements list or an architecture is good.
+That is judgment, and the three-provider review of the PR covers it, because the artifacts
+are committed on the branch and are part of the reviewed diff. The engine checks only
+facts it can read deterministically:
+
+| Phase | Evidence | Check |
+|---|---|---|
+| `planning` | A path on the branch, optionally `path#heading` | The file is committed at the branch tip and the file or section is not empty |
+| `requirements` | A path or `path#heading` | As above, and the section has at least one list item under a heading matching `prLifecycleRequirementsHeading` (default `Acceptance criteria`) |
+| `architecture` | A path or `path#heading` | As for planning |
+| `implementation` | The branch | `git rev-list --count <base>..<branch>` is at least 1 |
+| `testing` | A test receipt: command, exit code, tip SHA, time, optional log path | Exit code 0; the tip SHA equals the branch tip now; `git status --porcelain` in the worktree is empty |
+
+One document can serve several phases through `path#heading`, for example one design doc with
+"Plan", "Acceptance criteria" and "Architecture" sections, as this document does. The engine
+records each artifact's blob SHA so it can notice a later change. With
+`prLifecyclePhaseEvidence = branch-or-url`, a ticket or doc URL is also accepted. It is
+recorded as unchecked, because the engine does not log in to ticket systems to read it.
+
+A test receipt is reported by the agent through the CLI (§5.4). The engine checks the tip and
+the clean worktree itself, but it cannot prove the command was run. CI on the exact head
+stays the gate that matters for merging (§3.3 clause 2). The receipt only records that the
+work was tested before the PR opened, which is the owner's "tests pass → draft PR" step.
+
+#### 3.2.2 Tracks
+
+Not every change needs requirements and an architecture. A **track** names the phases a
+piece of work goes through. It is set at registration and journalled:
+
+| Track | Phases | For |
+|---|---|---|
+| `full` | all nine | New features and non-trivial changes. The owner's development workflow asks for planning documents (requirements, architecture, task list) before coding non-trivial work |
+| `change` | `planning`, `implementation`, `testing`, then the PR phases | Bounded changes that need a plan but no new requirements or architecture |
+| `fix` | `implementation`, `testing`, then the PR phases | Bug fixes, docs and follow-ups filed from a review |
+
+`prLifecycleDefaultTrack` (default `full`) applies when registration names none. A lighter
+track needs a `--reason`, which is journalled and shown to the supervisor. Skipped phases are
+recorded as `skipped` with that reason. A PR that was never registered is adopted at
+`pr_submitted`, and its earlier phases are recorded as `unknown`, not as missing. Roadmap
+§5.2 lists a durable task state machine and acceptance criteria per task. This is the PR
+side of that item, and the phases can later be fed from Orca's task graph instead of the
+CLI.
+
+When a PR opens while a phase of a registered track has no evidence, the engine follows
+`prLifecyclePhaseEvidenceMode`. With `warn` (the default during rollout), it journals the gap
+and raises one alarm. With `block`, it adds the hold `phase-evidence-missing`. The hold lifts
+when the evidence is recorded or the supervisor records a skip. It stops the merge, but it
+does not stop CI, review or fixes. It is not an owner gate.
+
+#### 3.2.3 States
 
 A record is always in exactly one **state**. On top of the state it may carry any number of
 **holds**: reasons the engine will not act right now, such as a pause, an excluded repository
@@ -166,7 +257,11 @@ still follows the live facts while a hold is in place.
 
 | State | Meaning | Exit conditions (checked against live facts for the current `head`) | Next |
 |---|---|---|---|
-| `local` | Work registered by an agent (repo, branch, worktree). No PR yet. | A PR is open whose head branch (or AGit topic) is the registered branch | `ci_pending` |
+| `planning` | Work registered (repo, branch, worktree, track). No PR yet | Plan evidence recorded (§3.2.1), or the track skips it. A PR opening at any pre-PR state → `ci_pending` (§3.2.2) | `requirements`, `implementing`, `ci_pending` |
+| `requirements` | Plan done or skipped | Requirements evidence with an acceptance criterion, or skipped | `architecture`, `ci_pending` |
+| `architecture` | Requirements done or skipped | Architecture evidence, or skipped | `implementing`, `ci_pending` |
+| `implementing` | Design phases done or skipped | A commit beyond the base, and a test receipt or an `advance` | `testing`, `ci_pending` |
+| `testing` | Implementation done; no passing receipt on the tip | A passing receipt on the tip with a clean worktree → ready for the PR (opened by the agent; the engine opens none while G12 is not granted). A new commit clears the receipt | `ci_pending` |
 | `ci_pending` | PR open; CI on `head` not settled | All required contexts present, none pending, all success → `review_due`. Any failure or error → `ci_red`. No status at all after `noCiGraceMinutes` → hold `no-ci`. Still pending after `ciWaitMinutes` → stall clock only, never treated as a failure | `review_due`, `ci_red` |
 | `ci_red` | CI failed on `head` | `head` changes (a fix was pushed) → `ci_pending`. CI on the same `head` turns success (a re-run) → `review_due` | `ci_pending`, `review_due` |
 | `review_due` | CI success on `head`; no verdict of the kind §3.5 calls for on this head: whole-PR `(head, diffHash)` up to the round cap, delta `(fromHead, head, deltaHash)` after it | Verdict written: `clean` → `ready_draft` or `awaiting_approval` or `merge_ready`; `findings` → `review_findings`; `error` → §12 (quota wait, one retry, then alarm). `head` changes → `ci_pending` | as listed |
@@ -354,7 +449,8 @@ classifier, which already keeps empty or failed answers as `error`.
 | `ci_red` | `fix-ci` | Reproduce locally, fix, run the tests, commit in ECC format, push to the same branch (or the same AGit topic) | Force-push, merge, change the draft state, touch other branches, edit CI to skip checks |
 | `review_findings` | `fix-review` | Triage each finding into fix, file (pre-existing, post-cap Medium/Low, or in a delta review outside the changed lines) or propose decline. Write `findings.json` (id, provider, severity, `file:line` at `head` where the finding has one, resolution, issue link or evidence). Fix the "fix" items, push and file the issues | Decide a decline alone. A proposed decline goes to the supervisor through `resolveFinding` |
 | `conflict` | `resolve-conflict` | Merge the base into the branch (no rebase, so no force-push), resolve, test, push | Rebase or force-push |
-| `local` (not now: G12, §15) | `open-pr` | Open the draft PR with a real title and body | Open one beyond the PR cap or the stack depth |
+| `testing` with a passing receipt (not now: G12, §15) | `open-pr` | Open the draft PR with a real title and body | Open one beyond the PR cap or the stack depth |
+| A stalled pre-PR state whose owning session is gone (not now: G13, §15) | `resume-<phase>` | Continue the work from the recorded phase, artifacts and branch, record evidence through the CLI | Skip a phase of the track, rewrite a finished phase's artifact without saying so, open a PR before a passing receipt |
 
 How a dispatch runs:
 
@@ -454,13 +550,23 @@ the ledger. Losing a record therefore loses only history.
 ```jsonc
 {
   "schema": 1,
-  "key": "forgejo:owner/repo#12",            // forge kind + repo + number
+  "key": "forgejo:owner/repo#12",            // forge kind + repo + number; work registered before its
+                                             // PR keeps "forgejo:owner/repo@fix/thing" for life and gets "number" later
   "forge": "forgejo",                        // "forgejo" | "github"
   "repo": "owner/repo",
   "number": 12,
   "flow": "branch",                          // "branch" | "agit" (Forgejo AGit, §9.3)
   "project": "mentat-project-slug",          // Mentat project, for the ledger and pauses
   "headBranch": "fix/thing",                 // or the AGit topic
+  "track": "full",                           // "full" | "change" | "fix" | "adopted" (§3.2.2)
+  "phases": {                                // per phase; derived from evidence where possible
+    "planning":     { "status": "done", "evidence": "docs/thing.md#Plan", "blob": "<sha>", "at": "…", "by": "term_…" },
+    "requirements": { "status": "done", "evidence": "docs/thing.md#Acceptance criteria", "blob": "<sha>", "at": "…" },
+    "architecture": { "status": "skipped", "reason": "…", "at": "…" },
+    "implementation": { "status": "done", "at": "…" },
+    "testing":      { "status": "done", "receipt": { "command": "…", "exit": 0, "tip": "<sha>", "at": "…" } }
+  },                                         // a phase with no entry yet is "pending"; adopted PRs: "unknown"
+                                             // "phase" itself is not stored: it is derived from "state" (§3.2)
   "registeredBy": { "handle": "term_…", "dispatchId": null },   // who registered the work, if anyone
   "worktree": { "host": "local", "path": "/abs/path", "branch": "fix/thing" },  // derived when possible
   "policy": {
@@ -502,11 +608,22 @@ the engine would have done (§14). The journal is append-only and rotated like `
 
 ### 5.4 Registration
 
-Agents can register work before a PR exists, so the engine knows the branch, worktree and
-policy. Registration goes through an RPC (`prLifecycle.register`) and through a small
-Node-run CLI, `mentat-pr-lifecycle register --repo OWNER/REPO --branch B [--no-merge]
-[--keep-draft]`. That CLI follows the same rules as `pr-review-cli.ts` (§16). Registration is
-optional. An open PR that was never registered is adopted with `policy.autoMerge` taken from
+Agents can register work before a PR exists, so the engine knows the branch, worktree,
+track and policy. Registration goes through an RPC (`prLifecycle.register`) and through a
+small Node-run CLI that follows the same rules as `pr-review-cli.ts` (§16):
+
+- `mentat-pr-lifecycle register --repo OWNER/REPO --branch B [--track full|change|fix
+  --reason TEXT] [--no-merge] [--keep-draft]`;
+- `mentat-pr-lifecycle evidence --key K --phase P --artifact PATH[#HEADING]|URL`: records a
+  phase's evidence. The engine checks it (§3.2.1) on its next pass, and the phase is done
+  only when the check passes;
+- `mentat-pr-lifecycle tested --key K --command TEXT --exit N [--log PATH]`: records a test
+  receipt for the current tip;
+- `mentat-pr-lifecycle advance --key K` (ends `implementing`) and `skip --key K --phase P
+  --reason TEXT` (only for a phase the track skips, or by the supervisor).
+
+The engine never writes these itself. Registration is optional. An open PR that was never
+registered is adopted at `pr_submitted`, track `adopted`, with `policy.autoMerge` taken from
 the repository's settings.
 
 ---
@@ -526,6 +643,9 @@ moving while the clock is off. A pass:
    `prLifecycleRepoConcurrency` (default 3):
    - Read the open PRs, plus PRs closed since the last pass's checkpoint, so that merges made
      by others are seen.
+   - For registered work with no PR yet, read the branch tip, the commits beyond the base, the
+     worktree's clean state and each recorded artifact's blob at the tip, with `git` in the
+     record's worktree (§3.2.1).
    - Collect facts (§3.1). Slow forge, git and CLI calls run **outside** any lock.
 4. For each PR, call the pure `decide(record, facts, settings, now)`. It returns the new
    state, holds, and the actions, gates and alarms to perform. It has no I/O.
@@ -621,6 +741,8 @@ threshold for its state class. The thresholds are proposed defaults (settings, �
 
 | Class | States | Default |
 |---|---|---|
+| Design (pre-PR) | `planning`, `requirements`, `architecture` | 24 h with no evidence recorded and no commit on the branch |
+| Building (pre-PR) | `implementing`, `testing` | 48 h with no new commit and no receipt |
 | Mechanical | `review_due`, `ready_draft`, `merge_ready`, `merged`, `cleanup` | 2 h (should be minutes; hours means something is broken) |
 | Waiting on CI | `ci_pending` | 2 h after `ciWaitMinutes` |
 | Waiting on an agent | `ci_red`, `review_findings`, `conflict` | 6 h |
@@ -643,7 +765,7 @@ An alarm becomes an owner gate only when the stall has a gate kind of its own (�
 
 Each supervisor check gets one block from the engine:
 
-- counts by state;
+- counts by phase, and by state within each phase;
 - records stalled, holds and gates open;
 - mechanical actions taken since the last check;
 - records waiting on the supervisor (`resolveFinding`).
@@ -858,6 +980,12 @@ or empty until the owner grants them (§15).
 |---|---|---|---|
 | `prLifecycleMode` | `off` \| `observe` \| `act` \| `act+dispatch` | `observe` | Rollout (§14) |
 | `prLifecycleRepos` | list | empty (opt-in per repository) | Which repositories this machine manages |
+| `prLifecycleDefaultTrack` | `full` \| `change` \| `fix` | `full` | SDLC phases (§3.2.2): the owner's development workflow plans non-trivial work first |
+| `prLifecycleTracks` | map of track → phases | as in §3.2.2 | Which phases each track includes |
+| `prLifecyclePhaseEvidence` | `branch` \| `branch-or-url` | `branch` | Where phase artifacts may live (§3.2.1) |
+| `prLifecyclePhaseEvidenceMode` | `warn` \| `block` | `warn` (proposed during rollout) | Missing evidence when the PR opens |
+| `prLifecycleRequirementsHeading` | text | `Acceptance criteria` | The requirements check |
+| `prLifecyclePhaseSignoff` | list of phases | empty (proposed) | Phases that end only on an owner answer through the ask policy (§8). Open question 4 |
 | `prLifecycleExcludedRepos` | list | the four repositories the owner's rule excludes | Auto-merge exclusions |
 | `prLifecycleIntervalSeconds` | int 30–3600 | 120 | |
 | `prLifecycleAllowedBases` | list | `main,develop` | "its base is main, develop, or a branch already merged below it" |
@@ -891,6 +1019,7 @@ or empty until the owner grants them (§15).
 | `prLifecycleNoCiDocsOnly` **A** | bool | false | G10, with reviewer approval and a bot merge |
 | `prLifecycleNoCiDocsPatterns` | list | `LICENSE*,COPYING*,*.md,docs/**` | What counts as docs-only. Anything else is code |
 | `prLifecycleCloseVerifiedDuplicates` **A** | bool | false | N1 |
+| `prLifecycleDispatchPrePr` **A** | bool | false | G13 (not granted) |
 | `prLifecycleMaxDispatches` / `…PerRepo` | int | 1 / 1 (owner: 1 at first) | G4 cap |
 | `prLifecycleDispatchTimeoutMinutes` | int | 90 | |
 | `prLifecycleReuseOwner` | bool | true | |
@@ -928,6 +1057,10 @@ an unparseable exclusion list could otherwise exclude nothing.
 | Stalled CI runner or reviewer service | CI pending past the threshold on every PR in a repository, or every review in a provider erroring | One alarm to the supervisor. The engine restarts nothing. The supervisor may restart a stateless service once under the 2026-12-24 grant (N3) |
 | A rotation PR for an exposed credential | Ordinary PR | Ordinary lifecycle. The deploy step and the choice to rotate stay with agents under the 2026-12-24 grant (N2). Admin, root and backup credentials go to the owner |
 | Findings loop | `round` (whole-PR and delta) reaches the ceiling | Gate `round-ceiling` |
+| The owning session exits before the PR | A pre-PR state stalls (§7.1) | One alarm with the phase, the artifacts and the branch tip. With G13, a `resume-<phase>` dispatch |
+| A PR opens with a phase's evidence missing | `phases` of a registered track | `warn`: journal and one alarm. `block`: hold `phase-evidence-missing` (§3.2.2) |
+| A finished phase's artifact changes | Blob SHA at the tip differs from the recorded one | Journal and show to the supervisor. No automatic move back |
+| A stale test receipt | The receipt's tip is not the branch tip | `testing` again with no receipt. A receipt is never carried to a new tip |
 | Delta start not an ancestor | `git merge-base --is-ancestor <fromHead> <head>` fails | Hold `history-rewritten` and its gate. No delta review runs, and no whole-PR round replaces it |
 | Delta coverage check fails | `verdict.json` coverage result | Verdict `error`: retry once, then an alarm. Never `clean` |
 | Delta input too large | Tool exit 4 with the size reason | Gate `diff-too-large`, with the same cap as a whole-PR review |
@@ -978,7 +1111,17 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
    - hunk placement: a line just outside a hunk, a pure deletion, a renamed file, and a file
      the delta did not touch;
    - quota fallback on and off, and Google error `timeout` (not quota);
-   - the excluded repository list, pause, `policy.autoMerge = false`.
+   - the excluded repository list, pause, `policy.autoMerge = false`;
+   - phases: every state maps to exactly one phase, and the phase never moves forward
+     without its evidence;
+   - each track: skipped phases are skipped, required ones are not;
+   - a requirements section with no list item fails; `path#heading` with a missing heading
+     fails; an artifact not committed at the tip fails;
+   - a receipt with exit 1, a receipt for an older tip, and a dirty worktree each keep the
+     work in `testing`;
+   - a PR opening during `planning` goes to `ci_pending`, and the missing phases are
+     handled per `warn` and `block`;
+   - an adopted PR's earlier phases are `unknown` and block nothing.
 2. **Guard tests with positive controls** (per the `verify-claims` method). For each "never"
    in this design there is a test that would fail if the guard were removed, and a control
    showing the action does happen when the guard's condition is met:
@@ -997,7 +1140,9 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
      body and the merge log;
    - never `branch -D`;
    - never touch the main checkout;
-   - never raise a gate twice.
+   - never raise a gate twice;
+   - never mark a phase done from a CLI call alone, without the engine's own check;
+   - never dispatch pre-PR work without G13.
 3. **Review tool delta mode** (Phase 0 (f)), against a fixture repository:
    - the input holds every changed line and the full text of each non-excluded changed file;
    - `deltaHash` is stable for the same input and changes with the full-text settings;
@@ -1093,6 +1238,7 @@ widening of the rules themselves.
 | **G10** | Granted 2026-12-23 17:24; **reworked** by the G3 answer | Docs-only or licence-only PR with no CI and a clean three-provider review: reviewer approval, then merge as the bot. If the bot is not on the merge whitelist, a gate; never the owner's identity | `prLifecycleNoCiDocsOnly`, `prLifecycleNoCiDocsPatterns` |
 | **G11** | Superseded 2026-12-23 22:38 | (was a one-off diff cap raise) | The review cap is 1 MB; `diff-too-large` fires only above it |
 | **G12** | **NOT NOW** 09:19 | Engine-opened draft PRs | Revisit if the observe phase finds pushed branches with no PR. Observe mode counts them |
+| **G13** | **NEW, not yet asked** (2026-12-24) | Dispatch an agent to resume pre-PR work (planning to testing) when the record stalls and its owning session is gone | `prLifecycleDispatchPrePr` **A**, off. Without it, a stalled pre-PR record raises an alarm only (§12). G4 covers only red CI, findings and conflicts |
 
 Granted on 2026-12-24. The design relies on these as they are and does not widen them:
 
@@ -1128,11 +1274,11 @@ The proposed modules follow the flat `src/` layout:
 | `src/pr-lifecycle-forge.ts` | Fact collection and actions for Forgejo (reusing `createForgeClient`, `fetchCiStatus`, `failingCiReport`, `runCommitSha`) and for GitHub | The token never leaves the module and is never logged |
 | `src/pr-lifecycle-dispatch.ts` | Briefs, `worker-start`, receipts, caps | Uses `launch.ts` for the agent and model |
 | `src/pr-lifecycle-gates.ts` | Gate IDs, ledger raise and read, ask-policy hooks | Depends on `ask-policy.ts` once `feat/fewer-questions` lands |
-| `src/pr-lifecycle-cli.ts` | `mentat-pr-lifecycle register` | Run by Node directly, so the same rule as `pr-review*.ts` applies: erasable TypeScript, `.ts`-suffixed relative imports, `node:` built-ins only, and imports only of other files that follow the same rule |
+| `src/pr-lifecycle-cli.ts` | `mentat-pr-lifecycle register`, `evidence`, `tested`, `advance`, `skip` | Run by Node directly, so the same rule as `pr-review*.ts` applies: erasable TypeScript, `.ts`-suffixed relative imports, `node:` built-ins only, and imports only of other files that follow the same rule |
 | `src/pr-review-run.ts`, `src/pr-review-cli.ts` (existing) | Phase 0: `verdict.json`; delta mode `--delta-from <sha>` with the coverage check | The `pr-review*.ts` rules. The delta comes from the record's worktree, or else a cache clone under `<stateDir>/pr-lifecycle/git/`, using the remote's existing git auth. `git` is spawned with `execFile` and an argument list, never a shell, and the token is never put on a command line. Building the delta with the forges' compare APIs instead is not checked yet and is not relied on |
 | `src/worker.ts` | Loop wiring (§6.1), RPCs, snapshot field | |
 | `src/protocol.ts` | `PrLifecycleView` in `SupervisorSnapshot` | |
-| `panel/` | A PRs view: states, holds, gates, alarms, the journal tail | Every dynamic string through `esc()`; no `window.confirm` |
+| `panel/` | A work view grouped by SDLC phase, then by state: holds, gates, alarms, phase evidence, the journal tail | Every dynamic string through `esc()`; no `window.confirm` |
 
 The repository conventions apply throughout:
 
@@ -1150,3 +1296,8 @@ Open questions for the owner, to be batched in the digest rather than asked now:
    rollout?
 3. If observe mode finds pushed branches with no PR, should G12 be granted (owner,
    2026-12-24 09:19: revisit then)?
+4. Should any SDLC phase end only on the owner's sign-off, for example requirements on the
+   `full` track (`prLifecyclePhaseSignoff`)? This design says no: the artifacts are reviewed
+   with the PR.
+5. Is `full` the right default track, or should registration have to name one?
+6. G13: may the engine dispatch an agent to resume stalled pre-PR work?
