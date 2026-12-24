@@ -274,11 +274,211 @@ still follows the live facts while a hold is in place.
 | `merged` | The forge reports the PR merged, whoever merged it | The local checkout of the target branch contains the merge commit, or no local checkout has the target branch and `git fetch origin <target>:<target>` succeeded | `cleanup` |
 | `cleanup` | Merged and pulled; worktree and branches remain | The worktree is removed or kept with a recorded reason. The local branch is deleted (`git branch -d`, never `-D`) or kept with a reason. The remote head branch is gone (deleted by the forge or by the engine) or kept with a reason | `done` |
 | `done` | Terminal | Archived 7 days after entering `done` | |
-| `closed` | Closed without merging | Terminal. The worktree and branches are kept, because the work did not land. The engine never reopens a PR. It closes one only under the 2026-12-24 verified-duplicate grant (§4.1, N1) | |
+| `closed` | Closed without merging, or abandoned before a PR | Terminal for the engine. The worktree and branches are kept, because the work did not land. The engine never reopens a PR. It closes one only under the 2026-12-24 verified-duplicate grant (§4.1, N1). A person reopening the PR → `ci_pending` (§3.2.5) | `ci_pending` |
 
 A change of `head` from any non-terminal state sends the record back to `ci_pending`. Every
 fact is keyed on `head`, so nothing carries over from the old head except the review round
 count and, after the round cap, the head the next delta review starts from (§3.5).
+
+#### 3.2.4 Transitions
+
+The tables above say how each state is left. This section shows every move a record can
+make, including the moves back and the moves into and out of **blocked** and **done**. In
+this design both are defined precisely:
+
+- **Blocked** is not a state. It means the record carries at least one hold (§3.2.5). A
+  record is blocked *in* some state, for example "reviewing, `review_findings`, blocked by
+  `paused`". This is why the panel shows a blocked badge on a state, never a separate
+  column.
+- **Done** is the last state of the `merged` phase. It is terminal: no transition leaves it.
+
+**Diagram 1: phases.** Every edge a record can take between phases.
+
+```mermaid
+stateDiagram-v2
+    direction TB
+    state "merged" as merged_phase
+    [*] --> planning: registered, full or change track
+    [*] --> implementation: registered, fix track
+    [*] --> pr_submitted: unregistered open PR adopted
+
+    state "Before the PR" as pre {
+        planning --> requirements: plan checked, full track
+        planning --> implementation: plan checked, change track
+        requirements --> architecture: acceptance criteria checked
+        architecture --> implementation: design checked or skipped
+        implementation --> testing: commit beyond base, then a receipt or advance
+        testing --> testing: new commit clears the receipt, or a failing receipt
+    }
+    note right of pre
+        reopen goes back to any earlier phase of the track,
+        by an agent or the supervisor, with a reason
+    end note
+
+    pre --> pr_submitted: a PR opens for the branch, normally after testing
+    pre --> merged_phase: branch tip lands in the base with no PR
+    pre --> closed: abandon, with a reason
+
+    state "With an open PR" as open {
+        pr_submitted --> reviewing: CI success on head
+        reviewing --> pr_submitted: new head
+        reviewing --> pr_approved: clean, out of draft, approvals present or not needed
+        pr_approved --> reviewing: approval lost, conflict or draft again
+        pr_approved --> pr_submitted: new head
+    }
+
+    open --> merged_phase: the forge reports it merged, whoever merged it
+    open --> closed: closed without merging
+    closed --> open: a person reopens the PR, the engine never does
+
+    merged_phase --> done: target pulled, cleanup finished
+    done --> [*]: archived after 7 days
+    closed --> [*]: archived after 7 days
+```
+
+**Diagram 2: states with an open PR.** The forward path and the usual moves back. Two moves
+apply from every state in the diagram and are not drawn on each one: a **new head** goes to
+`ci_pending`, and **`mergeable: false`** goes to `conflict`.
+
+```mermaid
+stateDiagram-v2
+    direction TB
+    [*] --> ci_pending
+    ci_pending --> ci_red: a required check failed
+    ci_red --> review_due: re-run passed on the same head
+    ci_red --> ci_pending: fix pushed, new head
+    ci_pending --> review_due: CI success
+    review_due --> review_findings: findings
+    review_findings --> ci_pending: fix pushed, new head
+    review_findings --> ready_draft: every finding resolved, still draft
+    review_due --> ready_draft: clean, still draft
+    review_due --> awaiting_approval: clean, not draft, Forgejo
+    review_due --> merge_ready: clean, not draft, GitHub
+    ready_draft --> awaiting_approval: out of draft, Forgejo
+    ready_draft --> merge_ready: out of draft, GitHub
+    awaiting_approval --> merge_ready: approvals on head
+    merge_ready --> awaiting_approval: approval stale or dismissed
+    merge_ready --> wait_base: base is an unmerged parent PR
+    wait_base --> ci_pending: parent merged and PR retargeted, CI and review again
+    conflict --> ci_pending: base merged into the branch, new head
+    conflict --> review_due: mergeable again with no new head, then re-derived
+    merge_ready --> merged: merge call accepted
+    merged --> cleanup: target branch pulled
+    cleanup --> done: worktree and branches removed or kept with a reason
+    done --> [*]
+```
+
+**Diagram 3: blocked.** Blocked runs in parallel with the position in diagrams 1 and 2. A
+hold stops the engine's actions. It does not stop observation, so the position keeps
+following the live facts while the record is blocked. When the last hold lifts, the record
+is in whatever state the facts give at that moment. That may not be the state it was
+blocked in.
+
+```mermaid
+stateDiagram-v2
+    state "Every state except done" as rec {
+        [*] --> position
+        position: position in diagrams 1 and 2, re-derived from live facts on every pass
+        --
+        [*] --> active
+        active --> blocked: a hold is added
+        blocked --> blocked: a hold is added or lifted and at least one remains
+        blocked --> active: the last hold is lifted
+    }
+```
+
+**The transition function.** With an open PR, the state is recomputed from the facts on
+every pass, and the first rule that matches wins:
+
+1. The forge reports the PR merged → `merged` (then `cleanup` and `done` from local facts).
+2. The forge reports it closed → `closed`.
+3. `mergeable` is false → `conflict`. This comes before CI because resolving a conflict
+   gives a new head, which reruns CI anyway.
+4. CI failed on `head` → `ci_red`. CI not settled → `ci_pending`.
+5. No verdict of the due kind on `head` (§3.5) → `review_due`. Unresolved blocking findings
+   → `review_findings`.
+6. Draft or WIP → `ready_draft`.
+7. Forgejo approvals missing on `head` → `awaiting_approval`.
+8. The base is an unmerged parent PR, or a base the engine must first retarget away from
+   → `wait_base`.
+9. Otherwise → `merge_ready`.
+
+So a record can jump more than one step in a pass. For example, after a restart it can go
+from `ci_pending` straight to `merge_ready` when CI and the review both finished while the
+engine was down. The rules above, not a fixed list of arrows, decide where it lands.
+
+**Every allowed move.** `decide()` exports this table as `TRANSITIONS`. A pair it computes
+that is not in the table is a bug. The engine then keeps the old state, raises one alarm
+(`illegal-transition`) and journals both states.
+
+| From | To | Trigger | Caused by |
+|---|---|---|---|
+| (new record) | `planning` / `implementing` / `ci_pending` | Registered on a `full` or `change` track / registered on the `fix` track / an unregistered open PR adopted | Agent, engine |
+| `planning` | `requirements` (full), `implementing` (change) | Plan evidence checked | Engine check of agent evidence |
+| `requirements` | `architecture` | Acceptance criteria checked | Same |
+| `architecture` | `implementing` | Design evidence checked, or the phase skipped | Same |
+| `implementing` | `testing` | A commit beyond the base, then a receipt or `advance` | Agent and engine check |
+| `testing` | `testing` | A new commit (clears the receipt), or a failing receipt | Agent |
+| any pre-PR state | an earlier pre-PR state of the track | `reopen --phase P --reason` | Agent or supervisor |
+| any pre-PR state | `ci_pending` | A PR opens for the branch | Forge |
+| any pre-PR state | `merged` | The branch tip is in the base with no PR (a direct push) | Forge, a person |
+| any pre-PR state | `closed` | `abandon --reason` | Agent or supervisor |
+| any open-PR state | any open-PR state | The transition function above, on changed facts | Forge, CI, review tool, agents |
+| any open-PR state | `merged` | The forge reports it merged | The engine or anyone else |
+| any open-PR state | `closed` | The forge reports it closed | Anyone (the engine only under N1) |
+| `closed` | `ci_pending` | The forge reports the PR open again | A person. The engine never reopens |
+| `merged` | `cleanup` | The target branch is pulled | Engine |
+| `cleanup` | `done` | The worktree and branches are removed or kept with a reason | Engine |
+| `done` | none | Terminal | |
+
+Adding or lifting a hold is not in this table, because it does not change the state
+(diagram 3).
+
+#### 3.2.5 Blocked and done
+
+**Holds.** Each hold has a scope, which says what it stops:
+
+| Hold | Added when | Scope | Lifted when |
+|---|---|---|---|
+| `paused` | A global or project pause | all | The pause ends |
+| `excluded` | The repository is on the excluded list | all (observe only) | It is taken off the list |
+| `manual` | The supervisor calls `prLifecycle.hold` | all | `prLifecycle.release` |
+| `branch-missing` | A registered branch with no PR is gone locally and on the remote | all | The branch is back, or the work is abandoned |
+| `secrets-in-diff` | The review tool's secret scan refused the diff | all | A new head that passes the scan, or the owner's answer |
+| `gate:<kind>` | Any other owner gate is open (§8.2) | merge | The answer is applied, or the fact it is bound to changes |
+| `no-ci` | No CI on a PR that is not docs-only (§3.3) | merge | CI appears on `head`, or the gate's answer |
+| `history-rewritten` | The new head does not descend from the old one | merge | The owner's answer accepts the new history |
+| `phase-evidence-missing` | `block` mode and a phase has no evidence (§3.2.2) | merge | The evidence is recorded or the phase is skipped |
+| `answer-hold` | The owner answered `hold` to a gate | merge | A fact the gate is bound to changes |
+| `keep-draft` | `policy.keepDraft` | undraft | The policy changes |
+
+Scope **all** stops every engine action: review runs, dispatches, undraft, approval, merge,
+retarget, pull and cleanup. Scope **merge** stops undraft, approval, merge, retarget and
+mark-merged, but CI re-runs, reviews and fix dispatches go on, so the work keeps moving
+towards the point where the hold is the only thing left. Scope **undraft** stops only the
+undraft.
+
+**From blocked to done.** A blocked record reaches done only through active:
+
+- If someone merges a blocked PR, the position still moves to `merged`, because observation
+  never stops. Holds of scope merge or undraft no longer mean anything then. The engine
+  lifts them and journals that. An owner gate among them is reported to the supervisor as
+  moot (§7.3), so it can be dropped from the digest. The engine writes no answer for the
+  owner.
+- Holds of scope all stay. The record waits in `merged` or `cleanup`, blocked, until they
+  lift. For example, nothing is cleaned up during a pause. Then it goes on to `done`.
+- A record in `merged` or `cleanup` can also be blocked for its own reasons, for example
+  when the target pull is blocked by local changes or a cleanup check fails (§12). That is
+  the post-merge "blocked", and it always happens before `done`.
+
+**From done to blocked: never.** `done` means the PR is merged, the target is pulled and the
+cleanup decisions are recorded. Nothing is left for a hold to stop, and a merge cannot be
+undone. A problem found after `done` is new work: a revert or a fix PR gets its own record,
+which carries `follows: <key of the done record>`. The panel shows the two linked. That new
+record can be blocked like any other.
+
+**Closed** is terminal for the engine, but not against the facts. If a person reopens the
+PR, the record goes back to `ci_pending` and is journalled with `actor: "forge"`.
 
 ### 3.3 The merge condition
 
@@ -588,6 +788,7 @@ the ledger. Losing a record therefore loses only history.
     "merged": false, "closed": false,
     "observedAt": "…"
   },
+  "follows": null,                          // key of a done record this work reverts or fixes (§3.2.5)
   "resolutions": [ { "finding": "codex-3@<head12>", "kind": "filed", "ref": "owner/repo#45", "by": "supervisor", "at": "…" } ],
   "intent": null,                            // { action, head, requestKey, startedAt }: §6.4
   "dispatch": null,                          // { kind, head, requestKey, requestId, dispatchId, startedAt, attempts }
@@ -620,7 +821,13 @@ small Node-run CLI that follows the same rules as `pr-review-cli.ts` (§16):
 - `mentat-pr-lifecycle tested --key K --command TEXT --exit N [--log PATH]`: records a test
   receipt for the current tip;
 - `mentat-pr-lifecycle advance --key K` (ends `implementing`) and `skip --key K --phase P
-  --reason TEXT` (only for a phase the track skips, or by the supervisor).
+  --reason TEXT` (only for a phase the track skips, or by the supervisor);
+- `mentat-pr-lifecycle reopen --key K --phase P --reason TEXT`: goes back to an earlier
+  pre-PR phase of the track, for example when the architecture work finds a missing
+  requirement. Not allowed once a PR is open: from then on, design changes are fixed inside
+  the PR;
+- `mentat-pr-lifecycle abandon --key K --reason TEXT`: ends pre-PR work as `closed`. The
+  branch and worktree are kept.
 
 The engine never writes these itself. Registration is optional. An open PR that was never
 registered is adopted at `pr_submitted`, track `adopted`, with `policy.autoMerge` taken from
@@ -1068,7 +1275,7 @@ an unparseable exclusion list could otherwise exclude nothing.
 | Agent force-pushes or rewrites history | New head not a descendant of the old one | Hold `history-rewritten` and gate. The engine never accepts a rewritten history on its own |
 | Agent pushes to another branch | No head change while the agent reports done | Same as "never pushes"; the brief names the branch |
 | Merge conflict | `mergeable: false` | Dispatch `resolve-conflict` (a base merge into the branch, never a rebase) |
-| The owner or another session acts by hand | A merge, close, push or undraft the engine did not make | Adopt the live state. Journal it as `actor: "forge"`. Closed means terminal and is never reopened |
+| The owner or another session acts by hand | A merge, close, reopen, push or undraft the engine did not make | Adopt the live state. Journal it as `actor: "forge"`. The engine itself never reopens a closed PR, but a PR a person reopened goes back to `ci_pending` (§3.2.5) |
 | Approval posted but not official | Reviews API `official: false` | Gate `approval-not-official`. The engine never edits whitelists |
 | Merged, but the target pull is blocked | `git merge --ff-only` fails | Uncommitted changes: patch, pull, reapply, report. Diverged: stop and alarm. Never reset, rebase or force |
 | Cleanup blocked | A §4.4 check fails | Keep, with the reason recorded. Alarm after the cleanup stall threshold |
@@ -1121,7 +1328,15 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
      work in `testing`;
    - a PR opening during `planning` goes to `ci_pending`, and the missing phases are
      handled per `warn` and `block`;
-   - an adopted PR's earlier phases are `unknown` and block nothing.
+   - an adopted PR's earlier phases are `unknown` and block nothing;
+   - transitions: a property test drives random fact sequences through `decide()` and
+     asserts every (old, new) pair is in `TRANSITIONS` (§3.2.4); `done` never leaves; adding
+     or lifting a hold never changes the derived state; the transition function's order
+     (a conflicting PR with red CI is `conflict`);
+   - blocked: a PR merged while it has a hold of scope merge goes to `merged` and the hold is
+     lifted and journalled; a hold of scope all keeps it in `merged` with no cleanup; a
+     reopened `closed` PR goes to `ci_pending`; `reopen` to a later phase, or after the PR
+     opened, is refused.
 2. **Guard tests with positive controls** (per the `verify-claims` method). For each "never"
    in this design there is a test that would fail if the guard were removed, and a control
    showing the action does happen when the guard's condition is met:
@@ -1274,7 +1489,7 @@ The proposed modules follow the flat `src/` layout:
 | `src/pr-lifecycle-forge.ts` | Fact collection and actions for Forgejo (reusing `createForgeClient`, `fetchCiStatus`, `failingCiReport`, `runCommitSha`) and for GitHub | The token never leaves the module and is never logged |
 | `src/pr-lifecycle-dispatch.ts` | Briefs, `worker-start`, receipts, caps | Uses `launch.ts` for the agent and model |
 | `src/pr-lifecycle-gates.ts` | Gate IDs, ledger raise and read, ask-policy hooks | Depends on `ask-policy.ts` once `feat/fewer-questions` lands |
-| `src/pr-lifecycle-cli.ts` | `mentat-pr-lifecycle register`, `evidence`, `tested`, `advance`, `skip` | Run by Node directly, so the same rule as `pr-review*.ts` applies: erasable TypeScript, `.ts`-suffixed relative imports, `node:` built-ins only, and imports only of other files that follow the same rule |
+| `src/pr-lifecycle-cli.ts` | `mentat-pr-lifecycle register`, `evidence`, `tested`, `advance`, `skip`, `reopen`, `abandon` | Run by Node directly, so the same rule as `pr-review*.ts` applies: erasable TypeScript, `.ts`-suffixed relative imports, `node:` built-ins only, and imports only of other files that follow the same rule |
 | `src/pr-review-run.ts`, `src/pr-review-cli.ts` (existing) | Phase 0: `verdict.json`; delta mode `--delta-from <sha>` with the coverage check | The `pr-review*.ts` rules. The delta comes from the record's worktree, or else a cache clone under `<stateDir>/pr-lifecycle/git/`, using the remote's existing git auth. `git` is spawned with `execFile` and an argument list, never a shell, and the token is never put on a command line. Building the delta with the forges' compare APIs instead is not checked yet and is not relied on |
 | `src/worker.ts` | Loop wiring (§6.1), RPCs, snapshot field | |
 | `src/protocol.ts` | `PrLifecycleView` in `SupervisorSnapshot` | |
