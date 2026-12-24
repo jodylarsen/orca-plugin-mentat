@@ -2,7 +2,7 @@
 
 Status: design draft, 2026-12-24, revised the same day for the owner's delta review rule
 (§3.5), for SDLC phases in the state machine (§3.2) for test-driven development
-(§3.2.6) and for design review with the owner's sign-off (§3.2.7). Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
+(§3.2.6), for design review with the owner's sign-off (§3.2.7), for the software-factory mapping (§2.1) and for engine-run test receipts (§3.2.8). Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
 
 This document designs a deterministic engine inside Mentat. The engine takes every piece of
 agent work through the same SDLC phases (§3.2):
@@ -146,6 +146,44 @@ What the loop does not give us, and how the design covers it:
 | Visibility and history | An append-only `journal.jsonl` per machine, plus the panel view |
 | Retries with backoff | Per-record backoff fields and the stall alarm |
 
+### 2.1 The software-factory pattern, in deterministic code
+
+The usual software-factory picture is a pipeline of role agents:
+
+> ticket/spec → Planner → Coder → Test runner → (fail) → Debugger → Coder
+> → (pass) → Reviewer → (changes) → Coder → (approve) → PR / merge
+
+LangGraph and similar frameworks run that picture as a graph of model calls. This engine
+keeps the picture and changes who decides each arrow: **code decides every transition, and
+agents only do the work inside a state**.
+
+| Factory step | State or phase here | Who does it | What decides the exit |
+|---|---|---|---|
+| Ticket/spec → Planner | `planning`, `requirements`, `architecture`, `design_review`, `design_signoff` | A dispatched or registered agent writes the artifacts. The review tool and the owner judge them | Artifact blobs at the branch tip (§3.2.1), a clean design review, the owner's sign-off (§3.2.7) |
+| Coder | `test_first`, `implementing` | An agent | Red and green receipts, checked against commits and paths (§3.2.6) |
+| Test runner | `testing` | **The engine** with `prLifecycleTestRunner` on (§3.2.8), otherwise an agent's receipt | Exit code of the configured command on the exact tip, clean worktree, coverage minimum |
+| Failure → Debugger → Coder | `ci_red` → `fix-ci` dispatch → new head → `ci_pending`; a failing engine run keeps `testing` and dispatches `resume-testing` | A scoped agent | A new head that descends from the old one (§4.2) |
+| Reviewer → changes → Coder | `review_due`, `review_findings` → `fix-review` dispatch → new head → `review_due` | The three-provider review tool runs the review, an agent fixes | A verdict bound to the exact head or delta (§3.4, §3.5) |
+| Approve → PR/merge | `ready_draft`, `awaiting_approval`, `merge_ready`, `merged`, `cleanup` | The engine, behind each grant | The §3.3 merge condition, re-read live, with the head SHA passed to the forge |
+
+What makes the whole thing deterministic, in order of importance:
+
+1. **A pure `decide()`.** It takes the record, the facts, the settings and the clock, and
+   returns the next state and actions. It does no I/O, so every transition is a table-test row (§13).
+2. **State is recomputed from facts, not remembered.** A fact is valid only for the head it
+   was read at, and a new head returns the work to `ci_pending`.
+3. **Pass or fail is read from an exit code, a verdict file or a forge field, never from a
+   model's prose.** An empty or failed answer is `error`, never `clean`.
+4. **Agents get a bounded brief and a list of what they must not do.** The engine does not
+   wait on them. It watches for a pushed head.
+5. **Every loop has a counter and an exit.** There are a review round cap and a delta review
+   after it, a dispatch timeout with one retry then an owner gate, a dispatch cap, a test
+   failure alarm (§3.2.8) and a stall alarm per state.
+6. **Mechanical actions are idempotent and head-guarded.** Intents are written before acting.
+   Dispatches carry a deterministic request key (§6.4).
+7. **Rollout is counted in events.** Observe mode journals what it would do before any
+   forge write (§14).
+
 ---
 
 ## 3. States and exit conditions
@@ -226,10 +264,12 @@ records each artifact's blob SHA so it can notice a later change. With
 `prLifecyclePhaseEvidence = branch-or-url`, a ticket or doc URL is also accepted. It is
 recorded as unchecked, because the engine does not log in to ticket systems to read it.
 
-A test receipt is reported by the agent through the CLI (§5.4). The engine checks the tip and
-the clean worktree itself, but it cannot prove the command was run. CI on the exact head
-stays the gate that matters for merging (§3.3 clause 2). The receipt only records that the
-work was tested before the PR opened, which is the owner's "tests pass → draft PR" step.
+A test receipt is reported by the agent through the CLI (§5.4), or, with
+`prLifecycleTestRunner` on, produced by the engine running the suite itself (§3.2.8). An
+agent-reported receipt is checked against the tip and the clean worktree, but the engine
+cannot prove the command was run. CI on the exact head stays the gate that matters for
+merging (§3.3 clause 2). The receipt only records that the work was tested before the PR
+opened, which is the owner's "tests pass → draft PR" step.
 
 #### 3.2.2 Tracks
 
@@ -689,6 +729,71 @@ requirement. CI and reviews go on, and the hold lifts when the owner answers `pr
 
 The `fix` track has no design phases, so neither gate applies to it.
 
+#### 3.2.8 Who runs the tests: the engine, for the full receipt
+
+**Decision (proposed 2026-12-24, needs grant G14, §15):** the engine runs the repository's
+full test suite itself and writes the `testing` phase's full receipt. An agent no longer
+vouches for its own tests at the one step that gates "tests pass → draft PR".
+
+Why:
+
+- An agent-reported receipt is a statement. The agent chooses the command, the exit code it
+  reports and the coverage it reports. A reviewer cannot tell `npm test` from `true`.
+- The factory pattern's test-runner node is the one node with no judgment in it. It is a
+  command, an exit code and a log, so it belongs to code (§2.1).
+- CI on the head already catches a wrong receipt, but only after the PR is open, and not at
+  all on a repository with no CI (§12, G10). A receipt the engine made itself is the
+  evidence for those.
+- A failing run comes with a log. The engine hands the log tail to the `resume-testing`
+  dispatch, so the debugging agent starts from the failure and not from a description of it.
+
+What it costs, and the answer to each:
+
+| Concern | Answer |
+|---|---|
+| It runs code from the branch, with the owner's privileges | The same code an agent already ran in that worktree. Only records of AI-authored work are run (adoption only takes AI-authored PRs, §4.1). An optional wrapper (`prLifecycleTestWrapper`, an argument prefix such as a container runner) isolates it. A desktop has no network isolation by default, which is a residual risk the owner accepts by granting G14 |
+| An agent could set the command to `true` | The command is a machine setting per repository, never read from the branch or taken from the agent (`prLifecycleTestCommands`). A repository with no entry falls back to the agent's receipt, and one alarm says so |
+| The suite is heavy, and the owner limits heavy builds | One engine run at a time (`prLifecycleMaxTestRuns`, default 1), under the same load limit and heavy-build rule as a dispatch (§4.2). A run waits for a free slot |
+| Dependencies and build output live in the agent's worktree | The engine runs in the record's own worktree, and only when that is safe: state `testing`, `git status --porcelain` empty, the tip equal to the recorded tip, and no live terminal in the worktree (the `terminals` fact). Otherwise it waits one pass |
+| Flaky suites | A pass is a pass, and a fail is a fail. There is no automatic retry. The engine never re-runs a `(tip, command hash)` pair that has a result, so a run is idempotent. A flake is the agent's to diagnose, from the log |
+| A hung suite | A timeout (`prLifecycleTestTimeoutMinutes`, default 30). The process tree is killed (`taskkill /T` on Windows, a process group elsewhere), and the receipt records `exit: null, timedOut: true`, which counts as a failure |
+| Secrets in the environment | The child gets an allowlisted environment (`PATH`, home and temp variables, plus the names in `prLifecycleTestEnv`). Forge tokens and reviewer keys are never passed, and are never in the log (the log is run through the secret scan before it is shown or given to an agent) |
+| It duplicates CI | Yes, deliberately. CI stays the merge gate (§3.3 clause 2). The engine run is the earlier, agent-independent gate that opens the PR |
+
+How a run goes:
+
+1. In `decide()`, a `testing` record with no full receipt on its tip, a clean worktree and a
+   configured command yields the action `run-tests`. It is mechanical (§4.1) and needs no model.
+2. Under the record lock the engine writes an intent `{ action: "run-tests", tip,
+   commandHash }` (§6.4). Outside the lock it re-checks the preconditions above and spawns
+   the command with `execFile` and an argument list, never a shell, in the worktree. The
+   output goes to a log under `<stateDir>/pr-lifecycle/runs/<key>/<tip12>.log`, capped in size.
+3. On exit it re-reads the tip and `git status --porcelain`. A tip that moved, or a worktree
+   that became dirty, voids the run and is journalled as `tests-voided`. No receipt is written.
+4. Otherwise it records a receipt with `source: "engine"`: command, exit code, tip, duration,
+   log path and coverage. Coverage is parsed from the log by `prLifecycleCoverageRegex` (one
+   capture group), and a missing match with `prLifecycleCoverageMin` set is a failure, not a pass.
+5. Exit 0 and coverage at the minimum: the phase is done. Otherwise the record stays in
+   `testing`. The next pass dispatches `resume-testing` (G13) with the log tail. After
+   `prLifecycleTestMaxFailures` (default 3) consecutive failing runs on different tips, one
+   alarm and the one-shot gate `tests-failing`. The engine does not keep spending.
+
+`prLifecycleTestRunner` takes three values:
+
+| Value | Meaning |
+|---|---|
+| `off` | Agent-reported receipts, as in §3.2.1. The default until G14 is granted |
+| `full` | The engine runs the full receipt. Red and green receipts stay agent-reported. **Recommended first step** |
+| `all` | As `full`, and the engine also checks the red and green steps. For red it runs the configured command in a throwaway detached worktree at R (`git worktree add --detach`), after `prLifecycleTestSetupCommands` has installed dependencies, and requires a non-zero exit. For green it does the same at T and requires exit 0. This proves the red run failed, which §3.2.6 lists as unprovable today. It still cannot prove the failure was caused by the new test, so the review keeps that judgment |
+
+`all` costs a fresh install per run, so it comes after `full` has run cleanly for its
+rollout stage (§14). If it fails to start for lack of a setup command, the engine falls back
+to the agent's red and green receipts and raises one alarm.
+
+An agent that still runs `mentat-pr-lifecycle tested --kind full` while the runner is on is
+not refused. Its receipt is stored with `source: "agent"` and is advisory: the phase leaves
+`testing` only on an engine receipt.
+
 ### 3.3 The merge condition
 
 The engine merges only when all of the following hold. They are read live in one pass and
@@ -845,6 +950,7 @@ classifier, which already keeps empty or failed answers as `error`.
 | Adopt a PR | Create a record for an open AI-authored PR in a managed repository | none (read only) | Yes (read only) |
 | Run the design review | Run the review tool in branch mode on the design documents (§3.2.7; Phase 0 (h)) | The last design phase's evidence checked; no verdict on this tip and `designHash`; review slots free | Not under a standing rule: the owner chose it on 2026-12-24 17:45. It writes nothing to the forge |
 | Run the review | Run the review tool as a child process: `node pr-review-cli.ts OWNER/REPO N`, or with `--delta-from <fromHead>` after the round cap (§3.5; Phase 0 (f)), not the POSIX shell shim | CI success on `head`; no verdict of the due kind on this head (§3.5); review slots free | Yes: owners run it today. The engine being the one to start it is covered by the tool's purpose |
+| Run the test suite | Run the configured command in the record's worktree and record a full receipt (§3.2.8) | State `testing`, no full receipt on the tip, clean worktree, tip as recorded, no live terminal in the worktree, a free test slot, command configured | **G14** (proposed, §15). Off until granted |
 | Leave draft | Remove the WIP prefix (Forgejo) or call `gh pr ready` (GitHub) | Clean on `head`; no `keep-draft` hold; `policy.autoMerge` | **G2** granted 2026-12-24 09:13 |
 | Approve | Post an approval on `head` as the reviewer account (Forgejo only) | §9.1 | **G3 (a)** granted 2026-12-24 09:10. Never as the owner |
 | Merge | Merge as the bot (Forgejo) or the `gh` login (GitHub) with the repository's default style, passing `head` (Forgejo `head_commit_id`, GitHub `sha`) | §3.3 re-read | **G1** granted 2026-12-24 09:08 |
@@ -867,6 +973,7 @@ classifier, which already keeps empty or failed answers as `error`.
 | `review_findings` | `fix-review` | Triage each finding into fix, file (pre-existing, post-cap Medium/Low, or in a delta review outside the changed lines) or propose decline. Write `findings.json` (id, provider, severity, `file:line` at `head` where the finding has one, resolution, issue link or evidence). Fix the "fix" items test first: for each one that changes behaviour, commit a test that reproduces it, run it and record the red receipt, then fix it and record green and full receipts (§3.2.6). Push and file the issues | Decide a decline alone. A proposed decline goes to the supervisor through `resolveFinding`. Change code for a behaviour finding before its reproducing test is committed |
 | `conflict` | `resolve-conflict` | Merge the base into the branch (no rebase, so no force-push), resolve, run the full suite and record a full receipt, push | Rebase or force-push |
 | `testing` with a passing receipt (not now: G12, §15) | `open-pr` | Open the draft PR with a real title and body | Open one beyond the PR cap or the stack depth |
+| `testing` after a failing engine run (§3.2.8) | `resume-testing` | Read the log tail in the brief, find the cause, fix it test first (§3.2.6), commit and push. The engine runs the suite again on the new tip | Edit the configured command, skip or weaken a test, change coverage settings |
 | A stalled pre-PR state whose owning session is gone (G13, granted 2026-12-24 17:37 for every pre-PR phase, §15) | `resume-<phase>` | Continue the work from the recorded phase, artifacts and branch, record evidence through the CLI | Skip a phase of the track, rewrite a finished phase's artifact without saying so, write code before the red step (§3.2.6), open a PR before a passing full receipt |
 
 How a dispatch runs:
@@ -986,7 +1093,10 @@ the ledger. Losing a record therefore loses only history.
     "designReview": { "tip": "<sha>", "designHash": "<sha256>", "verdict": "clean", "round": 1, "runDir": "…" },
     "signoff":      { "gate": "PRL-DESIGNSIGNOFF-3f9a2c", "answer": "proceed", "tip": "<sha>", "designHash": "<sha256>", "at": "…" },
                                              // both only on tracks in prLifecycleDesignReview / …Signoff (§3.2.7)
-    "testing":      { "status": "done", "receipt": { "kind": "full", "command": "…", "exit": 0, "tip": "<sha>", "coverage": 84.2, "at": "…" } }
+    "testing":      { "status": "done", "receipt": { "kind": "full", "source": "engine",     // "engine" | "agent" (§3.2.8)
+                                                       "command": "…", "commandHash": "<sha256>", "exit": 0, "timedOut": false,
+                                                       "tip": "<sha>", "coverage": 84.2, "durationMs": 91000, "log": "…", "at": "…" },
+                       "failedRuns": 0 }
   },                                         // a phase with no entry yet is "pending"; adopted PRs: "unknown"
                                              // "phase" itself is not stored: it is derived from "state" (§3.2)
   "registeredBy": { "handle": "term_…", "dispatchId": null },   // who registered the work, if anyone
@@ -1046,7 +1156,9 @@ small Node-run CLI that follows the same rules as `pr-review-cli.ts` (§16):
 - `mentat-pr-lifecycle tested --key K --kind red|green|baseline|full --command TEXT --exit N
   [--failing NAME…] [--coverage PCT] [--reason TEXT] [--log PATH]`: records a receipt for
   the worktree's current tip, and refuses when the worktree is not clean. `--kind` defaults
-  to `full`, and `baseline` needs `--reason` (§3.2.6);
+  to `full`, and `baseline` needs `--reason` (§3.2.6). The record stores it as
+  `source: "agent"`. With `prLifecycleTestRunner` on, a full receipt from the CLI is advisory
+  and the engine's own run decides (§3.2.8);
 - `mentat-pr-lifecycle advance --key K` (ends `implementing`, only with `prLifecycleTdd =
   off`) and `skip --key K --phase P --reason TEXT` (only for a phase the track skips, or by
   the supervisor). The supervisor alone may skip the red step with `--phase red`;
@@ -1435,6 +1547,15 @@ or empty until the owner grants them (§15).
 | `prLifecycleTestPaths` | glob list | `**/test/**,**/tests/**,**/__tests__/**,**/tests.*,*.test.*,*.spec.*,*_test.*,*_tests.*,test_*.py` | What counts as a test path |
 | `prLifecycleTddExemptPaths` | glob list | `*.lock,package-lock.json,.github/**,.forgejo/**` | Paths that need no test first, besides `prLifecycleNoCiDocsPatterns` |
 | `prLifecycleCoverageMin` | int 0–100 or `none` | 80 | "Minimum Test Coverage: 80%", checked when a full receipt reports coverage |
+| `prLifecycleTestRunner` | `off` \| `full` \| `all` | `off` (**A**, G14) | Who runs the tests (§3.2.8). Recommended first value once granted: `full` |
+| `prLifecycleTestCommands` | map of `OWNER/REPO` → argument list | empty | The full-suite command per repository. A machine setting, never read from the branch. No entry means the agent's receipt and one alarm |
+| `prLifecycleTestSetupCommands` | map of `OWNER/REPO` → argument list | empty | Dependency install for the throwaway worktree in mode `all` |
+| `prLifecycleTestWrapper` | argument list | empty | Optional prefix, such as a container runner, put before every engine-run test command |
+| `prLifecycleTestEnv` | name list | empty | Extra environment variable names passed to the test child, on top of the allowlist |
+| `prLifecycleTestTimeoutMinutes` | int 1–240 | 30 | Kill the process tree after this long; counts as a failing run |
+| `prLifecycleMaxTestRuns` | int 1–4 | 1 | Engine test runs at once, machine-wide, under the load and heavy-build limits |
+| `prLifecycleTestMaxFailures` | int 1–20 | 3 | Consecutive failing engine runs, on different tips, before the alarm and gate `tests-failing` |
+| `prLifecycleCoverageRegex` | regex, one capture group | empty | Parses coverage from the log. With `prLifecycleCoverageMin` set, no match is a failure |
 | `prLifecycleCriteriaTrace` | `off` \| `warn` \| `block` | `block` | Every acceptance criterion has an ID and is named in a test, or opts out with a reason (§3.2.6; owner, 2026-12-24 18:01) |
 | `prLifecycleCriteriaUntestedMarker` | text | `untested:` | The per-criterion opt-out, followed by a reason |
 | `prLifecycleCriteriaIdPattern` | regex | `AC-[0-9]+` | The criterion ID |
@@ -1512,6 +1633,10 @@ an unparseable exclusion list could otherwise exclude nothing.
 | Review refused: diff too large | Tool exit 4 with the size reason (over the configured cap, 1 MB for this owner) | Gate `diff-too-large` |
 | Stalled CI runner or reviewer service | CI pending past the threshold on every PR in a repository, or every review in a provider erroring | One alarm to the supervisor. The engine restarts nothing. The supervisor may restart a stateless service once under the 2026-12-24 grant (N3) |
 | A rotation PR for an exposed credential | Ordinary PR | Ordinary lifecycle. The deploy step and the choice to rotate stay with agents under the 2026-12-24 grant (N2). Admin, root and backup credentials go to the owner |
+| Engine test run times out | Child alive past `prLifecycleTestTimeoutMinutes` | Kill the tree, record `timedOut`, count as a failing run (§3.2.8) |
+| Tip or worktree changed during a test run | Re-read after exit: tip moved or `git status --porcelain` not empty | Void the run, journal `tests-voided`, write no receipt. The next pass tries again on the new tip |
+| Engine test run fails repeatedly | `prLifecycleTestMaxFailures` consecutive failing runs on different tips | One alarm and the one-shot gate `tests-failing`. No more dispatches for that record until answered |
+| No test command configured for a repository | `prLifecycleTestRunner` on and no entry in `prLifecycleTestCommands` | Fall back to the agent's receipt. One alarm per repository |
 | Findings loop | `round` (whole-PR and delta) reaches the ceiling | Gate `round-ceiling` |
 | The owning session exits before the PR | A pre-PR state stalls (§7.1) | One alarm with the phase, the artifacts and the branch tip. With G13, a `resume-<phase>` dispatch |
 | A PR opens with a phase's evidence missing | `phases` of a registered track | `warn`: journal and one alarm. `block`: hold `phase-evidence-missing` (§3.2.2) |
@@ -1704,15 +1829,27 @@ rollout phase shows red and then green commits.
     hand on each, then act mode on them alone, and check each transition by hand against the
     journal.
 
+
+**Engine-run tests (§3.2.8).** Table tests on `decide()` for the `run-tests` action: it is
+emitted only in `testing`, on a clean worktree, with the tip as recorded, no live terminal, a
+free slot and a configured command; and not when a receipt for `(tip, commandHash)` exists.
+Runner tests with a fake child process: exit 0 and exit 1; a timeout kills the tree; a tip
+that moves during the run voids it; a dirty worktree after the run voids it; coverage parsed
+from the log, and a missing match with the minimum set fails; the environment holds no token
+names; the log goes through the secret scan; an agent-reported full receipt does not end
+`testing` while the runner is on; the command is never read from the branch (a fixture
+branch whose `.mentat` file names `true` is ignored); three failing runs raise the alarm and
+the gate once.
+
 ---
 
 ## 14. Phased rollout
 
 | Phase | Mode | What runs | Exit criteria to go on |
 |---|---|---|---|
-| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened, and lists the acceptance criteria that opted out of a test with their reasons (§3.2.6). (h) A branch mode in the review tool, `--branch B --artifacts PATH[#HEADING]…`, that reviews the full text of the design documents at the tip, and their diff since the last design review, with no PR (§3.2.7) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
+| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened, and lists the acceptance criteria that opted out of a test with their reasons (§3.2.6). (i) The test runner module (`pr-lifecycle-test.ts`, §16): spawn with an argument list, timeout and tree kill on every OS, environment allowlist, log cap and secret scan, coverage regex. (h) A branch mode in the review tool, `--branch B --artifacts PATH[#HEADING]…`, that reviews the full text of the design documents at the tip, and their diff since the last design review, with no PR (§3.2.7) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
 | 1. Observe | `observe` | Full reconcile, records, journal with `would` actions, stall alarms, the summary in supervisor checks. **No** forge writes, no dispatches, no ledger gates (gates are listed as "would raise"). Also counts pushed branches with no PR, for the G12 review | Per repository, its first `prLifecycleObserveMerges` merges (default 10), not a number of days (owner, 2026-12-24 17:40). A merge counts when the PR merged in that repository while the engine was watching it and the engine had predicted it: a would-merge on the merged head before or at the merge. An unpredicted merge does not count and raises one alarm. A would-merge that violates a clause, found by an independent read-only check, restarts the count at 0. Stall times measured and compared with §1.2 |
-| 2. Mechanical | `act` | Review runs, target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. A repository can only get here after its observe phase: 10 counted merges (G1). Start with this repository (GitHub) and one Forgejo repository | Per repository, the engine's own first `prLifecycleActMerges` merges (default 10), not a number of days, with no rule violation, no double action, and each alarm explained (owner, 2026-12-24 18:03) |
+| 2. Mechanical | `act` | Review runs, target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. `prLifecycleTestRunner = full` is one of them, and in this stage the engine's receipt is compared with the agent's and with CI on the same head, and any disagreement is journalled. Mode `all` follows only after the repository's first `prLifecycleActMerges` merges with `full` and no unexplained disagreement. A repository can only get here after its observe phase: 10 counted merges (G1). Start with this repository (GitHub) and one Forgejo repository | Per repository, the engine's own first `prLifecycleActMerges` merges (default 10), not a number of days, with no rule violation, no double action, and each alarm explained (owner, 2026-12-24 18:03) |
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | Per repository, the first `prLifecycleDispatchCompletions` finished dispatches (default 10), each of which pushed a new head, not a number of days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured (owner, 2026-12-24 18:03) |
 | 4. Widen | `act+dispatch` | Add repositories to `prLifecycleRepos` one at a time | |
 
@@ -1755,6 +1892,7 @@ widening of the rules themselves.
 | **G11** | Superseded 2026-12-23 22:38 | (was a one-off diff cap raise) | The review cap is 1 MB; `diff-too-large` fires only above it |
 | **G12** | **NOT NOW** 09:19 | Engine-opened draft PRs | Revisit if the observe phase finds pushed branches with no PR. Observe mode counts them |
 | **G13** | **GRANTED, all pre-PR phases** 17:37 | Dispatch an agent to resume pre-PR work, from planning to testing, when the record stalls and its owning session is gone. The build-phases-only option was offered and not chosen | `prLifecycleDispatchPrePr` **A**, off until the owner turns it on after the observe phase. The `resume-<phase>` dispatch shares the G4 cap and may not skip a phase or write code before the red step (§4.2, §3.2.6). Until it is on, a stalled pre-PR record raises an alarm only (§12) |
+| **G14** | **PROPOSED**, not granted | Let the engine run the repository's configured full-suite command in the record's worktree and record the result as the `testing` receipt. Later, in a throwaway worktree, check the red and green steps (§3.2.8). The command is a machine setting per repository, and the child gets no tokens | `prLifecycleTestRunner` **A**, off until granted and until the repository's observe phase is complete. Recommended: `full` first. Runs code from AI-authored branches with the owner's privileges, as the agent already did |
 
 Granted on 2026-12-24. The design relies on these as they are and does not widen them:
 
@@ -1795,6 +1933,7 @@ The proposed modules follow the flat `src/` layout:
 | `src/pr-lifecycle.ts` | Types, `decide()`, settings parsing | Pure. No I/O |
 | `src/pr-lifecycle-store.ts` | Records, journal, heartbeat, `engine.lock`, rebuild | Uses `withFlock`, atomic writes, rename retries on Windows |
 | `src/pr-lifecycle-forge.ts` | Fact collection and actions for Forgejo (reusing `createForgeClient`, `fetchCiStatus`, `failingCiReport`, `runCommitSha`) and for GitHub | The token never leaves the module and is never logged |
+| `src/pr-lifecycle-test.ts` | The test runner: spawn with `execFile`, timeout and tree kill, environment allowlist, log cap, coverage regex, secret scan of the log | Cross-platform: no shell, no POSIX-only calls, `taskkill /T` on Windows. Never receives a forge or reviewer token |
 | `src/pr-lifecycle-dispatch.ts` | Briefs, `worker-start`, receipts, caps | Uses `launch.ts` for the agent and model |
 | `src/pr-lifecycle-gates.ts` | Gate IDs, ledger raise and read, ask-policy hooks | Depends on `ask-policy.ts` once `feat/fewer-questions` lands |
 | `src/pr-lifecycle-cli.ts` | `mentat-pr-lifecycle register`, `evidence`, `tested`, `advance`, `skip`, `reopen`, `abandon` | Run by Node directly, so the same rule as `pr-review*.ts` applies: erasable TypeScript, `.ts`-suffixed relative imports, `node:` built-ins only, and imports only of other files that follow the same rule |
@@ -1828,3 +1967,4 @@ Open questions for the owner, to be batched in the digest rather than asked now:
    name, unless it opts out with a reason; an untested criterion holds the merge (§3.2.6).
 8. Answered 2026-12-24 17:48: every code commit is checked, and refactor commits with green
    receipts before and after count (§3.2.6).
+9. Open (proposed 2026-12-24): should the engine run the full-suite tests itself (G14, §3.2.8)? Recommended: yes, mode `full` first, command per repository as a machine setting, and mode `all` later.
