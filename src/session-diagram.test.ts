@@ -466,16 +466,19 @@ describe('session list and detail view', () => {
     assert.equal(ui.renders, idle)
 
     // A mouse click opens the view without taking focus: the click also switches Orca to the terminal.
+    // Read through a function: the compiler otherwise keeps `ui.panel` narrowed to null from the asserts above.
+    const openPanel = (): FakeEl | null => ui.panel
     ui.active = null
     ui.rows[0].click()
     assert.equal(ui.selectedId, 'agent:1')
-    assert.ok(ui.panel)
+    assert.ok(openPanel())
     assert.equal(ui.active, null)
 
     // Focus has moved to the terminal, but the frame still names the close button as its active
     // element. A refresh must not pull focus back; it still keeps the scroll position.
     ui.closeBtn?.focus()
-    if (ui.panel) ui.panel.scrollTop = 80
+    const scrolled = openPanel()
+    if (scrolled) scrolled.scrollTop = 80
     const stale = ui.active
     ui.frameFocused = false
     const away = controller.capture()
@@ -484,7 +487,7 @@ describe('session list and detail view', () => {
     controller.restore(away)
     assert.equal(ui.active, stale, 'no element was focused')
     assert.notEqual(ui.active, ui.closeBtn)
-    assert.equal(ui.panel?.scrollTop, 80)
+    assert.equal(openPanel()?.scrollTop, 80)
     // The same holds for a row that is the frame's stale active element.
     ui.rows[1].focus()
     const staleRow = ui.active
