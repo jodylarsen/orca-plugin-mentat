@@ -31,7 +31,7 @@ Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Git
   - Relationship arcs: live `dispatch`, `mail`, `decision_gate`, and `blocker` edges with collapsed-node edge bubbling
   - Node inspector with quick `Focus in Orca` and `Send dispatch / mail`
 - **Session state diagram**:
-  - Click a session on the Agents tab (or focus it and press Enter or Space) to open its detail view. It shows the session's state machine as a diagram: every state, the allowed changes as labelled arrows, and the current state marked with a second border and the word "current"
+  - Click a session on the Agents tab (or focus it and press Enter or Space) to open its detail view. Only the keyboard moves focus into the view; a click leaves it where Orca puts it. It shows the session's state machine as a diagram: every state, the allowed changes as labelled arrows, and the current state marked with a second border and the word "current"
   - It also says what the current state means, which state the session came from and when Mentat saw the change (kept in memory since the plugin last started), and lists what puts a session in each state
   - Escape or the close button closes the view and returns focus to the session. The view follows the session while it is open
   - The states, their labels and the rules that derive them from Orca's agent status live in one definition, `src/session-states.ts`

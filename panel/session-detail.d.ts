@@ -30,4 +30,5 @@ export function createDetailController(deps: {
   render: () => void
   root: () => ParentNode | null
   getActiveElement: () => Element | null
+  hasFocus: () => boolean
 }): DetailController

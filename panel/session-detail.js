@@ -27,10 +27,13 @@ export function detailKeyAction({ key, onNodeItem, inField, open, repeat }) {
  * @param {() => void} deps.render                   re-render the tab from the current state
  * @param {() => ParentNode | null} deps.root        element that holds the rows and the detail view
  * @param {() => Element | null} deps.getActiveElement
+ * @param {() => boolean} deps.hasFocus              whether the panel's frame has keyboard focus now
  */
-export function createDetailController({ getSelectedId, setSelectedId, render, root, getActiveElement }) {
+export function createDetailController({ getSelectedId, setSelectedId, render, root, getActiveElement, hasFocus }) {
   // The row that opened the view, so closing can hand focus back to it.
   let openerId = null
+  // True while a key press is opening the view.
+  let openingByKey = false
 
   const nodeItem = (id) => {
     if (!id) return null
@@ -38,10 +41,13 @@ export function createDetailController({ getSelectedId, setSelectedId, render, r
   }
   const panel = () => root()?.querySelector(`#${DETAIL_PANEL_ID}`) || null
 
-  /** Call after the click that opened the view has rendered it. */
+  /**
+   * Call after the click that opened the view has rendered it. Focus moves into the view only when a
+   * key opened it: a mouse click also switches Orca to the session's terminal, and typing belongs there.
+   */
   function noteOpened(nodeId) {
     openerId = nodeId
-    panel()?.focus()
+    if (openingByKey) panel()?.focus()
   }
 
   function close() {
@@ -65,15 +71,25 @@ export function createDetailController({ getSelectedId, setSelectedId, render, r
     })
     if (!action) return
     ev.preventDefault()
-    if (action === 'open') item.click()
-    else close()
+    if (action === 'close') {
+      close()
+      return
+    }
+    openingByKey = true
+    try {
+      item.click()
+    } finally {
+      openingByKey = false
+    }
   }
 
   /** Remember where focus is and how far the detail view is scrolled, in terms that survive a re-render. */
   function capture() {
     const openPanel = panel()
     const view = openPanel ? { forId: openPanel.dataset?.detailFor || '', scrollTop: openPanel.scrollTop || 0 } : null
-    const active = getActiveElement()
+    // A frame keeps its active element after keyboard focus has left it (for the terminal, say).
+    // Focus is remembered only while the frame has it, so a re-render never takes it back.
+    const active = hasFocus() ? getActiveElement() : null
     let focus = null
     if (active && openPanel && openPanel.contains(active)) {
       focus = { kind: 'panel', key: active.getAttribute?.('data-focus-key') || '' }

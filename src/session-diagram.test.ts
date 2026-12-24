@@ -302,6 +302,8 @@ describe('session list and detail view', () => {
     const ui = {
       selectedId: null as string | null,
       active: null as FakeEl | null,
+      // Whether the panel's frame has keyboard focus. A frame keeps its active element after focus leaves it.
+      frameFocused: true,
       renders: 0,
       rows: [] as FakeEl[],
       panel: null as FakeEl | null,
@@ -370,7 +372,8 @@ describe('session list and detail view', () => {
         rebuild()
       },
       root: () => root as unknown as ParentNode,
-      getActiveElement: () => ui.active as unknown as Element | null
+      getActiveElement: () => ui.active as unknown as Element | null,
+      hasFocus: () => ui.frameFocused
     })
     rebuild()
     const press = (key: string, target: FakeEl | null) => {
@@ -450,6 +453,37 @@ describe('session list and detail view', () => {
     const idle = ui.renders
     controller.close()
     assert.equal(ui.renders, idle)
+
+    // A mouse click opens the view without taking focus: the click also switches Orca to the terminal.
+    ui.active = null
+    ui.rows[0].click()
+    assert.equal(ui.selectedId, 'agent:1')
+    assert.ok(ui.panel)
+    assert.equal(ui.active, null)
+
+    // Focus has moved to the terminal, but the frame still names the close button as its active
+    // element. A refresh must not pull focus back; it still keeps the scroll position.
+    ui.closeBtn?.focus()
+    if (ui.panel) ui.panel.scrollTop = 80
+    const stale = ui.active
+    ui.frameFocused = false
+    const away = controller.capture()
+    assert.equal(away.focus, null)
+    controller.render()
+    controller.restore(away)
+    assert.equal(ui.active, stale, 'no element was focused')
+    assert.notEqual(ui.active, ui.closeBtn)
+    assert.equal(ui.panel?.scrollTop, 80)
+    // The same holds for a row that is the frame's stale active element.
+    ui.rows[1].focus()
+    const staleRow = ui.active
+    const awayRow = controller.capture()
+    controller.render()
+    controller.restore(awayRow)
+    assert.equal(ui.active, staleRow)
+    assert.notEqual(ui.active, ui.rows[1])
+    ui.frameFocused = true
+    controller.close()
 
     // Focus on a row survives a refresh.
     ui.rows[1].focus()

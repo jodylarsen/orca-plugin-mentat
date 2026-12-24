@@ -36,7 +36,8 @@ const detail = createDetailController({
   },
   render: () => renderAll(true),
   root: () => $('main-view'),
-  getActiveElement: () => document.activeElement
+  getActiveElement: () => document.activeElement,
+  hasFocus: () => document.hasFocus()
 })
 
 let toastTimer = null
