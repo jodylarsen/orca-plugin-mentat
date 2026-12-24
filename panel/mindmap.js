@@ -1,4 +1,6 @@
 import { formatOptionLines } from './logic.js'
+import { DETAIL_PANEL_ID } from './session-detail.js'
+import { renderStateSection, stateLabel } from './state-diagram.js'
 
 export function esc(val) {
   return String(val ?? '')
@@ -251,10 +253,6 @@ function buildRelArc(p1, p2, idx) {
   }
 }
 
-function displayState(state) {
-  return state === 'done' ? 'idle' : state
-}
-
 function remoteHostPills(node) {
   if (node.kind !== 'project' || !node.host) return ''
   return node.host
@@ -336,7 +334,7 @@ export function renderMindMap(container, snapshot, state) {
   `
 
   const selectedNode = state.selectedId && nodes[state.selectedId] ? nodes[state.selectedId] : nodes[snapshot.rootId]
-  const inspectorHtml = state.selectedId && nodes[state.selectedId] ? renderInspector(selectedNode, snapshot) : ''
+  const inspectorHtml = state.selectedId && nodes[state.selectedId] ? renderInspector(selectedNode, snapshot, state) : ''
 
   if (mode === 'outline') {
     const outlineHtml = renderOutlineTree(snapshot, visibleIds, rels, state)
@@ -377,7 +375,7 @@ export function renderMindMap(container, snapshot, state) {
       const pulse = !n.paused && (n.state === 'working' || n.state === 'waiting' || n.state === 'blocked') ? 'pulse' : ''
       const toggleLabel = expanded ? '−' : `+ ${n.childrenIds.length}`
       return `
-        <div class="mm-node c-${esc(n.state)} kind-${esc(n.kind)} ${selected ? 'selected' : ''} ${n.paused ? 'paused' : ''}" data-node-id="${esc(id)}" tabindex="0">
+        <div class="mm-node c-${esc(n.state)} kind-${esc(n.kind)} ${selected ? 'selected' : ''} ${n.paused ? 'paused' : ''}" data-node-id="${esc(id)}" tabindex="0" aria-controls="${DETAIL_PANEL_ID}">
           <div class="mm-node-head">
             <span class="mm-dot ${pulse}"></span>
             <span class="mm-title" title="${esc(n.label)}">${esc(n.label)}</span>
@@ -387,7 +385,7 @@ export function renderMindMap(container, snapshot, state) {
           </div>
           <div class="mm-sub" title="${esc(n.subtitle)}">${esc(n.subtitle)}</div>
           <div class="mm-meta">
-            <span class="mm-state-pill">${esc(displayState(n.state))}</span>
+            <span class="mm-state-pill">${esc(stateLabel(snapshot.sessionStateMachine, n.state))}</span>
             <span>${esc(n.host)}</span>
           </div>
           ${hasChildren ? `<button type="button" class="mm-toggle" data-toggle-id="${esc(id)}" aria-expanded="${expanded}">${esc(toggleLabel)}</button>` : ''}
@@ -454,8 +452,8 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
       .join('')
 
     return `
-      <div class="ol-item" role="treeitem" aria-expanded="${hasChildren ? expanded : 'false'}">
-        <div class="ol-row c-${esc(n.state)} ${selected ? 'selected' : ''} ${n.paused ? 'paused' : ''}" data-node-id="${esc(id)}">
+      <div class="ol-item" role="treeitem" aria-selected="${selected}" aria-expanded="${hasChildren ? expanded : 'false'}">
+        <div class="ol-row c-${esc(n.state)} ${selected ? 'selected' : ''} ${n.paused ? 'paused' : ''}" data-node-id="${esc(id)}" tabindex="0" aria-controls="${DETAIL_PANEL_ID}">
           ${
             hasChildren
               ? `<button type="button" class="ol-toggle" data-toggle-id="${esc(id)}">${expanded ? '▾' : '▸'}</button>`
@@ -465,7 +463,7 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
           <span class="mm-title">${esc(n.label)}</span>
           ${remoteHostPills(n)}
           ${n.badge ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
-          <span class="mm-state-pill">${esc(displayState(n.state))}</span>
+          <span class="mm-state-pill">${esc(stateLabel(snapshot.sessionStateMachine, n.state))}</span>
           ${pauseButtonHtml(n, snapshot)}
           ${relPills}
         </div>
@@ -477,7 +475,7 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
   return `<div class="ol-tree">${renderBranch(snapshot.rootId)}</div>`
 }
 
-function renderInspector(node, snapshot) {
+function renderInspector(node, snapshot, state) {
   if (!node) return '<aside class="mm-inspector"><p class="ins-k">Select a node to inspect.</p></aside>'
   const relatedMsgs = (snapshot.messages || [])
     .filter((m) => m.from === node.terminalHandle || m.to === node.terminalHandle)
@@ -567,10 +565,11 @@ function renderInspector(node, snapshot) {
   }
 
   return `
-    <aside class="mm-inspector c-${esc(node.state)}">
+    <aside class="mm-inspector c-${esc(node.state)}" id="${DETAIL_PANEL_ID}" tabindex="-1" role="region" aria-label="Details for ${esc(node.label)}" data-detail-for="${esc(node.id)}">
       <div class="ins-head">
         <span class="ins-title" title="${esc(node.label)}">${esc(node.label)}</span>
         <span class="mm-badge">${esc(node.state)}</span>
+        <button type="button" class="mm-btn ins-close" data-action="close-inspector" data-focus-key="close" aria-label="Close details" title="Close (Esc)">×</button>
       </div>
       <div class="ins-kv">
         <span class="ins-k">Kind</span><span class="ins-v">${esc(node.kind)}${node.role ? ` (${esc(node.role)})` : ''}</span>
@@ -580,6 +579,7 @@ function renderInspector(node, snapshot) {
         ${node.branch ? `<span class="ins-k">Branch</span><span class="ins-v">${esc(node.branch)}</span>` : ''}
         ${node.terminalHandle ? `<span class="ins-k">Terminal</span><span class="ins-v">${esc(node.terminalHandle)}</span>` : ''}
       </div>
+      ${renderStateSection(node, snapshot.sessionStateMachine, { esc, statesOpen: Boolean(state?.statesOpen) })}
       ${projectSection}
       ${
         canOpen

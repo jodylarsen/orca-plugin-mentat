@@ -1,5 +1,6 @@
 import { launchCard } from './launch.js'
 import { esc } from './mindmap.js'
+import { stateLabel } from './state-diagram.js'
 
 function fmtTime(ms) {
   if (!ms) return '—'
@@ -65,7 +66,7 @@ export function renderSupervisorView(container, snap) {
           <span class="ins-k">Project</span>
           <span class="ins-v"><select id="supervisor-project-select" class="theme-select proj-select" title="${esc(selectedProject || 'None (~)')}">${projectOptionsHtml}</select></span>
           <span class="ins-k">Cycle</span><span class="ins-v">${c.requested}</span>
-          <span class="ins-k">Terminal</span><span class="ins-v">${c.terminalConnected ? 'connected' : 'offline'}${c.terminalWritable ? ', writable' : ''}, state=${esc(c.supervisorAgentState === 'done' ? 'idle' : c.supervisorAgentState)}</span>
+          <span class="ins-k">Terminal</span><span class="ins-v">${c.terminalConnected ? 'connected' : 'offline'}${c.terminalWritable ? ', writable' : ''}, state=${esc(stateLabel(snap.sessionStateMachine, c.supervisorAgentState))}</span>
           <span class="ins-k">Active Run</span><span class="ins-v">${activeRunHtml}</span>
           <span class="ins-k">Last Run</span><span class="ins-v">${fmtTime(c.lastTickAt)} — ${esc(c.lastTickMessage)}</span>
         </div>
