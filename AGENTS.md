@@ -8,6 +8,7 @@ Mentat is an Orca plugin (`id: "mentat"`, `execution: "trusted-worker"`) providi
 - `src/worker.ts` — Worker entrypoint, panel/editor RPC handlers, snapshot coalescing (`buildSeq`), built-in clock & maintenance loops, and file/workspace/mail actions.
 - `src/supervisor-state.ts` — `flock` locking (`clock.lock`, `ledger.lock`), `ledger.jsonl` & briefing parsing, Jira/Linear/OpenProject index refresh & transitions, prompt versioning, precheck, and tick execution.
 - `src/orca-collector.ts` — Collects projects, agents, terminals, worktrees, runs, workers, gates, and orchestration inbox across `local` and paired hosts.
+- `src/session-states.ts` — The one definition of a session's status: states, labels, meanings, the ordered rules that derive a state from Orca's agent status and last message, and the allowed transitions. `normalizeAgentState`/`deriveSessionState` run those rules; `sessionStateMachineView()` goes into the snapshot for the panel's state diagram; `trackSessionStates` records when a session's state changed. Add or change a state here, never in the panel.
 - `src/launch.ts` — Reads/validates/persists agent tool, model, and reasoning effort overrides (`mentat-launch.json`).
 - `src/default-supervisor.ts` — Built-in default supervisor and self-review prompts.
 - `src/pr-review.ts` — Self-serve PR review core: `prReview*` settings validation, config/shim writer, secret scan, verdict classification, reviewer invocations, forge client, CI state machine, flock slots. Imports only `node:` builtins (Node runs it directly).
@@ -17,7 +18,7 @@ Mentat is an Orca plugin (`id: "mentat"`, `execution: "trusted-worker"`) providi
 - `src/protocol.ts` — Shared TypeScript interfaces between worker, panel, and editor.
 - `src/worker.test.ts` — Unit and integration test suite.
 - `src/pr-review.test.ts` — PR review tests (verdicts, settings, secret scan, CI state machine, mocked-fetch runs).
-- `panel/` — HTML/CSS/ES-module UI (`index.html`, `app.js`, `views.js`, `mindmap.js`, `launch.js`, `supervisor.css`).
+- `panel/` — HTML/CSS/ES-module UI (`index.html`, `app.js`, `views.js`, `mindmap.js`, `launch.js`, `supervisor.css`). `state-diagram.js` draws any state machine of the snapshot's `StateMachineView` shape as inline SVG (pure, no DOM); `session-detail.js` opens and closes the Agents tab's detail view and keeps keyboard focus across re-renders.
 - `editor/` — `.mentat` custom editor UI (`index.html`, `editor.js`, `editor.css`).
 
 ## Verification Commands
