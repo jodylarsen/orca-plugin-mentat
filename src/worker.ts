@@ -32,6 +32,7 @@ import { collectOrcaMindMap } from './orca-collector'
 import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
+import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } from './session-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
   acquireClockLock,
@@ -464,6 +465,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     errorLog.reportCurrent('plan-coverage', snap.planCoverage?.error ? [snap.planCoverage.error] : [])
   }
 
+  // In memory only: what each session's state was in the last snapshot and when it changed.
+  let sessionStateHistory: ReadonlyMap<string, SessionStateRecord> = new Map()
+
   const buildSnapshotOnce = async (): Promise<SupervisorSnapshot> => {
     // Self-heal: each good read brings the clock back to what the settings say, so one bad read
     // (in a settings change or anywhere else) is corrected by the next one.
@@ -652,10 +656,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       safeOpenProjectUrl()
     )
 
+    const tracked = trackSessionStates(sessionStateHistory, collected.nodes, nowMs)
+    sessionStateHistory = tracked.history
+
     const snapshot: SupervisorSnapshot = {
       generatedAt: nowMs,
       hosts: collected.hosts,
-      nodes: collected.nodes,
+      nodes: tracked.nodes,
       rootId: collected.rootId,
       relationships: collected.relationships,
       unlinkedMessageCount: collected.unlinkedMessageCount,
@@ -686,6 +693,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       planCoverage,
       latestReview,
       tickets,
+      sessionStateMachine: sessionStateMachineView(),
       summary: {
         totalAgents: agentNodes.length,
         working,

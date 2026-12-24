@@ -23,6 +23,13 @@ export interface MindMapNode {
   updatedAt?: number
   badge?: string
   paused?: boolean
+  /**
+   * Session nodes only. When Mentat first saw the session in its current state: the time of the
+   * change when `previousState` is set, otherwise the first time this worker saw the session.
+   */
+  stateSince?: number
+  /** Session nodes only. The state before the current one, once Mentat has seen it change. */
+  previousState?: AgentState
   metrics?: {
     openDrafts?: number
     blockers?: number
@@ -33,6 +40,19 @@ export interface MindMapNode {
     totalChildren?: number
   }
   childrenIds: string[]
+}
+
+/** A state machine as the panel draws it. Plain JSON. */
+export interface StateMachineView {
+  id: string
+  title: string
+  /** One sentence shown under the diagram. */
+  note?: string
+  initial: string | null
+  /** `from` value of a transition that can start in every other state. */
+  anyState: string
+  states: Array<{ id: string; label: string; meaning: string; enterWhen: string }>
+  transitions: Array<{ from: string; to: string; label: string }>
 }
 
 export interface RelationshipEdge {
@@ -222,6 +242,8 @@ export interface SupervisorSnapshot {
   planCoverage: PlanCoverageSummary
   latestReview: string
   tickets?: TicketItem[]
+  /** States and transitions of a session's status, for the session state diagram. */
+  sessionStateMachine?: StateMachineView
   summary: {
     totalAgents: number
     working: number

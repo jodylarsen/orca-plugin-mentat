@@ -3,6 +3,7 @@ import { reportError } from './report-error.js'
 import { reloadLaunchCard } from './launch.js'
 import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
 import { buildBriefingRequest, promptHint, promptRestoreState, sanitizeUiState, ZOOM_MAX, ZOOM_MIN } from './logic.js'
+import { createDetailController } from './session-detail.js'
 import { renderBriefingsView, renderCoverageView, renderSupervisorView, renderTicketsView } from './views.js'
 
 const api = globalThis.orca
@@ -22,8 +23,22 @@ const mmState = {
   showActive: true,
   showRelationships: true,
   layoutMode: 'auto', // 'auto' | 'graph' | 'outline'
-  zoom: 1
+  zoom: 1,
+  // Whether the table of states in a session's detail view is open (kept across re-renders).
+  statesOpen: false
 }
+
+// Detail view of the Agents tab: Enter or Space on a row opens it, Escape closes it, focus returns to the row.
+const detail = createDetailController({
+  getSelectedId: () => (activeTab === 'mindmap' ? mmState.selectedId : null),
+  setSelectedId: (id) => {
+    mmState.selectedId = id
+  },
+  render: () => renderAll(true),
+  root: () => $('main-view'),
+  getActiveElement: () => document.activeElement,
+  hasFocus: () => document.hasFocus()
+})
 
 let toastTimer = null
 let promptRequestSeq = 0
@@ -213,6 +228,7 @@ function renderAll(force = false) {
   if (!isTyping && !armed) {
     const vp = main.querySelector('.mm-viewport')
     const prevScroll = vp ? { top: vp.scrollTop, left: vp.scrollLeft } : null
+    const prevDetail = detail.capture()
 
     if (activeTab === 'mindmap') renderMindMap(main, snapshot, mmState)
     else if (activeTab === 'supervisor') renderSupervisorView(main, snapshot)
@@ -233,6 +249,7 @@ function renderAll(force = false) {
       nextVp.scrollTop = prevScroll.top
       nextVp.scrollLeft = prevScroll.left
     }
+    detail.restore(prevDetail)
   }
 
   $('footer-status').textContent = snapshot.errors?.length
@@ -331,6 +348,7 @@ document.addEventListener('click', async (ev) => {
     const n = snapshot?.nodes?.[nodeId]
     mmState.selectedId = nodeId
     renderAll(true)
+    detail.noteOpened(nodeId)
     if (n && n.kind === 'project') {
       const slug = (n.label || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-')
       void api.plugin
@@ -406,7 +424,9 @@ document.addEventListener('click', async (ev) => {
   const action = target.dataset.action
   if (!action) return
 
-  if (action === 'toggle-expand-all' && snapshot?.nodes) {
+  if (action === 'close-inspector') {
+    detail.close()
+  } else if (action === 'toggle-expand-all' && snapshot?.nodes) {
     const expandableIds = Object.values(snapshot.nodes)
       .filter((n) => (n.childrenIds || []).length > 0)
       .map((n) => n.id)
@@ -606,6 +626,19 @@ document.addEventListener('change', async (ev) => {
     }
   }
 })
+
+document.addEventListener('keydown', (ev) => {
+  if (activeTab === 'mindmap') detail.handleKeydown(ev)
+})
+
+// `toggle` does not bubble, so it is caught on the way down. Remember whether the table of states is open.
+document.addEventListener(
+  'toggle',
+  (ev) => {
+    if (ev.target?.dataset?.detailsKey === 'states') mmState.statesOpen = Boolean(ev.target.open)
+  },
+  true
+)
 
 // Key auto-repeat on Enter must not submit (and so confirm) a form again.
 document.addEventListener('keydown', (ev) => {

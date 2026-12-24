@@ -269,3 +269,47 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 .launch-fields select:disabled { color: var(--tenue); opacity: .7; }
 .launch-help, .launch-card [role=status]:not(:empty) { color: var(--tenue); font-size: 11px; margin-top: 6px; line-height: 1.45; }
 .launch-card [role=status]:not(:empty) { color: var(--testo2); }
+
+/* Session detail view: close button and state machine diagram */
+.ins-head .ins-title { flex: 1; min-width: 0; }
+.ins-close { flex: none; line-height: 1; padding: 1px 6px; font-size: 13px; }
+.mm-inspector:focus-visible { outline-offset: -1px; }
+.ol-row:focus-visible, .mm-node:focus-visible { outline-offset: -1px; }
+@media (max-width: 780px) {
+  .mm-inspector { max-height: min(640px, 85vh); }
+}
+
+.sd-section { display: flex; flex-direction: column; gap: 5px; border-top: 1px solid var(--riga2); padding-top: 8px; }
+.sd-now { color: var(--testo); }
+.sd-now b { color: var(--c, var(--testo)); text-transform: uppercase; }
+.sd-meaning { color: var(--testo2); }
+.sd-frame { border: 1px solid var(--riga2); border-radius: 3px; background: var(--bg); padding: 4px; overflow-x: auto; }
+.sd-svg { display: block; margin: 0 auto; max-width: 100%; height: auto; font-family: var(--mono); }
+.sd-edge { fill: none; stroke: var(--riga); stroke-width: 1; }
+.sd-edge.next { stroke: var(--testo2); stroke-width: 1.4; }
+.sd-edge.last { stroke: var(--menta); stroke-width: 2.2; stroke-dasharray: 5 3; }
+.sd-head.other { fill: var(--riga); }
+.sd-head.next { fill: var(--testo2); }
+.sd-head.last { fill: var(--menta); }
+.sd-edge-label { font-size: 9px; fill: var(--testo); paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round; }
+.sd-box { fill: var(--pan); stroke: var(--riga); stroke-width: 1; }
+.sd-stripe { fill: var(--c, var(--menta2)); }
+.sd-name { font-size: 9.5px; font-weight: 600; fill: var(--testo2); text-transform: uppercase; }
+.sd-tag { font-size: 8px; fill: var(--tenue); }
+/* The current state is marked by a second, inner border, heavier lettering and the word "current": not by colour alone. */
+.sd-state.is-current .sd-box { fill: var(--sopra); stroke: var(--testo); stroke-width: 2; }
+.sd-box-inner { fill: none; stroke: var(--testo); stroke-width: 0.8; }
+.sd-state.is-current .sd-name { fill: var(--testo); font-weight: 800; }
+.sd-state.is-current .sd-tag { fill: var(--testo); font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
+.sd-state.is-previous .sd-box { stroke: var(--menta); stroke-dasharray: 4 2.5; stroke-width: 1.4; }
+.sd-state.is-previous .sd-tag { fill: var(--testo2); }
+.sd-keys { display: flex; flex-wrap: wrap; gap: 3px 10px; font-size: 10px; }
+.sd-key { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.sd-key-line { flex: none; }
+.sd-note { font-size: 10.5px; }
+.sd-details summary { cursor: pointer; color: var(--menta); }
+.sd-table { margin-top: 6px; }
+.sd-table td { padding: 4px 5px; }
+.sd-table td:first-child { white-space: nowrap; }
+.sd-row-current td { background: var(--sopra); }
+.sd-here { font-size: 9.5px; font-weight: 700; text-transform: uppercase; border: 1px solid var(--testo); border-radius: 2px; padding: 0 3px; color: var(--testo); }
