@@ -215,7 +215,7 @@ facts it can read deterministically:
 | Phase | Evidence | Check |
 |---|---|---|
 | `planning` | A path on the branch, optionally `path#heading` | The file is committed at the branch tip and the file or section is not empty |
-| `requirements` | A path or `path#heading` | As above, and the section has at least one list item under a heading matching `prLifecycleRequirementsHeading` (default `Acceptance criteria`) |
+| `requirements` | A path or `path#heading` | As above, and the section has at least one list item under a heading matching `prLifecycleRequirementsHeading` (default `Acceptance criteria`). With `prLifecycleCriteriaTrace` on, every item starts with a unique ID (§3.2.6) |
 | `architecture` | A path or `path#heading` | As for planning |
 | `implementation` | A red receipt, then a green receipt (§3.2.6) | The red receipt's commit changes test paths and no code path. The green receipt's tip adds code after it and keeps the new tests. With `prLifecycleTdd = off`: `git rev-list --count <base>..<branch>` is at least 1 |
 | `testing` | A full receipt: command, exit code, tip SHA, time, optional coverage and log path | Exit code 0; the tip SHA equals the branch tip now; `git status --porcelain` in the worktree is empty; reported coverage is at least `prLifecycleCoverageMin` |
@@ -472,6 +472,7 @@ Adding or lifting a hold is not in this table, because it does not change the st
 | `history-rewritten` | The new head does not descend from the old one | merge | The owner's answer accepts the new history |
 | `phase-evidence-missing` | `block` mode and a phase has no evidence (§3.2.2) | merge | The evidence is recorded or the phase is skipped |
 | `signoff-missing` | A PR is open on a track in `prLifecycleDesignSignoff` and the design has no `proceed` from the owner (§3.2.7) | merge | The owner signs off through the gate `design-signoff` |
+| `criteria-untested` | `prLifecycleCriteriaTrace = block` and an acceptance criterion has no test naming its ID and no opt-out (§3.2.6) | merge | A test names the ID, or the criterion gets an opt-out with a reason |
 | `tdd-evidence-missing` | `prLifecycleTdd = block` and a range that changes code has no test-first step (§3.2.6) | merge | The evidence is recorded for that range, or the supervisor records a skip |
 | `answer-hold` | The owner answered `hold` to a gate | merge | A fact the gate is bound to changes |
 | `keep-draft` | `policy.keepDraft` | undraft | The policy changes |
@@ -605,11 +606,28 @@ A PR opened before the red step is checked the same way over `base..head`.
 - `off`: `test_first` is skipped, and `implementing` ends as before TDD: a commit beyond the
   base, then a receipt or an `advance`.
 
-**Acceptance criteria as tests.** With `prLifecycleCriteriaTrace` on, every acceptance
-criterion (§3.2.1) that carries an ID matching `prLifecycleCriteriaIdPattern` (default
-`AC-` and a number) must be named in at least one test path at the tip. The engine checks
-this with a text search. `warn` raises an alarm, and `block` adds `tdd-evidence-missing`.
-The default is `off` (open question 7).
+**Acceptance criteria as tests.** On a track with a `requirements` phase (`full` by
+default), `prLifecycleCriteriaTrace = block` (owner, 2026-12-24 18:01) ties every acceptance
+criterion to a test:
+
+- Every list item under the acceptance-criteria heading (§3.2.1) starts with an ID matching
+  `prLifecycleCriteriaIdPattern` (default `AC-` and a number), unique within the document.
+  An item with no ID, or a repeated ID, fails the requirements check, so the work stays in
+  `requirements`. The design review and the owner's sign-off (§3.2.7) therefore see the IDs.
+- At the tip, each ID is named in at least one test path (a plain text search), **or** its
+  list item carries the opt-out marker `prLifecycleCriteriaUntestedMarker` (default
+  `untested:`) followed by a reason, for example `AC-4 Runs on Windows (untested: covered by
+  the CI matrix)`. An opt-out with no reason does not count.
+- The check runs when `testing` ends and on every head once a PR is open. A criterion with
+  neither a test nor an opt-out keeps the work in `testing`, and with a PR open it adds the
+  hold `criteria-untested` (scope merge). CI and reviews go on.
+- The opt-outs are listed in the PR review prompt (Phase 0 (g)) and in the merge note, so
+  the reviewers judge each reason. An opt-out added after the sign-off is a change to a
+  signed-off document (§3.2.7): journalled, shown to the supervisor and named in the merge
+  note.
+
+`warn` raises one alarm per untested criterion instead of holding, and `off` skips the
+check.
 
 #### 3.2.7 Design review and owner sign-off
 
@@ -1414,7 +1432,8 @@ or empty until the owner grants them (§15).
 | `prLifecycleTestPaths` | glob list | `**/test/**,**/tests/**,**/__tests__/**,**/tests.*,*.test.*,*.spec.*,*_test.*,*_tests.*,test_*.py` | What counts as a test path |
 | `prLifecycleTddExemptPaths` | glob list | `*.lock,package-lock.json,.github/**,.forgejo/**` | Paths that need no test first, besides `prLifecycleNoCiDocsPatterns` |
 | `prLifecycleCoverageMin` | int 0–100 or `none` | 80 | "Minimum Test Coverage: 80%", checked when a full receipt reports coverage |
-| `prLifecycleCriteriaTrace` | `off` \| `warn` \| `block` | `off` (proposed) | Every acceptance criterion with an ID is named in a test. Open question 7 |
+| `prLifecycleCriteriaTrace` | `off` \| `warn` \| `block` | `block` | Every acceptance criterion has an ID and is named in a test, or opts out with a reason (§3.2.6; owner, 2026-12-24 18:01) |
+| `prLifecycleCriteriaUntestedMarker` | text | `untested:` | The per-criterion opt-out, followed by a reason |
 | `prLifecycleCriteriaIdPattern` | regex | `AC-[0-9]+` | The criterion ID |
 | `prLifecycleExcludedRepos` | list | the four repositories the owner's rule excludes | Auto-merge exclusions |
 | `prLifecycleIntervalSeconds` | int 30–3600 | 120 | |
@@ -1499,6 +1518,8 @@ an unparseable exclusion list could otherwise exclude nothing.
 | Sign-off not answered | Gate `design-signoff` open | Waiting-on-others stall class. No re-ask; the digest keeps listing it |
 | PR opened before the sign-off | A PR on a track in `prLifecycleDesignSignoff` with no `proceed` | Hold `signoff-missing`. CI and reviews go on |
 | Code written before the sign-off | The red check finds a code path in `base..R` | Stays in `test_first` after the sign-off, as for code written before the test |
+| A criterion with no test | No test path names its ID and it has no opt-out | `block`: stays in `testing`; with a PR open, hold `criteria-untested` |
+| A criterion with no ID, or a repeated ID | The requirements check | Stays in `requirements` |
 | Code written before the test | The red receipt's `base..R` changes a code path | Stays in `test_first`, journalled. With a PR open and `block`: hold `tdd-evidence-missing` |
 | Green with no code change | `R..T` changes no code path | Stays in `implementing`. The journal says "green without code" |
 | The new test deleted to get green | A test path changed in `base..R` is missing at T | Stays in `implementing`. One alarm |
@@ -1582,7 +1603,12 @@ rollout phase shows red and then green commits.
      baseline receipt before the first code change; `every` refuses a code commit with no
      red receipt since the last green, accepts a refactor commit with green receipts on its
      parent and on itself and no test change, and refuses one that also changes a test path;
-     `every` applies inside each pushed range; a pushed fix range with code and no red step gets
+     `every` applies inside each pushed range;
+   - acceptance criteria: an item with no ID or a repeated ID fails the requirements check;
+     an ID named in a test path passes; an ID named only outside test paths fails; an
+     `untested:` marker with a reason passes and one with no reason fails; a PR whose tip
+     drops the only test naming an ID gets `criteria-untested`; the `change` and `fix`
+     tracks skip the check; a pushed fix range with code and no red step gets
      `tdd-evidence-missing` under `block` and one alarm under `warn`; a `fix-ci` range counts
      the failed CI as red; a test path pattern with no `/` matches the file name in any
      folder; with `off`, `test_first` is skipped;
@@ -1681,7 +1707,7 @@ rollout phase shows red and then green commits.
 
 | Phase | Mode | What runs | Exit criteria to go on |
 |---|---|---|---|
-| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened (§3.2.6). (h) A branch mode in the review tool, `--branch B --artifacts PATH[#HEADING]…`, that reviews the full text of the design documents at the tip, and their diff since the last design review, with no PR (§3.2.7) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
+| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened, and lists the acceptance criteria that opted out of a test with their reasons (§3.2.6). (h) A branch mode in the review tool, `--branch B --artifacts PATH[#HEADING]…`, that reviews the full text of the design documents at the tip, and their diff since the last design review, with no PR (§3.2.7) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
 | 1. Observe | `observe` | Full reconcile, records, journal with `would` actions, stall alarms, the summary in supervisor checks. **No** forge writes, no dispatches, no ledger gates (gates are listed as "would raise"). Also counts pushed branches with no PR, for the G12 review | Per repository, its first `prLifecycleObserveMerges` merges (default 10), not a number of days (owner, 2026-12-24 17:40). A merge counts when the PR merged in that repository while the engine was watching it and the engine had predicted it: a would-merge on the merged head before or at the merge. An unpredicted merge does not count and raises one alarm. A would-merge that violates a clause, found by an independent read-only check, restarts the count at 0. Stall times measured and compared with §1.2 |
 | 2. Mechanical | `act` | Review runs, target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. A repository can only get here after its observe phase: 10 counted merges (G1). Start with this repository (GitHub) and one Forgejo repository | 7 days with no rule violation, no double action, and each alarm explained |
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | 7 days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured |
@@ -1743,6 +1769,7 @@ Owner rules recorded after the list:
 | **Observe by merges, not days** | 2026-12-24 17:40, answering open question 2 (it replaced the offered options of 7 days per repository, one phase for the rollout, or 2 days for later repositories) | Each repository observes until the engine has watched its first 10 merges, each one predicted, with no clause-violating would-merge. G1's "7-day observe phase" is read this way. Setting `prLifecycleObserveMerges`, default 10 (§3.3, §11, §14) |
 | **Design review and owner sign-off** | 2026-12-24 17:45, answering open question 4 (it combined the offered options of an automated design review and an owner sign-off) | On `full` and `change`, the design documents get a three-provider review, then the gate `design-signoff`, before `test_first`. States `design_review`, `design_signoff`; hold `signoff-missing`; settings `prLifecycleDesignReview`, `prLifecycleDesignSignoff`, replacing `prLifecyclePhaseSignoff`; review tool branch mode in Phase 0 (h) (§3.2.7, §8.2, §11, §14) |
 | **Every TDD cycle checked** | 2026-12-24 17:48, answering open question 8 (first cycle only, and every commit with no refactor allowance, were offered and not chosen) | `prLifecycleTddCycles = every`: each code commit follows its own red receipt, or is a refactor (no test change, green on its parent and on itself). Also inside each range pushed after the PR opens (§3.2.6, §11) |
+| **Acceptance criteria tied to tests** | 2026-12-24 18:01, answering open question 7 (warn, the recommendation, and off were offered and not chosen) | `prLifecycleCriteriaTrace = block`: on tracks with requirements, each acceptance criterion has a unique ID that a test names at the tip, or an `untested:` opt-out with a reason the reviewers judge. Hold `criteria-untested` (§3.2.1, §3.2.6, §11) |
 | **Engine follows the supervisor clock** | 2026-12-24 17:38, answering open question 1. Keeping the engine separate from the clock was offered and not chosen | The engine's passes run only while the supervisor clock is on. Clock off: no actions, no stall alarms, no heartbeat alarm. Setting `prLifecycleRunWithClockOff`, default off (§6.1, §7.2, §14) |
 | **Test-driven development** | 2026-12-24 17:31, to this design's session. The owner's testing rule already makes TDD mandatory | `implementation` has a red state (`test_first`) and a green state (`implementing`), and `testing` takes a full-suite receipt with coverage. Fixes after the PR opens keep the same order per pushed range. Hold `tdd-evidence-missing` and merge clause 11. Settings `prLifecycleTdd`, `prLifecycleTddCycles`, `prLifecycleTestPaths`, `prLifecycleTddExemptPaths`, `prLifecycleCoverageMin`, `prLifecycleCriteriaTrace`, `prLifecycleCriteriaIdPattern`; review tool Phase 0 (g) (§3.2.6, §3.3, §11, §13, §14) |
 
@@ -1793,8 +1820,7 @@ Open questions for the owner, to be batched in the digest rather than asked now:
 5. Answered 2026-12-24 17:42: `full` stays the default, and a lighter track needs a reason
    (§3.2.2).
 6. Answered 2026-12-24 17:37: G13 is granted for every pre-PR phase (§15).
-7. Should acceptance criteria carry IDs that the tests must name
-   (`prLifecycleCriteriaTrace`)? This design proposes `off`, because the review already
-   reads the criteria and the tests together.
+7. Answered 2026-12-24 18:01: every acceptance criterion carries an ID that a test must
+   name, unless it opts out with a reason; an untested criterion holds the merge (§3.2.6).
 8. Answered 2026-12-24 17:48: every code commit is checked, and refactor commits with green
    receipts before and after count (§3.2.6).
