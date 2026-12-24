@@ -247,4 +247,10 @@ export interface PluginSettings {
   supervisorProject?: string
   /** Comma-separated extra hosts (`host` or `host:port`) `supervisor.openFile` may open links to. */
   allowedLinkHosts?: string
+  /** Hold non-urgent owner questions for one daily batch (default true). */
+  askDigestEnabled?: boolean
+  /** Local hour (0-23) at or after which the daily ask digest is due (default 9). */
+  askDigestHour?: number
+  /** Add the ask policy to custom prompt versions that lack it (default true). */
+  askPolicyForCustomPrompts?: boolean
 }
