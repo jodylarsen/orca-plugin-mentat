@@ -86,6 +86,10 @@ export interface LedgerEvent {
   ids: string[]
   detail: string
   at: number // epoch ms
+  /** Explicit owner action for an answer (e.g. proceed, close, hold, custom); only present when provided. */
+  action?: string
+  /** Full, verbatim text of the decision being answered; only present when provided. */
+  scope?: string
 }
 
 export interface ProjectBriefingStatus {
@@ -151,6 +155,8 @@ export interface ClockStatus {
   lastTickMessage: string
   automationEnabled: boolean
   automationLastRunAt: number | null
+  /** Set when a counter or other clock state file is unreadable or corrupt. */
+  stateError?: string
   cycleRunning?: boolean
 }
 
@@ -239,4 +245,6 @@ export interface PluginSettings {
   refreshSeconds: number
   excludedProjects: string
   supervisorProject?: string
+  /** Comma-separated extra hosts (`host` or `host:port`) `supervisor.openFile` may open links to. */
+  allowedLinkHosts?: string
 }

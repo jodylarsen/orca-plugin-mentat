@@ -2,29 +2,43 @@ import fs from 'node:fs'
 import pathMod from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { models, readSelection, saveSelection, tools } from './launch'
-import type { ChildProcess } from 'node:child_process'
+import { execFile, type ChildProcess } from 'node:child_process'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { computeBlockerState } from './blocker-state'
-import { collectOrcaMindMap } from './orca-collector'
 import {
   buildBlockerView,
   draftForAgent,
   referencedMessageIds,
   separateDecisionCount,
   verifySources,
-  type AgentRef
+  type AgentRef,
+  type BlockerView
 } from './blocker-brief'
+import { restrictionMatch, slugProject } from './blocker-document'
+import { computeBlockerState } from './blocker-state'
 import { gitCommitExists, loadAgentMessages, loadSourceMessages, sourceFileExists } from './brief-sources'
 import { containingWorkspace, ensureGitExcluded, findProject, mentatLocation, type MentatLocation } from './mentat-location'
 import { createErrorLogger } from './error-log'
+import {
+  buildAllowedHosts,
+  createHomeWorkspaceResolver,
+  looksLikeUrl,
+  pickWorkspace,
+  realAllowedRoots,
+  resolveContainedFile,
+  snapshotWorkspaceRoots,
+  validateLinkUrl
+} from './open-target'
+import { collectOrcaMindMap } from './orca-collector'
 import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
+import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
   acquireClockLock,
   defaultCliRunner,
   createCustomPromptVersion,
   defaultPaths,
+  errorMessage,
   executeSupervisorTick,
   getBriefingStatuses,
   getLatestReviewLog,
@@ -37,6 +51,7 @@ import {
   readDecisionDrafts,
   readLedger,
   readPausedState,
+  readPromptVersionText,
   recordBriefingAction,
   refreshOpenProjectIndex,
   releaseClockLock,
@@ -44,7 +59,8 @@ import {
   togglePausedItem,
   updateOpenProjectTicketsOnAnswer,
   type CliRunner,
-  type SupervisorPaths
+  type SupervisorPaths,
+  type SupervisorTickResult
 } from './supervisor-state'
 
 const DEFAULT_SETTINGS: PluginSettings = {
@@ -55,13 +71,50 @@ const DEFAULT_SETTINGS: PluginSettings = {
   includePairedHosts: true,
   refreshSeconds: 15,
   excludedProjects: '',
-  supervisorProject: ''
+  supervisorProject: '',
+  allowedLinkHosts: ''
 }
 
 const HANDLE_RE = /^[\w:.-]{1,120}$/
 const HOST_RE = /^[\w:.-]{1,80}$/
 const VALID_MAIL_TYPES = new Set(['dispatch', 'handoff', 'question'])
+const ANSWER_ACTIONS = new Set(['proceed', 'hold', 'close', 'custom'])
 const NOTIFIED_STORAGE_KEY = 'supervisor.notifiedBlockers'
+const TICK_WARNING_STORAGE_KEY = 'supervisor.tickWarning'
+const ISSUED_STORAGE_KEY = 'supervisor.issuedOptions'
+const NO_LEDGER_DETAIL = 'Blocked (no ledger detail)'
+const NO_SUPERVISOR_ERROR = 'No supervisor terminal is known; cannot send'
+/** A storage call for the offered-options record that takes longer than this counts as failed. */
+export const ISSUED_STORAGE_TIMEOUT_MS = 5_000
+/** Maintenance poll delays: base 5 s, then backing off while the supervisor keeps skipping. */
+export const MAINTENANCE_DELAYS_MS = [5_000, 15_000, 60_000]
+
+type TickMode = 'auto' | 'tick' | 'self-review' | 'compact'
+
+/** A blocker or decision as the `.mentat` document lists it: the supervisor's brief plus what Mentat checked. */
+export type DocumentItem = BlockerView & {
+  /** Full, verbatim text of what is being answered; stored with the answer in the ledger. */
+  scope?: string
+  /** Restrictive wording found in the request; no option is marked recommended while it is set. */
+  restriction?: string
+}
+
+/** For each item id in a document, the option actions it offered. */
+export function offeredActions(items: Array<{ id: string; options: Array<{ action?: string }> }>): Map<string, Set<string>> {
+  return new Map(items.map((item) => [item.id, new Set(item.options.map((o) => String(o.action ?? '')))]))
+}
+
+/**
+ * Adds the verbatim request (`scope`) to a view. When that request restricts action, the
+ * restrictive phrase is recorded and no option stays marked as recommended.
+ */
+export function withScope(view: BlockerView, scope: string): DocumentItem {
+  const text = scope.trim()
+  if (!text) return view
+  const restriction = restrictionMatch([text, view.question ?? '', view.facts.map((f) => f.text).join(' ')].join(' '))
+  if (!restriction) return { ...view, scope }
+  return { ...view, scope, restriction, options: view.options.map((o) => ({ ...o, recommended: false })) }
+}
 
 export interface WorkerDeps {
   paths?: SupervisorPaths
@@ -94,6 +147,49 @@ function clampInt(val: unknown, fallback: number, min: number, max: number): num
   return Math.max(min, Math.min(max, n))
 }
 
+/** A handler's input as an object, or a clear error (a frame request without data sends null). */
+function inputRecord(input: unknown, handler: string): Record<string, unknown> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error(`${handler} needs an object input`)
+  }
+  return input as Record<string, unknown>
+}
+
+/** Ids from the panel (comma-separated string) or the editor (array): trimmed, non-empty, unique. */
+export function parseIds(raw: unknown): string[] {
+  const list = Array.isArray(raw) ? raw.map(String) : String(raw ?? '').split(',')
+  return [...new Set(list.map((s) => s.trim()).filter(Boolean))]
+}
+
+/** Answer action: one of proceed | hold | close | custom; any other value counts as custom. */
+export function normaliseAnswerAction(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined
+  return typeof raw === 'string' && ANSWER_ACTIONS.has(raw) ? raw : 'custom'
+}
+
+/** `promise`, or a rejection naming `what` once `ms` pass first (the late result is ignored). */
+export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms} ms`)), ms)
+    timer.unref?.()
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err: unknown) => {
+        clearTimeout(timer)
+        reject(err)
+      }
+    )
+  })
+}
+
+/** Maintenance delay after `skips` consecutive skipped attempts. */
+export function maintenanceDelay(skips: number): number {
+  return MAINTENANCE_DELAYS_MS[Math.min(skips, MAINTENANCE_DELAYS_MS.length - 1)]
+}
+
 export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): void {
   deactivate()
 
@@ -105,6 +201,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   /** Every error the panel or editor shows goes through here: orca.log plus errors.jsonl. */
   const errorLog = createErrorLogger({ dir: paths.stateDir, log: (line) => orca.log(line) })
   const logError = (source: string, err: unknown) => errorLog.logError(source, err)
+  /** Handler form of logError for `.catch(...)`: logs `context` and the error. */
+  const logFailure = (context: string) => (err: unknown) => logError(context, err)
 
   let settings: PluginSettings = { ...DEFAULT_SETTINGS }
   let latestSnapshot: SupervisorSnapshot | null = null
@@ -123,15 +221,37 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
   })()
   let lastNotifiedKey: string | null = null
+  let lastWarningKey: string | null = null
   let tickInFlight = false
   let opIndexInFlight = false
+  /** Runtime source of truth for the supervisor terminal (setting, title fallback, or a launch). */
+  let resolvedSupervisorHandle = ''
+  let persistedSupervisorHandle = ''
+  /** `${project}\0${id}` -> option actions offered in the last .mentat document generated for that project. */
+  const issuedOptions = new Map<string, Set<string>>()
+  const resolveHomeWorkspace = createHomeWorkspaceResolver(cli, paths.home, (m) => orca.log(m))
 
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let clockTimer: ReturnType<typeof setInterval> | null = null
-  let maintenanceTimer: ReturnType<typeof setInterval> | null = null
+  /** intervalSeconds the running clockTimer was created with. */
+  let clockTimerSeconds = 0
+  let maintenanceTimer: ReturnType<typeof setTimeout> | null = null
+  let maintenanceGeneration = 0
+  let maintenanceOn = false
+  let maintenanceSkips = 0
+  let maintenanceDueMode = ''
   let eventDebounce: ReturnType<typeof setTimeout> | null = null
   let clockLockHolder: ChildProcess | null = null
   let disposed = false
+
+  const stopMaintenance = () => {
+    maintenanceOn = false
+    maintenanceGeneration += 1
+    if (maintenanceTimer) {
+      clearTimeout(maintenanceTimer)
+      maintenanceTimer = null
+    }
+  }
 
   const cleanup = () => {
     disposed = true
@@ -143,10 +263,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       clearInterval(clockTimer)
       clockTimer = null
     }
-    if (maintenanceTimer) {
-      clearInterval(maintenanceTimer)
-      maintenanceTimer = null
-    }
+    stopMaintenance()
     if (eventDebounce) {
       clearTimeout(eventDebounce)
       eventDebounce = null
@@ -156,7 +273,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   }
   activeCleanup = cleanup
 
-  const loadSettings = async () => {
+  /** Reads the settings; false (previous values kept) when the read failed. */
+  const loadSettings = async (): Promise<boolean> => {
     try {
       const res = await orca.settings.get()
       const raw =
@@ -188,12 +306,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         refreshSeconds: clampInt(raw.refreshSeconds, DEFAULT_SETTINGS.refreshSeconds, 5, 120),
         excludedProjects:
           typeof raw.excludedProjects === 'string' ? raw.excludedProjects : DEFAULT_SETTINGS.excludedProjects,
-        supervisorProject: nextSupervisorProject
+        supervisorProject: nextSupervisorProject,
+        allowedLinkHosts:
+          typeof raw.allowedLinkHosts === 'string' ? raw.allowedLinkHosts : DEFAULT_SETTINGS.allowedLinkHosts
       }
       syncPrReviewConfig(raw)
-    } catch {
-      // keep defaults
+    } catch (err: unknown) {
+      orca.log(`Settings unreadable, keeping previous values: ${errorMessage(err)}`)
+      return false
     }
+    return true
   }
 
   const syncPrReviewConfig = (raw: Record<string, unknown>) => {
@@ -201,9 +323,70 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       const res = writePrReviewConfig(paths.stateDir, raw, prReviewCliPath())
       for (const e of res.errors) logError('pr-review', `PR review setting: ${e}`)
       if (!res.shimPath) orca.log('PR review: worker location unknown; run src/pr-review-cli.ts from the plugin folder with --config')
-    } catch (err: any) {
-      logError('pr-review', `PR review config write failed: ${err?.message || err}`)
+    } catch (err: unknown) {
+      logError('pr-review', `PR review config write failed: ${errorMessage(err)}`)
     }
+  }
+
+  /**
+   * Record the supervisor handle found by a tick or a snapshot. It is persisted only when the
+   * stored setting is empty, or when a launch replaced the terminal the setting names.
+   */
+  const noteSupervisorHandle = (handle: string | undefined, launched: boolean) => {
+    if (!handle || !HANDLE_RE.test(handle)) return
+    resolvedSupervisorHandle = handle
+    const stored = settings.supervisorTerminal
+    if (stored === handle || persistedSupervisorHandle === handle) return
+    if (stored && !launched) return
+    persistedSupervisorHandle = handle
+    void orca.settings.set('supervisorTerminal', handle).catch((err: unknown) => {
+      if (persistedSupervisorHandle === handle) persistedSupervisorHandle = '' // try again next time
+      orca.log(`Could not save supervisorTerminal: ${errorMessage(err)}`)
+    })
+  }
+
+  /**
+   * A snapshot whose local terminal and agent lists both came back complete and found no
+   * supervisor means the terminal is gone: forget it so sendMail refuses instead of sending as it.
+   */
+  const forgetSupervisorIfAbsent = (handle: string, errors: string[]) => {
+    if (handle) return
+    const incomplete = errors.some((e) => e.startsWith('local terminal list') || e.startsWith('local agent list'))
+    if (!incomplete) resolvedSupervisorHandle = ''
+  }
+
+  const readStoredString = async (key: string): Promise<string> => {
+    try {
+      const stored = await orca.storage.get(key)
+      return typeof stored === 'string' ? stored : ''
+    } catch (err: unknown) {
+      orca.log(`storage.get(${key}) failed: ${errorMessage(err)}`)
+      return ''
+    }
+  }
+
+  const showNotification = async (title: string, body: string) => {
+    try {
+      await orca.host.call('notifications.show', { title, body })
+    } catch (err: unknown) {
+      orca.log(`notifications.show failed: ${errorMessage(err)}`)
+    }
+  }
+
+  /** One notification per distinct warning (numbers ignored), persisted so a restart does not repeat it. */
+  const notifyTickWarning = async (message: string) => {
+    const key = message.replace(/\d+/g, '#')
+    if (lastWarningKey === null) lastWarningKey = await readStoredString(TICK_WARNING_STORAGE_KEY)
+    if (lastWarningKey === key) return
+    lastWarningKey = key
+    void orca.storage.set(TICK_WARNING_STORAGE_KEY, key).catch(logFailure('Could not store tick warning'))
+    await showNotification('Mentat: supervisor clock needs attention', message)
+  }
+
+  const clearTickWarning = () => {
+    if (!lastWarningKey) return
+    lastWarningKey = ''
+    void orca.storage.set(TICK_WARNING_STORAGE_KEY, '').catch(logFailure('Could not clear tick warning'))
   }
 
   const updateStatusBar = async (snap: SupervisorSnapshot) => {
@@ -237,29 +420,24 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       .sort()
       .join(',')
 
-    if (lastNotifiedKey === null) {
-      try {
-        const stored = await orca.storage.get(NOTIFIED_STORAGE_KEY)
-        lastNotifiedKey = typeof stored === 'string' ? stored : ''
-      } catch {
-        lastNotifiedKey = ''
-      }
-    }
+    if (lastNotifiedKey === null) lastNotifiedKey = await readStoredString(NOTIFIED_STORAGE_KEY)
 
     if (notifyKey && notifyKey !== lastNotifiedKey) {
       lastNotifiedKey = notifyKey
-      void orca.storage.set(NOTIFIED_STORAGE_KEY, notifyKey).catch(() => {})
-      try {
-        await orca.host.call('notifications.show' as any, {
-          title: 'Mentat: Blocker Detected',
-          body: `Active blockers: ${notifyKey}`
-        })
-      } catch {
-        // ignore if unsupported
-      }
+      void orca.storage.set(NOTIFIED_STORAGE_KEY, notifyKey).catch(logFailure('Could not store notified blockers'))
+      await showNotification('Mentat: Blocker Detected', `Active blockers: ${notifyKey}`)
     } else if (!notifyKey && lastNotifiedKey) {
       lastNotifiedKey = ''
-      void orca.storage.set(NOTIFIED_STORAGE_KEY, '').catch(() => {})
+      void orca.storage.set(NOTIFIED_STORAGE_KEY, '').catch(logFailure('Could not clear notified blockers'))
+    }
+  }
+
+  const safeOpenProjectUrl = (): string => {
+    try {
+      return readOpenProjectBaseUrl(paths)
+    } catch (err: unknown) {
+      orca.log(`OPENPROJECT_URL unreadable: ${errorMessage(err)}`)
+      return ''
     }
   }
 
@@ -271,7 +449,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   }
 
   const buildSnapshotOnce = async (): Promise<SupervisorSnapshot> => {
-    await loadSettings()
+    // Self-heal: each good read brings the clock back to what the settings say, so one bad read
+    // (in a settings change or anywhere else) is corrected by the next one.
+    if ((await loadSettings()) && !deps.disableTimers && !clockMatchesSettings()) void syncClockLoop()
     const snapshotErrors: string[] = []
 
     let briefings: ReturnType<typeof getBriefingStatuses> = []
@@ -302,10 +482,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     )
 
     const collected = await collectOrcaMindMap(settings, briefings, preClock.requested, cli)
-    if (!settings.supervisorTerminal && collected.discoveredSupervisorTerminal) {
-      settings.supervisorTerminal = collected.discoveredSupervisorTerminal
-      void orca.settings.set('supervisorTerminal', collected.discoveredSupervisorTerminal).catch(() => {})
-    }
+    noteSupervisorHandle(collected.supervisorHandle, false)
+    forgetSupervisorIfAbsent(collected.supervisorHandle, collected.errors)
     const clock = readClockState(
       settings,
       {
@@ -322,6 +500,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       },
       paths
     )
+    clock.supervisorTerminal = resolvedSupervisorHandle || clock.supervisorTerminal
     clock.cycleRunning = Boolean(
       tickInFlight ||
         clock.requested > clock.completed ||
@@ -418,8 +597,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     for (const node of Object.values(collected.nodes)) {
       if (node.kind === 'project') {
-        const slug = node.label.toLowerCase().replace(/[^a-z0-9-]+/g, '-')
-        if (pausedProjectSet.has(slug)) {
+        if (pausedProjectSet.has(slugProject(node.label))) {
           markDescendantsPaused(node.id)
         }
       } else if (node.kind === 'agent') {
@@ -434,7 +612,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       (b) => !pausedProjectSet.has(b.project) && b.eligible && (b.pendingDrafts.length > 0 || b.unreportedAudits.length > 0)
     )
     const uncoveredProjects = activeCoverage
-      .filter((c) => !pausedProjectSet.has(c.project.toLowerCase().replace(/[^a-z0-9-]+/g, '-')) && c.working === 0 && c.waiting === 0)
+      .filter((c) => !pausedProjectSet.has(slugProject(c.project)) && c.working === 0 && c.waiting === 0)
       .map((c) => c.project)
 
     const nextHighlights: string[] = []
@@ -450,49 +628,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       nextHighlights.push(`⚠ ${b.project}: ${b.activeBlockers.join(', ')}`)
     }
 
-    let tickets: NonNullable<SupervisorSnapshot['tickets']> = []
-    try {
-      const fsMod = await import('node:fs')
-      const pathMod = await import('node:path')
-      let opBaseUrl = (process.env.OPENPROJECT_URL || '').trim().replace(/\/+$/, '').replace(/\/api\/v3$/i, '')
-      if (!opBaseUrl) {
-        const envPath = pathMod.join(paths.home, '.env')
-        if (fsMod.existsSync(envPath)) {
-          const m = fsMod.readFileSync(envPath, 'utf8').match(/^(?:export\s+)?OPENPROJECT_URL=(.+)$/m)
-          if (m) opBaseUrl = m[1].trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').replace(/\/api\/v3$/i, '')
-        }
-      }
-      if (fsMod.existsSync(paths.openprojectIndexPath)) {
-        const rawIdx = JSON.parse(fsMod.readFileSync(paths.openprojectIndexPath, 'utf8')) as Record<string, any[]>
-        const covSlugs = activeCoverage.map((c) => c.project)
-        const statusRank = (st: string) => (/hold|block/i.test(st) ? 0 : /progress|scheduled|active/i.test(st) ? 1 : 2)
-        tickets = Object.entries(rawIdx)
-          .filter(([, row]) => Array.isArray(row) && row[1])
-          .map(([rawId, row]) => {
-            const rawScope = String(row[0] || 'unassigned')
-            const matchedProj = covSlugs.find((slug) => opScopeMatchesProject(rawScope, slug)) || rawScope
-            const isNum = /^\d+$/.test(rawId)
-            const id = isNum ? `OP${rawId}` : rawId
-            const explicitUrl = typeof row[5] === 'string' && row[5] ? row[5] : null
-            const url = explicitUrl || (isNum && opBaseUrl ? `${opBaseUrl}/work_packages/${rawId}` : null)
-            const src = (row[6] as any) || (isNum ? 'openproject' : 'other')
-            return {
-              id,
-              project: matchedProj,
-              rawScope,
-              title: String(row[1] || ''),
-              status: String(row[2] || 'Open'),
-              owner: String(row[3] || 'Unassigned'),
-              updatedAt: typeof row[4] === 'string' ? row[4] : null,
-              url,
-              source: src
-            }
-          })
-          .sort((a, b) => statusRank(a.status) - statusRank(b.status) || a.id.localeCompare(b.id, undefined, { numeric: true }))
-      }
-    } catch {
-      // ignore ticket index read errors
-    }
+    const trackerIndex = readTrackerIndexSafe(paths)
+    if (trackerIndex.error) orca.log(trackerIndex.error)
+    const tickets = buildTicketItems(
+      trackerIndex.index,
+      activeCoverage.map((c) => c.project),
+      safeOpenProjectUrl()
+    )
 
     const snapshot: SupervisorSnapshot = {
       generatedAt: nowMs,
@@ -542,6 +684,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       errors: [...snapshotErrors, ...collected.errors]
     }
 
+    // Kept on purpose: panel responses must be plain JSON (JsonValue); the collector sets optional
+    // fields to `undefined` (e.g. `terminalHandle: x || undefined`), and this drops them once per build.
     const cleanSnapshot: SupervisorSnapshot = JSON.parse(JSON.stringify(snapshot))
     latestSnapshot = cleanSnapshot
     reportSnapshotErrors(cleanSnapshot)
@@ -589,19 +733,42 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     refreshTimer = setTimeout(() => {
       if (disposed) return
       void buildSnapshot(false)
-        .catch((err) => logError('snapshot', `Refresh failed: ${err?.message || err}`))
+        .catch((err) => logError('snapshot', `Refresh failed: ${errorMessage(err)}`))
         .finally(() => scheduleRefresh())
     }, delayMs)
     refreshTimer.unref?.()
   }
 
-  const runSafeTick = async (mode: 'auto' | 'tick' | 'self-review' | 'compact', skipLockCheck = false) => {
+  const persistReviewTime = (reviewSentAtMs: number) => {
+    lastReviewSentAtMs = reviewSentAtMs
+    try {
+      fs.mkdirSync(paths.stateDir, { recursive: true })
+      fs.writeFileSync(lastReviewFile, String(lastReviewSentAtMs), 'utf8')
+    } catch (err: unknown) {
+      orca.log(`Could not save last review time: ${errorMessage(err)}`)
+    }
+  }
+
+  const applyTickResult = async (res: SupervisorTickResult) => {
+    if (res.reviewSentAtMs) persistReviewTime(res.reviewSentAtMs)
+    noteSupervisorHandle(res.launchedHandle, true)
+    noteSupervisorHandle(res.supervisorHandle, false)
+    // A repeated identical skip (e.g. "Supervisor is currently working") keeps its first timestamp.
+    if (!(res.action === 'skipped' && res.message === lastTickMessage)) {
+      lastTickAt = Date.now()
+      lastTickMessage = res.message
+    }
+    if (res.warning) await notifyTickWarning(res.message)
+    else if (res.action !== 'skipped') clearTickWarning()
+  }
+
+  const runSafeTick = async (mode: TickMode, skipLockCheck = false): Promise<SupervisorTickResult> => {
     if (tickInFlight) {
       return { action: 'skipped', message: 'A supervisor tick is already in progress.' }
     }
     tickInFlight = true
     if (latestSnapshot?.clock) {
-      latestSnapshot.clock.cycleRunning = true
+      latestSnapshot = { ...latestSnapshot, clock: { ...latestSnapshot.clock, cycleRunning: true } }
       try {
         orca.panels.post('supervisor.changed', { generatedAt: Date.now() })
       } catch {
@@ -623,23 +790,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         lastReviewSentAtMs,
         skipLockCheck: true
       })
-      if (res.reviewSentAtMs) {
-        lastReviewSentAtMs = res.reviewSentAtMs
-        try {
-          fs.mkdirSync(paths.stateDir, { recursive: true })
-          fs.writeFileSync(lastReviewFile, String(lastReviewSentAtMs), 'utf8')
-        } catch {
-          // ignore
-        }
-      }
-      if (res.launchedHandle) {
-        settings.supervisorTerminal = res.launchedHandle
-        void orca.settings.set('supervisorTerminal', res.launchedHandle).catch(() => {})
-      }
-      if (!((mode === 'self-review' || mode === 'compact') && res.action === 'skipped')) {
-        lastTickAt = Date.now()
-        lastTickMessage = res.message
-      }
+      await applyTickResult(res)
       return res
     } finally {
       releaseLock(tempLock)
@@ -647,117 +798,402 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
   }
 
+  const dueMaintenanceMode = (): 'self-review' | 'compact' | '' => {
+    if (isSelfReviewDue(paths)) return 'self-review'
+    if (isCompactionDue(paths, lastReviewSentAtMs)) return 'compact'
+    return ''
+  }
+
+  /** One maintenance attempt; rebuilds the snapshot only when the tick actually did something. */
+  const runMaintenanceOnce = async () => {
+    const mode = dueMaintenanceMode()
+    if (mode !== maintenanceDueMode) {
+      maintenanceDueMode = mode
+      maintenanceSkips = 0
+    }
+    if (!mode || tickInFlight) return
+    try {
+      const res = await runSafeTick(mode, true)
+      if (res.action === 'skipped') {
+        maintenanceSkips += 1
+        return
+      }
+      maintenanceSkips = 0
+      orca.log(`Maintenance ${res.action}: ${res.message}`)
+      await buildSnapshot(true)
+    } catch (err: unknown) {
+      maintenanceSkips += 1
+      orca.log(`Maintenance ${mode} failed: ${errorMessage(err)}`)
+    }
+  }
+
+  // 5 s poll for the 6th-cycle self-review -> 30 s grace -> /compact, backing off while skipped.
+  // A single setTimeout chain: the next attempt is scheduled only after the previous one finished.
+  // Only stopMaintenance() (a real clock stop or dispose) ends the chain: a settings read that
+  // shows the clock off just skips this attempt, so a transient read cannot stop maintenance for good.
+  const scheduleMaintenance = (generation: number) => {
+    maintenanceTimer = setTimeout(() => {
+      maintenanceTimer = null
+      if (disposed || generation !== maintenanceGeneration) return
+      const attempt = settings.clockEnabled ? runMaintenanceOnce() : Promise.resolve()
+      void attempt.finally(() => {
+        if (!disposed && maintenanceOn && generation === maintenanceGeneration) scheduleMaintenance(generation)
+      })
+    }, maintenanceDelay(maintenanceSkips))
+    maintenanceTimer.unref?.()
+  }
+
+  const startMaintenance = () => {
+    if (maintenanceOn) return
+    maintenanceOn = true
+    maintenanceGeneration += 1
+    maintenanceSkips = 0
+    scheduleMaintenance(maintenanceGeneration)
+  }
+
   const stopClockLoop = () => {
     if (clockTimer) {
       clearInterval(clockTimer)
       clockTimer = null
     }
-    if (maintenanceTimer) {
-      clearInterval(maintenanceTimer)
-      maintenanceTimer = null
-    }
+    stopMaintenance()
     releaseLock(clockLockHolder)
     clockLockHolder = null
   }
 
-  let clockSyncQueue: Promise<void> = Promise.resolve()
-  const syncClockLoop = () => {
-    clockSyncQueue = clockSyncQueue.then(async () => {
-      if (disposed || deps.disableTimers) return
-      if (!settings.clockEnabled) {
-        stopClockLoop()
-        return
-      }
-      if (!clockLockHolder) {
-        let acquired: ChildProcess
-        try {
-          acquired = await acquireLock(paths)
-        } catch (err: any) {
+  /** Takes clock.lock for the built-in clock; false (and the clock turned off) when another clock holds it. */
+  const takeClockLock = async (): Promise<boolean> => {
+    let acquired: ChildProcess
+    try {
+      acquired = await acquireLock(paths)
+    } catch (err: any) {
+      // Auto-disable: an external clock already holds clock.lock, so this one must not run as well.
+      lastTickAt = Date.now()
+      lastTickMessage = err?.message || 'clock.lock held externally'
+      logError('clock', `Cannot start built-in clock: ${lastTickMessage}`)
+      settings = { ...settings, clockEnabled: false }
+      void orca.settings.set('clockEnabled', false).catch(logFailure('Could not disable clockEnabled'))
+      stopClockLoop()
+      return false
+    }
+    if (disposed || !settings.clockEnabled) {
+      releaseLock(acquired)
+      stopClockLoop()
+      return false
+    }
+    clockLockHolder = acquired
+    return true
+  }
+
+  const startClockTimer = () => {
+    clockTimerSeconds = settings.intervalSeconds
+    clockTimer = setInterval(() => {
+      if (disposed || !settings.clockEnabled) return
+      void runSafeTick('auto', true)
+        .then((res) => {
+          orca.log(`Clock tick (${res.action}): ${res.message}`)
+          return buildSnapshot(true)
+        })
+        .catch((err) => {
           lastTickAt = Date.now()
-          lastTickMessage = err?.message || 'clock.lock held externally'
-          logError('clock', `Cannot start built-in clock: ${lastTickMessage}`)
-          settings.clockEnabled = false
-          void orca.settings.set('clockEnabled', false).catch(() => {})
-          return
-        }
-        if (disposed || !settings.clockEnabled) {
-          releaseLock(acquired)
-          stopClockLoop()
-          return
-        }
-        clockLockHolder = acquired
-      }
+          lastTickMessage = `Error: ${err?.message || err}`
+          logError('clock', `Clock tick error: ${err?.message || err}`)
+        })
+    }, settings.intervalSeconds * 1000)
+    clockTimer.unref?.()
+  }
 
-      if (!clockTimer) {
-        const ms = settings.intervalSeconds * 1000
-        clockTimer = setInterval(() => {
-          if (disposed || !settings.clockEnabled) return
-          void runSafeTick('auto', true)
-            .then((res) => {
-              orca.log(`Clock tick (${res.action}): ${res.message}`)
-              return buildSnapshot(true)
-            })
-            .catch((err) => {
-              lastTickAt = Date.now()
-              lastTickMessage = `Error: ${err?.message || err}`
-              logError('clock', `Clock tick error: ${err?.message || err}`)
-            })
-        }, ms)
-        clockTimer.unref?.()
-      }
+  /** True when what runs is what the settings ask for: lock, one interval at the set period, maintenance; or nothing. */
+  const clockMatchesSettings = (): boolean =>
+    settings.clockEnabled
+      ? Boolean(clockLockHolder) && Boolean(clockTimer) && clockTimerSeconds === settings.intervalSeconds && maintenanceOn
+      : !clockLockHolder && !clockTimer && !maintenanceOn
 
-      let maintenanceSkipCount = 0
-      let maintenanceNextAt = 0
-      if (!maintenanceTimer) {
-        // 5s maintenance poll matching orca-supervisor-tick.py for 6th-cycle review -> 30s grace -> /compact
-        maintenanceTimer = setInterval(() => {
-          if (disposed || !settings.clockEnabled || tickInFlight || Date.now() < maintenanceNextAt) return
-          try {
-            const dueMode = isSelfReviewDue(paths)
-              ? 'self-review'
-              : isCompactionDue(paths, lastReviewSentAtMs)
-                ? 'compact'
-                : null
-            if (!dueMode) {
-              maintenanceSkipCount = 0
-              maintenanceNextAt = 0
-              return
-            }
-            void runSafeTick(dueMode, true)
-              .then((res) => {
-                if (res.action === 'skipped') {
-                  maintenanceSkipCount = Math.min(maintenanceSkipCount + 1, 3)
-                  const backoffMs = maintenanceSkipCount === 1 ? 15_000 : maintenanceSkipCount === 2 ? 30_000 : 60_000
-                  maintenanceNextAt = Date.now() + backoffMs
-                  return
-                }
-                maintenanceSkipCount = 0
-                maintenanceNextAt = 0
-                return buildSnapshot(true)
-              })
-              .catch(() => {})
-          } catch {
-            // ignore read errors in maintenance poll
-          }
-        }, 5000)
-        maintenanceTimer.unref?.()
+  /** Brings the running clock in line with `settings`; safe to call any number of times. */
+  const reconcileClock = async () => {
+    if (disposed || deps.disableTimers) return
+    if (!settings.clockEnabled) {
+      stopClockLoop()
+      return
+    }
+    if (!clockLockHolder && !(await takeClockLock())) return
+    if (clockTimer && clockTimerSeconds !== settings.intervalSeconds) {
+      clearInterval(clockTimer)
+      clockTimer = null
+    }
+    if (!clockTimer) startClockTimer()
+    startMaintenance()
+  }
+
+  // Every start and stop goes through this queue, one reconcile at a time, so two can never both
+  // create an interval. A failed reconcile is logged and does not stop the next one.
+  let clockSyncQueue: Promise<void> = Promise.resolve()
+  const syncClockLoop = (): Promise<void> => {
+    const run = clockSyncQueue.then(reconcileClock)
+    clockSyncQueue = run.catch(logFailure('Clock sync failed'))
+    return clockSyncQueue
+  }
+
+  const listLocalWorktrees = async (): Promise<unknown[]> => {
+    const res = await cli(['worktree', 'list', '--environment', 'local', '--limit', '2000'])
+    return Array.isArray(res?.worktrees) ? res.worktrees : []
+  }
+
+  /** Where `project`'s briefing lives: in its main checkout when Orca lists one on this machine. */
+  const locateMentat = async (project: string): Promise<MentatLocation> => {
+    const res = await cli(['project', 'list', '--environment', 'local'])
+    const projectRef = findProject(Array.isArray(res?.projects) ? res.projects : [], project)
+    return mentatLocation(project, paths.briefingsDir, await listLocalWorktrees(), projectRef)
+  }
+
+  /** editor.open only adds the tab; workspace.open brings that workspace into view. */
+  const openEditorTab = async (workspaceId: string, relPath: string): Promise<void> => {
+    await orca.host.call('editor.open', { workspaceId, path: relPath })
+    await orca.host.call('workspace.open', { workspaceId })
+  }
+
+  /** Open a real path in Orca's editor (longest containing workspace wins), else via `orca file open`. */
+  const openPathInOrca = async (
+    realPath: string,
+    workspaces: Array<{ workspaceId: string; root: string }>
+  ): Promise<{ kind: 'editor' | 'cli'; path: string }> => {
+    const homeId = await resolveHomeWorkspace()
+    const candidates = homeId ? [...workspaces, { workspaceId: homeId, root: paths.home }] : workspaces
+    const picked = pickWorkspace(realPath, candidates)
+    if (picked) {
+      await openEditorTab(picked.workspaceId, picked.relPath)
+      return { kind: 'editor', path: picked.relPath }
+    }
+    // A checkout Orca lists but the snapshot has no agent in (the project's main worktree, usually).
+    const container = containingWorkspace(await listLocalWorktrees().catch(() => []), realPath)
+    if (container) {
+      const relPath = pathMod.relative(container.path, realPath)
+      await openEditorTab(container.id, relPath)
+      return { kind: 'editor', path: relPath }
+    }
+    await cli(['file', 'open', realPath])
+    return { kind: 'cli', path: realPath }
+  }
+
+  const allowedLinkHosts = (): Set<string> => {
+    const { index, error } = readTrackerIndexSafe(paths)
+    if (error) orca.log(error)
+    const opUrl = safeOpenProjectUrl()
+    return buildAllowedHosts({
+      ticketUrls: buildTicketItems(index, [], opUrl).map((t) => t.url),
+      openprojectUrl: opUrl,
+      extraHosts: settings.allowedLinkHosts || ''
+    })
+  }
+
+  const resolveRequestedPath = (rawTarget: string, project: string): string => {
+    if (rawTarget.startsWith('~/')) return pathMod.join(paths.home, rawTarget.slice(2))
+    if (pathMod.isAbsolute(rawTarget)) return rawTarget
+    const candidates = [
+      project ? pathMod.join(paths.home, 'Developer', project, rawTarget) : '',
+      pathMod.join(paths.plansDir, rawTarget),
+      pathMod.join(paths.home, rawTarget)
+    ].filter(Boolean)
+    return candidates.find((c) => fs.existsSync(c)) || candidates[0]
+  }
+
+  /*
+   * The offered actions live in plugin storage (not next to the untrusted `.mentat` file) so a
+   * worker restart cannot forget them and let a close through that the document never offered.
+   * The record is only trusted while it is known to be complete: a failed or malformed load, or a
+   * failed save, refuses every close for the affected projects until a reload or a regenerated
+   * document repairs it. Every load, save and check runs in one queue so none sees a half update.
+   */
+  /** False until a load returns a well-formed value (a rejected or malformed load sets it false). */
+  let issuedLoadOk = false
+  /** Projects whose in-memory record is newer than storage because the last storage.set failed. */
+  const issuedSaveFailed = new Set<string>()
+  /** Projects regenerated and saved since the last failed load: their record is complete again. */
+  const issuedRecovered = new Set<string>()
+  let issuedQueue: Promise<unknown> = Promise.resolve()
+  const inIssuedQueue = <T>(op: () => Promise<T>): Promise<T> => {
+    const run = issuedQueue.then(op)
+    // The caller gets `run` and its error; the queue itself only waits for it to settle.
+    issuedQueue = run.catch(() => undefined)
+    return run
+  }
+
+  const keyProject = (key: string): string => key.slice(0, key.indexOf('\0'))
+
+  /** The well-formed `project\0id -> actions` entries, and whether the whole value was well-formed. */
+  const parseIssued = (stored: unknown): { entries: Map<string, Set<string>>; wellFormed: boolean } => {
+    const entries = new Map<string, Set<string>>()
+    if (stored === undefined || stored === null) return { entries, wellFormed: true }
+    if (typeof stored !== 'object' || Array.isArray(stored)) return { entries, wellFormed: false }
+    let wellFormed = true
+    for (const [key, actions] of Object.entries(stored as Record<string, unknown>)) {
+      const valid = key.includes('\0') && Array.isArray(actions) && actions.every((a) => typeof a === 'string')
+      if (valid) entries.set(key, new Set(actions as string[]))
+      else wellFormed = false
+    }
+    return { entries, wellFormed }
+  }
+
+  /** Stored entries replace the in-memory ones, except for projects whose newer record only memory holds. */
+  const mergeLoadedIssued = (entries: Map<string, Set<string>>) => {
+    const kept = new Set([...issuedSaveFailed, ...issuedRecovered])
+    for (const key of [...issuedOptions.keys()]) if (!kept.has(keyProject(key))) issuedOptions.delete(key)
+    for (const [key, actions] of entries) if (!kept.has(keyProject(key))) issuedOptions.set(key, actions)
+  }
+
+  const loadIssuedNow = async (): Promise<void> => {
+    let stored: unknown
+    try {
+      stored = await withTimeout(orca.storage.get(ISSUED_STORAGE_KEY), ISSUED_STORAGE_TIMEOUT_MS, 'storage.get')
+    } catch (err: unknown) {
+      issuedLoadOk = false
+      orca.log(`Could not load offered document options; close stays refused: ${errorMessage(err)}`)
+      return
+    }
+    const { entries, wellFormed } = parseIssued(stored)
+    mergeLoadedIssued(entries)
+    issuedLoadOk = wellFormed
+    if (wellFormed) issuedRecovered.clear()
+    else orca.log('Stored offered document options are malformed; close stays refused until the document is regenerated')
+  }
+
+  /** Saves every project's record; on success each project memory held newer is complete again. */
+  const saveIssued = async (project: string): Promise<void> => {
+    const serialised = Object.fromEntries([...issuedOptions].map(([key, actions]) => [key, [...actions]]))
+    try {
+      await withTimeout(orca.storage.set(ISSUED_STORAGE_KEY, serialised), ISSUED_STORAGE_TIMEOUT_MS, 'storage.set')
+    } catch (err: unknown) {
+      issuedSaveFailed.add(project)
+      orca.log(`Could not store offered document options for ${project}; close stays refused: ${errorMessage(err)}`)
+      return
+    }
+    if (!issuedLoadOk) for (const p of [project, ...issuedSaveFailed]) issuedRecovered.add(p)
+    issuedSaveFailed.clear()
+  }
+
+  const issuedTrusted = (project: string): boolean =>
+    !issuedSaveFailed.has(project) && (issuedLoadOk || issuedRecovered.has(project))
+
+  inIssuedQueue(loadIssuedNow).catch(logFailure('Offered document options load failed'))
+
+  /** Per project, the tail of its document generations: they run one at a time, in request order. */
+  const generationChains = new Map<string, Promise<unknown>>()
+  const inGenerationChain = <T>(project: string, op: () => Promise<T>): Promise<T> => {
+    const run = (generationChains.get(project) ?? Promise.resolve()).then(op)
+    // The caller gets `run` and its error; a failed generation must not stop the next one.
+    const tail = run.catch(() => undefined)
+    generationChains.set(project, tail)
+    void tail.then(() => {
+      if (generationChains.get(project) === tail) generationChains.delete(project)
+    })
+    return run
+  }
+
+  const knownProject = (snap: SupervisorSnapshot, project: string): boolean =>
+    snap.briefings.some((b) => b.project === project) || snap.coverage.some((c) => slugProject(c.project) === project)
+
+  const recordIssued = (project: string, offered: Map<string, Set<string>>) =>
+    inIssuedQueue(async () => {
+      if (!issuedLoadOk) await loadIssuedNow()
+      for (const key of [...issuedOptions.keys()]) {
+        if (keyProject(key) === project) issuedOptions.delete(key)
+      }
+      for (const [id, actions] of offered) issuedOptions.set(`${project}\0${id}`, new Set(actions))
+      await saveIssued(project)
+    })
+
+  /** Option actions per item id in the project's `.mentat` file, or null when there is no file. */
+  const offeredOnDisk = async (project: string): Promise<Map<string, Set<string>> | null> => {
+    if (slugProject(project) !== project) return null
+    const { filePath } = await locateMentat(project)
+    if (!fs.existsSync(filePath)) return null
+    const doc: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    const rec = doc && typeof doc === 'object' ? (doc as Record<string, unknown>) : {}
+    const out = new Map<string, Set<string>>()
+    for (const item of [rec.blockers, rec.decisions].flatMap((list) => (Array.isArray(list) ? list : []))) {
+      const id = item && typeof item === 'object' ? String((item as Record<string, unknown>).id ?? '') : ''
+      const options = id ? (item as Record<string, unknown>).options : undefined
+      if (id) out.set(id, new Set((Array.isArray(options) ? options : []).map((o: any) => String(o?.action ?? ''))))
+    }
+    return out
+  }
+
+  const sameActions = (a: Set<string>, b: Set<string>): boolean => a.size === b.size && [...a].every((x) => b.has(x))
+
+  const untrustedClose = (ids: string[]) =>
+    new Error(
+      `Mentat cannot confirm which options the blocker document offered for ${ids.join(', ')}: its stored record ` +
+        'could not be loaded or saved, or does not match the document on disk. Close refused: refresh the blocker document and try again.'
+    )
+
+  /** The record must describe the document on disk: an item the file lists needs the same record. */
+  const assertRecordMatchesDisk = async (project: string, ids: string[]) => {
+    let onDisk: Map<string, Set<string>> | null
+    try {
+      onDisk = await offeredOnDisk(project)
+    } catch (err: unknown) {
+      orca.log(`Could not read the ${project} blocker document: ${errorMessage(err)}`)
+      throw untrustedClose(ids)
+    }
+    const mismatched = ids.filter((id) => {
+      const fileActions = onDisk?.get(id)
+      const recorded = issuedOptions.get(`${project}\0${id}`)
+      return fileActions !== undefined && (!recorded || !sameActions(fileActions, recorded))
+    })
+    if (mismatched.length > 0) throw untrustedClose(mismatched)
+  }
+
+  /** A `.mentat` file is untrusted: it must not add a close option Mentat never offered for a real item. */
+  const assertCloseWasOffered = async (project: string, ids: string[]) => {
+    // A close waits for a generation in progress, so it is checked against the finished document.
+    await generationChains.get(project)
+    return inIssuedQueue(async () => {
+      if (!issuedTrusted(project)) {
+        if (!issuedLoadOk) await loadIssuedNow()
+        if (issuedSaveFailed.has(project)) await saveIssued(project)
+      }
+      if (!issuedTrusted(project)) throw untrustedClose(ids)
+      await assertRecordMatchesDisk(project, ids)
+      for (const id of ids) {
+        const offered = issuedOptions.get(`${project}\0${id}`)
+        if (offered && !offered.has('close')) {
+          throw new Error(`Close was not offered for ${id} in the document Mentat generated; refusing to close it`)
+        }
       }
     })
-    return clockSyncQueue
+  }
+
+  const writeDocumentAtomic = (filePath: string, doc: unknown): string => {
+    fs.mkdirSync(pathMod.dirname(filePath), { recursive: true })
+    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`
+    const json = JSON.stringify(doc, null, 2)
+    try {
+      fs.writeFileSync(tmp, json, 'utf8')
+      fs.renameSync(tmp, filePath)
+    } catch (err) {
+      fs.rmSync(tmp, { force: true })
+      throw err
+    }
+    return json
+  }
+
+  const readPlanLines = (project: string): string[] => {
+    const planPath = pathMod.join(paths.plansDir, `${project}.md`)
+    return fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8').split(/\r?\n/) : []
   }
 
   // Panel Request Handlers
   orca.panels.handle('supervisor.launchSettings', async () => ({
     selection: readSelection(paths), agents: await tools(cli)
   }))
-  orca.panels.handle('supervisor.models', async (input: any) => models(cli, String(input?.agent || '')))
-  orca.panels.handle('supervisor.saveLaunch', async (input: any) =>
-    saveSelection(paths, cli, {
-      agent: String(input?.agent || ''),
-      model: String(input?.model || ''),
-      effort: String(input?.effort || '')
-    })
-  )
+  orca.panels.handle('supervisor.models', async (input: unknown) => {
+    const { agent } = inputRecord(input, 'supervisor.models')
+    return models(cli, String(agent ?? ''))
+  })
+  orca.panels.handle('supervisor.saveLaunch', async (input: unknown) => {
+    const { agent, model, effort } = inputRecord(input, 'supervisor.saveLaunch')
+    return saveSelection(paths, cli, { agent, model, effort } as { agent: string; model: string; effort: string })
+  })
 
   const settingsReady = deps.disableTimers ? Promise.resolve() : loadSettings()
 
@@ -787,11 +1223,11 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (!['auto', 'tick', 'self-review', 'compact'].includes(mode)) {
       throw new Error(`Invalid tick mode: ${mode}`)
     }
-    const res = await runSafeTick(mode as any, Boolean(clockLockHolder))
+    const res = await runSafeTick(mode as TickMode, Boolean(clockLockHolder))
     const snap = await buildSnapshot(true)
     if (res.action === 'tick' && !deps.disableTimers && !disposed) {
       const followUp = setTimeout(() => {
-        if (!disposed) void buildSnapshot(true).catch(() => {})
+        if (!disposed) void buildSnapshot(true).catch(logFailure('Follow-up snapshot failed'))
       }, 2000)
       followUp.unref?.()
     }
@@ -812,7 +1248,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     lastPanelPing = Date.now()
     const next = typeof input?.enabled === 'boolean' ? input.enabled : !settings.clockEnabled
     await orca.settings.set('clockEnabled', next)
-    settings.clockEnabled = next
+    settings = { ...settings, clockEnabled: next }
     await syncClockLoop()
     return (await buildSnapshot(true)) as any
   })
@@ -820,9 +1256,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   orca.panels.handle('supervisor.setSupervisorProject', async (input: any) => {
     lastPanelPing = Date.now()
     const project = String(input?.project || '').trim()
-    settings.supervisorProject = project
-    await orca.storage.set('supervisor.project', project).catch(() => {})
-    await orca.settings.set('supervisorProject', project).catch(() => {})
+    settings = { ...settings, supervisorProject: project }
+    await orca.storage.set('supervisor.project', project).catch(logFailure('Could not store supervisor project'))
+    await orca.settings.set('supervisorProject', project).catch(logFailure('Could not save supervisorProject'))
     return (await buildSnapshot(true)) as any
   })
 
@@ -837,40 +1273,52 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return (await buildSnapshot(true)) as any
   })
 
+  orca.panels.handle('supervisor.promptText', async (input: unknown) => {
+    const { version } = inputRecord(input, 'supervisor.promptText')
+    if (typeof version !== 'string' || !version.trim()) {
+      throw new Error('supervisor.promptText needs a prompt version name')
+    }
+    return { text: readPromptVersionText(version, paths) }
+  })
+
   orca.panels.handle('supervisor.briefingAction', async (input: any) => {
     lastPanelPing = Date.now()
     const cmd = String(input?.cmd || '')
     if (!['sent', 'answer', 'block', 'reported'].includes(cmd)) {
       throw new Error(`Invalid briefing command: ${cmd}`)
     }
-    const ids = Array.isArray(input?.ids)
-      ? input.ids.map(String)
-      : String(input?.ids || '')
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean)
-    const action = typeof input?.action === 'string' ? input.action : undefined
+    const project = String(input?.project || '')
+    const detail = String(input?.detail || '')
+    const ids = parseIds(input?.ids)
+    const action = cmd === 'answer' ? normaliseAnswerAction(input?.action) : undefined
+    const scope = typeof input?.scope === 'string' ? input.scope : undefined
+    if (action === 'close') await assertCloseWasOffered(project, ids)
     const res = await recordBriefingAction(
       {
-        cmd: cmd as any,
-        project: String(input?.project || ''),
+        cmd: cmd as 'sent' | 'answer' | 'block' | 'reported',
+        project,
         ids,
-        detail: String(input?.detail || ''),
+        detail,
         action,
+        scope,
         excludedProjects: settings.excludedProjects,
-        supervisorTerminal: settings.supervisorTerminal
+        supervisorTerminal: resolvedSupervisorHandle || settings.supervisorTerminal
       },
       paths,
       cli
     )
-    if (cmd === 'answer' && action !== 'hold') {
-      const opUpdated = await updateOpenProjectTicketsOnAnswer(ids, String(input?.detail || ''), paths, cli, action)
-      if (opUpdated.length > 0) {
-        res.message = `${res.message ? res.message + ' · ' : ''}Issues updated: ${opUpdated.join(', ')}`
-      }
+    // Only reached once the ledger write succeeded (recordBriefingAction throws otherwise).
+    const notes: string[] = res.message ? [res.message] : []
+    let trackerErrors: string[] = []
+    if (cmd === 'answer') {
+      // `project` (6th argument) scopes tracker updates to this project's index rows.
+      const tickets = await updateOpenProjectTicketsOnAnswer(ids, detail, paths, cli, action, project)
+      if (tickets.updated.length > 0) notes.push(`Issues updated: ${tickets.updated.join(', ')}`)
+      if (tickets.errors.length > 0) notes.push(`Ticket update failed: ${tickets.errors.join('; ')}`)
+      trackerErrors = tickets.errors
     }
     const snap = await buildSnapshot(true)
-    return { ...res, snapshot: snap } as any
+    return { ...res, message: notes.join(' · '), trackerErrors, snapshot: snap } as any
   })
 
   orca.panels.handle('supervisor.refreshOpenProject', async () => {
@@ -881,61 +1329,31 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     opIndexInFlight = true
     try {
       const res = await refreshOpenProjectIndex(paths, cli)
+      const message =
+        res.errors.length > 0
+          ? `Issues refreshed (${res.count} items); some sources failed: ${res.errors.join('; ')}`
+          : `Issues refreshed (${res.count} items)`
       const snap = await buildSnapshot(true)
-      return { ...res, snapshot: snap } as any
+      return { ...res, message, snapshot: snap } as any
     } finally {
       opIndexInFlight = false
     }
   })
 
-  const listLocalWorktrees = async (): Promise<unknown[]> => {
-    const res = await cli(['worktree', 'list', '--environment', 'local', '--limit', '2000'])
-    return Array.isArray(res?.worktrees) ? res.worktrees : []
-  }
-
-
-  /** Where `project`'s briefing lives: in its main checkout when Orca lists one on this machine. */
-  const locateMentat = async (project: string): Promise<MentatLocation> => {
-    const res = await cli(['project', 'list', '--environment', 'local'])
-    const projectRef = findProject(Array.isArray(res?.projects) ? res.projects : [], project)
-    return mentatLocation(project, paths.briefingsDir, await listLocalWorktrees(), projectRef)
-  }
-
-  /** editor.open only adds the tab; workspace.open brings that workspace into view. */
-  const openEditorTab = async (workspaceId: string, relPath: string): Promise<void> => {
-    await orca.host.call('editor.open', { workspaceId, path: relPath })
-    await orca.host.call('workspace.open', { workspaceId })
-  }
-
-  orca.panels.handle('supervisor.openBlockerEditor', async (input: any) => {
-    lastPanelPing = Date.now()
-    const project = String(input?.project || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-    if (!project) throw new Error('Project name is required')
+  /** Builds, records and writes one project's document; runs inside that project's generation chain. */
+  const generateDocument = async (project: string): Promise<{ filePath: string; json: string; location: MentatLocation }> => {
     const snap = latestSnapshot ?? (await buildSnapshot(false))
     // Re-read briefing state from disk: the cached snapshot can predate the latest ledger answers.
     const brief = getBriefingStatuses(settings.excludedProjects, paths).find((b) => b.project === project)
     const ledgerEvents = readLedger(paths).filter((e) => e.project === project)
 
-    const fs = await import('node:fs')
-    const pathMod = await import('node:path')
-    const { execFile } = await import('node:child_process')
-
-    let opIndex: Record<string, any[]> = {}
-    try {
-      if (fs.existsSync(paths.openprojectIndexPath)) {
-        opIndex = JSON.parse(fs.readFileSync(paths.openprojectIndexPath, 'utf8'))
-      }
-    } catch {
-      // ignore
-    }
+    const trackerIndex = readTrackerIndexSafe(paths)
+    if (trackerIndex.error) orca.log(trackerIndex.error)
+    const opIndex = trackerIndex.index as Record<string, any[]>
 
     const blockers = (brief?.activeBlockers || []).map((bid) => describeBlocker(bid, ledgerEvents, opIndex))
 
-    const projNode = Object.values(snap.nodes).find(
-      (n) => n.kind === 'project' && n.label.toLowerCase().replace(/[^a-z0-9-]+/g, '-') === project
-    )
+    const projNode = Object.values(snap.nodes).find((n) => n.kind === 'project' && slugProject(n.label) === project)
     const location = await locateMentat(project)
     const recentAgents = (projNode?.childrenIds || [])
       .map((id) => snap.nodes[id])
@@ -1154,7 +1572,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         return Boolean((num && opIndex[num]) || opIndex[ref])
       }
     })
-    const views = viewInputs.map((v) => buildBlockerView({ ...v, messages, sourceStatus }))
+    // The verbatim request each item answers: the latest ledger note, the agent's own message, or the brief's question.
+    const scopeOf = (v: (typeof viewInputs)[number]): string => {
+      if (v.kind === 'agent') return v.agent.message
+      // describeBlocker's placeholder for an item with no note is not a request.
+      if (v.kind === 'blocker') return v.blockDetail === NO_LEDGER_DETAIL ? '' : (v.blockDetail ?? '')
+      return String(v.draft?.question ?? '').trim() ? String(v.draft.question) : String(v.draft?.evidence ?? '')
+    }
+    const views: DocumentItem[] = viewInputs.map((v) => withScope(buildBlockerView({ ...v, messages, sourceStatus }), scopeOf(v)))
     const blockerViews = views.filter((v) => v.kind === 'blocker' || v.kind === 'agent')
     const decisionViews = views.filter((v) => v.kind === 'decision')
 
@@ -1218,23 +1643,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const topBlocked = topBlockedLine(blockerViews.map((v) => v.title || v.id))
     if (topBlocked) businessLines.push(topBlocked)
 
-    let openprojectUrl = (process.env.OPENPROJECT_URL || '').trim().replace(/\/+$/, '').replace(/\/api\/v3$/i, '')
-    if (!openprojectUrl) {
-      try {
-        const envPath = pathMod.join(paths.home, '.env')
-        if (fs.existsSync(envPath)) {
-          const m = fs.readFileSync(envPath, 'utf8').match(/^(?:export\s+)?OPENPROJECT_URL=(.+)$/m)
-          if (m) {
-            openprojectUrl = m[1].trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').replace(/\/api\/v3$/i, '')
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
+    const openprojectUrl = safeOpenProjectUrl()
 
     const filePath = location.filePath
-    fs.mkdirSync(pathMod.dirname(filePath), { recursive: true })
     if (location.repoDir && !ensureGitExcluded(location.repoDir)) {
       orca.log(`openBlockerEditor: ${location.repoDir} has no git directory; .mentat/ is not excluded from git`)
     }
@@ -1257,8 +1668,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           Date.now()
         )
       }
-    } catch (err: any) {
-      orca.log(`openBlockerEditor: previous ${project}.mentat unreadable, no resolved list: ${err?.message || err}`)
+    } catch (err: unknown) {
+      orca.log(`openBlockerEditor: previous ${project}.mentat unreadable, no resolved list: ${errorMessage(err)}`)
     }
 
     const payload = {
@@ -1280,10 +1691,18 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       reconciledAt: Date.now()
     }
 
-    const tmpMentat = `${filePath}.${process.pid}.${Date.now()}.tmp`
-    fs.writeFileSync(tmpMentat, JSON.stringify(payload, null, 2), 'utf8')
-    fs.renameSync(tmpMentat, filePath)
+    // Record what this document offers before it reaches disk, so no window exists in which the
+    // new file is readable but the previous document's options are still the ones enforced.
+    await recordIssued(project, offeredActions([...blockerViews, ...decisionViews]))
+    return { filePath, json: writeDocumentAtomic(filePath, payload), location }
+  }
 
+  orca.panels.handle('supervisor.openBlockerEditor', async (input: any) => {
+    lastPanelPing = Date.now()
+    const project = slugProject(input?.project)
+    if (!project) throw new Error('Project name is required')
+    // One generation per project at a time, so the stored record and the file come from one document.
+    const { filePath, json, location } = await inGenerationChain(project, () => generateDocument(project))
     // Open in Orca's editor pane if requested (path must be relative to the target workspace)
     if (input?.open !== false) {
       if (!location.workspace || !location.relPath) {
@@ -1293,15 +1712,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
       await openEditorTab(location.workspace.id, location.relPath)
     }
-    return JSON.parse(JSON.stringify({ ok: true, path: filePath, data: payload })) as any
+    return { ok: true, path: filePath, data: JSON.parse(json) } as any
   })
 
   // Called by the .mentat editor whenever it loads a document: never show a stale briefing as current.
   orca.panels.handle('supervisor.reconcileBriefing', async (input: any) => {
     lastPanelPing = Date.now()
-    const project = String(input?.project || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
+    const project = slugProject(input?.project)
     try {
       // Agents the latest snapshot shows as blocked or waiting; unknown (undefined) before the first snapshot.
       const blockedAgentHandles = latestSnapshot
@@ -1314,8 +1731,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       const { filePath } = await locateMentat(project)
       const res = await reconcileMentatFile(project, paths, input?.payload, { blockedAgentHandles, filePath })
       return JSON.parse(JSON.stringify({ ok: true, changed: res.changed, written: res.written, data: res.data })) as any
-    } catch (err: any) {
-      const reason = String(err?.message || err)
+    } catch (err: unknown) {
+      const reason = errorMessage(err)
       logError('reconcile', `reconcileBriefing(${project}) failed: ${reason}`)
       return { ok: false, reason } as any
     }
@@ -1324,89 +1741,35 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   orca.panels.handle('supervisor.openFile', async (input: any) => {
     lastPanelPing = Date.now()
     const rawTarget = String(input?.target || '').trim()
-    const project = String(input?.project || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
+    const project = slugProject(input?.project)
     if (!rawTarget) throw new Error('Target path or URL is required')
 
-    if (/^https?:\/\//i.test(rawTarget)) {
-      await cli(['tab', 'create', '--url', rawTarget])
+    if (looksLikeUrl(rawTarget)) {
+      const href = validateLinkUrl(rawTarget, allowedLinkHosts())
+      await cli(['tab', 'create', '--url', href])
       return { ok: true, kind: 'url' }
     }
 
-    if (rawTarget.includes('..')) throw new Error('Invalid relative path')
-
-    let absPath = rawTarget
-    if (absPath.startsWith('~/')) {
-      absPath = pathMod.join(paths.home, absPath.slice(2))
-    } else if (!pathMod.isAbsolute(absPath)) {
-      const candidates = [
-        project ? pathMod.join(paths.home, 'Developer', project, absPath) : '',
-        pathMod.join(paths.plansDir, absPath),
-        pathMod.join(paths.home, absPath)
-      ].filter(Boolean)
-      absPath = candidates.find((c) => fs.existsSync(c)) || candidates[0]
-    }
-    absPath = pathMod.resolve(absPath)
-
-    if (!fs.existsSync(absPath)) {
-      throw new Error(`File not found: ${absPath}`)
-    }
-
+    if (rawTarget.split(/[\\/]/).includes('..')) throw new Error('Invalid relative path')
+    const absPath = resolveRequestedPath(rawTarget, project)
     const snap = latestSnapshot ?? (await buildSnapshot(false))
-    const allowedRoots = [
-      paths.plansDir,
-      paths.briefingsDir,
-      pathMod.join(paths.home, 'reports'),
-      pathMod.join(paths.home, 'Developer')
-    ]
-    for (const n of Object.values(snap.nodes)) {
-      if (n.worktreePath) allowedRoots.push(n.worktreePath)
-      if (n.workspaceId && n.workspaceId.includes('::')) allowedRoots.push(n.workspaceId.split('::')[1])
-    }
-    const realAbs = fs.realpathSync(absPath)
-    const isAllowed = allowedRoots.some((root) => {
-      try {
-        const realRoot = fs.realpathSync(root)
-        return realAbs === realRoot || realAbs.startsWith(realRoot + pathMod.sep)
-      } catch {
-        return false
-      }
-    })
-    if (!isAllowed) {
-      throw new Error(`Path outside allowed workspaces/reports: ${rawTarget}`)
-    }
-
-    // Find the longest matching Orca workspace containing absPath, or fall back to home workspace
-    let workspaceId = ''
-    let relPath = ''
-    let bestPrefixLen = -1
-
-    for (const n of Object.values(snap.nodes)) {
-      if (n.workspaceId && n.workspaceId.includes('::')) {
-        const wsPath = pathMod.resolve(n.workspaceId.split('::')[1])
-        if ((absPath === wsPath || absPath.startsWith(wsPath + pathMod.sep)) && wsPath.length > bestPrefixLen) {
-          bestPrefixLen = wsPath.length
-          workspaceId = n.workspaceId
-          relPath = pathMod.relative(wsPath, absPath)
-        }
-      }
-    }
-    if (!workspaceId) {
-      const container = containingWorkspace(await listLocalWorktrees(), absPath)
-      if (container) {
-        workspaceId = container.id
-        relPath = pathMod.relative(container.path, absPath)
-      }
-    }
-
-    if (!relPath.startsWith('..') && !pathMod.isAbsolute(relPath)) {
-      await openEditorTab(workspaceId, relPath)
-      return { ok: true, kind: 'editor', path: relPath }
-    }
-
-    await cli(['file', 'open', absPath])
-    return { ok: true, kind: 'cli', path: absPath }
+    const workspaceRoots = snapshotWorkspaceRoots(snap)
+    const roots = realAllowedRoots(
+      [
+        ...workspaceRoots.map((r) => r.root),
+        paths.plansDir,
+        paths.briefingsDir,
+        pathMod.join(paths.home, 'reports'),
+        paths.promptDir,
+        // `project` can come from an untrusted .mentat file: only a project Mentat knows adds its folder.
+        ...(project && knownProject(snap, project) ? [pathMod.join(paths.home, 'Developer', project)] : [])
+      ],
+      paths.home
+    )
+    const realPath = resolveContainedFile(absPath, roots)
+    const workspaces = workspaceRoots.flatMap((r) => (r.workspaceId ? [{ workspaceId: r.workspaceId, root: r.root }] : []))
+    const opened = await openPathInOrca(realPath, workspaces)
+    return { ok: true, ...opened }
   })
 
   orca.panels.handle('supervisor.openWorkspace', async (input: any) => {
@@ -1418,28 +1781,29 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     if (host === 'local') {
       if (terminalHandle) {
+        // A CLI handle is often not a host terminalId, so "not focused" is expected here and only
+        // reported if the `terminal switch` fallback fails as well.
+        let focusError = ''
         try {
           const res = await orca.host.call('terminal.focus', { terminalId: terminalHandle })
-          orca.log(`openWorkspace terminal.focus(${terminalHandle}) -> focused=${res?.focused}`)
           if (res?.focused) return { ok: true }
-        } catch (err: any) {
-          orca.log(`openWorkspace terminal.focus(${terminalHandle}) error: ${err?.message || err}`)
+        } catch (err: unknown) {
+          focusError = errorMessage(err)
         }
         try {
           await cli(['terminal', 'switch', '--terminal', terminalHandle, '--environment', host])
-          orca.log(`openWorkspace terminal switch(${terminalHandle}) -> ok`)
           return { ok: true }
-        } catch (err: any) {
-          orca.log(`openWorkspace terminal switch(${terminalHandle}) error: ${err?.message || err}`)
+        } catch (err: unknown) {
+          const focusNote = focusError ? `; terminal.focus: ${focusError}` : ''
+          orca.log(`openWorkspace terminal switch(${terminalHandle}) error: ${errorMessage(err)}${focusNote}`)
         }
       }
       if (workspaceId) {
         try {
           await orca.host.call('workspace.open', { workspaceId })
-          orca.log(`openWorkspace workspace.open(${workspaceId}) -> ok`)
           return { ok: true }
-        } catch (err: any) {
-          orca.log(`openWorkspace workspace.open(${workspaceId}) error: ${err?.message || err}`)
+        } catch (err: unknown) {
+          orca.log(`openWorkspace workspace.open(${workspaceId}) error: ${errorMessage(err)}`)
         }
       }
       return { ok: false }
@@ -1463,12 +1827,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (!VALID_MAIL_TYPES.has(type)) throw new Error(`Invalid mail type: ${type}`)
     if (!body.trim()) throw new Error('Message body is required')
 
+    const known = latestSnapshot ?? (await buildSnapshot(false))
+    const from = resolvedSupervisorHandle
+    if (!from) throw new Error(NO_SUPERVISOR_ERROR)
+
     // Verify recipient exists in current snapshot on the target host
-    const knownHandles = new Set<string>([`local:${settings.supervisorTerminal}`])
-    if (latestSnapshot) {
-      for (const n of Object.values(latestSnapshot.nodes)) {
-        if (n.terminalHandle) knownHandles.add(`${n.host || 'local'}:${n.terminalHandle}`)
-      }
+    const knownHandles = new Set<string>([`local:${from}`])
+    for (const n of Object.values(known.nodes)) {
+      if (n.terminalHandle) knownHandles.add(`${n.host || 'local'}:${n.terminalHandle}`)
     }
     if (!knownHandles.has(`${host}:${to}`)) {
       throw new Error(`Unknown recipient handle on ${host}: ${to}`)
@@ -1479,7 +1845,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       'send',
       ...(host !== 'local' ? ['--on', host] : ['--environment', 'local']),
       '--from',
-      settings.supervisorTerminal,
+      from,
       '--to',
       to,
       '--type',
@@ -1499,7 +1865,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (disposed || deps.disableTimers) return
     if (eventDebounce) clearTimeout(eventDebounce)
     eventDebounce = setTimeout(() => {
-      if (!disposed) void buildSnapshot(true).catch(() => {})
+      if (!disposed) void buildSnapshot(true).catch(logFailure('Event snapshot failed'))
     }, 1500)
     eventDebounce.unref?.()
   }
@@ -1508,24 +1874,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   orca.events.on('workspace.created', onOrcaEvent)
   orca.events.on('workspace.removed', onOrcaEvent)
 
+  // syncClockLoop compares the settings with what actually runs, so it is called unconditionally.
   orca.settings.onDidChange(() => {
-    const prevInterval = settings.intervalSeconds
-    const prevClock = settings.clockEnabled
-    void loadSettings().then(async () => {
-      if (settings.clockEnabled !== prevClock || settings.intervalSeconds !== prevInterval) {
-        if (settings.clockEnabled !== prevClock || !clockTimer) {
-          await syncClockLoop()
-        } else {
-          // Restart interval only when intervalSeconds actually changed
-          if (clockTimer) {
-            clearInterval(clockTimer)
-            clockTimer = null
-          }
-          await syncClockLoop()
-        }
-      }
-      void buildSnapshot(true).catch(() => {})
-    })
+    void loadSettings()
+      .then(async () => {
+        await syncClockLoop()
+        void buildSnapshot(true).catch(logFailure('Settings snapshot failed'))
+      })
+      .catch(logFailure('Settings change failed'))
   })
 
   orca.commands.register('show', async () => {
@@ -1540,7 +1896,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   if (!deps.disableTimers) {
     void settingsReady.then(async () => {
       await syncClockLoop()
-      void buildSnapshot(false).catch((err) => logError('snapshot', `Initial snapshot error: ${err?.message || err}`))
+      void buildSnapshot(false).catch((err) => logError('snapshot', `Initial snapshot error: ${errorMessage(err)}`))
       scheduleRefresh()
     })
   }

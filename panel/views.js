@@ -49,7 +49,12 @@ export function renderSupervisorView(container, snap) {
       )
       .join('')
 
+  const stateErrorHtml = c.stateError
+    ? `<div class="avviso c-error" role="alert">Clock state files are unreadable: ${esc(c.stateError)}. Cycle counts and precheck results may be wrong until this is fixed.</div>`
+    : ''
+
   container.innerHTML = `
+    ${stateErrorHtml}
     <div class="grid-2">
       <section class="card">
         <div class="card-title">
@@ -79,10 +84,12 @@ export function renderSupervisorView(container, snap) {
               ${promptOptionsHtml}
               <option value="__custom__">Custom (new version)</option>
             </select>
+            <button type="button" id="btn-start-from-active" class="mm-btn" data-action="prompt-from-active" hidden>Start from active prompt</button>
             <button type="button" id="btn-apply-prompt" class="mm-btn" data-action="apply-prompt-version" ${(c.activePromptText || '').trim() ? '' : 'disabled'}>Apply</button>
           </div>
         </div>
-        <textarea id="prompt-editor" class="ins-input" rows="10" readonly placeholder="Enter new supervisor prompt (preserve {cycle} and {completed_path})…">${esc(c.activePromptText || '')}</textarea>
+        <textarea id="prompt-editor" class="ins-input" rows="10" readonly aria-describedby="prompt-hint" placeholder="Enter new supervisor prompt (preserve {cycle} and {completed_path})…">${esc(c.activePromptText || '')}</textarea>
+        <div id="prompt-hint" class="ins-k c-waiting" role="status" aria-live="polite"></div>
       </section>
     </div>
 
@@ -140,8 +147,17 @@ export function renderBriefingsView(container, snap) {
               </select>
               <input type="text" name="ids" class="ins-input" placeholder="ID(s), e.g. ${esc(b.pendingDrafts[0]?.id || 'INC-1')}" value="${esc(b.pendingDrafts.map((d) => d.id).join(','))}" required />
             </div>
+            <span class="brief-action" hidden>
+              <select name="action" class="theme-select" aria-label="Outcome of this answer">
+                <option value="custom" selected>Other / note only</option>
+                <option value="proceed">Proceed</option>
+                <option value="hold">Keep on hold</option>
+                <option value="close">Close the ticket(s)</option>
+              </select>
+            </span>
             <input type="text" name="detail" class="ins-input" placeholder="Evidence / decision / batch summary…" required />
             <button type="submit" class="mm-btn">Record in Ledger</button>
+            <div class="confirm-msg" role="status" aria-live="polite"></div>
           </form>
         </section>
       `

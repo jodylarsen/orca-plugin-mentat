@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { afterEach, describe, it } from 'node:test'
+import { afterEach, describe, it, mock } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import { collectOrcaMindMap, normalizeAgentState } from './orca-collector'
 import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
@@ -27,7 +27,8 @@ import {
   updateOpenProjectTicketsOnAnswer,
   type SupervisorPaths
 } from './supervisor-state'
-import activate, { deactivate } from './worker'
+import activate, { deactivate, offeredActions, withScope } from './worker'
+import { snapshotWorkspaceRoots } from './open-target'
 
 const tempDirs: string[] = []
 
@@ -72,7 +73,7 @@ describe('supervisor-state', () => {
     assert.throws(() => readCount(paths.completedPath))
 
     fs.writeFileSync(paths.ledgerPath, '{"kind":"sent"}\nnot-json\n', 'utf8')
-    assert.throws(() => readLedger(paths), /Corrupt ledger/)
+    assert.equal(readLedger(paths).length, 1)
   })
 
   it('enforces real flock on clock.lock', async () => {
@@ -637,8 +638,8 @@ describe('Jira and Linear integration', () => {
     assert.equal(pc.totalOpenProject, 2)
     assert.equal(pc.mappedOpenProject, 2)
 
-    const updated = await updateOpenProjectTicketsOnAnswer(['ALPHA-1', 'LIN-9'], 'Proceed with fix', paths, mockCli)
-    assert.deepEqual(updated, ['ALPHA-1->commented', 'LIN-9->commented'])
+    const updated = await updateOpenProjectTicketsOnAnswer(['ALPHA-1', 'LIN-9'], 'Proceed with fix', paths, mockCli, 'proceed', 'alpha')
+    assert.deepEqual(updated, { updated: ['ALPHA-1->commented', 'LIN-9->commented'], errors: [] })
     assert.ok(calls.some((c) => c[0] === 'jira' && c[1] === 'comment' && c[3] === 'ALPHA-1'))
     assert.ok(calls.some((c) => c[0] === 'linear' && c[1] === 'comment' && c[3] === 'LIN-9'))
   })
@@ -722,8 +723,8 @@ describe('Ticket transition safety', () => {
     fs.writeFileSync(
       paths.openprojectIndexPath,
       JSON.stringify({
-        'ALPHA-1': ['ALPHA-1', 'Bug', 'In Progress', 'User', '', '', 'jira', 'site-1'],
-        'LIN-9': ['LIN-9', 'Task', 'Todo', 'User', '', '', 'linear', 'ws-1']
+        'ALPHA-1': ['alpha', 'Bug', 'In Progress', 'User', '', '', 'jira', 'site-1'],
+        'LIN-9': ['alpha', 'Task', 'Todo', 'User', '', '', 'linear', 'ws-1']
       })
     )
     const calls: string[][] = []
@@ -732,17 +733,1082 @@ describe('Ticket transition safety', () => {
       return { ok: true }
     }
 
-    const noClose = await updateOpenProjectTicketsOnAnswer(['ALPHA-1'], 'Please do not close this yet', paths, mockCli)
-    assert.deepEqual(noClose, ['ALPHA-1->commented'])
-    assert.ok(!calls.some((c) => c[1] === 'status'))
+    const noClose = await updateOpenProjectTicketsOnAnswer(['ALPHA-1'], 'Please do not close this yet', paths, mockCli, undefined, 'alpha')
+    assert.deepEqual(noClose, { updated: [], errors: [] })
+    assert.equal(calls.length, 0)
 
-    const held = await updateOpenProjectTicketsOnAnswer(['ALPHA-1'], 'Keep on hold', paths, mockCli, 'hold')
-    assert.deepEqual(held, [])
+    const held = await updateOpenProjectTicketsOnAnswer(['ALPHA-1'], 'Keep on hold', paths, mockCli, 'hold', 'alpha')
+    assert.deepEqual(held, { updated: [], errors: [] })
 
-    const closed = await updateOpenProjectTicketsOnAnswer(['ALPHA-1', 'LIN-9'], 'Close ticket', paths, mockCli, 'close')
-    assert.deepEqual(closed, ['ALPHA-1->Done', 'LIN-9->Done'])
+    const closed = await updateOpenProjectTicketsOnAnswer(['ALPHA-1', 'LIN-9'], 'Close ticket', paths, mockCli, 'close', 'alpha')
+    assert.deepEqual(closed, { updated: ['ALPHA-1->Done', 'LIN-9->Done'], errors: [] })
     assert.ok(calls.some((c) => c[0] === 'jira' && c[1] === 'status' && c.includes('--to') && !c.includes('--status')))
     assert.ok(calls.some((c) => c[0] === 'linear' && c[1] === 'status' && c.includes('--to') && !c.includes('--status')))
+  })
+})
+
+// ---------------------------------------------------------------- worker review fixes
+
+type Row = Record<string, unknown>
+
+interface FakeWorld {
+  projects?: Row[]
+  agents?: Row[]
+  terminals?: Row[]
+  terminalsTruncated?: boolean
+  /** null makes `worktree list` fail. */
+  worktrees?: Row[] | null
+  override?: (args: string[]) => unknown
+}
+
+interface CliCall {
+  args: string[]
+  stdin?: string
+  at: number
+}
+
+function worldCli(world: FakeWorld, calls: CliCall[]) {
+  return async (args: string[], options?: { stdin?: string }): Promise<any> => {
+    calls.push({ args, stdin: options?.stdin, at: Date.now() })
+    const overridden = world.override?.(args)
+    if (overridden !== undefined) return overridden
+    const [a, b] = args
+    if (a === 'project' && b === 'list') return { projects: world.projects || [] }
+    if (a === 'agent' && b === 'list') return { agents: world.agents || [] }
+    if (a === 'terminal' && b === 'list') {
+      const terminals = world.terminals || []
+      return { terminals, truncated: world.terminalsTruncated === true, totalCount: terminals.length + (world.terminalsTruncated ? 500 : 0) }
+    }
+    if (a === 'worktree' && b === 'list') {
+      if (world.worktrees === null) throw new Error('worktree list unavailable')
+      return { worktrees: world.worktrees || [], truncated: false }
+    }
+    if (a === 'orchestration' && b === 'send') return { messageId: 'msg_1' }
+    return { messages: [], runs: [], workers: [], gates: [], automations: [], ok: true }
+  }
+}
+
+const callsOf = (calls: CliCall[], a: string, b: string) => calls.filter((c) => c.args[0] === a && c.args[1] === b)
+
+async function mountWith(
+  paths: SupervisorPaths,
+  cli: (args: string[], options?: { stdin?: string }) => Promise<any>,
+  settings: Record<string, string | boolean | number> = {},
+  extra: Record<string, unknown> = {},
+  results: Record<string, unknown> = {}
+) {
+  const host = mockHost({
+    settings: { supervisorTerminal: '', clockEnabled: false, ...settings },
+    results: { 'editor.open': { opened: true }, 'workspace.open': { opened: true }, ...results }
+  })
+  const w = await mountWorker(
+    {
+      default: (orca) =>
+        activate(orca, {
+          paths,
+          cli,
+          probeLock: async () => false,
+          acquireLock: async () => null as any,
+          releaseLock: () => {},
+          disableTimers: true,
+          ...extra
+        }),
+      deactivate
+    },
+    { host }
+  )
+  return { host, w }
+}
+
+const ISSUED_KEY = 'supervisor.issuedOptions'
+const UNTRUSTED_CLOSE_RE = /Close refused: refresh the blocker document and try again/
+
+interface StorageFaults {
+  getFails?: boolean
+  getHangs?: boolean
+  /** Answers a get of the offered options only after this much (mocked) time. */
+  getDelayMs?: number
+  setFails?: boolean
+  /** Resolves a storage.set of the offered options only when the returned promise settles. */
+  setGate?: () => Promise<void>
+}
+
+/** A host whose storage lives in `store` (so it survives a worker restart) and fails on demand. */
+function faultyStorageHost(store: Record<string, unknown>, faults: StorageFaults) {
+  return mockHost({
+    settings: { supervisorTerminal: '', clockEnabled: false },
+    results: {
+      'editor.open': { opened: true },
+      'workspace.open': { opened: true },
+      'storage.get': ({ key }: { key: string }) => {
+        if (key === ISSUED_KEY && faults.getFails) throw new Error('storage unavailable')
+        if (key === ISSUED_KEY && faults.getHangs) return new Promise(() => {})
+        if (key === ISSUED_KEY && faults.getDelayMs) {
+          return new Promise((resolve) => setTimeout(() => resolve({ value: store[key] ?? null }), faults.getDelayMs))
+        }
+        return { value: key in store ? store[key] : null }
+      },
+      'storage.set': async ({ key, value }: { key: string; value: unknown }) => {
+        if (key === ISSUED_KEY && faults.setFails) throw new Error('storage full')
+        if (key === ISSUED_KEY && faults.setGate) await faults.setGate()
+        store[key] = value
+        return { ok: true }
+      }
+    }
+  })
+}
+
+/** Awaits `promise` while moving the mocked clock on in steps, failing instead of hanging. */
+async function settleWithMockedTime<T>(promise: Promise<T>, stepMs = 5_000, maxSteps = 30): Promise<T> {
+  let outcome = null as { ok: true; value: T } | { ok: false; err: unknown } | null
+  promise.then((value) => { outcome = { ok: true, value } }, (err: unknown) => { outcome = { ok: false, err } })
+  const turns = async (n: number) => {
+    for (let j = 0; j < n; j++) await new Promise((r) => setImmediate(r))
+  }
+  for (let i = 0; i < maxSteps && !outcome; i++) {
+    await turns(200)
+    mock.timers.tick(stepMs)
+  }
+  await turns(200)
+  const settled = outcome as typeof outcome
+  if (!settled) throw new Error(`still pending after ${(stepMs * maxSteps) / 1000} s of mocked time`)
+  if (!settled.ok) throw settled.err
+  return settled.value
+}
+
+function mountOnHost(host: ReturnType<typeof mockHost>, paths: SupervisorPaths, calls: CliCall[], extra: Record<string, unknown> = {}) {
+  return mountWorker(
+    {
+      default: (orca) =>
+        activate(orca, {
+          paths,
+          cli: worldCli({}, calls),
+          probeLock: async () => false,
+          acquireLock: async () => null as any,
+          releaseLock: () => {},
+          disableTimers: true,
+          ...extra
+        }),
+      deactivate
+    },
+    { host }
+  )
+}
+
+const SUPERVISOR_WORLD: FakeWorld = {
+  projects: [{ id: 'p1', displayName: 'alpha', kind: 'git', sourceRepoIds: ['r1'] }],
+  terminals: [
+    { handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true },
+    { handle: 'term_w', tabId: 't2', leafId: 'l2', connected: true, writable: true }
+  ],
+  agents: [
+    { orcaSessionId: 's1', agent: 'claude', state: 'done', title: 'Orca backlog supervisor', paneKey: 't1:l1' },
+    { orcaSessionId: 's2', agent: 'codex', state: 'working', title: 'Worker', paneKey: 't2:l2', worktreeId: 'r1::/tmp/alpha' }
+  ]
+}
+
+describe('worker: supervisor handle and sendMail', () => {
+  it('sends from the supervisor found by title and persists it when the setting is empty', async () => {
+    const paths = makeTempPaths()
+    const calls: CliCall[] = []
+    const { host, w } = await mountWith(paths, worldCli(SUPERVISOR_WORLD, calls))
+
+    const snap: any = await w.request('supervisor.snapshot')
+    await w.request('supervisor.sendMail', { to: 'term_w', body: 'hello', subject: 'Hi' })
+
+    assert.equal(snap.clock.supervisorTerminal, 'term_sup')
+    const send = callsOf(calls, 'orchestration', 'send')
+    assert.equal(send.length, 1)
+    assert.equal(send[0].args[send[0].args.indexOf('--from') + 1], 'term_sup')
+    assert.equal(host.data().settings.supervisorTerminal, 'term_sup')
+    await w.deactivate()
+  })
+
+  it('refuses to send when no supervisor terminal is known, before any CLI send', async () => {
+    const paths = makeTempPaths()
+    const calls: CliCall[] = []
+    const world: FakeWorld = { ...SUPERVISOR_WORLD, agents: [SUPERVISOR_WORLD.agents![1]] }
+    const { w } = await mountWith(paths, worldCli(world, calls))
+
+    await assert.rejects(
+      () => w.request('supervisor.sendMail', { to: 'term_w', body: 'hello' }),
+      /No supervisor terminal is known; cannot send/
+    )
+    assert.equal(callsOf(calls, 'orchestration', 'send').length, 0)
+    await w.deactivate()
+  })
+
+  it('forgets the supervisor once a complete listing no longer shows it, but not on a failed listing', async () => {
+    const paths = makeTempPaths()
+    const calls: CliCall[] = []
+    const world: FakeWorld = { ...SUPERVISOR_WORLD, agents: [...SUPERVISOR_WORLD.agents!] }
+    const { w } = await mountWith(paths, worldCli(world, calls))
+    await w.request('supervisor.refresh')
+
+    world.override = (args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') throw new Error('terminal list timed out')
+      return undefined
+    }
+    await w.request('supervisor.refresh')
+    // A failed listing keeps the known handle: sending (to the supervisor itself) still works.
+    await w.request('supervisor.sendMail', { to: 'term_sup', body: 'still here' })
+    assert.equal(callsOf(calls, 'orchestration', 'send').length, 1)
+
+    world.override = undefined
+    world.agents = [SUPERVISOR_WORLD.agents![1]]
+    world.terminals = [SUPERVISOR_WORLD.terminals![1]]
+    await w.request('supervisor.refresh')
+    await assert.rejects(() => w.request('supervisor.sendMail', { to: 'term_w', body: 'hello' }), /No supervisor terminal is known/)
+    assert.equal(callsOf(calls, 'orchestration', 'send').length, 1)
+    await w.deactivate()
+  })
+
+  it('rejects an unknown recipient', async () => {
+    const paths = makeTempPaths()
+    const calls: CliCall[] = []
+    const { w } = await mountWith(paths, worldCli(SUPERVISOR_WORLD, calls))
+
+    await assert.rejects(() => w.request('supervisor.sendMail', { to: 'term_nobody', body: 'x' }), /Unknown recipient/)
+    assert.equal(callsOf(calls, 'orchestration', 'send').length, 0)
+    await w.deactivate()
+  })
+})
+
+describe('worker: briefingAction validation', () => {
+  function seedTrackerBlockers(paths: SupervisorPaths) {
+    const row = (title: string) => ['alpha', title, 'On hold', 'User', '', '', 'jira', 'site-1']
+    fs.writeFileSync(
+      paths.openprojectIndexPath,
+      JSON.stringify({
+        'ALPHA-1': row('One'),
+        'ALPHA-2': row('Two'),
+        'ALPHA-3': row('Three'),
+        'ALPHA-4': row('Need archive access to past review comments')
+      })
+    )
+    // Only ALPHA-4 has a brief, and that brief offers close.
+    fs.writeFileSync(
+      path.join(paths.plansDir, 'decisions/alpha.json'),
+      JSON.stringify([
+        {
+          id: 'ALPHA-4',
+          tasks: ['ALPHA-4'],
+          evidence: 'ALPHA-4 is on hold in Jira',
+          question: 'Grant archive access, or close ALPHA-4?',
+          options: [
+            { label: 'Grant archive access', pros: 'Review can continue', cons: 'Wider access' },
+            { label: 'Close ALPHA-4 without access', pros: 'No access change', cons: 'Review stops', action: 'close' }
+          ],
+          recommendation: 'Option 1: the review needs the archive',
+          impact: 'Review of past comments waits',
+          parallel: 'Other alpha work continues'
+        }
+      ])
+    )
+  }
+  const closeAnswer = (id: string) => ({ project: 'alpha', cmd: 'answer', ids: [id], detail: 'Close it', action: 'close' })
+
+  it('treats a bogus action as custom with no tracker call, and accepts comma-separated ids', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const calls: CliCall[] = []
+    const { w } = await mountWith(paths, worldCli({}, calls))
+
+    const res: any = await w.request('supervisor.briefingAction', {
+      project: 'alpha', cmd: 'answer', ids: ' ALPHA-1 , ', detail: 'Do it my way', action: 'bogus'
+    })
+
+    const last = readLedger(paths).at(-1)!
+    assert.deepEqual(last.ids, ['ALPHA-1'])
+    assert.equal(last.action, 'custom')
+    assert.deepEqual(res.trackerErrors, [])
+    assert.equal(calls.filter((c) => c.args[0] === 'jira').length, 0)
+    await w.deactivate()
+  })
+
+  it('rejects close for an item whose generated document offered no close option', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const calls: CliCall[] = []
+    const { w } = await mountWith(paths, worldCli({}, calls))
+
+    const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+    const card = doc.data.blockers.find((b: any) => b.id === 'ALPHA-2')
+    assert.ok(card.options.every((o: any) => o.action !== 'close'))
+
+    await assert.rejects(
+      () => w.request('supervisor.briefingAction', { project: 'alpha', cmd: 'answer', ids: ['ALPHA-2'], detail: 'Close', action: 'close' }),
+      /Close was not offered for ALPHA-2/
+    )
+    assert.equal(readLedger(paths).length, 0)
+    await w.deactivate()
+  })
+
+  it('still rejects a close the document never offered after the worker restarts', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const calls: CliCall[] = []
+    const host = mockHost({ settings: { supervisorTerminal: '', clockEnabled: false }, results: { 'editor.open': { opened: true } } })
+    const mountOn = () =>
+      mountWorker(
+        {
+          default: (orca) =>
+            activate(orca, {
+              paths,
+              cli: worldCli({}, calls),
+              probeLock: async () => false,
+              acquireLock: async () => null as any,
+              releaseLock: () => {},
+              disableTimers: true
+            }),
+          deactivate
+        },
+        { host }
+      )
+    const first = await mountOn()
+    await first.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+    await first.deactivate()
+
+    const second = await mountOn()
+    await assert.rejects(
+      () => second.request('supervisor.briefingAction', { project: 'alpha', cmd: 'answer', ids: ['ALPHA-2'], detail: 'Close', action: 'close' }),
+      /Close was not offered for ALPHA-2/
+    )
+    assert.equal(readLedger(paths).length, 0)
+    assert.equal(calls.filter((c) => c.args[0] === 'jira').length, 0)
+    await second.deactivate()
+  })
+
+  it('refuses close after a restart whose storage.get rejects, with no CLI call or ledger write', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const store: Record<string, unknown> = {}
+    const faults: StorageFaults = {}
+    const host = faultyStorageHost(store, faults)
+    const calls: CliCall[] = []
+    const first = await mountOnHost(host, paths, calls)
+    const doc: any = await first.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+    // No brief was written for ALPHA-2, so its card offers nothing beyond hold and a custom answer.
+    assert.deepEqual(doc.data.blockers.find((b: any) => b.id === 'ALPHA-2').options, [])
+    await first.deactivate()
+
+    faults.getFails = true
+    const second = await mountOnHost(host, paths, calls)
+    const before = calls.length
+    await assert.rejects(() => second.request('supervisor.briefingAction', closeAnswer('ALPHA-2')), UNTRUSTED_CLOSE_RE)
+    assert.equal(calls.length, before)
+    assert.equal(readLedger(paths).length, 0)
+    await second.deactivate()
+  })
+
+  it('refuses close after a restart when storage.set failed while the document was generated', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const store: Record<string, unknown> = {}
+    const faults: StorageFaults = { setFails: true }
+    const host = faultyStorageHost(store, faults)
+    const calls: CliCall[] = []
+    const first = await mountOnHost(host, paths, calls)
+    await first.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+    await assert.rejects(() => first.request('supervisor.briefingAction', closeAnswer('ALPHA-2')), UNTRUSTED_CLOSE_RE)
+    await first.deactivate()
+
+    faults.setFails = false
+    const second = await mountOnHost(host, paths, calls)
+    await assert.rejects(() => second.request('supervisor.briefingAction', closeAnswer('ALPHA-2')), UNTRUSTED_CLOSE_RE)
+    assert.equal(readLedger(paths).length, 0)
+    assert.equal(calls.filter((c) => c.args[0] === 'jira').length, 0)
+    await second.deactivate()
+  })
+
+  for (const malformed of [[], 'x', { alpha: 5 }]) {
+    it(`refuses close on malformed stored options ${JSON.stringify(malformed)} until the document is regenerated`, async () => {
+      const paths = makeTempPaths()
+      seedTrackerBlockers(paths)
+      const store: Record<string, unknown> = { [ISSUED_KEY]: malformed }
+      const calls: CliCall[] = []
+      const w = await mountOnHost(faultyStorageHost(store, {}), paths, calls)
+
+      await assert.rejects(() => w.request('supervisor.briefingAction', closeAnswer('ALPHA-4')), UNTRUSTED_CLOSE_RE)
+      const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+      assert.ok(doc.data.blockers.find((b: any) => b.id === 'ALPHA-4').options.some((o: any) => o.action === 'close'))
+      await w.request('supervisor.briefingAction', closeAnswer('ALPHA-4'))
+
+      assert.equal(readLedger(paths).at(-1)!.action, 'close')
+      assert.ok(calls.some((c) => c.args[0] === 'jira' && c.args[1] === 'status' && c.args.includes('ALPHA-4')))
+      assert.ok(!Array.isArray(store[ISSUED_KEY]) && typeof store[ISSUED_KEY] === 'object')
+      await w.deactivate()
+    })
+  }
+
+  it('still accepts a close for an id no document was ever generated for', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const calls: CliCall[] = []
+    const w = await mountOnHost(faultyStorageHost({}, {}), paths, calls)
+
+    await w.request('supervisor.briefingAction', closeAnswer('ALPHA-1'))
+
+    assert.equal(readLedger(paths).at(-1)!.action, 'close')
+    assert.ok(calls.some((c) => c.args[0] === 'jira' && c.args[1] === 'status' && c.args.includes('ALPHA-1')))
+    await w.deactivate()
+  })
+
+  it('times out a storage.get that never resolves and refuses close', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const calls: CliCall[] = []
+    mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      const w = await mountOnHost(faultyStorageHost({}, { getHangs: true }), paths, calls)
+
+      await assert.rejects(() => settleWithMockedTime(w.request('supervisor.briefingAction', closeAnswer('ALPHA-2'))), UNTRUSTED_CLOSE_RE)
+
+      assert.equal(readLedger(paths).length, 0)
+      assert.equal(calls.filter((c) => c.args[0] === 'jira').length, 0)
+      // No w.deactivate(): the fake host would wait for the get that never answers; afterEach deactivates.
+    } finally {
+      mock.timers.reset()
+    }
+  })
+
+  // The fake host answers calls in order, so a get that never answers would stall every later host
+  // call; a get slower than the timeout shows that generation goes on and saves without it.
+  it('generates and saves the document when storage.get answers only after the timeout', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const store: Record<string, unknown> = {}
+    const calls: CliCall[] = []
+    mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      const w = await mountOnHost(faultyStorageHost(store, { getDelayMs: 60_000 }), paths, calls)
+
+      await assert.rejects(() => settleWithMockedTime(w.request('supervisor.briefingAction', closeAnswer('ALPHA-2'))), UNTRUSTED_CLOSE_RE)
+      const doc: any = await settleWithMockedTime(w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false }))
+
+      assert.ok(doc.data.blockers.some((b: any) => b.id === 'ALPHA-2'))
+      assert.ok(Object.keys(store[ISSUED_KEY] as object).includes('alpha\0ALPHA-2'))
+      assert.ok(fs.existsSync(path.join(paths.briefingsDir, 'alpha.mentat')))
+      await w.deactivate()
+    } finally {
+      mock.timers.reset()
+    }
+  })
+
+  it('keeps the stored record and the file from the same document when two generations overlap', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const host = mockHost({ settings: { supervisorTerminal: '', clockEnabled: false }, results: { 'editor.open': { opened: true } } })
+    let releaseFirst: () => void = () => {}
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+    let issuedSets = 0
+    // The host applies each set when it is made; only the first one's answer comes back late.
+    const lateFirstSet = (orca: any) => {
+      const storage = {
+        get: (key: string) => orca.storage.get(key),
+        set: async (key: string, value: any) => {
+          await orca.storage.set(key, value)
+          if (key === ISSUED_KEY && ++issuedSets === 1) await firstGate
+        }
+      }
+      return Object.create(orca, { storage: { value: storage } })
+    }
+    const w = await mountWorker(
+      {
+        default: (orca) =>
+          activate(lateFirstSet(orca), {
+            paths, cli: worldCli({}, []), probeLock: async () => false, acquireLock: async () => null as any, releaseLock: () => {}, disableTimers: true
+          }),
+        deactivate
+      },
+      { host }
+    )
+    const flushTurns = async () => {
+      for (let i = 0; i < 200; i++) await new Promise((r) => setImmediate(r))
+    }
+
+    const first = w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+    await flushTurns()
+    assert.equal(issuedSets, 1)
+    // The brief is rewritten without its close option, so the second document no longer offers close for ALPHA-4.
+    const briefPath = path.join(paths.plansDir, 'decisions/alpha.json')
+    const briefs = JSON.parse(fs.readFileSync(briefPath, 'utf8'))
+    const withoutClose = briefs.map((b: any) => ({ ...b, options: b.options.map(({ action: _action, ...o }: any) => o) }))
+    fs.writeFileSync(briefPath, JSON.stringify(withoutClose))
+    const second = w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+    await flushTurns()
+    releaseFirst()
+    await Promise.all([first, second])
+
+    const stored = host.data().storage[ISSUED_KEY] as Record<string, string[]>
+    const recorded = Object.fromEntries(
+      Object.entries(stored).filter(([k]) => k.startsWith('alpha\0')).map(([k, v]) => [k.slice(6), [...v].sort()])
+    )
+    const file = JSON.parse(fs.readFileSync(path.join(paths.briefingsDir, 'alpha.mentat'), 'utf8'))
+    const onDisk = Object.fromEntries(
+      [...file.blockers, ...file.decisions].map((i: any) => [i.id, [...new Set(i.options.map((o: any) => o.action))].sort()])
+    )
+    assert.deepEqual(recorded, onDisk)
+    assert.ok(!onDisk['ALPHA-4'].includes('close'), 'the later document wins')
+    await w.deactivate()
+  })
+
+  it('generates the document again after a generation for the same project failed', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const w = await mountOnHost(faultyStorageHost({}, {}), paths, [])
+    fs.rmSync(paths.briefingsDir, { recursive: true, force: true })
+    fs.writeFileSync(paths.briefingsDir, 'not a folder')
+
+    await assert.rejects(() => w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false }))
+    fs.rmSync(paths.briefingsDir)
+    const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+
+    assert.equal(doc.ok, true)
+    assert.ok(fs.existsSync(path.join(paths.briefingsDir, 'alpha.mentat')))
+    await w.deactivate()
+  })
+
+  it('accepts a proceed answer while the offered-options record is untrustworthy', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const calls: CliCall[] = []
+    const w = await mountOnHost(faultyStorageHost({}, { getFails: true }), paths, calls)
+
+    await assert.rejects(() => w.request('supervisor.briefingAction', closeAnswer('ALPHA-2')), UNTRUSTED_CLOSE_RE)
+    await w.request('supervisor.briefingAction', { ...closeAnswer('ALPHA-2'), detail: 'Go ahead', action: 'proceed' })
+
+    assert.equal(readLedger(paths).at(-1)!.action, 'proceed')
+    await w.deactivate()
+  })
+
+  it('forwards scope to the ledger and returns tracker errors for an array of ids', async () => {
+    const paths = makeTempPaths()
+    seedTrackerBlockers(paths)
+    const calls: CliCall[] = []
+    const world: FakeWorld = {
+      override: (args) => {
+        if (args[0] === 'jira' && args[1] === 'comment') throw new Error('jira down')
+        return undefined
+      }
+    }
+    const { w } = await mountWith(paths, worldCli(world, calls))
+    const scope = `Exact request text ${'x'.repeat(700)}`
+
+    const res: any = await w.request('supervisor.briefingAction', {
+      project: 'alpha', cmd: 'answer', ids: ['ALPHA-3', ' ALPHA-3'], detail: 'Proceed', action: 'proceed', scope
+    })
+
+    const last = readLedger(paths).at(-1)!
+    assert.deepEqual(last.ids, ['ALPHA-3'])
+    assert.equal(last.scope, scope)
+    assert.equal(last.action, 'proceed')
+    assert.equal(res.trackerErrors.length, 1)
+    assert.match(res.trackerErrors[0], /ALPHA-3: jira down/)
+    assert.match(res.message, /Ticket update failed/)
+    await w.deactivate()
+  })
+
+  it("does not update another project's ticket when an answer in this project names its id", async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.openprojectIndexPath, JSON.stringify({ 'BETA-9': ['beta', 'Other', 'Todo', 'U', '', '', 'jira', 'site-1'] }))
+    const draft = { id: 'BETA-9', tasks: ['T1'], evidence: 'ev', question: 'Q?', options: ['A', 'B'], recommendation: 'A', impact: 'low', parallel: 'yes' }
+    fs.writeFileSync(path.join(paths.plansDir, 'decisions', 'alpha.json'), JSON.stringify([draft]))
+    const calls: CliCall[] = []
+    const { w } = await mountWith(paths, worldCli({}, calls))
+
+    const res: any = await w.request('supervisor.briefingAction', { project: 'alpha', cmd: 'answer', ids: 'BETA-9', detail: 'A', action: 'proceed' })
+
+    assert.equal(readLedger(paths).at(-1)!.kind, 'answer')
+    assert.equal(calls.filter((c) => c.args[0] === 'jira').length, 0)
+    assert.match(res.trackerErrors.join(';'), /BETA-9: belongs to scope 'beta', not project alpha/)
+    await w.deactivate()
+  })
+
+  it('does not pass an action for non-answer commands', async () => {
+    const paths = makeTempPaths()
+    const { w } = await mountWith(paths, worldCli({}, []))
+
+    await w.request('supervisor.briefingAction', { project: 'alpha', cmd: 'reported', ids: 'AUD-1', detail: 'done', action: 'close' })
+
+    const last = readLedger(paths).at(-1)!
+    assert.equal(last.kind, 'reported')
+    assert.equal(last.action, undefined)
+    await w.deactivate()
+  })
+})
+
+describe('worker: document items', () => {
+  const view = (over: Record<string, unknown> = {}): any => ({
+    id: 'ALPHA-4',
+    kind: 'blocker',
+    briefStatus: 'complete',
+    problems: [],
+    options: [
+      { label: 'Grant access', action: 'proceed', recommended: true },
+      { label: 'Close it', action: 'close', recommended: false }
+    ],
+    facts: [],
+    sources: [],
+    sourceMessages: [],
+    history: [],
+    ...over
+  })
+
+  it('records the verbatim request and leaves the recommendation when nothing restricts action', () => {
+    const item = withScope(view(), 'ALPHA-4: grant archive access to past review comments')
+    assert.equal(item.scope, 'ALPHA-4: grant archive access to past review comments')
+    assert.equal(item.restriction, undefined)
+    assert.deepEqual(item.options.map((o) => o.recommended), [true, false])
+  })
+
+  it('clears every recommended mark and names the phrase when the request restricts action', () => {
+    const item = withScope(view(), 'Plan only: do not apply the DNS change')
+    assert.ok(item.restriction)
+    assert.ok(item.options.every((o) => !o.recommended))
+    assert.deepEqual(item.options.map((o) => o.action), ['proceed', 'close'])
+  })
+
+  it('adds nothing for an empty request', () => {
+    const base = view()
+    assert.equal(withScope(base, '  '), base)
+  })
+
+  it('lists the actions each item offered, with an empty action for an option that names none', () => {
+    const offered = offeredActions([view(), { id: 'raw', options: [{}] }])
+    assert.deepEqual([...offered.get('ALPHA-4')!].sort(), ['close', 'proceed'])
+    assert.deepEqual([...offered.get('raw')!], [''])
+  })
+
+  it('writes scope into the generated document and sends a restricted item without a recommendation', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(
+      paths.openprojectIndexPath,
+      JSON.stringify({ 'ALPHA-4': ['alpha', 'Plan only: do not apply', 'On hold', 'User', '', '', 'jira', 'site-1'] })
+    )
+    fs.writeFileSync(
+      path.join(paths.plansDir, 'decisions/alpha.json'),
+      JSON.stringify([
+        {
+          id: 'ALPHA-4', tasks: ['ALPHA-4'], evidence: 'e', question: 'Apply it?',
+          options: [{ label: 'Apply' }, { label: 'Wait' }], recommendation: 'Option 1: apply', impact: 'i', parallel: 'p'
+        }
+      ])
+    )
+    const { w } = await mountWith(paths, worldCli({}, []))
+
+    const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+
+    const card = doc.data.blockers.find((b: any) => b.id === 'ALPHA-4')
+    assert.match(card.scope, /Plan only: do not apply/)
+    assert.equal(card.restriction, 'plan only')
+    assert.ok(card.options.every((o: any) => o.recommended === false))
+    await w.deactivate()
+  })
+})
+
+describe('worker: openFile', () => {
+  function seedFiles(home: string) {
+    const proj = path.join(home, 'Developer', 'proj')
+    fs.mkdirSync(path.join(proj, 'sub'), { recursive: true })
+    fs.writeFileSync(path.join(proj, 'a.md'), 'a')
+    fs.writeFileSync(path.join(proj, 'sub', 'b.md'), 'b')
+    fs.mkdirSync(path.join(home, '.ssh'), { recursive: true })
+    fs.writeFileSync(path.join(home, '.ssh', 'id_ed25519'), 'secret')
+    fs.symlinkSync(path.join(home, '.ssh', 'id_ed25519'), path.join(proj, 'escape'))
+    return proj
+  }
+
+  function fileWorld(home: string, proj: string, worktrees: Row[] | null, withHomeAgent = true): FakeWorld {
+    const world: FakeWorld = {
+      projects: [{ id: 'p1', displayName: 'proj', kind: 'git', sourceRepoIds: ['r1', 'r2', 'r3'] }],
+      terminals: [],
+      agents: [
+        { orcaSessionId: 's1', agent: 'codex', state: 'working', title: 'Root', paneKey: 'a:1', worktreeId: `r1::${proj}` },
+        { orcaSessionId: 's2', agent: 'codex', state: 'working', title: 'Nested', paneKey: 'a:2', worktreeId: `r2::${proj}/sub` },
+        { orcaSessionId: 's3', agent: 'codex', state: 'working', title: 'Home', paneKey: 'a:3', worktreeId: `r3::${home}` }
+      ],
+      worktrees
+    }
+    return withHomeAgent ? world : { ...world, agents: world.agents!.slice(0, 2) }
+  }
+
+  it('rejects unsafe links and paths', async () => {
+    const paths = makeTempPaths()
+    const proj = seedFiles(paths.home)
+    const calls: CliCall[] = []
+    const { w } = await mountWith(paths, worldCli(fileWorld(paths.home, proj, []), calls))
+    await w.request('supervisor.snapshot')
+
+    for (const target of [
+      'http://evil.example/x',
+      'https://user@github.com/x',
+      'https://evil.example/x',
+      'https://github.com:8443/x',
+      'javascript:alert(1)',
+      '/etc/passwd',
+      path.join(proj, 'escape'),
+      '~/.ssh/id_ed25519'
+    ]) {
+      await assert.rejects(() => w.request('supervisor.openFile', { target, project: 'proj' }), Error, target)
+    }
+    assert.equal(callsOf(calls, 'tab', 'create').length, 0)
+    assert.equal(callsOf(calls, 'file', 'open').length, 0)
+    await w.deactivate()
+  })
+
+  it('opens allow-listed links and files under the longest workspace root', async () => {
+    const paths = makeTempPaths()
+    const proj = seedFiles(paths.home)
+    const calls: CliCall[] = []
+    const { host, w } = await mountWith(paths, worldCli(fileWorld(paths.home, proj, []), calls), {
+      allowedLinkHosts: 'Docs.Example.com, other.example:8443'
+    })
+    await w.request('supervisor.snapshot')
+
+    await w.request('supervisor.openFile', { target: 'https://github.com/org/repo/pull/1' })
+    await w.request('supervisor.openFile', { target: 'https://docs.example.com/page' })
+    await w.request('supervisor.openFile', { target: 'https://other.example:8443/x' })
+    await assert.rejects(() => w.request('supervisor.openFile', { target: 'https://other.example/x' }), /not allowed/)
+    const nested: any = await w.request('supervisor.openFile', { target: path.join(proj, 'sub', 'b.md'), project: 'proj' })
+    const root: any = await w.request('supervisor.openFile', { target: 'a.md', project: 'proj' })
+
+    assert.deepEqual(callsOf(calls, 'tab', 'create').map((c) => c.args[3]), [
+      'https://github.com/org/repo/pull/1',
+      'https://docs.example.com/page',
+      'https://other.example:8443/x'
+    ])
+    assert.equal(nested.kind, 'editor')
+    assert.equal(root.kind, 'editor')
+    assert.deepEqual(host.callsOf('editor.open'), [
+      { workspaceId: `r2::${proj}/sub`, path: 'b.md' },
+      { workspaceId: `r1::${proj}`, path: 'a.md' }
+    ])
+    await w.deactivate()
+  })
+
+  it('adds a project folder only for a project Mentat knows', async () => {
+    const paths = makeTempPaths()
+    for (const name of ['alpha', 'secret']) {
+      fs.mkdirSync(path.join(paths.home, 'Developer', name), { recursive: true })
+      fs.writeFileSync(path.join(paths.home, 'Developer', name, 'notes.md'), name)
+    }
+    const calls: CliCall[] = []
+    const { w } = await mountWith(paths, worldCli({ worktrees: [] }, calls))
+
+    const known: any = await w.request('supervisor.openFile', { target: 'notes.md', project: 'alpha' })
+    assert.equal(known.ok, true)
+    await assert.rejects(() => w.request('supervisor.openFile', { target: 'notes.md', project: 'secret' }), /Refusing to open/)
+    await w.deactivate()
+  })
+
+  it('ignores workspace roots of nodes on paired hosts', () => {
+    const node = (id: string, host: string, worktreePath: string) =>
+      ({ id, kind: 'agent', label: id, parentId: null, subtitle: '', state: 'idle', host, childrenIds: [], worktreePath, workspaceId: `w-${id}::${worktreePath}` }) as any
+    const roots = snapshotWorkspaceRoots({ nodes: { a: node('a', 'local', '/srv/local'), b: node('b', 'paired-1', '/srv/remote') } })
+    assert.deepEqual([...new Set(roots.map((r) => r.root))], ['/srv/local'])
+  })
+
+  it('opens reports through the home workspace, or with file open when it cannot be resolved', async () => {
+    const paths = makeTempPaths()
+    const proj = seedFiles(paths.home)
+    const report = path.join(paths.home, 'reports', 'orca-backlog.md')
+
+    const resolvedCalls: CliCall[] = []
+    const resolved = await mountWith(
+      paths,
+      worldCli(fileWorld(paths.home, proj, [{ id: `home-repo::${paths.home}`, path: paths.home }], false), resolvedCalls)
+    )
+    await resolved.w.request('supervisor.openFile', { target: report })
+    assert.deepEqual(resolved.host.callsOf('editor.open'), [
+      { workspaceId: `home-repo::${paths.home}`, path: path.join('reports', 'orca-backlog.md') }
+    ])
+    await resolved.w.deactivate()
+
+    const fallbackCalls: CliCall[] = []
+    const fallback = await mountWith(paths, worldCli(fileWorld(paths.home, proj, null, false), fallbackCalls))
+    const res: any = await fallback.w.request('supervisor.openFile', { target: report })
+    assert.equal(res.kind, 'cli')
+    assert.deepEqual(callsOf(fallbackCalls, 'file', 'open').map((c) => c.args[2]), [report])
+    // A briefing is never written while its location is unknown.
+    await assert.rejects(
+      () => fallback.w.request('supervisor.openBlockerEditor', { project: 'alpha', open: true }),
+      /worktree list unavailable/
+    )
+    assert.equal(fs.existsSync(path.join(paths.briefingsDir, 'alpha.mentat')), false)
+    assert.equal(fallback.host.callsOf('editor.open').length, 0)
+    await fallback.w.deactivate()
+  })
+})
+
+describe('worker: handler input hardening', () => {
+  it('gives clear errors for null input and returns full prompt text', async () => {
+    const paths = makeTempPaths()
+    const longPrompt = `Check {cycle} {completed_path} ${'p'.repeat(6000)}`.slice(0, 6000)
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v3.txt'), longPrompt, 'utf8')
+    const { w } = await mountWith(paths, worldCli({}, []))
+
+    for (const name of ['supervisor.models', 'supervisor.saveLaunch', 'supervisor.promptText', 'supervisor.togglePause']) {
+      await assert.rejects(
+        () => w.request(name, null),
+        (err: unknown) => !(err instanceof TypeError) && /needs an object input|required/i.test(String((err as Error).message)),
+        name
+      )
+    }
+    const res: any = await w.request('supervisor.promptText', { version: 'supervisor-prompt-v3' })
+    assert.equal(res.text.length, 6000)
+    assert.equal(res.text, longPrompt)
+    await assert.rejects(() => w.request('supervisor.promptText', { version: '../evil' }), /Invalid prompt version/)
+    await w.deactivate()
+  })
+})
+
+describe('worker: tick warnings', () => {
+  it('shows one notification for a repeated tick warning', async () => {
+    const paths = makeTempPaths()
+    const world: FakeWorld = { terminals: [{ handle: 'other', tabId: 'x', leafId: 'y' }], terminalsTruncated: true, agents: [] }
+    const { host, w } = await mountWith(paths, worldCli(world, []))
+
+    for (let i = 0; i < 3; i++) {
+      const res: any = await w.request('supervisor.tick', { mode: 'auto' })
+      assert.equal(res.warning, true)
+    }
+
+    const warnings = (host.callsOf('notifications.show') as Array<{ title: string }>).filter((c) =>
+      c.title.includes('supervisor clock needs attention')
+    )
+    assert.equal(warnings.length, 1)
+    await w.deactivate()
+  })
+})
+
+describe('worker: maintenance timer backoff', () => {
+  afterEach(() => mock.timers.reset())
+
+  const flush = async () => {
+    for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r))
+  }
+  const advance = async (seconds: number) => {
+    for (let i = 0; i < seconds; i++) {
+      mock.timers.tick(1000)
+      await flush()
+    }
+  }
+
+  it('backs off while the supervisor is busy and collects a snapshot only after a real action', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.completedPath, '6\n')
+    fs.writeFileSync(paths.requestedPath, '6\n')
+    const supervisor = { orcaSessionId: 's1', agent: 'claude', state: 'working', title: 'Orca backlog supervisor', paneKey: 't1:l1' }
+    const world: FakeWorld = {
+      terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }],
+      agents: [supervisor]
+    }
+    const calls: CliCall[] = []
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
+    const { w } = await mountWith(paths, worldCli(world, calls), { clockEnabled: true }, { disableTimers: false })
+    await flush()
+
+    // Tick attempts and collections per timestamp: a tick lists terminals without listing projects.
+    const perTime = () => {
+      const byAt = new Map<number, { ticks: number; collections: number }>()
+      for (const c of calls) {
+        const e = byAt.get(c.at) ?? { ticks: 0, collections: 0 }
+        if (c.args[0] === 'terminal' && c.args[1] === 'list') e.ticks += 1
+        if (c.args[0] === 'project' && c.args[1] === 'list') {
+          e.collections += 1
+          e.ticks -= 1
+        }
+        byAt.set(c.at, e)
+      }
+      return byAt
+    }
+
+    await advance(120)
+    const busy = [...perTime().entries()].filter(([, e]) => e.ticks > 0)
+    assert.ok(busy.length >= 2 && busy.length <= 6, `tick attempts bounded by backoff: ${busy.length}`)
+    for (const [at, e] of busy) assert.equal(e.collections, 0, `no forced snapshot after skipped tick at ${at}`)
+
+    supervisor.state = 'done'
+    const sendsBefore = callsOf(calls, 'orchestration', 'send').length
+    await advance(61)
+    const reviewSends = callsOf(calls, 'orchestration', 'send')
+      .slice(sendsBefore)
+      .filter((c) => c.args.some((a) => a.startsWith('Supervisor self-review')))
+    assert.equal(reviewSends.length, 1)
+    assert.equal(perTime().get(reviewSends[0].at)?.collections, 1, 'one snapshot follows the review')
+    await w.deactivate()
+  })
+
+  function busySupervisorWorld() {
+    const supervisor = { orcaSessionId: 's1', agent: 'claude', state: 'working', title: 'Orca backlog supervisor', paneKey: 't1:l1' }
+    const world: FakeWorld = {
+      terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }],
+      agents: [supervisor]
+    }
+    return { supervisor, world }
+  }
+  const reviewSendsSince = (calls: CliCall[], from: number) =>
+    callsOf(calls, 'orchestration', 'send')
+      .slice(from)
+      .filter((c) => c.args.some((a) => a.startsWith('Supervisor self-review')))
+
+  it('keeps maintenance running after a settings read briefly shows the clock off', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.completedPath, '6\n')
+    fs.writeFileSync(paths.requestedPath, '6\n')
+    const { supervisor, world } = busySupervisorWorld()
+    const calls: CliCall[] = []
+    const live = { clockEnabled: true }
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
+    // settings.get answers from `live` without telling onDidChange, as a racing or transient read would.
+    const { w } = await mountWith(paths, worldCli(world, calls), {}, { disableTimers: false }, {
+      'settings.get': () => ({ settings: { supervisorTerminal: '', clockEnabled: live.clockEnabled, intervalSeconds: 600 } })
+    })
+    await flush()
+
+    live.clockEnabled = false
+    await w.request('supervisor.refresh')
+    await advance(70)
+    live.clockEnabled = true
+    await w.request('supervisor.refresh')
+    supervisor.state = 'done'
+    const before = callsOf(calls, 'orchestration', 'send').length
+    await advance(120)
+
+    assert.equal(reviewSendsSince(calls, before).length, 1)
+    await w.deactivate()
+  })
+
+  it('restarts maintenance when the clock is turned off and on again', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.completedPath, '6\n')
+    fs.writeFileSync(paths.requestedPath, '6\n')
+    const { supervisor, world } = busySupervisorWorld()
+    const calls: CliCall[] = []
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
+    const { w } = await mountWith(paths, worldCli(world, calls), { clockEnabled: true }, { disableTimers: false })
+    await flush()
+
+    await w.request('supervisor.toggleClock', { enabled: false })
+    await advance(30)
+    await w.request('supervisor.toggleClock', { enabled: true })
+    supervisor.state = 'done'
+    const before = callsOf(calls, 'orchestration', 'send').length
+    await advance(30)
+
+    assert.equal(reviewSendsSince(calls, before).length, 1)
+    await w.deactivate()
+  })
+
+  interface ClockFaults {
+    /** How many coming settings reads return `{}` (as a transient bad read would). */
+    badReads: number
+    /** Fields every read reports on top of the stored settings. */
+    overlay: Record<string, unknown>
+  }
+
+  /** A host whose settings reads can go bad, and a fake lock that counts holders. */
+  async function mountClock(paths: SupervisorPaths, faults: ClockFaults) {
+    const ref: { host?: ReturnType<typeof mockHost> } = {}
+    const host = mockHost({
+      settings: { supervisorTerminal: '', clockEnabled: true, intervalSeconds: 120 },
+      results: {
+        'settings.get': () => {
+          if (faults.badReads > 0) {
+            faults.badReads -= 1
+            return { settings: {} }
+          }
+          return { settings: { ...ref.host!.data().settings, ...faults.overlay } }
+        }
+      }
+    })
+    ref.host = host
+    const lock = { held: 0, acquired: 0 }
+    const w = await mountWorker(
+      {
+        default: (orca) =>
+          activate(orca, {
+            paths,
+            cli: worldCli(busySupervisorWorld().world, []),
+            probeLock: async () => false,
+            acquireLock: async () => {
+              lock.held += 1
+              lock.acquired += 1
+              return { pid: lock.acquired } as any
+            },
+            releaseLock: (holder) => {
+              if (holder) lock.held -= 1
+            }
+          }),
+        deactivate
+      },
+      { host }
+    )
+    const ticks = () => w.logs.filter((l) => l.startsWith('Clock tick (')).length
+    return { w, lock, ticks }
+  }
+
+  it('recovers the clock after one bad settings read in a settings change', async () => {
+    const paths = makeTempPaths()
+    const faults: ClockFaults = { badReads: 0, overlay: {} }
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
+    const { w, lock, ticks } = await mountClock(paths, faults)
+    await flush()
+    await advance(250)
+    assert.equal(ticks(), 2)
+
+    faults.badReads = 1
+    await w.request('supervisor.setSupervisorProject', { project: '' })
+    const before = ticks()
+    await advance(400)
+
+    assert.ok(ticks() - before >= 2, `ticks after one bad read: ${ticks() - before}`)
+    assert.equal(lock.held, 1)
+    const snap: any = await w.request('supervisor.refresh')
+    assert.equal(snap.clock.builtInClockRunning, true)
+    await w.deactivate()
+  })
+
+  it('stops for good on a toggle off, releasing the lock, and runs one interval after a toggle on', async () => {
+    const paths = makeTempPaths()
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
+    const { w, lock, ticks } = await mountClock(paths, { badReads: 0, overlay: {} })
+    await flush()
+    await advance(130)
+    assert.equal(ticks(), 1)
+
+    await w.request('supervisor.toggleClock', { enabled: false })
+    const offAt = ticks()
+    await advance(400)
+    assert.equal(ticks(), offAt)
+    assert.equal(lock.held, 0)
+
+    await w.request('supervisor.toggleClock', { enabled: true })
+    await w.request('supervisor.toggleClock', { enabled: true })
+    const onAt = ticks()
+    await advance(365)
+    assert.equal(ticks() - onAt, 3)
+    assert.equal(lock.held, 1)
+    await w.deactivate()
+  })
+
+  it('reschedules on an interval change alone without losing or doubling the clock', async () => {
+    const paths = makeTempPaths()
+    const faults: ClockFaults = { badReads: 0, overlay: {} }
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
+    const { w, lock, ticks } = await mountClock(paths, faults)
+    await flush()
+    await advance(130)
+
+    faults.overlay = { intervalSeconds: 300 }
+    await w.request('supervisor.setSupervisorProject', { project: '' })
+    const before = ticks()
+    await advance(910)
+
+    assert.equal(ticks() - before, 3)
+    assert.equal(lock.held, 1)
+    await w.deactivate()
   })
 })
 

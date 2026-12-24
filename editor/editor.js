@@ -1,3 +1,15 @@
+import {
+  buildAnswerRequest,
+  classifyTarget,
+  confirmStep,
+  createConfirmGate,
+  describeAnswerConfirm,
+  findItem,
+  needsConfirm,
+  validOptionAction,
+  CONFIRM_TTL_MS
+} from './logic.js'
+
 import { reconcileBanner, resolvedSinceHtml } from './reconcile-view.js'
 import { reportError } from './report-error.js'
 
@@ -46,29 +58,55 @@ async function renderReconciled(parsed) {
   setReconcileBanner(banner)
 }
 
+const TOAST_AUTOHIDE_MS = 6000
+let toastTimer = null
+
+// Success/info toasts auto-hide; errors stay until dismissed.
 function showToast(msg, ok = true) {
   const el = $('ed-toast')
-  el.textContent = msg
+  if (toastTimer) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
+  el.replaceChildren()
+  const text = document.createElement('span')
+  text.textContent = msg
+  el.appendChild(text)
   el.classList.toggle('ok', ok)
   el.hidden = false
+  if (ok) {
+    toastTimer = setTimeout(() => {
+      el.hidden = true
+      toastTimer = null
+    }, TOAST_AUTOHIDE_MS)
+  } else {
+    const close = document.createElement('button')
+    close.type = 'button'
+    close.className = 'ed-btn ed-toast-close'
+    close.setAttribute('aria-label', 'Dismiss message')
+    close.textContent = 'Dismiss'
+    close.addEventListener('click', () => {
+      el.hidden = true
+    })
+    el.appendChild(close)
+  }
 }
 
-function findGlossaryForText(text, descriptions) {
-  if (!text || !descriptions) return []
-  const matches = []
-  const seen = new Set()
-  for (const [key, desc] of Object.entries(descriptions)) {
-    if (seen.has(key)) continue
-    const opNum = key.match(/^OP(\d+)$/i)?.[1]
-    const found =
-      text.includes(key) ||
-      (opNum && new RegExp(`\\b(?:OP|WP)?[ #:-]*${opNum}\\b|/${opNum}\\b`, 'i').test(text))
-    if (found) {
-      seen.add(key)
-      matches.push(`${key}: ${desc}`)
-    }
-  }
-  return matches
+/** The agent an item's answer is mailed to, read from the loaded document; null for ledger-only items. */
+function agentTarget(item) {
+  if (item?.kind !== 'agent' || !item.agent?.handle) return null
+  return { handle: String(item.agent.handle), host: String(item.agent.host || 'local'), hasBrief: item.briefStatus !== 'missing' }
+}
+
+/**
+ * Anchor for a link target, or plain escaped text when the target is not an https:// URL
+ * or a relative/~/ path. The title shows the full host so the owner sees where it goes.
+ */
+function linkHtml(target, text, cls = 'ed-link') {
+  const t = classifyTarget(target)
+  if (!t) return esc(text)
+  const title = t.kind === 'url' ? `Opens ${t.host} (${t.value})` : `Opens ${t.value}`
+  return `<a href="#" class="${cls}" data-open-target="${esc(t.value)}" title="${esc(title)}">${esc(text)}</a>`
 }
 
 function highlightRefs(text, descriptions) {
@@ -83,13 +121,13 @@ function highlightRefs(text, descriptions) {
     out += esc(raw.slice(last, idx))
 
     if (/^https?:\/\//i.test(token)) {
-      out += `<a href="#" class="ed-link" data-open-target="${esc(token)}">${esc(token)}</a>`
+      out += linkHtml(token, token)
       last = idx + token.length
       continue
     }
 
     if (/^(?:~\/|\/home\/)/.test(token) || /\.[a-zA-Z0-9]{1,8}$/.test(token)) {
-      out += `<a href="#" class="ed-link" data-open-target="${esc(token)}">${esc(token)}</a>`
+      out += linkHtml(token, token)
       last = idx + token.length
       continue
     }
@@ -118,10 +156,10 @@ function highlightRefs(text, descriptions) {
     const opUrl = opNum && docPayload?.openprojectUrl
       ? `${String(docPayload.openprojectUrl).replace(/\/+$/, '')}/work_packages/${opNum}`
       : ''
-    if (opUrl && desc) {
-      out += `<a href="#" class="ed-link ed-ref" data-open-target="${esc(opUrl)}" tabindex="0">${esc(token)}<span class="ed-ref-pop" role="tooltip"><b>${esc(token)}</b><br/>${esc(desc)}</span></a>`
-    } else if (opUrl) {
-      out += `<a href="#" class="ed-link" data-open-target="${esc(opUrl)}">${esc(token)}</a>`
+    if (opUrl && desc && classifyTarget(opUrl)) {
+      out += `<a href="#" class="ed-link ed-ref" data-open-target="${esc(opUrl)}" title="${esc(`Opens ${classifyTarget(opUrl).host || opUrl}`)}" tabindex="0">${esc(token)}<span class="ed-ref-pop" role="tooltip"><b>${esc(token)}</b><br/>${esc(desc)}</span></a>`
+    } else if (opUrl && classifyTarget(opUrl)) {
+      out += linkHtml(opUrl, token)
     } else if (desc) {
       out += `<span class="ed-ref" tabindex="0">${esc(token)}<span class="ed-ref-pop" role="tooltip"><b>${esc(token)}</b><br/>${esc(desc)}</span></span>`
     } else {
@@ -210,6 +248,15 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
       : `<div class="ed-warn"><b>This brief is incomplete:</b> ${esc(b.problems.join('; '))}. Mentat asks the supervisor to fix this at its next check.</div>`
     : ''
 
+  // Found by Mentat in the request text itself; the worker also clears every Recommended mark for such an item.
+  const restrictionHtml = b.restriction
+    ? `<div class="ed-notice" role="note"><b>The request restricts action</b> ("${esc(b.restriction)}"). Read the exact request below before answering.</div>`
+    : ''
+  const scopeHtml =
+    typeof b.scope === 'string' && b.scope.trim()
+      ? `<div class="ed-scope-block"><div class="ed-recap-label">Exact request (recorded with your answer)</div><pre class="ed-scope">${esc(b.scope)}</pre></div>`
+      : ''
+
   const factsHtml = (b.facts || []).length
     ? `<dl class="ed-facts">${b.facts.map((f) => `<dt>${esc(f.label)}</dt><dd>${highlightRefs(f.text, descs)}</dd>`).join('')}</dl>`
     : ''
@@ -222,7 +269,7 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
         : ''
       return `
           <label class="ed-opt">
-            <span class="ed-opt-top"><input type="radio" name="choice" value="${esc(o.label)}" data-action="${esc(o.action || 'proceed')}" ${chosenVal === o.label ? 'checked' : ''} ${disabledAttr} /> <span>${i + 1}. ${esc(o.label)}</span>${o.recommended ? '<span class="ed-pill">Recommended</span>' : ''}${o.action === 'close' ? '<span class="ed-pill warn">closes issue</span>' : ''}</span>
+            <span class="ed-opt-top"><input type="radio" name="choice" value="${esc(o.label)}" data-action="${esc(validOptionAction(o.action) || '')}" ${chosenVal === o.label ? 'checked' : ''} ${disabledAttr} /> <span>${i + 1}. ${esc(o.label)}</span>${o.recommended ? '<span class="ed-pill">Recommended</span>' : ''}${o.action === 'close' ? '<span class="ed-pill warn">closes issue</span>' : ''}</span>
             ${pc}
           </label>`
     })
@@ -254,14 +301,13 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
     : ''
 
   return `
-      <form class="ed-card ${b.kind === 'decision' ? '' : 'blocker'} ${isSubmitted ? 'ed-submitted' : ''}" data-item-id="${esc(b.id)}" data-project="${esc(project)}"${
-        isAgent ? ` data-agent-handle="${esc(b.agent.handle)}" data-agent-host="${esc(b.agent.host || 'local')}" data-has-brief="${hasBrief ? '1' : ''}"` : ''
-      }>
+      <form class="ed-card ${b.kind === 'decision' ? '' : 'blocker'} ${isSubmitted ? 'ed-submitted' : ''}" data-item-id="${esc(b.id)}" data-project="${esc(project)}">
         <div class="ed-card-head">
           <span class="ed-q">${highlightRefs(heading, descs)} (${opLinkHtml(b.id, b.url)})</span>
           ${statusPill}
         </div>
         ${problemsHtml}
+        ${restrictionHtml}
         ${agentHtml}
         ${textBlock('What the issue is', b.summary, descs)}
         ${textBlock('Context', b.context, descs)}
@@ -273,6 +319,7 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
         ${noteHtml}
         ${messagesHtml}
         ${historyHtml}
+        ${scopeHtml}
         <div class="ed-opts">
           ${optsHtml}
           <label class="ed-opt">
@@ -284,11 +331,13 @@ function renderBriefCard(b, project, descs, opLinkHtml) {
           </label>
         </div>
         <div><button type="submit" class="ed-btn primary" ${disabledAttr}>${isSubmitted ? 'Submitted' : 'Submit'}</button></div>
+        <div class="ed-confirm" role="status" aria-live="polite"></div>
       </form>`
 }
 
 function render(data) {
   docPayload = data
+  disarm()
   const descs = data.taskDescriptions || {}
   $('ed-title').textContent = `Mentat · ${data.project}`
   $('ed-sub').textContent = `${data.blockers?.length || 0} active blocker(s) · ${data.decisions?.length || 0} pending decision(s) · ${data.hasPlan ? 'implementation plan present' : 'planning in progress'}`
@@ -350,13 +399,10 @@ function render(data) {
   `
 
   const opLinkHtml = (id, explicitUrl) => {
-    if (explicitUrl) {
-      return `<a href="#" class="ed-link" data-open-target="${esc(explicitUrl)}">${esc(id)}</a>`
-    }
+    if (explicitUrl) return linkHtml(explicitUrl, id)
     const m = String(id || '').match(/^(?:OP|WP)[ #:-]*(\d+)$/i)
     if (m && data.openprojectUrl) {
-      const url = `${String(data.openprojectUrl).replace(/\/+$/, '')}/work_packages/${m[1]}`
-      return `<a href="#" class="ed-link" data-open-target="${esc(url)}">${esc(id)}</a>`
+      return linkHtml(`${String(data.openprojectUrl).replace(/\/+$/, '')}/work_packages/${m[1]}`, id)
     }
     return esc(id)
   }
@@ -484,6 +530,10 @@ document.addEventListener('click', async (ev) => {
   if (link) {
     ev.preventDefault()
     const target = link.dataset.openTarget
+    if (!classifyTarget(target)) {
+      showToast('Blocked: only https:// links and relative or ~/ paths can be opened.', false)
+      return
+    }
     try {
       await api.plugin.request('supervisor.openFile', { target, project: docPayload?.project || '' })
     } catch (err) {
@@ -510,7 +560,73 @@ document.addEventListener('click', async (ev) => {
   }
 })
 
+// --- Two-step in-card confirmation (dialogs are disabled in Orca frames) ---
+const gate = createConfirmGate()
+let armedForm = null
+let armTimer = null
+
+function disarm() {
+  gate.reset()
+  if (armTimer) {
+    clearTimeout(armTimer)
+    armTimer = null
+  }
+  const form = armedForm
+  armedForm = null
+  if (!form || !form.isConnected) return
+  const btn = form.querySelector('button[type="submit"]')
+  if (btn && btn.dataset.idleLabel !== undefined) {
+    btn.textContent = btn.dataset.idleLabel
+    delete btn.dataset.idleLabel
+    btn.classList.remove('is-armed')
+  }
+  const msg = form.querySelector('.ed-confirm')
+  if (msg) {
+    msg.textContent = ''
+    msg.classList.remove('is-armed')
+  }
+}
+
+/** True on the confirming (second) press; otherwise arms the form and returns false. */
+function confirmTwice(form, key, desc) {
+  if (armedForm && armedForm !== form) disarm()
+  const step = confirmStep(gate, key)
+  if (step === 'confirm') {
+    disarm()
+    return true
+  }
+  if (step === 'ignore') return false
+  armedForm = form
+  const btn = form.querySelector('button[type="submit"]')
+  if (btn) {
+    if (btn.dataset.idleLabel === undefined) btn.dataset.idleLabel = btn.textContent
+    btn.textContent = desc.button
+    btn.classList.add('is-armed')
+  }
+  const msg = form.querySelector('.ed-confirm')
+  if (msg) {
+    msg.textContent = desc.message
+    msg.classList.add('is-armed')
+  }
+  armTimer = setTimeout(() => {
+    armTimer = null
+    disarm()
+  }, CONFIRM_TTL_MS)
+  return false
+}
+
+// Key auto-repeat on Enter must not submit (and so confirm) a form again.
+document.addEventListener('keydown', (ev) => {
+  if (ev.repeat && ev.key === 'Enter' && ev.target?.tagName !== 'TEXTAREA' && ev.target?.closest?.('form')) ev.preventDefault()
+})
+
+function disarmOnEdit(ev) {
+  if (armedForm && armedForm.contains(ev.target)) disarm()
+}
+document.addEventListener('change', disarmOnEdit)
+
 document.addEventListener('input', (ev) => {
+  disarmOnEdit(ev)
   const input = ev.target
   if (!input.matches('input.ed-other-input')) return
   const radio = input.closest('label.ed-opt')?.querySelector('input[type="radio"][value="__other__"]')
@@ -523,10 +639,15 @@ document.addEventListener('submit', async (ev) => {
   const form = ev.target
   if (!form.matches('form[data-item-id]')) return
   ev.preventDefault()
-  const project = form.dataset.project
   const id = form.dataset.itemId
   if (resolvedThisSession.has(id)) {
     showToast(`Decision for ${id} was already submitted.`, false)
+    return
+  }
+  // Identity comes from the loaded document, not from data-* attributes in the DOM.
+  const item = findItem(docPayload, id)
+  if (!item) {
+    showToast(`${id} is not in the loaded document. Use Refresh and try again.`, false)
     return
   }
   const checkedRadio = form.querySelector('input[name="choice"]:checked')
@@ -536,12 +657,24 @@ document.addEventListener('submit', async (ev) => {
     return
   }
   const otherText = form.querySelector('input[name="otherText"]')?.value?.trim()
-  const detail = selected === '__other__' ? otherText : selected
-  if (!detail) {
+  if (selected === '__other__' && !otherText) {
     showToast('Please enter a custom response for Other.', false)
     return
   }
-  const action = selected === '__other__' ? 'custom' : checkedRadio?.dataset?.action || 'proceed'
+  const request = buildAnswerRequest({
+    doc: docPayload,
+    item,
+    selected,
+    optionLabel: selected,
+    optionAction: checkedRadio?.dataset?.action,
+    otherText
+  })
+  const action = request.action
+  if (needsConfirm(action)) {
+    const key = JSON.stringify([id, selected, otherText || ''])
+    if (!confirmTwice(form, key, describeAnswerConfirm(id, action, request.detail))) return
+  }
+  const detail = request.detail
   const submitBtn = form.querySelector('button[type="submit"]')
   const origBtnHtml = submitBtn ? submitBtn.innerHTML : 'Submit'
   if (submitBtn) {
@@ -552,21 +685,21 @@ document.addEventListener('submit', async (ev) => {
     const title = form.querySelector('.ed-q')?.textContent || id
     const context = form.querySelector('.ed-ctx')?.textContent || ''
     const recommendation = form.querySelector('.ed-rec')?.textContent || ''
-    const blockerObj = [...(docPayload?.blockers || []), ...(docPayload?.decisions || [])].find((b) => b.id === id) || null
-    const agentHandle = form.dataset.agentHandle
-    const ledgerTracked = !agentHandle || form.dataset.hasBrief === '1'
-    if (agentHandle && action !== 'hold') {
+    const blockerObj = item
+    const project = docPayload.project
+    // The agent to answer comes from the loaded document, like the item itself.
+    const agent = agentTarget(item)
+    const ledgerTracked = !agent || agent.hasBrief
+    if (agent && action !== 'hold') {
       await api.plugin.request('supervisor.sendMail', {
-        to: agentHandle,
-        host: form.dataset.agentHost || 'local',
+        to: agent.handle,
+        host: agent.host,
         type: 'dispatch',
         subject: ledgerTracked ? `Owner answer: ${id}` : 'Owner answer to your blocker',
         body: detail
       })
     }
-    if (ledgerTracked) {
-      await api.plugin.request('supervisor.briefingAction', { project, cmd: 'answer', ids: [id], detail, action })
-    }
+    const res = ledgerTracked ? await api.plugin.request('supervisor.briefingAction', request) : null
     resolvedThisSession.set(id, { title, context, recommendation, detail, blocker: blockerObj, selected, otherText })
     form.classList.add('ed-submitted')
     for (const el of form.querySelectorAll('input, select, textarea, button')) {
@@ -582,14 +715,19 @@ document.addEventListener('submit', async (ev) => {
       pill.classList.remove('warn')
       pill.textContent = 'SUBMITTED'
     }
-    showToast(
-      agentHandle
-        ? action === 'hold'
+    const trackerErrors = Array.isArray(res?.trackerErrors) ? res.trackerErrors : []
+    if (trackerErrors.length) {
+      showToast(`Recorded ${id}, but tracker update failed: ${trackerErrors.join('; ')}`, false)
+    } else if (agent) {
+      showToast(
+        action === 'hold'
           ? `Left ${id} on hold${ledgerTracked ? ' (recorded)' : '; nothing sent'}`
-          : `Answer sent to the agent${ledgerTracked ? ` and recorded for ${id}` : ''}`
-        : `Recorded decision for ${id}`,
-      true
-    )
+          : `Answer sent to the agent${ledgerTracked ? ` and recorded for ${id}` : ''}`,
+        true
+      )
+    } else {
+      showToast(res?.message || `Recorded decision for ${id}`, true)
+    }
     try {
       await api.plugin.request('supervisor.openBlockerEditor', { project, open: false })
     } catch (refreshErr) {

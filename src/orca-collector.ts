@@ -10,6 +10,8 @@ import type {
 } from './protocol'
 import { defaultCliRunner, mergeExcludedProjects, type CliRunner } from './supervisor-state'
 
+const TERMINAL_LIST_LIMIT = '2000'
+
 const WAIT_RE = /\b(?:waiting for|awaiting|needs?|requires?|pending)\s+(?:your |user |manual )?(?:approval|permission|confirmation)\b/i
 const EXPLICIT_BLOCKER_RE =
   /\b(?:blocked on|blocker:|cannot proceed|unable to proceed|missing (?:credentials?|token|access|permission)|awaiting your decision)\b/i
@@ -41,6 +43,84 @@ function capText(val: unknown, max = 300): string | undefined {
   return val.length <= max ? val : val.slice(0, max - 1) + '…'
 }
 
+const RECENT_WINDOW_MS = 30 * 60 * 1000
+
+type EdgeUnit = 'gate' | 'completed' | 'pending_dispatch' | 'recent_dispatch'
+
+function parseHandle(raw: string, defaultHost: string): { handle: string; host: string } {
+  const match = /^(\S+)\s+on\s+(\S+)$/.exec(raw.trim())
+  return match ? { handle: match[1], host: match[2] } : { handle: raw, host: defaultHost }
+}
+
+// Which relationship edge (if any) a message contributes to
+function edgeUnit(msgType: string, m: any, isRecent: boolean): EdgeUnit | null {
+  if (msgType === 'decision_gate') return 'gate'
+  if (msgType === 'worker_done') return isRecent ? 'completed' : null
+  if (msgType !== 'dispatch') return null
+  const delivered = Boolean(m.delivered_at) || m.read === 1 || m.handled === true
+  if (!delivered) return 'pending_dispatch'
+  return isRecent ? 'recent_dispatch' : null
+}
+
+function edgeLabel(unit: EdgeUnit, count: number): string {
+  const plural = count > 1
+  if (unit === 'gate') return `${count} decision gate${plural ? 's' : ''}`
+  if (unit === 'completed') return `${count} task${plural ? 's' : ''} completed`
+  if (unit === 'recent_dispatch') return `${count} recent dispatch${plural ? 'es' : ''}`
+  return `${count} unreceived dispatch${plural ? 'es' : ''}`
+}
+
+function addEdge(
+  agg: Map<string, RelationshipEdge>,
+  fromId: string,
+  toId: string,
+  unit: EdgeUnit,
+  at: number,
+  subject: string,
+  isRecent: boolean
+): void {
+  const kind: RelationshipEdge['kind'] = unit === 'gate' ? 'gate' : 'dispatch'
+  const key = `${fromId}->${toId}:${kind}:${unit}`
+  const existing = agg.get(key)
+  if (!existing) {
+    agg.set(key, {
+      id: `rel:${key}`,
+      fromId,
+      toId,
+      kind,
+      label: edgeLabel(unit, 1),
+      count: 1,
+      active: isRecent,
+      lastAt: at,
+      subject
+    })
+    return
+  }
+  existing.count += 1
+  existing.active = existing.active || isRecent
+  if (at > (existing.lastAt || 0)) {
+    existing.lastAt = at
+    existing.subject = subject
+  }
+  existing.label = edgeLabel(unit, existing.count)
+}
+
+const LINKED_WORKTREE_RE = /\/\.?worktrees?\//
+
+function worktreePathOf(a: any, term: any): string | undefined {
+  if (typeof term?.worktreePath === 'string' && term.worktreePath) return term.worktreePath
+  const wtId = String(a?.worktreeId || '')
+  const idx = wtId.indexOf('::')
+  const tail = idx >= 0 ? wtId.slice(idx + 2) : ''
+  return tail.startsWith('/') ? tail : undefined
+}
+
+// Prefer a main checkout over a linked worktree when picking a project's path
+function pickProjectPath(paths: Array<string | undefined>): string | undefined {
+  const known = paths.filter((p): p is string => Boolean(p))
+  return known.find((p) => !LINKED_WORKTREE_RE.test(p)) || known[0]
+}
+
 export interface CollectedOrcaData {
   hosts: string[]
   nodes: Record<string, MindMapNode>
@@ -53,12 +133,26 @@ export interface CollectedOrcaData {
   ignoredFolderAgents: number
   terminalConnected: boolean
   terminalWritable: boolean
+  supervisorHandle: string
   supervisorAgentState: string
   discoveredSupervisorTerminal?: string
   activeSupervisors: string[]
   automationEnabled: boolean
   automationLastRunAt: number | null
   errors: string[]
+}
+
+const GATE_RUN_LIMIT = 5
+/** Further run-list pages read after the first before the list is reported as cut short. */
+const RUN_LIST_EXTRA_PAGES = 4
+/** How long a `gate-list --from <handle>` that Orca fenced is not tried again for that handle. */
+export const GATE_FROM_FENCED_TTL_MS = 10 * 60_000
+const FINISHED_RUN_RE = /^(?:completed?|done|failed|cancell?ed|closed|aborted)$/i
+const fencedGateFrom = new Map<string, number>()
+
+/** Tests only: forget which handles were fenced. */
+export function resetGateFromCache(): void {
+  fencedGateFrom.clear()
 }
 
 export async function collectOrcaMindMap(
@@ -70,17 +164,22 @@ export async function collectOrcaMindMap(
   const errors: string[] = []
   const excluded = mergeExcludedProjects(settings.excludedProjects)
 
-  const tryCall = async (args: string[], label: string): Promise<any | null> => {
+  /** Like tryCall, but returns the failure to the caller instead of recording it. */
+  const tryCallOrError = async (args: string[], label: string): Promise<{ res: any | null; error?: string }> => {
     try {
       const res = await cli(args, { timeoutMs: 15000 })
       if (res && res.truncated) {
         errors.push(`${label} snapshot was truncated`)
       }
-      return res
+      return { res }
     } catch (err: any) {
-      errors.push(`${label}: ${err?.message || err}`)
-      return null
+      return { res: null, error: `${label}: ${err?.message || err}` }
     }
+  }
+  const tryCall = async (args: string[], label: string): Promise<any | null> => {
+    const { res, error } = await tryCallOrError(args, label)
+    if (error) errors.push(error)
+    return res
   }
 
   const hosts = ['local']
@@ -102,7 +201,7 @@ export async function collectOrcaMindMap(
       const [projRes, agentRes, termRes, inboxRes] = await Promise.all([
         tryCall(['project', 'list', '--environment', host], `${host} project list`),
         tryCall(['agent', 'list', '--environment', host], `${host} agent list`),
-        tryCall(['terminal', 'list', '--environment', host, '--limit', '2000'], `${host} terminal list`),
+        tryCall(['terminal', 'list', '--environment', host, '--limit', TERMINAL_LIST_LIMIT], `${host} terminal list`),
         tryCall(['orchestration', 'inbox', '--environment', host, '--limit', '80', '--full'], `${host} inbox`)
       ])
       for (const p of safeArray(projRes?.projects)) allProjects.push({ ...p, _host: host })
@@ -112,50 +211,7 @@ export async function collectOrcaMindMap(
     })
   )
 
-  const [runRes, workerRes, autoRes, runsRes] = await Promise.all([
-    tryCall(['orchestration', 'run-list', '--environment', 'local', '--full'], 'run-list'),
-    tryCall(['orchestration', 'worker-list', '--environment', 'local', '--include-remote', '--full'], 'worker-list'),
-    settings.automationId
-      ? tryCall(['automations', 'list', '--environment', 'local'], 'automations list')
-      : Promise.resolve(null),
-    settings.automationId
-      ? tryCall(['automations', 'runs', '--id', settings.automationId, '--environment', 'local'], 'automations runs')
-      : Promise.resolve(null)
-  ])
-
-  const runs = [...safeArray(runRes?.runs)]
-  let runCursor = runRes?.nextCursor
-  for (let page = 0; page < 4 && runCursor; page++) {
-    const nextRunRes = await tryCall(
-      ['orchestration', 'run-list', '--environment', 'local', '--full', '--cursor', String(runCursor)],
-      'run-list'
-    )
-    runs.push(...safeArray(nextRunRes?.runs))
-    runCursor = nextRunRes?.nextCursor
-  }
-
-  const workers = [...safeArray(workerRes?.workers)]
-  let workerPage = 2
-  while (workerPage <= 5 && workerRes?.hasMore && workers.length < Number(workerRes?.total || 0)) {
-    const nextWorkerRes = await tryCall(
-      ['orchestration', 'worker-list', '--environment', 'local', '--include-remote', '--full', '--page', String(workerPage)],
-      'worker-list'
-    )
-    const batch = safeArray(nextWorkerRes?.workers)
-    if (batch.length === 0) break
-    workers.push(...batch)
-    if (!nextWorkerRes?.hasMore) break
-    workerPage += 1
-  }
-
-  const automations = safeArray(autoRes?.automations)
-  const autoRuns = safeArray(runsRes?.runs)
-
-  const supervisorAuto = automations.find((a) => a.id === settings.automationId)
-  const automationEnabled = Boolean(supervisorAuto?.enabled)
-  const automationLastRunAt = typeof supervisorAuto?.lastRunAt === 'number' ? supervisorAuto.lastRunAt : null
-
-  const runPanes = new Set(autoRuns.map((r) => r.terminalPaneKey).filter(Boolean))
+  // Resolve the supervisor terminal first so gate-list can be scoped to it
   let supTerm = settings.supervisorTerminal
     ? allTerminals.find((t) => t.handle === settings.supervisorTerminal && t._host === 'local')
     : undefined
@@ -169,20 +225,97 @@ export async function collectOrcaMindMap(
       supTerm = allTerminals.find((t) => t._host === 'local' && `${t.tabId}:${t.leafId}` === fallbackSup.paneKey)
     }
   }
-  const resolvedSupHandle = String(supTerm?.handle || settings.supervisorTerminal || '')
-  const isSupervisorHandle = (h?: string) => Boolean(h && resolvedSupHandle && h === resolvedSupHandle)
-
-  const gateRes = resolvedSupHandle
-    ? await tryCall(['orchestration', 'gate-list', '--environment', 'local', '--from', resolvedSupHandle, '--full'], 'gate-list')
-    : runs[0]?.id
-      ? await tryCall(['orchestration', 'gate-list', '--environment', 'local', '--run', String(runs[0].id), '--full'], 'gate-list')
-      : null
-  const gates = safeArray(gateRes?.gates)
   const terminalConnected = Boolean(supTerm?.connected)
   const terminalWritable = Boolean(supTerm?.writable)
   const supPane = supTerm ? `${supTerm.tabId}:${supTerm.leafId}` : null
   const supAgent = supPane ? allAgents.find((a) => a.paneKey === supPane && a._host === 'local') : null
   const supervisorAgentState = supAgent?.state || (supTerm ? 'shell' : 'offline')
+  const supervisorHandle = String(supTerm?.handle || '')
+
+  /**
+   * Pending gates. `--from <supervisor handle>` is tried first, but Orca rejects it (consumer_fenced)
+   * from a terminal attested as another handle; then each of the latest runs is asked with `--run`,
+   * which needs no binding. One error is recorded only when every attempt failed.
+   */
+  const collectGates = async (runList: any[], handle: string): Promise<any[]> => {
+    const base = ['orchestration', 'gate-list', '--environment', 'local', '--full']
+    if (handle && (fencedGateFrom.get(handle) ?? 0) <= Date.now()) {
+      const first = await tryCallOrError([...base, '--from', handle], 'gate-list')
+      if (!first.error) {
+        fencedGateFrom.delete(handle)
+        return safeArray(first.res?.gates)
+      }
+      // A fenced handle stays fenced: skip the call for a while instead of repeating it every snapshot.
+      if (/consumer_fenced/i.test(first.error)) fencedGateFrom.set(handle, Date.now() + GATE_FROM_FENCED_TTL_MS)
+    }
+    // Unfinished runs first (they are the ones that can have pending gates), then the most recent.
+    const recent = runList
+      .filter((r) => r?.id)
+      .map((r, order) => ({
+        id: String(r.id),
+        order,
+        finished: FINISHED_RUN_RE.test(String(r.status ?? r.state ?? '')),
+        at: Date.parse(String(r.updatedAt ?? r.updated_at ?? r.createdAt ?? r.created_at ?? ''))
+      }))
+      .sort(
+        (a, b) =>
+          Number(a.finished) - Number(b.finished) ||
+          (Number.isFinite(b.at) ? b.at : 0) - (Number.isFinite(a.at) ? a.at : 0) ||
+          a.order - b.order
+      )
+      .slice(0, GATE_RUN_LIMIT)
+    if (recent.length === 0) return []
+    const results = await Promise.all(recent.map((r) => tryCallOrError([...base, '--run', r.id], `gate-list --run ${r.id}`)))
+    const failures = results.filter((r) => r.error)
+    if (failures.length === results.length) {
+      errors.push(failures[0].error as string)
+      return []
+    }
+    const byId = new Map<string, any>()
+    for (const g of results.flatMap((r) => safeArray(r.res?.gates))) {
+      byId.set(g?.id ? String(g.id) : `anon-${byId.size}`, g)
+    }
+    return [...byId.values()]
+  }
+
+  const [runRes, workerRes, autoRes, runsRes] = await Promise.all([
+    tryCall(['orchestration', 'run-list', '--environment', 'local', '--full'], 'run-list'),
+    tryCall(['orchestration', 'worker-list', '--environment', 'local', '--include-remote', '--full'], 'worker-list'),
+    settings.automationId
+      ? tryCall(['automations', 'list', '--environment', 'local'], 'automations list')
+      : Promise.resolve(null),
+    settings.automationId
+      ? tryCall(['automations', 'runs', '--id', settings.automationId, '--environment', 'local'], 'automations runs')
+      : Promise.resolve(null)
+  ])
+
+  // Follow the run-list cursor for a few more pages, then say so if rows are still missing.
+  const runs = [...safeArray(runRes?.runs)]
+  let runCursor = runRes?.nextCursor
+  for (let page = 0; page < RUN_LIST_EXTRA_PAGES && runCursor; page++) {
+    const nextRunRes = await tryCall(
+      ['orchestration', 'run-list', '--environment', 'local', '--full', '--cursor', String(runCursor)],
+      'run-list'
+    )
+    runs.push(...safeArray(nextRunRes?.runs))
+    runCursor = nextRunRes?.nextCursor
+  }
+  if (runCursor) errors.push(`run-list has more pages; showing the first ${RUN_LIST_EXTRA_PAGES + 1} only`)
+  const workerPage = workerRes?.page
+  if (workerPage?.nextCursor || workerPage?.hasMore === true) {
+    errors.push('worker-list was paged; showing first page only')
+  }
+
+  const workers = safeArray(workerRes?.workers)
+  const gates = await collectGates(runs, supervisorHandle)
+  const automations = safeArray(autoRes?.automations)
+  const autoRuns = safeArray(runsRes?.runs)
+
+  const supervisorAuto = automations.find((a) => a.id === settings.automationId)
+  const automationEnabled = Boolean(supervisorAuto?.enabled)
+  const automationLastRunAt = typeof supervisorAuto?.lastRunAt === 'number' ? supervisorAuto.lastRunAt : null
+
+  const runPanes = new Set(autoRuns.map((r) => r.terminalPaneKey).filter(Boolean))
 
   const activeSupervisors = allAgents
     .filter(
@@ -258,6 +391,15 @@ export async function collectOrcaMindMap(
     if (t.tabId && t.leafId) terminalByPane.set(`${t._host}:${t.tabId}:${t.leafId}`, t)
   }
 
+  const agentTerminal = (a: any): any => (a.paneKey ? terminalByPane.get(`${a._host}:${a.paneKey}`) : undefined)
+  const agentHandle = (a: any): string => String(agentTerminal(a)?.handle || a.terminalHandle || '')
+  const isSupervisorHandle = (handle: string): boolean =>
+    Boolean(handle) && Boolean(supervisorHandle) && handle === supervisorHandle
+  const isSupervisorAgent = (a: any): boolean =>
+    a.role === 'supervisor' ||
+    isSupervisorHandle(agentHandle(a)) ||
+    Boolean(supPane && a._host === 'local' && a.paneKey === supPane)
+
   // Index workers by terminal handle & dispatchId
   const workerByTerminal = new Map<string, any>()
   const terminalByDispatch = new Map<string, string>()
@@ -281,9 +423,7 @@ export async function collectOrcaMindMap(
   let ignoredFolderAgents = 0
 
   for (const a of allAgents) {
-    const term = a.paneKey ? terminalByPane.get(`${a._host}:${a.paneKey}`) : null
-    const handle = String(term?.handle || a.terminalHandle || '')
-    if (isSupervisorHandle(handle) || a.role === 'supervisor') continue
+    if (isSupervisorAgent(a)) continue
 
     const wtId = String(a.worktreeId || '')
     const repoId = wtId.includes('::') ? wtId.split('::')[0] : ''
@@ -327,7 +467,7 @@ export async function collectOrcaMindMap(
     state: normalizeAgentState(supervisorAgentState),
     host: 'local',
     agentType: supAgent?.agent || undefined,
-    terminalHandle: resolvedSupHandle || undefined,
+    terminalHandle: supervisorHandle || undefined,
     paneKey: supPane || undefined,
     lastMessage: capText(supAgent?.lastAssistantMessage, 320),
     updatedAt: supAgent?.updatedAt,
@@ -343,8 +483,8 @@ export async function collectOrcaMindMap(
   const pendingParentLinks: Array<{ nodeId: string; projNodeId: string; parentTermHandle: string }> = []
 
   const addAgentNode = (projNodeId: string, a: any, index: number): string => {
-    const term = a.paneKey ? terminalByPane.get(`${a._host}:${a.paneKey}`) : null
-    const handle = String(term?.handle || a.terminalHandle || '')
+    const term = agentTerminal(a)
+    const handle = agentHandle(a)
     // Use host:paneKey for stable identity across /clear; fallback to sessionId or index
     const stableKey = a.paneKey || a.orcaSessionId || String(index)
     let nodeId = `agent:${a._host}:${stableKey}`
@@ -369,7 +509,7 @@ export async function collectOrcaMindMap(
       agentType: a.agent || undefined,
       workspaceId: a.worktreeId || undefined,
       workspaceName: a.workspace || undefined,
-      worktreePath: term?.worktreePath || a.worktreePath || a.path || undefined,
+      worktreePath: worktreePathOf(a, term),
       branch,
       terminalHandle: handle || undefined,
       paneKey: a.paneKey || undefined,
@@ -414,11 +554,7 @@ export async function collectOrcaMindMap(
 
   for (const proj of projectEntries) {
     const brief = briefingByProject.get(proj.slug) || briefingByProject.get(proj.name.toLowerCase())
-    const projectAgents = proj.agents.filter((a) => {
-      const term = a.paneKey ? terminalByPane.get(`${a._host}:${a.paneKey}`) : null
-      const h = String(term?.handle || a.terminalHandle || '')
-      return !isSupervisorHandle(h) && a.role !== 'supervisor'
-    })
+    const projectAgents = proj.agents.filter((a) => !isSupervisorAgent(a))
 
     const states = projectAgents.map((a) => normalizeAgentState(a.state, a.lastAssistantMessage))
     const workingCount = states.filter((s) => s === 'working').length
@@ -476,6 +612,7 @@ export async function collectOrcaMindMap(
       subtitle: `${Array.from(proj.hosts).join('+')} · ${projectAgents.length} agent${projectAgents.length === 1 ? '' : 's'}`,
       state: projState,
       host: Array.from(proj.hosts).join(', '),
+      worktreePath: pickProjectPath(projectAgents.map((a) => worktreePathOf(a, agentTerminal(a)))),
       badge: brief?.activeBlockers.length
         ? `${brief.activeBlockers.length} blocker${brief.activeBlockers.length === 1 ? '' : 's'}`
         : brief?.pendingDrafts.length
@@ -567,11 +704,11 @@ export async function collectOrcaMindMap(
 
   // Resolve handles in orchestration inbox (--full schema)
   const resolveNodeId = (rawHandle: string, host: string, paneKey?: string): string | undefined => {
-    const stripped = String(rawHandle || '').replace(/\s+on\s+[\w.-]+$/i, '').trim()
-    if (!stripped && !paneKey) return undefined
-    if (isSupervisorHandle(stripped)) return supNodeId
-    const clean = stripped.startsWith('dispatch:') ? terminalByDispatch.get(stripped.slice(9)) || stripped : stripped
+    if (!rawHandle && !paneKey) return undefined
+    if (isSupervisorHandle(rawHandle)) return supNodeId
+    const clean = rawHandle.startsWith('dispatch:') ? terminalByDispatch.get(rawHandle.slice(9)) || rawHandle : rawHandle
     if (isSupervisorHandle(clean)) return supNodeId
+    if (paneKey && supPane && host === 'local' && paneKey === supPane) return supNodeId
     return (
       agentNodeByHostTerminal.get(`${host}:${clean}`) ||
       agentNodeByTerminal.get(clean) ||
@@ -604,60 +741,21 @@ export async function collectOrcaMindMap(
       runId: m.run_id || m.runId
     })
 
-    const fromId = resolveNodeId(fromRaw, m._host || 'local', m.sender_pane_key)
-    let toId = resolveNodeId(toRaw, m._host || 'local')
-    if (!toId && toRaw.startsWith('run:')) {
-      const coord = coordinatorByRun.get(toRaw.slice(4))
-      if (coord) toId = resolveNodeId(coord, m._host || 'local')
+    const from = parseHandle(fromRaw, m._host || 'local')
+    const to = parseHandle(toRaw, m._host || 'local')
+    const fromId = resolveNodeId(from.handle, from.host, m.sender_pane_key)
+    let toId = resolveNodeId(to.handle, to.host)
+    if (!toId && to.handle.startsWith('run:')) {
+      const coord = coordinatorByRun.get(to.handle.slice(4))
+      if (coord) toId = resolveNodeId(coord, to.host)
     }
 
     if (fromId && toId && fromId !== toId) {
-      if (msgType !== 'dispatch' && msgType !== 'decision_gate' && msgType !== 'worker_done') {
-        continue
-      }
-      // Only show dispatches that were sent but not yet received/delivered
-      if (msgType === 'dispatch' && (m.delivered_at || m.read === 1 || m.handled === true)) {
-        continue
-      }
-      const edgeKind: RelationshipEdge['kind'] =
-        msgType === 'decision_gate' ? 'gate' : 'dispatch'
-      const labelUnit =
-        msgType === 'decision_gate' ? 'gate' : msgType === 'worker_done' ? 'completed' : 'pending_dispatch'
-      const key = `${fromId}->${toId}:${edgeKind}:${labelUnit}`
-      const isRecent = at > 0 && Date.now() - at < 30 * 60 * 1000
-      const existing = edgeAgg.get(key)
-      if (existing) {
-        existing.count += 1
-        existing.active = existing.active || isRecent
-        if (at > (existing.lastAt || 0)) {
-          existing.lastAt = at
-          existing.subject = subject
-        }
-        existing.label =
-          labelUnit === 'gate'
-            ? `${existing.count} decision gate${existing.count > 1 ? 's' : ''}`
-            : labelUnit === 'completed'
-              ? `${existing.count} task${existing.count > 1 ? 's' : ''} completed`
-              : `${existing.count} unreceived dispatch${existing.count > 1 ? 'es' : ''}`
-      } else {
-        edgeAgg.set(key, {
-          id: `rel:${key}`,
-          fromId,
-          toId,
-          kind: edgeKind,
-          label:
-            labelUnit === 'gate'
-              ? '1 decision gate'
-              : labelUnit === 'completed'
-                ? '1 task completed'
-                : '1 unreceived dispatch',
-          count: 1,
-          active: isRecent,
-          lastAt: at,
-          subject
-        })
-      }
-    } else {
+      const isRecent = at > 0 && Date.now() - at < RECENT_WINDOW_MS
+      const unit = edgeUnit(msgType, m, isRecent)
+      if (!unit) continue
+      addEdge(edgeAgg, fromId, toId, unit, at, subject, isRecent)
+    } else if (!(fromId && toId) && !(fromRaw && fromRaw === toRaw)) {
       unlinkedMessageCount += 1
     }
   }
@@ -668,7 +766,8 @@ export async function collectOrcaMindMap(
     if (String(g.status || '').toLowerCase() !== 'pending') continue
     const target = g.taskId ? `gate:${g.id}` : undefined
     if (target) {
-      const fromId = g.requestedBy ? resolveNodeId(String(g.requestedBy), 'local') : supNodeId
+      const fromId = g.requestedBy ? resolveNodeId(String(g.requestedBy), 'local') : undefined
+      // A gate requested by the supervisor itself would be a self-edge; skip it
       if (fromId && fromId !== rootId) {
         relationships.push({
           id: target,
@@ -688,6 +787,7 @@ export async function collectOrcaMindMap(
   for (const b of briefings) {
     if (b.activeBlockers.length > 0) {
       const projNodeId = projectNodeBySlug.get(b.project) || supNodeId
+      if (projNodeId === rootId) continue
       relationships.push({
         id: `blocker:${b.project}`,
         fromId: projNodeId,
@@ -715,6 +815,7 @@ export async function collectOrcaMindMap(
     ignoredFolderAgents,
     terminalConnected,
     terminalWritable,
+    supervisorHandle,
     supervisorAgentState,
     discoveredSupervisorTerminal: supTerm?.handle || undefined,
     activeSupervisors,

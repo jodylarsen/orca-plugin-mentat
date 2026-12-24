@@ -1,3 +1,5 @@
+import { formatOptionLines } from './logic.js'
+
 export function esc(val) {
   return String(val ?? '')
     .replaceAll('&', '&amp;')
@@ -6,6 +8,14 @@ export function esc(val) {
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;')
 }
+
+// Outcome picker for inspector answer forms: the worker closes tickets only for 'close'.
+const ACTION_SELECT_HTML = `<select name="action" class="theme-select" aria-label="Outcome of this answer">
+  <option value="custom" selected>Other / note only</option>
+  <option value="proceed">Proceed</option>
+  <option value="hold">Keep on hold</option>
+  <option value="close">Close the ticket(s)</option>
+</select>`
 
 const STATE_ORDER = { blocked: 0, waiting: 1, error: 2, working: 3, unknown: 4, done: 5, idle: 6 }
 
@@ -137,7 +147,8 @@ export function layoutVerticalGraph(snapshot, visibleIds) {
       sizes.set(id, s)
       return s
     }
-    // If all children are leaves and > MAX_COLS, lay them out in a compact grid!
+    // If all children are leaves and > MAX_COLS, lay them out in a compact grid. Grid children are
+    // leaves by construction (no visible children), so there are no grandchildren left to place.
     const allLeaves = children.every((cid) => visibleChildren(cid).length === 0)
     if (allLeaves && children.length > MAX_COLS) {
       const cols = Math.min(MAX_COLS, children.length)
@@ -254,10 +265,9 @@ function remoteHostPills(node) {
     .join('')
 }
 
+// Pausing is independent of the supervisor clock (an external clock may be running),
+// so only a paused ancestor project counts as an inherited pause.
 function isInheritedPause(n, snapshot) {
-  if (!snapshot?.clock?.builtInClockRunning && !snapshot?.clock?.externalLockActive) {
-    return 'Paused because supervisor clock is paused'
-  }
   const nodes = snapshot?.nodes || {}
   let cur = n.parentId ? nodes[n.parentId] : null
   const seen = new Set([n.id])
@@ -402,7 +412,8 @@ export function renderMindMap(container, snapshot, state) {
     </div>
   `
 
-  // Position nodes & size stage via DOM properties (CSP-safe: zero inline style attributes!)
+  // Position nodes & size stage via DOM properties. (Inline style attributes are also permitted by the
+  // frame CSP, which allows style-src 'unsafe-inline'; setting el.style keeps the markup free of them.)
   const stage = container.querySelector('#mm-stage')
   if (stage) {
     stage.style.width = `${layout.width}px`
@@ -497,8 +508,11 @@ function renderInspector(node, snapshot) {
               <form class="ins-form brief-form" data-brief-project="${esc(brief.project)}">
                 <input type="hidden" name="cmd" value="answer" />
                 <input type="hidden" name="ids" value="${esc(bid)}" />
+                <input type="hidden" name="scope" value="${esc(ev?.detail || '')}" />
+                ${ACTION_SELECT_HTML}
                 <input type="text" name="detail" class="ins-input" placeholder="Resolution / decision to unblock…" required />
                 <button type="submit" class="mm-btn">Resolve Blocker (${esc(bid)})</button>
+                <div class="confirm-msg" role="status" aria-live="polite"></div>
               </form>
             </div>`
         })
@@ -509,9 +523,9 @@ function renderInspector(node, snapshot) {
     if (brief?.pendingDrafts?.length) {
       const draftCards = brief.pendingDrafts
         .map((d) => {
-          const opts = Array.isArray(d.options)
-            ? d.options.map((o) => `• ${esc(o)}`).join('\n')
-            : esc(JSON.stringify(d.options))
+          const opts = formatOptionLines(d.options)
+            .map((line) => `• ${esc(line)}`)
+            .join('\n')
           return `
             <div class="brief-draft">
               <div><b>[${esc(d.id)}]</b> ${esc(d.question)}</div>
@@ -520,8 +534,11 @@ function renderInspector(node, snapshot) {
               <form class="ins-form brief-form" data-brief-project="${esc(brief.project)}">
                 <input type="hidden" name="cmd" value="answer" />
                 <input type="hidden" name="ids" value="${esc(d.id)}" />
+                <input type="hidden" name="scope" value="${esc(d.question || '')}" />
+                ${ACTION_SELECT_HTML}
                 <input type="text" name="detail" class="ins-input" value="${esc(d.recommendation)}" required />
                 <button type="submit" class="mm-btn">Record Decision (${esc(d.id)})</button>
+                <div class="confirm-msg" role="status" aria-live="polite"></div>
               </form>
             </div>`
         })
@@ -587,6 +604,7 @@ function renderInspector(node, snapshot) {
                <input type="text" name="subject" class="ins-input" placeholder="Subject" value="Supervisor check-in" required />
                <textarea name="body" class="ins-input" rows="2" placeholder="Message body…" required></textarea>
                <button type="submit" class="mm-btn">Send to ${esc(node.agentType || 'agent')}</button>
+               <div class="confirm-msg" role="status" aria-live="polite"></div>
              </form>`
           : ''
       }
