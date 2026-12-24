@@ -1626,6 +1626,50 @@ describe('worker: ask settings reach the supervisor check', () => {
   })
 })
 
+describe('worker: ask sections in the .mentat briefing', () => {
+  it('lists earlier answers for pending decisions and the standing defaults', async () => {
+    const paths = makeTempPaths()
+    fs.appendFileSync(
+      paths.ledgerPath,
+      JSON.stringify({ kind: 'answer', project: 'beta', ids: ['OLD-1'], detail: 'merge org/repo#5', at: 10 }) + '\n'
+    )
+    fs.writeFileSync(
+      path.join(paths.plansDir, 'decisions', 'alpha.json'),
+      JSON.stringify([
+        {
+          id: 'NEW-1',
+          question: 'Merge org/repo#5?',
+          options: ['Merge', 'Hold'],
+          tasks: ['merge'],
+          evidence: 'CI green',
+          recommendation: 'Option 1: merge',
+          impact: 'lands',
+          parallel: 'other work'
+        }
+      ])
+    )
+    fs.mkdirSync(path.join(paths.plansDir, 'defaults'), { recursive: true })
+    fs.writeFileSync(
+      path.join(paths.plansDir, 'defaults', 'alpha.json'),
+      JSON.stringify([
+        { id: 'order', rule: 'Sequence follow-up work by dependency.' },
+        { id: 'bad', rule: 'Delete stale branches.' }
+      ])
+    )
+    const { w } = await mountWith(paths, worldCli({}, []))
+    const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+    await w.deactivate()
+
+    assert.deepEqual(
+      doc.data.priorAnswers.map((p: any) => [p.id, p.answeredId, p.sharedRef]),
+      [['NEW-1', 'OLD-1', 'org/repo#5']]
+    )
+    assert.equal(doc.data.standingDefaults.path, path.join(paths.plansDir, 'defaults', 'alpha.json'))
+    assert.deepEqual(doc.data.standingDefaults.defaults.map((d: any) => d.id), ['order'])
+    assert.deepEqual(doc.data.standingDefaults.refused.map((d: any) => d.id), ['bad'])
+  })
+})
+
 describe('worker: maintenance timer backoff', () => {
   afterEach(() => mock.timers.reset())
 

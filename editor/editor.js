@@ -10,6 +10,7 @@ import {
   CONFIRM_TTL_MS
 } from './logic.js'
 
+import { priorAnswersHtml, standingDefaultsHtml } from './ask-view.js'
 import { reconcileBanner, resolvedSinceHtml } from './reconcile-view.js'
 import { reportError } from './report-error.js'
 
@@ -481,6 +482,7 @@ function render(data) {
 
   $('ed-main').innerHTML =
     recapCard +
+    priorAnswersHtml(data.priorAnswers, esc) +
     (blockerCards || '') +
     (decisionCards || '') +
     (resolvedCards || '') +
@@ -488,6 +490,7 @@ function render(data) {
       ? '<section class="ed-card"><p class="ed-muted">All blockers and decisions for this project are resolved.</p></section>'
       : '') +
     resolvedSinceHtml(data.resolvedSinceLastBriefing, esc) +
+    standingDefaultsHtml(data.standingDefaults, esc) +
     roadmapCard
 }
 

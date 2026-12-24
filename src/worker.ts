@@ -35,6 +35,7 @@ import type { PluginSettings, SupervisorSnapshot } from './protocol'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
   acquireClockLock,
+  briefingAskSections,
   defaultCliRunner,
   createCustomPromptVersion,
   defaultPaths,
@@ -1698,6 +1699,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       recentMessages,
       recentLedger: ledgerEvents.slice(-8).reverse(),
       resolvedSinceLastBriefing,
+      ...briefingAskSections(paths, project, brief?.pendingDrafts || []),
       reconciledAt: Date.now()
     }
 

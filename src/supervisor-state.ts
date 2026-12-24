@@ -14,7 +14,10 @@ import {
   localDate,
   readDigestDate,
   readStandingDefaults,
-  writeDigestDate
+  standingDefaultsPath,
+  writeDigestDate,
+  type PriorAnswer,
+  type StandingDefaultsRead
 } from './ask-policy'
 import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
 import {
@@ -1734,6 +1737,20 @@ export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings,
   const defaults = statuses.map((st) => ({ project: st.project, ...readStandingDefaults(defaultsDir(paths), st.project) }))
   const note = formatAskNote({ digestEnabled, digestHour, digestDue, priorAnswers: findPriorAnswers(pending, ledger), defaults })
   return { note, digestDue }
+}
+
+export interface BriefingAskSections {
+  priorAnswers: PriorAnswer[]
+  standingDefaults: StandingDefaultsRead & { path: string }
+}
+
+/** The ask-policy sections of a project's `.mentat` briefing: earlier answers and standing defaults. */
+export function briefingAskSections(paths: SupervisorPaths, project: string, pendingDrafts: DecisionDraft[]): BriefingAskSections {
+  const ledger = readLedgerDetailed(paths).events
+  return {
+    priorAnswers: findPriorAnswers(pendingDrafts.map((draft) => ({ project, draft })), ledger),
+    standingDefaults: { path: standingDefaultsPath(defaultsDir(paths), project), ...readStandingDefaults(defaultsDir(paths), project) }
+  }
 }
 
 const SUPERVISOR_TITLE_RE = /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i
