@@ -960,8 +960,12 @@ the repository's settings.
 
 The engine runs in the worker as its own `setTimeout` chain. It uses the same pattern as the
 existing maintenance loop: a generation counter, the next pass scheduled only after the
-previous pass finished, and `unref()`. It is separate from the supervisor clock, so PRs keep
-moving while the clock is off. A pass:
+previous pass finished, and `unref()`. It is its own loop, but it runs only while the
+supervisor clock is on (owner, 2026-12-24 17:38; setting `prLifecycleRunWithClockOff`,
+default off). Turning the clock off stops the passes after the one in progress, and turning it
+on starts them again with a full pass. While the clock is off, PRs wait as they do today:
+nothing is merged, re-run, reviewed or dispatched, and no stall alarm is raised. The panel
+shows "PR engine stopped: clock off". A pass:
 
 1. Hold `engine.lock` (taken once when the loop starts; see §6.2).
 2. Read the settings. A mode of `off` ends the pass.
@@ -1080,8 +1084,9 @@ An alarm becomes an owner gate only when the stall has a gate kind of its own (�
 
 ### 7.2 Engine-level
 
-- `heartbeat.json` older than 3 × the interval: the panel shows "PR engine stalled", and the
-  supervisor precheck reports it.
+- `heartbeat.json` older than 3 × the interval while the supervisor clock is on: the panel
+  shows "PR engine stalled", and the supervisor precheck reports it. With the clock off an
+  old heartbeat is expected and raises nothing (§6.1).
 - One repository failing every pass for 1 hour (forge down, token rejected): one alarm per
   repository.
 - More than `prLifecycleMaxDispatches` records waiting for a dispatch slot for 6 hours: one
@@ -1321,6 +1326,7 @@ or empty until the owner grants them (§15).
 | `prLifecycleCriteriaIdPattern` | regex | `AC-[0-9]+` | The criterion ID |
 | `prLifecycleExcludedRepos` | list | the four repositories the owner's rule excludes | Auto-merge exclusions |
 | `prLifecycleIntervalSeconds` | int 30–3600 | 120 | |
+| `prLifecycleRunWithClockOff` | bool | false | The engine runs only while the supervisor clock is on (owner, 2026-12-24 17:38; §6.1) |
 | `prLifecycleAllowedBases` | list | `main,develop` | "its base is main, develop, or a branch already merged below it" |
 | `prLifecycleRequireCiSuccess` | bool | true | "CI on the exact head SHA is success (no failed, pending or missing required checks)" |
 | `prLifecycleReviewRoundCap` | int 1–20 | 3 | Review-round cap: after 3 rounds only Critical and High block (2026-12-23), and whole-PR rounds stop (2026-12-24) |
@@ -1543,7 +1549,8 @@ rollout phase shows red and then green commits.
 11. **Dispatch:** receipt replay for `completed`, `pending` and `absent`; timeout and retry;
     caps; reuse of a live owner; the brief contains the head, the rules and no token.
 12. **Stall:** a fake clock through every class threshold; one alarm per
-    `(record, state, head)`; the heartbeat alarm.
+    `(record, state, head)`; the heartbeat alarm; with the supervisor clock off, no pass
+    runs, no action is taken and neither alarm fires, and turning it on runs a full pass.
 13. **Cross-platform:** a static test, like `client-errors.test.ts`, that fails if any
     `pr-lifecycle*` file spawns `flock`, `sh`, `bash` or a `/proc` path; and the CI matrix
     from roadmap §2.4.
@@ -1565,7 +1572,8 @@ rollout phase shows red and then green commits.
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | 7 days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured |
 | 4. Widen | `act+dispatch` | Add repositories to `prLifecycleRepos` one at a time | |
 
-Kill switch at every phase: `prLifecycleMode = off`, or the existing global pause. Each phase
+Kill switch at every phase: `prLifecycleMode = off`, turning the supervisor clock off (§6.1),
+or the existing global pause. Each phase
 is reversible by setting the mode back.
 
 ---
@@ -1617,6 +1625,7 @@ Owner rules recorded after the list:
 | Rule | Owner answer (EST) | Design consequence |
 |---|---|---|
 | **Delta review after round 3** | 2026-12-24 12:20, recorded as a backlog DECISION and written into the owner's global agent instructions the same minute | Whole-PR rounds stop at the round cap. Later heads get delta reviews keyed on `(fromHead, head, deltaHash)`. Only a Critical or High in the changed lines blocks; everything else is filed and linked. The merge note names the delta. Settings `prLifecycleDeltaReview`, `prLifecycleDeltaFrom`, `prLifecycleDeltaFullTextExclude`; review tool delta mode in Phase 0 (f) (§3.4, §3.5, §11, §13, §14) |
+| **Engine follows the supervisor clock** | 2026-12-24 17:38, answering open question 1. Keeping the engine separate from the clock was offered and not chosen | The engine's passes run only while the supervisor clock is on. Clock off: no actions, no stall alarms, no heartbeat alarm. Setting `prLifecycleRunWithClockOff`, default off (§6.1, §7.2, §14) |
 | **Test-driven development** | 2026-12-24 17:31, to this design's session. The owner's testing rule already makes TDD mandatory | `implementation` has a red state (`test_first`) and a green state (`implementing`), and `testing` takes a full-suite receipt with coverage. Fixes after the PR opens keep the same order per pushed range. Hold `tdd-evidence-missing` and merge clause 11. Settings `prLifecycleTdd`, `prLifecycleTddCycles`, `prLifecycleTestPaths`, `prLifecycleTddExemptPaths`, `prLifecycleCoverageMin`, `prLifecycleCriteriaTrace`, `prLifecycleCriteriaIdPattern`; review tool Phase 0 (g) (§3.2.6, §3.3, §11, §13, §14) |
 
 Not proposed, because the evidence points the other way:
@@ -1656,7 +1665,7 @@ The repository conventions apply throughout:
 
 Open questions for the owner, to be batched in the digest rather than asked now:
 
-1. Should the engine run with the supervisor clock off? This design says yes.
+1. Answered 2026-12-24 17:38: the engine runs only while the supervisor clock is on (§6.1).
 2. Should observe mode be the default for every new repository, or only for the first
    rollout?
 3. If observe mode finds pushed branches with no PR, should G12 be granted (owner,
