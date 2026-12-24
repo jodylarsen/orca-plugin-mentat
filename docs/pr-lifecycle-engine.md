@@ -1,6 +1,7 @@
 # PR lifecycle engine
 
-Status: design draft, 2026-12-24. Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
+Status: design draft, 2026-12-24, revised the same day for the owner's delta review rule
+(§3.5). Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
 
 This document designs a deterministic engine inside Mentat. The engine takes every piece of
 agent work through the same steps:
@@ -146,7 +147,7 @@ SHA it was read for.
 | `base`, `baseSha` | Forge pull API | |
 | `draft` | Forge `draft` field where present, or a title starting with a configured WIP prefix | Forgejo treats `WIP:` and `[WIP]` as draft; GitHub has a real draft flag |
 | `ci` | Combined commit status on `head` (Forgejo); check runs and statuses on `head` (GitHub); plus the branch-protection list of required contexts | `success` only when every required context is present and successful and nothing is pending or failing |
-| `review` | Review tool verdict file for `(repo, number, head, diffHash)` (§3.4) | `clean`, `findings` or `error`, with per-provider results |
+| `review` | Review tool verdict file for `(repo, number, head, diffHash)`, or for a delta review `(repo, number, fromHead, head, deltaHash)` (§3.4) | `clean`, `findings` or `error`, with per-provider results |
 | `approvals` | Forgejo reviews API (`official`, `commit_id`, `stale`, `dismissed`) and branch protection `required_approvals` | GitHub: not used for this owner's repositories (§9) |
 | `mergeable` | Forgejo `mergeable`; GitHub `mergeable` and `mergeable_state` | `null` or "checking" means unknown: wait one pass |
 | `merged`, `closed` | Forge pull API | `merged` may be set by the forge itself (§9.4) |
@@ -168,7 +169,7 @@ still follows the live facts while a hold is in place.
 | `local` | Work registered by an agent (repo, branch, worktree). No PR yet. | A PR is open whose head branch (or AGit topic) is the registered branch | `ci_pending` |
 | `ci_pending` | PR open; CI on `head` not settled | All required contexts present, none pending, all success → `review_due`. Any failure or error → `ci_red`. No status at all after `noCiGraceMinutes` → hold `no-ci`. Still pending after `ciWaitMinutes` → stall clock only, never treated as a failure | `review_due`, `ci_red` |
 | `ci_red` | CI failed on `head` | `head` changes (a fix was pushed) → `ci_pending`. CI on the same `head` turns success (a re-run) → `review_due` | `ci_pending`, `review_due` |
-| `review_due` | CI success on `head`; no review verdict for `(head, diffHash)` | Verdict written: `clean` → `ready_draft` or `awaiting_approval` or `merge_ready`; `findings` → `review_findings`; `error` → §12 (quota wait, one retry, then alarm). `head` changes → `ci_pending` | as listed |
+| `review_due` | CI success on `head`; no verdict of the kind §3.5 calls for on this head: whole-PR `(head, diffHash)` up to the round cap, delta `(fromHead, head, deltaHash)` after it | Verdict written: `clean` → `ready_draft` or `awaiting_approval` or `merge_ready`; `findings` → `review_findings`; `error` → §12 (quota wait, one retry, then alarm). `head` changes → `ci_pending` | as listed |
 | `review_findings` | Verdict `findings` on `head` | `head` changes → `ci_pending`. Or every finding is resolved under the rule (§3.5) → treated as clean | `ci_pending`, `ready_draft`, … |
 | `ready_draft` | CI success and review clean on `head`, but the PR is still draft or WIP | `draft` becomes false → `awaiting_approval` or `merge_ready`. `head` changes → `ci_pending` | |
 | `awaiting_approval` | Non-draft and clean, but the base branch needs approvals that are not there yet (Forgejo) | Official, non-stale, non-dismissed approvals whose `commit_id` equals `head` reach `required_approvals` → `merge_ready`. `head` changes → `ci_pending` | |
@@ -182,7 +183,7 @@ still follows the live facts while a hold is in place.
 
 A change of `head` from any non-terminal state sends the record back to `ci_pending`. Every
 fact is keyed on `head`, so nothing carries over from the old head except the review round
-count.
+count and, after the round cap, the head the next delta review starts from (§3.5).
 
 ### 3.3 The merge condition
 
@@ -202,7 +203,9 @@ item maps to a clause of the owner's auto-merge rule, and each threshold is a se
 3. The three-provider review of the exact `head` is clean. Alternatively, every finding was
    resolved and the new head was re-reviewed clean (§3.5). (Rule: "three-provider review …
    of that exact head is clean, or every finding was fixed and the new head re-reviewed
-   clean".)
+   clean".) After the round cap, the clause is met instead by a delta review of the changes
+   up to the exact `head` with no Critical or High finding in the changed lines (§3.5; owner
+   rule, 2026-12-24 12:20).
 4. The forge reports the PR mergeable with no conflicts. (Rule: "Forgejo reports it
    mergeable".)
 5. The base is in `prLifecycleAllowedBases` (default `main`, `develop`). Otherwise it is a
@@ -221,7 +224,10 @@ item maps to a clause of the owner's auto-merge rule, and each threshold is a se
 
 After merging, the engine appends one line to the merge log (default: the owner's backlog
 report) with repo, number, head, merge commit, identity and the rule clauses checked. That
-matches the rule's "log each merge".
+matches the rule's "log each merge". When the merge rests on a delta review, the log line,
+the merge commit message and the Forgejo approval body each say so and name the reviewed
+range `fromHead..head` (rule: "Say in the approval or merge note that the merge rests on a
+delta review").
 
 ### 3.4 Review verdict identity
 
@@ -233,23 +239,71 @@ to decide whether a retarget is allowed at all (only when the diff is unchanged)
 tell a re-review of the same head from a new round. Keying on head and diff is stricter
 than the rule, which keys only on head. Being stricter is the safe direction.
 
+A **delta review** (§3.5) has its own key: `(repo, number, fromHead, head, deltaHash)`.
+`fromHead` is the head the previous review covered. `deltaHash` is the SHA-256 of the exact
+reviewer input: the delta diff `git diff <fromHead> <head>` plus the full text at `head` of
+each changed source file. A delta verdict answers only for that range. A verdict for another
+`fromHead`, or for the same range with a different input (for example after the full-text
+settings changed), does not count. A whole-PR verdict never stands in for a delta verdict,
+and a delta verdict never stands in for a whole-PR one.
+
 The review tool already writes one answer file per provider under
 `<stateDir>/pr-review/<owner>__<repo>-<n>-<head12>/`. Phase 0 (§14) adds a `verdict.json`
 next to them. That file records the overall verdict, the per-provider verdicts, the error
-kind (`quota`, `timeout`, `empty`, `spawn`, …), `diffHash`, `head`, `base` and the time.
+kind (`quota`, `timeout`, `empty`, `spawn`, …), `diffHash`, `head`, `base` and the time. A
+delta run goes in its own folder (`…-<head12>-delta-<from12>/`), and its `verdict.json` also
+records `kind: "delta"`, `fromHead`, `deltaHash`, the changed files with their head-side
+changed line ranges, the files sent in full, and the result of a coverage check. That check
+confirms every changed file and every changed line is in the reviewer input. A failed
+coverage check makes the verdict `error`, never `clean`.
 The engine never parses reviewer prose to decide a verdict. It uses the tool's existing
 classifier, which already keeps empty or failed answers as `error`.
 
-### 3.5 Findings, rounds and the round cap
+### 3.5 Findings, rounds, the round cap and delta reviews
 
 - A **round** is one review run on one head. `round` counts the distinct heads of this PR
-  that have a verdict file. It is derived from the files, so it survives a lost record.
-- Rounds 1 to `prLifecycleReviewRoundCap` (default **3**): every finding blocks. The way out
-  is a fix and a clean re-review of the new head.
-- After the cap, only Critical and High findings block. Medium and Low findings are filed as
-  follow-up issues and linked from the PR, and then count as resolved. (Rule: "after 3
-  three-provider review rounds on one PR, only Critical and High findings block".) A new
-  Critical or High finding in a later round still blocks.
+  that have a verdict file of either kind. It is derived from the files, so it survives a
+  lost record. A re-review of the same head, after a retarget or after an error, is not a
+  new round.
+- **Whole-PR rounds**, 1 to `prLifecycleReviewRoundCap` (default **3**), review the full
+  `base...head` diff. Before the cap every finding blocks. The way out is a fix and a clean
+  re-review of the new head.
+- **The last whole-PR round** (round 3 by default): only Critical and High findings block,
+  and every one of them must be fixed. Medium and Low findings are filed as follow-up issues
+  linked from the PR and then count as resolved. (Rule: "after 3 three-provider review
+  rounds on one PR, only Critical and High findings block".)
+- **After the cap there are no more whole-PR rounds** (owner rule, 2026-12-24 12:20:
+  "whole-PR rounds stop at round 3"). Every later head gets a **delta review** instead. That
+  is the three-provider review of only the changes since `fromHead`: the delta diff plus the
+  full current text of the changed source files (§3.4). Files that match
+  `prLifecycleDeltaFullTextExclude` (tests, docs, lock files by default) are sent as their
+  diff only.
+- **Where a delta starts.** The first delta starts at the head of the last whole-PR round.
+  With `prLifecycleDeltaFrom = last-reviewed` (the default), each later delta starts at the
+  head the previous delta reviewed. That is how the owner's sessions ran it by hand. Of the 5
+  hand-run delta review folders (2026-12-23 and 24), three cover one PR, and the second and
+  third each start at the head the one before them reviewed. `cap-head` instead reviews
+  everything since the last whole-PR head each time, so earlier deltas are reviewed again at
+  a higher cost.
+- **What blocks in a delta review.** A finding blocks only when it is Critical or High
+  **and** in the changed lines. Every other finding is filed as a follow-up issue linked
+  from the PR and counts as resolved. That includes a Critical or High that a provider raises
+  on unchanged code, as the rule says. When a delta review has a blocking finding, the fix
+  gives a new head, and that head gets the next delta review in the same way.
+- **"In the changed lines" is decided mechanically, in the safe direction.** A finding is
+  outside the changed lines only when the triage output (§4.2) gives it a `file:line` at
+  `head`, and that line lies in no changed hunk of the delta. The hunks are the head-side
+  line ranges of `git diff -U0 <fromHead> <head>`, and a pure deletion counts at the line
+  where it was removed. A finding with no location, or with one the engine cannot place,
+  counts as in the changed lines and blocks. The engine does not judge whether unchanged
+  code was "caused" to fail by the change. The delta prompt (Phase 0 (f), worded as in the
+  hand-run delta reviews) asks for findings in or caused by the changed lines, and the
+  supervisor can still hold the PR (§4.3).
+- **The delta must be a real delta.** `fromHead` must be an ancestor of `head`. If it is not
+  (a force-push or a rewritten history), there is no delta to review, so the engine holds
+  `history-rewritten` and raises its gate (§12). A base merge into the branch since `fromHead`
+  is part of the delta and is reviewed with it. That is the safe direction.
+- **The merge note.** A merge that rests on a delta review says so (§3.3).
 - The owner's 2026-12-22 addition: a finding also counts as resolved when it is a
   pre-existing bug filed as an issue, or when it is declined with evidence the supervisor has
   checked, provided the Claude and Google reviews are clean. A decline is a judgment, so the
@@ -259,12 +313,15 @@ classifier, which already keeps empty or failed answers as `error`.
 - Quota fallback (owner, 2026-12-22): while the Google provider is out of quota (HTTP 429),
   a round that is clean from both Codex and Claude counts as clean. This applies only when
   `verdict.json` records Google's error kind as `quota`. Any other Google error is an error.
-  Setting: `prLifecycleQuotaFallback`.
-- Severity comes from the triage agent's structured output (§4.2), not from regexes over
-  prose. The engine only checks that every finding in the verdict files has exactly one
-  resolution entry.
-- Hard ceiling: `prLifecycleReviewRoundCeiling` (default 10, proposed). When a PR reaches it,
-  the engine raises one owner gate (`round-ceiling`) instead of dispatching another round.
+  It applies to whole-PR and delta rounds alike. Setting: `prLifecycleQuotaFallback`.
+- Severity and location come from the triage agent's structured output (§4.2), not from
+  regexes over prose. The engine only checks that every finding in the verdict files has
+  exactly one resolution entry, and places each location against the delta's hunks itself.
+- Hard ceiling: `prLifecycleReviewRoundCeiling` (default 10, proposed), counting rounds of
+  both kinds. When a PR reaches it, the engine raises one owner gate (`round-ceiling`)
+  instead of dispatching another round.
+- With `prLifecycleDeltaReview` off, the engine keeps the pre-2026-12-24 behaviour: whole-PR
+  rounds continue after the cap, and only Critical and High findings block.
 
 ---
 
@@ -275,7 +332,7 @@ classifier, which already keeps empty or failed answers as `error`.
 | Step | Action | Guard | Covered by a standing rule today? |
 |---|---|---|---|
 | Adopt a PR | Create a record for an open AI-authored PR in a managed repository | none (read only) | Yes (read only) |
-| Run the review | Run the review tool as a child process: `node pr-review-cli.ts OWNER/REPO N`, not the POSIX shell shim | CI success on `head`; no verdict for `(head, diffHash)`; review slots free | Yes: owners run it today. The engine being the one to start it is covered by the tool's purpose |
+| Run the review | Run the review tool as a child process: `node pr-review-cli.ts OWNER/REPO N`, or with `--delta-from <fromHead>` after the round cap (§3.5; Phase 0 (f)), not the POSIX shell shim | CI success on `head`; no verdict of the due kind on this head (§3.5); review slots free | Yes: owners run it today. The engine being the one to start it is covered by the tool's purpose |
 | Leave draft | Remove the WIP prefix (Forgejo) or call `gh pr ready` (GitHub) | Clean on `head`; no `keep-draft` hold; `policy.autoMerge` | **G2** granted 2026-12-24 09:13 |
 | Approve | Post an approval on `head` as the reviewer account (Forgejo only) | §9.1 | **G3 (a)** granted 2026-12-24 09:10. Never as the owner |
 | Merge | Merge as the bot (Forgejo) or the `gh` login (GitHub) with the repository's default style, passing `head` (Forgejo `head_commit_id`, GitHub `sha`) | §3.3 re-read | **G1** granted 2026-12-24 09:08 |
@@ -295,7 +352,7 @@ classifier, which already keeps empty or failed answers as `error`.
 | Trigger state | Dispatch kind | The agent must | The agent must not |
 |---|---|---|---|
 | `ci_red` | `fix-ci` | Reproduce locally, fix, run the tests, commit in ECC format, push to the same branch (or the same AGit topic) | Force-push, merge, change the draft state, touch other branches, edit CI to skip checks |
-| `review_findings` | `fix-review` | Triage each finding into fix, file (pre-existing or post-cap Medium/Low) or propose decline. Write `findings.json` (id, provider, severity, resolution, issue link or evidence). Fix the "fix" items, push and file the issues | Decide a decline alone. A proposed decline goes to the supervisor through `resolveFinding` |
+| `review_findings` | `fix-review` | Triage each finding into fix, file (pre-existing, post-cap Medium/Low, or in a delta review outside the changed lines) or propose decline. Write `findings.json` (id, provider, severity, `file:line` at `head` where the finding has one, resolution, issue link or evidence). Fix the "fix" items, push and file the issues | Decide a decline alone. A proposed decline goes to the supervisor through `resolveFinding` |
 | `conflict` | `resolve-conflict` | Merge the base into the branch (no rebase, so no force-push), resolve, test, push | Rebase or force-push |
 | `local` (not now: G12, §15) | `open-pr` | Open the draft PR with a real title and body | Open one beyond the PR cap or the stack depth |
 
@@ -418,7 +475,8 @@ the ledger. Losing a record therefore loses only history.
     "head": "<sha>", "base": "main", "baseSha": "<sha>",
     "draft": false, "mergeable": true,
     "ci": { "head": "<sha>", "state": "success", "required": ["…"], "missing": [] },
-    "review": { "head": "<sha>", "diffHash": "<sha256>", "verdict": "clean", "round": 2, "runDir": "…" },
+    "review": { "kind": "whole", "head": "<sha>", "diffHash": "<sha256>", "verdict": "clean", "round": 2, "runDir": "…" },
+                                             // a delta: { "kind": "delta", "fromHead": "<sha>", "head": "<sha>", "deltaHash": "<sha256>", … }
     "approvals": { "head": "<sha>", "official": 1, "required": 1 },
     "stack": { "parent": null, "depth": 1 },
     "merged": false, "closed": false,
@@ -515,7 +573,7 @@ The engine trusts nothing from memory. On start:
 4. Records with an `intent` or a `dispatch` are resolved first (§6.4).
 5. If the record directory is missing entirely, the engine rebuilds from the forge:
    - adopt every open AI-authored PR in the managed repositories;
-   - work out `round` from the review run folders;
+   - work out `round`, and after the cap the next delta's `fromHead`, from the review run folders;
    - find gates from the ledger by their deterministic IDs;
    - find dispatches from Orca's `worker-list` by task title prefix `PRL `.
 
@@ -684,6 +742,10 @@ question.
 | Extra reviewer | None (Bugbot has no Forgejo support). The three-provider review is the reviewer | Optional extra reviewer slot (§9.5) |
 | Branch deleted on merge | By repository setting, on for all but the excluded repositories (2026-12-23); hourly cleanup step 4 for the rest (G6) | `delete_branch_on_merge` is off on this repository; the engine deletes the head branch after merge, with a restore record (G6) |
 
+When a merge rests on a delta review (§3.5), the reviewer account's approval body (Forgejo)
+and the merge commit message (Forgejo and GitHub) both say so and name the range
+`fromHead..head`.
+
 The engine never changes branch protection, whitelists or repository settings. When an
 approval is posted and the forge reports it non-official, the engine raises a gate
 (`approval-not-official`). The backlog shows the approvals whitelist being reset on two
@@ -800,7 +862,10 @@ or empty until the owner grants them (§15).
 | `prLifecycleIntervalSeconds` | int 30–3600 | 120 | |
 | `prLifecycleAllowedBases` | list | `main,develop` | "its base is main, develop, or a branch already merged below it" |
 | `prLifecycleRequireCiSuccess` | bool | true | "CI on the exact head SHA is success (no failed, pending or missing required checks)" |
-| `prLifecycleReviewRoundCap` | int 1–20 | 3 | Review-round cap |
+| `prLifecycleReviewRoundCap` | int 1–20 | 3 | Review-round cap: after 3 rounds only Critical and High block (2026-12-23), and whole-PR rounds stop (2026-12-24) |
+| `prLifecycleDeltaReview` | bool | true | Delta review after the cap (2026-12-24 12:20). Off keeps whole-PR rounds after the cap |
+| `prLifecycleDeltaFrom` | `last-reviewed` \| `cap-head` | `last-reviewed` | "review the new delta the same way" (§3.5) |
+| `prLifecycleDeltaFullTextExclude` | glob list | `*.md,docs/**,**/test/**,**/tests/**,**/tests.*,*.test.*,*_test.*,*_tests.*,*.lock` | "the full current text of the changed source files": matching files go as diff only |
 | `prLifecycleReviewRoundCeiling` | int | 10 (proposed) | Hard stop before an owner gate |
 | `prLifecycleQuotaFallback` | bool | true | While Google is out of quota, Codex-clean plus Claude-clean counts (2026-12-22) |
 | `prLifecycleDeclineNeedsCleanProviders` | list | `claude,google` | "provided Claude and Google are clean" (2026-12-22) |
@@ -862,7 +927,10 @@ an unparseable exclusion list could otherwise exclude nothing.
 | Review refused: diff too large | Tool exit 4 with the size reason (over the configured cap, 1 MB for this owner) | Gate `diff-too-large` |
 | Stalled CI runner or reviewer service | CI pending past the threshold on every PR in a repository, or every review in a provider erroring | One alarm to the supervisor. The engine restarts nothing. The supervisor may restart a stateless service once under the 2026-12-24 grant (N3) |
 | A rotation PR for an exposed credential | Ordinary PR | Ordinary lifecycle. The deploy step and the choice to rotate stay with agents under the 2026-12-24 grant (N2). Admin, root and backup credentials go to the owner |
-| Findings loop | `round` reaches the ceiling | Gate `round-ceiling` |
+| Findings loop | `round` (whole-PR and delta) reaches the ceiling | Gate `round-ceiling` |
+| Delta start not an ancestor | `git merge-base --is-ancestor <fromHead> <head>` fails | Hold `history-rewritten` and its gate. No delta review runs, and no whole-PR round replaces it |
+| Delta coverage check fails | `verdict.json` coverage result | Verdict `error`: retry once, then an alarm. Never `clean` |
+| Delta input too large | Tool exit 4 with the size reason | Gate `diff-too-large`, with the same cap as a whole-PR review |
 | Dispatched agent never pushes | Dispatch timeout | One retry, then alarm and gate `dispatch-failed` |
 | Agent force-pushes or rewrites history | New head not a descendant of the old one | Hold `history-rewritten` and gate. The engine never accepts a rewritten history on its own |
 | Agent pushes to another branch | No head change while the agent reports done | Same as "never pushes"; the brief names the branch |
@@ -899,8 +967,16 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
    - draft by flag and draft by WIP title;
    - base not allowed;
    - depth 6;
-   - round 4 with only Medium findings (passes once they are filed) and round 4 with a High
-     (blocks);
+   - round 3 with a High (blocks until fixed) and round 3 with only Medium findings (passes
+     once they are filed);
+   - after round 3, the next head is due a delta review, never a whole-PR round;
+   - delta: a High in a changed line blocks; a High on unchanged code passes once filed; a
+     High with no location blocks; a Medium in a changed line passes once filed;
+   - delta key: a verdict for another `fromHead`, another `deltaHash` or another `head` does
+     not count; `last-reviewed` chains from the previous delta's head, `cap-head` from the
+     last whole-PR head;
+   - hunk placement: a line just outside a hunk, a pure deletion, a renamed file, and a file
+     the delta did not touch;
    - quota fallback on and off, and Google error `timeout` (not quota);
    - the excluded repository list, pause, `policy.autoMerge = false`.
 2. **Guard tests with positive controls** (per the `verify-claims` method). For each "never"
@@ -914,12 +990,23 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
    - never retarget when the diff would change, and never count CI or a verdict made before a retarget;
    - never close, except a verified duplicate (tree identical to the base) with a comment naming the carrying commit; a partial overlap is never closed;
    - never merge a no-CI PR that touches a path outside the docs patterns;
+   - never run a whole-PR round after the cap while `prLifecycleDeltaReview` is on;
+   - never merge on a delta verdict whose coverage check failed or whose `fromHead` is not
+     an ancestor of `head`;
+   - never merge on a delta review without the delta note in the merge message, the approval
+     body and the merge log;
    - never `branch -D`;
    - never touch the main checkout;
    - never raise a gate twice.
-3. **Settings:** validation and fallback for every key, and refusal of act mode when the
+3. **Review tool delta mode** (Phase 0 (f)), against a fixture repository:
+   - the input holds every changed line and the full text of each non-excluded changed file;
+   - `deltaHash` is stable for the same input and changes with the full-text settings;
+   - the secret scan and the size cap run on the delta input;
+   - `verdict.json` has `kind: "delta"` and the hunk ranges;
+   - the review tool's output for a whole-PR run is unchanged.
+4. **Settings:** validation and fallback for every key, and refusal of act mode when the
    exclusion list does not parse.
-4. **Fake forges:** an in-process Forgejo and an in-process GitHub, driven by mocked fetch.
+5. **Fake forges:** an in-process Forgejo and an in-process GitHub, driven by mocked fetch.
    Scenarios:
    - AGit flow;
    - fork PR (observe-only);
@@ -929,31 +1016,31 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
    - `mergeable: null` then `true`;
    - whitelist reset making an approval non-official;
    - the head guard refusing a merge (409).
-5. **Idempotency:** run each pass twice on the same facts and assert no second action. Replay
+6. **Idempotency:** run each pass twice on the same facts and assert no second action. Replay
    the journal and assert the same final states.
-6. **Crash injection:** stop the engine after intent and before the call, during the call,
+7. **Crash injection:** stop the engine after intent and before the call, during the call,
    and after the call but before recording. Then restart and assert exactly one merge,
    approval, dispatch and gate.
-7. **Rebuild:** delete `records/`, rebuild, and compare with the previous records (history
+8. **Rebuild:** delete `records/`, rebuild, and compare with the previous records (history
    fields aside).
-8. **Locks:** two engines (one gets `engine.lock`); concurrent record writes (`rev`
+9. **Locks:** two engines (one gets `engine.lock`); concurrent record writes (`rev`
    conflict); no forge call while `records.lock` is held, asserted with a spy.
-9. **Gates:** ledger fixtures.
+10. **Gates:** ledger fixtures.
    - one-shot per ID;
    - `-R2` only after a bound fact changed, never `-R3`;
    - `findPriorAnswers` finds the gate's `owner/repo#N`;
    - `proceed`, `hold`, `close` and `custom` handling;
    - an answer to a different item naming the same PR is shown as a hint and is not applied.
-10. **Dispatch:** receipt replay for `completed`, `pending` and `absent`; timeout and retry;
+11. **Dispatch:** receipt replay for `completed`, `pending` and `absent`; timeout and retry;
     caps; reuse of a live owner; the brief contains the head, the rules and no token.
-11. **Stall:** a fake clock through every class threshold; one alarm per
+12. **Stall:** a fake clock through every class threshold; one alarm per
     `(record, state, head)`; the heartbeat alarm.
-12. **Cross-platform:** a static test, like `client-errors.test.ts`, that fails if any
+13. **Cross-platform:** a static test, like `client-errors.test.ts`, that fails if any
     `pr-lifecycle*` file spawns `flock`, `sh`, `bash` or a `/proc` path; and the CI matrix
     from roadmap §2.4.
-13. **Secrets:** the token never appears in the journal, records, briefs, errors or log
+14. **Secrets:** the token never appears in the journal, records, briefs, errors or log
     output (assert with a planted token value).
-14. **End to end, before act mode is enabled on real repositories:** a scratch GitHub
+15. **End to end, before act mode is enabled on real repositories:** a scratch GitHub
     repository and a scratch Forgejo repository. Run observe mode for a week, then act mode
     on them alone, and check each transition by hand against the journal.
 
@@ -963,7 +1050,7 @@ Tests follow the repository's existing style: `orca plugin test .`, mocked fetch
 
 | Phase | Mode | What runs | Exit criteria to go on |
 |---|---|---|---|
-| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux | Tests green; the review tool's output is unchanged apart from the new file |
+| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The panel view. (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24) | Tests green; the review tool's output is unchanged apart from the new file and the new flag |
 | 1. Observe | `observe` | Full reconcile, records, journal with `would` actions, stall alarms, the summary in supervisor checks. **No** forge writes, no dispatches, no ledger gates (gates are listed as "would raise"). Also counts pushed branches with no PR, for the G12 review | At least 7 days. Every would-merge, compared with the rule by an independent read-only check: zero that violate a clause. Every real merge in that window predicted by the engine. Stall times measured and compared with §1.2 |
 | 2. Mechanical | `act` | Review runs, target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. A repository can only get here after its 7-day observe phase (G1). Start with this repository (GitHub) and one Forgejo repository | 7 days with no rule violation, no double action, and each alarm explained |
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | 7 days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured |
@@ -1015,6 +1102,12 @@ Granted on 2026-12-24. The design relies on these as they are and does not widen
 | **N2** | 08:45. Rotate a credential known to be exposed without asking, only via a PR that passes CI and the three-provider review, then the normal deploy, and report afterwards. Admin, root and backup credentials, and anything with no PR path, still go to the owner | None beyond running the rotation PR through the ordinary lifecycle. The engine does not deploy, and `secrets-in-diff` stays an urgent gate |
 | **N3** | 08:52. Restart a stalled stateless service once per incident, after a read-only diagnosis, and report it. The owner's listed infrastructure and any second restart still go to the owner | None directly. The engine reports a stalled CI runner or reviewer service to the supervisor (§12), which may apply N3 |
 
+Owner rules recorded after the list:
+
+| Rule | Owner answer (EST) | Design consequence |
+|---|---|---|
+| **Delta review after round 3** | 2026-12-24 12:20, recorded as a backlog DECISION and written into the owner's global agent instructions the same minute | Whole-PR rounds stop at the round cap. Later heads get delta reviews keyed on `(fromHead, head, deltaHash)`. Only a Critical or High in the changed lines blocks; everything else is filed and linked. The merge note names the delta. Settings `prLifecycleDeltaReview`, `prLifecycleDeltaFrom`, `prLifecycleDeltaFullTextExclude`; review tool delta mode in Phase 0 (f) (§3.4, §3.5, §11, §13, §14) |
+
 Not proposed, because the evidence points the other way:
 
 - declining a reviewer's High finding and merging (the owner chose "fix" in 4 of 5 cases);
@@ -1036,6 +1129,7 @@ The proposed modules follow the flat `src/` layout:
 | `src/pr-lifecycle-dispatch.ts` | Briefs, `worker-start`, receipts, caps | Uses `launch.ts` for the agent and model |
 | `src/pr-lifecycle-gates.ts` | Gate IDs, ledger raise and read, ask-policy hooks | Depends on `ask-policy.ts` once `feat/fewer-questions` lands |
 | `src/pr-lifecycle-cli.ts` | `mentat-pr-lifecycle register` | Run by Node directly, so the same rule as `pr-review*.ts` applies: erasable TypeScript, `.ts`-suffixed relative imports, `node:` built-ins only, and imports only of other files that follow the same rule |
+| `src/pr-review-run.ts`, `src/pr-review-cli.ts` (existing) | Phase 0: `verdict.json`; delta mode `--delta-from <sha>` with the coverage check | The `pr-review*.ts` rules. The delta comes from the record's worktree, or else a cache clone under `<stateDir>/pr-lifecycle/git/`, using the remote's existing git auth. `git` is spawned with `execFile` and an argument list, never a shell, and the token is never put on a command line. Building the delta with the forges' compare APIs instead is not checked yet and is not relied on |
 | `src/worker.ts` | Loop wiring (§6.1), RPCs, snapshot field | |
 | `src/protocol.ts` | `PrLifecycleView` in `SupervisorSnapshot` | |
 | `panel/` | A PRs view: states, holds, gates, alarms, the journal tail | Every dynamic string through `esc()`; no `window.confirm` |
