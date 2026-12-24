@@ -232,8 +232,15 @@ so each one needs the owner to grant it in their own rules first.
 | P2 | Close a PR whose whole content is verified merged elsewhere (equal tree hash), as an exception to the never-close rule | 2 asks, recommendation taken 2 of 2 | **GRANT-NEEDED** |
 | P3 | Delete a branch whose content is fully in the default branch, after creating an archive tag at the exact tip | 3 distinct asks (one asked twice in two tabs), taken 3 of 3 | **GRANT-NEEDED** |
 | P4 | Rotate a credential that is known to have been exposed, through the normal PR and deploy path, and report it | 1 item asked in two tabs, taken both times | **GRANT-NEEDED** |
-| P5 | Merge a documentation-only PR in a repository with no CI when the three-provider review is clean | 2 asks (one in a no-CI repo, one pair of docs-only drafts), taken 2 of 2 | **GRANT-NEEDED** |
-| P6 | Restart a stalled stateless service (no data, no schema change) after a read-only diagnosis, and report it | 1 multi-select ask; the owner allowed one of the two restarts offered | **GRANT-NEEDED** (weak evidence) |
+| P5 | Restart a stalled stateless service (no data, no schema change) after a read-only diagnosis, and report it | 1 multi-select ask; the owner allowed one of the two restarts offered | **GRANT-NEEDED** (weak evidence) |
+
+Already granted, so not a proposal: merging a licence-only or docs-only PR in
+a repository with no CI on a clean three-provider review. The owner decided it
+on 2026-12-23 at 17:24 EST; PRs that change code or scripts still need green
+CI first. Both questions in this window that it would cover were asked before
+that time: the docs PR in a repository without CI (asked 12:39 EST, a Grant the
+owner answered) and the two docs-only drafts (16:53 EST, Routine; those had
+green CI). No later question falls under it, so no class count changes.
 
 Not proposed, because the evidence points the other way: declining a
 reviewer's High finding and merging (the owner chose to fix in 4 of 5), and
@@ -267,7 +274,12 @@ Suggestions only; this change does not touch any deployed prompt.
 6. **Recommendation calibration.** For hardening scope, lead with the thorough
    option; for "decline a High or fix it", fix it and do not ask unless the
    review-round cap applies.
-7. **Host restart.** "If the host restarted, ask the owner whether to resume
+7. **State the no-CI docs rule.** The prompt does not yet state the owner's
+   2026-12-23 17:24 EST rule: a licence-only or docs-only PR in a repository
+   with no CI may merge as the owner on a clean three-provider review, and a
+   PR that changes code or scripts needs green CI first. Add it next to the
+   merge rule so these PRs are merged, not asked about.
+8. **Host restart.** "If the host restarted, ask the owner whether to resume
    owners" asks the same question after every restart. Make resuming the
    owners that were working before the restart the standing default, unless a
    pause is in effect.
