@@ -99,14 +99,17 @@ function allowlisted(name: string, platform: NodeJS.Platform): boolean {
 /**
  * The child's environment: the allowlist taken from `source`, minus any name
  * that looks like a secret, plus the names the caller listed explicitly. Windows
- * names are matched without regard to case, as Windows itself does.
+ * names are matched without regard to case, as Windows itself does. `extraValues`
+ * are the values added for the caller's extra names, as found in `source`, so the
+ * log scrub can redact them whatever spelling the caller used.
  */
 export function buildTestEnv(
   source: Readonly<Record<string, string | undefined>>,
   extraNames: readonly string[] = [],
   platform: NodeJS.Platform = process.platform
-): Record<string, string> {
+): { env: Record<string, string>; extraValues: string[] } {
   const env: Record<string, string> = {}
+  const extraValues: string[] = []
   for (const [name, value] of Object.entries(source)) {
     if (value === undefined) continue
     if (allowlisted(name, platform) && !isSecretLikeName(name)) env[name] = value
@@ -115,48 +118,130 @@ export function buildTestEnv(
     if (!ENV_NAME_SHAPE.test(wanted)) continue
     const actual = platform === 'win32' ? Object.keys(source).find((n) => n.toUpperCase() === wanted.toUpperCase()) : wanted
     const value = actual === undefined ? undefined : source[actual]
-    if (actual !== undefined && value !== undefined) env[actual] = value
+    if (actual === undefined || value === undefined) continue
+    env[actual] = value
+    extraValues.push(value)
   }
-  return env
+  return { env, extraValues }
 }
 
 // ---------------------------------------------------------------------------
 // Secret scrub
 // ---------------------------------------------------------------------------
+//
+// The scrub runs synchronously over the whole stored log after the command has
+// exited, outside any timeout, and the log is the command's own output. Every rule
+// must therefore be linear in the input:
+//
+// - Text is scrubbed one line at a time, and a line over MAX_SCRUB_LINE_CHARS is
+//   replaced by a marker without running any pattern on it.
+// - A rule that starts with a token prefix has a lookbehind over the token's own
+//   alphabet, so it can start only at the beginning of a run of those characters
+//   and a run is scanned about once. No rule has two unbounded runs of overlapping
+//   classes, and every run that is followed by something that can fail is bounded.
+// - The name=value rule finds the separator first, then looks back at most
+//   MAX_NAME_CHARS characters for the name, so the name is never matched by a
+//   pattern that can backtrack.
 
 const REDACTED = '[REDACTED]'
 const MIN_KNOWN_SECRET_LENGTH = 8
+const MAX_SCRUB_LINE_CHARS = 16 * 1024
+const MAX_NAME_CHARS = 128
+
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g
+
+/** Remove ANSI colour and cursor sequences, so they cannot hide or split a secret. */
+function stripAnsi(text: string): string {
+  return text.includes('\u001b') ? text.replace(ANSI_RE, '') : text
+}
 
 interface ScrubRule {
   re: RegExp
   replace: (match: string, ...groups: string[]) => string
 }
 
+const whole = (): string => REDACTED
+
 const SCRUB_RULES: readonly ScrubRule[] = [
-  { re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, replace: () => REDACTED },
-  { re: /(\bauthorization\s*[:=]\s*)[^\r\n]+/gi, replace: (m, head) => (m.slice(head.length).trim() === REDACTED ? m : `${head}${REDACTED}`) },
-  { re: /\bgh[pousr]_[A-Za-z0-9]{30,}/g, replace: () => REDACTED },
-  { re: /\bgithub_pat_[A-Za-z0-9_]{40,}/g, replace: () => REDACTED },
-  { re: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, replace: () => REDACTED },
-  { re: /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{30,}/g, replace: () => REDACTED },
-  { re: /\bxox[abposr]-[A-Za-z0-9-]{10,}/g, replace: () => REDACTED },
-  { re: /\bAIza[0-9A-Za-z_-]{35}/g, replace: () => REDACTED },
-  { re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, replace: () => REDACTED },
-  { re: /\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{12,}/gi, replace: (_m, scheme, space) => `${scheme}${space}${REDACTED}` },
+  { re: /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{30,}/g, replace: whole },
+  { re: /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{40,}/g, replace: whole },
+  { re: /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}/g, replace: whole },
+  { re: /(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{36}/g, replace: whole },
+  { re: /(?<![A-Za-z0-9_])[sr]k_live_[A-Za-z0-9]{16,}/g, replace: whole },
+  { re: /(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])/g, replace: whole },
+  { re: /(?<![A-Za-z0-9_-])sk-(?:ant-|proj-)?[A-Za-z0-9_-]{30,}/g, replace: whole },
+  { re: /(?<![A-Za-z0-9-])xox[abposr]-[A-Za-z0-9-]{10,}/g, replace: whole },
+  { re: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}/g, replace: whole },
+  { re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, replace: whole },
   {
-    re: /\b([A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|private[_-]?key|credential)[A-Za-z0-9_.-]*)(\s*[=:]\s*)(["']?)([^\s"']{6,})\3/gi,
-    replace: (m, name, sep, quote, value) => (value === REDACTED ? m : `${name}${sep}${quote}${REDACTED}${quote}`)
+    re: /(?<![A-Za-z0-9_])(authorization[ \t]{0,8}[:=][ \t]{0,8})([^\r\n]+)/gi,
+    replace: (_m, head, value) => (value.trim() === REDACTED ? `${head}${value}` : `${head}${REDACTED}`)
+  },
+  { re: /(?<![A-Za-z0-9_])(bearer|basic)([ \t]+)[A-Za-z0-9._~+/=-]{12,}/gi, replace: (_m, scheme, space) => `${scheme}${space}${REDACTED}` },
+  {
+    re: /(:\/\/[^\s/:@]{1,128}:)([^\s/@]{1,256})@/g,
+    replace: (m, head, password) => (password === REDACTED ? m : `${head}${REDACTED}@`)
   }
 ]
 
+const SECRET_KEYWORD_RE = /token|secret|passw(?:or)?d|api[_-]?key|private[_-]?key|credential/i
+const NAME_CHAR_RE = /[A-Za-z0-9_.-]/
+// A separator with an optional closing quote before it and an optional opening quote after it,
+// followed by at least three value characters. Spaces are bounded so a run of spaces stays linear.
+const SEPARATOR_RE = /["']?[ \t]{0,8}[=:][ \t]{0,8}["']?(?=[^\s"']{3})/g
+const VALUE_RE = /[^\s"']+/y
+
+/** The name just before `end`: at most MAX_NAME_CHARS characters of [A-Za-z0-9_.-]. */
+function nameBefore(line: string, end: number): string {
+  let start = end
+  while (start > 0 && end - start < MAX_NAME_CHARS && NAME_CHAR_RE.test(line[start - 1])) start--
+  return line.slice(start, end)
+}
+
+/** Redact the value of any `name=value` or `name: value` whose name looks like a secret. */
+function scrubNameValues(line: string, onRedact: () => void): string {
+  if (!/[=:]/.test(line)) return line
+  let out = ''
+  let copied = 0
+  SEPARATOR_RE.lastIndex = 0
+  for (let m = SEPARATOR_RE.exec(line); m; m = SEPARATOR_RE.exec(line)) {
+    const valueStart = m.index + m[0].length
+    if (!SECRET_KEYWORD_RE.test(nameBefore(line, m.index))) continue
+    VALUE_RE.lastIndex = valueStart
+    const value = VALUE_RE.exec(line)?.[0] ?? ''
+    if (value === REDACTED || (value.length < 6 && /^[0-9]+$/.test(value))) continue // already done, or a count such as "tokens: 100"
+    out += line.slice(copied, valueStart) + REDACTED
+    copied = valueStart + value.length
+    SEPARATOR_RE.lastIndex = copied
+    onRedact()
+  }
+  return copied === 0 ? line : out + line.slice(copied)
+}
+
+function scrubLine(line: string, onRedact: () => void): string {
+  let out = line
+  for (const rule of SCRUB_RULES) {
+    out = out.replace(rule.re, (...args: unknown[]) => {
+      const groups = args.slice(0, -2) as string[] // the last two are the offset and the whole input
+      const replaced = rule.replace(groups[0], ...groups.slice(1))
+      if (replaced !== groups[0]) onRedact()
+      return replaced
+    })
+  }
+  return scrubNameValues(out, onRedact)
+}
+
 /**
- * Redact secret-shaped strings from text. `knownSecrets` are exact values to
- * redact too (values shorter than 8 characters are ignored, since they would
- * match ordinary text). Returns the cleaned text and how many redactions were made.
+ * Redact secret-shaped strings from text, and strip colour codes first. `knownSecrets`
+ * are exact values to redact too (values shorter than 8 characters are ignored, since
+ * they would match ordinary text). Returns the cleaned text and how many redactions
+ * were made. Linear in the size of the text.
  */
 export function scrubSecrets(text: string, knownSecrets: readonly string[] = []): { text: string; count: number } {
-  let out = text
   let count = 0
+  const onRedact = (): void => void count++
+  let out = stripAnsi(text)
   const known = [...new Set(knownSecrets.filter((s) => s.length >= MIN_KNOWN_SECRET_LENGTH))].sort((a, b) => b.length - a.length)
   for (const secret of known) {
     const pieces = out.split(secret)
@@ -165,15 +250,28 @@ export function scrubSecrets(text: string, knownSecrets: readonly string[] = [])
       out = pieces.join(REDACTED)
     }
   }
-  for (const rule of SCRUB_RULES) {
-    out = out.replace(rule.re, (...args: unknown[]) => {
-      const groups = args.slice(0, -2) as string[] // the last two are the offset and the whole input
-      const replaced = rule.replace(groups[0], ...groups.slice(1))
-      if (replaced !== groups[0]) count++
-      return replaced
-    })
+
+  const result: string[] = []
+  let inPrivateKey = false
+  for (const line of out.split('\n')) {
+    if (inPrivateKey) {
+      inPrivateKey = !(line.includes('-----END ') && line.includes('PRIVATE KEY-----'))
+      continue // the body of a private key is dropped, not marked line by line
+    }
+    const begin = line.indexOf('-----BEGIN ')
+    const startsKey = begin >= 0 && line.indexOf('PRIVATE KEY-----', begin) >= 0
+    if (startsKey) {
+      inPrivateKey = line.indexOf('-----END ', begin) < 0
+      count++
+      result.push(line.length > MAX_SCRUB_LINE_CHARS ? REDACTED : scrubLine(line.slice(0, begin), onRedact) + REDACTED)
+    } else if (line.length > MAX_SCRUB_LINE_CHARS) {
+      count++
+      result.push(`[REDACTED: ${line.length} character line omitted]`)
+    } else {
+      result.push(scrubLine(line, onRedact))
+    }
   }
-  return { text: out, count }
+  return { text: result.join('\n'), count }
 }
 
 // ---------------------------------------------------------------------------
@@ -404,9 +502,6 @@ function createLogSink(logPath: string, maxBytes: number): LogSink {
 // Coverage
 // ---------------------------------------------------------------------------
 
-// eslint-disable-next-line no-control-regex
-const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g
-
 /** Compile a coverage regex. It must have exactly one capture group. Throws otherwise. */
 export function compileCoverageRegex(source: string): RegExp {
   const re = new RegExp(source)
@@ -418,7 +513,7 @@ export function compileCoverageRegex(source: string): RegExp {
 /** The last match's percentage, or undefined. Lines are matched one at a time, with long lines skipped. */
 function parseCoverage(text: string, re: RegExp): number | undefined {
   let found: number | undefined
-  for (const line of text.replace(ANSI_RE, '').split(/\r?\n/)) {
+  for (const line of stripAnsi(text).split(/\r?\n/)) {
     if (line.length > MAX_COVERAGE_LINE_CHARS) continue
     const match = re.exec(line)
     if (!match) continue
@@ -440,8 +535,8 @@ function tailOf(text: string, bytes: number): string {
 // The runner
 // ---------------------------------------------------------------------------
 
-function argvProblem(full: readonly string[]): string | undefined {
-  if (full.length === 0 || full[0] === '') return 'the command is empty'
+function argvProblem(argv: readonly string[], full: readonly string[]): string | undefined {
+  if (argv.length === 0 || argv[0] === '') return 'the command is empty' // checked before the wrapper is put in front
   if (full.some((a) => typeof a !== 'string' || a.includes('\0'))) return 'an argument is not a string or contains a NUL byte'
   return windowsBatchProblem(full[0])
 }
@@ -478,11 +573,10 @@ export async function runTestCommand(opts: TestRunOptions): Promise<TestRunResul
   })
 
   const full = [...(opts.wrapper ?? []), ...opts.argv]
-  const problem = argvProblem(full)
+  const problem = argvProblem(opts.argv, full)
   if (problem) return failed(problem)
 
-  const env = buildTestEnv(opts.env ?? process.env, opts.envExtraNames ?? [])
-  const knownSecrets = (opts.envExtraNames ?? []).map((n) => env[n]).filter((v): v is string => typeof v === 'string')
+  const { env, extraValues: knownSecrets } = buildTestEnv(opts.env ?? process.env, opts.envExtraNames ?? [])
 
   let sink: LogSink
   try {
@@ -523,16 +617,16 @@ function readBack(
     return { tail: '', redactions: 0, error: `could not read the log back: ${err?.code || err}` }
   }
   const coverage = coverageRe ? parseCoverage(raw, coverageRe) : undefined
-  const scrubbed = scrubSecrets(raw, knownSecrets)
+  const cleaned = scrubSecrets(raw, knownSecrets) // strips colour codes first, so the stored log and the tail agree
   let error: string | undefined
-  if (scrubbed.count > 0) {
+  if (cleaned.text !== raw) {
     try {
-      fs.writeFileSync(logPath, scrubbed.text, { mode: 0o600 })
+      fs.writeFileSync(logPath, cleaned.text, { mode: 0o600 })
     } catch (err: any) {
       error = `could not rewrite the scrubbed log: ${err?.code || err}`
     }
   }
-  return { tail: tailOf(scrubbed.text.replace(ANSI_RE, ''), tailBytes), coverage, redactions: scrubbed.count, error }
+  return { tail: tailOf(cleaned.text, tailBytes), coverage, redactions: cleaned.count, error }
 }
 
 /** Spawn the command, stream its output to the sink, enforce the timeout and kill the tree. */
