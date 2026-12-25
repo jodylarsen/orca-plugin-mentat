@@ -195,13 +195,27 @@ function writeRecord(paths: PromptPaths, fileName: string, bytes: Buffer | null,
 }
 
 /**
- * Record a prompt as approved by the owner: `fileName` is a file in the prompt directory, or
- * `BUILTIN_PROMPT_NAME`. Keeps a copy of the approved text so it survives an edit of the file.
+ * Record a prompt as approved by the owner. `bytes` are the exact bytes the owner was shown and
+ * approved (null for the built-in default): the caller verified them in memory, and they are
+ * never read from the file again here. A copy is kept so the approved text survives an edit of the file.
  */
-export function recordApprovedPrompt(paths: PromptPaths, fileName: string, source: ApprovalSource): ApprovedPromptRecord {
+export function recordApprovedBytes(
+  paths: PromptPaths,
+  fileName: string,
+  bytes: Buffer | null,
+  source: ApprovalSource
+): ApprovedPromptRecord {
   if (fileName === BUILTIN_PROMPT_NAME) return writeRecord(paths, fileName, null, source)
-  if (path.basename(fileName) !== fileName) throw new Error(`Invalid prompt file name: ${fileName}`)
-  return writeRecord(paths, fileName, fs.readFileSync(path.join(paths.promptDir, fileName)), source)
+  if (!bytes || path.basename(fileName) !== fileName) throw new Error(`Invalid approved prompt: ${fileName}`)
+  return writeRecord(paths, fileName, bytes, source)
+}
+
+/** The approved text when it differs from what `fileName` holds now (`bytes`): only for the approved file itself. */
+export function approvedTextIfChanged(paths: PromptPaths, fileName: string, bytes: Buffer): string | null {
+  const { record } = readApprovedRecord(paths)
+  if (!record || record.fileName !== fileName || record.sha256 === sha256Hex(bytes)) return null
+  const copy = readIfHash(copyPath(paths), record.sha256)
+  return copy ? copy.toString('utf8').trim() : null
 }
 
 interface CurrentPrompt {

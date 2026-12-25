@@ -70,7 +70,7 @@ import {
   type SupervisorPaths,
   type SupervisorTickResult
 } from './supervisor-state'
-import { approveCurrentPrompt, approvePromptProposal, createCustomPromptVersion, customPromptWarnings, readPromptVersionText, switchPromptVersion } from './prompt-versions'
+import { approveCurrentPrompt, approvePromptProposal, createCustomPromptVersion, customPromptWarnings, readPromptVersion, switchPromptVersion } from './prompt-versions'
 
 const DEFAULT_SETTINGS: PluginSettings = {
   supervisorTerminal: '',
@@ -1314,8 +1314,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       const snap = await buildSnapshot(true)
       return (promptWarnings.length > 0 ? { ...snap, promptWarnings } : snap) as any
     }
-    switchPromptVersion(version, paths)
-    return (await buildSnapshot(true)) as any
+    // `sha256` is what supervisor.promptText returned with the text the owner was shown.
+    const switched = switchPromptVersion(version, String(input?.sha256 || ''), paths)
+    const snap = await buildSnapshot(true)
+    return (switched.note ? { ...snap, promptWarnings: [switched.note] } : snap) as any
   })
 
   // A proposal from the supervisor's self-review: its text, lint problems and a line diff against the active prompt.
@@ -1363,7 +1365,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (typeof version !== 'string' || !version.trim()) {
       throw new Error('supervisor.promptText needs a prompt version name')
     }
-    return { text: readPromptVersionText(version, paths) }
+    // The file as it is now, with its hash: Apply sends the hash back, binding the approval to this text.
+    return readPromptVersion(version, paths) as any
   })
 
   orca.panels.handle('supervisor.briefingAction', async (input: any) => {

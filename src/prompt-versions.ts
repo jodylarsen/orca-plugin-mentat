@@ -10,14 +10,18 @@ import {
   approveCurrentPromptFile,
   BUILTIN_PROMPT_LABEL,
   BUILTIN_PROMPT_NAME,
+  approvedTextIfChanged,
+  diffLines,
   lintPromptText,
   promptMaxChars,
   readPromptProposal,
-  recordApprovedPrompt,
+  recordApprovedBytes,
+  sha256Hex,
   removePromptProposal,
   resolveActivePrompt,
   type ApprovalSource
 } from './prompt-approval'
+import type { PromptDiffLine } from './protocol'
 import type { SupervisorPaths } from './supervisor-state'
 
 const MAX_PROMPT_VERSION_ATTEMPTS = 1000
@@ -57,41 +61,43 @@ function promptVersionPath(fileName: string, paths: SupervisorPaths): string {
   return targetPath
 }
 
-/** Full text of a stored prompt version (or the built-in default). */
-export function readPromptVersionText(versionName: string, paths: SupervisorPaths): string {
-  const raw = String(versionName || '').trim()
-  if (isBuiltinPromptName(raw)) return DEFAULT_SUPERVISOR_PROMPT.trim()
-  const fileName = promptVersionFileName(raw)
-  return fs.readFileSync(promptVersionPath(fileName, paths), 'utf8').trim()
+/** A stored version as shown to the owner, with the hash that binds an approval to exactly this text. */
+export interface PromptVersionView {
+  text: string
+  /** sha256 of the file's bytes as read for `text`; `switchPromptVersion` needs it back. */
+  sha256: string
+  /** Only when this is the approved file and it was changed since: the changes from the approved text. */
+  approvedDiff?: PromptDiffLine[]
 }
 
-/**
- * Make a stored version (or the built-in default) the active prompt. Only the owner's actions in
- * Mentat call this, so it also records the version as approved; the record is written first, so
- * the owner's choice holds even if repointing current.txt then fails.
- */
-export function switchPromptVersion(
-  versionName: string,
-  paths: SupervisorPaths,
-  source: ApprovalSource = 'switch'
-): string {
+export interface PromptSwitchResult {
+  version: string
+  /** Something the owner should know that is not an error, e.g. a file that was moved aside. */
+  note?: string
+}
+
+/** A stored prompt version (or the built-in default) as it is on disk now, never the kept approved copy. */
+export function readPromptVersion(versionName: string, paths: SupervisorPaths): PromptVersionView {
   const raw = String(versionName || '').trim()
   if (isBuiltinPromptName(raw)) {
-    recordApprovedPrompt(paths, BUILTIN_PROMPT_NAME, source)
-    try {
-      const stat = fs.lstatSync(paths.promptFile)
-      if (stat.isSymbolicLink()) {
-        fs.unlinkSync(paths.promptFile)
-      }
-    } catch (err: any) {
-      if (err?.code !== 'ENOENT') throw err
-    }
-    return BUILTIN_PROMPT_LABEL
+    const text = DEFAULT_SUPERVISOR_PROMPT.trim()
+    return { text, sha256: sha256Hex(text) }
   }
   const fileName = promptVersionFileName(raw)
-  promptVersionPath(fileName, paths)
+  const bytes = fs.readFileSync(promptVersionPath(fileName, paths))
+  const text = bytes.toString('utf8').trim()
+  const approved = approvedTextIfChanged(paths, fileName, bytes)
+  return { text, sha256: sha256Hex(bytes), ...(approved === null ? {} : { approvedDiff: diffLines(approved, text) }) }
+}
+
+/** Full text of a stored prompt version (or the built-in default). */
+export function readPromptVersionText(versionName: string, paths: SupervisorPaths): string {
+  return readPromptVersion(versionName, paths).text
+}
+
+/** Point current.txt at a file in the prompt directory, atomically (temp link, then rename). */
+function repointCurrent(fileName: string, paths: SupervisorPaths): void {
   fs.mkdirSync(paths.promptDir, { recursive: true })
-  recordApprovedPrompt(paths, fileName, source)
   tmpCounter += 1
   const tmpLink = path.join(paths.promptDir, `.current.txt.tmp.${process.pid}.${tmpCounter}`)
   try {
@@ -101,7 +107,57 @@ export function switchPromptVersion(
     fs.rmSync(tmpLink, { force: true })
     throw err
   }
+}
+
+/**
+ * Make `fileName` the active prompt with `bytes` as the approved text. The record is written
+ * first, from the bytes in memory, so the owner's choice holds even if repointing current.txt
+ * then fails, and a file swapped in between is caught by the hash.
+ */
+function activateVersion(fileName: string, bytes: Buffer, paths: SupervisorPaths, source: ApprovalSource): string {
+  recordApprovedBytes(paths, fileName, bytes, source)
+  repointCurrent(fileName, paths)
   return fileName.replace(/\.txt$/i, '')
+}
+
+/**
+ * The owner makes a stored version (or the built-in default) the active prompt. `viewedSha256`
+ * is the hash `readPromptVersion` gave with the text the owner was shown: a file that has changed
+ * since is refused, and the approved record is built from the bytes verified here.
+ */
+export function switchPromptVersion(
+  versionName: string,
+  viewedSha256: string,
+  paths: SupervisorPaths,
+  source: ApprovalSource = 'switch'
+): PromptSwitchResult {
+  const raw = String(versionName || '').trim()
+  if (isBuiltinPromptName(raw)) {
+    recordApprovedBytes(paths, BUILTIN_PROMPT_NAME, null, source)
+    try {
+      const stat = fs.lstatSync(paths.promptFile)
+      if (stat.isSymbolicLink()) {
+        fs.unlinkSync(paths.promptFile)
+      }
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT') throw err
+    }
+    return { version: BUILTIN_PROMPT_LABEL }
+  }
+  const fileName = promptVersionFileName(raw)
+  const bytes = fs.readFileSync(promptVersionPath(fileName, paths))
+  requireViewed(fileName, viewedSha256, bytes)
+  return { version: activateVersion(fileName, bytes, paths, source) }
+}
+
+/** Refuse an approval that does not carry the hash of what the file holds now. */
+function requireViewed(what: string, viewedSha256: unknown, bytes: Buffer): void {
+  if (typeof viewedSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(viewedSha256)) {
+    throw new Error(`${what} has not been viewed: view it before approving it`)
+  }
+  if (sha256Hex(bytes) !== viewedSha256) {
+    throw new Error(`${what} changed since you viewed it; view it again before approving it`)
+  }
 }
 
 function highestPromptVersion(promptDir: string): number {
@@ -115,15 +171,16 @@ function highestPromptVersion(promptDir: string): number {
 }
 
 /**
- * Store text as the next supervisor-prompt-v<N>.txt and return the file name. The file is written
+ * Store text as the next supervisor-prompt-v<N>.txt and return the file name and the bytes written. The file is written
  * to a temp name and hard-linked into place, which fails if another creator took N first; then
  * N+1 is tried.
  */
-function storePromptVersion(text: string, paths: SupervisorPaths): string {
+function storePromptVersion(text: string, paths: SupervisorPaths): { fileName: string; bytes: Buffer } {
   fs.mkdirSync(paths.promptDir, { recursive: true })
   tmpCounter += 1
   const tmpFile = path.join(paths.promptDir, `.custom-prompt.tmp.${process.pid}.${tmpCounter}`)
-  fs.writeFileSync(tmpFile, `${text.trimEnd()}\n`, 'utf8')
+  const bytes = Buffer.from(`${text.trimEnd()}\n`, 'utf8')
+  fs.writeFileSync(tmpFile, bytes)
   try {
     let n = highestPromptVersion(paths.promptDir) + 1
     for (let attempt = 0; attempt < MAX_PROMPT_VERSION_ATTEMPTS; attempt++, n++) {
@@ -134,7 +191,7 @@ function storePromptVersion(text: string, paths: SupervisorPaths): string {
         if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') continue
         throw err
       }
-      return fileName
+      return { fileName, bytes }
     }
     throw new Error('Could not allocate a new prompt version number')
   } finally {
@@ -151,7 +208,8 @@ export function createCustomPromptVersion(text: string, paths: SupervisorPaths):
   const raw = String(text || '')
   const blocking = lintPromptText(raw, { maxChars: Number.MAX_SAFE_INTEGER, activeChars: 0 })
   if (blocking.length > 0) throw new Error(blocking[0].message)
-  return switchPromptVersion(storePromptVersion(raw, paths), paths, 'custom')
+  const stored = storePromptVersion(raw, paths)
+  return activateVersion(stored.fileName, stored.bytes, paths, 'custom')
 }
 
 /** Size problems of an owner-pasted prompt, measured against the active prompt as it is now. */
@@ -175,7 +233,8 @@ export function approvePromptProposal(
   if (problems.length > 0) {
     throw new Error(`Proposal ${fileName} cannot be approved: ${problems.map((p) => p.message).join('; ')}`)
   }
-  const version = switchPromptVersion(storePromptVersion(text, paths), paths, 'proposal')
+  const stored = storePromptVersion(text, paths)
+  const version = activateVersion(stored.fileName, stored.bytes, paths, 'proposal')
   try {
     removePromptProposal(paths, fileName)
   } catch (err: unknown) {

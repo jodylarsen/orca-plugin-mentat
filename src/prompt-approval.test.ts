@@ -27,7 +27,13 @@ import {
   readClockState,
   type SupervisorPaths
 } from './supervisor-state'
-import { approveCurrentPrompt, approvePromptProposal, createCustomPromptVersion, switchPromptVersion } from './prompt-versions'
+import {
+  approveCurrentPrompt,
+  approvePromptProposal,
+  createCustomPromptVersion,
+  readPromptVersion,
+  switchPromptVersion
+} from './prompt-versions'
 import activate, { deactivate } from './worker'
 
 const tempDirs: string[] = []
@@ -289,7 +295,7 @@ describe('approved prompt record', () => {
     const paths = approvedV1()
     writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
 
-    switchPromptVersion('supervisor-prompt-v2', paths)
+    switchPromptVersion('supervisor-prompt-v2', sha(V2), paths)
     assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v2.txt')
     assert.equal(readApprovedRecord(paths).record?.source, 'switch')
     assert.equal(resolveActivePrompt(paths).warning, undefined)
@@ -301,14 +307,64 @@ describe('approved prompt record', () => {
     assert.equal(pasted?.source, 'custom')
     assert.equal(resolveActivePrompt(paths).text, 'Pasted {cycle} {completed_path}')
 
-    switchPromptVersion(BUILTIN_PROMPT_NAME, paths)
+    switchPromptVersion(BUILTIN_PROMPT_NAME, '', paths)
     assert.equal(readApprovedRecord(paths).record?.fileName, BUILTIN_PROMPT_NAME)
+    assert.equal(resolveActivePrompt(paths).warning, undefined)
+  })
+
+  it('shows a stored version with the sha256 of exactly what it read', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', `${V2}\n`)
+    const view = readPromptVersion('supervisor-prompt-v2', paths)
+    assert.equal(view.text, V2)
+    assert.equal(view.sha256, sha(`${V2}\n`))
+    assert.equal(view.approvedDiff, undefined)
+  })
+
+  it('refuses to switch without the hash of the text the owner viewed', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    assert.throws(() => switchPromptVersion('supervisor-prompt-v2', '', paths), /view it/i)
+    assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v1.txt')
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
+  })
+
+  it('refuses to switch to a version that changed after the owner viewed it', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    const viewed = readPromptVersion('supervisor-prompt-v2', paths).sha256
+    writeVersion(paths, 'supervisor-prompt-v2.txt', `${V2}\nSlipped in afterwards.`)
+
+    assert.throws(() => switchPromptVersion('supervisor-prompt-v2', viewed, paths), /changed since you viewed it/)
+
+    assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v1.txt')
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
+    assert.equal(resolveActivePrompt(paths).text, V1)
+  })
+
+  it('does not re-approve an edited approved file from the hash of the approved text', () => {
+    const paths = approvedV1()
+    const edited = `${V1}\nAppended by someone else.`
+    writeVersion(paths, 'supervisor-prompt-v1.txt', edited)
+
+    // The panel showed the kept approved text; its hash must not approve what the file has now.
+    assert.throws(() => switchPromptVersion('supervisor-prompt-v1', sha(V1), paths), /changed since you viewed it/)
+    assert.equal(resolveActivePrompt(paths).text, V1)
+
+    const view = readPromptVersion('supervisor-prompt-v1', paths)
+    assert.equal(view.text, edited)
+    assert.deepEqual(view.approvedDiff, [
+      { op: ' ', text: V1 },
+      { op: '+', text: 'Appended by someone else.' }
+    ])
+    switchPromptVersion('supervisor-prompt-v1', view.sha256, paths)
+    assert.equal(resolveActivePrompt(paths).text, edited)
     assert.equal(resolveActivePrompt(paths).warning, undefined)
   })
 
   it('keeps the built-in default when current.txt appears after the owner chose it', () => {
     const paths = approvedV1()
-    switchPromptVersion(BUILTIN_PROMPT_NAME, paths)
+    switchPromptVersion(BUILTIN_PROMPT_NAME, '', paths)
     writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
     repoint(paths, 'supervisor-prompt-v2.txt')
 
