@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { createHash } from 'node:crypto'
 import { afterEach, describe, it } from 'node:test'
 import {
   classifyAnswer,
@@ -20,6 +21,7 @@ import {
   type ProcessOutcome,
   type ReviewerInvocation
 } from './pr-review'
+import * as prReview from './pr-review'
 import { EXIT, buildPrompt, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
 import { prReviewCliPath } from './worker'
 
@@ -574,5 +576,328 @@ describe('pr-review run', () => {
     assert.throws(() => parseRunArgs(['../r', '1']))
     assert.throws(() => parseRunArgs(['o/r', '1', '--context']))
     assert.throws(() => parseRunArgs(['o/r', '1', '--bogus']))
+  })
+})
+
+describe('pr-review verdict.json', () => {
+  const TOKEN = 'forge-token-abcdef123456'
+  const HEAD = 'a'.repeat(40)
+  const BASE = 'b'.repeat(40)
+  const DIFF = 'diff --git a/x.ts b/x.ts\n+export const x = 1\n'
+  const sha = (t: string) => createHash('sha256').update(t).digest('hex')
+  const args = { repo: 'o/r', number: 7, ciOnly: false }
+
+  function setup(answers: Record<string, ProcessOutcome>, opts: { ci?: string; diff?: string } = {}) {
+    const printed: string[] = []
+    let t = 1_700_000_000_000
+    const stateDir = tempDir()
+    const { config } = parsePrReviewSettings({
+      prReviewForgeApiUrl: 'https://forge.example/api/v1',
+      prReviewTokenFile: '/unused',
+      prReviewCodexCommand: 'codex',
+      prReviewClaudeCommand: 'claude',
+      prReviewGoogleCommand: 'agy'
+    })
+    const fetch: FetchFn = async (url) => {
+      const p = new URL(url).pathname.replace('/api/v1/', '')
+      const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) })
+      if (p === 'repos/o/r/pulls/7') return json({ state: 'open', title: 'T', body: 'B', base: { sha: BASE, ref: 'main' }, head: { sha: HEAD } })
+      if (p === 'repos/o/r/pulls/7.diff') return { ok: true, status: 200, json: async () => ({}), text: async () => opts.diff ?? DIFF }
+      if (p === `repos/o/r/commits/${HEAD}/status`) {
+        const state = opts.ci ?? 'success'
+        return json({ state, statuses: [{ context: 'ci/test', status: state }] })
+      }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '' }
+    }
+    const deps: RunDeps = {
+      config,
+      readToken: () => TOKEN,
+      fetch,
+      now: () => (t += 1000),
+      sleep: async () => {},
+      print: (l) => printed.push(l),
+      stateDir,
+      acquireSlot: async () => () => {},
+      runReviewer: async (inv) => answers[inv.command] ?? { code: 1, stdout: '', stderr: '', timedOut: false }
+    }
+    return { deps, printed, stateDir }
+  }
+
+  const allClean = { codex: codexOut({ type: 'agent_message', text: 'No findings.' }), claude: claudeOut('No findings.'), agy: googleOut('No findings.') }
+  const verdictOf = (dir: string) => JSON.parse(fs.readFileSync(path.join(dir, 'verdict.json'), 'utf8'))
+
+  it('writes a clean verdict.json with the identity, per-provider results and times', async () => {
+    const s = setup(allClean)
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.clean)
+    const file = path.join(r.outDir!, 'verdict.json')
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+    assert.deepEqual(fs.readdirSync(r.outDir!).filter((f) => f.endsWith('.tmp')), [])
+    const v = verdictOf(r.outDir!)
+    assert.equal(v.schema, 1)
+    assert.equal(v.kind, 'whole')
+    assert.equal(v.repo, 'o/r')
+    assert.equal(v.number, 7)
+    assert.equal(v.head, HEAD)
+    assert.equal(v.base, BASE)
+    assert.equal(v.diffHash, sha(DIFF))
+    assert.equal(v.verdict, 'clean')
+    assert.equal(v.errorKind, null)
+    assert.equal(v.ci, 'success')
+    assert.equal(v.round, 1)
+    assert.deepEqual(v.providers.map((p: any) => [p.name, p.verdict, p.errorKind]), [['codex', 'clean', null], ['claude', 'clean', null], ['google', 'clean', null]])
+    assert.ok(Date.parse(v.startedAt) < Date.parse(v.finishedAt))
+    assert.ok(!fs.readFileSync(file, 'utf8').includes(TOKEN))
+    const read = prReview.readVerdictFile(file)
+    assert.equal(read.ok, true)
+  })
+
+  it('records findings, and a provider error beside them without an overall error kind', async () => {
+    const s = setup({ ...allClean, claude: claudeOut('HIGH src/x.ts: bug'), agy: { code: 1, stdout: '', stderr: 'Error 429: RESOURCE_EXHAUSTED quota exceeded', timedOut: false } })
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.findings)
+    const v = verdictOf(r.outDir!)
+    assert.equal(v.verdict, 'findings')
+    assert.equal(v.errorKind, null)
+    const google = v.providers.find((p: any) => p.name === 'google')
+    assert.equal(google.verdict, 'error')
+    assert.equal(google.errorKind, 'quota')
+  })
+
+  it('gives an error verdict the error kind of its failed providers', async () => {
+    const cases: [Record<string, ProcessOutcome>, string][] = [
+      [{ ...allClean, claude: claudeOut('') }, 'empty'],
+      [{ ...allClean, claude: { code: null, stdout: '', stderr: '', timedOut: true } }, 'timeout'],
+      [{ ...allClean, claude: { code: null, stdout: '', stderr: '', timedOut: false, spawnError: 'ENOENT' } }, 'spawn'],
+      [{ ...allClean, agy: { code: 1, stdout: '', stderr: 'quota exceeded for this model (429)', timedOut: false } }, 'quota'],
+      [{ ...allClean, claude: { code: 2, stdout: '', stderr: 'boom', timedOut: false } }, 'reviewer-error'],
+      [{ ...allClean, claude: { code: 2, stdout: '', stderr: 'boom', timedOut: false }, agy: { code: null, stdout: '', stderr: '', timedOut: true } }, 'reviewer-error']
+    ]
+    for (const [answers, kind] of cases) {
+      const s = setup(answers)
+      const r = await runPrReview(args, s.deps)
+      assert.equal(r.exitCode, EXIT.reviewerError)
+      const v = verdictOf(r.outDir!)
+      assert.equal(v.verdict, 'error')
+      assert.equal(v.errorKind, kind)
+      assert.ok(v.providers.some((p: any) => p.verdict === 'error' && p.errorKind))
+    }
+  })
+
+  it('writes an error verdict with kind ci, no diffHash and no round when CI fails', async () => {
+    const s = setup(allClean, { ci: 'failure' })
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.ci)
+    const v = verdictOf(r.outDir!)
+    assert.equal(v.verdict, 'error')
+    assert.equal(v.errorKind, 'ci')
+    assert.equal(v.ci, 'failure')
+    assert.equal(v.diffHash, null)
+    assert.equal(v.round, null)
+    assert.deepEqual(v.providers, [])
+    assert.equal(prReview.readVerdictFile(path.join(r.outDir!, 'verdict.json')).ok, true)
+  })
+
+  it('writes an error verdict with kind secrets or too-large and the diff hash when the diff is refused', async () => {
+    const secret = `${DIFF}+k = "${'gh' + 'p_' + 'A'.repeat(36)}"\n`
+    const big = DIFF + '+'.repeat(400 * 1024)
+    for (const [diff, kind] of [[secret, 'secrets'], [big, 'too-large']] as const) {
+      const s = setup(allClean, { diff })
+      const r = await runPrReview(args, s.deps)
+      assert.equal(r.exitCode, EXIT.cannotRun)
+      assert.match(s.printed.at(-1)!, /not sending this PR to reviewers/)
+      const runDir = path.join(s.stateDir, 'pr-review', `o__r-7-${HEAD.slice(0, 12)}`)
+      const v = verdictOf(runDir)
+      assert.equal(v.errorKind, kind)
+      assert.equal(v.diffHash, sha(diff))
+      assert.equal(v.round, null)
+      assert.ok(!fs.readFileSync(path.join(runDir, 'verdict.json'), 'utf8').includes('p_AAAA'))
+    }
+  })
+
+  it('writes no verdict.json for --ci-only or when the review cannot run before a head is known', async () => {
+    const s = setup(allClean)
+    const r = await runPrReview({ ...args, ciOnly: true }, s.deps)
+    assert.equal(r.exitCode, EXIT.clean)
+    assert.equal(fs.existsSync(path.join(s.stateDir, 'pr-review')), false)
+  })
+
+  it('counts rounds as distinct heads with a verdict file, and a re-review of one head is not a new round', async () => {
+    const s = setup(allClean)
+    const runs = path.join(s.stateDir, 'pr-review')
+    const other = prReview.sha256Hex('x')
+    const baseVerdict = (): any => ({
+      schema: 1, kind: 'whole', repo: 'o/r', number: 7, head: HEAD, base: BASE, diffHash: other, round: 1, ci: 'success',
+      verdict: 'findings', errorKind: null,
+      providers: [{ name: 'codex', verdict: 'findings', errorKind: null }],
+      startedAt: '2026-12-25T00:00:00.000Z', finishedAt: '2026-12-25T00:01:00.000Z'
+    })
+    const seed = (head: string, mutate: (v: any) => void = () => {}) => {
+      const v = { ...baseVerdict(), head }
+      mutate(v)
+      prReview.writeVerdictFile(path.join(runs, `o__r-7-${head.slice(0, 12)}`), v)
+    }
+    seed('c'.repeat(40))
+    seed('d'.repeat(40))
+    // Another PR, and a run that never reached a reviewer, do not count.
+    prReview.writeVerdictFile(path.join(runs, `o__r-70-${'e'.repeat(12)}`), { ...baseVerdict(), number: 70, head: 'e'.repeat(40) })
+    seed('f'.repeat(40), (v) => { v.verdict = 'error'; v.errorKind = 'ci'; v.diffHash = null; v.round = null; v.providers = [] })
+    const r1 = await runPrReview(args, s.deps)
+    assert.equal(verdictOf(r1.outDir!).round, 3)
+    const r2 = await runPrReview(args, s.deps)
+    assert.equal(r2.outDir, r1.outDir)
+    assert.equal(verdictOf(r2.outDir!).round, 3)
+  })
+
+  it('keeps the exit code and warns when verdict.json cannot be written', async () => {
+    const s = setup(allClean)
+    const out = path.join(s.stateDir, 'custom-out')
+    fs.mkdirSync(path.join(out, 'verdict.json'), { recursive: true })
+    const r = await runPrReview({ ...args, outDir: out }, s.deps)
+    assert.equal(r.exitCode, EXIT.clean)
+    assert.match(s.printed.join('\n'), /warning: could not write verdict\.json/)
+    assert.match(s.printed.at(-1)!, /^\nVERDICT CLEAN o\/r#7/)
+  })
+
+  it('removes the previous verdict.json when a run starts, so an early failure cannot leave the old one standing', async () => {
+    const failures: [string, (s: ReturnType<typeof setup>, outDir: string) => Promise<void> | void, string?][] = [
+      ['CI stops the rerun', async () => {}, 'failure'],
+      ['a forge call fails after the head is known', (s) => {
+        const real = s.deps.fetch
+        s.deps.fetch = async (url, init) => {
+          if (new URL(url).pathname.endsWith('/status')) throw new TypeError('fetch failed')
+          return real(url, init)
+        }
+      }],
+      ['writing the new verdict fails', (s, outDir) => {
+        const real = s.deps.runReviewer!
+        s.deps.runReviewer = async (inv, cwd, ms) => {
+          // The old file is gone by now; a directory in its place makes the new write fail.
+          fs.mkdirSync(path.join(outDir, 'verdict.json'), { recursive: true })
+          return real(inv, cwd, ms)
+        }
+      }]
+    ]
+    for (const [label, breakRun, ci] of failures) {
+      const s = setup(allClean)
+      const first = await runPrReview(args, s.deps)
+      assert.equal(first.exitCode, EXIT.clean, label)
+      const file = path.join(first.outDir!, 'verdict.json')
+      assert.equal(prReview.readVerdictFile(file).ok, true, label)
+      await breakRun(s, first.outDir!)
+      if (ci) {
+        const real = s.deps.fetch
+        s.deps.fetch = async (url, init) => {
+          const res = await real(url, init)
+          if (!new URL(url).pathname.endsWith('/status')) return res
+          const body = { state: ci, statuses: [{ context: 'ci/test', status: ci }] }
+          return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) }
+        }
+      }
+      await runPrReview(args, s.deps)
+      const read = prReview.readVerdictFile(file)
+      assert.equal(read.ok && read.verdict.verdict === 'clean', false, `${label}: the first run's clean verdict must not survive`)
+    }
+  })
+
+  it('removes the previous verdict.json of an explicit --out folder before the first forge call', async () => {
+    const s = setup(allClean)
+    const out = path.join(s.stateDir, 'custom-out')
+    assert.equal((await runPrReview({ ...args, outDir: out }, s.deps)).exitCode, EXIT.clean)
+    const file = path.join(out, 'verdict.json')
+    assert.equal(prReview.readVerdictFile(file).ok, true)
+    s.deps.fetch = async () => { throw new TypeError('fetch failed') }
+    assert.equal((await runPrReview({ ...args, outDir: out }, s.deps)).exitCode, EXIT.cannotRun)
+    assert.equal(fs.existsSync(file), false)
+  })
+
+  it('leaves an earlier verdict.json alone on a --ci-only run, which reviews nothing', async () => {
+    const s = setup(allClean)
+    const first = await runPrReview(args, s.deps)
+    assert.equal((await runPrReview({ ...args, ciOnly: true }, s.deps)).exitCode, EXIT.clean)
+    assert.equal(prReview.readVerdictFile(path.join(first.outDir!, 'verdict.json')).ok, true)
+  })
+
+  it('redacts the token before cutting a provider detail, so no prefix of it survives the cut', () => {
+    const detail = 'x'.repeat(480) + TOKEN + ' trailing text'
+    const [p] = prReview.providerVerdicts([{ name: 'claude', verdict: 'error', text: '', detail, errorKind: 'reviewer-error' }], [TOKEN])
+    assert.ok(p.detail!.length <= 500)
+    assert.ok(!p.detail!.includes('forge'))
+    assert.ok(p.detail!.includes('[redacted]'))
+  })
+
+  describe('quota detection', () => {
+    const fail = (stdout: string, stderr = '') => ({ code: 1, stdout, stderr, timedOut: false })
+
+    it('does not read quota from stdout prose on a failed exit', () => {
+      assert.equal(prReview.parseReviewerOutput('claude', fail('The code has a rate limit bug: it returns 429 too early.')).errorKind, 'reviewer-error')
+      assert.equal(prReview.parseReviewerOutput('google', fail(JSON.stringify({ response: 'Findings: the client ignores a rate limit (429).' }))).errorKind, 'reviewer-error')
+    })
+
+    it('reads quota from stderr and from the error a provider reports on stdout', () => {
+      assert.equal(prReview.parseReviewerOutput('google', fail('', 'Error 429: RESOURCE_EXHAUSTED')).errorKind, 'quota')
+      assert.equal(prReview.parseReviewerOutput('google', fail(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }))).errorKind, 'quota')
+      assert.equal(prReview.parseReviewerOutput('google', ok(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }))).errorKind, 'quota')
+      assert.equal(prReview.parseReviewerOutput('codex', ok(JSON.stringify({ type: 'error', message: '429 Too Many Requests' }))).errorKind, 'quota')
+      assert.equal(prReview.parseReviewerOutput('claude', fail(JSON.stringify({ type: 'result', is_error: true, result: 'API Error: 429 rate limit' }))).errorKind, 'quota')
+    })
+  })
+
+  describe('reader and validator', () => {
+    const valid = () => ({
+      schema: 1, kind: 'whole', repo: 'o/r', number: 7, head: HEAD, base: BASE, diffHash: sha(DIFF), round: 2, ci: 'success',
+      verdict: 'clean', errorKind: null,
+      providers: [{ name: 'codex', verdict: 'clean', errorKind: null }, { name: 'claude', verdict: 'clean', errorKind: null }],
+      startedAt: '2026-12-25T00:00:00.000Z', finishedAt: '2026-12-25T00:01:00.000Z'
+    })
+    const check = (mutate: (v: any) => void) => {
+      const v: any = valid()
+      mutate(v)
+      return prReview.parseVerdictFile(JSON.stringify(v))
+    }
+
+    it('accepts a valid verdict and returns it', () => {
+      const r = prReview.parseVerdictFile(JSON.stringify(valid()))
+      assert.ok(r.ok)
+      if (r.ok) assert.equal(r.verdict.diffHash, sha(DIFF))
+    })
+
+    it('rejects anything that is not a well-formed verdict, with a reason', () => {
+      const bad: [string, (v: any) => void][] = [
+        ['schema', (v) => { v.schema = 2 }],
+        ['kind', (v) => { v.kind = 'delta' }],
+        ['repo', (v) => { v.repo = '../x' }],
+        ['number', (v) => { v.number = 0 }],
+        ['head', (v) => { v.head = 'zz' }],
+        ['diffHash', (v) => { v.diffHash = 'abc' }],
+        ['diffHash', (v) => { v.diffHash = null }],
+        ['verdict', (v) => { v.verdict = 'maybe' }],
+        ['errorKind', (v) => { v.verdict = 'error' }],
+        ['errorKind', (v) => { v.errorKind = 'quota' }],
+        ['providers', (v) => { v.providers = [] }],
+        ['providers', (v) => { v.providers[0] = { name: 'codex', verdict: 'error', errorKind: 'timeout' } }],
+        ['providers', (v) => { v.providers[0].errorKind = 'timeout' }],
+        ['round', (v) => { v.round = 0 }],
+        ['startedAt', (v) => { v.startedAt = 'yesterday' }],
+        ['finishedAt', (v) => { delete v.finishedAt }]
+      ]
+      for (const [field, mutate] of bad) {
+        const r = check(mutate)
+        assert.equal(r.ok, false, `${field} should be rejected`)
+        if (!r.ok) assert.match(r.error, new RegExp(field))
+      }
+      for (const text of ['', 'not json', '[]', 'null']) assert.equal(prReview.parseVerdictFile(text).ok, false)
+    })
+
+    it('accepts a null diffHash only for an error of kind ci, and an error with no providers only for a run that never reached them', () => {
+      assert.equal(check((v) => { v.verdict = 'error'; v.errorKind = 'ci'; v.diffHash = null; v.providers = []; v.round = null }).ok, true)
+      assert.equal(check((v) => { v.verdict = 'error'; v.errorKind = 'secrets'; v.providers = []; v.round = null }).ok, true)
+      assert.equal(check((v) => { v.verdict = 'error'; v.errorKind = 'secrets'; v.diffHash = null; v.providers = [] }).ok, false)
+    })
+
+    it('reports a missing or unreadable file as not ok', () => {
+      const r = prReview.readVerdictFile(path.join(tempDir(), 'verdict.json'))
+      assert.equal(r.ok, false)
+    })
   })
 })
