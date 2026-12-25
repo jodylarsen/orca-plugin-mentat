@@ -731,7 +731,7 @@ The `fix` track has no design phases, so neither gate applies to it.
 
 #### 3.2.8 Who runs the tests: the engine, for the full receipt
 
-**Decision (proposed 2026-12-24, needs grant G14, §15):** the engine runs the repository's
+**Decision (owner granted G14 for mode `full`, 2026-12-25, §15):** the engine runs the repository's
 full test suite itself and writes the `testing` phase's full receipt. An agent no longer
 vouches for its own tests at the one step that gates "tests pass → draft PR".
 
@@ -782,9 +782,9 @@ How a run goes:
 
 | Value | Meaning |
 |---|---|
-| `off` | Agent-reported receipts, as in §3.2.1. The default until G14 is granted |
-| `full` | The engine runs the full receipt. Red and green receipts stay agent-reported. **Recommended first step** |
-| `all` | As `full`, and the engine also checks the red and green steps. For red it runs the configured command in a throwaway detached worktree at R (`git worktree add --detach`), after `prLifecycleTestSetupCommands` has installed dependencies, and requires a non-zero exit. For green it does the same at T and requires exit 0. This proves the red run failed, which §3.2.6 lists as unprovable today. It still cannot prove the failure was caused by the new test, so the review keeps that judgment |
+| `off` | Agent-reported receipts, as in §3.2.1. The default until the owner turns the **A** setting on |
+| `full` | The engine runs the full receipt. Red and green receipts stay agent-reported. **Granted by G14** |
+| `all` | **Not granted.** As `full`, and the engine also checks the red and green steps. For red it runs the configured command in a throwaway detached worktree at R (`git worktree add --detach`), after `prLifecycleTestSetupCommands` has installed dependencies, and requires a non-zero exit. For green it does the same at T and requires exit 0. This proves the red run failed, which §3.2.6 lists as unprovable today. It still cannot prove the failure was caused by the new test, so the review keeps that judgment |
 
 `all` costs a fresh install per run, so it comes after `full` has run cleanly for its
 rollout stage (§14). If it fails to start for lack of a setup command, the engine falls back
@@ -950,7 +950,7 @@ classifier, which already keeps empty or failed answers as `error`.
 | Adopt a PR | Create a record for an open AI-authored PR in a managed repository | none (read only) | Yes (read only) |
 | Run the design review | Run the review tool in branch mode on the design documents (§3.2.7; Phase 0 (h)) | The last design phase's evidence checked; no verdict on this tip and `designHash`; review slots free | Not under a standing rule: the owner chose it on 2026-12-24 17:45. It writes nothing to the forge |
 | Run the review | Run the review tool as a child process: `node pr-review-cli.ts OWNER/REPO N`, or with `--delta-from <fromHead>` after the round cap (§3.5; Phase 0 (f)), not the POSIX shell shim | CI success on `head`; no verdict of the due kind on this head (§3.5); review slots free | Yes: owners run it today. The engine being the one to start it is covered by the tool's purpose |
-| Run the test suite | Run the configured command in the record's worktree and record a full receipt (§3.2.8) | State `testing`, no full receipt on the tip, clean worktree, tip as recorded, no live terminal in the worktree, a free test slot, command configured | **G14** (proposed, §15). Off until granted |
+| Run the test suite | Run the configured command in the record's worktree and record a full receipt (§3.2.8) | State `testing`, no full receipt on the tip, clean worktree, tip as recorded, no live terminal in the worktree, a free test slot, command configured | **G14** (granted for `full`, §15). Off until the **A** setting is on |
 | Leave draft | Remove the WIP prefix (Forgejo) or call `gh pr ready` (GitHub) | Clean on `head`; no `keep-draft` hold; `policy.autoMerge` | **G2** granted 2026-12-24 09:13 |
 | Approve | Post an approval on `head` as the reviewer account (Forgejo only) | §9.1 | **G3 (a)** granted 2026-12-24 09:10. Never as the owner |
 | Merge | Merge as the bot (Forgejo) or the `gh` login (GitHub) with the repository's default style, passing `head` (Forgejo `head_commit_id`, GitHub `sha`) | §3.3 re-read | **G1** granted 2026-12-24 09:08 |
@@ -1547,7 +1547,7 @@ or empty until the owner grants them (§15).
 | `prLifecycleTestPaths` | glob list | `**/test/**,**/tests/**,**/__tests__/**,**/tests.*,*.test.*,*.spec.*,*_test.*,*_tests.*,test_*.py` | What counts as a test path |
 | `prLifecycleTddExemptPaths` | glob list | `*.lock,package-lock.json,.github/**,.forgejo/**` | Paths that need no test first, besides `prLifecycleNoCiDocsPatterns` |
 | `prLifecycleCoverageMin` | int 0–100 or `none` | 80 | "Minimum Test Coverage: 80%", checked when a full receipt reports coverage |
-| `prLifecycleTestRunner` | `off` \| `full` \| `all` | `off` (**A**, G14) | Who runs the tests (§3.2.8). Recommended first value once granted: `full` |
+| `prLifecycleTestRunner` | `off` \| `full` \| `all` | `off` (**A**, G14) | Who runs the tests (§3.2.8). Only `full` is granted |
 | `prLifecycleTestCommands` | map of `OWNER/REPO` → argument list | empty | The full-suite command per repository. A machine setting, never read from the branch. No entry means the agent's receipt and one alarm |
 | `prLifecycleTestSetupCommands` | map of `OWNER/REPO` → argument list | empty | Dependency install for the throwaway worktree in mode `all` |
 | `prLifecycleTestWrapper` | argument list | empty | Optional prefix, such as a container runner, put before every engine-run test command |
@@ -1892,7 +1892,7 @@ widening of the rules themselves.
 | **G11** | Superseded 2026-12-23 22:38 | (was a one-off diff cap raise) | The review cap is 1 MB; `diff-too-large` fires only above it |
 | **G12** | **NOT NOW** 09:19 | Engine-opened draft PRs | Revisit if the observe phase finds pushed branches with no PR. Observe mode counts them |
 | **G13** | **GRANTED, all pre-PR phases** 17:37 | Dispatch an agent to resume pre-PR work, from planning to testing, when the record stalls and its owning session is gone. The build-phases-only option was offered and not chosen | `prLifecycleDispatchPrePr` **A**, off until the owner turns it on after the observe phase. The `resume-<phase>` dispatch shares the G4 cap and may not skip a phase or write code before the red step (§4.2, §3.2.6). Until it is on, a stalled pre-PR record raises an alarm only (§12) |
-| **G14** | **PROPOSED**, not granted | Let the engine run the repository's configured full-suite command in the record's worktree and record the result as the `testing` receipt. Later, in a throwaway worktree, check the red and green steps (§3.2.8). The command is a machine setting per repository, and the child gets no tokens | `prLifecycleTestRunner` **A**, off until granted and until the repository's observe phase is complete. Recommended: `full` first. Runs code from AI-authored branches with the owner's privileges, as the agent already did |
+| **G14** | **GRANTED for `full`** 2026-12-25; `all` not granted | Let the engine run the repository's configured full-suite command in the record's worktree and record the result as the `testing` receipt. Later, in a throwaway worktree, check the red and green steps (§3.2.8). The command is a machine setting per repository, and the child gets no tokens | `prLifecycleTestRunner` **A**, off until the owner turns it on and until the repository's observe phase is complete. Only `full` is granted; `all` needs a later answer once `full` has run cleanly for its rollout stage (§14). Runs code from AI-authored branches with the owner's privileges, as the agent already did |
 
 Granted on 2026-12-24. The design relies on these as they are and does not widen them:
 
@@ -2012,4 +2012,4 @@ Open questions for the owner, to be batched in the digest rather than asked now:
    name, unless it opts out with a reason; an untested criterion holds the merge (§3.2.6).
 8. Answered 2026-12-24 17:48: every code commit is checked, and refactor commits with green
    receipts before and after count (§3.2.6).
-9. Open (proposed 2026-12-24): should the engine run the full-suite tests itself (G14, §3.2.8)? Recommended: yes, mode `full` first, command per repository as a machine setting, and mode `all` later.
+9. Answered 2026-12-25: the engine runs the full-suite tests itself, mode `full` only (G14, §3.2.8). Mode `all` stays a later question.
