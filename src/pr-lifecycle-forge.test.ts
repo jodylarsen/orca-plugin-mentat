@@ -503,7 +503,8 @@ describe('collectGithubPrFacts: failures and secrecy', () => {
   })
 
   it('keeps the token out of HTTP error messages', async () => {
-    for (const fail of [{ '/pulls/7': 500 }, { '/check-runs': 502 }, { '/protection': 500 }]) {
+    const cases: Array<Record<string, number>> = [{ '/pulls/7': 500 }, { '/check-runs': 502 }, { '/protection': 500 }]
+    for (const fail of cases) {
       await assert.rejects(collect(world({ fail })), (err: any) => {
         assert.ok(!String(err.message).includes(TOKEN))
         assert.ok(!String(err.stack ?? '').includes(TOKEN))
