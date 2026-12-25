@@ -24,6 +24,11 @@ export interface MindMapNode {
   badge?: string
   paused?: boolean
   /**
+   * Project nodes only. The project is listed in the `excludedProjects` setting: it is shown so the
+   * owner can see it exists, but it is not supervised, has no agent nodes and offers no actions.
+   */
+  excluded?: boolean
+  /**
    * Session nodes only. When Mentat first saw the session in its current state: the time of the
    * change when `previousState` is set, otherwise the first time this worker saw the session.
    */

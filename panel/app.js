@@ -379,6 +379,8 @@ document.addEventListener('click', async (ev) => {
     mmState.selectedId = nodeId
     renderAll(true)
     detail.noteOpened(nodeId)
+    // An excluded project is not supervised: selecting it shows its details but opens no briefing.
+    if (n && n.kind === 'project' && n.excluded) return
     if (n && n.kind === 'project') {
       const slug = (n.label || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-')
       void api.plugin

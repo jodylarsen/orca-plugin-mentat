@@ -563,13 +563,28 @@ export async function collectOrcaMindMap(
       excluded: proj.excluded
     })
 
-    // Omit excluded projects from mind-map
-    if (proj.excluded) continue
+    const projNodeId = `project:${proj.key}`
+
+    // An excluded project stays on the mind-map as a marked leaf: no agents, no counters, no actions.
+    if (proj.excluded) {
+      nodes[projNodeId] = {
+        id: projNodeId,
+        parentId: supNodeId,
+        kind: 'project',
+        label: proj.name,
+        subtitle: `${Array.from(proj.hosts).join('+')} · excluded from supervision`,
+        state: 'idle',
+        host: Array.from(proj.hosts).join(', '),
+        excluded: true,
+        childrenIds: []
+      }
+      nodes[supNodeId].childrenIds.push(projNodeId)
+      continue
+    }
     if (projectAgents.length === 0 && !brief?.pendingDrafts.length && !brief?.activeBlockers.length) {
       continue
     }
 
-    const projNodeId = `project:${proj.key}`
     projectNodeBySlug.set(proj.slug, projNodeId)
     const blockedCount = states.filter((s) => s === 'blocked').length
     const projState: AgentState =
