@@ -175,44 +175,65 @@ const SCRUB_RULES: readonly ScrubRule[] = [
   { re: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}/g, replace: whole },
   { re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, replace: whole },
   {
-    re: /(?<![A-Za-z0-9_])(authorization[ \t]{0,8}[:=][ \t]{0,8})([^\r\n]+)/gi,
+    re: /(?<![A-Za-z0-9_])(authorization[ \t]*[:=][ \t]*)([^\r\n]+)/gi,
     replace: (_m, head, value) => (value.trim() === REDACTED ? `${head}${value}` : `${head}${REDACTED}`)
   },
   { re: /(?<![A-Za-z0-9_])(bearer|basic)([ \t]+)[A-Za-z0-9._~+/=-]{12,}/gi, replace: (_m, scheme, space) => `${scheme}${space}${REDACTED}` },
   {
-    re: /(:\/\/[^\s/:@]{1,128}:)([^\s/@]{1,256})@/g,
+    re: /(:\/\/[^\s/:@]{0,128}:)([^\s/@]{1,256})@/g,
     replace: (m, head, password) => (password === REDACTED ? m : `${head}${REDACTED}@`)
   }
 ]
 
 const SECRET_KEYWORD_RE = /token|secret|passw(?:or)?d|api[_-]?key|private[_-]?key|credential/i
 const NAME_CHAR_RE = /[A-Za-z0-9_.-]/
-// A separator with an optional closing quote before it and an optional opening quote after it,
-// followed by at least three value characters. Spaces are bounded so a run of spaces stays linear.
-const SEPARATOR_RE = /["']?[ \t]{0,8}[=:][ \t]{0,8}["']?(?=[^\s"']{3})/g
+const SEPARATOR_RE = /[=:]/g
 const VALUE_RE = /[^\s"']+/y
+const MIN_VALUE_CHARS = 3
 
-/** The name just before `end`: at most MAX_NAME_CHARS characters of [A-Za-z0-9_.-]. */
-function nameBefore(line: string, end: number): string {
+const isBlank = (c: string | undefined): boolean => c === ' ' || c === '\t'
+const isQuote = (c: string | undefined): boolean => c === '"' || c === "'"
+
+/**
+ * The name that ends just before `end`, looking back no further than `floor` (the end of
+ * the previous separator or redacted value, so no character is read back twice) and at
+ * most MAX_NAME_CHARS characters.
+ */
+function nameBefore(line: string, end: number, floor: number): string {
   let start = end
-  while (start > 0 && end - start < MAX_NAME_CHARS && NAME_CHAR_RE.test(line[start - 1])) start--
+  while (start > floor && end - start < MAX_NAME_CHARS && NAME_CHAR_RE.test(line[start - 1])) start--
   return line.slice(start, end)
 }
 
-/** Redact the value of any `name=value` or `name: value` whose name looks like a secret. */
+/**
+ * Redact the value of any `name=value` or `name: value` whose name looks like a secret.
+ * The regex finds only the separator. Blanks around it, a closing quote before it and an
+ * opening quote after it are skipped by hand, in any amount, so padding cannot defeat the
+ * rule. Each character is read back at most once, because the look-back stops at `floor`.
+ */
 function scrubNameValues(line: string, onRedact: () => void): string {
-  if (!/[=:]/.test(line)) return line
   let out = ''
   let copied = 0
+  let floor = 0
   SEPARATOR_RE.lastIndex = 0
   for (let m = SEPARATOR_RE.exec(line); m; m = SEPARATOR_RE.exec(line)) {
-    const valueStart = m.index + m[0].length
-    if (!SECRET_KEYWORD_RE.test(nameBefore(line, m.index))) continue
+    const sep = m.index
+    let nameEnd = sep
+    while (nameEnd > floor && isBlank(line[nameEnd - 1])) nameEnd--
+    if (nameEnd > floor && isQuote(line[nameEnd - 1])) nameEnd--
+    const isSecretName = SECRET_KEYWORD_RE.test(nameBefore(line, nameEnd, floor))
+    floor = sep + 1
+    if (!isSecretName) continue
+
+    let valueStart = sep + 1
+    while (isBlank(line[valueStart])) valueStart++
+    if (isQuote(line[valueStart])) valueStart++
     VALUE_RE.lastIndex = valueStart
     const value = VALUE_RE.exec(line)?.[0] ?? ''
-    if (value === REDACTED || (value.length < 6 && /^[0-9]+$/.test(value))) continue // already done, or a count such as "tokens: 100"
+    if (value.length < MIN_VALUE_CHARS || value === REDACTED || (value.length < 6 && /^[0-9]+$/.test(value))) continue // nothing to hide, already done, or a count such as "tokens: 100"
     out += line.slice(copied, valueStart) + REDACTED
     copied = valueStart + value.length
+    floor = copied
     SEPARATOR_RE.lastIndex = copied
     onRedact()
   }
@@ -230,6 +251,62 @@ function scrubLine(line: string, onRedact: () => void): string {
     })
   }
   return scrubNameValues(out, onRedact)
+}
+
+const KEY_TAIL = 'PRIVATE KEY-----'
+const KEY_BEGIN = '-----BEGIN '
+const KEY_END = '-----END '
+const MAX_KEY_LABEL_CHARS = 64
+const KEY_LABEL_RE = /^[A-Z0-9 ]*$/
+
+/**
+ * Follow private-key markers through one line. Outside a key, text is passed to `scrub`
+ * and a BEGIN marker starts a key, which is replaced by [REDACTED]; inside a key
+ * everything is dropped until an END marker, after which the rest of the line is read
+ * as outside text again. So `END...BEGIN` on one line, or a whole key followed by a
+ * second BEGIN, is followed correctly. `text` is null when the whole line was key body (including the END marker that closes it).
+ * Every search moves forward only, and the tail search is cached, so it is linear.
+ */
+function scrubKeyMarkers(
+  line: string,
+  inKey: boolean,
+  onRedact: () => void,
+  scrub: (segment: string) => string
+): { text: string | null; inKey: boolean } {
+  let tailAt = -2 // the first KEY_TAIL at or after the last search start; -1 for none; -2 for unknown
+  const findMarker = (open: string, from: number): { start: number; end: number } | null => {
+    for (let start = line.indexOf(open, from); start >= 0; start = line.indexOf(open, start + open.length)) {
+      const labelFrom = start + open.length
+      if (tailAt !== -1 && tailAt < labelFrom) tailAt = line.indexOf(KEY_TAIL, labelFrom)
+      if (tailAt < 0) return null
+      const label = line.slice(labelFrom, tailAt)
+      if (label.length <= MAX_KEY_LABEL_CHARS && KEY_LABEL_RE.test(label)) return { start, end: tailAt + KEY_TAIL.length }
+    }
+    return null
+  }
+
+  let out = ''
+  let pos = 0
+  const startedInKey = inKey
+  for (;;) {
+    const marker = findMarker(inKey ? KEY_END : KEY_BEGIN, pos)
+    if (inKey) {
+      if (!marker) break // the rest of the line is key body
+      pos = marker.end
+      inKey = false
+      continue
+    }
+    if (!marker) {
+      out += scrub(line.slice(pos))
+      pos = line.length
+      break
+    }
+    out += scrub(line.slice(pos, marker.start)) + REDACTED
+    onRedact()
+    pos = marker.end
+    inKey = true
+  }
+  return { text: startedInKey && out === '' ? null : out, inKey }
 }
 
 /**
@@ -254,22 +331,16 @@ export function scrubSecrets(text: string, knownSecrets: readonly string[] = [])
   const result: string[] = []
   let inPrivateKey = false
   for (const line of out.split('\n')) {
-    if (inPrivateKey) {
-      inPrivateKey = !(line.includes('-----END ') && line.includes('PRIVATE KEY-----'))
-      continue // the body of a private key is dropped, not marked line by line
-    }
-    const begin = line.indexOf('-----BEGIN ')
-    const startsKey = begin >= 0 && line.indexOf('PRIVATE KEY-----', begin) >= 0
-    if (startsKey) {
-      inPrivateKey = line.indexOf('-----END ', begin) < 0
-      count++
-      result.push(line.length > MAX_SCRUB_LINE_CHARS ? REDACTED : scrubLine(line.slice(0, begin), onRedact) + REDACTED)
-    } else if (line.length > MAX_SCRUB_LINE_CHARS) {
+    if (line.length > MAX_SCRUB_LINE_CHARS) {
+      // Not scanned: only the key markers are followed, so a key that starts or ends here is still tracked.
+      inPrivateKey = scrubKeyMarkers(line, inPrivateKey, onRedact, () => '').inKey
       count++
       result.push(`[REDACTED: ${line.length} character line omitted]`)
-    } else {
-      result.push(scrubLine(line, onRedact))
+      continue
     }
+    const scrubbed = scrubKeyMarkers(line, inPrivateKey, onRedact, (segment) => scrubLine(segment, onRedact))
+    inPrivateKey = scrubbed.inKey
+    if (scrubbed.text !== null) result.push(scrubbed.text)
   }
   return { text: result.join('\n'), count }
 }
