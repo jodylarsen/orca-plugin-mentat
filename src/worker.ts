@@ -71,7 +71,16 @@ import {
   type SupervisorPaths,
   type SupervisorTickResult
 } from './supervisor-state'
-import { approveCurrentPrompt, approvePromptProposal, createCustomPromptVersion, customPromptWarnings, readPromptVersion, switchPromptVersion } from './prompt-versions'
+import {
+  approveCurrentPrompt,
+  approvePromptProposal,
+  createCustomPromptVersion,
+  customPromptWarnings,
+  readPromptVersion,
+  restoreCurrentPrompt,
+  switchPromptVersion,
+  viewCurrentPrompt
+} from './prompt-versions'
 
 const DEFAULT_SETTINGS: PluginSettings = {
   supervisorTerminal: '',
@@ -1357,11 +1366,25 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return (await buildSnapshot(true)) as any
   })
 
-  // The owner accepts what current.txt has now as the approved prompt, clearing the unapproved-prompt warning.
-  orca.panels.handle('supervisor.approveCurrentPrompt', async () => {
+  // What current.txt has now, with its hash and the changes from the approved text, for the owner to review.
+  orca.panels.handle('supervisor.currentPrompt', async () => {
+    return viewCurrentPrompt(paths) as any
+  })
+
+  // The owner approves what supervisor.currentPrompt showed; `sha256` binds the approval to that text.
+  orca.panels.handle('supervisor.approveCurrentPrompt', async (input: unknown) => {
     lastPanelPing = Date.now()
-    approveCurrentPrompt(paths)
+    const { sha256 } = inputRecord(input, 'supervisor.approveCurrentPrompt')
+    approveCurrentPrompt(String(sha256 ?? ''), paths)
     return (await buildSnapshot(true)) as any
+  })
+
+  // Point current.txt back at the approved version; the approved record does not change.
+  orca.panels.handle('supervisor.restoreCurrentPrompt', async () => {
+    lastPanelPing = Date.now()
+    const restored = restoreCurrentPrompt(paths)
+    const snap = await buildSnapshot(true)
+    return (restored.note ? { ...snap, promptWarnings: [restored.note] } : snap) as any
   })
 
   orca.panels.handle('supervisor.promptText', async (input: unknown) => {

@@ -164,6 +164,11 @@ export interface UnapprovedPrompt {
   using: string
   /** The whole warning in plain words, for the panel and the error log. */
   message: string
+  /**
+   * What the panel may offer: `review` (show what current.txt has now, to approve it) and
+   * `restore` (point current.txt back at the approved version, which still holds the approved text).
+   */
+  remedies?: Array<'review' | 'restore'>
 }
 
 /** A prompt the supervisor's self-review proposed, waiting for the owner to approve or reject it. */

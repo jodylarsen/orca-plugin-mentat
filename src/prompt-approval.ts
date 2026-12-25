@@ -221,19 +221,41 @@ export function approvedTextIfChanged(paths: PromptPaths, fileName: string, byte
 interface CurrentPrompt {
   fileName: string
   bytes: Buffer
+  /** True when the real file is directly inside the prompt directory. */
+  inside: boolean
 }
 
 /** What `current.txt` resolves to now; null when there is none (a dangling link counts as none). */
 function readCurrent(paths: PromptPaths): CurrentPrompt | null {
   if (!fs.existsSync(paths.promptFile)) return null
-  return { fileName: path.basename(fs.realpathSync(paths.promptFile)), bytes: fs.readFileSync(paths.promptFile) }
+  const real = fs.realpathSync(paths.promptFile)
+  return {
+    fileName: path.basename(real),
+    bytes: fs.readFileSync(paths.promptFile),
+    inside: path.dirname(real) === fs.realpathSync(paths.promptDir)
+  }
 }
 
-/** Record whatever `current.txt` resolves to now as approved (the owner's explicit choice). */
-export function approveCurrentPromptFile(paths: PromptPaths, source: ApprovalSource): ApprovedPromptRecord {
+/**
+ * What `current.txt` holds now, for the owner to review and approve. Refused when there is no
+ * `current.txt` (a missing or dangling one is restored, not approved) and when it resolves to a
+ * file that is not directly inside the prompt directory.
+ */
+export function readCurrentForApproval(paths: PromptPaths): { fileName: string; bytes: Buffer } {
   const current = readCurrent(paths)
-  if (!current) return writeRecord(paths, BUILTIN_PROMPT_NAME, null, source)
-  return writeRecord(paths, current.fileName, current.bytes, source)
+  if (!current) throw new Error('current.txt is missing; there is nothing to approve')
+  if (!current.inside) {
+    throw new Error(`current.txt resolves outside the prompt directory (${current.fileName}); it cannot be approved`)
+  }
+  return { fileName: current.fileName, bytes: current.bytes }
+}
+
+/** The approved file's bytes when it still holds the approved text; null for the built-in or a changed file. */
+export function approvedFileBytes(paths: PromptPaths): { fileName: string; bytes: Buffer } | null {
+  const { record } = readApprovedRecord(paths)
+  if (!record || record.fileName === BUILTIN_PROMPT_NAME) return null
+  const bytes = readIfHash(path.join(paths.promptDir, record.fileName), record.sha256)
+  return bytes ? { fileName: record.fileName, bytes } : null
 }
 
 const builtin = (warning?: UnapprovedPrompt): ActivePrompt => ({
@@ -242,8 +264,7 @@ const builtin = (warning?: UnapprovedPrompt): ActivePrompt => ({
   ...(warning ? { warning } : {})
 })
 
-const HOW_TO_APPROVE =
-  'To approve a prompt, pick a version in the Mentat panel and press Apply, or approve what current.txt has now.'
+const HOW_TO_APPROVE = 'To approve a prompt, view a version in the Mentat panel and press Apply.'
 
 function readIfHash(file: string, sha256: string): Buffer | null {
   try {
@@ -274,6 +295,8 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
     currentError = errorMessage(err)
   }
   const found = currentError ? '(unreadable)' : current ? current.fileName : '(none)'
+  // The owner can review and approve what current.txt has now only when it is a file in the prompt directory.
+  const review: Array<'review' | 'restore'> = current?.inside ? ['review'] : []
   const { record, error: recordError } = readApprovedRecord(paths)
 
   if (recordError) {
@@ -281,6 +304,7 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
       found,
       approved: '(unknown)',
       using: 'built-in default',
+      remedies: review,
       message:
         `The approved-prompt record cannot be read (${recordError}), so Mentat cannot tell which prompt the owner ` +
         `approved and is using the built-in default prompt. ${HOW_TO_APPROVE}`
@@ -339,9 +363,10 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
       found,
       approved,
       using: 'built-in default',
+      remedies: review,
       message:
-        `current.txt points to ${found}, but the owner chose the built-in default prompt and has not approved ` +
-        `another. Mentat is using the built-in default. ${HOW_TO_APPROVE}`
+        `current.txt points to ${found}, but the built-in default is the approved prompt. ` +
+        `Mentat is using the built-in default. ${HOW_TO_APPROVE}`
     })
   }
 
@@ -363,7 +388,7 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
     return {
       text: fromFile.toString('utf8').trim(),
       version,
-      warning: { found, approved, using: 'approved file', message: `${what}. Mentat is using the approved ${approved}. ${HOW_TO_APPROVE}` }
+      warning: { found, approved, using: 'approved file', remedies: [...review, 'restore'], message: `${what}. Mentat is using the approved ${approved}. ${HOW_TO_APPROVE}` }
     }
   }
   const fromCopy = readIfHash(copyPath(paths), record.sha256)
@@ -375,6 +400,7 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
         found,
         approved,
         using: 'approved copy',
+        remedies: review,
         message: `${what}. Mentat is using the copy it kept of the approved text. ${HOW_TO_APPROVE}`
       }
     }
@@ -383,6 +409,7 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
     found,
     approved,
     using: 'built-in default',
+    remedies: review,
     message:
       `${what}, and neither ${approved} nor Mentat's copy of it still holds the approved text. ` +
       `Mentat is using the built-in default prompt. ${HOW_TO_APPROVE}`

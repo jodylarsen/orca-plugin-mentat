@@ -7,13 +7,14 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
 import {
-  approveCurrentPromptFile,
+  approvedFileBytes,
   BUILTIN_PROMPT_LABEL,
   BUILTIN_PROMPT_NAME,
   approvedTextIfChanged,
   diffLines,
   lintPromptText,
   promptMaxChars,
+  readCurrentForApproval,
   readPromptProposalBytes,
   recordApprovedBytes,
   sha256Hex,
@@ -249,8 +250,93 @@ export function approvePromptProposal(
   return { version }
 }
 
-/** The owner accepts whatever current.txt has now as the approved prompt. */
-export function approveCurrentPrompt(paths: SupervisorPaths): string {
-  approveCurrentPromptFile(paths, 'adopt')
-  return resolveActivePrompt(paths).version
+/** What current.txt holds now, as shown to the owner before approving it. */
+export interface CurrentPromptView {
+  fileName: string
+  text: string
+  /** sha256 of the bytes read for `text`; `approveCurrentPrompt` needs it back. */
+  sha256: string
+  /** Version label of the approved prompt the diff is against. */
+  approvedVersion: string
+  /** Why it cannot be approved (empty, or a placeholder missing); empty when it can. */
+  problems: string[]
+  /** Changes from the approved text to this text. */
+  diff: PromptDiffLine[]
+}
+
+/** An empty prompt or one without the placeholders stalls the clock, whoever approves it. */
+function blockingProblems(text: string): string[] {
+  return lintPromptText(text, { maxChars: Number.MAX_SAFE_INTEGER, activeChars: 0 }).map((p) => p.message)
+}
+
+/** What current.txt has now, with its hash and the changes from the approved text. */
+export function viewCurrentPrompt(paths: SupervisorPaths): CurrentPromptView {
+  const current = readCurrentForApproval(paths)
+  const text = current.bytes.toString('utf8').trim()
+  const approved = resolveActivePrompt(paths)
+  return {
+    fileName: current.fileName,
+    text,
+    sha256: sha256Hex(current.bytes),
+    approvedVersion: approved.version,
+    problems: blockingProblems(text),
+    diff: diffLines(approved.text, text)
+  }
+}
+
+/**
+ * The owner approves what current.txt has now. `viewedSha256` is the hash `viewCurrentPrompt`
+ * gave with the text shown; a file that changed since, an empty prompt, one without the
+ * placeholders, and a file outside the prompt directory are refused. A missing current.txt is
+ * never approved: that would replace the approved prompt with the built-in default.
+ */
+export function approveCurrentPrompt(viewedSha256: string, paths: SupervisorPaths): string {
+  const current = readCurrentForApproval(paths)
+  requireViewed('current.txt', viewedSha256, current.bytes)
+  const problems = blockingProblems(current.bytes.toString('utf8').trim())
+  if (problems.length > 0) throw new Error(`current.txt cannot be approved: ${problems.join('; ')}`)
+  recordApprovedBytes(paths, current.fileName, current.bytes, 'adopt')
+  return current.fileName.replace(/\.txt$/i, '')
+}
+
+/**
+ * Move a current.txt that is a regular file (not a link) aside, inside the prompt directory,
+ * under a name the version list ignores. Never deletes. Returns the new name, or '' when
+ * current.txt is a link or absent.
+ */
+function moveRegularCurrentAside(paths: SupervisorPaths): string {
+  let stat: fs.Stats
+  try {
+    stat = fs.lstatSync(paths.promptFile)
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return ''
+    throw err
+  }
+  if (stat.isSymbolicLink()) return ''
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  let name = `current.txt.replaced-${stamp}.bak`
+  for (let n = 2; fs.existsSync(path.join(paths.promptDir, name)); n++) name = `current.txt.replaced-${stamp}-${n}.bak`
+  fs.renameSync(paths.promptFile, path.join(paths.promptDir, name))
+  return name
+}
+
+function movedAsideNote(name: string): string {
+  return `current.txt was a file of its own, not a link to a version; it was kept as ${name} in the prompt directory`
+}
+
+/**
+ * Point current.txt back at the approved version. Only when that file still holds the approved
+ * text; the approved record is left as it is.
+ */
+export function restoreCurrentPrompt(paths: SupervisorPaths): PromptSwitchResult {
+  const approved = approvedFileBytes(paths)
+  if (!approved) {
+    throw new Error(
+      'The approved version no longer holds the approved text (or the built-in default is approved), so current.txt ' +
+        'cannot be restored to it. View a version and press Apply instead.'
+    )
+  }
+  const aside = moveRegularCurrentAside(paths)
+  repointCurrent(approved.fileName, paths)
+  return { version: approved.fileName.replace(/\.txt$/i, ''), ...(aside ? { note: movedAsideNote(aside) } : {}) }
 }

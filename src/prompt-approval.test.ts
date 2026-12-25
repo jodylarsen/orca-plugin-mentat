@@ -30,6 +30,8 @@ import {
 import {
   approveCurrentPrompt,
   approvePromptProposal,
+  restoreCurrentPrompt,
+  viewCurrentPrompt,
   createCustomPromptVersion,
   readPromptVersion,
   switchPromptVersion
@@ -379,17 +381,114 @@ describe('approved prompt record', () => {
     assert.equal(active.warning?.approved, BUILTIN_LABEL)
   })
 
-  it('lets the owner approve what current.txt has now', () => {
+  it('shows what current.txt has now with its hash and the changes from the approved text', () => {
     const paths = approvedV1()
     writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
     repoint(paths, 'supervisor-prompt-v2.txt')
 
-    assert.equal(approveCurrentPrompt(paths), 'supervisor-prompt-v2')
+    const view = viewCurrentPrompt(paths)
 
+    assert.equal(view.fileName, 'supervisor-prompt-v2.txt')
+    assert.equal(view.text, V2)
+    assert.equal(view.sha256, sha(V2))
+    assert.equal(view.approvedVersion, 'supervisor-prompt-v1')
+    assert.deepEqual(view.problems, [])
+    assert.deepEqual(view.diff, [
+      { op: '-', text: V1 },
+      { op: '+', text: V2 }
+    ])
+  })
+
+  it('lets the owner approve what current.txt has now, bound to the text viewed', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+    const viewed = viewCurrentPrompt(paths).sha256
+
+    assert.throws(() => approveCurrentPrompt('', paths), /view it/i)
+    writeVersion(paths, 'supervisor-prompt-v2.txt', `${V2} And more.`)
+    assert.throws(() => approveCurrentPrompt(viewed, paths), /changed since you viewed it/)
+    assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v1.txt')
+
+    assert.equal(approveCurrentPrompt(viewCurrentPrompt(paths).sha256, paths), 'supervisor-prompt-v2')
     const active = resolveActivePrompt(paths)
-    assert.equal(active.text, V2)
+    assert.equal(active.text, `${V2} And more.`)
     assert.equal(active.warning, undefined)
     assert.equal(readApprovedRecord(paths).record?.source, 'adopt')
+  })
+
+  it('refuses to approve a current.txt that is empty or lacks the placeholders', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', 'No placeholders at all')
+    repoint(paths, 'supervisor-prompt-v2.txt')
+    const view = viewCurrentPrompt(paths)
+    assert.match(view.problems.join(' '), /\{cycle\} and \{completed_path\}/)
+    assert.throws(() => approveCurrentPrompt(view.sha256, paths), /\{cycle\} and \{completed_path\}/)
+
+    writeVersion(paths, 'supervisor-prompt-v2.txt', '  \n')
+    assert.throws(() => approveCurrentPrompt(viewCurrentPrompt(paths).sha256, paths), /cannot be empty/)
+    assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v1.txt')
+  })
+
+  it('refuses a current.txt that resolves outside the prompt directory', () => {
+    const paths = approvedV1()
+    const outside = path.join(paths.home, 'outside.txt')
+    fs.writeFileSync(outside, V2, 'utf8')
+    fs.rmSync(paths.promptFile)
+    fs.symlinkSync(outside, paths.promptFile)
+
+    assert.throws(() => viewCurrentPrompt(paths), /outside the prompt directory/)
+    assert.throws(() => approveCurrentPrompt(sha(V2), paths), /outside the prompt directory/)
+    const active = resolveActivePrompt(paths)
+    assert.equal(active.text, V1)
+    assert.deepEqual(active.warning?.remedies, ['restore'])
+  })
+
+  it('never replaces the approved prompt with the built-in when current.txt is missing or dangling', () => {
+    for (const dangling of [false, true]) {
+      const paths = approvedV1()
+      fs.rmSync(paths.promptFile)
+      if (dangling) fs.symlinkSync('gone.txt', paths.promptFile)
+
+      assert.throws(() => viewCurrentPrompt(paths), /current\.txt is missing/)
+      assert.throws(() => approveCurrentPrompt(sha(V1), paths), /current\.txt is missing/)
+      const before = resolveActivePrompt(paths)
+      assert.equal(before.text, V1)
+      assert.deepEqual(before.warning?.remedies, ['restore'])
+      const recordBefore = readApprovedRecord(paths).record
+
+      assert.equal(restoreCurrentPrompt(paths).version, 'supervisor-prompt-v1')
+
+      assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
+      assert.deepEqual(readApprovedRecord(paths).record, recordBefore)
+      assert.equal(resolveActivePrompt(paths).warning, undefined)
+    }
+  })
+
+  it('offers review, and restore only while the approved file still holds the approved text', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+    assert.deepEqual(resolveActivePrompt(paths).warning?.remedies, ['review', 'restore'])
+
+    repoint(paths, 'supervisor-prompt-v1.txt')
+    writeVersion(paths, 'supervisor-prompt-v1.txt', `${V1} Edited.`)
+    assert.deepEqual(resolveActivePrompt(paths).warning?.remedies, ['review'])
+    assert.throws(() => restoreCurrentPrompt(paths), /no longer holds the approved text/)
+  })
+
+  it('restores current.txt over a regular file by moving that file aside, never deleting it', () => {
+    const paths = approvedV1()
+    fs.rmSync(paths.promptFile)
+    fs.writeFileSync(paths.promptFile, V2, 'utf8')
+
+    const res = restoreCurrentPrompt(paths)
+
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
+    const aside = fs.readdirSync(paths.promptDir).filter((f) => f.startsWith('current.txt.replaced-'))
+    assert.equal(aside.length, 1)
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, aside[0]), 'utf8'), V2)
+    assert.ok(res.note?.includes(aside[0]))
   })
 
   it('shows the approved prompt and the warning in the clock state', () => {
@@ -737,9 +836,21 @@ describe('worker prompt proposal actions', () => {
     assert.ok(before.errors.some((e: string) => e.includes('supervisor-prompt-v2.txt')))
     assert.equal(before.clock.activePromptText, V1)
 
-    const after: any = await w.request('supervisor.approveCurrentPrompt')
+    assert.deepEqual(before.clock.unapprovedPrompt.remedies, ['review', 'restore'])
+
+    await assert.rejects(() => w.request('supervisor.approveCurrentPrompt', {}), /view it/i)
+    const view: any = await w.request('supervisor.currentPrompt')
+    assert.equal(view.text, V2)
+    const after: any = await w.request('supervisor.approveCurrentPrompt', { sha256: view.sha256 })
     assert.equal(after.clock.unapprovedPrompt, undefined)
     assert.equal(after.clock.activePromptText, V2)
+
+    fs.rmSync(paths.promptFile)
+    const missing: any = await w.request('supervisor.refresh')
+    assert.deepEqual(missing.clock.unapprovedPrompt.remedies, ['restore'])
+    const restored: any = await w.request('supervisor.restoreCurrentPrompt')
+    assert.equal(restored.clock.unapprovedPrompt, undefined)
+    assert.equal(restored.clock.activePromptText, V2)
     await w.deactivate()
   })
 })
