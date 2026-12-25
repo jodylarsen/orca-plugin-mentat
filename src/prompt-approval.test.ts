@@ -168,13 +168,41 @@ describe('prompt lint', () => {
 })
 
 describe('approved prompt record', () => {
-  it('uses the built-in default and writes no record when there is no current.txt', () => {
+  it('records the built-in default as the baseline when there is neither a record nor current.txt', () => {
     const paths = makePaths()
     const active = resolveActivePrompt(paths)
     assert.equal(active.text, DEFAULT_SUPERVISOR_PROMPT.trim())
     assert.equal(active.version, BUILTIN_LABEL)
     assert.equal(active.warning, undefined)
-    assert.equal(fs.existsSync(path.join(paths.stateDir, APPROVED_RECORD_FILE)), false)
+    const { record } = readApprovedRecord(paths)
+    assert.equal(record?.fileName, BUILTIN_PROMPT_NAME)
+    assert.equal(record?.source, 'bootstrap')
+  })
+
+  it('does not adopt a current.txt that appears after the first resolve found none', () => {
+    const paths = makePaths()
+    resolveActivePrompt(paths)
+    writeVersion(paths, 'supervisor-prompt-v1.txt', V2)
+    repoint(paths, 'supervisor-prompt-v1.txt')
+
+    const active = resolveActivePrompt(paths)
+
+    assert.equal(active.text, DEFAULT_SUPERVISOR_PROMPT.trim())
+    assert.equal(active.warning?.found, 'supervisor-prompt-v1.txt')
+    assert.equal(active.warning?.approved, BUILTIN_LABEL)
+    assert.equal(readApprovedRecord(paths).record?.fileName, BUILTIN_PROMPT_NAME)
+  })
+
+  it('warns when the built-in baseline cannot be recorded', () => {
+    const paths = makePaths()
+    fs.rmSync(paths.stateDir, { recursive: true, force: true })
+    fs.writeFileSync(paths.stateDir, 'a file where the state directory should be', 'utf8')
+
+    const active = resolveActivePrompt(paths)
+
+    assert.equal(active.text, DEFAULT_SUPERVISOR_PROMPT.trim())
+    assert.equal(active.warning?.using, 'built-in default')
+    assert.match(String(active.warning?.message), /could not record the built-in default/)
   })
 
   it('adopts what current.txt points to when no record exists', () => {

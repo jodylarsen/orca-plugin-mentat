@@ -151,7 +151,9 @@ export function readApprovedRecord(paths: PromptPaths): { record: ApprovedPrompt
   try {
     raw = fs.readFileSync(file, 'utf8')
   } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { record: null }
+    const code = (err as NodeJS.ErrnoException)?.code
+    // ENOTDIR: the state directory itself is missing or not a directory, so no record was ever written.
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { record: null }
     return { record: null, error: `${APPROVED_RECORD_FILE} is unreadable: ${errorMessage(err)}` }
   }
   try {
@@ -245,8 +247,9 @@ function readIfHash(file: string, sha256: string): Buffer | null {
  * the recorded hash. Otherwise the approved text comes from the recorded file, then from the copy
  * kept in the state dir, and last from the built-in default, each with a warning.
  *
- * With no record yet, what `current.txt` points to is adopted as approved (source `bootstrap`);
- * with no `current.txt` either, the built-in default is in force and nothing is written.
+ * The first resolve, when there is no record at all, sets the baseline (source `bootstrap`): what
+ * `current.txt` points to then, or the built-in default when there is no `current.txt`. Nothing
+ * that appears in the prompt directory afterwards is adopted.
  */
 export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
   let current: CurrentPrompt | null = null
@@ -279,7 +282,22 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
         message: `current.txt cannot be read (${currentError}); Mentat is using the built-in default prompt.`
       })
     }
-    if (!current) return builtin()
+    if (!current) {
+      // Record the built-in default as the baseline, so a current.txt that appears later is not adopted.
+      try {
+        writeRecord(paths, BUILTIN_PROMPT_NAME, null, 'bootstrap')
+      } catch (err: unknown) {
+        return builtin({
+          found,
+          approved: BUILTIN_PROMPT_LABEL,
+          using: 'built-in default',
+          message:
+            `Mentat could not record the built-in default as the approved prompt (${errorMessage(err)}). ` +
+            'Until the record can be written, a current.txt created later would be taken as approved.'
+        })
+      }
+      return builtin()
+    }
     const adopted: ActivePrompt = {
       text: current.bytes.toString('utf8').trim(),
       version: current.fileName.replace(/\.txt$/i, '')
