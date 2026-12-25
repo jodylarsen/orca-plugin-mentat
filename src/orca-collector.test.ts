@@ -445,6 +445,49 @@ describe('excluded projects on the mind-map', () => {
     })
   }
 
+  it('shows the excluded project when Show Active is on, without showing other idle projects', async () => {
+    const { cli } = fakeCli({
+      projects: [PROJECT, BETA, { id: 'p3', displayName: 'Gamma', kind: 'git', sourceRepoIds: ['r3'] }],
+      agents: [agentRow(1), betaAgent(2), agentRow(4, { worktreeId: 'r3::/work/gamma-4', repo: 'gamma', state: 'done' })],
+      terminals: [terminalRow(1)]
+    })
+    const res = await collectOrcaMindMap({ ...SETTINGS, excludedProjects: 'beta-site' }, [], 1, cli)
+    const byLabel = (label: string) => projectNodes(res).find((n) => n.label === label)
+    const [alpha, beta, gamma] = [byLabel('Alpha'), byLabel('Beta Site'), byLabel('Gamma')]
+    assert.ok(alpha && beta && gamma)
+
+    for (const layoutMode of ['graph', 'outline'] as const) {
+      const container = { clientWidth: 1200, innerHTML: '', querySelector: () => null }
+      renderMindMap(container as unknown as HTMLElement, res as unknown as SupervisorSnapshot, {
+        expanded: new Set(Object.keys(res.nodes)),
+        selectedId: null,
+        search: '',
+        showActive: true,
+        showRelationships: false,
+        layoutMode,
+        zoom: 1
+      })
+      const html = container.innerHTML
+      assert.ok(html.includes(`data-node-id="${beta.id}"`), `${layoutMode}: excluded project is shown`)
+      assert.ok(html.includes(`data-node-id="${alpha.id}"`), `${layoutMode}: working project is shown`)
+      assert.ok(!html.includes(`data-node-id="${gamma.id}"`), `${layoutMode}: idle project stays hidden`)
+    }
+  })
+
+  it('shows only the excluded badge on an excluded project that is also marked paused', async () => {
+    const res = await collect('beta-site')
+    const beta = projectNodes(res).find((n) => n.label === 'Beta Site')
+    assert.ok(beta)
+    beta.paused = true
+    beta.badge = 'paused'
+
+    for (const mode of ['graph', 'outline'] as const) {
+      const betaHtml = nodeMarkup(render(res, mode), beta)
+      assert.match(betaHtml, /mm-excluded-badge[^>]*>excluded</)
+      assert.ok(!betaHtml.includes('>paused<'), `${mode}: no paused badge`)
+    }
+  })
+
   it('says in the detail view that an excluded project is not supervised, and offers no actions', async () => {
     const res = await collect('beta-site')
     const beta = projectNodes(res).find((n) => n.label === 'Beta Site')

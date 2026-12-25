@@ -46,6 +46,8 @@ export function buildVisibleTree(snapshot, state) {
   const isActiveNode = (n) => {
     if (n.kind === 'root' || n.kind === 'supervisor') return true
     if (n.kind === 'project') {
+      // An excluded project has no activity to report, and must stay visible all the same.
+      if (n.excluded) return true
       const m = n.metrics || {}
       return (m.workingChildren || 0) > 0 || (m.waitingChildren || 0) > 0 || (m.openDrafts || 0) > 0 || (m.blockers || 0) > 0
     }
@@ -384,13 +386,13 @@ export function renderMindMap(container, snapshot, state) {
       const pulse = !n.paused && (n.state === 'working' || n.state === 'waiting' || n.state === 'blocked') ? 'pulse' : ''
       const toggleLabel = expanded ? '−' : `+ ${n.childrenIds.length}`
       return `
-        <div class="mm-node c-${esc(n.state)} kind-${esc(n.kind)} ${selected ? 'selected' : ''} ${n.paused ? 'paused' : ''} ${n.excluded ? 'excluded' : ''}" data-node-id="${esc(id)}" tabindex="0" aria-controls="${DETAIL_PANEL_ID}">
+        <div class="mm-node c-${esc(n.state)} kind-${esc(n.kind)} ${selected ? 'selected' : ''} ${n.excluded ? 'excluded' : n.paused ? 'paused' : ''}" data-node-id="${esc(id)}" tabindex="0" aria-controls="${DETAIL_PANEL_ID}">
           <div class="mm-node-head">
             <span class="mm-dot ${pulse}"></span>
             <span class="mm-title" title="${esc(n.label)}">${esc(n.label)}</span>
             ${remoteHostPills(n)}
             ${excludedBadgeHtml(n)}
-            ${n.badge ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
+            ${n.badge && !n.excluded ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
             ${pauseButtonHtml(n, snapshot)}
           </div>
           <div class="mm-sub" title="${esc(n.subtitle)}">${esc(n.subtitle)}</div>
@@ -463,7 +465,7 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
 
     return `
       <div class="ol-item" role="treeitem" aria-selected="${selected}" aria-expanded="${hasChildren ? expanded : 'false'}">
-        <div class="ol-row c-${esc(n.state)} ${selected ? 'selected' : ''} ${n.paused ? 'paused' : ''} ${n.excluded ? 'excluded' : ''}" data-node-id="${esc(id)}" tabindex="0" aria-controls="${DETAIL_PANEL_ID}">
+        <div class="ol-row c-${esc(n.state)} ${selected ? 'selected' : ''} ${n.excluded ? 'excluded' : n.paused ? 'paused' : ''}" data-node-id="${esc(id)}" tabindex="0" aria-controls="${DETAIL_PANEL_ID}">
           ${
             hasChildren
               ? `<button type="button" class="ol-toggle" data-toggle-id="${esc(id)}">${expanded ? '▾' : '▸'}</button>`
@@ -473,7 +475,7 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
           <span class="mm-title">${esc(n.label)}</span>
           ${remoteHostPills(n)}
           ${excludedBadgeHtml(n)}
-          ${n.badge ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
+          ${n.badge && !n.excluded ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
           <span class="mm-state-pill">${esc(stateLabel(snapshot.sessionStateMachine, n.state))}</span>
           ${pauseButtonHtml(n, snapshot)}
           ${relPills}
