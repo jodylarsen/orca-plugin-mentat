@@ -217,6 +217,17 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 .pre-box { background: var(--bg); border: 1px solid var(--riga2); border-radius: 3px; padding: 8px; font-size: 10.5px; color: var(--testo2); max-height: 220px; overflow: auto; white-space: pre-wrap; }
 .pre-box.pre-box--full { max-height: none; overflow: visible; overflow-wrap: anywhere; }
 
+/* Prompt approval: unapproved-prompt warning, proposals from the self-review, and the opened proposal's diff */
+.card .prompt-warning { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.proposal-list { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--riga2); padding-top: 8px; }
+.proposal-row { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--testo2); }
+.proposal-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }
+.proposal-row .c-error, .card > .ins-k.c-error { color: var(--rosso); }
+.diff-box { max-height: 360px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.diff-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-add { color: var(--verde); }
+.diff-del { color: var(--rosso); }
+
 /* Footer */
 .piede-dock { position: sticky; bottom: 0; z-index: 10; background: var(--riga-piede); border-top: 1px solid var(--riga2); }
 .piede-toast { margin: 6px 12px 2px; }

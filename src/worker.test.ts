@@ -11,7 +11,6 @@ import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './d
 import type { PluginSettings } from './protocol'
 import {
   acquireClockLock,
-  createCustomPromptVersion,
   defaultPaths,
   executeSupervisorTick,
   getBriefingStatuses,
@@ -26,10 +25,10 @@ import {
   refreshOpenProjectIndex,
   releaseClockLock,
   runSupervisorPrecheck,
-  switchPromptVersion,
   updateOpenProjectTicketsOnAnswer,
   type SupervisorPaths
 } from './supervisor-state'
+import { createCustomPromptVersion, readPromptVersion, switchPromptVersion } from './prompt-versions'
 import activate, { deactivate, offeredActions, withScope } from './worker'
 import { snapshotWorkspaceRoots } from './open-target'
 
@@ -409,13 +408,14 @@ describe('worker integration', () => {
       ['supervisor-prompt-v10', 'supervisor-prompt-v2', 'supervisor-prompt-v1', 'supervisor-prompt-default (built-in)']
     )
 
-    assert.equal(switchPromptVersion('supervisor-prompt-v1', paths), 'supervisor-prompt-v1')
+    const viewed = (name: string) => readPromptVersion(name, paths).sha256
+    assert.equal(switchPromptVersion('supervisor-prompt-v1', viewed('supervisor-prompt-v1'), paths).version, 'supervisor-prompt-v1')
     assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
-    assert.equal(switchPromptVersion('__builtin__', paths), 'supervisor-prompt-default (built-in)')
+    assert.equal(switchPromptVersion('__builtin__', '', paths).version, 'supervisor-prompt-default (built-in)')
     assert.equal(fs.existsSync(paths.promptFile), false)
-    assert.equal(switchPromptVersion('supervisor-prompt-v1', paths), 'supervisor-prompt-v1')
-    assert.throws(() => switchPromptVersion('../evil', paths), /Invalid prompt version/)
-    assert.throws(() => switchPromptVersion('missing-v99', paths), /not found/)
+    assert.equal(switchPromptVersion('supervisor-prompt-v1', viewed('supervisor-prompt-v1'), paths).version, 'supervisor-prompt-v1')
+    assert.throws(() => switchPromptVersion('../evil', 'x', paths), /Invalid prompt version/)
+    assert.throws(() => switchPromptVersion('missing-v99', 'x', paths), /not found/)
 
     const host = mockHost({ settings: { supervisorTerminal: 'term_sup', clockEnabled: false } })
     const mockCli = async () => ({ projects: [], agents: [], terminals: [], messages: [], runs: [], workers: [], gates: [], automations: [] })
@@ -426,7 +426,11 @@ describe('worker integration', () => {
       },
       { host }
     )
-    const snap: any = await w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v10.txt' })
+    await assert.rejects(() => w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v10.txt' }), /view it/i)
+    const shown: any = await w.request('supervisor.promptText', { version: 'supervisor-prompt-v10.txt' })
+    assert.equal(shown.text, 'Prompt v10')
+    assert.match(shown.sha256, /^[0-9a-f]{64}$/)
+    const snap: any = await w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v10.txt', sha256: shown.sha256 })
     assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v10')
     assert.equal(snap.clock.activePromptText, 'Prompt v10')
     await w.deactivate()

@@ -47,7 +47,7 @@ describe('client error paths', () => {
 
   it('finds the catch sites it is meant to check', () => {
     const count = (f: string) => catchSites(fs.readFileSync(path.join(root, f), 'utf8')).length
-    assert.equal(count('panel/app.js'), 17)
+    assert.equal(count('panel/app.js'), 19)
     assert.equal(count('panel/launch.js'), 3)
     assert.equal(count('editor/editor.js'), 7)
   })

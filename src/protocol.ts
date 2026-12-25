@@ -159,6 +159,41 @@ export interface PlanCoverageSummary {
   error?: string
 }
 
+/** `current.txt` does not match the prompt the owner approved; Mentat is not using what it found. */
+export interface UnapprovedPrompt {
+  /** File `current.txt` resolves to now, or `(none)` / `(unreadable)`. */
+  found: string
+  /** The approved file name, the built-in label, or `(none)` / `(unknown)`. */
+  approved: string
+  /** Where the text in use comes from: `approved file`, `approved copy`, `built-in default` or `current.txt`. */
+  using: string
+  /** The whole warning in plain words, for the panel and the error log. */
+  message: string
+  /**
+   * What the panel may offer: `review` (show what current.txt has now, to approve it) and
+   * `restore` (point current.txt back at the approved version, which still holds the approved text).
+   */
+  remedies?: Array<'review' | 'restore'>
+}
+
+/** A prompt the supervisor's self-review proposed, waiting for the owner to approve or reject it. */
+export interface PromptProposalSummary {
+  fileName: string
+  chars: number
+  activeChars: number
+  /** `chars - activeChars`. */
+  delta: number
+  /** Why it cannot be approved as it is; empty when it can. */
+  problems: string[]
+  modifiedAt: number
+}
+
+/** One line of a line diff: kept (' '), removed ('-') or added ('+'). */
+export interface PromptDiffLine {
+  op: ' ' | '-' | '+'
+  text: string
+}
+
 export interface ClockStatus {
   completed: number
   requested: number
@@ -174,6 +209,14 @@ export interface ClockStatus {
   supervisorAgentState: string
   activePromptVersion: string
   activePromptText: string
+  /** Length of the active prompt text, which the size rule for a new version compares against. */
+  activePromptChars?: number
+  /** Size budget for a new prompt version (the `promptMaxChars` setting). */
+  promptMaxChars?: number
+  /** Set while `current.txt` is not the prompt the owner approved. */
+  unapprovedPrompt?: UnapprovedPrompt
+  /** Proposals from the supervisor's self-review that the owner has not approved or rejected yet. */
+  promptProposals?: PromptProposalSummary[]
   supervisorProject?: string
   promptVersions: Array<{ name: string; label: string; text: string }>
   lastTickAt: number | null
@@ -246,6 +289,8 @@ export interface SupervisorSnapshot {
   ignoredFolderAgents: number
   planCoverage: PlanCoverageSummary
   latestReview: string
+  /** Only in the reply to `supervisor.setPromptVersion`: lint problems the owner's pasted prompt was applied despite. */
+  promptWarnings?: string[]
   tickets?: TicketItem[]
   /** States and transitions of a session's status, for the session state diagram. */
   sessionStateMachine?: StateMachineView
@@ -284,4 +329,6 @@ export interface PluginSettings {
   askDigestIntervalMinutes?: number
   /** Add the ask policy to custom prompt versions that lack it (default true). */
   askPolicyForCustomPrompts?: boolean
+  /** Size budget, in characters, for a new supervisor prompt version (1000-200000, default 12000). */
+  promptMaxChars?: number
 }
