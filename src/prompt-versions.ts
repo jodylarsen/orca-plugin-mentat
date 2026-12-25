@@ -14,7 +14,7 @@ import {
   diffLines,
   lintPromptText,
   promptMaxChars,
-  readPromptProposal,
+  readPromptProposalBytes,
   recordApprovedBytes,
   sha256Hex,
   removePromptProposal,
@@ -220,15 +220,20 @@ export function customPromptWarnings(text: string, maxChars: number, paths: Supe
 }
 
 /**
- * Approve a proposal from the supervisor's self-review: refused when it fails the lint; otherwise
- * stored as the next version, made current, recorded as approved, and the proposal file removed.
+ * The owner approves a proposal from the supervisor's self-review. `viewedSha256` is the hash
+ * `supervisor.promptProposal` gave with the text the owner was shown; a proposal that changed
+ * since, or that fails the lint, is refused. The new version and the approved record are made
+ * from the bytes verified here, and the proposal file is then removed.
  */
 export function approvePromptProposal(
   fileName: string,
+  viewedSha256: string,
   paths: SupervisorPaths,
   maxChars = promptMaxChars(undefined)
 ): { version: string; cleanupError?: string } {
-  const text = readPromptProposal(paths, fileName)
+  const bytes = readPromptProposalBytes(paths, fileName)
+  requireViewed(`Proposal ${fileName}`, viewedSha256, bytes)
+  const text = bytes.toString('utf8').trim()
   const problems = lintPromptText(text, { maxChars, activeChars: resolveActivePrompt(paths).text.length })
   if (problems.length > 0) {
     throw new Error(`Proposal ${fileName} cannot be approved: ${problems.map((p) => p.message).join('; ')}`)
@@ -236,10 +241,10 @@ export function approvePromptProposal(
   const stored = storePromptVersion(text, paths)
   const version = activateVersion(stored.fileName, stored.bytes, paths, 'proposal')
   try {
-    removePromptProposal(paths, fileName)
+    removePromptProposal(paths, fileName, viewedSha256)
   } catch (err: unknown) {
     // The new version is live; the leftover proposal is reported, not turned into a failed approval.
-    return { version, cleanupError: `Approved as ${version}, but the proposal file could not be removed: ${errorMessage(err)}` }
+    return { version, cleanupError: `Approved as ${version}, but the proposal file was not removed: ${errorMessage(err)}` }
   }
   return { version }
 }

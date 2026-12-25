@@ -33,9 +33,10 @@ import {
   diffLines,
   lintPromptText,
   promptMaxChars,
-  readPromptProposal,
+  readPromptProposalBytes,
   rejectPromptProposal,
-  resolveActivePrompt
+  resolveActivePrompt,
+  sha256Hex
 } from './prompt-approval'
 import { collectOrcaMindMap } from './orca-collector'
 import { writePrReviewConfig } from './pr-review'
@@ -1324,12 +1325,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   orca.panels.handle('supervisor.promptProposal', async (input: unknown) => {
     const { fileName } = inputRecord(input, 'supervisor.promptProposal')
     await loadSettings()
-    const text = readPromptProposal(paths, fileName)
+    // Read once: the text shown and its hash are of the same bytes. Approve sends the hash back.
+    const bytes = readPromptProposalBytes(paths, fileName)
+    const text = bytes.toString('utf8').trim()
     const active = resolveActivePrompt(paths)
     const limits = { maxChars: promptMaxChars(settings.promptMaxChars), activeChars: active.text.length }
     return {
       fileName: String(fileName),
       text,
+      sha256: sha256Hex(bytes),
       activeVersion: active.version,
       problems: lintPromptText(text, limits).map((p) => p.message),
       diff: diffLines(active.text, text)
@@ -1340,8 +1344,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     lastPanelPing = Date.now()
     // The size budget decides this: read it now, not from the last snapshot.
     await loadSettings()
-    const { fileName } = inputRecord(input, 'supervisor.approvePromptProposal')
-    const res = approvePromptProposal(String(fileName ?? ''), paths, promptMaxChars(settings.promptMaxChars))
+    const { fileName, sha256 } = inputRecord(input, 'supervisor.approvePromptProposal')
+    const res = approvePromptProposal(String(fileName ?? ''), String(sha256 ?? ''), paths, promptMaxChars(settings.promptMaxChars))
     if (res.cleanupError) logError('prompt-approval', res.cleanupError)
     return (await buildSnapshot(true)) as any
   })

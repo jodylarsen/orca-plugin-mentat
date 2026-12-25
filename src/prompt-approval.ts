@@ -419,12 +419,17 @@ function proposalPath(paths: PromptPaths, fileName: unknown): string {
   return target
 }
 
-/** Full text of a pending proposal. */
-export function readPromptProposal(paths: PromptPaths, fileName: unknown): string {
+/** The bytes of a pending proposal, read once: hash, show and store these, never a second read. */
+export function readPromptProposalBytes(paths: PromptPaths, fileName: unknown): Buffer {
   const file = proposalPath(paths, fileName)
   const size = fs.statSync(file).size
   if (size > MAX_PROPOSAL_BYTES) throw new Error(`Proposal is too large to read (${size} bytes): ${String(fileName)}`)
-  return fs.readFileSync(file, 'utf8').trim()
+  return fs.readFileSync(file)
+}
+
+/** Full text of a pending proposal. */
+export function readPromptProposal(paths: PromptPaths, fileName: unknown): string {
+  return readPromptProposalBytes(paths, fileName).toString('utf8').trim()
 }
 
 /** Pending proposals, highest number first, each linted against the budget and the active prompt's size. */
@@ -479,9 +484,16 @@ export function rejectPromptProposal(paths: PromptPaths, fileName: unknown): str
   return kept
 }
 
-/** Remove a proposal after it was approved and stored as a version. */
-export function removePromptProposal(paths: PromptPaths, fileName: unknown): void {
-  fs.rmSync(proposalPath(paths, fileName))
+/**
+ * Remove a proposal after it was approved and stored as a version. Only the file that was
+ * approved is removed: one that changed meanwhile is a new proposal and stays.
+ */
+export function removePromptProposal(paths: PromptPaths, fileName: unknown, approvedSha256: string): void {
+  const file = proposalPath(paths, fileName)
+  if (sha256Hex(fs.readFileSync(file)) !== approvedSha256) {
+    throw new Error('the proposal file changed after it was approved; it was left in place as a new proposal')
+  }
+  fs.rmSync(file)
 }
 
 /**
