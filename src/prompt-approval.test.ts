@@ -10,7 +10,11 @@ import {
   APPROVED_COPY_FILE,
   APPROVED_RECORD_FILE,
   BUILTIN_PROMPT_NAME,
+  boundedDiff,
   diffLines,
+  LISTING_READ_BUDGET_BYTES,
+  MAX_DIFF_LINES,
+  MAX_PROMPT_BYTES,
   lintPromptText,
   listPromptProposals,
   proposalsDir,
@@ -776,6 +780,82 @@ describe('line diff', () => {
   })
 })
 
+describe('size bounds', () => {
+  const GOOD = 'Proposed. Check {cycle}, then write {completed_path}.'
+
+  it('treats CRLF and LF line ends as the same line', () => {
+    assert.deepEqual(diffLines('a\r\nb\r\nc', 'a\nb\nc\n'), [
+      { op: ' ', text: 'a' },
+      { op: ' ', text: 'b' },
+      { op: ' ', text: 'c' },
+      { op: '+', text: '' }
+    ])
+    assert.deepEqual(diffLines('a\r\nb', 'a\nb').map((l) => l.op), [' ', ' '])
+  })
+
+  it('caps the diff and says it was cut', () => {
+    const many = Array.from({ length: MAX_DIFF_LINES + 50 }, (_, i) => `line ${i}`).join('\n')
+    const cut = boundedDiff('', many)
+    assert.equal(cut.truncated, true)
+    assert.equal(cut.diff.length, MAX_DIFF_LINES)
+    const whole = boundedDiff('a\nb', 'a\nc')
+    assert.equal(whole.truncated, false)
+    assert.equal(whole.diff.length, 3)
+  })
+
+  it('refuses to approve a proposal whose changes are too many to show in full', () => {
+    const paths = approvedV1()
+    const name = 'supervisor-prompt-proposal-12.txt'
+    writeProposal(paths, name, `${GOOD}\n${'x\n'.repeat(MAX_DIFF_LINES)}`)
+    assert.throws(() => approvePromptProposal(name, proposalSha(paths, name), paths, 200000), /too many changes to show in full/)
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
+  })
+
+  it('does not read a proposal over the size limit', () => {
+    const paths = approvedV1()
+    writeProposal(paths, 'big.txt', 'x'.repeat(MAX_PROMPT_BYTES + 1))
+    const [big] = listPromptProposals(paths, { maxChars: 12000, activeChars: 10 })
+    assert.match(big.problems.join(' '), /too large to read/)
+    assert.throws(() => readPromptProposal(paths, 'big.txt'), /too large to read/)
+  })
+
+  it('reads a bounded amount per listing and remembers files that have not changed', () => {
+    const paths = approvedV1()
+    const each = Math.floor(MAX_PROMPT_BYTES * 0.75)
+    const count = Math.ceil(LISTING_READ_BUDGET_BYTES / each) + 1
+    for (let i = 1; i <= count; i++) writeProposal(paths, `p-${i}.txt`, `${GOOD}${'x'.repeat(each - GOOD.length)}`)
+    const limits = { maxChars: 12000, activeChars: 10 }
+    const unread = (list: { problems: string[] }[]) => list.filter((p) => p.problems.some((m) => /not read yet/i.test(m))).length
+
+    const first = listPromptProposals(paths, limits)
+    assert.equal(first.length, count)
+    assert.equal(unread(first), 1)
+
+    // The files read before are remembered, so the budget now reaches the one left out.
+    const second = listPromptProposals(paths, limits)
+    assert.equal(unread(second), 0)
+    assert.equal(second.every((p) => p.chars === each), true)
+
+    // A file that changes is read again.
+    writeProposal(paths, 'p-1.txt', GOOD)
+    const third = listPromptProposals(paths, limits)
+    assert.equal(third.find((p) => p.fileName === 'p-1.txt')?.chars, GOOD.length)
+  })
+
+  it('does not read a current.txt over the size limit', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', 'x'.repeat(MAX_PROMPT_BYTES + 1))
+    repoint(paths, 'supervisor-prompt-v2.txt')
+
+    const active = resolveActivePrompt(paths)
+
+    assert.equal(active.text, V1)
+    assert.match(String(active.warning?.message), /too large/)
+    assert.throws(() => viewCurrentPrompt(paths), /too large/)
+    assert.throws(() => readPromptVersion('supervisor-prompt-v2', paths), /too large/)
+  })
+})
+
 describe('worker prompt proposal actions', () => {
   const GOOD = 'Proposed. Check {cycle}, then write {completed_path}.'
 
@@ -797,6 +877,7 @@ describe('worker prompt proposal actions', () => {
     assert.equal(view.text, GOOD)
     assert.equal(view.sha256, sha(GOOD))
     assert.deepEqual(view.problems, [])
+    assert.equal(view.truncated, false)
     assert.deepEqual(view.diff, [
       { op: '-', text: V1 },
       { op: '+', text: GOOD }

@@ -11,10 +11,12 @@ import {
   BUILTIN_PROMPT_LABEL,
   BUILTIN_PROMPT_NAME,
   approvedTextIfChanged,
-  diffLines,
+  boundedDiff,
   lintPromptText,
+  MAX_DIFF_LINES,
   promptMaxChars,
   readCurrentForApproval,
+  readPromptBytes,
   readPromptProposalBytes,
   recordApprovedBytes,
   sha256Hex,
@@ -69,6 +71,8 @@ export interface PromptVersionView {
   sha256: string
   /** Only when this is the approved file and it was changed since: the changes from the approved text. */
   approvedDiff?: PromptDiffLine[]
+  /** `approvedDiff` was cut at the line cap; the full text is still in `text`. */
+  approvedDiffTruncated?: boolean
 }
 
 export interface PromptSwitchResult {
@@ -85,10 +89,17 @@ export function readPromptVersion(versionName: string, paths: SupervisorPaths): 
     return { text, sha256: sha256Hex(text) }
   }
   const fileName = promptVersionFileName(raw)
-  const bytes = fs.readFileSync(promptVersionPath(fileName, paths))
+  const bytes = readPromptBytes(promptVersionPath(fileName, paths), fileName)
   const text = bytes.toString('utf8').trim()
   const approved = approvedTextIfChanged(paths, fileName, bytes)
-  return { text, sha256: sha256Hex(bytes), ...(approved === null ? {} : { approvedDiff: diffLines(approved, text) }) }
+  if (approved === null) return { text, sha256: sha256Hex(bytes) }
+  const changes = boundedDiff(approved, text)
+  return {
+    text,
+    sha256: sha256Hex(bytes),
+    approvedDiff: changes.diff,
+    ...(changes.truncated ? { approvedDiffTruncated: true } : {})
+  }
 }
 
 /** Full text of a stored prompt version (or the built-in default). */
@@ -142,9 +153,16 @@ export function switchPromptVersion(
     return { version: BUILTIN_PROMPT_LABEL, ...(aside ? { note: movedAsideNote(aside) } : {}) }
   }
   const fileName = promptVersionFileName(raw)
-  const bytes = fs.readFileSync(promptVersionPath(fileName, paths))
+  const bytes = readPromptBytes(promptVersionPath(fileName, paths), fileName)
   requireViewed(fileName, viewedSha256, bytes)
   return { version: activateVersion(fileName, bytes, paths, source) }
+}
+
+/** Refuse a change whose diff the panel had to cut: the owner was not shown all of it. */
+function requireShowable(what: string, approvedText: string, text: string): void {
+  if (boundedDiff(approvedText, text).truncated) {
+    throw new Error(`${what} has too many changes to show in full (over ${MAX_DIFF_LINES} diff lines), so it cannot be approved here`)
+  }
 }
 
 /** Refuse an approval that does not carry the hash of what the file holds now. */
@@ -231,10 +249,12 @@ export function approvePromptProposal(
   const bytes = readPromptProposalBytes(paths, fileName)
   requireViewed(`Proposal ${fileName}`, viewedSha256, bytes)
   const text = bytes.toString('utf8').trim()
-  const problems = lintPromptText(text, { maxChars, activeChars: resolveActivePrompt(paths).text.length })
+  const active = resolveActivePrompt(paths).text
+  const problems = lintPromptText(text, { maxChars, activeChars: active.length })
   if (problems.length > 0) {
     throw new Error(`Proposal ${fileName} cannot be approved: ${problems.map((p) => p.message).join('; ')}`)
   }
+  requireShowable(`Proposal ${fileName}`, active, text)
   const stored = storePromptVersion(text, paths)
   const version = activateVersion(stored.fileName, stored.bytes, paths, 'proposal')
   try {
@@ -258,6 +278,8 @@ export interface CurrentPromptView {
   problems: string[]
   /** Changes from the approved text to this text. */
   diff: PromptDiffLine[]
+  /** The diff was cut at the line cap; such a change cannot be approved from this view. */
+  truncated: boolean
 }
 
 /** An empty prompt or one without the placeholders stalls the clock, whoever approves it. */
@@ -276,7 +298,7 @@ export function viewCurrentPrompt(paths: SupervisorPaths): CurrentPromptView {
     sha256: sha256Hex(current.bytes),
     approvedVersion: approved.version,
     problems: blockingProblems(text),
-    diff: diffLines(approved.text, text)
+    ...boundedDiff(approved.text, text)
   }
 }
 
@@ -289,8 +311,10 @@ export function viewCurrentPrompt(paths: SupervisorPaths): CurrentPromptView {
 export function approveCurrentPrompt(viewedSha256: string, paths: SupervisorPaths): string {
   const current = readCurrentForApproval(paths)
   requireViewed('current.txt', viewedSha256, current.bytes)
-  const problems = blockingProblems(current.bytes.toString('utf8').trim())
+  const text = current.bytes.toString('utf8').trim()
+  const problems = blockingProblems(text)
   if (problems.length > 0) throw new Error(`current.txt cannot be approved: ${problems.join('; ')}`)
+  requireShowable('current.txt', resolveActivePrompt(paths).text, text)
   recordApprovedBytes(paths, current.fileName, current.bytes, 'adopt')
   return current.fileName.replace(/\.txt$/i, '')
 }

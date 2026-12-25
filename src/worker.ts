@@ -30,7 +30,7 @@ import {
 } from './open-target'
 import {
   DEFAULT_PROMPT_MAX_CHARS,
-  diffLines,
+  boundedDiff,
   lintPromptText,
   promptMaxChars,
   readPromptProposalBytes,
@@ -1345,7 +1345,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       sha256: sha256Hex(bytes),
       activeVersion: active.version,
       problems: lintPromptText(text, limits).map((p) => p.message),
-      diff: diffLines(active.text, text)
+      ...boundedDiff(active.text, text)
     } as any
   })
 

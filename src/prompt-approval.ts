@@ -24,7 +24,12 @@ export const PROMPT_MAX_CHARS_MAX = 200000
 const PROPOSALS_DIR = 'proposals'
 const REJECTED_DIR = 'rejected'
 const MAX_PROPOSALS_LISTED = 100
-const MAX_PROPOSAL_BYTES = 1024 * 1024
+/** No prompt file larger than this is read: twice the largest budget, to leave room for multi-byte text. */
+export const MAX_PROMPT_BYTES = 2 * PROMPT_MAX_CHARS_MAX
+/** Bytes of proposals one listing reads; files it has read before and that did not change cost nothing. */
+export const LISTING_READ_BUDGET_BYTES = 3 * MAX_PROMPT_BYTES
+/** A diff longer than this is cut, and a change that cannot be shown in full cannot be approved. */
+export const MAX_DIFF_LINES = 5000
 /** Above this many cell comparisons the diff stops aligning lines and lists removed then added. */
 const MAX_DIFF_CELLS = 4_000_000
 
@@ -67,6 +72,13 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+/** Read a prompt file, refusing one over the size limit before reading it. */
+export function readPromptBytes(file: string, label: string): Buffer {
+  const size = fs.statSync(file).size
+  if (size > MAX_PROMPT_BYTES) throw new Error(`${label} is too large to read (${size} bytes; the limit is ${MAX_PROMPT_BYTES})`)
+  return fs.readFileSync(file)
+}
+
 export function sha256Hex(data: string | Buffer): string {
   return createHash('sha256').update(data).digest('hex')
 }
@@ -97,39 +109,49 @@ export function promptMaxChars(value: unknown): number {
   return Math.max(PROMPT_MAX_CHARS_MIN, Math.min(PROMPT_MAX_CHARS_MAX, n))
 }
 
+/** What the lint needs to know about a text; kept per proposal file so an unchanged file is not read again. */
+interface PromptFacts {
+  chars: number
+  missing: string[]
+}
+
+function promptFacts(text: string): PromptFacts {
+  const trimmed = String(text ?? '').trim()
+  return { chars: trimmed.length, missing: trimmed.length === 0 ? [] : missingPromptPlaceholders(trimmed) }
+}
+
+function problemsFromFacts(facts: PromptFacts, limits: { maxChars: number; activeChars: number }): PromptProblem[] {
+  if (facts.chars === 0) return [{ code: 'empty', message: 'Prompt text cannot be empty' }]
+  const problems: PromptProblem[] = []
+  if (facts.missing.length > 0) {
+    problems.push({
+      code: 'placeholders',
+      message: `Prompt must contain ${facts.missing.join(' and ')} so the clock can fill in the cycle and completion file`
+    })
+  }
+  const { maxChars, activeChars } = limits
+  if (facts.chars > maxChars) {
+    if (activeChars <= maxChars) {
+      problems.push({ code: 'size', message: `Prompt is ${facts.chars} characters; the size budget is ${maxChars}` })
+    } else if (facts.chars >= activeChars) {
+      problems.push({
+        code: 'size',
+        message:
+          `Prompt is ${facts.chars} characters; the size budget is ${maxChars} and the active prompt is ` +
+          `${activeChars}, so a new version must be smaller than the active prompt`
+      })
+    }
+  }
+  return problems
+}
+
 /**
  * Problems that stop a prompt text from becoming the active prompt. Size: it fits the budget, or
  * the active prompt is already over the budget and this text is strictly smaller than it, so an
  * over-budget prompt can only shrink. Lengths are of the trimmed text.
  */
 export function lintPromptText(text: string, limits: { maxChars: number; activeChars: number }): PromptProblem[] {
-  const trimmed = String(text ?? '').trim()
-  if (trimmed.length === 0) return [{ code: 'empty', message: 'Prompt text cannot be empty' }]
-  const problems: PromptProblem[] = []
-  const missing = missingPromptPlaceholders(trimmed)
-  if (missing.length > 0) {
-    problems.push({
-      code: 'placeholders',
-      message: `Prompt must contain ${missing.join(' and ')} so the clock can fill in the cycle and completion file`
-    })
-  }
-  const { maxChars, activeChars } = limits
-  if (trimmed.length > maxChars) {
-    if (activeChars <= maxChars) {
-      problems.push({
-        code: 'size',
-        message: `Prompt is ${trimmed.length} characters; the size budget is ${maxChars}`
-      })
-    } else if (trimmed.length >= activeChars) {
-      problems.push({
-        code: 'size',
-        message:
-          `Prompt is ${trimmed.length} characters; the size budget is ${maxChars} and the active prompt is ` +
-          `${activeChars}, so a new version must be smaller than the active prompt`
-      })
-    }
-  }
-  return problems
+  return problemsFromFacts(promptFacts(text), limits)
 }
 
 function recordPath(paths: PromptPaths): string {
@@ -231,7 +253,7 @@ function readCurrent(paths: PromptPaths): CurrentPrompt | null {
   const real = fs.realpathSync(paths.promptFile)
   return {
     fileName: path.basename(real),
-    bytes: fs.readFileSync(paths.promptFile),
+    bytes: readPromptBytes(paths.promptFile, 'current.txt'),
     inside: path.dirname(real) === fs.realpathSync(paths.promptDir)
   }
 }
@@ -268,7 +290,7 @@ const HOW_TO_APPROVE = 'To approve a prompt, view a version in the Mentat panel 
 
 function readIfHash(file: string, sha256: string): Buffer | null {
   try {
-    const bytes = fs.readFileSync(file)
+    const bytes = readPromptBytes(file, path.basename(file))
     return sha256Hex(bytes) === sha256 ? bytes : null
   } catch {
     // Missing or unreadable is the same answer here: this is not the approved text.
@@ -448,10 +470,7 @@ function proposalPath(paths: PromptPaths, fileName: unknown): string {
 
 /** The bytes of a pending proposal, read once: hash, show and store these, never a second read. */
 export function readPromptProposalBytes(paths: PromptPaths, fileName: unknown): Buffer {
-  const file = proposalPath(paths, fileName)
-  const size = fs.statSync(file).size
-  if (size > MAX_PROPOSAL_BYTES) throw new Error(`Proposal is too large to read (${size} bytes): ${String(fileName)}`)
-  return fs.readFileSync(file)
+  return readPromptBytes(proposalPath(paths, fileName), `Proposal ${String(fileName)}`)
 }
 
 /** Full text of a pending proposal. */
@@ -459,7 +478,14 @@ export function readPromptProposal(paths: PromptPaths, fileName: unknown): strin
   return readPromptProposalBytes(paths, fileName).toString('utf8').trim()
 }
 
-/** Pending proposals, highest number first, each linted against the budget and the active prompt's size. */
+/** Facts of proposal files already read, by path; valid while the file's size and modified time are the same. */
+const proposalFactsCache = new Map<string, { size: number; mtimeMs: number; facts: PromptFacts }>()
+
+/**
+ * Pending proposals, highest number first, each linted against the budget and the active prompt's
+ * size. Bounded: at most `MAX_PROPOSALS_LISTED` files, none over `MAX_PROMPT_BYTES`, and at most
+ * `LISTING_READ_BUDGET_BYTES` read per call. A file left unread says so and is read by a later call.
+ */
 export function listPromptProposals(paths: PromptPaths, limits: { maxChars: number; activeChars: number }): PromptProposalSummary[] {
   const dir = proposalsDir(paths)
   let names: string[]
@@ -471,28 +497,53 @@ export function listPromptProposals(paths: PromptPaths, limits: { maxChars: numb
   }
   const out: PromptProposalSummary[] = []
   const sorted = names.filter(isProposalName).sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }))
+  const listed = new Set<string>()
+  let bytesRead = 0
   for (const fileName of sorted.slice(0, MAX_PROPOSALS_LISTED)) {
+    const file = path.join(dir, fileName)
+    listed.add(file)
     let summary: PromptProposalSummary
     try {
-      const file = path.join(dir, fileName)
       const stat = fs.statSync(file)
       if (!stat.isFile()) continue
       const base = { fileName, activeChars: limits.activeChars, modifiedAt: Math.round(stat.mtimeMs) }
-      if (stat.size > MAX_PROPOSAL_BYTES) {
-        summary = { ...base, chars: stat.size, delta: stat.size - limits.activeChars, problems: [`File is too large to read (${stat.size} bytes)`] }
-      } else {
-        const text = readPromptProposal(paths, fileName)
-        summary = {
-          ...base,
-          chars: text.length,
-          delta: text.length - limits.activeChars,
-          problems: lintPromptText(text, limits).map((p) => p.message)
+      const unread = (problem: string): PromptProposalSummary => ({
+        ...base,
+        chars: stat.size,
+        delta: stat.size - limits.activeChars,
+        problems: [problem]
+      })
+      const cached = proposalFactsCache.get(file)
+      let facts: PromptFacts | null = cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs ? cached.facts : null
+      if (!facts) {
+        if (stat.size > MAX_PROMPT_BYTES) {
+          summary = unread(`File is too large to read (${stat.size} bytes; the limit is ${MAX_PROMPT_BYTES})`)
+          out.push(summary)
+          continue
         }
+        if (bytesRead > 0 && bytesRead + stat.size > LISTING_READ_BUDGET_BYTES) {
+          summary = unread('Not read yet: there are many large proposals. It is checked on a later refresh.')
+          out.push(summary)
+          continue
+        }
+        bytesRead += stat.size
+        facts = promptFacts(readPromptProposal(paths, fileName))
+        proposalFactsCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, facts })
+      }
+      summary = {
+        ...base,
+        chars: facts.chars,
+        delta: facts.chars - limits.activeChars,
+        problems: problemsFromFacts(facts, limits).map((p) => p.message)
       }
     } catch (err: unknown) {
       summary = { fileName, chars: 0, activeChars: limits.activeChars, delta: 0, modifiedAt: 0, problems: [errorMessage(err)] }
     }
     out.push(summary)
+  }
+  // Forget files of this folder that are gone, so the cache cannot grow without bound.
+  for (const key of proposalFactsCache.keys()) {
+    if (path.dirname(key) === dir && !listed.has(key)) proposalFactsCache.delete(key)
   }
   return out
 }
@@ -517,20 +568,29 @@ export function rejectPromptProposal(paths: PromptPaths, fileName: unknown): str
  */
 export function removePromptProposal(paths: PromptPaths, fileName: unknown, approvedSha256: string): void {
   const file = proposalPath(paths, fileName)
-  if (sha256Hex(fs.readFileSync(file)) !== approvedSha256) {
+  if (sha256Hex(readPromptBytes(file, 'The proposal')) !== approvedSha256) {
     throw new Error('the proposal file changed after it was approved; it was left in place as a new proposal')
   }
   fs.rmSync(file)
 }
 
+const diffLinesOf = (text: string): string[] => (text === '' ? [] : text.replace(/\r\n?/g, '\n').split('\n'))
+
 /**
- * Line diff from `before` to `after`: kept (' '), removed ('-') and added ('+') lines in order.
- * Lines common to both ends are matched first; a middle too large to align is listed as all of
- * its removed lines followed by all of its added lines.
+ * Line diff from `before` to `after`: kept (' '), removed ('-') and added ('+') lines in order,
+ * at most `maxLines` of them (`truncated` says the rest was cut). CRLF and LF line ends are the
+ * same line. Lines common to both ends are matched first; a middle too large to align is listed
+ * as all of its removed lines followed by all of its added lines.
  */
-export function diffLines(before: string, after: string): PromptDiffLine[] {
-  const a = before === '' ? [] : before.split('\n')
-  const b = after === '' ? [] : after.split('\n')
+export function boundedDiff(before: string, after: string, maxLines = MAX_DIFF_LINES): { diff: PromptDiffLine[]; truncated: boolean } {
+  const a = diffLinesOf(before)
+  const b = diffLinesOf(after)
+  const diff: PromptDiffLine[] = []
+  let truncated = false
+  const push = (op: PromptDiffLine['op'], text: string): void => {
+    if (diff.length < maxLines) diff.push({ op, text })
+    else truncated = true
+  }
   let start = 0
   while (start < a.length && start < b.length && a[start] === b[start]) start++
   let endA = a.length
@@ -539,13 +599,14 @@ export function diffLines(before: string, after: string): PromptDiffLine[] {
     endA--
     endB--
   }
-  const keep = (text: string): PromptDiffLine => ({ op: ' ', text })
-  const out: PromptDiffLine[] = a.slice(0, start).map(keep)
+  for (let k = 0; k < start && !truncated; k++) push(' ', a[k])
   const midA = a.slice(start, endA)
   const midB = b.slice(start, endB)
-  if (midA.length * midB.length > MAX_DIFF_CELLS) {
-    for (const text of midA) out.push({ op: '-', text })
-    for (const text of midB) out.push({ op: '+', text })
+  if (truncated) {
+    // Already past the cap: nothing more is kept, so there is nothing to align.
+  } else if (midA.length * midB.length > MAX_DIFF_CELLS) {
+    for (let k = 0; k < midA.length && !truncated; k++) push('-', midA[k])
+    for (let k = 0; k < midB.length && !truncated; k++) push('+', midB[k])
   } else {
     // lcs[i][j]: length of the longest common subsequence of midA[i..] and midB[j..].
     const width = midB.length + 1
@@ -558,20 +619,25 @@ export function diffLines(before: string, after: string): PromptDiffLine[] {
     }
     let i = 0
     let j = 0
-    while (i < midA.length && j < midB.length) {
+    while (i < midA.length && j < midB.length && !truncated) {
       if (midA[i] === midB[j]) {
-        out.push(keep(midA[i]))
+        push(' ', midA[i])
         i++
         j++
       } else if (lcs[(i + 1) * width + j] >= lcs[i * width + j + 1]) {
-        out.push({ op: '-', text: midA[i++] })
+        push('-', midA[i++])
       } else {
-        out.push({ op: '+', text: midB[j++] })
+        push('+', midB[j++])
       }
     }
-    while (i < midA.length) out.push({ op: '-', text: midA[i++] })
-    while (j < midB.length) out.push({ op: '+', text: midB[j++] })
+    while (i < midA.length && !truncated) push('-', midA[i++])
+    while (j < midB.length && !truncated) push('+', midB[j++])
   }
-  for (const text of a.slice(endA)) out.push(keep(text))
-  return out
+  for (let k = endA; k < a.length && !truncated; k++) push(' ', a[k])
+  return { diff, truncated }
+}
+
+/** The whole line diff, uncut: for texts known to be small. */
+export function diffLines(before: string, after: string): PromptDiffLine[] {
+  return boundedDiff(before, after, Number.MAX_SAFE_INTEGER).diff
 }
