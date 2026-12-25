@@ -488,6 +488,106 @@ describe('scrubSecrets: formats', () => {
   })
 })
 
+describe('scrubSecrets: padding around the separator', () => {
+  const SECRET = 'hunter2hunter2'
+  for (const pad of [1, 9, 100, 5000]) {
+    for (const [label, ws] of [['spaces', ' '], ['tabs', '\t']] as const) {
+      it(`redacts a value with ${pad} ${label} on each side of the separator`, () => {
+        for (const sep of ['=', ':']) {
+          const padding = ws.repeat(pad)
+          const { text } = scrubSecrets(`password${padding}${sep}${padding}${SECRET} tail`)
+          assert.ok(!text.includes(SECRET), `leaked with ${sep}: ${text.slice(0, 40)}`)
+          assert.ok(text.endsWith(' tail'))
+        }
+      })
+    }
+  }
+
+  it('redacts with padding on one side only', () => {
+    assert.ok(!scrubSecrets(`api_key${' '.repeat(50)}:abcdef123456`).text.includes('abcdef123456'))
+    assert.ok(!scrubSecrets(`api_key:${' '.repeat(50)}abcdef123456`).text.includes('abcdef123456'))
+  })
+
+  it('redacts a quoted JSON pair with padding around the colon', () => {
+    const { text } = scrubSecrets(`{"password"${' '.repeat(30)}:${' '.repeat(30)}"${SECRET}"}`)
+    assert.ok(!text.includes(SECRET), text)
+    assert.ok(text.endsWith('"}'))
+  })
+
+  it('redacts an Authorization header with padding around the colon', () => {
+    const { text } = scrubSecrets(`Authorization${' '.repeat(30)}:${' '.repeat(30)}Custom-scheme zzzzzzzzzz`)
+    assert.ok(!text.includes('zzzzzzzzzz'), text)
+  })
+
+  it('does not look past an earlier separator for the name', () => {
+    // "token" is before the first separator; the second separator's name is "x", so its value is not a secret
+    const { text } = scrubSecrets('token=aaa x=plainvalue')
+    assert.equal(text, 'token=[REDACTED] x=plainvalue')
+  })
+
+  it('stays fast on huge runs of blanks around separators', () => {
+    const lines = [
+      'token' + ' '.repeat(16_000), // a name with no separator
+      ' ='.repeat(8_000),
+      ' '.repeat(16_000) + '=' + ' '.repeat(100),
+      'password' + ' '.repeat(7_000) + '=' + ' '.repeat(7_000) + 'hunter2hunter2'
+    ]
+    const body = Array.from({ length: 100 }, (_, i) => lines[i % lines.length]).join('\n')
+    const t = performance.now()
+    const { text } = scrubSecrets(body)
+    const ms = performance.now() - t
+    assert.ok(ms < 1000, `took ${Math.round(ms)} ms`)
+    assert.ok(!text.includes('hunter2hunter2'))
+  })
+
+  it('replaces a 1 MB line of spaces around a separator without scanning it', () => {
+    const t = performance.now()
+    const { text } = scrubSecrets('password' + ' '.repeat(500_000) + '=' + ' '.repeat(500_000) + 'hunter2hunter2')
+    assert.ok(performance.now() - t < 1000)
+    assert.ok(!text.includes('hunter2hunter2'))
+  })
+})
+
+describe('scrubSecrets: private keys on shared lines', () => {
+  it('drops the body after an END and BEGIN that share a line', () => {
+    const text = ['x', '-----BEGIN PRIVATE KEY-----', 'AAAA', '-----END PRIVATE KEY----------BEGIN PRIVATE KEY-----', 'BBBB', 'CCCC', '-----END PRIVATE KEY-----', 'after'].join('\n')
+    const out = scrubSecrets(text).text
+    for (const leak of ['AAAA', 'BBBB', 'CCCC']) assert.ok(!out.includes(leak), `${leak} leaked: ${out}`)
+    assert.ok(out.startsWith('x\n'))
+    assert.ok(out.endsWith('\nafter'))
+  })
+
+  it('treats a lone END followed by a BEGIN on one line as the start of a key', () => {
+    const out = scrubSecrets('-----END PRIVATE KEY----------BEGIN PRIVATE KEY-----\nBBBB\nCCCC').text
+    assert.ok(!out.includes('BBBB') && !out.includes('CCCC'), out)
+  })
+
+  it('keeps going after a complete key and a second BEGIN on the same line', () => {
+    const out = scrubSecrets('-----BEGIN PRIVATE KEY-----AAAA-----END PRIVATE KEY-----mid-----BEGIN RSA PRIVATE KEY-----\nBBBB\n-----END RSA PRIVATE KEY-----\nafter').text
+    assert.ok(!out.includes('AAAA') && !out.includes('BBBB'), out)
+    assert.ok(out.includes('mid'))
+    assert.ok(out.endsWith('\nafter'))
+  })
+
+  it('does not treat a certificate as a key', () => {
+    const cert = '-----BEGIN CERTIFICATE-----\nMIIDdzCC\n-----END CERTIFICATE-----'
+    assert.equal(scrubSecrets(cert).text, cert)
+  })
+
+  it('stays linear on many repeated markers', () => {
+    const t = performance.now()
+    scrubSecrets(Array.from({ length: 100 }, () => '-----BEGIN x '.repeat(1200)).join('\n'))
+    scrubSecrets(Array.from({ length: 100 }, () => '-----END PRIVATE KEY-----'.repeat(600)).join('\n'))
+    assert.ok(performance.now() - t < 1000)
+  })
+})
+
+describe('scrubSecrets: URL userinfo', () => {
+  it('redacts a password with an empty username', () => {
+    assert.equal(scrubSecrets('redis://:p4ssw0rd@cache.example.com:6379/0').text, 'redis://:[REDACTED]@cache.example.com:6379/0')
+  })
+})
+
 describe('scrubSecrets: linear time on hostile input', () => {
   const LIMIT_MS = 1000
   const timed = (text: string): { ms: number; out: string } => {
