@@ -102,6 +102,15 @@ describe('runTestCommand: exit codes and the log', () => {
     assert.match(r.spawnError ?? '', /empty/i)
   })
 
+  it('rejects an empty command even when a wrapper is given', async () => {
+    for (const argv of [[], ['']]) {
+      const r = await runTestCommand(nodeRun('', { wrapper: [NODE, '-e', 'console.log("ran")'], argv }))
+      assert.equal(r.exit, null)
+      assert.match(r.spawnError ?? '', /empty/i)
+      assert.equal(r.logTail, '')
+    }
+  })
+
   it('never uses a shell: metacharacters in an argument stay literal arguments', async () => {
     const hostile = '; echo INJECTED && $(touch pwned)'
     const opts = nodeRun('console.log(JSON.stringify(process.argv.slice(1)))', {}, ['plain arg', hostile])
@@ -219,6 +228,33 @@ describe('runTestCommand: secret scrub', () => {
   })
 })
 
+describe('runTestCommand: colour codes around secrets', () => {
+  const token = 'ghp_' + 'A1b2C3d4E5'.repeat(4)
+
+  it('redacts a token right after a colour code, in the tail and the stored log', async () => {
+    const opts = nodeRun(`console.log("\\u001b[32m${token}\\u001b[0m")`)
+    const r = await runTestCommand(opts)
+    assert.doesNotMatch(r.logTail, /ghp_A1b2/)
+    assert.doesNotMatch(fs.readFileSync(opts.logPath, 'utf8'), /ghp_A1b2/)
+    assert.ok(r.redactions >= 1)
+  })
+
+  it('redacts a token that a colour code splits in two', async () => {
+    const opts = nodeRun(`console.log("${token.slice(0, 20)}\\u001b[0m${token.slice(20)}")`)
+    const r = await runTestCommand(opts)
+    assert.doesNotMatch(r.logTail, /A1b2C3d4E5A1b2/)
+    assert.doesNotMatch(fs.readFileSync(opts.logPath, 'utf8'), /A1b2C3d4E5A1b2/)
+    assert.ok(r.redactions >= 1)
+  })
+
+  it('strips colour codes from the stored log as well as the tail', async () => {
+    const opts = nodeRun('console.log("\\u001b[31mred text\\u001b[0m")')
+    const r = await runTestCommand(opts)
+    assert.equal(fs.readFileSync(opts.logPath, 'utf8').includes('\u001b'), false)
+    assert.match(r.logTail, /red text/)
+  })
+})
+
 describe('runTestCommand: environment', () => {
   it('does not pass secret-looking variables, but passes the allowlist', async () => {
     const env = {
@@ -262,13 +298,20 @@ describe('runTestCommand: environment', () => {
       EXTRA_SECRET: 's',
       EMPTY: undefined
     }
-    const env = buildTestEnv(source, ['EXTRA_PLAIN', 'EXTRA_SECRET', 'EMPTY', 'not a name', 'MISSING'], 'linux')
+    const { env, extraValues } = buildTestEnv(source, ['EXTRA_PLAIN', 'EXTRA_SECRET', 'EMPTY', 'not a name', 'MISSING'], 'linux')
     assert.deepEqual(env, { PATH: '/bin', HOME: '/h', TMPDIR: '/t', LC_ALL: 'C', EXTRA_PLAIN: 'e', EXTRA_SECRET: 's' })
+    assert.deepEqual(extraValues, ['e', 's'])
   })
 
   it('buildTestEnv: matches Windows names case-insensitively and keeps SystemRoot', () => {
-    const env = buildTestEnv({ Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe', Foo: 'bar' }, [], 'win32')
+    const { env } = buildTestEnv({ Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe', Foo: 'bar' }, [], 'win32')
     assert.deepEqual(env, { Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe' })
+  })
+
+  it('buildTestEnv: returns the values it added for extras even when the configured name differs in case (Windows)', () => {
+    const { env, extraValues } = buildTestEnv({ Path: 'C:\\x', my_deploy_token: 'value-in-lower-case' }, ['MY_DEPLOY_TOKEN'], 'win32')
+    assert.equal(env.my_deploy_token, 'value-in-lower-case')
+    assert.deepEqual(extraValues, ['value-in-lower-case'])
   })
 
   it('isSecretLikeName flags token, key, secret and password names only', () => {
@@ -381,6 +424,107 @@ describe('scrubSecrets', () => {
     assert.equal(text, 'value is [REDACTED] here, short is abc and 12 passed')
     assert.equal(count, 1)
     assert.equal(scrubSecrets('ok 12 tests, 0 failures, token count: 5').count, 0)
+  })
+})
+
+describe('scrubSecrets: formats', () => {
+  const cases: Array<[string, string, string]> = [
+    ['a JSON key and value', '{"password":"hunter2hunter2","user":"x"}', 'hunter2'],
+    ['a quoted separator', 'password: "hunter2hunter2"', 'hunter2'],
+    ['a single-quoted value', "api_key = 'abcdef123456'", 'abcdef123456'],
+    ['a short value', 'TOKEN=abc', 'abc'],
+    ['URL userinfo', 'git clone https://deploy:s3cretPassw0rd@git.example.com/org/repo.git', 's3cretPassw0rd'],
+    ['a GitLab token', 'glab auth glpat-' + 'x'.repeat(20), 'glpat-xxxx'],
+    ['an npm token', 'npm_' + 'a1B2c3D4e5'.repeat(3) + 'a1B2c3', 'npm_a1B2'],
+    ['a live Stripe secret key', 'sk_live_' + '4eC39HqLyjWDarjtT1zdp7dc', 'sk_live_4eC3'],
+    ['a live Stripe restricted key', 'rk_live_' + '4eC39HqLyjWDarjtT1zdp7dc', 'rk_live_4eC3']
+  ]
+  for (const [name, line, secret] of cases) {
+    it(`redacts ${name}`, () => {
+      const { text, count } = scrubSecrets(line)
+      assert.ok(!text.includes(secret), `${secret} survived in: ${text}`)
+      assert.ok(count >= 1)
+    })
+  }
+
+  it('keeps the shape of a key=value line so the log stays readable', () => {
+    assert.equal(scrubSecrets('TOKEN=abc rest').text, 'TOKEN=[REDACTED] rest')
+    assert.equal(scrubSecrets('{"password":"hunter2hunter2"}').text, '{"password":"[REDACTED]"}')
+    assert.equal(scrubSecrets('https://deploy:s3cretPassw0rd@host/x').text, 'https://deploy:[REDACTED]@host/x')
+  })
+
+  it('finds a secret after a name=value pair whose value is not secret', () => {
+    const { text } = scrubSecrets('a=b=token=hunter2hunter2')
+    assert.ok(!text.includes('hunter2'), text)
+  })
+
+  it('finds a secret name that follows a long run of name characters', () => {
+    const { text } = scrubSecrets('x'.repeat(300) + 'token=hunter2hunter2')
+    assert.ok(!text.includes('hunter2'), text)
+  })
+
+  it('does not redact ordinary lines, counts or already-redacted values twice', () => {
+    assert.equal(scrubSecrets('tokens: 100 used, 12 passed').count, 0)
+    assert.equal(scrubSecrets('token: [REDACTED]').count, 0)
+    assert.equal(scrubSecrets('plain text with a url https://example.com/path and a time 12:30:45').count, 0)
+  })
+
+  it('drops a private key block and its body, and nothing after it', () => {
+    const { text, count } = scrubSecrets('before\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3Nza\nbody2\n-----END OPENSSH PRIVATE KEY-----\nafter')
+    assert.equal(text, 'before\n[REDACTED]\nafter')
+    assert.equal(count, 1)
+    assert.equal(scrubSecrets('x\n-----BEGIN PRIVATE KEY-----\nunterminated body').text, 'x\n[REDACTED]')
+  })
+
+  it('strips colour codes before matching, so a code cannot hide or split a token', () => {
+    const token = 'ghp_' + 'Q'.repeat(36)
+    assert.equal(scrubSecrets(`\u001b[32m${token}\u001b[0m`).text, '[REDACTED]')
+    assert.equal(scrubSecrets(`${token.slice(0, 10)}\u001b[0m${token.slice(10)}`).text, '[REDACTED]')
+  })
+
+  it('does not treat the tail of a longer word as a token prefix', () => {
+    const word = 'xghp_' + 'a'.repeat(36)
+    assert.equal(scrubSecrets(word).count, 0)
+  })
+})
+
+describe('scrubSecrets: linear time on hostile input', () => {
+  const LIMIT_MS = 1000
+  const timed = (text: string): { ms: number; out: string } => {
+    const t = performance.now()
+    const { text: out } = scrubSecrets(text)
+    return { ms: performance.now() - t, out }
+  }
+
+  it('does not backtrack on a 1 MB line of repeated ".token"', () => {
+    const { ms } = timed('.token'.repeat(Math.ceil(1_000_000 / 6)))
+    assert.ok(ms < LIMIT_MS, `took ${Math.round(ms)} ms`)
+  })
+
+  it('does not backtrack on a 1 MB line of repeated "a-"', () => {
+    const { ms } = timed('a-'.repeat(500_000))
+    assert.ok(ms < LIMIT_MS, `took ${Math.round(ms)} ms`)
+  })
+
+  it('replaces a line over the length cap instead of scanning it', () => {
+    const { out } = timed('a-'.repeat(500_000))
+    assert.match(out, /^\[REDACTED: 1000000 character line omitted\]$/)
+  })
+
+  it('keeps every rule linear on lines just under the cap, for each rule family', () => {
+    const units = ['.token', 'a-', 'eyJ', 'eyJaaaaaaaa.', 'ghp_', 'github_pat_', 'sk-', 'xoxb-', 'AKIA', 'Bearer ', 'authorization:', '://a:', '=', ': ', 'token=', '"', ' ', '\u001b[', '-----BEGIN ']
+    const slow: string[] = []
+    for (const unit of units) {
+      const body = Array.from({ length: 100 }, () => unit.repeat(Math.floor(10_000 / unit.length))).join('\n')
+      const { ms } = timed(body)
+      if (ms >= LIMIT_MS) slow.push(`${JSON.stringify(unit)}: ${Math.round(ms)} ms`)
+    }
+    assert.deepEqual(slow, [])
+  })
+
+  it('redacts a real secret that follows hostile text on another line', () => {
+    const { out } = timed('.token'.repeat(1000) + '\nTOKEN=abc')
+    assert.match(out, /TOKEN=\[REDACTED\]$/)
   })
 })
 
