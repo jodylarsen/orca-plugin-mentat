@@ -5,6 +5,8 @@ import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from 
 import {
   buildBriefingRequest,
   CUSTOM_PROMPT_VERSION,
+  focusToRestore,
+  promptApplyBlocker,
   promptApplyRequest,
   promptEditorModel,
   promptReplyAccepted,
@@ -513,12 +515,15 @@ document.addEventListener('click', async (ev) => {
   } else if (action === 'apply-prompt-version') {
     // Sent only when the picker and the editor on screen are exactly what the model holds, so the
     // hash is for the text the owner is looking at; the worker refuses if the file changed since.
-    const request = promptApplyRequest(promptEditorModel(snapshot?.clock, promptUi.editor), {
-      version: $('prompt-version-select')?.value,
-      text: $('prompt-editor')?.value
-    })
+    const model = promptEditorModel(snapshot?.clock, promptUi.editor)
+    const shown = { version: $('prompt-version-select')?.value, text: $('prompt-editor')?.value }
+    const request = promptApplyRequest(model, shown)
     if (!request) {
+      // Never a silent no-op: say why nothing was sent, and show the state again.
+      const why = promptApplyBlocker(model, shown)
+      reportError('panel:prompt-apply', why)
       renderAll(true)
+      showToast(why, true)
       return
     }
     try {
@@ -568,6 +573,13 @@ function takePromptWarnings() {
   return warnings
 }
 
+/** Give focus back to the control (by id) that a re-render replaced, without scrolling; not if the owner moved focus. */
+function restoreFocus(focusId) {
+  const active = document.activeElement
+  const id = focusToRestore(focusId, active ? { tag: active.tagName, id: active.id } : null)
+  if (id) $(id)?.focus({ preventScroll: true })
+}
+
 /**
  * Load a stored version as it is on disk into the editor, with the hash of that text. A reply is
  * dropped unless it is for the load still wanted and the Supervisor tab is on screen.
@@ -576,8 +588,11 @@ async function loadPromptVersion(version) {
   if (!version) return
   const before = promptUi.editor?.loading ? null : promptUi.editor
   const seq = ++promptRequestSeq
+  // The picker or the View button that started this: the re-renders replace it, so focus is given back.
+  const focusId = document.activeElement?.id || ''
   promptUi.editor = { version, loading: true }
   renderAll(true)
+  restoreFocus(focusId)
   const accepted = () => promptReplyAccepted({ seq, currentSeq: promptRequestSeq, activeTab, editor: promptUi.editor, version })
   // Left behind by a tab switch or a newer pick: if this load is still the one in the state, forget it.
   const abandon = () => {
@@ -596,6 +611,7 @@ async function loadPromptVersion(version) {
       ...(Array.isArray(res?.approvedDiff) ? { approvedDiff: res.approvedDiff, approvedDiffTruncated: Boolean(res.approvedDiffTruncated) } : {})
     }
     renderAll(true)
+    restoreFocus(focusId)
   } catch (err) {
     reportError('panel:prompt-load', err)
     if (!accepted()) {
@@ -604,6 +620,7 @@ async function loadPromptVersion(version) {
     }
     promptUi.editor = before
     renderAll(true)
+    restoreFocus(focusId)
     showToast(`Could not load prompt text: ${err?.message || err}`, true)
   }
 }

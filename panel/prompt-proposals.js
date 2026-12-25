@@ -93,6 +93,14 @@ function warningHtml(warning, ui) {
     </div>`
 }
 
+/**
+ * Body of the prompt editor's <textarea>. The HTML parser drops one newline directly after the
+ * opening tag, so one is emitted first: a text that itself starts with a newline keeps it.
+ */
+export function promptEditorBodyHtml(text) {
+  return `\n${esc(text)}`
+}
+
 /** Warning and list of pending proposals, shown under the prompt version picker. Empty when there is nothing to show. */
 export function promptApprovalHtml(clock, ui = {}) {
   const proposals = Array.isArray(clock?.promptProposals) ? clock.promptProposals : []

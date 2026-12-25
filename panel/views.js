@@ -1,6 +1,6 @@
 import { launchCard } from './launch.js'
 import { esc } from './mindmap.js'
-import { currentViewHtml, promptApprovalHtml, proposalViewHtml, versionDiffHtml } from './prompt-proposals.js'
+import { currentViewHtml, promptApprovalHtml, promptEditorBodyHtml, proposalViewHtml, versionDiffHtml } from './prompt-proposals.js'
 import { promptEditorModel } from './logic.js'
 import { stateLabel } from './state-diagram.js'
 
@@ -96,7 +96,7 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
             <button type="button" id="btn-apply-prompt" class="mm-btn" data-action="apply-prompt-version" title="Apply approves the text shown in the editor" ${ed.canApply ? '' : 'disabled'}>Apply</button>
           </div>
         </div>
-        <textarea id="prompt-editor" class="ins-input" rows="10" ${ed.readOnly ? 'readonly' : ''} aria-describedby="prompt-hint" placeholder="Enter new supervisor prompt (preserve {cycle} and {completed_path})…">${esc(ed.text)}</textarea>
+        <textarea id="prompt-editor" class="ins-input" rows="10" ${ed.readOnly ? 'readonly' : ''} aria-describedby="prompt-hint" placeholder="Enter new supervisor prompt (preserve {cycle} and {completed_path})…">${promptEditorBodyHtml(ed.text)}</textarea>
         <div id="prompt-hint" class="ins-k c-waiting" role="status" aria-live="polite">${esc(ed.hint)}</div>
         ${promptApprovalHtml(c, promptUi)}
       </section>

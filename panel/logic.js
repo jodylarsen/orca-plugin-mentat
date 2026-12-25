@@ -59,18 +59,21 @@ export function promptEditorModel(clock, editor) {
     editor && (editor.custom ? editor.version === CUSTOM_PROMPT_VERSION : versions.some((v) => v.name === editor.version))
   )
   if (!usesEditor) {
-    const active = versions.find((v) => v.label === clock?.activePromptVersion)
+    // The active prompt's own entry, or the first one when it has none (a current.txt that is a
+    // file of its own, an approved file that was deleted): that is the entry a picker shows when
+    // nothing is marked selected, so the model names it and View acts on it.
+    const shown = versions.find((v) => v.label === clock?.activePromptVersion) || versions[0]
     return {
       usesEditor,
-      selected: active ? active.name : '',
+      selected: shown ? shown.name : '',
       text: clock?.activePromptText || '',
       readOnly: true,
       custom: false,
       sha256: '',
       canApply: false,
-      canView: Boolean(active),
+      canView: Boolean(shown),
       versionDiff: null,
-      hint: active ? 'Press View to load the selected version as it is on disk. Apply approves the text you are shown.' : ''
+      hint: shown ? 'Press View to load the selected version as it is on disk. Apply approves the text you are shown.' : ''
     }
   }
   if (editor.custom) {
@@ -125,13 +128,45 @@ export function promptEditorModel(clock, editor) {
 }
 
 /**
- * What Apply sends, or null when it must not send. `shown` is what is on screen now (the
- * picker's value and the editor's text): it must be exactly the model's, so a hash is never sent
- * for text the owner is not looking at.
+ * The `value` a textarea reports for a text: CRLF and lone CR are LF there. Anything compared
+ * with what the editor shows goes through this, or a file saved with CRLF would never match.
+ */
+export function textareaValueOf(text) {
+  return String(text ?? '').replace(/\r\n?/g, '\n')
+}
+
+/**
+ * Why Apply must not send; '' when it may. `shown` is what is on screen now (the picker's value
+ * and the editor's `value`): it must be the model's selection and the model's text as a textarea
+ * shows it, so a hash is never sent for text the owner is not looking at.
+ */
+export function promptApplyBlocker(model, shown) {
+  if (!model) return 'The prompt editor is not ready.'
+  if (model.custom && !model.canApply) return model.hint || 'Enter a prompt first.'
+  if (!model.canApply) return 'Press View to load the selected version first; Apply approves the text you are shown.'
+  if (shown?.version !== model.selected) return 'Nothing was applied: another version is selected than the one loaded. Press View and try again.'
+  if (shown?.text !== textareaValueOf(model.text)) {
+    return 'Nothing was applied: the editor no longer shows the text that was loaded. Press View and try again.'
+  }
+  return ''
+}
+
+/**
+ * What Apply sends, or null when it must not send (see `promptApplyBlocker`). A stored version is
+ * approved by the hash of the file's bytes, which the worker verifies; a pasted prompt by its text.
  */
 export function promptApplyRequest(model, shown) {
-  if (!model?.canApply || shown?.version !== model.selected || shown?.text !== model.text) return null
-  return model.custom ? { version: model.selected, text: model.text } : { version: model.selected, sha256: model.sha256 }
+  if (promptApplyBlocker(model, shown)) return null
+  return model.custom ? { version: model.selected, text: shown.text } : { version: model.selected, sha256: model.sha256 }
+}
+
+/**
+ * The id to give focus back to after a re-render started from that control, or '' to leave focus
+ * alone: only when focus was lost (it sits on the body or nowhere), not when the owner moved it.
+ */
+export function focusToRestore(focusId, active) {
+  if (!focusId) return ''
+  return !active || active.tag === 'BODY' ? focusId : ''
 }
 
 /**

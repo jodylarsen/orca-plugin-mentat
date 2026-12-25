@@ -6,13 +6,16 @@ import {
   formatOptionLines,
   missingPromptPlaceholders,
   promptHint,
+  promptApplyBlocker,
   promptApplyRequest,
+  focusToRestore,
+  textareaValueOf,
   promptEditorModel,
   promptReplyAccepted,
   promptSizeNote,
   sanitizeUiState
 } from './logic.js'
-import { currentViewHtml, promptApprovalHtml, proposalActionKey, proposalViewHtml, versionDiffHtml } from './prompt-proposals.js'
+import { currentViewHtml, promptApprovalHtml, promptEditorBodyHtml, proposalActionKey, proposalViewHtml, versionDiffHtml } from './prompt-proposals.js'
 
 test('confirm gate: first press arms, second press within ttl confirms', () => {
   let t = 1000
@@ -362,4 +365,61 @@ test('prompt size note: over the budget, and whether it may still be applied', (
   assert.equal(promptSizeNote('x'.repeat(100), 100), '')
   assert.match(promptSizeNote('x'.repeat(101), 100), /101 characters; the size budget is 100/)
   assert.equal(promptSizeNote('x', undefined), '')
+})
+
+test('textarea value: CRLF and lone CR become LF, as a textarea reports them', () => {
+  assert.equal(textareaValueOf('a\r\nb\rc\nd'), 'a\nb\nc\nd')
+  assert.equal(textareaValueOf('\r\n\rx'), '\n\nx')
+  assert.equal(textareaValueOf(undefined), '')
+})
+
+test('Apply works for a version saved with CRLF or lone CR line ends, sending the hash of the file', () => {
+  for (const text of ['one {cycle}\r\ntwo {completed_path}\r\nthree', 'one {cycle}\rtwo {completed_path}']) {
+    const m = promptEditorModel(CLOCK, { ...VIEWED, text })
+    // What the textarea reports for that text.
+    const shown = { version: VIEWED.version, text: textareaValueOf(text) }
+    assert.equal(promptApplyBlocker(m, shown), '')
+    assert.deepEqual(promptApplyRequest(m, shown), { version: VIEWED.version, sha256: SHA })
+  }
+})
+
+test('Apply works for a pasted prompt that starts with a newline or has CRLF in the state', () => {
+  for (const text of ['\nmine {cycle} {completed_path}', 'mine {cycle}\r\n{completed_path}']) {
+    const m = promptEditorModel(CLOCK, { version: '__custom__', custom: true, text })
+    const shown = { version: '__custom__', text: textareaValueOf(text) }
+    assert.deepEqual(promptApplyRequest(m, shown), { version: '__custom__', text: textareaValueOf(text) })
+  }
+})
+
+test('the editor body keeps a leading newline: the parser drops the first one after <textarea>', () => {
+  assert.equal(promptEditorBodyHtml('\nstarts on line two <b>'), '\n\nstarts on line two &lt;b&gt;')
+  assert.equal(promptEditorBodyHtml('plain'), '\nplain')
+})
+
+test('when Apply does not send it says why', () => {
+  const m = promptEditorModel(CLOCK, VIEWED)
+  assert.match(promptApplyBlocker(m, { version: VIEWED.version, text: 'something else' }), /editor no longer shows/)
+  assert.match(promptApplyBlocker(m, { version: 'supervisor-prompt-v4.txt', text: VIEWED.text }), /another version is selected/)
+  assert.match(promptApplyBlocker(promptEditorModel(CLOCK, null), { version: 'supervisor-prompt-v3.txt', text: CLOCK.activePromptText }), /Press View/)
+  assert.match(promptApplyBlocker(promptEditorModel(CLOCK, { version: '__custom__', custom: true, text: 'x' }), { version: '__custom__', text: 'x' }), /Prompt must contain/)
+})
+
+test('prompt editor: when the active prompt is not in the list, the first entry is selected and can be viewed', () => {
+  // A current.txt that is a file of its own, or an approved file that was deleted: no option matches.
+  const m = promptEditorModel({ ...CLOCK, activePromptVersion: 'current' }, null)
+  assert.equal(m.selected, 'supervisor-prompt-v4.txt')
+  assert.equal(m.canView, true)
+  assert.equal(m.canApply, false)
+  assert.match(m.hint, /Press View/)
+  const empty = promptEditorModel({ ...CLOCK, promptVersions: [] }, null)
+  assert.equal(empty.selected, '')
+  assert.equal(empty.canView, false)
+})
+
+test('focus goes back to the control that started a re-render, unless the owner moved it', () => {
+  assert.equal(focusToRestore('btn-view-prompt', { tag: 'BODY', id: '' }), 'btn-view-prompt')
+  assert.equal(focusToRestore('prompt-version-select', null), 'prompt-version-select')
+  assert.equal(focusToRestore('btn-view-prompt', { tag: 'BUTTON', id: 'btn-view-prompt' }), '')
+  assert.equal(focusToRestore('btn-view-prompt', { tag: 'INPUT', id: 'mm-search' }), '')
+  assert.equal(focusToRestore('', { tag: 'BODY', id: '' }), '')
 })
