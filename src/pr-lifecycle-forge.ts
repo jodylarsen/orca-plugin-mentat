@@ -80,6 +80,30 @@ const MAX_PAGES = 20
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 const SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
 const REDACTED = '[redacted]'
+const RATE_LIMIT_TEXT = /rate limit/i
+
+/** A 403 that GitHub sent because of a rate limit, not a permission: retry later, do not read it as "unknown". */
+export class GithubRateLimitError extends ForgeHttpError {
+  readonly rateLimited = true
+  constructor(apiPath: string) {
+    super(403, apiPath)
+    this.message = `GitHub API rate limit hit (HTTP 403) for ${apiPath}`
+  }
+}
+
+type HeaderReader = { get?(name: string): string | null }
+
+/** Whether a failed response is a rate limit: quota header at 0, a retry-after header, or a body that says so. */
+async function isRateLimited(res: Awaited<ReturnType<FetchFn>>): Promise<boolean> {
+  const headers = (res as { headers?: HeaderReader }).headers
+  if (headers?.get?.('x-ratelimit-remaining')?.trim() === '0') return true
+  if (headers?.get?.('retry-after')) return true
+  try {
+    return RATE_LIMIT_TEXT.test(await res.text())
+  } catch {
+    return false
+  }
+}
 
 function redact(text: string, token: string): string {
   return token ? text.split(token).join(REDACTED) : text
@@ -118,7 +142,10 @@ export function githubClient(apiUrl: string, token: string, fetchFn: FetchFn, ti
     } catch (err) {
       throw new Error(`GitHub API request failed for ${apiPath}: ${redact(messageOf(err), token)}`)
     }
-    if (!res.ok) throw new ForgeHttpError(res.status, apiPath)
+    if (!res.ok) {
+      if (res.status === 403 && (await isRateLimited(res))) throw new GithubRateLimitError(apiPath)
+      throw new ForgeHttpError(res.status, apiPath)
+    }
     return res
   }
   const read = async <T>(apiPath: string, accept: string, take: (res: Awaited<ReturnType<FetchFn>>) => Promise<T>): Promise<T> => {
@@ -159,7 +186,7 @@ async function tolerant<T>(read: () => Promise<T>): Promise<{ status: number; va
   try {
     return { status: 200, value: await read() }
   } catch (err) {
-    if (err instanceof ForgeHttpError && (err.status === 403 || err.status === 404)) return { status: err.status, value: null }
+    if (err instanceof ForgeHttpError && !(err instanceof GithubRateLimitError) && (err.status === 403 || err.status === 404)) return { status: err.status, value: null }
     throw err
   }
 }
@@ -247,7 +274,7 @@ function rollUpCi(contexts: CiContext[], required: RequiredContexts): CiFacts {
   else if (pending.length) state = 'pending'
   else if (required.contexts === null) state = 'unknown'
   else if (missing.length) state = 'missing'
-  else if (worst.size === 0) state = 'none'
+  else if (![...worst.values()].some((s) => s === 'success')) state = 'none' // nothing reported, or only skipped/neutral: no real CI
   else state = 'success'
   return { state, required: required.contexts, requiredStatus: required.status, contexts, missing, failing, pending }
 }
@@ -302,9 +329,15 @@ function parseReviews(reviews: any[] | null, head: string, required: number | nu
 // Collection
 // ---------------------------------------------------------------------------
 
+const MERGEABLE_STATES = new Set(['clean', 'unstable', 'has_hooks'])
+const UNMERGEABLE_STATES = new Set(['blocked', 'behind', 'dirty', 'draft'])
+
+/** `yes` only for a state GitHub says can merge; null, missing or unrecognised means wait a pass. */
 function mergeableFact(mergeable: unknown, state: string | null): MergeableFact {
   if (mergeable === false) return 'no'
-  if (mergeable === true && state !== 'unknown') return 'yes'
+  if (mergeable !== true || state === null) return 'unknown'
+  if (MERGEABLE_STATES.has(state)) return 'yes'
+  if (UNMERGEABLE_STATES.has(state)) return 'no'
   return 'unknown'
 }
 
