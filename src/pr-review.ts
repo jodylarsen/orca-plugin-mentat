@@ -12,6 +12,7 @@
  * is never printed, logged, written or passed to a reviewer.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -286,11 +287,16 @@ export function scanForSecrets(text: string, maxBytes: number, knownSecrets: rea
 
 export type ReviewVerdict = 'clean' | 'findings' | 'error'
 
+/** Why one reviewer produced no review. `quota` is the provider refusing for rate or quota (HTTP 429). */
+export type ProviderErrorKind = 'quota' | 'timeout' | 'spawn' | 'empty' | 'reviewer-error'
+
 export interface ReviewerResult {
   name: string
   verdict: ReviewVerdict
   text: string
   detail?: string
+  /** Set exactly when `verdict` is 'error'. */
+  errorKind?: ProviderErrorKind
 }
 
 const ATX_HEADING_RE = /^\s{0,3}#{1,6}(?:\s|$)/
@@ -370,11 +376,22 @@ export interface ProcessOutcome {
 const CODEX_TOOL_ITEMS = new Set(['command_execution', 'mcp_tool_call', 'file_change', 'web_search'])
 const GOOGLE_ALLOWED_TOOLS = new Set(['read_file'])
 
-function errorResult(name: string, detail: string, text = ''): ReviewerResult {
-  return { name, verdict: 'error', text, detail }
+function errorResult(name: string, detail: string, errorKind: ProviderErrorKind, text = ''): ReviewerResult {
+  return { name, verdict: 'error', text, detail, errorKind }
 }
 
-function parseCodex(stdout: string): { text: string } | { error: string } {
+/** `providerReported` marks an error the provider itself reported, as opposed to output we could not use. */
+type ParsedAnswer = { text: string } | { error: string; providerReported?: boolean }
+
+const QUOTA_RE = /\b429\b|RESOURCE_EXHAUSTED|quota (?:exceeded|exhausted)|exceeded your (?:current )?quota|rate.?limit|too many requests/i
+const QUOTA_TEXT_CHARS = 4000
+
+/** A quota refusal shows in stderr or in the error the provider printed; reviewer prose is never searched. */
+function mentionsQuota(...texts: string[]): boolean {
+  return texts.some((t) => QUOTA_RE.test(t.slice(0, QUOTA_TEXT_CHARS)))
+}
+
+function parseCodex(stdout: string): ParsedAnswer {
   const messages: string[] = []
   for (const line of stdout.split('\n')) {
     if (!line.trim()) continue
@@ -384,7 +401,7 @@ function parseCodex(stdout: string): { text: string } | { error: string } {
     } catch {
       return { error: 'unparseable codex JSONL output' }
     }
-    if (ev?.type === 'error' || ev?.type === 'turn.failed') return { error: `codex reported ${ev.type}` }
+    if (ev?.type === 'error' || ev?.type === 'turn.failed') return { error: `codex reported ${ev.type}`, providerReported: true }
     const item = ev?.item
     if (item && CODEX_TOOL_ITEMS.has(item.type)) return { error: `review rejected: codex used a tool (${item.type})` }
     if (item?.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) messages.push(item.text)
@@ -393,7 +410,7 @@ function parseCodex(stdout: string): { text: string } | { error: string } {
   return { text: messages.length ? messages[messages.length - 1] : '' }
 }
 
-function parseClaude(stdout: string): { text: string } | { error: string } {
+function parseClaude(stdout: string): ParsedAnswer {
   let out: any
   try {
     out = JSON.parse(stdout)
@@ -401,20 +418,20 @@ function parseClaude(stdout: string): { text: string } | { error: string } {
     return { error: 'unparseable claude JSON output' }
   }
   if (out?.is_error === true || (typeof out?.subtype === 'string' && out.subtype !== 'success')) {
-    return { error: `claude reported an error (${out?.subtype || 'is_error'})` }
+    return { error: `claude reported an error (${out?.subtype || 'is_error'})`, providerReported: true }
   }
   if (typeof out?.result !== 'string') return { error: 'claude output has no result text' }
   return { text: out.result }
 }
 
-function parseGoogle(stdout: string): { text: string } | { error: string } {
+function parseGoogle(stdout: string): ParsedAnswer {
   let out: any
   try {
     out = JSON.parse(stdout)
   } catch {
     return { error: 'unparseable google JSON output' }
   }
-  if (out?.error) return { error: 'google reported an error' }
+  if (out?.error) return { error: 'google reported an error', providerReported: true }
   const byName = out?.stats?.tools?.byName
   if (byName && typeof byName === 'object') {
     for (const [tool, stats] of Object.entries<any>(byName)) {
@@ -428,13 +445,18 @@ function parseGoogle(stdout: string): { text: string } | { error: string } {
 
 /** Turn a reviewer process outcome into a verdict. Anything but a well-formed answer is an error. */
 export function parseReviewerOutput(name: ReviewerName, outcome: ProcessOutcome): ReviewerResult {
-  if (outcome.spawnError) return errorResult(name, `could not start ${name}: ${outcome.spawnError}`)
-  if (outcome.timedOut) return errorResult(name, `${name} timed out`)
-  if (outcome.code !== 0) return errorResult(name, `${name} exited ${outcome.code}`)
+  if (outcome.spawnError) return errorResult(name, `could not start ${name}: ${outcome.spawnError}`, 'spawn')
+  if (outcome.timedOut) return errorResult(name, `${name} timed out`, 'timeout')
+  if (outcome.code !== 0) {
+    return errorResult(name, `${name} exited ${outcome.code}`, mentionsQuota(outcome.stderr, outcome.stdout) ? 'quota' : 'reviewer-error')
+  }
   const parsed = name === 'codex' ? parseCodex(outcome.stdout) : name === 'claude' ? parseClaude(outcome.stdout) : parseGoogle(outcome.stdout)
-  if ('error' in parsed) return errorResult(name, parsed.error)
+  if ('error' in parsed) {
+    // Only a provider's own error report can be a quota refusal: a rejected review (tool use) or garbled output cannot.
+    return errorResult(name, parsed.error, parsed.providerReported && mentionsQuota(outcome.stderr, outcome.stdout) ? 'quota' : 'reviewer-error')
+  }
   const problem = answerProblem(parsed.text)
-  if (problem) return errorResult(name, `${name} ${problem}`, parsed.text)
+  if (problem) return errorResult(name, `${name} ${problem}`, parsed.text.trim() ? 'reviewer-error' : 'empty', parsed.text)
   return { name, verdict: classifyAnswer(parsed.text), text: parsed.text }
 }
 
@@ -444,6 +466,253 @@ export function overallVerdict(results: readonly ReviewerResult[]): ReviewVerdic
   if (results.some((r) => r.verdict === 'findings')) return 'findings'
   if (results.some((r) => r.verdict === 'error')) return 'error'
   return 'clean'
+}
+
+// ---------------------------------------------------------------------------
+// verdict.json: the machine-readable result of one review run
+// ---------------------------------------------------------------------------
+
+export const VERDICT_FILE = 'verdict.json'
+export const VERDICT_SCHEMA = 1
+
+/** Why a run ended before any reviewer saw the diff. `ci` is a failed, errored or timed-out CI. */
+export type RunErrorKind = 'ci' | 'secrets' | 'too-large' | 'empty-diff'
+export type VerdictErrorKind = ProviderErrorKind | RunErrorKind
+
+export interface ProviderVerdict {
+  name: string
+  verdict: ReviewVerdict
+  /** Non-null exactly when `verdict` is 'error'. */
+  errorKind: ProviderErrorKind | null
+  detail?: string
+}
+
+/**
+ * What the engine reads. The identity of a whole-PR verdict is
+ * `(repo, number, head, diffHash)`; `diffHash` is the SHA-256 of the diff text the
+ * reviewers were sent. `diffHash` is null only for a run that stopped at CI, before
+ * the diff was fetched. `round` is the count of distinct heads of this PR with a
+ * verdict file that reached the reviewers, or null for a run that did not.
+ */
+export interface VerdictFile {
+  schema: typeof VERDICT_SCHEMA
+  kind: 'whole'
+  repo: string
+  number: number
+  head: string
+  base: string
+  diffHash: string | null
+  round: number | null
+  ci: CiOutcome | null
+  verdict: ReviewVerdict
+  /** Non-null exactly when `verdict` is 'error'. */
+  errorKind: VerdictErrorKind | null
+  providers: ProviderVerdict[]
+  startedAt: string
+  finishedAt: string
+}
+
+export function sha256Hex(text: string): string {
+  return createHash('sha256').update(text).digest('hex')
+}
+
+const PROVIDER_ERROR_KINDS: ReadonlySet<string> = new Set(['quota', 'timeout', 'spawn', 'empty', 'reviewer-error'])
+const RUN_ERROR_KINDS: ReadonlySet<string> = new Set(['ci', 'secrets', 'too-large', 'empty-diff'])
+const VERDICTS: ReadonlySet<string> = new Set(['clean', 'findings', 'error'])
+const CI_OUTCOMES: ReadonlySet<string> = new Set(['success', 'warning', 'failure', 'error', 'none', 'timeout'])
+const SHA_RE = /^[0-9a-f]{7,64}$/
+const SHA256_RE = /^[0-9a-f]{64}$/
+const DETAIL_MAX_CHARS = 500
+
+/** The error kind of a whole run: the one kind every failed reviewer shares, else 'reviewer-error'. */
+export function overallErrorKind(results: readonly ReviewerResult[]): ProviderErrorKind | null {
+  if (overallVerdict(results) !== 'error') return null
+  const kinds = new Set(results.filter((r) => r.verdict === 'error').map((r) => r.errorKind ?? 'reviewer-error'))
+  return kinds.size === 1 ? [...kinds][0] : 'reviewer-error'
+}
+
+/** Which refusal a failed `scanForSecrets` was, secrets first because they matter most. */
+export function scanErrorKind(problems: readonly string[]): RunErrorKind {
+  if (problems.some((p) => /-shaped string|forge token/.test(p))) return 'secrets'
+  if (problems.some((p) => /-byte cap/.test(p))) return 'too-large'
+  return 'empty-diff'
+}
+
+export function providerVerdicts(results: readonly ReviewerResult[], redact: readonly string[] = []): ProviderVerdict[] {
+  return results.map((r) => {
+    const out: ProviderVerdict = { name: r.name, verdict: r.verdict, errorKind: r.verdict === 'error' ? (r.errorKind ?? 'reviewer-error') : null }
+    if (r.detail) {
+      let detail = r.detail.slice(0, DETAIL_MAX_CHARS)
+      for (const secret of redact) if (secret.length >= 8) detail = detail.split(secret).join('[redacted]')
+      out.detail = detail
+    }
+    return out
+  })
+}
+
+function isObject(x: unknown): x is Record<string, unknown> {
+  return typeof x === 'object' && x !== null && !Array.isArray(x)
+}
+
+function isTimestamp(x: unknown): x is string {
+  return typeof x === 'string' && x.length > 0 && !Number.isNaN(Date.parse(x))
+}
+
+/** Check a parsed verdict.json. Each message names the field at fault. */
+export function validateVerdict(raw: unknown): { ok: true; verdict: VerdictFile } | { ok: false; error: string } {
+  const bad = (error: string) => ({ ok: false as const, error })
+  if (!isObject(raw)) return bad('verdict must be a JSON object')
+  if (raw.schema !== VERDICT_SCHEMA) return bad(`schema must be ${VERDICT_SCHEMA}, got ${JSON.stringify(raw.schema)}`)
+  if (raw.kind !== 'whole') return bad(`kind must be "whole", got ${JSON.stringify(raw.kind)}`)
+  if (typeof raw.repo !== 'string') return bad('repo must be OWNER/REPO')
+  try {
+    repoPath(raw.repo)
+  } catch {
+    return bad('repo must be OWNER/REPO')
+  }
+  if (!Number.isInteger(raw.number) || (raw.number as number) <= 0) return bad('number must be a positive integer')
+  if (typeof raw.head !== 'string' || !SHA_RE.test(raw.head)) return bad('head must be a commit SHA')
+  if (typeof raw.base !== 'string' || !SHA_RE.test(raw.base)) return bad('base must be a commit SHA')
+  if (typeof raw.verdict !== 'string' || !VERDICTS.has(raw.verdict)) return bad('verdict must be clean, findings or error')
+  const verdict = raw.verdict as ReviewVerdict
+  const errorKind = raw.errorKind
+  if (verdict === 'error') {
+    if (typeof errorKind !== 'string' || !(PROVIDER_ERROR_KINDS.has(errorKind) || RUN_ERROR_KINDS.has(errorKind))) return bad('errorKind must name the error when verdict is error')
+  } else if (errorKind !== null) {
+    return bad(`errorKind must be null when verdict is ${verdict}`)
+  }
+  if (raw.diffHash === null) {
+    if (errorKind !== 'ci') return bad('diffHash may be null only for an error of kind ci')
+  } else if (typeof raw.diffHash !== 'string' || !SHA256_RE.test(raw.diffHash)) {
+    return bad('diffHash must be a SHA-256 hex digest')
+  }
+  if (raw.round !== null && (!Number.isInteger(raw.round) || (raw.round as number) <= 0)) return bad('round must be a positive integer or null')
+  if (raw.ci !== null && (typeof raw.ci !== 'string' || !CI_OUTCOMES.has(raw.ci))) return bad('ci must be a CI outcome or null')
+  if (!Array.isArray(raw.providers)) return bad('providers must be an array')
+  const providers: ProviderVerdict[] = []
+  for (const p of raw.providers) {
+    if (!isObject(p) || typeof p.name !== 'string' || !p.name) return bad('providers entries need a name')
+    if (typeof p.verdict !== 'string' || !VERDICTS.has(p.verdict)) return bad(`providers ${p.name}: verdict must be clean, findings or error`)
+    const kind = p.errorKind
+    if (p.verdict === 'error' ? typeof kind !== 'string' || !PROVIDER_ERROR_KINDS.has(kind) : kind !== null) {
+      return bad(`providers ${p.name}: errorKind must be set exactly when its verdict is error`)
+    }
+    const entry: ProviderVerdict = { name: p.name, verdict: p.verdict as ReviewVerdict, errorKind: kind as ProviderErrorKind | null }
+    if (typeof p.detail === 'string') entry.detail = p.detail
+    providers.push(entry)
+  }
+  if (providers.length === 0) {
+    if (verdict !== 'error' || typeof errorKind !== 'string' || !RUN_ERROR_KINDS.has(errorKind)) return bad('providers may be empty only for a run that stopped before the reviewers, with an error kind of ci, secrets, too-large or empty-diff')
+  } else {
+    if (typeof errorKind === 'string' && RUN_ERROR_KINDS.has(errorKind)) return bad(`providers must be empty for an error of kind ${errorKind}`)
+    const expected = overallVerdict(providers.map((p) => ({ name: p.name, verdict: p.verdict, text: '' })))
+    if (expected !== verdict) return bad(`providers say ${expected}, but verdict is ${verdict}`)
+  }
+  if (!isTimestamp(raw.startedAt)) return bad('startedAt must be a timestamp')
+  if (!isTimestamp(raw.finishedAt)) return bad('finishedAt must be a timestamp')
+  return {
+    ok: true,
+    verdict: {
+      schema: VERDICT_SCHEMA,
+      kind: 'whole',
+      repo: raw.repo,
+      number: raw.number as number,
+      head: raw.head,
+      base: raw.base,
+      diffHash: raw.diffHash as string | null,
+      round: raw.round as number | null,
+      ci: raw.ci as CiOutcome | null,
+      verdict,
+      errorKind: errorKind as VerdictErrorKind | null,
+      providers,
+      startedAt: raw.startedAt,
+      finishedAt: raw.finishedAt
+    }
+  }
+}
+
+/** Parse and validate the text of a verdict.json. Never throws. */
+export function parseVerdictFile(text: string): { ok: true; verdict: VerdictFile } | { ok: false; error: string } {
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return { ok: false, error: 'not valid JSON' }
+  }
+  return validateVerdict(raw)
+}
+
+/** Read and validate a verdict.json. A missing, unreadable or invalid file is `ok: false`, never a throw. */
+export function readVerdictFile(file: string): { ok: true; verdict: VerdictFile } | { ok: false; error: string } {
+  let text: string
+  try {
+    text = fs.readFileSync(file, 'utf8')
+  } catch (err: any) {
+    return { ok: false, error: `cannot read ${file} (${err?.code || err})` }
+  }
+  return parseVerdictFile(text)
+}
+
+const RENAME_RETRY_CODES: ReadonlySet<string> = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const RENAME_ATTEMPTS = 6
+const RENAME_BACKOFF_MS = 20
+
+/** Windows refuses a rename while a scanner or reader holds either file, so retry briefly there. */
+function renameWithRetry(from: string, to: string): void {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(from, to)
+      return
+    } catch (err: any) {
+      if (process.platform !== 'win32' || !RENAME_RETRY_CODES.has(err?.code) || attempt >= RENAME_ATTEMPTS) throw err
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RENAME_BACKOFF_MS * attempt)
+    }
+  }
+}
+
+let verdictTmpCounter = 0
+
+/**
+ * Write `<dir>/verdict.json` atomically (temp file in the same folder, then rename) with
+ * mode 0600. The verdict is validated first, so an invalid one is never written.
+ * It is written last, after the answer files, so its presence means the run finished.
+ */
+export function writeVerdictFile(dir: string, verdict: VerdictFile): string {
+  const checked = validateVerdict(verdict)
+  if (!checked.ok) throw new Error(`refusing to write an invalid verdict: ${checked.error}`)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const file = path.join(dir, VERDICT_FILE)
+  const tmp = `${file}.${process.pid}.${++verdictTmpCounter}.tmp`
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(checked.verdict, null, 2) + '\n', { mode: 0o600 })
+    renameWithRetry(tmp, file)
+  } catch (err) {
+    fs.rmSync(tmp, { force: true })
+    throw err
+  }
+  return file
+}
+
+/**
+ * The round of a review on `head`: the distinct heads of this PR with a verdict file
+ * in `runsDir` that reached the reviewers, plus `head`. A second run on one head is
+ * not a new round, and a run that stopped before the reviewers is not a round.
+ */
+export function reviewRound(runsDir: string, repo: string, number: number, head: string): number {
+  const prefix = `${repo.replace('/', '__')}-${number}-`
+  const heads = new Set([head])
+  let entries: string[] = []
+  try {
+    entries = fs.readdirSync(runsDir)
+  } catch {
+    return heads.size
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith(prefix)) continue
+    const read = readVerdictFile(path.join(runsDir, entry, VERDICT_FILE))
+    if (read.ok && read.verdict.repo === repo && read.verdict.number === number && read.verdict.providers.length > 0) heads.add(read.verdict.head)
+  }
+  return heads.size
 }
 
 // ---------------------------------------------------------------------------
