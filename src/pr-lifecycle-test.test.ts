@@ -164,6 +164,7 @@ describe('runTestCommand: timeout and process-tree kill', () => {
       'const fs = require("node:fs")',
       `const c = spawn(process.execPath, ["-e", ${JSON.stringify(HANG)}], { stdio: ["ignore", "inherit", "inherit"] })`,
       `fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid))`,
+      'c.unref()', // the command can exit while its child lives on, holding the output pipe
       'console.log("suite done")'
     ].join(';\n')
     const started = Date.now()
