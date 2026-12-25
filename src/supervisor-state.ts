@@ -30,6 +30,21 @@ import {
   type BriefGap
 } from './blocker-brief'
 import { isExplicitAgentBlocker, normalizeAgentState } from './orca-collector'
+import {
+  approveCurrentPromptFile,
+  BUILTIN_PROMPT_LABEL,
+  BUILTIN_PROMPT_NAME,
+  lintPromptText,
+  listPromptProposals,
+  missingPromptPlaceholders,
+  prepareProposalTarget,
+  promptMaxChars,
+  readPromptProposal,
+  recordApprovedPrompt,
+  removePromptProposal,
+  resolveActivePrompt,
+  type ApprovalSource
+} from './prompt-approval'
 import type {
   ClockStatus,
   DecisionDraft,
@@ -1319,8 +1334,12 @@ export function readClockState(
     label: BUILTIN_PROMPT_LABEL,
     text: promptPreview(builtinText)
   }
-  let activePromptVersion = builtinVersion.label
-  let activePromptText = builtinText
+  // What checks really use: the approved prompt, whatever current.txt points to now.
+  const activePrompt = resolveActivePrompt(paths)
+  const activePromptVersion = activePrompt.version
+  const activePromptText = activePrompt.text
+  const maxChars = promptMaxChars(settings.promptMaxChars)
+  let promptProposals: ClockStatus['promptProposals'] = []
   const promptVersions: Array<{ name: string; label: string; text: string }> = []
   const stateErrors: string[] = []
   const countOrReport = (filePath: string): number => {
@@ -1338,12 +1357,9 @@ export function readClockState(
   const paused = readPausedState(paths)
   if (paused.error) stateErrors.push(paused.error)
   try {
-    if (fs.existsSync(paths.promptFile)) {
-      activePromptVersion = path.basename(fs.realpathSync(paths.promptFile)).replace(/\.txt$/i, '')
-      activePromptText = fs.readFileSync(paths.promptFile, 'utf8').trim()
-    }
-  } catch {
-    // ignore
+    promptProposals = listPromptProposals(paths, { maxChars, activeChars: activePromptText.length })
+  } catch (err: unknown) {
+    stateErrors.push(`Prompt proposals unreadable: ${errorMessage(err)}`)
   }
   try {
     if (fs.existsSync(paths.promptDir)) {
@@ -1412,6 +1428,10 @@ export function readClockState(
     supervisorAgentState: runtime.supervisorAgentState,
     activePromptVersion,
     activePromptText,
+    activePromptChars: activePromptText.length,
+    promptMaxChars: maxChars,
+    ...(activePrompt.warning ? { unapprovedPrompt: activePrompt.warning } : {}),
+    promptProposals,
     promptVersions,
     lastTickAt: effectiveLastTickAt,
     lastTickMessage: effectiveLastTickMsg,
@@ -1421,8 +1441,6 @@ export function readClockState(
   }
 }
 
-const BUILTIN_PROMPT_NAME = '__builtin__'
-const BUILTIN_PROMPT_LABEL = 'supervisor-prompt-default (built-in)'
 export const PROMPT_PREVIEW_CHARS = 300
 const MAX_PROMPT_VERSION_ATTEMPTS = 1000
 
@@ -1467,9 +1485,19 @@ export function readPromptVersionText(versionName: string, paths: SupervisorPath
   return fs.readFileSync(promptVersionPath(fileName, paths), 'utf8').trim()
 }
 
-export function switchPromptVersion(versionName: string, paths: SupervisorPaths = defaultPaths()): string {
+/**
+ * Make a stored version (or the built-in default) the active prompt. Only the owner's actions in
+ * Mentat call this, so it also records the version as approved; the record is written first, so
+ * the owner's choice holds even if repointing current.txt then fails.
+ */
+export function switchPromptVersion(
+  versionName: string,
+  paths: SupervisorPaths = defaultPaths(),
+  source: ApprovalSource = 'switch'
+): string {
   const raw = String(versionName || '').trim()
   if (isBuiltinPromptName(raw)) {
+    recordApprovedPrompt(paths, BUILTIN_PROMPT_NAME, source)
     try {
       const stat = fs.lstatSync(paths.promptFile)
       if (stat.isSymbolicLink()) {
@@ -1483,6 +1511,7 @@ export function switchPromptVersion(versionName: string, paths: SupervisorPaths 
   const fileName = promptVersionFileName(raw)
   promptVersionPath(fileName, paths)
   fs.mkdirSync(paths.promptDir, { recursive: true })
+  recordApprovedPrompt(paths, fileName, source)
   tmpCounter += 1
   const tmpLink = path.join(paths.promptDir, `.current.txt.tmp.${process.pid}.${tmpCounter}`)
   try {
@@ -1495,12 +1524,7 @@ export function switchPromptVersion(versionName: string, paths: SupervisorPaths 
   return fileName.replace(/\.txt$/i, '')
 }
 
-/** Placeholders the clock substitutes; a prompt without them stalls the clock. */
-export function missingPromptPlaceholders(text: string): string[] {
-  // Same escaping rule as formatPromptTemplate: {{ and }} are literal braces, not placeholders.
-  const masked = text.replaceAll('{{', '\x00').replaceAll('}}', '\x00')
-  return ['{cycle}', '{completed_path}'].filter((p) => !masked.includes(p))
-}
+export { missingPromptPlaceholders }
 
 function highestPromptVersion(promptDir: string): number {
   let maxN = 0
@@ -1513,22 +1537,15 @@ function highestPromptVersion(promptDir: string): number {
 }
 
 /**
- * Store a new supervisor-prompt-v<N>.txt and make it current. The file is written to a temp
- * name and hard-linked into place, which fails if another creator took N first; then N+1 is tried.
+ * Store text as the next supervisor-prompt-v<N>.txt and return the file name. The file is written
+ * to a temp name and hard-linked into place, which fails if another creator took N first; then
+ * N+1 is tried.
  */
-export function createCustomPromptVersion(text: string, paths: SupervisorPaths = defaultPaths()): string {
-  const raw = String(text || '')
-  if (raw.trim().length === 0) {
-    throw new Error('Prompt text cannot be empty')
-  }
-  const missing = missingPromptPlaceholders(raw)
-  if (missing.length > 0) {
-    throw new Error(`Prompt must contain ${missing.join(' and ')} so the clock can fill in the cycle and completion file`)
-  }
+function storePromptVersion(text: string, paths: SupervisorPaths): string {
   fs.mkdirSync(paths.promptDir, { recursive: true })
   tmpCounter += 1
   const tmpFile = path.join(paths.promptDir, `.custom-prompt.tmp.${process.pid}.${tmpCounter}`)
-  fs.writeFileSync(tmpFile, `${raw.trimEnd()}\n`, 'utf8')
+  fs.writeFileSync(tmpFile, `${text.trimEnd()}\n`, 'utf8')
   try {
     let n = highestPromptVersion(paths.promptDir) + 1
     for (let attempt = 0; attempt < MAX_PROMPT_VERSION_ATTEMPTS; attempt++, n++) {
@@ -1539,12 +1556,61 @@ export function createCustomPromptVersion(text: string, paths: SupervisorPaths =
         if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') continue
         throw err
       }
-      return switchPromptVersion(fileName, paths)
+      return fileName
     }
     throw new Error('Could not allocate a new prompt version number')
   } finally {
     fs.rmSync(tmpFile, { force: true })
   }
+}
+
+/**
+ * Store the prompt the owner pasted as a new version and make it current. An empty prompt or one
+ * without the placeholders is refused. The size budget is not enforced here, because the owner is
+ * the approver: `customPromptWarnings` returns that problem for the panel to show.
+ */
+export function createCustomPromptVersion(text: string, paths: SupervisorPaths = defaultPaths()): string {
+  const raw = String(text || '')
+  const blocking = lintPromptText(raw, { maxChars: Number.MAX_SAFE_INTEGER, activeChars: 0 })
+  if (blocking.length > 0) throw new Error(blocking[0].message)
+  return switchPromptVersion(storePromptVersion(raw, paths), paths, 'custom')
+}
+
+/** Size problems of an owner-pasted prompt, measured against the active prompt as it is now. */
+export function customPromptWarnings(text: string, maxChars: number, paths: SupervisorPaths = defaultPaths()): string[] {
+  return lintPromptText(String(text || ''), { maxChars, activeChars: resolveActivePrompt(paths).text.length })
+    .filter((p) => p.code === 'size')
+    .map((p) => p.message)
+}
+
+/**
+ * Approve a proposal from the supervisor's self-review: refused when it fails the lint; otherwise
+ * stored as the next version, made current, recorded as approved, and the proposal file removed.
+ */
+export function approvePromptProposal(
+  fileName: string,
+  paths: SupervisorPaths = defaultPaths(),
+  maxChars = promptMaxChars(undefined)
+): { version: string; cleanupError?: string } {
+  const text = readPromptProposal(paths, fileName)
+  const problems = lintPromptText(text, { maxChars, activeChars: resolveActivePrompt(paths).text.length })
+  if (problems.length > 0) {
+    throw new Error(`Proposal ${fileName} cannot be approved: ${problems.map((p) => p.message).join('; ')}`)
+  }
+  const version = switchPromptVersion(storePromptVersion(text, paths), paths, 'proposal')
+  try {
+    removePromptProposal(paths, fileName)
+  } catch (err: unknown) {
+    // The new version is live; the leftover proposal is reported, not turned into a failed approval.
+    return { version, cleanupError: `Approved as ${version}, but the proposal file could not be removed: ${errorMessage(err)}` }
+  }
+  return { version }
+}
+
+/** The owner accepts whatever current.txt has now as the approved prompt. */
+export function approveCurrentPrompt(paths: SupervisorPaths = defaultPaths()): string {
+  approveCurrentPromptFile(paths, 'adopt')
+  return resolveActivePrompt(paths).version
 }
 
 /** Polled from a timer: never throws; unreadable counters mean "not due". */
@@ -1790,6 +1856,8 @@ export async function executeSupervisorTick(
     lastReviewSentAtMs?: number
     nowMs?: number
     skipLockCheck?: boolean
+    /** Receives errors the owner must see that do not stop the tick (an unapproved current.txt). */
+    logError?: (source: string, message: string) => void
   } = {}
 ): Promise<SupervisorTickResult> {
   const paths = opts.paths ?? defaultPaths()
@@ -1812,9 +1880,10 @@ export async function executeSupervisorTick(
   let blockedAgents: AgentRef[] = []
   let digestCarried: string | undefined
   const buildTickBody = (cycle: number): string => {
-    const template = fs.existsSync(paths.promptFile)
-      ? fs.readFileSync(paths.promptFile, 'utf8').trim()
-      : DEFAULT_SUPERVISOR_PROMPT.trim()
+    // Only the prompt the owner approved: an out-of-band change to current.txt is reported, not used.
+    const activePrompt = resolveActivePrompt(paths)
+    if (activePrompt.warning) opts.logError?.('prompt-approval', activePrompt.warning.message)
+    const template = activePrompt.text
     let body =
       formatPromptTemplate(template, cycle, paths.completedPath, decisionsDir(paths), defaultsDir(paths)) +
       '\n\n' +
@@ -1964,9 +2033,15 @@ export async function executeSupervisorTick(
     const useVersionedReview = hasCustomPrompt && fs.existsSync(paths.reviewLogPath)
     let body: string
     if (useVersionedReview) {
-      const active = fs.existsSync(paths.promptFile)
-        ? path.basename(fs.realpathSync(paths.promptFile))
-        : 'supervisor-prompt-v1.txt'
+      const activePrompt = resolveActivePrompt(paths)
+      const activeChars = activePrompt.text.length
+      const activeName = activePrompt.version === BUILTIN_PROMPT_LABEL ? 'the built-in default' : `${activePrompt.version}.txt`
+      const maxChars = promptMaxChars(settings.promptMaxChars)
+      const proposalPath = prepareProposalTarget(paths, completed)
+      const sizeRule =
+        activeChars > maxChars
+          ? `The active prompt is over the size budget of ${maxChars} characters, so a proposal is refused unless it is smaller than the active prompt: remove or replace text rather than append. `
+          : `A proposal over the size budget of ${maxChars} characters is refused: remove or replace text rather than append. `
       const backlogNote = fs.existsSync(paths.backlogReportPath) ? `, ${paths.backlogReportPath},` : ''
       body =
         `Scheduled supervisor self-review after completed check ${completed}. ` +
@@ -1977,9 +2052,12 @@ export async function executeSupervisorTick(
         `(4) questions put to the owner that the ask policy should have avoided: re-asks of an answered item, choices an existing rule or standing default already settled, and routine choices with only one sensible option. ` +
         `For a kind of choice the owner keeps answering the same way, propose a standing default in a brief for the owner to add; never write one yourself, and never propose one that grants reserved authority. ` +
         `Append a concise dated summary to ${paths.reviewLogPath}. ` +
-        `If a clear prompt improvement is warranted, write a new versioned file named supervisor-prompt-v<N>.txt in ${paths.promptDir} ` +
-        `(current active file is ${active}; preserve {cycle} and {completed_path} placeholders), ` +
-        `atomically repoint ${paths.promptFile} to the new version, and note the change in ${paths.reviewLogPath}. ` +
+        `If a clear prompt improvement is warranted, write the complete proposed prompt to ${proposalPath} ` +
+        `(the active prompt is ${activeName}, ${activeChars} characters; preserve the {cycle} and {completed_path} placeholders) ` +
+        `and note in ${paths.reviewLogPath} what you changed and why. ` +
+        `This is a proposal only: the owner approves or rejects it in Mentat, and Mentat does not use a prompt the owner has not approved. ` +
+        `Do not write any supervisor-prompt-v<N>.txt file in ${paths.promptDir} and do not create, edit or repoint ${paths.promptFile}. ` +
+        sizeRule +
         `Do not modify ${paths.completedPath} during this self-review.`
     } else {
       body = DEFAULT_SELF_REVIEW_INSTRUCTIONS.replaceAll('{completed}', String(completed)).replaceAll(

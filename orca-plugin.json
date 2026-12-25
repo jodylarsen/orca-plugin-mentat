@@ -169,6 +169,15 @@
         "default": true
       },
       {
+        "key": "promptMaxChars",
+        "title": "Supervisor prompt size budget (characters)",
+        "description": "Largest supervisor prompt, in characters, that can be approved from a self-review proposal. If the active prompt is already larger than this, a proposal is accepted only when it is smaller than the active prompt, so the prompt can shrink but not grow. A prompt you paste yourself is applied with a warning.",
+        "type": "integer",
+        "default": 12000,
+        "minimum": 1000,
+        "maximum": 200000
+      },
+      {
         "key": "prReviewForgeApiUrl",
         "title": "PR review: forge API URL",
         "description": "Forgejo/Gitea API base for `mentat-pr-review`, e.g. https://forge.example/api/v1. https only (http for localhost). Empty disables the tool.",

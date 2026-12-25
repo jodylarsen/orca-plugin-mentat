@@ -1,0 +1,628 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { mockHost, mountWorker } from 'orca/testing'
+import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
+import {
+  APPROVED_COPY_FILE,
+  APPROVED_RECORD_FILE,
+  BUILTIN_PROMPT_NAME,
+  diffLines,
+  lintPromptText,
+  listPromptProposals,
+  proposalsDir,
+  readApprovedRecord,
+  readPromptProposal,
+  rejectedProposalsDir,
+  rejectPromptProposal,
+  resolveActivePrompt
+} from './prompt-approval'
+import type { PluginSettings } from './protocol'
+import {
+  approveCurrentPrompt,
+  approvePromptProposal,
+  createCustomPromptVersion,
+  defaultPaths,
+  executeSupervisorTick,
+  readClockState,
+  switchPromptVersion,
+  type SupervisorPaths
+} from './supervisor-state'
+import activate, { deactivate } from './worker'
+
+const tempDirs: string[] = []
+
+const SETTINGS: PluginSettings = {
+  supervisorTerminal: 'term_sup',
+  automationId: '',
+  clockEnabled: false,
+  intervalSeconds: 600,
+  includePairedHosts: false,
+  refreshSeconds: 15,
+  excludedProjects: ''
+}
+
+const RUNTIME = {
+  builtInClockRunning: false,
+  externalLockActive: false,
+  activeSupervisors: [],
+  terminalConnected: false,
+  terminalWritable: false,
+  supervisorAgentState: 'done',
+  lastTickAt: null,
+  lastTickMessage: 'Ready',
+  automationEnabled: false,
+  automationLastRunAt: null
+}
+
+const V1 = 'Version one. Check {cycle}, then write {completed_path}.'
+const V2 = 'Version two, never approved. Check {cycle}, then write {completed_path}.'
+const BUILTIN_LABEL = 'supervisor-prompt-default (built-in)'
+
+function sha(text: string): string {
+  return createHash('sha256').update(text).digest('hex')
+}
+
+function makePaths(): SupervisorPaths {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-prompt-approval-'))
+  tempDirs.push(dir)
+  const paths = defaultPaths(dir)
+  fs.mkdirSync(paths.briefingsDir, { recursive: true })
+  fs.mkdirSync(paths.promptDir, { recursive: true })
+  fs.mkdirSync(path.dirname(paths.reviewLogPath), { recursive: true })
+  return paths
+}
+
+function writeVersion(paths: SupervisorPaths, name: string, text: string): void {
+  fs.writeFileSync(path.join(paths.promptDir, name), text, 'utf8')
+}
+
+/** Point current.txt at a version the way an out-of-band writer would: no Mentat call. */
+function repoint(paths: SupervisorPaths, name: string): void {
+  fs.rmSync(paths.promptFile, { force: true })
+  fs.symlinkSync(name, paths.promptFile)
+}
+
+/** Temp paths with v1 stored, current.txt pointing at it, and v1 adopted as approved. */
+function approvedV1(): SupervisorPaths {
+  const paths = makePaths()
+  writeVersion(paths, 'supervisor-prompt-v1.txt', V1)
+  repoint(paths, 'supervisor-prompt-v1.txt')
+  resolveActivePrompt(paths)
+  return paths
+}
+
+function writeProposal(paths: SupervisorPaths, name: string, text: string): string {
+  fs.mkdirSync(proposalsDir(paths), { recursive: true })
+  const file = path.join(proposalsDir(paths), name)
+  fs.writeFileSync(file, text, 'utf8')
+  return file
+}
+
+type CliCall = { args: string[]; stdin?: string }
+
+function supervisorCli() {
+  const calls: CliCall[] = []
+  const cli = async (args: string[], options?: { stdin?: string }) => {
+    calls.push({ args, stdin: options?.stdin })
+    if (args[0] === 'terminal' && args[1] === 'list') {
+      return { terminals: [{ handle: 'term_sup', tabId: 't', leafId: 'l', connected: true, writable: true }], totalCount: 1 }
+    }
+    if (args[0] === 'agent' && args[1] === 'list') {
+      return { agents: [{ paneKey: 't:l', state: 'idle', title: 'Orca backlog supervisor' }] }
+    }
+    if (args[0] === 'orchestration' && args[1] === 'send') return { messageId: 'msg_1' }
+    return {}
+  }
+  const sent = () => String(calls.find((c) => c.args[0] === 'orchestration' && c.args[1] === 'send')?.stdin)
+  return { cli, calls, sent }
+}
+
+afterEach(() => {
+  deactivate()
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+describe('prompt lint', () => {
+  const ok = 'Check {cycle} and write {completed_path}.'
+
+  it('passes a prompt with both placeholders inside the budget', () => {
+    assert.deepEqual(lintPromptText(ok, { maxChars: 100, activeChars: 50 }), [])
+  })
+
+  it('reports an empty prompt', () => {
+    const problems = lintPromptText('  \n\t ', { maxChars: 100, activeChars: 50 })
+    assert.deepEqual(problems.map((p) => p.code), ['empty'])
+  })
+
+  it('reports each missing placeholder, treating doubled braces as literal text', () => {
+    const one = lintPromptText('Check {cycle} only', { maxChars: 100, activeChars: 50 })
+    assert.deepEqual(one.map((p) => p.code), ['placeholders'])
+    assert.match(one[0].message, /\{completed_path\}/)
+    assert.doesNotMatch(one[0].message, /\{cycle\}/)
+    const both = lintPromptText('Check {{cycle}} {{completed_path}}', { maxChars: 100, activeChars: 50 })
+    assert.match(both[0].message, /\{cycle\} and \{completed_path\}/)
+  })
+
+  it('reports a prompt over the budget with both numbers', () => {
+    const text = `${ok} ${'x'.repeat(100)}`
+    const problems = lintPromptText(text, { maxChars: 100, activeChars: 50 })
+    assert.deepEqual(problems.map((p) => p.code), ['size'])
+    assert.ok(problems[0].message.includes(String(text.length)))
+    assert.ok(problems[0].message.includes('100'))
+  })
+
+  it('passes at exactly the budget', () => {
+    const text = ok.padEnd(100, 'x')
+    assert.deepEqual(lintPromptText(text, { maxChars: 100, activeChars: 50 }), [])
+  })
+
+  it('lets an over-budget prompt shrink but not grow or stay the same size', () => {
+    const at = (n: number) => ok.padEnd(n, 'x')
+    assert.deepEqual(lintPromptText(at(180), { maxChars: 100, activeChars: 200 }), [])
+    const grow = lintPromptText(at(201), { maxChars: 100, activeChars: 200 })
+    assert.deepEqual(grow.map((p) => p.code), ['size'])
+    assert.ok(grow[0].message.includes('201') && grow[0].message.includes('200') && grow[0].message.includes('100'))
+    assert.deepEqual(lintPromptText(at(200), { maxChars: 100, activeChars: 200 }).map((p) => p.code), ['size'])
+  })
+})
+
+describe('approved prompt record', () => {
+  it('uses the built-in default and writes no record when there is no current.txt', () => {
+    const paths = makePaths()
+    const active = resolveActivePrompt(paths)
+    assert.equal(active.text, DEFAULT_SUPERVISOR_PROMPT.trim())
+    assert.equal(active.version, BUILTIN_LABEL)
+    assert.equal(active.warning, undefined)
+    assert.equal(fs.existsSync(path.join(paths.stateDir, APPROVED_RECORD_FILE)), false)
+  })
+
+  it('adopts what current.txt points to when no record exists', () => {
+    const paths = makePaths()
+    writeVersion(paths, 'supervisor-prompt-v1.txt', V1)
+    repoint(paths, 'supervisor-prompt-v1.txt')
+
+    const active = resolveActivePrompt(paths)
+
+    assert.equal(active.text, V1)
+    assert.equal(active.version, 'supervisor-prompt-v1')
+    assert.equal(active.warning, undefined)
+    const { record } = readApprovedRecord(paths)
+    assert.equal(record?.fileName, 'supervisor-prompt-v1.txt')
+    assert.equal(record?.sha256, sha(V1))
+    assert.equal(record?.source, 'bootstrap')
+    assert.ok(!Number.isNaN(Date.parse(String(record?.approvedAt))))
+  })
+
+  it('ignores an out-of-band repoint of current.txt and keeps using the approved text', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+
+    const active = resolveActivePrompt(paths)
+
+    assert.equal(active.text, V1)
+    assert.equal(active.version, 'supervisor-prompt-v1')
+    assert.equal(active.warning?.found, 'supervisor-prompt-v2.txt')
+    assert.equal(active.warning?.approved, 'supervisor-prompt-v1.txt')
+    assert.equal(active.warning?.using, 'approved file')
+    assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v1.txt')
+  })
+
+  it('detects an in-place edit of the approved file and uses the copy it kept', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v1.txt', `${V1}\nAppended by someone else.`)
+
+    const active = resolveActivePrompt(paths)
+
+    assert.equal(active.text, V1)
+    assert.equal(active.warning?.found, 'supervisor-prompt-v1.txt')
+    assert.equal(active.warning?.using, 'approved copy')
+    assert.match(String(active.warning?.message), /changed after it was approved/)
+  })
+
+  it('uses the kept copy when the approved file is deleted and current.txt is repointed', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+    fs.rmSync(path.join(paths.promptDir, 'supervisor-prompt-v1.txt'))
+
+    const active = resolveActivePrompt(paths)
+
+    assert.equal(active.text, V1)
+    assert.equal(active.warning?.using, 'approved copy')
+  })
+
+  it('falls back to the built-in default, never the unapproved text, when no approved text is left', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v1.txt', V2)
+    fs.rmSync(path.join(paths.stateDir, APPROVED_COPY_FILE))
+
+    const active = resolveActivePrompt(paths)
+
+    assert.equal(active.text, DEFAULT_SUPERVISOR_PROMPT.trim())
+    assert.equal(active.version, BUILTIN_LABEL)
+    assert.equal(active.warning?.using, 'built-in default')
+  })
+
+  it('does not adopt again when the record is unreadable', () => {
+    const paths = approvedV1()
+    fs.writeFileSync(path.join(paths.stateDir, APPROVED_RECORD_FILE), '{not json', 'utf8')
+    repoint(paths, 'supervisor-prompt-v1.txt')
+
+    const active = resolveActivePrompt(paths)
+
+    assert.equal(active.text, DEFAULT_SUPERVISOR_PROMPT.trim())
+    assert.equal(active.warning?.using, 'built-in default')
+    assert.match(String(active.warning?.message), /prompt-approved\.json/)
+  })
+
+  it('records a switch, a pasted prompt and the built-in default as approved', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+
+    switchPromptVersion('supervisor-prompt-v2', paths)
+    assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v2.txt')
+    assert.equal(readApprovedRecord(paths).record?.source, 'switch')
+    assert.equal(resolveActivePrompt(paths).warning, undefined)
+    assert.equal(resolveActivePrompt(paths).text, V2)
+
+    createCustomPromptVersion('Pasted {cycle} {completed_path}', paths)
+    const pasted = readApprovedRecord(paths).record
+    assert.equal(pasted?.fileName, 'supervisor-prompt-v3.txt')
+    assert.equal(pasted?.source, 'custom')
+    assert.equal(resolveActivePrompt(paths).text, 'Pasted {cycle} {completed_path}')
+
+    switchPromptVersion(BUILTIN_PROMPT_NAME, paths)
+    assert.equal(readApprovedRecord(paths).record?.fileName, BUILTIN_PROMPT_NAME)
+    assert.equal(resolveActivePrompt(paths).warning, undefined)
+  })
+
+  it('keeps the built-in default when current.txt appears after the owner chose it', () => {
+    const paths = approvedV1()
+    switchPromptVersion(BUILTIN_PROMPT_NAME, paths)
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+
+    const active = resolveActivePrompt(paths)
+
+    assert.equal(active.text, DEFAULT_SUPERVISOR_PROMPT.trim())
+    assert.equal(active.warning?.found, 'supervisor-prompt-v2.txt')
+    assert.equal(active.warning?.approved, BUILTIN_LABEL)
+  })
+
+  it('lets the owner approve what current.txt has now', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+
+    assert.equal(approveCurrentPrompt(paths), 'supervisor-prompt-v2')
+
+    const active = resolveActivePrompt(paths)
+    assert.equal(active.text, V2)
+    assert.equal(active.warning, undefined)
+    assert.equal(readApprovedRecord(paths).record?.source, 'adopt')
+  })
+
+  it('shows the approved prompt and the warning in the clock state', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+
+    const clock = readClockState(SETTINGS, RUNTIME, paths)
+
+    assert.equal(clock.activePromptVersion, 'supervisor-prompt-v1')
+    assert.equal(clock.activePromptText, V1)
+    assert.equal(clock.activePromptChars, V1.length)
+    assert.equal(clock.promptMaxChars, 12000)
+    assert.equal(clock.unapprovedPrompt?.found, 'supervisor-prompt-v2.txt')
+    assert.equal(clock.unapprovedPrompt?.approved, 'supervisor-prompt-v1.txt')
+  })
+})
+
+describe('checks use only the approved prompt', () => {
+  it('sends the approved text and logs an error when current.txt was repointed', async () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+    const { cli, sent } = supervisorCli()
+    const logged: string[] = []
+
+    const res = await executeSupervisorTick(SETTINGS, 'tick', {
+      paths,
+      cli,
+      skipLockCheck: true,
+      logError: (source, message) => logged.push(`${source}: ${message}`)
+    })
+
+    assert.equal(res.action, 'tick', res.message)
+    assert.ok(sent().startsWith('Version one. Check 1, then write'))
+    assert.ok(!sent().includes('never approved'))
+    assert.equal(logged.length, 1)
+    assert.match(logged[0], /^prompt-approval: .*supervisor-prompt-v2\.txt/)
+  })
+})
+
+describe('self-review proposes, never activates', () => {
+  async function reviewBody(paths: SupervisorPaths, settings: PluginSettings = SETTINGS): Promise<string> {
+    fs.writeFileSync(paths.reviewLogPath, '# Reviews\n', 'utf8')
+    fs.writeFileSync(paths.completedPath, '12\n', 'utf8')
+    const { cli, sent } = supervisorCli()
+    const res = await executeSupervisorTick(settings, 'self-review', { paths, cli, skipLockCheck: true })
+    assert.equal(res.action, 'self-review', res.message)
+    return sent()
+  }
+
+  it('names the proposal file, creates its folder and forbids a new version or a repoint', async () => {
+    const paths = approvedV1()
+
+    const body = await reviewBody(paths)
+
+    const target = path.join(proposalsDir(paths), 'supervisor-prompt-proposal-12.txt')
+    assert.ok(body.includes(target), body)
+    assert.equal(fs.statSync(proposalsDir(paths)).isDirectory(), true)
+    assert.doesNotMatch(body, /atomically repoint/)
+    assert.doesNotMatch(body, /write a new versioned file/)
+    assert.ok(body.includes(`Do not write any supervisor-prompt-v<N>.txt file in ${paths.promptDir}`))
+    assert.ok(body.includes(`do not create, edit or repoint ${paths.promptFile}`))
+    assert.match(body, /owner approves or rejects/)
+    assert.ok(body.includes(paths.reviewLogPath))
+    assert.match(body, /what you changed and why/)
+    assert.match(body, /\{cycle\} and \{completed_path\}/)
+  })
+
+  it('keeps the review items and the completed-file rule', async () => {
+    const paths = approvedV1()
+    const body = await reviewBody(paths)
+    for (const item of ['(1) improper handling', '(2) avoidable delays', '(3) LLM/token efficiency', '(4) questions put to the owner']) {
+      assert.ok(body.includes(item), item)
+    }
+    assert.ok(body.includes(`Do not modify ${paths.completedPath} during this self-review.`))
+    assert.ok(body.includes('supervisor-prompt-v1.txt'))
+  })
+
+  it('says a proposal must be smaller when the active prompt is over the budget', async () => {
+    const paths = makePaths()
+    const long = `${V1} ${'x'.repeat(1500)}`
+    writeVersion(paths, 'supervisor-prompt-v1.txt', long)
+    repoint(paths, 'supervisor-prompt-v1.txt')
+    const over = await reviewBody(paths, { ...SETTINGS, promptMaxChars: 1000 })
+    assert.match(over, /over the size budget of 1000 characters/)
+    assert.match(over, /refused unless it is smaller than the active prompt/)
+    assert.match(over, /remove or replace text rather than append/i)
+    assert.ok(over.includes(`${long.length} characters`))
+
+    const under = await reviewBody(approvedV1())
+    assert.match(under, /budget of 12000 characters/)
+    assert.match(under, /remove or replace text rather than append/i)
+  })
+
+  it('leaves the plain self-review alone when there is no review log', async () => {
+    const paths = approvedV1()
+    fs.writeFileSync(paths.completedPath, '6\n', 'utf8')
+    const { cli, sent } = supervisorCli()
+    await executeSupervisorTick(SETTINGS, 'self-review', { paths, cli, skipLockCheck: true })
+    assert.ok(sent().includes(DEFAULT_SELF_REVIEW_INSTRUCTIONS.slice(0, 40)))
+    assert.doesNotMatch(sent(), /proposal/)
+  })
+})
+
+describe('prompt proposals', () => {
+  const GOOD = 'Proposed. Check {cycle}, then write {completed_path}.'
+
+  it('lists pending proposals with sizes, lint problems and modified time', () => {
+    const paths = approvedV1()
+    writeProposal(paths, 'supervisor-prompt-proposal-12.txt', `${GOOD}\n`)
+    writeProposal(paths, 'supervisor-prompt-proposal-18.txt', 'No placeholders')
+    writeProposal(paths, 'notes.md', 'not a proposal')
+    fs.mkdirSync(rejectedProposalsDir(paths), { recursive: true })
+
+    const list = listPromptProposals(paths, { maxChars: 12000, activeChars: V1.length })
+
+    assert.deepEqual(list.map((p) => p.fileName), ['supervisor-prompt-proposal-18.txt', 'supervisor-prompt-proposal-12.txt'])
+    const good = list[1]
+    assert.equal(good.chars, GOOD.length)
+    assert.equal(good.activeChars, V1.length)
+    assert.equal(good.delta, GOOD.length - V1.length)
+    assert.deepEqual(good.problems, [])
+    assert.ok(good.modifiedAt > 0)
+    assert.match(list[0].problems.join(' '), /\{cycle\} and \{completed_path\}/)
+  })
+
+  it('lists proposals in the clock state', () => {
+    const paths = approvedV1()
+    writeProposal(paths, 'supervisor-prompt-proposal-12.txt', GOOD)
+    const clock = readClockState(SETTINGS, RUNTIME, paths)
+    assert.deepEqual(clock.promptProposals?.map((p) => p.fileName), ['supervisor-prompt-proposal-12.txt'])
+  })
+
+  it('approves a proposal: next version, active, recorded, proposal file removed', () => {
+    const paths = approvedV1()
+    const file = writeProposal(paths, 'supervisor-prompt-proposal-12.txt', GOOD)
+
+    const res = approvePromptProposal('supervisor-prompt-proposal-12.txt', paths, 12000)
+
+    assert.equal(res.version, 'supervisor-prompt-v2')
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt'), 'utf8').trim(), GOOD)
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v2.txt')
+    const { record } = readApprovedRecord(paths)
+    assert.equal(record?.fileName, 'supervisor-prompt-v2.txt')
+    assert.equal(record?.source, 'proposal')
+    assert.equal(fs.existsSync(file), false)
+    const active = resolveActivePrompt(paths)
+    assert.equal(active.text, GOOD)
+    assert.equal(active.warning, undefined)
+  })
+
+  it('refuses to approve a proposal that fails the lint and leaves everything as it was', () => {
+    const paths = approvedV1()
+    const noPlaceholders = writeProposal(paths, 'supervisor-prompt-proposal-12.txt', 'No placeholders')
+    const tooBig = writeProposal(paths, 'supervisor-prompt-proposal-18.txt', `${GOOD} ${'x'.repeat(200)}`)
+
+    assert.throws(() => approvePromptProposal('supervisor-prompt-proposal-12.txt', paths, 12000), /\{cycle\} and \{completed_path\}/)
+    assert.throws(() => approvePromptProposal('supervisor-prompt-proposal-18.txt', paths, 100), /budget/)
+
+    assert.equal(fs.existsSync(noPlaceholders), true)
+    assert.equal(fs.existsSync(tooBig), true)
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
+    assert.equal(fs.existsSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt')), false)
+    assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v1.txt')
+  })
+
+  it('measures a proposal against the approved prompt, not against an unapproved current.txt', () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', `${V2} ${'x'.repeat(500)}`)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+    writeProposal(paths, 'supervisor-prompt-proposal-12.txt', `${GOOD} ${'x'.repeat(100)}`)
+
+    // Budget 40: the approved v1 is over it, and the proposal is larger than v1 although smaller than v2.
+    assert.throws(() => approvePromptProposal('supervisor-prompt-proposal-12.txt', paths, 40), /smaller than the active prompt/)
+  })
+
+  it('rejects a proposal by moving it to proposals/rejected, keeping earlier rejects', () => {
+    const paths = approvedV1()
+    const name = 'supervisor-prompt-proposal-12.txt'
+    const file = writeProposal(paths, name, GOOD)
+
+    const first = rejectPromptProposal(paths, name)
+    assert.equal(first, name)
+    assert.equal(fs.existsSync(file), false)
+    assert.equal(fs.readFileSync(path.join(rejectedProposalsDir(paths), name), 'utf8'), GOOD)
+
+    writeProposal(paths, name, 'second')
+    const second = rejectPromptProposal(paths, name)
+    assert.notEqual(second, name)
+    assert.equal(fs.readFileSync(path.join(rejectedProposalsDir(paths), second), 'utf8'), 'second')
+    assert.equal(fs.readFileSync(path.join(rejectedProposalsDir(paths), name), 'utf8'), GOOD)
+    assert.deepEqual(listPromptProposals(paths, { maxChars: 12000, activeChars: 1 }), [])
+  })
+
+  it('rejects file names that leave the proposals folder', () => {
+    const paths = approvedV1()
+    writeProposal(paths, 'ok.txt', GOOD)
+    fs.writeFileSync(path.join(paths.home, 'outside.txt'), GOOD, 'utf8')
+    fs.symlinkSync(path.join(paths.home, 'outside.txt'), path.join(proposalsDir(paths), 'link.txt'))
+    const bad = ['../supervisor-prompt-v1.txt', '..', 'rejected/x.txt', 'a/../ok.txt', '/etc/hostname', 'ok', '', 'ok.txt\u0000', 'C:\\x.txt']
+
+    for (const name of bad) {
+      assert.throws(() => readPromptProposal(paths, name), /Invalid proposal file name/, name)
+      assert.throws(() => approvePromptProposal(name, paths, 12000), /Invalid proposal file name/, name)
+      assert.throws(() => rejectPromptProposal(paths, name), /Invalid proposal file name/, name)
+    }
+    assert.throws(() => readPromptProposal(paths, 'link.txt'), /outside the proposals folder/)
+    assert.throws(() => approvePromptProposal('link.txt', paths, 12000), /outside the proposals folder/)
+    assert.throws(() => rejectPromptProposal(paths, 'link.txt'), /outside the proposals folder/)
+    assert.throws(() => readPromptProposal(paths, 'missing.txt'), /not found/)
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
+  })
+})
+
+describe('line diff', () => {
+  it('marks kept, removed and added lines in order', () => {
+    assert.deepEqual(diffLines('a\nb\nc', 'a\nx\nc\nd'), [
+      { op: ' ', text: 'a' },
+      { op: '-', text: 'b' },
+      { op: '+', text: 'x' },
+      { op: ' ', text: 'c' },
+      { op: '+', text: 'd' }
+    ])
+  })
+
+  it('handles identical and empty texts', () => {
+    assert.deepEqual(diffLines('a\nb', 'a\nb').map((l) => l.op), [' ', ' '])
+    assert.deepEqual(diffLines('', 'a'), [{ op: '+', text: 'a' }])
+    assert.deepEqual(diffLines('a', ''), [{ op: '-', text: 'a' }])
+  })
+
+  it('still accounts for every line when the texts are too large to align', () => {
+    const before = Array.from({ length: 3000 }, (_, i) => `old ${i}`).join('\n')
+    const after = Array.from({ length: 3000 }, (_, i) => `new ${i}`).join('\n')
+    const diff = diffLines(before, after)
+    assert.equal(diff.filter((l) => l.op === '-').length, 3000)
+    assert.equal(diff.filter((l) => l.op === '+').length, 3000)
+  })
+})
+
+describe('worker prompt proposal actions', () => {
+  const GOOD = 'Proposed. Check {cycle}, then write {completed_path}.'
+
+  async function mount(paths: SupervisorPaths, settings: Record<string, unknown> = {}) {
+    const host = mockHost({ settings: { supervisorTerminal: 'term_sup', clockEnabled: false, ...settings } })
+    const cli = async () => ({ projects: [], agents: [], terminals: [], messages: [], runs: [], workers: [], gates: [], automations: [] })
+    return mountWorker(
+      { default: (orca) => activate(orca, { paths, cli, probeLock: async () => false, disableTimers: true }), deactivate },
+      { host }
+    )
+  }
+
+  it('shows a proposal with its diff, approves it and reports the new active version', async () => {
+    const paths = approvedV1()
+    writeProposal(paths, 'supervisor-prompt-proposal-12.txt', GOOD)
+    const w = await mount(paths)
+
+    const view: any = await w.request('supervisor.promptProposal', { fileName: 'supervisor-prompt-proposal-12.txt' })
+    assert.equal(view.text, GOOD)
+    assert.deepEqual(view.problems, [])
+    assert.deepEqual(view.diff, [
+      { op: '-', text: V1 },
+      { op: '+', text: GOOD }
+    ])
+
+    const snap: any = await w.request('supervisor.approvePromptProposal', { fileName: 'supervisor-prompt-proposal-12.txt' })
+    assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v2')
+    assert.equal(snap.clock.activePromptText, GOOD)
+    assert.deepEqual(snap.clock.promptProposals, [])
+    await w.deactivate()
+  })
+
+  it('refuses an over-budget proposal with the promptMaxChars setting and rejects on request', async () => {
+    const paths = approvedV1()
+    const name = 'supervisor-prompt-proposal-12.txt'
+    writeProposal(paths, name, `${GOOD} ${'x'.repeat(2000)}`)
+    const w = await mount(paths, { promptMaxChars: 1000 })
+
+    await assert.rejects(() => w.request('supervisor.approvePromptProposal', { fileName: name }), /budget/)
+    await assert.rejects(() => w.request('supervisor.approvePromptProposal', { fileName: '../current.txt' }), /Invalid proposal file name/)
+
+    const snap: any = await w.request('supervisor.rejectPromptProposal', { fileName: name })
+    assert.deepEqual(snap.clock.promptProposals, [])
+    assert.equal(snap.clock.promptMaxChars, 1000)
+    assert.equal(fs.existsSync(path.join(rejectedProposalsDir(paths), name)), true)
+    assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v1')
+    await w.deactivate()
+  })
+
+  it('applies an owner-pasted prompt over the budget and returns the size as a warning', async () => {
+    const paths = approvedV1()
+    const w = await mount(paths, { promptMaxChars: 1000 })
+    const pasted = `Mine {cycle} {completed_path} ${'x'.repeat(1500)}`
+
+    const snap: any = await w.request('supervisor.setPromptVersion', { version: '__custom__', text: pasted })
+
+    assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v2')
+    assert.equal(snap.promptWarnings.length, 1)
+    assert.match(snap.promptWarnings[0], /budget/)
+    assert.equal(snap.clock.unapprovedPrompt, undefined)
+    await w.deactivate()
+  })
+
+  it('shows the warning in the snapshot and clears it when the owner approves current.txt', async () => {
+    const paths = approvedV1()
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+    const w = await mount(paths)
+
+    const before: any = await w.request('supervisor.refresh')
+    assert.equal(before.clock.unapprovedPrompt.found, 'supervisor-prompt-v2.txt')
+    assert.ok(before.errors.some((e: string) => e.includes('supervisor-prompt-v2.txt')))
+    assert.equal(before.clock.activePromptText, V1)
+
+    const after: any = await w.request('supervisor.approveCurrentPrompt')
+    assert.equal(after.clock.unapprovedPrompt, undefined)
+    assert.equal(after.clock.activePromptText, V2)
+    await w.deactivate()
+  })
+})

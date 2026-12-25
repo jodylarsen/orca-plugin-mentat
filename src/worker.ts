@@ -28,6 +28,15 @@ import {
   snapshotWorkspaceRoots,
   validateLinkUrl
 } from './open-target'
+import {
+  DEFAULT_PROMPT_MAX_CHARS,
+  diffLines,
+  lintPromptText,
+  promptMaxChars,
+  readPromptProposal,
+  rejectPromptProposal,
+  resolveActivePrompt
+} from './prompt-approval'
 import { collectOrcaMindMap } from './orca-collector'
 import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
@@ -38,7 +47,10 @@ import {
   acquireClockLock,
   briefingAskSections,
   defaultCliRunner,
+  approveCurrentPrompt,
+  approvePromptProposal,
   createCustomPromptVersion,
+  customPromptWarnings,
   defaultPaths,
   errorMessage,
   executeSupervisorTick,
@@ -79,7 +91,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   askDigestStart: '07:30',
   askDigestEnd: '22:30',
   askDigestIntervalMinutes: 60,
-  askPolicyForCustomPrompts: true
+  askPolicyForCustomPrompts: true,
+  promptMaxChars: DEFAULT_PROMPT_MAX_CHARS
 }
 
 const HANDLE_RE = /^[\w:.-]{1,120}$/
@@ -325,7 +338,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         askPolicyForCustomPrompts:
           typeof raw.askPolicyForCustomPrompts === 'boolean'
             ? raw.askPolicyForCustomPrompts
-            : DEFAULT_SETTINGS.askPolicyForCustomPrompts
+            : DEFAULT_SETTINGS.askPolicyForCustomPrompts,
+        promptMaxChars: promptMaxChars(raw.promptMaxChars)
       }
       syncPrReviewConfig(raw)
     } catch (err: unknown) {
@@ -705,7 +719,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         pendingDecisions,
         activeBlockers
       },
-      errors: [...snapshotErrors, ...collected.errors]
+      // An unapproved current.txt is shown on every tab and, through reportSnapshotErrors, logged.
+      errors: [
+        ...snapshotErrors,
+        ...(clock.unapprovedPrompt ? [`Supervisor prompt: ${clock.unapprovedPrompt.message}`] : []),
+        ...collected.errors
+      ]
     }
 
     // Kept on purpose: panel responses must be plain JSON (JsonValue); the collector sets optional
@@ -812,7 +831,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         paths,
         cli,
         lastReviewSentAtMs,
-        skipLockCheck: true
+        skipLockCheck: true,
+        logError
       })
       await applyTickResult(res)
       return res
@@ -1290,10 +1310,56 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     lastPanelPing = Date.now()
     const version = String(input?.version || '')
     if (version === '__custom__') {
-      createCustomPromptVersion(String(input?.text || ''), paths)
-    } else {
-      switchPromptVersion(version, paths)
+      const text = String(input?.text || '')
+      await loadSettings()
+      // Measured before the new version becomes the active one. The owner is the approver, so a
+      // pasted prompt over the size budget is applied and the problem comes back as a warning.
+      const promptWarnings = customPromptWarnings(text, promptMaxChars(settings.promptMaxChars), paths)
+      createCustomPromptVersion(text, paths)
+      const snap = await buildSnapshot(true)
+      return (promptWarnings.length > 0 ? { ...snap, promptWarnings } : snap) as any
     }
+    switchPromptVersion(version, paths)
+    return (await buildSnapshot(true)) as any
+  })
+
+  // A proposal from the supervisor's self-review: its text, lint problems and a line diff against the active prompt.
+  orca.panels.handle('supervisor.promptProposal', async (input: unknown) => {
+    const { fileName } = inputRecord(input, 'supervisor.promptProposal')
+    await loadSettings()
+    const text = readPromptProposal(paths, fileName)
+    const active = resolveActivePrompt(paths)
+    const limits = { maxChars: promptMaxChars(settings.promptMaxChars), activeChars: active.text.length }
+    return {
+      fileName: String(fileName),
+      text,
+      activeVersion: active.version,
+      problems: lintPromptText(text, limits).map((p) => p.message),
+      diff: diffLines(active.text, text)
+    } as any
+  })
+
+  orca.panels.handle('supervisor.approvePromptProposal', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    // The size budget decides this: read it now, not from the last snapshot.
+    await loadSettings()
+    const { fileName } = inputRecord(input, 'supervisor.approvePromptProposal')
+    const res = approvePromptProposal(String(fileName ?? ''), paths, promptMaxChars(settings.promptMaxChars))
+    if (res.cleanupError) logError('prompt-approval', res.cleanupError)
+    return (await buildSnapshot(true)) as any
+  })
+
+  orca.panels.handle('supervisor.rejectPromptProposal', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { fileName } = inputRecord(input, 'supervisor.rejectPromptProposal')
+    rejectPromptProposal(paths, fileName)
+    return (await buildSnapshot(true)) as any
+  })
+
+  // The owner accepts what current.txt has now as the approved prompt, clearing the unapproved-prompt warning.
+  orca.panels.handle('supervisor.approveCurrentPrompt', async () => {
+    lastPanelPing = Date.now()
+    approveCurrentPrompt(paths)
     return (await buildSnapshot(true)) as any
   })
 
