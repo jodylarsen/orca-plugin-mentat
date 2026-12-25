@@ -20,6 +20,8 @@ interface World {
   reviews?: any[] | number
   /** Path suffix -> HTTP status to answer with (overrides the routes). */
   fail?: Record<string, number>
+  /** Like fail, with response headers and a body (for rate-limit answers). */
+  failDetail?: Record<string, { status: number; headers?: Record<string, string>; body?: unknown }>
   /** Rejects the fetch itself, like a network error. */
   reject?: (url: string) => Error | undefined
   calls: string[]
@@ -70,12 +72,15 @@ function mockFetch(w: World): FetchFn {
     w.redirects.push(init.redirect)
     const rejected = w.reject?.(url)
     if (rejected) throw rejected
-    const reply = (status: number, body: unknown = {}) => ({
+    const reply = (status: number, body: unknown = {}, headers: Record<string, string> = {}) => ({
       ok: status >= 200 && status < 300,
       status,
+      headers: { get: (name: string) => headers[name.toLowerCase()] ?? null },
       json: async () => body,
       text: async () => JSON.stringify(body)
     })
+    const detailed = Object.entries(w.failDetail ?? {}).find(([suffix]) => u.pathname.endsWith(suffix))
+    if (detailed) return reply(detailed[1].status, detailed[1].body ?? { message: 'forced' }, detailed[1].headers)
     const failing = Object.entries(w.fail ?? {}).find(([suffix]) => u.pathname.endsWith(suffix))
     if (failing) return reply(failing[1], { message: `forced ${failing[1]}` })
     const p = u.pathname
@@ -128,6 +133,9 @@ describe('githubClient', () => {
   it('refuses to send a token over plain http to a non-loopback host', () => {
     assert.throws(() => githubClient('http://git.example/api/v3', TOKEN, mockFetch(world())), /https/)
     assert.doesNotThrow(() => githubClient('http://127.0.0.1:8080/', TOKEN, mockFetch(world())))
+    assert.doesNotThrow(() => githubClient('http://[::1]:8080/', TOKEN, mockFetch(world())))
+    assert.doesNotThrow(() => githubClient('http://localhost:8080/', TOKEN, mockFetch(world())))
+    assert.throws(() => githubClient('http://[::2]:8080/', TOKEN, mockFetch(world())), /https/)
     assert.throws(() => githubClient('not a url', TOKEN, mockFetch(world())), /API URL/)
   })
 
@@ -224,6 +232,31 @@ describe('collectGithubPrFacts: mergeable', () => {
   it('maps mergeable_state unknown to unknown even when mergeable is true', async () => {
     const f = await collect(world({ pull: { mergeable: true, mergeable_state: 'unknown' } }))
     assert.equal(f.mergeable, 'unknown')
+  })
+
+  it('maps the mergeable states that allow a merge to yes and keeps the raw state', async () => {
+    for (const state of ['clean', 'unstable', 'has_hooks']) {
+      const f = await collect(world({ pull: { mergeable: true, mergeable_state: state } }))
+      assert.equal(f.mergeable, 'yes', state)
+      assert.equal(f.mergeableState, state)
+    }
+  })
+
+  it('maps blocked, behind, dirty and draft to no and keeps the raw state', async () => {
+    for (const state of ['blocked', 'behind', 'dirty', 'draft']) {
+      const f = await collect(world({ pull: { mergeable: true, mergeable_state: state } }))
+      assert.equal(f.mergeable, 'no', state)
+      assert.equal(f.mergeableState, state)
+    }
+  })
+
+  it('maps mergeable true with no mergeable_state or an unrecognised one to unknown', async () => {
+    assert.equal((await collect(world({ pull: { mergeable: true, mergeable_state: undefined } }))).mergeable, 'unknown')
+    assert.equal((await collect(world({ pull: { mergeable: true, mergeable_state: 'something_new' } }))).mergeable, 'unknown')
+  })
+
+  it('maps mergeable null to unknown whatever the state says', async () => {
+    assert.equal((await collect(world({ pull: { mergeable: null, mergeable_state: 'blocked' } }))).mergeable, 'unknown')
   })
 
   it('maps a missing mergeable field to unknown', async () => {
@@ -340,6 +373,20 @@ describe('collectGithubPrFacts: ci', () => {
     assert.ok(runCalls.every((c) => c.includes('filter=latest')))
   })
 
+  it('finds a required context that is on the second page of statuses', async () => {
+    const statuses = Array.from({ length: 150 }, (_, i) => ({ context: i === 120 ? REQUIRED : `ci/${i}`, state: 'success' }))
+    const w = world({ checkRuns: [], statuses })
+    const f = await collect(w)
+    assert.equal(f.ci.state, 'success')
+    assert.equal(f.ci.contexts.length, 150)
+    assert.ok(w.calls.filter((c) => c.includes('/status?')).length >= 2, 'paged')
+  })
+
+  it('stops with an error rather than a partial answer when a list has too many pages', async () => {
+    const many = Array.from({ length: 2100 }, (_, i) => success(`job-${i}`, i + 1))
+    await assert.rejects(collect(world({ checkRuns: many })), /more than 2000 entries/)
+  })
+
   it('satisfies a required context from a commit status', async () => {
     const f = await collect(world({ checkRuns: [], statuses: [{ context: REQUIRED, state: 'success' }] }))
     assert.equal(f.ci.state, 'success')
@@ -364,6 +411,32 @@ describe('collectGithubPrFacts: ci', () => {
     const f = await collect(world({ protection: protectionBody([]), checkRuns: [] }))
     assert.equal(f.ci.state, 'none')
     assert.deepEqual(f.ci.required, [])
+  })
+
+  it('is none, not success, when nothing is required and every context is skipped', async () => {
+    const f = await collect(world({ protection: protectionBody([]), checkRuns: [run('a', 'completed', 'skipped', 1), run('b', 'completed', 'skipped', 2)] }))
+    assert.equal(f.ci.state, 'none')
+  })
+
+  it('is none, not success, when nothing is required and every context is neutral', async () => {
+    const f = await collect(world({ protection: protectionBody([]), checkRuns: [run('a', 'completed', 'neutral', 1)] }))
+    assert.equal(f.ci.state, 'none')
+  })
+
+  it('is none when nothing is required and the only contexts are skipped and neutral', async () => {
+    const f = await collect(world({ protection: protectionBody([]), checkRuns: [run('a', 'completed', 'skipped', 1), run('b', 'completed', 'neutral', 2)] }))
+    assert.equal(f.ci.state, 'none')
+  })
+
+  it('is success when nothing is required and one context succeeded beside a skipped one', async () => {
+    const f = await collect(world({ protection: protectionBody([]), checkRuns: [run('a', 'completed', 'skipped', 1), success('b', 2)] }))
+    assert.equal(f.ci.state, 'success')
+  })
+
+  it('is failure when a required context is skipped, even beside a successful one', async () => {
+    const f = await collect(world({ protection: protectionBody([REQUIRED]), checkRuns: [run(REQUIRED, 'completed', 'skipped', 1), success('lint', 2)] }))
+    assert.equal(f.ci.state, 'failure')
+    assert.deepEqual(f.ci.failing, [REQUIRED])
   })
 
   it('is success when nothing is required but everything that reported succeeded', async () => {
@@ -458,6 +531,16 @@ describe('collectGithubPrFacts: approvals', () => {
     assert.deepEqual(f.approvals.items, [])
   })
 
+  it('reads every page of reviews, so a later decision on page 2 wins', async () => {
+    const filler = Array.from({ length: 100 }, (_, i) => review(`user${i}`, 'COMMENTED', HEAD, '2026-12-25T00:00:00Z', i + 1))
+    const reviews = [...filler, review('alice', 'APPROVED', HEAD, '2026-12-25T01:00:00Z', 200), review('alice', 'CHANGES_REQUESTED', HEAD, '2026-12-25T02:00:00Z', 201)]
+    const w = world({ reviews })
+    const f = await collect(w)
+    assert.deepEqual(f.approvals.changesRequested, ['alice'])
+    assert.deepEqual(f.approvals.validOnHead, [])
+    assert.ok(w.calls.filter((c) => c.includes('/reviews?')).length >= 2, 'paged')
+  })
+
   it('treats 403 or 404 on reviews as unknown approvals', async () => {
     for (const status of [403, 404]) {
       const f = await collect(world({ reviews: status }))
@@ -486,6 +569,40 @@ describe('collectGithubPrFacts: failures and secrecy', () => {
     await assert.rejects(collect(world({ fail: { '/protection': 500 } })), (err: any) => err.status === 500)
     await assert.rejects(collect(world({ fail: { '/protection': 401 } })), (err: any) => err.status === 401)
     await assert.rejects(collect(world({ fail: { '/protection': 429 } })), (err: any) => err.status === 429)
+  })
+
+  describe('a 403 that is a rate limit', () => {
+    const limited: Array<[string, { status: number; headers?: Record<string, string>; body?: unknown }]> = [
+      ['x-ratelimit-remaining 0', { status: 403, headers: { 'x-ratelimit-remaining': '0' }, body: { message: 'Forbidden' } }],
+      ['retry-after header', { status: 403, headers: { 'retry-after': '60' }, body: { message: 'Forbidden' } }],
+      ['primary rate limit text', { status: 403, body: { message: 'API rate limit exceeded for user ID 1.' } }],
+      ['secondary rate limit text', { status: 403, body: { message: 'You have exceeded a secondary rate limit.' } }]
+    ]
+    for (const [name, answer] of limited) {
+      it(`throws on branch protection instead of reading it as unknown (${name})`, async () => {
+        await assert.rejects(collect(world({ failDetail: { '/protection': answer } })), (err: any) => {
+          assert.equal(err.status, 403)
+          assert.match(err.message, /rate limit/i)
+          assert.ok(!String(err.message).includes(TOKEN))
+          return true
+        })
+      })
+
+      it(`throws on reviews instead of reading them as unknown (${name})`, async () => {
+        await assert.rejects(collect(world({ failDetail: { '/reviews': answer } })), /rate limit/i)
+      })
+    }
+
+    it('still reads an ordinary 403 with quota left as unknown', async () => {
+      const f = await collect(world({ failDetail: { '/protection': { status: 403, headers: { 'x-ratelimit-remaining': '4999' }, body: { message: 'Resource not accessible by personal access token' } } } }))
+      assert.equal(f.ci.required, null)
+      assert.equal(f.ci.requiredStatus, 403)
+    })
+
+    it('does not treat a 404 with a rate-limit header as a rate limit', async () => {
+      const f = await collect(world({ failDetail: { '/protection': { status: 404, headers: { 'x-ratelimit-remaining': '0' }, body: { message: 'Not Found' } } } }))
+      assert.equal(f.ci.requiredStatus, 404)
+    })
   })
 
   it('throws on a 5xx from reviews', async () => {
