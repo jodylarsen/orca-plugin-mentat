@@ -16,20 +16,30 @@ import {
   createForgeClient,
   failingCiReport,
   fetchCiStatus,
+  overallErrorKind,
   overallVerdict,
   parseReviewerOutput,
+  providerVerdicts,
   repoPath,
   reviewerInvocation,
+  reviewRound,
   runProcess,
+  scanErrorKind,
   scanForSecrets,
+  sha256Hex,
+  VERDICT_FILE,
+  VERDICT_SCHEMA,
   waitForCi,
+  writeVerdictFile,
+  type CiOutcome,
   type FetchFn,
   type PrReviewConfig,
   type ProcessOutcome,
   type ReviewerInvocation,
   type ReviewerResult,
   type ReviewerSpec,
-  type ReviewVerdict
+  type ReviewVerdict,
+  type VerdictFile
 } from './pr-review.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
@@ -58,6 +68,7 @@ export interface RunDeps {
 export interface RunResult {
   exitCode: number
   verdict?: ReviewVerdict | 'ci-failed' | 'ci-only'
+  /** The run folder, when the run wrote one (answers and `verdict.json`). */
   outDir?: string
   results?: ReviewerResult[]
 }
@@ -150,8 +161,24 @@ function readContext(file: string | undefined): string {
   }
 }
 
+/** Everything in a verdict.json that does not depend on how the run ended. */
+type VerdictIdentity = Pick<VerdictFile, 'repo' | 'number' | 'head' | 'base' | 'startedAt' | 'ci'>
+
+/**
+ * Write verdict.json into the run folder. A failure to write it is reported but never
+ * changes the exit code: the review itself happened and its answers are printed.
+ */
+function saveVerdict(deps: RunDeps, outDir: string, id: VerdictIdentity, rest: Pick<VerdictFile, 'diffHash' | 'round' | 'verdict' | 'errorKind' | 'providers'>): void {
+  try {
+    writeVerdictFile(outDir, { schema: VERDICT_SCHEMA, kind: 'whole', ...id, ...rest, finishedAt: new Date(deps.now()).toISOString() })
+  } catch (err: any) {
+    deps.print(`warning: could not write ${VERDICT_FILE}: ${describeError(err)}`)
+  }
+}
+
 async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const { config, print } = deps
+  const startedAt = new Date(deps.now()).toISOString()
   const problems = configProblems(config)
   if (problems.length) throw new CannotRun(`PR review is not configured in Mentat settings: ${problems.join('; ')}`)
   const context = readContext(args.contextFile)
@@ -164,6 +191,8 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const head = String(pull?.head?.sha ?? '')
   if (!/^[0-9a-f]{7,64}$/.test(base) || !/^[0-9a-f]{7,64}$/.test(head)) throw new CannotRun('forge returned no base/head SHA')
   print(`${args.repo}#${args.number} head ${head} base ${pull?.base?.ref ?? base}`)
+  const runsDir = path.join(deps.stateDir, 'pr-review')
+  const outDir = args.outDir ?? path.join(runsDir, `${args.repo.replace('/', '__')}-${args.number}-${head.slice(0, 12)}`)
 
   const ci = await waitForCi(() => fetchCiStatus(forge, args.repo, head), {
     waitMs: config.ciWaitMinutes * 60_000,
@@ -173,9 +202,11 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     sleep: deps.sleep
   })
   print(`CI: ${ci}`)
+  const identity = (ciOutcome: CiOutcome): VerdictIdentity => ({ repo: args.repo, number: args.number, head, base, startedAt, ci: ciOutcome })
   if (ciBlocksReview(ci)) {
     print(await failingCiReport(forge, args.repo, head))
-    return { exitCode: EXIT.ci, verdict: 'ci-failed' }
+    saveVerdict(deps, outDir, identity(ci), { diffHash: null, round: null, verdict: 'error', errorKind: 'ci', providers: [] })
+    return { exitCode: EXIT.ci, verdict: 'ci-failed', outDir }
   }
   if (args.ciOnly) return { exitCode: EXIT.clean, verdict: 'ci-only' }
 
@@ -190,10 +221,12 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const rejected = scanForSecrets(diff, config.maxDiffKb * 1024, [token])
   const promptRejected = scanForSecrets(prompt, config.maxDiffKb * 1024 + 2 * CONTEXT_MAX_CHARS + 2000, [token])
   const reasons = [...new Set([...rejected, ...promptRejected])]
-  if (reasons.length) throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)
+  const diffHash = sha256Hex(diff)
+  if (reasons.length) {
+    saveVerdict(deps, outDir, identity(ci), { diffHash, round: null, verdict: 'error', errorKind: scanErrorKind(reasons), providers: [] })
+    throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)
+  }
 
-  const runsDir = path.join(deps.stateDir, 'pr-review')
-  const outDir = args.outDir ?? path.join(runsDir, `${args.repo.replace('/', '__')}-${args.number}-${head.slice(0, 12)}`)
   fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
   const release = await (deps.acquireSlot ?? ((d, s) => acquireSlot(d, s, deps.sleep, () => print('waiting for a free review slot'))))(runsDir, config.slots)
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
@@ -212,6 +245,13 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     print(`\n===== ${r.name}: ${label} (${file})\n${r.text}`)
   }
   const verdict = overallVerdict(results)
+  saveVerdict(deps, outDir, identity(ci), {
+    diffHash,
+    round: reviewRound(runsDir, args.repo, args.number, head),
+    verdict,
+    errorKind: overallErrorKind(results),
+    providers: providerVerdicts(results, [token])
+  })
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
   const exitCode = verdict === 'clean' ? EXIT.clean : verdict === 'findings' ? EXIT.findings : EXIT.reviewerError
   return { exitCode, verdict, outDir, results }
@@ -243,6 +283,9 @@ Waits for CI on the PR's live head (prints failing job log tails and exits 2 on
 failure), then runs each reviewer configured in Mentat's settings read-only on
 the base...head diff. Exit 0 when every reviewer answers "No findings.",
 1 on findings, 3 when a reviewer errored or answered empty (after one retry), 4 when the review
-could not run.`
+could not run.
+
+Besides the answer files, the run folder gets a verdict.json with the PR, head, diff hash,
+overall and per-provider verdicts and error kinds, so other tools need not read the prose.`
 
 export { CannotRun }

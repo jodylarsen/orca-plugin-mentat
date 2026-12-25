@@ -706,11 +706,12 @@ describe('pr-review verdict.json', () => {
       const r = await runPrReview(args, s.deps)
       assert.equal(r.exitCode, EXIT.cannotRun)
       assert.match(s.printed.at(-1)!, /not sending this PR to reviewers/)
-      const v = verdictOf(r.outDir!)
+      const runDir = path.join(s.stateDir, 'pr-review', `o__r-7-${HEAD.slice(0, 12)}`)
+      const v = verdictOf(runDir)
       assert.equal(v.errorKind, kind)
       assert.equal(v.diffHash, sha(diff))
       assert.equal(v.round, null)
-      assert.ok(!fs.readFileSync(path.join(r.outDir!, 'verdict.json'), 'utf8').includes('p_AAAA'))
+      assert.ok(!fs.readFileSync(path.join(runDir, 'verdict.json'), 'utf8').includes('p_AAAA'))
     }
   })
 
