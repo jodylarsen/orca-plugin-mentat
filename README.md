@@ -69,24 +69,37 @@ It validates the manifest, syntax-checks the panel and editor scripts and runs t
 
 The supervisor cannot change its own prompt. Its 6-cycle self-review may write
 a proposed prompt to `proposals/` inside the prompt directory; it goes live
-only when the owner approves it.
+only when the owner approves it. An approval is always for the exact text the
+panel showed: the worker sends a sha256 with the text, the panel sends it back,
+and a file that changed in between is refused ("changed since you viewed it").
 
 - **Supervisor tab.** Proposals are listed under the prompt version picker.
-  **View** shows the text and a line diff against the active prompt,
-  **Approve** stores it as the next `supervisor-prompt-v<N>.txt` and makes it
-  active, and **Reject** moves it to `proposals/rejected/`.
+  **View** shows the text and a line diff against the active prompt.
+  **Approve** works only for the proposal that is open; it stores that text as
+  the next `supervisor-prompt-v<N>.txt` and makes it active. **Reject** moves
+  the file to `proposals/rejected/`. **Apply** on a stored version works only
+  after that version was picked from the list, which loads the file as it is
+  now.
 - **Size budget.** A proposal is refused when it is empty, lacks `{cycle}` or
   `{completed_path}`, or is over `promptMaxChars` (default 12000). If the
   active prompt is already over the budget, a proposal is accepted only when
   it is smaller than the active prompt. A prompt the owner pastes is applied
-  with a warning instead.
+  with a warning instead. No prompt file over 400 kB is read, and a change
+  with more than 5000 diff lines cannot be approved from its view.
 - **Approved record.** Mentat keeps the approved file name and its sha256 in
-  `prompt-approved.json` in the state directory, with a copy of the text. If
-  `current.txt` points to another file, or the approved file was edited,
-  Mentat keeps using the approved text and shows a warning until the owner
-  picks a version and presses **Apply**, or approves what `current.txt` has
-  now. A prompt edited by hand outside Mentat needs that step too. With no
-  record yet, the file `current.txt` points to is adopted once.
+  `prompt-approved.json` in the state directory, with a copy of the text. The
+  first time Mentat runs with no record, it records what `current.txt` points
+  to then, or the built-in default when there is no `current.txt`; nothing
+  that appears later is adopted.
+- **When `current.txt` does not match the record** (it points to another
+  file, the approved file was edited, or it is missing), checks keep using the
+  approved text and the panel shows a warning. From the warning the owner can
+  review what `current.txt` has now (text and diff, then approve it), or
+  restore `current.txt` to the approved version. A prompt edited by hand
+  outside Mentat needs one of these steps too.
+- **Built-in default.** Applying it removes the `current.txt` link. A
+  `current.txt` that is a file of its own is kept as
+  `current.txt.replaced-<time>.bak` in the prompt directory.
 
 ## Asking the owner
 
