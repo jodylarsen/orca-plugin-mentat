@@ -491,6 +491,29 @@ describe('approved prompt record', () => {
     assert.ok(res.note?.includes(aside[0]))
   })
 
+  it('moves a regular-file current.txt aside when the owner applies the built-in default', () => {
+    const paths = makePaths()
+    fs.writeFileSync(paths.promptFile, V1, 'utf8')
+    assert.equal(resolveActivePrompt(paths).text, V1)
+
+    const res = switchPromptVersion(BUILTIN_PROMPT_NAME, '', paths)
+
+    assert.equal(res.version, BUILTIN_LABEL)
+    assert.equal(fs.existsSync(paths.promptFile), false)
+    const aside = fs.readdirSync(paths.promptDir).filter((f) => f.startsWith('current.txt.replaced-'))
+    assert.equal(aside.length, 1)
+    assert.ok(!aside[0].endsWith('.txt'))
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, aside[0]), 'utf8'), V1)
+    assert.ok(res.note?.includes(aside[0]))
+    const active = resolveActivePrompt(paths)
+    assert.equal(active.text, DEFAULT_SUPERVISOR_PROMPT.trim())
+    assert.equal(active.warning, undefined)
+    assert.deepEqual(
+      readClockState(SETTINGS, RUNTIME, paths).promptVersions.map((v) => v.name),
+      [BUILTIN_PROMPT_NAME]
+    )
+  })
+
   it('shows the approved prompt and the warning in the clock state', () => {
     const paths = approvedV1()
     writeVersion(paths, 'supervisor-prompt-v2.txt', V2)

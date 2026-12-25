@@ -135,15 +135,11 @@ export function switchPromptVersion(
   const raw = String(versionName || '').trim()
   if (isBuiltinPromptName(raw)) {
     recordApprovedBytes(paths, BUILTIN_PROMPT_NAME, null, source)
-    try {
-      const stat = fs.lstatSync(paths.promptFile)
-      if (stat.isSymbolicLink()) {
-        fs.unlinkSync(paths.promptFile)
-      }
-    } catch (err: any) {
-      if (err?.code !== 'ENOENT') throw err
-    }
-    return { version: BUILTIN_PROMPT_LABEL }
+    // No current.txt may be left behind, or the warning about it could never be cleared: a link
+    // is removed (its target stays), a file of its own is moved aside and kept.
+    const aside = moveRegularCurrentAside(paths)
+    if (!aside) fs.rmSync(paths.promptFile, { force: true })
+    return { version: BUILTIN_PROMPT_LABEL, ...(aside ? { note: movedAsideNote(aside) } : {}) }
   }
   const fileName = promptVersionFileName(raw)
   const bytes = fs.readFileSync(promptVersionPath(fileName, paths))
