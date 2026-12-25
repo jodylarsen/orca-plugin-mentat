@@ -221,6 +221,69 @@ describe('approved prompt record', () => {
     assert.match(String(active.warning?.message), /could not record the built-in default/)
   })
 
+  it('records the built-in baseline when the first resolve cannot read current.txt, and adopts nothing later', () => {
+    for (const kind of ['oversized', 'directory'] as const) {
+      const paths = makePaths()
+      if (kind === 'oversized') {
+        writeVersion(paths, 'supervisor-prompt-v1.txt', 'x'.repeat(MAX_PROMPT_BYTES + 1))
+        repoint(paths, 'supervisor-prompt-v1.txt')
+      } else {
+        fs.mkdirSync(paths.promptFile)
+      }
+
+      const first = resolveActivePrompt(paths)
+      assert.equal(first.text, DEFAULT_SUPERVISOR_PROMPT.trim(), kind)
+      assert.match(String(first.warning?.message), /cannot be read/, kind)
+      assert.equal(readApprovedRecord(paths).record?.fileName, BUILTIN_PROMPT_NAME, kind)
+      assert.equal(readApprovedRecord(paths).record?.source, 'bootstrap', kind)
+
+      // It becomes readable: still not adopted, because the baseline was the built-in default.
+      fs.rmSync(paths.promptFile, { recursive: true, force: true })
+      writeVersion(paths, 'supervisor-prompt-v1.txt', V2)
+      repoint(paths, 'supervisor-prompt-v1.txt')
+      const later = resolveActivePrompt(paths)
+      assert.equal(later.text, DEFAULT_SUPERVISOR_PROMPT.trim(), kind)
+      assert.equal(later.warning?.approved, BUILTIN_LABEL, kind)
+      assert.deepEqual(later.warning?.remedies, ['review'], kind)
+    }
+  })
+
+  it('never restores current.txt onto itself when the record names current.txt', () => {
+    const paths = makePaths()
+    fs.writeFileSync(paths.promptFile, V1, 'utf8')
+    resolveActivePrompt(paths)
+    assert.equal(readApprovedRecord(paths).record?.fileName, 'current.txt')
+    // current.txt becomes a link to another file with the same bytes: the "approved file" is then current.txt itself.
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V1)
+    repoint(paths, 'supervisor-prompt-v2.txt')
+
+    const active = resolveActivePrompt(paths)
+    assert.equal(active.text, V1)
+    assert.deepEqual(active.warning?.remedies, ['review'])
+    assert.throws(() => restoreCurrentPrompt(paths), /cannot be restored/)
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v2.txt')
+
+    // The exit: review what current.txt has now and approve it.
+    approveCurrentPrompt(viewCurrentPrompt(paths).sha256, paths)
+    assert.equal(resolveActivePrompt(paths).warning, undefined)
+    assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v2.txt')
+  })
+
+  it('keeps a regular-file current.txt when a stored version is applied over it', () => {
+    const paths = makePaths()
+    fs.writeFileSync(paths.promptFile, V1, 'utf8')
+    resolveActivePrompt(paths)
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+
+    const res = switchPromptVersion('supervisor-prompt-v2', sha(V2), paths)
+
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v2.txt')
+    const aside = fs.readdirSync(paths.promptDir).filter((f) => f.startsWith('current.txt.replaced-'))
+    assert.equal(aside.length, 1)
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, aside[0]), 'utf8'), V1)
+    assert.ok(res.note?.includes(aside[0]))
+  })
+
   it('adopts what current.txt points to when no record exists', () => {
     const paths = makePaths()
     writeVersion(paths, 'supervisor-prompt-v1.txt', V1)

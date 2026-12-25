@@ -107,9 +107,17 @@ export function readPromptVersionText(versionName: string, paths: SupervisorPath
   return readPromptVersion(versionName, paths).text
 }
 
-/** Point current.txt at a file in the prompt directory, atomically (temp link, then rename). */
-function repointCurrent(fileName: string, paths: SupervisorPaths): void {
+/**
+ * Point current.txt at a file in the prompt directory, atomically (temp link, then rename). A
+ * current.txt that is a file of its own is moved aside first, never overwritten; the name it was
+ * kept under is returned ('' when nothing was moved).
+ */
+function repointCurrent(fileName: string, paths: SupervisorPaths): string {
+  if (fileName.toLowerCase() === path.basename(paths.promptFile).toLowerCase()) {
+    throw new Error('current.txt cannot point to itself')
+  }
   fs.mkdirSync(paths.promptDir, { recursive: true })
+  const aside = moveRegularCurrentAside(paths)
   tmpCounter += 1
   const tmpLink = path.join(paths.promptDir, `.current.txt.tmp.${process.pid}.${tmpCounter}`)
   try {
@@ -119,6 +127,7 @@ function repointCurrent(fileName: string, paths: SupervisorPaths): void {
     fs.rmSync(tmpLink, { force: true })
     throw err
   }
+  return aside
 }
 
 /**
@@ -126,10 +135,10 @@ function repointCurrent(fileName: string, paths: SupervisorPaths): void {
  * first, from the bytes in memory, so the owner's choice holds even if repointing current.txt
  * then fails, and a file swapped in between is caught by the hash.
  */
-function activateVersion(fileName: string, bytes: Buffer, paths: SupervisorPaths, source: ApprovalSource): string {
+function activateVersion(fileName: string, bytes: Buffer, paths: SupervisorPaths, source: ApprovalSource): PromptSwitchResult {
   recordApprovedBytes(paths, fileName, bytes, source)
-  repointCurrent(fileName, paths)
-  return fileName.replace(/\.txt$/i, '')
+  const aside = repointCurrent(fileName, paths)
+  return { version: fileName.replace(/\.txt$/i, ''), ...(aside ? { note: movedAsideNote(aside) } : {}) }
 }
 
 /**
@@ -155,7 +164,7 @@ export function switchPromptVersion(
   const fileName = promptVersionFileName(raw)
   const bytes = readPromptBytes(promptVersionPath(fileName, paths), fileName)
   requireViewed(fileName, viewedSha256, bytes)
-  return { version: activateVersion(fileName, bytes, paths, source) }
+  return activateVersion(fileName, bytes, paths, source)
 }
 
 /** Refuse a change whose diff the panel had to cut: the owner was not shown all of it. */
@@ -224,7 +233,7 @@ export function createCustomPromptVersion(text: string, paths: SupervisorPaths):
   const blocking = lintPromptText(raw, { maxChars: Number.MAX_SAFE_INTEGER, activeChars: 0 })
   if (blocking.length > 0) throw new Error(blocking[0].message)
   const stored = storePromptVersion(raw, paths)
-  return activateVersion(stored.fileName, stored.bytes, paths, 'custom')
+  return activateVersion(stored.fileName, stored.bytes, paths, 'custom').version
 }
 
 /** Size problems of an owner-pasted prompt, measured against the active prompt as it is now. */
@@ -256,7 +265,7 @@ export function approvePromptProposal(
   }
   requireShowable(`Proposal ${fileName}`, active, text)
   const stored = storePromptVersion(text, paths)
-  const version = activateVersion(stored.fileName, stored.bytes, paths, 'proposal')
+  const { version } = activateVersion(stored.fileName, stored.bytes, paths, 'proposal')
   try {
     removePromptProposal(paths, fileName, viewedSha256)
   } catch (err: unknown) {
@@ -352,11 +361,10 @@ export function restoreCurrentPrompt(paths: SupervisorPaths): PromptSwitchResult
   const approved = approvedFileBytes(paths)
   if (!approved) {
     throw new Error(
-      'The approved version no longer holds the approved text (or the built-in default is approved), so current.txt ' +
-        'cannot be restored to it. View a version and press Apply instead.'
+      'current.txt cannot be restored: the approved version no longer holds the approved text, is current.txt ' +
+        'itself, or is the built-in default. Pick a version, press View, then Apply instead.'
     )
   }
-  const aside = moveRegularCurrentAside(paths)
-  repointCurrent(approved.fileName, paths)
+  const aside = repointCurrent(approved.fileName, paths)
   return { version: approved.fileName.replace(/\.txt$/i, ''), ...(aside ? { note: movedAsideNote(aside) } : {}) }
 }

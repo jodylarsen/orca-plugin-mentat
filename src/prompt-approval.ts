@@ -272,10 +272,18 @@ export function readCurrentForApproval(paths: PromptPaths): { fileName: string; 
   return { fileName: current.fileName, bytes: current.bytes }
 }
 
-/** The approved file's bytes when it still holds the approved text; null for the built-in or a changed file. */
+/** True when `fileName` is current.txt itself: it cannot be a link target, or current.txt would point to itself. */
+function isCurrentName(paths: PromptPaths, fileName: string): boolean {
+  return fileName.toLowerCase() === path.basename(paths.promptFile).toLowerCase()
+}
+
+/**
+ * The approved file's bytes when current.txt can be pointed back at it: it still holds the
+ * approved text. Null for the built-in, a changed file, and a record that names current.txt itself.
+ */
 export function approvedFileBytes(paths: PromptPaths): { fileName: string; bytes: Buffer } | null {
   const { record } = readApprovedRecord(paths)
-  if (!record || record.fileName === BUILTIN_PROMPT_NAME) return null
+  if (!record || record.fileName === BUILTIN_PROMPT_NAME || isCurrentName(paths, record.fileName)) return null
   const bytes = readIfHash(path.join(paths.promptDir, record.fileName), record.sha256)
   return bytes ? { fileName: record.fileName, bytes } : null
 }
@@ -286,7 +294,8 @@ const builtin = (warning?: UnapprovedPrompt): ActivePrompt => ({
   ...(warning ? { warning } : {})
 })
 
-const HOW_TO_APPROVE = 'To approve a prompt, view a version in the Mentat panel and press Apply.'
+const HOW_TO_APPROVE =
+  'To approve a prompt in the Mentat panel: pick a version, press View, then Apply; or choose Custom, start from the active prompt and apply it.'
 
 function readIfHash(file: string, sha256: string): Buffer | null {
   try {
@@ -335,11 +344,19 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
 
   if (!record) {
     if (currentError) {
+      // Unreadable on the very first resolve: the baseline is the built-in default, so whatever
+      // current.txt holds once it can be read is reviewed by the owner, not adopted.
+      let recorded = ''
+      try {
+        writeRecord(paths, BUILTIN_PROMPT_NAME, null, 'bootstrap')
+      } catch (err: unknown) {
+        recorded = ` Mentat could not record the built-in default as the approved prompt (${errorMessage(err)}).`
+      }
       return builtin({
         found,
-        approved: '(none)',
+        approved: BUILTIN_PROMPT_LABEL,
         using: 'built-in default',
-        message: `current.txt cannot be read (${currentError}); Mentat is using the built-in default prompt.`
+        message: `current.txt cannot be read (${currentError}); Mentat is using the built-in default prompt.${recorded} ${HOW_TO_APPROVE}`
       })
     }
     if (!current) {
@@ -410,7 +427,7 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
     return {
       text: fromFile.toString('utf8').trim(),
       version,
-      warning: { found, approved, using: 'approved file', remedies: [...review, 'restore'], message: `${what}. Mentat is using the approved ${approved}. ${HOW_TO_APPROVE}` }
+      warning: { found, approved, using: 'approved file', remedies: isCurrentName(paths, record.fileName) ? review : [...review, 'restore'], message: `${what}. Mentat is using the approved ${approved}. ${HOW_TO_APPROVE}` }
     }
   }
   const fromCopy = readIfHash(copyPath(paths), record.sha256)
