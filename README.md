@@ -78,8 +78,8 @@ and a file that changed in between is refused ("changed since you viewed it").
   **Approve** works only for the proposal that is open; it stores that text as
   the next `supervisor-prompt-v<N>.txt` and makes it active. **Reject** moves
   the file to `proposals/rejected/`. **Apply** on a stored version works only
-  after that version was picked from the list, which loads the file as it is
-  now.
+  after **View** (or picking it from the list) loaded the file as it is now;
+  the editor then shows exactly the text Apply approves.
 - **Size budget.** A proposal is refused when it is empty, lacks `{cycle}` or
   `{completed_path}`, or is over `promptMaxChars` (default 12000). If the
   active prompt is already over the budget, a proposal is accepted only when

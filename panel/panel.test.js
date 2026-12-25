@@ -3,12 +3,12 @@ import assert from 'node:assert/strict'
 import { confirmStep, createConfirmGate, describeConfirm } from './confirm.js'
 import {
   buildBriefingRequest,
-  canApplyPrompt,
   formatOptionLines,
-  keepPromptEditor,
   missingPromptPlaceholders,
   promptHint,
-  promptRestoreState,
+  promptApplyRequest,
+  promptEditorModel,
+  promptReplyAccepted,
   promptSizeNote,
   sanitizeUiState
 } from './logic.js'
@@ -120,13 +120,6 @@ test('confirm step: arm, ignore a press within the gap, then confirm', () => {
   assert.equal(confirmStep(gate, 'a'), 'ignore')
   t += 700
   assert.equal(confirmStep(gate, 'a'), 'confirm')
-})
-
-test('prompt restore: the editor now, unless an earlier load is still running', () => {
-  const current = { text: 'Loading…', readOnly: true, version: 'v1' }
-  const settled = { text: 'real text', readOnly: true, version: 'v1' }
-  assert.deepEqual(promptRestoreState({ pending: true, current, settled }), settled)
-  assert.deepEqual(promptRestoreState({ pending: false, current: settled, settled: current }), settled)
 })
 
 const PROPOSAL = {
@@ -255,27 +248,114 @@ test('current.txt review: shows the text and diff; approving needs the hash, no 
 })
 
 test('version changed after approval: the changes from the approved text are listed', () => {
-  const html = versionDiffHtml({ versionDiff: { version: 'supervisor-prompt-v3.txt', diff: VIEW.diff, truncated: false } })
+  const html = versionDiffHtml({ version: 'supervisor-prompt-v3.txt', diff: VIEW.diff, truncated: false })
   assert.match(html, /v3 was changed after it was approved/)
   assert.match(html, /diff-del">- old &lt;line&gt;</)
-  assert.equal(versionDiffHtml({}), '')
+  assert.doesNotMatch(html, /cut/)
+  assert.equal(versionDiffHtml(null), '')
 })
 
-test('Apply needs a stored version to have been viewed; a pasted prompt needs only to be valid', () => {
-  const viewed = { version: 'supervisor-prompt-v3.txt', sha256: SHA }
-  assert.equal(canApplyPrompt({ custom: false, text: 'x', problem: '', version: 'supervisor-prompt-v3.txt', viewed }), true)
-  assert.equal(canApplyPrompt({ custom: false, text: 'x', problem: '', version: 'supervisor-prompt-v4.txt', viewed }), false)
-  assert.equal(canApplyPrompt({ custom: false, text: 'x', problem: '', version: 'supervisor-prompt-v3.txt', viewed: { version: '', sha256: '' } }), false)
-  assert.equal(canApplyPrompt({ custom: true, text: 'x', problem: '', version: '__custom__', viewed: { version: '', sha256: '' } }), true)
-  assert.equal(canApplyPrompt({ custom: true, text: 'x', problem: 'missing', version: '__custom__', viewed }), false)
-  assert.equal(canApplyPrompt({ custom: true, text: '  ', problem: '', version: '__custom__', viewed }), false)
+test('version changed after approval: a cut diff says Apply still approves the text in the editor', () => {
+  const html = versionDiffHtml({ version: 'supervisor-prompt-v3.txt', diff: VIEW.diff, truncated: true })
+  assert.match(html, /cut at 3 lines/)
+  assert.match(html, /full text is in the editor above/)
+  assert.doesNotMatch(html, /cannot be approved/)
 })
 
-test('prompt editor is kept across a re-render only while its version is still offered', () => {
-  const kept = { version: '__custom__', text: 'my unsaved prompt', readOnly: false }
-  assert.deepEqual(keepPromptEditor(kept, ['supervisor-prompt-v3.txt', '__custom__']), kept)
-  assert.equal(keepPromptEditor({ ...kept, version: 'supervisor-prompt-v9.txt' }, ['supervisor-prompt-v3.txt']), null)
-  assert.equal(keepPromptEditor(null, ['__custom__']), null)
+const CLOCK = {
+  activePromptVersion: 'supervisor-prompt-v3',
+  activePromptText: 'approved v3 text {cycle} {completed_path}',
+  promptMaxChars: 1000,
+  promptVersions: [
+    { name: 'supervisor-prompt-v4.txt', label: 'supervisor-prompt-v4' },
+    { name: 'supervisor-prompt-v3.txt', label: 'supervisor-prompt-v3' },
+    { name: '__builtin__', label: 'supervisor-prompt-default (built-in)' }
+  ]
+}
+const VIEWED = { version: 'supervisor-prompt-v3.txt', text: 'v3 as edited on disk', sha256: SHA }
+
+test('prompt editor: with nothing viewed it shows the active prompt and Apply is off', () => {
+  const m = promptEditorModel(CLOCK, null)
+  assert.equal(m.selected, 'supervisor-prompt-v3.txt')
+  assert.equal(m.text, CLOCK.activePromptText)
+  assert.equal(m.readOnly, true)
+  assert.equal(m.canApply, false)
+  assert.equal(m.sha256, '')
+  assert.equal(m.canView, true)
+  assert.match(m.hint, /Press View/)
+})
+
+test('prompt editor: the hash to send always belongs to the text the editor shows', () => {
+  const m = promptEditorModel(CLOCK, VIEWED)
+  assert.equal(m.selected, VIEWED.version)
+  assert.equal(m.text, VIEWED.text)
+  assert.equal(m.sha256, SHA)
+  assert.equal(m.canApply, true)
+  // Tab away and back, or a snapshot refresh: the view is rendered again from the same state,
+  // so it shows the viewed text again, never the approved text with the viewed text's hash.
+  const again = promptEditorModel({ ...CLOCK, activePromptText: 'something else' }, VIEWED)
+  assert.equal(again.text, VIEWED.text)
+  assert.equal(again.sha256, SHA)
+  // A refresh in which the version is gone: back to the active prompt, nothing to apply.
+  const gone = promptEditorModel({ ...CLOCK, promptVersions: CLOCK.promptVersions.slice(0, 1).concat(CLOCK.promptVersions.slice(2)) }, VIEWED)
+  assert.equal(gone.usesEditor, false)
+  assert.equal(gone.sha256, '')
+  assert.equal(gone.canApply, false)
+  assert.notEqual(gone.text, VIEWED.text)
+})
+
+test('prompt editor: no hash, a load in progress or an empty text cannot be applied', () => {
+  assert.equal(promptEditorModel(CLOCK, { ...VIEWED, sha256: '' }).canApply, false)
+  const loading = promptEditorModel(CLOCK, { version: 'supervisor-prompt-v4.txt', loading: true })
+  assert.equal(loading.canApply, false)
+  assert.equal(loading.sha256, '')
+  assert.equal(loading.text, 'Loading…')
+  assert.equal(promptEditorModel(CLOCK, { ...VIEWED, text: '  ' }).canApply, false)
+})
+
+test('prompt editor: a pasted prompt needs text and both placeholders, and gets the size note', () => {
+  const custom = (text) => promptEditorModel(CLOCK, { version: '__custom__', custom: true, text })
+  assert.equal(custom('').canApply, false)
+  assert.equal(custom('no placeholders').canApply, false)
+  assert.match(custom('no placeholders').hint, /Prompt must contain/)
+  const ok = custom('mine {cycle} {completed_path}')
+  assert.equal(ok.canApply, true)
+  assert.equal(ok.readOnly, false)
+  assert.equal(ok.selected, '__custom__')
+  assert.equal(ok.canView, false)
+  assert.match(custom(`mine {cycle} {completed_path} ${'x'.repeat(1000)}`).hint, /size budget is 1000/)
+})
+
+test('prompt editor: an approved file edited since carries its changes and says so', () => {
+  const m = promptEditorModel(CLOCK, { ...VIEWED, approvedDiff: VIEW.diff, approvedDiffTruncated: true })
+  assert.deepEqual(m.versionDiff, { version: VIEWED.version, diff: VIEW.diff, truncated: true })
+  assert.match(m.hint, /changed after it was approved/)
+  assert.equal(promptEditorModel(CLOCK, VIEWED).versionDiff, null)
+})
+
+test('Apply sends the hash only when the editor on screen shows exactly the model text', () => {
+  const m = promptEditorModel(CLOCK, VIEWED)
+  assert.deepEqual(promptApplyRequest(m, { version: VIEWED.version, text: VIEWED.text }), { version: VIEWED.version, sha256: SHA })
+  // The screen shows something else (the approved text, or another selection): nothing is sent.
+  assert.equal(promptApplyRequest(m, { version: VIEWED.version, text: CLOCK.activePromptText }), null)
+  assert.equal(promptApplyRequest(m, { version: 'supervisor-prompt-v4.txt', text: VIEWED.text }), null)
+  assert.equal(promptApplyRequest(promptEditorModel(CLOCK, null), { version: 'supervisor-prompt-v3.txt', text: CLOCK.activePromptText }), null)
+  const custom = promptEditorModel(CLOCK, { version: '__custom__', custom: true, text: 'mine {cycle} {completed_path}' })
+  assert.deepEqual(promptApplyRequest(custom, { version: '__custom__', text: 'mine {cycle} {completed_path}' }), {
+    version: '__custom__',
+    text: 'mine {cycle} {completed_path}'
+  })
+})
+
+test('a prompt text reply is used only for the load still wanted, on the Supervisor tab', () => {
+  const editor = { version: 'supervisor-prompt-v4.txt', loading: true }
+  const base = { seq: 3, currentSeq: 3, activeTab: 'supervisor', editor, version: 'supervisor-prompt-v4.txt' }
+  assert.equal(promptReplyAccepted(base), true)
+  assert.equal(promptReplyAccepted({ ...base, activeTab: 'mindmap' }), false)
+  assert.equal(promptReplyAccepted({ ...base, currentSeq: 4 }), false)
+  assert.equal(promptReplyAccepted({ ...base, editor: { version: 'supervisor-prompt-v3.txt', loading: true } }), false)
+  assert.equal(promptReplyAccepted({ ...base, editor: { ...editor, loading: false } }), false)
+  assert.equal(promptReplyAccepted({ ...base, editor: null }), false)
 })
 
 test('prompt size note: over the budget, and whether it may still be applied', () => {

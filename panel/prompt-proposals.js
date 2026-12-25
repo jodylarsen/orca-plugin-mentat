@@ -112,13 +112,16 @@ function diffHtml(diff) {
   return diff.map((l) => `<div class="${cls[l.op] || 'diff-line'}">${esc(`${l.op} ${l.text}`)}</div>`).join('')
 }
 
-/** Counts, optional "cut" note and the diff box for a view. */
-function changesHtml(view, against, scrollKey) {
+/**
+ * Counts, optional "cut" note and the diff box for a view. `cutNote` says what a cut list means
+ * for approving: it differs for a stored version, whose full text is in the editor.
+ */
+function changesHtml(view, against, scrollKey, cutNote = 'so this change cannot be approved here. The full text is below.') {
   const diff = Array.isArray(view.diff) ? view.diff : []
   const added = diff.filter((l) => l.op === '+').length
   const removed = diff.filter((l) => l.op === '-').length
   const cut = view.truncated
-    ? `<div class="ins-k c-error">The list of changes is cut at ${diff.length} lines, so this change cannot be approved here. The full text is below.</div>`
+    ? `<div class="ins-k c-error">The list of changes is cut at ${diff.length} lines, ${esc(cutNote)}</div>`
     : ''
   return `
       <div class="ins-k">Changes against ${esc(shortName(against) || 'the approved prompt')}: ${added} added, ${removed} removed (lines)</div>
@@ -174,14 +177,16 @@ export function currentViewHtml(clock, ui = {}) {
     </section>`
 }
 
-/** Full-width card under the editor when the version shown there is the approved file, changed since it was approved. */
-export function versionDiffHtml(ui = {}) {
-  const view = ui.versionDiff
+/**
+ * Full-width card under the editor when the version shown there is the approved file, changed
+ * since it was approved. `view` is the editor model's `versionDiff` (null: nothing to show).
+ */
+export function versionDiffHtml(view) {
   if (!view) return ''
   return `
     <section class="card">
       <div class="card-title"><span>${esc(shortName(view.version))} was changed after it was approved</span></div>
       <div class="ins-k">The editor above shows what the file has now, not the approved text. Apply approves the file as shown.</div>
-      ${changesHtml(view, '', 'version')}
+      ${changesHtml(view, '', 'version', 'but the full text is in the editor above, so Apply still approves exactly what is shown there.')}
     </section>`
 }

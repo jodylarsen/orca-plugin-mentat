@@ -41,20 +41,105 @@ export function promptSizeNote(text, maxChars) {
   return `Prompt is ${length} characters; the size budget is ${maxChars}. You can still apply it.`
 }
 
+export const CUSTOM_PROMPT_VERSION = '__custom__'
+
 /**
- * Whether Apply may be pressed. A pasted prompt needs text and no problem. A stored version needs
- * to have been viewed: `viewed` holds the version and the sha256 the worker sent with its text,
- * and Apply sends that hash back so the approval is for exactly the text shown.
+ * Everything the prompt editor shows, derived from the snapshot's clock and one piece of state.
+ * `editor` is null (nothing picked: the active prompt is shown), `{ version, loading: true }`,
+ * `{ version, text, sha256, approvedDiff?, approvedDiffTruncated? }` for a stored version the
+ * worker sent (the hash is of exactly that text), or `{ version: '__custom__', custom: true, text }`.
+ *
+ * The view is rendered from this model on every render, so the hash that Apply sends (`sha256`)
+ * always belongs to the text in the editor (`text`): there is no separate "viewed" flag that
+ * could outlive what is on screen.
  */
-export function canApplyPrompt({ custom, text, problem, version, viewed }) {
-  if (!String(text ?? '').trim() || problem) return false
-  if (custom) return true
-  return Boolean(version) && viewed?.version === version && Boolean(viewed?.sha256)
+export function promptEditorModel(clock, editor) {
+  const versions = Array.isArray(clock?.promptVersions) ? clock.promptVersions : []
+  const usesEditor = Boolean(
+    editor && (editor.custom ? editor.version === CUSTOM_PROMPT_VERSION : versions.some((v) => v.name === editor.version))
+  )
+  if (!usesEditor) {
+    const active = versions.find((v) => v.label === clock?.activePromptVersion)
+    return {
+      usesEditor,
+      selected: active ? active.name : '',
+      text: clock?.activePromptText || '',
+      readOnly: true,
+      custom: false,
+      sha256: '',
+      canApply: false,
+      canView: Boolean(active),
+      versionDiff: null,
+      hint: active ? 'Press View to load the selected version as it is on disk. Apply approves the text you are shown.' : ''
+    }
+  }
+  if (editor.custom) {
+    const text = String(editor.text ?? '')
+    const problem = promptHint(text)
+    return {
+      usesEditor,
+      selected: CUSTOM_PROMPT_VERSION,
+      text,
+      readOnly: false,
+      custom: true,
+      sha256: '',
+      canApply: Boolean(text.trim()) && !problem,
+      canView: false,
+      versionDiff: null,
+      hint: problem || promptSizeNote(text, clock?.promptMaxChars)
+    }
+  }
+  if (editor.loading) {
+    return {
+      usesEditor,
+      selected: editor.version,
+      text: 'Loading…',
+      readOnly: true,
+      custom: false,
+      sha256: '',
+      canApply: false,
+      canView: false,
+      versionDiff: null,
+      hint: ''
+    }
+  }
+  const text = String(editor.text ?? '')
+  const sha256 = typeof editor.sha256 === 'string' ? editor.sha256 : ''
+  const versionDiff = Array.isArray(editor.approvedDiff)
+    ? { version: editor.version, diff: editor.approvedDiff, truncated: Boolean(editor.approvedDiffTruncated) }
+    : null
+  return {
+    usesEditor,
+    selected: editor.version,
+    text,
+    readOnly: true,
+    custom: false,
+    sha256,
+    canApply: Boolean(sha256) && Boolean(text.trim()),
+    canView: true,
+    versionDiff,
+    hint: versionDiff
+      ? 'This file was changed after it was approved. The editor shows what the file has now; the changes are listed below. Apply approves the text shown.'
+      : 'This is the file as it is on disk. Apply approves exactly this text.'
+  }
 }
 
-/** The editor state to put back after a re-render: only while its version is still in the list. */
-export function keepPromptEditor(prev, versions) {
-  return prev && versions.includes(prev.version) ? prev : null
+/**
+ * What Apply sends, or null when it must not send. `shown` is what is on screen now (the
+ * picker's value and the editor's text): it must be exactly the model's, so a hash is never sent
+ * for text the owner is not looking at.
+ */
+export function promptApplyRequest(model, shown) {
+  if (!model?.canApply || shown?.version !== model.selected || shown?.text !== model.text) return null
+  return model.custom ? { version: model.selected, text: model.text } : { version: model.selected, sha256: model.sha256 }
+}
+
+/**
+ * Whether a `supervisor.promptText` reply may be put into the editor: only the latest load, for
+ * the version still being loaded, while the Supervisor tab is the one on screen.
+ */
+export function promptReplyAccepted({ seq, currentSeq, activeTab, editor, version }) {
+  return seq === currentSeq && activeTab === 'supervisor' && Boolean(editor?.loading) && editor.version === version
 }
 
 export function normalizeAnswerAction(action) {
@@ -90,13 +175,4 @@ export function formatOptionLines(options) {
     })
   }
   return options ? [String(options)] : []
-}
-
-/**
- * Editor state to restore when a prompt version fails to load: what the editor shows now, unless
- * an earlier load is still running (the editor then shows a placeholder), in which case the last
- * state that finished loading.
- */
-export function promptRestoreState({ pending, current, settled }) {
-  return pending ? { ...settled } : { ...current }
 }

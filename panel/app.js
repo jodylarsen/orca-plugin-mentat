@@ -4,11 +4,10 @@ import { reloadLaunchCard } from './launch.js'
 import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
 import {
   buildBriefingRequest,
-  canApplyPrompt,
-  keepPromptEditor,
-  promptHint,
-  promptRestoreState,
-  promptSizeNote,
+  CUSTOM_PROMPT_VERSION,
+  promptApplyRequest,
+  promptEditorModel,
+  promptReplyAccepted,
   sanitizeUiState,
   ZOOM_MAX,
   ZOOM_MIN
@@ -53,17 +52,12 @@ const detail = createDetailController({
 
 let toastTimer = null
 let promptRequestSeq = 0
-// Version select value whose editor content is currently shown; restored when a load fails.
-let shownPromptVersion = ''
-// Editor state of the last selection that finished loading, and whether a load is still running.
-let settledPrompt = { text: '', readOnly: true, version: '' }
-let promptLoadPending = false
-// The stored version whose text the worker last sent for the editor, with the sha256 of that text.
-// Apply sends the hash back, so the worker approves exactly what was shown or refuses.
-let viewedPrompt = { version: '', sha256: '' }
-// Prompt approval on the Supervisor tab: the opened proposal, the review of what current.txt has now,
-// the changes of an approved file edited since, and the action waiting for its second press.
-const promptUi = { view: null, currentView: null, versionDiff: null, armedKey: '' }
+// Prompt approval on the Supervisor tab. `editor` is the one piece of state behind the prompt
+// editor (see promptEditorModel in logic.js): null, a load in progress, a stored version's text
+// with the sha256 the worker sent for it, or the owner's unsaved custom text. The tab is rendered
+// from it every time, so what Apply sends is always what the editor shows. The rest: the opened
+// proposal, the review of what current.txt has now, and the action waiting for its second press.
+const promptUi = { editor: null, view: null, currentView: null, armedKey: '' }
 const proposalGate = createConfirmGate()
 let proposalArmTimer = null
 
@@ -249,7 +243,8 @@ function renderAll(force = false) {
     const prevScroll = vp ? { top: vp.scrollTop, left: vp.scrollLeft } : null
     const prevDetail = detail.capture()
     // Boxes the owner scrolls while reading (a proposal and its diff) keep their place across a refresh.
-    const keptPrompt = activeTab === 'supervisor' ? capturePromptEditor() : null
+    // A version that left the list (or a load abandoned on another tab) is forgotten, not shown stale.
+    if (promptUi.editor && !promptEditorModel(snapshot.clock, promptUi.editor).usesEditor) promptUi.editor = null
     const keptScroll = new Map(
       Array.from(main.querySelectorAll('[data-keep-scroll]'), (el) => [el.dataset.keepScroll, el.scrollTop])
     )
@@ -274,7 +269,6 @@ function renderAll(force = false) {
       nextVp.scrollLeft = prevScroll.left
     }
     detail.restore(prevDetail)
-    if (activeTab === 'supervisor') restorePromptEditor(keptPrompt)
     for (const el of main.querySelectorAll('[data-keep-scroll]')) {
       const top = keptScroll.get(el.dataset.keepScroll)
       if (top) el.scrollTop = top
@@ -509,33 +503,31 @@ document.addEventListener('click', async (ev) => {
       showToast(`Issue refresh failed: ${err?.message || err}`, true)
     }
   } else if (action === 'prompt-from-active') {
-    const editor = $('prompt-editor')
-    if (editor && !editor.readOnly) {
-      editor.value = snapshot?.clock?.activePromptText || ''
-      editor.focus()
-      updatePromptControls()
+    if (promptUi.editor?.custom) {
+      promptUi.editor = { ...promptUi.editor, text: snapshot?.clock?.activePromptText || '' }
+      renderAll(true)
+      $('prompt-editor')?.focus()
     }
+  } else if (action === 'view-prompt-version') {
+    await loadPromptVersion($('prompt-version-select')?.value || '')
   } else if (action === 'apply-prompt-version') {
-    const sel = $('prompt-version-select')
-    const editor = $('prompt-editor')
-    const version = sel ? sel.value : ''
-    if (!version) return
-    if (editor && !editor.readOnly && promptHint(editor.value)) {
-      updatePromptControls()
+    // Sent only when the picker and the editor on screen are exactly what the model holds, so the
+    // hash is for the text the owner is looking at; the worker refuses if the file changed since.
+    const request = promptApplyRequest(promptEditorModel(snapshot?.clock, promptUi.editor), {
+      version: $('prompt-version-select')?.value,
+      text: $('prompt-editor')?.value
+    })
+    if (!request) {
+      renderAll(true)
       return
     }
     try {
-      snapshot = await api.plugin.request('supervisor.setPromptVersion', {
-        version,
-        text: editor ? editor.value : '',
-        // The hash of the text the worker sent for this version; it refuses if the file changed since.
-        sha256: viewedPrompt.version === version ? viewedPrompt.sha256 : ''
-      })
+      snapshot = await api.plugin.request('supervisor.setPromptVersion', request)
       const warnings = takePromptWarnings()
       // The editor goes back to showing the active prompt.
-      forgetPromptEditor()
-      const applied = (snapshot?.clock?.activePromptVersion || version.replace(/\.txt$/i, '')).replace(/^supervisor-prompt-/i, '')
-      showToast(warnings.length ? `Active prompt set to ${applied}, with a warning: ${warnings.join('; ')}` : `Active prompt set to ${applied}`, warnings.length > 0)
+      promptUi.editor = null
+      const applied = (snapshot?.clock?.activePromptVersion || request.version.replace(/\.txt$/i, '')).replace(/^supervisor-prompt-/i, '')
+      showToast(warnings.length ? `Active prompt set to ${applied}. ${warnings.join('; ')}` : `Active prompt set to ${applied}`, warnings.length > 0)
       renderAll(true)
     } catch (err) {
       reportError('panel:prompt-version', err)
@@ -557,23 +549,16 @@ function applySearch(selStart, selEnd) {
   }
 }
 
+/** While the owner types a custom prompt: keep the state in step and refresh Apply and the hint without a re-render. */
 function updatePromptControls() {
   const editor = $('prompt-editor')
+  if (!editor || !promptUi.editor?.custom) return
+  promptUi.editor = { ...promptUi.editor, text: editor.value }
+  const model = promptEditorModel(snapshot?.clock, promptUi.editor)
   const applyBtn = $('btn-apply-prompt')
   const hint = $('prompt-hint')
-  if (!editor || !applyBtn) return
-  const text = editor.value
-  const custom = !editor.readOnly
-  const problem = custom ? promptHint(text) : ''
-  const version = $('prompt-version-select')?.value || ''
-  applyBtn.disabled = !canApplyPrompt({ custom, text, problem, version, viewed: viewedPrompt })
-  const changed = !custom && promptUi.versionDiff?.version === version
-  if (hint) {
-    hint.textContent =
-      problem ||
-      (custom ? promptSizeNote(text, snapshot?.clock?.promptMaxChars) : '') ||
-      (changed ? 'This file was changed after it was approved. The editor shows what the file has now; the changes are listed below.' : '')
-  }
+  if (applyBtn) applyBtn.disabled = !model.canApply
+  if (hint) hint.textContent = model.hint
 }
 
 /** Notes the worker attached to its reply (a size warning, a file moved aside); read once. */
@@ -583,39 +568,44 @@ function takePromptWarnings() {
   return warnings
 }
 
-function forgetPromptEditor() {
-  shownPromptVersion = ''
-  settledPrompt = { text: '', readOnly: true, version: '' }
-  viewedPrompt = { version: '', sha256: '' }
-  promptUi.versionDiff = null
-}
-
-/** What the owner has in the prompt editor (a version being viewed, or unsaved text), to put back after a re-render. */
-function capturePromptEditor() {
-  const sel = $('prompt-version-select')
-  const editor = $('prompt-editor')
-  // Nothing picked yet: the editor just shows the active prompt, which the new render shows too.
-  if (!sel || !editor || !shownPromptVersion) return null
-  return { version: sel.value, text: editor.value, readOnly: editor.readOnly, startHidden: $('btn-start-from-active')?.hidden !== false }
-}
-
-function restorePromptEditor(captured) {
-  const sel = $('prompt-version-select')
-  const editor = $('prompt-editor')
-  if (!sel || !editor) return
-  const kept = keepPromptEditor(captured, Array.from(sel.options, (o) => o.value))
-  if (!kept) {
-    // The version is gone from the list (or nothing was picked): start again from the active prompt.
-    if (captured) forgetPromptEditor()
-    updatePromptControls()
-    return
+/**
+ * Load a stored version as it is on disk into the editor, with the hash of that text. A reply is
+ * dropped unless it is for the load still wanted and the Supervisor tab is on screen.
+ */
+async function loadPromptVersion(version) {
+  if (!version) return
+  const before = promptUi.editor?.loading ? null : promptUi.editor
+  const seq = ++promptRequestSeq
+  promptUi.editor = { version, loading: true }
+  renderAll(true)
+  const accepted = () => promptReplyAccepted({ seq, currentSeq: promptRequestSeq, activeTab, editor: promptUi.editor, version })
+  // Left behind by a tab switch or a newer pick: if this load is still the one in the state, forget it.
+  const abandon = () => {
+    if (seq === promptRequestSeq && promptUi.editor?.loading && promptUi.editor.version === version) promptUi.editor = null
   }
-  sel.value = kept.version
-  editor.value = kept.text
-  editor.readOnly = kept.readOnly
-  const startBtn = $('btn-start-from-active')
-  if (startBtn) startBtn.hidden = kept.startHidden
-  updatePromptControls()
+  try {
+    const res = await api.plugin.request('supervisor.promptText', { version })
+    if (!accepted()) {
+      abandon()
+      return
+    }
+    promptUi.editor = {
+      version,
+      text: typeof res?.text === 'string' ? res.text : '',
+      sha256: typeof res?.sha256 === 'string' ? res.sha256 : '',
+      ...(Array.isArray(res?.approvedDiff) ? { approvedDiff: res.approvedDiff, approvedDiffTruncated: Boolean(res.approvedDiffTruncated) } : {})
+    }
+    renderAll(true)
+  } catch (err) {
+    reportError('panel:prompt-load', err)
+    if (!accepted()) {
+      abandon()
+      return
+    }
+    promptUi.editor = before
+    renderAll(true)
+    showToast(`Could not load prompt text: ${err?.message || err}`, true)
+  }
 }
 
 function disarmProposal() {
@@ -773,82 +763,14 @@ document.addEventListener('change', async (ev) => {
   }
   if (ev.target.id === 'prompt-version-select') {
     const val = ev.target.value
-    const startBtn = $('btn-start-from-active')
-    const myReq = ++promptRequestSeq
-    const prevEditor = $('prompt-editor')
-    const prev = promptRestoreState({
-      pending: promptLoadPending,
-      current: { text: prevEditor ? prevEditor.value : '', readOnly: prevEditor ? prevEditor.readOnly : true, version: shownPromptVersion },
-      settled: settledPrompt
-    })
-    promptLoadPending = false
-    // Whatever was viewed before no longer counts: Apply needs the text of this selection.
-    viewedPrompt = { version: '', sha256: '' }
-    const hadVersionDiff = Boolean(promptUi.versionDiff)
-    promptUi.versionDiff = null
-    if (val === '__custom__') {
-      shownPromptVersion = val
-      settledPrompt = { text: '', readOnly: false, version: val }
-      const editor = $('prompt-editor')
-      if (editor) {
-        editor.readOnly = false
-        editor.value = ''
-        editor.focus()
-      }
-      if (startBtn) startBtn.hidden = false
-      updatePromptControls()
-      if (hadVersionDiff) renderAll(true)
+    if (val === CUSTOM_PROMPT_VERSION) {
+      promptRequestSeq++ // a load still running is no longer wanted
+      promptUi.editor = { version: val, custom: true, text: '' }
+      renderAll(true)
+      $('prompt-editor')?.focus()
       return
     }
-    if (startBtn) startBtn.hidden = true
-    const editor = $('prompt-editor')
-    const applyBtn = $('btn-apply-prompt')
-    const hint = $('prompt-hint')
-    if (hint) hint.textContent = ''
-    if (editor) {
-      editor.readOnly = true
-      editor.value = val ? 'Loading…' : snapshot?.clock?.activePromptText || ''
-    }
-    if (!val) {
-      shownPromptVersion = val
-      settledPrompt = { text: editor ? editor.value : '', readOnly: true, version: val }
-      updatePromptControls()
-      return
-    }
-    if (applyBtn) applyBtn.disabled = true
-    settledPrompt = prev
-    promptLoadPending = true
-    try {
-      const res = await api.plugin.request('supervisor.promptText', { version: val })
-      if (myReq !== promptRequestSeq) return // a newer selection superseded this response
-      const ed = $('prompt-editor')
-      if (ed) ed.value = typeof res?.text === 'string' ? res.text : ''
-      shownPromptVersion = val
-      promptLoadPending = false
-      settledPrompt = { text: ed ? ed.value : '', readOnly: true, version: val }
-      // The text is the file as it is now, and the hash is of exactly that text.
-      viewedPrompt = { version: val, sha256: typeof res?.sha256 === 'string' ? res.sha256 : '' }
-      promptUi.versionDiff = Array.isArray(res?.approvedDiff)
-        ? { version: val, diff: res.approvedDiff, truncated: Boolean(res.approvedDiffTruncated) }
-        : null
-      updatePromptControls()
-      if (hadVersionDiff || promptUi.versionDiff) renderAll(true)
-    } catch (err) {
-      if (myReq !== promptRequestSeq) return
-      reportError('panel:prompt-load', err)
-      promptLoadPending = false
-      const ed = $('prompt-editor')
-      if (ed) {
-        ed.value = prev.text
-        ed.readOnly = prev.readOnly
-      }
-      const sel = $('prompt-version-select')
-      if (sel) sel.value = prev.version
-      shownPromptVersion = prev.version
-      updatePromptControls()
-      if (hadVersionDiff) renderAll(true)
-      showToast(`Could not load prompt text: ${err?.message || err}`, true)
-    }
+    await loadPromptVersion(val)
   }
 })
 
