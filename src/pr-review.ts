@@ -386,9 +386,37 @@ type ParsedAnswer = { text: string } | { error: string; providerReported?: boole
 const QUOTA_RE = /\b429\b|RESOURCE_EXHAUSTED|quota (?:exceeded|exhausted)|exceeded your (?:current )?quota|rate.?limit|too many requests/i
 const QUOTA_TEXT_CHARS = 4000
 
-/** A quota refusal shows in stderr or in the error the provider printed; reviewer prose is never searched. */
-function mentionsQuota(...texts: string[]): boolean {
-  return texts.some((t) => QUOTA_RE.test(t.slice(0, QUOTA_TEXT_CHARS)))
+/**
+ * The error a provider reported on stdout, as opposed to a review it wrote. The three CLIs
+ * report errors as structured data there: a JSON object with an `error` (Google), a Claude
+ * result with `is_error`, or an `error` / `turn.failed` event in Codex's JSONL. Reviewer
+ * prose is never returned, so a review that discusses rate limits cannot read as a quota refusal.
+ */
+function providerErrorText(stdout: string): string {
+  const parts: string[] = []
+  const take = (x: any) => {
+    if (!x || typeof x !== 'object') return
+    if (x.error) parts.push(typeof x.error === 'string' ? x.error : JSON.stringify(x.error))
+    if (x.type === 'error' || x.type === 'turn.failed') parts.push(JSON.stringify(x))
+    if (x.is_error === true && typeof x.result === 'string') parts.push(x.result)
+  }
+  try {
+    take(JSON.parse(stdout))
+  } catch {
+    for (const line of stdout.split('\n')) {
+      try {
+        take(JSON.parse(line))
+      } catch {
+        // not an event line
+      }
+    }
+  }
+  return parts.join('\n')
+}
+
+/** A quota refusal shows in stderr or in the provider's own error report, never in reviewer prose. */
+function refusedForQuota(outcome: ProcessOutcome): boolean {
+  return [outcome.stderr, providerErrorText(outcome.stdout)].some((t) => QUOTA_RE.test(t.slice(0, QUOTA_TEXT_CHARS)))
 }
 
 function parseCodex(stdout: string): ParsedAnswer {
@@ -448,12 +476,12 @@ export function parseReviewerOutput(name: ReviewerName, outcome: ProcessOutcome)
   if (outcome.spawnError) return errorResult(name, `could not start ${name}: ${outcome.spawnError}`, 'spawn')
   if (outcome.timedOut) return errorResult(name, `${name} timed out`, 'timeout')
   if (outcome.code !== 0) {
-    return errorResult(name, `${name} exited ${outcome.code}`, mentionsQuota(outcome.stderr, outcome.stdout) ? 'quota' : 'reviewer-error')
+    return errorResult(name, `${name} exited ${outcome.code}`, refusedForQuota(outcome) ? 'quota' : 'reviewer-error')
   }
   const parsed = name === 'codex' ? parseCodex(outcome.stdout) : name === 'claude' ? parseClaude(outcome.stdout) : parseGoogle(outcome.stdout)
   if ('error' in parsed) {
     // Only a provider's own error report can be a quota refusal: a rejected review (tool use) or garbled output cannot.
-    return errorResult(name, parsed.error, parsed.providerReported && mentionsQuota(outcome.stderr, outcome.stdout) ? 'quota' : 'reviewer-error')
+    return errorResult(name, parsed.error, parsed.providerReported && refusedForQuota(outcome) ? 'quota' : 'reviewer-error')
   }
   const problem = answerProblem(parsed.text)
   if (problem) return errorResult(name, `${name} ${problem}`, parsed.text.trim() ? 'reviewer-error' : 'empty', parsed.text)
@@ -542,9 +570,10 @@ export function providerVerdicts(results: readonly ReviewerResult[], redact: rea
   return results.map((r) => {
     const out: ProviderVerdict = { name: r.name, verdict: r.verdict, errorKind: r.verdict === 'error' ? (r.errorKind ?? 'reviewer-error') : null }
     if (r.detail) {
-      let detail = r.detail.slice(0, DETAIL_MAX_CHARS)
+      // Redact before cutting: a secret that straddles the cut would otherwise leave its prefix.
+      let detail = r.detail
       for (const secret of redact) if (secret.length >= 8) detail = detail.split(secret).join('[redacted]')
-      out.detail = detail
+      out.detail = detail.slice(0, DETAIL_MAX_CHARS)
     }
     return out
   })
@@ -675,7 +704,9 @@ let verdictTmpCounter = 0
 /**
  * Write `<dir>/verdict.json` atomically (temp file in the same folder, then rename) with
  * mode 0600. The verdict is validated first, so an invalid one is never written.
- * It is written last, after the answer files, so its presence means the run finished.
+ * It is written last, after the answer files. A run removes the previous verdict.json
+ * when it starts (see `clearVerdictFile`), so a file that exists was written by the latest
+ * run on that folder, and no file means that run did not finish or could not write one.
  */
 export function writeVerdictFile(dir: string, verdict: VerdictFile): string {
   const checked = validateVerdict(verdict)
@@ -691,6 +722,20 @@ export function writeVerdictFile(dir: string, verdict: VerdictFile): string {
     throw err
   }
   return file
+}
+
+/**
+ * Delete a verdict.json left by an earlier run on the same folder. A run calls this before
+ * it reviews anything, so a rerun that dies early cannot leave the old verdict to be read as
+ * its own. A missing file is fine; any other failure is returned for the caller to report.
+ */
+export function clearVerdictFile(dir: string): Error | null {
+  try {
+    fs.unlinkSync(path.join(dir, VERDICT_FILE))
+    return null
+  } catch (err: any) {
+    return err?.code === 'ENOENT' ? null : err
+  }
 }
 
 /**

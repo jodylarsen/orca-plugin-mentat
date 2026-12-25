@@ -11,6 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   acquireSlot,
+  clearVerdictFile,
   ciBlocksReview,
   configProblems,
   createForgeClient,
@@ -176,9 +177,18 @@ function saveVerdict(deps: RunDeps, outDir: string, id: VerdictIdentity, rest: P
   }
 }
 
+/** Remove the previous run's verdict.json so this run's failure cannot be mistaken for that result. */
+function clearOldVerdict(deps: RunDeps, outDir: string): void {
+  const err = clearVerdictFile(outDir)
+  if (err) deps.print(`warning: could not remove the previous ${VERDICT_FILE}: ${describeError(err)}`)
+}
+
 async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const { config, print } = deps
   const startedAt = new Date(deps.now()).toISOString()
+  // An explicit --out folder is known now. The default folder is keyed on the head, so it is cleared as soon as the forge names it.
+  // A --ci-only run reviews nothing and writes no verdict, so it leaves an earlier review's verdict alone.
+  if (args.outDir && !args.ciOnly) clearOldVerdict(deps, args.outDir)
   const problems = configProblems(config)
   if (problems.length) throw new CannotRun(`PR review is not configured in Mentat settings: ${problems.join('; ')}`)
   const context = readContext(args.contextFile)
@@ -193,6 +203,7 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   print(`${args.repo}#${args.number} head ${head} base ${pull?.base?.ref ?? base}`)
   const runsDir = path.join(deps.stateDir, 'pr-review')
   const outDir = args.outDir ?? path.join(runsDir, `${args.repo.replace('/', '__')}-${args.number}-${head.slice(0, 12)}`)
+  if (!args.outDir && !args.ciOnly) clearOldVerdict(deps, outDir)
 
   const ci = await waitForCi(() => fetchCiStatus(forge, args.repo, head), {
     waitMs: config.ciWaitMinutes * 60_000,

@@ -811,6 +811,13 @@ describe('pr-review verdict.json', () => {
     assert.equal(fs.existsSync(file), false)
   })
 
+  it('leaves an earlier verdict.json alone on a --ci-only run, which reviews nothing', async () => {
+    const s = setup(allClean)
+    const first = await runPrReview(args, s.deps)
+    assert.equal((await runPrReview({ ...args, ciOnly: true }, s.deps)).exitCode, EXIT.clean)
+    assert.equal(prReview.readVerdictFile(path.join(first.outDir!, 'verdict.json')).ok, true)
+  })
+
   it('redacts the token before cutting a provider detail, so no prefix of it survives the cut', () => {
     const detail = 'x'.repeat(480) + TOKEN + ' trailing text'
     const [p] = prReview.providerVerdicts([{ name: 'claude', verdict: 'error', text: '', detail, errorKind: 'reviewer-error' }], [TOKEN])
