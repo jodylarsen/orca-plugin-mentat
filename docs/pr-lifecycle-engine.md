@@ -1996,6 +1996,8 @@ What follows from that:
 
 Phase 0 (d) in §14 is read as this subtab plus the pane summary.
 
+Checked 2026-12-25: `orca plugin check .` loads an editor that imports `../panel/state-diagram.js` (6 files become 7), so a cross-folder import passes the static check. The running host sandbox is not yet tested, so the first implementation PR confirms it with `orca plugin dev reload`.
+
 Open questions for the owner, to be batched in the digest rather than asked now:
 
 1. Answered 2026-12-24 17:38: the engine runs only while the supervisor clock is on (§6.1).
