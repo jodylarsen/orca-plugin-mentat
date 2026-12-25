@@ -11,6 +11,7 @@ Mentat is an Orca plugin (`id: "mentat"`, `execution: "trusted-worker"`) providi
 - `src/session-states.ts` — The one definition of a session's status: states, labels, meanings, the ordered rules that derive a state from Orca's agent status and last message, and the allowed transitions. `normalizeAgentState`/`deriveSessionState` run those rules; `sessionStateMachineView()` goes into the snapshot for the panel's state diagram; `trackSessionStates` records when a session's state changed. Add or change a state here, never in the panel.
 - `src/launch.ts` — Reads/validates/persists agent tool, model, and reasoning effort overrides (`mentat-launch.json`).
 - `src/default-supervisor.ts` — Built-in default supervisor and self-review prompts.
+- `src/prompt-approval.ts` — Owner approval of the supervisor prompt: the approved record (`prompt-approved.json` and a copy of the text in the state dir), `resolveActivePrompt` (the only way to read the prompt a check uses), prompt lint and size budget, self-review proposals under `<promptDir>/proposals`, and the line diff. Tests in `src/prompt-approval.test.ts`.
 - `src/pr-review.ts` — Self-serve PR review core: `prReview*` settings validation, config/shim writer, secret scan, verdict classification, reviewer invocations, forge client, CI state machine, flock slots. Imports only `node:` builtins (Node runs it directly).
 - `src/pr-review-run.ts` / `src/pr-review-cli.ts` — One review run with injectable I/O, and the shell entry the `mentat-pr-review` shim executes.
 - `src/mentat-location.ts` — Where a project's briefing lives: `<main checkout>/.mentat/<project>.mentat`, excluded from git through the repository's local `.git/info/exclude`.
@@ -18,7 +19,7 @@ Mentat is an Orca plugin (`id: "mentat"`, `execution: "trusted-worker"`) providi
 - `src/protocol.ts` — Shared TypeScript interfaces between worker, panel, and editor.
 - `src/worker.test.ts` — Unit and integration test suite.
 - `src/pr-review.test.ts` — PR review tests (verdicts, settings, secret scan, CI state machine, mocked-fetch runs).
-- `panel/` — HTML/CSS/ES-module UI (`index.html`, `app.js`, `views.js`, `mindmap.js`, `launch.js`, `supervisor.css`). `state-diagram.js` draws any state machine of the snapshot's `StateMachineView` shape as inline SVG (pure, no DOM); `session-detail.js` opens and closes the Agents tab's detail view and keeps keyboard focus across re-renders.
+- `panel/` — HTML/CSS/ES-module UI (`index.html`, `app.js`, `views.js`, `mindmap.js`, `launch.js`, `supervisor.css`). `state-diagram.js` draws any state machine of the snapshot's `StateMachineView` shape as inline SVG (pure, no DOM); `session-detail.js` opens and closes the Agents tab's detail view and keeps keyboard focus across re-renders. `prompt-proposals.js` builds the Supervisor tab's prompt proposals, unapproved-prompt warning and diff as HTML strings (pure).
 - `editor/` — `.mentat` custom editor UI (`index.html`, `editor.js`, `editor.css`).
 
 ## Verification Commands
@@ -39,4 +40,5 @@ Run these from the repo root after any change:
 - **Ticket & ledger safety:** Only close external tickets when `action === 'close'` is explicitly selected; never infer ticket closure from free-text substrings. Keep slow CLI/git calls outside `withFlock` and write state/index/`.mentat` files atomically via temp file + rename.
 - **PR review tool:** `pr-review*.ts` must stay erasable TypeScript with `.ts`-suffixed relative imports and no imports of other plugin modules, because Node runs them without Orca's loader. Never print, log or persist the forge token, and keep empty/failed reviewer answers as `error`, never `clean` or `findings`.
 - **Prompts:** Any supervisor prompt must preserve the `{cycle}` and `{completed_path}` placeholders.
+- **Prompt approval:** Only an owner action in Mentat may make a prompt active. Read the prompt for a check through `resolveActivePrompt`, never from `current.txt` directly, and never tell the supervisor to write a prompt version or repoint `current.txt`; it writes a proposal.
 - **Releases:** Bump `"version"` in `orca-plugin.json`, run `orca plugin check .` and `orca plugin test .`, commit, push `main`, and tag `v<version>`.

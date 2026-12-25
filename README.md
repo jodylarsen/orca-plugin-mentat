@@ -65,6 +65,29 @@ It validates the manifest, syntax-checks the panel and editor scripts and runs t
 - A **Close** is refused when the generated blocker document did not offer it for that item, and when Mentat cannot read its record of what the document offered. Refresh the blocker document and try again.
 - Sending mail, answering and blocking need a second press on the same button, at least 0.7 s after the first.
 
+## Supervisor prompt versions
+
+The supervisor cannot change its own prompt. Its 6-cycle self-review may write
+a proposed prompt to `proposals/` inside the prompt directory; it goes live
+only when the owner approves it.
+
+- **Supervisor tab.** Proposals are listed under the prompt version picker.
+  **View** shows the text and a line diff against the active prompt,
+  **Approve** stores it as the next `supervisor-prompt-v<N>.txt` and makes it
+  active, and **Reject** moves it to `proposals/rejected/`.
+- **Size budget.** A proposal is refused when it is empty, lacks `{cycle}` or
+  `{completed_path}`, or is over `promptMaxChars` (default 12000). If the
+  active prompt is already over the budget, a proposal is accepted only when
+  it is smaller than the active prompt. A prompt the owner pastes is applied
+  with a warning instead.
+- **Approved record.** Mentat keeps the approved file name and its sha256 in
+  `prompt-approved.json` in the state directory, with a copy of the text. If
+  `current.txt` points to another file, or the approved file was edited,
+  Mentat keeps using the approved text and shows a warning until the owner
+  picks a version and presses **Apply**, or approves what `current.txt` has
+  now. A prompt edited by hand outside Mentat needs that step too. With no
+  record yet, the file `current.txt` points to is adopted once.
+
 ## Asking the owner
 
 Mentat tries to ask the owner fewer questions without letting the supervisor
