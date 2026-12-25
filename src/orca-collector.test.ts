@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
+import { renderMindMap } from '../panel/mindmap.js'
 import { collectOrcaMindMap, resetGateFromCache } from './orca-collector'
-import type { PluginSettings } from './protocol'
+import type { MindMapNode, PluginSettings, SupervisorSnapshot } from './protocol'
 
 const SETTINGS: PluginSettings = {
   supervisorTerminal: '',
@@ -323,5 +324,138 @@ describe('orca-collector real CLI shapes', () => {
     assert.equal(paged.length, 4)
     assert.ok(paged.every((c) => c[c.indexOf('--cursor') + 1] === 'cur_2'))
     assert.ok(res.errors.includes('run-list has more pages; showing the first 5 only'))
+  })
+})
+
+describe('excluded projects on the mind-map', () => {
+  const BETA = { id: 'p2', displayName: 'Beta Site', kind: 'git', sourceRepoIds: ['r2'] }
+  const betaAgent = (i: number, extra: Row = {}) =>
+    agentRow(i, { worktreeId: `r2::/work/beta-${i}`, repo: 'beta', ...extra })
+  const projectNodes = (res: Awaited<ReturnType<typeof collectOrcaMindMap>>) =>
+    Object.values(res.nodes).filter((n) => n.kind === 'project')
+
+  async function collect(excludedProjects: string) {
+    const { cli } = fakeCli({
+      projects: [PROJECT, BETA],
+      agents: [agentRow(1), betaAgent(2), betaAgent(3, { state: 'blocked' })],
+      terminals: [terminalRow(1), terminalRow(2, { worktreeId: 'r2::/work/beta-2' })]
+    })
+    return collectOrcaMindMap({ ...SETTINGS, excludedProjects }, [], 1, cli)
+  }
+
+  function render(res: Awaited<ReturnType<typeof collectOrcaMindMap>>, layoutMode: 'graph' | 'outline', selectedId: string | null = null) {
+    const container = { clientWidth: 1200, innerHTML: '', querySelector: () => null }
+    renderMindMap(container as unknown as HTMLElement, res as unknown as SupervisorSnapshot, {
+      expanded: new Set(Object.keys(res.nodes)),
+      selectedId,
+      search: '',
+      showActive: false,
+      showRelationships: false,
+      layoutMode,
+      zoom: 1
+    })
+    return container.innerHTML
+  }
+
+  /** The markup of one node's card or outline row. */
+  function nodeMarkup(html: string, node: MindMapNode): string {
+    const start = html.indexOf(`data-node-id="${node.id}"`)
+    assert.notEqual(start, -1, `node ${node.id} is not rendered`)
+    const next = html.indexOf('data-node-id="', start + 1)
+    return html.slice(start, next === -1 ? undefined : next)
+  }
+
+  it('keeps an excluded project as a node marked excluded, with no agents under it', async () => {
+    const res = await collect('beta-site')
+
+    const beta = projectNodes(res).find((n) => n.label === 'Beta Site')
+    assert.ok(beta, 'excluded project has a node')
+    assert.equal(beta.excluded, true)
+    assert.deepEqual(beta.childrenIds, [])
+    assert.equal(beta.state, 'idle')
+    assert.equal(beta.worktreePath, undefined)
+    assert.match(beta.subtitle, /excluded/i)
+    assert.ok(res.nodes[res.rootId].childrenIds.includes(beta.id))
+
+    const alpha = projectNodes(res).find((n) => n.label === 'Alpha')
+    assert.ok(alpha)
+    assert.ok(!alpha.excluded)
+    assert.equal(alpha.childrenIds.length, 1)
+  })
+
+  it('keeps an excluded project that has no agents', async () => {
+    const { cli } = fakeCli({ projects: [PROJECT, BETA], agents: [agentRow(1)], terminals: [terminalRow(1)] })
+
+    const res = await collectOrcaMindMap({ ...SETTINGS, excludedProjects: 'beta-site' }, [], 1, cli)
+
+    assert.equal(projectNodes(res).find((n) => n.label === 'Beta Site')?.excluded, true)
+  })
+
+  it('matches by lower-cased display name as well as by slug', async () => {
+    const res = await collect(' Beta Site ')
+
+    assert.equal(projectNodes(res).find((n) => n.label === 'Beta Site')?.excluded, true)
+  })
+
+  it('keeps an excluded project out of agent nodes and attention counters', async () => {
+    const res = await collect('beta-site')
+
+    assert.deepEqual(
+      agentNodes(res).map((n) => n.sessionId),
+      ['s1']
+    )
+    const beta = projectNodes(res).find((n) => n.label === 'Beta Site')
+    assert.ok(beta)
+    const metrics = beta.metrics || {}
+    for (const key of ['openDrafts', 'blockers', 'workingChildren', 'waitingChildren', 'doneChildren', 'totalChildren'] as const) {
+      assert.ok(!metrics[key], `${key} is not counted for an excluded project`)
+    }
+    assert.equal(res.coverage.find((c) => c.project === 'Beta Site')?.excluded, true)
+  })
+
+  it('still shows the project with its agents when it is not excluded', async () => {
+    const res = await collect('')
+
+    const beta = projectNodes(res).find((n) => n.label === 'Beta Site')
+    assert.ok(beta)
+    assert.ok(!beta.excluded)
+    assert.equal(beta.childrenIds.length, 2)
+    assert.equal(beta.state, 'blocked')
+  })
+
+  for (const mode of ['graph', 'outline'] as const) {
+    it(`marks the excluded project in the ${mode} view with a text label and no pause button`, async () => {
+      const res = await collect('beta-site')
+      const beta = projectNodes(res).find((n) => n.label === 'Beta Site')
+      const alpha = projectNodes(res).find((n) => n.label === 'Alpha')
+      assert.ok(beta && alpha)
+
+      const html = render(res, mode)
+      const betaHtml = nodeMarkup(html, beta)
+      const alphaHtml = nodeMarkup(html, alpha)
+
+      assert.match(betaHtml, /mm-excluded-badge[^>]*>excluded</)
+      assert.ok(!betaHtml.includes('data-pause-kind'), 'no pause button on an excluded project')
+      assert.ok(!betaHtml.includes('data-toggle-id'), 'nothing to expand under an excluded project')
+      assert.ok(!alphaHtml.includes('mm-excluded-badge'))
+      assert.ok(alphaHtml.includes('data-pause-kind="project"'))
+      // The class sits on the element that carries data-node-id.
+      const openTag = html.slice(html.lastIndexOf('<', html.indexOf(`data-node-id="${beta.id}"`)), html.indexOf(`data-node-id="${beta.id}"`))
+      assert.match(openTag, /\bexcluded\b/)
+    })
+  }
+
+  it('says in the detail view that an excluded project is not supervised, and offers no actions', async () => {
+    const res = await collect('beta-site')
+    const beta = projectNodes(res).find((n) => n.label === 'Beta Site')
+    assert.ok(beta)
+
+    const html = render(res, 'graph', beta.id)
+    const inspector = html.slice(html.indexOf('<aside class="mm-inspector'))
+
+    assert.match(inspector, /Excluded from supervision/)
+    assert.ok(!inspector.includes('<form'))
+    assert.ok(!inspector.includes('data-open-blockers'))
+    assert.ok(!inspector.includes('data-open-node'))
   })
 })
