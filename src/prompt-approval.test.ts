@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -597,6 +598,82 @@ describe('approved prompt record', () => {
   })
 })
 
+describe('repointing current.txt keeps a regular-file current.txt safe', () => {
+  const cjsFs = createRequire(import.meta.url)('node:fs') as typeof fs
+
+  /** Run `act` with one fs function replaced, then put the real one back. */
+  function withFs<K extends 'symlinkSync' | 'renameSync'>(name: K, fake: (real: (typeof fs)[K]) => (typeof fs)[K], act: () => void): void {
+    const real = cjsFs[name]
+    cjsFs[name] = fake(real)
+    syncBuiltinESMExports()
+    try {
+      act()
+    } finally {
+      cjsFs[name] = real
+      syncBuiltinESMExports()
+    }
+  }
+
+  function regularCurrent(): SupervisorPaths {
+    const paths = makePaths()
+    fs.writeFileSync(paths.promptFile, V1, 'utf8')
+    resolveActivePrompt(paths)
+    writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
+    return paths
+  }
+
+  const backups = (paths: SupervisorPaths) => fs.readdirSync(paths.promptDir).filter((f) => f.startsWith('current.txt.replaced-'))
+
+  it('leaves current.txt in place when the link cannot be created', () => {
+    const paths = regularCurrent()
+    withFs(
+      'symlinkSync',
+      () =>
+        (() => {
+          throw Object.assign(new Error('EPERM: operation not permitted, symlink'), { code: 'EPERM' })
+        }) as typeof fs.symlinkSync,
+      () => assert.throws(() => switchPromptVersion('supervisor-prompt-v2', sha(V2), paths), /EPERM/)
+    )
+    assert.equal(fs.lstatSync(paths.promptFile).isFile(), true)
+    assert.equal(fs.readFileSync(paths.promptFile, 'utf8'), V1)
+    assert.deepEqual(backups(paths), [])
+    assert.deepEqual(fs.readdirSync(paths.promptDir).filter((f) => f.includes('.tmp')), [])
+  })
+
+  it('puts current.txt back when the final rename fails', () => {
+    const paths = regularCurrent()
+    withFs(
+      'renameSync',
+      (real) =>
+        ((from: fs.PathLike, to: fs.PathLike) => {
+          if (String(from).includes('.current.txt.tmp.')) throw Object.assign(new Error('EACCES: rename refused'), { code: 'EACCES' })
+          return real(from, to)
+        }) as typeof fs.renameSync,
+      () => assert.throws(() => switchPromptVersion('supervisor-prompt-v2', sha(V2), paths), /EACCES.*current\.txt was put back/s)
+    )
+    assert.equal(fs.readFileSync(paths.promptFile, 'utf8'), V1)
+    assert.equal(fs.lstatSync(paths.promptFile).isFile(), true)
+    assert.deepEqual(backups(paths), [])
+  })
+
+  it('names the backup when current.txt could not be put back', () => {
+    const paths = regularCurrent()
+    let moved = ''
+    withFs(
+      'renameSync',
+      (real) =>
+        ((from: fs.PathLike, to: fs.PathLike) => {
+          if (String(to).includes('current.txt.replaced-')) moved = String(to)
+          // Nothing can be renamed onto current.txt: neither the new link nor the file moved aside.
+          if (String(to) === paths.promptFile) throw Object.assign(new Error('EACCES: rename refused'), { code: 'EACCES' })
+          return real(from, to)
+        }) as typeof fs.renameSync,
+      () => assert.throws(() => switchPromptVersion('supervisor-prompt-v2', sha(V2), paths), (err: Error) => err.message.includes(moved) && moved !== '')
+    )
+    assert.equal(fs.readFileSync(moved, 'utf8'), V1)
+  })
+})
+
 describe('checks use only the approved prompt', () => {
   it('sends the approved text and logs an error when current.txt was repointed', async () => {
     const paths = approvedV1()
@@ -988,6 +1065,22 @@ describe('worker prompt proposal actions', () => {
     assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v2')
     assert.equal(snap.promptWarnings.length, 1)
     assert.match(snap.promptWarnings[0], /budget/)
+    assert.equal(snap.clock.unapprovedPrompt, undefined)
+    await w.deactivate()
+  })
+
+  it('sends a CRLF version with its carriage returns and the hash of the raw bytes, and applies it by that hash', async () => {
+    const paths = approvedV1()
+    const crlf = 'Line one {cycle}\r\nLine two {completed_path}\r\nLine three'
+    writeVersion(paths, 'supervisor-prompt-v2.txt', `${crlf}\r\n`)
+    const w = await mount(paths)
+
+    const shown: any = await w.request('supervisor.promptText', { version: 'supervisor-prompt-v2.txt' })
+    assert.equal(shown.text, crlf)
+    assert.equal(shown.sha256, sha(`${crlf}\r\n`))
+
+    const snap: any = await w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v2.txt', sha256: shown.sha256 })
+    assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v2')
     assert.equal(snap.clock.unapprovedPrompt, undefined)
     await w.deactivate()
   })

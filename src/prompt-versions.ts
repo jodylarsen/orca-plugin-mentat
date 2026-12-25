@@ -109,23 +109,41 @@ export function readPromptVersionText(versionName: string, paths: SupervisorPath
 
 /**
  * Point current.txt at a file in the prompt directory, atomically (temp link, then rename). A
- * current.txt that is a file of its own is moved aside first, never overwritten; the name it was
- * kept under is returned ('' when nothing was moved).
+ * current.txt that is a file of its own is never overwritten: it is moved aside only once the
+ * link exists, just before the rename, and put back if the rename fails. Returns the name it was
+ * kept under ('' when nothing was moved). Any error after the move names where the file is.
  */
 function repointCurrent(fileName: string, paths: SupervisorPaths): string {
   if (fileName.toLowerCase() === path.basename(paths.promptFile).toLowerCase()) {
     throw new Error('current.txt cannot point to itself')
   }
   fs.mkdirSync(paths.promptDir, { recursive: true })
-  const aside = moveRegularCurrentAside(paths)
   tmpCounter += 1
   const tmpLink = path.join(paths.promptDir, `.current.txt.tmp.${process.pid}.${tmpCounter}`)
+  let aside = ''
   try {
+    // First the step most likely to fail (no symlink privilege): current.txt is still untouched.
     fs.symlinkSync(fileName, tmpLink)
-    fs.renameSync(tmpLink, paths.promptFile)
+    aside = moveRegularCurrentAside(paths)
   } catch (err) {
     fs.rmSync(tmpLink, { force: true })
     throw err
+  }
+  try {
+    fs.renameSync(tmpLink, paths.promptFile)
+  } catch (err: unknown) {
+    fs.rmSync(tmpLink, { force: true })
+    if (!aside) throw err
+    const backup = path.join(paths.promptDir, aside)
+    try {
+      fs.renameSync(backup, paths.promptFile)
+    } catch (restoreErr: unknown) {
+      throw new Error(
+        `${errorMessage(err)}. current.txt had been moved to ${backup} and could not be put back ` +
+          `(${errorMessage(restoreErr)}); its text is in that file`
+      )
+    }
+    throw new Error(`${errorMessage(err)}. current.txt was put back as it was`)
   }
   return aside
 }
