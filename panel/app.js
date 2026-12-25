@@ -2,7 +2,17 @@ import { esc, renderMindMap } from './mindmap.js'
 import { reportError } from './report-error.js'
 import { reloadLaunchCard } from './launch.js'
 import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
-import { buildBriefingRequest, promptHint, promptRestoreState, promptSizeNote, sanitizeUiState, ZOOM_MAX, ZOOM_MIN } from './logic.js'
+import {
+  buildBriefingRequest,
+  canApplyPrompt,
+  keepPromptEditor,
+  promptHint,
+  promptRestoreState,
+  promptSizeNote,
+  sanitizeUiState,
+  ZOOM_MAX,
+  ZOOM_MIN
+} from './logic.js'
 import { proposalActionKey } from './prompt-proposals.js'
 import { createDetailController } from './session-detail.js'
 import { renderBriefingsView, renderCoverageView, renderSupervisorView, renderTicketsView } from './views.js'
@@ -48,8 +58,12 @@ let shownPromptVersion = ''
 // Editor state of the last selection that finished loading, and whether a load is still running.
 let settledPrompt = { text: '', readOnly: true, version: '' }
 let promptLoadPending = false
-// Prompt proposals on the Supervisor tab: the opened proposal and the action waiting for its second press.
-const promptUi = { view: null, armedKey: '' }
+// The stored version whose text the worker last sent for the editor, with the sha256 of that text.
+// Apply sends the hash back, so the worker approves exactly what was shown or refuses.
+let viewedPrompt = { version: '', sha256: '' }
+// Prompt approval on the Supervisor tab: the opened proposal, the review of what current.txt has now,
+// the changes of an approved file edited since, and the action waiting for its second press.
+const promptUi = { view: null, currentView: null, versionDiff: null, armedKey: '' }
 const proposalGate = createConfirmGate()
 let proposalArmTimer = null
 
@@ -235,6 +249,7 @@ function renderAll(force = false) {
     const prevScroll = vp ? { top: vp.scrollTop, left: vp.scrollLeft } : null
     const prevDetail = detail.capture()
     // Boxes the owner scrolls while reading (a proposal and its diff) keep their place across a refresh.
+    const keptPrompt = activeTab === 'supervisor' ? capturePromptEditor() : null
     const keptScroll = new Map(
       Array.from(main.querySelectorAll('[data-keep-scroll]'), (el) => [el.dataset.keepScroll, el.scrollTop])
     )
@@ -259,6 +274,7 @@ function renderAll(force = false) {
       nextVp.scrollLeft = prevScroll.left
     }
     detail.restore(prevDetail)
+    if (activeTab === 'supervisor') restorePromptEditor(keptPrompt)
     for (const el of main.querySelectorAll('[data-keep-scroll]')) {
       const top = keptScroll.get(el.dataset.keepScroll)
       if (top) el.scrollTop = top
@@ -511,10 +527,13 @@ document.addEventListener('click', async (ev) => {
     try {
       snapshot = await api.plugin.request('supervisor.setPromptVersion', {
         version,
-        text: editor ? editor.value : ''
+        text: editor ? editor.value : '',
+        // The hash of the text the worker sent for this version; it refuses if the file changed since.
+        sha256: viewedPrompt.version === version ? viewedPrompt.sha256 : ''
       })
-      const warnings = Array.isArray(snapshot?.promptWarnings) ? snapshot.promptWarnings : []
-      if (snapshot) delete snapshot.promptWarnings
+      const warnings = takePromptWarnings()
+      // The editor goes back to showing the active prompt.
+      forgetPromptEditor()
       const applied = (snapshot?.clock?.activePromptVersion || version.replace(/\.txt$/i, '')).replace(/^supervisor-prompt-/i, '')
       showToast(warnings.length ? `Active prompt set to ${applied}, with a warning: ${warnings.join('; ')}` : `Active prompt set to ${applied}`, warnings.length > 0)
       renderAll(true)
@@ -546,8 +565,57 @@ function updatePromptControls() {
   const text = editor.value
   const custom = !editor.readOnly
   const problem = custom ? promptHint(text) : ''
-  applyBtn.disabled = !text.trim() || Boolean(problem)
-  if (hint) hint.textContent = problem || (custom ? promptSizeNote(text, snapshot?.clock?.promptMaxChars) : '')
+  const version = $('prompt-version-select')?.value || ''
+  applyBtn.disabled = !canApplyPrompt({ custom, text, problem, version, viewed: viewedPrompt })
+  const changed = !custom && promptUi.versionDiff?.version === version
+  if (hint) {
+    hint.textContent =
+      problem ||
+      (custom ? promptSizeNote(text, snapshot?.clock?.promptMaxChars) : '') ||
+      (changed ? 'This file was changed after it was approved. The editor shows what the file has now; the changes are listed below.' : '')
+  }
+}
+
+/** Notes the worker attached to its reply (a size warning, a file moved aside); read once. */
+function takePromptWarnings() {
+  const warnings = Array.isArray(snapshot?.promptWarnings) ? snapshot.promptWarnings : []
+  if (snapshot) delete snapshot.promptWarnings
+  return warnings
+}
+
+function forgetPromptEditor() {
+  shownPromptVersion = ''
+  settledPrompt = { text: '', readOnly: true, version: '' }
+  viewedPrompt = { version: '', sha256: '' }
+  promptUi.versionDiff = null
+}
+
+/** What the owner has in the prompt editor (a version being viewed, or unsaved text), to put back after a re-render. */
+function capturePromptEditor() {
+  const sel = $('prompt-version-select')
+  const editor = $('prompt-editor')
+  // Nothing picked yet: the editor just shows the active prompt, which the new render shows too.
+  if (!sel || !editor || !shownPromptVersion) return null
+  return { version: sel.value, text: editor.value, readOnly: editor.readOnly, startHidden: $('btn-start-from-active')?.hidden !== false }
+}
+
+function restorePromptEditor(captured) {
+  const sel = $('prompt-version-select')
+  const editor = $('prompt-editor')
+  if (!sel || !editor) return
+  const kept = keepPromptEditor(captured, Array.from(sel.options, (o) => o.value))
+  if (!kept) {
+    // The version is gone from the list (or nothing was picked): start again from the active prompt.
+    if (captured) forgetPromptEditor()
+    updatePromptControls()
+    return
+  }
+  sel.value = kept.version
+  editor.value = kept.text
+  editor.readOnly = kept.readOnly
+  const startBtn = $('btn-start-from-active')
+  if (startBtn) startBtn.hidden = kept.startHidden
+  updatePromptControls()
 }
 
 function disarmProposal() {
@@ -578,51 +646,100 @@ function confirmProposalAction(key) {
   return false
 }
 
-const PROPOSAL_REQUESTS = {
-  approve: { request: 'supervisor.approvePromptProposal', done: 'approved', failed: 'Could not approve the proposal' },
-  reject: { request: 'supervisor.rejectPromptProposal', done: 'moved to proposals/rejected', failed: 'Could not reject the proposal' }
+/** Run one confirmed owner action: request, take the new snapshot, toast, re-render. */
+async function runPromptAction(source, request, data, done, failed) {
+  try {
+    snapshot = await api.plugin.request(request, data)
+    const notes = takePromptWarnings()
+    showToast(notes.length ? `${done}. ${notes.join('; ')}` : done)
+    return true
+  } catch (err) {
+    reportError(source, err)
+    showToast(`${failed}: ${err?.message || err}`, true)
+    return false
+  } finally {
+    renderAll(true)
+  }
 }
 
 async function handleProposalAction(action, fileName) {
-  if (action === 'close') {
-    promptUi.view = null
+  if (action === 'close' || action === 'close-current') {
+    if (action === 'close') promptUi.view = null
+    else promptUi.currentView = null
+    disarmProposal()
     renderAll(true)
     return
   }
-  if (action === 'view') {
+  if (action === 'view' || action === 'review-current') {
     disarmProposal()
     try {
-      promptUi.view = await api.plugin.request('supervisor.promptProposal', { fileName })
+      if (action === 'view') promptUi.view = await api.plugin.request('supervisor.promptProposal', { fileName })
+      else promptUi.currentView = await api.plugin.request('supervisor.currentPrompt', {})
     } catch (err) {
-      reportError('panel:proposal-view', err)
-      showToast(`Could not load the proposal: ${err?.message || err}`, true)
+      reportError(`panel:${action}`, err)
+      showToast(`Could not load the text: ${err?.message || err}`, true)
     }
     renderAll(true)
     return
   }
-  if (!confirmProposalAction(proposalActionKey(action, fileName))) return
+  if (action === 'approve') {
+    // Only the proposal that is open can be approved, and only as the text that was shown (its hash).
+    const view = promptUi.view
+    if (view?.fileName !== fileName || !view.sha256) return
+    if (!confirmProposalAction(proposalActionKey(action, fileName, view.sha256))) return
+    const ok = await runPromptAction(
+      'panel:proposal-approve',
+      'supervisor.approvePromptProposal',
+      { fileName, sha256: view.sha256 },
+      `Proposal ${fileName.replace(/\.txt$/i, '')} approved`,
+      'Could not approve the proposal'
+    )
+    if (ok && promptUi.view?.fileName === fileName) promptUi.view = null
+    if (ok) renderAll(true)
+    return
+  }
   if (action === 'approve-current') {
-    try {
-      snapshot = await api.plugin.request('supervisor.approveCurrentPrompt', {})
-      showToast('Approved the prompt current.txt has now')
-    } catch (err) {
-      reportError('panel:approve-current-prompt', err)
-      showToast(`Could not approve the current prompt: ${err?.message || err}`, true)
+    const view = promptUi.currentView
+    if (!view?.sha256) return
+    if (!confirmProposalAction(proposalActionKey(action, '', view.sha256))) return
+    const ok = await runPromptAction(
+      'panel:approve-current-prompt',
+      'supervisor.approveCurrentPrompt',
+      { sha256: view.sha256 },
+      'Approved the text current.txt has now',
+      'Could not approve what current.txt has now'
+    )
+    if (ok) {
+      promptUi.currentView = null
+      renderAll(true)
     }
-    renderAll(true)
     return
   }
-  const spec = PROPOSAL_REQUESTS[action]
-  if (!spec) return
-  try {
-    snapshot = await api.plugin.request(spec.request, { fileName })
-    if (promptUi.view?.fileName === fileName) promptUi.view = null
-    showToast(`Proposal ${fileName.replace(/\.txt$/i, '')} ${spec.done}`)
-  } catch (err) {
-    reportError(`panel:proposal-${action}`, err)
-    showToast(`${spec.failed}: ${err?.message || err}`, true)
+  if (action === 'restore-current') {
+    if (!confirmProposalAction(proposalActionKey(action))) return
+    await runPromptAction(
+      'panel:restore-current-prompt',
+      'supervisor.restoreCurrentPrompt',
+      {},
+      'current.txt points to the approved version again',
+      'Could not restore current.txt'
+    )
+    return
   }
-  renderAll(true)
+  if (action === 'reject') {
+    if (!confirmProposalAction(proposalActionKey(action, fileName))) return
+    const ok = await runPromptAction(
+      'panel:proposal-reject',
+      'supervisor.rejectPromptProposal',
+      { fileName },
+      `Proposal ${fileName.replace(/\.txt$/i, '')} moved to proposals/rejected`,
+      'Could not reject the proposal'
+    )
+    if (ok && promptUi.view?.fileName === fileName) {
+      promptUi.view = null
+      renderAll(true)
+    }
+  }
 }
 
 document.addEventListener('input', (ev) => {
@@ -665,6 +782,10 @@ document.addEventListener('change', async (ev) => {
       settled: settledPrompt
     })
     promptLoadPending = false
+    // Whatever was viewed before no longer counts: Apply needs the text of this selection.
+    viewedPrompt = { version: '', sha256: '' }
+    const hadVersionDiff = Boolean(promptUi.versionDiff)
+    promptUi.versionDiff = null
     if (val === '__custom__') {
       shownPromptVersion = val
       settledPrompt = { text: '', readOnly: false, version: val }
@@ -676,6 +797,7 @@ document.addEventListener('change', async (ev) => {
       }
       if (startBtn) startBtn.hidden = false
       updatePromptControls()
+      if (hadVersionDiff) renderAll(true)
       return
     }
     if (startBtn) startBtn.hidden = true
@@ -704,7 +826,13 @@ document.addEventListener('change', async (ev) => {
       shownPromptVersion = val
       promptLoadPending = false
       settledPrompt = { text: ed ? ed.value : '', readOnly: true, version: val }
+      // The text is the file as it is now, and the hash is of exactly that text.
+      viewedPrompt = { version: val, sha256: typeof res?.sha256 === 'string' ? res.sha256 : '' }
+      promptUi.versionDiff = Array.isArray(res?.approvedDiff)
+        ? { version: val, diff: res.approvedDiff, truncated: Boolean(res.approvedDiffTruncated) }
+        : null
       updatePromptControls()
+      if (hadVersionDiff || promptUi.versionDiff) renderAll(true)
     } catch (err) {
       if (myReq !== promptRequestSeq) return
       reportError('panel:prompt-load', err)
@@ -718,6 +846,7 @@ document.addEventListener('change', async (ev) => {
       if (sel) sel.value = prev.version
       shownPromptVersion = prev.version
       updatePromptControls()
+      if (hadVersionDiff) renderAll(true)
       showToast(`Could not load prompt text: ${err?.message || err}`, true)
     }
   }

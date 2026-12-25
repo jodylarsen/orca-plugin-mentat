@@ -1,6 +1,6 @@
 import { launchCard } from './launch.js'
 import { esc } from './mindmap.js'
-import { promptApprovalHtml, proposalViewHtml } from './prompt-proposals.js'
+import { currentViewHtml, promptApprovalHtml, proposalViewHtml, versionDiffHtml } from './prompt-proposals.js'
 import { stateLabel } from './state-diagram.js'
 
 function fmtTime(ms) {
@@ -13,7 +13,7 @@ function fmtTime(ms) {
   }
 }
 
-/** `promptUi`: the opened proposal (`view`) and the armed two-step action (`armedKey`), kept by app.js. */
+/** `promptUi`: the opened proposal (`view`), current.txt review (`currentView`), changed-version diff (`versionDiff`) and armed two-step action (`armedKey`), kept by app.js. */
 export function renderSupervisorView(container, snap, promptUi = {}) {
   const c = snap.clock
   const shortPromptLabel = (s) => String(s || '').replace(/^supervisor-prompt-/i, '')
@@ -88,7 +88,7 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
               <option value="__custom__">Custom (new version)</option>
             </select>
             <button type="button" id="btn-start-from-active" class="mm-btn" data-action="prompt-from-active" hidden>Start from active prompt</button>
-            <button type="button" id="btn-apply-prompt" class="mm-btn" data-action="apply-prompt-version" ${(c.activePromptText || '').trim() ? '' : 'disabled'}>Apply</button>
+            <button type="button" id="btn-apply-prompt" class="mm-btn" data-action="apply-prompt-version" title="Pick a version from the list to view it; Apply approves the text you were shown" disabled>Apply</button>
           </div>
         </div>
         <textarea id="prompt-editor" class="ins-input" rows="10" readonly aria-describedby="prompt-hint" placeholder="Enter new supervisor prompt (preserve {cycle} and {completed_path})…">${esc(c.activePromptText || '')}</textarea>
@@ -97,6 +97,8 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
       </section>
     </div>
 
+    ${versionDiffHtml(promptUi)}
+    ${currentViewHtml(c, promptUi)}
     ${proposalViewHtml(c, promptUi)}
 
     <section class="card">

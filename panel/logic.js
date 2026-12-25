@@ -41,6 +41,22 @@ export function promptSizeNote(text, maxChars) {
   return `Prompt is ${length} characters; the size budget is ${maxChars}. You can still apply it.`
 }
 
+/**
+ * Whether Apply may be pressed. A pasted prompt needs text and no problem. A stored version needs
+ * to have been viewed: `viewed` holds the version and the sha256 the worker sent with its text,
+ * and Apply sends that hash back so the approval is for exactly the text shown.
+ */
+export function canApplyPrompt({ custom, text, problem, version, viewed }) {
+  if (!String(text ?? '').trim() || problem) return false
+  if (custom) return true
+  return Boolean(version) && viewed?.version === version && Boolean(viewed?.sha256)
+}
+
+/** The editor state to put back after a re-render: only while its version is still in the list. */
+export function keepPromptEditor(prev, versions) {
+  return prev && versions.includes(prev.version) ? prev : null
+}
+
 export function normalizeAnswerAction(action) {
   return ANSWER_ACTIONS.includes(action) ? action : 'custom'
 }
