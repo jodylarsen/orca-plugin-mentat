@@ -58,7 +58,7 @@ import {
   refreshOpenProjectIndex,
   releaseClockLock,
   switchPromptVersion,
-  mergeExcludedProjects,
+  isProjectExcluded,
   togglePausedItem,
   updateOpenProjectTicketsOnAnswer,
   type CliRunner,
@@ -1115,18 +1115,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return run
   }
 
-  /**
-   * Whether a project slug names a project in the `excludedProjects` setting. The setting matches by
-   * slug or by lower-cased display name, so the display names come from the snapshot's coverage rows.
-   */
-  const isExcludedProject = async (project: string): Promise<boolean> => {
-    if (mergeExcludedProjects(settings.excludedProjects).has(project)) return true
-    const snap = latestSnapshot ?? (await buildSnapshot(false))
-    return snap.coverage.some((c) => c.excluded && slugProject(c.project) === project)
-  }
-
+  /** Rejects a project in the `excludedProjects` setting, read afresh so no snapshot is needed first. */
   const refuseExcludedProject = async (project: string): Promise<void> => {
-    if (await isExcludedProject(project)) throw new Error(`Unknown or excluded project: ${project}`)
+    await loadSettings()
+    if (isProjectExcluded(project, settings.excludedProjects)) throw new Error(`Unknown or excluded project: ${project}`)
   }
 
   const knownProject = (snap: SupervisorSnapshot, project: string): boolean =>
@@ -1333,6 +1325,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const ids = parseIds(input?.ids)
     const action = cmd === 'answer' ? normaliseAnswerAction(input?.action) : undefined
     const scope = typeof input?.scope === 'string' ? input.scope : undefined
+    await refuseExcludedProject(project)
     if (action === 'close') await assertCloseWasOffered(project, ids)
     const res = await recordBriefingAction(
       {

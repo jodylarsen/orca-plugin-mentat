@@ -1,3 +1,4 @@
+import { slugProject } from './blocker-document'
 import { computeBlockerState, opScopeMatchesProject } from './blocker-state'
 import { launchArgs, launchNote, readSelection } from './launch'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
@@ -434,6 +435,18 @@ export async function acquireClockLock(paths: SupervisorPaths = defaultPaths()):
 
 export function releaseClockLock(holder: ChildProcess | null): void {
   endLockHolder(holder)
+}
+
+/**
+ * Whether a project slug names a project in the `excludedProjects` setting. An entry matches as
+ * written (lower-cased) or slugified, so a project can be excluded by its slug or its display name.
+ */
+export function isProjectExcluded(project: string, excludedProjectsRaw?: string): boolean {
+  if (!project) return false
+  for (const entry of mergeExcludedProjects(excludedProjectsRaw)) {
+    if (entry === project || slugProject(entry) === project) return true
+  }
+  return false
 }
 
 export function readProjectList(paths: SupervisorPaths, excluded: Set<string>): string[] {
@@ -895,7 +908,7 @@ function recordUnderLedgerLock(params: BriefingActionParams, ids: string[], path
   const { cmd, project } = params
   const detail = params.detail.trim()
   const validProjects = readProjectList(paths, mergeExcludedProjects(params.excludedProjects))
-  if (!validProjects.includes(project)) {
+  if (!validProjects.includes(project) || isProjectExcluded(project, params.excludedProjects)) {
     throw new Error(`Unknown or excluded project: ${project}`)
   }
   const es = readLedger(paths).filter((e) => e.project === project)
