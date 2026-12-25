@@ -9,7 +9,6 @@ import { DEFAULT_SELF_REVIEW_INSTRUCTIONS } from './default-supervisor'
 import { readSelection } from './launch'
 import type { PluginSettings } from './protocol'
 import {
-  createCustomPromptVersion,
   defaultPaths,
   executeSupervisorTick,
   runSupervisorPrecheck,
@@ -19,13 +18,13 @@ import {
   readClockState,
   readLedger,
   readLedgerDetailed,
-  readPromptVersionText,
   recordBriefingAction,
   refreshOpenProjectIndex,
   updateOpenProjectTicketsOnAnswer,
   withFlock,
   type SupervisorPaths
 } from './supervisor-state'
+import { createCustomPromptVersion, readPromptVersionText } from './prompt-versions'
 
 const tempDirs: string[] = []
 

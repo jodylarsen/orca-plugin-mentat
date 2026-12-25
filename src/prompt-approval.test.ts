@@ -22,15 +22,12 @@ import {
 } from './prompt-approval'
 import type { PluginSettings } from './protocol'
 import {
-  approveCurrentPrompt,
-  approvePromptProposal,
-  createCustomPromptVersion,
   defaultPaths,
   executeSupervisorTick,
   readClockState,
-  switchPromptVersion,
   type SupervisorPaths
 } from './supervisor-state'
+import { approveCurrentPrompt, approvePromptProposal, createCustomPromptVersion, switchPromptVersion } from './prompt-versions'
 import activate, { deactivate } from './worker'
 
 const tempDirs: string[] = []

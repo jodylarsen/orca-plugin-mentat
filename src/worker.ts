@@ -47,10 +47,6 @@ import {
   acquireClockLock,
   briefingAskSections,
   defaultCliRunner,
-  approveCurrentPrompt,
-  approvePromptProposal,
-  createCustomPromptVersion,
-  customPromptWarnings,
   defaultPaths,
   errorMessage,
   executeSupervisorTick,
@@ -65,17 +61,16 @@ import {
   readDecisionDrafts,
   readLedger,
   readPausedState,
-  readPromptVersionText,
   recordBriefingAction,
   refreshOpenProjectIndex,
   releaseClockLock,
-  switchPromptVersion,
   togglePausedItem,
   updateOpenProjectTicketsOnAnswer,
   type CliRunner,
   type SupervisorPaths,
   type SupervisorTickResult
 } from './supervisor-state'
+import { approveCurrentPrompt, approvePromptProposal, createCustomPromptVersion, customPromptWarnings, readPromptVersionText, switchPromptVersion } from './prompt-versions'
 
 const DEFAULT_SETTINGS: PluginSettings = {
   supervisorTerminal: '',

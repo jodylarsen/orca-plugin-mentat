@@ -11,7 +11,6 @@ import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './d
 import type { PluginSettings } from './protocol'
 import {
   acquireClockLock,
-  createCustomPromptVersion,
   defaultPaths,
   executeSupervisorTick,
   getBriefingStatuses,
@@ -24,10 +23,10 @@ import {
   refreshOpenProjectIndex,
   releaseClockLock,
   runSupervisorPrecheck,
-  switchPromptVersion,
   updateOpenProjectTicketsOnAnswer,
   type SupervisorPaths
 } from './supervisor-state'
+import { createCustomPromptVersion, switchPromptVersion } from './prompt-versions'
 import activate, { deactivate, offeredActions, withScope } from './worker'
 import { snapshotWorkspaceRoots } from './open-target'
 
