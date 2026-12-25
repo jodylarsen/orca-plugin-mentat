@@ -34,6 +34,13 @@ export function promptHint(text) {
   return missing.length ? `Prompt must contain ${missing.join(' and ')}.` : ''
 }
 
+/** Note for a pasted prompt over the size budget. It can still be applied: the owner is the approver. */
+export function promptSizeNote(text, maxChars) {
+  const length = String(text ?? '').trim().length
+  if (typeof maxChars !== 'number' || !Number.isFinite(maxChars) || length <= maxChars) return ''
+  return `Prompt is ${length} characters; the size budget is ${maxChars}. You can still apply it.`
+}
+
 export function normalizeAnswerAction(action) {
   return ANSWER_ACTIONS.includes(action) ? action : 'custom'
 }

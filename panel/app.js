@@ -2,7 +2,8 @@ import { esc, renderMindMap } from './mindmap.js'
 import { reportError } from './report-error.js'
 import { reloadLaunchCard } from './launch.js'
 import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
-import { buildBriefingRequest, promptHint, promptRestoreState, sanitizeUiState, ZOOM_MAX, ZOOM_MIN } from './logic.js'
+import { buildBriefingRequest, promptHint, promptRestoreState, promptSizeNote, sanitizeUiState, ZOOM_MAX, ZOOM_MIN } from './logic.js'
+import { proposalActionKey } from './prompt-proposals.js'
 import { createDetailController } from './session-detail.js'
 import { renderBriefingsView, renderCoverageView, renderSupervisorView, renderTicketsView } from './views.js'
 
@@ -47,6 +48,10 @@ let shownPromptVersion = ''
 // Editor state of the last selection that finished loading, and whether a load is still running.
 let settledPrompt = { text: '', readOnly: true, version: '' }
 let promptLoadPending = false
+// Prompt proposals on the Supervisor tab: the opened proposal and the action waiting for its second press.
+const promptUi = { view: null, armedKey: '' }
+const proposalGate = createConfirmGate()
+let proposalArmTimer = null
 
 function showToast(msg, isError = false) {
   const el = $('toast')
@@ -229,9 +234,13 @@ function renderAll(force = false) {
     const vp = main.querySelector('.mm-viewport')
     const prevScroll = vp ? { top: vp.scrollTop, left: vp.scrollLeft } : null
     const prevDetail = detail.capture()
+    // Boxes the owner scrolls while reading (a proposal and its diff) keep their place across a refresh.
+    const keptScroll = new Map(
+      Array.from(main.querySelectorAll('[data-keep-scroll]'), (el) => [el.dataset.keepScroll, el.scrollTop])
+    )
 
     if (activeTab === 'mindmap') renderMindMap(main, snapshot, mmState)
-    else if (activeTab === 'supervisor') renderSupervisorView(main, snapshot)
+    else if (activeTab === 'supervisor') renderSupervisorView(main, snapshot, promptUi)
     else if (activeTab === 'tickets') renderTicketsView(main, snapshot)
     else if (activeTab === 'briefings') renderBriefingsView(main, snapshot)
     else if (activeTab === 'coverage') renderCoverageView(main, snapshot)
@@ -250,6 +259,10 @@ function renderAll(force = false) {
       nextVp.scrollLeft = prevScroll.left
     }
     detail.restore(prevDetail)
+    for (const el of main.querySelectorAll('[data-keep-scroll]')) {
+      const top = keptScroll.get(el.dataset.keepScroll)
+      if (top) el.scrollTop = top
+    }
   }
 
   $('footer-status').textContent = snapshot.errors?.length
@@ -303,6 +316,11 @@ document.addEventListener('click', async (ev) => {
       reportError('panel:clock-toggle', err)
       showToast(`Clock toggle failed: ${err?.message || err}`, true)
     }
+    return
+  }
+
+  if (target.dataset.proposalAction) {
+    await handleProposalAction(target.dataset.proposalAction, target.dataset.proposalFile || '')
     return
   }
 
@@ -495,7 +513,10 @@ document.addEventListener('click', async (ev) => {
         version,
         text: editor ? editor.value : ''
       })
-      showToast(`Active prompt set to ${(snapshot?.clock?.activePromptVersion || version.replace(/\.txt$/i, '')).replace(/^supervisor-prompt-/i, '')}`)
+      const warnings = Array.isArray(snapshot?.promptWarnings) ? snapshot.promptWarnings : []
+      if (snapshot) delete snapshot.promptWarnings
+      const applied = (snapshot?.clock?.activePromptVersion || version.replace(/\.txt$/i, '')).replace(/^supervisor-prompt-/i, '')
+      showToast(warnings.length ? `Active prompt set to ${applied}, with a warning: ${warnings.join('; ')}` : `Active prompt set to ${applied}`, warnings.length > 0)
       renderAll(true)
     } catch (err) {
       reportError('panel:prompt-version', err)
@@ -526,7 +547,82 @@ function updatePromptControls() {
   const custom = !editor.readOnly
   const problem = custom ? promptHint(text) : ''
   applyBtn.disabled = !text.trim() || Boolean(problem)
-  if (hint) hint.textContent = problem
+  if (hint) hint.textContent = problem || (custom ? promptSizeNote(text, snapshot?.clock?.promptMaxChars) : '')
+}
+
+function disarmProposal() {
+  proposalGate.reset()
+  promptUi.armedKey = ''
+  if (proposalArmTimer) {
+    clearTimeout(proposalArmTimer)
+    proposalArmTimer = null
+  }
+}
+
+/** Approve, reject and approve-current need a second press; returns true on that press. */
+function confirmProposalAction(key) {
+  const step = confirmStep(proposalGate, key)
+  if (step === 'ignore') return false
+  if (step === 'confirm') {
+    disarmProposal()
+    return true
+  }
+  promptUi.armedKey = key
+  if (proposalArmTimer) clearTimeout(proposalArmTimer)
+  proposalArmTimer = setTimeout(() => {
+    proposalArmTimer = null
+    disarmProposal()
+    renderAll(true)
+  }, CONFIRM_TTL_MS)
+  renderAll(true)
+  return false
+}
+
+const PROPOSAL_REQUESTS = {
+  approve: { request: 'supervisor.approvePromptProposal', done: 'approved', failed: 'Could not approve the proposal' },
+  reject: { request: 'supervisor.rejectPromptProposal', done: 'moved to proposals/rejected', failed: 'Could not reject the proposal' }
+}
+
+async function handleProposalAction(action, fileName) {
+  if (action === 'close') {
+    promptUi.view = null
+    renderAll(true)
+    return
+  }
+  if (action === 'view') {
+    disarmProposal()
+    try {
+      promptUi.view = await api.plugin.request('supervisor.promptProposal', { fileName })
+    } catch (err) {
+      reportError('panel:proposal-view', err)
+      showToast(`Could not load the proposal: ${err?.message || err}`, true)
+    }
+    renderAll(true)
+    return
+  }
+  if (!confirmProposalAction(proposalActionKey(action, fileName))) return
+  if (action === 'approve-current') {
+    try {
+      snapshot = await api.plugin.request('supervisor.approveCurrentPrompt', {})
+      showToast('Approved the prompt current.txt has now')
+    } catch (err) {
+      reportError('panel:approve-current-prompt', err)
+      showToast(`Could not approve the current prompt: ${err?.message || err}`, true)
+    }
+    renderAll(true)
+    return
+  }
+  const spec = PROPOSAL_REQUESTS[action]
+  if (!spec) return
+  try {
+    snapshot = await api.plugin.request(spec.request, { fileName })
+    if (promptUi.view?.fileName === fileName) promptUi.view = null
+    showToast(`Proposal ${fileName.replace(/\.txt$/i, '')} ${spec.done}`)
+  } catch (err) {
+    reportError(`panel:proposal-${action}`, err)
+    showToast(`${spec.failed}: ${err?.message || err}`, true)
+  }
+  renderAll(true)
 }
 
 document.addEventListener('input', (ev) => {

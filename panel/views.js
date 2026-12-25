@@ -1,5 +1,6 @@
 import { launchCard } from './launch.js'
 import { esc } from './mindmap.js'
+import { promptApprovalHtml, proposalViewHtml } from './prompt-proposals.js'
 import { stateLabel } from './state-diagram.js'
 
 function fmtTime(ms) {
@@ -12,7 +13,8 @@ function fmtTime(ms) {
   }
 }
 
-export function renderSupervisorView(container, snap) {
+/** `promptUi`: the opened proposal (`view`) and the armed two-step action (`armedKey`), kept by app.js. */
+export function renderSupervisorView(container, snap, promptUi = {}) {
   const c = snap.clock
   const shortPromptLabel = (s) => String(s || '').replace(/^supervisor-prompt-/i, '')
   const promptVersions = Array.isArray(c.promptVersions) ? c.promptVersions : []
@@ -91,8 +93,11 @@ export function renderSupervisorView(container, snap) {
         </div>
         <textarea id="prompt-editor" class="ins-input" rows="10" readonly aria-describedby="prompt-hint" placeholder="Enter new supervisor prompt (preserve {cycle} and {completed_path})…">${esc(c.activePromptText || '')}</textarea>
         <div id="prompt-hint" class="ins-k c-waiting" role="status" aria-live="polite"></div>
+        ${promptApprovalHtml(c, promptUi)}
       </section>
     </div>
+
+    ${proposalViewHtml(c, promptUi)}
 
     <section class="card">
       <div class="card-title"><span>Latest Mentat Self-Review Log</span></div>
