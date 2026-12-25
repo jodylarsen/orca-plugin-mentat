@@ -19,7 +19,9 @@ import {
   probeClockLock,
   readClockState,
   readCount,
+  isProjectExcluded,
   readLedger,
+  readPausedState,
   recordBriefingAction,
   refreshOpenProjectIndex,
   releaseClockLock,
@@ -1991,3 +1993,120 @@ describe('Collector real CLI & state resilience', () => {
     assert.equal(node.state, 'blocked')
   })
 })
+
+describe('worker: excluded projects', () => {
+  const world: FakeWorld = {
+    projects: [
+      { id: 'p1', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r1'] },
+      { id: 'p2', displayName: 'Beta Site', kind: 'git', sourceRepoIds: ['r2'] }
+    ]
+  }
+
+  // The setting names the project once by slug and once by lower-cased display name.
+  for (const excludedProjects of ['beta-site', 'Beta Site']) {
+    it(`refuses to pause or open a briefing for a project excluded as "${excludedProjects}"`, async () => {
+      const paths = makeTempPaths()
+      const { host, w } = await mountWith(paths, worldCli(world, []), { excludedProjects })
+
+      await assert.rejects(
+        () => w.request('supervisor.togglePause', { kind: 'project', id: 'beta-site' }),
+        /Unknown or excluded project: beta-site/
+      )
+      assert.deepEqual(readPausedState(paths).projects, [])
+
+      await assert.rejects(
+        () => w.request('supervisor.openBlockerEditor', { project: 'beta-site', open: true }),
+        /Unknown or excluded project: beta-site/
+      )
+      assert.deepEqual(host.callsOf('editor.open'), [])
+      await w.deactivate()
+    })
+  }
+
+  it('matches a project slug against each setting entry as written and slugified', () => {
+    assert.equal(isProjectExcluded('beta-site', 'beta-site'), true)
+    assert.equal(isProjectExcluded('beta-site', ' Beta Site , other'), true)
+    assert.equal(isProjectExcluded('beta-site', 'alpha, Beta_Site'), true)
+    assert.equal(isProjectExcluded('beta-site', 'beta'), false)
+    assert.equal(isProjectExcluded('beta', 'beta-site'), false)
+    assert.equal(isProjectExcluded('beta-site', ''), false)
+    assert.equal(isProjectExcluded('beta-site', undefined), false)
+    assert.equal(isProjectExcluded('', ' , '), false)
+  })
+
+  it('refuses a project excluded by display name when no snapshot knows the project', async () => {
+    const paths = makeTempPaths()
+    // Orca lists no projects, so no snapshot can supply the display name.
+    const { host, w } = await mountWith(paths, worldCli({}, []), { excludedProjects: 'Beta Site' })
+
+    await assert.rejects(
+      () => w.request('supervisor.togglePause', { kind: 'project', id: 'beta-site' }),
+      /Unknown or excluded project: beta-site/
+    )
+    await assert.rejects(
+      () => w.request('supervisor.openBlockerEditor', { project: 'beta-site', open: true }),
+      /Unknown or excluded project: beta-site/
+    )
+    assert.deepEqual(readPausedState(paths).projects, [])
+    assert.deepEqual(host.callsOf('editor.open'), [])
+    await w.deactivate()
+  })
+
+  it('refuses a briefing action for a project excluded by display name, recording nothing', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'alpha beta-site\n', 'utf8')
+    const { w } = await mountWith(paths, worldCli(world, []), { excludedProjects: 'Beta Site' })
+    const before = readLedger(paths).length
+
+    for (const cmd of ['block', 'answer', 'sent', 'reported']) {
+      await assert.rejects(
+        () => w.request('supervisor.briefingAction', { cmd, project: 'beta-site', ids: 'B-1', detail: 'waiting on access' }),
+        /Unknown or excluded project: beta-site/,
+        cmd
+      )
+    }
+    assert.equal(readLedger(paths).length, before)
+    await w.deactivate()
+
+    // The ledger layer refuses on its own too, whoever calls it.
+    await assert.rejects(
+      () =>
+        recordBriefingAction(
+          { cmd: 'block', project: 'beta-site', ids: ['B-1'], detail: 'waiting on access', excludedProjects: 'Beta Site' },
+          paths
+        ),
+      /Unknown or excluded project: beta-site/
+    )
+    await recordBriefingAction({ cmd: 'block', project: 'beta-site', ids: ['B-1'], detail: 'waiting on access', excludedProjects: 'other' }, paths)
+    assert.equal(readLedger(paths).length, before + 1)
+  })
+
+  it('still pauses a project that is not excluded, and an agent whatever its id', async () => {
+    const paths = makeTempPaths()
+    const { w } = await mountWith(paths, worldCli(world, []), { excludedProjects: 'beta-site' })
+
+    const proj: any = await w.request('supervisor.togglePause', { kind: 'project', id: 'alpha' })
+    assert.equal(proj.paused, true)
+    const agent: any = await w.request('supervisor.togglePause', { kind: 'agent', id: 'beta-site' })
+    assert.equal(agent.paused, true)
+    assert.deepEqual(readPausedState(paths), { projects: ['alpha'], agents: ['beta-site'] })
+    await w.deactivate()
+  })
+
+  it('never marks an excluded project paused, and leaves the paused list alone', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.pausedPath, JSON.stringify({ projects: ['alpha', 'beta-site'], agents: [] }), 'utf8')
+    const { w } = await mountWith(paths, worldCli(world, []), { excludedProjects: 'beta-site' })
+
+    // Pausing an agent returns a fresh snapshot without touching the project list.
+    const res: any = await w.request('supervisor.togglePause', { kind: 'agent', id: 'term_x' })
+    const beta = Object.values(res.snapshot.nodes as Record<string, any>).find((n) => n.label === 'Beta Site')
+    assert.ok(beta)
+    assert.equal(beta.excluded, true)
+    assert.ok(!beta.paused)
+    assert.notEqual(beta.badge, 'paused')
+    assert.deepEqual(readPausedState(paths).projects, ['alpha', 'beta-site'])
+    await w.deactivate()
+  })
+})
+

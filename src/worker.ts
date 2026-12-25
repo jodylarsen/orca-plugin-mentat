@@ -58,6 +58,7 @@ import {
   refreshOpenProjectIndex,
   releaseClockLock,
   switchPromptVersion,
+  isProjectExcluded,
   togglePausedItem,
   updateOpenProjectTicketsOnAnswer,
   type CliRunner,
@@ -617,7 +618,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     for (const node of Object.values(collected.nodes)) {
       if (node.kind === 'project') {
-        if (pausedProjectSet.has(slugProject(node.label))) {
+        // An excluded project is not supervised, so it is never shown as paused.
+        if (!node.excluded && pausedProjectSet.has(slugProject(node.label))) {
           markDescendantsPaused(node.id)
         }
       } else if (node.kind === 'agent') {
@@ -1113,6 +1115,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return run
   }
 
+  /** Rejects a project in the `excludedProjects` setting, read afresh so no snapshot is needed first. */
+  const refuseExcludedProject = async (project: string): Promise<void> => {
+    await loadSettings()
+    if (isProjectExcluded(project, settings.excludedProjects)) throw new Error(`Unknown or excluded project: ${project}`)
+  }
+
   const knownProject = (snap: SupervisorSnapshot, project: string): boolean =>
     snap.briefings.some((b) => b.project === project) || snap.coverage.some((c) => slugProject(c.project) === project)
 
@@ -1263,6 +1271,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const kind = input?.kind === 'project' ? 'project' : input?.kind === 'agent' ? 'agent' : null
     const id = String(input?.id || '').trim()
     if (!kind || !id) throw new Error('Valid kind (project|agent) and id are required')
+    if (kind === 'project') await refuseExcludedProject(slugProject(id))
     const res = togglePausedItem(kind, id, paths)
     const snap = await buildSnapshot(true)
     return { ...res, snapshot: snap } as any
@@ -1316,6 +1325,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const ids = parseIds(input?.ids)
     const action = cmd === 'answer' ? normaliseAnswerAction(input?.action) : undefined
     const scope = typeof input?.scope === 'string' ? input.scope : undefined
+    await refuseExcludedProject(project)
     if (action === 'close') await assertCloseWasOffered(project, ids)
     const res = await recordBriefingAction(
       {
@@ -1726,6 +1736,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     lastPanelPing = Date.now()
     const project = slugProject(input?.project)
     if (!project) throw new Error('Project name is required')
+    await refuseExcludedProject(project)
     // One generation per project at a time, so the stored record and the file come from one document.
     const { filePath, json, location } = await inGenerationChain(project, () => generateDocument(project))
     // Open in Orca's editor pane if requested (path must be relative to the target workspace)

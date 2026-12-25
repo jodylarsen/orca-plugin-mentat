@@ -46,6 +46,8 @@ export function buildVisibleTree(snapshot, state) {
   const isActiveNode = (n) => {
     if (n.kind === 'root' || n.kind === 'supervisor') return true
     if (n.kind === 'project') {
+      // An excluded project has no activity to report, and must stay visible all the same.
+      if (n.excluded) return true
       const m = n.metrics || {}
       return (m.workingChildren || 0) > 0 || (m.waitingChildren || 0) > 0 || (m.openDrafts || 0) > 0 || (m.blockers || 0) > 0
     }
@@ -277,7 +279,16 @@ function isInheritedPause(n, snapshot) {
   return ''
 }
 
+// Text marking for a project in the excludedProjects setting, so the state is not shown by styling alone.
+function excludedBadgeHtml(n) {
+  return n.excluded
+    ? '<span class="mm-badge mm-excluded-badge" title="Excluded from supervision (excludedProjects setting)">excluded</span>'
+    : ''
+}
+
 function pauseButtonHtml(n, snapshot) {
+  // An excluded project is not supervised, so there is nothing to pause or resume.
+  if (n.excluded) return ''
   if (n.kind === 'supervisor') {
     const running = Boolean(snapshot?.clock?.builtInClockRunning)
     const iconSvg = !running
@@ -375,12 +386,13 @@ export function renderMindMap(container, snapshot, state) {
       const pulse = !n.paused && (n.state === 'working' || n.state === 'waiting' || n.state === 'blocked') ? 'pulse' : ''
       const toggleLabel = expanded ? '−' : `+ ${n.childrenIds.length}`
       return `
-        <div class="mm-node c-${esc(n.state)} kind-${esc(n.kind)} ${selected ? 'selected' : ''} ${n.paused ? 'paused' : ''}" data-node-id="${esc(id)}" tabindex="0" aria-controls="${DETAIL_PANEL_ID}">
+        <div class="mm-node c-${esc(n.state)} kind-${esc(n.kind)} ${selected ? 'selected' : ''} ${n.excluded ? 'excluded' : n.paused ? 'paused' : ''}" data-node-id="${esc(id)}" tabindex="0" aria-controls="${DETAIL_PANEL_ID}">
           <div class="mm-node-head">
             <span class="mm-dot ${pulse}"></span>
             <span class="mm-title" title="${esc(n.label)}">${esc(n.label)}</span>
             ${remoteHostPills(n)}
-            ${n.badge ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
+            ${excludedBadgeHtml(n)}
+            ${n.badge && !n.excluded ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
             ${pauseButtonHtml(n, snapshot)}
           </div>
           <div class="mm-sub" title="${esc(n.subtitle)}">${esc(n.subtitle)}</div>
@@ -453,7 +465,7 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
 
     return `
       <div class="ol-item" role="treeitem" aria-selected="${selected}" aria-expanded="${hasChildren ? expanded : 'false'}">
-        <div class="ol-row c-${esc(n.state)} ${selected ? 'selected' : ''} ${n.paused ? 'paused' : ''}" data-node-id="${esc(id)}" tabindex="0" aria-controls="${DETAIL_PANEL_ID}">
+        <div class="ol-row c-${esc(n.state)} ${selected ? 'selected' : ''} ${n.excluded ? 'excluded' : n.paused ? 'paused' : ''}" data-node-id="${esc(id)}" tabindex="0" aria-controls="${DETAIL_PANEL_ID}">
           ${
             hasChildren
               ? `<button type="button" class="ol-toggle" data-toggle-id="${esc(id)}">${expanded ? '▾' : '▸'}</button>`
@@ -462,7 +474,8 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
           <span class="mm-dot ${!n.paused && (n.state === 'working' || n.state === 'waiting') ? 'pulse' : ''}"></span>
           <span class="mm-title">${esc(n.label)}</span>
           ${remoteHostPills(n)}
-          ${n.badge ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
+          ${excludedBadgeHtml(n)}
+          ${n.badge && !n.excluded ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
           <span class="mm-state-pill">${esc(stateLabel(snapshot.sessionStateMachine, n.state))}</span>
           ${pauseButtonHtml(n, snapshot)}
           ${relPills}
@@ -481,11 +494,14 @@ function renderInspector(node, snapshot, state) {
     .filter((m) => m.from === node.terminalHandle || m.to === node.terminalHandle)
     .slice(0, 6)
 
-  const canOpen = Boolean(node.terminalHandle || node.workspaceId)
-  const canMail = Boolean(node.terminalHandle)
+  const canOpen = !node.excluded && Boolean(node.terminalHandle || node.workspaceId)
+  const canMail = !node.excluded && Boolean(node.terminalHandle)
 
   let projectSection = ''
-  if (node.kind === 'project') {
+  if (node.excluded) {
+    projectSection =
+      '<div class="ins-k">Excluded from supervision. This project is listed in the excludedProjects setting: Mentat does not supervise it, and its agents are not shown.</div>'
+  } else if (node.kind === 'project') {
     const projSlug = (node.label || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-')
     const brief = (snapshot.briefings || []).find(
       (b) => b.project === projSlug || b.project === (node.label || '').toLowerCase()
@@ -568,7 +584,7 @@ function renderInspector(node, snapshot, state) {
     <aside class="mm-inspector c-${esc(node.state)}" id="${DETAIL_PANEL_ID}" tabindex="-1" role="region" aria-label="Details for ${esc(node.label)}" data-detail-for="${esc(node.id)}">
       <div class="ins-head">
         <span class="ins-title" title="${esc(node.label)}">${esc(node.label)}</span>
-        <span class="mm-badge">${esc(node.state)}</span>
+        <span class="mm-badge">${esc(node.excluded ? 'excluded' : node.state)}</span>
         <button type="button" class="mm-btn ins-close" data-action="close-inspector" data-focus-key="close" aria-label="Close details" title="Close (Esc)">×</button>
       </div>
       <div class="ins-kv">
