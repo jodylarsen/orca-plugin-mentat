@@ -759,6 +759,83 @@ describe('pr-review verdict.json', () => {
     assert.match(s.printed.at(-1)!, /^\nVERDICT CLEAN o\/r#7/)
   })
 
+  it('removes the previous verdict.json when a run starts, so an early failure cannot leave the old one standing', async () => {
+    const failures: [string, (s: ReturnType<typeof setup>, outDir: string) => Promise<void> | void, string?][] = [
+      ['CI stops the rerun', async () => {}, 'failure'],
+      ['a forge call fails after the head is known', (s) => {
+        const real = s.deps.fetch
+        s.deps.fetch = async (url, init) => {
+          if (new URL(url).pathname.endsWith('/status')) throw new TypeError('fetch failed')
+          return real(url, init)
+        }
+      }],
+      ['writing the new verdict fails', (s, outDir) => {
+        const real = s.deps.runReviewer!
+        s.deps.runReviewer = async (inv, cwd, ms) => {
+          // The old file is gone by now; a directory in its place makes the new write fail.
+          fs.mkdirSync(path.join(outDir, 'verdict.json'), { recursive: true })
+          return real(inv, cwd, ms)
+        }
+      }]
+    ]
+    for (const [label, breakRun, ci] of failures) {
+      const s = setup(allClean)
+      const first = await runPrReview(args, s.deps)
+      assert.equal(first.exitCode, EXIT.clean, label)
+      const file = path.join(first.outDir!, 'verdict.json')
+      assert.equal(prReview.readVerdictFile(file).ok, true, label)
+      await breakRun(s, first.outDir!)
+      if (ci) {
+        const real = s.deps.fetch
+        s.deps.fetch = async (url, init) => {
+          const res = await real(url, init)
+          if (!new URL(url).pathname.endsWith('/status')) return res
+          const body = { state: ci, statuses: [{ context: 'ci/test', status: ci }] }
+          return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) }
+        }
+      }
+      await runPrReview(args, s.deps)
+      const read = prReview.readVerdictFile(file)
+      assert.equal(read.ok && read.verdict.verdict === 'clean', false, `${label}: the first run's clean verdict must not survive`)
+    }
+  })
+
+  it('removes the previous verdict.json of an explicit --out folder before the first forge call', async () => {
+    const s = setup(allClean)
+    const out = path.join(s.stateDir, 'custom-out')
+    assert.equal((await runPrReview({ ...args, outDir: out }, s.deps)).exitCode, EXIT.clean)
+    const file = path.join(out, 'verdict.json')
+    assert.equal(prReview.readVerdictFile(file).ok, true)
+    s.deps.fetch = async () => { throw new TypeError('fetch failed') }
+    assert.equal((await runPrReview({ ...args, outDir: out }, s.deps)).exitCode, EXIT.cannotRun)
+    assert.equal(fs.existsSync(file), false)
+  })
+
+  it('redacts the token before cutting a provider detail, so no prefix of it survives the cut', () => {
+    const detail = 'x'.repeat(480) + TOKEN + ' trailing text'
+    const [p] = prReview.providerVerdicts([{ name: 'claude', verdict: 'error', text: '', detail, errorKind: 'reviewer-error' }], [TOKEN])
+    assert.ok(p.detail!.length <= 500)
+    assert.ok(!p.detail!.includes('forge'))
+    assert.ok(p.detail!.includes('[redacted]'))
+  })
+
+  describe('quota detection', () => {
+    const fail = (stdout: string, stderr = '') => ({ code: 1, stdout, stderr, timedOut: false })
+
+    it('does not read quota from stdout prose on a failed exit', () => {
+      assert.equal(prReview.parseReviewerOutput('claude', fail('The code has a rate limit bug: it returns 429 too early.')).errorKind, 'reviewer-error')
+      assert.equal(prReview.parseReviewerOutput('google', fail(JSON.stringify({ response: 'Findings: the client ignores a rate limit (429).' }))).errorKind, 'reviewer-error')
+    })
+
+    it('reads quota from stderr and from the error a provider reports on stdout', () => {
+      assert.equal(prReview.parseReviewerOutput('google', fail('', 'Error 429: RESOURCE_EXHAUSTED')).errorKind, 'quota')
+      assert.equal(prReview.parseReviewerOutput('google', fail(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }))).errorKind, 'quota')
+      assert.equal(prReview.parseReviewerOutput('google', ok(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }))).errorKind, 'quota')
+      assert.equal(prReview.parseReviewerOutput('codex', ok(JSON.stringify({ type: 'error', message: '429 Too Many Requests' }))).errorKind, 'quota')
+      assert.equal(prReview.parseReviewerOutput('claude', fail(JSON.stringify({ type: 'result', is_error: true, result: 'API Error: 429 rate limit' }))).errorKind, 'quota')
+    })
+  })
+
   describe('reader and validator', () => {
     const valid = () => ({
       schema: 1, kind: 'whole', repo: 'o/r', number: 7, head: HEAD, base: BASE, diffHash: sha(DIFF), round: 2, ci: 'success',
