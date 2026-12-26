@@ -37,8 +37,8 @@ import {
   approvePromptProposal,
   restoreCurrentPrompt,
   viewCurrentPrompt,
-  createCustomPromptVersion,
   readPromptVersion,
+  reviewPromptVersion,
   switchPromptVersion
 } from './prompt-versions'
 import activate, { deactivate } from './worker'
@@ -365,7 +365,7 @@ describe('approved prompt record', () => {
     assert.match(String(active.warning?.message), /prompt-approved\.json/)
   })
 
-  it('records a switch, a pasted prompt and the built-in default as approved', () => {
+  it('records a switch and the built-in default as approved', () => {
     const paths = approvedV1()
     writeVersion(paths, 'supervisor-prompt-v2.txt', V2)
 
@@ -374,12 +374,6 @@ describe('approved prompt record', () => {
     assert.equal(readApprovedRecord(paths).record?.source, 'switch')
     assert.equal(resolveActivePrompt(paths).warning, undefined)
     assert.equal(resolveActivePrompt(paths).text, V2)
-
-    createCustomPromptVersion('Pasted {cycle} {completed_path}', paths)
-    const pasted = readApprovedRecord(paths).record
-    assert.equal(pasted?.fileName, 'supervisor-prompt-v3.txt')
-    assert.equal(pasted?.source, 'custom')
-    assert.equal(resolveActivePrompt(paths).text, 'Pasted {cycle} {completed_path}')
 
     switchPromptVersion(BUILTIN_PROMPT_NAME, '', paths)
     assert.equal(readApprovedRecord(paths).record?.fileName, BUILTIN_PROMPT_NAME)
@@ -392,7 +386,14 @@ describe('approved prompt record', () => {
     const view = readPromptVersion('supervisor-prompt-v2', paths)
     assert.equal(view.text, V2)
     assert.equal(view.sha256, sha(`${V2}\n`))
-    assert.equal(view.approvedDiff, undefined)
+    const review = reviewPromptVersion('supervisor-prompt-v2', paths)
+    assert.equal(review.sha256, view.sha256)
+    assert.equal(review.chars, V2.length)
+    assert.equal(review.activeVersion, 'supervisor-prompt-v1')
+    assert.deepEqual(review.diff, [
+      { op: '-', text: V1 },
+      { op: '+', text: V2 }
+    ])
   })
 
   it('refuses to switch without the hash of the text the owner viewed', () => {
@@ -425,9 +426,9 @@ describe('approved prompt record', () => {
     assert.throws(() => switchPromptVersion('supervisor-prompt-v1', sha(V1), paths), /changed since you viewed it/)
     assert.equal(resolveActivePrompt(paths).text, V1)
 
-    const view = readPromptVersion('supervisor-prompt-v1', paths)
-    assert.equal(view.text, edited)
-    assert.deepEqual(view.approvedDiff, [
+    const view = reviewPromptVersion('supervisor-prompt-v1', paths)
+    assert.equal(view.chars, edited.length)
+    assert.deepEqual(view.diff, [
       { op: ' ', text: V1 },
       { op: '+', text: 'Appended by someone else.' }
     ])
@@ -1055,28 +1056,30 @@ describe('worker prompt proposal actions', () => {
     await w.deactivate()
   })
 
-  it('applies an owner-pasted prompt over the budget and returns the size as a warning', async () => {
+  it('notes an owner-written version over the budget before Apply, and still applies it', async () => {
     const paths = approvedV1()
     const w = await mount(paths, { promptMaxChars: 1000 })
-    const pasted = `Mine {cycle} {completed_path} ${'x'.repeat(1500)}`
+    writeVersion(paths, 'supervisor-prompt-v2.txt', `Mine {cycle} {completed_path} ${'x'.repeat(1500)}`)
 
-    const snap: any = await w.request('supervisor.setPromptVersion', { version: '__custom__', text: pasted })
+    const review: any = await w.request('supervisor.reviewPromptVersion', { version: 'supervisor-prompt-v2.txt' })
+    assert.deepEqual(review.problems, [])
+    assert.equal(review.notes.length, 1)
+    assert.match(review.notes[0], /budget is 1000.*You can still apply it/)
+    const snap: any = await w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v2.txt', sha256: review.sha256 })
 
     assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v2')
-    assert.equal(snap.promptWarnings.length, 1)
-    assert.match(snap.promptWarnings[0], /budget/)
     assert.equal(snap.clock.unapprovedPrompt, undefined)
     await w.deactivate()
   })
 
-  it('sends a CRLF version with its carriage returns and the hash of the raw bytes, and applies it by that hash', async () => {
+  it('reviews a CRLF version by the hash of its raw bytes, and applies it by that hash', async () => {
     const paths = approvedV1()
     const crlf = 'Line one {cycle}\r\nLine two {completed_path}\r\nLine three'
     writeVersion(paths, 'supervisor-prompt-v2.txt', `${crlf}\r\n`)
     const w = await mount(paths)
 
-    const shown: any = await w.request('supervisor.promptText', { version: 'supervisor-prompt-v2.txt' })
-    assert.equal(shown.text, crlf)
+    const shown: any = await w.request('supervisor.reviewPromptVersion', { version: 'supervisor-prompt-v2.txt' })
+    assert.equal(shown.chars, crlf.length)
     assert.equal(shown.sha256, sha(`${crlf}\r\n`))
 
     const snap: any = await w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v2.txt', sha256: shown.sha256 })
