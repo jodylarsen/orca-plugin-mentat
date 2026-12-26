@@ -1,6 +1,7 @@
 // Prompt approval on the Supervisor tab: the warning when current.txt is not the approved prompt,
 // the proposals from the supervisor's self-review, one opened proposal with its line diff, and
-// the review of what current.txt has now. Pure: returns HTML strings, every dynamic string escaped.
+// the review of what current.txt has now, and the Active Prompt card with the confirmation of
+// Apply. Pure: returns HTML strings, every dynamic string escaped.
 //
 // Nothing here approves text that was not shown: Approve is enabled only for the proposal (or
 // current.txt) that is open, and the worker gets back the sha256 of exactly what it sent.
@@ -93,14 +94,6 @@ function warningHtml(warning, ui) {
     </div>`
 }
 
-/**
- * Body of the prompt editor's <textarea>. The HTML parser drops one newline directly after the
- * opening tag, so one is emitted first: a text that itself starts with a newline keeps it.
- */
-export function promptEditorBodyHtml(text) {
-  return `\n${esc(text)}`
-}
-
 /** Warning and list of pending proposals, shown under the prompt version picker. Empty when there is nothing to show. */
 export function promptApprovalHtml(clock, ui = {}) {
   const proposals = Array.isArray(clock?.promptProposals) ? clock.promptProposals : []
@@ -122,7 +115,7 @@ function diffHtml(diff) {
 
 /**
  * Counts, optional "cut" note and the diff box for a view. `cutNote` says what a cut list means
- * for approving: it differs for a stored version, whose full text is in the editor.
+ * for approving: it differs for a stored version, whose full text is open in the Orca editor.
  */
 function changesHtml(view, against, scrollKey, cutNote = 'so this change cannot be approved here. The full text is below.') {
   const diff = Array.isArray(view.diff) ? view.diff : []
@@ -186,15 +179,58 @@ export function currentViewHtml(clock, ui = {}) {
 }
 
 /**
- * Full-width card under the editor when the version shown there is the approved file, changed
- * since it was approved. `view` is the editor model's `versionDiff` (null: nothing to show).
+ * The Active Prompt card: the version picker and its buttons, then the warning and proposals.
+ * `model` is `promptPickerModel(clock, ui)`. No prompt text is rendered: View opens the selected
+ * version in an Orca editor tab.
  */
-export function versionDiffHtml(view) {
-  if (!view) return ''
+export function activePromptCardHtml(clock, model, ui = {}) {
+  const versions = Array.isArray(clock?.promptVersions) ? clock.promptVersions : []
+  const options = versions.length
+    ? versions
+        .map((v) => `<option value="${esc(v.name)}" ${v.name === model.selected ? 'selected' : ''}>${esc(shortName(v.label))}</option>`)
+        .join('')
+    : `<option value="">${esc(shortName(clock?.activePromptVersion) || 'none')}</option>`
   return `
-    <section class="card">
-      <div class="card-title"><span>${esc(shortName(view.version))} was changed after it was approved</span></div>
-      <div class="ins-k">The editor above shows what the file has now, not the approved text. Apply approves the file as shown.</div>
-      ${changesHtml(view, '', 'version', 'but the full text is in the editor above, so Apply still approves exactly what is shown there.')}
+      <section class="card">
+        <div class="card-title">
+          <span>Active Prompt (${esc(shortName(clock?.activePromptVersion))})</span>
+          <div class="ins-actions">
+            <select id="prompt-version-select" class="theme-select" aria-describedby="prompt-hint">
+              ${options}
+            </select>
+            <button type="button" id="btn-view-prompt" class="mm-btn" data-action="view-prompt-version" title="Open the selected version in an Orca editor tab" ${model.canView ? '' : 'disabled'}>View</button>
+            <button type="button" id="btn-new-prompt" class="mm-btn" data-action="new-prompt-version" title="Store a copy of the active prompt as the next version and open it in the editor. It is not used until you apply it.">New version</button>
+            <button type="button" id="btn-apply-prompt" class="mm-btn" data-action="apply-prompt-version" title="${model.canApply ? 'Read the selected version as saved on disk now and ask you to confirm it' : 'Press View to open the selected version first'}" ${model.canApply ? '' : 'disabled'}>Apply</button>
+          </div>
+        </div>
+        <div id="prompt-hint" class="ins-k c-waiting" role="status" aria-live="polite">${esc(model.hint)}</div>
+        ${promptApprovalHtml(clock, ui)}
+      </section>`
+}
+
+/**
+ * Full-width card after the first press of Apply: which version, how many characters the file
+ * has on disk now, and its changes against the approved prompt. `model.review` is what the worker
+ * read (null: nothing to show). Confirm sends that read's hash back.
+ */
+export function applyReviewHtml(model) {
+  const review = model?.review
+  if (!review) return ''
+  const problems = Array.isArray(review.problems) ? review.problems : []
+  const notes = Array.isArray(review.notes) ? review.notes : []
+  const blocker = problems.length > 0 ? 'Cannot be applied until its problems are fixed' : review.sha256 ? '' : 'The file could not be read'
+  return `
+    <section class="card" id="prompt-apply-review">
+      <div class="card-title">
+        <span>Apply ${esc(shortName(model.label || review.version))}: ${Number(review.chars) || 0} characters</span>
+        <span class="ins-actions">
+          <button type="button" id="btn-confirm-apply-prompt" class="mm-btn is-armed" data-action="confirm-apply-prompt"${blocker ? ` title="${esc(blocker)}" disabled` : ''}>Confirm apply</button>
+          <button type="button" class="mm-btn" data-action="cancel-apply-prompt">Cancel</button>
+        </span>
+      </div>
+      <div class="ins-k" role="status" aria-live="polite">This is the file as saved on disk now; edits not yet saved in the editor are not part of it. Confirm makes it the prompt the supervisor is given.</div>
+      ${problems.map((m) => `<div class="ins-k c-error">${esc(m)}</div>`).join('')}
+      ${notes.map((m) => `<div class="ins-k c-waiting">${esc(m)}</div>`).join('')}
+      ${changesHtml(review, review.activeVersion, 'apply', 'but the whole file is in the editor tab that View opened.')}
     </section>`
 }
