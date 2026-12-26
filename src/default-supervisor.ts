@@ -52,7 +52,7 @@ Tools before prose. Where the owner has given you a script or command for a step
 
 export const DEFAULT_SELF_REVIEW_INSTRUCTIONS = `Scheduled supervisor self-review after completed check #{completed}.
 
-Review the recent supervisor cycles, live agent states, terminal outcomes, and orchestration history. Identify:
+Review {checks}, everything since the last self-review: the ledger, live agent states, terminal outcomes, and orchestration history. Identify:
 (1) improper handling or missed parallel work (idle agents when independent unblocked tasks existed, duplicate dispatches, or skipped verification),
 (2) avoidable delays due to blockers or waiting states, and
 (3) LLM/token efficiency improvements (redundant tool calls, context bloat, or model-tiering opportunities), and

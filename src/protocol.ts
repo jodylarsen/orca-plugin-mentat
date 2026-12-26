@@ -197,8 +197,16 @@ export interface PromptDiffLine {
 export interface ClockStatus {
   completed: number
   requested: number
-  reviewed: number
-  compacted: number
+  /** Wakes counted so far. */
+  wakes: number
+  /** The self-review interval in wakes, as the next wake will use it. */
+  selfReviewEveryWakes: number
+  /** Wakes left until the next self-review is due (0: due at the next idle wake). */
+  wakesUntilSelfReview: number
+  /** True from a self-review until the /compact that follows it. */
+  compactPending: boolean
+  /** True when no check has completed since the last self-review, so the next one waits for one. */
+  selfReviewWaitsForCheck: boolean
   intervalSeconds: number
   builtInClockRunning: boolean
   externalLockActive: boolean
@@ -219,13 +227,13 @@ export interface ClockStatus {
   promptProposals?: PromptProposalSummary[]
   supervisorProject?: string
   promptVersions: Array<{ name: string; label: string; text: string }>
-  lastTickAt: number | null
-  lastTickMessage: string
+  lastWakeAt: number | null
+  lastWakeMessage: string
   automationEnabled: boolean
   automationLastRunAt: number | null
   /** Set when a counter or other clock state file is unreadable or corrupt. */
   stateError?: string
-  cycleRunning?: boolean
+  checkRunning?: boolean
 }
 
 export interface OrchestrationMessageSummary {
@@ -313,6 +321,8 @@ export interface PluginSettings {
   automationId: string
   clockEnabled: boolean
   intervalSeconds: number
+  /** Wakes between supervisor self-reviews (1-10000, default 50). */
+  selfReviewEveryWakes?: number
   includePairedHosts: boolean
   refreshSeconds: number
   excludedProjects: string

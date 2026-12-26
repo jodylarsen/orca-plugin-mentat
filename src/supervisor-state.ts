@@ -32,6 +32,21 @@ import {
 } from './blocker-brief'
 import { isExplicitAgentBlocker, normalizeAgentState } from './orca-collector'
 import {
+  WAKE_STATE_FILE,
+  afterWake,
+  countWake,
+  decideWake,
+  readWakeState,
+  selfReviewInterval,
+  wakesUntilSelfReview,
+  selfReviewWaitsForCheck,
+  writeWakeState,
+  type SupervisorPresence,
+  type WakeDecision,
+  type WakeMode,
+  type WakeState
+} from './wake'
+import {
   BUILTIN_PROMPT_LABEL,
   BUILTIN_PROMPT_NAME,
   listPromptProposals,
@@ -51,7 +66,6 @@ import type {
 const execFileAsync = promisify(execFile)
 
 export const DEFAULT_EXCLUDED = new Set<string>([])
-export const REVIEW_GRACE_SECONDS = 30
 
 let tmpCounter = 0
 
@@ -70,8 +84,10 @@ export interface SupervisorPaths {
   openprojectIndexPath: string
   completedPath: string
   requestedPath: string
+  /** Old self-review counter, read once to seed the wake state. */
   reviewedPath: string
   compactedPath: string
+  wakeStatePath: string
   pausedPath: string
   plansDir: string
   promptDir: string
@@ -100,6 +116,7 @@ export function defaultPaths(homeDir = os.homedir()): SupervisorPaths {
     requestedPath: path.join(stateDir, 'requested'),
     reviewedPath: path.join(stateDir, 'self-review-requested'),
     compactedPath: path.join(stateDir, 'compaction-requested'),
+    wakeStatePath: path.join(stateDir, WAKE_STATE_FILE),
     pausedPath: path.join(stateDir, 'paused.json'),
     plansDir: path.join(homeDir, 'reports/orca-plans'),
     promptDir,
@@ -1327,8 +1344,8 @@ export function readClockState(
     terminalConnected: boolean
     terminalWritable: boolean
     supervisorAgentState: string
-    lastTickAt: number | null
-    lastTickMessage: string
+    lastWakeAt: number | null
+    lastWakeMessage: string
     automationEnabled: boolean
     automationLastRunAt: number | null
   },
@@ -1358,8 +1375,9 @@ export function readClockState(
   }
   const completed = countOrReport(paths.completedPath)
   const requested = countOrReport(paths.requestedPath)
-  const reviewed = countOrReport(paths.reviewedPath)
-  const compacted = countOrReport(paths.compactedPath)
+  const wakeRead = readWakeState(paths.wakeStatePath, safeCount(paths.reviewedPath))
+  if (wakeRead.error) stateErrors.push(wakeRead.error)
+  const selfReviewEvery = selfReviewInterval(settings.selfReviewEveryWakes ?? Number.NaN)
   const paused = readPausedState(paths)
   if (paused.error) stateErrors.push(paused.error)
   try {
@@ -1396,21 +1414,21 @@ export function readClockState(
     // ignore
   }
   promptVersions.push(builtinVersion)
-  let effectiveLastTickAt = runtime.lastTickAt
-  let effectiveLastTickMsg = runtime.lastTickMessage
-  if (effectiveLastTickAt === null) {
+  let effectiveLastWakeAt = runtime.lastWakeAt
+  let effectiveLastWakeMsg = runtime.lastWakeMessage
+  if (effectiveLastWakeAt === null) {
     try {
       const compMtime = fs.existsSync(paths.completedPath) ? fs.statSync(paths.completedPath).mtimeMs : 0
       const reqMtime = fs.existsSync(paths.requestedPath) ? fs.statSync(paths.requestedPath).mtimeMs : 0
       const best = Math.max(compMtime, reqMtime)
       if (best > 0) {
-        effectiveLastTickAt = Math.round(best)
-        if (effectiveLastTickMsg === 'Ready') {
-          effectiveLastTickMsg =
+        effectiveLastWakeAt = Math.round(best)
+        if (effectiveLastWakeMsg === 'Ready') {
+          effectiveLastWakeMsg =
             completed >= requested && completed > 0
-              ? `Cycle ${completed} completed`
+              ? `Check ${completed} completed`
               : requested > 0
-                ? `Cycle ${requested} requested`
+                ? `Check ${requested} requested`
                 : 'Ready'
         }
       }
@@ -1422,8 +1440,11 @@ export function readClockState(
   return {
     completed,
     requested,
-    reviewed,
-    compacted,
+    wakes: wakeRead.state.wakes,
+    selfReviewEveryWakes: selfReviewEvery,
+    wakesUntilSelfReview: wakesUntilSelfReview(wakeRead.state, selfReviewEvery),
+    compactPending: wakeRead.state.compactPending,
+    selfReviewWaitsForCheck: selfReviewWaitsForCheck(wakeRead.state, completed),
     intervalSeconds: settings.intervalSeconds,
     builtInClockRunning: runtime.builtInClockRunning,
     externalLockActive: runtime.externalLockActive,
@@ -1439,8 +1460,8 @@ export function readClockState(
     ...(activePrompt.warning ? { unapprovedPrompt: activePrompt.warning } : {}),
     promptProposals,
     promptVersions,
-    lastTickAt: effectiveLastTickAt,
-    lastTickMessage: effectiveLastTickMsg,
+    lastWakeAt: effectiveLastWakeAt,
+    lastWakeMessage: effectiveLastWakeMsg,
     automationEnabled: runtime.automationEnabled,
     automationLastRunAt: runtime.automationLastRunAt,
     ...(stateErrors.length > 0 ? { stateError: stateErrors.join('; ') } : {})
@@ -1452,33 +1473,12 @@ function promptPreview(text: string): string {
   return text.length <= PROMPT_PREVIEW_CHARS ? text : `${text.slice(0, PROMPT_PREVIEW_CHARS - 1)}…`
 }
 
-/** Polled from a timer: never throws; unreadable counters mean "not due". */
-export function isSelfReviewDue(paths: SupervisorPaths = defaultPaths()): boolean {
+/** A counter's value, or 0 when it is missing or unreadable. */
+function safeCount(filePath: string): number {
   try {
-    const completed = readCount(paths.completedPath)
-    return completed > 0 && completed % 6 === 0 && readCount(paths.reviewedPath) < completed
+    return readCount(filePath)
   } catch {
-    return false
-  }
-}
-
-/** Polled from a timer: never throws; unreadable counters mean "not due". */
-export function isCompactionDue(
-  paths: SupervisorPaths = defaultPaths(),
-  lastReviewSentAtMs = 0,
-  nowMs = Date.now()
-): boolean {
-  try {
-    const completed = readCount(paths.completedPath)
-    return (
-      completed > 0 &&
-      completed % 6 === 0 &&
-      readCount(paths.reviewedPath) >= completed &&
-      readCount(paths.compactedPath) < completed &&
-      nowMs - lastReviewSentAtMs >= REVIEW_GRACE_SECONDS * 1000
-    )
-  } catch {
-    return false
+    return 0
   }
 }
 
@@ -1574,14 +1574,16 @@ export function formatPromptTemplate(
     .replaceAll('\x00RBRACE\x00', '}')
 }
 
-export interface SupervisorTickResult {
-  action: string
+export interface WakeResult {
+  /** What the wake sent: the next check, a self-review, /compact, or nothing. */
+  action: 'check' | 'self-review' | 'compact' | 'skipped'
   message: string
-  reviewSentAtMs?: number
   launchedHandle?: string
-  /** Handle of the connected supervisor terminal this tick identified (by setting or title fallback). */
+  /** The wake's number, when it was a wake (`auto`). */
+  wake?: number
+  /** Handle of the connected supervisor terminal this wake identified (by setting or title fallback). */
   supervisorHandle?: string
-  /** True when the tick could not proceed for a reason the owner must see. */
+  /** True when the wake could not proceed for a reason the owner must see. */
   warning?: boolean
 }
 
@@ -1621,7 +1623,7 @@ export interface AskNote {
 /**
  * The per-check ask note: batch timing, earlier answers that name the same
  * PR or ticket as an item about to be asked, and each project's standing
- * defaults. Unreadable briefs or ledger give an empty lookup, never a failed tick.
+ * defaults. Unreadable briefs or ledger give an empty lookup, never a failed wake.
  */
 export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings, nowMs: number): AskNote {
   const digestEnabled = settings.askDigestEnabled !== false
@@ -1686,27 +1688,69 @@ function markDigestSent(paths: SupervisorPaths, slotKey: string | undefined): vo
   }
 }
 
-export async function executeSupervisorTick(
-  settings: PluginSettings,
-  mode: 'auto' | 'tick' | 'self-review' | 'compact' = 'auto',
-  opts: {
-    paths?: SupervisorPaths
-    cli?: CliRunner
-    lastReviewSentAtMs?: number
-    nowMs?: number
-    skipLockCheck?: boolean
-    /** Receives errors the owner must see that do not stop the tick (an unapproved current.txt). */
-    logError?: (source: string, message: string) => void
-  } = {}
-): Promise<SupervisorTickResult> {
-  const paths = opts.paths ?? defaultPaths()
-  const cli = opts.cli ?? defaultCliRunner
-  const nowMs = opts.nowMs ?? Date.now()
-  const lastReviewSentAtMs = opts.lastReviewSentAtMs ?? 0
-  const supervisor = settings.supervisorTerminal
+export interface WakeOptions {
+  paths?: SupervisorPaths
+  cli?: CliRunner
+  nowMs?: number
+  skipLockCheck?: boolean
+  /** Receives errors the owner must see that do not stop the wake (an unapproved current.txt). */
+  logError?: (source: string, message: string) => void
+}
 
+/**
+ * One Mentat wake (`auto`), or an action the owner forced from the panel.
+ * `decideWake` (src/wake.ts) decides what to send; this gathers its facts,
+ * sends it and saves the wake state. A wake is counted even when it sends
+ * nothing, and the state only records an action once it was sent.
+ */
+export async function executeWake(
+  settings: PluginSettings,
+  mode: WakeMode = 'auto',
+  opts: WakeOptions = {}
+): Promise<WakeResult> {
+  const paths = opts.paths ?? defaultPaths()
   if (!opts.skipLockCheck && (await probeClockLock(paths))) {
     return { action: 'skipped', message: 'External clock holds clock.lock; skipping.' }
+  }
+  const read = readWakeState(paths.wakeStatePath, safeCount(paths.reviewedPath))
+  if (read.error) opts.logError?.('wake', read.error)
+  const counted = mode === 'auto' ? countWake(read.state) : read.state
+  let next = counted
+  const nowMs = opts.nowMs ?? Date.now()
+  // Recorded once the send succeeded, so the /compact grace starts when the self-review went out.
+  const record = (decision: WakeDecision, completed: number) => {
+    next = afterWake(counted, decision, completed, opts.nowMs ?? Date.now())
+  }
+  try {
+    const res = await performWake(settings, mode, counted, record, { ...opts, paths, nowMs })
+    return mode === 'auto' ? { ...res, wake: counted.wakes } : res
+  } finally {
+    if (next !== read.state) {
+      try {
+        writeWakeState(paths.wakeStatePath, next)
+      } catch (err: unknown) {
+        opts.logError?.('wake', `Could not save ${WAKE_STATE_FILE}: ${errorMessage(err)}`)
+      }
+    }
+  }
+}
+
+async function performWake(
+  settings: PluginSettings,
+  mode: WakeMode,
+  wake: WakeState,
+  record: (decision: WakeDecision, completed: number) => void,
+  opts: WakeOptions & { paths: SupervisorPaths }
+): Promise<WakeResult> {
+  const paths = opts.paths
+  const cli = opts.cli ?? defaultCliRunner
+  const nowMs = opts.nowMs ?? Date.now()
+  const supervisor = settings.supervisorTerminal
+  const decide = (presence: SupervisorPresence, supervisorState?: string): { decision: WakeDecision; completed: number } => {
+    const completed = readCount(paths.completedPath)
+    const requested = readCount(paths.requestedPath)
+    const selfReviewEveryWakes = settings.selfReviewEveryWakes ?? Number.NaN
+    return { decision: decideWake({ mode, supervisor: presence, supervisorState, completed, requested, state: wake, selfReviewEveryWakes, nowMs }), completed }
   }
 
   const termList = await listAllTerminals(cli)
@@ -1718,7 +1762,7 @@ export async function executeSupervisorTick(
 
   let blockedAgents: AgentRef[] = []
   let digestCarried: string | undefined
-  const buildTickBody = (cycle: number): string => {
+  const buildCheckBody = (cycle: number): string => {
     // Only the prompt the owner approved: an out-of-band change to current.txt is reported, not used.
     const activePrompt = resolveActivePrompt(paths)
     if (activePrompt.warning) opts.logError?.('prompt-approval', activePrompt.warning.message)
@@ -1782,16 +1826,10 @@ export async function executeSupervisorTick(
     }
   }
   if (!term || !term.connected || !term.writable) {
-    if (mode === 'self-review' || mode === 'compact') {
-      return { action: 'skipped', message: `Supervisor terminal is offline; skipping ${mode}.` }
-    }
+    const { decision, completed } = decide('offline')
+    if (decision.action === 'skipped') return { action: 'skipped', message: decision.message }
     if (termList.truncated) {
       return { action: 'skipped', warning: true, message: 'Terminal list was truncated; skipping auto-launch.' }
-    }
-    const completed = readCount(paths.completedPath)
-    const requested = readCount(paths.requestedPath)
-    if (requested > completed && mode === 'auto') {
-      return { action: 'skipped', message: `Check ${requested} is already requested (completed=${completed}).` }
     }
     let targetWorktree = `path:${paths.home}`
     let targetLabel = '~'
@@ -1826,7 +1864,7 @@ export async function executeSupervisorTick(
     }
 
     const cycle = completed + 1
-    const body = buildTickBody(cycle)
+    const body = buildCheckBody(cycle)
     const args = await launchArgs(cli, readSelection(paths))
     const launched = await cli([
       'agent',
@@ -1844,27 +1882,25 @@ export async function executeSupervisorTick(
     const launchedHandle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
     writeCount(paths.requestedPath, cycle)
     markDigestSent(paths, digestCarried)
+    record(decision, completed)
     return {
-      action: 'tick',
+      action: 'check',
       launchedHandle: launchedHandle || undefined,
       message: `Launched supervisor (${args[1] || 'default'}) in ${targetLabel} and dispatched check ${cycle}`
     }
   }
   const activeHandle = String(term.handle)
-  const found = (result: SupervisorTickResult): SupervisorTickResult => ({ ...result, supervisorHandle: activeHandle })
+  const found = (result: WakeResult): WakeResult => ({ ...result, supervisorHandle: activeHandle })
   const pane = `${term.tabId}:${term.leafId}`
   const agent = agents.find((a) => a.paneKey === pane)
-  if (!agent || (agent.state !== 'done' && agent.state !== 'idle')) {
-    return found({
-      action: 'skipped',
-      message: `Supervisor is currently ${agent?.state || 'unknown'}. No prompt queued.`
-    })
-  }
+  const idle = Boolean(agent) && (agent.state === 'done' || agent.state === 'idle')
+  const { decision, completed } = decide(idle ? 'idle' : 'busy', agent?.state || 'unknown')
+  if (decision.action === 'skipped') return found({ action: 'skipped', message: decision.message })
 
-  const completed = readCount(paths.completedPath)
-  const requested = readCount(paths.requestedPath)
-
-  if (mode === 'self-review' || (mode === 'auto' && isSelfReviewDue(paths))) {
+  if (decision.action === 'self-review') {
+    const fromCheck = Math.min(wake.lastReviewCheck + 1, completed)
+    const checksRange =
+      completed > wake.lastReviewCheck ? `checks ${fromCheck} to ${completed}` : `the supervisor's recent work (no check has completed since the last self-review)`
     const hasCustomPrompt =
       fs.existsSync(paths.promptFile) ||
       (fs.existsSync(paths.promptDir) &&
@@ -1884,7 +1920,7 @@ export async function executeSupervisorTick(
       const backlogNote = fs.existsSync(paths.backlogReportPath) ? `, ${paths.backlogReportPath},` : ''
       body =
         `Scheduled supervisor self-review after completed check ${completed}. ` +
-        `Review the last 6 cycles using ${paths.ledgerPath}${backlogNote} and current agent states. Identify: ` +
+        `Review ${checksRange}, everything since the last self-review, using ${paths.ledgerPath}${backlogNote} and current agent states. Identify: ` +
         `(1) improper handling or missed parallel work (idle agents when independent unblocked tasks existed, duplicate work, or skipped verification), ` +
         `(2) avoidable delays due to blockers, and ` +
         `(3) LLM/token efficiency improvements (redundant tool calls, context bloat, or model-tiering opportunities), and ` +
@@ -1899,10 +1935,9 @@ export async function executeSupervisorTick(
         sizeRule +
         `Do not modify ${paths.completedPath} during this self-review.`
     } else {
-      body = DEFAULT_SELF_REVIEW_INSTRUCTIONS.replaceAll('{completed}', String(completed)).replaceAll(
-        '{completed_path}',
-        paths.completedPath
-      )
+      body = DEFAULT_SELF_REVIEW_INSTRUCTIONS.replaceAll('{completed}', String(completed))
+        .replaceAll('{checks}', checksRange)
+        .replaceAll('{completed_path}', paths.completedPath)
     }
 
     const res = await cli(
@@ -1918,45 +1953,26 @@ export async function executeSupervisorTick(
         '--type',
         'dispatch',
         '--subject',
-        `Supervisor self-review (cycle ${completed})`,
+        `Supervisor self-review (after check ${completed})`,
         '--body-file',
         '-'
       ],
       { stdin: body }
     )
-    writeCount(paths.reviewedPath, completed)
-    return found({
-      action: 'self-review',
-      message: `Requested 6-cycle self-review (${res?.messageId || 'sent'})`,
-      reviewSentAtMs: nowMs
-    })
+    record(decision, completed)
+    const every = selfReviewInterval(settings.selfReviewEveryWakes ?? Number.NaN)
+    const why = mode === 'auto' ? `wake ${wake.wakes}, every ${every} wakes` : 'requested from the panel'
+    return found({ action: 'self-review', message: `Requested self-review (${why}; ${res?.messageId || 'sent'})` })
   }
 
-  if (mode === 'compact' || (mode === 'auto' && isCompactionDue(paths, lastReviewSentAtMs, nowMs))) {
-    if (nowMs - lastReviewSentAtMs < REVIEW_GRACE_SECONDS * 1000) {
-      return found({ action: 'skipped', message: `Waiting ${REVIEW_GRACE_SECONDS}s self-review grace period before /compact.` })
-    }
+  if (decision.action === 'compact') {
     await cli(['terminal', 'send', '--environment', 'local', '--terminal', activeHandle, '--text', '/compact', '--enter'])
-    writeCount(paths.compactedPath, completed)
-    return found({ action: 'compact', message: `Sent /compact after completed check ${completed}` })
+    record(decision, completed)
+    return found({ action: 'compact', message: `Sent /compact after the self-review (completed check ${completed})` })
   }
 
-  if (
-    mode === 'auto' &&
-    completed > 0 &&
-    completed % 6 === 0 &&
-    readCount(paths.reviewedPath) >= completed &&
-    readCount(paths.compactedPath) < completed
-  ) {
-    return found({ action: 'skipped', message: `Waiting ${REVIEW_GRACE_SECONDS}s self-review grace period before /compact.` })
-  }
-
-  if (requested > completed && mode === 'auto') {
-    return found({ action: 'skipped', message: `Check ${requested} is already requested (completed=${completed}).` })
-  }
-
-  const cycle = completed + 1
-  const body = buildTickBody(cycle)
+  const cycle = decision.cycle
+  const body = buildCheckBody(cycle)
 
   const res = await cli(
     [
@@ -1979,5 +1995,6 @@ export async function executeSupervisorTick(
   )
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)
-  return found({ action: 'tick', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})` })
+  record(decision, completed)
+  return found({ action: 'check', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})` })
 }

@@ -70,6 +70,7 @@ button { background: none; border: 0; padding: 0; cursor: pointer; text-align: i
 .barra i:nth-child(3) { background: #2bc840; }
 .barra h1 { flex: 1; min-width: 0; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--tenue); }
 .theme-select { background: var(--pan2); border: 1px solid var(--riga2); border-radius: 3px; color: var(--tenue); font-size: 10.5px; padding: 1px 4px; }
+.num-input { width: 5.5em; background: var(--pan2); border: 1px solid var(--riga2); border-radius: 3px; color: var(--testo); font-size: 10.5px; padding: 1px 4px; }
 .aggiorna { color: var(--tenue); white-space: nowrap; flex: none; }
 .aggiorna:hover { color: var(--menta); }
 
