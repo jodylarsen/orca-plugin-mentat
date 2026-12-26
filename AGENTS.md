@@ -5,10 +5,11 @@ Mentat is an Orca plugin (`id: "mentat"`, `execution: "trusted-worker"`) providi
 
 ## Project Structure
 - `orca-plugin.json` — Plugin manifest, capabilities, settings schema, panel, and `.mentat` custom editor registration.
-- `src/worker.ts` — Worker entrypoint, panel/editor RPC handlers, snapshot coalescing (`buildSeq`), built-in clock & maintenance loops, and file/workspace/mail actions.
-- `src/supervisor-state.ts` — `flock` locking (`clock.lock`, `ledger.lock`), `ledger.jsonl` & briefing parsing, Jira/Linear/OpenProject index refresh & transitions, prompt versioning, precheck, and tick execution.
+- `src/worker.ts` — Worker entrypoint, panel/editor RPC handlers, snapshot coalescing (`buildSeq`), the built-in clock that runs Mentat wakes, and file/workspace/mail actions.
+- `src/supervisor-state.ts` — `flock` locking (`clock.lock`, `ledger.lock`), `ledger.jsonl` & briefing parsing, Jira/Linear/OpenProject index refresh & transitions, prompt versioning, precheck, and wake execution (`executeWake`).
 - `src/orca-collector.ts` — Collects projects, agents, terminals, worktrees, runs, workers, gates, and orchestration inbox across `local` and paired hosts.
 - `src/session-states.ts` — The one definition of a session's status: states, labels, meanings, the ordered rules that derive a state from Orca's agent status and last message, and the allowed transitions. `normalizeAgentState`/`deriveSessionState` run those rules; `sessionStateMachineView()` goes into the snapshot for the panel's state diagram; `trackSessionStates` records when a session's state changed. Add or change a state here, never in the panel.
+- `src/wake.ts` — The deterministic Mentat wake: `decideWake` picks `/compact`, self-review, the next check or nothing from the supervisor's state and the counters; the wake state (`wake-state.json`) and the self-review interval (`selfReviewEveryWakes`, default 50). Terms are defined in `GLOSSARY.md`.
 - `src/launch.ts` — Reads/validates/persists agent tool, model, and reasoning effort overrides (`mentat-launch.json`).
 - `src/default-supervisor.ts` — Built-in default supervisor and self-review prompts.
 - `src/prompt-approval.ts` — Owner approval of the supervisor prompt: the approved record (`prompt-approved.json` and a copy of the text in the state dir), `resolveActivePrompt` (the only way to read the prompt a check uses), prompt lint and size budget, self-review proposals under `<promptDir>/proposals`, bounded reads, and the line diff. Tests in `src/prompt-approval.test.ts`.

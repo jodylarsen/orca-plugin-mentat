@@ -1179,8 +1179,7 @@ the repository's settings.
 
 ### 6.1 The loop
 
-The engine runs in the worker as its own `setTimeout` chain. It uses the same pattern as the
-existing maintenance loop: a generation counter, the next pass scheduled only after the
+The engine runs in the worker as its own `setTimeout` chain. It uses a generation counter, the next pass scheduled only after the
 previous pass finished, and `unref()`. It is its own loop, but it runs only while the
 supervisor clock is on (owner, 2026-12-24 17:38; setting `prLifecycleRunWithClockOff`,
 default off). Turning the clock off stops the passes after the one in progress, and turning it
