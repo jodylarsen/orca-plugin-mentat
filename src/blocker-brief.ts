@@ -16,10 +16,10 @@ export function briefInstructions(decisionsDir: string): string {
 Every item waiting on the owner (a decision, approval, access, review, missing input, or a blocker only the owner can clear) needs a brief that you write yourself for that specific item. Mentat shows it as written and adds no text of its own.
 - Write each brief as one entry in the JSON array ${decisionsDir}/<project>.json, keyed by the same stable "id" used in the ledger and in your messages. Update the entry when facts change. Keep the file a valid JSON array and write it atomically (temp file, then rename).
 - Fields: "id"; "title" (at most 10 plain words); "summary" (2-4 sentences: what is blocked, why it cannot proceed without the owner, what waits on it); "context" (the background needed to decide without opening anything else: current state, what was already tried or decided, constraints); "question" (the one decision or action asked of the owner); "options" (2-4 real alternatives, each {"label", "pros", "cons"}; add "action": "close" only to an option that closes the tracker issue); "recommendation" (which option and why, starting "Option N:"); "tasks"; "impact"; "parallel" (what continues meanwhile); "evidence"; "waiting_on"; "since" (ISO 8601); "sources" (every message id, commit SHA, PR or issue reference, file path and URL the facts come from; write each as a bare value: msg_<id>, a commit SHA, owner/repo#N or owner/repo!N, a tracker key such as OP123 or ABC-12, a path, or a full URL); "verified_at" (ISO 8601 time you checked them).
-- No fabricated content. Every statement must come from a source you read this cycle and list in "sources". If something is unknown, write "unknown" and what would establish it. Do not invent options, pros, cons, deadlines or confidence figures. Do not add a "keep on hold" option; Mentat always offers one.
+- No fabricated content. Every statement must come from a source you read this check and list in "sources". If something is unknown, write "unknown" and what would establish it. Do not invent options, pros, cons, deadlines or confidence figures. Do not add a "keep on hold" option; Mentat always offers one.
 - Verify before writing: re-read each cited message, commit, PR, issue and file, and confirm the item is still waiting (no answer in the ledger, not resolved upstream). Mentat checks that cited message ids, commits and files exist and flags any it cannot find.
 - For an item raised by an agent that reports it is blocked or waiting on the owner, add "terminal" with that agent's terminal handle so Mentat links the brief to the agent.
-- Write the brief no later than the cycle in which you record the blocker or send the question. Mentat lists items whose brief is missing or incomplete at the start of each check; fix those first.`
+- Write the brief no later than the check in which you record the blocker or send the question. Mentat lists items whose brief is missing or incomplete at the start of each check; fix those first.`
 }
 
 export type SourceKind = 'message' | 'commit' | 'file' | 'url' | 'ticket' | 'other'
@@ -318,7 +318,7 @@ export function formatBriefGapNote(gaps: BriefGap[], max = 20): string {
   if (gaps.length === 0) return ''
   const lines = gaps.slice(0, max).map((g) => `- ${g.project} ${g.id}: ${g.problems.join('; ')}`)
   const more = gaps.length > max ? `\n- and ${gaps.length - max} more` : ''
-  return `Owner briefs missing or incomplete. Write or fix these this cycle, following "${BRIEF_RULES_MARKER}":\n${lines.join('\n')}${more}`
+  return `Owner briefs missing or incomplete. Write or fix these this check, following "${BRIEF_RULES_MARKER}":\n${lines.join('\n')}${more}`
 }
 
 /** Pending decisions that are not the brief of an active blocker with the same id. */

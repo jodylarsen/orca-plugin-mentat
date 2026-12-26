@@ -1932,10 +1932,9 @@ async function performWake(
         sizeRule +
         `Do not modify ${paths.completedPath} during this self-review.`
     } else {
-      body = DEFAULT_SELF_REVIEW_INSTRUCTIONS.replaceAll('{completed}', String(completed)).replaceAll(
-        '{completed_path}',
-        paths.completedPath
-      )
+      body = DEFAULT_SELF_REVIEW_INSTRUCTIONS.replaceAll('{completed}', String(completed))
+        .replaceAll('{checks}', checksRange)
+        .replaceAll('{completed_path}', paths.completedPath)
     }
 
     const res = await cli(

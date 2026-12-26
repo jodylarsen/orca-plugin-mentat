@@ -568,6 +568,9 @@ describe('worker integration', () => {
     assert.equal(reviewRes.action, 'self-review')
     assert.equal(sentPayloads.length, 2)
     assert.ok(sentPayloads[1].stdin?.includes(DEFAULT_SELF_REVIEW_INSTRUCTIONS.slice(0, 40)))
+    // The default self-review names the checks it covers and leaves no placeholder behind.
+    assert.match(sentPayloads[1].stdin ?? '', /Review (checks \d+ to \d+|the supervisor's recent work)/)
+    assert.doesNotMatch(sentPayloads[1].stdin ?? '', /\{checks\}|\{completed\}/)
     assert.ok(!sentPayloads[1].stdin?.includes('~/reports/orca-backlog.md'))
 
     const host = mockHost({ settings: { supervisorTerminal: 'term_sup', clockEnabled: false } })
