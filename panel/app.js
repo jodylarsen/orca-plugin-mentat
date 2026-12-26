@@ -495,6 +495,21 @@ document.addEventListener('click', async (ev) => {
     mmState.zoom = Math.max(ZOOM_MIN, Math.round((mmState.zoom - 0.1) * 10) / 10)
     saveUiState()
     renderAll(true)
+  } else if (action === 'save-self-review-every') {
+    const input = $('self-review-every')
+    const every = Number(input?.value)
+    if (!Number.isInteger(every) || every < 1 || every > 10000) {
+      showToast('Self-review interval must be a whole number of wakes from 1 to 10000.', true)
+      return
+    }
+    try {
+      snapshot = await api.plugin.request('supervisor.setSelfReviewEvery', { every })
+      showToast(`Self-review every ${every} wake${every === 1 ? '' : 's'}`)
+      renderAll(true)
+    } catch (err) {
+      reportError('panel:set-self-review-every', err)
+      showToast(`Could not save the self-review interval: ${err?.message || err}`, true)
+    }
   } else if (action === 'refresh-op') {
     try {
       showToast('Refreshing issue index…')
@@ -795,6 +810,10 @@ document.addEventListener('change', async (ev) => {
 
 document.addEventListener('keydown', (ev) => {
   if (activeTab === 'mindmap') detail.handleKeydown(ev)
+  if (ev.key === 'Enter' && !ev.repeat && ev.target?.id === 'self-review-every') {
+    ev.preventDefault()
+    document.querySelector('[data-action="save-self-review-every"]')?.click()
+  }
 })
 
 // `toggle` does not bubble, so it is caught on the way down. Remember whether the table of states is open.

@@ -1618,6 +1618,34 @@ describe('worker: tick warnings', () => {
   })
 })
 
+describe('worker: self-review interval setting', () => {
+  it('saves a new self-review interval and shows it in the clock status', async () => {
+    const paths = makeTempPaths()
+    const { host, w } = await mountWith(paths, worldCli({ terminals: [], agents: [] }, []))
+    const before: any = await w.request('supervisor.refresh')
+    assert.equal(before.clock.selfReviewEveryWakes, 50)
+
+    const snap: any = await w.request('supervisor.setSelfReviewEvery', { every: 12 })
+
+    assert.equal(snap.clock.selfReviewEveryWakes, 12)
+    assert.equal(snap.clock.wakesUntilSelfReview, 12)
+    assert.equal(host.data().settings.selfReviewEveryWakes, 12)
+    await w.deactivate()
+  })
+
+  for (const every of [0, -3, 2.5, 10001, 'abc', null]) {
+    it(`refuses a self-review interval of ${JSON.stringify(every)} and keeps the old one`, async () => {
+      const paths = makeTempPaths()
+      const { host, w } = await mountWith(paths, worldCli({ terminals: [], agents: [] }, []), { selfReviewEveryWakes: 20 })
+      await assert.rejects(w.request('supervisor.setSelfReviewEvery', { every } as any), /between 1 and 10000/)
+      assert.equal(host.data().settings.selfReviewEveryWakes, 20)
+      const snap: any = await w.request('supervisor.refresh')
+      assert.equal(snap.clock.selfReviewEveryWakes, 20)
+      await w.deactivate()
+    })
+  }
+})
+
 describe('worker: ask settings reach the supervisor check', () => {
   const idleWorld = (): FakeWorld => ({
     terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }],

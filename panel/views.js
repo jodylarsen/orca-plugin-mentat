@@ -74,6 +74,7 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
           <span class="ins-k">Cycle</span><span class="ins-v">${c.requested}</span>
           <span class="ins-k">Terminal</span><span class="ins-v">${c.terminalConnected ? 'connected' : 'offline'}${c.terminalWritable ? ', writable' : ''}, state=${esc(stateLabel(snap.sessionStateMachine, c.supervisorAgentState))}</span>
           <span class="ins-k">Active Run</span><span class="ins-v">${activeRunHtml}</span>
+          <span class="ins-k">Self-review</span><span class="ins-v">${selfReviewHtml(c)}</span>
           <span class="ins-k">Last Run</span><span class="ins-v">${fmtTime(c.lastTickAt)} — ${esc(c.lastTickMessage)}</span>
         </div>
         <div class="ins-actions">
@@ -310,4 +311,13 @@ export function renderTicketsView(container, snap) {
   container.innerHTML =
     sectionsHtml ||
     '<section class="card"><div class="card-title"><span>Tickets</span></div><p class="ins-k">No tickets indexed yet. Connect Jira/Linear in Orca or click Refresh Issues.</p></section>'
+}
+
+/** The clock card's self-review row: wakes left until the next one and the editable interval. */
+export function selfReviewHtml(c) {
+  const every = Number.isInteger(c.selfReviewEveryWakes) ? c.selfReviewEveryWakes : 50
+  const left = Number.isInteger(c.wakesUntilSelfReview) ? c.wakesUntilSelfReview : every
+  const due = left === 0 ? 'due now' : `in ${left} wake${left === 1 ? '' : 's'}`
+  const compact = c.compactPending ? '; /compact owed on the next idle wake' : ''
+  return `${esc(due)}${esc(compact)} · every <input id="self-review-every" type="number" min="1" max="10000" step="1" value="${esc(String(every))}" class="theme-input num-input" aria-label="Self-review every N wakes"> wakes <button type="button" class="mm-btn" data-action="save-self-review-every">Save</button>`
 }

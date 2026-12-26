@@ -1223,6 +1223,17 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return (await buildSnapshot(true)) as any
   })
 
+  orca.panels.handle('supervisor.setSelfReviewEvery', async (input: any) => {
+    lastPanelPing = Date.now()
+    const every = input?.every
+    if (typeof every !== 'number' || !Number.isInteger(every) || every < 1 || every > MAX_SELF_REVIEW_EVERY_WAKES) {
+      throw new Error(`Self-review interval must be a whole number of wakes between 1 and ${MAX_SELF_REVIEW_EVERY_WAKES}.`)
+    }
+    await orca.settings.set('selfReviewEveryWakes', every)
+    settings = { ...settings, selfReviewEveryWakes: every }
+    return (await buildSnapshot(true)) as any
+  })
+
   orca.panels.handle('supervisor.setPromptVersion', async (input: any) => {
     lastPanelPing = Date.now()
     const version = String(input?.version || '')
