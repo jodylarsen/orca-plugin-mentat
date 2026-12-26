@@ -50,12 +50,10 @@ import {
   defaultCliRunner,
   defaultPaths,
   errorMessage,
-  executeSupervisorTick,
+  executeWake,
   getBriefingStatuses,
   getLatestReviewLog,
   getPlanCoverage,
-  isCompactionDue,
-  isSelfReviewDue,
   opScopeMatchesProject,
   probeClockLock,
   readClockState,
@@ -70,8 +68,9 @@ import {
   updateOpenProjectTicketsOnAnswer,
   type CliRunner,
   type SupervisorPaths,
-  type SupervisorTickResult
+  type WakeResult
 } from './supervisor-state'
+import { DEFAULT_SELF_REVIEW_EVERY_WAKES, MAX_SELF_REVIEW_EVERY_WAKES, type WakeMode } from './wake'
 import {
   approveCurrentPrompt,
   approvePromptProposal,
@@ -89,6 +88,7 @@ const DEFAULT_SETTINGS: PluginSettings = {
   automationId: '',
   clockEnabled: false,
   intervalSeconds: 600,
+  selfReviewEveryWakes: DEFAULT_SELF_REVIEW_EVERY_WAKES,
   includePairedHosts: true,
   refreshSeconds: 15,
   excludedProjects: '',
@@ -107,16 +107,13 @@ const HOST_RE = /^[\w:.-]{1,80}$/
 const VALID_MAIL_TYPES = new Set(['dispatch', 'handoff', 'question'])
 const ANSWER_ACTIONS = new Set(['proceed', 'hold', 'close', 'custom'])
 const NOTIFIED_STORAGE_KEY = 'supervisor.notifiedBlockers'
-const TICK_WARNING_STORAGE_KEY = 'supervisor.tickWarning'
+const WAKE_WARNING_STORAGE_KEY = 'supervisor.tickWarning'
 const ISSUED_STORAGE_KEY = 'supervisor.issuedOptions'
 const NO_LEDGER_DETAIL = 'Blocked (no ledger detail)'
 const NO_SUPERVISOR_ERROR = 'No supervisor terminal is known; cannot send'
 /** A storage call for the offered-options record that takes longer than this counts as failed. */
 export const ISSUED_STORAGE_TIMEOUT_MS = 5_000
-/** Maintenance poll delays: base 5 s, then backing off while the supervisor keeps skipping. */
-export const MAINTENANCE_DELAYS_MS = [5_000, 15_000, 60_000]
-
-type TickMode = 'auto' | 'tick' | 'self-review' | 'compact'
+const WAKE_MODES: readonly WakeMode[] = ['auto', 'check', 'self-review', 'compact']
 
 /** A blocker or decision as the `.mentat` document lists it: the supervisor's brief plus what Mentat checked. */
 export type DocumentItem = BlockerView & {
@@ -212,11 +209,6 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): P
   })
 }
 
-/** Maintenance delay after `skips` consecutive skipped attempts. */
-export function maintenanceDelay(skips: number): number {
-  return MAINTENANCE_DELAYS_MS[Math.min(skips, MAINTENANCE_DELAYS_MS.length - 1)]
-}
-
 export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): void {
   deactivate()
 
@@ -236,20 +228,11 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   let inFlight: Promise<SupervisorSnapshot> | null = null
   let rebuildQueued = false
   let lastPanelPing = 0
-  let lastTickAt: number | null = null
-  let lastTickMessage = 'Ready'
-  const lastReviewFile = pathMod.join(paths.stateDir, 'last-review-at')
-  let lastReviewSentAtMs = (() => {
-    try {
-      const n = Number(fs.readFileSync(lastReviewFile, 'utf8').trim())
-      return Number.isFinite(n) && n > 0 ? n : 0
-    } catch {
-      return 0
-    }
-  })()
+  let lastWakeAt: number | null = null
+  let lastWakeMessage = 'Ready'
   let lastNotifiedKey: string | null = null
   let lastWarningKey: string | null = null
-  let tickInFlight = false
+  let wakeInFlight = false
   let opIndexInFlight = false
   /** Runtime source of truth for the supervisor terminal (setting, title fallback, or a launch). */
   let resolvedSupervisorHandle = ''
@@ -262,23 +245,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   let clockTimer: ReturnType<typeof setInterval> | null = null
   /** intervalSeconds the running clockTimer was created with. */
   let clockTimerSeconds = 0
-  let maintenanceTimer: ReturnType<typeof setTimeout> | null = null
-  let maintenanceGeneration = 0
-  let maintenanceOn = false
-  let maintenanceSkips = 0
-  let maintenanceDueMode = ''
   let eventDebounce: ReturnType<typeof setTimeout> | null = null
   let clockLockHolder: ChildProcess | null = null
   let disposed = false
-
-  const stopMaintenance = () => {
-    maintenanceOn = false
-    maintenanceGeneration += 1
-    if (maintenanceTimer) {
-      clearTimeout(maintenanceTimer)
-      maintenanceTimer = null
-    }
-  }
 
   const cleanup = () => {
     disposed = true
@@ -290,7 +259,6 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       clearInterval(clockTimer)
       clockTimer = null
     }
-    stopMaintenance()
     if (eventDebounce) {
       clearTimeout(eventDebounce)
       eventDebounce = null
@@ -328,6 +296,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
             : DEFAULT_SETTINGS.automationId,
         clockEnabled: typeof raw.clockEnabled === 'boolean' ? raw.clockEnabled : DEFAULT_SETTINGS.clockEnabled,
         intervalSeconds: clampInt(raw.intervalSeconds, DEFAULT_SETTINGS.intervalSeconds, 60, 3600),
+        selfReviewEveryWakes: clampInt(raw.selfReviewEveryWakes, DEFAULT_SELF_REVIEW_EVERY_WAKES, 1, MAX_SELF_REVIEW_EVERY_WAKES),
         includePairedHosts:
           typeof raw.includePairedHosts === 'boolean' ? raw.includePairedHosts : DEFAULT_SETTINGS.includePairedHosts,
         refreshSeconds: clampInt(raw.refreshSeconds, DEFAULT_SETTINGS.refreshSeconds, 5, 120),
@@ -367,7 +336,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   }
 
   /**
-   * Record the supervisor handle found by a tick or a snapshot. It is persisted only when the
+   * Record the supervisor handle found by a wake or a snapshot. It is persisted only when the
    * stored setting is empty, or when a launch replaced the terminal the setting names.
    */
   const noteSupervisorHandle = (handle: string | undefined, launched: boolean) => {
@@ -412,19 +381,19 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   }
 
   /** One notification per distinct warning (numbers ignored), persisted so a restart does not repeat it. */
-  const notifyTickWarning = async (message: string) => {
+  const notifyWakeWarning = async (message: string) => {
     const key = message.replace(/\d+/g, '#')
-    if (lastWarningKey === null) lastWarningKey = await readStoredString(TICK_WARNING_STORAGE_KEY)
+    if (lastWarningKey === null) lastWarningKey = await readStoredString(WAKE_WARNING_STORAGE_KEY)
     if (lastWarningKey === key) return
     lastWarningKey = key
-    void orca.storage.set(TICK_WARNING_STORAGE_KEY, key).catch(logFailure('Could not store tick warning'))
+    void orca.storage.set(WAKE_WARNING_STORAGE_KEY, key).catch(logFailure('Could not store wake warning'))
     await showNotification('Mentat: supervisor clock needs attention', message)
   }
 
-  const clearTickWarning = () => {
+  const clearWakeWarning = () => {
     if (!lastWarningKey) return
     lastWarningKey = ''
-    void orca.storage.set(TICK_WARNING_STORAGE_KEY, '').catch(logFailure('Could not clear tick warning'))
+    void orca.storage.set(WAKE_WARNING_STORAGE_KEY, '').catch(logFailure('Could not clear wake warning'))
   }
 
   const updateStatusBar = async (snap: SupervisorSnapshot) => {
@@ -443,7 +412,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         text: parts.join(' · '),
         icon: 'layers',
         tone,
-        tooltip: `Mentat Cycle #${snap.clock.requested} — ${working} working, ${waiting} waiting, ${activeBlockers} blockers, ${pendingDecisions} pending decisions`
+        tooltip: `Mentat check #${snap.clock.requested} — ${working} working, ${waiting} waiting, ${activeBlockers} blockers, ${pendingDecisions} pending decisions`
       })
     } catch {
       // ignore in headless/test hosts
@@ -514,8 +483,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         terminalConnected: false,
         terminalWritable: false,
         supervisorAgentState: 'unknown',
-        lastTickAt,
-        lastTickMessage,
+        lastWakeAt,
+        lastWakeMessage,
         automationEnabled: false,
         automationLastRunAt: null
       },
@@ -534,16 +503,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         terminalConnected: collected.terminalConnected,
         terminalWritable: collected.terminalWritable,
         supervisorAgentState: collected.supervisorAgentState,
-        lastTickAt,
-        lastTickMessage,
+        lastWakeAt,
+        lastWakeMessage,
         automationEnabled: collected.automationEnabled,
         automationLastRunAt: collected.automationLastRunAt
       },
       paths
     )
     clock.supervisorTerminal = resolvedSupervisorHandle || clock.supervisorTerminal
-    clock.cycleRunning = Boolean(
-      tickInFlight ||
+    clock.checkRunning = Boolean(
+      wakeInFlight ||
         clock.requested > clock.completed ||
         collected.activeSupervisors.length > 0 ||
         clock.supervisorAgentState === 'working' ||
@@ -790,36 +759,25 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     refreshTimer.unref?.()
   }
 
-  const persistReviewTime = (reviewSentAtMs: number) => {
-    lastReviewSentAtMs = reviewSentAtMs
-    try {
-      fs.mkdirSync(paths.stateDir, { recursive: true })
-      fs.writeFileSync(lastReviewFile, String(lastReviewSentAtMs), 'utf8')
-    } catch (err: unknown) {
-      orca.log(`Could not save last review time: ${errorMessage(err)}`)
-    }
-  }
-
-  const applyTickResult = async (res: SupervisorTickResult) => {
-    if (res.reviewSentAtMs) persistReviewTime(res.reviewSentAtMs)
+  const applyWakeResult = async (res: WakeResult) => {
     noteSupervisorHandle(res.launchedHandle, true)
     noteSupervisorHandle(res.supervisorHandle, false)
     // A repeated identical skip (e.g. "Supervisor is currently working") keeps its first timestamp.
-    if (!(res.action === 'skipped' && res.message === lastTickMessage)) {
-      lastTickAt = Date.now()
-      lastTickMessage = res.message
+    if (!(res.action === 'skipped' && res.message === lastWakeMessage)) {
+      lastWakeAt = Date.now()
+      lastWakeMessage = res.message
     }
-    if (res.warning) await notifyTickWarning(res.message)
-    else if (res.action !== 'skipped') clearTickWarning()
+    if (res.warning) await notifyWakeWarning(res.message)
+    else if (res.action !== 'skipped') clearWakeWarning()
   }
 
-  const runSafeTick = async (mode: TickMode, skipLockCheck = false): Promise<SupervisorTickResult> => {
-    if (tickInFlight) {
-      return { action: 'skipped', message: 'A supervisor tick is already in progress.' }
+  const runSafeWake = async (mode: WakeMode, skipLockCheck = false): Promise<WakeResult> => {
+    if (wakeInFlight) {
+      return { action: 'skipped', message: 'A Mentat wake is already in progress.' }
     }
-    tickInFlight = true
+    wakeInFlight = true
     if (latestSnapshot?.clock) {
-      latestSnapshot = { ...latestSnapshot, clock: { ...latestSnapshot.clock, cycleRunning: true } }
+      latestSnapshot = { ...latestSnapshot, clock: { ...latestSnapshot.clock, checkRunning: true } }
       try {
         orca.panels.post('supervisor.changed', { generatedAt: Date.now() })
       } catch {
@@ -835,72 +793,18 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           return { action: 'skipped', message: err?.message || 'External clock holds clock.lock; skipping.' }
         }
       }
-      const res = await executeSupervisorTick(settings, mode, {
+      const res = await executeWake(settings, mode, {
         paths,
         cli,
-        lastReviewSentAtMs,
         skipLockCheck: true,
         logError
       })
-      await applyTickResult(res)
+      await applyWakeResult(res)
       return res
     } finally {
       releaseLock(tempLock)
-      tickInFlight = false
+      wakeInFlight = false
     }
-  }
-
-  const dueMaintenanceMode = (): 'self-review' | 'compact' | '' => {
-    if (isSelfReviewDue(paths)) return 'self-review'
-    if (isCompactionDue(paths, lastReviewSentAtMs)) return 'compact'
-    return ''
-  }
-
-  /** One maintenance attempt; rebuilds the snapshot only when the tick actually did something. */
-  const runMaintenanceOnce = async () => {
-    const mode = dueMaintenanceMode()
-    if (mode !== maintenanceDueMode) {
-      maintenanceDueMode = mode
-      maintenanceSkips = 0
-    }
-    if (!mode || tickInFlight) return
-    try {
-      const res = await runSafeTick(mode, true)
-      if (res.action === 'skipped') {
-        maintenanceSkips += 1
-        return
-      }
-      maintenanceSkips = 0
-      orca.log(`Maintenance ${res.action}: ${res.message}`)
-      await buildSnapshot(true)
-    } catch (err: unknown) {
-      maintenanceSkips += 1
-      orca.log(`Maintenance ${mode} failed: ${errorMessage(err)}`)
-    }
-  }
-
-  // 5 s poll for the 6th-cycle self-review -> 30 s grace -> /compact, backing off while skipped.
-  // A single setTimeout chain: the next attempt is scheduled only after the previous one finished.
-  // Only stopMaintenance() (a real clock stop or dispose) ends the chain: a settings read that
-  // shows the clock off just skips this attempt, so a transient read cannot stop maintenance for good.
-  const scheduleMaintenance = (generation: number) => {
-    maintenanceTimer = setTimeout(() => {
-      maintenanceTimer = null
-      if (disposed || generation !== maintenanceGeneration) return
-      const attempt = settings.clockEnabled ? runMaintenanceOnce() : Promise.resolve()
-      void attempt.finally(() => {
-        if (!disposed && maintenanceOn && generation === maintenanceGeneration) scheduleMaintenance(generation)
-      })
-    }, maintenanceDelay(maintenanceSkips))
-    maintenanceTimer.unref?.()
-  }
-
-  const startMaintenance = () => {
-    if (maintenanceOn) return
-    maintenanceOn = true
-    maintenanceGeneration += 1
-    maintenanceSkips = 0
-    scheduleMaintenance(maintenanceGeneration)
   }
 
   const stopClockLoop = () => {
@@ -908,7 +812,6 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       clearInterval(clockTimer)
       clockTimer = null
     }
-    stopMaintenance()
     releaseLock(clockLockHolder)
     clockLockHolder = null
   }
@@ -920,9 +823,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       acquired = await acquireLock(paths)
     } catch (err: any) {
       // Auto-disable: an external clock already holds clock.lock, so this one must not run as well.
-      lastTickAt = Date.now()
-      lastTickMessage = err?.message || 'clock.lock held externally'
-      logError('clock', `Cannot start built-in clock: ${lastTickMessage}`)
+      lastWakeAt = Date.now()
+      lastWakeMessage = err?.message || 'clock.lock held externally'
+      logError('clock', `Cannot start built-in clock: ${lastWakeMessage}`)
       settings = { ...settings, clockEnabled: false }
       void orca.settings.set('clockEnabled', false).catch(logFailure('Could not disable clockEnabled'))
       stopClockLoop()
@@ -941,25 +844,25 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     clockTimerSeconds = settings.intervalSeconds
     clockTimer = setInterval(() => {
       if (disposed || !settings.clockEnabled) return
-      void runSafeTick('auto', true)
+      void runSafeWake('auto', true)
         .then((res) => {
-          orca.log(`Clock tick (${res.action}): ${res.message}`)
+          orca.log(`Mentat wake (${res.action}): ${res.message}`)
           return buildSnapshot(true)
         })
         .catch((err) => {
-          lastTickAt = Date.now()
-          lastTickMessage = `Error: ${err?.message || err}`
-          logError('clock', `Clock tick error: ${err?.message || err}`)
+          lastWakeAt = Date.now()
+          lastWakeMessage = `Error: ${err?.message || err}`
+          logError('clock', `Mentat wake error: ${err?.message || err}`)
         })
     }, settings.intervalSeconds * 1000)
     clockTimer.unref?.()
   }
 
-  /** True when what runs is what the settings ask for: lock, one interval at the set period, maintenance; or nothing. */
+  /** True when what runs is what the settings ask for: lock and one interval at the set period; or nothing. */
   const clockMatchesSettings = (): boolean =>
     settings.clockEnabled
-      ? Boolean(clockLockHolder) && Boolean(clockTimer) && clockTimerSeconds === settings.intervalSeconds && maintenanceOn
-      : !clockLockHolder && !clockTimer && !maintenanceOn
+      ? Boolean(clockLockHolder) && Boolean(clockTimer) && clockTimerSeconds === settings.intervalSeconds
+      : !clockLockHolder && !clockTimer
 
   /** Brings the running clock in line with `settings`; safe to call any number of times. */
   const reconcileClock = async () => {
@@ -974,7 +877,6 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       clockTimer = null
     }
     if (!clockTimer) startClockTimer()
-    startMaintenance()
   }
 
   // Every start and stop goes through this queue, one reconcile at a time, so two can never both
@@ -1288,15 +1190,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return (await buildSnapshot(true)) as any
   })
 
-  orca.panels.handle('supervisor.tick', async (input: any) => {
+  orca.panels.handle('mentat.wake', async (input: any) => {
     lastPanelPing = Date.now()
     const mode = String(input?.mode || 'auto')
-    if (!['auto', 'tick', 'self-review', 'compact'].includes(mode)) {
-      throw new Error(`Invalid tick mode: ${mode}`)
+    if (!(WAKE_MODES as readonly string[]).includes(mode)) {
+      throw new Error(`Invalid wake mode: ${mode}`)
     }
-    const res = await runSafeTick(mode as TickMode, Boolean(clockLockHolder))
+    const res = await runSafeWake(mode as WakeMode, Boolean(clockLockHolder))
     const snap = await buildSnapshot(true)
-    if (res.action === 'tick' && !deps.disableTimers && !disposed) {
+    if (res.action === 'check' && !deps.disableTimers && !disposed) {
       const followUp = setTimeout(() => {
         if (!disposed) void buildSnapshot(true).catch(logFailure('Follow-up snapshot failed'))
       }, 2000)
@@ -1331,6 +1233,17 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     settings = { ...settings, supervisorProject: project }
     await orca.storage.set('supervisor.project', project).catch(logFailure('Could not store supervisor project'))
     await orca.settings.set('supervisorProject', project).catch(logFailure('Could not save supervisorProject'))
+    return (await buildSnapshot(true)) as any
+  })
+
+  orca.panels.handle('supervisor.setSelfReviewEvery', async (input: any) => {
+    lastPanelPing = Date.now()
+    const every = input?.every
+    if (typeof every !== 'number' || !Number.isInteger(every) || every < 1 || every > MAX_SELF_REVIEW_EVERY_WAKES) {
+      throw new Error(`Self-review interval must be a whole number of wakes between 1 and ${MAX_SELF_REVIEW_EVERY_WAKES}.`)
+    }
+    await orca.settings.set('selfReviewEveryWakes', every)
+    settings = { ...settings, selfReviewEveryWakes: every }
     return (await buildSnapshot(true)) as any
   })
 

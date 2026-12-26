@@ -19,6 +19,7 @@ import {
   proposalActionKey,
   proposalViewHtml
 } from './prompt-proposals.js'
+import { selfReviewHtml } from './views.js'
 
 test('confirm gate: first press arms, second press within ttl confirms', () => {
   let t = 1000
@@ -392,4 +393,25 @@ test('focus goes back to the control that started a re-render, unless the owner 
   assert.equal(focusToRestore('btn-view-prompt', { tag: 'BUTTON', id: 'btn-view-prompt' }), '')
   assert.equal(focusToRestore('btn-view-prompt', { tag: 'INPUT', id: 'mm-search' }), '')
   assert.equal(focusToRestore('', { tag: 'BODY', id: '' }), '')
+})
+
+test('selfReviewHtml shows the wakes left and the interval in an editable field', () => {
+  const html = selfReviewHtml({ selfReviewEveryWakes: 50, wakesUntilSelfReview: 7, compactPending: false })
+  assert.match(html, /in 7 wakes/)
+  assert.match(html, /id="self-review-every"[^>]*value="50"/)
+  assert.match(html, /<button type="button"[^>]*data-action="save-self-review-every"/)
+  assert.doesNotMatch(html, /compact/)
+})
+
+test('selfReviewHtml says when a self-review is due and when a /compact is owed', () => {
+  assert.match(selfReviewHtml({ selfReviewEveryWakes: 3, wakesUntilSelfReview: 1 }), /in 1 wake /)
+  const html = selfReviewHtml({ selfReviewEveryWakes: 3, wakesUntilSelfReview: 0, compactPending: true })
+  assert.match(html, /due now; \/compact owed on the next idle wake/)
+  assert.match(selfReviewHtml({ selfReviewEveryWakes: 3, wakesUntilSelfReview: 0, selfReviewWaitsForCheck: true }), /due once the next check completes/)
+})
+
+test('selfReviewHtml falls back to the default when the clock status has no interval', () => {
+  const html = selfReviewHtml({})
+  assert.match(html, /in 50 wakes/)
+  assert.match(html, /value="50"/)
 })

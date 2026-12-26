@@ -13,7 +13,7 @@ import type { PluginSettings } from './protocol'
 import {
   acquireClockLock,
   defaultPaths,
-  executeSupervisorTick,
+  executeWake,
   getBriefingStatuses,
   getPlanCoverage,
   probeClockLock,
@@ -93,42 +93,74 @@ describe('supervisor-state', () => {
     assert.equal(await probeClockLock(paths), false)
   })
 
-  it('enforces self-review 30s grace period before /compact and precheck', async () => {
+  it('sends a self-review on the Nth wake, /compact on the next idle wake, then checks again', async () => {
     const paths = makeTempPaths()
     fs.writeFileSync(paths.completedPath, '6\n', 'utf8')
     fs.writeFileSync(paths.requestedPath, '6\n', 'utf8')
-
+    const supervisor = { paneKey: 't1:l1', state: 'done', title: 'Supervisor' }
+    const sent: string[] = []
     const mockCli = async (args: string[]) => {
       if (args[0] === 'automations' && args[1] === 'runs') return { runs: [] }
       if (args[0] === 'terminal' && args[1] === 'list') {
         return { terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }] }
       }
-      if (args[0] === 'agent' && args[1] === 'list') {
-        return { agents: [{ paneKey: 't1:l1', state: 'done', title: 'Supervisor' }] }
-      }
+      if (args[0] === 'agent' && args[1] === 'list') return { agents: [supervisor] }
+      if (args[0] === 'orchestration' && args[1] === 'send') sent.push(args[args.indexOf('--subject') + 1])
+      if (args[0] === 'terminal' && args[1] === 'send') sent.push(args[args.indexOf('--text') + 1])
       return { messageId: 'msg_1' }
     }
+    const settings = { ...TEST_SETTINGS, selfReviewEveryWakes: 5 }
+    let nowMs = 1_000_000
+    // One wake a minute, so the /compact is past its 30 s grace after the self-review.
+    const wake = () => executeWake(settings, 'auto', { paths, cli: mockCli, skipLockCheck: true, nowMs: (nowMs += 60_000) })
 
-    const r1 = await executeSupervisorTick(TEST_SETTINGS, 'auto', { paths, cli: mockCli, nowMs: 100_000, skipLockCheck: true })
-    assert.equal(r1.action, 'self-review')
-
-    const r2 = await executeSupervisorTick(TEST_SETTINGS, 'auto', {
-      paths,
-      cli: mockCli,
-      lastReviewSentAtMs: 100_000,
-      nowMs: 110_000,
-      skipLockCheck: true
+    // Wakes 1 to 4: a check is open and no review is due yet.
+    fs.writeFileSync(paths.requestedPath, '7\n', 'utf8')
+    for (let i = 0; i < 4; i++) assert.equal((await wake()).action, 'skipped')
+    // Wake 5: the self-review, even though a check is open.
+    const review = await wake()
+    assert.equal(review.action, 'self-review', review.message)
+    assert.equal(review.wake, 5)
+    // Wake 6: the supervisor is still reviewing, so nothing goes out.
+    supervisor.state = 'working'
+    assert.equal((await wake()).action, 'skipped')
+    // Wake 7: idle again, so the review is done: /compact.
+    supervisor.state = 'done'
+    assert.equal((await wake()).action, 'compact')
+    // Wake 8: the next check.
+    fs.writeFileSync(paths.completedPath, '7\n', 'utf8')
+    const check = await wake()
+    assert.equal(check.action, 'check', check.message)
+    assert.deepEqual(sent, ['Supervisor self-review (after check 6)', '/compact', 'Scheduled backlog check 8'])
+    assert.deepEqual(JSON.parse(fs.readFileSync(paths.wakeStatePath, 'utf8')), {
+      wakes: 8,
+      lastReviewWake: 5,
+      lastReviewCheck: 6,
+      compactPending: false,
+      lastReviewAtMs: 1_300_000
     })
-    assert.equal(r2.action, 'skipped')
+  })
 
-    const r3 = await executeSupervisorTick(TEST_SETTINGS, 'auto', {
-      paths,
-      cli: mockCli,
-      lastReviewSentAtMs: 100_000,
-      nowMs: 135_000,
-      skipLockCheck: true
-    })
-    assert.equal(r3.action, 'compact')
+  it('keeps a self-review due when its send fails, so the next wake retries', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.completedPath, '6\n', 'utf8')
+    fs.writeFileSync(paths.requestedPath, '6\n', 'utf8')
+    const mockCli = async (args: string[]) => {
+      if (args[0] === 'automations' && args[1] === 'runs') return { runs: [] }
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return { terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }] }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return { agents: [{ paneKey: 't1:l1', state: 'done', title: 'Supervisor' }] }
+      if (args[0] === 'orchestration' && args[1] === 'send') throw new Error('send failed')
+      return {}
+    }
+    const settings = { ...TEST_SETTINGS, selfReviewEveryWakes: 1 }
+    await assert.rejects(executeWake(settings, 'auto', { paths, cli: mockCli, skipLockCheck: true }), /send failed/)
+    // The wake is counted, but the self-review it could not send is still due.
+    const state = JSON.parse(fs.readFileSync(paths.wakeStatePath, 'utf8'))
+    assert.equal(state.wakes, 1)
+    assert.equal(state.lastReviewWake, 0)
+    assert.equal(state.compactPending, false)
   })
 
   it('validates briefing drafts, U+2028 escaping, and block deduplication', async () => {
@@ -396,8 +428,8 @@ describe('worker integration', () => {
         terminalConnected: false,
         terminalWritable: false,
         supervisorAgentState: 'done',
-        lastTickAt: null,
-        lastTickMessage: 'Ready',
+        lastWakeAt: null,
+        lastWakeMessage: 'Ready',
         automationEnabled: false,
         automationLastRunAt: null
       },
@@ -471,7 +503,7 @@ describe('worker integration', () => {
     assert.equal(fs.readFileSync(paths.promptFile, 'utf8'), currentBefore)
   })
 
-  it('boots, passes precheck, runs tick with inline default prompt, and lists built-in in empty $HOME', async () => {
+  it('boots, passes precheck, runs a check with inline default prompt, and lists built-in in empty $HOME', async () => {
     const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-sup-empty-'))
     tempDirs.push(emptyHome)
     const paths = defaultPaths(emptyHome)
@@ -512,8 +544,8 @@ describe('worker integration', () => {
         terminalConnected: true,
         terminalWritable: true,
         supervisorAgentState: 'done',
-        lastTickAt: null,
-        lastTickMessage: 'Ready',
+        lastWakeAt: null,
+        lastWakeMessage: 'Ready',
         automationEnabled: false,
         automationLastRunAt: null
       },
@@ -526,18 +558,18 @@ describe('worker integration', () => {
       [{ name: '__builtin__', label: 'supervisor-prompt-default (built-in)' }]
     )
 
-    const tickRes = await executeSupervisorTick(TEST_SETTINGS, 'auto', {
+    const wakeRes = await executeWake(TEST_SETTINGS, 'auto', {
       paths,
       cli: mockCli,
       nowMs: 100_000,
       skipLockCheck: true
     })
-    assert.equal(tickRes.action, 'tick')
+    assert.equal(wakeRes.action, 'check')
     assert.equal(sentPayloads.length, 1)
     assert.ok(sentPayloads[0].stdin?.includes('Scheduled backlog check #1.'))
     assert.ok(sentPayloads[0].stdin?.includes(paths.completedPath))
 
-    const reviewRes = await executeSupervisorTick(TEST_SETTINGS, 'self-review', {
+    const reviewRes = await executeWake(TEST_SETTINGS, 'self-review', {
       paths,
       cli: mockCli,
       nowMs: 200_000,
@@ -546,6 +578,9 @@ describe('worker integration', () => {
     assert.equal(reviewRes.action, 'self-review')
     assert.equal(sentPayloads.length, 2)
     assert.ok(sentPayloads[1].stdin?.includes(DEFAULT_SELF_REVIEW_INSTRUCTIONS.slice(0, 40)))
+    // The default self-review names the checks it covers and leaves no placeholder behind.
+    assert.match(sentPayloads[1].stdin ?? '', /Review (checks \d+ to \d+|the supervisor's recent work)/)
+    assert.doesNotMatch(sentPayloads[1].stdin ?? '', /\{checks\}|\{completed\}/)
     assert.ok(!sentPayloads[1].stdin?.includes('~/reports/orca-backlog.md'))
 
     const host = mockHost({ settings: { supervisorTerminal: 'term_sup', clockEnabled: false } })
@@ -683,7 +718,7 @@ describe('Supervisor auto-launch', () => {
       return {}
     }
 
-    const res = await executeSupervisorTick(
+    const res = await executeWake(
       { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorProject: 'alpha' },
       'auto',
       {
@@ -692,7 +727,7 @@ describe('Supervisor auto-launch', () => {
         skipLockCheck: true
       }
     )
-    assert.equal(res.action, 'tick')
+    assert.equal(res.action, 'check')
     assert.equal(res.launchedHandle, 'term_new_sup')
     assert.equal(launchedCalls.length, 1)
     assert.ok(launchedCalls[0].includes('path:/tmp/alpha'))
@@ -715,7 +750,7 @@ describe('Supervisor auto-launch', () => {
       return {}
     }
 
-    const sr = await executeSupervisorTick({ ...TEST_SETTINGS, supervisorTerminal: '', automationId: '' }, 'self-review', {
+    const sr = await executeWake({ ...TEST_SETTINGS, supervisorTerminal: '', automationId: '' }, 'self-review', {
       paths,
       cli: mockCli,
       skipLockCheck: true
@@ -723,7 +758,7 @@ describe('Supervisor auto-launch', () => {
     assert.equal(sr.action, 'skipped')
     assert.equal(launchedCalls.length, 0)
 
-    const missingWt = await executeSupervisorTick(
+    const missingWt = await executeWake(
       { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorProject: 'missing-proj' },
       'auto',
       { paths, cli: mockCli, skipLockCheck: true }
@@ -1782,14 +1817,14 @@ describe('worker: handler input hardening', () => {
   })
 })
 
-describe('worker: tick warnings', () => {
-  it('shows one notification for a repeated tick warning', async () => {
+describe('worker: wake warnings', () => {
+  it('shows one notification for a repeated wake warning', async () => {
     const paths = makeTempPaths()
     const world: FakeWorld = { terminals: [{ handle: 'other', tabId: 'x', leafId: 'y' }], terminalsTruncated: true, agents: [] }
     const { host, w } = await mountWith(paths, worldCli(world, []))
 
     for (let i = 0; i < 3; i++) {
-      const res: any = await w.request('supervisor.tick', { mode: 'auto' })
+      const res: any = await w.request('mentat.wake', { mode: 'auto' })
       assert.equal(res.warning, true)
     }
 
@@ -1799,6 +1834,35 @@ describe('worker: tick warnings', () => {
     assert.equal(warnings.length, 1)
     await w.deactivate()
   })
+})
+
+describe('worker: self-review interval setting', () => {
+  it('saves a new self-review interval and shows it in the clock status', async () => {
+    const paths = makeTempPaths()
+    const { host, w } = await mountWith(paths, worldCli({ terminals: [], agents: [] }, []))
+    const before: any = await w.request('supervisor.refresh')
+    assert.equal(before.clock.selfReviewEveryWakes, 50)
+
+    const snap: any = await w.request('supervisor.setSelfReviewEvery', { every: 12 })
+
+    assert.equal(snap.clock.selfReviewEveryWakes, 12)
+    assert.equal(snap.clock.wakesUntilSelfReview, 12)
+    assert.equal(snap.clock.selfReviewWaitsForCheck, true)
+    assert.equal(host.data().settings.selfReviewEveryWakes, 12)
+    await w.deactivate()
+  })
+
+  for (const every of [0, -3, 2.5, 10001, 'abc', null]) {
+    it(`refuses a self-review interval of ${JSON.stringify(every)} and keeps the old one`, async () => {
+      const paths = makeTempPaths()
+      const { host, w } = await mountWith(paths, worldCli({ terminals: [], agents: [] }, []), { selfReviewEveryWakes: 20 })
+      await assert.rejects(w.request('supervisor.setSelfReviewEvery', { every } as any), /between 1 and 10000/)
+      assert.equal(host.data().settings.selfReviewEveryWakes, 20)
+      const snap: any = await w.request('supervisor.refresh')
+      assert.equal(snap.clock.selfReviewEveryWakes, 20)
+      await w.deactivate()
+    })
+  }
 })
 
 describe('worker: ask settings reach the supervisor check', () => {
@@ -1817,9 +1881,9 @@ describe('worker: ask settings reach the supervisor check', () => {
     const { w } = await mountWith(paths, worldCli(idleWorld(), calls), { supervisorTerminal: 'term_sup', ...settings })
     // With timers off the worker reads its settings on the first snapshot.
     await w.request('supervisor.snapshot')
-    const res: any = await w.request('supervisor.tick', { mode: 'tick' })
+    const res: any = await w.request('mentat.wake', { mode: 'check' })
     await w.deactivate()
-    assert.equal(res.action, 'tick', res.message)
+    assert.equal(res.action, 'check', res.message)
     const send = callsOf(calls, 'orchestration', 'send').find((c) => c.args.some((a) => a.startsWith('Scheduled backlog check')))
     return String(send?.stdin)
   }
@@ -1892,7 +1956,7 @@ describe('worker: ask sections in the .mentat briefing', () => {
   })
 })
 
-describe('worker: maintenance timer backoff', () => {
+describe('worker: clock wakes', () => {
   afterEach(() => mock.timers.reset())
 
   const flush = async () => {
@@ -1905,48 +1969,35 @@ describe('worker: maintenance timer backoff', () => {
     }
   }
 
-  it('backs off while the supervisor is busy and collects a snapshot only after a real action', async () => {
+  it('sends the self-review and /compact on clock wakes, with no polling in between', async () => {
     const paths = makeTempPaths()
     fs.writeFileSync(paths.completedPath, '6\n')
     fs.writeFileSync(paths.requestedPath, '6\n')
-    const supervisor = { orcaSessionId: 's1', agent: 'claude', state: 'working', title: 'Orca backlog supervisor', paneKey: 't1:l1' }
     const world: FakeWorld = {
       terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }],
-      agents: [supervisor]
+      agents: [{ orcaSessionId: 's1', agent: 'claude', state: 'done', title: 'Orca backlog supervisor', paneKey: 't1:l1' }]
     }
     const calls: CliCall[] = []
     mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
-    const { w } = await mountWith(paths, worldCli(world, calls), { clockEnabled: true }, { disableTimers: false })
+    const { w } = await mountWith(paths, worldCli(world, calls), { clockEnabled: true, intervalSeconds: 60, selfReviewEveryWakes: 2 }, { disableTimers: false })
     await flush()
+    const toSupervisor = () =>
+      calls
+        .filter((c) => (c.args[0] === 'orchestration' || c.args[0] === 'terminal') && c.args[1] === 'send')
+        .map((c) => ({ at: c.at, what: c.args[c.args.indexOf(c.args[0] === 'terminal' ? '--text' : '--subject') + 1] }))
 
-    // Tick attempts and collections per timestamp: a tick lists terminals without listing projects.
-    const perTime = () => {
-      const byAt = new Map<number, { ticks: number; collections: number }>()
-      for (const c of calls) {
-        const e = byAt.get(c.at) ?? { ticks: 0, collections: 0 }
-        if (c.args[0] === 'terminal' && c.args[1] === 'list') e.ticks += 1
-        if (c.args[0] === 'project' && c.args[1] === 'list') {
-          e.collections += 1
-          e.ticks -= 1
-        }
-        byAt.set(c.at, e)
-      }
-      return byAt
-    }
-
+    await advance(59)
+    assert.deepEqual(toSupervisor(), [], 'nothing before the first wake')
+    await advance(1)
+    // Wake 1: a check. Wake 2: the self-review is due. Wake 3: /compact.
     await advance(120)
-    const busy = [...perTime().entries()].filter(([, e]) => e.ticks > 0)
-    assert.ok(busy.length >= 2 && busy.length <= 6, `tick attempts bounded by backoff: ${busy.length}`)
-    for (const [at, e] of busy) assert.equal(e.collections, 0, `no forced snapshot after skipped tick at ${at}`)
-
-    supervisor.state = 'done'
-    const sendsBefore = callsOf(calls, 'orchestration', 'send').length
-    await advance(61)
-    const reviewSends = callsOf(calls, 'orchestration', 'send')
-      .slice(sendsBefore)
-      .filter((c) => c.args.some((a) => a.startsWith('Supervisor self-review')))
-    assert.equal(reviewSends.length, 1)
-    assert.equal(perTime().get(reviewSends[0].at)?.collections, 1, 'one snapshot follows the review')
+    const sends = toSupervisor()
+    assert.deepEqual(
+      sends.map((x) => x.what),
+      ['Scheduled backlog check 7', 'Supervisor self-review (after check 6)', '/compact']
+    )
+    for (const x of sends) assert.equal((x.at - 1_000_000) % 60_000, 0, `sent at a wake, not between wakes (${x.at})`)
+    assert.equal(JSON.parse(fs.readFileSync(paths.wakeStatePath, 'utf8')).wakes, 3)
     await w.deactivate()
   })
 
@@ -1958,58 +2009,6 @@ describe('worker: maintenance timer backoff', () => {
     }
     return { supervisor, world }
   }
-  const reviewSendsSince = (calls: CliCall[], from: number) =>
-    callsOf(calls, 'orchestration', 'send')
-      .slice(from)
-      .filter((c) => c.args.some((a) => a.startsWith('Supervisor self-review')))
-
-  it('keeps maintenance running after a settings read briefly shows the clock off', async () => {
-    const paths = makeTempPaths()
-    fs.writeFileSync(paths.completedPath, '6\n')
-    fs.writeFileSync(paths.requestedPath, '6\n')
-    const { supervisor, world } = busySupervisorWorld()
-    const calls: CliCall[] = []
-    const live = { clockEnabled: true }
-    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
-    // settings.get answers from `live` without telling onDidChange, as a racing or transient read would.
-    const { w } = await mountWith(paths, worldCli(world, calls), {}, { disableTimers: false }, {
-      'settings.get': () => ({ settings: { supervisorTerminal: '', clockEnabled: live.clockEnabled, intervalSeconds: 600 } })
-    })
-    await flush()
-
-    live.clockEnabled = false
-    await w.request('supervisor.refresh')
-    await advance(70)
-    live.clockEnabled = true
-    await w.request('supervisor.refresh')
-    supervisor.state = 'done'
-    const before = callsOf(calls, 'orchestration', 'send').length
-    await advance(120)
-
-    assert.equal(reviewSendsSince(calls, before).length, 1)
-    await w.deactivate()
-  })
-
-  it('restarts maintenance when the clock is turned off and on again', async () => {
-    const paths = makeTempPaths()
-    fs.writeFileSync(paths.completedPath, '6\n')
-    fs.writeFileSync(paths.requestedPath, '6\n')
-    const { supervisor, world } = busySupervisorWorld()
-    const calls: CliCall[] = []
-    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
-    const { w } = await mountWith(paths, worldCli(world, calls), { clockEnabled: true }, { disableTimers: false })
-    await flush()
-
-    await w.request('supervisor.toggleClock', { enabled: false })
-    await advance(30)
-    await w.request('supervisor.toggleClock', { enabled: true })
-    supervisor.state = 'done'
-    const before = callsOf(calls, 'orchestration', 'send').length
-    await advance(30)
-
-    assert.equal(reviewSendsSince(calls, before).length, 1)
-    await w.deactivate()
-  })
 
   interface ClockFaults {
     /** How many coming settings reads return `{}` (as a transient bad read would). */
@@ -2055,25 +2054,25 @@ describe('worker: maintenance timer backoff', () => {
       },
       { host }
     )
-    const ticks = () => w.logs.filter((l) => l.startsWith('Clock tick (')).length
-    return { w, lock, ticks }
+    const wakes = () => w.logs.filter((l) => l.startsWith('Mentat wake (')).length
+    return { w, lock, wakes }
   }
 
   it('recovers the clock after one bad settings read in a settings change', async () => {
     const paths = makeTempPaths()
     const faults: ClockFaults = { badReads: 0, overlay: {} }
     mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
-    const { w, lock, ticks } = await mountClock(paths, faults)
+    const { w, lock, wakes } = await mountClock(paths, faults)
     await flush()
     await advance(250)
-    assert.equal(ticks(), 2)
+    assert.equal(wakes(), 2)
 
     faults.badReads = 1
     await w.request('supervisor.setSupervisorProject', { project: '' })
-    const before = ticks()
+    const before = wakes()
     await advance(400)
 
-    assert.ok(ticks() - before >= 2, `ticks after one bad read: ${ticks() - before}`)
+    assert.ok(wakes() - before >= 2, `wakes after one bad read: ${wakes() - before}`)
     assert.equal(lock.held, 1)
     const snap: any = await w.request('supervisor.refresh')
     assert.equal(snap.clock.builtInClockRunning, true)
@@ -2083,22 +2082,22 @@ describe('worker: maintenance timer backoff', () => {
   it('stops for good on a toggle off, releasing the lock, and runs one interval after a toggle on', async () => {
     const paths = makeTempPaths()
     mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
-    const { w, lock, ticks } = await mountClock(paths, { badReads: 0, overlay: {} })
+    const { w, lock, wakes } = await mountClock(paths, { badReads: 0, overlay: {} })
     await flush()
     await advance(130)
-    assert.equal(ticks(), 1)
+    assert.equal(wakes(), 1)
 
     await w.request('supervisor.toggleClock', { enabled: false })
-    const offAt = ticks()
+    const offAt = wakes()
     await advance(400)
-    assert.equal(ticks(), offAt)
+    assert.equal(wakes(), offAt)
     assert.equal(lock.held, 0)
 
     await w.request('supervisor.toggleClock', { enabled: true })
     await w.request('supervisor.toggleClock', { enabled: true })
-    const onAt = ticks()
+    const onAt = wakes()
     await advance(365)
-    assert.equal(ticks() - onAt, 3)
+    assert.equal(wakes() - onAt, 3)
     assert.equal(lock.held, 1)
     await w.deactivate()
   })
@@ -2107,16 +2106,16 @@ describe('worker: maintenance timer backoff', () => {
     const paths = makeTempPaths()
     const faults: ClockFaults = { badReads: 0, overlay: {} }
     mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
-    const { w, lock, ticks } = await mountClock(paths, faults)
+    const { w, lock, wakes } = await mountClock(paths, faults)
     await flush()
     await advance(130)
 
     faults.overlay = { intervalSeconds: 300 }
     await w.request('supervisor.setSupervisorProject', { project: '' })
-    const before = ticks()
+    const before = wakes()
     await advance(910)
 
-    assert.equal(ticks() - before, 3)
+    assert.equal(wakes() - before, 3)
     assert.equal(lock.held, 1)
     await w.deactivate()
   })

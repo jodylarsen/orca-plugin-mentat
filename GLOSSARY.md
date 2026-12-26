@@ -1,0 +1,55 @@
+# Glossary
+
+The words Mentat's code, panel, prompts and docs use for its own work. Use these
+terms, with these meanings, in new code, UI text and agent-facing text.
+
+**Mentat wake**
+: One run of Mentat's deterministic wake script (`src/wake.ts`, executed by
+  `executeWake` in `src/supervisor-state.ts`). The built-in clock wakes Mentat
+  every `intervalSeconds`; **Wake now** on the Supervisor tab runs one by hand.
+  A wake looks at the supervisor and the check counters and sends at most one
+  thing, in this order: the `/compact` owed by the last self-review, a
+  self-review when one is due, or the next check. It often sends nothing, for
+  example while the supervisor is busy or a check is still open. Every wake
+  the clock or **Wake now** runs is counted, including those that send
+  nothing. Two kinds are not counted: a wake skipped because another clock
+  holds `clock.lock`, and one that arrives while another wake (or a forced
+  self-review) is still running. In
+  code and UI text inside Mentat, plain *wake* is enough. The panel handler is
+  `mentat.wake`.
+
+**Check**
+: One numbered round of supervisor work, sent by a wake as
+  "Scheduled backlog check N". The `requested` counter holds the number of the
+  last check sent and `completed` the last one the supervisor finished; a check
+  is open while `requested > completed`. The `{cycle}` placeholder in a
+  supervisor prompt is the check number (the placeholder keeps its old name so
+  existing prompts stay valid).
+
+**Self-review**
+: A check-free round in which the supervisor reviews the checks since the last
+  self-review and may write a prompt *proposal*. It is due every
+  `selfReviewEveryWakes` wakes (default 50, set in the plugin settings or on
+  the Supervisor tab), counting the wakes the review and its `/compact` take,
+  and only once a check has completed since the last self-review, so a
+  self-review is always followed by a check. **Self-Review** on the Supervisor tab sends one at once;
+  that does not count as a wake.
+
+**Compaction (`/compact`)**
+: Sent to the supervisor terminal on the first idle wake after a self-review,
+  so the supervisor starts its next check with a fresh context. It waits at
+  least 30 seconds after the self-review was sent, so it cannot reach the
+  terminal ahead of the review.
+
+**CI check**
+: A forge's status check on a commit (GitHub Actions, Forgejo CI). Always write
+  "CI check", never plain "check", for these.
+
+**Run**
+: Only an Orca orchestration Run. Do not call a wake, check or self-review a
+  run.
+
+**Retired terms**
+: *tick* (now *wake*), *cycle* (now *check*, except the `{cycle}` placeholder),
+  and the *maintenance loop* (its self-review and `/compact` timers are now
+  part of the wake).

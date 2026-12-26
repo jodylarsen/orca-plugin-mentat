@@ -445,7 +445,7 @@ export async function collectOrcaMindMap(
     parentId: null,
     kind: 'supervisor',
     label: 'Mentat',
-    subtitle: `Cycle #${completedCycle} · ${hosts.join(', ')}`,
+    subtitle: `Check #${completedCycle} · ${hosts.join(', ')}`,
     state: normalizeAgentState(supervisorAgentState),
     host: 'local',
     agentType: supAgent?.agent || undefined,

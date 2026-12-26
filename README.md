@@ -37,7 +37,7 @@ Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Git
   - The states, their labels and the rules that derive them from Orca's agent status live in one definition, `src/session-states.ts`
 - **Supervisor Clock & Precheck**:
   - Enforces OS-level `flock` on `~/.local/state/orca-supervisor/clock.lock`
-  - 6-cycle self-review + 30s grace period + `/compact` cadence
+  - Each Mentat wake (see [GLOSSARY.md](GLOSSARY.md)) sends at most one of: the `/compact` owed by the last self-review, a self-review every N wakes (default 50, set on the Supervisor tab or in settings), or the next check
   - Active supervisor precheck parity (`orca-backlog.md`, automation runs, active supervisor panes)
 - **Briefings, Blockers & OpenProject Coverage**:
   - `flock`-protected `briefings/ledger.jsonl` (`sent`, `answer`, `block`, `reported`)
@@ -67,7 +67,7 @@ It validates the manifest, syntax-checks the panel and editor scripts and runs t
 
 ## Supervisor prompt versions
 
-The supervisor cannot change its own prompt. Its 6-cycle self-review may write
+The supervisor cannot change its own prompt. Its periodic self-review may write
 a proposed prompt to `proposals/` inside the prompt directory; it goes live
 only when the owner approves it. An approval is always for exact bytes: the
 worker sends a sha256 with what it shows the owner, the panel sends it back,

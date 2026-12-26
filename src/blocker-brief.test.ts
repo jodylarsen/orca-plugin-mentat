@@ -61,6 +61,13 @@ describe('supervisor prompt carries the brief rules', () => {
     assert.ok(DEFAULT_SUPERVISOR_PROMPT.includes('{decisions_dir}'))
   })
 
+  it('names no machine, account or operating-system specifics', () => {
+    // The built-in default ships to every owner on every platform; local details go in a prompt version.
+    for (const banned of [/\/home\//, /~\//, /\/proc\//, /\bfree -m\b/, /\bnproc\b/, /\bflock\b/]) {
+      assert.doesNotMatch(DEFAULT_SUPERVISOR_PROMPT, banned)
+    }
+  })
+
   it('forbids fabricated content and requires verified sources', () => {
     const rules = briefInstructions('/x/decisions')
     assert.match(rules, /No fabricated content/)

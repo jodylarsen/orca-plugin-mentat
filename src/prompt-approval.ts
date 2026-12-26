@@ -126,7 +126,7 @@ function problemsFromFacts(facts: PromptFacts, limits: { maxChars: number; activ
   if (facts.missing.length > 0) {
     problems.push({
       code: 'placeholders',
-      message: `Prompt must contain ${facts.missing.join(' and ')} so the clock can fill in the cycle and completion file`
+      message: `Prompt must contain ${facts.missing.join(' and ')} so each wake can fill in the check number and completion file`
     })
   }
   const { maxChars, activeChars } = limits

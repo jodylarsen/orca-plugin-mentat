@@ -46,7 +46,7 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
       .join('')
 
   const stateErrorHtml = c.stateError
-    ? `<div class="avviso c-error" role="alert">Clock state files are unreadable: ${esc(c.stateError)}. Cycle counts and precheck results may be wrong until this is fixed.</div>`
+    ? `<div class="avviso c-error" role="alert">Clock state files are unreadable: ${esc(c.stateError)}. Check and wake counts and precheck results may be wrong until this is fixed.</div>`
     : ''
 
   container.innerHTML = `
@@ -60,14 +60,15 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
         <div class="ins-kv">
           <span class="ins-k">Project</span>
           <span class="ins-v"><select id="supervisor-project-select" class="theme-select proj-select" title="${esc(selectedProject || 'None (~)')}">${projectOptionsHtml}</select></span>
-          <span class="ins-k">Cycle</span><span class="ins-v">${c.requested}</span>
+          <span class="ins-k">Check</span><span class="ins-v">${c.requested}</span>
           <span class="ins-k">Terminal</span><span class="ins-v">${c.terminalConnected ? 'connected' : 'offline'}${c.terminalWritable ? ', writable' : ''}, state=${esc(stateLabel(snap.sessionStateMachine, c.supervisorAgentState))}</span>
-          <span class="ins-k">Active Run</span><span class="ins-v">${activeRunHtml}</span>
-          <span class="ins-k">Last Run</span><span class="ins-v">${fmtTime(c.lastTickAt)} — ${esc(c.lastTickMessage)}</span>
+          <span class="ins-k">Active supervisor</span><span class="ins-v">${activeRunHtml}</span>
+          <span class="ins-k">Self-review</span><span class="ins-v">${selfReviewHtml(c)}</span>
+          <span class="ins-k">Last wake</span><span class="ins-v">${fmtTime(c.lastWakeAt)} — ${esc(c.lastWakeMessage)}</span>
         </div>
         <div class="ins-actions">
-          <button type="button" class="mm-btn" data-tick="auto" ${c.cycleRunning || (c.activeSupervisors && c.activeSupervisors.length > 0) ? 'disabled' : ''}>${c.cycleRunning || (c.activeSupervisors && c.activeSupervisors.length > 0) ? '<span class="mm-spinner" aria-label="Running"></span>' : 'Run Now'}</button>
-          <button type="button" class="mm-btn" data-tick="self-review">Self-Review</button>
+          <button type="button" class="mm-btn" data-wake="auto" title="Run one Mentat wake now: it sends a /compact, a self-review or the next check, whichever is due" ${c.checkRunning || (c.activeSupervisors && c.activeSupervisors.length > 0) ? 'disabled' : ''}>${c.checkRunning || (c.activeSupervisors && c.activeSupervisors.length > 0) ? '<span class="mm-spinner" aria-label="Running"></span>' : 'Wake now'}</button>
+          <button type="button" class="mm-btn" data-wake="self-review" title="Send a self-review now; it does not count as a wake">Self-Review</button>
           <button type="button" class="mm-btn" data-action="refresh-op">Refresh Issues</button>
         </div>
       </section>
@@ -283,4 +284,14 @@ export function renderTicketsView(container, snap) {
   container.innerHTML =
     sectionsHtml ||
     '<section class="card"><div class="card-title"><span>Tickets</span></div><p class="ins-k">No tickets indexed yet. Connect Jira/Linear in Orca or click Refresh Issues.</p></section>'
+}
+
+/** The clock card's self-review row: wakes left until the next one and the editable interval. */
+export function selfReviewHtml(c) {
+  const every = Number.isInteger(c.selfReviewEveryWakes) ? c.selfReviewEveryWakes : 50
+  const left = Number.isInteger(c.wakesUntilSelfReview) ? c.wakesUntilSelfReview : every
+  const due =
+    left > 0 ? `in ${left} wake${left === 1 ? '' : 's'}` : c.selfReviewWaitsForCheck ? 'due once the next check completes' : 'due now'
+  const compact = c.compactPending ? '; /compact owed on the next idle wake' : ''
+  return `${esc(due)}${esc(compact)} · every <input id="self-review-every" type="number" min="1" max="10000" step="1" value="${esc(String(every))}" class="theme-input num-input" aria-label="Self-review every N wakes"> wakes <button type="button" class="mm-btn" data-action="save-self-review-every">Save</button>`
 }

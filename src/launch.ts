@@ -29,7 +29,7 @@ export function readSelectionStrict(paths: SupervisorPaths): Selection {
   return parse({ agent, model, effort })
 }
 
-/** Tolerant read used by ticks and launches: a corrupt file means "Orca defaults". */
+/** Tolerant read used by wakes and launches: a corrupt file means "Orca defaults". */
 export function readSelection(paths: SupervisorPaths): Selection {
   try {
     return readSelectionStrict(paths)
