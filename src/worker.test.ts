@@ -109,7 +109,9 @@ describe('supervisor-state', () => {
       return { messageId: 'msg_1' }
     }
     const settings = { ...TEST_SETTINGS, selfReviewEveryWakes: 5 }
-    const wake = () => executeWake(settings, 'auto', { paths, cli: mockCli, skipLockCheck: true })
+    let nowMs = 1_000_000
+    // One wake a minute, so the /compact is past its 30 s grace after the self-review.
+    const wake = () => executeWake(settings, 'auto', { paths, cli: mockCli, skipLockCheck: true, nowMs: (nowMs += 60_000) })
 
     // Wakes 1 to 4: a check is open and no review is due yet.
     fs.writeFileSync(paths.requestedPath, '7\n', 'utf8')
@@ -133,7 +135,8 @@ describe('supervisor-state', () => {
       wakes: 8,
       lastReviewWake: 5,
       lastReviewCheck: 6,
-      compactPending: false
+      compactPending: false,
+      lastReviewAtMs: 1_300_000
     })
   })
 

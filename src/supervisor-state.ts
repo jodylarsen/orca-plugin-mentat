@@ -1714,11 +1714,12 @@ export async function executeWake(
   if (read.error) opts.logError?.('wake', read.error)
   const counted = mode === 'auto' ? countWake(read.state) : read.state
   let next = counted
+  const nowMs = opts.nowMs ?? Date.now()
   const record = (decision: WakeDecision, completed: number) => {
-    next = afterWake(counted, decision, completed)
+    next = afterWake(counted, decision, completed, nowMs)
   }
   try {
-    const res = await performWake(settings, mode, counted, record, { ...opts, paths })
+    const res = await performWake(settings, mode, counted, record, { ...opts, paths, nowMs })
     return mode === 'auto' ? { ...res, wake: counted.wakes } : res
   } finally {
     if (next !== read.state) {
@@ -1746,7 +1747,7 @@ async function performWake(
     const completed = readCount(paths.completedPath)
     const requested = readCount(paths.requestedPath)
     const selfReviewEveryWakes = settings.selfReviewEveryWakes ?? Number.NaN
-    return { decision: decideWake({ mode, supervisor: presence, supervisorState, completed, requested, state: wake, selfReviewEveryWakes }), completed }
+    return { decision: decideWake({ mode, supervisor: presence, supervisorState, completed, requested, state: wake, selfReviewEveryWakes, nowMs }), completed }
   }
 
   const termList = await listAllTerminals(cli)
