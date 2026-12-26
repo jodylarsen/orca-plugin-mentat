@@ -682,7 +682,7 @@ describe('checks use only the approved prompt', () => {
     const { cli, sent } = supervisorCli()
     const logged: string[] = []
 
-    const res = await executeSupervisorTick(SETTINGS, 'tick', {
+    const res = await executeSupervisorTick(SETTINGS, 'check', {
       paths,
       cli,
       skipLockCheck: true,

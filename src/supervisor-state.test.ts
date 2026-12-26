@@ -13,8 +13,6 @@ import {
   executeSupervisorTick,
   runSupervisorPrecheck,
   getBriefingStatuses,
-  isCompactionDue,
-  isSelfReviewDue,
   readClockState,
   readLedger,
   readLedgerDetailed,
@@ -140,7 +138,7 @@ describe('corrupt state files', () => {
     assert.deepEqual(alpha?.activeBlockers, ['INC-1', 'INC-2'])
     assert.match(alpha?.error || '', /1 unreadable line/)
   })
-  it('a corrupt counter yields stateError and never throws from the due checks', () => {
+  it('a corrupt counter yields stateError and leaves the wake counts readable', () => {
     // Arrange
     const paths = makeTempPaths()
     fs.mkdirSync(paths.stateDir, { recursive: true })
@@ -153,8 +151,8 @@ describe('corrupt state files', () => {
     // Assert
     assert.match(clock.stateError || '', /Invalid counter value in completed/)
     assert.equal(clock.requested, 7)
-    assert.equal(isSelfReviewDue(paths), false)
-    assert.equal(isCompactionDue(paths, 0, Date.now()), false)
+    assert.equal(clock.wakesUntilSelfReview, 50)
+    assert.equal(clock.compactPending, false)
   })
 
   it('healthy state has no stateError', () => {
@@ -961,7 +959,7 @@ describe('ask policy in the supervisor tick', () => {
 
   async function tickBody(paths: SupervisorPaths, nowMs: number, settings: PluginSettings = SETTINGS): Promise<string> {
     const { cli, calls } = supervisorCli()
-    const res = await executeSupervisorTick(settings, 'tick', { paths, cli, skipLockCheck: true, nowMs })
+    const res = await executeSupervisorTick(settings, 'check', { paths, cli, skipLockCheck: true, nowMs })
     assert.equal(res.action, 'tick', res.message)
     const send = calls.find((c) => c.args[0] === 'orchestration' && c.args[1] === 'send')
     return String(send?.stdin)
@@ -1007,7 +1005,7 @@ describe('ask policy in the supervisor tick', () => {
       if (args[0] === 'orchestration' && args[1] === 'send') return new Error('send failed')
       return {}
     })
-    await assert.rejects(executeSupervisorTick(SETTINGS, 'tick', { paths, cli, skipLockCheck: true, nowMs: MORNING }))
+    await assert.rejects(executeSupervisorTick(SETTINGS, 'check', { paths, cli, skipLockCheck: true, nowMs: MORNING }))
     assert.equal(fs.existsSync(paths.askDigestPath), false)
   })
 

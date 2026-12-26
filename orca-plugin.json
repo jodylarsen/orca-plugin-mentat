@@ -90,6 +90,15 @@
         "maximum": 3600
       },
       {
+        "key": "selfReviewEveryWakes",
+        "title": "Self-review every N wakes",
+        "description": "Number of Mentat wakes between supervisor self-reviews. The self-review goes out at the first wake after that where the supervisor is idle, and a /compact follows at the next idle wake.",
+        "type": "integer",
+        "default": 50,
+        "minimum": 1,
+        "maximum": 10000
+      },
+      {
         "key": "includePairedHosts",
         "title": "Include paired Orca hosts",
         "description": "Collect agents, workspaces, and orchestration data from paired hosts (e.g. remote servers).",
