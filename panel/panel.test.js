@@ -437,6 +437,7 @@ test('selfReviewHtml says when a self-review is due and when a /compact is owed'
   assert.match(selfReviewHtml({ selfReviewEveryWakes: 3, wakesUntilSelfReview: 1 }), /in 1 wake /)
   const html = selfReviewHtml({ selfReviewEveryWakes: 3, wakesUntilSelfReview: 0, compactPending: true })
   assert.match(html, /due now; \/compact owed on the next idle wake/)
+  assert.match(selfReviewHtml({ selfReviewEveryWakes: 3, wakesUntilSelfReview: 0, selfReviewWaitsForCheck: true }), /due once the next check completes/)
 })
 
 test('selfReviewHtml falls back to the default when the clock status has no interval', () => {

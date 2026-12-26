@@ -279,7 +279,7 @@ function renderAll(force = false) {
 
   $('footer-status').textContent = snapshot.errors?.length
     ? `${snapshot.errors.length} warning(s): ${snapshot.errors[0]}`
-    : `${snapshot.hosts.join('+')} · cycle #${snapshot.clock.requested} · ${snapshot.clock.lastWakeMessage}`
+    : `${snapshot.hosts.join('+')} · check #${snapshot.clock.requested} · ${snapshot.clock.lastWakeMessage}`
   $('footer-clock').textContent = new Date(snapshot.generatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 }
 

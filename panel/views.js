@@ -317,7 +317,8 @@ export function renderTicketsView(container, snap) {
 export function selfReviewHtml(c) {
   const every = Number.isInteger(c.selfReviewEveryWakes) ? c.selfReviewEveryWakes : 50
   const left = Number.isInteger(c.wakesUntilSelfReview) ? c.wakesUntilSelfReview : every
-  const due = left === 0 ? 'due now' : `in ${left} wake${left === 1 ? '' : 's'}`
+  const due =
+    left > 0 ? `in ${left} wake${left === 1 ? '' : 's'}` : c.selfReviewWaitsForCheck ? 'due once the next check completes' : 'due now'
   const compact = c.compactPending ? '; /compact owed on the next idle wake' : ''
   return `${esc(due)}${esc(compact)} · every <input id="self-review-every" type="number" min="1" max="10000" step="1" value="${esc(String(every))}" class="theme-input num-input" aria-label="Self-review every N wakes"> wakes <button type="button" class="mm-btn" data-action="save-self-review-every">Save</button>`
 }

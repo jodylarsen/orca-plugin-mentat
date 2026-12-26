@@ -1635,6 +1635,7 @@ describe('worker: self-review interval setting', () => {
 
     assert.equal(snap.clock.selfReviewEveryWakes, 12)
     assert.equal(snap.clock.wakesUntilSelfReview, 12)
+    assert.equal(snap.clock.selfReviewWaitsForCheck, true)
     assert.equal(host.data().settings.selfReviewEveryWakes, 12)
     await w.deactivate()
   })

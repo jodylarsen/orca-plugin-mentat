@@ -205,6 +205,8 @@ export interface ClockStatus {
   wakesUntilSelfReview: number
   /** True from a self-review until the /compact that follows it. */
   compactPending: boolean
+  /** True when no check has completed since the last self-review, so the next one waits for one. */
+  selfReviewWaitsForCheck: boolean
   intervalSeconds: number
   builtInClockRunning: boolean
   externalLockActive: boolean

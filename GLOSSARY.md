@@ -12,7 +12,9 @@ terms, with these meanings, in new code, UI text and agent-facing text.
   self-review when one is due, or the next check. It often sends nothing, for
   example while the supervisor is busy or a check is still open. Every wake
   the clock or **Wake now** runs is counted, including those that send
-  nothing; a wake skipped because another clock holds `clock.lock` is not. In
+  nothing. Two kinds are not counted: a wake skipped because another clock
+  holds `clock.lock`, and one that arrives while another wake (or a forced
+  self-review) is still running. In
   code and UI text inside Mentat, plain *wake* is enough. The panel handler is
   `mentat.wake`.
 
@@ -28,12 +30,16 @@ terms, with these meanings, in new code, UI text and agent-facing text.
 : A check-free round in which the supervisor reviews the checks since the last
   self-review and may write a prompt *proposal*. It is due every
   `selfReviewEveryWakes` wakes (default 50, set in the plugin settings or on
-  the Supervisor tab). **Self-Review** on the Supervisor tab sends one at once;
+  the Supervisor tab), counting the wakes the review and its `/compact` take,
+  and only once a check has completed since the last self-review, so a
+  self-review is always followed by a check. **Self-Review** on the Supervisor tab sends one at once;
   that does not count as a wake.
 
 **Compaction (`/compact`)**
 : Sent to the supervisor terminal on the first idle wake after a self-review,
-  so the supervisor starts its next check with a fresh context.
+  so the supervisor starts its next check with a fresh context. It waits at
+  least 30 seconds after the self-review was sent, so it cannot reach the
+  terminal ahead of the review.
 
 **CI check**
 : A forge's status check on a commit (GitHub Actions, Forgejo CI). Always write

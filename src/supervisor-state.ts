@@ -1443,6 +1443,7 @@ export function readClockState(
     selfReviewEveryWakes: selfReviewEvery,
     wakesUntilSelfReview: wakesUntilSelfReview(wakeRead.state, selfReviewEvery),
     compactPending: wakeRead.state.compactPending,
+    selfReviewWaitsForCheck: completed <= wakeRead.state.lastReviewCheck,
     intervalSeconds: settings.intervalSeconds,
     builtInClockRunning: runtime.builtInClockRunning,
     externalLockActive: runtime.externalLockActive,
