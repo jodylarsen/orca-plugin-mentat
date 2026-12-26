@@ -10,7 +10,6 @@ import {
   approvedFileBytes,
   BUILTIN_PROMPT_LABEL,
   BUILTIN_PROMPT_NAME,
-  approvedTextIfChanged,
   boundedDiff,
   lintPromptText,
   MAX_DIFF_LINES,
@@ -21,6 +20,7 @@ import {
   recordApprovedBytes,
   sha256Hex,
   removePromptProposal,
+  writeFileAtomic,
   resolveActivePrompt,
   type ApprovalSource
 } from './prompt-approval'
@@ -69,10 +69,6 @@ export interface PromptVersionView {
   text: string
   /** sha256 of the file's bytes as read for `text`; `switchPromptVersion` needs it back. */
   sha256: string
-  /** Only when this is the approved file and it was changed since: the changes from the approved text. */
-  approvedDiff?: PromptDiffLine[]
-  /** `approvedDiff` was cut at the line cap; the full text is still in `text`. */
-  approvedDiffTruncated?: boolean
 }
 
 export interface PromptSwitchResult {
@@ -90,15 +86,71 @@ export function readPromptVersion(versionName: string, paths: SupervisorPaths): 
   }
   const fileName = promptVersionFileName(raw)
   const bytes = readPromptBytes(promptVersionPath(fileName, paths), fileName)
-  const text = bytes.toString('utf8').trim()
-  const approved = approvedTextIfChanged(paths, fileName, bytes)
-  if (approved === null) return { text, sha256: sha256Hex(bytes) }
-  const changes = boundedDiff(approved, text)
+  return { text: bytes.toString('utf8').trim(), sha256: sha256Hex(bytes) }
+}
+
+/** The file of a stored version, validated as `readPromptVersion` does; null for the built-in default, which has none. */
+export function promptVersionFile(versionName: string, paths: SupervisorPaths): string | null {
+  const raw = String(versionName || '').trim()
+  if (isBuiltinPromptName(raw)) return null
+  return promptVersionPath(promptVersionFileName(raw), paths)
+}
+
+/** Name of the view-only copy of the built-in default prompt, in the state directory. */
+export const BUILTIN_PROMPT_COPY_FILE = 'supervisor-prompt-default.READ-ONLY-COPY.md'
+
+/**
+ * Write the built-in default prompt, which has no file, to a copy the owner can open in an
+ * editor, and return its path. Nothing reads the copy back: its first line says so.
+ */
+export function writeBuiltinPromptCopy(paths: SupervisorPaths): string {
+  const file = path.join(paths.stateDir, BUILTIN_PROMPT_COPY_FILE)
+  const notice =
+    '> Read-only copy of the built-in default supervisor prompt. Edits to this file have no effect. ' +
+    'To change the prompt, press New version in the Mentat panel.'
+  writeFileAtomic(file, `${notice}\n\n${DEFAULT_SUPERVISOR_PROMPT.trim()}\n`)
+  return file
+}
+
+/** What Apply would make active, read now, for the owner to confirm: no prompt text, only its size and changes. */
+export interface PromptVersionReview {
+  /** The version as the panel named it. */
+  version: string
+  /** sha256 of the bytes read; `switchPromptVersion` needs it back. */
+  sha256: string
+  /** Length of the trimmed text. */
+  chars: number
+  /** Version label of the approved prompt the diff is against. */
+  activeVersion: string
+  /** Why it cannot be applied (empty, or a placeholder missing); empty when it can. */
+  problems: string[]
+  /** What the owner should know but may overrule: the size budget. */
+  notes: string[]
+  /** Changes from the approved text to this text. */
+  diff: PromptDiffLine[]
+  /** The diff was cut at the line cap; the full text is in the file. */
+  truncated: boolean
+}
+
+/** A stored version (or the built-in default) as it is on disk now, set against the approved prompt. */
+export function reviewPromptVersion(versionName: string, paths: SupervisorPaths, maxChars = promptMaxChars(undefined)): PromptVersionReview {
+  const { text, sha256 } = readPromptVersion(versionName, paths)
+  const active = resolveActivePrompt(paths)
+  const notes = lintPromptText(text, { maxChars, activeChars: active.text.length })
+    .filter((p) => p.code === 'size')
+    .map((p) => `${p.message}. You can still apply it.`)
+  const shown = boundedDiff(active.text, text)
   return {
-    text,
-    sha256: sha256Hex(bytes),
-    approvedDiff: changes.diff,
-    ...(changes.truncated ? { approvedDiffTruncated: true } : {})
+    version: String(versionName).trim(),
+    sha256,
+    chars: text.length,
+    activeVersion: active.version,
+    problems: [
+      ...blockingProblems(text),
+      ...(shown.truncated ? [`it has too many changes to show in full (over ${MAX_DIFF_LINES} diff lines), so it cannot be applied here`] : [])
+    ],
+    notes,
+    ...shown
   }
 }
 
@@ -182,6 +234,11 @@ export function switchPromptVersion(
   const fileName = promptVersionFileName(raw)
   const bytes = readPromptBytes(promptVersionPath(fileName, paths), fileName)
   requireViewed(fileName, viewedSha256, bytes)
+  // A version is now written in an editor, so what the pasted-prompt check refused is refused here.
+  const problems = blockingProblems(bytes.toString('utf8').trim())
+  if (problems.length > 0) throw new Error(`${fileName} cannot be applied: ${problems.join('; ')}`)
+  // The owner confirms what the review showed; a diff that had to be cut was not shown in full.
+  requireShowable(fileName, resolveActivePrompt(paths).text, bytes.toString('utf8').trim())
   return activateVersion(fileName, bytes, paths, source)
 }
 
@@ -242,23 +299,12 @@ function storePromptVersion(text: string, paths: SupervisorPaths): { fileName: s
 }
 
 /**
- * Store the prompt the owner pasted as a new version and make it current. An empty prompt or one
- * without the placeholders is refused. The size budget is not enforced here, because the owner is
- * the approver: `customPromptWarnings` returns that problem for the panel to show.
+ * Store a copy of the approved prompt as the next version, for the owner to edit. It is not made
+ * active and not recorded as approved: that takes `switchPromptVersion` with the hash of what the
+ * file holds then.
  */
-export function createCustomPromptVersion(text: string, paths: SupervisorPaths): string {
-  const raw = String(text || '')
-  const blocking = lintPromptText(raw, { maxChars: Number.MAX_SAFE_INTEGER, activeChars: 0 })
-  if (blocking.length > 0) throw new Error(blocking[0].message)
-  const stored = storePromptVersion(raw, paths)
-  return activateVersion(stored.fileName, stored.bytes, paths, 'custom').version
-}
-
-/** Size problems of an owner-pasted prompt, measured against the active prompt as it is now. */
-export function customPromptWarnings(text: string, maxChars: number, paths: SupervisorPaths): string[] {
-  return lintPromptText(String(text || ''), { maxChars, activeChars: resolveActivePrompt(paths).text.length })
-    .filter((p) => p.code === 'size')
-    .map((p) => p.message)
+export function createDraftPromptVersion(paths: SupervisorPaths): string {
+  return storePromptVersion(resolveActivePrompt(paths).text, paths).fileName
 }
 
 /**

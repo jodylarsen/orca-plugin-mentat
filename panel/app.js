@@ -4,12 +4,10 @@ import { reloadLaunchCard } from './launch.js'
 import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
 import {
   buildBriefingRequest,
-  CUSTOM_PROMPT_VERSION,
   focusToRestore,
   promptApplyBlocker,
   promptApplyRequest,
-  promptEditorModel,
-  promptReplyAccepted,
+  promptPickerModel,
   sanitizeUiState,
   ZOOM_MAX,
   ZOOM_MIN
@@ -53,13 +51,12 @@ const detail = createDetailController({
 })
 
 let toastTimer = null
-let promptRequestSeq = 0
-// Prompt approval on the Supervisor tab. `editor` is the one piece of state behind the prompt
-// editor (see promptEditorModel in logic.js): null, a load in progress, a stored version's text
-// with the sha256 the worker sent for it, or the owner's unsaved custom text. The tab is rendered
-// from it every time, so what Apply sends is always what the editor shows. The rest: the opened
+// Prompt approval on the Supervisor tab. The picker's state (see promptPickerModel in logic.js):
+// `selected` is the version picked, `viewed` the versions opened in the Orca editor in this panel
+// session, `apply` what the worker read for the first press of Apply. The rest: the opened
 // proposal, the review of what current.txt has now, and the action waiting for its second press.
-const promptUi = { editor: null, view: null, currentView: null, armedKey: '' }
+const promptUi = { selected: '', viewed: [], apply: null, view: null, currentView: null, armedKey: '' }
+let promptBusy = false
 const proposalGate = createConfirmGate()
 let proposalArmTimer = null
 
@@ -245,8 +242,6 @@ function renderAll(force = false) {
     const prevScroll = vp ? { top: vp.scrollTop, left: vp.scrollLeft } : null
     const prevDetail = detail.capture()
     // Boxes the owner scrolls while reading (a proposal and its diff) keep their place across a refresh.
-    // A version that left the list (or a load abandoned on another tab) is forgotten, not shown stale.
-    if (promptUi.editor && !promptEditorModel(snapshot.clock, promptUi.editor).usesEditor) promptUi.editor = null
     const keptScroll = new Map(
       Array.from(main.querySelectorAll('[data-keep-scroll]'), (el) => [el.dataset.keepScroll, el.scrollTop])
     )
@@ -521,40 +516,18 @@ document.addEventListener('click', async (ev) => {
       reportError('panel:issue-refresh', err)
       showToast(`Issue refresh failed: ${err?.message || err}`, true)
     }
-  } else if (action === 'prompt-from-active') {
-    if (promptUi.editor?.custom) {
-      promptUi.editor = { ...promptUi.editor, text: snapshot?.clock?.activePromptText || '' }
-      renderAll(true)
-      $('prompt-editor')?.focus()
-    }
   } else if (action === 'view-prompt-version') {
-    await loadPromptVersion($('prompt-version-select')?.value || '')
+    await viewPromptVersion()
+  } else if (action === 'new-prompt-version') {
+    await newPromptVersion()
   } else if (action === 'apply-prompt-version') {
-    // Sent only when the picker and the editor on screen are exactly what the model holds, so the
-    // hash is for the text the owner is looking at; the worker refuses if the file changed since.
-    const model = promptEditorModel(snapshot?.clock, promptUi.editor)
-    const shown = { version: $('prompt-version-select')?.value, text: $('prompt-editor')?.value }
-    const request = promptApplyRequest(model, shown)
-    if (!request) {
-      // Never a silent no-op: say why nothing was sent, and show the state again.
-      const why = promptApplyBlocker(model, shown)
-      reportError('panel:prompt-apply', why)
-      renderAll(true)
-      showToast(why, true)
-      return
-    }
-    try {
-      snapshot = await api.plugin.request('supervisor.setPromptVersion', request)
-      const warnings = takePromptWarnings()
-      // The editor goes back to showing the active prompt.
-      promptUi.editor = null
-      const applied = (snapshot?.clock?.activePromptVersion || request.version.replace(/\.txt$/i, '')).replace(/^supervisor-prompt-/i, '')
-      showToast(warnings.length ? `Active prompt set to ${applied}. ${warnings.join('; ')}` : `Active prompt set to ${applied}`, warnings.length > 0)
-      renderAll(true)
-    } catch (err) {
-      reportError('panel:prompt-version', err)
-      showToast(`Failed to switch prompt: ${err?.message || err}`, true)
-    }
+    await reviewPromptApply()
+  } else if (action === 'confirm-apply-prompt') {
+    await confirmPromptApply()
+  } else if (action === 'cancel-apply-prompt') {
+    promptUi.apply = null
+    renderAll(true)
+    $('btn-apply-prompt')?.focus({ preventScroll: true })
   }
 })
 
@@ -571,18 +544,6 @@ function applySearch(selStart, selEnd) {
   }
 }
 
-/** While the owner types a custom prompt: keep the state in step and refresh Apply and the hint without a re-render. */
-function updatePromptControls() {
-  const editor = $('prompt-editor')
-  if (!editor || !promptUi.editor?.custom) return
-  promptUi.editor = { ...promptUi.editor, text: editor.value }
-  const model = promptEditorModel(snapshot?.clock, promptUi.editor)
-  const applyBtn = $('btn-apply-prompt')
-  const hint = $('prompt-hint')
-  if (applyBtn) applyBtn.disabled = !model.canApply
-  if (hint) hint.textContent = model.hint
-}
-
 /** Notes the worker attached to its reply (a size warning, a file moved aside); read once. */
 function takePromptWarnings() {
   const warnings = Array.isArray(snapshot?.promptWarnings) ? snapshot.promptWarnings : []
@@ -597,49 +558,137 @@ function restoreFocus(focusId) {
   if (id) $(id)?.focus({ preventScroll: true })
 }
 
-/**
- * Load a stored version as it is on disk into the editor, with the hash of that text. A reply is
- * dropped unless it is for the load still wanted and the Supervisor tab is on screen.
- */
-async function loadPromptVersion(version) {
-  if (!version) return
-  const before = promptUi.editor?.loading ? null : promptUi.editor
-  const seq = ++promptRequestSeq
-  // The picker or the View button that started this: the re-renders replace it, so focus is given back.
-  const focusId = document.activeElement?.id || ''
-  promptUi.editor = { version, loading: true }
-  renderAll(true)
-  restoreFocus(focusId)
-  const accepted = () => promptReplyAccepted({ seq, currentSeq: promptRequestSeq, activeTab, editor: promptUi.editor, version })
-  // Left behind by a tab switch or a newer pick: if this load is still the one in the state, forget it.
-  const abandon = () => {
-    if (seq === promptRequestSeq && promptUi.editor?.loading && promptUi.editor.version === version) promptUi.editor = null
-  }
+/** Run one prompt picker request at a time: a second press while one is running does nothing. */
+async function withPromptBusy(run) {
+  if (promptBusy) return
+  promptBusy = true
   try {
-    const res = await api.plugin.request('supervisor.promptText', { version })
-    if (!accepted()) {
-      abandon()
-      return
-    }
-    promptUi.editor = {
-      version,
-      text: typeof res?.text === 'string' ? res.text : '',
-      sha256: typeof res?.sha256 === 'string' ? res.sha256 : '',
-      ...(Array.isArray(res?.approvedDiff) ? { approvedDiff: res.approvedDiff, approvedDiffTruncated: Boolean(res.approvedDiffTruncated) } : {})
-    }
-    renderAll(true)
-    restoreFocus(focusId)
-  } catch (err) {
-    reportError('panel:prompt-load', err)
-    if (!accepted()) {
-      abandon()
-      return
-    }
-    promptUi.editor = before
-    renderAll(true)
-    restoreFocus(focusId)
-    showToast(`Could not load prompt text: ${err?.message || err}`, true)
+    await run()
+  } finally {
+    promptBusy = false
   }
+}
+
+function markPromptViewed(version) {
+  if (!promptUi.viewed.includes(version)) promptUi.viewed = [...promptUi.viewed, version]
+}
+
+/** View: the worker opens the selected version in an Orca editor tab. No prompt text comes back. */
+async function viewPromptVersion() {
+  const version = $('prompt-version-select')?.value || ''
+  if (!version) return
+  await withPromptBusy(async () => {
+    try {
+      const res = await api.plugin.request('supervisor.openPromptVersion', { version })
+      promptUi.selected = version
+      markPromptViewed(version)
+      showToast(
+        res?.readOnlyCopy
+          ? 'Opened a read-only copy of the built-in default. Edits to it have no effect; use New version to change the prompt.'
+          : 'Opened in the Orca editor'
+      )
+    } catch (err) {
+      reportError('panel:prompt-open', err)
+      showToast(`Could not open the prompt version: ${err?.message || err}`, true)
+    }
+    renderAll(true)
+    restoreFocus('btn-view-prompt')
+  })
+}
+
+/** New version: a copy of the active prompt is stored (not active, not approved), selected and opened. */
+async function newPromptVersion() {
+  await withPromptBusy(async () => {
+    try {
+      const res = await api.plugin.request('supervisor.newPromptVersion', {})
+      if (res?.snapshot) snapshot = res.snapshot
+      const version = typeof res?.version === 'string' ? res.version : ''
+      if (!version) throw new Error('The worker did not name the new version')
+      promptUi.selected = version
+      promptUi.apply = null
+      const name = shortPromptName(version)
+      if (res.openError) {
+        showToast(`Stored ${name}, but it could not be opened: ${res.openError}. Press View to try again.`, true)
+      } else {
+        markPromptViewed(version)
+        showToast(`Stored ${name} as a copy of the active prompt and opened it. It is not used until you apply it.`)
+      }
+    } catch (err) {
+      reportError('panel:prompt-new', err)
+      showToast(`Could not create a prompt version: ${err?.message || err}`, true)
+    }
+    renderAll(true)
+    restoreFocus('btn-new-prompt')
+  })
+}
+
+const shortPromptName = (version) =>
+  String(version || '')
+    .replace(/^supervisor-prompt-/i, '')
+    .replace(/\.txt$/i, '')
+
+/** The picker model for what is on screen, or a toast saying why Apply cannot go on. */
+function promptModelForApply() {
+  const model = promptPickerModel(snapshot?.clock, promptUi)
+  const why = promptApplyBlocker(model, $('prompt-version-select')?.value)
+  if (!why) return model
+  // Never a silent no-op: say why nothing was sent, and show the state again.
+  reportError('panel:prompt-apply', why)
+  promptUi.apply = null
+  renderAll(true)
+  showToast(why, true)
+  return null
+}
+
+/** First press of Apply: the worker reads the file as it is now; its size and changes are shown to confirm. */
+async function reviewPromptApply() {
+  const model = promptModelForApply()
+  if (!model) return
+  const version = model.selected
+  await withPromptBusy(async () => {
+    try {
+      const res = await api.plugin.request('supervisor.reviewPromptVersion', { version })
+      promptUi.apply = { ...res, version }
+    } catch (err) {
+      reportError('panel:prompt-review', err)
+      promptUi.apply = null
+      showToast(`Could not read the prompt version: ${err?.message || err}`, true)
+    }
+    renderAll(true)
+    // Focus lands on the card, not on Confirm: a held Enter must not confirm before the changes are read.
+    document.querySelector('[data-action="cancel-apply-prompt"]')?.focus({ preventScroll: true })
+  })
+}
+
+/** Second press: the hash of what the confirmation showed goes back; the worker refuses a file changed since. */
+async function confirmPromptApply() {
+  const model = promptModelForApply()
+  if (!model) return
+  const request = promptApplyRequest(model, model.selected)
+  if (!request) {
+    reportError('panel:prompt-apply', 'Apply was confirmed without a usable review')
+    promptUi.apply = null
+    renderAll(true)
+    showToast('Nothing was applied. Press Apply again.', true)
+    return
+  }
+  const chars = Number(model.review.chars) || 0
+  await withPromptBusy(async () => {
+    try {
+      snapshot = await api.plugin.request('supervisor.setPromptVersion', request)
+      const warnings = takePromptWarnings()
+      promptUi.selected = ''
+      const applied = shortPromptName(snapshot?.clock?.activePromptVersion || request.version)
+      const done = `Active prompt set to ${applied} (${chars} characters)`
+      showToast(warnings.length ? `${done}. ${warnings.join('; ')}` : done, warnings.length > 0)
+    } catch (err) {
+      reportError('panel:prompt-version', err)
+      showToast(`Failed to switch prompt: ${err?.message || err}`, true)
+    }
+    // Applied or refused (the file changed since), the confirmation is over: Apply reads the file again.
+    promptUi.apply = null
+    renderAll(true)
+  })
 }
 
 function disarmProposal() {
@@ -772,8 +821,6 @@ document.addEventListener('input', (ev) => {
     const { selectionStart, selectionEnd } = ev.target
     if (searchTimer) clearTimeout(searchTimer)
     searchTimer = setTimeout(() => applySearch(selectionStart, selectionEnd), SEARCH_DEBOUNCE_MS)
-  } else if (ev.target.id === 'prompt-editor') {
-    updatePromptControls()
   }
 })
 
@@ -796,15 +843,11 @@ document.addEventListener('change', async (ev) => {
     return
   }
   if (ev.target.id === 'prompt-version-select') {
-    const val = ev.target.value
-    if (val === CUSTOM_PROMPT_VERSION) {
-      promptRequestSeq++ // a load still running is no longer wanted
-      promptUi.editor = { version: val, custom: true, text: '' }
-      renderAll(true)
-      $('prompt-editor')?.focus()
-      return
-    }
-    await loadPromptVersion(val)
+    // Picking a version only selects it: View opens it, and a confirmation shown for another one is dropped.
+    promptUi.selected = ev.target.value
+    promptUi.apply = null
+    renderAll(true)
+    restoreFocus('prompt-version-select')
   }
 })
 

@@ -74,12 +74,13 @@ import { DEFAULT_SELF_REVIEW_EVERY_WAKES, MAX_SELF_REVIEW_EVERY_WAKES, type Wake
 import {
   approveCurrentPrompt,
   approvePromptProposal,
-  createCustomPromptVersion,
-  customPromptWarnings,
-  readPromptVersion,
+  createDraftPromptVersion,
+  promptVersionFile,
   restoreCurrentPrompt,
+  reviewPromptVersion,
   switchPromptVersion,
-  viewCurrentPrompt
+  viewCurrentPrompt,
+  writeBuiltinPromptCopy
 } from './prompt-versions'
 
 const DEFAULT_SETTINGS: PluginSettings = {
@@ -908,7 +909,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   /** Open a real path in Orca's editor (longest containing workspace wins), else via `orca file open`. */
   const openPathInOrca = async (
     realPath: string,
-    workspaces: Array<{ workspaceId: string; root: string }>
+    workspaces: Array<{ workspaceId: string; root: string }>,
+    focus = false
   ): Promise<{ kind: 'editor' | 'cli'; path: string }> => {
     const homeId = await resolveHomeWorkspace()
     const candidates = homeId ? [...workspaces, { workspaceId: homeId, root: paths.home }] : workspaces
@@ -924,8 +926,20 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       await openEditorTab(container.id, relPath)
       return { kind: 'editor', path: relPath }
     }
-    await cli(['file', 'open', realPath])
+    await cli(focus ? ['file', 'open', realPath, '--focus'] : ['file', 'open', realPath])
     return { kind: 'cli', path: realPath }
+  }
+
+  /**
+   * Open a stored prompt version in an Orca editor tab and bring it into view. The path comes
+   * from the version name alone. The built-in default has no file: a view-only copy is opened.
+   */
+  const openPromptVersionInOrca = async (version: string): Promise<{ kind: 'editor' | 'cli'; path: string; readOnlyCopy: boolean }> => {
+    const file = promptVersionFile(version, paths)
+    const snap = latestSnapshot ?? (await buildSnapshot(false))
+    const workspaces = snapshotWorkspaceRoots(snap).flatMap((r) => (r.workspaceId ? [{ workspaceId: r.workspaceId, root: r.root }] : []))
+    const opened = await openPathInOrca(fs.realpathSync(file ?? writeBuiltinPromptCopy(paths)), workspaces, true)
+    return { ...opened, readOnlyCopy: file === null }
   }
 
   const allowedLinkHosts = (): Set<string> => {
@@ -1236,17 +1250,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   orca.panels.handle('supervisor.setPromptVersion', async (input: any) => {
     lastPanelPing = Date.now()
     const version = String(input?.version || '')
-    if (version === '__custom__') {
-      const text = String(input?.text || '')
-      await loadSettings()
-      // Measured before the new version becomes the active one. The owner is the approver, so a
-      // pasted prompt over the size budget is applied and the problem comes back as a warning.
-      const promptWarnings = customPromptWarnings(text, promptMaxChars(settings.promptMaxChars), paths)
-      createCustomPromptVersion(text, paths)
-      const snap = await buildSnapshot(true)
-      return (promptWarnings.length > 0 ? { ...snap, promptWarnings } : snap) as any
-    }
-    // `sha256` is what supervisor.promptText returned with the text the owner was shown.
+    // `sha256` is what supervisor.reviewPromptVersion returned with the size and changes the owner confirmed.
     const switched = switchPromptVersion(version, String(input?.sha256 || ''), paths)
     const snap = await buildSnapshot(true)
     return (switched.note ? { ...snap, promptWarnings: [switched.note] } : snap) as any
@@ -1309,13 +1313,41 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return (restored.note ? { ...snap, promptWarnings: [restored.note] } : snap) as any
   })
 
-  orca.panels.handle('supervisor.promptText', async (input: unknown) => {
-    const { version } = inputRecord(input, 'supervisor.promptText')
-    if (typeof version !== 'string' || !version.trim()) {
-      throw new Error('supervisor.promptText needs a prompt version name')
+  /** The version name of a prompt handler's input; never a path. */
+  const promptVersionInput = (input: unknown, handler: string): string => {
+    const { version } = inputRecord(input, handler)
+    if (typeof version !== 'string' || !version.trim()) throw new Error(`${handler} needs a prompt version name`)
+    return version
+  }
+
+  // View: the selected version opens in an Orca editor tab. Nothing typed there is used until Apply.
+  orca.panels.handle('supervisor.openPromptVersion', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const opened = await openPromptVersionInOrca(promptVersionInput(input, 'supervisor.openPromptVersion'))
+    return { ok: true, ...opened } as any
+  })
+
+  // New version: a copy of the approved prompt, stored but neither active nor approved, opened for editing.
+  orca.panels.handle('supervisor.newPromptVersion', async () => {
+    lastPanelPing = Date.now()
+    const version = createDraftPromptVersion(paths)
+    const snapshot = await buildSnapshot(true)
+    try {
+      await openPromptVersionInOrca(version)
+    } catch (err: unknown) {
+      // The version exists either way; the panel says it could not be opened.
+      logError('prompt-open', err)
+      return { snapshot, version, openError: errorMessage(err) } as any
     }
-    // The file as it is now, with its hash: Apply sends the hash back, binding the approval to this text.
-    return readPromptVersion(version, paths) as any
+    return { snapshot, version } as any
+  })
+
+  // First press of Apply: the file as it is now (hash, size, changes from the approved prompt).
+  // The second press sends the hash back, binding the approval to these bytes.
+  orca.panels.handle('supervisor.reviewPromptVersion', async (input: unknown) => {
+    const version = promptVersionInput(input, 'supervisor.reviewPromptVersion')
+    await loadSettings()
+    return reviewPromptVersion(version, paths, promptMaxChars(settings.promptMaxChars)) as any
   })
 
   orca.panels.handle('supervisor.briefingAction', async (input: any) => {

@@ -1,7 +1,7 @@
 import { launchCard } from './launch.js'
 import { esc } from './mindmap.js'
-import { currentViewHtml, promptApprovalHtml, promptEditorBodyHtml, proposalViewHtml, versionDiffHtml } from './prompt-proposals.js'
-import { promptEditorModel } from './logic.js'
+import { activePromptCardHtml, applyReviewHtml, currentViewHtml, proposalViewHtml } from './prompt-proposals.js'
+import { promptPickerModel } from './logic.js'
 import { stateLabel } from './state-diagram.js'
 
 function fmtTime(ms) {
@@ -14,22 +14,11 @@ function fmtTime(ms) {
   }
 }
 
-/** `promptUi`: the opened proposal (`view`), current.txt review (`currentView`), prompt editor state (`editor`, see promptEditorModel) and armed two-step action (`armedKey`), kept by app.js. */
+/** `promptUi`: the opened proposal (`view`), current.txt review (`currentView`), prompt picker state (`selected`, `viewed`, `apply`, see promptPickerModel) and armed two-step action (`armedKey`), kept by app.js. */
 export function renderSupervisorView(container, snap, promptUi = {}) {
   const c = snap.clock
-  const shortPromptLabel = (s) => String(s || '').replace(/^supervisor-prompt-/i, '')
-  const promptVersions = Array.isArray(c.promptVersions) ? c.promptVersions : []
-  // The picker, the editor text, the hint and whether Apply is on all come from this one model,
-  // so Apply is never on for text the editor does not show (see promptEditorModel).
-  const ed = promptEditorModel(c, promptUi.editor)
-  const promptOptionsHtml = promptVersions.length
-    ? promptVersions
-        .map(
-          (v) =>
-            `<option value="${esc(v.name)}" ${v.name === ed.selected ? 'selected' : ''}>${esc(shortPromptLabel(v.label))}</option>`
-        )
-        .join('')
-    : `<option value="">${esc(shortPromptLabel(c.activePromptVersion) || 'none')}</option>`
+  // The picker, the hint and whether Apply is on all come from this one model (see promptPickerModel).
+  const promptModel = promptPickerModel(c, promptUi)
 
   const supNode = snap.nodes?.['supervisor:main']
   const canOpenSup = Boolean(supNode && (supNode.terminalHandle || supNode.workspaceId))
@@ -84,26 +73,10 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
         </div>
       </section>
 
-      <section class="card">
-        <div class="card-title">
-          <span>Active Prompt (${esc(shortPromptLabel(c.activePromptVersion))})</span>
-          <div class="ins-actions">
-            <select id="prompt-version-select" class="theme-select">
-              ${promptOptionsHtml}
-              <option value="__custom__" ${ed.custom ? 'selected' : ''}>Custom (new version)</option>
-            </select>
-            <button type="button" id="btn-view-prompt" class="mm-btn" data-action="view-prompt-version" title="Load the selected version as it is on disk" ${ed.canView ? '' : 'disabled'}>View</button>
-            <button type="button" id="btn-start-from-active" class="mm-btn" data-action="prompt-from-active" ${ed.custom ? '' : 'hidden'}>Start from active prompt</button>
-            <button type="button" id="btn-apply-prompt" class="mm-btn" data-action="apply-prompt-version" title="Apply approves the text shown in the editor" ${ed.canApply ? '' : 'disabled'}>Apply</button>
-          </div>
-        </div>
-        <textarea id="prompt-editor" class="ins-input" rows="10" ${ed.readOnly ? 'readonly' : ''} aria-describedby="prompt-hint" placeholder="Enter new supervisor prompt (preserve {cycle} and {completed_path})…">${promptEditorBodyHtml(ed.text)}</textarea>
-        <div id="prompt-hint" class="ins-k c-waiting" role="status" aria-live="polite">${esc(ed.hint)}</div>
-        ${promptApprovalHtml(c, promptUi)}
-      </section>
+      ${activePromptCardHtml(c, promptModel, promptUi)}
     </div>
 
-    ${versionDiffHtml(ed.versionDiff)}
+    ${applyReviewHtml(promptModel)}
     ${currentViewHtml(c, promptUi)}
     ${proposalViewHtml(c, promptUi)}
 

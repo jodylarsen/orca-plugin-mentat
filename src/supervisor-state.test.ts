@@ -22,7 +22,8 @@ import {
   withFlock,
   type SupervisorPaths
 } from './supervisor-state'
-import { createCustomPromptVersion, readPromptVersionText } from './prompt-versions'
+import { resolveActivePrompt } from './prompt-approval'
+import { createDraftPromptVersion, readPromptVersion, readPromptVersionText, switchPromptVersion } from './prompt-versions'
 
 const tempDirs: string[] = []
 
@@ -752,15 +753,7 @@ describe('supervisor wake with more than 200 terminals (H2)', () => {
   })
 })
 
-describe('custom prompt versions (M9)', () => {
-  it('rejects a custom prompt without {completed_path} or with only escaped placeholders', () => {
-    const paths = makeTempPaths()
-
-    assert.throws(() => createCustomPromptVersion('Check {cycle} only', paths), /must contain \{completed_path\}/)
-    assert.throws(() => createCustomPromptVersion('Check {{cycle}} {{completed_path}}', paths), /\{cycle\} and \{completed_path\}/)
-    assert.equal(fs.existsSync(paths.promptFile), false)
-  })
-
+describe('new prompt versions (M9)', () => {
   it('takes the next free number when another creator already used it', () => {
     // Arrange: a concurrent creator wrote v2 after v1 existed
     const paths = makeTempPaths()
@@ -781,7 +774,7 @@ describe('custom prompt versions (M9)', () => {
     // Act
     let created: string
     try {
-      created = createCustomPromptVersion('mine {cycle} {completed_path}', paths)
+      created = createDraftPromptVersion(paths)
     } finally {
       cjsFs.readdirSync = realReaddir
       syncBuiltinESMExports()
@@ -789,9 +782,9 @@ describe('custom prompt versions (M9)', () => {
 
     // Assert
     assert.equal(injected, true)
-    assert.equal(created, 'supervisor-prompt-v3')
+    assert.equal(created, 'supervisor-prompt-v3.txt')
     assert.match(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt'), 'utf8'), /^theirs/)
-    assert.match(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v3.txt'), 'utf8'), /^mine/)
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v3.txt'), 'utf8').trim(), resolveActivePrompt(paths).text)
     assert.deepEqual(fs.readdirSync(paths.promptDir).filter((f) => f.includes('.tmp')), [])
   })
 
@@ -799,7 +792,8 @@ describe('custom prompt versions (M9)', () => {
     // Arrange
     const paths = makeTempPaths()
     const longText = `Check {cycle} {completed_path} ${'y'.repeat(6000)}`
-    const name = createCustomPromptVersion(longText, paths)
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v1.txt'), longText)
+    const name = switchPromptVersion('supervisor-prompt-v1', readPromptVersion('supervisor-prompt-v1', paths).sha256, paths).version
 
     // Act
     const full = readPromptVersionText(name, paths)

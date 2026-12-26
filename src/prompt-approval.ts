@@ -83,7 +83,7 @@ export function sha256Hex(data: string | Buffer): string {
   return createHash('sha256').update(data).digest('hex')
 }
 
-function writeFileAtomic(filePath: string, data: string | Buffer): void {
+export function writeFileAtomic(filePath: string, data: string | Buffer): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   tmpCounter += 1
   const tmp = `${filePath}.tmp.${process.pid}.${tmpCounter}`
@@ -232,14 +232,6 @@ export function recordApprovedBytes(
   return writeRecord(paths, fileName, bytes, source)
 }
 
-/** The approved text when it differs from what `fileName` holds now (`bytes`): only for the approved file itself. */
-export function approvedTextIfChanged(paths: PromptPaths, fileName: string, bytes: Buffer): string | null {
-  const { record } = readApprovedRecord(paths)
-  if (!record || record.fileName !== fileName || record.sha256 === sha256Hex(bytes)) return null
-  const copy = readIfHash(copyPath(paths), record.sha256)
-  return copy ? copy.toString('utf8').trim() : null
-}
-
 interface CurrentPrompt {
   fileName: string
   bytes: Buffer
@@ -295,7 +287,7 @@ const builtin = (warning?: UnapprovedPrompt): ActivePrompt => ({
 })
 
 const HOW_TO_APPROVE =
-  'To approve a prompt in the Mentat panel: pick a version, press View, then Apply; or choose Custom, start from the active prompt and apply it.'
+  'To approve a prompt in the Mentat panel: pick a version, press View, then Apply; or press New version, edit the copy it opens, and apply it.'
 
 function readIfHash(file: string, sha256: string): Buffer | null {
   try {

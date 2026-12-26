@@ -5,9 +5,10 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it, mock } from 'node:test'
-import { mockHost, mountWorker } from 'orca/testing'
+import { hostError, mockHost, mountWorker } from 'orca/testing'
 import { collectOrcaMindMap, normalizeAgentState } from './orca-collector'
 import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
+import { readApprovedRecord, resolveActivePrompt } from './prompt-approval'
 import type { PluginSettings } from './protocol'
 import {
   acquireClockLock,
@@ -28,7 +29,7 @@ import {
   updateOpenProjectTicketsOnAnswer,
   type SupervisorPaths
 } from './supervisor-state'
-import { createCustomPromptVersion, readPromptVersion, switchPromptVersion } from './prompt-versions'
+import { BUILTIN_PROMPT_COPY_FILE, createDraftPromptVersion, readPromptVersion, switchPromptVersion } from './prompt-versions'
 import activate, { deactivate, offeredActions, withScope } from './worker'
 import { snapshotWorkspaceRoots } from './open-target'
 
@@ -411,9 +412,10 @@ describe('worker integration', () => {
   it('lists prompt versions without .txt, switches symlink atomically, and handles setPromptVersion', async () => {
     const paths = makeTempPaths()
     fs.rmSync(paths.promptFile, { force: true })
-    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v1.txt'), 'Prompt v1', 'utf8')
-    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt'), 'Prompt v2', 'utf8')
-    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v10.txt'), 'Prompt v10', 'utf8')
+    const body = (n: number) => `Prompt v${n} {cycle} {completed_path}`
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v1.txt'), body(1), 'utf8')
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt'), body(2), 'utf8')
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v10.txt'), body(10), 'utf8')
     fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt.tmp.1'), 'Ignore tmp', 'utf8')
     fs.symlinkSync('supervisor-prompt-v2.txt', paths.promptFile)
 
@@ -434,7 +436,7 @@ describe('worker integration', () => {
       paths
     )
     assert.equal(clock.activePromptVersion, 'supervisor-prompt-v2')
-    assert.equal(clock.activePromptText, 'Prompt v2')
+    assert.equal(clock.activePromptText, body(2))
     assert.deepEqual(
       clock.promptVersions.map((v) => v.label),
       ['supervisor-prompt-v10', 'supervisor-prompt-v2', 'supervisor-prompt-v1', 'supervisor-prompt-default (built-in)']
@@ -459,38 +461,46 @@ describe('worker integration', () => {
       { host }
     )
     await assert.rejects(() => w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v10.txt' }), /view it/i)
-    const shown: any = await w.request('supervisor.promptText', { version: 'supervisor-prompt-v10.txt' })
-    assert.equal(shown.text, 'Prompt v10')
+    const shown: any = await w.request('supervisor.reviewPromptVersion', { version: 'supervisor-prompt-v10.txt' })
+    assert.equal(shown.chars, body(10).length)
+    assert.equal(shown.text, undefined)
     assert.match(shown.sha256, /^[0-9a-f]{64}$/)
     const snap: any = await w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v10.txt', sha256: shown.sha256 })
     assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v10')
-    assert.equal(snap.clock.activePromptText, 'Prompt v10')
+    assert.equal(snap.clock.activePromptText, body(10))
     await w.deactivate()
   })
 
-  it('creates custom prompt versions atomically and rejects blank text', () => {
+  it('stores a new version as a copy of the approved prompt without making it active', () => {
     const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-sup-custom-prompt-'))
     tempDirs.push(emptyHome)
     const paths = defaultPaths(emptyHome)
 
-    assert.throws(() => createCustomPromptVersion('   \n\t  ', paths), /cannot be empty/i)
-
-    // Empty dir -> supervisor-prompt-v1
-    assert.equal(createCustomPromptVersion('Custom prompt 1 {cycle} {completed_path}', paths), 'supervisor-prompt-v1')
-    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
-    assert.equal(
-      fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v1.txt'), 'utf8').trim(),
-      'Custom prompt 1 {cycle} {completed_path}'
-    )
+    // Empty dir -> supervisor-prompt-v1, a copy of the built-in default (the approved prompt here)
+    assert.equal(createDraftPromptVersion(paths), 'supervisor-prompt-v1.txt')
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v1.txt'), 'utf8').trim(), DEFAULT_SUPERVISOR_PROMPT.trim())
+    assert.equal(fs.existsSync(paths.promptFile), false)
 
     // Existing v4 -> supervisor-prompt-v5
     fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v4.txt'), 'Prompt v4', 'utf8')
-    assert.equal(createCustomPromptVersion('Custom prompt 5 {cycle} {completed_path}', paths), 'supervisor-prompt-v5')
-    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v5.txt')
-    assert.equal(
-      fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v5.txt'), 'utf8').trim(),
-      'Custom prompt 5 {cycle} {completed_path}'
-    )
+    assert.equal(createDraftPromptVersion(paths), 'supervisor-prompt-v5.txt')
+    assert.equal(fs.existsSync(paths.promptFile), false)
+  })
+
+  it('refuses to apply a version that is blank or lacks the placeholders', () => {
+    const paths = makeTempPaths()
+    const write = (text: string) => fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v7.txt'), text, 'utf8')
+    const apply = () => switchPromptVersion('supervisor-prompt-v7', readPromptVersion('supervisor-prompt-v7', paths).sha256, paths)
+    const currentBefore = fs.readFileSync(paths.promptFile, 'utf8')
+
+    write('   \n\t  ')
+    assert.throws(apply, /cannot be applied: Prompt text cannot be empty/)
+    write('No placeholders here')
+    assert.throws(apply, /\{cycle\} and \{completed_path\}/)
+    write('Check {{cycle}} {{completed_path}}')
+    assert.throws(apply, /\{cycle\} and \{completed_path\}/)
+
+    assert.equal(fs.readFileSync(paths.promptFile, 'utf8'), currentBefore)
   })
 
   it('boots, passes precheck, runs a check with inline default prompt, and lists built-in in empty $HOME', async () => {
@@ -1581,26 +1591,228 @@ describe('worker: openFile', () => {
     assert.equal(fallback.host.callsOf('editor.open').length, 0)
     await fallback.w.deactivate()
   })
+
+  /** A worker whose home folder is an Orca workspace, with v3 stored, approved and active. */
+  async function mountPrompts(resolveHome = true, results: Record<string, unknown> = {}) {
+    const paths = makeTempPaths()
+    const proj = seedFiles(paths.home)
+    const v3 = 'Version three. Check {cycle}, then write {completed_path}.'
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v3.txt'), v3, 'utf8')
+    fs.rmSync(paths.promptFile, { force: true })
+    fs.symlinkSync('supervisor-prompt-v3.txt', paths.promptFile)
+    const calls: CliCall[] = []
+    const worktrees = resolveHome ? [{ id: `home-repo::${paths.home}`, path: paths.home }] : null
+    const mounted = await mountWith(paths, worldCli(fileWorld(paths.home, proj, worktrees, false), calls), {}, {}, results)
+    return { ...mounted, paths, calls, v3, homeId: `home-repo::${paths.home}` }
+  }
+  const promptRel = (name: string) => path.join('prompts', 'orca-supervisor', name)
+
+  it('View opens the real file of the selected prompt version in an editor tab and shows its workspace', async () => {
+    const { w, host, homeId } = await mountPrompts()
+
+    const res: any = await w.request('supervisor.openPromptVersion', { version: 'supervisor-prompt-v3.txt' })
+    await w.request('supervisor.openPromptVersion', { version: 'supervisor-prompt-v3' })
+
+    assert.deepEqual(res, { ok: true, kind: 'editor', path: promptRel('supervisor-prompt-v3.txt'), readOnlyCopy: false })
+    assert.deepEqual(host.callsOf('editor.open'), [
+      { workspaceId: homeId, path: promptRel('supervisor-prompt-v3.txt') },
+      { workspaceId: homeId, path: promptRel('supervisor-prompt-v3.txt') }
+    ])
+    assert.deepEqual(host.callsOf('workspace.open')[0], { workspaceId: homeId })
+    await w.deactivate()
+  })
+
+  it('View falls back to a focused file open when no workspace holds the prompt directory', async () => {
+    const { w, host, calls, paths } = await mountPrompts(false)
+
+    const res: any = await w.request('supervisor.openPromptVersion', { version: 'supervisor-prompt-v3' })
+
+    const file = fs.realpathSync(path.join(paths.promptDir, 'supervisor-prompt-v3.txt'))
+    assert.equal(res.kind, 'cli')
+    assert.deepEqual(callsOf(calls, 'file', 'open').map((c) => c.args.slice(2)), [[file, '--focus']])
+    assert.equal(host.callsOf('editor.open').length, 0)
+    await w.deactivate()
+  })
+
+  it('View takes a version name, never a path', async () => {
+    const { w, host, calls, paths } = await mountPrompts()
+    const secret = path.join(paths.home, '.ssh', 'id_ed25519')
+    fs.symlinkSync(secret, path.join(paths.promptDir, 'sneaky.txt'))
+
+    for (const version of ['../evil', '../../.ssh/id_ed25519', secret, 'a/b', 'a\\b', '..', 'current', 'current.txt']) {
+      await assert.rejects(() => w.request('supervisor.openPromptVersion', { version }), /Invalid prompt version name|current\.txt/, version)
+    }
+    await assert.rejects(() => w.request('supervisor.openPromptVersion', { version: 'supervisor-prompt-v99' }), /not found/)
+    await assert.rejects(() => w.request('supervisor.openPromptVersion', { version: 'sneaky' }), /outside the prompt directory/)
+    await assert.rejects(() => w.request('supervisor.openPromptVersion', { version: '' }), /needs a prompt version name/)
+    await assert.rejects(
+      () => w.request('supervisor.openPromptVersion', { path: path.join(paths.promptDir, 'supervisor-prompt-v3.txt') }),
+      /needs a prompt version name/
+    )
+
+    assert.equal(host.callsOf('editor.open').length, 0)
+    assert.equal(callsOf(calls, 'file', 'open').length, 0)
+    await w.deactivate()
+  })
+
+  it('View of the built-in default opens a marked read-only copy in the state directory', async () => {
+    const { w, host, homeId, paths } = await mountPrompts()
+
+    const res: any = await w.request('supervisor.openPromptVersion', { version: '__builtin__' })
+
+    const copy = path.join(paths.stateDir, BUILTIN_PROMPT_COPY_FILE)
+    assert.match(BUILTIN_PROMPT_COPY_FILE, /READ-ONLY-COPY\.md$/)
+    assert.equal(res.readOnlyCopy, true)
+    assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: homeId, path: path.relative(paths.home, copy) }])
+    const [first, ...rest] = fs.readFileSync(copy, 'utf8').split('\n')
+    assert.match(first, /Read-only copy/)
+    assert.match(first, /Edits to this file have no effect/)
+    assert.equal(rest.join('\n').trim(), DEFAULT_SUPERVISOR_PROMPT.trim())
+    assert.deepEqual(fs.readdirSync(paths.stateDir).filter((f) => f.includes('.tmp')), [])
+
+    // An edit to the copy is overwritten by the next View and never becomes a prompt version.
+    fs.writeFileSync(copy, 'edited', 'utf8')
+    await w.request('supervisor.openPromptVersion', { version: '__builtin__' })
+    assert.match(fs.readFileSync(copy, 'utf8'), /^> Read-only copy/)
+    assert.deepEqual(fs.readdirSync(paths.promptDir).sort(), ['current.txt', 'supervisor-prompt-v3.txt'])
+    assert.equal(resolveActivePrompt(paths).version, 'supervisor-prompt-v3')
+    await w.deactivate()
+  })
+
+  it('New version stores a copy of the approved prompt, opens it, and leaves the active prompt alone', async () => {
+    const { w, host, homeId, paths, v3 } = await mountPrompts()
+    await w.request('supervisor.refresh')
+    const before = readApprovedRecord(paths).record
+
+    const res: any = await w.request('supervisor.newPromptVersion')
+
+    assert.equal(res.version, 'supervisor-prompt-v4.txt')
+    assert.equal(res.openError, undefined)
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v4.txt'), 'utf8').trim(), v3)
+    assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: homeId, path: promptRel('supervisor-prompt-v4.txt') }])
+    // Stored and listed, but neither active nor approved.
+    assert.ok(res.snapshot.clock.promptVersions.some((v: any) => v.name === 'supervisor-prompt-v4.txt'))
+    assert.equal(res.snapshot.clock.activePromptVersion, 'supervisor-prompt-v3')
+    assert.equal(res.snapshot.clock.unapprovedPrompt, undefined)
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v3.txt')
+    assert.equal(before?.fileName, 'supervisor-prompt-v3.txt')
+    assert.deepEqual(readApprovedRecord(paths).record, before)
+    await w.deactivate()
+  })
+
+  it('New version is kept and reported when the editor cannot open it', async () => {
+    const { w, paths } = await mountPrompts(true, {
+      'editor.open': () => {
+        throw hostError('action_failed', 'no window')
+      }
+    })
+
+    const res: any = await w.request('supervisor.newPromptVersion')
+
+    assert.equal(res.version, 'supervisor-prompt-v4.txt')
+    assert.match(res.openError, /no window|action_failed/)
+    assert.equal(fs.existsSync(path.join(paths.promptDir, 'supervisor-prompt-v4.txt')), true)
+    assert.ok(res.snapshot.clock.promptVersions.some((v: any) => v.name === 'supervisor-prompt-v4.txt'))
+    assert.equal(res.snapshot.clock.activePromptVersion, 'supervisor-prompt-v3')
+    await w.deactivate()
+  })
+
+  it('an edit saved in the editor is not used until Apply is confirmed with the hash of that edit', async () => {
+    const { w, paths, v3 } = await mountPrompts()
+    const { version }: any = await w.request('supervisor.newPromptVersion')
+    const file = path.join(paths.promptDir, version)
+    const edited = `${v3}\nAdded by the owner in the editor.`
+
+    // The owner saves an edit in the Orca editor: checks still use the approved text.
+    fs.writeFileSync(file, edited, 'utf8')
+    const afterEdit: any = await w.request('supervisor.refresh')
+    assert.equal(afterEdit.clock.activePromptText, v3)
+    assert.equal(resolveActivePrompt(paths).text, v3)
+
+    // First press of Apply: the file as it is now, with its size and changes, and no prompt text.
+    const review: any = await w.request('supervisor.reviewPromptVersion', { version })
+    assert.equal(review.version, version)
+    assert.equal(review.chars, edited.length)
+    assert.equal(review.activeVersion, 'supervisor-prompt-v3')
+    assert.deepEqual(review.diff, [
+      { op: ' ', text: v3 },
+      { op: '+', text: 'Added by the owner in the editor.' }
+    ])
+    assert.equal('text' in review, false)
+
+    // The file changes after the confirmation was shown: refused, nothing changes.
+    const later = `${edited}\nSlipped in afterwards.`
+    fs.writeFileSync(file, later, 'utf8')
+    await assert.rejects(() => w.request('supervisor.setPromptVersion', { version, sha256: review.sha256 }), /changed since you viewed it/)
+    await assert.rejects(() => w.request('supervisor.setPromptVersion', { version }), /view it/i)
+    assert.equal(resolveActivePrompt(paths).text, v3)
+
+    // Reviewed again and confirmed: now it is the approved prompt.
+    const again: any = await w.request('supervisor.reviewPromptVersion', { version })
+    const snap: any = await w.request('supervisor.setPromptVersion', { version, sha256: again.sha256 })
+    assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v4')
+    assert.equal(resolveActivePrompt(paths).text, later)
+    assert.equal(readApprovedRecord(paths).record?.source, 'switch')
+    await w.deactivate()
+  })
+
+  it('an edit to the active version in the editor raises the current.txt warning and needs the owner to approve it', async () => {
+    const { w, paths, v3 } = await mountPrompts()
+    await w.request('supervisor.openPromptVersion', { version: 'supervisor-prompt-v3' })
+    const edited = `${v3}\nTyped into the editor.`
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v3.txt'), edited, 'utf8')
+
+    const warned: any = await w.request('supervisor.refresh')
+    assert.equal(warned.clock.activePromptText, v3)
+    assert.ok(warned.clock.unapprovedPrompt.remedies.includes('review'))
+    assert.equal(resolveActivePrompt(paths).text, v3)
+
+    const view: any = await w.request('supervisor.currentPrompt')
+    assert.equal(view.text, edited)
+    const approved: any = await w.request('supervisor.approveCurrentPrompt', { sha256: view.sha256 })
+    assert.equal(approved.clock.unapprovedPrompt, undefined)
+    assert.equal(approved.clock.activePromptText, edited)
+    await w.deactivate()
+  })
+
+  it('reviews the built-in default and a version with problems', async () => {
+    const { w, paths } = await mountPrompts()
+    fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v5.txt'), 'No placeholders', 'utf8')
+
+    const builtin: any = await w.request('supervisor.reviewPromptVersion', { version: '__builtin__' })
+    assert.equal(builtin.chars, DEFAULT_SUPERVISOR_PROMPT.trim().length)
+    assert.deepEqual(builtin.problems, [])
+    const bad: any = await w.request('supervisor.reviewPromptVersion', { version: 'supervisor-prompt-v5.txt' })
+    assert.match(bad.problems.join(' '), /\{cycle\} and \{completed_path\}/)
+    await assert.rejects(
+      () => w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v5.txt', sha256: bad.sha256 }),
+      /cannot be applied/
+    )
+    await w.deactivate()
+  })
 })
 
 describe('worker: handler input hardening', () => {
-  it('gives clear errors for null input and returns full prompt text', async () => {
+  it('gives clear errors for null input and reviews a prompt version without sending its text', async () => {
     const paths = makeTempPaths()
     const longPrompt = `Check {cycle} {completed_path} ${'p'.repeat(6000)}`.slice(0, 6000)
     fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v3.txt'), longPrompt, 'utf8')
     const { w } = await mountWith(paths, worldCli({}, []))
 
-    for (const name of ['supervisor.models', 'supervisor.saveLaunch', 'supervisor.promptText', 'supervisor.togglePause']) {
+    for (const name of ['supervisor.models', 'supervisor.saveLaunch', 'supervisor.reviewPromptVersion', 'supervisor.openPromptVersion', 'supervisor.togglePause']) {
       await assert.rejects(
         () => w.request(name, null),
         (err: unknown) => !(err instanceof TypeError) && /needs an object input|required/i.test(String((err as Error).message)),
         name
       )
     }
-    const res: any = await w.request('supervisor.promptText', { version: 'supervisor-prompt-v3' })
-    assert.equal(res.text.length, 6000)
-    assert.equal(res.text, longPrompt)
-    await assert.rejects(() => w.request('supervisor.promptText', { version: '../evil' }), /Invalid prompt version/)
+    const res: any = await w.request('supervisor.reviewPromptVersion', { version: 'supervisor-prompt-v3' })
+    assert.equal(res.chars, 6000)
+    assert.equal(res.version, 'supervisor-prompt-v3')
+    assert.equal(res.sha256, readPromptVersion('supervisor-prompt-v3', paths).sha256)
+    assert.deepEqual(res.problems, [])
+    assert.equal('text' in res, false)
+    await assert.rejects(() => w.request('supervisor.reviewPromptVersion', { version: '../evil' }), /Invalid prompt version/)
     await w.deactivate()
   })
 })
@@ -1957,12 +2169,11 @@ describe('Collector real CLI & state resilience', () => {
     assert.ok(res.relationships.some((r) => r.toId === agentNode.id))
   })
 
-  it('handles corrupt mentat-launch.json and rejects custom prompts missing placeholders', () => {
+  it('handles corrupt mentat-launch.json', () => {
     const paths = makeTempPaths()
     fs.mkdirSync(paths.stateDir, { recursive: true })
     fs.writeFileSync(path.join(paths.stateDir, 'mentat-launch.json'), '{bad json', 'utf8')
     assert.deepEqual(readSelection(paths), { agent: '', model: '', effort: '' })
-    assert.throws(() => createCustomPromptVersion('No placeholders here', paths), /\{cycle\}/)
   })
 
   it('surfaces done agents with explicit blocker messages as blocked in collectOrcaMindMap', async () => {
