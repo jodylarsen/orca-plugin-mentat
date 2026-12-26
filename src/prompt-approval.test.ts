@@ -28,7 +28,7 @@ import {
 import type { PluginSettings } from './protocol'
 import {
   defaultPaths,
-  executeSupervisorTick,
+  executeWake,
   readClockState,
   type SupervisorPaths
 } from './supervisor-state'
@@ -62,8 +62,8 @@ const RUNTIME = {
   terminalConnected: false,
   terminalWritable: false,
   supervisorAgentState: 'done',
-  lastTickAt: null,
-  lastTickMessage: 'Ready',
+  lastWakeAt: null,
+  lastWakeMessage: 'Ready',
   automationEnabled: false,
   automationLastRunAt: null
 }
@@ -682,14 +682,14 @@ describe('checks use only the approved prompt', () => {
     const { cli, sent } = supervisorCli()
     const logged: string[] = []
 
-    const res = await executeSupervisorTick(SETTINGS, 'check', {
+    const res = await executeWake(SETTINGS, 'check', {
       paths,
       cli,
       skipLockCheck: true,
       logError: (source, message) => logged.push(`${source}: ${message}`)
     })
 
-    assert.equal(res.action, 'tick', res.message)
+    assert.equal(res.action, 'check', res.message)
     assert.ok(sent().startsWith('Version one. Check 1, then write'))
     assert.ok(!sent().includes('never approved'))
     assert.equal(logged.length, 1)
@@ -702,7 +702,7 @@ describe('self-review proposes, never activates', () => {
     fs.writeFileSync(paths.reviewLogPath, '# Reviews\n', 'utf8')
     fs.writeFileSync(paths.completedPath, '12\n', 'utf8')
     const { cli, sent } = supervisorCli()
-    const res = await executeSupervisorTick(settings, 'self-review', { paths, cli, skipLockCheck: true })
+    const res = await executeWake(settings, 'self-review', { paths, cli, skipLockCheck: true })
     assert.equal(res.action, 'self-review', res.message)
     return sent()
   }
@@ -755,7 +755,7 @@ describe('self-review proposes, never activates', () => {
     const paths = approvedV1()
     fs.writeFileSync(paths.completedPath, '6\n', 'utf8')
     const { cli, sent } = supervisorCli()
-    await executeSupervisorTick(SETTINGS, 'self-review', { paths, cli, skipLockCheck: true })
+    await executeWake(SETTINGS, 'self-review', { paths, cli, skipLockCheck: true })
     assert.ok(sent().includes(DEFAULT_SELF_REVIEW_INSTRUCTIONS.slice(0, 40)))
     assert.doesNotMatch(sent(), /proposal/)
   })

@@ -26,7 +26,7 @@ const STORAGE_STATE = 'supervisor.uiState'
 let snapshot = null
 let activeTab = 'mindmap'
 let initializedExpansion = false
-let activeTickMode = null
+let activeWakeMode = null
 
 const mmState = {
   expanded: new Set(),
@@ -257,11 +257,11 @@ function renderAll(force = false) {
     else if (activeTab === 'briefings') renderBriefingsView(main, snapshot)
     else if (activeTab === 'coverage') renderCoverageView(main, snapshot)
 
-    if (activeTickMode) {
-      const tickBtn = main.querySelector(`button[data-tick="${CSS.escape(activeTickMode)}"]`)
-      if (tickBtn) {
-        tickBtn.disabled = true
-        tickBtn.innerHTML = '<span class="mm-spinner" aria-label="Running"></span>'
+    if (activeWakeMode) {
+      const wakeBtn = main.querySelector(`button[data-wake="${CSS.escape(activeWakeMode)}"]`)
+      if (wakeBtn) {
+        wakeBtn.disabled = true
+        wakeBtn.innerHTML = '<span class="mm-spinner" aria-label="Running"></span>'
       }
     }
 
@@ -279,7 +279,7 @@ function renderAll(force = false) {
 
   $('footer-status').textContent = snapshot.errors?.length
     ? `${snapshot.errors.length} warning(s): ${snapshot.errors[0]}`
-    : `${snapshot.hosts.join('+')} · cycle #${snapshot.clock.requested} · ${snapshot.clock.lastTickMessage}`
+    : `${snapshot.hosts.join('+')} · cycle #${snapshot.clock.requested} · ${snapshot.clock.lastWakeMessage}`
   $('footer-clock').textContent = new Date(snapshot.generatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 }
 
@@ -319,7 +319,7 @@ document.addEventListener('click', async (ev) => {
       snapshot = await api.plugin.request('supervisor.toggleClock', { enabled: next })
       const running = Boolean(snapshot?.clock?.builtInClockRunning)
       if (next && !running) {
-        showToast(snapshot?.clock?.lastTickMessage || 'Could not start clock (lock held externally)', true)
+        showToast(snapshot?.clock?.lastWakeMessage || 'Could not start clock (lock held externally)', true)
       } else {
         showToast(`Supervisor clock ${running ? 'started' : 'paused'}`)
       }
@@ -431,21 +431,21 @@ document.addEventListener('click', async (ev) => {
     return
   }
 
-  if (target.dataset.tick) {
-    const mode = target.dataset.tick
+  if (target.dataset.wake) {
+    const mode = target.dataset.wake
     const origHtml = target.innerHTML
-    activeTickMode = mode
+    activeWakeMode = mode
     target.disabled = true
     target.innerHTML = '<span class="mm-spinner" aria-label="Running"></span>'
     try {
-      const res = await api.plugin.request('supervisor.tick', { mode })
+      const res = await api.plugin.request('mentat.wake', { mode })
       if (res?.snapshot) snapshot = res.snapshot
-      showToast(res?.message || 'Tick completed')
+      showToast(res?.message || 'Wake finished')
     } catch (err) {
-      reportError('panel:tick', err)
-      showToast(`Tick failed: ${err?.message || err}`, true)
+      reportError('panel:wake', err)
+      showToast(`Wake failed: ${err?.message || err}`, true)
     } finally {
-      activeTickMode = null
+      activeWakeMode = null
       target.disabled = false
       target.innerHTML = origHtml
       renderAll(true)

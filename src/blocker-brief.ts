@@ -8,7 +8,7 @@
  */
 import type { DecisionDraft, LedgerEvent } from './protocol'
 
-/** Marker that tells buildTickBody the prompt already carries the brief rules. */
+/** Marker that tells buildCheckBody the prompt already carries the brief rules. */
 export const BRIEF_RULES_MARKER = 'Owner briefs (Mentat schema)'
 
 export function briefInstructions(decisionsDir: string): string {

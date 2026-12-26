@@ -225,13 +225,13 @@ export interface ClockStatus {
   promptProposals?: PromptProposalSummary[]
   supervisorProject?: string
   promptVersions: Array<{ name: string; label: string; text: string }>
-  lastTickAt: number | null
-  lastTickMessage: string
+  lastWakeAt: number | null
+  lastWakeMessage: string
   automationEnabled: boolean
   automationLastRunAt: number | null
   /** Set when a counter or other clock state file is unreadable or corrupt. */
   stateError?: string
-  cycleRunning?: boolean
+  checkRunning?: boolean
 }
 
 export interface OrchestrationMessageSummary {

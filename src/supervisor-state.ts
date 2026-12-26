@@ -1343,8 +1343,8 @@ export function readClockState(
     terminalConnected: boolean
     terminalWritable: boolean
     supervisorAgentState: string
-    lastTickAt: number | null
-    lastTickMessage: string
+    lastWakeAt: number | null
+    lastWakeMessage: string
     automationEnabled: boolean
     automationLastRunAt: number | null
   },
@@ -1413,21 +1413,21 @@ export function readClockState(
     // ignore
   }
   promptVersions.push(builtinVersion)
-  let effectiveLastTickAt = runtime.lastTickAt
-  let effectiveLastTickMsg = runtime.lastTickMessage
-  if (effectiveLastTickAt === null) {
+  let effectiveLastWakeAt = runtime.lastWakeAt
+  let effectiveLastWakeMsg = runtime.lastWakeMessage
+  if (effectiveLastWakeAt === null) {
     try {
       const compMtime = fs.existsSync(paths.completedPath) ? fs.statSync(paths.completedPath).mtimeMs : 0
       const reqMtime = fs.existsSync(paths.requestedPath) ? fs.statSync(paths.requestedPath).mtimeMs : 0
       const best = Math.max(compMtime, reqMtime)
       if (best > 0) {
-        effectiveLastTickAt = Math.round(best)
-        if (effectiveLastTickMsg === 'Ready') {
-          effectiveLastTickMsg =
+        effectiveLastWakeAt = Math.round(best)
+        if (effectiveLastWakeMsg === 'Ready') {
+          effectiveLastWakeMsg =
             completed >= requested && completed > 0
-              ? `Cycle ${completed} completed`
+              ? `Check ${completed} completed`
               : requested > 0
-                ? `Cycle ${requested} requested`
+                ? `Check ${requested} requested`
                 : 'Ready'
         }
       }
@@ -1458,8 +1458,8 @@ export function readClockState(
     ...(activePrompt.warning ? { unapprovedPrompt: activePrompt.warning } : {}),
     promptProposals,
     promptVersions,
-    lastTickAt: effectiveLastTickAt,
-    lastTickMessage: effectiveLastTickMsg,
+    lastWakeAt: effectiveLastWakeAt,
+    lastWakeMessage: effectiveLastWakeMsg,
     automationEnabled: runtime.automationEnabled,
     automationLastRunAt: runtime.automationLastRunAt,
     ...(stateErrors.length > 0 ? { stateError: stateErrors.join('; ') } : {})
@@ -1572,15 +1572,16 @@ export function formatPromptTemplate(
     .replaceAll('\x00RBRACE\x00', '}')
 }
 
-export interface SupervisorTickResult {
-  action: string
+export interface WakeResult {
+  /** What the wake sent: the next check, a self-review, /compact, or nothing. */
+  action: 'check' | 'self-review' | 'compact' | 'skipped'
   message: string
   launchedHandle?: string
   /** The wake's number, when it was a wake (`auto`). */
   wake?: number
-  /** Handle of the connected supervisor terminal this tick identified (by setting or title fallback). */
+  /** Handle of the connected supervisor terminal this wake identified (by setting or title fallback). */
   supervisorHandle?: string
-  /** True when the tick could not proceed for a reason the owner must see. */
+  /** True when the wake could not proceed for a reason the owner must see. */
   warning?: boolean
 }
 
@@ -1620,7 +1621,7 @@ export interface AskNote {
 /**
  * The per-check ask note: batch timing, earlier answers that name the same
  * PR or ticket as an item about to be asked, and each project's standing
- * defaults. Unreadable briefs or ledger give an empty lookup, never a failed tick.
+ * defaults. Unreadable briefs or ledger give an empty lookup, never a failed wake.
  */
 export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings, nowMs: number): AskNote {
   const digestEnabled = settings.askDigestEnabled !== false
@@ -1700,11 +1701,11 @@ export interface WakeOptions {
  * sends it and saves the wake state. A wake is counted even when it sends
  * nothing, and the state only records an action once it was sent.
  */
-export async function executeSupervisorTick(
+export async function executeWake(
   settings: PluginSettings,
   mode: WakeMode = 'auto',
   opts: WakeOptions = {}
-): Promise<SupervisorTickResult> {
+): Promise<WakeResult> {
   const paths = opts.paths ?? defaultPaths()
   if (!opts.skipLockCheck && (await probeClockLock(paths))) {
     return { action: 'skipped', message: 'External clock holds clock.lock; skipping.' }
@@ -1736,7 +1737,7 @@ async function performWake(
   wake: WakeState,
   record: (decision: WakeDecision, completed: number) => void,
   opts: WakeOptions & { paths: SupervisorPaths }
-): Promise<SupervisorTickResult> {
+): Promise<WakeResult> {
   const paths = opts.paths
   const cli = opts.cli ?? defaultCliRunner
   const nowMs = opts.nowMs ?? Date.now()
@@ -1757,7 +1758,7 @@ async function performWake(
 
   let blockedAgents: AgentRef[] = []
   let digestCarried: string | undefined
-  const buildTickBody = (cycle: number): string => {
+  const buildCheckBody = (cycle: number): string => {
     // Only the prompt the owner approved: an out-of-band change to current.txt is reported, not used.
     const activePrompt = resolveActivePrompt(paths)
     if (activePrompt.warning) opts.logError?.('prompt-approval', activePrompt.warning.message)
@@ -1859,7 +1860,7 @@ async function performWake(
     }
 
     const cycle = completed + 1
-    const body = buildTickBody(cycle)
+    const body = buildCheckBody(cycle)
     const args = await launchArgs(cli, readSelection(paths))
     const launched = await cli([
       'agent',
@@ -1879,13 +1880,13 @@ async function performWake(
     markDigestSent(paths, digestCarried)
     record(decision, completed)
     return {
-      action: 'tick',
+      action: 'check',
       launchedHandle: launchedHandle || undefined,
       message: `Launched supervisor (${args[1] || 'default'}) in ${targetLabel} and dispatched check ${cycle}`
     }
   }
   const activeHandle = String(term.handle)
-  const found = (result: SupervisorTickResult): SupervisorTickResult => ({ ...result, supervisorHandle: activeHandle })
+  const found = (result: WakeResult): WakeResult => ({ ...result, supervisorHandle: activeHandle })
   const pane = `${term.tabId}:${term.leafId}`
   const agent = agents.find((a) => a.paneKey === pane)
   const idle = Boolean(agent) && (agent.state === 'done' || agent.state === 'idle')
@@ -1968,7 +1969,7 @@ async function performWake(
   }
 
   const cycle = decision.cycle
-  const body = buildTickBody(cycle)
+  const body = buildCheckBody(cycle)
 
   const res = await cli(
     [
@@ -1992,5 +1993,5 @@ async function performWake(
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)
   record(decision, completed)
-  return found({ action: 'tick', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})` })
+  return found({ action: 'check', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})` })
 }

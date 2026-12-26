@@ -10,7 +10,7 @@ import { readSelection } from './launch'
 import type { PluginSettings } from './protocol'
 import {
   defaultPaths,
-  executeSupervisorTick,
+  executeWake,
   runSupervisorPrecheck,
   getBriefingStatuses,
   readClockState,
@@ -43,8 +43,8 @@ const RUNTIME = {
   terminalConnected: false,
   terminalWritable: false,
   supervisorAgentState: 'done',
-  lastTickAt: null,
-  lastTickMessage: 'Ready',
+  lastWakeAt: null,
+  lastWakeMessage: 'Ready',
   automationEnabled: false,
   automationLastRunAt: null
 }
@@ -653,7 +653,7 @@ describe('block evaluator launch (M6)', () => {
   })
 })
 
-describe('supervisor tick with more than 200 terminals (H2)', () => {
+describe('supervisor wake with more than 200 terminals (H2)', () => {
   const TOTAL = 335
 
   function terminalRows(withSupervisor: boolean) {
@@ -691,7 +691,7 @@ describe('supervisor tick with more than 200 terminals (H2)', () => {
     })
   }
 
-  function tickPaths(): SupervisorPaths {
+  function wakePaths(): SupervisorPaths {
     const paths = makeTempPaths()
     fs.mkdirSync(path.dirname(paths.backlogReportPath), { recursive: true })
     fs.writeFileSync(paths.backlogReportPath, '# Backlog\n', 'utf8')
@@ -700,14 +700,14 @@ describe('supervisor tick with more than 200 terminals (H2)', () => {
 
   it('finds the supervisor at row 300, dispatches, and returns supervisorHandle', async () => {
     // Arrange
-    const paths = tickPaths()
+    const paths = wakePaths()
     const { cli, calls } = pagedTerminalCli({ withSupervisor: true })
 
     // Act
-    const res = await executeSupervisorTick(SETTINGS, 'auto', { paths, cli, skipLockCheck: true })
+    const res = await executeWake(SETTINGS, 'auto', { paths, cli, skipLockCheck: true })
 
     // Assert
-    assert.equal(res.action, 'tick', res.message)
+    assert.equal(res.action, 'check', res.message)
     assert.equal(res.supervisorHandle, 'term_sup')
     assert.equal(res.warning, undefined)
     const sends = calls.filter((c) => c.args[0] === 'orchestration' && c.args[1] === 'send')
@@ -717,22 +717,22 @@ describe('supervisor tick with more than 200 terminals (H2)', () => {
   })
 
   it('finds the supervisor by title fallback when the setting is empty', async () => {
-    const paths = tickPaths()
+    const paths = wakePaths()
     const { cli } = pagedTerminalCli({ withSupervisor: true })
 
-    const res = await executeSupervisorTick({ ...SETTINGS, supervisorTerminal: '' }, 'auto', { paths, cli, skipLockCheck: true })
+    const res = await executeWake({ ...SETTINGS, supervisorTerminal: '' }, 'auto', { paths, cli, skipLockCheck: true })
 
-    assert.equal(res.action, 'tick', res.message)
+    assert.equal(res.action, 'check', res.message)
     assert.equal(res.supervisorHandle, 'term_sup')
   })
 
   it('skips with a warning and never launches when the list stays truncated', async () => {
     // Arrange
-    const paths = tickPaths()
+    const paths = wakePaths()
     const { cli, calls } = pagedTerminalCli({ withSupervisor: false, alwaysTruncate: true })
 
     // Act
-    const res = await executeSupervisorTick(SETTINGS, 'auto', { paths, cli, skipLockCheck: true })
+    const res = await executeWake(SETTINGS, 'auto', { paths, cli, skipLockCheck: true })
 
     // Assert
     assert.equal(res.action, 'skipped')
@@ -742,7 +742,7 @@ describe('supervisor tick with more than 200 terminals (H2)', () => {
   })
 
   it('precheck matches a working supervisor by paneKey, not terminalHandle', async () => {
-    const paths = tickPaths()
+    const paths = wakePaths()
     const { cli } = pagedTerminalCli({ withSupervisor: true, supervisorState: 'working' })
 
     const res = await runSupervisorPrecheck({ ...SETTINGS, automationId: '' }, paths, cli)
@@ -932,7 +932,7 @@ describe('refreshOpenProjectIndex (M12)', () => {
   })
 })
 
-describe('ask policy in the supervisor tick', () => {
+describe('ask policy in the supervisor check', () => {
   // Local times on 2026-12-24: 10:35 is inside the 10:30 batch's grace; 07:00 is before the window.
   const MORNING = new Date(2026, 11, 24, 10, 35).getTime()
   const EARLY = new Date(2026, 11, 24, 7, 0).getTime()
@@ -957,17 +957,17 @@ describe('ask policy in the supervisor tick', () => {
     })
   }
 
-  async function tickBody(paths: SupervisorPaths, nowMs: number, settings: PluginSettings = SETTINGS): Promise<string> {
+  async function checkBody(paths: SupervisorPaths, nowMs: number, settings: PluginSettings = SETTINGS): Promise<string> {
     const { cli, calls } = supervisorCli()
-    const res = await executeSupervisorTick(settings, 'check', { paths, cli, skipLockCheck: true, nowMs })
-    assert.equal(res.action, 'tick', res.message)
+    const res = await executeWake(settings, 'check', { paths, cli, skipLockCheck: true, nowMs })
+    assert.equal(res.action, 'check', res.message)
     const send = calls.find((c) => c.args[0] === 'orchestration' && c.args[1] === 'send')
     return String(send?.stdin)
   }
 
   it('the built-in prompt carries the ask policy once, with the defaults folder filled in', async () => {
     const paths = askPaths()
-    const body = await tickBody(paths, EARLY)
+    const body = await checkBody(paths, EARLY)
     assert.equal(body.split(ASK_POLICY_MARKER).length - 1, 1)
     assert.ok(body.includes(path.join(paths.plansDir, 'defaults', '<project>.json')))
     assert.doesNotMatch(body, /\{defaults_dir\}/)
@@ -975,23 +975,23 @@ describe('ask policy in the supervisor tick', () => {
 
   it('sends each batch once inside the window and records it', async () => {
     const paths = askPaths()
-    assert.match(await tickBody(paths, EARLY), /Outside the batch window .*until the 07:30 batch/)
+    assert.match(await checkBody(paths, EARLY), /Outside the batch window .*until the 07:30 batch/)
     assert.equal(fs.existsSync(paths.askDigestPath), false)
 
-    assert.match(await tickBody(paths, MORNING), /Ask digest: the 10:30 batch is due in this check/)
+    assert.match(await checkBody(paths, MORNING), /Ask digest: the 10:30 batch is due in this check/)
     assert.equal(fs.readFileSync(paths.askDigestPath, 'utf8').trim(), '2026-12-24 10:30')
 
-    assert.match(await tickBody(paths, MORNING + 5 * 60_000), /No batch due .*the next is at 11:30/)
-    assert.match(await tickBody(paths, MORNING + 56 * 60_000), /the 11:30 batch is due/)
+    assert.match(await checkBody(paths, MORNING + 5 * 60_000), /No batch due .*the next is at 11:30/)
+    assert.match(await checkBody(paths, MORNING + 56 * 60_000), /the 11:30 batch is due/)
   })
 
   it('honours the window settings and the off switch', async () => {
     const paths = askPaths()
     const custom = { ...SETTINGS, askDigestStart: '10:00', askDigestEnd: '12:00', askDigestIntervalMinutes: 30 }
-    assert.match(await tickBody(paths, MORNING, custom), /the 10:30 batch is due .*every 30 minutes from 10:00 to 12:00/)
+    assert.match(await checkBody(paths, MORNING, custom), /the 10:30 batch is due .*every 30 minutes from 10:00 to 12:00/)
     const late = { ...SETTINGS, askDigestStart: '06:00', askDigestEnd: '09:00' }
-    assert.match(await tickBody(paths, MORNING, late), /Outside the batch window .*until the 06:00 tomorrow batch/)
-    const off = await tickBody(askPaths(), MORNING, { ...SETTINGS, askDigestEnabled: false })
+    assert.match(await checkBody(paths, MORNING, late), /Outside the batch window .*until the 06:00 tomorrow batch/)
+    const off = await checkBody(askPaths(), MORNING, { ...SETTINGS, askDigestEnabled: false })
     assert.match(off, /Ask digest: off/)
   })
 
@@ -1005,18 +1005,18 @@ describe('ask policy in the supervisor tick', () => {
       if (args[0] === 'orchestration' && args[1] === 'send') return new Error('send failed')
       return {}
     })
-    await assert.rejects(executeSupervisorTick(SETTINGS, 'check', { paths, cli, skipLockCheck: true, nowMs: MORNING }))
+    await assert.rejects(executeWake(SETTINGS, 'check', { paths, cli, skipLockCheck: true, nowMs: MORNING }))
     assert.equal(fs.existsSync(paths.askDigestPath), false)
   })
 
   it('appends the policy to a custom prompt that lacks it, unless switched off', async () => {
     const paths = askPaths()
     fs.writeFileSync(paths.promptFile, 'Custom check {cycle}; write {completed_path}.', 'utf8')
-    const withPolicy = await tickBody(paths, EARLY)
+    const withPolicy = await checkBody(paths, EARLY)
     assert.match(withPolicy, /^Custom check 1;/)
     assert.ok(withPolicy.includes(ASK_POLICY_MARKER))
 
-    const without = await tickBody(paths, EARLY, { ...SETTINGS, askPolicyForCustomPrompts: false })
+    const without = await checkBody(paths, EARLY, { ...SETTINGS, askPolicyForCustomPrompts: false })
     assert.ok(!without.includes(ASK_POLICY_MARKER))
     assert.match(without, /Ask digest: Outside the batch window/, 'the per-check note is still added')
   })
@@ -1042,7 +1042,7 @@ describe('ask policy in the supervisor tick', () => {
         }
       ])
     )
-    const body = await tickBody(paths, EARLY)
+    const body = await checkBody(paths, EARLY)
     assert.match(body, /Possible earlier answers/)
     assert.match(body, /- alpha\/NEW-1: beta\/OLD-7 was answered .* and also names org\/repo#12: Owner chose: approve and merge org\/repo#12/)
   })
@@ -1057,7 +1057,7 @@ describe('ask policy in the supervisor tick', () => {
         { id: 'merge-docs', rule: 'Merge docs-only PRs without CI.' }
       ])
     )
-    const body = await tickBody(paths, EARLY)
+    const body = await checkBody(paths, EARLY)
     assert.match(body, /Standing defaults[^\n]*\n- alpha\/sequence: Sequence CI image work/)
     assert.match(body, /Refused standing defaults[^\n]*\n- alpha\/merge-docs: mentions "Merge"/)
     assert.doesNotMatch(body, /- alpha\/merge-docs: Merge docs-only/)

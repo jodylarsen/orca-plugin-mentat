@@ -57,7 +57,7 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
       .join('')
 
   const stateErrorHtml = c.stateError
-    ? `<div class="avviso c-error" role="alert">Clock state files are unreadable: ${esc(c.stateError)}. Cycle counts and precheck results may be wrong until this is fixed.</div>`
+    ? `<div class="avviso c-error" role="alert">Clock state files are unreadable: ${esc(c.stateError)}. Check and wake counts and precheck results may be wrong until this is fixed.</div>`
     : ''
 
   container.innerHTML = `
@@ -71,15 +71,15 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
         <div class="ins-kv">
           <span class="ins-k">Project</span>
           <span class="ins-v"><select id="supervisor-project-select" class="theme-select proj-select" title="${esc(selectedProject || 'None (~)')}">${projectOptionsHtml}</select></span>
-          <span class="ins-k">Cycle</span><span class="ins-v">${c.requested}</span>
+          <span class="ins-k">Check</span><span class="ins-v">${c.requested}</span>
           <span class="ins-k">Terminal</span><span class="ins-v">${c.terminalConnected ? 'connected' : 'offline'}${c.terminalWritable ? ', writable' : ''}, state=${esc(stateLabel(snap.sessionStateMachine, c.supervisorAgentState))}</span>
-          <span class="ins-k">Active Run</span><span class="ins-v">${activeRunHtml}</span>
+          <span class="ins-k">Active supervisor</span><span class="ins-v">${activeRunHtml}</span>
           <span class="ins-k">Self-review</span><span class="ins-v">${selfReviewHtml(c)}</span>
-          <span class="ins-k">Last Run</span><span class="ins-v">${fmtTime(c.lastTickAt)} — ${esc(c.lastTickMessage)}</span>
+          <span class="ins-k">Last wake</span><span class="ins-v">${fmtTime(c.lastWakeAt)} — ${esc(c.lastWakeMessage)}</span>
         </div>
         <div class="ins-actions">
-          <button type="button" class="mm-btn" data-tick="auto" ${c.cycleRunning || (c.activeSupervisors && c.activeSupervisors.length > 0) ? 'disabled' : ''}>${c.cycleRunning || (c.activeSupervisors && c.activeSupervisors.length > 0) ? '<span class="mm-spinner" aria-label="Running"></span>' : 'Run Now'}</button>
-          <button type="button" class="mm-btn" data-tick="self-review">Self-Review</button>
+          <button type="button" class="mm-btn" data-wake="auto" title="Run one Mentat wake now: it sends a /compact, a self-review or the next check, whichever is due" ${c.checkRunning || (c.activeSupervisors && c.activeSupervisors.length > 0) ? 'disabled' : ''}>${c.checkRunning || (c.activeSupervisors && c.activeSupervisors.length > 0) ? '<span class="mm-spinner" aria-label="Running"></span>' : 'Wake now'}</button>
+          <button type="button" class="mm-btn" data-wake="self-review" title="Send a self-review now; it does not count as a wake">Self-Review</button>
           <button type="button" class="mm-btn" data-action="refresh-op">Refresh Issues</button>
         </div>
       </section>

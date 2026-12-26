@@ -18,7 +18,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { DecisionDraft, LedgerEvent } from './protocol'
 
-/** Marker that tells the tick the prompt already carries the ask policy. */
+/** Marker that tells the check the prompt already carries the ask policy. */
 export const ASK_POLICY_MARKER = 'Asking the owner (Mentat ask policy)'
 
 export function askPolicyInstructions(defaultsDir: string): string {

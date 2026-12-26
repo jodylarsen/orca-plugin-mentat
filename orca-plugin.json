@@ -76,14 +76,14 @@
       {
         "key": "clockEnabled",
         "title": "Enable built-in supervisor clock",
-        "description": "Run the supervisor tick loop inside this plugin worker, at the interval set below (enforces flock on clock.lock so it never collides with an external clock).",
+        "description": "Wake Mentat inside this plugin worker at the interval set below. Each wake sends a /compact, a self-review or the next check, whichever is due. It holds clock.lock, so it never collides with an external clock.",
         "type": "boolean",
         "default": false
       },
       {
         "key": "intervalSeconds",
-        "title": "Supervisor tick interval (seconds)",
-        "description": "Seconds between automatic supervisor checks when the built-in clock is enabled.",
+        "title": "Mentat wake interval (seconds)",
+        "description": "Seconds between Mentat wakes when the built-in clock is enabled.",
         "type": "integer",
         "default": 600,
         "minimum": 60,
