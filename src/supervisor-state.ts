@@ -39,6 +39,7 @@ import {
   readWakeState,
   selfReviewInterval,
   wakesUntilSelfReview,
+  selfReviewWaitsForCheck,
   writeWakeState,
   type SupervisorPresence,
   type WakeDecision,
@@ -1443,7 +1444,7 @@ export function readClockState(
     selfReviewEveryWakes: selfReviewEvery,
     wakesUntilSelfReview: wakesUntilSelfReview(wakeRead.state, selfReviewEvery),
     compactPending: wakeRead.state.compactPending,
-    selfReviewWaitsForCheck: completed <= wakeRead.state.lastReviewCheck,
+    selfReviewWaitsForCheck: selfReviewWaitsForCheck(wakeRead.state, completed),
     intervalSeconds: settings.intervalSeconds,
     builtInClockRunning: runtime.builtInClockRunning,
     externalLockActive: runtime.externalLockActive,
@@ -1716,8 +1717,9 @@ export async function executeWake(
   const counted = mode === 'auto' ? countWake(read.state) : read.state
   let next = counted
   const nowMs = opts.nowMs ?? Date.now()
+  // Recorded once the send succeeded, so the /compact grace starts when the self-review went out.
   const record = (decision: WakeDecision, completed: number) => {
-    next = afterWake(counted, decision, completed, nowMs)
+    next = afterWake(counted, decision, completed, opts.nowMs ?? Date.now())
   }
   try {
     const res = await performWake(settings, mode, counted, record, { ...opts, paths, nowMs })

@@ -83,9 +83,17 @@ const checkOpen = (f: WakeFacts): WakeDecision => ({
 })
 const nextCheck = (f: WakeFacts, launch: boolean): WakeDecision => ({ action: 'check', cycle: f.completed + 1, launch })
 
+/**
+ * True when no check has completed since the last self-review. A completed
+ * counter below the recorded one was reset, so it does not hold reviews back.
+ */
+export function selfReviewWaitsForCheck(state: WakeState, completed: number): boolean {
+  return completed === state.lastReviewCheck
+}
+
 /** Enough wakes have passed, and a check has completed since the last self-review, so there is something to review. */
 function selfReviewDue(f: WakeFacts): boolean {
-  return wakesUntilSelfReview(f.state, f.selfReviewEveryWakes) === 0 && f.completed > f.state.lastReviewCheck
+  return wakesUntilSelfReview(f.state, f.selfReviewEveryWakes) === 0 && !selfReviewWaitsForCheck(f.state, f.completed)
 }
 
 export function decideWake(f: WakeFacts): WakeDecision {

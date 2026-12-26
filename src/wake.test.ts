@@ -66,6 +66,7 @@ describe('wake decision', () => {
     ['waits for the open check instead of reviewing nothing new', { state: state({ wakes: 50, lastReviewCheck: 10 }), requested: 11 }, { action: 'skipped', message: 'Check 11 is already requested (completed=10).' }],
     ['holds /compact for 30 s after the self-review went out', { nowMs: 1_000_000, state: state({ wakes: 51, lastReviewWake: 50, compactPending: true, lastReviewAtMs: 990_000 }) }, { action: 'skipped', message: 'Self-review sent 10 s ago; /compact waits until it has had 30 s to start.' }],
     ['compacts once the 30 s have passed', { nowMs: 1_000_000, state: state({ wakes: 51, lastReviewWake: 50, compactPending: true, lastReviewAtMs: 970_000 }) }, { action: 'compact' }],
+    ['reviews after a reset of the completed counter instead of waiting to pass the old count', { completed: 3, requested: 3, state: state({ wakes: 50, lastReviewCheck: 200 }) }, { action: 'self-review' }],
     ['leaves a due self-review for when a supervisor is connected', { supervisor: 'offline', state: state({ wakes: 50 }) }, { action: 'check', cycle: 11, launch: true }]
   ]
   for (const [name, over, want] of auto) {
