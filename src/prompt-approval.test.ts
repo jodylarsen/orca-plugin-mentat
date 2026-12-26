@@ -944,6 +944,18 @@ describe('size bounds', () => {
     assert.equal(whole.diff.length, 3)
   })
 
+  it('refuses to apply a stored version whose changes are too many to show in full', () => {
+    // Blank lines push an added instruction past the diff cap: the owner would confirm text never shown.
+    const paths = approvedV1()
+    const body = `${V1}\n${'\n'.repeat(MAX_DIFF_LINES)}hidden instruction\n`
+    writeVersion(paths, 'supervisor-prompt-v2.txt', body)
+    const review = reviewPromptVersion('supervisor-prompt-v2', paths)
+    assert.equal(review.truncated, true)
+    assert.ok(review.problems.some((m) => /too many changes to show in full/.test(m)))
+    assert.throws(() => switchPromptVersion('supervisor-prompt-v2', sha(body), paths), /too many changes to show in full/)
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
+  })
+
   it('refuses to approve a proposal whose changes are too many to show in full', () => {
     const paths = approvedV1()
     const name = 'supervisor-prompt-proposal-12.txt'

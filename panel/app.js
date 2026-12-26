@@ -655,7 +655,8 @@ async function reviewPromptApply() {
       showToast(`Could not read the prompt version: ${err?.message || err}`, true)
     }
     renderAll(true)
-    $('btn-confirm-apply-prompt')?.focus({ preventScroll: true })
+    // Focus lands on the card, not on Confirm: a held Enter must not confirm before the changes are read.
+    document.querySelector('[data-action="cancel-apply-prompt"]')?.focus({ preventScroll: true })
   })
 }
 

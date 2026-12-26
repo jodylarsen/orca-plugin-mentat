@@ -139,14 +139,18 @@ export function reviewPromptVersion(versionName: string, paths: SupervisorPaths,
   const notes = lintPromptText(text, { maxChars, activeChars: active.text.length })
     .filter((p) => p.code === 'size')
     .map((p) => `${p.message}. You can still apply it.`)
+  const shown = boundedDiff(active.text, text)
   return {
     version: String(versionName).trim(),
     sha256,
     chars: text.length,
     activeVersion: active.version,
-    problems: blockingProblems(text),
+    problems: [
+      ...blockingProblems(text),
+      ...(shown.truncated ? [`it has too many changes to show in full (over ${MAX_DIFF_LINES} diff lines), so it cannot be applied here`] : [])
+    ],
     notes,
-    ...boundedDiff(active.text, text)
+    ...shown
   }
 }
 
@@ -233,6 +237,8 @@ export function switchPromptVersion(
   // A version is now written in an editor, so what the pasted-prompt check refused is refused here.
   const problems = blockingProblems(bytes.toString('utf8').trim())
   if (problems.length > 0) throw new Error(`${fileName} cannot be applied: ${problems.join('; ')}`)
+  // The owner confirms what the review showed; a diff that had to be cut was not shown in full.
+  requireShowable(fileName, resolveActivePrompt(paths).text, bytes.toString('utf8').trim())
   return activateVersion(fileName, bytes, paths, source)
 }
 
