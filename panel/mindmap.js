@@ -1,4 +1,4 @@
-import { formatOptionLines } from './logic.js'
+import { applyActiveFilter, formatOptionLines } from './logic.js'
 import { DETAIL_PANEL_ID } from './session-detail.js'
 import { renderStateSection, stateLabel } from './state-diagram.js'
 
@@ -25,12 +25,13 @@ const STATE_ORDER = { blocked: 0, waiting: 1, error: 2, working: 3, unknown: 4, 
  * Determine if a node is visible given expanded state, search filter, and showActive toggle.
  */
 export function buildVisibleTree(snapshot, state) {
-  const nodes = snapshot.nodes || {}
+  const showActive = state.showActive !== false
+  // Excluded and Orca-hidden projects go first, with their sessions; a no-op on a snapshot already filtered.
+  const nodes = applyActiveFilter(snapshot, showActive).nodes || {}
   const rootId = snapshot.rootId
   if (!rootId || !nodes[rootId]) return { visibleIds: new Set(), collapsedAncestors: new Map() }
 
   const search = (state.search || '').trim().toLowerCase()
-  const showActive = state.showActive !== false
 
   const matchesSearch = (n) => {
     if (!search) return true
@@ -46,7 +47,7 @@ export function buildVisibleTree(snapshot, state) {
   const isActiveNode = (n) => {
     if (n.kind === 'root' || n.kind === 'supervisor') return true
     if (n.kind === 'project') {
-      // An excluded project has no activity to report, and must stay visible all the same.
+      // An excluded project has no activity to report; with the filter off it is shown all the same.
       if (n.excluded) return true
       const m = n.metrics || {}
       return (m.workingChildren || 0) > 0 || (m.waitingChildren || 0) > 0 || (m.openDrafts || 0) > 0 || (m.blockers || 0) > 0
@@ -286,6 +287,13 @@ function excludedBadgeHtml(n) {
     : ''
 }
 
+// Says why a project appears only with Show Active off. The text is fixed, so there is nothing to escape.
+function hiddenInOrcaBadgeHtml(n) {
+  return n.hiddenInOrca
+    ? '<span class="mm-badge mm-excluded-badge" title="Hidden from Orca\'s sidebar (orca repo hide). Shown here only while Show Active is off.">hidden in Orca</span>'
+    : ''
+}
+
 function pauseButtonHtml(n, snapshot) {
   // An excluded project is not supervised, so there is nothing to pause or resume.
   if (n.excluded) return ''
@@ -312,7 +320,10 @@ function pauseButtonHtml(n, snapshot) {
   return `<button type="button" class="mm-pause-btn ${isPaused ? 'is-paused' : ''}" data-pause-kind="${esc(n.kind)}" data-pause-id="${esc(targetId)}" title="${esc(title)}" ${disabledAttr}>${iconSvg}</button>`
 }
 
-export function renderMindMap(container, snapshot, state) {
+export function renderMindMap(container, fullSnapshot, state) {
+  // Everything below draws the filtered tree: a node Show Active leaves out is not in it, so it has
+  // no card, no row, no link and no detail view, and a worker whose coordinator went sits under its project.
+  const snapshot = applyActiveFilter(fullSnapshot, state.showActive !== false)
   const nodes = snapshot.nodes || {}
   const { visibleIds, collapsedAncestors } = buildVisibleTree(snapshot, state)
   const rels = state.showRelationships
@@ -330,7 +341,7 @@ export function renderMindMap(container, snapshot, state) {
   const toolbarHtml = `
     <div class="mm-toolbar">
       <button type="button" class="mm-btn ${allExpanded ? 'active' : ''}" data-action="toggle-expand-all">${allExpanded ? 'Contract all' : 'Expand all'}</button>
-      <button type="button" class="mm-btn ${state.showActive !== false ? 'active' : ''}" data-action="toggle-show-active">Show Active</button>
+      <button type="button" class="mm-btn ${state.showActive !== false ? 'active' : ''}" data-action="toggle-show-active" aria-pressed="${state.showActive !== false}" title="On: only projects and sessions that need attention or are working, without excluded projects and projects hidden in Orca's sidebar. Off: everything.">Show Active</button>
       <button type="button" class="mm-btn ${state.showRelationships ? 'active' : ''}" data-action="toggle-rels">Links (${rels.length})</button>
       <button type="button" class="mm-btn" data-action="toggle-layout">${mode === 'outline' ? 'Graph view' : 'Outline view'}</button>
       <input type="search" class="mm-search" id="mm-search" placeholder="Filter agents / projects…" value="${esc(state.search)}" />
@@ -392,6 +403,7 @@ export function renderMindMap(container, snapshot, state) {
             <span class="mm-title" title="${esc(n.label)}">${esc(n.label)}</span>
             ${remoteHostPills(n)}
             ${excludedBadgeHtml(n)}
+            ${hiddenInOrcaBadgeHtml(n)}
             ${n.badge && !n.excluded ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
             ${pauseButtonHtml(n, snapshot)}
           </div>
@@ -475,6 +487,7 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
           <span class="mm-title">${esc(n.label)}</span>
           ${remoteHostPills(n)}
           ${excludedBadgeHtml(n)}
+          ${hiddenInOrcaBadgeHtml(n)}
           ${n.badge && !n.excluded ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
           <span class="mm-state-pill">${esc(stateLabel(snapshot.sessionStateMachine, n.state))}</span>
           ${pauseButtonHtml(n, snapshot)}
@@ -500,7 +513,7 @@ function renderInspector(node, snapshot, state) {
   let projectSection = ''
   if (node.excluded) {
     projectSection =
-      '<div class="ins-k">Excluded from supervision. This project is listed in the excludedProjects setting: Mentat does not supervise it, and its agents are not shown.</div>'
+      '<div class="ins-k">Excluded from supervision. This project is listed in the excludedProjects setting: Mentat does not supervise it, and its agents are not shown. It appears here only while Show Active is off.</div>'
   } else if (node.kind === 'project') {
     const projSlug = (node.label || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-')
     const brief = (snapshot.briefings || []).find(

@@ -196,13 +196,13 @@ SHA it was read for.
 | Fact | Source | Notes |
 |---|---|---|
 | `head` | Forge pull API, `head.sha` | Every other fact is keyed on this |
-| `base`, `baseSha` | Forge pull API | |
+| `base`, `baseSha` | Forge pull API | On GitHub `baseSha` is the base commit the pull API reports and can lag the live base branch. It is a recorded fact, not proof of the base's current tip (§9.2) |
 | `draft` | Forge `draft` field where present, or a title starting with a configured WIP prefix | Forgejo treats `WIP:` and `[WIP]` as draft; GitHub has a real draft flag |
-| `ci` | Combined commit status on `head` (Forgejo); check runs and statuses on `head` (GitHub); plus the branch-protection list of required contexts | `success` only when every required context is present and successful and nothing is pending or failing |
+| `ci` | Combined commit status on `head` (Forgejo); check runs and statuses on `head` (GitHub); plus the branch-protection list of required contexts | `success` only when every required context is present and successful and nothing is pending or failing. The states are defined in §9.2 |
 | `review` | Review tool verdict file for `(repo, number, head, diffHash)`, or for a delta review `(repo, number, fromHead, head, deltaHash)` (§3.4) | `clean`, `findings` or `error`, with per-provider results |
 | `approvals` | Forgejo reviews API (`official`, `commit_id`, `stale`, `dismissed`) and branch protection `required_approvals` | GitHub: not used for this owner's repositories (§9) |
-| `mergeable` | Forgejo `mergeable`; GitHub `mergeable` and `mergeable_state` | `null` or "checking" means unknown: wait one pass |
-| `merged`, `closed` | Forge pull API | `merged` may be set by the forge itself (§9.4) |
+| `mergeable` | Forgejo `mergeable`; GitHub `mergeable` and `mergeable_state` | `yes`, `no` or `unknown`. `null` or "checking" means unknown: wait one pass (GitHub mapping in §9.2) |
+| `merged`, `closed` | Forge pull API | `merged` may be set by the forge itself (§9.4). On GitHub `closed` is also true for a merged PR, so read `merged` first |
 | `stack` | The open PR whose head branch is this PR's base, if any; depth by walking that chain | §10 |
 | `worktree` | `orca worktree list --limit 2000` and `git worktree list` in the main checkout | For cleanup and dispatch placement |
 | `terminals` | `orca terminal list --limit 2000` | A worktree with a live terminal is never removed |
@@ -757,7 +757,7 @@ What it costs, and the answer to each:
 | Dependencies and build output live in the agent's worktree | The engine runs in the record's own worktree, and only when that is safe: state `testing`, `git status --porcelain` empty, the tip equal to the recorded tip, and no live terminal in the worktree (the `terminals` fact). Otherwise it waits one pass |
 | Flaky suites | A pass is a pass, and a fail is a fail. There is no automatic retry. The engine never re-runs a `(tip, command hash)` pair that has a result, so a run is idempotent. A flake is the agent's to diagnose, from the log |
 | A hung suite | A timeout (`prLifecycleTestTimeoutMinutes`, default 30). The process tree is killed (`taskkill /T` on Windows, a process group elsewhere), and the receipt records `exit: null, timedOut: true`, which counts as a failure |
-| Secrets in the environment | The child gets an allowlisted environment (`PATH`, home and temp variables, plus the names in `prLifecycleTestEnv`). Forge tokens and reviewer keys are never passed, and are never in the log (the log is run through the secret scan before it is shown or given to an agent) |
+| Secrets in the environment | The child gets an allowlisted environment (`PATH`, home and temp variables, plus the names in `prLifecycleTestEnv`). Forge tokens and reviewer keys are never passed, and are never in the log. When the command exits, the runner reads the log back, redacts secret-shaped strings and rewrites the stored file scrubbed, so the file on disk, the tail shown and the tail given to an agent agree. While the command runs, the file holds raw output (issue #25) |
 | It duplicates CI | Yes, deliberately. CI stays the merge gate (§3.3 clause 2). The engine run is the earlier, agent-independent gate that opens the PR |
 
 How a run goes:
@@ -768,11 +768,15 @@ How a run goes:
    commandHash }` (§6.4). Outside the lock it re-checks the preconditions above and spawns
    the command with `execFile` and an argument list, never a shell, in the worktree. The
    output goes to a log under `<stateDir>/pr-lifecycle/runs/<key>/<tip12>.log`, capped in size.
+   The cap keeps the head and the end of the output and drops the middle, with a marker
+   saying how many bytes went. A run that hit the cap reports `truncated`.
 3. On exit it re-reads the tip and `git status --porcelain`. A tip that moved, or a worktree
    that became dirty, voids the run and is journalled as `tests-voided`. No receipt is written.
 4. Otherwise it records a receipt with `source: "engine"`: command, exit code, tip, duration,
    log path and coverage. Coverage is parsed from the log by `prLifecycleCoverageRegex` (one
    capture group), and a missing match with `prLifecycleCoverageMin` set is a failure, not a pass.
+   The runner only reports what it found (the last match between 0 and 100, or none). The
+   engine applies the minimum and the missing-match rule, not the runner.
 5. Exit 0 and coverage at the minimum: the phase is done. Otherwise the record stays in
    `testing`. The next pass dispatches `resume-testing` (G13) with the log tail. After
    `prLifecycleTestMaxFailures` (default 3) consecutive failing runs on different tips, one
@@ -789,6 +793,18 @@ How a run goes:
 `all` costs a fresh install per run, so it comes after `full` has run cleanly for its
 rollout stage (§14). If it fails to start for lack of a setup command, the engine falls back
 to the agent's red and green receipts and raises one alarm.
+
+Two limits of the runner today (`src/pr-lifecycle-test.ts`):
+
+- **Windows batch launchers are refused.** A command whose first element ends in `.cmd` or
+  `.bat` is not started, and the run reports a start failure with the reason, because Node
+  cannot launch it without a shell and this section forbids a shell. The configured command
+  must name the underlying executable (for example `node` with the script path). This is the
+  current behaviour, not a settled decision: the owner has not yet decided whether to keep
+  the refusal (open question 10, §16).
+- **There is no `AbortSignal` yet.** A run ends by its own exit or by the timeout. A worker
+  reload or shutdown cannot cancel one, and on POSIX the child runs in its own process group
+  and can outlive the worker. §6.4 says what the next pass does about it.
 
 An agent that still runs `mentat-pr-lifecycle tested --kind full` while the runner is on is
 not refused. Its receipt is stored with `source: "agent"` and is advisory: the phase leaves
@@ -866,9 +882,26 @@ and a delta verdict never stands in for a whole-PR one.
 The review tool already writes one answer file per provider under
 `<stateDir>/pr-review/<owner>__<repo>-<n>-<head12>/`. Phase 0 (§14) adds a `verdict.json`
 next to them. That file records the overall verdict, the per-provider verdicts, the error
-kind (`quota`, `timeout`, `empty`, `spawn`, …), `diffHash`, `head`, `base` and the time. A
-delta run goes in its own folder (`…-<head12>-delta-<from12>/`), and its `verdict.json` also
-records `kind: "delta"`, `fromHead`, `deltaHash`, the changed files with their head-side
+kind, `diffHash`, `round`, `head`, `base` and the time. The error kind is one of a fixed
+list (`validateVerdict` rejects any other):
+
+- a reviewer failed: `quota`, `timeout`, `empty`, `spawn`, `reviewer-error`. The top-level
+  kind is the one kind every failed reviewer shares, else `reviewer-error`;
+- the run stopped before any reviewer saw the diff, with `providers` empty: `ci` (CI failed,
+  errored or timed out), `secrets` (a secret-shaped string or the forge token in the diff),
+  `too-large` (over the size cap), `empty-diff`.
+
+`errorKind` is set exactly when the verdict is `error`. `diffHash` is null only on a `ci`
+stop, because the diff has not been fetched by then. Every other run, including a `secrets`,
+`too-large` or `empty-diff` refusal, has the hash of the diff text it fetched. The `ci`
+field of `verdict.json` uses the review tool's own CI outcome (`success`, `warning`,
+`failure`, `error`, `none`, `timeout`), not the engine's roll-up (§3.1). `empty-diff` is also
+the fallback kind for any input refusal that is neither `secrets` nor `too-large`
+(`scanErrorKind`).
+
+A delta run (Phase 0 (f); not built yet, so today `validateVerdict` accepts only
+`kind: "whole"`) goes in its own folder (`…-<head12>-delta-<from12>/`), and its
+`verdict.json` also records `kind: "delta"`, `fromHead`, `deltaHash`, the changed files with their head-side
 changed line ranges, the files sent in full, and the result of a coverage check. That check
 confirms every changed file and every changed line is in the reviewer input. A failed
 coverage check makes the verdict `error`, never `clean`.
@@ -878,9 +911,14 @@ classifier, which already keeps empty or failed answers as `error`.
 ### 3.5 Findings, rounds, the round cap and delta reviews
 
 - A **round** is one review run on one head. `round` counts the distinct heads of this PR
-  that have a verdict file of either kind. It is derived from the files, so it survives a
-  lost record. A re-review of the same head, after a retarget or after an error, is not a
-  new round.
+  that have a verdict file of either kind **and whose run reached the reviewers** (until
+  delta mode lands, `reviewRound` reads only whole-PR files), plus the
+  head under review (`reviewRound` in `src/pr-review.ts`). A run that stopped before the
+  reviewers (`ci`, `secrets`, `too-large`, `empty-diff`; `providers` empty) is not a round,
+  and its `round` is null. It is derived from the files, so it survives a lost record. A
+  re-review of the same head, after a retarget or after an error, is not a new round. The
+  count reads only the review tool's own run folder, so a run started with `--out` elsewhere
+  is not counted until issue #22 is fixed.
 - **Whole-PR rounds**, 1 to `prLifecycleReviewRoundCap` (default **3**), review the full
   `base...head` diff. Before the cap every finding blocks. The way out is a fix and a clean
   re-review of the new head.
@@ -1111,7 +1149,7 @@ the ledger. Losing a record therefore loses only history.
   "holds": [ { "kind": "paused", "since": "…", "detail": "…" } ],
   "facts": {                                 // derived: the last pass's facts
     "head": "<sha>", "base": "main", "baseSha": "<sha>",
-    "draft": false, "mergeable": true,
+    "draft": false, "mergeable": "yes",
     "ci": { "head": "<sha>", "state": "success", "required": ["…"], "missing": [] },
     "review": { "kind": "whole", "head": "<sha>", "diffHash": "<sha256>", "verdict": "clean", "round": 2, "runDir": "…" },
                                              // a delta: { "kind": "delta", "fromHead": "<sha>", "head": "<sha>", "deltaHash": "<sha256>", … }
@@ -1278,6 +1316,7 @@ After a crash at any point, the next pass sees `intent` and re-reads the forge:
 | Gate | Raised? | The ledger has that ID (§8), so it is never appended twice |
 | Pull the target | Partly applied? | A fast-forward is atomic in git. Re-run it. A saved patch is reapplied only if it is still listed in the intent |
 | Cleanup | Partly done? | Each sub-step checks its target exists first |
+| Run tests | Did the run finish? | The runner has no `AbortSignal`, so a reload or shutdown cannot stop a run (§3.2.8). The intent has no receipt behind it, so the pass treats the run as voided: it journals `tests-voided`, clears the intent, and runs the `(tip, command hash)` pair again once the §3.2.8 preconditions hold. A child that outlived the worker is not tracked, and a dirty worktree it leaves behind makes the engine wait |
 
 ---
 
@@ -1441,6 +1480,41 @@ engine uses two Forgejo tokens: the bot's (`prReviewTokenFile`) and the reviewer
   (this repository requires `Validate and test plugin`). `neutral` and `skipped` are not
   success for a required check.
 
+**CI states.** `collectGithubPrFacts` (`src/pr-lifecycle-forge.ts`) rolls the contexts of one
+head up to one of six states. A check run and a status with the same name count as one
+context, and the worst result wins. The first rule that fits applies, in this order:
+
+| State | Meaning |
+|---|---|
+| `failure` | Any context failed, or a required context is `neutral` or `skipped` |
+| `pending` | Any context is still running or has no conclusion yet |
+| `unknown` | The required contexts could not be read (branch protection answered 403 or 404). Never `success` |
+| `missing` | A required context is absent from the head |
+| `none` | No context succeeded: nothing reported, or only `skipped` or `neutral` results |
+| `success` | At least one context succeeded, every required context is present and successful, and nothing is failing or pending |
+
+This is **stricter than GitHub's own mergeable state, on purpose.** GitHub counts a skipped
+or neutral required check as passing. The engine does not (§3.3 clause 2), and it does not
+call a head `success` when nothing actually ran and succeeded. A `none` head on a repository
+with no CI goes to the no-CI handling in §12 after its grace period. A branch with no
+protection at all also answers 404, so it reads `unknown` and is held rather than merged.
+
+**GitHub `mergeable`.** The fact is `no` when `mergeable` is false. When it is true, the
+`mergeable_state` decides: `clean`, `unstable` or `has_hooks` give `yes`; `blocked`, `behind`,
+`dirty` or `draft` give `no`; any other value, or a missing state, gives `unknown`. A null
+`mergeable` is `unknown` and waits one pass, because GitHub computes it asynchronously.
+
+**GitHub `merged`, `closed` and `baseSha`.** `closed` is true for a merged PR as well as
+for one closed without merging, so a reader checks `merged` before `closed`. `baseSha` can
+lag the live base branch, so it is never read as the base's tip. The forge's own `behind`
+state is the signal that the base moved.
+
+**Rate limits.** A 403 that is a rate limit (the remaining-quota header at 0, a
+`retry-after` header, or a body that says so) throws `GithubRateLimitError`. It is not read
+as "cannot tell": the pass fails for that repository and retries later (§12, forge
+unreachable), and no fact is recorded from it. Only a 403 or 404 on branch protection or
+reviews is read as `unknown`.
+
 ### 9.3 AGit PRs (Forgejo)
 
 A PR created with `git push origin HEAD:refs/for/<base>/<topic>` has no branch in the
@@ -1547,14 +1621,14 @@ or empty until the owner grants them (§15).
 | `prLifecycleTddExemptPaths` | glob list | `*.lock,package-lock.json,.github/**,.forgejo/**` | Paths that need no test first, besides `prLifecycleNoCiDocsPatterns` |
 | `prLifecycleCoverageMin` | int 0–100 or `none` | 80 | "Minimum Test Coverage: 80%", checked when a full receipt reports coverage |
 | `prLifecycleTestRunner` | `off` \| `full` \| `all` | `off` (**A**, G14) | Who runs the tests (§3.2.8). Only `full` is granted |
-| `prLifecycleTestCommands` | map of `OWNER/REPO` → argument list | empty | The full-suite command per repository. A machine setting, never read from the branch. No entry means the agent's receipt and one alarm |
+| `prLifecycleTestCommands` | map of `OWNER/REPO` → argument list | empty | The full-suite command per repository. A machine setting, never read from the branch. No entry means the agent's receipt and one alarm. On Windows a `.cmd` or `.bat` launcher is refused (§3.2.8) |
 | `prLifecycleTestSetupCommands` | map of `OWNER/REPO` → argument list | empty | Dependency install for the throwaway worktree in mode `all` |
 | `prLifecycleTestWrapper` | argument list | empty | Optional prefix, such as a container runner, put before every engine-run test command |
 | `prLifecycleTestEnv` | name list | empty | Extra environment variable names passed to the test child, on top of the allowlist |
 | `prLifecycleTestTimeoutMinutes` | int 1–240 | 30 | Kill the process tree after this long; counts as a failing run |
 | `prLifecycleMaxTestRuns` | int 1–4 | 1 | Engine test runs at once, machine-wide, under the load and heavy-build limits |
 | `prLifecycleTestMaxFailures` | int 1–20 | 3 | Consecutive failing engine runs, on different tips, before the alarm and gate `tests-failing` |
-| `prLifecycleCoverageRegex` | regex, one capture group | empty | Parses coverage from the log. With `prLifecycleCoverageMin` set, no match is a failure |
+| `prLifecycleCoverageRegex` | regex, one capture group | empty | Parses coverage from the log. With `prLifecycleCoverageMin` set, no match is a failure (the engine applies this; the runner just reports no coverage) |
 | `prLifecycleCriteriaTrace` | `off` \| `warn` \| `block` | `block` | Every acceptance criterion has an ID and is named in a test, or opts out with a reason (§3.2.6; owner, 2026-12-24 18:01) |
 | `prLifecycleCriteriaUntestedMarker` | text | `untested:` | The per-criterion opt-out, followed by a reason |
 | `prLifecycleCriteriaIdPattern` | regex | `AC-[0-9]+` | The criterion ID |
@@ -1619,7 +1693,7 @@ an unparseable exclusion list could otherwise exclude nothing.
 | Failure | Detection | Handling |
 |---|---|---|
 | Forge unreachable or 5xx | Fetch error | No state change for that repository's records. Back off per repository. Alarm after 1 hour |
-| Token missing or rejected | 401 or 403, or `readTokenFile` error | That repository becomes observe-only. One alarm. The token's content never appears in any error |
+| Token missing or rejected | 401 or 403 (not a rate-limited 403, which is retried: §9.2), or `readTokenFile` error | That repository becomes observe-only. One alarm. The token's content never appears in any error |
 | Head moved between the read and the act | Head guard refuses (Forgejo 409 or "head out of date", GitHub 409) | Re-evaluate next pass. Not an error |
 | `mergeable` unknown just after a push | `null` or "checking" | Wait one pass |
 | CI pending for ever | Past `ciWaitMinutes` | Stall clock only, never "failed". Alarm at the threshold |
@@ -1852,6 +1926,18 @@ the gate once.
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | Per repository, the first `prLifecycleDispatchCompletions` finished dispatches (default 10), each of which pushed a new head, not a number of days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured (owner, 2026-12-24 18:03) |
 | 4. Widen | `act+dispatch` | Add repositories to `prLifecycleRepos` one at a time | |
 
+**Phase 0 status.** Items (a), (b) and (i) are built and merged: (a) `verdict.json` in #18,
+(b) the GitHub adapter in #19 and (i) the test runner in #20. The reviews of those PRs filed
+these follow-up issues, none blocking:
+
+- #21: `verdict.json` validation does not check the cross-field invariants;
+- #22: `reviewRound` ignores runs started with `--out`;
+- #23: the GitHub CI roll-up keeps one check run per name, not per name and app;
+- #24: GitHub required checks that come from rulesets are not read;
+- #25: test runner log handling (scrub while streaming, open the log safely) and straggler
+  processes;
+- #26: test runner scrub gaps (ANSI codes, escaped JSON, hyphen lookbehinds, over-redaction).
+
 Kill switch at every phase: `prLifecycleMode = off`, turning the supervisor clock off (§6.1),
 or the existing global pause. Each phase
 is reversible by setting the mode back.
@@ -2014,3 +2100,6 @@ Open questions for the owner, to be batched in the digest rather than asked now:
 8. Answered 2026-12-24 17:48: every code commit is checked, and refactor commits with green
    receipts before and after count (§3.2.6).
 9. Answered 2026-12-25: the engine runs the full-suite tests itself, mode `full` only (G14, §3.2.8). Mode `all` stays a later question.
+10. The test runner refuses a Windows `.cmd` or `.bat` launcher, because it never uses a
+    shell (§3.2.8). Keep the refusal, so the setting names the real executable, or allow
+    those launchers some other way? Open: written as the current behaviour.
