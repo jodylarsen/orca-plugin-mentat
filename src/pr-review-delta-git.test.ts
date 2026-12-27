@@ -160,7 +160,7 @@ describe('delta git: a file is binary by its blobs, not by attributes or git', (
       assert.equal(d.fullTextFiles.includes(p), false)
       assert.ok(d.diff.includes(`binary file changed: "${p}"`), `a placeholder names ${p}`)
     }
-    assert.equal(d.diff.includes('\0') || d.diff.includes('\uFFFD'), false, 'no raw bytes of a binary file are sent')
+    assert.equal(d.diff.includes('\0') || d.diff.includes('IHDR'), false, 'no raw bytes of a binary file are sent')
     assert.equal(byPath(d.files, 'src/latin1.ts').binary, false, 'text without a NUL is text, whatever its encoding')
     assert.equal(d.coverage.ok, true, d.coverage.problems.join('; '))
   })

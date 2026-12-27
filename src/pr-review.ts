@@ -542,7 +542,7 @@ export interface ProviderVerdict {
  * A delta verdict (`kind: 'delta'`, see `pr-review-delta.ts`) is keyed on
  * `(repo, number, fromHead, head, deltaHash)`. Its `diffHash` is the SHA-256 of the delta
  * diff alone, and `deltaHash` of the whole reviewer input. Both are null together, only
- * for a run that built no input (`ci`, `not-ancestor`, `git`).
+ * for a run that built no input (`ci`, `not-ancestor`, `git`, `too-large`).
  */
 interface VerdictCommon {
   schema: typeof VERDICT_SCHEMA

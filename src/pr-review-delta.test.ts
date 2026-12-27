@@ -11,7 +11,6 @@ import {
   MAX_DELTA_FILES,
   buildDelta,
   buildDeltaPrompt,
-  defaultGit,
   drawFence,
   escapePathForPrompt,
   headSideHunks,
@@ -24,6 +23,7 @@ import {
   type DeltaFile,
   type GitRunner
 } from './pr-review-delta'
+import { runGit } from './pr-review-git'
 import * as prReview from './pr-review'
 import { EXIT, buildPrompt, parseRunArgs, runPrReview, type RunArgs, type RunDeps } from './pr-review-run'
 import type { FetchFn, ProcessOutcome, ReviewerInvocation } from './pr-review'
@@ -387,7 +387,7 @@ describe('delta: building the input from git', () => {
     assert.ok(d.input.startsWith(d.diff), 'the input opens with the delta diff')
     for (const needle of ['+a3x', '-a3', '+a11', '+a12', '+s2x', '+u5x', '+o10x', '-d5', '-d6', '-g1', '+w1']) assert.ok(d.diff.includes(needle), `diff holds ${needle}`)
     assert.ok(d.diff.includes('src/ünï-çödé.ts'), 'non-ASCII names are not quoted')
-    assert.ok(d.diff.includes('Binary files'), 'a binary change is named in the diff')
+    assert.ok(d.diff.includes('binary file changed: "bin/blob.bin"'), 'a binary change is named in the diff, as a placeholder and not as bytes')
     assert.deepEqual([...d.fullTextFiles].sort(), ['src/a.ts', 'src/crlf.ts', 'src/del.ts', 'src/new name.ts', 'src/new.ts', 'src/with space.ts', 'src/ünï-çödé.ts', ...(GLOBS_OK ? ['src/star*.ts', 'src/star-1.ts'] : [])].sort())
     // unchanged lines of a changed file are present, numbered at head
     assert.match(d.input, /full text of "src\/a\.ts"/)
@@ -480,11 +480,10 @@ describe('delta: building the input from git', () => {
   })
 
   it('fails the coverage check, never silently, when a changed line is not in the diff it would send', async () => {
-    const real = (await import('./pr-review-delta')).defaultGit
-    const lying: GitRunner = async (cwd, args) => {
-      const out = await real(cwd, args)
+    const lying: GitRunner = async (cwd, args, opts) => {
+      const out = await runGit(cwd, args, opts)
       // the -U0 pass for src/a.ts reports a hunk the sent diff does not hold
-      if (args.includes('-U0') && args.includes('src/a.ts')) return { ...out, stdout: Buffer.concat([out.stdout, Buffer.from('@@ -50,0 +51,2 @@\n+x\n+y\n')]) }
+      if (args.includes('-U0') && args.includes('src/a.ts')) return { ...out, stdout: out.stdout + '@@ -50,0 +51,2 @@\n+x\n+y\n' }
       return out
     }
     const d = await buildDelta({ repoDir: fx.dir, fromHead: fx.c0, head: fx.c1, git: lying })
@@ -493,10 +492,9 @@ describe('delta: building the input from git', () => {
   })
 
   it('fails the coverage check when a changed file has no section in the diff', async () => {
-    const real = (await import('./pr-review-delta')).defaultGit
-    const dropping: GitRunner = async (cwd, args) => {
-      const out = await real(cwd, args)
-      if (args.includes('--raw')) return { ...out, stdout: Buffer.concat([out.stdout, Buffer.from(':100644 100644 ' + 'a'.repeat(40) + ' ' + 'b'.repeat(40) + ' M\0src/invented.ts\0')]) }
+    const dropping: GitRunner = async (cwd, args, opts) => {
+      const out = await runGit(cwd, args, opts)
+      if (args.includes('--raw')) return { ...out, stdout: out.stdout + ':100644 100644 ' + 'a'.repeat(40) + ' ' + 'b'.repeat(40) + ' M\0src/invented.ts\0' }
       return out
     }
     const d = await buildDelta({ repoDir: fx.dir, fromHead: fx.c0, head: fx.c1, git: dropping })
@@ -504,20 +502,19 @@ describe('delta: building the input from git', () => {
     assert.ok(d.coverage.problems.some((p) => p.includes('src/invented.ts')), d.coverage.problems.join('; '))
   })
 
-  it('spawns git only with an argument list, in the given folder, and never with a token on the command line', async () => {
-    const real = (await import('./pr-review-delta')).defaultGit
+  it('asks git only through the shared module: an argument list that starts with a read-only subcommand, from the work tree root', async () => {
     const calls: { cwd: string; args: readonly string[] }[] = []
-    const spy: GitRunner = (cwd, args) => {
+    const spy: GitRunner = (cwd, args, opts) => {
       calls.push({ cwd, args })
-      return real(cwd, args)
+      return runGit(cwd, args, opts)
     }
-    await buildDelta({ repoDir: fx.dir, fromHead: fx.c0, head: fx.c1, git: spy })
+    await buildDelta({ repoDir: path.join(fx.dir, 'src'), fromHead: fx.c0, head: fx.c1, git: spy })
     assert.ok(calls.length > 5)
     for (const c of calls) {
-      assert.equal(c.cwd, fx.dir)
+      assert.equal(c.cwd, fs.realpathSync(fx.dir), 'run from the root of the work tree, whatever folder was given')
       assert.ok(Array.isArray(c.args))
       assert.ok(c.args.every((a) => typeof a === 'string'))
-      assert.ok(c.args.includes('--literal-pathspecs'), `literal pathspecs in ${c.args.join(' ')}`)
+      assert.ok(['rev-parse', 'merge-base', 'diff', 'cat-file'].includes(c.args[0]), `starts with a subcommand: ${c.args.join(' ')}`)
     }
   })
 })
@@ -897,10 +894,9 @@ describe('delta: a review run', () => {
   })
 
   it('makes a failed coverage check an error verdict that no reviewer sees', async () => {
-    const real = (await import('./pr-review-delta')).defaultGit
-    const lying: GitRunner = async (cwd, args) => {
-      const out = await real(cwd, args)
-      if (args.includes('-U0') && args.includes('src/a.ts')) return { ...out, stdout: Buffer.concat([out.stdout, Buffer.from('@@ -50,0 +51,2 @@\n+x\n+y\n')]) }
+    const lying: GitRunner = async (cwd, args, opts) => {
+      const out = await runGit(cwd, args, opts)
+      if (args.includes('-U0') && args.includes('src/a.ts')) return { ...out, stdout: out.stdout + '@@ -50,0 +51,2 @@\n+x\n+y\n' }
       return out
     }
     const s = setup({ head: fx.c1, calls: [] }, { git: lying })
@@ -915,11 +911,10 @@ describe('delta: a review run', () => {
   })
 
   it('never puts the token on a git command line or in its environment', async () => {
-    const real = (await import('./pr-review-delta')).defaultGit
     const seen: string[] = []
-    const spy: GitRunner = (cwd, args) => {
-      seen.push(...args)
-      return real(cwd, args)
+    const spy: GitRunner = (cwd, args, opts) => {
+      seen.push(...args, ...(opts?.input ? [opts.input] : []))
+      return runGit(cwd, args, opts)
     }
     const s = setup({ head: fx.c1, calls: [] }, { git: spy })
     const r = await runPrReview(deltaArgs(), s.deps)
@@ -1249,49 +1244,55 @@ describe('delta: the binary flag', () => {
     assert.ok(d.fullTextFiles.includes('src/t.ts'))
   })
 
-  it('also comes from git diff --numstat, which a patch cannot forge', async () => {
-    const real = defaultGit
-    const hiding: GitRunner = async (cwd, args) => {
-      const out = await real(cwd, args)
-      if (args.includes('-U0') && args.includes('bin/blob.bin')) return { ...out, stdout: Buffer.from(out.stdout.toString('utf8').replace(/^Binary files.*$/gm, '')) }
+  it('comes from the blobs, whatever the patch text says in either direction', async () => {
+    const lying: GitRunner = async (cwd, args, opts) => {
+      const out = await runGit(cwd, args, opts)
+      if (args[0] !== 'diff' || !args.includes('-U0')) return out
+      // a patch that claims a text file is binary
+      if (args.includes('src/a.ts')) return { ...out, stdout: out.stdout.replace(/^(diff --git .*\n)/m, '$1Binary files a/src/a.ts and b/src/a.ts differ\n') }
       return out
     }
-    const d = await buildDelta({ repoDir: fx.dir, fromHead: fx.c0, head: fx.c1, git: hiding })
+    const d = await buildDelta({ repoDir: fx.dir, fromHead: fx.c0, head: fx.c1, git: lying })
     assert.equal(byPath(d.files, 'bin/blob.bin').binary, true)
+    assert.equal(byPath(d.files, 'src/a.ts').binary, false)
   })
 })
 
-describe('delta: a file classed binary that is really text fails closed', () => {
-  function hiddenRepo() {
+describe('delta: a file whose content cannot be checked fails closed', () => {
+  function changed() {
     const repo = makeRepo()
     tempDirs.push(repo.dir)
-    repo.put('.gitattributes', 'src/hidden.ts -diff\n')
-    repo.put('src/hidden.ts', lines('h', 5))
-    repo.put('src/nul.ts', 'const a = 1\n' + 'x'.repeat(50) + '\n' + lines('n', 5))
+    repo.put('src/a.ts', lines('a', 5))
     repo.put('img/real.bin', Buffer.from([0x89, 0x50, 0, 0, 0xff, 0xfe, 1, 2, 3, 0, 0]))
     const from = repo.commitAll('base')
-    repo.put('src/hidden.ts', lines('h', 5).replace('h3\n', 'h3x\n'))
-    repo.put('src/nul.ts', Buffer.concat([Buffer.from('const a = 1\n'), Buffer.from([0]), Buffer.from('x'.repeat(49) + '\n' + lines('n', 5).replace('n2\n', 'n2x\n'))]))
+    repo.put('src/a.ts', lines('a', 5).replace('a3\n', 'a3x\n'))
     repo.put('img/real.bin', Buffer.from([0x89, 0x50, 0, 0, 0xff, 0xfe, 1, 2, 3, 0, 0, 7]))
     const head = repo.commitAll('change')
     return { repo, from, head }
   }
+  /** git says the blob of src/a.ts at head is missing. */
+  const missingBlob = (repo: Repo, head: string): GitRunner => {
+    const id = repo.git('rev-parse', `${head}:src/a.ts`)
+    return async (cwd, args, opts) => {
+      const out = await runGit(cwd, args, opts)
+      if (args.includes('--batch-check')) return { ...out, stdout: out.stdout.replace(`${id} blob`, `${id} missing`).replace(/^(.*) missing \d+$/m, '$1 missing') }
+      return out
+    }
+  }
 
-  it('reports a -diff attribute on a text file, and a NUL planted in a source file, as coverage problems; a real binary is fine', async () => {
-    const { repo, from, head } = hiddenRepo()
-    const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
-    assert.equal(byPath(d.files, 'src/hidden.ts').binary, true, 'git itself says binary')
-    assert.equal(byPath(d.files, 'src/nul.ts').binary, true)
+  it('reports a blob it cannot size as a coverage problem; a real binary is fine', async () => {
+    const { repo, from, head } = changed()
+    const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head, git: missingBlob(repo, head) })
     assert.equal(d.coverage.ok, false)
-    assert.ok(d.coverage.problems.some((p) => p.startsWith('src/hidden.ts: classed as binary but')), d.coverage.problems.join('; '))
-    assert.ok(d.coverage.problems.some((p) => p.startsWith('src/nul.ts: classed as binary but')), d.coverage.problems.join('; '))
+    assert.ok(d.coverage.problems.some((p) => p.startsWith('src/a.ts: its blob ') && /missing/.test(p)), d.coverage.problems.join('; '))
     assert.equal(d.coverage.problems.some((p) => p.startsWith('img/real.bin')), false)
+    assert.equal(d.fullTextFiles.includes('src/a.ts'), false, 'a file that could not be checked is not sent as if it had been')
   })
 
   it('makes the run an error of kind coverage that no reviewer sees', async () => {
-    const { repo, from, head } = hiddenRepo()
+    const { repo, from, head } = changed()
     const w = { head, calls: [] as string[] }
-    const s = runSetup(w)
+    const s = runSetup(w, { git: missingBlob(repo, head) })
     const r = await runPrReview({ repo: 'o/r', number: 7, ciOnly: false, deltaFrom: from, repoDir: repo.dir }, s.deps)
     assert.equal(r.exitCode, EXIT.cannotRun)
     assert.equal(s.invoked.length, 0)
@@ -1303,15 +1304,18 @@ describe('delta: a file classed binary that is really text fails closed', () => 
 
 describe('delta: size and count limits', () => {
   const spyOn = () => {
-    const calls: string[][] = []
-    const git: GitRunner = (cwd, args) => {
-      calls.push([...args])
-      return defaultGit(cwd, args)
+    const calls: { args: string[]; maxBuffer?: number }[] = []
+    const git: GitRunner = (cwd, args, opts) => {
+      calls.push({ args: [...args], maxBuffer: opts?.maxBuffer })
+      return runGit(cwd, args, opts)
     }
     return { calls, git }
   }
-  const sawU0 = (calls: string[][]) => calls.some((c) => c.includes('-U0'))
-  const sawBlob = (calls: string[][]) => calls.some((c) => c.includes('cat-file') && c.includes('blob'))
+  type Calls = ReturnType<typeof spyOn>['calls']
+  const sawU0 = (calls: Calls) => calls.some((c) => c.args.includes('-U0'))
+  const sawCatFile = (calls: Calls) => calls.some((c) => c.args[0] === 'cat-file')
+  /** A read of a whole blob for its full text: not the 8000-byte probe that tells text from binary. */
+  const sawFullText = (calls: Calls) => calls.some((c) => c.args[0] === 'cat-file' && c.args.includes('blob') && c.maxBuffer !== 8000)
 
   it('names the cap on the number of changed files', () => {
     assert.equal(MAX_DELTA_FILES, 2000)
@@ -1321,14 +1325,14 @@ describe('delta: size and count limits', () => {
     const spy = spyOn()
     await assert.rejects(buildDelta({ repoDir: fx.dir, fromHead: fx.c0, head: fx.c1, git: spy.git, maxInputBytes: 500 }), (err: any) => err instanceof DeltaError && err.kind === 'too-large' && /diff/.test(err.message))
     assert.equal(sawU0(spy.calls), false)
-    assert.equal(sawBlob(spy.calls), false)
+    assert.equal(sawFullText(spy.calls), false)
   })
 
   it('refuses more changed files than the file cap, before any per-file work', async () => {
     const spy = spyOn()
     await assert.rejects(buildDelta({ repoDir: fx.dir, fromHead: fx.c0, head: fx.c1, git: spy.git, maxFiles: 3 }), (err: any) => err instanceof DeltaError && err.kind === 'too-large' && /files/.test(err.message))
     assert.equal(sawU0(spy.calls), false)
-    assert.equal(sawBlob(spy.calls), false)
+    assert.equal(sawCatFile(spy.calls), false)
   })
 
   it('stops when the full-text blobs add up past the cap, before loading any of them', async () => {
@@ -1343,8 +1347,8 @@ describe('delta: size and count limits', () => {
     const small = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
     assert.ok(small.diff.length < 3000 && small.input.length > cap, 'the diff is small and the input is not')
     await assert.rejects(buildDelta({ repoDir: repo.dir, fromHead: from, head, git: spy.git, maxInputBytes: cap }), (err: any) => err instanceof DeltaError && err.kind === 'too-large' && /full text/.test(err.message))
-    assert.equal(sawBlob(spy.calls), false, 'no blob was loaded')
-    assert.ok(spy.calls.some((c) => c.includes('cat-file') && c.includes('-s')), 'sizes were asked for')
+    assert.equal(sawFullText(spy.calls), false, 'no full text was loaded')
+    assert.ok(spy.calls.some((c) => c.args.includes('--batch-check')), 'sizes were asked for')
   })
 
   it('builds normally under the caps', async () => {
@@ -1618,11 +1622,10 @@ describe('delta: edge cases of what git reports', () => {
   })
 
   it('names the problem when a changed file has no section, not just any problem', async () => {
-    const dropping: GitRunner = async (cwd, args) => {
-      const out = await defaultGit(cwd, args)
-      if (!args.includes('-U3')) return out
-      const text = out.stdout.toString('utf8')
-      return { ...out, stdout: Buffer.from(text.split(/(?=^diff --git )/m).filter((sec) => !sec.startsWith('diff --git a/nonl.txt ')).join('')) }
+    const dropping: GitRunner = async (cwd, args, opts) => {
+      const out = await runGit(cwd, args, opts)
+      if (args[0] !== 'diff' || args.includes('-U0') || args.includes('--raw')) return out
+      return { ...out, stdout: out.stdout.split(/(?=^diff --git )/m).filter((sec) => !sec.startsWith('diff --git a/nonl.txt ')).join('') }
     }
     const d = await buildDelta({ repoDir: edge.dir, fromHead: edge.c0, head: edge.c1, git: dropping })
     assert.equal(d.coverage.ok, false)
@@ -1630,10 +1633,10 @@ describe('delta: edge cases of what git reports', () => {
   })
 
   it('names the problem when the diff holds a section git did not list', async () => {
-    const extra: GitRunner = async (cwd, args) => {
-      const out = await defaultGit(cwd, args)
-      if (!args.includes('-U3')) return out
-      return { ...out, stdout: Buffer.concat([out.stdout, Buffer.from('diff --git a/ghost.txt b/ghost.txt\nnew file mode 100644\n')]) }
+    const extra: GitRunner = async (cwd, args, opts) => {
+      const out = await runGit(cwd, args, opts)
+      if (args[0] !== 'diff' || args.includes('-U0') || args.includes('--raw')) return out
+      return { ...out, stdout: out.stdout + 'diff --git a/ghost.txt b/ghost.txt\nnew file mode 100644\n' }
     }
     const d = await buildDelta({ repoDir: edge.dir, fromHead: edge.c0, head: edge.c1, git: extra })
     assert.equal(d.coverage.ok, false)

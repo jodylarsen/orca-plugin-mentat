@@ -360,7 +360,10 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const rejected = scanForSecrets(diff, capBytes, [token])
   const sectionRejected = tddSection ? scanForSecrets(tddSection, capBytes, [token]) : []
   const promptRejected = scanForSecrets(prompt, capBytes + 2 * CONTEXT_MAX_CHARS + 2000 + Buffer.byteLength(tddSection, 'utf8'), [token])
-  const reasons = [...new Set([...rejected, ...sectionRejected, ...promptRejected])]
+  // A NUL was sent as the six characters \u0000, which ends in a word character and so hides a token right after it from
+  // the rules that need a word boundary: the input as git printed it is scanned too, with no size cap (the cap is counted above).
+  const rawRejected = delta && delta.rawInput !== delta.input ? scanForSecrets(delta.rawInput, Number.MAX_SAFE_INTEGER, [token]) : []
+  const reasons = [...new Set([...rejected, ...rawRejected, ...sectionRejected, ...promptRejected])]
   if (reasons.length) {
     saveVerdict(deps, outDir, identity(ci), { diffHash, round: null, verdict: 'error', errorKind: scanErrorKind(reasons), providers: [] }, deltaFields)
     throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)

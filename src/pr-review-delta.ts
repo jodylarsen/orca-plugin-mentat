@@ -9,15 +9,18 @@
  * finding lies in the changed lines (`isInChangedLines`).
  *
  * Like the other pr-review files this runs under Node's type stripping, so it uses
- * erasable TypeScript only and imports only `node:` built-ins. It imports nothing
- * from `pr-review.ts` (which imports the verdict types and validator from here).
+ * erasable TypeScript only and imports only `node:` built-ins and pr-review-git.ts. It
+ * imports nothing from `pr-review.ts` (which imports the verdict types and validator
+ * from here); the binary file types of pr-review-tdd.ts are loaded on first use.
  *
- * git is spawned with `execFile` and an argument list, never through a shell. Nothing
- * here reads or needs the forge token, so it can never reach a command line.
+ * git runs only through pr-review-git.ts (an argument list, no shell, a hardened
+ * environment, replacement objects and repository programs off). Nothing here reads or
+ * needs the forge token, so it can never reach a command line.
  */
-import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
+import path from 'node:path'
+import { GIT_DIFF_ARGS, GitError, normalizeHunkHeaders, runGit, toplevel, type GitResult } from './pr-review-git.ts'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -292,56 +295,39 @@ export function isFullTextExcluded(filePath: string, patterns: readonly string[]
 // git
 // ---------------------------------------------------------------------------
 
-export interface GitResult {
-  /** Exit code, or null when git did not run or was cut off. */
-  code: number | null
-  stdout: Buffer
-  stderr: string
-  /** True when git's output went over the buffer limit and was cut off. */
-  outputTooLarge?: boolean
-}
-export type GitRunner = (cwd: string, args: readonly string[]) => Promise<GitResult>
-
-const GIT_MAX_BUFFER = 256 * 1024 * 1024
-/** Variables that would send git to another repository than the one asked for. */
-const GIT_REDIRECT_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR']
-
-/** Run git with `execFile` and an argument list. Never a shell, never a prompt. */
-export const defaultGit: GitRunner = (cwd, args) =>
-  new Promise((resolve) => {
-    const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }
-    for (const key of GIT_REDIRECT_ENV) delete env[key]
-    execFile('git', [...args], { cwd, env, encoding: 'buffer', maxBuffer: GIT_MAX_BUFFER, windowsHide: true }, (err, stdout, stderr) => {
-      const out = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout ?? ''))
-      const errText = Buffer.isBuffer(stderr) ? stderr.toString('utf8') : String(stderr ?? '')
-      if (!err) return resolve({ code: 0, stdout: out, stderr: errText })
-      const code = typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : null
-      const outputTooLarge = (err as { code?: unknown }).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
-      resolve({ code, stdout: out, stderr: errText || err.message, ...(outputTooLarge ? { outputTooLarge } : {}) })
-    })
-  })
-
-/** Settings that change what `git diff` prints, pinned so the same input gives the same deltaHash on every machine. */
-const GIT_PINS = [
-  '--literal-pathspecs',
-  '-c', 'core.quotepath=off',
-  '-c', 'diff.relative=false',
-  '-c', 'diff.noprefix=false',
-  '-c', 'diff.mnemonicPrefix=false',
-  '-c', 'diff.suppressBlankEmpty=false'
-]
-const DIFF_FLAGS = ['--no-color', '--no-ext-diff', '--no-textconv', '-M', '--src-prefix=a/', '--dst-prefix=b/', '--diff-algorithm=myers', '--indent-heuristic', '--inter-hunk-context=0', '--submodule=short']
+/** How git is run. Always `runGit` of pr-review-git.ts, except in tests, which wrap it. */
+export type GitRunner = typeof runGit
 
 const COMMIT_ID_RE = /^[0-9a-f]{7,64}$/
+/** The most git may print for a list of changed files, or for the diff of a delta that has no cap. */
+const GIT_BIG_BUFFER = 256 * 1024 * 1024
+/** Room above the cap for what a capped diff adds to the input (the placeholders), so the cap is checked by us, with our message. */
+const GIT_CAP_SLACK_BYTES = 1024 * 1024
+
+/** A failure of the git module as the delta's own error: too much output is `too-large`, everything else is `git`. */
+function asDeltaError(err: unknown, what: string): DeltaError {
+  if (err instanceof DeltaError) return err
+  if (err instanceof GitError) return new DeltaError(err.kind === 'too-big' ? 'too-large' : 'git', `${what}: ${err.message}`)
+  throw err
+}
 
 function gitFailure(what: string, r: GitResult): DeltaError {
   const detail = r.stderr.trim().split('\n').slice(-3).join(' ').slice(0, 300)
-  return new DeltaError('git', `${what} failed${r.code === null ? ' (git did not run to the end)' : ` (exit ${r.code})`}${detail ? `: ${detail}` : ''}`)
+  return new DeltaError('git', `${what} failed (exit ${r.code})${detail ? `: ${detail}` : ''}`)
 }
 
-async function git(run: GitRunner, repoDir: string, what: string, args: readonly string[]): Promise<Buffer> {
-  const r = await run(repoDir, [...GIT_PINS, ...args])
-  if (r.outputTooLarge) throw new DeltaError('too-large', `${what} printed more than ${GIT_MAX_BUFFER} bytes`)
+/** Run git and return its result whatever the exit code; a git that cannot run, times out or prints too much is a DeltaError. */
+async function gitRaw(run: GitRunner, root: string, what: string, args: readonly string[], opts?: { maxBuffer?: number; input?: string }): Promise<GitResult> {
+  try {
+    return await run(root, args, opts)
+  } catch (err) {
+    throw asDeltaError(err, what)
+  }
+}
+
+/** Run git and return its output; a non-zero exit is a DeltaError. */
+async function git(run: GitRunner, root: string, what: string, args: readonly string[], opts?: { maxBuffer?: number; input?: string }): Promise<string> {
+  const r = await gitRaw(run, root, what, args, opts)
   if (r.code !== 0) throw gitFailure(what, r)
   return r.stdout
 }
@@ -349,8 +335,8 @@ async function git(run: GitRunner, repoDir: string, what: string, args: readonly
 /** The full id of the commit `id` names, only when `id` is a prefix of it, so a branch or tag spelled like hex cannot stand for a commit. Null otherwise. */
 async function tryResolveCommit(run: GitRunner, repoDir: string, id: string): Promise<string | null> {
   if (!COMMIT_ID_RE.test(id)) return null
-  const r = await run(repoDir, [...GIT_PINS, 'rev-parse', '--verify', '--quiet', `${id}^{commit}`])
-  const full = r.stdout.toString('utf8').trim()
+  const r = await gitRaw(run, repoDir, 'git rev-parse', ['rev-parse', '--verify', '--quiet', `${id}^{commit}`])
+  const full = r.stdout.trim()
   return r.code === 0 && COMMIT_ID_RE.test(full) && full.startsWith(id) ? full : null
 }
 
@@ -366,10 +352,10 @@ async function resolveCommit(run: GitRunner, repoDir: string, id: string, label:
  * was typed. When the folder cannot say (it lacks the commit, or is not a repository) the typed
  * value is returned with `resolved: false`.
  */
-export async function resolveDeltaFrom(repoDir: string, typed: string, runGit?: GitRunner): Promise<{ sha: string; resolved: boolean }> {
+export async function resolveDeltaFrom(repoDir: string, typed: string, run: GitRunner = runGit): Promise<{ sha: string; resolved: boolean }> {
   try {
     if (!fs.statSync(repoDir).isDirectory()) return { sha: typed, resolved: false }
-    const full = await tryResolveCommit(runGit ?? defaultGit, repoDir, typed)
+    const full = await tryResolveCommit(run, repoDir, typed)
     return full === null ? { sha: typed, resolved: false } : { sha: full, resolved: true }
   } catch {
     return { sha: typed, resolved: false }
@@ -391,8 +377,8 @@ interface RawEntry {
 }
 
 /** Parse `git diff --raw -z --no-abbrev`: `:<modes> <shas> <status>\0<path>\0` and, for a rename, a second path. */
-function parseRaw(buf: Buffer): RawEntry[] {
-  const toks = buf.toString('utf8').split('\0')
+function parseRaw(text: string): RawEntry[] {
+  const toks = text.split('\0')
   const out: RawEntry[] = []
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i]
@@ -510,10 +496,16 @@ export interface DeltaBuild {
   /** Full commit ids. */
   fromHead: string
   head: string
-  /** `git diff fromHead head`, as the reviewers get it. */
+  /** `git diff fromHead head` for the text files, then a placeholder line per binary file, as the reviewers get it: hunk headers cut after the closing `@@`, every NUL as `\u0000`. */
   diff: string
   /** The exact reviewer input, in the form `deltaHash` is taken over: the diff, then the full text of each changed source file not on the exclude list. */
   input: string
+  /**
+   * `input` before the NULs were escaped. Scan this for secrets too: the escape ends in a word
+   * character, which hides a token that follows a NUL from the rules that need a word boundary.
+   * Equal to `input` when no NUL was found. Never sent, never hashed.
+   */
+  rawInput: string
   /** The same input with `[fence <token>]` in every delimiter line (see `drawFence`). Removing the token gives `input` back. */
   renderInput: (fence: string) => string
   diffHash: string
@@ -539,14 +531,18 @@ export interface BuildDeltaOptions {
   maxInputBytes?: number
   /** Refuse with `too-large` beyond this many changed files. Default `MAX_DELTA_FILES`. */
   maxFiles?: number
-  /** For tests: replaces the git runner. */
+  /** For tests: wraps `runGit`. */
   git?: GitRunner
 }
 
 const GIT_CONCURRENCY = 8
-/** A file classed binary is checked for hidden text only up to this size; a larger one is taken as binary. */
+/** git's own test for a binary file looks at this many leading bytes. */
+const BINARY_PROBE_BYTES = 8000
+/** A blob this large is not read to see whether it is text: with a NUL in it, it is taken as binary. */
 const BINARY_CHECK_MAX_BYTES = 16 * 1024 * 1024
+const BLOB_ID_CHARS = 12
 const REGULAR_FILE_MODES: ReadonlySet<string> = new Set(['100644', '100755'])
+const GIT_PATH_BATCH_CHARS = 6000
 
 /** `fn` over `items` with a few running at once. The results keep the order of `items`. */
 async function mapPool<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
@@ -563,6 +559,7 @@ async function mapPool<T, R>(items: readonly T[], limit: number, fn: (item: T, i
 }
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
+const escapeNul = (text: string) => text.replace(/\0/g, '\\u0000')
 
 function excludePatterns(opt: string | readonly string[] | undefined): string[] {
   const text = opt === undefined ? DEFAULT_DELTA_FULL_TEXT_EXCLUDE : typeof opt === 'string' ? opt : opt.join(',')
@@ -571,194 +568,241 @@ function excludePatterns(opt: string | readonly string[] | undefined): string[] 
   return parsed.patterns
 }
 
-/**
- * Whether git's own "Binary files ... differ" line is in the per-file header of a patch. Only the
- * lines before a section's first hunk count, split on `\n` alone: a changed line can hold U+2028,
- * U+2029 or CR, but never starts a line after `diff --git` or before `@@`.
- */
-function patchHeaderSaysBinary(patch: string): boolean {
-  let inHeader = false
-  for (const line of patch.split('\n')) {
-    if (line.startsWith('diff --git ')) inHeader = true
-    else if (line.startsWith('@@ ')) inHeader = false
-    else if (inHeader && /^Binary files [^\n]* differ$/.test(line)) return true
-  }
-  return false
-}
-
-/** Paths `git diff --numstat -z` reports as binary (`-` for both counts), which a patch cannot forge. */
-function numstatBinaryPaths(buf: Buffer): Set<string> {
-  const out = new Set<string>()
-  const toks = buf.toString('utf8').split('\0')
-  for (let i = 0; i < toks.length; i++) {
-    const m = /^(-|\d+)\t(-|\d+)\t([\s\S]*)$/.exec(toks[i])
-    if (!m) continue
-    let target = m[3]
-    if (target === '') {
-      i += 2
-      target = toks[i] ?? ''
+/** Paths in groups short enough for one command line. A rename keeps both its paths in one group. */
+function pathBatches(groups: readonly (readonly string[])[]): string[][] {
+  const out: string[][] = []
+  let current: string[] = []
+  let chars = 0
+  for (const group of groups) {
+    const size = group.reduce((n, p) => n + p.length + 1, 0)
+    if (current.length && chars + size > GIT_PATH_BATCH_CHARS) {
+      out.push(current)
+      current = []
+      chars = 0
     }
-    if (m[1] === '-' && m[2] === '-' && target) out.add(target)
+    current.push(...group)
+    chars += size
   }
+  if (current.length) out.push(current)
   return out
 }
 
-/** Whether a blob, classed binary, still reads as text: no NUL at all, or valid UTF-8 with hardly any control characters (a NUL planted in a source file). */
-function hidesText(blob: Buffer): boolean {
-  if (!blob.includes(0)) return true
-  let text: string
+/** The size of each blob in `ids`, null for one that is missing or not a blob. One `git cat-file --batch-check` for all of them. */
+async function blobSizes(run: GitRunner, root: string, ids: readonly string[]): Promise<Map<string, number | null>> {
+  const sizes = new Map<string, number | null>()
+  if (ids.length === 0) return sizes
+  const out = await git(run, root, 'git cat-file --batch-check', ['cat-file', '--batch-check'], { input: ids.join('\n') + '\n', maxBuffer: GIT_BIG_BUFFER })
+  const answers = out.split('\n').filter((l) => l !== '')
+  if (answers.length !== ids.length) throw new DeltaError('git', `git cat-file --batch-check answered ${answers.length} lines for ${ids.length} blobs`)
+  ids.forEach((id, i) => {
+    const m = /^[0-9a-f]+ blob (\d+)$/.exec(answers[i])
+    sizes.set(id, m ? Number(m[1]) : null)
+  })
+  return sizes
+}
+
+/** Whether a NUL byte is in the first 8000 bytes of the blob (git's own test for a binary file). */
+async function hasNulInProbe(run: GitRunner, root: string, id: string): Promise<boolean> {
+  let head: string
   try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(blob)
-  } catch {
-    return false
+    head = (await run(root, ['cat-file', 'blob', id], { maxBuffer: BINARY_PROBE_BYTES })).stdout
+  } catch (err) {
+    if (!(err instanceof GitError) || err.kind !== 'too-big') throw asDeltaError(err, 'git cat-file')
+    head = err.partial ?? ''
   }
-  let controls = 0
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i)
-    if ((c < 0x20 && c !== 9 && c !== 10 && c !== 13 && c !== 12) || c === 0x7f) controls++
-  }
-  return controls <= Math.max(4, text.length * 0.01)
+  return head.slice(0, BINARY_PROBE_BYTES).includes('\0')
+}
+
+/** Whether the blob is not valid UTF-8 (it decodes to U+FFFD), or too large to read: the further tests of a real binary. */
+async function isNotUtf8Text(run: GitRunner, root: string, id: string, size: number): Promise<boolean> {
+  if (size > BINARY_CHECK_MAX_BYTES) return true
+  if (size === 0) return false
+  return (await git(run, root, 'git cat-file', ['cat-file', 'blob', id], { maxBuffer: size + 1024 })).includes('\uFFFD')
+}
+
+/** The last extension of a name, lower-cased, or '' when it has none. */
+const extensionOf = (p: string) => (p.includes('.') ? p.slice(p.lastIndexOf('.') + 1).toLowerCase() : '')
+
+let knownBinaryExtensions: Promise<ReadonlySet<string>> | undefined
+/** The file types that are binary by name. Loaded on first use: pr-review-tdd.ts imports pr-review.ts, which imports this file. */
+function loadKnownBinaryExtensions(): Promise<ReadonlySet<string>> {
+  knownBinaryExtensions ??= import('./pr-review-tdd.ts').then((m) => m.KNOWN_BINARY_EXTENSIONS)
+  return knownBinaryExtensions
+}
+
+/** One side of a changed file: a regular file's blob. */
+interface Side {
+  id: string
+  size: number | null
 }
 
 /**
  * Build the review input for the changes from `fromHead` to `head` in the repository at
  * `repoDir`, which must hold both commits. Throws `DeltaError` for a commit it does not
- * have, git that fails, a `fromHead` that is not an ancestor of `head`, and input over the
- * limits. Everything else is returned, with `coverage` saying whether every changed file and
- * line is in the input.
+ * have, git that fails, times out or prints too much, a `fromHead` that is not an ancestor of
+ * `head`, and input over the limits. Everything else is returned, with `coverage` saying
+ * whether every changed file and line is in the input.
+ *
+ * A file is binary by its blobs, as in the TDD evidence: a NUL byte in the first 8000 bytes of
+ * a side and then a known binary name, a side that is not valid UTF-8, or a side too large to
+ * read. Attributes and git's own say-so do not count (`--text` makes git print every file). A
+ * file with a NUL that is valid UTF-8 text is text: its NULs are sent as `\u0000`, after the
+ * raw input is kept for the secret scan and before anything is hashed.
  */
 export async function buildDelta(opts: BuildDeltaOptions): Promise<DeltaBuild> {
-  const run = opts.git ?? defaultGit
+  const run = opts.git ?? runGit
   const patterns = excludePatterns(opts.fullTextExclude)
   const maxBytes = opts.maxInputBytes ?? Number.POSITIVE_INFINITY
   const maxFiles = opts.maxFiles ?? MAX_DELTA_FILES
   const { repoDir } = opts
   if (!fs.existsSync(repoDir) || !fs.statSync(repoDir).isDirectory()) throw new DeltaError('git', `repository folder ${repoDir} does not exist`)
-  const fromHead = await resolveCommit(run, repoDir, opts.fromHead, 'fromHead')
-  const head = await resolveCommit(run, repoDir, opts.head, 'head')
-  const ancestor = await run(repoDir, [...GIT_PINS, 'merge-base', '--is-ancestor', fromHead, head])
+  // Paths are named from the root of the work tree, so a folder inside it (or a symlink to one) works. A folder that
+  // is not a work tree is handed on as it is: the first git command then says what is wrong with it.
+  let root = repoDir
+  try {
+    root = await toplevel(repoDir)
+  } catch (err) {
+    if (err instanceof GitError) throw asDeltaError(err, 'git rev-parse --show-toplevel')
+  }
+  const fromHead = await resolveCommit(run, root, opts.fromHead, 'fromHead')
+  const head = await resolveCommit(run, root, opts.head, 'head')
+  const ancestor = await gitRaw(run, root, 'git merge-base --is-ancestor', ['merge-base', '--is-ancestor', fromHead, head])
   if (ancestor.code === 1) {
-    const shallow = await run(repoDir, [...GIT_PINS, 'rev-parse', '--is-shallow-repository'])
-    if (shallow.stdout.toString('utf8').trim() === 'true') {
-      throw new DeltaError('git', `${repoDir} is a shallow clone, so it cannot decide whether ${fromHead} is an ancestor of ${head}; fetch more history into it`)
-    }
     throw new DeltaError('not-ancestor', `${fromHead} is not an ancestor of ${head}: the history was rewritten or force-pushed, so there is no delta to review`)
   }
-  if (ancestor.code !== 0) throw gitFailure('git merge-base --is-ancestor', ancestor)
+  if (ancestor.code !== 0) {
+    const shallow = fs.existsSync(path.join(await gitCommonDir(run, root), 'shallow'))
+    throw new DeltaError('git', `git merge-base --is-ancestor failed (exit ${ancestor.code})${shallow ? `: ${repoDir} is a shallow clone, so it cannot decide whether ${fromHead} is an ancestor of ${head}; fetch more history into it` : ancestor.stderr ? `: ${ancestor.stderr.trim().split('\n').slice(-3).join(' ').slice(0, 300)}` : ''}`)
+  }
 
   const range = [fromHead, head, '--']
-  const raw = parseRaw(await git(run, repoDir, 'git diff --raw', ['diff', '--raw', '-z', '--no-abbrev', ...DIFF_FLAGS, ...range]))
+  const raw = parseRaw(await git(run, root, 'git diff --raw', ['diff', ...GIT_DIFF_ARGS, '--no-patch', '--raw', '--no-abbrev', '-z', ...range], { maxBuffer: GIT_BIG_BUFFER }))
   if (raw.length > maxFiles) throw new DeltaError('too-large', `the delta changes ${raw.length} files, over the cap of ${maxFiles} files`)
-  const diff = (await git(run, repoDir, 'git diff', ['diff', '-U3', ...DIFF_FLAGS, ...range])).toString('utf8')
-  const diffBytes = Buffer.byteLength(diff, 'utf8')
-  if (diffBytes > maxBytes) throw new DeltaError('too-large', `the delta diff is ${diffBytes} bytes, over the cap of ${maxBytes} bytes`)
+  for (const e of raw) {
+    // git printed a byte that is not UTF-8 in this name, so a pathspec cannot name the file and its diff would be silently dropped.
+    const odd = [e.path, e.oldPath].find((p) => p !== null && p.includes('\uFFFD'))
+    if (odd) throw new DeltaError('git', `the changed path ${JSON.stringify(odd)} is not valid UTF-8, so git cannot be asked for its diff`)
+  }
 
   const problems: string[] = []
-  let numstatBinary = new Set<string>()
-  try {
-    numstatBinary = numstatBinaryPaths(await git(run, repoDir, 'git diff --numstat', ['diff', '--numstat', '-z', ...DIFF_FLAGS, ...range]))
-  } catch (err) {
-    if (!(err instanceof DeltaError) || err.kind === 'too-large') throw err
-  }
-  const patches = await mapPool(raw, GIT_CONCURRENCY, async (e) => {
-    const pathspec = e.oldPath === null ? [e.path] : [e.oldPath, e.path]
-    return (await git(run, repoDir, `git diff -U0 ${e.path}`, ['diff', '-U0', ...DIFF_FLAGS, fromHead, head, '--', ...pathspec])).toString('utf8')
-  })
-  const files: DeltaFile[] = []
-  const rawHunks = new Map<string, RawHunk[]>()
-  for (const [i, e] of raw.entries()) {
-    const patch = patches[i]
-    if (!patch.includes('diff --git ')) problems.push(`${e.path}: git printed no diff for a path it lists as changed`)
-    const hunks = parseHunkHeaders(patch)
-    rawHunks.set(e.path, hunks)
-    files.push({ path: e.path, oldPath: e.oldPath, status: e.status, binary: patchHeaderSaysBinary(patch) || numstatBinary.has(e.path), hunks: headSideHunks(hunks) })
-  }
+  const files: DeltaFile[] = raw.map((e) => ({ path: e.path, oldPath: e.oldPath, status: e.status, binary: false, hunks: [] }))
 
-  // A file git calls binary must really be binary. One whose content reads as text is hidden from
-  // the reviewers (by an attribute such as -diff, or by a NUL planted in it), so the run fails closed.
-  await mapPool(files, GIT_CONCURRENCY, async (f, i) => {
-    if (!f.binary) return
-    const e = raw[i]
-    const blobs = [f.status !== 'D' && REGULAR_FILE_MODES.has(e.newMode) ? e.newBlob : '', f.status !== 'A' && REGULAR_FILE_MODES.has(e.oldMode) ? e.oldBlob : ''].filter(Boolean)
-    for (const blob of blobs) {
-      try {
-        const size = Number((await git(run, repoDir, `git cat-file -s ${f.path}`, ['cat-file', '-s', blob])).toString('utf8').trim())
-        if (!Number.isFinite(size) || size > BINARY_CHECK_MAX_BYTES) continue
-        if (hidesText(await git(run, repoDir, `git cat-file ${f.path}`, ['cat-file', 'blob', blob]))) {
-          problems.push(`${f.path}: classed as binary but its content reads as text (no NUL byte, or text with a stray one), so a change in it may be hidden from the reviewers`)
-          return
-        }
-      } catch (err) {
-        if (!(err instanceof DeltaError)) throw err
-        problems.push(`${f.path}: could not check whether its binary content hides text: ${err.message}`)
+  // Which files are binary: from the blobs on each side, never from git's say-so or an attribute.
+  const wanted = new Set<string>()
+  for (const e of raw) {
+    if (e.status !== 'A' && REGULAR_FILE_MODES.has(e.oldMode)) wanted.add(e.oldBlob)
+    if (e.status !== 'D' && REGULAR_FILE_MODES.has(e.newMode)) wanted.add(e.newBlob)
+  }
+  const sizeOf = await blobSizes(run, root, [...wanted])
+  const sidesFor = (e: RawEntry): Side[] => {
+    const sides: Side[] = []
+    if (e.status !== 'A' && REGULAR_FILE_MODES.has(e.oldMode)) sides.push({ id: e.oldBlob, size: sizeOf.get(e.oldBlob) ?? null })
+    if (e.status !== 'D' && REGULAR_FILE_MODES.has(e.newMode)) sides.push({ id: e.newBlob, size: sizeOf.get(e.newBlob) ?? null })
+    return sides
+  }
+  const knownBinary = await loadKnownBinaryExtensions()
+  await mapPool(raw, GIT_CONCURRENCY, async (e, i) => {
+    const sides = sidesFor(e)
+    const missing = sides.find((s) => s.size === null)
+    if (missing) {
+      problems.push(`${e.path}: its blob ${missing.id.slice(0, BLOB_ID_CHARS)} is missing or is not a blob, so its content cannot be checked`)
+      return
+    }
+    let nul = false
+    for (const s of sides) if ((s.size as number) > 0 && (await hasNulInProbe(run, root, s.id))) nul = true
+    if (!nul) return
+    if ([e.path, e.oldPath].some((p) => p !== null && knownBinary.has(extensionOf(p)))) {
+      files[i].binary = true
+      return
+    }
+    for (const s of sides) {
+      if (await isNotUtf8Text(run, root, s.id, s.size as number)) {
+        files[i].binary = true
         return
       }
     }
   })
 
-  // Coverage: every changed file has a section in the diff, every changed line is in a hunk of it.
-  const sections = splitSections(diff)
+  // The diff of the text files. A binary file gets a one-line placeholder instead: its bytes are never sent.
+  const textIdx = files.map((_, i) => i).filter((i) => !files[i].binary)
+  const batches = pathBatches(textIdx.map((i) => (raw[i].oldPath === null ? [raw[i].path] : [raw[i].oldPath as string, raw[i].path])))
+  const diffBuffer = Number.isFinite(maxBytes) ? maxBytes + GIT_CAP_SLACK_BYTES : GIT_BIG_BUFFER
+  let textDiff = ''
+  let diffBytes = 0
+  for (const batch of batches) {
+    const part = normalizeHunkHeaders(await git(run, root, 'git diff', ['diff', ...GIT_DIFF_ARGS, fromHead, head, '--', ...batch], { maxBuffer: diffBuffer }))
+    textDiff += part
+    diffBytes += Buffer.byteLength(escapeNul(part), 'utf8')
+    if (diffBytes > maxBytes) throw new DeltaError('too-large', `the delta diff is over the cap of ${maxBytes} bytes`)
+  }
+  const placeholders = files.flatMap((f, i) => (f.binary ? [binaryPlaceholder(f, raw[i], sizeOf)] : []))
+  let rawDiff = textDiff
+  if (placeholders.length) rawDiff = (rawDiff && !rawDiff.endsWith('\n') ? rawDiff + '\n' : rawDiff) + placeholders.join('\n') + '\n'
+  const diff = escapeNul(rawDiff)
+  diffBytes = Buffer.byteLength(diff, 'utf8')
+  if (diffBytes > maxBytes) throw new DeltaError('too-large', `the delta diff is ${diffBytes} bytes, over the cap of ${maxBytes} bytes`)
+
+  // Head-side hunk ranges of the text files, from a -U0 diff of each.
+  const rawHunks = new Map<string, RawHunk[]>()
+  const patches = await mapPool(textIdx, GIT_CONCURRENCY, async (i) => {
+    const e = raw[i]
+    const pathspec = e.oldPath === null ? [e.path] : [e.oldPath, e.path]
+    return normalizeHunkHeaders(await git(run, root, `git diff -U0 ${e.path}`, ['diff', ...GIT_DIFF_ARGS, '-U0', fromHead, head, '--', ...pathspec], { maxBuffer: GIT_BIG_BUFFER }))
+  })
+  textIdx.forEach((i, k) => {
+    const patch = patches[k]
+    if (!patch.includes('diff --git ')) problems.push(`${raw[i].path}: git printed no diff for a path it lists as changed`)
+    const hunks = parseHunkHeaders(patch)
+    rawHunks.set(raw[i].path, hunks)
+    files[i].hunks = headSideHunks(hunks)
+  })
+
+  // Coverage: every changed text file has a section in the diff, every changed line is in a hunk of it.
+  const sections = splitSections(textDiff)
   const byHeader = new Map<string, number[]>()
   sections.forEach((s, i) => byHeader.set(s.header, [...(byHeader.get(s.header) ?? []), i]))
   const claimed = new Set<number>()
-  for (const f of files) {
-    const mine = (byHeader.get(diffHeader(f)) ?? []).map((i) => ({ s: sections[i], i }))
+  for (const i of textIdx) {
+    const f = files[i]
+    const mine = (byHeader.get(diffHeader(f)) ?? []).map((n) => ({ s: sections[n], n }))
     if (mine.length === 0) {
       problems.push(`${f.path}: no section for it in the delta diff`)
       continue
     }
-    for (const { i } of mine) claimed.add(i)
+    for (const { n } of mine) claimed.add(n)
     const sent = mine.flatMap(({ s }) => parseHunkHeaders(s.text))
     for (const h of rawHunks.get(f.path) ?? []) {
       const covered = sent.some((s) => (h.newCount > 0 ? within(s.newStart, s.newCount, h.newStart, h.newCount) : within(s.oldStart, s.oldCount, h.oldStart, h.oldCount)))
       if (!covered) problems.push(`${f.path}: ${h.newCount > 0 ? `head lines ${h.newStart}-${h.newStart + h.newCount - 1}` : `lines removed at old line ${h.oldStart}`} are not in the delta diff`)
     }
   }
-  sections.forEach((s, i) => {
-    if (!claimed.has(i)) problems.push(`the delta diff holds a section git diff --raw did not list: ${s.header.slice(0, 120)}`)
+  sections.forEach((s, n) => {
+    if (!claimed.has(n)) problems.push(`the delta diff holds a section git diff --raw did not list: ${s.header.slice(0, 120)}`)
   })
 
   // Full text of each changed text file that is not on the exclude list. Sizes first, so a delta
   // that is too large is refused before its files are loaded.
-  const eligible: boolean[] = files.map((f, i) => f.status !== 'D' && !f.binary && REGULAR_FILE_MODES.has(raw[i].newMode) && !isFullTextExcluded(f.path, patterns))
+  const eligible: boolean[] = files.map((f, i) => f.status !== 'D' && !f.binary && REGULAR_FILE_MODES.has(raw[i].newMode) && sizeOf.get(raw[i].newBlob) != null && !isFullTextExcluded(f.path, patterns))
   let total = diffBytes
-  const todo = files.map((_, i) => i).filter((i) => eligible[i])
-  for (let at = 0; at < todo.length; at += GIT_CONCURRENCY) {
-    const batch = todo.slice(at, at + GIT_CONCURRENCY)
-    const sizes = await mapPool(batch, GIT_CONCURRENCY, async (i) => {
-      try {
-        return Number((await git(run, repoDir, `git cat-file -s ${files[i].path}`, ['cat-file', '-s', raw[i].newBlob])).toString('utf8').trim())
-      } catch (err) {
-        if (!(err instanceof DeltaError) || err.kind === 'too-large') throw err
-        problems.push(`${files[i].path}: its full text could not be sized: ${err.message}`)
-        eligible[i] = false
-        return 0
-      }
-    })
-    for (const size of sizes) total += Number.isFinite(size) ? size : 0
-    if (total > maxBytes) throw new DeltaError('too-large', `the diff and the full text of the changed files add up to more than the cap of ${maxBytes} bytes`)
-  }
-  const texts = await mapPool(files, GIT_CONCURRENCY, async (f, i): Promise<Buffer | null> => {
+  for (const [i, ok] of eligible.entries()) if (ok) total += sizeOf.get(raw[i].newBlob) ?? 0
+  if (total > maxBytes) throw new DeltaError('too-large', `the diff and the full text of the changed files add up to more than the cap of ${maxBytes} bytes`)
+  const texts = await mapPool(files, GIT_CONCURRENCY, async (_f, i): Promise<string | null> => {
     if (!eligible[i]) return null
-    try {
-      return await git(run, repoDir, `git cat-file ${f.path}`, ['cat-file', 'blob', raw[i].newBlob])
-    } catch (err) {
-      if (!(err instanceof DeltaError) || err.kind === 'too-large') throw err
-      problems.push(`${f.path}: its full text could not be read: ${err.message}`)
-      return null
-    }
+    return git(run, root, `git cat-file ${files[i].path}`, ['cat-file', 'blob', raw[i].newBlob], { maxBuffer: (sizeOf.get(raw[i].newBlob) ?? 0) + 1024 })
   })
-  const blocks: { path: string; text: string }[] = []
+  const rawBlocks: { path: string; text: string }[] = []
   const fullTextFiles: string[] = []
   for (const [i, f] of files.entries()) {
-    const blob = texts[i]
-    if (!blob || blob.includes(0)) continue
-    blocks.push({ path: f.path, text: blob.toString('utf8') })
+    const text = texts[i]
+    if (text === null) continue
+    rawBlocks.push({ path: f.path, text })
     fullTextFiles.push(f.path)
   }
   const diffOnlyFiles = files.map((f) => f.path).filter((p) => !fullTextFiles.includes(p))
 
+  const blocks = rawBlocks.map((b) => ({ path: b.path, text: escapeNul(b.text) }))
   const input = assembleInput(diff, blocks, diffOnlyFiles)
+  const rawInput = assembleInput(rawDiff, rawBlocks, diffOnlyFiles)
   for (const p of fullTextFiles) if (!input.includes(`===== full text of ${escapePathForPrompt(p)} at head`)) problems.push(`${p}: its full text is not in the input`)
 
   return {
@@ -766,6 +810,7 @@ export async function buildDelta(opts: BuildDeltaOptions): Promise<DeltaBuild> {
     head,
     diff,
     input,
+    rawInput,
     renderInput: (fence) => assembleInput(diff, blocks, diffOnlyFiles, fence),
     diffHash: sha256(diff),
     deltaHash: sha256(input),
@@ -774,6 +819,27 @@ export async function buildDelta(opts: BuildDeltaOptions): Promise<DeltaBuild> {
     diffOnlyFiles,
     coverage: { ok: problems.length === 0, problems }
   }
+}
+
+/** The one line that stands for a binary file in the diff: its name, the size on each side and the start of each blob id. */
+function binaryPlaceholder(f: DeltaFile, e: RawEntry, sizeOf: ReadonlyMap<string, number | null>): string {
+  const before = e.status !== 'A' && REGULAR_FILE_MODES.has(e.oldMode)
+  const after = e.status !== 'D' && REGULAR_FILE_MODES.has(e.newMode)
+  const size = (on: boolean, id: string) => (on ? String(sizeOf.get(id) ?? '?') : 'absent')
+  const blob = (on: boolean, id: string) => (on ? id.slice(0, BLOB_ID_CHARS) : 'absent')
+  const name = f.oldPath === null ? escapePathForPrompt(f.path) : `${escapePathForPrompt(f.path)} (renamed from ${escapePathForPrompt(f.oldPath)})`
+  return `binary file changed: ${name} (${size(before, e.oldBlob)} -> ${size(after, e.newBlob)} bytes, blob ${blob(before, e.oldBlob)}/${blob(after, e.newBlob)})`
+}
+
+/** The folder that holds the repository's shared data (`shallow` lives there), or the work tree's `.git` when git cannot say. */
+async function gitCommonDir(run: GitRunner, root: string): Promise<string> {
+  try {
+    const out = (await gitRaw(run, root, 'git rev-parse --git-common-dir', ['rev-parse', '--path-format=absolute', '--git-common-dir'])).stdout.trim()
+    if (out) return out
+  } catch {
+    // fall through
+  }
+  return path.join(root, '.git')
 }
 
 /** The delta fields of a verdict.json for a finished build. */
