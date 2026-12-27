@@ -387,7 +387,7 @@ async function repositoryRoot(repoDir: string): Promise<string> {
  * Why `branch` cannot be a branch name, or null. The rules of `git check-ref-format`, in the
  * part that matters here: the exact-ref lookup below would refuse such a name anyway.
  */
-function branchNameProblem(branch: string): string | null {
+export function branchNameProblem(branch: string): string | null {
   if (!branch) return 'the branch name is empty'
   if (branch.startsWith('-')) return 'the branch name starts with -'
   if (/[\u0000-\u0020\u007f~^:?*[\\]/.test(branch)) return 'the branch name has a space, control character or one of ~ ^ : ? * [ \\'
