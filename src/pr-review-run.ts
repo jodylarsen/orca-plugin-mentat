@@ -42,6 +42,7 @@ import {
   type ReviewVerdict,
   type VerdictFile
 } from './pr-review.ts'
+import { artifactLabel, duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, type ArtifactSpec } from './pr-review-branch.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
 
@@ -51,6 +52,11 @@ export interface RunArgs {
   contextFile?: string
   ciOnly: boolean
   outDir?: string
+  /** Branch (design review) mode: no PR; `number` is 0. Set together with `artifacts`. */
+  branch?: string
+  artifacts?: ArtifactSpec[]
+  repoDir?: string
+  since?: string
 }
 
 export interface RunDeps {
@@ -81,6 +87,7 @@ class CannotRun extends Error {}
 export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: string } {
   const positional: string[] = []
   const out: RunArgs & { configPath?: string } = { repo: '', number: 0, ciOnly: false }
+  let artifactSpecs: string[] | undefined
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const value = () => {
@@ -92,15 +99,45 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
     else if (a === '--context') out.contextFile = value()
     else if (a === '--config') out.configPath = value()
     else if (a === '--out') out.outDir = value()
-    else if (a.startsWith('--')) throw new CannotRun(`unknown option ${a}`)
+    else if (a === '--branch') out.branch = value()
+    else if (a === '--repo-dir') out.repoDir = value()
+    else if (a === '--since') out.since = value()
+    else if (a === '--artifacts') {
+      artifactSpecs = []
+      while (i + 1 < argv.length && !argv[i + 1].startsWith('--')) artifactSpecs.push(argv[++i])
+      if (!artifactSpecs.length) throw new CannotRun('--artifacts needs at least one PATH or PATH#HEADING')
+    } else if (a.startsWith('--')) throw new CannotRun(`unknown option ${a}`)
     else positional.push(a)
   }
+  if (out.branch !== undefined) return parseBranchArgs(out, positional, artifactSpecs)
+  if (artifactSpecs || out.repoDir !== undefined || out.since !== undefined) throw new CannotRun('--artifacts, --repo-dir and --since need --branch')
   if (positional.length !== 2) throw new CannotRun('expected OWNER/REPO and a PR number')
   repoPath(positional[0])
   const n = Number(positional[1])
   if (!Number.isInteger(n) || n <= 0) throw new CannotRun(`PR number must be a positive integer, got ${positional[1]}`)
   out.repo = positional[0]
   out.number = n
+  return out
+}
+
+/** Finish parsing `OWNER/REPO --branch B --artifacts PATH[#HEADING]... [--repo-dir DIR] [--since SHA]`. */
+function parseBranchArgs<T extends RunArgs>(out: T, positional: string[], artifactSpecs: string[] | undefined): T {
+  if (positional.length > 1) throw new CannotRun('--branch reviews a branch, not a PR: give OWNER/REPO and no PR number')
+  if (positional.length !== 1) throw new CannotRun('expected OWNER/REPO')
+  repoPath(positional[0])
+  if (out.ciOnly) throw new CannotRun('--ci-only does not apply to --branch')
+  if (!out.branch || out.branch.startsWith('-')) throw new CannotRun('--branch needs a branch name that does not start with -')
+  if (!artifactSpecs) throw new CannotRun('--branch needs --artifacts PATH[#HEADING]...')
+  if (artifactSpecs.length > MAX_ARTIFACTS) throw new CannotRun(`at most ${MAX_ARTIFACTS} artifacts per review`)
+  if (out.since !== undefined && !/^[0-9a-f]{7,64}$/.test(out.since)) throw new CannotRun(`--since must be a commit SHA of 7 to 64 hex digits, got ${JSON.stringify(out.since)}`)
+  try {
+    out.artifacts = artifactSpecs.map(parseArtifactSpec)
+  } catch (err: any) {
+    throw new CannotRun(err?.message || String(err))
+  }
+  const dup = duplicateArtifact(out.artifacts)
+  if (dup) throw new CannotRun(`artifact ${dup} is listed twice`)
+  out.repo = positional[0]
   return out
 }
 
@@ -160,6 +197,32 @@ function readContext(file: string | undefined): string {
   } catch (err: any) {
     throw new CannotRun(`cannot read --context ${file} (${err?.code || err})`)
   }
+}
+
+/**
+ * Run every configured reviewer on `prompt` under a review slot, then write each answer into
+ * `outDir` and print it. Shared by whole-PR and branch runs.
+ */
+async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outDir: string): Promise<ReviewerResult[]> {
+  const { config, print } = deps
+  fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
+  const release = await (deps.acquireSlot ?? ((d, s) => acquireSlot(d, s, deps.sleep, () => print('waiting for a free review slot'))))(runsDir, config.slots)
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
+  let results: ReviewerResult[]
+  try {
+    results = await Promise.all(config.reviewers.map((spec) => runOneReviewer(spec, prompt, deps, workRoot)))
+  } finally {
+    release()
+    fs.rmSync(workRoot, { recursive: true, force: true })
+  }
+
+  for (const r of results) {
+    const file = path.join(outDir, `${r.name}.md`)
+    fs.writeFileSync(file, r.verdict === 'error' ? `(review error: ${r.detail})\n${r.text}` : r.text, { mode: 0o600 })
+    const label = r.verdict === 'clean' ? 'NO FINDINGS' : r.verdict === 'findings' ? 'FINDINGS' : `ERROR: ${r.detail}`
+    print(`\n===== ${r.name}: ${label} (${file})\n${r.text}`)
+  }
+  return results
 }
 
 /** Everything in a verdict.json that does not depend on how the run ended. */
@@ -238,23 +301,7 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)
   }
 
-  fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
-  const release = await (deps.acquireSlot ?? ((d, s) => acquireSlot(d, s, deps.sleep, () => print('waiting for a free review slot'))))(runsDir, config.slots)
-  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
-  let results: ReviewerResult[]
-  try {
-    results = await Promise.all(config.reviewers.map((spec) => runOneReviewer(spec, prompt, deps, workRoot)))
-  } finally {
-    release()
-    fs.rmSync(workRoot, { recursive: true, force: true })
-  }
-
-  for (const r of results) {
-    const file = path.join(outDir, `${r.name}.md`)
-    fs.writeFileSync(file, r.verdict === 'error' ? `(review error: ${r.detail})\n${r.text}` : r.text, { mode: 0o600 })
-    const label = r.verdict === 'clean' ? 'NO FINDINGS' : r.verdict === 'findings' ? 'FINDINGS' : `ERROR: ${r.detail}`
-    print(`\n===== ${r.name}: ${label} (${file})\n${r.text}`)
-  }
+  const results = await runReviewers(prompt, deps, runsDir, outDir)
   const verdict = overallVerdict(results)
   saveVerdict(deps, outDir, identity(ci), {
     diffHash,
@@ -266,6 +313,16 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
   const exitCode = verdict === 'clean' ? EXIT.clean : verdict === 'findings' ? EXIT.findings : EXIT.reviewerError
   return { exitCode, verdict, outDir, results }
+}
+
+/** Branch (design review) mode: no PR, no forge call, no token. See pr-review-branch.ts. */
+async function runBranch(args: RunArgs, deps: RunDeps): Promise<RunResult> {
+  const r = await runBranchReview(
+    { repo: args.repo, branch: args.branch!, artifacts: args.artifacts ?? [], repoDir: args.repoDir, since: args.since, context: readContext(args.contextFile), outDir: args.outDir },
+    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir) }
+  )
+  const exitCode = r.verdict === 'clean' ? EXIT.clean : r.verdict === 'findings' ? EXIT.findings : EXIT.reviewerError
+  return { exitCode, verdict: r.verdict, outDir: r.outDir, results: r.results }
 }
 
 /** An error message plus its cause's code and message, so "fetch failed" says why (DNS, TLS, refused). */
@@ -281,7 +338,7 @@ export function describeError(err: unknown): string {
 /** Run one review. Never throws: every failure becomes a printed reason and exit code 4. */
 export async function runPrReview(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   try {
-    return await runChecked(args, deps)
+    return args.branch !== undefined ? await runBranch(args, deps) : await runChecked(args, deps)
   } catch (err: any) {
     deps.print(`cannot review: ${describeError(err)}`)
     return { exitCode: EXIT.cannotRun }
@@ -297,6 +354,19 @@ the base...head diff. Exit 0 when every reviewer answers "No findings.",
 could not run.
 
 Besides the answer files, the run folder gets a verdict.json with the PR, head, diff hash,
-overall and per-provider verdicts and error kinds, so other tools need not read the prose.`
+overall and per-provider verdicts and error kinds, so other tools need not read the prose.
+
+Branch mode reviews design documents before any PR exists, and writes nothing to the forge:
+
+  mentat-pr-review OWNER/REPO --branch BRANCH --artifacts PATH[#HEADING] [PATH[#HEADING] ...]
+                   [--repo-dir DIR] [--since SHA] [--context FILE] [--out DIR] [--config FILE]
+
+BRANCH is resolved once to its tip in the git repository at --repo-dir (default: the current
+directory), and every PATH (relative to the repository root, no .. and no symlinks) is read at
+that tip, in full, or for PATH#HEADING only that heading's section. With --since SHA (the tip of
+the last design review) the diff of those files since SHA is added. The reviewers judge plan,
+requirements and architecture, not code. verdict.json gets kind "branch", the branch, the tip,
+the artifacts and designHash (the SHA-256 of the exact review input). Give OWNER/REPO first:
+--artifacts takes every argument up to the next option.`
 
 export { CannotRun }
