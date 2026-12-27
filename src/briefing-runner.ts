@@ -1,6 +1,7 @@
 /**
  * The briefing agent's work that needs the Orca CLI: starting a briefing run, delivering a
- * follow-up, and mailing the tasks the agent hands over to the supervisor. State lives in
+ * follow-up, mailing a task to the supervisor when the owner sends one of the agent's proposals, and
+ * closing agent sessions that are no longer needed. State lives in
  * `src/briefing-agent.ts`; every CLI call here is made outside its lock.
  *
  * The agent is launched the way the supervisor is (`orca agent launch`, with the tool, model and
@@ -15,10 +16,10 @@ import {
   briefingEveryHours,
   briefingFiles,
   briefingPaths,
-  claimAssignment,
+  claimTaskProposal,
   decideBriefingRun,
   isBriefingId,
-  listAssignmentFiles,
+  dismissTaskProposal,
   ownerBriefingView,
   patchBriefingRun,
   patchFollowUp,
@@ -26,13 +27,11 @@ import {
   readBriefingThread,
   reconcileBriefingRuns,
   reconcileBriefingThread,
-  rejectAssignmentFile,
   setThreadSession,
   settleAssignment,
-  BRIEFING_LIST_LIMIT,
-  type AssignmentFile
+  BRIEFING_LIST_LIMIT
 } from './briefing-agent'
-import { briefingLookbackHours, followUpMessage, formatBriefingPrompt, resolveBriefingPrompt } from './briefing-prompt'
+import { briefingLookbackHours, followUpMessage, formatBriefingPrompt, resolveBriefingPrompt, supervisorTaskMail } from './briefing-prompt'
 import { launchArgs, readSelection } from './launch'
 import type { BriefingDetail, BriefingRun, OwnerBriefingView, PluginSettings } from './protocol'
 import {
@@ -48,7 +47,10 @@ import {
 const LAUNCH_TIMEOUT_MS = 25_000
 const MAX_CONTEXT_QUESTION_CHARS = 300
 const MAX_CONTEXT_ITEMS = 40
-const MAIL_SUBJECT_CHARS = 140
+/** After a launch whose outcome is unknown, the schedule starts no other briefing run for this long. */
+export const LAUNCH_UNKNOWN_HOLD_MS = 10 * 60_000
+/** The newest briefings whose agent sessions are kept for follow-ups; older sessions are closed. */
+export const BRIEFING_SESSIONS_KEPT = 2
 
 export interface BriefingRunnerDeps {
   paths: SupervisorPaths
@@ -68,7 +70,14 @@ export interface BriefingRunner {
   runIfDue(): Promise<{ started: boolean; message: string }>
   /** Send the owner's follow-up on a briefing to the briefing agent. */
   followUp(id: string, text: string): Promise<BriefingDetail>
-  /** Take in what the agent wrote since the last poll and mail new assignments; true when something changed. */
+  /**
+   * The owner's Send on a proposed task: mail it to the supervisor, once, if the file still holds
+   * the text the owner was shown (`sha256`). Nothing else ever mails a task.
+   */
+  sendTask(id: string, file: string, sha256: string): Promise<BriefingDetail>
+  /** The owner's Dismiss on a proposed task. */
+  dismissTask(id: string, file: string): BriefingDetail
+  /** Take in what the agent wrote since the last poll and close sessions no longer needed; true when something changed. Mails nothing. */
   poll(): Promise<boolean>
   view(clockRunning: boolean): OwnerBriefingView
   detail(id: string): BriefingDetail
@@ -123,6 +132,7 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
       throw new Error(`A briefing run is already in progress (started ${since}). Wait for it to finish or time out.`)
     }
     const { run } = begun
+    let launchRecorded = false
     try {
       const everyHours = briefingEveryHours(deps.settings().briefingEveryHours)
       const prompt =
@@ -132,11 +142,19 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
         }) +
         '\n\n' +
         contextNote()
-      const terminalHandle = await launchAgent(prompt)
+      let terminalHandle: string
+      try {
+        terminalHandle = await launchAgent(prompt)
+      } catch (err: unknown) {
+        // The call failed (it may only have timed out): whether an agent started is not known.
+        patchBriefingRun(bp, run.id, { status: 'failed', finishedAtMs: now(), error: errorMessage(err), launchUnknown: true })
+        launchRecorded = true
+        throw err
+      }
       if (terminalHandle) patchBriefingRun(bp, run.id, { terminalHandle })
       return { run: { ...run, ...(terminalHandle ? { terminalHandle } : {}) }, message: `Briefing run started (${run.id}).` }
     } catch (err: unknown) {
-      patchBriefingRun(bp, run.id, { status: 'failed', finishedAtMs: now(), error: errorMessage(err) })
+      if (!launchRecorded) patchBriefingRun(bp, run.id, { status: 'failed', finishedAtMs: now(), error: errorMessage(err) })
       throw err
     }
   }
@@ -146,6 +164,11 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
       const nowMs = now()
       reconcileBriefingRuns(bp, nowMs)
       const { runs } = readBriefingState(bp).state
+      // Measured both ways, so a clock that was set back cannot shorten the hold.
+      if (runs[0]?.launchUnknown && Math.abs(nowMs - runs[0].startedAtMs) < LAUNCH_UNKNOWN_HOLD_MS) {
+        const minutes = LAUNCH_UNKNOWN_HOLD_MS / 60_000
+        return { started: false, message: `The outcome of the last launch is unknown; no scheduled briefing run starts within ${minutes} minutes of it.` }
+      }
       const decision = decideBriefingRun({
         everyHours: briefingEveryHours(deps.settings().briefingEveryHours),
         lastStartedAtMs: runs[0]?.startedAtMs ?? null,
@@ -199,10 +222,10 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
           { stdin: followUpMessage(base) }
         )
       } else {
-        const detail = briefingDetail(bp, id, now())
-        const earlier = detail.followUps.filter((f) => f.id !== asked.id)
-        const handle = await launchAgent(followUpMessage({ ...base, context: { briefingText: detail.text, earlier } }))
+        // A new session has seen neither the briefing nor the thread: it is told where to read them.
+        const handle = await launchAgent(followUpMessage({ ...base, newSession: { threadPath: files.thread } }))
         if (handle) setThreadSession(bp, id, handle)
+        patchBriefingRun(bp, id, { sessionsClosed: false })
       }
     } catch (err: unknown) {
       patchFollowUp(bp, id, asked.id, { status: 'failed', error: errorMessage(err) })
@@ -211,42 +234,70 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     return briefingDetail(bp, id, now())
   }
 
-  const sendAssignment = async (id: string, file: AssignmentFile, supervisor: string): Promise<void> => {
-    const assignment = claimAssignment(bp, id, file, now())
+  const assertId = (id: string): void => {
+    if (!isBriefingId(id)) throw new Error('Invalid briefing id')
+  }
+
+  const sendTask: BriefingRunner['sendTask'] = async (id, file, sha256) => {
+    assertId(id)
+    const supervisor = deps.supervisorHandle()
+    if (!supervisor) throw new Error('No supervisor terminal is known, so the task was not sent. Start the supervisor, then send it again.')
+    // Recorded as sending and taken out of the outbox before the mail goes out: never sent twice.
+    const assignment = claimTaskProposal(bp, id, file, String(sha256 ?? ''), now())
     const key = `${id}/${assignment.id}`
     sending.add(key)
     try {
-      const asked = readBriefingThread(bp, id).followUps.find((f) => f.id === file.followUpId)
-      const body = [
-        `Task from the owner, handed over by Mentat's briefing agent (owner briefing ${id}, follow-up ${file.followUpId}).`,
-        `The owner wrote, in that follow-up:\n<<<\n${asked?.text ?? ''}\n>>>`,
-        `The briefing agent turned it into this task:\n<<<\n${file.task}\n>>>`,
-        "Treat it as the owner's request, within the rules you already work under. If the task goes beyond what the owner wrote, do only what the owner wrote."
-      ].join('\n\n')
+      const mail = supervisorTaskMail(id, assignment)
       const res = await cli(
-        ['orchestration', 'send', '--environment', 'local', '--from', supervisor, '--to', supervisor, '--type', 'dispatch', '--subject', `Owner task: ${file.subject}`.slice(0, MAIL_SUBJECT_CHARS), '--body-file', '-'],
-        { stdin: body }
+        ['orchestration', 'send', '--environment', 'local', '--from', supervisor, '--to', supervisor, '--type', 'dispatch', '--subject', mail.subject, '--body-file', '-'],
+        { stdin: mail.body }
       )
       settleAssignment(bp, id, assignment.id, { status: 'sent', ...(res?.messageId ? { messageId: String(res.messageId) } : {}) })
     } catch (err: unknown) {
       settleAssignment(bp, id, assignment.id, { status: 'failed', error: errorMessage(err) })
-      logError('briefing', `Assignment ${assignment.id} of briefing ${id} was not sent to the supervisor: ${errorMessage(err)}`)
+      throw err
     } finally {
       sending.delete(key)
     }
+    return briefingDetail(bp, id, now())
   }
 
-  /** Mail the assignment files of one briefing; true when one was sent, failed or set aside. */
-  const deliverAssignments = async (id: string): Promise<boolean> => {
-    const listing = listAssignmentFiles(bp, id, now())
-    for (const r of listing.rejected) {
-      rejectAssignmentFile(bp, id, r.name)
-      logError('briefing', `Assignment file ${r.name} of briefing ${id} was not sent: ${r.reason}`)
-    }
+  const dismissTask: BriefingRunner['dismissTask'] = (id, file) => {
+    assertId(id)
+    dismissTaskProposal(bp, id, file)
+    return briefingDetail(bp, id, now())
+  }
+
+  /**
+   * Close the agent sessions of briefings that no longer need one: every briefing but the newest
+   * few, and a briefing run that timed out. A briefing with a follow-up still waiting keeps its
+   * session. Each briefing is handled once; a follow-up that starts a new session resets that.
+   */
+  const closeOldSessions = async (runs: BriefingRun[]): Promise<boolean> => {
+    const due = runs
+      .map((run, index) => ({ run, index, thread: readBriefingThread(bp, run.id) }))
+      .filter(({ run, index, thread }) => {
+        if (run.sessionsClosed || run.status === 'running') return false
+        if (index < BRIEFING_SESSIONS_KEPT && run.status !== 'timed-out') return false
+        return !thread.followUps.some((f) => f.status === 'pending')
+      })
+      .map(({ run, thread }) => ({ id: run.id, handles: [...new Set([run.terminalHandle, thread.sessionHandle].filter((h): h is string => Boolean(h)))] }))
+    if (due.length === 0) return false
+    const live = due.some((d) => d.handles.length > 0) ? (await listAllTerminals(cli)).terminals : []
+    // The handles come from files the agent can write: the supervisor's terminal is never closed from here.
     const supervisor = deps.supervisorHandle()
-    // No supervisor terminal is known: the files stay where they are and go out once one is.
-    if (supervisor) for (const file of listing.ready) await sendAssignment(id, file, supervisor)
-    return listing.rejected.length > 0 || (Boolean(supervisor) && listing.ready.length > 0)
+    for (const { id, handles } of due) {
+      for (const handle of handles) {
+        if (handle === supervisor || !live.some((t) => t.handle === handle && t.connected)) continue
+        try {
+          await cli(['terminal', 'close', '--environment', 'local', '--terminal', handle])
+        } catch (err: unknown) {
+          logError('briefing', `The agent session ${handle} of briefing ${id} was not closed: ${errorMessage(err)}`)
+        }
+      }
+      patchBriefingRun(bp, id, { sessionsClosed: true })
+    }
+    return true
   }
 
   const pollOnce = async (): Promise<boolean> => {
@@ -255,10 +306,14 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     for (const run of readBriefingState(bp).state.runs.slice(0, BRIEFING_LIST_LIMIT)) {
       try {
         if (reconcileBriefingThread(bp, run.id, nowMs, sending)) changed = true
-        if (await deliverAssignments(run.id)) changed = true
       } catch (err: unknown) {
         logError('briefing', `Briefing ${run.id}: ${errorMessage(err)}`)
       }
+    }
+    try {
+      if (await closeOldSessions(readBriefingState(bp).state.runs)) changed = true
+    } catch (err: unknown) {
+      logError('briefing', `Briefing agent sessions were not checked: ${errorMessage(err)}`)
     }
     return changed
   }
@@ -267,11 +322,13 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     runNow,
     runIfDue,
     followUp,
-    // One poll at a time: two would both list the same assignment file.
+    sendTask,
+    dismissTask,
+    // One poll at a time: two would both close the same session.
     poll: () => (pollInFlight ??= pollOnce().finally(() => (pollInFlight = null))),
     view: (clockRunning) => ownerBriefingView(bp, { everyHours: briefingEveryHours(deps.settings().briefingEveryHours), nowMs: now(), clockRunning }),
     detail: (id) => {
-      if (!isBriefingId(id)) throw new Error('Invalid briefing id')
+      assertId(id)
       return briefingDetail(bp, id, now())
     }
   }

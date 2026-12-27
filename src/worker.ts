@@ -1421,6 +1421,26 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return { detail, snapshot: await buildSnapshot(true) } as any
   })
 
+  // The owner's Send on a proposed task: the only way a task reaches the supervisor. `sha256` is
+  // of the text the panel showed; the file is read again and refused if it no longer matches.
+  orca.panels.handle('briefing.sendTask', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { briefingId, file, sha256 } = inputRecord(input, 'briefing.sendTask')
+    if (typeof briefingId !== 'string' || typeof file !== 'string' || typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) {
+      throw new Error('briefing.sendTask needs a briefing id, an assignment file name and the sha256 of the task shown')
+    }
+    const detail = await briefing.sendTask(briefingId, file, sha256)
+    return { detail, snapshot: await buildSnapshot(true) } as any
+  })
+
+  orca.panels.handle('briefing.dismissTask', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { briefingId, file } = inputRecord(input, 'briefing.dismissTask')
+    if (typeof briefingId !== 'string' || typeof file !== 'string') throw new Error('briefing.dismissTask needs a briefing id and an assignment file name')
+    const detail = briefing.dismissTask(briefingId, file)
+    return { detail, snapshot: await buildSnapshot(true) } as any
+  })
+
   // View opens the prompt in use (a read-only copy for the built-in default); Edit first creates
   // the owner's own file as a copy of the default. No path comes from the panel.
   orca.panels.handle('briefing.openPrompt', async (input: unknown) => {

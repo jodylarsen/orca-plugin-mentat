@@ -2390,7 +2390,7 @@ describe('worker: owner briefing', () => {
     await w.deactivate()
   })
 
-  it('takes a follow-up, shows its answer, and mails the task the agent hands over to the supervisor', async () => {
+  it('takes a follow-up, shows its answer, and mails a proposed task to the supervisor only when the owner sends it', async () => {
     const paths = makeTempPaths()
     const calls: CliCall[] = []
     const world = briefingWorld()
@@ -2412,18 +2412,39 @@ describe('worker: owner briefing', () => {
 
     const outbox = path.join(ownerDir(paths), `${id}.outbox`)
     fs.mkdirSync(outbox, { recursive: true })
-    fs.writeFileSync(path.join(outbox, 'answer-f1.md'), 'Handed to the supervisor.\n', 'utf8')
+    fs.writeFileSync(path.join(outbox, 'answer-f1.md'), 'Proposed for the supervisor.\n', 'utf8')
     fs.writeFileSync(path.join(outbox, 'assign-f1-1.json'), JSON.stringify({ subject: 'Fix the alpha build', task: 'Main is red; fix it.' }), 'utf8')
     const snap: any = await w.request('supervisor.refresh')
     const shown = snap.ownerBriefing.shown
-    assert.deepEqual(shown.followUps.map((f: any) => [f.status, f.answer]), [['answered', 'Handed to the supervisor.']])
-    assert.deepEqual(shown.assignments.map((a: any) => [a.followUpId, a.subject, a.task, a.status]), [['f1', 'Fix the alpha build', 'Main is red; fix it.', 'sent']])
-    const toSupervisor = callsOf(calls, 'orchestration', 'send').filter((c) => c.args[c.args.indexOf('--to') + 1] === 'term_sup')
-    assert.equal(toSupervisor.length, 1)
-    assert.equal(toSupervisor[0].args[toSupervisor[0].args.indexOf('--subject') + 1], 'Owner task: Fix the alpha build')
-    assert.match(String(toSupervisor[0].stdin), /Please fix the alpha build\./)
-    const detail: any = await w.request('briefing.get', { id })
-    assert.equal(detail.assignments.length, 1)
+    assert.deepEqual(shown.followUps.map((f: any) => [f.status, f.answer]), [['answered', 'Proposed for the supervisor.']])
+    // Written by the agent, so only proposed: nothing is mailed until the owner sends it.
+    const toSupervisor = () => callsOf(calls, 'orchestration', 'send').filter((c) => c.args[c.args.indexOf('--to') + 1] === 'term_sup')
+    assert.deepEqual([shown.assignments.length, toSupervisor().length], [0, 0])
+    const [proposal] = shown.proposals
+    assert.deepEqual([proposal.file, proposal.subject, proposal.task], ['assign-f1-1.json', 'Fix the alpha build', 'Main is red; fix it.'])
+
+    for (const bad of <Record<string, string>[]>[{ briefingId: id, file: proposal.file }, { briefingId: id, file: proposal.file, sha256: 'nope' }, { file: proposal.file, sha256: proposal.sha256 }]) {
+      await assert.rejects(() => w.request('briefing.sendTask', bad), /needs a briefing id/)
+    }
+    await assert.rejects(() => w.request('briefing.sendTask', { briefingId: id, file: '../state.json', sha256: proposal.sha256 }), /Invalid assignment file name/)
+    await assert.rejects(() => w.request('briefing.sendTask', { briefingId: id, file: proposal.file, sha256: 'a'.repeat(64) }), /changed since it was shown/)
+    await assert.rejects(() => w.request('briefing.dismissTask', { briefingId: '../x', file: proposal.file }), /Invalid briefing id/)
+    assert.equal(toSupervisor().length, 0)
+
+    const sent: any = await w.request('briefing.sendTask', { briefingId: id, file: proposal.file, sha256: proposal.sha256 })
+    assert.deepEqual(sent.detail.assignments.map((a: any) => [a.followUpId, a.subject, a.task, a.status]), [['f1', 'Fix the alpha build', 'Main is red; fix it.', 'sent']])
+    assert.deepEqual(sent.snapshot.ownerBriefing.shown.proposals, [])
+    assert.equal(toSupervisor().length, 1)
+    const [mail] = toSupervisor()
+    assert.equal(mail.args[mail.args.indexOf('--subject') + 1], 'Owner-approved task: Fix the alpha build')
+    assert.match(String(mail.stdin), /^This task was written by Mentat's briefing agent/)
+    assert.ok(String(mail.stdin).split('\n').includes('> Main is red; fix it.'))
+    await assert.rejects(() => w.request('briefing.sendTask', { briefingId: id, file: proposal.file, sha256: proposal.sha256 }), /no longer there/)
+
+    fs.writeFileSync(path.join(outbox, 'assign-f1-2.json'), JSON.stringify({ subject: 'Another', task: 'x' }), 'utf8')
+    const dismissed: any = await w.request('briefing.dismissTask', { briefingId: id, file: 'assign-f1-2.json' })
+    assert.deepEqual(dismissed.detail.proposals, [])
+    assert.equal(toSupervisor().length, 1)
     await w.deactivate()
   })
 

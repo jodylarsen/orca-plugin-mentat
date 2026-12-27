@@ -7,7 +7,7 @@ const XSS = '<img src=x onerror="alert(1)">'
 const T0 = Date.UTC(2031, 0, 2, 3, 4, 5)
 
 const run = (over = {}) => ({ id: 'b-20310102T030405Z', status: 'completed', trigger: 'manual', startedAtMs: T0, finishedAtMs: T0 + 60_000, hasText: true, ...over })
-const detail = (over = {}) => ({ run: run(), text: '# Briefing\n\nAll quiet.', truncated: false, followUps: [], assignments: [], waitingAssignments: 0, ...over })
+const detail = (over = {}) => ({ run: run(), text: '# Briefing\n\nAll quiet.', truncated: false, followUps: [], assignments: [], proposals: [], ...over })
 const view = (over = {}) => ({
   everyHours: 24,
   nextRunAtMs: T0 + 24 * 3_600_000,
@@ -89,10 +89,10 @@ test('owner briefing: the thread shows each follow-up with its answer, and what 
       { id: 'f2', text: 'And beta?', askedAtMs: T0 + 10, status: 'pending' }
     ],
     assignments: [{ id: 'assign-f1-1', followUpId: 'f1', subject: 'Fix the alpha build', task: 'Main is red; fix it.', status: 'sent', atMs: T0 + 6, messageId: 'msg_1' }],
-    waitingAssignments: 1
+    proposals: []
   })
   const html = ownerBriefingHtml(view({ shown }), {}, T0)
-  const order = ['Please fix the alpha build.', 'Handed to the supervisor.', 'And beta?', 'Handed to the supervisor (1)', 'Fix the alpha build', 'Main is red; fix it.']
+  const order = ['Please fix the alpha build.', 'Handed to the supervisor.', 'And beta?', 'Sent to the supervisor (1)', 'Fix the alpha build', 'Main is red; fix it.']
   let at = -1
   for (const text of order) {
     const next = html.indexOf(text, at + 1)
@@ -100,9 +100,61 @@ test('owner briefing: the thread shows each follow-up with its answer, and what 
     at = next
   }
   assert.match(html, /sent/)
-  assert.match(html, /1 more task is waiting/)
   // One follow-up at a time: the box waits for the pending answer.
   assert.match(html, /<button type="submit" class="mm-btn"[^>]* disabled>/)
+})
+
+const SHA = 'c'.repeat(64)
+const proposal = (over = {}) => ({ file: 'assign-f1-1.json', followUpId: 'f1', subject: 'Fix the alpha build', task: 'Main is red;\nfix it.', sha256: SHA, ...over })
+
+test('owner briefing: a proposed task shows its full text before Send to supervisor and Dismiss, bound to its hash', () => {
+  const html = ownerBriefingHtml(view({ shown: detail({ proposals: [proposal()] }) }), {}, T0)
+  assert.match(html, /Proposed tasks \(1\)/)
+  assert.match(html, /not sent until you press Send to supervisor/)
+  const text = html.indexOf('Main is red;\nfix it.')
+  const send = html.indexOf('data-briefing-action="send-task"')
+  const dismiss = html.indexOf('data-briefing-action="dismiss-task"')
+  assert.ok(text > 0 && text < send && send < dismiss, 'the text comes before the buttons')
+  // The whole text, never a clipped box.
+  assert.match(html, /<div class="pre-box pre-box--full">Main is red;\nfix it\.<\/div>/)
+  assert.match(html, new RegExp(`data-briefing-action="send-task" data-briefing-id="b-20310102T030405Z" data-file="assign-f1-1\\.json" data-sha256="${SHA}"`))
+  assert.match(html, /Send to supervisor/)
+  assert.match(html, /type="button"[^>]*data-briefing-action="dismiss-task"/)
+})
+
+test('owner briefing: a proposed task that cannot be shown in full, or has no valid hash, offers Dismiss only', () => {
+  const cases = [
+    proposal({ subject: '', task: '', sha256: '', problem: 'larger than 65536 bytes, so its full text cannot be shown' }),
+    proposal({ sha256: '' }),
+    proposal({ sha256: 'not-a-hash"><b>' }),
+    proposal({ problem: 'at most 5 tasks can be sent to the supervisor for one briefing (5 sent)' })
+  ]
+  for (const p of cases) {
+    const html = ownerBriefingHtml(view({ shown: detail({ proposals: [p] }) }), {}, T0)
+    assert.equal(html.includes('data-briefing-action="send-task"'), false, JSON.stringify(p).slice(0, 80))
+    assert.match(html, /data-briefing-action="dismiss-task"/)
+    assert.match(html, /cannot be sent/i)
+  }
+  assert.match(ownerBriefingHtml(view({ shown: detail({ proposals: [cases[0]] }) }), {}, T0), /larger than 65536 bytes/)
+})
+
+test('owner briefing: a proposed task is escaped everywhere, and its buttons wait while one is being sent', () => {
+  const p = proposal({ file: `assign-f1-1.json"${XSS}`, followUpId: XSS, subject: XSS, task: XSS, problem: XSS })
+  const html = ownerBriefingHtml(view({ shown: detail({ proposals: [p, proposal()] }) }), { busy: 'task' }, T0)
+  assert.equal(html.includes('<img'), false)
+  assert.match(html, /data-briefing-action="send-task"[^>]* disabled/)
+  assert.match(html, /data-briefing-action="dismiss-task"[^>]* disabled/)
+})
+
+test('owner briefing: the card says the briefing agent runs with the agent tool\'s normal permissions', () => {
+  const html = ownerBriefingHtml(view(), {}, T0)
+  assert.match(html, /The briefing agent runs with your agent tool's normal permissions/)
+  assert.doesNotMatch(html, /read-only agent|only reads/i)
+})
+
+test('owner briefing: a briefing run whose launch outcome is unknown says so', () => {
+  const html = ownerBriefingHtml(view({ runs: [run({ status: 'failed', error: 'CLI timed out', launchUnknown: true, hasText: false }), run()] }), {}, T0)
+  assert.match(html, /may have started all the same/)
 })
 
 test('owner briefing: the list of earlier briefings marks the one shown, and a picked one replaces the latest', () => {

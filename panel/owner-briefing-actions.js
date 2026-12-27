@@ -10,7 +10,7 @@ const MAX_EVERY_HOURS = 168
  */
 export function createOwnerBriefingController(deps) {
   const { api, getSnapshot, setSnapshot, render, reload, showToast } = deps
-  /** `selectedId`: an earlier briefing picked in the list ('' shows the snapshot's); `detail`: that briefing; `busy`: 'run' while Run now is starting. */
+  /** `selectedId`: an earlier briefing picked in the list ('' shows the snapshot's); `detail`: that briefing; `busy`: 'run' while Run now is starting, 'task' while a proposed task is being sent or dismissed. */
   const ui = { selectedId: '', detail: null, busy: '' }
   let detailRequest = 0
   let promptBusy = false
@@ -147,10 +147,37 @@ export function createOwnerBriefingController(deps) {
     }
   }
 
+  /** Send or Dismiss on a proposed task. Send carries the hash of the text on screen; the worker refuses if the file no longer matches it. */
+  async function taskAction(button, send) {
+    if (ui.busy) return
+    const { briefingId = '', file = '', sha256 = '' } = button.dataset
+    ui.busy = 'task'
+    render(true)
+    try {
+      const res = send
+        ? await api.plugin.request('briefing.sendTask', { briefingId, file, sha256 }, { timeoutMs: 60000 })
+        : await api.plugin.request('briefing.dismissTask', { briefingId, file })
+      takeSnapshot(res?.snapshot)
+      if (ui.selectedId === briefingId && res?.detail) ui.detail = res.detail
+      showToast(send ? 'Task sent to the supervisor' : 'Proposed task dismissed')
+    } catch (err) {
+      reportError(send ? 'panel:briefing-send-task' : 'panel:briefing-dismiss-task', err)
+      showToast(`${send ? 'The task was not sent' : 'Could not dismiss the proposed task'}: ${err?.message || err}`, true)
+      // What is on screen may be out of date (the file changed, or was already sent): show what is there now.
+      void reload()
+    } finally {
+      ui.busy = ''
+      render(true)
+    }
+  }
+
   function init(doc) {
     doc.addEventListener('click', (ev) => {
-      const action = ev.target.closest?.('button[data-briefing-action]')?.dataset.briefingAction
+      const button = ev.target.closest?.('button[data-briefing-action]')
+      const action = button?.dataset.briefingAction
       if (action === 'run-now') void runNow()
+      else if (action === 'send-task') void taskAction(button, true)
+      else if (action === 'dismiss-task') void taskAction(button, false)
       else if (action === 'view-prompt') void openPrompt(false)
       else if (action === 'edit-prompt') void openPrompt(true)
     })

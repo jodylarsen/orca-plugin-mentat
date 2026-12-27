@@ -23,6 +23,7 @@ const ASSIGNMENT_STATUS = {
   sent: { label: 'sent', tone: 'c-done' },
   failed: { label: 'not sent', tone: 'c-error' }
 }
+const SHA256_RE = /^[0-9a-f]{64}$/
 const UNKNOWN = { label: 'unknown', tone: 'c-unknown' }
 
 // Own-property lookup: a status from a file can never pick a label or class Mentat did not define.
@@ -77,7 +78,8 @@ export function shownBriefing(view, ui) {
 function runLine(run) {
   const status = known(RUN_STATUS, run.status)
   const trigger = run.trigger === 'scheduled' ? 'scheduled' : 'run by hand'
-  const error = run.error ? ` — ${esc(run.error)}` : ''
+  const unknown = run.launchUnknown ? ' (the launch call failed, but the agent may have started all the same: look for its terminal before running again)' : ''
+  const error = run.error ? ` — ${esc(run.error)}${unknown}` : ''
   return `${pill(status)} started ${esc(fmtWhen(run.startedAtMs))} · ${trigger}${error}`
 }
 
@@ -114,25 +116,59 @@ function threadHtml(shown) {
   return `<div class="briefing-thread"><div class="ins-k">Follow-ups (${shown.followUps.length})</div>${items}</div>`
 }
 
+/**
+ * The tasks the briefing agent proposes for the supervisor. Each shows its whole text, then Send
+ * and Dismiss; Send carries the hash of exactly that text, and is not offered for a task whose
+ * full text is not here (the worker gives such a task a problem and no hash).
+ */
+function proposalsHtml(shown, ui) {
+  const proposals = Array.isArray(shown.proposals) ? shown.proposals : []
+  if (!proposals.length) return ''
+  const disabled = ui?.busy ? ' disabled' : ''
+  const target = (p) => `data-briefing-id="${esc(shown.run.id)}" data-file="${esc(p.file)}"`
+  const items = proposals
+    .map((p) => {
+      const sendable = !p.problem && SHA256_RE.test(String(p.sha256)) && Boolean(p.task)
+      const send = sendable
+        ? `<button type="button" class="mm-btn" data-briefing-action="send-task" ${target(p)} data-sha256="${esc(p.sha256)}" title="Mail exactly this text to the supervisor as a task"${disabled}>Send to supervisor</button>`
+        : ''
+      const why = sendable ? '' : `<div class="ins-k c-error">Cannot be sent: ${esc(p.problem || 'its full text cannot be shown')}.</div>`
+      return `
+        <div class="brief-draft briefing-assignment briefing-proposal">
+          <div><span class="pill c-working">proposed, not sent</span> <b>${esc(p.subject || p.file)}</b></div>
+          <div class="ins-k">Written by the briefing agent${p.followUpId ? ` · it names follow-up ${esc(p.followUpId)}` : ''} · ${esc(p.file)}</div>
+          ${p.task ? `<div class="pre-box pre-box--full">${esc(p.task)}</div>` : ''}
+          ${why}
+          <div class="ins-actions">
+            ${send}
+            <button type="button" class="mm-btn" data-briefing-action="dismiss-task" ${target(p)} title="Set this proposed task aside without sending it"${disabled}>Dismiss</button>
+          </div>
+        </div>`
+    })
+    .join('')
+  return `
+    <div class="briefing-assignments briefing-proposals">
+      <div class="ins-k">Proposed tasks (${proposals.length})</div>
+      <div class="ins-k">The briefing agent wrote these. A task is not sent until you press Send to supervisor, and then exactly the text shown is sent. Read it first: the agent reads repositories, pull requests and tickets, and text in them can mislead it.</div>
+      ${items}
+    </div>`
+}
+
 function assignmentsHtml(shown) {
-  const waiting = Number(shown.waitingAssignments) || 0
-  if (!shown.assignments.length && !waiting) return ''
+  if (!shown.assignments.length) return ''
   const items = shown.assignments
     .map((a) => {
       const status = known(ASSIGNMENT_STATUS, a.status)
       return `
         <div class="brief-draft briefing-assignment">
           <div>${pill(status)} <b>${esc(a.subject)}</b></div>
-          <div class="ins-k">${esc(fmtWhen(a.atMs))} · for follow-up ${esc(a.followUpId)}${a.messageId ? ` · ${esc(a.messageId)}` : ''}</div>
+          <div class="ins-k">${esc(fmtWhen(a.atMs))} · sent by you${a.followUpId ? ` · the agent named follow-up ${esc(a.followUpId)}` : ''}${a.messageId ? ` · ${esc(a.messageId)}` : ''}</div>
           ${a.error ? `<div class="ins-k c-error">${esc(a.error)}</div>` : ''}
           <div class="pre-box pre-box--full">${esc(a.task)}</div>
         </div>`
     })
     .join('')
-  const waitingHtml = waiting
-    ? `<div class="ins-k">${waiting} more task${waiting === 1 ? ' is' : 's are'} waiting to be sent: no supervisor terminal is known yet, or the file is still being written.</div>`
-    : ''
-  return `<div class="briefing-assignments"><div class="ins-k">Handed to the supervisor (${shown.assignments.length})</div>${items}${waitingHtml}</div>`
+  return `<div class="briefing-assignments"><div class="ins-k">Sent to the supervisor (${shown.assignments.length})</div>${items}</div>`
 }
 
 function followUpFormHtml(shown, ui) {
@@ -143,7 +179,7 @@ function followUpFormHtml(shown, ui) {
   const label = busy ? '<span class="mm-spinner" aria-label="Sending"></span>' : 'Send follow-up'
   const hint = pending
     ? 'Waiting for the answer to your last follow-up.'
-    : 'Ask about this briefing, or say what should be done: work goes to the supervisor, and what was handed over is listed above.'
+    : 'Ask about this briefing, or say what should be done: the briefing agent proposes tasks for the supervisor, and each is listed above for you to send or dismiss.'
   return `
     <form class="ins-form briefing-followup" data-briefing-id="${esc(shown.run.id)}">
       <textarea name="text" class="ins-input" rows="3" maxlength="${MAX_FOLLOW_UP_CHARS}" placeholder="Follow-up question or instruction…" aria-label="Follow-up on this briefing"></textarea>
@@ -166,6 +202,7 @@ function shownHtml(view, ui, shown) {
     ${shown.error ? `<div class="avviso c-error" role="alert">${esc(shown.error)}</div>` : ''}
     ${text}
     ${threadHtml(shown)}
+    ${proposalsHtml(shown, ui)}
     ${assignmentsHtml(shown)}
     ${followUpFormHtml(shown, ui)}`
 }
@@ -198,6 +235,7 @@ export function ownerBriefingHtml(view, ui = {}, nowMs = Date.now()) {
         <span class="ins-k">Prompt</span><span class="ins-v">${promptText}</span>
       </div>
       ${problems}
+      <div class="ins-k">The briefing agent runs with your agent tool's normal permissions: Mentat's prompt tells it to read and report, but nothing enforces that. Tasks it proposes reach the supervisor only when you send them.</div>
       <div class="ins-actions">
         <button type="button" class="mm-btn" id="btn-briefing-run" data-briefing-action="run-now" title="Start a briefing run now"${runDisabled}>${runLabel}</button>
         <button type="button" class="mm-btn" id="btn-briefing-view-prompt" data-briefing-action="view-prompt" title="Open the briefing prompt in use in the Orca editor (a read-only copy for the built-in default)">View prompt</button>

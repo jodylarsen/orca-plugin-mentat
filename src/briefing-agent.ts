@@ -1,6 +1,6 @@
 /**
  * The briefing agent's schedule and storage: when a briefing run is due, the record of briefing
- * runs, and each owner briefing's thread (follow-ups and the assignments handed to the supervisor).
+ * runs, and each owner briefing's thread (follow-ups, the tasks the agent proposes and the assignments the owner sent to the supervisor).
  *
  * `decideBriefingRun` is pure, like `decideWake`. Everything else here reads and writes files in
  * one folder (`briefingPaths().dir`) and never calls the Orca CLI: `src/briefing-runner.ts` does
@@ -10,9 +10,13 @@
  * (follow-ups and assignments, written by Mentat) and `<id>.outbox/` (answers and assignment
  * files, written by the agent). `state.json` lists the briefing runs.
  */
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { resolveBriefingPrompt } from './briefing-prompt'
+import { MAX_ASSIGNMENTS_PER_BRIEFING, MAX_SUBJECT_CHARS, MAX_TASK_CHARS } from './default-briefing'
+
+export { MAX_ASSIGNMENTS_PER_BRIEFING, MAX_TASK_CHARS }
 import { writeFileAtomic } from './prompt-approval'
 import type {
   BriefingAssignment,
@@ -20,6 +24,7 @@ import type {
   BriefingFollowUp,
   BriefingRun,
   BriefingRunSummary,
+  BriefingTaskProposal,
   OwnerBriefingView
 } from './protocol'
 import type { SupervisorPaths } from './supervisor-state'
@@ -31,14 +36,13 @@ export const BRIEFING_RUN_TIMEOUT_MS = 30 * 60_000
 export const FOLLOW_UP_TIMEOUT_MS = 20 * 60_000
 /** Briefings the tab lists and Mentat keeps checking for answers and assignments. */
 export const BRIEFING_LIST_LIMIT = 10
-export const MAX_ASSIGNMENTS_PER_FOLLOW_UP = 5
+/** Proposals shown for one briefing; more wait in the outbox until these are sent or dismissed. */
+const MAX_PROPOSALS_LISTED = 10
 export const MAX_FOLLOW_UP_CHARS = 8_000
 const MAX_RUN_RECORDS = 50
 const MAX_BRIEFING_BYTES = 200_000
 const MAX_ANSWER_BYTES = 64_000
 const MAX_ASSIGNMENT_BYTES = 64_000
-const MAX_SUBJECT_CHARS = 140
-const MAX_TASK_CHARS = 20_000
 /** An assignment file that does not parse may still be being written; after this long it is rejected. */
 const ASSIGNMENT_SETTLE_MS = 60_000
 const LOCK_STALE_MS = 10_000
@@ -147,21 +151,65 @@ export function answerFile(bp: BriefingPaths, id: string, followUpId: string): s
 
 const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
+let lockCounter = 0
+
+const readLockToken = (file: string): string | null => {
+  try {
+    return fs.readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Remove a lock judged stale, without ever removing a live one: the file is renamed aside first
+ * (only one waiter's rename succeeds), and deleted only if it still holds the token that was
+ * judged. If another worker's lock was taken instead, it is put back.
+ */
+function removeStaleLock(bp: BriefingPaths, judgedToken: string | null, mine: string): void {
+  const aside = `${bp.lockFile}.stale.${mine}`
+  try {
+    fs.renameSync(bp.lockFile, aside)
+  } catch {
+    return // another waiter moved it first, or the holder released it
+  }
+  if (readLockToken(aside) !== judgedToken) {
+    try {
+      fs.linkSync(aside, bp.lockFile)
+    } catch (err: any) {
+      // EEXIST: a newer lock is already in place. Otherwise the file system has no hard links: copy it back, never over a newer lock.
+      if (err?.code !== 'EEXIST') {
+        try {
+          fs.copyFileSync(aside, bp.lockFile, fs.constants.COPYFILE_EXCL)
+        } catch {
+          // a newer lock is already in place
+        }
+      }
+    }
+  }
+  fs.rmSync(aside, { force: true })
+}
+
 /**
  * Run `fn` holding the briefing lock: a file created exclusively, so it also holds between two
- * Mentat workers. `fn` is synchronous, which keeps every slow call (the Orca CLI) outside the lock.
+ * Mentat workers. The file holds its holder's token; a release removes the file only while the
+ * token is still its own. `fn` is synchronous, which keeps every slow call (the Orca CLI) outside
+ * the lock.
  */
-function withBriefingLock<T>(bp: BriefingPaths, fn: () => T): T {
+export function withBriefingLock<T>(bp: BriefingPaths, fn: () => T): T {
   fs.mkdirSync(bp.dir, { recursive: true })
-  let fd: number | null = null
-  for (let attempt = 1; fd === null; attempt++) {
+  lockCounter += 1
+  const token = `${process.pid}.${lockCounter}.${Math.random().toString(36).slice(2, 10)}`
+  for (let attempt = 1; ; attempt++) {
     try {
-      fd = fs.openSync(bp.lockFile, 'wx')
+      fs.writeFileSync(bp.lockFile, token, { encoding: 'utf8', flag: 'wx' })
+      break
     } catch (err: any) {
       if (err?.code !== 'EEXIST' && err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err
       // A holder that stopped without releasing: the lock is only ever held for a few file writes.
+      const judged = readLockToken(bp.lockFile)
       const ageMs = Date.now() - (fs.statSync(bp.lockFile, { throwIfNoEntry: false })?.mtimeMs ?? Date.now())
-      if (ageMs > LOCK_STALE_MS) fs.rmSync(bp.lockFile, { force: true })
+      if (ageMs > LOCK_STALE_MS) removeStaleLock(bp, judged, token)
       else if (attempt >= LOCK_RETRIES) throw new Error('Timed out waiting for the briefing lock')
       else sleepSync(LOCK_BACKOFF_MS)
     }
@@ -169,8 +217,7 @@ function withBriefingLock<T>(bp: BriefingPaths, fn: () => T): T {
   try {
     return fn()
   } finally {
-    fs.closeSync(fd)
-    fs.rmSync(bp.lockFile, { force: true })
+    if (readLockToken(bp.lockFile) === token) fs.rmSync(bp.lockFile, { force: true })
   }
 }
 
@@ -211,7 +258,9 @@ function parseRun(raw: any): BriefingRun | null {
     startedAtMs: raw.startedAtMs,
     ...(Number.isFinite(raw.finishedAtMs) ? { finishedAtMs: raw.finishedAtMs } : {}),
     ...(typeof raw.terminalHandle === 'string' && raw.terminalHandle ? { terminalHandle: raw.terminalHandle } : {}),
-    ...(typeof raw.error === 'string' && raw.error ? { error: raw.error } : {})
+    ...(typeof raw.error === 'string' && raw.error ? { error: raw.error } : {}),
+    ...(raw.launchUnknown === true ? { launchUnknown: true } : {}),
+    ...(raw.sessionsClosed === true ? { sessionsClosed: true } : {})
   }
 }
 
@@ -246,7 +295,9 @@ function runAt(bp: BriefingPaths, run: BriefingRun, nowMs: number): BriefingRun 
     const { error: _error, ...rest } = run
     return { ...rest, status: 'completed', finishedAtMs: nowMs }
   }
-  if (run.status === 'running' && nowMs - run.startedAtMs >= BRIEFING_RUN_TIMEOUT_MS) {
+  // A start in the future means the clock was set back: the age is unknown, so the run is not left running for ever.
+  const ageMs = nowMs - run.startedAtMs
+  if (run.status === 'running' && (ageMs < 0 || ageMs >= BRIEFING_RUN_TIMEOUT_MS)) {
     const minutes = Math.round(BRIEFING_RUN_TIMEOUT_MS / 60_000)
     return { ...run, status: 'timed-out', finishedAtMs: nowMs, error: `No briefing was written within ${minutes} minutes` }
   }
@@ -390,7 +441,8 @@ function followUpAt(bp: BriefingPaths, id: string, f: BriefingFollowUp, nowMs: n
     const { error: _error, ...rest } = f
     return { ...rest, status: 'answered', answer: answer.text.trim() + (answer.truncated ? '\n\n[cut: the whole answer is in the file]' : ''), answeredAtMs: nowMs }
   }
-  if (f.status === 'pending' && nowMs - f.askedAtMs >= FOLLOW_UP_TIMEOUT_MS) {
+  const ageMs = nowMs - f.askedAtMs
+  if (f.status === 'pending' && (ageMs < 0 || ageMs >= FOLLOW_UP_TIMEOUT_MS)) {
     return { ...f, status: 'timed-out', error: `No answer was written within ${Math.round(FOLLOW_UP_TIMEOUT_MS / 60_000)} minutes` }
   }
   return f
@@ -415,21 +467,11 @@ export function reconcileBriefingThread(bp: BriefingPaths, id: string, nowMs: nu
   })
 }
 
-export interface AssignmentFile {
-  /** File name in the outbox. */
-  name: string
-  followUpId: string
-  subject: string
-  task: string
-}
+const sha256Hex = (text: string): string => createHash('sha256').update(text).digest('hex')
 
-export interface AssignmentListing {
-  /** Valid assignment files of follow-ups the owner sent, ready to mail. */
-  ready: AssignmentFile[]
-  /** Files that will never be mailed, each with the reason. */
-  rejected: Array<{ name: string; reason: string }>
-  /** Files that do not parse yet and may still be being written. */
-  waiting: number
+/** The hash that binds the owner's Send to the subject and task they were shown. */
+export function taskProposalHash(subject: string, task: string): string {
+  return sha256Hex(JSON.stringify([subject, task]))
 }
 
 function parseAssignment(text: string): { subject: string; task: string } | null {
@@ -446,81 +488,105 @@ function parseAssignment(text: string): { subject: string; task: string } | null
   return { subject, task }
 }
 
+const INVALID_ASSIGNMENT = `not a JSON object with a subject (at most ${MAX_SUBJECT_CHARS} characters) and a task (at most ${MAX_TASK_CHARS} characters), so its full text cannot be shown`
+
 /**
- * The assignment files the briefing agent left in a briefing's outbox. One is only taken for a
- * follow-up the owner sent (`assign-<follow-up id>-<n>.json`), at most
- * `MAX_ASSIGNMENTS_PER_FOLLOW_UP` per follow-up, so every task handed over traces to the owner.
+ * One assignment file as a proposal: its text and hash when it can be shown in full, else why it
+ * cannot be sent. Null for a missing file, and for one that does not parse yet and may still be
+ * being written.
  */
-export function listAssignmentFiles(bp: BriefingPaths, id: string, nowMs: number): AssignmentListing {
+function readProposal(file: string, name: string, nowMs: number): BriefingTaskProposal | null {
+  const followUpId = ASSIGNMENT_FILE_RE.exec(name)?.[1] ?? ''
+  const invalid = (problem: string): BriefingTaskProposal => ({ file: name, followUpId, subject: '', task: '', sha256: '', problem })
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+  if (!stat) return null
+  if (!stat.isFile()) return invalid('not a regular file')
+  if (stat.size > MAX_ASSIGNMENT_BYTES) return invalid(`larger than ${MAX_ASSIGNMENT_BYTES} bytes, so its full text cannot be shown`)
+  const parsed = parseAssignment(fs.readFileSync(file, 'utf8'))
+  if (!parsed) return nowMs - stat.mtimeMs < ASSIGNMENT_SETTLE_MS && nowMs >= stat.mtimeMs ? null : invalid(INVALID_ASSIGNMENT)
+  return { file: name, followUpId, ...parsed, sha256: taskProposalHash(parsed.subject, parsed.task) }
+}
+
+const overCap = (sent: number): string =>
+  `at most ${MAX_ASSIGNMENTS_PER_BRIEFING} tasks can be sent to the supervisor for one briefing (${sent} sent)`
+
+/**
+ * The assignment files the briefing agent left in a briefing's outbox, as proposals for the owner.
+ * Listing them sends nothing and changes nothing: a task goes to the supervisor only through
+ * `claimTaskProposal`, which the owner's Send starts. The follow-up id in the file name is shown
+ * for context only; nothing the agent can write (this file, the thread file) authorises a send.
+ */
+export function listTaskProposals(bp: BriefingPaths, id: string, nowMs: number): BriefingTaskProposal[] {
   const { outbox } = briefingFiles(bp, id)
-  const listing: AssignmentListing = { ready: [], rejected: [], waiting: 0 }
   let names: string[]
   try {
     names = fs.readdirSync(outbox).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
   } catch (err: any) {
-    if (err?.code === 'ENOENT') return listing
+    if (err?.code === 'ENOENT') return []
     throw err
   }
-  const thread = readBriefingThread(bp, id)
-  const perFollowUp = new Map<string, number>()
-  for (const a of thread.assignments) perFollowUp.set(a.followUpId, (perFollowUp.get(a.followUpId) ?? 0) + 1)
+  const sent = readBriefingThread(bp, id).assignments.length
+  const proposals: BriefingTaskProposal[] = []
   for (const name of names) {
-    const match = ASSIGNMENT_FILE_RE.exec(name)
-    if (!match) continue
-    const followUpId = match[1]
-    const file = path.join(outbox, name)
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false })
-    if (!stat) continue
-    const reject = (reason: string) => listing.rejected.push({ name, reason })
-    if (!stat.isFile()) reject('not a regular file')
-    else if (!thread.followUps.some((f) => f.id === followUpId)) reject(`the owner sent no follow-up ${followUpId}`)
-    else if (stat.size > MAX_ASSIGNMENT_BYTES) reject('too large')
-    else {
-      const parsed = parseAssignment(fs.readFileSync(file, 'utf8'))
-      if (!parsed) {
-        if (nowMs - stat.mtimeMs < ASSIGNMENT_SETTLE_MS) listing.waiting += 1
-        else reject('not a JSON object with a subject (at most 140 characters) and a task')
-      } else if ((perFollowUp.get(followUpId) ?? 0) >= MAX_ASSIGNMENTS_PER_FOLLOW_UP) {
-        reject(`more than ${MAX_ASSIGNMENTS_PER_FOLLOW_UP} assignments for follow-up ${followUpId}`)
-      } else {
-        perFollowUp.set(followUpId, (perFollowUp.get(followUpId) ?? 0) + 1)
-        listing.ready.push({ name, followUpId, ...parsed })
-      }
-    }
+    if (!ASSIGNMENT_FILE_RE.test(name)) continue
+    const proposal = readProposal(path.join(outbox, name), name, nowMs)
+    if (!proposal) continue
+    // The cap counts tasks already sent, so the agent cannot queue an endless list to click through.
+    proposals.push(!proposal.problem && sent >= MAX_ASSIGNMENTS_PER_BRIEFING ? { ...proposal, sha256: '', problem: overCap(sent) } : proposal)
+    if (proposals.length >= MAX_PROPOSALS_LISTED) break
   }
-  return listing
+  return proposals
 }
 
 /** Move a file out of the outbox's assignment names, so it is never looked at again. */
-function setAside(bp: BriefingPaths, id: string, name: string, suffix: 'taken' | 'rejected'): void {
+function setAside(bp: BriefingPaths, id: string, name: string, suffix: 'taken' | 'dismissed'): void {
   const file = path.join(briefingFiles(bp, id).outbox, name)
   fs.renameSync(file, `${file}.${suffix}`)
 }
 
-export function rejectAssignmentFile(bp: BriefingPaths, id: string, name: string): void {
-  if (!ASSIGNMENT_FILE_RE.test(name)) throw new Error('Invalid assignment file name')
-  setAside(bp, id, name, 'rejected')
+const GONE = 'That proposed task is no longer there: it was sent, dismissed or removed.'
+
+function assertAssignmentName(name: unknown): asserts name is string {
+  if (typeof name !== 'string' || !ASSIGNMENT_FILE_RE.test(name)) throw new Error('Invalid assignment file name')
+}
+
+/** The owner's Dismiss: the proposal is set aside and never offered again. */
+export function dismissTaskProposal(bp: BriefingPaths, id: string, name: string): void {
+  const { outbox } = briefingFiles(bp, id)
+  assertAssignmentName(name)
+  withBriefingLock(bp, () => {
+    if (!fs.lstatSync(path.join(outbox, name), { throwIfNoEntry: false })) throw new Error(GONE)
+    setAside(bp, id, name, 'dismissed')
+  })
 }
 
 /**
- * Record an assignment as `sending` and take its file out of the outbox, before the mail goes
- * out: whatever happens after this, the same file is never mailed twice.
+ * The owner's Send, first half: read the file again, check it is still the text the owner was
+ * shown (`sha256` from `listTaskProposals`), record the task as `sending` and take the file out of
+ * the outbox, all under the lock and before any mail goes out. Whatever happens after this, the
+ * same file is never mailed twice.
  */
-export function claimAssignment(bp: BriefingPaths, id: string, file: AssignmentFile, nowMs: number): BriefingAssignment {
-  if (!ASSIGNMENT_FILE_RE.test(file.name)) throw new Error('Invalid assignment file name')
+export function claimTaskProposal(bp: BriefingPaths, id: string, name: string, sha256: string, nowMs: number): BriefingAssignment {
+  const { outbox } = briefingFiles(bp, id)
+  assertAssignmentName(name)
   return mutateThread(bp, id, (thread) => {
-    const base = file.name.replace(/\.json$/, '')
+    const proposal = readProposal(path.join(outbox, name), name, Number.POSITIVE_INFINITY)
+    if (!proposal) throw new Error(GONE)
+    const problem = proposal.problem ?? (thread.assignments.length >= MAX_ASSIGNMENTS_PER_BRIEFING ? overCap(thread.assignments.length) : '')
+    if (problem) throw new Error(`This task cannot be sent: ${problem}.`)
+    if (proposal.sha256 !== sha256) throw new Error('The proposed task changed since it was shown. Read it again before sending it.')
+    const base = name.replace(/\.json$/, '')
     let assignmentId = base
     for (let n = 2; thread.assignments.some((a) => a.id === assignmentId); n++) assignmentId = `${base}.${n}`
     const assignment: BriefingAssignment = {
       id: assignmentId,
-      followUpId: file.followUpId,
-      subject: file.subject,
-      task: file.task,
+      followUpId: proposal.followUpId,
+      subject: proposal.subject,
+      task: proposal.task,
       status: 'sending',
       atMs: nowMs
     }
-    setAside(bp, id, file.name, 'taken')
+    setAside(bp, id, name, 'taken')
     return { thread: { ...thread, assignments: [...thread.assignments, assignment] }, result: assignment }
   })
 }
@@ -543,14 +609,13 @@ export function briefingDetail(bp: BriefingPaths, id: string, nowMs = Date.now()
   if (!run) throw new Error(`Unknown briefing: ${id}`)
   const text = readTextBounded(files.text, MAX_BRIEFING_BYTES)
   const { thread, error } = readThreadDetailed(bp, id)
-  const listing = listAssignmentFiles(bp, id, nowMs)
   return {
     run: summary(bp, run),
     text: text?.text ?? '',
     truncated: text?.truncated ?? false,
     followUps: thread.followUps,
     assignments: thread.assignments,
-    waitingAssignments: listing.ready.length + listing.waiting,
+    proposals: listTaskProposals(bp, id, nowMs),
     ...(error ? { error } : {})
   }
 }

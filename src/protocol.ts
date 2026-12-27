@@ -363,6 +363,10 @@ export interface BriefingRun {
   terminalHandle?: string
   /** Why the run failed or timed out. */
   error?: string
+  /** The launch call failed, but the agent may have started all the same. */
+  launchUnknown?: boolean
+  /** Mentat closed this briefing's agent sessions. */
+  sessionsClosed?: boolean
 }
 
 export interface BriefingRunSummary extends BriefingRun {
@@ -383,7 +387,7 @@ export interface BriefingFollowUp {
   error?: string
 }
 
-/** A task the briefing agent handed to the supervisor for a follow-up, as Mentat mailed it. */
+/** A proposed task the owner sent to the supervisor, as Mentat mailed it. */
 export interface BriefingAssignment {
   id: string
   followUpId: string
@@ -395,6 +399,20 @@ export interface BriefingAssignment {
   error?: string
 }
 
+/** An assignment file the briefing agent wrote: a task proposed for the supervisor, not sent. */
+export interface BriefingTaskProposal {
+  /** File name in the briefing's outbox. */
+  file: string
+  /** The follow-up the agent names for it; for display only. */
+  followUpId: string
+  subject: string
+  task: string
+  /** Hash of the subject and task shown; Send returns it. Empty when the task cannot be sent. */
+  sha256: string
+  /** Why it cannot be sent (its full text cannot be shown, or the cap is reached). */
+  problem?: string
+}
+
 /** One owner briefing as the Briefings tab shows it. */
 export interface BriefingDetail {
   run: BriefingRunSummary
@@ -403,8 +421,8 @@ export interface BriefingDetail {
   truncated: boolean
   followUps: BriefingFollowUp[]
   assignments: BriefingAssignment[]
-  /** Assignment files not mailed yet (no supervisor terminal is known, or still being written). */
-  waitingAssignments: number
+  /** Tasks the briefing agent proposes for the supervisor; none is sent until the owner sends it. */
+  proposals: BriefingTaskProposal[]
   /** The thread file could not be read. */
   error?: string
 }
