@@ -20,7 +20,7 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { GIT_DIFF_ARGS, GitError, normalizeHunkHeaders, runGit, toplevel } from './pr-review-git.ts'
-import { sha256Hex, type RunErrorKind, type TddRedRecord } from './pr-review.ts'
+import { scanErrorKind, scanForSecrets, sha256Hex, type RunErrorKind, type TddRedRecord } from './pr-review.ts'
 
 /** `prLifecycleTestPaths` default (docs/pr-lifecycle-engine.md §11). */
 export const DEFAULT_TDD_TEST_PATHS: readonly string[] = ['**/test/**', '**/tests/**', '**/__tests__/**', '**/tests.*', '*.test.*', '*.spec.*', '*_test.*', '*_tests.*', 'test_*.py']
@@ -270,7 +270,7 @@ export interface TddEvidenceOptions {
   avoid?: readonly string[]
 }
 
-type ErrorKind = Extract<RunErrorKind, 'tdd-evidence' | 'too-large'>
+type ErrorKind = Extract<RunErrorKind, 'tdd-evidence' | 'too-large' | 'secrets'>
 export interface TddFailure {
   ok: false
   errorKind: ErrorKind
@@ -443,7 +443,7 @@ const PLAIN_PATH_RE = /^[^"\\\u0000-\u001f\u007f]+$/
  * that matched nothing, or too much, shows up here instead of silently thinning the evidence.
  */
 export function diffCoverageProblem(diff: string, units: readonly ChangedUnit[]): string | null {
-  if (/^Binary files /m.test(diff) || /^GIT binary patch$/m.test(diff)) return 'git printed a "Binary files" marker for a test path, so the reviewers would not see its text'
+  if (diff.split('\n').some((l) => l.startsWith('Binary files ')) || /^GIT binary patch$/m.test(diff)) return 'git printed a "Binary files" marker for a test path, so the reviewers would not see its text'
   const headers = diff.split('\n').filter((l) => l.startsWith('diff --git '))
   if (headers.length < units.length) return `the diff holds ${headers.length} of ${units.length} changed test files`
   if (headers.length > units.length) return `the diff holds ${headers.length} entries for ${units.length} changed test files`
@@ -570,7 +570,12 @@ export async function buildTddDiff(checked: TddChecked): Promise<{ ok: true; bui
     if (merges.code !== 0) return fail(`cannot list the merge commits in the range: ${merges.stderr || merges.code}`)
     // Every NUL becomes the six characters \u0000 before anything is hashed or sent, so testDiffHash covers exactly what
     // the reviewers read, the same on every run, and no raw NUL reaches a prompt.
-    const text = normalizeHunkHeaders(diff).replace(/\n+$/, '').replace(/\0/g, '\\u0000')
+    const raw = normalizeHunkHeaders(diff).replace(/\n+$/, '')
+    // The escape ends in a word character, which would hide a token that follows a NUL from the secret rules that need
+    // a word boundary, so the raw text is scanned here and the escaped text, which is what is sent, in the run.
+    const rawProblems = raw ? scanForSecrets(raw, Number.MAX_SAFE_INTEGER) : []
+    if (rawProblems.length) return fail(`not sending the test diff to reviewers: ${rawProblems.join('; ')}`, scanErrorKind(rawProblems) as ErrorKind)
+    const text = raw.replace(/\0/g, '\\u0000')
     const shown = [text, ...placeholders].filter(Boolean).join('\n')
     if (Buffer.byteLength(shown, 'utf8') > cap) return over()
     return { ok: true, built: { ...checked, diff: shown, testFiles: units.flatMap((u) => u.paths), hasMerges: merges.stdout.trim().length > 0, hasBinary: placeholders.length > 0 } }

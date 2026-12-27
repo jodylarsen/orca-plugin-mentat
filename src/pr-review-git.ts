@@ -305,5 +305,10 @@ export async function toplevel(repoDir: string): Promise<string> {
  * `@@`, because it is prefixed with a space, `+` or `-`.
  */
 export function normalizeHunkHeaders(diffText: string): string {
-  return diffText.replace(/^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@).*$/gm, '$1')
+  // Split on LF only and match each whole line: a lone CR, U+2028 or U+2029 inside a content line must not start a "header".
+  const header = /^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)[\s\S]*$/
+  return diffText
+    .split('\n')
+    .map((line) => line.replace(header, '$1'))
+    .join('\n')
 }
