@@ -1,8 +1,12 @@
 # PR lifecycle engine
 
 Status: design draft, 2026-12-24, revised the same day for the owner's delta review rule
-(§3.5), for SDLC phases in the state machine (§3.2) for test-driven development
-(§3.2.6), for design review with the owner's sign-off (§3.2.7), for the software-factory mapping (§2.1) and for engine-run test receipts (§3.2.8). Docs only, nothing is built yet. Baseline: `main` at 8b83b6a.
+(§3.5), for SDLC phases in the state machine (§3.2), for test-driven development (§3.2.6),
+for design review with the owner's sign-off (§3.2.7), for the software-factory mapping (§2.1)
+and for engine-run test receipts (§3.2.8). Revised 2026-12-27 for the review tool's delta,
+TDD and branch modes, which are now built (§3.4, §3.5, §14, §16). The engine itself
+(`decide()`, the records, the loop) is not built. §14 lists the Phase 0 prerequisites that
+are. Baseline: `main` at 9b5108c.
 
 This document designs a deterministic engine inside Mentat. The engine takes every piece of
 agent work through the same SDLC phases (§3.2):
@@ -580,8 +584,18 @@ A receipt is the agent's statement that it ran a command. The engine checks the 
 the worktree, not that the command ran (§3.2.1). Two things cannot be checked mechanically:
 that the red run failed because of the new test, and that the test was not weakened between
 R and T. Both are judgment, so they go to the review. The engine passes R to the review
-tool, which adds the test diff `R..head` and the red receipt's failing test names to the
-reviewers' prompt (Phase 0 (g), §14).
+tool with `--tdd-red R --repo-dir DIR` (built, Phase 0 (g), §14). The tool then adds a
+section to the reviewers' prompt with the test diff `R..head` (the test paths only), the red
+receipt's failing test names (`--tdd-failing-tests-file`) and the acceptance criteria that
+opted out of a test, with their reasons (`--tdd-opt-out "AC-4: reason"`, repeatable). The
+tool checks the cheap facts before it waits for CI: R must be a commit, an ancestor of the PR
+head, not the head itself and not already in the PR base, and the failing-tests file must be
+UTF-8 text. A run that fails one of these ends with verdict `error`, kind `tdd-evidence` and
+no reviewer run (§3.4). The tool takes the red commit as an argument and cannot tell where it
+came from, so the engine must pass only the R of the red receipt in its own record, never one
+an agent names (issue #38, §4.1). The tool refuses `--tdd-red` together with `--delta-from`
+("run them as separate reviews"), so a delta review (§3.5) carries no TDD section, and the
+red-step check for the ranges pushed after the cap stays the engine's own, as above.
 
 ```mermaid
 stateDiagram-v2
@@ -679,11 +693,17 @@ review of plan/requirements/architecture. human signoff required to proceed afte
    runs the three-provider review on the design documents. The input is the full text of
    every recorded artifact (plan, requirements, architecture) at the branch tip, plus their
    diff since the last design review. No PR exists yet, so this uses the review tool's
-   branch mode (Phase 0 (h), §14). A verdict is keyed `(repo, branch, tip, designHash)`,
-   where `designHash` is the SHA-256 of the exact review input. The round rules of §3.5
-   apply: after the round cap only Critical and High findings block, and later rounds review
-   the delta. Every other finding gets a recorded resolution: fixed, or written into the
-   design document's open issues, or filed. The owning agent revises the documents and
+   branch mode (built, Phase 0 (h), §14): `OWNER/REPO --branch B --artifacts PATH[#HEADING]…
+   --repo-dir DIR [--since SHA]`, with `--since` set to the tip of the last design review.
+   §3.4 says what the tool reads and writes. A verdict is keyed `(repo, branch, tip,
+   designHash)`, where `designHash` is the SHA-256 of the exact review input. The tool counts
+   a design round per `(repo, branch)`, as the distinct tips whose runs reached the reviewers.
+   The round rules of §3.5 apply: after the round cap only Critical and High findings block,
+   and later rounds review the delta. A branch run always sends the full text of every
+   artifact, and `--since` adds the diff of those files, so a later round is the same run
+   with a newer `--since`. The tool has no separate delta mode for a branch. Every other
+   finding gets a recorded resolution: fixed, or written into the design document's open
+   issues, or filed. The owning agent revises the documents and
    commits, and the new tip is reviewed. If the owning session is gone, the stall rules and
    G13 apply (§7.1, §4.2).
 2. **Owner sign-off.** When the design review is clean, the engine raises the gate
@@ -728,6 +748,34 @@ whatever `prLifecyclePhaseEvidenceMode` says, because the owner made the sign-of
 requirement. CI and reviews go on, and the hold lifts when the owner answers `proceed`.
 
 The `fix` track has no design phases, so neither gate applies to it.
+
+**What a design review reads** (`src/pr-review-branch.ts`). The tool resolves the branch once,
+to the tip of `refs/heads/B`, or of `refs/remotes/origin/B` when there is no local branch.
+Only a branch counts: a tag, a SHA, `HEAD` and a symbolic ref (an alias that points to
+another branch) are refused. The name must pass the main rules of `git check-ref-format`, be
+at most 255 characters, and hold no space, control or invisible character (any Unicode
+character of the categories Z and C), so that it cannot pass for a sentence or hide text. The
+tool passes it to the reviewers as data, JSON-quoted in a fenced metadata block.
+
+Each `PATH` is read from the blobs of that tip, never from a work tree, so the input cannot
+change during the run. A path is repository-relative with forward slashes, has no empty, `.`
+or `..` segment and nothing under `.git`, and names a regular file committed on the branch,
+never a symlink or a directory. The file must be UTF-8 text: a NUL or a U+FFFD refuses it. A
+review takes at most 50 artifacts, each once, and a file over 8 times the review size cap is
+not read. `PATH#HEADING` sends only the sections whose heading text matches exactly, every
+one of them in document order, each running to the next heading of the same or a higher
+level. The verdict records each section's line range (§3.4).
+
+The section scan fails closed, and does not guess where a section ends. When the heading
+itself, or the first later heading of the same or a higher level that would end the section,
+is not clearly a top-level heading (a code fence or raw HTML that hides one, an indented
+heading, a list item or block quote continuation), the tool refuses and tells the caller to
+name the whole file, because cutting there could send too much or too little of the design.
+Every refusal to read the input (this one, an unknown branch, a missing, binary or oversized
+artifact) stops the run with exit 4, with no verdict file and no reviewer run. With
+`--since SHA`, the diff of the named files between SHA and the tip is added, as whole files:
+it includes the parts of a file outside any named heading. The tool reads no forge token and
+calls no forge.
 
 #### 3.2.8 Who runs the tests: the engine, for the full receipt
 
@@ -872,53 +920,110 @@ tell a re-review of the same head from a new round. Keying on head and diff is s
 than the rule, which keys only on head. Being stricter is the safe direction.
 
 A **delta review** (§3.5) has its own key: `(repo, number, fromHead, head, deltaHash)`.
-`fromHead` is the head the previous review covered. `deltaHash` is the SHA-256 of the exact
-reviewer input: the delta diff `git diff <fromHead> <head>` plus the full text at `head` of
-each changed source file. A delta verdict answers only for that range. A verdict for another
-`fromHead`, or for the same range with a different input (for example after the full-text
-settings changed), does not count. A whole-PR verdict never stands in for a delta verdict,
-and a delta verdict never stands in for a whole-PR one.
+`fromHead` is the head the previous review covered. The tool writes the full commit id, however
+`--delta-from` was typed. `deltaHash` is the SHA-256 of the exact reviewer input: the delta
+diff `git diff <fromHead> <head>` plus the full text at `head` of each changed source file. A
+delta's `diffHash` is narrower: it covers the delta diff alone, as sent (a one-line
+placeholder for each binary file included, NULs escaped as in §3.5), not the full text. The PR
+title, the author context and the per-run delimiter token are in neither hash. A delta verdict
+answers only for that range. A verdict for another `fromHead`, or for the same range with a
+different input (for example after the full-text settings changed), does not count. A
+whole-PR verdict never stands in for a delta verdict, and a delta verdict never stands in
+for a whole-PR one.
 
-The review tool already writes one answer file per provider under
-`<stateDir>/pr-review/<owner>__<repo>-<n>-<head12>/`. Phase 0 (§14) adds a `verdict.json`
-next to them. That file records the overall verdict, the per-provider verdicts, the error
-kind, `diffHash`, `round`, `head`, `base` and the time. The error kind is one of a fixed
-list (`validateVerdict` rejects any other):
+A **design review** (§3.2.7) has the key `(repo, branch, tip, designHash)` and no PR number.
+The tool computes `designHash` over the review input alone (the artifact headers and texts,
+and the diff when `--since` is given). The input holds neither the tip nor the branch name, so
+the same input hashes the same on any commit, and the key carries the tip.
+
+The review tool (Phase 0 (a), built) writes one answer file per provider under
+`<stateDir>/pr-review/<owner>__<repo>-<n>-<head12>/` and a `verdict.json` next to them. A run
+removes the previous `verdict.json` of its folder when it starts and writes the new one
+last, atomically, so a file that exists was written by the latest run on that folder. The
+folder of a delta run is `<owner>__<repo>-<n>-<head12>-delta-<from12>/`. The folder of a
+design review is `<owner>__<repo>-branch-<slug>-<name8>-<tip12>-<designHash8>/`, where `slug`
+is the branch name cut to safe characters and 40 characters, and `name8` is the first 8 hex
+digits of the SHA-256 of the full branch name. `verdict.json` has a `kind` field, which is
+`whole`, `delta` or `branch`, and `validateVerdict` rejects any other kind and any field that
+belongs to another kind.
+
+A `whole` or `delta` verdict records the overall verdict, the per-provider verdicts, the error
+kind, `diffHash`, `round`, `head`, `base`, `ci` and the time. A whole-PR run that was given
+`--tdd-red` and reached the reviewers also records `tddRed`: the red commit, the hash of the
+test diff as the reviewers saw it and the hash of the failing test names and opt-outs. A
+`branch` verdict records the repository, the branch, the `tip` the branch name resolved to,
+`since` (the full commit id of `--since`, or null), `designHash`, the artifacts, `round`, the
+verdict, the error kind, the providers and the time. It has no `number`, `head`, `base`,
+`diffHash`, `ci` or `tddRed`.
+
+The error kind is one of a fixed list (`validateVerdict` rejects any other):
 
 - a reviewer failed: `quota`, `timeout`, `empty`, `spawn`, `reviewer-error`. The top-level
   kind is the one kind every failed reviewer shares, else `reviewer-error`;
-- the run stopped before any reviewer saw the diff, with `providers` empty: `ci` (CI failed,
+- the run stopped before any reviewer saw the input, with `providers` empty: `ci` (CI failed,
   errored or timed out), `secrets` (a secret-shaped string or the forge token in the diff),
-  `too-large` (over the size cap), `empty-diff`.
+  `too-large` (over the size cap), `empty-diff`, and `tdd-evidence` (the `--tdd-red` evidence
+  could not be built: the red commit, the repository or the failing-tests file was unusable,
+  §3.2.6);
+- the same, for a delta run only: `not-ancestor` (`fromHead` is not an ancestor of the head),
+  `git` (the repository folder lacks a commit, git failed, timed out or printed too much, a
+  shallow clone cannot decide the ancestry, or a changed path is not valid UTF-8) and
+  `coverage` (the coverage check failed, §3.5). A `whole` or `branch` verdict with one of
+  these kinds is invalid.
 
-`errorKind` is set exactly when the verdict is `error`. `diffHash` is null only on a `ci`
-stop, because the diff has not been fetched by then. Every other run, including a `secrets`,
-`too-large` or `empty-diff` refusal, has the hash of the diff text it fetched. The `ci`
-field of `verdict.json` uses the review tool's own CI outcome (`success`, `warning`,
+A `branch` verdict can have only the provider kinds and `secrets`, `too-large` and
+`empty-diff`: it has no CI, so never `ci`, and no `--tdd-red`, so never `tdd-evidence`. A
+design review that cannot read its input (an unknown branch, a missing artifact, a binary
+artifact, an unreliable section, §3.2.7) stops with exit 4 and writes no verdict.
+
+`errorKind` is set exactly when the verdict is `error`. For a whole-PR verdict, `diffHash` is
+null only for a run that stopped before the diff was fetched: a `ci` stop, or a
+`tdd-evidence` stop at the cheap `--tdd-red` checks, which run before the CI wait. Every
+other run, including a `secrets`, `too-large` or `empty-diff` refusal and a TDD section
+refused after the diff was fetched, has the hash of the diff text it fetched. For a delta
+verdict, `diffHash` and `deltaHash` are null together, and only for an error of kind `ci`,
+`not-ancestor`, `git` or `too-large` from a run that built no input. A `coverage` refusal and
+a `secrets`, `too-large` or `empty-diff` refusal after the input was built have both hashes.
+A `branch` verdict always has `designHash`, because the input is built before any refusal.
+The `ci` field of `verdict.json` uses the review tool's own CI outcome (`success`, `warning`,
 `failure`, `error`, `none`, `timeout`), not the engine's roll-up (§3.1). `empty-diff` is also
 the fallback kind for any input refusal that is neither `secrets` nor `too-large`
-(`scanErrorKind`).
+(`scanErrorKind`), and a design review uses it when an artifact has no text beyond blanks and
+headings.
 
-A delta run (Phase 0 (f); not built yet, so today `validateVerdict` accepts only
-`kind: "whole"`) goes in its own folder (`…-<head12>-delta-<from12>/`), and its
-`verdict.json` also records `kind: "delta"`, `fromHead`, `deltaHash`, the changed files with their head-side
-changed line ranges, the files sent in full, and the result of a coverage check. That check
-confirms every changed file and every changed line is in the reviewer input. A failed
-coverage check makes the verdict `error`, never `clean`.
+A delta verdict also records `fromHead`, `deltaHash`, `files`, `fullTextFiles` and `coverage`.
+Each entry of `files` has `path`, `oldPath` (the old name of a rename, else null), `status`
+(`A`, `M`, `D`, `R` or `T`), `binary` and `hunks`. A hunk is a head-side line range
+`{ start, end }`, with `deleted: true` for a pure deletion (§3.5). `fullTextFiles` lists the
+paths sent in full. `coverage` is `{ ok, problems }`, or null when no input was built. A
+file name that looks like a secret is replaced by `[name withheld: it looks like a secret]`
+when the secret scan refuses the input, so the refusal does not write the secret into the
+file. The coverage check confirms that every changed file and every changed line is in the
+reviewer input (§3.5). A failed coverage check makes the verdict `error` of kind `coverage`,
+never `clean`, and no reviewer runs.
+
+Each entry of a branch verdict's `artifacts` has `path`, `heading` (null for a whole file) and
+`lines`: a non-empty list of `[first, last]` pairs, 1-based and inclusive, one for each
+section that matched the heading, or null exactly when the whole file was sent. A heading
+that occurs twice gives two pairs.
+
 The engine never parses reviewer prose to decide a verdict. It uses the tool's existing
 classifier, which already keeps empty or failed answers as `error`.
 
 ### 3.5 Findings, rounds, the round cap and delta reviews
 
 - A **round** is one review run on one head. `round` counts the distinct heads of this PR
-  that have a verdict file of either kind **and whose run reached the reviewers** (until
-  delta mode lands, `reviewRound` reads only whole-PR files), plus the
-  head under review (`reviewRound` in `src/pr-review.ts`). A run that stopped before the
-  reviewers (`ci`, `secrets`, `too-large`, `empty-diff`; `providers` empty) is not a round,
-  and its `round` is null. It is derived from the files, so it survives a lost record. A
-  re-review of the same head, after a retarget or after an error, is not a new round. The
-  count reads only the review tool's own run folder, so a run started with `--out` elsewhere
-  is not counted until issue #22 is fixed.
+  that have a verdict file of either kind (`whole` or `delta`) **and whose run reached the
+  reviewers**, plus the head under review (`reviewRound` in `src/pr-review.ts`). A delta
+  review is therefore a round in the same way as a whole-PR one: `reviewRound` reads the
+  delta run folders (`…-<head12>-delta-<from12>`) with the others, and a head counts once
+  however many runs, whole or delta, were made on it. A design review (§3.2.7) has its own
+  count and never enters this one. A run that stopped before the reviewers (`ci`, `secrets`,
+  `too-large`, `empty-diff`, `tdd-evidence`, and for a delta `not-ancestor`, `git` and
+  `coverage`; `providers` empty) is not a round, and its `round` is null. It is derived from
+  the files, so it survives a lost record. A re-review of the same head, after a retarget or
+  after an error, is not a new round. The count reads only the review tool's own run folder,
+  so a run started with `--out` elsewhere is not counted until issue #22 is fixed.
 - **Whole-PR rounds**, 1 to `prLifecycleReviewRoundCap` (default **3**), review the full
   `base...head` diff. Before the cap every finding blocks. The way out is a fix and a clean
   re-review of the new head.
@@ -931,7 +1036,14 @@ classifier, which already keeps empty or failed answers as `error`.
   is the three-provider review of only the changes since `fromHead`: the delta diff plus the
   full current text of the changed source files (§3.4). Files that match
   `prLifecycleDeltaFullTextExclude` (tests, docs, lock files by default) are sent as their
-  diff only.
+  diff only. The tool takes the setting as `--full-text-exclude GLOBS`, a comma-separated
+  list. A glob may use `*` (within one folder), `**` (across folders; `**/` also matches no
+  folder) and `?`. A glob with no `/` is matched against the file name in any folder, and any
+  other glob against the whole path from the repository root. Matching is case-sensitive. The
+  tool refuses a list with an empty item (a stray comma), a leading `/`, or any of `[`, `]`,
+  `{`, `}`, `!`, `\` and NUL, because it cannot match them as written. Left out, the flag
+  means the default list (§11). Given as an empty value, it excludes nothing, so every changed
+  text file goes in full.
 - **Where a delta starts.** The first delta starts at the head of the last whole-PR round.
   With `prLifecycleDeltaFrom = last-reviewed` (the default), each later delta starts at the
   head the previous delta reviewed. That is how the owner's sessions ran it by hand. Of the 5
@@ -944,19 +1056,81 @@ classifier, which already keeps empty or failed answers as `error`.
   from the PR and counts as resolved. That includes a Critical or High that a provider raises
   on unchanged code, as the rule says. When a delta review has a blocking finding, the fix
   gives a new head, and that head gets the next delta review in the same way.
-- **"In the changed lines" is decided mechanically, in the safe direction.** A finding is
-  outside the changed lines only when the triage output (§4.2) gives it a `file:line` at
-  `head`, and that line lies in no changed hunk of the delta. The hunks are the head-side
-  line ranges of `git diff -U0 <fromHead> <head>`, and a pure deletion counts at the line
-  where it was removed. A finding with no location, or with one the engine cannot place,
-  counts as in the changed lines and blocks. The engine does not judge whether unchanged
-  code was "caused" to fail by the change. The delta prompt (Phase 0 (f), worded as in the
-  hand-run delta reviews) asks for findings in or caused by the changed lines, and the
-  supervisor can still hold the PR (§4.3).
-- **The delta must be a real delta.** `fromHead` must be an ancestor of `head`. If it is not
-  (a force-push or a rewritten history), there is no delta to review, so the engine holds
-  `history-rewritten` and raises its gate (§12). A base merge into the branch since `fromHead`
-  is part of the delta and is reviewed with it. That is the safe direction.
+- **"In the changed lines" is decided mechanically, in the safe direction.** The function is
+  `isInChangedLines(location, files, headPaths?)` in `src/pr-review-delta-paths.ts`. A
+  finding is outside the changed lines only when every place it names is either a changed
+  text file whose changed lines it misses, or, when the caller passes `headPaths` (every file
+  at `head`, which `listHeadPaths` returns), a file positively known to be unchanged. The
+  triage output (§4.2) gives the place as a `file:line` at `head`, and the function also
+  reads `file:line:col`, `file:start-end` and `file#L12` and the same with quotes or other
+  decoration. The hunks are the head-side line ranges of `git diff -U0 <fromHead> <head>` for
+  each file, and a finding is inside a hunk when its line range overlaps it. A pure deletion
+  has no head lines, so it counts as the head line before the gap and the line after it (line
+  1 only, when the lines were removed at the top of a file), so a finding on either neighbour
+  blocks. That errs toward blocking, as intended. A deleted file, a binary file, a file with no
+  hunks (a pure rename or a mode change) and the old name of a rename are changed as a whole,
+  so any line in them is inside. Everything else answers "inside": a finding with no location
+  or with one the function cannot read, a path it cannot place (a typo, an absolute or `..`
+  path, a name in neither list), and a string that names several places when any one of them
+  is inside or cannot be placed. The engine does not judge whether unchanged code was
+  "caused" to fail by the change. The delta prompt (built, Phase 0 (f), worded as in the
+  hand-run delta reviews) asks for findings in or caused by the changed lines. It says that
+  code the delta did not touch is mentioned only when the defect is Critical or High, and
+  plainly as unchanged code. The supervisor can still hold the PR (§4.3).
+- **The delta must be a real delta.** `fromHead` must be an ancestor of `head`. The tool
+  checks it with `git merge-base --is-ancestor`, after the CI wait. If it is not (a
+  force-push or a rewritten history), there is no delta to review: the tool writes a delta
+  verdict of error kind `not-ancestor` and exits 4, runs no reviewer and puts no whole-PR
+  round in its place. The two names are on purpose: `not-ancestor` is the tool's error kind,
+  and `history-rewritten` is the engine's hold and gate, which the engine adds when it reads
+  that verdict or sees a new head that does not descend from the old one (§4.2). The engine
+  holds `history-rewritten` and raises its gate (§12). A `fromHead` that the repository folder
+  does not hold, and a shallow clone that cannot decide the ancestry, are error kind `git`,
+  not `not-ancestor`. A base merge into the branch since `fromHead` is part of the delta and
+  is reviewed with it. That is the safe direction.
+- **What the reviewers get in a delta** (`src/pr-review-delta.ts`,
+  `src/pr-review-delta-prompt.ts`). The input is the text diff of `<fromHead> <head>` with
+  rename detection, then the full text at `head` of each changed source file that is not
+  excluded, numbered by line, then the list of the changed files sent as their diff only. It
+  is read from the commits' blobs, never from a work tree. The prompt says that everything
+  after its opening is data. It carries the PR title on a separate line as a JSON string and
+  writes every file name outside a diff header as a one-line JSON string. Every delimiter
+  line of the input holds a random 128-bit token drawn for the run, which occurs in none of
+  the input, the title, the author context or the repository name, so a changed file cannot
+  forge a boundary. The token is in neither hash.
+- **Binary files in a delta.** A file is binary by its blobs, never by what git says or by an
+  attribute (the tool runs git with `--text`, so git prints every file as text). It is
+  replaced by one placeholder line, and its bytes are never sent, only when all of these hold:
+  every name it has (both, for a rename) has a known binary extension (the list in
+  `src/pr-review-tdd.ts`), every side it has is a regular file, and a side of more than zero
+  bytes has a NUL in its first 8000 bytes. A type change, a symlink and a submodule are
+  never collapsed: they are shown in full. A source file with a NUL in it is text. The
+  placeholder line is `binary file changed: NAME (mode OLD -> NEW, S1 -> S2 bytes, blob A/B)`.
+  `NAME` is the path as a JSON string, followed by `(renamed from OLD)` for a rename. `S1`
+  and `S2` are the sizes and `A` and `B` the first 12 characters of the blob ids, each side
+  `absent` when it does not exist, so a mode change shows on both sides. The prompt tells the
+  reviewers that a placeholder standing for a source file is itself a finding.
+- **NULs and the secret scan in a delta.** A NUL in a text file is sent, and hashed, as the
+  six characters `\u0000`. That escape ends in a word character and so hides a token right
+  behind it from the scan rules that need a word boundary. The tool therefore also scans the
+  input as git printed it, before the escape, and every changed file name as git printed it,
+  both with no size cap. The size cap counts the escaped input.
+- **The coverage check.** Before any reviewer runs, the tool checks that the input holds every
+  change. A failure writes a delta verdict of error kind `coverage`, exits 4 and runs no
+  reviewer, and the verdict's `coverage.problems` names each cause. The causes are:
+  - a changed text file has no section in the diff, or a changed hunk is not in the sections
+    sent, or the diff has a section that the list of changes does not name;
+  - two changed files print the same `diff --git` header, because git does not quote a space
+    and two renames can collide, so neither section can stand for the other;
+  - a call that asked git for a batch of paths printed a change that the full list of changes
+    (`git diff --raw`) lacks, because git pairs renames among the paths it is given and the
+    pairing can differ from the full list;
+  - a later git call printed a section differently from the one already kept, so dropping it
+    would hide a change;
+  - a blob is missing or is not a blob, or a full text is not in the input.
+
+  A delta over the size cap (the same cap as a whole-PR diff, `prReviewMaxDiffKb`) or with
+  more than 2000 changed files is refused with kind `too-large`, and not by this check.
 - **The merge note.** A merge that rests on a delta review says so (§3.3).
 - The owner's 2026-12-22 addition: a finding also counts as resolved when it is a
   pre-existing bug filed as an issue, or when it is declined with evidence the supervisor has
@@ -986,8 +1160,8 @@ classifier, which already keeps empty or failed answers as `error`.
 | Step | Action | Guard | Covered by a standing rule today? |
 |---|---|---|---|
 | Adopt a PR | Create a record for an open AI-authored PR in a managed repository | none (read only) | Yes (read only) |
-| Run the design review | Run the review tool in branch mode on the design documents (§3.2.7; Phase 0 (h)) | The last design phase's evidence checked; no verdict on this tip and `designHash`; review slots free | Not under a standing rule: the owner chose it on 2026-12-24 17:45. It writes nothing to the forge |
-| Run the review | Run the review tool as a child process: `node pr-review-cli.ts OWNER/REPO N`, or with `--delta-from <fromHead>` after the round cap (§3.5; Phase 0 (f)), not the POSIX shell shim | CI success on `head`; no verdict of the due kind on this head (§3.5); review slots free | Yes: owners run it today. The engine being the one to start it is covered by the tool's purpose |
+| Run the design review | Run the review tool in branch mode on the design documents: `--branch B --artifacts … --repo-dir DIR [--since SHA]` (§3.2.7; built, Phase 0 (h)) | The last design phase's evidence checked; no verdict on this tip and `designHash`; review slots free; in act mode `DIR` is the engine-owned clone (issue #38, below) | Not under a standing rule: the owner chose it on 2026-12-24 17:45. It writes nothing to the forge |
+| Run the review | Run the review tool as a child process: `node pr-review-cli.ts OWNER/REPO N`, or with `--delta-from <fromHead> --repo-dir DIR` after the round cap (§3.5; built, Phase 0 (f)), or with `--tdd-red R --repo-dir DIR` for the TDD evidence (§3.2.6; built, Phase 0 (g)), not the POSIX shell shim | CI success on `head`; no verdict of the due kind on this head (§3.5); review slots free; in act mode `DIR` is the engine-owned clone (issue #38, below) | Yes: owners run it today. The engine being the one to start it is covered by the tool's purpose |
 | Run the test suite | Run the configured command in the record's worktree and record a full receipt (§3.2.8) | State `testing`, no full receipt on the tip, clean worktree, tip as recorded, no live terminal in the worktree, a free test slot, command configured | **G14** (granted for `full`, §15). Off until the **A** setting is on |
 | Leave draft | Remove the WIP prefix (Forgejo) or call `gh pr ready` (GitHub) | Clean on `head`; no `keep-draft` hold; `policy.autoMerge` | **G2** granted 2026-12-24 09:13 |
 | Approve | Post an approval on `head` as the reviewer account (Forgejo only) | §9.1 | **G3 (a)** granted 2026-12-24 09:10. Never as the owner |
@@ -1002,6 +1176,24 @@ classifier, which already keeps empty or failed answers as `error`.
 | Re-run failed CI once | Forge re-run API for the failed job | Once per `head`, before any `fix-ci` dispatch, `prLifecycleCiRerun` on | **G9** granted 2026-12-24 09:18 |
 | Raise an owner gate | Append a ledger `block` (§8) | One-shot | Yes (ledger route exists) |
 | Raise an alarm | Panel, notification, journal | Once per `(record, state, head)` | Yes |
+
+**Where the review tool reads git (hard requirement, issue #38).** Three review modes read
+git: `--delta-from`, `--tdd-red` and `--branch`. Each takes the repository from `--repo-dir`
+and trusts the objects stored there, because git does not check that an object hashes to its
+name. An agent that can write to that repository (its own worktree, with its loose objects,
+packs and `objects/info/alternates`) could therefore give the reviewers false text under
+genuine commit SHAs. The tool closes everything else it can (replacement refs, grafts, the
+commit graph, shallow files, attributes and lazy fetch, and the user, system and global git
+config, §16; it overrides the config keys it depends on and does not disable `.git/config`)
+but not this. The usage text for branch mode says `--repo-dir` must be a repository that the author
+of the reviewed documents cannot write to.
+
+So before the engine calls any of these modes in act mode, it must build them from an
+engine-owned clone. That is a cache repository under `<stateDir>/pr-lifecycle/git/`, which
+the engine fetches from the forge with `fetch.fsckObjects=true`, and which holds the base,
+the head, `fromHead` and the red commit R of the record's red receipt. An agent's worktree
+may be used in observe mode only. This is a requirement of act mode, not an improvement
+(issue #38, §14).
 
 ### 4.2 Dispatched: judgment, handed to a narrowly scoped agent
 
@@ -1640,7 +1832,7 @@ or empty until the owner grants them (§15).
 | `prLifecycleReviewRoundCap` | int 1–20 | 3 | Review-round cap: after 3 rounds only Critical and High block (2026-12-23), and whole-PR rounds stop (2026-12-24) |
 | `prLifecycleDeltaReview` | bool | true | Delta review after the cap (2026-12-24 12:20). Off keeps whole-PR rounds after the cap |
 | `prLifecycleDeltaFrom` | `last-reviewed` \| `cap-head` | `last-reviewed` | "review the new delta the same way" (§3.5) |
-| `prLifecycleDeltaFullTextExclude` | glob list | `*.md,docs/**,**/test/**,**/tests/**,**/tests.*,*.test.*,*_test.*,*_tests.*,*.lock` | "the full current text of the changed source files": matching files go as diff only |
+| `prLifecycleDeltaFullTextExclude` | glob list | `*.md,docs/**,**/test/**,**/tests/**,**/tests.*,*.test.*,*_test.*,*_tests.*,*.lock` | "the full current text of the changed source files": matching files go as diff only. Passed to the tool as `--full-text-exclude`; the glob syntax is in §3.5 |
 | `prLifecycleReviewRoundCeiling` | int | 10 (proposed) | Hard stop before an owner gate |
 | `prLifecycleQuotaFallback` | bool | true | While Google is out of quota, Codex-clean plus Claude-clean counts (2026-12-22) |
 | `prLifecycleDeclineNeedsCleanProviders` | list | `claude,google` | "provided Claude and Google are clean" (2026-12-22) |
@@ -1727,8 +1919,10 @@ an unparseable exclusion list could otherwise exclude nothing.
 | A test weakened between red and green | Not mechanical | The reviewers get the test diff `R..head` (Phase 0 (g)) |
 | A fix pushed with no red step | A range `oldHead..newHead` changes a code path and has no red evidence | `block`: hold `tdd-evidence-missing`. `warn`: one alarm |
 | The refactor exemption used for a behaviour change | Not mechanical | Named in the review prompt and the merge note, so the review judges it |
-| Delta start not an ancestor | `git merge-base --is-ancestor <fromHead> <head>` fails | Hold `history-rewritten` and its gate. No delta review runs, and no whole-PR round replaces it |
-| Delta coverage check fails | `verdict.json` coverage result | Verdict `error`: retry once, then an alarm. Never `clean` |
+| Delta start not an ancestor | The tool's delta verdict `error` of kind `not-ancestor` (exit 4), or the engine's own check that the new head does not descend from the old one | Hold `history-rewritten` and its gate. No delta review runs, and no whole-PR round replaces it |
+| Delta coverage check fails | Delta verdict `error` of kind `coverage` (exit 4, no reviewer run); `coverage.problems` names the causes | Retry once, then an alarm. Never `clean` |
+| Delta cannot be built from git | Delta verdict `error` of kind `git` (exit 4): a commit the clone lacks, a shallow clone, git failing, timing out or printing too much | Fetch the missing commits into the engine's clone and retry once, then an alarm. Never `clean` |
+| TDD evidence refused | Whole-PR verdict `error` of kind `tdd-evidence` (exit 4, no reviewer run): the red commit is not an ancestor of the head, is the head or is already in the base, or the repository or the failing-tests file is unusable | One alarm with the tool's message. The engine does not run the same inputs again |
 | Delta input too large | Tool exit 4 with the size reason | Gate `diff-too-large`, with the same cap as a whole-PR review |
 | Dispatched agent never pushes | Dispatch timeout | One retry, then alarm and gate `dispatch-failed` |
 | Agent force-pushes or rewrites history | New head not a descendant of the old one | Hold `history-rewritten` and gate. The engine never accepts a rewritten history on its own |
@@ -1848,8 +2042,13 @@ rollout phase shows red and then green commits.
    - never merge with `tdd-evidence-missing` open while `prLifecycleTdd = block`;
    - never enter `test_first` on a track in `prLifecycleDesignSignoff` without a recorded
      `proceed`, and never write owner-facing text for the sign-off gate;
-   - never dispatch pre-PR work without G13.
-3. **Review tool delta mode** (Phase 0 (f)), against a fixture repository:
+   - never dispatch pre-PR work without G13;
+   - never run `--delta-from`, `--tdd-red` or `--branch` against an agent's worktree in act
+     mode, only against the engine-owned clone (issue #38, §4.1).
+3. **Review tool delta mode** (Phase 0 (f)), against a fixture repository. The tool's side
+   of these is built and tested in `src/pr-review-delta*.test.ts` (delta),
+   `src/pr-review-tdd*.test.ts` (TDD evidence), `src/pr-review-branch.test.ts` (branch) and
+   `src/pr-review-git.test.ts` (the shared git module):
    - the input holds every changed line and the full text of each non-excluded changed file;
    - `deltaHash` is stable for the same input and changes with the full-text settings;
    - the secret scan and the size cap run on the delta input;
@@ -1920,15 +2119,35 @@ the gate once.
 
 | Phase | Mode | What runs | Exit criteria to go on |
 |---|---|---|---|
-| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The Lifecycle subtab of the `.mentat` editor and the pane's summary (§16.1). (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha>`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json`. Today the owner's sessions run delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha>` and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened, and lists the acceptance criteria that opted out of a test with their reasons (§3.2.6). (i) The test runner module (`pr-lifecycle-test.ts`, §16): spawn with an argument list, timeout and tree kill on every OS, environment allowlist, log cap and secret scan, coverage regex. (h) A branch mode in the review tool, `--branch B --artifacts PATH[#HEADING]…`, that reviews the full text of the design documents at the tip, and their diff since the last design review, with no PR (§3.2.7) | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flag |
-| 1. Observe | `observe` | Full reconcile, records, journal with `would` actions, stall alarms, the summary in supervisor checks. **No** forge writes, no dispatches, no ledger gates (gates are listed as "would raise"). Also counts pushed branches with no PR, for the G12 review | Per repository, its first `prLifecycleObserveMerges` merges (default 10), not a number of days (owner, 2026-12-24 17:40). A merge counts when the PR merged in that repository while the engine was watching it and the engine had predicted it: a would-merge on the merged head before or at the merge. An unpredicted merge does not count and raises one alarm. A would-merge that violates a clause, found by an independent read-only check, restarts the count at 0. Stall times measured and compared with §1.2 |
-| 2. Mechanical | `act` | Review runs, target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. `prLifecycleTestRunner = full` is one of them, and in this stage the engine's receipt is compared with the agent's and with CI on the same head, and any disagreement is journalled. Mode `all` follows only after the repository's first `prLifecycleActMerges` merges with `full` and no unexplained disagreement. A repository can only get here after its observe phase: 10 counted merges (G1). Start with this repository (GitHub) and one Forgejo repository | Per repository, the engine's own first `prLifecycleActMerges` merges (default 10), not a number of days, with no rule violation, no double action, and each alarm explained (owner, 2026-12-24 18:03) |
+| 0. Prerequisites | n/a | (a) The review tool writes `verdict.json` with the error kind and `diffHash`. (b) A GitHub forge adapter next to the Forgejo client. (c) The registration RPC and CLI. (d) The Lifecycle subtab of the `.mentat` editor and the pane's summary (§16.1). (e) The Node lock from roadmap §2.4, needed for act mode off Linux. (f) A delta mode in the review tool, `--delta-from <sha> --repo-dir DIR [--full-text-exclude GLOBS]`: it builds the delta input with git (§16), runs the coverage check and writes a delta `verdict.json` (§3.4, §3.5). Before it existed, the owner's sessions ran delta reviews by hand with a driver around the tool's functions (5 runs measured, 2026-12-23 and 24). (g) The review tool takes `--tdd-red <sha> --repo-dir DIR`, with `--tdd-failing-tests-file`, `--tdd-opt-out` and `--tdd-test-paths`, and adds the test diff `R..head` and the red receipt's failing test names to the prompt, so the reviewers can judge whether the new tests were weakened, and lists the acceptance criteria that opted out of a test with their reasons (§3.2.6). (i) The test runner module (`pr-lifecycle-test.ts`, §16): spawn with an argument list, timeout and tree kill on every OS, environment allowlist, log cap and secret scan, coverage regex. (h) A branch mode in the review tool, `--branch B --artifacts PATH[#HEADING]… --repo-dir DIR [--since SHA]`, that reviews the full text of the design documents at the tip, and their diff since the last design review, with no PR (§3.2.7). The status note below says which of these are built | Tests written first and green; the review tool's output is unchanged apart from the new file and the new flags |
+| 1. Observe | `observe` | Full reconcile, records, journal with `would` actions, stall alarms, the summary in supervisor checks. Where this stage runs a review mode that reads git, an agent's worktree is allowed, and only in this stage (issue #38, §4.1). **No** forge writes, no dispatches, no ledger gates (gates are listed as "would raise"). Also counts pushed branches with no PR, for the G12 review | Per repository, its first `prLifecycleObserveMerges` merges (default 10), not a number of days (owner, 2026-12-24 17:40). A merge counts when the PR merged in that repository while the engine was watching it and the engine had predicted it: a would-merge on the merged head before or at the merge. An unpredicted merge does not count and raises one alarm. A would-merge that violates a clause, found by an independent read-only check, restarts the count at 0. Stall times measured and compared with §1.2 |
+| 2. Mechanical | `act` | Review runs (all of them from the engine-owned clone of issue #38, §4.1, never from an agent's worktree), target pulls (already covered), then each granted mechanical step from §4.1 as the owner turns its **A** setting on. `prLifecycleTestRunner = full` is one of them, and in this stage the engine's receipt is compared with the agent's and with CI on the same head, and any disagreement is journalled. Mode `all` follows only after the repository's first `prLifecycleActMerges` merges with `full` and no unexplained disagreement. A repository can only get here after its observe phase: 10 counted merges (G1). Start with this repository (GitHub) and one Forgejo repository | Per repository, the engine's own first `prLifecycleActMerges` merges (default 10), not a number of days, with no rule violation, no double action, and each alarm explained (owner, 2026-12-24 18:03) |
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | Per repository, the first `prLifecycleDispatchCompletions` finished dispatches (default 10), each of which pushed a new head, not a number of days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured (owner, 2026-12-24 18:03) |
 | 4. Widen | `act+dispatch` | Add repositories to `prLifecycleRepos` one at a time | |
 
-**Phase 0 status.** Items (a), (b) and (i) are built and merged: (a) `verdict.json` in #18,
-(b) the GitHub adapter in #19 and (i) the test runner in #20. The reviews of those PRs filed
-these follow-up issues, none blocking:
+**Phase 0 status (2026-12-27).** Built and merged:
+
+- (a) `verdict.json` in #18;
+- (b) the GitHub adapter in #19;
+- (i) the test runner in #20;
+- (g) `--tdd-red` in #35, which also added the shared hardened git module
+  `src/pr-review-git.ts` that (h) and (f) use;
+- (h) branch mode in #36;
+- (f) delta mode in #37.
+
+Not built:
+
+- (c) the registration RPC and CLI, and with them `src/pr-lifecycle.ts` and the pure
+  `decide()`: that file does not exist yet;
+- (d) the Lifecycle subtab of the `.mentat` editor and the pane's summary;
+- (e) the Node lock.
+
+One requirement stands between the built review modes and act mode. The engine must call
+`--delta-from`, `--tdd-red` and `--branch` only against an engine-owned clone that it fetches
+from the forge with `fetch.fsckObjects=true`, never against an agent's worktree (issue #38,
+§4.1). It is a hard requirement before act mode, so it is done before stage 2 (§14).
+
+The reviews of these PRs filed follow-up issues, none blocking. All are open:
 
 - #21: `verdict.json` validation does not check the cross-field invariants;
 - #22: `reviewRound` ignores runs started with `--out`;
@@ -1936,7 +2155,26 @@ these follow-up issues, none blocking:
 - #24: GitHub required checks that come from rulesets are not read;
 - #25: test runner log handling (scrub while streaming, open the log safely) and straggler
   processes;
-- #26: test runner scrub gaps (ANSI codes, escaped JSON, hyphen lookbehinds, over-redaction).
+- #26: test runner scrub gaps (ANSI codes, escaped JSON, hyphen lookbehinds, over-redaction);
+- #38: the review tool's git reads must come from an engine-owned fetched clone, not the
+  agent's object store (the requirement above);
+- #39: harden the `runGit` subcommand allow-list (global options that take a value,
+  `--output`, `--textconv`, `--filters`, log signatures);
+- #40: leftovers of the CR, U+2028 and U+2029 line-start problem (the main fix, an LF-only
+  split of hunk headers and of the binary marker, landed in #35): the `GIT binary patch` check
+  still uses a multiline regex, and U+2028 and U+2029 render as visible escapes;
+- #41: the TDD "merge commits" sentence can excuse a weakened test, and blob classification
+  spawns git for each file;
+- #42: `killTree` fallback on Windows or for a grandchild that left the process group, shallow
+  and partial clones fail (a full clone is needed), and missing allow-list tests;
+- #43: the TDD placeholder rules still let an author force a placeholder, and the NUL escape
+  has side effects;
+- #44: branch mode, the section scanner can still cut a section early (an HTML or comment
+  state hides a fence, a tab-indented setext line);
+- #45: delta mode, round-3 follow-ups (an `a/` or `b/` prefix decoy, multi-line locations, no
+  secret scan of the raw PR title, missing repeated-flag guards);
+- #46: delta mode, per-batch rename pairing can refuse an ordinary delta, weak header tests
+  and the `entryKey` separator.
 
 Kill switch at every phase: `prLifecycleMode = off`, turning the supervisor clock off (§6.1),
 or the existing global pause. Each phase
@@ -2011,7 +2249,9 @@ Not proposed, because the evidence points the other way:
 
 ## 16. Code layout and constraints
 
-The proposed modules follow the flat `src/` layout:
+The modules follow the flat `src/` layout. `pr-lifecycle-forge.ts`, `pr-lifecycle-test.ts` and
+the `pr-review*.ts` files are built (§14). The other `pr-lifecycle*.ts` modules and the
+`editor/` and `panel/` work are proposed:
 
 | File | Contents | Constraint |
 |---|---|---|
@@ -2022,11 +2262,56 @@ The proposed modules follow the flat `src/` layout:
 | `src/pr-lifecycle-dispatch.ts` | Briefs, `worker-start`, receipts, caps | Uses `launch.ts` for the agent and model |
 | `src/pr-lifecycle-gates.ts` | Gate IDs, ledger raise and read, ask-policy hooks | Depends on `ask-policy.ts` once `feat/fewer-questions` lands |
 | `src/pr-lifecycle-cli.ts` | `mentat-pr-lifecycle register`, `evidence`, `tested`, `advance`, `skip`, `reopen`, `abandon` | Run by Node directly, so the same rule as `pr-review*.ts` applies: erasable TypeScript, `.ts`-suffixed relative imports, `node:` built-ins only, and imports only of other files that follow the same rule |
-| `src/pr-review-run.ts`, `src/pr-review-cli.ts` (existing) | Phase 0: `verdict.json`; delta mode `--delta-from <sha>` with the coverage check; `--tdd-red <sha>`; branch mode for the design review | The `pr-review*.ts` rules. The delta comes from the record's worktree, or else a cache clone under `<stateDir>/pr-lifecycle/git/`, using the remote's existing git auth. `git` is spawned with `execFile` and an argument list, never a shell, and the token is never put on a command line. Building the delta with the forges' compare APIs instead is not checked yet and is not relied on |
+| `src/pr-review-run.ts`, `src/pr-review-cli.ts`, `src/pr-review.ts` (built) | `verdict.json`; the run for a PR, for a delta (`--delta-from`), with TDD evidence (`--tdd-red`) and for a design review (`--branch`); the command line below | The `pr-review*.ts` rules. `git` is spawned only through `pr-review-git.ts`, and the token is never put on a command line. Building the delta with the forges' compare APIs instead is not checked yet and is not relied on |
+| `src/pr-review-git.ts` (built) | The one way the review tool runs git: `execFile` with an argument list and no shell, started from the temp folder, with a hardened environment (nothing that redirects git or adds a program, replacement objects, grafts, system and global config, pager and lazy fetch off), fixed `-c` settings and diff options so that the same commits print the same bytes, an allow-list of read-only subcommands, a timeout and an output cap for each call, and a kill of the whole process tree | `node:` built-ins only. The forge token is never passed to it. `protocol.allow=never`, so it never fetches: the engine fetches into the clone first (§4.1). The repository must be owned by the running user, because `safe.directory` is not honoured |
+| `src/pr-review-delta.ts`, `src/pr-review-delta-paths.ts`, `src/pr-review-delta-prompt.ts` (built) | The delta input, the binary placeholders and the coverage check; `isInChangedLines`, `listHeadPaths` and the full-text glob list; the delta prompt and its delimiter token (§3.5) | The `pr-review*.ts` rules. They import only `pr-review-git.ts` and each other, plus the binary file types of `pr-review-tdd.ts`, loaded on first use because of an import cycle |
+| `src/pr-review-tdd.ts` (built) | `--tdd-red`: the flags, the cheap checks on the red commit, the test diff, the failing test names and opt-outs, and the fenced prompt section (§3.2.6) | The `pr-review*.ts` rules |
+| `src/pr-review-branch.ts` (built) | `--branch`: artifact specs, the section scan, the review input and `designHash`, the prompt, the run folder name and the design round (§3.2.7) | The `pr-review*.ts` rules. Reads no forge token and calls no forge |
 | `src/worker.ts` | Loop wiring (§6.1), RPCs, snapshot field | |
 | `src/protocol.ts` | `PrLifecycleView` in `SupervisorSnapshot` | |
 | `editor/` | A **Lifecycle** subtab next to the existing Blockers & Decisions view: the state diagram, phase strip, record list and record detail for the project the `.mentat` file belongs to (§16.1) | Every dynamic string through `esc()`; no `window.confirm`; errors through `reportError`; the drawing is `panel/state-diagram.js`, imported and not copied |
 | `panel/` | Only a summary: counts per phase, holds and alarms for every project, and a link that opens the project's `.mentat` file on the Lifecycle subtab | Same escaping and dialog rules |
+
+**The review tool's command line** (`mentat-pr-review`, from `src/pr-review-cli.ts`; the usage
+text is in `src/pr-review-run.ts`). The exit code is 0 for clean, 1 for findings, 2 for CI
+failed or timed out, 3 for a reviewer error with nothing found, and 4 when the review could not
+run (a usage error, settings, the PR state, a refused input). There are four forms:
+
+- a PR: `OWNER/REPO PR_NUMBER [--context FILE] [--ci-only] [--out DIR] [--config FILE]`;
+- a delta: the same, with `--delta-from SHA --repo-dir DIR [--full-text-exclude GLOBS]`;
+- a PR with TDD evidence: the same, with `--repo-dir DIR --tdd-red SHA
+  [--tdd-failing-tests-file FILE] [--tdd-opt-out "AC-4: reason"]… [--tdd-test-paths GLOBS]`;
+- a design review: `OWNER/REPO --branch B --artifacts PATH[#HEADING]… [--repo-dir DIR]
+  [--since SHA] [--context FILE] [--out DIR] [--config FILE]`.
+
+The combination rules, as the argument parser enforces them:
+
+- For a PR, `--repo-dir` alone is refused: it needs `--delta-from` or `--tdd-red`, and each
+  of those needs it. For a design review `--repo-dir` is optional and defaults to the current
+  folder.
+- `--delta-from` and `--tdd-red` cannot be combined ("run them as separate reviews").
+  `--full-text-exclude` needs `--delta-from`. `--tdd-failing-tests-file`, `--tdd-opt-out` and
+  `--tdd-test-paths` need `--tdd-red`.
+- `--branch` takes `OWNER/REPO` and no PR number, and needs `--artifacts`. It refuses
+  `--ci-only`, `--delta-from`, `--full-text-exclude` and every `--tdd-*` option.
+  `--artifacts` and `--since` need `--branch`. At most 50 artifacts.
+- A flag given twice is a usage error for `--branch`, `--since`, `--artifacts`,
+  `--repo-dir`, `--tdd-red`, `--tdd-failing-tests-file` and `--tdd-test-paths`, and for a
+  `--tdd-opt-out` that repeats a criterion id (the flag itself may repeat). A single
+  `--artifacts` takes every argument up to the next option, so give `OWNER/REPO` first.
+  `--delta-from`, `--full-text-exclude`, `--context`, `--out` and `--config` silently take the
+  last value, and issue #45 asks for a guard on the first two.
+- `--delta-from` and `--since` take a lowercase hex commit id of 7 to 64 digits. `--tdd-red`
+  takes a hex id of 7 to 64 digits, never a branch or tag name. An option that takes a value
+  refuses a next argument that starts with `--`.
+- `--tdd-opt-out` takes `<criterion id>: <reason>`, with an id of letters, digits, dot, dash
+  and underscore, and a reason, because an opt-out with no reason does not count.
+  `--tdd-test-paths` takes comma-separated globs and defaults to `prLifecycleTestPaths`
+  (§11).
+
+`--repo-dir` must be a repository that the author of the reviewed documents cannot write to,
+for all three modes that use it. The tool does not verify object hashes. §4.1 turns this into
+a requirement on the engine (issue #38).
 
 The repository conventions apply throughout:
 
