@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { confirmStep, createConfirmGate, describeConfirm } from './confirm.js'
 import {
+  applyActiveFilter,
   buildBriefingRequest,
   formatOptionLines,
+  leftOutByActiveFilter,
   promptApplyBlocker,
   promptApplyRequest,
   focusToRestore,
@@ -523,6 +525,114 @@ test('selection: cleared when Show Active leaves the selected project or its age
   // A node the snapshot no longer has is not this function's to clear.
   assert.equal(selectionAfterActiveFilter('gone', nodes, true), 'gone')
   assert.equal(selectionAfterActiveFilter('a-plain', undefined, true), 'a-plain')
+})
+
+// A worker is nested under its coordinator, which may belong to another project: the filter goes
+// by the project a session belongs to (`projectId`), not by where it sits in the tree.
+function crossProjectSnapshot() {
+  const node = (id, kind, extra = {}) => ({ id, kind, label: id, state: 'idle', childrenIds: [], ...extra })
+  const session = (id, projectId, parentId, extra = {}) =>
+    node(id, 'agent', { state: 'working', projectId, parentId, ...extra })
+  return {
+    rootId: 'sup',
+    nodes: {
+      sup: node('sup', 'supervisor', { parentId: null, childrenIds: ['p-shown', 'p-hidden', 'p-excluded'] }),
+      'p-shown': node('p-shown', 'project', { parentId: 'sup', metrics: { workingChildren: 3 }, childrenIds: ['coord-shown'] }),
+      'p-hidden': node('p-hidden', 'project', {
+        parentId: 'sup',
+        hiddenInOrca: true,
+        metrics: { workingChildren: 2 },
+        childrenIds: ['coord-hidden']
+      }),
+      'p-excluded': node('p-excluded', 'project', { parentId: 'sup', excluded: true }),
+      'coord-shown': session('coord-shown', 'p-shown', 'p-shown', { childrenIds: ['worker-hidden'] }),
+      // Belongs to the hidden project, nested under a coordinator of the shown one.
+      'worker-hidden': session('worker-hidden', 'p-hidden', 'coord-shown'),
+      'coord-hidden': session('coord-hidden', 'p-hidden', 'p-hidden', { childrenIds: ['worker-shown'] }),
+      // Belongs to the shown project, nested under a coordinator of the hidden one.
+      'worker-shown': session('worker-shown', 'p-shown', 'coord-hidden', { childrenIds: ['grandchild-shown'] }),
+      'grandchild-shown': session('grandchild-shown', 'p-shown', 'worker-shown')
+    }
+  }
+}
+
+test('active filter: a session is left out by its own project, not by the project it is nested under', () => {
+  const { nodes } = crossProjectSnapshot()
+  assert.equal(leftOutByActiveFilter(nodes['worker-shown'], nodes, true), false)
+  assert.equal(leftOutByActiveFilter(nodes['grandchild-shown'], nodes, true), false)
+  assert.equal(leftOutByActiveFilter(nodes['worker-hidden'], nodes, true), true)
+  assert.equal(leftOutByActiveFilter(nodes['coord-hidden'], nodes, true), true)
+  assert.equal(leftOutByActiveFilter(nodes['coord-shown'], nodes, true), false)
+  assert.equal(leftOutByActiveFilter(nodes.sup, nodes, true), false)
+  for (const id of Object.keys(nodes)) assert.equal(leftOutByActiveFilter(nodes[id], nodes, false), false, id)
+})
+
+test('active filter: a session without projectId goes by the nearest project above it', () => {
+  const nodes = {
+    p: { id: 'p', kind: 'project', hiddenInOrca: true, childrenIds: ['a'] },
+    a: { id: 'a', kind: 'agent', parentId: 'p', childrenIds: ['b'] },
+    b: { id: 'b', kind: 'agent', parentId: 'a', childrenIds: [] },
+    orphan: { id: 'orphan', kind: 'agent', childrenIds: [] }
+  }
+  assert.equal(leftOutByActiveFilter(nodes.b, nodes, true), true)
+  assert.equal(leftOutByActiveFilter(nodes.orphan, nodes, true), false)
+})
+
+test('active filter: a shown worker whose coordinator is left out moves under its own project', () => {
+  const snapshot = crossProjectSnapshot()
+  const before = JSON.stringify(snapshot)
+
+  const view = applyActiveFilter(snapshot, true)
+
+  assert.deepEqual(Object.keys(view.nodes).sort(), ['coord-shown', 'grandchild-shown', 'p-shown', 'sup', 'worker-shown'])
+  assert.deepEqual(view.nodes.sup.childrenIds, ['p-shown'])
+  assert.deepEqual(view.nodes['p-shown'].childrenIds, ['coord-shown', 'worker-shown'])
+  assert.equal(view.nodes['worker-shown'].parentId, 'p-shown')
+  // Its own subtree stays with it; the hidden project's worker is gone from the shown coordinator.
+  assert.deepEqual(view.nodes['worker-shown'].childrenIds, ['grandchild-shown'])
+  assert.equal(view.nodes['grandchild-shown'].parentId, 'worker-shown')
+  assert.deepEqual(view.nodes['coord-shown'].childrenIds, [])
+  assert.equal(view.rootId, 'sup')
+  assert.equal(JSON.stringify(snapshot), before, 'the snapshot itself is not changed')
+  assert.equal(applyActiveFilter(view, true), view, 'filtering twice changes nothing')
+})
+
+test('active filter: with the filter off, or nothing to leave out, the snapshot is returned as it is', () => {
+  const snapshot = crossProjectSnapshot()
+  assert.equal(applyActiveFilter(snapshot, false), snapshot)
+  const plain = { rootId: 'sup', nodes: { sup: { id: 'sup', kind: 'supervisor', childrenIds: [] } } }
+  assert.equal(applyActiveFilter(plain, true), plain)
+  assert.equal(applyActiveFilter(undefined, true), undefined)
+  assert.deepEqual(applyActiveFilter({ rootId: 'x' }, true), { rootId: 'x' })
+})
+
+test('visible tree: sessions follow their own project across a coordinator in another project', () => {
+  const snapshot = crossProjectSnapshot()
+  const all = new Set(Object.keys(snapshot.nodes))
+  const on = buildVisibleTree(snapshot, { expanded: all, search: '', showActive: true })
+  assert.deepEqual([...on.visibleIds].sort(), ['coord-shown', 'grandchild-shown', 'p-shown', 'sup', 'worker-shown'])
+
+  const rels = [
+    { fromId: 'coord-shown', toId: 'worker-hidden', kind: 'dispatch', count: 1, active: true, label: '1 dispatch' },
+    { fromId: 'coord-hidden', toId: 'worker-shown', kind: 'dispatch', count: 1, active: true, label: '1 dispatch' },
+    { fromId: 'worker-shown', toId: 'grandchild-shown', kind: 'dispatch', count: 1, active: true, label: '1 dispatch' }
+  ]
+  assert.deepEqual(
+    resolveVisibleRelationships(rels, on.visibleIds, on.collapsedAncestors).map((r) => `${r.fromId}->${r.toId}`),
+    ['worker-shown->grandchild-shown']
+  )
+
+  const off = buildVisibleTree(snapshot, { expanded: all, search: '', showActive: false })
+  assert.equal(off.visibleIds.size, all.size)
+})
+
+test('selection: follows the session\'s own project across a coordinator in another project', () => {
+  const { nodes } = crossProjectSnapshot()
+  assert.equal(selectionAfterActiveFilter('worker-shown', nodes, true), 'worker-shown')
+  assert.equal(selectionAfterActiveFilter('grandchild-shown', nodes, true), 'grandchild-shown')
+  assert.equal(selectionAfterActiveFilter('worker-hidden', nodes, true), null)
+  assert.equal(selectionAfterActiveFilter('coord-hidden', nodes, true), null)
+  assert.equal(selectionAfterActiveFilter('worker-hidden', nodes, false), 'worker-hidden')
 })
 
 test('prompt names: .md and .txt are both stripped from a label and a short name', () => {

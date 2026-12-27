@@ -170,8 +170,12 @@ export async function collectOrcaMindMap(
   }
 
   const hosts = ['local']
+  // Whether every host that could hold a copy of a project was read. A project is called hidden
+  // only then: a host whose list failed may hold a copy that is still shown in its sidebar.
+  let projectCopiesComplete = true
   if (settings.includePairedHosts) {
     const envRes = await tryCall(['environment', 'list'], 'environment list')
+    if (!Array.isArray(envRes?.environments)) projectCopiesComplete = false
     for (const env of safeArray(envRes?.environments)) {
       const name = env?.name || env?.id
       if (name && !hosts.includes(name)) hosts.push(name)
@@ -195,6 +199,7 @@ export async function collectOrcaMindMap(
         tryCall(['terminal', 'list', '--environment', host, '--limit', TERMINAL_LIST_LIMIT], `${host} terminal list`),
         tryCall(['orchestration', 'inbox', '--environment', host, '--limit', '80', '--full'], `${host} inbox`)
       ])
+      if (!Array.isArray(projRes?.projects) || projRes.truncated) projectCopiesComplete = false
       for (const p of safeArray(projRes?.projects)) allProjects.push({ ...p, _host: host })
       for (const r of safeArray(repoRes?.repos)) {
         if (r?.id && isRepoHidden(r)) hiddenRepoKeys.add(`${host}:${r.id}`)
@@ -417,6 +422,7 @@ export async function collectOrcaMindMap(
 
   // Map agents to projects, folder agents, or unmappedAgents
   const folderAgents: any[] = []
+  const hiddenFolderAgents: any[] = []
   const unmappedAgents: UnmappedAgent[] = []
   let ignoredFolderAgents = 0
 
@@ -429,7 +435,10 @@ export async function collectOrcaMindMap(
 
     if (folderRepos.has(rk) || wtId.startsWith('folder:')) {
       ignoredFolderAgents += 1
-      folderAgents.push(a)
+      // A folder repo can be hidden like a git one (same `hiddenAt`). Only an agent whose worktree id
+      // names the repo can be matched; a `folder:<id>` id names a workspace, so it stays with the shown ones.
+      if (folderRepos.has(rk) && hiddenRepoKeys.has(rk)) hiddenFolderAgents.push(a)
+      else folderAgents.push(a)
       continue
     }
 
@@ -496,6 +505,8 @@ export async function collectOrcaMindMap(
     nodes[nodeId] = {
       id: nodeId,
       parentId: projNodeId,
+      // Stays the session's own project when the post-pass moves it under a coordinator elsewhere.
+      projectId: projNodeId,
       kind: 'agent',
       label: a.title || a.workspace || a.agent || 'Agent',
       subtitle: `${a.agent || 'agent'} · ${a.workspace || a.repo || a._host}${branch ? ` (${branch})` : ''}`,
@@ -580,9 +591,12 @@ export async function collectOrcaMindMap(
     })
 
     const projNodeId = `project:${proj.key}`
-    // Hiding is per host copy: the project counts as hidden only when no copy is left in a sidebar.
+    // Hiding is per host copy: the project counts as hidden only when no copy is left in a sidebar,
+    // and only when every host was read, so an unread copy is never taken for a hidden one.
     const hiddenInOrca =
-      proj.repoKeys.size > 0 && Array.from(proj.repoKeys).every((rk) => hiddenRepoKeys.has(rk)) ? true : undefined
+      projectCopiesComplete && proj.repoKeys.size > 0 && Array.from(proj.repoKeys).every((rk) => hiddenRepoKeys.has(rk))
+        ? true
+        : undefined
 
     // An excluded project stays on the mind-map as a marked leaf: no agents, no counters, no actions.
     if (proj.excluded) {
@@ -651,15 +665,16 @@ export async function collectOrcaMindMap(
     })
   }
 
-  // Folder / Workspace agents
-  if (folderAgents.length > 0) {
-    const folderId = 'project:folder-agents'
-    const workingCount = folderAgents.filter((a) => normalizeAgentState(a.state) === 'working').length
-    const waitingCount = folderAgents.filter((a) => {
+  // Folder / Workspace agents: one synthetic project for the shown ones, one for those in folders
+  // hidden from Orca's sidebar, so the hidden ones go as a group while Show Active is on.
+  const addFolderNode = (folderId: string, label: string, agents: any[], hiddenInOrca?: true): void => {
+    if (agents.length === 0) return
+    const workingCount = agents.filter((a) => normalizeAgentState(a.state) === 'working').length
+    const waitingCount = agents.filter((a) => {
       const s = normalizeAgentState(a.state, a.lastAssistantMessage)
       return s === 'waiting' || s === 'blocked'
     }).length
-    const doneCount = folderAgents.filter((a) => {
+    const doneCount = agents.filter((a) => {
       const s = normalizeAgentState(a.state, a.lastAssistantMessage)
       return s === 'done' || s === 'idle'
     }).length
@@ -668,24 +683,27 @@ export async function collectOrcaMindMap(
       id: folderId,
       parentId: supNodeId,
       kind: 'project',
-      label: 'Workspace & Folder Agents',
-      subtitle: `${folderAgents.length} agent${folderAgents.length === 1 ? '' : 's'}`,
+      label,
+      subtitle: `${agents.length} agent${agents.length === 1 ? '' : 's'}`,
       state: waitingCount > 0 ? 'waiting' : workingCount > 0 ? 'working' : 'idle',
       host: 'local',
+      hiddenInOrca,
       metrics: {
         workingChildren: workingCount,
         waitingChildren: waitingCount,
         doneChildren: doneCount,
-        totalChildren: folderAgents.length
+        totalChildren: agents.length
       },
       childrenIds: []
     }
     nodes[supNodeId].childrenIds.push(folderId)
-    folderAgents.forEach((a, idx) => {
+    agents.forEach((a, idx) => {
       const nid = addAgentNode(folderId, a, idx)
       nodes[folderId].childrenIds.push(nid)
     })
   }
+  addFolderNode('project:folder-agents', 'Workspace & Folder Agents', folderAgents)
+  addFolderNode('project:hidden-folder-agents', 'Hidden Folder Agents', hiddenFolderAgents, true)
 
   // Post-pass: nest supervised workers under their coordinator with cycle guard
   const createsCycle = (childId: string, candidateParentId: string): boolean => {

@@ -1,4 +1,4 @@
-import { formatOptionLines, hiddenByActiveFilter } from './logic.js'
+import { applyActiveFilter, formatOptionLines } from './logic.js'
 import { DETAIL_PANEL_ID } from './session-detail.js'
 import { renderStateSection, stateLabel } from './state-diagram.js'
 
@@ -25,12 +25,13 @@ const STATE_ORDER = { blocked: 0, waiting: 1, error: 2, working: 3, unknown: 4, 
  * Determine if a node is visible given expanded state, search filter, and showActive toggle.
  */
 export function buildVisibleTree(snapshot, state) {
-  const nodes = snapshot.nodes || {}
+  const showActive = state.showActive !== false
+  // Excluded and Orca-hidden projects go first, with their sessions; a no-op on a snapshot already filtered.
+  const nodes = applyActiveFilter(snapshot, showActive).nodes || {}
   const rootId = snapshot.rootId
   if (!rootId || !nodes[rootId]) return { visibleIds: new Set(), collapsedAncestors: new Map() }
 
   const search = (state.search || '').trim().toLowerCase()
-  const showActive = state.showActive !== false
 
   const matchesSearch = (n) => {
     if (!search) return true
@@ -60,11 +61,6 @@ export function buildVisibleTree(snapshot, state) {
     if (depth > 20 || keepSubtree.has(id)) return keepSubtree.get(id) || false
     const n = nodes[id]
     if (!n) return false
-    // An excluded or Orca-hidden project goes with its whole subtree, whatever its agents are doing.
-    if (hiddenByActiveFilter(n, showActive)) {
-      keepSubtree.set(id, false)
-      return false
-    }
     let keep = matchesSearch(n) && (!showActive || isActiveNode(n))
     for (const cid of n.childrenIds || []) {
       if (visitKeep(cid, depth + 1)) keep = true
@@ -81,8 +77,6 @@ export function buildVisibleTree(snapshot, state) {
     if (depth > 20) return
     const n = nodes[id]
     if (!n) return
-    // Left out by the filter, not collapsed: no ancestor stands in for it, so its links are not drawn.
-    if (hiddenByActiveFilter(n, showActive)) return
     const shouldShow = isVisible && (keepSubtree.get(id) || id === rootId)
     if (shouldShow) {
       visibleIds.add(id)
@@ -326,7 +320,10 @@ function pauseButtonHtml(n, snapshot) {
   return `<button type="button" class="mm-pause-btn ${isPaused ? 'is-paused' : ''}" data-pause-kind="${esc(n.kind)}" data-pause-id="${esc(targetId)}" title="${esc(title)}" ${disabledAttr}>${iconSvg}</button>`
 }
 
-export function renderMindMap(container, snapshot, state) {
+export function renderMindMap(container, fullSnapshot, state) {
+  // Everything below draws the filtered tree: a node Show Active leaves out is not in it, so it has
+  // no card, no row, no link and no detail view, and a worker whose coordinator went sits under its project.
+  const snapshot = applyActiveFilter(fullSnapshot, state.showActive !== false)
   const nodes = snapshot.nodes || {}
   const { visibleIds, collapsedAncestors } = buildVisibleTree(snapshot, state)
   const rels = state.showRelationships

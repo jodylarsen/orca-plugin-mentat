@@ -35,6 +35,12 @@ export interface MindMapNode {
    */
   hiddenInOrca?: boolean
   /**
+   * Session nodes only. The id of the project node the session belongs to. `parentId` is not that:
+   * a worker is nested under its coordinator, which may belong to another project. The Agents tab
+   * decides by this whether Show Active leaves the session out.
+   */
+  projectId?: string
+  /**
    * Session nodes only. When Mentat first saw the session in its current state: the time of the
    * change when `previousState` is set, otherwise the first time this worker saw the session.
    */

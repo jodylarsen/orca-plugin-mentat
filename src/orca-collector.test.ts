@@ -22,7 +22,13 @@ interface FakeOrca {
   repos?: Row[] | Record<string, Row[]>
   /** Hosts whose `orca repo list` fails. */
   repoListFails?: string[]
+  /** Hosts whose `orca project list` fails. */
+  projectListFails?: string[]
   environments?: Row[]
+  /** `orca environment list` fails. */
+  environmentListFails?: boolean
+  /** Rows of `orca orchestration worker-list`. */
+  workers?: Row[]
   agents?: Row[]
   terminals?: Row[]
   messages?: Row[]
@@ -37,8 +43,12 @@ function fakeCli(data: FakeOrca) {
     calls.push(args)
     const [a, b] = args
     const host = args.includes('--environment') ? args[args.indexOf('--environment') + 1] : 'local'
-    if (a === 'environment') return { environments: data.environments || [] }
+    if (a === 'environment') {
+      if (data.environmentListFails) throw new Error('environment list unavailable')
+      return { environments: data.environments || [] }
+    }
     if (a === 'project') {
+      if ((data.projectListFails || []).includes(host)) throw new Error('project list unavailable')
       const rows = data.projects || []
       return { projects: rows.filter((p) => !p.onHost || p.onHost === host) }
     }
@@ -56,7 +66,7 @@ function fakeCli(data: FakeOrca) {
     }
     if (b === 'inbox') return { messages: data.messages || [], count: (data.messages || []).length }
     if (b === 'run-list') return { runs: data.runs || [], nextCursor: data.runNextCursor }
-    if (b === 'worker-list') return { workers: [], counts: {}, page: {} }
+    if (b === 'worker-list') return { workers: data.workers || [], counts: {}, page: {} }
     if (b === 'gate-list') return { gates: [] }
     return {}
   }
@@ -625,6 +635,160 @@ describe('projects hidden in the Orca sidebar', () => {
 
     assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, undefined)
     assert.ok(res.errors.some((e) => e.startsWith('local repo list:')))
+  })
+
+  describe('when a host could not be read', () => {
+    const remote = { canonicalKey: 'example.test/team/alpha' }
+    // Both copies are hidden, so with every host read the project is hidden.
+    const world: FakeOrca = {
+      environments: [{ name: 'box-2' }],
+      projects: [
+        { ...PROJECT, gitRemoteIdentity: remote, onHost: 'local' },
+        { id: 'p9', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r9'], gitRemoteIdentity: remote, onHost: 'box-2' }
+      ],
+      repos: { local: [repoRow('r1', { hiddenAt: HIDDEN_AT })], 'box-2': [repoRow('r9', { hiddenAt: HIDDEN_AT })] },
+      agents: [agentRow(1)],
+      terminals: [terminalRow(1)]
+    }
+    const paired = { ...SETTINGS, includePairedHosts: true }
+
+    it('hides the project when every host was read', async () => {
+      const res = await collectOrcaMindMap(paired, [], 1, fakeCli(world).cli)
+
+      assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, true)
+    })
+
+    it('shows a locally hidden project when project list fails on a paired host', async () => {
+      const res = await collectOrcaMindMap(paired, [], 1, fakeCli({ ...world, projectListFails: ['box-2'] }).cli)
+
+      assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, undefined)
+      assert.ok(res.errors.some((e) => e.startsWith('box-2 project list:')))
+    })
+
+    it('shows a locally hidden project when repo list fails on a paired host', async () => {
+      const res = await collectOrcaMindMap(paired, [], 1, fakeCli({ ...world, repoListFails: ['box-2'] }).cli)
+
+      assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, undefined)
+    })
+
+    it('shows a locally hidden project when the paired hosts could not be listed', async () => {
+      const res = await collectOrcaMindMap(paired, [], 1, fakeCli({ ...world, environmentListFails: true }).cli)
+
+      assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, undefined)
+      assert.ok(res.errors.some((e) => e.startsWith('environment list:')))
+    })
+  })
+
+  describe('workers nested under a coordinator of another project', () => {
+    // Alpha is shown, Beta Site is hidden. Session 3 belongs to Alpha and is coordinated from Beta's
+    // session 2; session 4 belongs to Beta and is coordinated from Alpha's session 1.
+    async function collectCrossed() {
+      const { cli } = fakeCli({
+        projects: [PROJECT, BETA],
+        repos: [repoRow('r1'), repoRow('r2', { hiddenAt: HIDDEN_AT })],
+        agents: [agentRow(1), betaAgent(2), agentRow(3), betaAgent(4)],
+        terminals: [
+          terminalRow(1),
+          terminalRow(2, { worktreeId: 'r2::/work/beta-2' }),
+          terminalRow(3),
+          terminalRow(4, { worktreeId: 'r2::/work/beta-4' })
+        ],
+        workers: [
+          { terminal: 'term_3', coordinatedFrom: 'term_2' },
+          { terminal: 'term_4', coordinatedFrom: 'term_1' }
+        ]
+      })
+      const res = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+      const session = (id: string) => {
+        const node = agentNodes(res).find((n) => n.sessionId === id)
+        assert.ok(node, `session ${id} has a node`)
+        return node
+      }
+      const alpha = projectNode(res, 'Alpha')
+      const beta = projectNode(res, 'Beta Site')
+      assert.ok(alpha && beta)
+      return { res, session, alpha, beta }
+    }
+
+    it('records the project a session belongs to, whatever it is nested under', async () => {
+      const { session, alpha, beta } = await collectCrossed()
+
+      assert.equal(session('s3').parentId, session('s2').id)
+      assert.equal(session('s3').projectId, alpha.id)
+      assert.equal(session('s4').parentId, session('s1').id)
+      assert.equal(session('s4').projectId, beta.id)
+      assert.equal(session('s1').projectId, alpha.id)
+      assert.equal(session('s2').projectId, beta.id)
+    })
+
+    it('draws each session by its own project while Show Active is on, in both views', async () => {
+      const { res, session, alpha, beta } = await collectCrossed()
+      const has = (html: string, id: string) => html.includes(`data-node-id="${id}"`)
+
+      for (const layoutMode of ['graph', 'outline'] as const) {
+        const render = (showActive: boolean) => {
+          const container = { clientWidth: 1200, innerHTML: '', querySelector: () => null }
+          renderMindMap(container as unknown as HTMLElement, res as unknown as SupervisorSnapshot, {
+            expanded: new Set(Object.keys(res.nodes)),
+            selectedId: null,
+            search: '',
+            showActive,
+            showRelationships: false,
+            layoutMode,
+            zoom: 1
+          })
+          return container.innerHTML
+        }
+
+        const on = render(true)
+        assert.ok(has(on, alpha.id), `${layoutMode}: shown project`)
+        assert.ok(has(on, session('s1').id), `${layoutMode}: shown coordinator`)
+        assert.ok(has(on, session('s3').id), `${layoutMode}: shown worker of a hidden coordinator`)
+        assert.ok(!has(on, beta.id), `${layoutMode}: hidden project`)
+        assert.ok(!has(on, session('s2').id), `${layoutMode}: hidden coordinator`)
+        assert.ok(!has(on, session('s4').id), `${layoutMode}: hidden worker of a shown coordinator`)
+
+        const off = render(false)
+        for (const id of [alpha.id, beta.id, session('s1').id, session('s2').id, session('s3').id, session('s4').id]) {
+          assert.ok(has(off, id), `${layoutMode}: ${id} is shown with Show Active off`)
+        }
+      }
+    })
+  })
+
+  describe('folder projects', () => {
+    const NOTES = { id: 'pf', displayName: 'Notes', kind: 'folder', sourceRepoIds: ['rf'] }
+    const folderRepo = (extra: Row = {}) => repoRow('rf', { kind: 'folder', ...extra })
+    const agents = [agentRow(1), agentRow(5, { worktreeId: 'rf::/work/notes' }), agentRow(6, { worktreeId: 'folder:ws-6' })]
+    const sessionsUnder = (res: Awaited<ReturnType<typeof collectOrcaMindMap>>, id: string) =>
+      (res.nodes[id]?.childrenIds || []).map((cid) => res.nodes[cid]?.sessionId)
+
+    it('groups the agents of a hidden folder under a project node marked hidden', async () => {
+      const { cli } = fakeCli({
+        projects: [PROJECT, NOTES],
+        repos: [repoRow('r1'), folderRepo({ hiddenAt: HIDDEN_AT })],
+        agents
+      })
+
+      const res = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+
+      assert.equal(res.nodes['project:hidden-folder-agents']?.hiddenInOrca, true)
+      assert.deepEqual(sessionsUnder(res, 'project:hidden-folder-agents'), ['s5'])
+      assert.equal(res.nodes['project:hidden-folder-agents']?.metrics?.totalChildren, 1)
+      // A `folder:<id>` worktree id names no repo, so that agent cannot be matched to a hidden folder.
+      assert.equal(res.nodes['project:folder-agents']?.hiddenInOrca, undefined)
+      assert.deepEqual(sessionsUnder(res, 'project:folder-agents'), ['s6'])
+      assert.equal(res.nodes['project:folder-agents']?.metrics?.totalChildren, 1)
+    })
+
+    it('keeps the agents of a shown folder with the other folder agents', async () => {
+      const { cli } = fakeCli({ projects: [PROJECT, NOTES], repos: [repoRow('r1'), folderRepo()], agents })
+
+      const res = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+
+      assert.equal(res.nodes['project:hidden-folder-agents'], undefined)
+      assert.deepEqual(sessionsUnder(res, 'project:folder-agents'), ['s5', 's6'])
+    })
   })
 
   it('tags a hidden project in both views', async () => {
