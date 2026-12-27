@@ -6,6 +6,30 @@ export const ZOOM_MIN = 0.5
 export const ZOOM_MAX = 1.5
 export const ANSWER_ACTIONS = ['proceed', 'hold', 'close', 'custom']
 
+/**
+ * Whether the Agents tab's Show Active filter leaves a node out, with everything under it: a project
+ * excluded from supervision, or one hidden from Orca's sidebar. Activity does not bring it back.
+ * A missing flag means the project is not hidden. With the filter off nothing is left out.
+ */
+export function hiddenByActiveFilter(node, showActive) {
+  if (!showActive || !node || node.kind !== 'project') return false
+  return node.excluded === true || node.hiddenInOrca === true
+}
+
+/**
+ * The selection to keep once the Show Active filter is applied: null when the selected node, or a
+ * project above it, is left out, so no detail view stays open for something that is not shown.
+ */
+export function selectionAfterActiveFilter(selectedId, nodes, showActive) {
+  if (!selectedId || !showActive) return selectedId
+  let node = nodes?.[selectedId]
+  for (let depth = 0; node && depth <= 20; depth++) {
+    if (hiddenByActiveFilter(node, showActive)) return null
+    node = node.parentId ? nodes[node.parentId] : null
+  }
+  return selectedId
+}
+
 /** Return only the valid fields of a restored UI state object. */
 export function sanitizeUiState(saved) {
   const out = {}

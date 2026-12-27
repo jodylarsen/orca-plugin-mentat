@@ -8,8 +8,10 @@ import {
   promptApplyBlocker,
   promptApplyRequest,
   focusToRestore,
+  hiddenByActiveFilter,
   promptPickerModel,
-  sanitizeUiState
+  sanitizeUiState,
+  selectionAfterActiveFilter
 } from './logic.js'
 import {
   activePromptCardHtml,
@@ -19,6 +21,7 @@ import {
   proposalActionKey,
   proposalViewHtml
 } from './prompt-proposals.js'
+import { buildVisibleTree, resolveVisibleRelationships } from './mindmap.js'
 import { selfReviewHtml } from './views.js'
 
 test('confirm gate: first press arms, second press within ttl confirms', () => {
@@ -414,4 +417,97 @@ test('selfReviewHtml falls back to the default when the clock status has no inte
   const html = selfReviewHtml({})
   assert.match(html, /in 50 wakes/)
   assert.match(html, /value="50"/)
+})
+
+// ---- Agents tab: what the Show Active filter leaves out ----
+
+test('active filter: an excluded project is left out when the filter is on, shown when it is off', () => {
+  const node = { kind: 'project', excluded: true }
+  assert.equal(hiddenByActiveFilter(node, true), true)
+  assert.equal(hiddenByActiveFilter(node, false), false)
+})
+
+test('active filter: a project hidden in the Orca sidebar is left out when the filter is on, shown when it is off', () => {
+  const node = { kind: 'project', hiddenInOrca: true }
+  assert.equal(hiddenByActiveFilter(node, true), true)
+  assert.equal(hiddenByActiveFilter(node, false), false)
+})
+
+test('active filter: a project with neither flag is unaffected, and a missing flag means not hidden', () => {
+  assert.equal(hiddenByActiveFilter({ kind: 'project', excluded: false, hiddenInOrca: false }, true), false)
+  assert.equal(hiddenByActiveFilter({ kind: 'project' }, true), false)
+  assert.equal(hiddenByActiveFilter({ kind: 'project', excluded: undefined, hiddenInOrca: undefined }, true), false)
+  assert.equal(hiddenByActiveFilter({ kind: 'project', excluded: null, hiddenInOrca: null }, true), false)
+  assert.equal(hiddenByActiveFilter({ kind: 'project' }, false), false)
+  assert.equal(hiddenByActiveFilter(undefined, true), false)
+})
+
+test('active filter: only project nodes carry the flags', () => {
+  assert.equal(hiddenByActiveFilter({ kind: 'agent', excluded: true, hiddenInOrca: true }, true), false)
+  assert.equal(hiddenByActiveFilter({ kind: 'root', hiddenInOrca: true }, true), false)
+})
+
+function activeFilterSnapshot() {
+  const node = (id, kind, extra = {}) => ({ id, kind, label: id, state: 'idle', childrenIds: [], ...extra })
+  const busy = { workingChildren: 1 }
+  return {
+    rootId: 'root',
+    nodes: {
+      root: node('root', 'root', { childrenIds: ['sup'] }),
+      sup: node('sup', 'supervisor', { parentId: 'root', childrenIds: ['p-plain', 'p-excluded', 'p-hidden'] }),
+      'p-plain': node('p-plain', 'project', { parentId: 'sup', metrics: busy, childrenIds: ['a-plain'] }),
+      'a-plain': node('a-plain', 'agent', { parentId: 'p-plain', state: 'working' }),
+      'p-excluded': node('p-excluded', 'project', { parentId: 'sup', excluded: true }),
+      'p-hidden': node('p-hidden', 'project', { parentId: 'sup', hiddenInOrca: true, metrics: busy, childrenIds: ['a-hidden'] }),
+      'a-hidden': node('a-hidden', 'agent', { parentId: 'p-hidden', state: 'working' })
+    }
+  }
+}
+
+function visibleWith(showActive, search = '') {
+  const snapshot = activeFilterSnapshot()
+  return buildVisibleTree(snapshot, { expanded: new Set(Object.keys(snapshot.nodes)), search, showActive })
+}
+
+test('visible tree: Show Active leaves out excluded and Orca-hidden projects and their working agents', () => {
+  const { visibleIds } = visibleWith(true)
+  assert.deepEqual([...visibleIds].sort(), ['a-plain', 'p-plain', 'root', 'sup'])
+})
+
+test('visible tree: with Show Active off, excluded and Orca-hidden projects and their agents are shown', () => {
+  const { visibleIds } = visibleWith(false)
+  assert.deepEqual([...visibleIds].sort(), ['a-hidden', 'a-plain', 'p-excluded', 'p-hidden', 'p-plain', 'root', 'sup'])
+})
+
+test('visible tree: a search match does not bring back a project Show Active leaves out', () => {
+  assert.deepEqual([...visibleWith(true, 'hidden').visibleIds].sort(), ['root'])
+  assert.ok(visibleWith(false, 'hidden').visibleIds.has('a-hidden'))
+})
+
+test('visible tree: links to a project Show Active leaves out are not drawn or counted', () => {
+  const rels = [
+    { fromId: 'a-plain', toId: 'a-hidden', kind: 'mail', count: 1, active: true, label: '1 mail' },
+    { fromId: 'sup', toId: 'a-plain', kind: 'dispatch', count: 1, active: true, label: '1 dispatch' }
+  ]
+  const on = visibleWith(true)
+  assert.deepEqual(
+    resolveVisibleRelationships(rels, on.visibleIds, on.collapsedAncestors).map((r) => `${r.fromId}->${r.toId}`),
+    ['sup->a-plain']
+  )
+  const off = visibleWith(false)
+  assert.equal(resolveVisibleRelationships(rels, off.visibleIds, off.collapsedAncestors).length, 2)
+})
+
+test('selection: cleared when Show Active leaves the selected project or its agent out, kept otherwise', () => {
+  const { nodes } = activeFilterSnapshot()
+  for (const id of ['p-excluded', 'p-hidden', 'a-hidden']) {
+    assert.equal(selectionAfterActiveFilter(id, nodes, true), null, id)
+    assert.equal(selectionAfterActiveFilter(id, nodes, false), id, id)
+  }
+  assert.equal(selectionAfterActiveFilter('a-plain', nodes, true), 'a-plain')
+  assert.equal(selectionAfterActiveFilter('p-plain', nodes, true), 'p-plain')
+  assert.equal(selectionAfterActiveFilter(null, nodes, true), null)
+  // A node the snapshot no longer has is not this function's to clear.
+  assert.equal(selectionAfterActiveFilter('gone', nodes, true), 'gone')
+  assert.equal(selectionAfterActiveFilter('a-plain', undefined, true), 'a-plain')
 })

@@ -460,7 +460,7 @@ describe('excluded projects on the mind-map', () => {
     })
   }
 
-  it('shows the excluded project when Show Active is on, without showing other idle projects', async () => {
+  it('leaves the excluded project out when Show Active is on, and shows it when it is off', async () => {
     const { cli } = fakeCli({
       projects: [PROJECT, BETA, { id: 'p3', displayName: 'Gamma', kind: 'git', sourceRepoIds: ['r3'] }],
       agents: [agentRow(1), betaAgent(2), agentRow(4, { worktreeId: 'r3::/work/gamma-4', repo: 'gamma', state: 'done' })],
@@ -483,9 +483,11 @@ describe('excluded projects on the mind-map', () => {
         zoom: 1
       })
       const html = container.innerHTML
-      assert.ok(html.includes(`data-node-id="${beta.id}"`), `${layoutMode}: excluded project is shown`)
+      assert.ok(!html.includes(`data-node-id="${beta.id}"`), `${layoutMode}: excluded project is left out`)
+      assert.ok(!html.includes('Beta Site'), `${layoutMode}: nothing names the excluded project`)
       assert.ok(html.includes(`data-node-id="${alpha.id}"`), `${layoutMode}: working project is shown`)
       assert.ok(!html.includes(`data-node-id="${gamma.id}"`), `${layoutMode}: idle project stays hidden`)
+      assert.ok(render(res, layoutMode).includes(`data-node-id="${beta.id}"`), `${layoutMode}: shown with Show Active off`)
     }
   })
 
@@ -623,5 +625,32 @@ describe('projects hidden in the Orca sidebar', () => {
 
     assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, undefined)
     assert.ok(res.errors.some((e) => e.startsWith('local repo list:')))
+  })
+
+  it('tags a hidden project in both views', async () => {
+    const { cli } = fakeCli({
+      projects: [BETA],
+      repos: [repoRow('r2', { hiddenAt: HIDDEN_AT })],
+      agents: [betaAgent(2)],
+      terminals: [terminalRow(2, { worktreeId: 'r2::/work/beta-2' })]
+    })
+    const res = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+
+    for (const layoutMode of ['graph', 'outline'] as const) {
+      for (const showActive of [true, false]) {
+        const container = { clientWidth: 1200, innerHTML: '', querySelector: () => null }
+        renderMindMap(container as unknown as HTMLElement, res as unknown as SupervisorSnapshot, {
+          expanded: new Set(Object.keys(res.nodes)),
+          selectedId: null,
+          search: '',
+          showActive,
+          showRelationships: false,
+          layoutMode,
+          zoom: 1
+        })
+        assert.equal(container.innerHTML.includes('Beta Site'), !showActive, `${layoutMode} showActive=${showActive}`)
+        assert.equal(container.innerHTML.includes('>hidden in Orca</span>'), !showActive, `${layoutMode} showActive=${showActive}`)
+      }
+    }
   })
 })
