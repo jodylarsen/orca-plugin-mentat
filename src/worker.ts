@@ -15,6 +15,9 @@ import {
 } from './blocker-brief'
 import { restrictionMatch, slugProject } from './blocker-document'
 import { computeBlockerState } from './blocker-state'
+import { MAX_BRIEFING_EVERY_HOURS, briefingEveryHours, briefingPaths } from './briefing-agent'
+import { ensureOwnerBriefingPrompt, writeBuiltinBriefingCopy } from './briefing-prompt'
+import { createBriefingRunner } from './briefing-runner'
 import { gitCommitExists, loadAgentMessages, loadSourceMessages, sourceFileExists } from './brief-sources'
 import { containingWorkspace, ensureGitExcluded, findProject, mentatLocation, type MentatLocation } from './mentat-location'
 import { createErrorLogger } from './error-log'
@@ -99,7 +102,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   askDigestEnd: '22:30',
   askDigestIntervalMinutes: 60,
   askPolicyForCustomPrompts: true,
-  promptMaxChars: DEFAULT_PROMPT_MAX_CHARS
+  promptMaxChars: DEFAULT_PROMPT_MAX_CHARS,
+  briefingEveryHours: 0
 }
 
 const HANDLE_RE = /^[\w:.-]{1,120}$/
@@ -240,6 +244,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   /** `${project}\0${id}` -> option actions offered in the last .mentat document generated for that project. */
   const issuedOptions = new Map<string, Set<string>>()
   const resolveHomeWorkspace = createHomeWorkspaceResolver(cli, paths.home, (m) => orca.log(m))
+  /** The briefing agent. It mails the supervisor only at a terminal a wake or a snapshot has seen. */
+  const briefing = createBriefingRunner({
+    paths,
+    cli,
+    settings: () => settings,
+    supervisorHandle: () => resolvedSupervisorHandle,
+    // Mentat's own record of the sessions it launched and the tasks sent: not in the briefing folder.
+    store: { get: (key) => orca.storage.get(key), set: (key, value) => orca.storage.set(key, value as any) },
+    logError
+  })
 
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let clockTimer: ReturnType<typeof setInterval> | null = null
@@ -315,7 +329,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           typeof raw.askPolicyForCustomPrompts === 'boolean'
             ? raw.askPolicyForCustomPrompts
             : DEFAULT_SETTINGS.askPolicyForCustomPrompts,
-        promptMaxChars: promptMaxChars(raw.promptMaxChars)
+        promptMaxChars: promptMaxChars(raw.promptMaxChars),
+        briefingEveryHours: briefingEveryHours(raw.briefingEveryHours)
       }
       syncPrReviewConfig(raw)
     } catch (err: unknown) {
@@ -469,6 +484,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       briefings = getBriefingStatuses(settings.excludedProjects, paths)
     } catch (err: any) {
       snapshotErrors.push(`Briefings unavailable: ${err?.message || err}`)
+    }
+
+    // Take in what the briefing agent wrote (a briefing, an answer, a task for the supervisor) before showing it.
+    let ownerBriefing: SupervisorSnapshot['ownerBriefing']
+    try {
+      await briefing.poll()
+      ownerBriefing = briefing.view(Boolean(clockLockHolder))
+      if (ownerBriefing.error) snapshotErrors.push(`Owner briefing: ${ownerBriefing.error}`)
+    } catch (err: unknown) {
+      snapshotErrors.push(`Owner briefing unavailable: ${errorMessage(err)}`)
     }
 
     const planCoverage = getPlanCoverage(settings.excludedProjects, paths)
@@ -685,6 +710,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       latestReview,
       tickets,
       sessionStateMachine: sessionStateMachineView(),
+      ownerBriefing,
       summary: {
         totalAgents: agentNodes.length,
         working,
@@ -854,6 +880,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           lastWakeMessage = `Error: ${err?.message || err}`
           logError('clock', `Mentat wake error: ${err?.message || err}`)
         })
+      // The same clock starts a scheduled briefing run when one is due; it does not wait for the wake.
+      void briefing
+        .runIfDue()
+        .then((res) => {
+          if (!res.started) return
+          orca.log(`Briefing: ${res.message}`)
+          return buildSnapshot(true)
+        })
+        .catch(logFailure('Briefing schedule failed'))
     }, settings.intervalSeconds * 1000)
     clockTimer.unref?.()
   }
@@ -936,10 +971,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
    */
   const openPromptVersionInOrca = async (version: string): Promise<{ kind: 'editor' | 'cli'; path: string; readOnlyCopy: boolean }> => {
     const file = promptVersionFile(version, paths)
+    const opened = await openPromptFileInOrca(file ?? writeBuiltinPromptCopy(paths))
+    return { ...opened, readOnlyCopy: file === null }
+  }
+
+  /** Open a prompt file Mentat chose (never a path from the panel) in an Orca editor tab, in view. */
+  const openPromptFileInOrca = async (file: string): Promise<{ kind: 'editor' | 'cli'; path: string }> => {
     const snap = latestSnapshot ?? (await buildSnapshot(false))
     const workspaces = snapshotWorkspaceRoots(snap).flatMap((r) => (r.workspaceId ? [{ workspaceId: r.workspaceId, root: r.root }] : []))
-    const opened = await openPathInOrca(fs.realpathSync(file ?? writeBuiltinPromptCopy(paths)), workspaces, true)
-    return { ...opened, readOnlyCopy: file === null }
+    return openPathInOrca(fs.realpathSync(file), workspaces, true)
   }
 
   const allowedLinkHosts = (): Set<string> => {
@@ -1348,6 +1388,76 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const version = promptVersionInput(input, 'supervisor.reviewPromptVersion')
     await loadSettings()
     return reviewPromptVersion(version, paths, promptMaxChars(settings.promptMaxChars)) as any
+  })
+
+  // The owner briefing at the top of the Briefings tab (see src/briefing-runner.ts).
+  orca.panels.handle('briefing.runNow', async () => {
+    lastPanelPing = Date.now()
+    await loadSettings()
+    const res = await briefing.runNow('manual')
+    return { message: res.message, snapshot: await buildSnapshot(true) } as any
+  })
+
+  orca.panels.handle('briefing.setEveryHours', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { hours } = inputRecord(input, 'briefing.setEveryHours')
+    if (typeof hours !== 'number' || !Number.isInteger(hours) || hours < 0 || hours > MAX_BRIEFING_EVERY_HOURS) {
+      throw new Error(`Briefing frequency must be 0 (off) or a whole number of hours up to ${MAX_BRIEFING_EVERY_HOURS}.`)
+    }
+    await orca.settings.set('briefingEveryHours', hours)
+    settings = { ...settings, briefingEveryHours: hours }
+    return (await buildSnapshot(true)) as any
+  })
+
+  // An earlier briefing with its thread; the id is a briefing name, never a path.
+  orca.panels.handle('briefing.get', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { id } = inputRecord(input, 'briefing.get')
+    return briefing.detail(String(id ?? '')) as any
+  })
+
+  orca.panels.handle('briefing.followUp', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { id, text } = inputRecord(input, 'briefing.followUp')
+    const detail = await briefing.followUp(String(id ?? ''), typeof text === 'string' ? text : '')
+    return { detail, snapshot: await buildSnapshot(true) } as any
+  })
+
+  // The owner's Send on a proposed task: the only way a task reaches the supervisor. `sha256` is
+  // of the text the panel showed; the file is read again and refused if it no longer matches.
+  orca.panels.handle('briefing.sendTask', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { briefingId, file, sha256 } = inputRecord(input, 'briefing.sendTask')
+    if (typeof briefingId !== 'string' || typeof file !== 'string' || typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) {
+      throw new Error('briefing.sendTask needs a briefing id, an assignment file name and the sha256 of the task shown')
+    }
+    const detail = await briefing.sendTask(briefingId, file, sha256)
+    return { detail, snapshot: await buildSnapshot(true) } as any
+  })
+
+  orca.panels.handle('briefing.dismissTask', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { briefingId, file } = inputRecord(input, 'briefing.dismissTask')
+    if (typeof briefingId !== 'string' || typeof file !== 'string') throw new Error('briefing.dismissTask needs a briefing id and an assignment file name')
+    const detail = briefing.dismissTask(briefingId, file)
+    return { detail, snapshot: await buildSnapshot(true) } as any
+  })
+
+  // View opens the prompt in use (a read-only copy for the built-in default); Edit first creates
+  // the owner's own file as a copy of the default. No path comes from the panel.
+  orca.panels.handle('briefing.openPrompt', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { edit } = inputRecord(input, 'briefing.openPrompt')
+    const bp = briefingPaths(paths)
+    const made = edit === true ? ensureOwnerBriefingPrompt(bp) : null
+    const file = made || fs.existsSync(bp.promptFile) ? bp.promptFile : writeBuiltinBriefingCopy(bp)
+    const created = Boolean(made?.created)
+    try {
+      const opened = await openPromptFileInOrca(file)
+      return { ok: true, ...opened, readOnlyCopy: file === bp.builtinCopy, created } as any
+    } catch (err: unknown) {
+      throw new Error(`${created ? 'Created' : 'Found'} the briefing prompt, but could not open it: ${errorMessage(err)}`)
+    }
   })
 
   orca.panels.handle('supervisor.briefingAction', async (input: any) => {
