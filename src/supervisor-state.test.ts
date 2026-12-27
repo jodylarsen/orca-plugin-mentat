@@ -782,9 +782,9 @@ describe('new prompt versions (M9)', () => {
 
     // Assert
     assert.equal(injected, true)
-    assert.equal(created, 'supervisor-prompt-v3.txt')
+    assert.equal(created, 'supervisor-prompt-v3.md')
     assert.match(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt'), 'utf8'), /^theirs/)
-    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v3.txt'), 'utf8').trim(), resolveActivePrompt(paths).text)
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v3.md'), 'utf8').trim(), resolveActivePrompt(paths).text)
     assert.deepEqual(fs.readdirSync(paths.promptDir).filter((f) => f.includes('.tmp')), [])
   })
 

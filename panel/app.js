@@ -8,6 +8,8 @@ import {
   promptApplyBlocker,
   promptApplyRequest,
   promptPickerModel,
+  promptShortName,
+  promptVersionLabel,
   sanitizeUiState,
   ZOOM_MAX,
   ZOOM_MIN
@@ -621,7 +623,7 @@ async function newPromptVersion() {
       if (!version) throw new Error('The worker did not name the new version')
       promptUi.selected = version
       promptUi.apply = null
-      const name = shortPromptName(version)
+      const name = promptShortName(version)
       if (res.openError) {
         showToast(`Stored ${name}, but it could not be opened: ${res.openError}. Press View to try again.`, true)
       } else {
@@ -636,11 +638,6 @@ async function newPromptVersion() {
     restoreFocus('btn-new-prompt')
   })
 }
-
-const shortPromptName = (version) =>
-  String(version || '')
-    .replace(/^supervisor-prompt-/i, '')
-    .replace(/\.txt$/i, '')
 
 /** The picker model for what is on screen, or a toast saying why Apply cannot go on. */
 function promptModelForApply() {
@@ -693,7 +690,7 @@ async function confirmPromptApply() {
       snapshot = await api.plugin.request('supervisor.setPromptVersion', request)
       const warnings = takePromptWarnings()
       promptUi.selected = ''
-      const applied = shortPromptName(snapshot?.clock?.activePromptVersion || request.version)
+      const applied = promptShortName(snapshot?.clock?.activePromptVersion || request.version)
       const done = `Active prompt set to ${applied} (${chars} characters)`
       showToast(warnings.length ? `${done}. ${warnings.join('; ')}` : done, warnings.length > 0)
     } catch (err) {
@@ -779,7 +776,7 @@ async function handleProposalAction(action, fileName) {
       'panel:proposal-approve',
       'supervisor.approvePromptProposal',
       { fileName, sha256: view.sha256 },
-      `Proposal ${fileName.replace(/\.txt$/i, '')} approved`,
+      `Proposal ${promptVersionLabel(fileName)} approved`,
       'Could not approve the proposal'
     )
     if (ok && promptUi.view?.fileName === fileName) promptUi.view = null
@@ -820,7 +817,7 @@ async function handleProposalAction(action, fileName) {
       'panel:proposal-reject',
       'supervisor.rejectPromptProposal',
       { fileName },
-      `Proposal ${fileName.replace(/\.txt$/i, '')} moved to proposals/rejected`,
+      `Proposal ${promptVersionLabel(fileName)} moved to proposals/rejected`,
       'Could not reject the proposal'
     )
     if (ok && promptUi.view?.fileName === fileName) {

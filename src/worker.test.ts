@@ -409,7 +409,7 @@ describe('worker integration', () => {
     await w.deactivate()
   })
 
-  it('lists prompt versions without .txt, switches symlink atomically, and handles setPromptVersion', async () => {
+  it('lists prompt versions without their extension, switches symlink atomically, and handles setPromptVersion', async () => {
     const paths = makeTempPaths()
     fs.rmSync(paths.promptFile, { force: true })
     const body = (n: number) => `Prompt v${n} {cycle} {completed_path}`
@@ -477,13 +477,13 @@ describe('worker integration', () => {
     const paths = defaultPaths(emptyHome)
 
     // Empty dir -> supervisor-prompt-v1, a copy of the built-in default (the approved prompt here)
-    assert.equal(createDraftPromptVersion(paths), 'supervisor-prompt-v1.txt')
-    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v1.txt'), 'utf8').trim(), DEFAULT_SUPERVISOR_PROMPT.trim())
+    assert.equal(createDraftPromptVersion(paths), 'supervisor-prompt-v1.md')
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v1.md'), 'utf8').trim(), DEFAULT_SUPERVISOR_PROMPT.trim())
     assert.equal(fs.existsSync(paths.promptFile), false)
 
     // Existing v4 -> supervisor-prompt-v5
     fs.writeFileSync(path.join(paths.promptDir, 'supervisor-prompt-v4.txt'), 'Prompt v4', 'utf8')
-    assert.equal(createDraftPromptVersion(paths), 'supervisor-prompt-v5.txt')
+    assert.equal(createDraftPromptVersion(paths), 'supervisor-prompt-v5.md')
     assert.equal(fs.existsSync(paths.promptFile), false)
   })
 
@@ -1686,12 +1686,12 @@ describe('worker: openFile', () => {
 
     const res: any = await w.request('supervisor.newPromptVersion')
 
-    assert.equal(res.version, 'supervisor-prompt-v4.txt')
+    assert.equal(res.version, 'supervisor-prompt-v4.md')
     assert.equal(res.openError, undefined)
-    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v4.txt'), 'utf8').trim(), v3)
-    assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: homeId, path: promptRel('supervisor-prompt-v4.txt') }])
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v4.md'), 'utf8').trim(), v3)
+    assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: homeId, path: promptRel('supervisor-prompt-v4.md') }])
     // Stored and listed, but neither active nor approved.
-    assert.ok(res.snapshot.clock.promptVersions.some((v: any) => v.name === 'supervisor-prompt-v4.txt'))
+    assert.ok(res.snapshot.clock.promptVersions.some((v: any) => v.name === 'supervisor-prompt-v4.md'))
     assert.equal(res.snapshot.clock.activePromptVersion, 'supervisor-prompt-v3')
     assert.equal(res.snapshot.clock.unapprovedPrompt, undefined)
     assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v3.txt')
@@ -1709,10 +1709,10 @@ describe('worker: openFile', () => {
 
     const res: any = await w.request('supervisor.newPromptVersion')
 
-    assert.equal(res.version, 'supervisor-prompt-v4.txt')
+    assert.equal(res.version, 'supervisor-prompt-v4.md')
     assert.match(res.openError, /no window|action_failed/)
-    assert.equal(fs.existsSync(path.join(paths.promptDir, 'supervisor-prompt-v4.txt')), true)
-    assert.ok(res.snapshot.clock.promptVersions.some((v: any) => v.name === 'supervisor-prompt-v4.txt'))
+    assert.equal(fs.existsSync(path.join(paths.promptDir, 'supervisor-prompt-v4.md')), true)
+    assert.ok(res.snapshot.clock.promptVersions.some((v: any) => v.name === 'supervisor-prompt-v4.md'))
     assert.equal(res.snapshot.clock.activePromptVersion, 'supervisor-prompt-v3')
     await w.deactivate()
   })
