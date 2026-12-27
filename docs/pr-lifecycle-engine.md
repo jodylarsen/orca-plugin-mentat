@@ -866,8 +866,20 @@ and a delta verdict never stands in for a whole-PR one.
 The review tool already writes one answer file per provider under
 `<stateDir>/pr-review/<owner>__<repo>-<n>-<head12>/`. Phase 0 (§14) adds a `verdict.json`
 next to them. That file records the overall verdict, the per-provider verdicts, the error
-kind (`quota`, `timeout`, `empty`, `spawn`, …), `diffHash`, `head`, `base` and the time. A
-delta run goes in its own folder (`…-<head12>-delta-<from12>/`), and its `verdict.json` also
+kind, `diffHash`, `round`, `head`, `base` and the time. The error kind is one of a fixed
+list (`validateVerdict` rejects any other):
+
+- a reviewer failed: `quota`, `timeout`, `empty`, `spawn`, `reviewer-error`. The top-level
+  kind is the one kind every failed reviewer shares, else `reviewer-error`;
+- the run stopped before any reviewer saw the diff, with `providers` empty: `ci` (CI failed,
+  errored or timed out), `secrets` (a secret-shaped string or the forge token in the diff),
+  `too-large` (over the size cap), `empty-diff`.
+
+`errorKind` is set exactly when the verdict is `error`. `diffHash` is null only on a `ci`
+stop, because the diff has not been fetched by then. Every other run, including a `secrets`,
+`too-large` or `empty-diff` refusal, has the hash of the diff text it fetched. The `ci`
+field of `verdict.json` uses the review tool's own CI outcome (`success`, `warning`,
+`failure`, `error`, `none`, `timeout`), not the engine's roll-up (§3.1). A delta run goes in its own folder (`…-<head12>-delta-<from12>/`), and its `verdict.json` also
 records `kind: "delta"`, `fromHead`, `deltaHash`, the changed files with their head-side
 changed line ranges, the files sent in full, and the result of a coverage check. That check
 confirms every changed file and every changed line is in the reviewer input. A failed
@@ -878,9 +890,13 @@ classifier, which already keeps empty or failed answers as `error`.
 ### 3.5 Findings, rounds, the round cap and delta reviews
 
 - A **round** is one review run on one head. `round` counts the distinct heads of this PR
-  that have a verdict file of either kind. It is derived from the files, so it survives a
-  lost record. A re-review of the same head, after a retarget or after an error, is not a
-  new round.
+  that have a verdict file of either kind **and whose run reached the reviewers**, plus the
+  head under review (`reviewRound` in `src/pr-review.ts`). A run that stopped before the
+  reviewers (`ci`, `secrets`, `too-large`, `empty-diff`; `providers` empty) is not a round,
+  and its `round` is null. It is derived from the files, so it survives a lost record. A
+  re-review of the same head, after a retarget or after an error, is not a new round. The
+  count reads only the review tool's own run folder, so a run started with `--out` elsewhere
+  is not counted until issue #22 is fixed.
 - **Whole-PR rounds**, 1 to `prLifecycleReviewRoundCap` (default **3**), review the full
   `base...head` diff. Before the cap every finding blocks. The way out is a fix and a clean
   re-review of the new head.
