@@ -506,11 +506,22 @@ export const VERDICT_FILE = 'verdict.json'
 export const VERDICT_SCHEMA = 1
 
 /**
- * Why a run ended before any reviewer saw the diff. `ci` is a failed, errored or timed-out CI.
+ * Why a run ended before any reviewer saw the diff. `ci` is a failed, errored or timed-out CI. `tdd-evidence` is a
+ * `--tdd-red` run whose red commit, repository or failing-tests file could not be used (see pr-review-tdd.ts).
  * The delta kinds (`not-ancestor`, `git`, `coverage`) occur only in a delta verdict.
  */
-export type RunErrorKind = 'ci' | 'secrets' | 'too-large' | 'empty-diff' | DeltaRunErrorKind
+export type RunErrorKind = 'ci' | 'secrets' | 'too-large' | 'empty-diff' | 'tdd-evidence' | DeltaRunErrorKind
 export type VerdictErrorKind = ProviderErrorKind | RunErrorKind
+
+/**
+ * What a `--tdd-red` run sent besides the diff: the red commit, the hash of the test diff
+ * `red..head` as the reviewers saw it, and the hash of the failing test names and opt-outs.
+ */
+export interface TddRedRecord {
+  red: string
+  testDiffHash: string
+  evidenceHash: string
+}
 
 export interface ProviderVerdict {
   name: string
@@ -523,8 +534,9 @@ export interface ProviderVerdict {
 /**
  * What the engine reads. The identity of a whole-PR verdict is
  * `(repo, number, head, diffHash)`; `diffHash` is the SHA-256 of the diff text the
- * reviewers were sent. `diffHash` is null only for a run that stopped at CI, before
- * the diff was fetched. `round` is the count of distinct heads of this PR with a
+ * reviewers were sent. `diffHash` is null only for a run that stopped before the diff was
+ * fetched: error kind `ci` (stopped at CI) or `tdd-evidence` (stopped at the cheap --tdd-red checks).
+ * `round` is the count of distinct heads of this PR with a
  * verdict file that reached the reviewers, or null for a run that did not.
  *
  * A delta verdict (`kind: 'delta'`, see `pr-review-delta.ts`) is keyed on
@@ -545,6 +557,8 @@ interface VerdictCommon {
   /** Non-null exactly when `verdict` is 'error'. */
   errorKind: VerdictErrorKind | null
   providers: ProviderVerdict[]
+  /** Present only for a run that reached the reviewers with `--tdd-red`; absent otherwise. */
+  tddRed?: TddRedRecord
   startedAt: string
   finishedAt: string
 }
@@ -564,7 +578,7 @@ export function sha256Hex(text: string): string {
 }
 
 const PROVIDER_ERROR_KINDS: ReadonlySet<string> = new Set(['quota', 'timeout', 'spawn', 'empty', 'reviewer-error'])
-const RUN_ERROR_KINDS: ReadonlySet<string> = new Set(['ci', 'secrets', 'too-large', 'empty-diff', ...DELTA_RUN_ERROR_KINDS])
+const RUN_ERROR_KINDS: ReadonlySet<string> = new Set(['ci', 'secrets', 'too-large', 'empty-diff', 'tdd-evidence', ...DELTA_RUN_ERROR_KINDS])
 const DELTA_ONLY_ERROR_KINDS: ReadonlySet<string> = new Set(DELTA_RUN_ERROR_KINDS)
 const VERDICTS: ReadonlySet<string> = new Set(['clean', 'findings', 'error'])
 const CI_OUTCOMES: ReadonlySet<string> = new Set(['success', 'warning', 'failure', 'error', 'none', 'timeout'])
@@ -634,9 +648,9 @@ export function validateVerdict(raw: unknown): { ok: true; verdict: VerdictFile 
   if (typeof errorKind === 'string' && DELTA_ONLY_ERROR_KINDS.has(errorKind) && !isDelta) return bad(`errorKind ${errorKind} is valid only in a delta verdict`)
   if (raw.diffHash === null) {
     if (isDelta) {
-      if (typeof errorKind !== 'string' || !DELTA_NO_INPUT_ERROR_KINDS.has(errorKind)) return bad('diffHash and deltaHash may be null only for an error of kind ci, not-ancestor or git')
-    } else if (errorKind !== 'ci') {
-      return bad('diffHash may be null only for an error of kind ci')
+      if (typeof errorKind !== 'string' || !DELTA_NO_INPUT_ERROR_KINDS.has(errorKind)) return bad('diffHash and deltaHash may be null only for an error of kind ci, not-ancestor, git or too-large')
+    } else if (errorKind !== 'ci' && errorKind !== 'tdd-evidence') {
+      return bad('diffHash may be null only for an error of kind ci or tdd-evidence')
     }
   } else if (typeof raw.diffHash !== 'string' || !SHA256_RE.test(raw.diffHash)) {
     return bad('diffHash must be a SHA-256 hex digest')
@@ -657,11 +671,20 @@ export function validateVerdict(raw: unknown): { ok: true; verdict: VerdictFile 
     providers.push(entry)
   }
   if (providers.length === 0) {
-    if (verdict !== 'error' || typeof errorKind !== 'string' || !RUN_ERROR_KINDS.has(errorKind)) return bad('providers may be empty only for a run that stopped before the reviewers, with an error kind of ci, secrets, too-large or empty-diff')
+    if (verdict !== 'error' || typeof errorKind !== 'string' || !RUN_ERROR_KINDS.has(errorKind)) return bad('providers may be empty only for a run that stopped before the reviewers, with an error kind of ci, secrets, too-large, empty-diff or tdd-evidence')
   } else {
     if (typeof errorKind === 'string' && RUN_ERROR_KINDS.has(errorKind)) return bad(`providers must be empty for an error of kind ${errorKind}`)
     const expected = overallVerdict(providers.map((p) => ({ name: p.name, verdict: p.verdict, text: '' })))
     if (expected !== verdict) return bad(`providers say ${expected}, but verdict is ${verdict}`)
+  }
+  let tddRed: TddRedRecord | undefined
+  if (raw.tddRed !== undefined) {
+    const t = raw.tddRed
+    if (!isObject(t)) return bad('tddRed must be an object with red, testDiffHash and evidenceHash')
+    if (typeof t.red !== 'string' || !SHA_RE.test(t.red)) return bad('tddRed.red must be a commit SHA')
+    if (typeof t.testDiffHash !== 'string' || !SHA256_RE.test(t.testDiffHash)) return bad('tddRed.testDiffHash must be a SHA-256 hex digest')
+    if (typeof t.evidenceHash !== 'string' || !SHA256_RE.test(t.evidenceHash)) return bad('tddRed.evidenceHash must be a SHA-256 hex digest')
+    tddRed = { red: t.red, testDiffHash: t.testDiffHash, evidenceHash: t.evidenceHash }
   }
   if (!isTimestamp(raw.startedAt)) return bad('startedAt must be a timestamp')
   if (!isTimestamp(raw.finishedAt)) return bad('finishedAt must be a timestamp')
@@ -676,7 +699,7 @@ export function validateVerdict(raw: unknown): { ok: true; verdict: VerdictFile 
     finishedAt: raw.finishedAt
   }
   if (!isDelta) {
-    return { ok: true, verdict: { schema: VERDICT_SCHEMA, kind: 'whole', repo: raw.repo, number: raw.number as number, head: raw.head, base: raw.base, ...rest } }
+    return { ok: true, verdict: { schema: VERDICT_SCHEMA, kind: 'whole', repo: raw.repo, number: raw.number as number, head: raw.head, base: raw.base, ...rest, ...(tddRed ? { tddRed } : {}) } }
   }
   const delta = validateDeltaFields(raw, errorKind)
   if (!delta.ok) return bad(delta.error)
