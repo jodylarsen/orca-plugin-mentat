@@ -859,7 +859,7 @@ describe('pr-review verdict.json', () => {
     it('accepts a valid verdict and returns it', () => {
       const r = prReview.parseVerdictFile(JSON.stringify(valid()))
       assert.ok(r.ok)
-      if (r.ok) assert.equal(r.verdict.diffHash, sha(DIFF))
+      if (r.ok && r.verdict.kind === 'whole') assert.equal(r.verdict.diffHash, sha(DIFF))
     })
 
     it('rejects anything that is not a well-formed verdict, with a reason', () => {
