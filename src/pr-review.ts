@@ -556,6 +556,48 @@ export interface VerdictFile {
   finishedAt: string
 }
 
+/**
+ * One design document a branch review read: a repository-relative path and, when only a section
+ * was sent, its heading text and `lines`, the 1-based inclusive `[first, last]` line ranges of
+ * the matching sections (a heading that occurs twice gives two ranges). `lines` is null exactly
+ * when the whole file was sent.
+ */
+export interface BranchArtifact {
+  path: string
+  heading: string | null
+  lines: [number, number][] | null
+}
+
+/**
+ * The verdict of a branch (design) review, which has no PR. Its identity is
+ * `(repo, branch, tip, designHash)`; `designHash` is the SHA-256 of the exact review
+ * input, and is never null because the input is built before any refusal. `since` is
+ * the tip of the last design review whose diff was added to the input, or null.
+ * `round` is non-null exactly when a reviewer ran. A branch run has no CI, so it has
+ * no `ci`, no `head`, no `base`, no `number` and no `diffHash`, and its error kind is
+ * never `ci`.
+ */
+export interface BranchVerdictFile {
+  schema: typeof VERDICT_SCHEMA
+  kind: 'branch'
+  repo: string
+  branch: string
+  tip: string
+  since: string | null
+  designHash: string
+  artifacts: BranchArtifact[]
+  round: number | null
+  verdict: ReviewVerdict
+  /** Non-null exactly when `verdict` is 'error'. Never 'ci'. */
+  errorKind: VerdictErrorKind | null
+  providers: ProviderVerdict[]
+  startedAt: string
+  finishedAt: string
+}
+
+/** Every kind of verdict.json a reader may meet. Narrow on `kind`. */
+export type AnyVerdictFile = VerdictFile | BranchVerdictFile
+
 export function sha256Hex(text: string): string {
   return createHash('sha256').update(text).digest('hex')
 }
@@ -603,36 +645,22 @@ function isTimestamp(x: unknown): x is string {
   return typeof x === 'string' && x.length > 0 && !Number.isNaN(Date.parse(x))
 }
 
-/** Check a parsed verdict.json. Each message names the field at fault. */
-export function validateVerdict(raw: unknown): { ok: true; verdict: VerdictFile } | { ok: false; error: string } {
+type Checked<T> = { ok: true; value: T } | { ok: false; error: string }
+
+/** The fields every kind shares: verdict, errorKind and providers, which must agree with each other. */
+function validateOutcome(
+  raw: Record<string, unknown>,
+  runKinds: ReadonlySet<string>
+): Checked<{ verdict: ReviewVerdict; errorKind: VerdictErrorKind | null; providers: ProviderVerdict[] }> {
   const bad = (error: string) => ({ ok: false as const, error })
-  if (!isObject(raw)) return bad('verdict must be a JSON object')
-  if (raw.schema !== VERDICT_SCHEMA) return bad(`schema must be ${VERDICT_SCHEMA}, got ${JSON.stringify(raw.schema)}`)
-  if (raw.kind !== 'whole') return bad(`kind must be "whole", got ${JSON.stringify(raw.kind)}`)
-  if (typeof raw.repo !== 'string') return bad('repo must be OWNER/REPO')
-  try {
-    repoPath(raw.repo)
-  } catch {
-    return bad('repo must be OWNER/REPO')
-  }
-  if (!Number.isInteger(raw.number) || (raw.number as number) <= 0) return bad('number must be a positive integer')
-  if (typeof raw.head !== 'string' || !SHA_RE.test(raw.head)) return bad('head must be a commit SHA')
-  if (typeof raw.base !== 'string' || !SHA_RE.test(raw.base)) return bad('base must be a commit SHA')
   if (typeof raw.verdict !== 'string' || !VERDICTS.has(raw.verdict)) return bad('verdict must be clean, findings or error')
   const verdict = raw.verdict as ReviewVerdict
   const errorKind = raw.errorKind
   if (verdict === 'error') {
-    if (typeof errorKind !== 'string' || !(PROVIDER_ERROR_KINDS.has(errorKind) || RUN_ERROR_KINDS.has(errorKind))) return bad('errorKind must name the error when verdict is error')
+    if (typeof errorKind !== 'string' || !(PROVIDER_ERROR_KINDS.has(errorKind) || runKinds.has(errorKind))) return bad('errorKind must name the error when verdict is error')
   } else if (errorKind !== null) {
     return bad(`errorKind must be null when verdict is ${verdict}`)
   }
-  if (raw.diffHash === null) {
-    if (errorKind !== 'ci' && errorKind !== 'tdd-evidence') return bad('diffHash may be null only for an error of kind ci or tdd-evidence')
-  } else if (typeof raw.diffHash !== 'string' || !SHA256_RE.test(raw.diffHash)) {
-    return bad('diffHash must be a SHA-256 hex digest')
-  }
-  if (raw.round !== null && (!Number.isInteger(raw.round) || (raw.round as number) <= 0)) return bad('round must be a positive integer or null')
-  if (raw.ci !== null && (typeof raw.ci !== 'string' || !CI_OUTCOMES.has(raw.ci))) return bad('ci must be a CI outcome or null')
   if (!Array.isArray(raw.providers)) return bad('providers must be an array')
   const providers: ProviderVerdict[] = []
   for (const p of raw.providers) {
@@ -647,12 +675,164 @@ export function validateVerdict(raw: unknown): { ok: true; verdict: VerdictFile 
     providers.push(entry)
   }
   if (providers.length === 0) {
-    if (verdict !== 'error' || typeof errorKind !== 'string' || !RUN_ERROR_KINDS.has(errorKind)) return bad('providers may be empty only for a run that stopped before the reviewers, with an error kind of ci, secrets, too-large, empty-diff or tdd-evidence')
+    if (verdict !== 'error' || typeof errorKind !== 'string' || !runKinds.has(errorKind)) {
+      return bad(`providers may be empty only for a run that stopped before the reviewers, with an error kind of ${[...runKinds].join(', ')}`)
+    }
   } else {
-    if (typeof errorKind === 'string' && RUN_ERROR_KINDS.has(errorKind)) return bad(`providers must be empty for an error of kind ${errorKind}`)
+    if (typeof errorKind === 'string' && runKinds.has(errorKind)) return bad(`providers must be empty for an error of kind ${errorKind}`)
     const expected = overallVerdict(providers.map((p) => ({ name: p.name, verdict: p.verdict, text: '' })))
     if (expected !== verdict) return bad(`providers say ${expected}, but verdict is ${verdict}`)
   }
+  return { ok: true, value: { verdict, errorKind: errorKind as VerdictErrorKind | null, providers } }
+}
+
+const BRANCH_ONLY_FIELDS = ['branch', 'tip', 'since', 'designHash', 'artifacts'] as const
+const WHOLE_ONLY_FIELDS = ['number', 'head', 'base', 'diffHash', 'ci', 'tddRed'] as const
+const BRANCH_RUN_ERROR_KINDS: ReadonlySet<string> = new Set(['secrets', 'too-large', 'empty-diff'])
+const MAX_BRANCH_ARTIFACTS = 50
+
+/**
+ * Why a design-document path cannot be a branch review artifact, or null when it can:
+ * repository-relative, forward slashes only, no empty, `.` or `..` segment, no drive or
+ * UNC prefix, no control character and nothing under `.git`.
+ */
+export function artifactPathProblem(p: string): string | null {
+  if (!p) return 'the path is empty'
+  if (/[\u0000-\u001f\u007f]/.test(p)) return 'the path has a control character'
+  if (p.includes('\\')) return 'use forward slashes, not backslashes, in the path'
+  if (p.startsWith('/')) return 'the path is absolute; give it relative to the repository root'
+  if (/^[A-Za-z]:/.test(p)) return 'the path has a drive prefix; give it relative to the repository root'
+  const segments = p.split('/')
+  if (segments.some((seg) => seg === '')) return 'the path has an empty segment (a doubled or trailing slash)'
+  if (segments.some((seg) => seg === '.' || seg === '..')) return 'the path has a . or .. segment and must stay inside the repository'
+  if (segments.some((seg) => seg.toLowerCase() === '.git')) return 'the path is inside .git'
+  return null
+}
+
+/**
+ * Why `branch` cannot be a branch name, or null. The rules of `git check-ref-format` in the part
+ * that matters here, plus: no space, control or invisible character of any kind (Unicode
+ * categories Z and C), so a name cannot pass for a sentence or hide text, at most 255 characters,
+ * and not `HEAD`. Used by the tool before it asks git, and by the verdict validator.
+ */
+export function branchNameProblem(branch: string): string | null {
+  if (!branch) return 'the branch name is empty'
+  if (branch.length > 255) return 'the branch name is longer than 255 characters'
+  if (branch.startsWith('-')) return 'the branch name starts with -'
+  if (/[\p{Z}\p{C}]/u.test(branch)) return 'the branch name has a space, control or invisible character'
+  if (/[~^:?*[\\]/.test(branch)) return 'the branch name has one of ~ ^ : ? * [ \\'
+  if (branch.toLowerCase() === 'head') return 'the branch name HEAD is not allowed: it names the checked-out commit, not a branch'
+  if (branch.includes('..') || branch.includes('@{') || branch.includes('//') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.') || branch === '@') return 'the branch name is not a valid git ref name'
+  if (branch.split('/').some((part) => part.startsWith('.') || part.endsWith('.lock'))) return 'the branch name is not a valid git ref name'
+  return null
+}
+
+function validateBranchLines(path: string, heading: string | null, lines: unknown): string | null {
+  if (heading === null) return lines === null ? null : `artifacts ${path}: lines must be null for a whole file`
+  if (!Array.isArray(lines) || lines.length === 0) return `artifacts ${path}: lines must be a non-empty list of [first, last] line pairs for a section`
+  for (const pair of lines) {
+    if (!Array.isArray(pair) || pair.length !== 2) return `artifacts ${path}: lines must hold [first, last] pairs`
+    const [from, to] = pair
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from) return `artifacts ${path}: lines needs whole numbers with 1 <= first <= last`
+  }
+  return null
+}
+
+function validateBranchArtifacts(raw: unknown): Checked<BranchArtifact[]> {
+  const bad = (error: string) => ({ ok: false as const, error })
+  if (!Array.isArray(raw) || raw.length === 0) return bad('artifacts must be a non-empty array')
+  if (raw.length > MAX_BRANCH_ARTIFACTS) return bad(`artifacts may hold at most ${MAX_BRANCH_ARTIFACTS} entries`)
+  const seen = new Set<string>()
+  const out: BranchArtifact[] = []
+  for (const a of raw) {
+    if (!isObject(a) || typeof a.path !== 'string') return bad('artifacts entries need a path')
+    const problem = artifactPathProblem(a.path)
+    if (problem) return bad(`artifacts path ${JSON.stringify(a.path)}: ${problem}`)
+    if (a.heading !== null && (typeof a.heading !== 'string' || !a.heading.trim())) return bad(`artifacts ${a.path}: heading must be null or a non-empty string`)
+    const linesProblem = validateBranchLines(a.path, a.heading as string | null, a.lines)
+    if (linesProblem) return bad(linesProblem)
+    const key = JSON.stringify([a.path, a.heading])
+    if (seen.has(key)) return bad(`artifacts lists ${a.path} twice with the same heading`)
+    seen.add(key)
+    out.push({ path: a.path, heading: a.heading as string | null, lines: a.lines === null ? null : (a.lines as [number, number][]).map(([from, to]) => [from, to] as [number, number]) })
+  }
+  return { ok: true, value: out }
+}
+
+function validateBranchVerdict(raw: Record<string, unknown>): { ok: true; verdict: BranchVerdictFile } | { ok: false; error: string } {
+  const bad = (error: string) => ({ ok: false as const, error })
+  for (const f of WHOLE_ONLY_FIELDS) if (f in raw) return bad(`${f} belongs to a whole-PR verdict, not a branch verdict`)
+  if (typeof raw.repo !== 'string') return bad('repo must be OWNER/REPO')
+  try {
+    repoPath(raw.repo)
+  } catch {
+    return bad('repo must be OWNER/REPO')
+  }
+  if (typeof raw.branch !== 'string') return bad('branch must be a branch name')
+  const branchProblem = branchNameProblem(raw.branch)
+  if (branchProblem) return bad(`branch must be a branch name: ${branchProblem}`)
+  if (typeof raw.tip !== 'string' || !SHA_RE.test(raw.tip)) return bad('tip must be a commit SHA')
+  if (raw.since !== null && (typeof raw.since !== 'string' || !SHA_RE.test(raw.since))) return bad('since must be a commit SHA or null')
+  if (typeof raw.designHash !== 'string' || !SHA256_RE.test(raw.designHash)) return bad('designHash must be a SHA-256 hex digest')
+  const artifacts = validateBranchArtifacts(raw.artifacts)
+  if (!artifacts.ok) return bad(artifacts.error)
+  const outcome = validateOutcome(raw, BRANCH_RUN_ERROR_KINDS)
+  if (!outcome.ok) return bad(outcome.error)
+  const { verdict, errorKind, providers } = outcome.value
+  if (providers.length > 0 ? !Number.isInteger(raw.round) || (raw.round as number) <= 0 : raw.round !== null) {
+    return bad('round must be a positive integer exactly when a reviewer ran, and null otherwise')
+  }
+  if (!isTimestamp(raw.startedAt)) return bad('startedAt must be a timestamp')
+  if (!isTimestamp(raw.finishedAt)) return bad('finishedAt must be a timestamp')
+  if (Date.parse(raw.finishedAt) < Date.parse(raw.startedAt)) return bad('finishedAt must not be before startedAt')
+  return {
+    ok: true,
+    verdict: {
+      schema: VERDICT_SCHEMA,
+      kind: 'branch',
+      repo: raw.repo,
+      branch: raw.branch,
+      tip: raw.tip,
+      since: raw.since as string | null,
+      designHash: raw.designHash,
+      artifacts: artifacts.value,
+      round: raw.round as number | null,
+      verdict,
+      errorKind,
+      providers,
+      startedAt: raw.startedAt,
+      finishedAt: raw.finishedAt
+    }
+  }
+}
+
+/** Check a parsed verdict.json. Each message names the field at fault. */
+export function validateVerdict(raw: unknown): { ok: true; verdict: AnyVerdictFile } | { ok: false; error: string } {
+  const bad = (error: string) => ({ ok: false as const, error })
+  if (!isObject(raw)) return bad('verdict must be a JSON object')
+  if (raw.schema !== VERDICT_SCHEMA) return bad(`schema must be ${VERDICT_SCHEMA}, got ${JSON.stringify(raw.schema)}`)
+  if (raw.kind === 'branch') return validateBranchVerdict(raw)
+  if (raw.kind !== 'whole') return bad(`kind must be "whole" or "branch", got ${JSON.stringify(raw.kind)}`)
+  for (const f of BRANCH_ONLY_FIELDS) if (f in raw) return bad(`${f} belongs to a branch verdict, not a whole-PR verdict`)
+  if (typeof raw.repo !== 'string') return bad('repo must be OWNER/REPO')
+  try {
+    repoPath(raw.repo)
+  } catch {
+    return bad('repo must be OWNER/REPO')
+  }
+  if (!Number.isInteger(raw.number) || (raw.number as number) <= 0) return bad('number must be a positive integer')
+  if (typeof raw.head !== 'string' || !SHA_RE.test(raw.head)) return bad('head must be a commit SHA')
+  if (typeof raw.base !== 'string' || !SHA_RE.test(raw.base)) return bad('base must be a commit SHA')
+  const outcome = validateOutcome(raw, RUN_ERROR_KINDS)
+  if (!outcome.ok) return bad(outcome.error)
+  const { verdict, errorKind, providers } = outcome.value
+  if (raw.diffHash === null) {
+    if (errorKind !== 'ci' && errorKind !== 'tdd-evidence') return bad('diffHash may be null only for an error of kind ci or tdd-evidence')
+  } else if (typeof raw.diffHash !== 'string' || !SHA256_RE.test(raw.diffHash)) {
+    return bad('diffHash must be a SHA-256 hex digest')
+  }
+  if (raw.round !== null && (!Number.isInteger(raw.round) || (raw.round as number) <= 0)) return bad('round must be a positive integer or null')
+  if (raw.ci !== null && (typeof raw.ci !== 'string' || !CI_OUTCOMES.has(raw.ci))) return bad('ci must be a CI outcome or null')
   let tddRed: TddRedRecord | undefined
   if (raw.tddRed !== undefined) {
     const t = raw.tddRed
@@ -677,7 +857,7 @@ export function validateVerdict(raw: unknown): { ok: true; verdict: VerdictFile 
       round: raw.round as number | null,
       ci: raw.ci as CiOutcome | null,
       verdict,
-      errorKind: errorKind as VerdictErrorKind | null,
+      errorKind,
       providers,
       startedAt: raw.startedAt,
       finishedAt: raw.finishedAt,
@@ -687,7 +867,7 @@ export function validateVerdict(raw: unknown): { ok: true; verdict: VerdictFile 
 }
 
 /** Parse and validate the text of a verdict.json. Never throws. */
-export function parseVerdictFile(text: string): { ok: true; verdict: VerdictFile } | { ok: false; error: string } {
+export function parseVerdictFile(text: string): { ok: true; verdict: AnyVerdictFile } | { ok: false; error: string } {
   let raw: unknown
   try {
     raw = JSON.parse(text)
@@ -698,7 +878,7 @@ export function parseVerdictFile(text: string): { ok: true; verdict: VerdictFile
 }
 
 /** Read and validate a verdict.json. A missing, unreadable or invalid file is `ok: false`, never a throw. */
-export function readVerdictFile(file: string): { ok: true; verdict: VerdictFile } | { ok: false; error: string } {
+export function readVerdictFile(file: string): { ok: true; verdict: AnyVerdictFile } | { ok: false; error: string } {
   let text: string
   try {
     text = fs.readFileSync(file, 'utf8')
@@ -734,7 +914,7 @@ let verdictTmpCounter = 0
  * when it starts (see `clearVerdictFile`), so a file that exists was written by the latest
  * run on that folder, and no file means that run did not finish or could not write one.
  */
-export function writeVerdictFile(dir: string, verdict: VerdictFile): string {
+export function writeVerdictFile(dir: string, verdict: AnyVerdictFile): string {
   const checked = validateVerdict(verdict)
   if (!checked.ok) throw new Error(`refusing to write an invalid verdict: ${checked.error}`)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -781,7 +961,7 @@ export function reviewRound(runsDir: string, repo: string, number: number, head:
   for (const entry of entries) {
     if (!entry.startsWith(prefix)) continue
     const read = readVerdictFile(path.join(runsDir, entry, VERDICT_FILE))
-    if (read.ok && read.verdict.repo === repo && read.verdict.number === number && read.verdict.providers.length > 0) heads.add(read.verdict.head)
+    if (read.ok && read.verdict.kind === 'whole' && read.verdict.repo === repo && read.verdict.number === number && read.verdict.providers.length > 0) heads.add(read.verdict.head)
   }
   return heads.size
 }
