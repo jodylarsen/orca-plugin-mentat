@@ -76,12 +76,17 @@ and a file that changed in between is refused ("changed since you viewed it").
 - **Supervisor tab.** Proposals are listed under the prompt version picker.
   **View** shows the text and a line diff against the active prompt.
   **Approve** works only for the proposal that is open; it stores that text as
-  the next `supervisor-prompt-v<N>.txt` and makes it active. **Reject** moves
+  the next `supervisor-prompt-v<N>.md` and makes it active. A proposal file
+  may be `.md` or `.txt`. **Reject** moves
   the file to `proposals/rejected/`.
 - **Viewing and editing a version.** The panel does not show the prompt text
   of a stored version. **View** opens the selected
-  `supervisor-prompt-v<N>.txt` in an Orca editor tab (Orca picks the editor by
-  file extension, so a `.txt` version opens as plain text). **New version**
+  version in an Orca editor tab. Orca picks the editor by file extension:
+  versions are stored as `supervisor-prompt-v<N>.md` and open in the markdown
+  editor. A version stored earlier as `.txt` still works everywhere and opens
+  as plain text. Numbers are counted across both extensions, so a number is
+  never used twice. The pointer to the active version is still named
+  `current.txt`, whatever it points to. **New version**
   stores a copy of the active prompt as the next version and opens it; the
   copy is neither active nor approved. Nothing saved in the editor is used
   until it is applied. **Apply** is enabled once the selected version was
