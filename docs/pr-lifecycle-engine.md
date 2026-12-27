@@ -1920,6 +1920,18 @@ the gate once.
 | 3. Dispatch | `act+dispatch` | `prLifecycleDispatch = all` (G4) with `prLifecycleMaxDispatches = 1`, within the load, owner and heavy-build limits. The cap is raised only by the owner | Per repository, the first `prLifecycleDispatchCompletions` finished dispatches (default 10), each of which pushed a new head, not a number of days; no dispatch loops; the median time from `ci_red` or `review_findings` back to `ci_pending` measured (owner, 2026-12-24 18:03) |
 | 4. Widen | `act+dispatch` | Add repositories to `prLifecycleRepos` one at a time | |
 
+**Phase 0 status.** Items (a), (b) and (i) are built and merged: (a) `verdict.json` in #18,
+(b) the GitHub adapter in #19 and (i) the test runner in #20. The reviews of those PRs filed
+these follow-up issues, none blocking:
+
+- #21: `verdict.json` validation does not check the cross-field invariants;
+- #22: `reviewRound` ignores runs started with `--out`;
+- #23: the GitHub CI roll-up keeps one check run per name, not per name and app;
+- #24: GitHub required checks that come from rulesets are not read;
+- #25: test runner log handling (scrub while streaming, open the log safely) and straggler
+  processes;
+- #26: test runner scrub gaps (ANSI codes, escaped JSON, hyphen lookbehinds, over-redaction).
+
 Kill switch at every phase: `prLifecycleMode = off`, turning the supervisor clock off (§6.1),
 or the existing global pause. Each phase
 is reversible by setting the mode back.
