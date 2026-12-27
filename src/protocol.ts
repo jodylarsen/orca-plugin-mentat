@@ -365,8 +365,6 @@ export interface BriefingRun {
   error?: string
   /** The launch call failed, but the agent may have started all the same. */
   launchUnknown?: boolean
-  /** Mentat closed this briefing's agent sessions. */
-  sessionsClosed?: boolean
 }
 
 export interface BriefingRunSummary extends BriefingRun {

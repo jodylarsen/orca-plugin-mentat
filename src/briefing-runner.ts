@@ -27,7 +27,6 @@ import {
   readBriefingThread,
   reconcileBriefingRuns,
   reconcileBriefingThread,
-  setThreadSession,
   settleAssignment,
   BRIEFING_LIST_LIMIT
 } from './briefing-agent'
@@ -52,6 +51,44 @@ export const LAUNCH_UNKNOWN_HOLD_MS = 10 * 60_000
 /** The newest briefings whose agent sessions are kept for follow-ups; older sessions are closed. */
 export const BRIEFING_SESSIONS_KEPT = 2
 
+/** Mentat's own key-value storage (the plugin's `orca.storage`), which is not in the briefing folder. */
+export interface BriefingStore {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+}
+
+const LEDGER_KEY = 'briefing.ledger'
+const MAX_LEDGER_BRIEFINGS = 200
+
+/**
+ * What Mentat itself did, kept where the briefing agent's folder is not: the terminal handles its
+ * own launches returned, per briefing, and how many tasks the owner sent for each. Follow-ups are
+ * delivered only to these handles and only these are closed; the count holds the task cap even if
+ * the thread file is emptied.
+ */
+interface BriefingLedger {
+  sessions: Record<string, string[]>
+  sent: Record<string, number>
+}
+
+function parseLedger(raw: unknown): BriefingLedger {
+  const record = (value: unknown): Array<[string, unknown]> =>
+    value && typeof value === 'object' && !Array.isArray(value) ? Object.entries(value).filter(([id]) => isBriefingId(id)) : []
+  const from = raw && typeof raw === 'object' ? (raw as { sessions?: unknown; sent?: unknown }) : {}
+  return {
+    sessions: Object.fromEntries(
+      record(from.sessions)
+        .map(([id, handles]): [string, string[]] => [id, Array.isArray(handles) ? handles.filter((h): h is string => typeof h === 'string' && h !== '') : []])
+        .filter(([, handles]) => handles.length > 0)
+    ),
+    sent: Object.fromEntries(record(from.sent).filter((entry): entry is [string, number] => Number.isInteger(entry[1]) && (entry[1] as number) > 0))
+  }
+}
+
+/** The newest briefings' entries only (ids sort by time), so the record cannot grow without end. */
+const newest = <T>(entries: Record<string, T>): Record<string, T> =>
+  Object.fromEntries(Object.entries(entries).sort(([a], [b]) => b.localeCompare(a)).slice(0, MAX_LEDGER_BRIEFINGS))
+
 export interface BriefingRunnerDeps {
   paths: SupervisorPaths
   cli: CliRunner
@@ -59,6 +96,7 @@ export interface BriefingRunnerDeps {
   settings: () => PluginSettings
   /** The supervisor's terminal handle; '' when none is known. */
   supervisorHandle: () => string
+  store: BriefingStore
   logError: (source: string, err: unknown) => void
   now?: () => number
 }
@@ -90,6 +128,34 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
   /** `<briefing id>/<assignment id>` of the mails being sent right now. */
   const sending = new Set<string>()
   let pollInFlight: Promise<boolean> | null = null
+  let ledger: BriefingLedger | null = null
+
+  /** Rejects when the storage cannot be read: without the record nothing is reused, closed or sent. */
+  const loadLedger = async (): Promise<BriefingLedger> => (ledger ??= parseLedger(await deps.store.get(LEDGER_KEY)))
+
+  /** Change the record and save it. A save that fails is logged; this worker goes on with what it knows. */
+  const updateLedger = async (change: (current: BriefingLedger) => BriefingLedger): Promise<void> => {
+    const next = change(await loadLedger())
+    ledger = { sessions: newest(next.sessions), sent: newest(next.sent) }
+    try {
+      await deps.store.set(LEDGER_KEY, ledger)
+    } catch (err: unknown) {
+      logError('briefing', `Mentat's record of briefing sessions and sent tasks was not saved: ${errorMessage(err)}`)
+    }
+  }
+
+  /** Every handle that may be the supervisor's terminal: the one resolved now and the one saved in the settings. */
+  const supervisorHandles = (): Set<string> => new Set([deps.supervisorHandle(), deps.settings().supervisorTerminal ?? ''].filter(Boolean))
+
+  /** Record a terminal Mentat's own launch returned as a session of this briefing. Never rejects. */
+  const recordSession = async (id: string, handle: string): Promise<void> => {
+    if (!handle || supervisorHandles().has(handle)) return
+    try {
+      await updateLedger((current) => ({ ...current, sessions: { ...current.sessions, [id]: [...new Set([...(current.sessions[id] ?? []), handle])] } }))
+    } catch (err: unknown) {
+      logError('briefing', `The agent session of briefing ${id} was not recorded, so it will not be reused or closed: ${errorMessage(err)}`)
+    }
+  }
 
   /** What Mentat knows that the agent should not have to find out: open blockers and decisions, and which projects to leave out. */
   const contextNote = (): string => {
@@ -152,6 +218,7 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
         throw err
       }
       if (terminalHandle) patchBriefingRun(bp, run.id, { terminalHandle })
+      await recordSession(run.id, terminalHandle)
       return { run: { ...run, ...(terminalHandle ? { terminalHandle } : {}) }, message: `Briefing run started (${run.id}).` }
     } catch (err: unknown) {
       if (!launchRecorded) patchBriefingRun(bp, run.id, { status: 'failed', finishedAtMs: now(), error: errorMessage(err) })
@@ -192,11 +259,17 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     }
   }
 
-  /** The handle of this briefing's agent session when its terminal is still connected and writable. */
+  /**
+   * The handle of this briefing's agent session when its terminal is still connected and writable.
+   * Only a handle from Mentat's own launch record counts: the briefing folder's files can name any
+   * terminal, the supervisor's included, and a follow-up sent there would read as the owner's
+   * instruction. No session is reused while the supervisor's terminal is not known, and never one
+   * whose handle is a supervisor terminal.
+   */
   const liveSession = async (id: string): Promise<string> => {
-    const handles = [readBriefingThread(bp, id).sessionHandle, readBriefingState(bp).state.runs.find((r) => r.id === id)?.terminalHandle].filter(
-      (h): h is string => Boolean(h)
-    )
+    if (!deps.supervisorHandle()) return ''
+    const supervisors = supervisorHandles()
+    const handles = ((await loadLedger()).sessions[id] ?? []).filter((h) => !supervisors.has(h)).reverse()
     if (handles.length === 0) return ''
     const { terminals } = await listAllTerminals(cli)
     return handles.find((h) => terminals.some((t) => t.handle === h && t.connected && t.writable)) ?? ''
@@ -224,8 +297,7 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
       } else {
         // A new session has seen neither the briefing nor the thread: it is told where to read them.
         const handle = await launchAgent(followUpMessage({ ...base, newSession: { threadPath: files.thread } }))
-        if (handle) setThreadSession(bp, id, handle)
-        patchBriefingRun(bp, id, { sessionsClosed: false })
+        await recordSession(id, handle)
       }
     } catch (err: unknown) {
       patchFollowUp(bp, id, asked.id, { status: 'failed', error: errorMessage(err) })
@@ -243,7 +315,10 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     const supervisor = deps.supervisorHandle()
     if (!supervisor) throw new Error('No supervisor terminal is known, so the task was not sent. Start the supervisor, then send it again.')
     // Recorded as sending and taken out of the outbox before the mail goes out: never sent twice.
-    const assignment = claimTaskProposal(bp, id, file, String(sha256 ?? ''), now())
+    // The count of tasks sent is Mentat's own, so emptying the thread file does not reset the cap.
+    const sentBefore = (await loadLedger()).sent[id] ?? 0
+    const assignment = claimTaskProposal(bp, id, file, String(sha256 ?? ''), now(), sentBefore)
+    await updateLedger((current) => ({ ...current, sent: { ...current.sent, [id]: Math.max(current.sent[id] ?? 0, sentBefore) + 1 } }))
     const key = `${id}/${assignment.id}`
     sending.add(key)
     try {
@@ -271,32 +346,35 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
   /**
    * Close the agent sessions of briefings that no longer need one: every briefing but the newest
    * few, and a briefing run that timed out. A briefing with a follow-up still waiting keeps its
-   * session. Each briefing is handled once; a follow-up that starts a new session resets that.
+   * session. Only handles in Mentat's own launch record are closed, never one read from the
+   * briefing folder, never a supervisor terminal, and nothing while the supervisor's terminal is
+   * not known. A briefing's handles leave the record once they were closed.
    */
   const closeOldSessions = async (runs: BriefingRun[]): Promise<boolean> => {
-    const due = runs
-      .map((run, index) => ({ run, index, thread: readBriefingThread(bp, run.id) }))
-      .filter(({ run, index, thread }) => {
-        if (run.sessionsClosed || run.status === 'running') return false
-        if (index < BRIEFING_SESSIONS_KEPT && run.status !== 'timed-out') return false
-        return !thread.followUps.some((f) => f.status === 'pending')
-      })
-      .map(({ run, thread }) => ({ id: run.id, handles: [...new Set([run.terminalHandle, thread.sessionHandle].filter((h): h is string => Boolean(h)))] }))
+    if (!deps.supervisorHandle()) return false
+    const { sessions } = await loadLedger()
+    const due = Object.keys(sessions).filter((id) => {
+      const index = runs.findIndex((r) => r.id === id)
+      if (index < 0) return true
+      const run = runs[index]
+      if (run.status === 'running') return false
+      if (index < BRIEFING_SESSIONS_KEPT && run.status !== 'timed-out') return false
+      return !readBriefingThread(bp, id).followUps.some((f) => f.status === 'pending')
+    })
     if (due.length === 0) return false
-    const live = due.some((d) => d.handles.length > 0) ? (await listAllTerminals(cli)).terminals : []
-    // The handles come from files the agent can write: the supervisor's terminal is never closed from here.
-    const supervisor = deps.supervisorHandle()
-    for (const { id, handles } of due) {
-      for (const handle of handles) {
-        if (handle === supervisor || !live.some((t) => t.handle === handle && t.connected)) continue
+    const live = (await listAllTerminals(cli)).terminals
+    const supervisors = supervisorHandles()
+    for (const id of due) {
+      for (const handle of sessions[id]) {
+        if (supervisors.has(handle) || !live.some((t) => t.handle === handle && t.connected)) continue
         try {
           await cli(['terminal', 'close', '--environment', 'local', '--terminal', handle])
         } catch (err: unknown) {
           logError('briefing', `The agent session ${handle} of briefing ${id} was not closed: ${errorMessage(err)}`)
         }
       }
-      patchBriefingRun(bp, id, { sessionsClosed: true })
     }
+    await updateLedger((ledger) => ({ ...ledger, sessions: Object.fromEntries(Object.entries(ledger.sessions).filter(([id]) => !due.includes(id))) }))
     return true
   }
 

@@ -250,6 +250,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     cli,
     settings: () => settings,
     supervisorHandle: () => resolvedSupervisorHandle,
+    // Mentat's own record of the sessions it launched and the tasks sent: not in the briefing folder.
+    store: { get: (key) => orca.storage.get(key), set: (key, value) => orca.storage.set(key, value as any) },
     logError
   })
 

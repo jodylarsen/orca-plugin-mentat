@@ -138,6 +138,14 @@ test('owner briefing: a proposed task that cannot be shown in full, or has no va
   assert.match(ownerBriefingHtml(view({ shown: detail({ proposals: [cases[0]] }) }), {}, T0), /larger than 65536 bytes/)
 })
 
+test('owner briefing: a proposed task with invisible characters names the reason, shows the escapes, and has no Send', () => {
+  const p = proposal({ task: 'Fix the\\u{200B}build', sha256: '', problem: 'contains invisible characters (shown as \\u{...})' })
+  const html = ownerBriefingHtml(view({ shown: detail({ proposals: [p] }) }), {}, T0)
+  assert.equal(html.includes('data-briefing-action="send-task"'), false)
+  assert.match(html, /Cannot be sent: contains invisible characters/)
+  assert.ok(html.includes('Fix the\\u{200B}build'))
+})
+
 test('owner briefing: a proposed task is escaped everywhere, and its buttons wait while one is being sent', () => {
   const p = proposal({ file: `assign-f1-1.json"${XSS}`, followUpId: XSS, subject: XSS, task: XSS, problem: XSS })
   const html = ownerBriefingHtml(view({ shown: detail({ proposals: [p, proposal()] }) }), { busy: 'task' }, T0)

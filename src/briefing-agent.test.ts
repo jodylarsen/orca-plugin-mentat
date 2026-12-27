@@ -27,6 +27,7 @@ import {
   reconcileBriefingRuns,
   reconcileBriefingThread,
   settleAssignment,
+  taskProposalHash,
   withBriefingLock,
   type BriefingPaths,
   type BriefingScheduleFacts
@@ -379,6 +380,40 @@ describe('briefing thread and assignments', () => {
       assert.deepEqual([p.sha256, p.task], ['', ''])
       assert.throws(() => claimTaskProposal(bp, id, p.file, p.sha256, T0), /cannot be sent/)
     }
+  })
+
+  it('refuses a proposed task with characters the owner cannot see, and shows them as escapes', () => {
+    const bp = tempBriefingPaths()
+    const id = completedBriefing(bp)
+    const hidden: Array<[string, string, string]> = [
+      ['tag character', 'Fix the build\u{E0041}\u{E007F}', '\\u{E0041}\\u{E007F}'],
+      ['bidi override', 'Fix \u202Edliub eht', '\\u{202E}'],
+      ['zero-width space', 'Fix the\u200Bbuild', '\\u{200B}'],
+      ['zero-width joiner', 'Fix\u200Dit', '\\u{200D}'],
+      ['private use', 'Fix \uE000', '\\u{E000}'],
+      ['lone surrogate', 'Fix \uD800 it', '\\u{D800}'],
+      ['control character', 'Fix it\u0007', '\\u{7}'],
+      ['line separator', 'Fix it\u2028Approved', '\\u{2028}']
+    ]
+    for (const [name, text, escape] of hidden) {
+      for (const value of [{ subject: 'A task', task: text }, { subject: text, task: 'x' }]) {
+        writeAssignment(bp, id, 'assign-f1-1.json', value)
+        const [p] = listTaskProposals(bp, id, T0)
+        assert.match(String(p.problem), /contains invisible characters/, name)
+        assert.equal(p.sha256, '', name)
+        assert.ok(`${p.subject}\n${p.task}`.includes(escape), `${name} is shown as ${escape}`)
+        assert.doesNotMatch(`${p.subject}${p.task}`, /[\p{Cf}\p{Co}\p{Cs}\u0007\u2028]/u, name)
+        assert.throws(() => claimTaskProposal(bp, id, p.file, taskProposalHash(value.subject, value.task), T0), /contains invisible characters/, name)
+      }
+    }
+    // A subject is one line: a tab or a line break in it is refused too; a task keeps its lines and tabs.
+    writeAssignment(bp, id, 'assign-f1-1.json', { subject: 'Two\nlines', task: 'x' })
+    assert.match(String(listTaskProposals(bp, id, T0)[0].problem), /contains invisible characters/)
+    writeAssignment(bp, id, 'assign-f1-1.json', { subject: 'Ship it \u{1F680} \u2764\uFE0F caf\u00E9', task: 'Line one.\r\n\tLine two \u{1F44D}\u{1F3FD}.\n\u65E5\u672C\u8A9E' })
+    const [ok] = listTaskProposals(bp, id, T0)
+    assert.equal(ok.problem, undefined)
+    assert.match(ok.sha256, /^[0-9a-f]{64}$/)
+    assert.equal(claimTaskProposal(bp, id, ok.file, ok.sha256, T0).status, 'sending')
   })
 
   it('takes no more tasks for one briefing than the cap, and a dismissed proposal is gone', () => {

@@ -259,8 +259,7 @@ function parseRun(raw: any): BriefingRun | null {
     ...(Number.isFinite(raw.finishedAtMs) ? { finishedAtMs: raw.finishedAtMs } : {}),
     ...(typeof raw.terminalHandle === 'string' && raw.terminalHandle ? { terminalHandle: raw.terminalHandle } : {}),
     ...(typeof raw.error === 'string' && raw.error ? { error: raw.error } : {}),
-    ...(raw.launchUnknown === true ? { launchUnknown: true } : {}),
-    ...(raw.sessionsClosed === true ? { sessionsClosed: true } : {})
+    ...(raw.launchUnknown === true ? { launchUnknown: true } : {})
   }
 }
 
@@ -359,8 +358,6 @@ export function patchBriefingRun(bp: BriefingPaths, id: string, patch: Partial<O
 export interface BriefingThread {
   followUps: BriefingFollowUp[]
   assignments: BriefingAssignment[]
-  /** Terminal of the session a follow-up started, when the run's own session was gone. */
-  sessionHandle?: string
 }
 
 const emptyThread = (): BriefingThread => ({ followUps: [], assignments: [] })
@@ -380,8 +377,7 @@ function readThreadDetailed(bp: BriefingPaths, id: string): { thread: BriefingTh
       return {
         thread: {
           followUps: raw.followUps.filter((f: any) => f && typeof f.id === 'string' && typeof f.text === 'string'),
-          assignments: raw.assignments.filter((a: any) => a && typeof a.id === 'string' && typeof a.task === 'string'),
-          ...(typeof raw.sessionHandle === 'string' && raw.sessionHandle ? { sessionHandle: raw.sessionHandle } : {})
+          assignments: raw.assignments.filter((a: any) => a && typeof a.id === 'string' && typeof a.task === 'string')
         }
       }
     }
@@ -430,9 +426,6 @@ export function patchFollowUp(bp: BriefingPaths, id: string, followUpId: string,
   }))
 }
 
-export function setThreadSession(bp: BriefingPaths, id: string, sessionHandle: string): void {
-  mutateThread(bp, id, (thread) => ({ thread: { ...thread, sessionHandle }, result: undefined }))
-}
 
 function followUpAt(bp: BriefingPaths, id: string, f: BriefingFollowUp, nowMs: number): BriefingFollowUp {
   if (f.status !== 'pending' && f.status !== 'timed-out') return f
@@ -488,6 +481,52 @@ function parseAssignment(text: string): { subject: string; task: string } | null
   return { subject, task }
 }
 
+// Characters the owner cannot see or that change how the text reads: format characters (zero-width,
+// bidi controls, tag characters; the zero-width joiner too, which no plain task needs), unassigned
+// and private-use code points, lone surrogates, line and paragraph separators, and control
+// characters. A task keeps its line feeds, carriage returns and tabs; a subject is one line.
+const HIDDEN_IN_TASK = /[\p{Cf}\p{Cn}\p{Co}\p{Cs}\p{Zl}\p{Zp}]|[^\P{Cc}\n\r\t]/gu
+const HIDDEN_IN_SUBJECT = /[\p{Cf}\p{Cn}\p{Co}\p{Cs}\p{Zl}\p{Zp}\p{Cc}]/gu
+const HIDDEN_PROBLEM = 'contains invisible characters (shown here as \\u{...}), so what you would approve is not what you can see'
+
+/** The text with every hidden character replaced by a visible `\u{HEX}` escape; null when it has none. */
+function hiddenShown(text: string, hidden: RegExp): string | null {
+  const shown = text.replace(hidden, (ch) => `\\u{${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase()}}`)
+  return shown === text ? null : shown
+}
+
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0
+const O_NONBLOCK = fs.constants.O_NONBLOCK ?? 0
+
+/**
+ * An assignment file's bytes, read from one descriptor: opened without following a link and
+ * without blocking on a pipe, checked on the descriptor itself (so the file cannot be swapped
+ * between the check and the read), and never more than the cap plus one byte.
+ */
+function readAssignmentBytes(file: string): { text: string; mtimeMs: number } | { problem: string } | null {
+  // Where the platform cannot refuse a link at open, refuse it before.
+  const before = fs.lstatSync(file, { throwIfNoEntry: false })
+  if (!before) return null
+  if (!before.isFile()) return { problem: 'not a regular file' }
+  let fd: number
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+  } catch (err: any) {
+    return err?.code === 'ENOENT' ? null : { problem: 'not a regular file' }
+  }
+  try {
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile()) return { problem: 'not a regular file' }
+    const buf = Buffer.alloc(MAX_ASSIGNMENT_BYTES + 1)
+    let read = 0
+    for (let n = -1; n !== 0 && read < buf.length; read += n) n = fs.readSync(fd, buf, read, buf.length - read, read)
+    if (read > MAX_ASSIGNMENT_BYTES) return { problem: `larger than ${MAX_ASSIGNMENT_BYTES} bytes, so its full text cannot be shown` }
+    return { text: buf.subarray(0, read).toString('utf8'), mtimeMs: stat.mtimeMs }
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 const INVALID_ASSIGNMENT = `not a JSON object with a subject (at most ${MAX_SUBJECT_CHARS} characters) and a task (at most ${MAX_TASK_CHARS} characters), so its full text cannot be shown`
 
 /**
@@ -498,12 +537,17 @@ const INVALID_ASSIGNMENT = `not a JSON object with a subject (at most ${MAX_SUBJ
 function readProposal(file: string, name: string, nowMs: number): BriefingTaskProposal | null {
   const followUpId = ASSIGNMENT_FILE_RE.exec(name)?.[1] ?? ''
   const invalid = (problem: string): BriefingTaskProposal => ({ file: name, followUpId, subject: '', task: '', sha256: '', problem })
-  const stat = fs.lstatSync(file, { throwIfNoEntry: false })
-  if (!stat) return null
-  if (!stat.isFile()) return invalid('not a regular file')
-  if (stat.size > MAX_ASSIGNMENT_BYTES) return invalid(`larger than ${MAX_ASSIGNMENT_BYTES} bytes, so its full text cannot be shown`)
-  const parsed = parseAssignment(fs.readFileSync(file, 'utf8'))
-  if (!parsed) return nowMs - stat.mtimeMs < ASSIGNMENT_SETTLE_MS && nowMs >= stat.mtimeMs ? null : invalid(INVALID_ASSIGNMENT)
+  const bytes = readAssignmentBytes(file)
+  if (!bytes) return null
+  if ('problem' in bytes) return invalid(bytes.problem)
+  const parsed = parseAssignment(bytes.text)
+  if (!parsed) return nowMs - bytes.mtimeMs < ASSIGNMENT_SETTLE_MS && nowMs >= bytes.mtimeMs ? null : invalid(INVALID_ASSIGNMENT)
+  const subjectShown = hiddenShown(parsed.subject, HIDDEN_IN_SUBJECT)
+  const taskShown = hiddenShown(parsed.task, HIDDEN_IN_TASK)
+  if (subjectShown !== null || taskShown !== null) {
+    // No hash: the text with its hidden characters made visible is shown, and cannot be sent.
+    return { ...invalid(HIDDEN_PROBLEM), subject: subjectShown ?? parsed.subject, task: taskShown ?? parsed.task }
+  }
   return { file: name, followUpId, ...parsed, sha256: taskProposalHash(parsed.subject, parsed.task) }
 }
 
@@ -562,17 +606,20 @@ export function dismissTaskProposal(bp: BriefingPaths, id: string, name: string)
 
 /**
  * The owner's Send, first half: read the file again, check it is still the text the owner was
- * shown (`sha256` from `listTaskProposals`), record the task as `sending` and take the file out of
+ * shown (`sha256` from `listTaskProposals`; `sentBefore` is how many tasks the caller knows were
+ * sent for this briefing), record the task as `sending` and take the file out of
  * the outbox, all under the lock and before any mail goes out. Whatever happens after this, the
  * same file is never mailed twice.
  */
-export function claimTaskProposal(bp: BriefingPaths, id: string, name: string, sha256: string, nowMs: number): BriefingAssignment {
+export function claimTaskProposal(bp: BriefingPaths, id: string, name: string, sha256: string, nowMs: number, sentBefore = 0): BriefingAssignment {
   const { outbox } = briefingFiles(bp, id)
   assertAssignmentName(name)
   return mutateThread(bp, id, (thread) => {
     const proposal = readProposal(path.join(outbox, name), name, Number.POSITIVE_INFINITY)
     if (!proposal) throw new Error(GONE)
-    const problem = proposal.problem ?? (thread.assignments.length >= MAX_ASSIGNMENTS_PER_BRIEFING ? overCap(thread.assignments.length) : '')
+    // `sentBefore` is the caller's own count, kept where the agent cannot write: the thread file may have been emptied.
+    const sent = Math.max(thread.assignments.length, sentBefore)
+    const problem = proposal.problem ?? (sent >= MAX_ASSIGNMENTS_PER_BRIEFING ? overCap(sent) : '')
     if (problem) throw new Error(`This task cannot be sent: ${problem}.`)
     if (proposal.sha256 !== sha256) throw new Error('The proposed task changed since it was shown. Read it again before sending it.')
     const base = name.replace(/\.json$/, '')
