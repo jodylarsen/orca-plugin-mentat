@@ -437,7 +437,7 @@ export async function collectOrcaMindMap(
       ignoredFolderAgents += 1
       // A folder repo can be hidden like a git one (same `hiddenAt`). Only an agent whose worktree id
       // names the repo can be matched; a `folder:<id>` id names a workspace, so it stays with the shown ones.
-      if (folderRepos.has(rk) && hiddenRepoKeys.has(rk)) hiddenFolderAgents.push(a)
+      if (projectCopiesComplete && folderRepos.has(rk) && hiddenRepoKeys.has(rk)) hiddenFolderAgents.push(a)
       else folderAgents.push(a)
       continue
     }

@@ -24,6 +24,8 @@ interface FakeOrca {
   repoListFails?: string[]
   /** Hosts whose `orca project list` fails. */
   projectListFails?: string[]
+  /** Hosts whose `orca project list` answers with `truncated: true`. */
+  projectListTruncated?: string[]
   environments?: Row[]
   /** `orca environment list` fails. */
   environmentListFails?: boolean
@@ -50,7 +52,10 @@ function fakeCli(data: FakeOrca) {
     if (a === 'project') {
       if ((data.projectListFails || []).includes(host)) throw new Error('project list unavailable')
       const rows = data.projects || []
-      return { projects: rows.filter((p) => !p.onHost || p.onHost === host) }
+      return {
+        projects: rows.filter((p) => !p.onHost || p.onHost === host),
+        ...((data.projectListTruncated || []).includes(host) ? { truncated: true } : {})
+      }
     }
     if (a === 'repo') {
       if ((data.repoListFails || []).includes(host)) throw new Error('repo list unavailable')
@@ -671,6 +676,12 @@ describe('projects hidden in the Orca sidebar', () => {
       assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, undefined)
     })
 
+    it('shows a locally hidden project when a paired host answered a truncated project list', async () => {
+      const res = await collectOrcaMindMap(paired, [], 1, fakeCli({ ...world, projectListTruncated: ['box-2'] }).cli)
+
+      assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, undefined)
+    })
+
     it('shows a locally hidden project when the paired hosts could not be listed', async () => {
       const res = await collectOrcaMindMap(paired, [], 1, fakeCli({ ...world, environmentListFails: true }).cli)
 
@@ -779,6 +790,20 @@ describe('projects hidden in the Orca sidebar', () => {
       assert.equal(res.nodes['project:folder-agents']?.hiddenInOrca, undefined)
       assert.deepEqual(sessionsUnder(res, 'project:folder-agents'), ['s6'])
       assert.equal(res.nodes['project:folder-agents']?.metrics?.totalChildren, 1)
+    })
+
+    it('keeps the agents of a hidden folder with the shown ones when a host could not be read', async () => {
+      const { cli } = fakeCli({
+        projects: [PROJECT, NOTES],
+        repos: [repoRow('r1'), folderRepo({ hiddenAt: HIDDEN_AT })],
+        agents,
+        environmentListFails: true
+      })
+
+      const res = await collectOrcaMindMap({ ...SETTINGS, includePairedHosts: true }, [], 1, cli)
+
+      assert.equal(res.nodes['project:hidden-folder-agents'], undefined)
+      assert.deepEqual(sessionsUnder(res, 'project:folder-agents'), ['s5', 's6'])
     })
 
     it('keeps the agents of a shown folder with the other folder agents', async () => {
