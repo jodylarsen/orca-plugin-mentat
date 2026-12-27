@@ -12,6 +12,7 @@ import {
   ZOOM_MAX,
   ZOOM_MIN
 } from './logic.js'
+import { createOwnerBriefingController } from './owner-briefing-actions.js'
 import { proposalActionKey } from './prompt-proposals.js'
 import { createDetailController } from './session-detail.js'
 import { renderBriefingsView, renderCoverageView, renderSupervisorView, renderTicketsView } from './views.js'
@@ -59,6 +60,19 @@ const promptUi = { selected: '', viewed: [], apply: null, view: null, currentVie
 let promptBusy = false
 const proposalGate = createConfirmGate()
 let proposalArmTimer = null
+
+// The owner briefing card at the top of the Briefings tab: its state and its own listeners.
+const ownerBriefing = createOwnerBriefingController({
+  api,
+  getSnapshot: () => snapshot,
+  setSnapshot: (snap) => {
+    snapshot = snap
+  },
+  render: (force) => renderAll(force),
+  reload: () => loadSnapshot(true),
+  showToast
+})
+ownerBriefing.init(document)
 
 function showToast(msg, isError = false) {
   const el = $('toast')
@@ -249,7 +263,7 @@ function renderAll(force = false) {
     if (activeTab === 'mindmap') renderMindMap(main, snapshot, mmState)
     else if (activeTab === 'supervisor') renderSupervisorView(main, snapshot, promptUi)
     else if (activeTab === 'tickets') renderTicketsView(main, snapshot)
-    else if (activeTab === 'briefings') renderBriefingsView(main, snapshot)
+    else if (activeTab === 'briefings') renderBriefingsView(main, snapshot, ownerBriefing.ui)
     else if (activeTab === 'coverage') renderCoverageView(main, snapshot)
 
     if (activeWakeMode) {
@@ -283,6 +297,7 @@ async function loadSnapshot(refresh = false) {
     const method = refresh ? 'supervisor.refresh' : 'supervisor.snapshot'
     snapshot = await api.plugin.request(method)
     initDefaultExpansion(snapshot)
+    ownerBriefing.onSnapshot()
     renderAll(refresh)
   } catch (err) {
     reportError('panel:snapshot', err)
