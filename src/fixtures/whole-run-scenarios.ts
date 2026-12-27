@@ -60,6 +60,8 @@ interface Observed {
   exit: number
   printed: string[]
   files: Record<string, string>
+  /** Every file of every run folder under <state>/pr-review after the run, by folder name then file name. */
+  folders: Record<string, Record<string, string>>
   outDirRelative: string | null
   /** The files left in an explicit --out folder after the run, or null when none was given. */
   explicitOutFiles: string[] | null
@@ -107,7 +109,17 @@ async function scenario(opts: { world?: Partial<World>; runs?: number; argsFor?:
       const r = await runPrReview(args, deps)
       const files: Record<string, string> = {}
       if (r.outDir && fs.existsSync(r.outDir)) for (const name of fs.readdirSync(r.outDir).sort()) files[name] = norm(fs.readFileSync(path.join(r.outDir, name), 'utf8'))
-      observed.push({ exit: r.exitCode, printed, files, outDirRelative: r.outDir ? norm(r.outDir) : null, explicitOutFiles: args.outDir ? (fs.existsSync(args.outDir) ? fs.readdirSync(args.outDir).sort() : []) : null, slotCalls })
+      const folders: Record<string, Record<string, string>> = {}
+      const runsDir = path.join(stateDir, 'pr-review')
+      if (fs.existsSync(runsDir)) {
+        for (const folder of fs.readdirSync(runsDir).sort()) {
+          const dir = path.join(runsDir, folder)
+          if (!fs.statSync(dir).isDirectory()) continue
+          folders[folder] = {}
+          for (const name of fs.readdirSync(dir).sort()) folders[folder][name] = norm(fs.readFileSync(path.join(dir, name), 'utf8'))
+        }
+      }
+      observed.push({ exit: r.exitCode, printed, files, folders, outDirRelative: r.outDir ? norm(r.outDir) : null, explicitOutFiles: args.outDir ? (fs.existsSync(args.outDir) ? fs.readdirSync(args.outDir).sort() : []) : null, slotCalls })
     }
     return observed
   } finally {

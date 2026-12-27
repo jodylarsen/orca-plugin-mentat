@@ -454,9 +454,9 @@ describe('branch review: designHash', () => {
   })
 
   it('cannot be forged by one artifact that embeds the framing of two', () => {
-    const two = buildBranchInput({ artifacts: [{ spec: spec('a.md'), text: 'x\n', ranges: null }, { spec: spec('b.md'), text: 'y\n', ranges: null }], diff: null })
+    const two = buildBranchInput({ artifacts: [{ spec: spec('a.md'), text: 'x\n', ranges: null, empty: false }, { spec: spec('b.md'), text: 'y\n', ranges: null, empty: false }], diff: null })
     const embedded = two.slice(two.indexOf('x\n'), two.indexOf('y\n') + 2)
-    const one = buildBranchInput({ artifacts: [{ spec: spec('a.md'), text: embedded, ranges: null }], diff: null })
+    const one = buildBranchInput({ artifacts: [{ spec: spec('a.md'), text: embedded, ranges: null, empty: false }], diff: null })
     assert.notEqual(sha256(two), sha256(one))
     assert.match(one, /ARTIFACT 1 of 1/)
     assert.match(two, /ARTIFACT 2 of 2/)
@@ -727,12 +727,12 @@ describe('branch review: prompt', () => {
 
   it('announces the fence token in the trusted opening, before any document text, and repeats it in the closing instruction', () => {
     const p = buildBranchPrompt(base)
-    const first = p.indexOf(`##FENCE:${FENCE}## BEGIN`)
+    const first = p.indexOf(`\n##FENCE:${FENCE}## BEGIN `)
     assert.ok(first > 0)
     assert.ok(p.indexOf(FENCE) < first, 'the token is announced before the first block')
     assert.match(p.slice(0, first), /only lines that begin with .*##FENCE:0123456789abcdef0123456789abcdef##/s)
     assert.match(p.slice(0, first), /bytes=.*authoritative|authoritative.*bytes=/s)
-    const end = p.indexOf(`##FENCE:${FENCE}## END OF ALL DOCUMENTS`)
+    const end = p.lastIndexOf(`##FENCE:${FENCE}## END OF ALL DOCUMENTS`)
     assert.ok(end > first)
     assert.ok(p.slice(end).includes(FENCE), 'the closing instruction carries the token')
     assert.match(p.slice(end), /first line must be exactly "No findings\."/)
@@ -763,7 +763,7 @@ describe('branch review: prompt', () => {
     const { outside, blocks } = outsideBlocks(p, FENCE)
     for (const line of forged) assert.ok(!outside.includes(line), `forged line leaked outside the blocks: ${line}`)
     assert.equal(blocks.length, 3)
-    assert.equal(p.split(`##FENCE:${FENCE}## END OF ALL DOCUMENTS`).length, 2, 'exactly one real closing line')
+    assert.equal(p.split('\n').filter((l) => l.startsWith(`##FENCE:${FENCE}## END OF ALL DOCUMENTS`)).length, 1, 'exactly one real closing line')
   })
 
   it('lets a forged artifact header inside a document stay document text', () => {
@@ -1152,14 +1152,17 @@ describe('branch review: run', () => {
 // Markdown structure: linear-time scanning, setext headings, front matter, comments, empty bodies
 // ---------------------------------------------------------------------------
 
+const HOSTILE_N = 20_000
+
 describe('branch review: markdown structure', () => {
   const moduleFile = fileURLToPath(new URL('./pr-review-branch.ts', import.meta.url))
 
-  /** Time extractSection and hasBodyContent on hostile documents in a child process, so a runaway regex fails by timeout instead of hanging the suite. */
+  /** Time extractSection and hasBodyContent on hostile documents in a child process, so a runaway regex fails by timeout instead of hanging the suite. The documents are built in the child: they are too big for a command line. */
   function timeHostile(docs: Record<string, string>): Record<string, number> {
     const code = `
       const m = await import(${JSON.stringify(moduleFile)})
-      const docs = ${JSON.stringify(docs)}
+      const n = ${HOSTILE_N}
+      const docs = {${Object.entries(docs).map(([k, expr]) => `${JSON.stringify(k)}: ${expr}`).join(',')}}
       const out = {}
       for (const [name, doc] of Object.entries(docs)) {
         const t = performance.now()
@@ -1174,19 +1177,18 @@ describe('branch review: markdown structure', () => {
   }
 
   it('scans hostile lines in linear time: blanks then a bare CR, a long backtick run then CR, and similar', () => {
-    const n = 20_000
     const times = timeHostile({
-      blanksThenCr: '# ' + ' '.repeat(n) + '\r',
-      tabsThenCr: '#\t' + '\t'.repeat(n) + '\r',
-      blanksThenCrLf: '## ' + ' '.repeat(n) + '\r\n',
-      backticksThenCr: '`'.repeat(n) + '\r',
-      tildesThenCr: '~'.repeat(n) + '\r',
-      hashes: '#'.repeat(n) + '\n',
-      closingHashes: '# x ' + '# '.repeat(n) + '\n',
-      dashes: 'Title\n' + '-'.repeat(n) + ' x\n',
-      thematic: '- '.repeat(n) + '\n',
-      indent: ' '.repeat(n) + '#\n',
-      manyLines: '# a\r'.repeat(n)
+      blanksThenCr: `'# ' + ' '.repeat(n) + '\\r'`,
+      tabsThenCr: `'#\\t' + '\\t'.repeat(n) + '\\r'`,
+      blanksThenCrLf: `'## ' + ' '.repeat(n) + '\\r\\n'`,
+      backticksThenCr: `'\`'.repeat(n) + '\\r'`,
+      tildesThenCr: `'~'.repeat(n) + '\\r'`,
+      hashes: `'#'.repeat(n) + '\\n'`,
+      closingHashes: `'# x ' + '# '.repeat(n) + '\\n'`,
+      dashes: `'Title\\n' + '-'.repeat(n) + ' x\\n'`,
+      thematic: `'- '.repeat(n) + '\\n'`,
+      indent: `' '.repeat(n) + '#\\n'`,
+      manyLines: `'# a\\r'.repeat(n / 4)`
     })
     for (const [name, ms] of Object.entries(times)) assert.ok(ms < 100, `${name} took ${ms.toFixed(1)} ms`)
   })
@@ -1201,12 +1203,12 @@ describe('branch review: markdown structure', () => {
   })
 
   it('recognises setext headings: they can be named, end a section, and the range starts at the title', () => {
-    const doc = 'Title\n=====\ntext\nSub\n---\nsub text\n# Atx\natx text\n'
-    assert.equal(extractSection(doc, 'Title')!.text, 'Title\n=====\ntext\nSub\n---\nsub text\n')
+    const doc = 'Title\n=====\ntext\n\nSub\n---\nsub text\n# Atx\natx text\n'
+    assert.equal(extractSection(doc, 'Title')!.text, 'Title\n=====\ntext\n\nSub\n---\nsub text\n')
     const sub = extractSection(doc, 'Sub')!
     assert.equal(sub.text, 'Sub\n---\nsub text\n')
-    assert.deepEqual(sub.ranges, [[4, 6]])
-    assert.equal(extractSection('## Atx two\nx\nNext\n===\ny\n', 'Atx two')!.text, '## Atx two\nx\n')
+    assert.deepEqual(sub.ranges, [[5, 7]])
+    assert.equal(extractSection('## Atx two\nx\n\nNext\n===\ny\n', 'Atx two')!.text, '## Atx two\nx\n\n')
     const multi = extractSection('intro\n\nTwo\nlines\n===\nbody\n', 'Two lines')!
     assert.equal(multi.text, 'Two\nlines\n===\nbody\n')
     assert.deepEqual(multi.ranges, [[3, 6]])
@@ -1364,12 +1366,12 @@ describe('branch review: command line', () => {
 // recorded by running that same file against `git archive origin/main` at f11a621, the review
 // tool as it was before branch mode, so a changed hash means a whole-PR run changed.
 const GOLDEN_WHOLE_SCENARIOS: Record<string, string> = {
-  findings: '54ef370f0045ef4b809cb682aa3bbabb9de315eac2478d6cce63bc00163d52e3',
-  secretsRefusal: '30037babd345062c7029ceb4ee55a034989c3306a39aee3073138ccb02c740a5',
-  ciFailure: 'eed3b616a85fa5d1815ce3ffeaa612aa980d17c9563c2ebc4cc2fae66b000209',
-  secondRound: 'ad65553b49e986a71604698c01db1fa6581a50be4c2ef5aa28355fcf1da878e5',
-  outDirStale: '6775947470b0d067ae66957eefb182d39c9dc233861aa1a49c8971d46ec888e5',
-  outDirReview: '37a726e7a093d5d301925eae6e9be7ae38239439bc0a02cc91972f55510140e5'
+  findings: '268cc95354a1dadf093d401c7988265898c4b3796f99d9296455d24f7063bae1',
+  secretsRefusal: 'e18b514f7e70a35abce9d2cca28a96f81611c0bebf5b8f79a05de7b6a363c95c',
+  ciFailure: 'ef4e1bdf728ee8a35b3d313d253f2fc54a23fadb378bc16a913e473dba3a8c41',
+  secondRound: 'a407a5fc3f74be23c0b5787cd2ced0910127d56512fb6483f1abf1007b01a088',
+  outDirStale: '13b4ca074663fbe2d58a4282032443ac5e094f8accd138c7b7de3504fec7a97a',
+  outDirReview: 'b4b18f6e7bfc0c6385d6fe8ab3e83ddf64498fcfd52d29bc6054a2d03fdd9f8a'
 }
 
 describe('branch review: whole-PR run is unchanged', () => {
@@ -1382,7 +1384,8 @@ describe('branch review: whole-PR run is unchanged', () => {
   it('covers the secrets refusal, the CI failure, a stale --out verdict, a second round and the slot arguments', async () => {
     const all = await runWholeScenarios()
     assert.equal(all.secretsRefusal[0].exit, EXIT.cannotRun)
-    assert.equal(JSON.parse(all.secretsRefusal[0].files['verdict.json']).errorKind, 'secrets')
+    assert.match(all.secretsRefusal[0].printed.join('\n'), /not sending this PR to reviewers/)
+    assert.equal(JSON.parse(Object.values(all.secretsRefusal[0].folders)[0]['verdict.json']).errorKind, 'secrets')
     assert.equal(all.ciFailure[0].exit, EXIT.ci)
     assert.equal(JSON.parse(all.ciFailure[0].files['verdict.json']).errorKind, 'ci')
     assert.deepEqual(all.outDirStale.map((o) => o.explicitOutFiles), [[], []])

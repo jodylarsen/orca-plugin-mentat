@@ -15,6 +15,7 @@ import {
   ciBlocksReview,
   configProblems,
   createForgeClient,
+  expandHome,
   failingCiReport,
   fetchCiStatus,
   overallErrorKind,
@@ -69,6 +70,8 @@ export interface RunDeps {
   /** Directory for per-run answer folders and the slot lock files. */
   stateDir: string
   acquireSlot?: (dir: string, slots: number) => Promise<() => void>
+  /** Branch mode only: draws the per-run fence token candidate (default 128 random bits). Tests inject it. */
+  fence?: () => string
   runReviewer?: (inv: ReviewerInvocation, cwd: string, timeoutMs: number) => Promise<ProcessOutcome>
 }
 
@@ -190,8 +193,22 @@ async function runOneReviewer(spec: ReviewerSpec, prompt: string, deps: RunDeps,
   return (await attemptReview(spec, prompt, deps, workRoot)).result
 }
 
-function readContext(file: string | undefined): string {
+/** Is `file` the forge token file (the same path after resolving links, or the same file)? Reads no content. */
+function isTokenFile(file: string, tokenFile: string): boolean {
+  try {
+    const token = expandHome(tokenFile)
+    if (fs.realpathSync(file) === fs.realpathSync(token)) return true
+    const a = fs.statSync(file)
+    const b = fs.statSync(token)
+    return a.ino !== 0 && a.ino === b.ino && a.dev === b.dev
+  } catch {
+    return false // the token file is not there, or the context is unreadable (reported when it is read)
+  }
+}
+
+function readContext(file: string | undefined, forbidden?: string): string {
   if (!file) return ''
+  if (forbidden && isTokenFile(file, forbidden)) throw new CannotRun(`--context ${file} is the forge token file; give a file of context text`)
   try {
     return fs.readFileSync(file, 'utf8').slice(0, CONTEXT_MAX_CHARS)
   } catch (err: any) {
@@ -318,8 +335,8 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
 /** Branch (design review) mode: no PR, no forge call, no token. See pr-review-branch.ts. */
 async function runBranch(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const r = await runBranchReview(
-    { repo: args.repo, branch: args.branch!, artifacts: args.artifacts ?? [], repoDir: args.repoDir, since: args.since, context: readContext(args.contextFile), outDir: args.outDir },
-    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir) }
+    { repo: args.repo, branch: args.branch!, artifacts: args.artifacts ?? [], repoDir: args.repoDir, since: args.since, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
+    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, fence: deps.fence, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir) }
   )
   const exitCode = r.verdict === 'clean' ? EXIT.clean : r.verdict === 'findings' ? EXIT.findings : EXIT.reviewerError
   return { exitCode, verdict: r.verdict, outDir: r.outDir, results: r.results }
