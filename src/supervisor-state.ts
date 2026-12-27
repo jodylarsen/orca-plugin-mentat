@@ -49,9 +49,12 @@ import {
 import {
   BUILTIN_PROMPT_LABEL,
   BUILTIN_PROMPT_NAME,
+  isPromptVersionFile,
   listPromptProposals,
   prepareProposalTarget,
   promptMaxChars,
+  promptVersionLabel,
+  readApprovedRecord,
   resolveActivePrompt
 } from './prompt-approval'
 import type {
@@ -1389,7 +1392,7 @@ export function readClockState(
     if (fs.existsSync(paths.promptDir)) {
       const files = fs
         .readdirSync(paths.promptDir)
-        .filter((file) => file.endsWith('.txt') && file !== 'current.txt' && !file.includes('.tmp'))
+        .filter(isPromptVersionFile)
         .sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }))
       for (const file of files) {
         const fullPath = path.join(paths.promptDir, file)
@@ -1405,7 +1408,7 @@ export function readClockState(
         }
         promptVersions.push({
           name: file,
-          label: file.replace(/\.txt$/i, ''),
+          label: promptVersionLabel(file),
           text
         })
       }
@@ -1454,6 +1457,7 @@ export function readClockState(
     terminalWritable: runtime.terminalWritable,
     supervisorAgentState: runtime.supervisorAgentState,
     activePromptVersion,
+    ...(activePrompt.fileName ? { activePromptFile: activePrompt.fileName } : {}),
     activePromptText,
     activePromptChars: activePromptText.length,
     promptMaxChars: maxChars,
@@ -1904,13 +1908,20 @@ async function performWake(
     const hasCustomPrompt =
       fs.existsSync(paths.promptFile) ||
       (fs.existsSync(paths.promptDir) &&
-        fs.readdirSync(paths.promptDir).some((f) => f.endsWith('.txt') && f !== 'current.txt' && !f.includes('.tmp')))
+        fs.readdirSync(paths.promptDir).some(isPromptVersionFile))
     const useVersionedReview = hasCustomPrompt && fs.existsSync(paths.reviewLogPath)
     let body: string
     if (useVersionedReview) {
       const activePrompt = resolveActivePrompt(paths)
       const activeChars = activePrompt.text.length
-      const activeName = activePrompt.version === BUILTIN_PROMPT_LABEL ? 'the built-in default' : `${activePrompt.version}.txt`
+      // The approved file's real name, with its extension, so the supervisor can read it.
+      const approvedFile = readApprovedRecord(paths).record?.fileName || ''
+      const activeName =
+        activePrompt.version === BUILTIN_PROMPT_LABEL
+          ? 'the built-in default'
+          : promptVersionLabel(approvedFile) === activePrompt.version
+            ? approvedFile
+            : activePrompt.version
       const maxChars = promptMaxChars(settings.promptMaxChars)
       const proposalPath = prepareProposalTarget(paths, completed)
       const sizeRule =
@@ -1931,7 +1942,7 @@ async function performWake(
         `(the active prompt is ${activeName}, ${activeChars} characters; preserve the {cycle} and {completed_path} placeholders) ` +
         `and note in ${paths.reviewLogPath} what you changed and why. ` +
         `This is a proposal only: the owner approves or rejects it in Mentat, and Mentat does not use a prompt the owner has not approved. ` +
-        `Do not write any supervisor-prompt-v<N>.txt file in ${paths.promptDir} and do not create, edit or repoint ${paths.promptFile}. ` +
+        `Do not write any supervisor-prompt-v<N>.md or supervisor-prompt-v<N>.txt file in ${paths.promptDir} and do not create, edit or repoint ${paths.promptFile}. ` +
         sizeRule +
         `Do not modify ${paths.completedPath} during this self-review.`
     } else {
