@@ -45,9 +45,44 @@ terms, with these meanings, in new code, UI text and agent-facing text.
 : A forge's status check on a commit (GitHub Actions, Forgejo CI). Always write
   "CI check", never plain "check", for these.
 
+**Briefing**
+: Plain *briefing* is a project's blockers and decisions, kept in its
+  `.mentat` file and listed per project on the Briefings tab. The owner's
+  daily summary is always an *owner briefing*.
+
+**Owner briefing**
+: The short markdown summary the briefing agent writes for the owner: what
+  needs them today, repository changes, tickets completed, progress, and what
+  could not be checked. One file per briefing run, shown at the top of the
+  Briefings tab.
+
+**Briefing agent**
+: The second agent Mentat launches, beside the supervisor. It only reads: it
+  writes owner briefings and answers follow-ups, and hands work to the
+  supervisor instead of doing it. Its prompt is the built-in default or the
+  owner's `briefing-prompt.md`.
+
+**Briefing run**
+: One launch of the briefing agent to write one owner briefing, started by
+  **Run now** or by the built-in clock every `briefingEveryHours` hours (0,
+  the default, is off). Its status is running, completed, failed or timed out
+  (no briefing written within 30 minutes). Only one is in progress at a time.
+  Always write "briefing run", never plain "run".
+
+**Follow-up**
+: A question or instruction the owner types under an owner briefing. It goes
+  to the briefing agent with that briefing as context, and the answer is
+  appended under the briefing. A briefing's follow-ups and assignments are its
+  *thread*.
+
+**Assignment**
+: A task the briefing agent hands to the supervisor because a follow-up asked
+  for work. The agent writes it to a file; Mentat mails it to the supervisor
+  and lists it under the thread.
+
 **Run**
 : Only an Orca orchestration Run. Do not call a wake, check or self-review a
-  run.
+  run. A *briefing run* is always written in full.
 
 **Retired terms**
 : *tick* (now *wake*), *cycle* (now *check*, except the `{cycle}` placeholder),
