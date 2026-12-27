@@ -111,7 +111,7 @@ export function briefingPaths(paths: SupervisorPaths): BriefingPaths {
     stateFile: path.join(dir, 'state.json'),
     lockFile: path.join(dir, 'state.lock'),
     promptFile: path.join(paths.promptDir, 'briefing-prompt.md'),
-    builtinCopy: path.join(paths.stateDir, 'briefing-prompt-builtin.md')
+    builtinCopy: path.join(paths.stateDir, 'briefing-prompt-default.READ-ONLY-COPY.md')
   }
 }
 

@@ -2439,7 +2439,7 @@ describe('worker: owner briefing', () => {
     const edited: any = await w.request('briefing.openPrompt', { edit: true })
     assert.deepEqual([edited.readOnlyCopy, edited.created], [false, true])
     assert.ok(fs.readFileSync(ownerPrompt, 'utf8').includes('{briefing_path}'))
-    assert.equal(host.callsOf('editor.open')[1].path, path.relative(fs.realpathSync(paths.home), fs.realpathSync(ownerPrompt)))
+    assert.equal((host.callsOf('editor.open')[1] as { path?: string }).path, path.relative(fs.realpathSync(paths.home), fs.realpathSync(ownerPrompt)))
 
     fs.writeFileSync(ownerPrompt, 'Mine. Write to {briefing_path}.\n', 'utf8')
     const again: any = await w.request('briefing.openPrompt', { edit: true })
@@ -2463,12 +2463,12 @@ describe('worker: owner briefing', () => {
       for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r))
     }
     await flush()
-    assert.equal(callsOf(calls, 'agent', 'launch').length, 0, 'nothing before the first clock tick')
+    assert.equal(callsOf(calls, 'agent', 'launch').length, 0, 'nothing before the clock first fires')
     for (let i = 0; i < 180; i++) {
       mock.timers.tick(1000)
       await flush()
     }
-    assert.equal(callsOf(calls, 'agent', 'launch').length, 1, 'three ticks, one briefing run')
+    assert.equal(callsOf(calls, 'agent', 'launch').length, 1, 'the clock fired three times: one briefing run')
     const state = JSON.parse(fs.readFileSync(path.join(ownerDir(paths), 'state.json'), 'utf8'))
     assert.deepEqual(state.runs.map((r: any) => [r.status, r.trigger, r.startedAtMs]), [['running', 'scheduled', 1_060_000]])
     await w.deactivate()

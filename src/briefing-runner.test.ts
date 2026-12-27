@@ -163,33 +163,33 @@ describe('briefing runner: a briefing run', () => {
 describe('briefing runner: the schedule', () => {
   it('starts nothing while the frequency is off', async () => {
     const t = harness()
-    assert.deepEqual(await t.runner.tick(), { started: false, message: 'Scheduled briefing runs are off.' })
+    assert.deepEqual(await t.runner.runIfDue(), { started: false, message: 'Scheduled briefing runs are off.' })
     assert.deepEqual(t.calls, [])
   })
 
   it('starts a scheduled briefing run when one is due, once', async () => {
     const t = harness({ settings: { briefingEveryHours: 24 } })
-    assert.equal((await t.runner.tick()).started, true)
+    assert.equal((await t.runner.runIfDue()).started, true)
     assert.equal(readBriefingState(t.bp).state.runs[0].trigger, 'scheduled')
     // Running: nothing more starts. Completed: nothing until the interval has passed.
-    assert.equal((await t.runner.tick()).started, false)
+    assert.equal((await t.runner.runIfDue()).started, false)
     fs.writeFileSync(briefingFiles(t.bp, readBriefingState(t.bp).state.runs[0].id).text, 'done\n', 'utf8')
     t.h.now += 23 * HOUR
-    assert.equal((await t.runner.tick()).started, false)
+    assert.equal((await t.runner.runIfDue()).started, false)
     // Four days later, after the clock was off: one run, not four.
     t.h.now += 100 * HOUR
-    assert.equal((await t.runner.tick()).started, true)
-    assert.equal((await t.runner.tick()).started, false)
+    assert.equal((await t.runner.runIfDue()).started, true)
+    assert.equal((await t.runner.runIfDue()).started, false)
     assert.equal(of(t.calls, 'agent', 'launch').length, 2)
   })
 
   it('reports a scheduled launch that fails and waits a full interval before the next', async () => {
     const t = harness({ settings: { briefingEveryHours: 6 }, fail: (args) => (args[1] === 'launch' ? 'no agent' : undefined) })
-    const res = await t.runner.tick()
+    const res = await t.runner.runIfDue()
     assert.deepEqual([res.started, /no agent/.test(res.message)], [false, true])
     assert.ok(t.errors.some((e) => /no agent/.test(e)))
     t.h.now += HOUR
-    await t.runner.tick()
+    await t.runner.runIfDue()
     assert.equal(of(t.calls, 'agent', 'launch').length, 1)
   })
 })

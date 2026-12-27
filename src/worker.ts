@@ -880,13 +880,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         })
       // The same clock starts a scheduled briefing run when one is due; it does not wait for the wake.
       void briefing
-        .tick()
+        .runIfDue()
         .then((res) => {
           if (!res.started) return
           orca.log(`Briefing: ${res.message}`)
           return buildSnapshot(true)
         })
-        .catch(logFailure('Briefing clock tick failed'))
+        .catch(logFailure('Briefing schedule failed'))
     }, settings.intervalSeconds * 1000)
     clockTimer.unref?.()
   }

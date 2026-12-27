@@ -64,8 +64,8 @@ export interface BriefingRunnerDeps {
 export interface BriefingRunner {
   /** Start a briefing run. Rejects with the reason when one is in progress or the launch fails. */
   runNow(trigger?: BriefingRun['trigger']): Promise<{ run: BriefingRun; message: string }>
-  /** One clock tick: start a scheduled briefing run when one is due. Never rejects. */
-  tick(): Promise<{ started: boolean; message: string }>
+  /** Called each time the built-in clock fires: start a scheduled briefing run when one is due. Never rejects. */
+  runIfDue(): Promise<{ started: boolean; message: string }>
   /** Send the owner's follow-up on a briefing to the briefing agent. */
   followUp(id: string, text: string): Promise<BriefingDetail>
   /** Take in what the agent wrote since the last poll and mail new assignments; true when something changed. */
@@ -141,7 +141,7 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     }
   }
 
-  const tick: BriefingRunner['tick'] = async () => {
+  const runIfDue: BriefingRunner['runIfDue'] = async () => {
     try {
       const nowMs = now()
       reconcileBriefingRuns(bp, nowMs)
@@ -265,7 +265,7 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
 
   return {
     runNow,
-    tick,
+    runIfDue,
     followUp,
     // One poll at a time: two would both list the same assignment file.
     poll: () => (pollInFlight ??= pollOnce().finally(() => (pollInFlight = null))),
