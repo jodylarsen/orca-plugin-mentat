@@ -757,7 +757,7 @@ What it costs, and the answer to each:
 | Dependencies and build output live in the agent's worktree | The engine runs in the record's own worktree, and only when that is safe: state `testing`, `git status --porcelain` empty, the tip equal to the recorded tip, and no live terminal in the worktree (the `terminals` fact). Otherwise it waits one pass |
 | Flaky suites | A pass is a pass, and a fail is a fail. There is no automatic retry. The engine never re-runs a `(tip, command hash)` pair that has a result, so a run is idempotent. A flake is the agent's to diagnose, from the log |
 | A hung suite | A timeout (`prLifecycleTestTimeoutMinutes`, default 30). The process tree is killed (`taskkill /T` on Windows, a process group elsewhere), and the receipt records `exit: null, timedOut: true`, which counts as a failure |
-| Secrets in the environment | The child gets an allowlisted environment (`PATH`, home and temp variables, plus the names in `prLifecycleTestEnv`). Forge tokens and reviewer keys are never passed, and are never in the log (the log is run through the secret scan before it is shown or given to an agent) |
+| Secrets in the environment | The child gets an allowlisted environment (`PATH`, home and temp variables, plus the names in `prLifecycleTestEnv`). Forge tokens and reviewer keys are never passed, and are never in the log. When the command exits, the runner reads the log back, redacts secret-shaped strings and rewrites the stored file scrubbed, so the file on disk, the tail shown and the tail given to an agent agree. While the command runs, the file holds raw output (issue #25) |
 | It duplicates CI | Yes, deliberately. CI stays the merge gate (§3.3 clause 2). The engine run is the earlier, agent-independent gate that opens the PR |
 
 How a run goes:
@@ -768,11 +768,15 @@ How a run goes:
    commandHash }` (§6.4). Outside the lock it re-checks the preconditions above and spawns
    the command with `execFile` and an argument list, never a shell, in the worktree. The
    output goes to a log under `<stateDir>/pr-lifecycle/runs/<key>/<tip12>.log`, capped in size.
+   The cap keeps the head and the end of the output and drops the middle, with a marker
+   saying how many bytes went. A run that hit the cap reports `truncated`.
 3. On exit it re-reads the tip and `git status --porcelain`. A tip that moved, or a worktree
    that became dirty, voids the run and is journalled as `tests-voided`. No receipt is written.
 4. Otherwise it records a receipt with `source: "engine"`: command, exit code, tip, duration,
    log path and coverage. Coverage is parsed from the log by `prLifecycleCoverageRegex` (one
    capture group), and a missing match with `prLifecycleCoverageMin` set is a failure, not a pass.
+   The runner only reports what it found (the last match between 0 and 100, or none). The
+   engine applies the minimum and the missing-match rule, not the runner.
 5. Exit 0 and coverage at the minimum: the phase is done. Otherwise the record stays in
    `testing`. The next pass dispatches `resume-testing` (G13) with the log tail. After
    `prLifecycleTestMaxFailures` (default 3) consecutive failing runs on different tips, one
@@ -789,6 +793,18 @@ How a run goes:
 `all` costs a fresh install per run, so it comes after `full` has run cleanly for its
 rollout stage (§14). If it fails to start for lack of a setup command, the engine falls back
 to the agent's red and green receipts and raises one alarm.
+
+Two limits of the runner today (`src/pr-lifecycle-test.ts`):
+
+- **Windows batch launchers are refused.** A command whose first element ends in `.cmd` or
+  `.bat` is not started, and the run reports a start failure with the reason, because Node
+  cannot launch it without a shell and this section forbids a shell. The configured command
+  must name the underlying executable (for example `node` with the script path). This is the
+  current behaviour, not a settled decision: the owner has not yet decided whether to keep
+  the refusal (open question 10, §16).
+- **There is no `AbortSignal` yet.** A run ends by its own exit or by the timeout. A worker
+  reload or shutdown cannot cancel one, and on POSIX the child runs in its own process group
+  and can outlive the worker. §6.4 says what the next pass does about it.
 
 An agent that still runs `mentat-pr-lifecycle tested --kind full` while the runner is on is
 not refused. Its receipt is stored with `source: "agent"` and is advisory: the phase leaves
@@ -1294,6 +1310,7 @@ After a crash at any point, the next pass sees `intent` and re-reads the forge:
 | Gate | Raised? | The ledger has that ID (§8), so it is never appended twice |
 | Pull the target | Partly applied? | A fast-forward is atomic in git. Re-run it. A saved patch is reapplied only if it is still listed in the intent |
 | Cleanup | Partly done? | Each sub-step checks its target exists first |
+| Run tests | Did the run finish? | The runner has no `AbortSignal`, so a reload or shutdown cannot stop a run (§3.2.8). The intent has no receipt behind it, so the pass treats the run as voided: it journals `tests-voided`, clears the intent, and runs the `(tip, command hash)` pair again once the §3.2.8 preconditions hold. A child that outlived the worker is not tracked, and a dirty worktree it leaves behind makes the engine wait |
 
 ---
 
@@ -1598,14 +1615,14 @@ or empty until the owner grants them (§15).
 | `prLifecycleTddExemptPaths` | glob list | `*.lock,package-lock.json,.github/**,.forgejo/**` | Paths that need no test first, besides `prLifecycleNoCiDocsPatterns` |
 | `prLifecycleCoverageMin` | int 0–100 or `none` | 80 | "Minimum Test Coverage: 80%", checked when a full receipt reports coverage |
 | `prLifecycleTestRunner` | `off` \| `full` \| `all` | `off` (**A**, G14) | Who runs the tests (§3.2.8). Only `full` is granted |
-| `prLifecycleTestCommands` | map of `OWNER/REPO` → argument list | empty | The full-suite command per repository. A machine setting, never read from the branch. No entry means the agent's receipt and one alarm |
+| `prLifecycleTestCommands` | map of `OWNER/REPO` → argument list | empty | The full-suite command per repository. A machine setting, never read from the branch. No entry means the agent's receipt and one alarm. On Windows a `.cmd` or `.bat` launcher is refused (§3.2.8) |
 | `prLifecycleTestSetupCommands` | map of `OWNER/REPO` → argument list | empty | Dependency install for the throwaway worktree in mode `all` |
 | `prLifecycleTestWrapper` | argument list | empty | Optional prefix, such as a container runner, put before every engine-run test command |
 | `prLifecycleTestEnv` | name list | empty | Extra environment variable names passed to the test child, on top of the allowlist |
 | `prLifecycleTestTimeoutMinutes` | int 1–240 | 30 | Kill the process tree after this long; counts as a failing run |
 | `prLifecycleMaxTestRuns` | int 1–4 | 1 | Engine test runs at once, machine-wide, under the load and heavy-build limits |
 | `prLifecycleTestMaxFailures` | int 1–20 | 3 | Consecutive failing engine runs, on different tips, before the alarm and gate `tests-failing` |
-| `prLifecycleCoverageRegex` | regex, one capture group | empty | Parses coverage from the log. With `prLifecycleCoverageMin` set, no match is a failure |
+| `prLifecycleCoverageRegex` | regex, one capture group | empty | Parses coverage from the log. With `prLifecycleCoverageMin` set, no match is a failure (the engine applies this; the runner just reports no coverage) |
 | `prLifecycleCriteriaTrace` | `off` \| `warn` \| `block` | `block` | Every acceptance criterion has an ID and is named in a test, or opts out with a reason (§3.2.6; owner, 2026-12-24 18:01) |
 | `prLifecycleCriteriaUntestedMarker` | text | `untested:` | The per-criterion opt-out, followed by a reason |
 | `prLifecycleCriteriaIdPattern` | regex | `AC-[0-9]+` | The criterion ID |
@@ -2065,3 +2082,6 @@ Open questions for the owner, to be batched in the digest rather than asked now:
 8. Answered 2026-12-24 17:48: every code commit is checked, and refactor commits with green
    receipts before and after count (§3.2.6).
 9. Answered 2026-12-25: the engine runs the full-suite tests itself, mode `full` only (G14, §3.2.8). Mode `all` stays a later question.
+10. The test runner refuses a Windows `.cmd` or `.bat` launcher, because it never uses a
+    shell (§3.2.8). Keep the refusal, so the setting names the real executable, or allow
+    those launchers some other way? Open: written as the current behaviour.
