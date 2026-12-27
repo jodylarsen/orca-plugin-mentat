@@ -26,7 +26,7 @@ function makeRepo() {
   const git = (...args: string[]) =>
     execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd: dir, env, encoding: 'utf8' }).trim()
   git('init', '-q', '-b', 'main')
-  const put = (rel: string, content: string) => {
+  const put = (rel: string, content: string | Buffer) => {
     const file = path.join(dir, ...rel.split('/'))
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, content)
@@ -76,17 +76,28 @@ describe('delta header: two changed files that print the same diff header', () =
   })
 
   it('refuses when the target is on the default full-text exclude list', async () => {
-    const { repo, from, head } = collidingRenames(110)
+    const { repo, from, head } = collidingRenames(0)
     const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
     assert.ok(d.files.some((f) => f.path === 'test/evil.test.ts'))
     assert.equal(d.fullTextFiles.includes('test/evil.test.ts'), false, 'it is excluded from the full text, so the diff is all a reviewer sees of it')
     assert.equal(d.coverage.ok, false)
   })
 
-  it('never sends a delta that is ok with a changed line missing from the diff', async () => {
-    const { repo, from, head } = collidingRenames(110)
+  it('refuses when one of the two files with the same header is binary', async () => {
+    const repo = makeRepo()
+    const bin = (tag: string) => Buffer.concat([Buffer.from(`\0${tag}`), Buffer.alloc(300, 7)])
+    repo.put('x.png', bin('A'))
+    repo.put('x.png b/a', lines('text ', 20))
+    const from = repo.commitAll('base')
+    repo.remove('x.png')
+    repo.remove('x.png b')
+    repo.put('a b/t.png', Buffer.concat([bin('A'), Buffer.from('more')]))
+    repo.put('t.png', lines('text ', 20).replace('text 3\n', 'text changed\n'))
+    const head = repo.commitAll('rename both')
     const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
-    if (d.coverage.ok) assert.ok(d.diff.includes('+bravo changed') && d.diff.includes('+alpha changed'), 'an ok delta holds both files changed lines')
+    assert.equal(d.files.find((f) => f.path === 'a b/t.png')?.binary, true)
+    assert.equal(d.coverage.ok, false)
+    assert.match(d.coverage.problems.join('\n'), /same diff header/)
   })
 
   it('still covers a single file whose name holds " b/"', async () => {
@@ -99,5 +110,57 @@ describe('delta header: two changed files that print the same diff header', () =
     const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
     assert.equal(d.coverage.ok, true, d.coverage.problems.join('; '))
     assert.ok(d.diff.includes('+d5'))
+  })
+})
+
+// A literal pathspec for a file that swapped places with a directory also names everything under the directory, so a batch can
+// see a rename source and target without their real partners and print a rename that is not in the full list of changes.
+describe('delta header: a batch that prints a rename the full list does not hold', () => {
+  const P = lines('p-line ', 20)
+  const Q = P.replace('p-line 3\n', 'q-changed 3\n')
+  const O = lines('o-line ', 20)
+  const MALICIOUS = O.replace('o-line 3\n', 'evil(); // injected\n')
+
+  function swapScenario(filler: number) {
+    const repo = makeRepo()
+    repo.put('q', lines('u-line ', 6))
+    repo.put('o b/x', P)
+    repo.put('s', Q)
+    repo.put('o', O)
+    const names = Array.from({ length: filler }, (_, i) => `p/a-filler-file-with-a-rather-long-name-to-use-up-the-command-line-${String(i).padStart(3, '0')}.ts`)
+    for (const n of names) repo.put(n, lines('f', 2))
+    const from = repo.commitAll('base')
+    repo.remove('q')
+    repo.remove('o b')
+    repo.remove('s')
+    repo.remove('o')
+    repo.put('o b', lines('u-line ', 6))
+    repo.put('q/t.test.ts', Q)
+    repo.put('y/r', P)
+    repo.put('x b/q/t.test.ts', MALICIOUS)
+    for (const n of names) repo.put(n, lines('g', 3))
+    const head = repo.commitAll('swap places')
+    return { repo, from, head }
+  }
+
+  it('refuses instead of keeping the rename the batch invented and dropping the real section', async () => {
+    const { repo, from, head } = swapScenario(110)
+    const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
+    assert.equal(d.coverage.ok, false, 'the delta is refused')
+    if (d.coverage.ok) assert.ok(d.diff.includes('+evil();'), 'an ok delta shows the injected line')
+  })
+
+  it('does not drop a section that differs from the one it kept', async () => {
+    const { repo, from, head } = swapScenario(110)
+    const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
+    assert.match(d.coverage.problems.join('\n'), /printed .* differs|not in the list of changes/)
+  })
+
+  it('still covers the same files when one git call is enough', async () => {
+    const { repo, from, head } = swapScenario(0)
+    const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
+    // One call pairs everything as the full list does, so nothing is refused for it.
+    assert.equal(d.coverage.ok, true, d.coverage.problems.join('; '))
+    assert.ok(d.diff.includes('+evil();'))
   })
 })
