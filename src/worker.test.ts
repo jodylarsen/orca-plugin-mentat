@@ -2324,3 +2324,174 @@ describe('worker: excluded projects', () => {
   })
 })
 
+
+describe('worker: owner briefing', () => {
+  afterEach(() => mock.timers.reset())
+
+  const briefingWorld = (extra: Partial<FakeWorld> = {}): FakeWorld => ({
+    terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }],
+    agents: [{ orcaSessionId: 's1', agent: 'claude', state: 'done', title: 'Orca backlog supervisor', paneKey: 't1:l1' }],
+    override: (args) => {
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'agent-a', name: 'Agent A', default: true }] }
+      if (args[0] === 'agent' && args[1] === 'launch') return { outcome: { handle: 'term_brief' } }
+      return undefined
+    },
+    ...extra
+  })
+  const ownerDir = (paths: SupervisorPaths) => path.join(paths.briefingsDir, 'owner')
+  const writeBriefing = (paths: SupervisorPaths, id: string, text: string) => fs.writeFileSync(path.join(ownerDir(paths), `${id}.md`), text, 'utf8')
+
+  it('is off by default and shows no owner briefing', async () => {
+    const paths = makeTempPaths()
+    const { w } = await mountWith(paths, worldCli(briefingWorld(), []))
+    const snap: any = await w.request('supervisor.snapshot')
+    assert.deepEqual(snap.ownerBriefing, {
+      everyHours: 0,
+      nextRunAtMs: null,
+      clockRunning: false,
+      running: false,
+      runs: [],
+      shown: null,
+      prompt: { custom: false, problems: [] }
+    })
+    assert.equal(fs.existsSync(ownerDir(paths)), false, 'nothing is created until a briefing run starts')
+    await w.deactivate()
+  })
+
+  it('saves the frequency as a setting and refuses a value out of range', async () => {
+    const paths = makeTempPaths()
+    const { w, host } = await mountWith(paths, worldCli(briefingWorld(), []))
+    const snap: any = await w.request('briefing.setEveryHours', { hours: 24 })
+    assert.equal(snap.ownerBriefing.everyHours, 24)
+    assert.equal(host.data().settings.briefingEveryHours, 24)
+    for (const hours of [-1, 169, 1.5, '24', null]) {
+      await assert.rejects(() => w.request('briefing.setEveryHours', { hours }), /Briefing frequency must be/)
+    }
+    const off: any = await w.request('briefing.setEveryHours', { hours: 0 })
+    assert.deepEqual([off.ownerBriefing.everyHours, off.ownerBriefing.nextRunAtMs], [0, null])
+    await w.deactivate()
+  })
+
+  it('Run now starts a briefing run, shows the briefing once written, and refuses a second run meanwhile', async () => {
+    const paths = makeTempPaths()
+    const calls: CliCall[] = []
+    const { w } = await mountWith(paths, worldCli(briefingWorld(), calls))
+    const res: any = await w.request('briefing.runNow', {})
+    assert.match(res.message, /Briefing run started/)
+    const [run] = res.snapshot.ownerBriefing.runs
+    assert.deepEqual([run.status, run.trigger, res.snapshot.ownerBriefing.running], ['running', 'manual', true])
+    assert.equal(callsOf(calls, 'agent', 'launch').length, 1)
+    await assert.rejects(() => w.request('briefing.runNow', {}), /A briefing run is already in progress/)
+
+    writeBriefing(paths, run.id, '# Today\n\n- alpha: nothing needs you\n')
+    const snap: any = await w.request('supervisor.refresh')
+    assert.deepEqual([snap.ownerBriefing.runs[0].status, snap.ownerBriefing.running], ['completed', false])
+    assert.equal(snap.ownerBriefing.shown.text, '# Today\n\n- alpha: nothing needs you\n')
+    await w.deactivate()
+  })
+
+  it('takes a follow-up, shows its answer, and mails a proposed task to the supervisor only when the owner sends it', async () => {
+    const paths = makeTempPaths()
+    const calls: CliCall[] = []
+    const world = briefingWorld()
+    const { w } = await mountWith(paths, worldCli(world, calls), { supervisorTerminal: 'term_sup' })
+    const started: any = await w.request('briefing.runNow', {})
+    const id = started.snapshot.ownerBriefing.runs[0].id
+    writeBriefing(paths, id, 'All quiet.\n')
+    await w.request('supervisor.refresh')
+
+    await assert.rejects(() => w.request('briefing.followUp', { id, text: '  ' }), /Type a follow-up/)
+    await assert.rejects(() => w.request('briefing.followUp', { id: '../../etc', text: 'x' }), /Invalid briefing id/)
+    await assert.rejects(() => w.request('briefing.get', { id: '../state' }), /Invalid briefing id/)
+
+    world.terminals!.push({ handle: 'term_brief', tabId: 't2', leafId: 'l1', connected: true, writable: true })
+    const asked: any = await w.request('briefing.followUp', { id, text: 'Please fix the alpha build.' })
+    assert.deepEqual(asked.detail.followUps.map((f: any) => [f.id, f.status]), [['f1', 'pending']])
+    const followUpMail = callsOf(calls, 'orchestration', 'send').find((c) => c.args.includes('term_brief'))
+    assert.ok(followUpMail, 'the follow-up went to the live briefing session')
+
+    const outbox = path.join(ownerDir(paths), `${id}.outbox`)
+    fs.mkdirSync(outbox, { recursive: true })
+    fs.writeFileSync(path.join(outbox, 'answer-f1.md'), 'Proposed for the supervisor.\n', 'utf8')
+    fs.writeFileSync(path.join(outbox, 'assign-f1-1.json'), JSON.stringify({ subject: 'Fix the alpha build', task: 'Main is red; fix it.' }), 'utf8')
+    const snap: any = await w.request('supervisor.refresh')
+    const shown = snap.ownerBriefing.shown
+    assert.deepEqual(shown.followUps.map((f: any) => [f.status, f.answer]), [['answered', 'Proposed for the supervisor.']])
+    // Written by the agent, so only proposed: nothing is mailed until the owner sends it.
+    const toSupervisor = () => callsOf(calls, 'orchestration', 'send').filter((c) => c.args[c.args.indexOf('--to') + 1] === 'term_sup')
+    assert.deepEqual([shown.assignments.length, toSupervisor().length], [0, 0])
+    const [proposal] = shown.proposals
+    assert.deepEqual([proposal.file, proposal.subject, proposal.task], ['assign-f1-1.json', 'Fix the alpha build', 'Main is red; fix it.'])
+
+    for (const bad of <Record<string, string>[]>[{ briefingId: id, file: proposal.file }, { briefingId: id, file: proposal.file, sha256: 'nope' }, { file: proposal.file, sha256: proposal.sha256 }]) {
+      await assert.rejects(() => w.request('briefing.sendTask', bad), /needs a briefing id/)
+    }
+    await assert.rejects(() => w.request('briefing.sendTask', { briefingId: id, file: '../state.json', sha256: proposal.sha256 }), /Invalid assignment file name/)
+    await assert.rejects(() => w.request('briefing.sendTask', { briefingId: id, file: proposal.file, sha256: 'a'.repeat(64) }), /changed since it was shown/)
+    await assert.rejects(() => w.request('briefing.dismissTask', { briefingId: '../x', file: proposal.file }), /Invalid briefing id/)
+    assert.equal(toSupervisor().length, 0)
+
+    const sent: any = await w.request('briefing.sendTask', { briefingId: id, file: proposal.file, sha256: proposal.sha256 })
+    assert.deepEqual(sent.detail.assignments.map((a: any) => [a.followUpId, a.subject, a.task, a.status]), [['f1', 'Fix the alpha build', 'Main is red; fix it.', 'sent']])
+    assert.deepEqual(sent.snapshot.ownerBriefing.shown.proposals, [])
+    assert.equal(toSupervisor().length, 1)
+    const [mail] = toSupervisor()
+    assert.equal(mail.args[mail.args.indexOf('--subject') + 1], 'Owner-approved task: Fix the alpha build')
+    assert.match(String(mail.stdin), /^This task was written by Mentat's briefing agent/)
+    assert.ok(String(mail.stdin).split('\n').includes('> Main is red; fix it.'))
+    await assert.rejects(() => w.request('briefing.sendTask', { briefingId: id, file: proposal.file, sha256: proposal.sha256 }), /no longer there/)
+
+    fs.writeFileSync(path.join(outbox, 'assign-f1-2.json'), JSON.stringify({ subject: 'Another', task: 'x' }), 'utf8')
+    const dismissed: any = await w.request('briefing.dismissTask', { briefingId: id, file: 'assign-f1-2.json' })
+    assert.deepEqual(dismissed.detail.proposals, [])
+    assert.equal(toSupervisor().length, 1)
+    await w.deactivate()
+  })
+
+  it('View opens a read-only copy of the built-in prompt; Edit creates the owner file from it and opens that', async () => {
+    const paths = makeTempPaths()
+    const homeId = `home-repo::${paths.home}`
+    const world = briefingWorld({ worktrees: [{ id: homeId, path: paths.home }] })
+    const { w, host } = await mountWith(paths, worldCli(world, []))
+    const ownerPrompt = path.join(paths.promptDir, 'briefing-prompt.md')
+
+    const viewed: any = await w.request('briefing.openPrompt', { edit: false })
+    assert.deepEqual([viewed.readOnlyCopy, viewed.created, fs.existsSync(ownerPrompt)], [true, false, false])
+    const edited: any = await w.request('briefing.openPrompt', { edit: true })
+    assert.deepEqual([edited.readOnlyCopy, edited.created], [false, true])
+    assert.ok(fs.readFileSync(ownerPrompt, 'utf8').includes('{briefing_path}'))
+    assert.equal((host.callsOf('editor.open')[1] as { path?: string }).path, path.relative(fs.realpathSync(paths.home), fs.realpathSync(ownerPrompt)))
+
+    fs.writeFileSync(ownerPrompt, 'Mine. Write to {briefing_path}.\n', 'utf8')
+    const again: any = await w.request('briefing.openPrompt', { edit: true })
+    assert.deepEqual([again.readOnlyCopy, again.created], [false, false])
+    assert.equal(fs.readFileSync(ownerPrompt, 'utf8'), 'Mine. Write to {briefing_path}.\n', 'Edit never overwrites the owner file')
+    const snap: any = await w.request('supervisor.refresh')
+    assert.equal(snap.ownerBriefing.prompt.custom, true)
+    // View now opens the owner's file, since that is the prompt in use.
+    assert.equal((await w.request('briefing.openPrompt', { edit: false }) as any).readOnlyCopy, false)
+    await w.deactivate()
+  })
+
+  it('the built-in clock starts a scheduled briefing run when one is due, and only one', async () => {
+    const paths = makeTempPaths()
+    const calls: CliCall[] = []
+    // A busy supervisor: the wakes send nothing, so the only launch is the briefing agent's.
+    const world = briefingWorld({ agents: [{ orcaSessionId: 's1', agent: 'claude', state: 'working', title: 'Orca backlog supervisor', paneKey: 't1:l1' }] })
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
+    const { w } = await mountWith(paths, worldCli(world, calls), { clockEnabled: true, intervalSeconds: 60, briefingEveryHours: 24 }, { disableTimers: false })
+    const flush = async () => {
+      for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r))
+    }
+    await flush()
+    assert.equal(callsOf(calls, 'agent', 'launch').length, 0, 'nothing before the clock first fires')
+    for (let i = 0; i < 180; i++) {
+      mock.timers.tick(1000)
+      await flush()
+    }
+    assert.equal(callsOf(calls, 'agent', 'launch').length, 1, 'the clock fired three times: one briefing run')
+    const state = JSON.parse(fs.readFileSync(path.join(ownerDir(paths), 'state.json'), 'utf8'))
+    assert.deepEqual(state.runs.map((r: any) => [r.status, r.trigger, r.startedAtMs]), [['running', 'scheduled', 1_060_000]])
+    await w.deactivate()
+  })
+})
