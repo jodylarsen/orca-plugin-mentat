@@ -21,8 +21,8 @@ Done:
   write a verified brief for every item waiting on the owner in
   `decisions/<project>.json`: summary, context, question, real options with
   pros and cons, recommendation, sources and `verified_at`, with no fabricated
-  content. Custom prompt versions get the rules appended to each tick, and
-  each tick lists briefs that are missing or incomplete. The blocker editor
+  content. Custom prompt versions get the rules appended to each check, and
+  each check lists briefs that are missing or incomplete. The blocker editor
   shows briefs verbatim, checks cited messages, commits, files and tickets,
   and no longer generates templated text, options or confidence figures.
 - **Forge references as sources** (OpenProject #533, Developed): `owner/repo#N` and
@@ -30,7 +30,7 @@ Done:
 - **Agent-reported blockers:** agents the mind-map shows as blocked or waiting
   appear in the `.mentat` editor with their full latest message, linked to a
   brief by `"terminal"`; answers go to the agent. The pane's blocker count and
-  the blocker notification include them, and each tick lists blocked agents
+  the blocker notification include them, and each check lists blocked agents
   with no brief.
 - **Briefings live in their repositories:** each project's `.mentat` file is
   written to `<main checkout>/.mentat/` (locally git-excluded) and opens in that
@@ -45,7 +45,7 @@ Done:
 Partly done:
 
 - **2.1 Waiting-on-owner items** (remainder tracked in OpenProject #536): the decisions file is now the documented,
-  supervisor-writable route, and the tick names items without a brief. Still
+  supervisor-writable route, and each check names items without a brief. Still
   open: a CLI or file entry point for recording `block` and `answer` events
   under the ledger lock, the setup warning when the projects file is missing,
   and a structured "question for owner" tag. Branch
@@ -290,7 +290,7 @@ projects. Priority: **F** foundation, **1**, **2**, **3**.
 | Pri | Item | Source |
 |---|---|---|
 | F | Hard stops in code and in git-side guards: no push to protected branches, no merge to main, no deploys | N |
-| 1 | Reactions: route failed CI, review comments and merge conflicts to the owning worker between clock ticks | OI, ZS |
+| 1 | Reactions: route failed CI, review comments and merge conflicts to the owning worker between Mentat wakes | OI, ZS |
 | 1 | PR stewardship: open, watch comments, dispatch fixes, reply per thread, resolve | N, OI |
 | 2 | Serial merge queue into a feature integration branch: re-test after each merge, stop at the first failure | N |
 | 2 | Automation level per project: worktree, PR, merge to integration branch (never main) | ZS, O |

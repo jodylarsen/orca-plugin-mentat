@@ -1342,7 +1342,7 @@ The engine does not add a second way of asking. It uses the ask policy on
    Naming `owner/repo#N` lets `extractRefs` and `findPriorAnswers` link the gate to earlier
    answers about the same PR.
 2. **Brief.** The engine writes no owner-facing prose. Briefs are written by the supervisor
-   and verified, never templated. The tick already lists blockers with no brief, so the
+   and verified, never templated. Each check already lists blockers with no brief, so the
    supervisor writes one in `decisions/<project>.json`.
 3. **When it is asked.** The ask digest decides. Since the owner's 2026-12-24 08:50 answer,
    batches go out hourly between 07:30 and 22:30 local time (PR #10 at 920c5c5: settings
