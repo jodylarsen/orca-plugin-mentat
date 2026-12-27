@@ -9,6 +9,8 @@ import {
   promptApplyRequest,
   focusToRestore,
   promptPickerModel,
+  promptShortName,
+  promptVersionLabel,
   sanitizeUiState
 } from './logic.js'
 import {
@@ -414,4 +416,38 @@ test('selfReviewHtml falls back to the default when the clock status has no inte
   const html = selfReviewHtml({})
   assert.match(html, /in 50 wakes/)
   assert.match(html, /value="50"/)
+})
+
+test('prompt names: .md and .txt are both stripped from a label and a short name', () => {
+  assert.equal(promptVersionLabel('supervisor-prompt-v3.md'), 'supervisor-prompt-v3')
+  assert.equal(promptVersionLabel('supervisor-prompt-v3.txt'), 'supervisor-prompt-v3')
+  assert.equal(promptVersionLabel('supervisor-prompt-proposal-12.MD'), 'supervisor-prompt-proposal-12')
+  assert.equal(promptVersionLabel('supervisor-prompt-v3'), 'supervisor-prompt-v3')
+  assert.equal(promptVersionLabel(undefined), '')
+  assert.equal(promptShortName('supervisor-prompt-v3.md'), 'v3')
+  assert.equal(promptShortName('supervisor-prompt-v3.txt'), 'v3')
+  assert.equal(promptShortName('supervisor-prompt-default (built-in)'), 'default (built-in)')
+})
+
+test('Active Prompt card and views: a .md version or proposal is shown without its extension', () => {
+  const clock = {
+    ...CLOCK,
+    activePromptVersion: 'supervisor-prompt-v5',
+    promptVersions: [{ name: 'supervisor-prompt-v5.md', label: 'supervisor-prompt-v5' }, ...CLOCK.promptVersions]
+  }
+  const model = promptPickerModel(clock, { selected: 'supervisor-prompt-v5.md', viewed: ['supervisor-prompt-v5.md'] })
+  assert.equal(model.selected, 'supervisor-prompt-v5.md')
+  assert.equal(model.canApply, true)
+  const card = activePromptCardHtml(clock, model)
+  assert.match(card, /<option value="supervisor-prompt-v5.md" selected>v5<\/option>/)
+  assert.match(card, /Active Prompt \(v5\)/)
+
+  const proposal = { ...PROPOSAL, fileName: 'supervisor-prompt-proposal-12.md' }
+  const list = promptApprovalHtml({ promptProposals: [proposal] }, {})
+  assert.match(list, /<b>proposal-12<\/b>/)
+  assert.match(list, /data-proposal-file="supervisor-prompt-proposal-12.md"/)
+  assert.match(proposalViewHtml({ promptProposals: [proposal] }, { view: { ...VIEW, fileName: proposal.fileName } }), /Proposal proposal-12</)
+
+  const currentView = { ...VIEW, fileName: 'supervisor-prompt-v9.md', approvedVersion: 'supervisor-prompt-v8' }
+  assert.match(currentViewHtml({ unapprovedPrompt: { message: 'm', remedies: ['review'] } }, { currentView }), /current\.txt now: v9</)
 })

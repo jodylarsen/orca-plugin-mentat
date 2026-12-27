@@ -21,6 +21,16 @@ export function sanitizeUiState(saved) {
   return out
 }
 
+/** A prompt version's or proposal's name without its `.md` or `.txt` extension. */
+export function promptVersionLabel(fileName) {
+  return String(fileName || '').replace(/\.(?:md|txt)$/i, '')
+}
+
+/** The short name shown for a prompt version or proposal: no `supervisor-prompt-` prefix, no extension. */
+export function promptShortName(fileName) {
+  return promptVersionLabel(fileName).replace(/^supervisor-prompt-/i, '')
+}
+
 /**
  * The Active Prompt card's picker and buttons, from the snapshot's clock and the panel's state.
  * `ui.selected` is the version picked in the list ('' for none: the active one is shown),
