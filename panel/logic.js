@@ -6,6 +6,85 @@ export const ZOOM_MIN = 0.5
 export const ZOOM_MAX = 1.5
 export const ANSWER_ACTIONS = ['proceed', 'hold', 'close', 'custom']
 
+/**
+ * Whether the Agents tab's Show Active filter leaves a project out: one excluded from supervision,
+ * or one hidden from Orca's sidebar. Activity does not bring it back. A missing flag means the
+ * project is not hidden. With the filter off nothing is left out.
+ */
+export function hiddenByActiveFilter(node, showActive) {
+  if (!showActive || !node || node.kind !== 'project') return false
+  return node.excluded === true || node.hiddenInOrca === true
+}
+
+const MAX_TREE_DEPTH = 20
+
+/**
+ * The project a session belongs to: the one the collector recorded in `projectId`, whatever the
+ * session is nested under (a worker sits under its coordinator, which may be in another project).
+ * A node without `projectId` belongs to the nearest project above it.
+ */
+function ownProjectOf(node, nodes) {
+  if (node.projectId && nodes[node.projectId]) return nodes[node.projectId]
+  let cur = node.parentId ? nodes[node.parentId] : null
+  for (let depth = 0; cur && depth <= MAX_TREE_DEPTH; depth++) {
+    if (cur.kind === 'project') return cur
+    cur = cur.parentId ? nodes[cur.parentId] : null
+  }
+  return null
+}
+
+/**
+ * Whether Show Active leaves this node out: a project by its own flags, a session by the flags of
+ * the project it belongs to, never by where it sits in the tree.
+ */
+export function leftOutByActiveFilter(node, nodes, showActive) {
+  if (!showActive || !node) return false
+  if (node.kind === 'project') return hiddenByActiveFilter(node, true)
+  if (node.kind === 'root' || node.kind === 'supervisor') return false
+  return hiddenByActiveFilter(ownProjectOf(node, nodes || {}), true)
+}
+
+/**
+ * The snapshot the Agents tab draws while Show Active is on: the nodes the filter leaves out are
+ * gone, and a session whose parent went (a worker whose coordinator is in a left-out project) is
+ * moved under its own project. Returns the same snapshot when nothing is left out; never changes it.
+ */
+export function applyActiveFilter(snapshot, showActive) {
+  const nodes = snapshot?.nodes
+  if (!showActive || !nodes) return snapshot
+  const leftOut = new Set(Object.keys(nodes).filter((id) => leftOutByActiveFilter(nodes[id], nodes, true)))
+  if (leftOut.size === 0) return snapshot
+
+  const kept = {}
+  const rehomed = new Map() // project id -> sessions moved under it
+  for (const [id, node] of Object.entries(nodes)) {
+    if (leftOut.has(id)) continue
+    let parentId = node.parentId
+    if (parentId && leftOut.has(parentId)) {
+      const home = ownProjectOf(node, nodes)
+      parentId = home ? home.id : null
+      if (home) rehomed.set(home.id, [...(rehomed.get(home.id) || []), id])
+    }
+    kept[id] = { ...node, parentId, childrenIds: (node.childrenIds || []).filter((cid) => !leftOut.has(cid)) }
+  }
+  for (const [projectId, ids] of rehomed) {
+    const project = kept[projectId]
+    if (!project) continue
+    const added = ids.filter((id) => !project.childrenIds.includes(id))
+    kept[projectId] = { ...project, childrenIds: [...project.childrenIds, ...added] }
+  }
+  return { ...snapshot, nodes: kept }
+}
+
+/**
+ * The selection to keep once the Show Active filter is applied: null when the selected node is
+ * left out, so no detail view stays open for something that is not shown.
+ */
+export function selectionAfterActiveFilter(selectedId, nodes, showActive) {
+  if (!selectedId || !showActive) return selectedId
+  return leftOutByActiveFilter(nodes?.[selectedId], nodes, showActive) ? null : selectedId
+}
+
 /** Return only the valid fields of a restored UI state object. */
 export function sanitizeUiState(saved) {
   const out = {}
