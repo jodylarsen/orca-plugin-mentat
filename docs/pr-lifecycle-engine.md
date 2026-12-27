@@ -895,8 +895,13 @@ list (`validateVerdict` rejects any other):
 stop, because the diff has not been fetched by then. Every other run, including a `secrets`,
 `too-large` or `empty-diff` refusal, has the hash of the diff text it fetched. The `ci`
 field of `verdict.json` uses the review tool's own CI outcome (`success`, `warning`,
-`failure`, `error`, `none`, `timeout`), not the engine's roll-up (§3.1). A delta run goes in its own folder (`…-<head12>-delta-<from12>/`), and its `verdict.json` also
-records `kind: "delta"`, `fromHead`, `deltaHash`, the changed files with their head-side
+`failure`, `error`, `none`, `timeout`), not the engine's roll-up (§3.1). `empty-diff` is also
+the fallback kind for any input refusal that is neither `secrets` nor `too-large`
+(`scanErrorKind`).
+
+A delta run (Phase 0 (f); not built yet, so today `validateVerdict` accepts only
+`kind: "whole"`) goes in its own folder (`…-<head12>-delta-<from12>/`), and its
+`verdict.json` also records `kind: "delta"`, `fromHead`, `deltaHash`, the changed files with their head-side
 changed line ranges, the files sent in full, and the result of a coverage check. That check
 confirms every changed file and every changed line is in the reviewer input. A failed
 coverage check makes the verdict `error`, never `clean`.
@@ -906,7 +911,8 @@ classifier, which already keeps empty or failed answers as `error`.
 ### 3.5 Findings, rounds, the round cap and delta reviews
 
 - A **round** is one review run on one head. `round` counts the distinct heads of this PR
-  that have a verdict file of either kind **and whose run reached the reviewers**, plus the
+  that have a verdict file of either kind **and whose run reached the reviewers** (until
+  delta mode lands, `reviewRound` reads only whole-PR files), plus the
   head under review (`reviewRound` in `src/pr-review.ts`). A run that stopped before the
   reviewers (`ci`, `secrets`, `too-large`, `empty-diff`; `providers` empty) is not a round,
   and its `round` is null. It is derived from the files, so it survives a lost record. A
