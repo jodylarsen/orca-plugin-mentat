@@ -133,7 +133,8 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
   repoPath(positional[0])
   const n = Number(positional[1])
   if (!Number.isInteger(n) || n <= 0) throw new CannotRun(`PR number must be a positive integer, got ${positional[1]}`)
-  // --repo-dir also serves delta mode; only the TDD check insists it comes with --tdd-red.
+  // --repo-dir serves delta mode and the TDD check; alone it serves neither.
+  if (out.repoDir !== undefined && out.deltaFrom === undefined && tddFlags.red === undefined) throw new CannotRun('--repo-dir needs --delta-from or --tdd-red')
   const tdd = finishTddFlags(tddFlags, out.deltaFrom !== undefined && tddFlags.red === undefined ? undefined : out.repoDir)
   if (tdd) out.tdd = tdd
   out.repo = positional[0]
