@@ -234,13 +234,16 @@ describe('delta safety: type changes and mode changes show every side', { skip: 
 // ---------------------------------------------------------------------------
 
 describe('delta safety: blobs are not read once the cap is exceeded', () => {
-  it('refuses a delta whose source files alone are over the cap before reading any blob, however many hold a NUL', async () => {
+  it('refuses a delta whose source files alone are over the cap before reading any blob, however many files hold a NUL or have a binary name', async () => {
     const repo = makeRepo()
     const body = (tail: string) => Buffer.concat([Buffer.from('x\0y\n'), Buffer.from(lines('line number ', 3000)), Buffer.from(tail)])
     const names = Array.from({ length: 12 }, (_, i) => `src/f${i}.ts`)
+    const pngs = Array.from({ length: 6 }, (_, i) => `img/p${i}.png`)
     for (const n of names) repo.put(n, body('a\n'))
+    for (const n of pngs) repo.put(n, Buffer.from([0x89, 0x50, 0, 0, 1]))
     const from = repo.commitAll('base')
     for (const n of names) repo.put(n, body('b\n'))
+    for (const n of pngs) repo.put(n, Buffer.from([0x89, 0x50, 0, 0, 2]))
     const head = repo.commitAll('change')
     const spy = spyOn()
     await assert.rejects(buildDelta({ repoDir: repo.dir, fromHead: from, head, git: spy.git, maxInputBytes: 50_000 }), (err: any) => err instanceof DeltaError && err.kind === 'too-large')
@@ -295,12 +298,12 @@ describe('delta safety: blobs are not read once the cap is exceeded', () => {
 // ---------------------------------------------------------------------------
 
 describe('delta safety: a secret in a file name is found', { skip: process.platform !== 'linux' }, () => {
-  it('refuses a delta whose file name holds a token that an escape in front of it would hide', async () => {
+  it('refuses a delta whose file name holds a token that a control character in front of it hides from the word-boundary rules once escaped', async () => {
     const repo = makeRepo()
     const token = 'ghp_' + 'A1b2C3d4E5'.repeat(4)
     repo.put('src/a.ts', lines('a', 3))
     const from = repo.commitAll('base')
-    repo.put(`src/\u200b${token}.ts`, lines('b', 3))
+    repo.put(`src/\u0001${token}.ts`, lines('b', 3))
     const head = repo.commitAll('add')
     const s = runSetup(head)
     const r = await runPrReview({ repo: 'o/r', number: 7, ciOnly: false, deltaFrom: from, repoDir: repo.dir }, s.deps)
@@ -332,6 +335,21 @@ describe('delta safety: the PR title is not in the trusted opening', () => {
 // ---------------------------------------------------------------------------
 
 describe('delta safety: a directory that becomes a file, and a file that becomes a directory', () => {
+  it('keeps each file of a big directory once when it becomes a file and its paths need several git calls', async () => {
+    const repo = makeRepo()
+    const names = Array.from({ length: 260 }, (_, i) => `x/a-file-with-a-rather-long-name-to-fill-the-command-line-${String(i).padStart(3, '0')}.ts`)
+    for (const n of names) repo.put(n, lines('y', 2))
+    const from = repo.commitAll('base')
+    fs.rmSync(path.join(repo.dir, 'x'), { recursive: true })
+    repo.put('x', lines('now a file ', 4))
+    const head = repo.commitAll('swap')
+    const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
+    assert.equal(d.coverage.ok, true, d.coverage.problems.join('; '))
+    assert.equal(d.files.length, 261)
+    for (const n of [names[0], names[130], names[259]]) assert.equal((d.diff.match(new RegExp(`^diff --git a/${n.replace(/[.]/g, '\\.')} `, 'gm')) ?? []).length, 1, `${n} is in the diff once`)
+    assert.equal((d.diff.match(/^diff --git /gm) ?? []).length, 261)
+  })
+
   it('builds a covered delta and writes a clean verdict when a directory becomes a file', async () => {
     const repo = makeRepo()
     repo.put('x/y.ts', lines('y', 5))
@@ -381,7 +399,7 @@ describe('delta safety: a directory that becomes a file, and a file that becomes
     const head = repo.commitAll('swap')
     const lying: GitRunner = async (cwd, args, opts) => {
       const out = await runGit(cwd, args, opts)
-      if (args.includes('-U0') && args.includes('x')) return { ...out, stdout: out.stdout + '@@ -90,0 +91,2 @@\n+p\n+q\n' }
+      if (args.includes('-U0') && args.includes('x')) return { ...out, stdout: out.stdout.replace(/^(diff --git a\/x b\/x\n)/m, '$1@@ -90,0 +91,2 @@\n+p\n+q\n') }
       return out
     }
     const s = runSetup(head, { git: lying })

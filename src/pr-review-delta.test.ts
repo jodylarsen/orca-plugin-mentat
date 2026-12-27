@@ -521,16 +521,23 @@ describe('delta: building the input from git', () => {
 })
 
 describe('delta: source rules', () => {
-  const file = path.join(path.dirname(new URL(import.meta.url).pathname), 'pr-review-delta.ts')
+  const dir = path.dirname(new URL(import.meta.url).pathname)
 
   it('imports only node: built-ins and .ts-suffixed relative files, and never runs a shell', () => {
-    const src = fs.readFileSync(file, 'utf8')
+    for (const name of ['pr-review-delta.ts', 'pr-review-delta-paths.ts', 'pr-review-delta-prompt.ts']) checkSource(fs.readFileSync(path.join(dir, name), 'utf8'))
+  })
+
+  it('keeps each file under the 800-line soft ceiling', () => {
+    for (const name of ['pr-review-delta.ts', 'pr-review-delta-paths.ts', 'pr-review-delta-prompt.ts']) assert.ok(fs.readFileSync(path.join(dir, name), 'utf8').split('\n').length <= 800, name)
+  })
+
+  function checkSource(src: string) {
     const specs = [...src.matchAll(/(?:^|\n)\s*(?:import|export)\b[^'"\n]*?from\s+['"]([^'"]+)['"]/g)].map((m) => m[1])
     for (const spec of specs) assert.ok(spec.startsWith('node:') || (spec.startsWith('./') && spec.endsWith('.ts')), `import ${spec}`)
     assert.doesNotMatch(src, /(?<![.\w])(?:exec|execSync|spawnSync|execFileSync)\s*\(/)
     assert.doesNotMatch(src, /shell\s*:\s*true/)
     assert.doesNotMatch(src, /process\.env\.[A-Z_]*TOKEN/)
-  })
+  }
 })
 
 // ---------------------------------------------------------------------------

@@ -136,7 +136,7 @@ describe('delta git: a file is binary by its blobs, not by attributes or git', (
     assert.equal((clean as any).rawInput, clean.input)
   })
 
-  it('takes a real PNG, a known binary name holding a NUL, and non-UTF-8 content holding a NUL as binary, shown as a placeholder', async () => {
+  it('takes a real PNG and a known binary name holding a NUL as binary, shown as a placeholder', async () => {
     const png = (tail: number) => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, tail])
     const repo = makeRepo()
     repo.put('img/x.png', png(1))
@@ -152,7 +152,7 @@ describe('delta git: a file is binary by its blobs, not by attributes or git', (
     repo.put('src/a.ts', lines('a', 3).replace('a2\n', 'a2x\n'))
     const head = repo.commitAll('change')
     const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
-    for (const p of ['img/x.png', 'img/ascii.png', 'data/blob.xyz']) {
+    for (const p of ['img/x.png', 'img/ascii.png']) {
       const f = byPath(d.files, p)
       assert.equal(f.binary, true, `${p} is binary`)
       assert.deepEqual(f.hunks, [])
@@ -162,6 +162,8 @@ describe('delta git: a file is binary by its blobs, not by attributes or git', (
     }
     assert.equal(d.diff.includes('\0') || d.diff.includes('IHDR'), false, 'no raw bytes of a binary file are sent')
     assert.equal(byPath(d.files, 'src/latin1.ts').binary, false, 'text without a NUL is text, whatever its encoding')
+    assert.equal(byPath(d.files, 'data/blob.xyz').binary, false, 'a name that is not a binary name is text, whatever its bytes: it is sent, lossy, not withheld')
+    assert.ok(d.fullTextFiles.includes('data/blob.xyz'))
     assert.equal(d.coverage.ok, true, d.coverage.problems.join('; '))
   })
 })

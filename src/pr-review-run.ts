@@ -258,15 +258,26 @@ async function buildDeltaOrStop(args: RunArgs, deps: RunDeps, fromHead: string, 
   try {
     built = await buildDelta({ repoDir: args.repoDir ?? '', fromHead, head, fullTextExclude: args.fullTextExclude, maxInputBytes: deps.config.maxDiffKb * 1024, git: deps.git })
   } catch (err) {
-    if (!(err instanceof DeltaError)) throw err
-    saveVerdict(deps, outDir, id, { diffHash: null, round: null, verdict: 'error', errorKind: err.kind, providers: [] }, emptyDeltaFields(fromHead))
-    throw new CannotRun(err.message)
+    // Anything that is not the delta's own error is still a git error verdict, so the run never ends with none.
+    const failure = err instanceof DeltaError ? err : new DeltaError('git', `could not build the delta: ${describeError(err)}`)
+    saveVerdict(deps, outDir, id, { diffHash: null, round: null, verdict: 'error', errorKind: failure.kind, providers: [] }, emptyDeltaFields(fromHead))
+    throw new CannotRun(failure.message)
   }
   if (!built.coverage.ok) {
     saveVerdict(deps, outDir, id, { diffHash: built.diffHash, round: null, verdict: 'error', errorKind: 'coverage', providers: [] }, deltaFieldsOf(built))
     throw new CannotRun(`the delta input does not cover every change, so it is not sent to reviewers: ${built.coverage.problems.slice(0, 5).join('; ')}`)
   }
   return built
+}
+
+/** The delta fields with any file name that looks like a secret replaced, so the refusal does not write the secret into verdict.json. */
+function withheldSecretNames(fields: DeltaVerdictFields, token: string): DeltaVerdictFields {
+  const hide = (p: string) => (scanForSecrets(p, Number.MAX_SAFE_INTEGER, [token]).some((r) => /-shaped string|forge token/.test(r)) ? '[name withheld: it looks like a secret]' : p)
+  return {
+    ...fields,
+    files: fields.files.map((f) => ({ ...f, path: hide(f.path), oldPath: f.oldPath === null ? null : hide(f.oldPath) })),
+    fullTextFiles: fields.fullTextFiles.map(hide)
+  }
 }
 
 async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
@@ -363,9 +374,11 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   // A NUL was sent as the six characters \u0000, which ends in a word character and so hides a token right after it from
   // the rules that need a word boundary: the input as git printed it is scanned too, with no size cap (the cap is counted above).
   const rawRejected = delta && delta.rawInput !== delta.input ? scanForSecrets(delta.rawInput, Number.MAX_SAFE_INTEGER, [token]) : []
-  const reasons = [...new Set([...rejected, ...rawRejected, ...sectionRejected, ...promptRejected])]
+  // The names in the input are escaped, and an escape in front of a token hides it from the word-boundary rules: scan them as git printed them.
+  const pathsRejected = delta ? scanForSecrets(delta.rawPaths.join('\n'), Number.MAX_SAFE_INTEGER, [token]) : []
+  const reasons = [...new Set([...rejected, ...rawRejected, ...pathsRejected, ...sectionRejected, ...promptRejected])]
   if (reasons.length) {
-    saveVerdict(deps, outDir, identity(ci), { diffHash, round: null, verdict: 'error', errorKind: scanErrorKind(reasons), providers: [] }, deltaFields)
+    saveVerdict(deps, outDir, identity(ci), { diffHash, round: null, verdict: 'error', errorKind: scanErrorKind(reasons), providers: [] }, deltaFields && withheldSecretNames(deltaFields, token))
     throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)
   }
 
