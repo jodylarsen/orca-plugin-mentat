@@ -45,9 +45,49 @@ terms, with these meanings, in new code, UI text and agent-facing text.
 : A forge's status check on a commit (GitHub Actions, Forgejo CI). Always write
   "CI check", never plain "check", for these.
 
+**Briefing**
+: Plain *briefing* is a project's blockers and decisions, kept in its
+  `.mentat` file and listed per project on the Briefings tab. The owner's
+  daily summary is always an *owner briefing*.
+
+**Owner briefing**
+: The short markdown summary the briefing agent writes for the owner: what
+  needs them today, repository changes, tickets completed, progress, and what
+  could not be checked. One file per briefing run, shown at the top of the
+  Briefings tab.
+
+**Briefing agent**
+: The second agent Mentat launches, beside the supervisor. It writes owner
+  briefings, answers follow-ups, and proposes tasks for the supervisor instead
+  of doing the work. Its prompt tells it to read and report; it runs with the
+  agent tool's normal permissions, so do not call it read-only. Its prompt is the built-in default or the
+  owner's `briefing-prompt.md`.
+
+**Briefing run**
+: One launch of the briefing agent to write one owner briefing, started by
+  **Run now** or by the built-in clock every `briefingEveryHours` hours (0,
+  the default, is off). Its status is running, completed, failed or timed out
+  (no briefing written within 30 minutes). Only one is in progress at a time.
+  Always write "briefing run", never plain "run".
+
+**Follow-up**
+: A question or instruction the owner types under an owner briefing. It goes
+  to the briefing agent with that briefing as context, and the answer is
+  appended under the briefing. A briefing's follow-ups and assignments are its
+  *thread*. A follow-up is context only: it never authorises sending a task.
+
+**Proposed task**
+: A task for the supervisor that the briefing agent wrote to an assignment
+  file. Mentat shows it in full on the Briefings tab and sends nothing. The
+  owner sends it (**Send to supervisor**) or dismisses it.
+
+**Assignment**
+: A proposed task the owner sent. Mentat mails it to the supervisor and lists
+  it under the thread. Only the owner's Send creates one.
+
 **Run**
 : Only an Orca orchestration Run. Do not call a wake, check or self-review a
-  run.
+  run. A *briefing run* is always written in full.
 
 **Retired terms**
 : *tick* (now *wake*), *cycle* (now *check*, except the `{cycle}` placeholder),
