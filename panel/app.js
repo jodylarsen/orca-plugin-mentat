@@ -11,6 +11,7 @@ import {
   promptShortName,
   promptVersionLabel,
   sanitizeUiState,
+  selectionAfterActiveFilter,
   ZOOM_MAX,
   ZOOM_MIN
 } from './logic.js'
@@ -248,7 +249,11 @@ function renderAll(force = false) {
       Array.from(main.querySelectorAll('[data-keep-scroll]'), (el) => [el.dataset.keepScroll, el.scrollTop])
     )
 
-    if (activeTab === 'mindmap') renderMindMap(main, snapshot, mmState)
+    if (activeTab === 'mindmap') {
+      // A project the filter leaves out takes its detail view with it.
+      mmState.selectedId = selectionAfterActiveFilter(mmState.selectedId, snapshot?.nodes, mmState.showActive)
+      renderMindMap(main, snapshot, mmState)
+    }
     else if (activeTab === 'supervisor') renderSupervisorView(main, snapshot, promptUi)
     else if (activeTab === 'tickets') renderTicketsView(main, snapshot)
     else if (activeTab === 'briefings') renderBriefingsView(main, snapshot)
