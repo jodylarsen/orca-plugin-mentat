@@ -57,9 +57,10 @@ terms, with these meanings, in new code, UI text and agent-facing text.
   Briefings tab.
 
 **Briefing agent**
-: The second agent Mentat launches, beside the supervisor. It only reads: it
-  writes owner briefings and answers follow-ups, and hands work to the
-  supervisor instead of doing it. Its prompt is the built-in default or the
+: The second agent Mentat launches, beside the supervisor. It writes owner
+  briefings, answers follow-ups, and proposes tasks for the supervisor instead
+  of doing the work. Its prompt tells it to read and report; it runs with the
+  agent tool's normal permissions, so do not call it read-only. Its prompt is the built-in default or the
   owner's `briefing-prompt.md`.
 
 **Briefing run**
@@ -73,12 +74,16 @@ terms, with these meanings, in new code, UI text and agent-facing text.
 : A question or instruction the owner types under an owner briefing. It goes
   to the briefing agent with that briefing as context, and the answer is
   appended under the briefing. A briefing's follow-ups and assignments are its
-  *thread*.
+  *thread*. A follow-up is context only: it never authorises sending a task.
+
+**Proposed task**
+: A task for the supervisor that the briefing agent wrote to an assignment
+  file. Mentat shows it in full on the Briefings tab and sends nothing. The
+  owner sends it (**Send to supervisor**) or dismisses it.
 
 **Assignment**
-: A task the briefing agent hands to the supervisor because a follow-up asked
-  for work. The agent writes it to a file; Mentat mails it to the supervisor
-  and lists it under the thread.
+: A proposed task the owner sent. Mentat mails it to the supervisor and lists
+  it under the thread. Only the owner's Send creates one.
 
 **Run**
 : Only an Orca orchestration Run. Do not call a wake, check or self-review a

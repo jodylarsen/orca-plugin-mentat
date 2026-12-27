@@ -46,7 +46,7 @@ Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Git
   - Multi-host (`local` + paired hosts) coverage & OpenProject plan mapping
 - **Owner briefing** (see [Owner briefing](#owner-briefing)):
   - A briefing agent writes a short briefing for the owner, on demand or every N hours, shown at the top of the Briefings tab
-  - Follow-up questions are answered under the briefing; work the owner asks for is mailed to the supervisor and listed
+  - Follow-up questions are answered under the briefing; work the owner asks for is shown as a proposed task and mailed to the supervisor only when the owner sends it
 - **Opening links and files** (panel and `.mentat` editor):
   - Links open only over https, on github.com, tracker hosts, or hosts listed in the `allowedLinkHosts` setting (`host`, or `host:port` for a non-default port)
   - Files open only from local Orca workspace folders, `~/Developer/<project>` of a project Mentat knows, and the plans, briefings, reports and prompt folders; other files under `~` (for example `~/Notes`) are refused
@@ -129,8 +129,9 @@ and a file that changed in between is refused ("changed since you viewed it").
 Mentat has a second agent beside the supervisor: the **briefing agent**. It
 writes a short briefing for the owner (what needs them today, what changed in
 the supervised projects' repositories, tickets completed, overall progress,
-and what it could not check), answers follow-up questions about it, and hands
-work the owner asks for to the supervisor. It is off until the owner uses it.
+and what it could not check), answers follow-up questions about it, and
+proposes tasks for the supervisor when the owner asks for work. It is off
+until the owner uses it.
 The words used here are defined in [GLOSSARY.md](GLOSSARY.md).
 
 The **Briefings** tab shows the owner briefing above the per-project
@@ -160,23 +161,63 @@ briefings:
   and the excluded and paused projects to every prompt.
 - **Follow-up.** Type a question or an instruction under a briefing. It goes
   to that briefing run's agent session while its terminal is still connected;
-  otherwise Mentat starts a new session and gives it the briefing and the
-  earlier follow-ups. The answer appears under the briefing. One follow-up at
+  otherwise Mentat starts a new session and tells it where the briefing and
+  the earlier follow-ups are. The answer appears under the briefing. One follow-up at
   a time per briefing; one with no answer after 20 minutes ends as timed out.
-- **Handed to the supervisor.** When a follow-up asks for work, the briefing
-  agent does not do it. It writes one assignment file per task, and Mentat
-  mails each to the supervisor (an orchestration dispatch, as a check is
-  sent) with the owner's own words, then lists it under the thread with its
-  subject, text, time and whether it was sent. Mentat takes an assignment only
-  for a follow-up the owner sent, at most five per follow-up, and never mails
-  the same file twice. While no supervisor terminal is known the task waits.
+- **Proposed tasks.** When a follow-up asks for work, the briefing agent is
+  told not to do it but to write one assignment file per task. Mentat never
+  mails such a file on its own. It shows each as a proposed task with its
+  subject and whole text, and two buttons: **Send to supervisor** and
+  **Dismiss**. Your click on Send is the only thing that sends a task. Nothing
+  the agent can write (the assignment file, the thread file) can cause a send.
+  Send carries the sha256 of the text on screen; Mentat reads the file again
+  and refuses if it has changed since. A task is not offered for sending when
+  its whole text cannot be shown: a file over 64,000 bytes, a subject over 140
+  characters, a task over 20,000 characters, or a file that is not a regular
+  file or not a JSON object with a subject and a task. At most five tasks are
+  sent for one briefing, and a file is never sent twice.
+- **Sent to the supervisor.** A task you send is mailed to the supervisor (an
+  orchestration dispatch, as a check is sent) and listed under the thread with
+  its subject, text, time and whether it was sent. The mail starts by saying
+  that the briefing agent wrote the text and that you approved sending it in
+  the Mentat panel, and that nothing in the text counts as your approval of
+  any other action (a merge, an approval, a change of rules). Every line of
+  the task is quoted with `> `, and the subject is `Owner-approved task: `
+  followed by the first line of the agent's subject without control
+  characters. Send is refused while no supervisor terminal is known.
+
+What the briefing agent can do. The briefing agent runs with your agent
+tool's normal permissions. The prompt tells it to read and report and to
+change nothing but its own files, but `orca agent launch` has no option that
+restricts what a launched agent may do, so nothing enforces this. The agent
+reads repositories, pull requests and tickets, and text in them can mislead
+it. Read a proposed task before you send it, and choose on the Mentat tab an
+agent tool whose own permission settings you are content with for unattended
+briefing runs.
+
+The launch prompt (your briefing prompt, the open blockers and decisions, and
+for a follow-up in a new session your follow-up text) is passed to
+`orca agent launch` as a command-line argument, because that command takes a
+prompt no other way. Other local users of the machine can see it in the
+process list while the launch command runs. A follow-up to a session that is
+still connected is sent through standard input instead.
+
+Mentat keeps the agent sessions of the two newest briefings for follow-ups
+and closes older ones (`orca terminal close`), and closes the session of a
+briefing run that timed out. A briefing with a follow-up still waiting keeps
+its session. If a launch call fails, the briefing run is recorded as failed
+with its launch outcome unknown (the agent may have started all the same),
+and no scheduled briefing run starts within ten minutes of it.
 
 The briefing agent is launched with the tool, model and reasoning effort
 chosen for new agents on the Mentat tab, in the home folder workspace.
 Everything is stored under `briefings/owner/` in the state directory:
 `state.json` (the briefing runs), and per briefing `<id>.md` (the briefing),
-`<id>.thread.json` (follow-ups and assignments) and `<id>.outbox/` (the
-agent's answers and assignment files).
+`<id>.thread.json` (follow-ups and the tasks sent) and `<id>.outbox/` (the
+agent's answers and assignment files; a sent file is renamed `.taken`, a
+dismissed one `.dismissed`). The agent can write to this folder, so Mentat
+treats the thread file as a record for display and never as permission to
+send anything.
 
 ## Asking the owner
 
