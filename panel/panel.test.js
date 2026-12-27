@@ -295,6 +295,17 @@ test('prompt picker: a review belongs to the version it was read for', () => {
   assert.equal(promptPickerModel(CLOCK, { selected: 'supervisor-prompt-v3.txt', viewed: [V4], apply: REVIEW }).review, null)
 })
 
+test('prompt picker: two files with one label, the active file is the one selected', () => {
+  const versions = [
+    { name: 'supervisor-prompt-v3.txt', label: 'supervisor-prompt-v3', text: '' },
+    { name: 'supervisor-prompt-v3.md', label: 'supervisor-prompt-v3', text: '' }
+  ]
+  const clock = { ...CLOCK, promptVersions: versions, activePromptVersion: 'supervisor-prompt-v3', activePromptFile: 'supervisor-prompt-v3.md' }
+  assert.equal(promptPickerModel(clock, {}).selected, 'supervisor-prompt-v3.md')
+  // Without the file name the label still decides, as before.
+  assert.equal(promptPickerModel({ ...clock, activePromptFile: undefined }, {}).selected, 'supervisor-prompt-v3.txt')
+})
+
 test('prompt picker: when the active prompt is not in the list, the first entry is selected and can be viewed', () => {
   // A current.txt that is a file of its own, or an approved file that was deleted: no option matches.
   const m = promptPickerModel({ ...CLOCK, activePromptVersion: 'current' }, {})

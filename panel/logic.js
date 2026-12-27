@@ -44,7 +44,10 @@ export function promptPickerModel(clock, ui) {
   // The picked version; else the active prompt's own entry; else the first one, which is what a
   // picker shows when nothing is marked selected (a current.txt that is a file of its own).
   const shown =
-    versions.find((v) => v.name === ui?.selected) || versions.find((v) => v.label === clock?.activePromptVersion) || versions[0]
+    versions.find((v) => v.name === ui?.selected) ||
+    (clock?.activePromptFile && versions.find((v) => v.name === clock.activePromptFile)) ||
+    versions.find((v) => v.label === clock?.activePromptVersion) ||
+    versions[0]
   const selected = shown ? shown.name : ''
   const viewed = Boolean(selected) && Array.isArray(ui?.viewed) && ui.viewed.includes(selected)
   let hint = ''

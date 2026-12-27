@@ -1457,6 +1457,7 @@ export function readClockState(
     terminalWritable: runtime.terminalWritable,
     supervisorAgentState: runtime.supervisorAgentState,
     activePromptVersion,
+    ...(activePrompt.fileName ? { activePromptFile: activePrompt.fileName } : {}),
     activePromptText,
     activePromptChars: activePromptText.length,
     promptMaxChars: maxChars,

@@ -62,6 +62,8 @@ export interface ActivePrompt {
   text: string
   /** Version label of that text (file name without `.md` or `.txt`, or the built-in label). */
   version: string
+  /** File name of that text when it is a stored version; two versions can share a label (`.md` and `.txt`). */
+  fileName?: string
   /** Set when `current.txt` does not match the approved record. */
   warning?: UnapprovedPrompt
 }
@@ -399,7 +401,8 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
     }
     const adopted: ActivePrompt = {
       text: current.bytes.toString('utf8').trim(),
-      version: promptVersionLabel(current.fileName)
+      version: promptVersionLabel(current.fileName),
+      fileName: current.fileName
     }
     try {
       writeRecord(paths, current.fileName, current.bytes, 'bootstrap')
@@ -432,7 +435,7 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
   }
 
   if (current && current.fileName === record.fileName && sha256Hex(current.bytes) === record.sha256) {
-    return { text: current.bytes.toString('utf8').trim(), version: promptVersionLabel(record.fileName) }
+    return { text: current.bytes.toString('utf8').trim(), version: promptVersionLabel(record.fileName), fileName: record.fileName }
   }
 
   const what = currentError
@@ -491,8 +494,12 @@ export function prepareProposalTarget(paths: PromptPaths, completed: number): st
   return path.join(proposalsDir(paths), `supervisor-prompt-proposal-${completed}.txt`)
 }
 
+/** A markdown file is a proposal only under a proposal name, so notes kept beside the proposals are not listed. */
+const MARKDOWN_PROPOSAL_NAME = /^supervisor-prompt-proposal-.+\.md$/i
+
 function isProposalName(name: string): boolean {
-  return /^[A-Za-z0-9_.-]+$/.test(name) && hasPromptExtension(name) && !name.includes('..') && !name.includes('.tmp')
+  if (!/^[A-Za-z0-9_.-]+$/.test(name) || !hasPromptExtension(name) || name.includes('..') || name.includes('.tmp')) return false
+  return !/\.md$/i.test(name) || MARKDOWN_PROPOSAL_NAME.test(name)
 }
 
 /** Validate a proposal file name and return its path; it must be a file directly inside the proposals folder. */

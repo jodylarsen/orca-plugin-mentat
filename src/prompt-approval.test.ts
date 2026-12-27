@@ -780,6 +780,7 @@ describe('prompt proposals', () => {
     const paths = approvedV1()
     writeProposal(paths, 'supervisor-prompt-proposal-12.txt', `${GOOD}\n`)
     writeProposal(paths, 'supervisor-prompt-proposal-18.txt', 'No placeholders')
+    writeProposal(paths, 'notes.md', 'not a proposal')
     writeProposal(paths, 'notes.json', 'not a proposal')
     fs.mkdirSync(rejectedProposalsDir(paths), { recursive: true })
 
