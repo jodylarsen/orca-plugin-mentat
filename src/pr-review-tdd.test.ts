@@ -604,7 +604,7 @@ describe('round 2: binary files, abbreviations, history and settings', () => {
 
   it('says an added or deleted binary file has no other side', async () => {
     const fx = makeFixture()
-    const { red, head } = redHeadFor(fx, { 'test/fixtures/gone.bin': png(3) }, { 'test/fixtures/gone.bin': null, 'test/fixtures/new.bin': png(4) })
+    const { red, head } = redHeadFor(fx, { 'test/fixtures/gone.bin': png(3) }, { 'test/fixtures/gone.bin': null, 'test/fixtures/new.bin': Buffer.concat([Buffer.alloc(12, 0), randomBytes(2000)]) })
     const r = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
     const diff = blockOf(r.section, r.fence, 'test-diff')
     assert.match(diff, /^binary file changed: test\/fixtures\/gone\.bin \(2012 -> absent bytes, blob [0-9a-f]{12}\/absent\)$/m)

@@ -99,7 +99,10 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
     else if (a === '--context') out.contextFile = value()
     else if (a === '--config') out.configPath = value()
     else if (a === '--out') out.outDir = value()
-    else if (a === '--repo-dir') out.repoDir = value()
+    else if (a === '--repo-dir') {
+      if (out.repoDir !== undefined) throw new CannotRun('--repo-dir is given twice; give it once')
+      out.repoDir = value()
+    }
     else if (a.startsWith('--tdd-') && applyTddFlag(tddFlags, a, value)) continue
     else if (a.startsWith('--')) throw new CannotRun(`unknown option ${a}`)
     else positional.push(a)

@@ -503,7 +503,10 @@ export function overallVerdict(results: readonly ReviewerResult[]): ReviewVerdic
 export const VERDICT_FILE = 'verdict.json'
 export const VERDICT_SCHEMA = 1
 
-/** Why a run ended before any reviewer saw the diff. `ci` is a failed, errored or timed-out CI. */
+/**
+ * Why a run ended before any reviewer saw the diff. `ci` is a failed, errored or timed-out CI. `tdd-evidence` is a
+ * `--tdd-red` run whose red commit, repository or failing-tests file could not be used (see pr-review-tdd.ts).
+ */
 export type RunErrorKind = 'ci' | 'secrets' | 'too-large' | 'empty-diff' | 'tdd-evidence'
 export type VerdictErrorKind = ProviderErrorKind | RunErrorKind
 
@@ -528,8 +531,9 @@ export interface ProviderVerdict {
 /**
  * What the engine reads. The identity of a whole-PR verdict is
  * `(repo, number, head, diffHash)`; `diffHash` is the SHA-256 of the diff text the
- * reviewers were sent. `diffHash` is null only for a run that stopped at CI, before
- * the diff was fetched. `round` is the count of distinct heads of this PR with a
+ * reviewers were sent. `diffHash` is null only for a run that stopped before the diff was
+ * fetched: error kind `ci` (stopped at CI) or `tdd-evidence` (stopped at the cheap --tdd-red checks).
+ * `round` is the count of distinct heads of this PR with a
  * verdict file that reached the reviewers, or null for a run that did not.
  */
 export interface VerdictFile {
