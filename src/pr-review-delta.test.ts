@@ -239,8 +239,9 @@ describe('delta: is a finding inside the changed lines', () => {
     assert.equal(isInChangedLines('src/a.ts:1-3', files), true)
   })
 
-  it('treats a file the delta did not touch as outside', () => {
-    assert.equal(isInChangedLines('src/unchanged.ts:1', files), false)
+  it('treats a file the delta did not touch as outside only when the files at head say it is there', () => {
+    assert.equal(isInChangedLines('src/unchanged.ts:1', files, ['src/unchanged.ts']), false)
+    assert.equal(isInChangedLines('src/unchanged.ts:1', files), true, 'with no list of the files at head, a path it cannot place is inside')
   })
 
   it('counts a finding with no location, or one it cannot place, as inside (the safe direction)', () => {
@@ -1073,7 +1074,8 @@ describe('delta: reading a reported location (decorated forms)', () => {
 describe('delta: placing a reported path against the changed files', () => {
   const f = (p: string, hunks: { start: number; end: number }[], extra: Partial<DeltaFile> = {}): DeltaFile => ({ path: p, oldPath: null, status: 'M', binary: false, hunks, ...extra })
   const files: DeltaFile[] = [f('src/a.ts', [{ start: 3, end: 4 }]), f('lib/a.ts', [{ start: 20, end: 20 }]), f('src/ünï.ts', [{ start: 5, end: 5 }]), f('Docs/Readme.TXT', [{ start: 2, end: 2 }])]
-  const inside = (loc: string) => isInChangedLines(loc, files)
+  const atHead = ['src/a.ts', 'lib/a.ts', 'src/ünï.ts', 'Docs/Readme.TXT', 'src/unchanged.ts', 'other/dir/x.ts', 'xsrc/a.ts']
+  const inside = (loc: string) => isInChangedLines(loc, files, atHead)
 
   it('prefers an exact path, so one file does not borrow another one\'s hunks', () => {
     assert.equal(inside('src/a.ts:3'), true)
