@@ -40,8 +40,10 @@ import {
   type ReviewerResult,
   type ReviewerSpec,
   type ReviewVerdict,
+  type TddRedRecord,
   type VerdictFile
 } from './pr-review.ts'
+import { applyTddFlag, collectTddEvidence, finishTddFlags, newTddFlags, type TddArgs } from './pr-review-tdd.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
 
@@ -51,6 +53,10 @@ export interface RunArgs {
   contextFile?: string
   ciOnly: boolean
   outDir?: string
+  /** The repository that holds the PR head and the red commit; needed with `tdd`. */
+  repoDir?: string
+  /** `--tdd-red`: add the TDD evidence (docs/pr-lifecycle-engine.md §3.2.6) to the prompt. */
+  tdd?: TddArgs
 }
 
 export interface RunDeps {
@@ -81,6 +87,7 @@ class CannotRun extends Error {}
 export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: string } {
   const positional: string[] = []
   const out: RunArgs & { configPath?: string } = { repo: '', number: 0, ciOnly: false }
+  const tddFlags = newTddFlags()
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const value = () => {
@@ -92,6 +99,8 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
     else if (a === '--context') out.contextFile = value()
     else if (a === '--config') out.configPath = value()
     else if (a === '--out') out.outDir = value()
+    else if (a === '--repo-dir') out.repoDir = value()
+    else if (a.startsWith('--tdd-') && applyTddFlag(tddFlags, a, value)) continue
     else if (a.startsWith('--')) throw new CannotRun(`unknown option ${a}`)
     else positional.push(a)
   }
@@ -99,12 +108,14 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
   repoPath(positional[0])
   const n = Number(positional[1])
   if (!Number.isInteger(n) || n <= 0) throw new CannotRun(`PR number must be a positive integer, got ${positional[1]}`)
+  const tdd = finishTddFlags(tddFlags, out.repoDir)
+  if (tdd) out.tdd = tdd
   out.repo = positional[0]
   out.number = n
   return out
 }
 
-export function buildPrompt(args: { repo: string; number: number; title: string; base: string; head: string; ciNote: string; context: string; diff: string }): string {
+export function buildPrompt(args: { repo: string; number: number; title: string; base: string; head: string; ciNote: string; context: string; diff: string; tddSection?: string }): string {
   return [
     `Independent read-only code review of ${args.repo} PR #${args.number} "${args.title}" (base ${args.base}, head ${args.head}).${args.ciNote}`,
     'You have no tools, no shell and no repository checkout: this prompt, with the diff below, is everything you get. ' +
@@ -118,7 +129,8 @@ export function buildPrompt(args: { repo: string; number: number; title: string;
     args.diff,
     '',
     '----- end of diff -----',
-    'Now write your review of only the diff above. You have no tools: do not attempt tool calls or ask for more files. ' +
+    ...(args.tddSection ? [args.tddSection, ''] : []),
+    `Now write your review of only the diff${args.tddSection ? ' and the TDD evidence' : ''} above. You have no tools: do not attempt tool calls or ask for more files. ` +
       'If there are no defects, the first line must be exactly "No findings."'
   ].join('\n')
 }
@@ -169,7 +181,7 @@ type VerdictIdentity = Pick<VerdictFile, 'repo' | 'number' | 'head' | 'base' | '
  * Write verdict.json into the run folder. A failure to write it is reported but never
  * changes the exit code: the review itself happened and its answers are printed.
  */
-function saveVerdict(deps: RunDeps, outDir: string, id: VerdictIdentity, rest: Pick<VerdictFile, 'diffHash' | 'round' | 'verdict' | 'errorKind' | 'providers'>): void {
+function saveVerdict(deps: RunDeps, outDir: string, id: VerdictIdentity, rest: Pick<VerdictFile, 'diffHash' | 'round' | 'verdict' | 'errorKind' | 'providers' | 'tddRed'>): void {
   try {
     writeVerdictFile(outDir, { schema: VERDICT_SCHEMA, kind: 'whole', ...id, ...rest, finishedAt: new Date(deps.now()).toISOString() })
   } catch (err: any) {
@@ -228,11 +240,25 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
 
   const ciNote = ci === 'success' ? '' : ` CI on this head is "${ci}"; say so if tests look missing.`
   const title = String(pull?.title ?? '')
-  const prompt = buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: context || String(pull?.body ?? '').slice(0, CONTEXT_MAX_CHARS), diff })
-  const rejected = scanForSecrets(diff, config.maxDiffKb * 1024, [token])
-  const promptRejected = scanForSecrets(prompt, config.maxDiffKb * 1024 + 2 * CONTEXT_MAX_CHARS + 2000, [token])
-  const reasons = [...new Set([...rejected, ...promptRejected])]
   const diffHash = sha256Hex(diff)
+  const capBytes = config.maxDiffKb * 1024
+  // `--tdd-red`: the section has its own cap, the same as the diff's, so a huge test diff is refused, never cut.
+  let tddSection = ''
+  let tddRed: TddRedRecord | undefined
+  if (args.tdd) {
+    const tdd = await collectTddEvidence(args.tdd, args.repoDir ?? '', head, capBytes)
+    if (!tdd.ok) {
+      saveVerdict(deps, outDir, identity(ci), { diffHash, round: null, verdict: 'error', errorKind: tdd.errorKind, providers: [] })
+      throw new CannotRun(tdd.message)
+    }
+    tddSection = tdd.section
+    tddRed = tdd.record
+  }
+  const prompt = buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: context || String(pull?.body ?? '').slice(0, CONTEXT_MAX_CHARS), diff, ...(tddSection ? { tddSection } : {}) })
+  const rejected = scanForSecrets(diff, capBytes, [token])
+  const sectionRejected = tddSection ? scanForSecrets(tddSection, capBytes, [token]) : []
+  const promptRejected = scanForSecrets(prompt, capBytes + 2 * CONTEXT_MAX_CHARS + 2000 + Buffer.byteLength(tddSection, 'utf8'), [token])
+  const reasons = [...new Set([...rejected, ...sectionRejected, ...promptRejected])]
   if (reasons.length) {
     saveVerdict(deps, outDir, identity(ci), { diffHash, round: null, verdict: 'error', errorKind: scanErrorKind(reasons), providers: [] })
     throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)
@@ -261,7 +287,8 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     round: reviewRound(runsDir, args.repo, args.number, head),
     verdict,
     errorKind: overallErrorKind(results),
-    providers: providerVerdicts(results, [token])
+    providers: providerVerdicts(results, [token]),
+    ...(tddRed ? { tddRed } : {})
   })
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
   const exitCode = verdict === 'clean' ? EXIT.clean : verdict === 'findings' ? EXIT.findings : EXIT.reviewerError
@@ -289,6 +316,7 @@ export async function runPrReview(args: RunArgs, deps: RunDeps): Promise<RunResu
 }
 
 export const USAGE = `Usage: mentat-pr-review OWNER/REPO PR_NUMBER [--context FILE] [--ci-only] [--out DIR] [--config FILE]
+         [--repo-dir DIR --tdd-red SHA [--tdd-failing-tests-file FILE] [--tdd-opt-out "ID: REASON"]... [--tdd-test-paths GLOB,GLOB]]
 
 Waits for CI on the PR's live head (prints failing job log tails and exits 2 on
 failure), then runs each reviewer configured in Mentat's settings read-only on
@@ -297,6 +325,16 @@ the base...head diff. Exit 0 when every reviewer answers "No findings.",
 could not run.
 
 Besides the answer files, the run folder gets a verdict.json with the PR, head, diff hash,
-overall and per-provider verdicts and error kinds, so other tools need not read the prose.`
+overall and per-provider verdicts and error kinds, so other tools need not read the prose.
+
+--tdd-red SHA adds the test-first evidence to the prompt: the diff SHA..head of the test paths, the red
+run's failing test names and the acceptance criteria that opted out of a test, for the reviewers to judge
+(was a test weakened, did the red run fail because of the new test, is each reason acceptable). SHA is the
+red commit; it must be an ancestor of the PR head, in the repository --repo-dir names (the PR head must be
+fetched there). --tdd-failing-tests-file names a text file with one failing test name per line.
+--tdd-opt-out "AC-4: reason" is repeatable. --tdd-test-paths takes comma-separated globs (default
+**/test/**,**/tests/**,**/__tests__/**,**/tests.*,*.test.*,*.spec.*,*_test.*,*_tests.*,test_*.py; a glob
+without / matches the file name in any folder). verdict.json then also holds tddRed, and a run whose
+evidence cannot be built ends with error kind tdd-evidence.`
 
 export { CannotRun }
