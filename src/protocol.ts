@@ -29,6 +29,12 @@ export interface MindMapNode {
    */
   excluded?: boolean
   /**
+   * Project nodes only. Every copy of the project is hidden from Orca's sidebar (`orca repo hide`).
+   * Its agents keep running and are still collected; the Agents tab leaves the project out while
+   * Show Active is on.
+   */
+  hiddenInOrca?: boolean
+  /**
    * Session nodes only. When Mentat first saw the session in its current state: the time of the
    * change when `previousState` is set, otherwise the first time this worker saw the session.
    */

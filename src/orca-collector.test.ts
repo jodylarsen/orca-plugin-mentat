@@ -18,6 +18,11 @@ type Row = Record<string, any>
 
 interface FakeOrca {
   projects?: Row[]
+  /** Rows of `orca repo list`, or per host when keyed by environment name. */
+  repos?: Row[] | Record<string, Row[]>
+  /** Hosts whose `orca repo list` fails. */
+  repoListFails?: string[]
+  environments?: Row[]
   agents?: Row[]
   terminals?: Row[]
   messages?: Row[]
@@ -31,7 +36,17 @@ function fakeCli(data: FakeOrca) {
   const cli = async (args: string[]): Promise<any> => {
     calls.push(args)
     const [a, b] = args
-    if (a === 'project') return { projects: data.projects || [] }
+    const host = args.includes('--environment') ? args[args.indexOf('--environment') + 1] : 'local'
+    if (a === 'environment') return { environments: data.environments || [] }
+    if (a === 'project') {
+      const rows = data.projects || []
+      return { projects: rows.filter((p) => !p.onHost || p.onHost === host) }
+    }
+    if (a === 'repo') {
+      if ((data.repoListFails || []).includes(host)) throw new Error('repo list unavailable')
+      const rows = Array.isArray(data.repos) ? (host === 'local' ? data.repos : []) : data.repos?.[host] || []
+      return { repos: rows, repoIconIds: {} }
+    }
     if (a === 'agent') return { agents: data.agents || [], truncated: false, hostScope: 'local' }
     if (a === 'terminal') {
       const all = data.terminals || []
@@ -500,5 +515,113 @@ describe('excluded projects on the mind-map', () => {
     assert.ok(!inspector.includes('<form'))
     assert.ok(!inspector.includes('data-open-blockers'))
     assert.ok(!inspector.includes('data-open-node'))
+  })
+})
+
+describe('projects hidden in the Orca sidebar', () => {
+  // The shape `orca repo list --json` returns in its `result` (Orca 1.4.x), reduced to the fields a
+  // hidden and a shown repo differ in: a hidden repo carries `hiddenAt` (epoch ms), a shown one has no such key.
+  const repoRow = (id: string, extra: Row = {}): Row => ({
+    id,
+    path: `/work/${id}`,
+    displayName: id,
+    badgeColor: '#737373',
+    addedAt: 1700000000000,
+    kind: 'git',
+    externalWorktreeVisibility: 'show',
+    ...extra
+  })
+  const HIDDEN_AT = 1700000500000
+  const BETA = { id: 'p2', displayName: 'Beta Site', kind: 'git', sourceRepoIds: ['r2'] }
+  const betaAgent = (i: number, extra: Row = {}) =>
+    agentRow(i, { worktreeId: `r2::/work/beta-${i}`, repo: 'beta', ...extra })
+  const projectNode = (res: Awaited<ReturnType<typeof collectOrcaMindMap>>, label: string) =>
+    Object.values(res.nodes).find((n) => n.kind === 'project' && n.label === label)
+
+  it('marks a project whose repo has hiddenAt, and leaves the others unmarked', async () => {
+    const { cli, calls } = fakeCli({
+      projects: [PROJECT, BETA],
+      repos: [repoRow('r1'), repoRow('r2', { hiddenAt: HIDDEN_AT })],
+      agents: [agentRow(1), betaAgent(2)],
+      terminals: [terminalRow(1), terminalRow(2, { worktreeId: 'r2::/work/beta-2' })]
+    })
+
+    const res = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+
+    assert.deepEqual(
+      calls.filter((c) => c[0] === 'repo'),
+      [['repo', 'list', '--environment', 'local']]
+    )
+    const beta = projectNode(res, 'Beta Site')
+    assert.equal(beta?.hiddenInOrca, true)
+    // Hiding changes the view only: the agents are still collected and counted.
+    assert.equal(beta?.childrenIds.length, 1)
+    assert.equal(beta?.metrics?.workingChildren, 1)
+    assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, undefined)
+    assert.deepEqual(res.errors, [])
+  })
+
+  it('marks an excluded project that is also hidden', async () => {
+    const { cli } = fakeCli({ projects: [PROJECT, BETA], repos: [repoRow('r1'), repoRow('r2', { hiddenAt: HIDDEN_AT })] })
+
+    const res = await collectOrcaMindMap({ ...SETTINGS, excludedProjects: 'beta-site' }, [], 1, cli)
+
+    const beta = projectNode(res, 'Beta Site')
+    assert.equal(beta?.excluded, true)
+    assert.equal(beta?.hiddenInOrca, true)
+  })
+
+  it('treats a missing, null or zero hiddenAt as shown', async () => {
+    for (const extra of [{}, { hiddenAt: null }, { hiddenAt: 0 }]) {
+      const { cli } = fakeCli({ projects: [PROJECT], repos: [repoRow('r1', extra)], agents: [agentRow(1)], terminals: [terminalRow(1)] })
+
+      const res = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+
+      assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, undefined)
+    }
+  })
+
+  it('reads each paired host, and hides a project only when every copy of it is hidden', async () => {
+    const remote = { canonicalKey: 'example.test/team/alpha' }
+    const world = (remoteHidden: boolean): FakeOrca => ({
+      environments: [{ name: 'box-2' }],
+      projects: [
+        { ...PROJECT, gitRemoteIdentity: remote, onHost: 'local' },
+        { id: 'p9', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r9'], gitRemoteIdentity: remote, onHost: 'box-2' }
+      ],
+      repos: {
+        local: [repoRow('r1', { hiddenAt: HIDDEN_AT })],
+        'box-2': [repoRow('r9', remoteHidden ? { hiddenAt: HIDDEN_AT } : {})]
+      },
+      agents: [agentRow(1)],
+      terminals: [terminalRow(1)]
+    })
+    const paired = { ...SETTINGS, includePairedHosts: true }
+
+    const one = fakeCli(world(false))
+    const partly = await collectOrcaMindMap(paired, [], 1, one.cli)
+    assert.deepEqual(
+      one.calls.filter((c) => c[0] === 'repo').map((c) => c[3]).sort(),
+      ['box-2', 'local']
+    )
+    assert.equal(projectNode(partly, 'Alpha')?.hiddenInOrca, undefined)
+
+    const all = await collectOrcaMindMap(paired, [], 1, fakeCli(world(true)).cli)
+    assert.equal(projectNode(all, 'Alpha')?.hiddenInOrca, true)
+  })
+
+  it('shows the project and records the error when repo list fails', async () => {
+    const { cli } = fakeCli({
+      projects: [PROJECT],
+      repos: [repoRow('r1', { hiddenAt: HIDDEN_AT })],
+      repoListFails: ['local'],
+      agents: [agentRow(1)],
+      terminals: [terminalRow(1)]
+    })
+
+    const res = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+
+    assert.equal(projectNode(res, 'Alpha')?.hiddenInOrca, undefined)
+    assert.ok(res.errors.some((e) => e.startsWith('local repo list:')))
   })
 })

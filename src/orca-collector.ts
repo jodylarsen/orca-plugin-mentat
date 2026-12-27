@@ -25,6 +25,11 @@ function capText(val: unknown, max = 300): string | undefined {
   return val.length <= max ? val : val.slice(0, max - 1) + '…'
 }
 
+/** Whether a row of `orca repo list` is hidden from the sidebar: Orca sets `hiddenAt` (epoch ms) on it. */
+function isRepoHidden(repo: any): boolean {
+  return typeof repo?.hiddenAt === 'number' && repo.hiddenAt > 0
+}
+
 const RECENT_WINDOW_MS = 30 * 60 * 1000
 
 type EdgeUnit = 'gate' | 'completed' | 'pending_dispatch' | 'recent_dispatch'
@@ -177,16 +182,23 @@ export async function collectOrcaMindMap(
   const allAgents: any[] = []
   const allTerminals: any[] = []
   const rawMessages: any[] = []
+  // `${host}:${repoId}` of every repo hidden from that host's Orca sidebar (`orca repo hide`).
+  const hiddenRepoKeys = new Set<string>()
 
   await Promise.all(
     hosts.map(async (host) => {
-      const [projRes, agentRes, termRes, inboxRes] = await Promise.all([
+      const [projRes, repoRes, agentRes, termRes, inboxRes] = await Promise.all([
         tryCall(['project', 'list', '--environment', host], `${host} project list`),
+        // `project list` does not say whether a project is hidden; `repo list` does, per repo, in `hiddenAt`.
+        tryCall(['repo', 'list', '--environment', host], `${host} repo list`),
         tryCall(['agent', 'list', '--environment', host], `${host} agent list`),
         tryCall(['terminal', 'list', '--environment', host, '--limit', TERMINAL_LIST_LIMIT], `${host} terminal list`),
         tryCall(['orchestration', 'inbox', '--environment', host, '--limit', '80', '--full'], `${host} inbox`)
       ])
       for (const p of safeArray(projRes?.projects)) allProjects.push({ ...p, _host: host })
+      for (const r of safeArray(repoRes?.repos)) {
+        if (r?.id && isRepoHidden(r)) hiddenRepoKeys.add(`${host}:${r.id}`)
+      }
       for (const a of safeArray(agentRes?.agents)) allAgents.push({ ...a, _host: host })
       for (const t of safeArray(termRes?.terminals)) allTerminals.push({ ...t, _host: host })
       for (const m of safeArray(inboxRes?.messages)) rawMessages.push({ ...m, _host: host })
@@ -321,6 +333,8 @@ export async function collectOrcaMindMap(
       slug: string
       hosts: Set<string>
       repoIds: Set<string>
+      /** `${host}:${repoId}` of each copy of the project, one per host it is set up on. */
+      repoKeys: Set<string>
       excluded: boolean
       agents: any[]
     }
@@ -349,6 +363,7 @@ export async function collectOrcaMindMap(
         slug,
         hosts: new Set<string>(),
         repoIds: new Set<string>(),
+        repoKeys: new Set<string>(),
         excluded: isExcluded,
         agents: []
       }
@@ -358,6 +373,7 @@ export async function collectOrcaMindMap(
     for (const rid of ids) {
       entry.repoIds.add(rid)
       const rk = `${p._host}:${rid}`
+      entry.repoKeys.add(rk)
       let set = repoToProjectKeys.get(rk)
       if (!set) {
         set = new Set<string>()
@@ -564,6 +580,9 @@ export async function collectOrcaMindMap(
     })
 
     const projNodeId = `project:${proj.key}`
+    // Hiding is per host copy: the project counts as hidden only when no copy is left in a sidebar.
+    const hiddenInOrca =
+      proj.repoKeys.size > 0 && Array.from(proj.repoKeys).every((rk) => hiddenRepoKeys.has(rk)) ? true : undefined
 
     // An excluded project stays on the mind-map as a marked leaf: no agents, no counters, no actions.
     if (proj.excluded) {
@@ -576,6 +595,7 @@ export async function collectOrcaMindMap(
         state: 'idle',
         host: Array.from(proj.hosts).join(', '),
         excluded: true,
+        hiddenInOrca,
         childrenIds: []
       }
       nodes[supNodeId].childrenIds.push(projNodeId)
@@ -606,6 +626,7 @@ export async function collectOrcaMindMap(
       subtitle: `${Array.from(proj.hosts).join('+')} · ${projectAgents.length} agent${projectAgents.length === 1 ? '' : 's'}`,
       state: projState,
       host: Array.from(proj.hosts).join(', '),
+      hiddenInOrca,
       worktreePath: pickProjectPath(projectAgents.map((a) => worktreePathOf(a, agentTerminal(a)))),
       badge: brief?.activeBlockers.length
         ? `${brief.activeBlockers.length} blocker${brief.activeBlockers.length === 1 ? '' : 's'}`
