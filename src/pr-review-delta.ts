@@ -204,6 +204,9 @@ interface RawEntry {
   oldPath: string | null
 }
 
+/** One change as git lists it, for telling whether two listings hold the same change. */
+const entryKey = (e: RawEntry) => [e.status, e.oldMode, e.newMode, e.oldBlob, e.newBlob, e.oldPath ?? '', e.path].join('\t')
+
 /** Parse `git diff --raw -z --no-abbrev`: `:<modes> <shas> <status>\0<path>\0` and, for a rename, a second path. */
 function parseRaw(text: string): RawEntry[] {
   const toks = text.split('\0')
@@ -536,9 +539,13 @@ export async function buildDelta(opts: BuildDeltaOptions): Promise<DeltaBuild> {
   // A pathspec that names a file also names everything under a directory of that name, so a file and a directory that
   // swap places print the other's sections too. Each listed file's section is kept once; an unlisted one is kept for the coverage check to name.
   const listedHeaders = new Set(textIdx.map((i) => diffHeader(files[i])))
-  const seenHeaders = new Set<string>()
+  const seenHeaders = new Map<string, string[]>()
+  const listedEntries = new Set(raw.map(entryKey))
   for (const batch of batches) {
-    const part = keepFirstSections(normalizeHunkHeaders(await git(run, root, 'git diff', ['diff', ...GIT_DIFF_ARGS, fromHead, head, '--', ...batch], { maxBuffer: diffBuffer })), listedHeaders, seenHeaders)
+    // A batch pairs renames among the paths it names, which can differ from the full list: what it prints is checked against that list too.
+    const batchRaw = parseRaw(await git(run, root, 'git diff --raw', ['diff', ...GIT_DIFF_ARGS, '--no-patch', '--raw', '--no-abbrev', '-z', fromHead, head, '--', ...batch], { maxBuffer: GIT_BIG_BUFFER }))
+    for (const e of batchRaw) if (!listedEntries.has(entryKey(e))) problems.push(`${e.path}: a git call printed a change (${e.status}${e.oldPath === null ? '' : ` from ${e.oldPath}`}) that is not in the list of changes`)
+    const part = keepFirstSections(normalizeHunkHeaders(await git(run, root, 'git diff', ['diff', ...GIT_DIFF_ARGS, fromHead, head, '--', ...batch], { maxBuffer: diffBuffer })), listedHeaders, seenHeaders, problems)
     textDiff += part
     diffBytes += Buffer.byteLength(escapeNul(part), 'utf8')
     if (diffBytes > maxBytes) throw new DeltaError('too-large', `the delta diff is over the cap of ${maxBytes} bytes`)
@@ -653,13 +660,17 @@ function binaryPlaceholder(f: DeltaFile, e: RawEntry, sizeOf: ReadonlyMap<string
  * every section of a header new to this call is kept, so a type change that prints two sections
  * under one header keeps both. A header that is not listed is kept as it is.
  */
-function keepFirstSections(diff: string, listed: ReadonlySet<string>, seen: Set<string>): string {
+function keepFirstSections(diff: string, listed: ReadonlySet<string>, seen: Map<string, string[]>, problems: string[]): string {
   if (!diff) return diff
-  const printedBefore = new Set(seen)
+  const printedBefore = new Set(seen.keys())
   const kept = splitSections(diff).filter((s) => {
     if (!listed.has(s.header)) return true
-    if (printedBefore.has(s.header)) return false
-    seen.add(s.header)
+    if (printedBefore.has(s.header)) {
+      // A repeat is the same section again; one that differs was paired differently, and dropping it would hide a change.
+      if (!(seen.get(s.header) ?? []).includes(s.text.trimEnd())) problems.push(`${s.header.slice(0, 120)}: a later git call printed it differently from the one kept, so one of the two is not shown`)
+      return false
+    }
+    seen.set(s.header, [...(seen.get(s.header) ?? []), s.text.trimEnd()])
     return true
   })
   const out = kept.map((s) => s.text).join('\n')

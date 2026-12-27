@@ -150,10 +150,12 @@ describe('delta header: a batch that prints a rename the full list does not hold
     if (d.coverage.ok) assert.ok(d.diff.includes('+evil();'), 'an ok delta shows the injected line')
   })
 
-  it('does not drop a section that differs from the one it kept', async () => {
+  it('names both the change that is not in the list and the section that was dropped although it differs', async () => {
     const { repo, from, head } = swapScenario(110)
     const d = await buildDelta({ repoDir: repo.dir, fromHead: from, head })
-    assert.match(d.coverage.problems.join('\n'), /printed .* differs|not in the list of changes/)
+    const all = d.coverage.problems.join('\n')
+    assert.match(all, /not in the list of changes/, 'the batch listing is checked against the full list')
+    assert.match(all, /printed it differently from the one kept/, 'a dropped section that differs is reported')
   })
 
   it('still covers the same files when one git call is enough', async () => {
