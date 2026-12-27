@@ -865,7 +865,7 @@ describe('pr-review verdict.json', () => {
     it('rejects anything that is not a well-formed verdict, with a reason', () => {
       const bad: [string, (v: any) => void][] = [
         ['schema', (v) => { v.schema = 2 }],
-        ['kind', (v) => { v.kind = 'delta' }],
+        ['kind', (v) => { v.kind = 'bogus' }],
         ['repo', (v) => { v.repo = '../x' }],
         ['number', (v) => { v.number = 0 }],
         ['head', (v) => { v.head = 'zz' }],

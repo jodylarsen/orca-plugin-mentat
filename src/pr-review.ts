@@ -5,7 +5,8 @@
  *
  * This module is imported both by the plugin worker (to mirror settings into a
  * config file) and by `pr-review-cli.ts`, which Node runs directly with type
- * stripping. It must therefore import only `node:` builtins and use erasable
+ * stripping. It must therefore import only `node:` builtins (and the sibling
+ * `pr-review-*.ts` files, which follow the same rule) and use erasable
  * TypeScript syntax only.
  *
  * The forge token is read from the configured file inside the CLI process and
@@ -16,6 +17,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DELTA_NO_INPUT_ERROR_KINDS, DELTA_RUN_ERROR_KINDS, validateDeltaFields, type DeltaRunErrorKind, type DeltaVerdictFields } from './pr-review-delta.ts'
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -506,8 +508,9 @@ export const VERDICT_SCHEMA = 1
 /**
  * Why a run ended before any reviewer saw the diff. `ci` is a failed, errored or timed-out CI. `tdd-evidence` is a
  * `--tdd-red` run whose red commit, repository or failing-tests file could not be used (see pr-review-tdd.ts).
+ * The delta kinds (`not-ancestor`, `git`, `coverage`) occur only in a delta verdict.
  */
-export type RunErrorKind = 'ci' | 'secrets' | 'too-large' | 'empty-diff' | 'tdd-evidence'
+export type RunErrorKind = 'ci' | 'secrets' | 'too-large' | 'empty-diff' | 'tdd-evidence' | DeltaRunErrorKind
 export type VerdictErrorKind = ProviderErrorKind | RunErrorKind
 
 /**
@@ -535,10 +538,14 @@ export interface ProviderVerdict {
  * fetched: error kind `ci` (stopped at CI) or `tdd-evidence` (stopped at the cheap --tdd-red checks).
  * `round` is the count of distinct heads of this PR with a
  * verdict file that reached the reviewers, or null for a run that did not.
+ *
+ * A delta verdict (`kind: 'delta'`, see `pr-review-delta.ts`) is keyed on
+ * `(repo, number, fromHead, head, deltaHash)`. Its `diffHash` is the SHA-256 of the delta
+ * diff alone, and `deltaHash` of the whole reviewer input. Both are null together, only
+ * for a run that built no input (`ci`, `not-ancestor`, `git`, `too-large`).
  */
-export interface VerdictFile {
+interface VerdictCommon {
   schema: typeof VERDICT_SCHEMA
-  kind: 'whole'
   repo: string
   number: number
   head: string
@@ -555,6 +562,16 @@ export interface VerdictFile {
   startedAt: string
   finishedAt: string
 }
+
+export interface WholeVerdictFile extends VerdictCommon {
+  kind: 'whole'
+}
+
+export interface DeltaVerdictFile extends VerdictCommon, DeltaVerdictFields {
+  kind: 'delta'
+}
+
+export type VerdictFile = WholeVerdictFile | DeltaVerdictFile
 
 /**
  * One design document a branch review read: a repository-relative path and, when only a section
@@ -603,7 +620,8 @@ export function sha256Hex(text: string): string {
 }
 
 const PROVIDER_ERROR_KINDS: ReadonlySet<string> = new Set(['quota', 'timeout', 'spawn', 'empty', 'reviewer-error'])
-const RUN_ERROR_KINDS: ReadonlySet<string> = new Set(['ci', 'secrets', 'too-large', 'empty-diff', 'tdd-evidence'])
+const RUN_ERROR_KINDS: ReadonlySet<string> = new Set(['ci', 'secrets', 'too-large', 'empty-diff', 'tdd-evidence', ...DELTA_RUN_ERROR_KINDS])
+const DELTA_ONLY_ERROR_KINDS: ReadonlySet<string> = new Set(DELTA_RUN_ERROR_KINDS)
 const VERDICTS: ReadonlySet<string> = new Set(['clean', 'findings', 'error'])
 const CI_OUTCOMES: ReadonlySet<string> = new Set(['success', 'warning', 'failure', 'error', 'none', 'timeout'])
 const SHA_RE = /^[0-9a-f]{7,64}$/
@@ -812,7 +830,8 @@ export function validateVerdict(raw: unknown): { ok: true; verdict: AnyVerdictFi
   if (!isObject(raw)) return bad('verdict must be a JSON object')
   if (raw.schema !== VERDICT_SCHEMA) return bad(`schema must be ${VERDICT_SCHEMA}, got ${JSON.stringify(raw.schema)}`)
   if (raw.kind === 'branch') return validateBranchVerdict(raw)
-  if (raw.kind !== 'whole') return bad(`kind must be "whole" or "branch", got ${JSON.stringify(raw.kind)}`)
+  if (raw.kind !== 'whole' && raw.kind !== 'delta') return bad(`kind must be "whole", "delta" or "branch", got ${JSON.stringify(raw.kind)}`)
+  const isDelta = raw.kind === 'delta'
   for (const f of BRANCH_ONLY_FIELDS) if (f in raw) return bad(`${f} belongs to a branch verdict, not a whole-PR verdict`)
   if (typeof raw.repo !== 'string') return bad('repo must be OWNER/REPO')
   try {
@@ -826,8 +845,13 @@ export function validateVerdict(raw: unknown): { ok: true; verdict: AnyVerdictFi
   const outcome = validateOutcome(raw, RUN_ERROR_KINDS)
   if (!outcome.ok) return bad(outcome.error)
   const { verdict, errorKind, providers } = outcome.value
+  if (typeof errorKind === 'string' && DELTA_ONLY_ERROR_KINDS.has(errorKind) && !isDelta) return bad(`errorKind ${errorKind} is valid only in a delta verdict`)
   if (raw.diffHash === null) {
-    if (errorKind !== 'ci' && errorKind !== 'tdd-evidence') return bad('diffHash may be null only for an error of kind ci or tdd-evidence')
+    if (isDelta) {
+      if (typeof errorKind !== 'string' || !DELTA_NO_INPUT_ERROR_KINDS.has(errorKind)) return bad('diffHash and deltaHash may be null only for an error of kind ci, not-ancestor, git or too-large')
+    } else if (errorKind !== 'ci' && errorKind !== 'tdd-evidence') {
+      return bad('diffHash may be null only for an error of kind ci or tdd-evidence')
+    }
   } else if (typeof raw.diffHash !== 'string' || !SHA256_RE.test(raw.diffHash)) {
     return bad('diffHash must be a SHA-256 hex digest')
   }
@@ -844,25 +868,26 @@ export function validateVerdict(raw: unknown): { ok: true; verdict: AnyVerdictFi
   }
   if (!isTimestamp(raw.startedAt)) return bad('startedAt must be a timestamp')
   if (!isTimestamp(raw.finishedAt)) return bad('finishedAt must be a timestamp')
+  const rest = {
+    diffHash: raw.diffHash as string | null,
+    round: raw.round as number | null,
+    ci: raw.ci as CiOutcome | null,
+    verdict,
+    errorKind,
+    providers,
+    startedAt: raw.startedAt,
+    finishedAt: raw.finishedAt
+  }
+  if (!isDelta) {
+    return { ok: true, verdict: { schema: VERDICT_SCHEMA, kind: 'whole', repo: raw.repo, number: raw.number as number, head: raw.head, base: raw.base, ...rest, ...(tddRed ? { tddRed } : {}) } }
+  }
+  const delta = validateDeltaFields(raw, errorKind)
+  if (!delta.ok) return bad(delta.error)
+  if ((raw.diffHash === null) !== (delta.fields.deltaHash === null)) return bad('diffHash and deltaHash must both be set or both be null')
+  const { fromHead, deltaHash, files, fullTextFiles, coverage } = delta.fields
   return {
     ok: true,
-    verdict: {
-      schema: VERDICT_SCHEMA,
-      kind: 'whole',
-      repo: raw.repo,
-      number: raw.number as number,
-      head: raw.head,
-      base: raw.base,
-      diffHash: raw.diffHash as string | null,
-      round: raw.round as number | null,
-      ci: raw.ci as CiOutcome | null,
-      verdict,
-      errorKind,
-      providers,
-      startedAt: raw.startedAt,
-      finishedAt: raw.finishedAt,
-      ...(tddRed ? { tddRed } : {})
-    }
+    verdict: { schema: VERDICT_SCHEMA, kind: 'delta', repo: raw.repo, number: raw.number as number, head: raw.head, base: raw.base, fromHead, deltaHash, ...rest, files, fullTextFiles, coverage }
   }
 }
 
@@ -961,7 +986,7 @@ export function reviewRound(runsDir: string, repo: string, number: number, head:
   for (const entry of entries) {
     if (!entry.startsWith(prefix)) continue
     const read = readVerdictFile(path.join(runsDir, entry, VERDICT_FILE))
-    if (read.ok && read.verdict.kind === 'whole' && read.verdict.repo === repo && read.verdict.number === number && read.verdict.providers.length > 0) heads.add(read.verdict.head)
+    if (read.ok && (read.verdict.kind === 'whole' || read.verdict.kind === 'delta') && read.verdict.repo === repo && read.verdict.number === number && read.verdict.providers.length > 0) heads.add(read.verdict.head)
   }
   return heads.size
 }
