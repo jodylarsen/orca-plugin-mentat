@@ -103,8 +103,12 @@ describe('prompt version file names', () => {
   })
 
   it('takes .md and .txt files as versions, never the pointer, temp files or other files', () => {
-    for (const name of ['supervisor-prompt-v1.md', 'supervisor-prompt-v1.txt', 'mine.MD', 'v2.TXT']) {
+    for (const name of ['supervisor-prompt-v1.md', 'supervisor-prompt-v1.txt', 'supervisor-prompt-mine.MD', 'v3.md', 'mine.txt', 'v2.TXT']) {
       assert.equal(isPromptVersionFile(name), true, name)
+    }
+    // Notes kept beside the prompts are markdown too: only a prompt-named .md is a version.
+    for (const name of ['README.md', 'notes.md', 'publisher-brief.md', 'mine.MD']) {
+      assert.equal(isPromptVersionFile(name), false, name)
     }
     for (const name of ['current.txt', 'CURRENT.TXT', 'supervisor-prompt-v2.md.tmp.1', '.custom-prompt.tmp.1.2', 'current.txt.replaced-x.bak', 'v1.json', 'md']) {
       assert.equal(isPromptVersionFile(name), false, name)

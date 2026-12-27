@@ -180,9 +180,16 @@ export function promptVersionLabel(fileName: string): string {
   return fileName.replace(PROMPT_EXTENSION, '')
 }
 
-/** True for a file the version list shows: `.md` or `.txt`, not the `current.txt` pointer, not a temp file. */
+/** A markdown file is a version only under a prompt name, so notes kept beside the prompts are not listed. */
+const MARKDOWN_VERSION_NAME = /^(?:supervisor-prompt-.+|v\d+)\.md$/i
+
+/**
+ * True for a file the version list shows: any `.txt`, or a `.md` named `supervisor-prompt-<name>.md` or
+ * `v<N>.md`; never the `current.txt` pointer or a temp file.
+ */
 export function isPromptVersionFile(name: string): boolean {
-  return hasPromptExtension(name) && name.toLowerCase() !== 'current.txt' && !name.includes('.tmp')
+  if (!hasPromptExtension(name) || name.toLowerCase() === 'current.txt' || name.includes('.tmp')) return false
+  return !/\.md$/i.test(name) || MARKDOWN_VERSION_NAME.test(name)
 }
 
 function approvedLabel(fileName: string): string {

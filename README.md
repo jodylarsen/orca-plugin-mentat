@@ -85,7 +85,9 @@ and a file that changed in between is refused ("changed since you viewed it").
   versions are stored as `supervisor-prompt-v<N>.md` and open in the markdown
   editor. A version stored earlier as `.txt` still works everywhere and opens
   as plain text. Numbers are counted across both extensions, so a number is
-  never used twice. The pointer to the active version is still named
+  never used twice. Among `.md` files only `supervisor-prompt-<name>.md` and
+  `v<N>.md` are listed as versions, so notes kept in the prompt directory are
+  left alone. The pointer to the active version is still named
   `current.txt`, whatever it points to. **New version**
   stores a copy of the active prompt as the next version and opens it; the
   copy is neither active nor approved. Nothing saved in the editor is used
