@@ -8,6 +8,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { randomBytes } from 'node:crypto'
 import { afterEach, describe, it } from 'node:test'
 import { parsePrReviewSettings, readVerdictFile, sha256Hex, type FetchFn, type ProcessOutcome, type ReviewerInvocation } from './pr-review'
 import { EXIT, buildPrompt, runPrReview, type RunDeps } from './pr-review-run'
@@ -49,7 +50,7 @@ interface Fixture {
   /** A commit on a side branch, so it is not an ancestor of `head`. */
   side: string
   git: (...args: string[]) => string
-  commit: (files: Record<string, string | null>, message: string) => string
+  commit: (files: Record<string, string | Buffer | null>, message: string) => string
 }
 
 /** base: code only. red: adds tests. head: weakens one test, deletes one, renames one, and changes code and docs. */
@@ -59,7 +60,7 @@ function makeFixture(): Fixture {
   const git = (...args: string[]) =>
     execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd: dir, env, encoding: 'utf8' }).trim()
   git('init', '-q', '-b', 'main')
-  const commit = (files: Record<string, string | null>, message: string) => {
+  const commit = (files: Record<string, string | Buffer | null>, message: string) => {
     for (const [file, content] of Object.entries(files)) {
       const p = path.join(dir, file)
       if (content === null) fs.rmSync(p)
@@ -571,6 +572,139 @@ describe('buildTddEvidence hardening', () => {
     assert.match(bad.message, /not an ancestor/)
     const good = await prepareTdd(baseOpts(fx))
     assert.equal(good.ok, true)
+  })
+})
+
+describe('round 2: binary files, abbreviations, history and settings', () => {
+  const png = (seed: number, size = 2000) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]), Buffer.alloc(size, seed)])
+  const redHeadFor = (fx: Fixture, redFiles: Record<string, string | Buffer>, headFiles: Record<string, string | Buffer | null>) => {
+    const red = fx.commit(redFiles, 'red 2')
+    const head = fx.commit(headFiles, 'head 2')
+    return { red, head }
+  }
+
+  it('shows a real binary file under a test path as a one-line placeholder, not as raw bytes', async () => {
+    const fx = makeFixture()
+    const { red, head } = redHeadFor(fx, { 'test/fixtures/a.png': png(1), 'test/x.test.ts': 'assert.ok(1)\n' }, { 'test/fixtures/a.png': png(2, 2500), 'test/x.test.ts': 'assert.ok(2)\n' })
+    const r = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+    const diff = blockOf(r.section, r.fence, 'test-diff')
+    assert.equal(diff.includes('\uFFFD'), false)
+    assert.equal(diff.includes('\0'), false)
+    assert.match(diff, /^binary file changed: test\/fixtures\/a\.png \(2012 -> 2512 bytes, blob [0-9a-f]{12}\/[0-9a-f]{12}\)$/m)
+    assert.match(diff, /^-assert\.ok\(1\)$/m)
+    assert.deepEqual(r.testFiles.sort(), ['test/fixtures/a.png', 'test/x.test.ts'])
+  })
+
+  it('does not let a large binary fixture trip the size cap', async () => {
+    const fx = makeFixture()
+    const { red, head } = redHeadFor(fx, { 'test/fixtures/big.sqlite': randomBytes(2_000_000).fill(0, 0, 50) }, { 'test/fixtures/big.sqlite': Buffer.concat([randomBytes(2_500_000).fill(0, 0, 50)]) })
+    const r = must(await buildTddEvidence({ ...baseOpts(fx), red, head, maxDiffBytes: 100_000 }))
+    assert.match(blockOf(r.section, r.fence, 'test-diff'), /^binary file changed: test\/fixtures\/big\.sqlite /m)
+  })
+
+  it('says an added or deleted binary file has no other side', async () => {
+    const fx = makeFixture()
+    const { red, head } = redHeadFor(fx, { 'test/fixtures/gone.bin': png(3) }, { 'test/fixtures/gone.bin': null, 'test/fixtures/new.bin': png(4) })
+    const r = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+    const diff = blockOf(r.section, r.fence, 'test-diff')
+    assert.match(diff, /^binary file changed: test\/fixtures\/gone\.bin \(2012 -> absent bytes, blob [0-9a-f]{12}\/absent\)$/m)
+    assert.match(diff, /^binary file changed: test\/fixtures\/new\.bin \(absent -> 2012 bytes, blob absent\/[0-9a-f]{12}\)$/m)
+  })
+
+  it('still shows a text file as text when attributes call it binary', async () => {
+    const fx = makeFixture()
+    fs.writeFileSync(path.join(fx.dir, '.gitattributes'), '*.test.ts binary\n*.txt -diff\n')
+    const { red, head } = redHeadFor(fx, { 'test/notes.txt': 'plain\n' }, { 'test/notes.txt': 'plain 2\n' })
+    const r = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+    const diff = blockOf(r.section, r.fence, 'test-diff')
+    assert.match(diff, /^-plain$/m)
+    assert.match(diff, /^\+plain 2$/m)
+    assert.doesNotMatch(diff, /binary file changed/)
+  })
+
+  it('refuses an abbreviation that git resolves to a branch or tag of the same name', async () => {
+    const fx = makeFixture()
+    const abbreviation = fx.red.slice(0, 10)
+    fx.git('tag', abbreviation, fx.side)
+    const r = await buildTddEvidence({ ...baseOpts(fx), red: abbreviation })
+    assert.equal(r.ok, false)
+    assert.equal((r as any).errorKind, 'tdd-evidence')
+    assert.match((r as any).message, /does not start with|resolved to/)
+    must(await buildTddEvidence({ ...baseOpts(fx), red: fx.red }))
+    const base = await buildTddEvidence({ ...baseOpts(fx), base: fx.base.slice(0, 9) })
+    assert.ok(base.ok)
+  })
+
+  describe('where R lies in a history with merges', () => {
+    /** main: base <- red <- head. trunk: base <- t1 <- t2 (a test commit). main then merges trunk. */
+    function mergedFixture() {
+      const fx = makeFixture()
+      fx.git('checkout', '-q', '-b', 'trunk', fx.base)
+      fx.commit({ 'trunk.txt': '1\n' }, 't1')
+      const t2 = fx.commit({ 'test/trunk.test.ts': 'assert.ok(1)\n' }, 't2')
+      fx.git('checkout', '-q', 'main')
+      fx.git('merge', '-q', '--no-edit', 'trunk')
+      return { fx, t2, merged: fx.git('rev-parse', 'HEAD') }
+    }
+
+    it('accepts an R made on the branch before it merged the base, and says the range holds merges', async () => {
+      const { fx, t2, merged } = mergedFixture()
+      const r = must(await buildTddEvidence({ ...baseOpts(fx), base: t2, red: fx.red, head: merged }))
+      assert.match(r.section, /This range contains merge commits; test changes that came from the base branch may appear below and are not the author's\./)
+    })
+
+    it('refuses an R that entered the branch only through a merge of the base', async () => {
+      const { fx, t2, merged } = mergedFixture()
+      const r = await buildTddEvidence({ ...baseOpts(fx), base: t2, red: t2, head: merged })
+      assert.equal(r.ok, false)
+      assert.match((r as any).message, /already in the PR base/)
+    })
+
+    it('does not mention merges when the range has none', async () => {
+      const fx = makeFixture()
+      const r = must(await buildTddEvidence(baseOpts(fx)))
+      assert.doesNotMatch(r.section, /merge commits/)
+    })
+  })
+
+  it('puts git\'s own message in the refusal for a folder that is not a repository', async () => {
+    const fx = makeFixture()
+    const r = await buildTddEvidence({ ...baseOpts(fx), repoDir: tempDir() })
+    assert.equal(r.ok, false)
+    assert.match((r as any).message, /not a git repository/)
+    assert.match((r as any).message, /fatal: /)
+  })
+
+  it('is not broken by pathspec settings in the caller\'s environment', async () => {
+    const fx = makeFixture()
+    const saved = process.env.GIT_ICASE_PATHSPECS
+    process.env.GIT_ICASE_PATHSPECS = '1'
+    try {
+      must(await buildTddEvidence(baseOpts(fx)))
+    } finally {
+      if (saved === undefined) delete process.env.GIT_ICASE_PATHSPECS
+      else process.env.GIT_ICASE_PATHSPECS = saved
+    }
+  })
+
+  it('keeps testDiffHash the same under orderFile, blank-line, rename-limit, driver and .gitmodules settings', async () => {
+    const fx = makeFixture()
+    const lines = Array.from({ length: 14 }, (_, i) => (i === 0 ? 'one' : `line ${i + 1}`))
+    const red = fx.commit({ 'test/long.test.ts': lines.join('\n') + '\n', 'test/blank.test.ts': 'x\n\ny\n' }, 'long red')
+    lines[12] = 'CHANGED'
+    const head = fx.commit({ 'test/long.test.ts': lines.join('\n') + '\n', 'test/blank.test.ts': 'x\n\nz\n' }, 'long head')
+    const before = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+    const order = path.join(tempDir(), 'order')
+    fs.writeFileSync(order, 'test/long.test.ts\ntest/blank.test.ts\n')
+    fx.git('config', 'diff.orderFile', order)
+    fx.git('config', 'diff.suppressBlankEmpty', 'true')
+    fx.git('config', 'diff.renameLimit', '1')
+    fx.git('config', 'diff.python.xfuncname', '^(one)$')
+    fs.writeFileSync(path.join(fx.dir, '.gitattributes'), '*.test.ts diff=python\n')
+    fs.writeFileSync(path.join(fx.dir, '.gitmodules'), '[submodule "x"]\n\tpath = x\n\turl = ./x\n\tignore = all\n')
+    const after = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+    assert.equal(after.record.testDiffHash, before.record.testDiffHash)
+    assert.doesNotMatch(blockOf(after.section, after.fence, 'test-diff'), /^@@ .* @@ \S/m)
   })
 })
 

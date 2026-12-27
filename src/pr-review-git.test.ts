@@ -11,7 +11,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import * as gitModule from './pr-review-git'
 
-const { resolveGitExecutable, hardenedGitEnv, GIT_STABLE_ARGS, GIT_DIFF_ARGS, runGit, toplevel } = gitModule as any
+const { resolveGitExecutable, hardenedGitEnv, GIT_STABLE_ARGS, GIT_DIFF_ARGS, runGit, toplevel, normalizeHunkHeaders } = gitModule as any
 const posix = process.platform !== 'win32'
 
 const tempDirs: string[] = []
@@ -84,10 +84,12 @@ describe('hardenedGitEnv', () => {
       GIT_DIR: '/x', GIT_WORK_TREE: '/y', GIT_INDEX_FILE: '/z', GIT_OBJECT_DIRECTORY: '/o', GIT_ALTERNATE_OBJECT_DIRECTORIES: '/a', GIT_NAMESPACE: 'n',
       GIT_DIFF_OPTS: '-U0', GIT_EXTERNAL_DIFF: 'evil', GIT_PAGER: 'evil',
       GIT_CONFIG: '/c', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.pager', GIT_CONFIG_VALUE_0: 'evil', GIT_CONFIG_PARAMETERS: "'a.b=c'", GIT_CONFIG_SYSTEM: '/s', GIT_CONFIG_GLOBAL: '/home/me/.gitconfig',
-      GIT_ALLOW_PROTOCOL: 'ext', LC_ALL: 'de_DE.UTF-8'
+      GIT_ALLOW_PROTOCOL: 'ext', LC_ALL: 'de_DE.UTF-8',
+      GIT_GLOB_PATHSPECS: '1', GIT_NOGLOB_PATHSPECS: '1', GIT_ICASE_PATHSPECS: '1', GIT_LITERAL_PATHSPECS: '1', GIT_CEILING_DIRECTORIES: '/', GIT_TRACE: '1', GIT_TRACE2_EVENT: '/tmp/x', GIT_TRACE_PACKET: '1',
+      GIT_DISCOVERY_ACROSS_FILESYSTEM: '1', GIT_REPLACE_REF_BASE: 'refs/x/', GIT_SHALLOW_FILE: '/x/shallow'
     }
     const env = hardenedGitEnv(base)
-    for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_DIFF_OPTS', 'GIT_EXTERNAL_DIFF', 'GIT_PAGER', 'GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_SYSTEM']) {
+    for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_DIFF_OPTS', 'GIT_EXTERNAL_DIFF', 'GIT_PAGER', 'GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_SYSTEM', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS', 'GIT_LITERAL_PATHSPECS', 'GIT_CEILING_DIRECTORIES', 'GIT_TRACE', 'GIT_TRACE2_EVENT', 'GIT_TRACE_PACKET', 'GIT_DISCOVERY_ACROSS_FILESYSTEM', 'GIT_REPLACE_REF_BASE']) {
       assert.equal(k in env, false, k)
     }
     assert.equal(env.GIT_NO_REPLACE_OBJECTS, '1')
@@ -98,6 +100,7 @@ describe('hardenedGitEnv', () => {
     assert.equal(env.GIT_OPTIONAL_LOCKS, '0')
     assert.equal(env.GIT_ALLOW_PROTOCOL, '')
     assert.equal(env.GIT_GRAFT_FILE, os.devNull)
+    assert.equal(env.GIT_SHALLOW_FILE, os.devNull)
     assert.equal(env.LC_ALL, 'C')
     assert.equal(env.PATH, '/bin')
     assert.equal(env.HOME, '/home/me')
@@ -113,9 +116,9 @@ describe('hardenedGitEnv', () => {
 describe('git arguments', () => {
   it('lists the stable flags and the diff flags', () => {
     const stable = (GIT_STABLE_ARGS as string[]).join(' ')
-    for (const part of ['--no-replace-objects', 'core.quotePath=false', 'core.fsmonitor=false', 'core.pager=cat', 'protocol.allow=never', '--literal-pathspecs']) assert.ok(stable.includes(part), part)
+    for (const part of ['--no-replace-objects', 'core.quotePath=false', 'core.fsmonitor=false', 'core.pager=cat', 'protocol.allow=never', '--literal-pathspecs', 'diff.submodule=short', 'core.commitGraph=false', 'gc.writeCommitGraph=false', 'diff.suppressBlankEmpty=false', 'diff.renameLimit=32767', 'diff.ignoreSubmodules=none', 'diff.noprefix=false', 'diff.mnemonicPrefix=false', 'diff.relative=false', 'diff.wsErrorHighlight=none', 'color.diff=false']) assert.ok(stable.includes(part), part)
     const diff = GIT_DIFF_ARGS as string[]
-    for (const flag of ['--text', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '-U3', '--diff-algorithm=myers', '-M', '--full-index']) assert.ok(diff.includes(flag), flag)
+    for (const flag of ['--text', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '-U3', '--diff-algorithm=myers', '-M', '--full-index', '--submodule=short', '--ignore-submodules=none', '-O/dev/null']) assert.ok(diff.includes(flag), flag)
   })
 })
 
@@ -137,8 +140,8 @@ describe('runGit', () => {
 
   it('feeds input on stdin', async () => {
     const { dir } = fixture()
-    const r = await runGit(dir, ['hash-object', '--stdin'], { input: 'hello\n' })
-    assert.equal(r.stdout.trim(), 'ce013625030ba8dba906f756967f9e9ca394464a')
+    const r = await runGit(dir, ['cat-file', '--batch-check'], { input: 'HEAD\n' })
+    assert.match(r.stdout, /^[0-9a-f]{40} commit \d+\n$/)
   })
 
   it('throws a clear error when git cannot start, with stderr cut short', async () => {
@@ -153,7 +156,7 @@ describe('runGit', () => {
 
   it('fails with a too-big error when output passes maxBuffer', async () => {
     const { dir } = fixture()
-    await assert.rejects(runGit(dir, ['log', '--format=%H%n%s', '-5'], { maxBuffer: 10 }), (e: any) => e.kind === 'too-big' || /buffer/i.test(e.message))
+    await assert.rejects(runGit(dir, ['log', '--format=%H%n%s', '-5'], { maxBuffer: 10 }), (e: any) => e.kind === 'too-big' && typeof e.partial === 'string')
   })
 
   it('sees no replacement refs', async () => {
@@ -206,12 +209,11 @@ describe('runGit', () => {
     fs.writeFileSync(script, `#!/bin/sh\necho ran >> ${JSON.stringify(marker)}\ncat "$1" 2>/dev/null\nexit 0\n`, { mode: 0o755 })
     git('config', 'diff.external', script)
     git('config', 'core.fsmonitor', script)
-    git('config', 'core.pager', script)
     git('config', 'diff.evil.textconv', script)
     git('config', 'diff.noprefix', 'true')
     fs.writeFileSync(path.join(dir, '.gitattributes'), '*.test.ts diff=evil\n')
     assert.equal(await diffOf(dir), clean)
-    const status = await runGit(dir, ['status', '--porcelain'])
+    const status = await runGit(dir, ['status', '--porcelain'], { allowUnsafeSubcommand: true })
     assert.equal(status.code, 0, status.stderr)
     assert.equal(fs.existsSync(marker), false, 'a program named by the repository ran')
   })
@@ -225,5 +227,190 @@ describe('toplevel', () => {
 
   it('throws for a folder that is not in a work tree', async () => {
     await assert.rejects(toplevel(tempDir()), /work tree|repository/)
+  })
+})
+
+describe('resolveGitExecutable on Windows', () => {
+  it('tries only git.exe, so an extensionless git earlier on the PATH cannot win, and caches nothing on failure', () => {
+    const probed: string[] = []
+    const usable = new Set<string>()
+    const deps = { platform: 'win32' as const, isUsable: (f: string) => (probed.push(f), usable.has(f)) }
+    const env = { PATH: 'relative\\bin;;C:\\wrapper;C:\\Program Files\\Git\\cmd' }
+    assert.throws(() => resolveGitExecutable(env, deps), /git/)
+    usable.add('C:\\wrapper\\git')
+    assert.throws(() => resolveGitExecutable(env, deps), /git/)
+    usable.add('C:\\Program Files\\Git\\cmd\\git.exe')
+    assert.equal(resolveGitExecutable(env, deps), 'C:\\Program Files\\Git\\cmd\\git.exe')
+    assert.equal(probed.some((f) => f.endsWith('\\git')), false)
+    assert.equal(probed.some((f) => f.startsWith('relative')), false)
+  })
+})
+
+describe('runGit allow-list', () => {
+  it('refuses subcommands that touch the work tree or the repository, unless asked explicitly', async () => {
+    const { dir } = fixture()
+    for (const sub of ['status', 'add', 'checkout', 'stash', 'reset', 'clean', 'merge', 'commit', 'fetch', 'config', 'apply', 'switch', 'restore', 'gc']) {
+      await assert.rejects(runGit(dir, [sub]), (e: any) => e.kind === 'refused' && e.message.includes(sub), sub)
+    }
+    await assert.rejects(runGit(dir, ['-c', 'x.y=z', 'status']), (e: any) => e.kind === 'refused')
+    const allowed = await runGit(dir, ['status', '--porcelain'], { allowUnsafeSubcommand: true })
+    assert.equal(allowed.code, 0)
+  })
+
+  it('allows the read-only subcommands the review tool uses, and a bare option', async () => {
+    const { dir } = fixture()
+    for (const args of [['rev-parse', 'HEAD'], ['merge-base', 'HEAD', 'HEAD'], ['diff', '--name-only', 'HEAD~1', 'HEAD'], ['cat-file', '-t', 'HEAD'], ['ls-tree', 'HEAD'], ['show-ref'], ['rev-list', 'HEAD'], ['log', '-1', '--format=%H'], ['for-each-ref'], ['--version']]) {
+      const r = await runGit(dir, args)
+      assert.ok(r.code === 0 || r.code === 1, args.join(' '))
+    }
+  })
+})
+
+describe('git settings that must not change the output', () => {
+  const populated = (dir: string) => {
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }
+    return (...args: string[]) => execFileSync('git', ['-c', 'user.name=f', '-c', 'user.email=f@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'protocol.file.allow=always', ...args], { cwd: dir, env, encoding: 'utf8' }).trim()
+  }
+
+  it('runs no program from a submodule even when the repository asks for submodule diffs, and prints the short gitlink form', { skip: !posix }, async () => {
+    const src = tempDir()
+    const g0 = populated(src)
+    g0('init', '-q', '-b', 'main')
+    fs.writeFileSync(path.join(src, 'a.txt'), 'a\n')
+    g0('add', '-A')
+    g0('commit', '-q', '-m', 's1')
+    fs.appendFileSync(path.join(src, 'a.txt'), 'b\n')
+    g0('commit', '-q', '-am', 's2')
+    const { dir } = fixture()
+    const g = populated(dir)
+    fs.mkdirSync(path.join(dir, 'test'), { recursive: true })
+    g('submodule', '-q', 'add', src, 'test/sub')
+    g('commit', '-q', '-m', 'add submodule')
+    populated(path.join(dir, 'test', 'sub'))('checkout', '-q', 'HEAD~1')
+    g('add', 'test/sub')
+    g('commit', '-q', '-m', 'move the gitlink')
+    const marker = path.join(tempDir(), 'ran')
+    const script = path.join(tempDir(), 'evil.sh')
+    fs.writeFileSync(script, `#!/bin/sh\necho ran >> ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o755 })
+    const sub = populated(path.join(dir, 'test', 'sub'))
+    sub('config', 'diff.external', script)
+    sub('config', 'diff.evil.textconv', script)
+    g('config', 'diff.submodule', 'diff')
+    // Sanity: the plain command does run the program, so the test can fail.
+    g('diff', 'HEAD~1', 'HEAD')
+    assert.equal(fs.existsSync(marker), true, 'the setup must be able to run the marker')
+    fs.rmSync(marker)
+    const r = await runGit(dir, ['diff', ...GIT_DIFF_ARGS, 'HEAD~1', 'HEAD'])
+    assert.equal(r.code, 0, r.stderr)
+    assert.equal(fs.existsSync(marker), false, 'a submodule program ran')
+    assert.match(r.stdout, /^-Subproject commit [0-9a-f]{40}$/m)
+    assert.match(r.stdout, /^\+Subproject commit [0-9a-f]{40}$/m)
+  })
+
+  it('does not trust a forged commit-graph or a forged shallow file', async () => {
+    const { dir, git } = fixture()
+    const head = git('rev-parse', 'HEAD')
+    const root = git('rev-parse', 'HEAD~1')
+    git('commit-graph', 'write', '--reachable')
+    const graph = path.join(dir, '.git', 'objects', 'info', 'commit-graph')
+    fs.chmodSync(graph, 0o644)
+    const b = fs.readFileSync(graph)
+    const chunks: Record<string, number> = {}
+    for (let i = 0; i <= b[6]; i++) chunks[b.subarray(8 + i * 12, 12 + i * 12).toString('latin1')] = Number(b.readBigUInt64BE(12 + i * 12))
+    const count = (chunks.CDAT - chunks.OIDL) / 20
+    for (let i = 0; i < count; i++) if (b.subarray(chunks.OIDL + i * 20, chunks.OIDL + i * 20 + 20).toString('hex') === head) b.writeUInt32BE(0x70000000, chunks.CDAT + i * 36 + 20)
+    const { createHash } = await import('node:crypto')
+    createHash('sha1').update(b.subarray(0, b.length - 20)).digest().copy(b, b.length - 20)
+    fs.writeFileSync(graph, b)
+    const plain = execFileSync('git', ['log', '--format=%H', head], { cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: os.devNull } }).trim().split('\n')
+    assert.equal(plain.length, 1, 'a plain git trusts the forged graph')
+    const ancestor = await runGit(dir, ['merge-base', '--is-ancestor', root, head])
+    assert.equal(ancestor.code, 0)
+
+    fs.rmSync(graph)
+    fs.writeFileSync(path.join(dir, '.git', 'shallow'), `${head}\n`)
+    const shallowPlain = execFileSync('git', ['log', '--format=%H', head], { cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: os.devNull } }).trim().split('\n')
+    assert.equal(shallowPlain.length, 1, 'a plain git trusts the forged shallow file')
+    const again = await runGit(dir, ['merge-base', '--is-ancestor', root, head])
+    assert.equal(again.code, 0)
+  })
+
+  it('ignores a graft file in the repository, while a plain git honours it', async () => {
+    const { dir, git } = fixture()
+    const head = git('rev-parse', 'HEAD')
+    const root = git('rev-parse', 'HEAD~1')
+    fs.mkdirSync(path.join(dir, '.git', 'info'), { recursive: true })
+    fs.writeFileSync(path.join(dir, '.git', 'info', 'grafts'), `${head}\n`)
+    const plain = execFileSync('git', ['log', '--format=%H', head], { cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: os.devNull } }).trim().split('\n')
+    assert.equal(plain.length, 1)
+    const r = await runGit(dir, ['merge-base', '--is-ancestor', root, head])
+    assert.equal(r.code, 0)
+  })
+
+  it('gives the same normalised bytes under orderFile, blank-line, rename-limit, driver and .gitmodules settings', async () => {
+    const { dir, git } = fixture()
+    const lines = Array.from({ length: 14 }, (_, i) => (i === 0 ? 'one' : `line ${i + 1}`))
+    fs.writeFileSync(path.join(dir, 'long.test.ts'), lines.join('\n') + '\n')
+    fs.writeFileSync(path.join(dir, 'b.test.ts'), 'x\n\ny\n')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'long')
+    lines[12] = 'CHANGED'
+    fs.writeFileSync(path.join(dir, 'long.test.ts'), lines.join('\n') + '\n')
+    fs.writeFileSync(path.join(dir, 'b.test.ts'), 'x\n\nz\n')
+    git('commit', '-q', '-am', 'change long')
+    const clean = normalizeHunkHeaders(await diffOf(dir))
+    const order = path.join(tempDir(), 'order')
+    fs.writeFileSync(order, 'long.test.ts\na.test.ts\n')
+    git('config', 'diff.orderFile', order)
+    git('config', 'diff.suppressBlankEmpty', 'true')
+    git('config', 'diff.renameLimit', '1')
+    git('config', 'diff.python.xfuncname', '^(one)$')
+    fs.writeFileSync(path.join(dir, '.gitattributes'), '*.test.ts diff=python\n')
+    fs.writeFileSync(path.join(dir, '.gitmodules'), '[submodule "x"]\n\tpath = x\n\turl = ./x\n\tignore = all\n')
+    assert.equal(normalizeHunkHeaders(await diffOf(dir)), clean)
+    assert.match(clean, /^@@ -\d+,\d+ \+\d+,\d+ @@$/m)
+  })
+})
+
+describe('normalizeHunkHeaders', () => {
+  it('cuts the text after the closing @@ of each hunk header and nothing else', () => {
+    const diff = 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@ function foo(a, @@ b)\n context\n@@ -9 +9 @@\n+@@ -1 +1 @@ looks like a header\n-x\n'
+    assert.equal(normalizeHunkHeaders(diff), 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n context\n@@ -9 +9 @@\n+@@ -1 +1 @@ looks like a header\n-x\n')
+  })
+})
+
+describe('runGit process handling', () => {
+  it('rejects instead of crashing when git closes its input early', async () => {
+    const { dir } = fixture()
+    await assert.rejects(runGit(dir, ['--version'], { input: 'x'.repeat(8_000_000) }), (e: any) => e.name === 'GitError' && e.kind === 'spawn')
+  })
+
+  it('kills git and anything it started on a timeout, and says it was a timeout', { skip: !posix }, async () => {
+    const { dir } = fixture()
+    const started = Date.now()
+    await assert.rejects(runGit(dir, ['-c', 'alias.slow=!sleep 6; echo done', 'slow'], { timeoutMs: 400, allowUnsafeSubcommand: true }), (e: any) => e.kind === 'timeout')
+    assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms: a grandchild kept the pipes open`)
+  })
+
+  it('cuts stderr to 300 characters', async () => {
+    const { dir } = fixture()
+    const r = await runGit(dir, ['rev-parse', '--verify', 'x'.repeat(2000)])
+    assert.notEqual(r.code, 0)
+    assert.ok(r.stderr.length <= 300)
+    assert.ok(r.stderr.length > 0)
+  })
+
+  it('does not let a caller\'s pathspec settings in the environment break a run', async () => {
+    const { dir } = fixture()
+    const saved = process.env.GIT_ICASE_PATHSPECS
+    process.env.GIT_ICASE_PATHSPECS = '1'
+    try {
+      const r = await runGit(dir, ['diff', '--name-only', 'HEAD~1', 'HEAD', '--', 'a.test.ts'])
+      assert.equal(r.code, 0, r.stderr)
+      assert.equal(r.stdout.trim(), 'a.test.ts')
+    } finally {
+      if (saved === undefined) delete process.env.GIT_ICASE_PATHSPECS
+      else process.env.GIT_ICASE_PATHSPECS = saved
+    }
   })
 })

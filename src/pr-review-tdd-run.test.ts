@@ -76,6 +76,12 @@ describe('--tdd-red arguments', () => {
     assert.throws(() => parseRunArgs([...ok, '--tdd-red', RED, '--tdd-failing-tests-file', 'a', '--tdd-failing-tests-file', 'b']), /--tdd-failing-tests-file.*(twice|once)/)
   })
 
+  it('makes a repeated --tdd-test-paths or --repo-dir a usage error', () => {
+    const ok = [...BASE_ARGV, '--tdd-red', RED]
+    assert.throws(() => parseRunArgs([...ok, '--repo-dir', '/r', '--tdd-test-paths', 'a', '--tdd-test-paths', 'b']), /--tdd-test-paths.*(twice|once)/)
+    assert.throws(() => parseRunArgs([...ok, '--repo-dir', '/r', '--repo-dir', '/s']), /--repo-dir.*(twice|once)/)
+  })
+
   it('rejects an empty glob list and unknown --tdd options', () => {
     assert.throws(() => parseRunArgs([...BASE_ARGV, '--repo-dir', '/r', '--tdd-red', RED, '--tdd-test-paths', ' , ']), /--tdd-test-paths/)
     assert.throws(() => parseRunArgs([...BASE_ARGV, '--repo-dir', '/r', '--tdd-red', RED, '--tdd-bogus', 'x']), /unknown option --tdd-bogus/)
