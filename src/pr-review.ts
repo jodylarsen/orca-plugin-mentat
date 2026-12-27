@@ -623,7 +623,7 @@ export function validateVerdict(raw: unknown): { ok: true; verdict: VerdictFile 
     return bad(`errorKind must be null when verdict is ${verdict}`)
   }
   if (raw.diffHash === null) {
-    if (errorKind !== 'ci') return bad('diffHash may be null only for an error of kind ci')
+    if (errorKind !== 'ci' && errorKind !== 'tdd-evidence') return bad('diffHash may be null only for an error of kind ci or tdd-evidence')
   } else if (typeof raw.diffHash !== 'string' || !SHA256_RE.test(raw.diffHash)) {
     return bad('diffHash must be a SHA-256 hex digest')
   }
