@@ -196,13 +196,13 @@ SHA it was read for.
 | Fact | Source | Notes |
 |---|---|---|
 | `head` | Forge pull API, `head.sha` | Every other fact is keyed on this |
-| `base`, `baseSha` | Forge pull API | |
+| `base`, `baseSha` | Forge pull API | On GitHub `baseSha` is the base commit the pull API reports and can lag the live base branch. It is a recorded fact, not proof of the base's current tip (§9.2) |
 | `draft` | Forge `draft` field where present, or a title starting with a configured WIP prefix | Forgejo treats `WIP:` and `[WIP]` as draft; GitHub has a real draft flag |
-| `ci` | Combined commit status on `head` (Forgejo); check runs and statuses on `head` (GitHub); plus the branch-protection list of required contexts | `success` only when every required context is present and successful and nothing is pending or failing |
+| `ci` | Combined commit status on `head` (Forgejo); check runs and statuses on `head` (GitHub); plus the branch-protection list of required contexts | `success` only when every required context is present and successful and nothing is pending or failing. The states are defined in §9.2 |
 | `review` | Review tool verdict file for `(repo, number, head, diffHash)`, or for a delta review `(repo, number, fromHead, head, deltaHash)` (§3.4) | `clean`, `findings` or `error`, with per-provider results |
 | `approvals` | Forgejo reviews API (`official`, `commit_id`, `stale`, `dismissed`) and branch protection `required_approvals` | GitHub: not used for this owner's repositories (§9) |
-| `mergeable` | Forgejo `mergeable`; GitHub `mergeable` and `mergeable_state` | `null` or "checking" means unknown: wait one pass |
-| `merged`, `closed` | Forge pull API | `merged` may be set by the forge itself (§9.4) |
+| `mergeable` | Forgejo `mergeable`; GitHub `mergeable` and `mergeable_state` | `yes`, `no` or `unknown`. `null` or "checking" means unknown: wait one pass (GitHub mapping in §9.2) |
+| `merged`, `closed` | Forge pull API | `merged` may be set by the forge itself (§9.4). On GitHub `closed` is also true for a merged PR, so read `merged` first |
 | `stack` | The open PR whose head branch is this PR's base, if any; depth by walking that chain | §10 |
 | `worktree` | `orca worktree list --limit 2000` and `git worktree list` in the main checkout | For cleanup and dispatch placement |
 | `terminals` | `orca terminal list --limit 2000` | A worktree with a live terminal is never removed |
@@ -1127,7 +1127,7 @@ the ledger. Losing a record therefore loses only history.
   "holds": [ { "kind": "paused", "since": "…", "detail": "…" } ],
   "facts": {                                 // derived: the last pass's facts
     "head": "<sha>", "base": "main", "baseSha": "<sha>",
-    "draft": false, "mergeable": true,
+    "draft": false, "mergeable": "yes",
     "ci": { "head": "<sha>", "state": "success", "required": ["…"], "missing": [] },
     "review": { "kind": "whole", "head": "<sha>", "diffHash": "<sha256>", "verdict": "clean", "round": 2, "runDir": "…" },
                                              // a delta: { "kind": "delta", "fromHead": "<sha>", "head": "<sha>", "deltaHash": "<sha256>", … }
@@ -1457,6 +1457,41 @@ engine uses two Forgejo tokens: the bot's (`prReviewTokenFile`) and the reviewer
   (this repository requires `Validate and test plugin`). `neutral` and `skipped` are not
   success for a required check.
 
+**CI states.** `collectGithubPrFacts` (`src/pr-lifecycle-forge.ts`) rolls the contexts of one
+head up to one of six states. A check run and a status with the same name count as one
+context, and the worst result wins. The first rule that fits applies, in this order:
+
+| State | Meaning |
+|---|---|
+| `failure` | Any context failed, or a required context is `neutral` or `skipped` |
+| `pending` | Any context is still running or has no conclusion yet |
+| `unknown` | The required contexts could not be read (branch protection answered 403 or 404). Never `success` |
+| `missing` | A required context is absent from the head |
+| `none` | No context succeeded: nothing reported, or only `skipped` or `neutral` results |
+| `success` | At least one context succeeded, every required context is present and successful, and nothing is failing or pending |
+
+This is **stricter than GitHub's own mergeable state, on purpose.** GitHub counts a skipped
+or neutral required check as passing. The engine does not (§3.3 clause 2), and it does not
+call a head `success` when nothing actually ran and succeeded. A `none` head on a repository
+with no CI goes to the no-CI handling in §12 after its grace period. A branch with no
+protection at all also answers 404, so it reads `unknown` and is held rather than merged.
+
+**GitHub `mergeable`.** The fact is `no` when `mergeable` is false. When it is true, the
+`mergeable_state` decides: `clean`, `unstable` or `has_hooks` give `yes`; `blocked`, `behind`,
+`dirty` or `draft` give `no`; any other value, or a missing state, gives `unknown`. A null
+`mergeable` is `unknown` and waits one pass, because GitHub computes it asynchronously.
+
+**GitHub `merged`, `closed` and `baseSha`.** `closed` is true for a merged PR as well as
+for one closed without merging, so a reader checks `merged` before `closed`. `baseSha` can
+lag the live base branch, so it is never read as the base's tip. The forge's own `behind`
+state is the signal that the base moved.
+
+**Rate limits.** A 403 that is a rate limit (the remaining-quota header at 0, a
+`retry-after` header, or a body that says so) throws `GithubRateLimitError`. It is not read
+as "cannot tell": the pass fails for that repository and retries later (§12, forge
+unreachable), and no fact is recorded from it. Only a 403 or 404 on branch protection or
+reviews is read as `unknown`.
+
 ### 9.3 AGit PRs (Forgejo)
 
 A PR created with `git push origin HEAD:refs/for/<base>/<topic>` has no branch in the
@@ -1635,7 +1670,7 @@ an unparseable exclusion list could otherwise exclude nothing.
 | Failure | Detection | Handling |
 |---|---|---|
 | Forge unreachable or 5xx | Fetch error | No state change for that repository's records. Back off per repository. Alarm after 1 hour |
-| Token missing or rejected | 401 or 403, or `readTokenFile` error | That repository becomes observe-only. One alarm. The token's content never appears in any error |
+| Token missing or rejected | 401 or 403 (not a rate-limited 403, which is retried: §9.2), or `readTokenFile` error | That repository becomes observe-only. One alarm. The token's content never appears in any error |
 | Head moved between the read and the act | Head guard refuses (Forgejo 409 or "head out of date", GitHub 409) | Re-evaluate next pass. Not an error |
 | `mergeable` unknown just after a push | `null` or "checking" | Wait one pass |
 | CI pending for ever | Past `ciWaitMinutes` | Stall clock only, never "failed". Alarm at the threshold |
