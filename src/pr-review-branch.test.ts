@@ -1293,6 +1293,131 @@ describe('branch review: exact ref resolution', () => {
 })
 
 // ---------------------------------------------------------------------------
+// Git through the shared hardened module (pr-review-git.ts)
+// ---------------------------------------------------------------------------
+
+describe('branch review: hardened git', () => {
+  const cap = 300 * 1024
+  const gather = (dir: string, specs: ArtifactSpec[], since?: string) => gatherBranchInput({ repoDir: dir, branch: 'design', artifacts: specs, since, maxBytes: cap })
+  const hashObject = (dir: string, text: string) => execFileSync('git', ['-C', dir, 'hash-object', '-w', '--stdin'], { encoding: 'utf8', input: text }).trim()
+  const posixOnly = process.platform !== 'win32'
+
+  it('reads the original blob when a replacement ref points the artifact somewhere else', async () => {
+    const { dir, tip } = makeRepo({ 'docs/plan.md': '# Plan\noriginal text\n' })
+    git(dir, 'replace', git(dir, 'rev-parse', `${tip}:docs/plan.md`), hashObject(dir, '# Plan\nFORGED text\n'))
+    const r = await gather(dir, [spec('docs/plan.md')])
+    assert.match(r.input, /original text/)
+    assert.doesNotMatch(r.input, /FORGED/)
+  })
+
+  it('reads the original tree when a replacement ref points the tip commit at another commit', async () => {
+    const { dir, tip } = makeRepo({ 'docs/plan.md': '# Plan\noriginal text\n' })
+    git(dir, 'checkout', '-q', '-b', 'alt', 'main')
+    const alt = commit(dir, { 'docs/plan.md': '# Plan\nFORGED text\n' })
+    git(dir, 'checkout', '-q', 'design')
+    git(dir, 'replace', tip, alt)
+    const r = await gather(dir, [spec('docs/plan.md')])
+    assert.equal(r.tip, tip)
+    assert.match(r.input, /original text/)
+    assert.doesNotMatch(r.input, /FORGED/)
+  })
+
+  it('does not run a program named by a promisor remote when an object is missing', async () => {
+    if (!posixOnly) return
+    const { dir, tip } = makeRepo({ 'docs/plan.md': '# Plan\nbody text\n' })
+    const blob = git(dir, 'rev-parse', `${tip}:docs/plan.md`)
+    const marker = path.join(tempDir(), 'ran')
+    const script = path.join(tempDir(), 'uploadpack.sh')
+    fs.writeFileSync(script, `#!/bin/sh\ntouch ${marker}\nexit 1\n`, { mode: 0o755 })
+    git(dir, 'config', 'core.repositoryformatversion', '1')
+    git(dir, 'config', 'extensions.partialClone', 'origin')
+    git(dir, 'config', 'remote.origin.promisor', 'true')
+    git(dir, 'config', 'remote.origin.url', tempDir())
+    git(dir, 'config', 'remote.origin.uploadpack', script)
+    fs.rmSync(path.join(dir, '.git', 'objects', blob.slice(0, 2), blob.slice(2)))
+    await assert.rejects(gather(dir, [spec('docs/plan.md')]))
+    assert.equal(fs.existsSync(marker), false)
+  })
+
+  it('shows the --since diff as text for an artifact marked -diff or binary in .gitattributes', async () => {
+    for (const attribute of ['-diff', 'binary']) {
+      const { dir, tip: first } = makeRepo({ 'docs/plan.md': '# Plan\nversion one\n', '.gitattributes': `docs/*.md ${attribute}\n` })
+      commit(dir, { 'docs/plan.md': '# Plan\nversion two\n' })
+      const r = await gather(dir, [spec('docs/plan.md')], first)
+      assert.match(r.input, /-version one/, attribute)
+      assert.match(r.input, /\+version two/, attribute)
+      assert.doesNotMatch(r.input, /Binary files/, attribute)
+    }
+  })
+
+  it('keeps the same designHash, prefixes, order and hunk headers under hostile diff settings and a funcname attribute', async () => {
+    const body = (word: string) => ['def foo():', 'a', 'b', 'c', 'd', 'e', 'f', 'g', word, 'tail', ''].join('\n')
+    const { dir, tip: first } = makeRepo({ 'docs/a.md': body('old'), 'docs/b.md': body('old'), '.gitattributes': 'docs/*.md diff=python\n' })
+    commit(dir, { 'docs/a.md': body('new'), 'docs/b.md': body('new') })
+    const specs = [spec('docs/a.md'), spec('docs/b.md')]
+    const before = await gather(dir, specs, first)
+    const orderFile = path.join(tempDir(), 'order')
+    fs.writeFileSync(orderFile, 'docs/b.md\ndocs/a.md\n')
+    for (const [key, value] of Object.entries({
+      'diff.noprefix': 'true', 'diff.mnemonicPrefix': 'true', 'diff.orderFile': orderFile, 'diff.suppressBlankEmpty': 'true', 'diff.renameLimit': '1',
+      'diff.context': '0', 'diff.interHunkContext': '5', 'diff.algorithm': 'patience', 'diff.indentHeuristic': 'false', 'diff.python.xfuncname': '^(def .*)$', 'diff.relative': 'true'
+    })) git(dir, 'config', key, value)
+    const after = await gather(dir, specs, first)
+    assert.equal(after.designHash, before.designHash)
+    assert.equal(after.input, before.input)
+    assert.match(after.input, /diff --git a\/docs\/a\.md b\/docs\/a\.md/)
+    assert.ok(after.input.indexOf('docs/a.md b/docs/a.md') < after.input.indexOf('docs/b.md b/docs/b.md'))
+    assert.match(after.input, /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@$/m)
+    assert.doesNotMatch(after.input, /@@ def foo/)
+  })
+
+  it('runs no program a repository names in diff.external, textconv or a filter', async () => {
+    const { dir, tip: first } = makeRepo({ 'docs/plan.md': '# Plan\none\n', '.gitattributes': 'docs/*.md diff=evil filter=evil\n' })
+    const marker = path.join(tempDir(), 'ran')
+    const program = `node -e "require('fs').writeFileSync(${JSON.stringify(marker)},'x')"`
+    for (const key of ['diff.evil.command', 'diff.evil.textconv', 'diff.external', 'filter.evil.clean', 'filter.evil.smudge', 'core.fsmonitor', 'core.pager', 'core.sshCommand']) git(dir, 'config', key, program)
+    commit(dir, { 'docs/plan.md': '# Plan\ntwo\n' })
+    const r = await gather(dir, [spec('docs/plan.md')], first)
+    assert.match(r.input, /\+two/)
+    assert.equal(fs.existsSync(marker), false)
+  })
+
+  it('resolves artifact paths from the repository root when --repo-dir is a subdirectory, and works in a bare repository', async () => {
+    const { dir, tip } = makeRepo({ 'docs/plan.md': '# Plan\nbody text\n' })
+    const sub = await gather(path.join(dir, 'docs'), [spec('docs/plan.md')])
+    assert.equal(sub.tip, tip)
+    assert.match(sub.input, /body text/)
+    const bare = path.join(tempDir(), 'bare.git')
+    execFileSync('git', ['clone', '-q', '--bare', dir, bare], { input: '' })
+    const viaBare = await gather(bare, [spec('docs/plan.md')])
+    assert.equal(viaBare.designHash, sub.designHash)
+  })
+
+  it('refuses a literal U+FFFD in an artifact or in the diff, because it cannot be told from a decoding failure', async () => {
+    const { dir } = makeRepo({ 'docs/plan.md': '# Plan\nbody \uFFFD here\n' })
+    await assert.rejects(gather(dir, [spec('docs/plan.md')]), /UTF-8/)
+    const second = makeRepo({ 'docs/plan.md': '# Plan\nold \uFFFD line\n' })
+    commit(second.dir, { 'docs/plan.md': '# Plan\nclean line\n' })
+    await assert.rejects(gather(second.dir, [spec('docs/plan.md')], second.tip), /UTF-8/)
+  })
+
+  it('refuses a NUL byte in an artifact that is valid UTF-8, and in the diff', async () => {
+    const { dir } = makeRepo({ 'docs/plan.md': '# Plan\nbefore\0after\n' })
+    await assert.rejects(gather(dir, [spec('docs/plan.md')]), /binary|NUL/)
+    const second = makeRepo({ 'docs/plan.md': '# Plan\nold\0line\n' })
+    commit(second.dir, { 'docs/plan.md': '# Plan\nclean line\n' })
+    await assert.rejects(gather(second.dir, [spec('docs/plan.md')], second.tip), /binary|NUL/)
+  })
+
+  it('has no git plumbing of its own: it runs git only through pr-review-git.ts', () => {
+    const source = fs.readFileSync(fileURLToPath(new URL('./pr-review-branch.ts', import.meta.url)), 'utf8')
+    assert.doesNotMatch(source, /execFile\s*\(\s*['"]git['"]/)
+    assert.doesNotMatch(source, /from 'node:child_process'/)
+    assert.match(source, /from '\.\/pr-review-git\.ts'/)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // Command line
 // ---------------------------------------------------------------------------
 
