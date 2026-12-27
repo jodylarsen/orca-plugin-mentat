@@ -455,10 +455,22 @@ export function rejectedProposalsDir(paths: PromptPaths): string {
   return path.join(proposalsDir(paths), REJECTED_DIR)
 }
 
-/** Create the proposals folder and return the file the self-review after `completed` should write. */
+/** Highest numbered suffix tried before giving up on a free proposal name. */
+const MAX_PROPOSAL_SUFFIX = 1000
+
+/**
+ * Create the proposals folder and return the file the self-review after `completed` should write.
+ * A pending proposal from an earlier review at the same check keeps its file: the new one gets
+ * `-2`, `-3` and so on, so a second review never overwrites a proposal the owner has not seen.
+ */
 export function prepareProposalTarget(paths: PromptPaths, completed: number): string {
-  fs.mkdirSync(proposalsDir(paths), { recursive: true })
-  return path.join(proposalsDir(paths), `supervisor-prompt-proposal-${completed}.txt`)
+  const dir = proposalsDir(paths)
+  fs.mkdirSync(dir, { recursive: true })
+  for (let n = 1; n <= MAX_PROPOSAL_SUFFIX; n++) {
+    const target = path.join(dir, `supervisor-prompt-proposal-${completed}${n === 1 ? '' : `-${n}`}.txt`)
+    if (!fs.existsSync(target)) return target
+  }
+  throw new Error(`No free proposal file name for check ${completed} in ${dir}`)
 }
 
 function isProposalName(name: string): boolean {

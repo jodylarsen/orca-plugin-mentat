@@ -17,6 +17,7 @@ import {
   MAX_DIFF_LINES,
   MAX_PROMPT_BYTES,
   lintPromptText,
+  prepareProposalTarget,
   listPromptProposals,
   proposalsDir,
   readApprovedRecord,
@@ -782,6 +783,20 @@ describe('prompt proposals', () => {
     assert.deepEqual(good.problems, [])
     assert.ok(good.modifiedAt > 0)
     assert.match(list[0].problems.join(' '), /\{cycle\} and \{completed_path\}/)
+  })
+
+  it('gives a second self-review at the same check its own proposal file instead of the pending one', () => {
+    const paths = approvedV1()
+    const first = prepareProposalTarget(paths, 12)
+    assert.equal(path.basename(first), 'supervisor-prompt-proposal-12.txt')
+    // Nothing written yet: the same name is still free.
+    assert.equal(prepareProposalTarget(paths, 12), first)
+    writeProposal(paths, 'supervisor-prompt-proposal-12.txt', GOOD)
+    const second = prepareProposalTarget(paths, 12)
+    assert.equal(path.basename(second), 'supervisor-prompt-proposal-12-2.txt')
+    writeProposal(paths, 'supervisor-prompt-proposal-12-2.txt', GOOD)
+    assert.equal(path.basename(prepareProposalTarget(paths, 12)), 'supervisor-prompt-proposal-12-3.txt')
+    assert.equal(fs.readFileSync(first, 'utf8'), GOOD)
   })
 
   it('lists proposals in the clock state', () => {
