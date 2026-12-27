@@ -708,6 +708,71 @@ describe('round 2: binary files, abbreviations, history and settings', () => {
   })
 })
 
+describe('a NUL byte in a test source file', () => {
+  const SENTENCE = /"binary file changed" line below stands for content the reviewers could not read/
+  const auth = (nul: boolean, weakened: boolean) =>
+    [`// auth tests${nul ? '\0' : ''}`, 'assert.ok(login("a", "b"))', ...(weakened ? [] : ['assert.throws(() => login("", ""))']), 'assert.equal(logout(), true)', ''].join('\n')
+
+  for (const [name, redNul, headNul] of [['at R only', true, false], ['at head only', false, true], ['at both', true, true]] as const) {
+    it(`still shows the diff of a test file that holds a NUL ${name}, so a removed assertion is seen`, async () => {
+      const fx = makeFixture()
+      const red = fx.commit({ 'test/auth.test.ts': auth(redNul, false) }, 'auth red')
+      const head = fx.commit({ 'test/auth.test.ts': auth(headNul, true) }, 'auth head')
+      const r = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+      const diff = blockOf(r.section, r.fence, 'test-diff')
+      assert.match(diff, /^-assert\.throws\(\(\) => login\("", ""\)\)$/m)
+      assert.doesNotMatch(diff, /binary file changed/)
+      assert.equal(diff.includes('\0'), false, 'no raw NUL reaches the reviewers')
+      assert.ok(diff.includes('\\u0000'), 'every NUL is shown as \\u0000')
+      assert.doesNotMatch(r.section, SENTENCE)
+      const again = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+      assert.equal(again.record.testDiffHash, r.record.testDiffHash)
+      assert.equal(r.record.testDiffHash, sha256Hex(diff), 'the hash is over exactly what the reviewers see')
+    })
+  }
+
+  it('still gives a placeholder for a known binary type, even when its bytes happen to be valid UTF-8', async () => {
+    const fx = makeFixture()
+    const red = fx.commit({ 'test/fixtures/pixel.png': 'a\0b\n' }, 'png red')
+    const head = fx.commit({ 'test/fixtures/pixel.png': 'a\0c\n' }, 'png head')
+    const r = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+    assert.match(blockOf(r.section, r.fence, 'test-diff'), /^binary file changed: test\/fixtures\/pixel\.png /m)
+    assert.match(r.section, SENTENCE)
+  })
+
+  it('still gives a placeholder for a NUL-holding file that is not UTF-8, whatever its extension', async () => {
+    const fx = makeFixture()
+    const red = fx.commit({ 'test/fixtures/blob.dat': Buffer.from([0, 0xff, 0xfe, 0, 0x80, 0x81]) }, 'dat red')
+    const head = fx.commit({ 'test/fixtures/blob.dat': Buffer.from([0, 0xff, 0xfe, 0, 0x80, 0x82]) }, 'dat head')
+    const r = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+    assert.match(blockOf(r.section, r.fence, 'test-diff'), /^binary file changed: test\/fixtures\/blob\.dat /m)
+    assert.match(r.section, SENTENCE)
+  })
+
+  it('shows a UTF-8 file with NUL bytes and an unknown extension as text', async () => {
+    const fx = makeFixture()
+    const red = fx.commit({ 'test/fixtures/data.dat': 'a\0b\nkeep\n' }, 'dat text red')
+    const head = fx.commit({ 'test/fixtures/data.dat': 'a\0c\nkeep\n' }, 'dat text head')
+    const r = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+    const diff = blockOf(r.section, r.fence, 'test-diff')
+    assert.doesNotMatch(diff, /binary file changed/)
+    assert.match(diff, /^-a\\u0000b$/m)
+    assert.doesNotMatch(r.section, SENTENCE)
+  })
+
+  it('puts the binary-file instruction in the trusted part, outside every fenced block, exactly when a placeholder is present', async () => {
+    const fx = makeFixture()
+    const red = fx.commit({ 'test/fixtures/a.png': Buffer.from([0x89, 0, 1]), 'test/ok.test.ts': 'assert.ok(1)\n' }, 'mixed red')
+    const head = fx.commit({ 'test/fixtures/a.png': Buffer.from([0x89, 0, 2]), 'test/ok.test.ts': 'assert.ok(2)\n' }, 'mixed head')
+    const withPlaceholder = must(await buildTddEvidence({ ...baseOpts(fx), red, head }))
+    assert.match(outsideBlocks(withPlaceholder.section, withPlaceholder.fence), SENTENCE)
+    assert.match(outsideBlocks(withPlaceholder.section, withPlaceholder.fence), /report it as a finding/)
+    assert.doesNotMatch(blockOf(withPlaceholder.section, withPlaceholder.fence, 'test-diff'), SENTENCE)
+    const plain = must(await buildTddEvidence(baseOpts(fx)))
+    assert.doesNotMatch(plain.section, SENTENCE)
+  })
+})
+
 describe('--tdd-red in a review run', () => {
   /** The prompt a reviewer got: on stdin, or in the file the Google reviewer is told to read. */
   const promptOf = (inv: ReviewerInvocation) => inv.stdin || inv.files[0]?.content || ''
