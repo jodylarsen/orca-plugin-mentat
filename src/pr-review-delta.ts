@@ -519,6 +519,14 @@ export async function buildDelta(opts: BuildDeltaOptions): Promise<DeltaBuild> {
     }
   })
 
+  // A file's section is told by its `diff --git` header, and git does not quote a space, so two renames can print one header
+  // (`x` -> `a b/t` and `x b/a` -> `t`). Such a delta is refused: neither section may stand for the other.
+  const filesByHeader = new Map<string, string[]>()
+  for (const f of files) filesByHeader.set(diffHeader(f), [...(filesByHeader.get(diffHeader(f)) ?? []), f.path])
+  for (const [header, paths] of filesByHeader) {
+    if (paths.length > 1) problems.push(`${paths.length} changed files print the same diff header, so their sections cannot be told apart: ${header.slice(0, 120)}`)
+  }
+
   // The diff of the text files. A binary file gets a one-line placeholder instead: its bytes are never sent.
   const textIdx = files.map((_, i) => i).filter((i) => !files[i].binary)
   const batches = pathBatches(textIdx.map((i) => (raw[i].oldPath === null ? [raw[i].path] : [raw[i].oldPath as string, raw[i].path])))
@@ -571,7 +579,10 @@ export async function buildDelta(opts: BuildDeltaOptions): Promise<DeltaBuild> {
       problems.push(`${f.path}: no section for it in the delta diff`)
       continue
     }
-    for (const { n } of mine) claimed.add(n)
+    for (const { n } of mine) {
+      if (claimed.has(n)) problems.push(`${f.path}: its section of the delta diff is also claimed by another changed file`)
+      claimed.add(n)
+    }
     const sent = mine.flatMap(({ s }) => parseHunkHeaders(s.text))
     for (const h of rawHunks.get(f.path) ?? []) {
       const covered = sent.some((s) => (h.newCount > 0 ? within(s.newStart, s.newCount, h.newStart, h.newCount) : within(s.oldStart, s.oldCount, h.oldStart, h.oldCount)))
