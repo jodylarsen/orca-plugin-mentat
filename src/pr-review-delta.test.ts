@@ -643,7 +643,7 @@ describe('delta: verdict.json model', () => {
   })
 
   it('rejects an unknown kind', () => {
-    reject(delta({ kind: 'branch' }), /kind/)
+    reject(delta({ kind: 'bogus' }), /kind/)
   })
 })
 
@@ -731,6 +731,8 @@ describe('delta: a review run', () => {
     assert.equal(parseRunArgs(['o/r', '7', '--delta-from', fx.c0, '--repo-dir', fx.dir, '--full-text-exclude', '']).fullTextExclude, '')
     assert.equal(parseRunArgs(['o/r', '7']).deltaFrom, undefined)
     assert.throws(() => parseRunArgs(['o/r', '7', '--delta-from', fx.c0]), /--repo-dir/)
+    assert.throws(() => parseRunArgs(['o/r', '--branch', 'x', '--artifacts', 'a.md', '--delta-from', fx.c0, '--repo-dir', fx.dir]), /--delta-from.*--branch/)
+    assert.throws(() => parseRunArgs(['o/r', '--branch', 'x', '--artifacts', 'a.md', '--full-text-exclude', '*.md']), /--full-text-exclude.*--branch/)
     assert.throws(() => parseRunArgs(['o/r', '7', '--repo-dir', fx.dir]), /--delta-from/)
     assert.throws(() => parseRunArgs(['o/r', '7', '--full-text-exclude', '*.md']), /--delta-from/)
     assert.throws(() => parseRunArgs(['o/r', '7', '--delta-from', 'not-a-sha', '--repo-dir', fx.dir]), /--delta-from/)
