@@ -45,6 +45,16 @@ export function sanitizeUiState(saved) {
   return out
 }
 
+/** A prompt version's or proposal's name without its `.md` or `.txt` extension. */
+export function promptVersionLabel(fileName) {
+  return String(fileName || '').replace(/\.(?:md|txt)$/i, '')
+}
+
+/** The short name shown for a prompt version or proposal: no `supervisor-prompt-` prefix, no extension. */
+export function promptShortName(fileName) {
+  return promptVersionLabel(fileName).replace(/^supervisor-prompt-/i, '')
+}
+
 /**
  * The Active Prompt card's picker and buttons, from the snapshot's clock and the panel's state.
  * `ui.selected` is the version picked in the list ('' for none: the active one is shown),
@@ -58,7 +68,10 @@ export function promptPickerModel(clock, ui) {
   // The picked version; else the active prompt's own entry; else the first one, which is what a
   // picker shows when nothing is marked selected (a current.txt that is a file of its own).
   const shown =
-    versions.find((v) => v.name === ui?.selected) || versions.find((v) => v.label === clock?.activePromptVersion) || versions[0]
+    versions.find((v) => v.name === ui?.selected) ||
+    (clock?.activePromptFile && versions.find((v) => v.name === clock.activePromptFile)) ||
+    versions.find((v) => v.label === clock?.activePromptVersion) ||
+    versions[0]
   const selected = shown ? shown.name : ''
   const viewed = Boolean(selected) && Array.isArray(ui?.viewed) && ui.viewed.includes(selected)
   let hint = ''

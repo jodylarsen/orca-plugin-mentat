@@ -5,12 +5,8 @@
 //
 // Nothing here approves text that was not shown: Approve is enabled only for the proposal (or
 // current.txt) that is open, and the worker gets back the sha256 of exactly what it sent.
+import { promptShortName as shortName } from './logic.js'
 import { esc } from './mindmap.js'
-
-const shortName = (fileName) =>
-  String(fileName || '')
-    .replace(/^supervisor-prompt-/i, '')
-    .replace(/\.txt$/i, '')
 
 /** Key of a two-step action, for the confirm gate. With `sha256`, a confirmation holds only for that text. */
 export function proposalActionKey(action, fileName = '', sha256 = '') {

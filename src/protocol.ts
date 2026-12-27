@@ -222,6 +222,8 @@ export interface ClockStatus {
   terminalWritable: boolean
   supervisorAgentState: string
   activePromptVersion: string
+  /** File name of the active version when it is a stored one; the label alone can name two files. */
+  activePromptFile?: string
   activePromptText: string
   /** Length of the active prompt text, which the size rule for a new version compares against. */
   activePromptChars?: number

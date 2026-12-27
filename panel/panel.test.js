@@ -10,6 +10,8 @@ import {
   focusToRestore,
   hiddenByActiveFilter,
   promptPickerModel,
+  promptShortName,
+  promptVersionLabel,
   sanitizeUiState,
   selectionAfterActiveFilter
 } from './logic.js'
@@ -296,6 +298,17 @@ test('prompt picker: a review belongs to the version it was read for', () => {
   assert.equal(promptPickerModel(CLOCK, { selected: 'supervisor-prompt-v3.txt', viewed: [V4], apply: REVIEW }).review, null)
 })
 
+test('prompt picker: two files with one label, the active file is the one selected', () => {
+  const versions = [
+    { name: 'supervisor-prompt-v3.txt', label: 'supervisor-prompt-v3', text: '' },
+    { name: 'supervisor-prompt-v3.md', label: 'supervisor-prompt-v3', text: '' }
+  ]
+  const clock = { ...CLOCK, promptVersions: versions, activePromptVersion: 'supervisor-prompt-v3', activePromptFile: 'supervisor-prompt-v3.md' }
+  assert.equal(promptPickerModel(clock, {}).selected, 'supervisor-prompt-v3.md')
+  // Without the file name the label still decides, as before.
+  assert.equal(promptPickerModel({ ...clock, activePromptFile: undefined }, {}).selected, 'supervisor-prompt-v3.txt')
+})
+
 test('prompt picker: when the active prompt is not in the list, the first entry is selected and can be viewed', () => {
   // A current.txt that is a file of its own, or an approved file that was deleted: no option matches.
   const m = promptPickerModel({ ...CLOCK, activePromptVersion: 'current' }, {})
@@ -510,4 +523,38 @@ test('selection: cleared when Show Active leaves the selected project or its age
   // A node the snapshot no longer has is not this function's to clear.
   assert.equal(selectionAfterActiveFilter('gone', nodes, true), 'gone')
   assert.equal(selectionAfterActiveFilter('a-plain', undefined, true), 'a-plain')
+})
+
+test('prompt names: .md and .txt are both stripped from a label and a short name', () => {
+  assert.equal(promptVersionLabel('supervisor-prompt-v3.md'), 'supervisor-prompt-v3')
+  assert.equal(promptVersionLabel('supervisor-prompt-v3.txt'), 'supervisor-prompt-v3')
+  assert.equal(promptVersionLabel('supervisor-prompt-proposal-12.MD'), 'supervisor-prompt-proposal-12')
+  assert.equal(promptVersionLabel('supervisor-prompt-v3'), 'supervisor-prompt-v3')
+  assert.equal(promptVersionLabel(undefined), '')
+  assert.equal(promptShortName('supervisor-prompt-v3.md'), 'v3')
+  assert.equal(promptShortName('supervisor-prompt-v3.txt'), 'v3')
+  assert.equal(promptShortName('supervisor-prompt-default (built-in)'), 'default (built-in)')
+})
+
+test('Active Prompt card and views: a .md version or proposal is shown without its extension', () => {
+  const clock = {
+    ...CLOCK,
+    activePromptVersion: 'supervisor-prompt-v5',
+    promptVersions: [{ name: 'supervisor-prompt-v5.md', label: 'supervisor-prompt-v5' }, ...CLOCK.promptVersions]
+  }
+  const model = promptPickerModel(clock, { selected: 'supervisor-prompt-v5.md', viewed: ['supervisor-prompt-v5.md'] })
+  assert.equal(model.selected, 'supervisor-prompt-v5.md')
+  assert.equal(model.canApply, true)
+  const card = activePromptCardHtml(clock, model)
+  assert.match(card, /<option value="supervisor-prompt-v5.md" selected>v5<\/option>/)
+  assert.match(card, /Active Prompt \(v5\)/)
+
+  const proposal = { ...PROPOSAL, fileName: 'supervisor-prompt-proposal-12.md' }
+  const list = promptApprovalHtml({ promptProposals: [proposal] }, {})
+  assert.match(list, /<b>proposal-12<\/b>/)
+  assert.match(list, /data-proposal-file="supervisor-prompt-proposal-12.md"/)
+  assert.match(proposalViewHtml({ promptProposals: [proposal] }, { view: { ...VIEW, fileName: proposal.fileName } }), /Proposal proposal-12</)
+
+  const currentView = { ...VIEW, fileName: 'supervisor-prompt-v9.md', approvedVersion: 'supervisor-prompt-v8' }
+  assert.match(currentViewHtml({ unapprovedPrompt: { message: 'm', remedies: ['review'] } }, { currentView }), /current\.txt now: v9</)
 })

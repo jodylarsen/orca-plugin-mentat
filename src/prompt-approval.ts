@@ -60,8 +60,10 @@ export interface PromptProblem {
 export interface ActivePrompt {
   /** The text Mentat uses for checks: always approved text or the built-in default. */
   text: string
-  /** Version label of that text (file name without `.txt`, or the built-in label). */
+  /** Version label of that text (file name without `.md` or `.txt`, or the built-in label). */
   version: string
+  /** File name of that text when it is a stored version; two versions can share a label (`.md` and `.txt`). */
+  fileName?: string
   /** Set when `current.txt` does not match the approved record. */
   warning?: UnapprovedPrompt
 }
@@ -160,6 +162,36 @@ function recordPath(paths: PromptPaths): string {
 
 function copyPath(paths: PromptPaths): string {
   return path.join(paths.stateDir, APPROVED_COPY_FILE)
+}
+
+const PROMPT_EXTENSION = /\.(?:md|txt)$/i
+
+/** Extension of a version Mentat writes. Orca picks the editor by extension, so a version opens as markdown. */
+export const NEW_PROMPT_VERSION_EXTENSION = '.md'
+
+/** Extensions a stored version or a proposal may have, in the order a name without one is resolved. */
+export const PROMPT_EXTENSIONS: readonly string[] = [NEW_PROMPT_VERSION_EXTENSION, '.txt']
+
+/** True when the name ends in an extension a prompt version or proposal may have (`.md` or `.txt`). */
+export function hasPromptExtension(name: string): boolean {
+  return PROMPT_EXTENSION.test(name)
+}
+
+/** A version's label: its file name without `.md` or `.txt`. */
+export function promptVersionLabel(fileName: string): string {
+  return fileName.replace(PROMPT_EXTENSION, '')
+}
+
+/** A markdown file is a version only under a prompt name, so notes kept beside the prompts are not listed. */
+const MARKDOWN_VERSION_NAME = /^(?:supervisor-prompt-.+|v\d+)\.md$/i
+
+/**
+ * True for a file the version list shows: any `.txt`, or a `.md` named `supervisor-prompt-<name>.md` or
+ * `v<N>.md`; never the `current.txt` pointer or a temp file.
+ */
+export function isPromptVersionFile(name: string): boolean {
+  if (!hasPromptExtension(name) || name.toLowerCase() === 'current.txt' || name.includes('.tmp')) return false
+  return !/\.md$/i.test(name) || MARKDOWN_VERSION_NAME.test(name)
 }
 
 function approvedLabel(fileName: string): string {
@@ -369,7 +401,8 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
     }
     const adopted: ActivePrompt = {
       text: current.bytes.toString('utf8').trim(),
-      version: current.fileName.replace(/\.txt$/i, '')
+      version: promptVersionLabel(current.fileName),
+      fileName: current.fileName
     }
     try {
       writeRecord(paths, current.fileName, current.bytes, 'bootstrap')
@@ -402,7 +435,7 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
   }
 
   if (current && current.fileName === record.fileName && sha256Hex(current.bytes) === record.sha256) {
-    return { text: current.bytes.toString('utf8').trim(), version: record.fileName.replace(/\.txt$/i, '') }
+    return { text: current.bytes.toString('utf8').trim(), version: promptVersionLabel(record.fileName), fileName: record.fileName }
   }
 
   const what = currentError
@@ -413,7 +446,7 @@ export function resolveActivePrompt(paths: PromptPaths): ActivePrompt {
         ? `${approved} was changed after it was approved`
         : `current.txt points to ${found}, which the owner has not approved (approved: ${approved})`
 
-  const version = record.fileName.replace(/\.txt$/i, '')
+  const version = promptVersionLabel(record.fileName)
   const fromFile = readIfHash(path.join(paths.promptDir, record.fileName), record.sha256)
   if (fromFile) {
     return {
@@ -473,8 +506,12 @@ export function prepareProposalTarget(paths: PromptPaths, completed: number): st
   throw new Error(`No free proposal file name for check ${completed} in ${dir}`)
 }
 
+/** A markdown file is a proposal only under a proposal name, so notes kept beside the proposals are not listed. */
+const MARKDOWN_PROPOSAL_NAME = /^supervisor-prompt-proposal-.+\.md$/i
+
 function isProposalName(name: string): boolean {
-  return /^[A-Za-z0-9_.-]+\.txt$/i.test(name) && !name.includes('..') && !name.includes('.tmp')
+  if (!/^[A-Za-z0-9_.-]+$/.test(name) || !hasPromptExtension(name) || name.includes('..') || name.includes('.tmp')) return false
+  return !/\.md$/i.test(name) || MARKDOWN_PROPOSAL_NAME.test(name)
 }
 
 /** Validate a proposal file name and return its path; it must be a file directly inside the proposals folder. */
@@ -577,7 +614,7 @@ export function rejectPromptProposal(paths: PromptPaths, fileName: unknown): str
   fs.mkdirSync(rejected, { recursive: true })
   let kept = name
   for (let n = 2; fs.existsSync(path.join(rejected, kept)); n++) {
-    kept = name.replace(/\.txt$/i, `.${n}.txt`)
+    kept = `${promptVersionLabel(name)}.${n}${path.extname(name)}`
   }
   fs.renameSync(source, path.join(rejected, kept))
   return kept
