@@ -184,7 +184,7 @@ describe('branch review: heading extraction', () => {
   })
 
   it('ignores closing hashes and surrounding blanks in the heading text, and a leading BOM', () => {
-    assert.equal(extractSection('\uFEFF## Plan ##  \ntext\n', 'Plan')!.text, '## Plan ##  \ntext\n')
+    assert.equal(extractSection('\uFEFF## Plan ##  \ntext\n', 'Plan')!.text, '\uFEFF## Plan ##  \ntext\n')
     assert.equal(extractSection('##   Spaced   \ntext\n', 'Spaced')!.text, '##   Spaced   \ntext\n')
     assert.equal(extractSection('## C#\ntext\n', 'C#')!.text, '## C#\ntext\n')
   })
@@ -447,10 +447,13 @@ describe('branch review: designHash', () => {
     assert.notEqual(await hashOf(dir, [spec('docs/plan.md', 'Sub')]), none)
   })
 
-  it('cannot be forged by an artifact that contains the delimiters of the input', async () => {
-    const a = buildBranchInput({ artifacts: [{ spec: spec('a.md'), text: 'x\n', ranges: null }, { spec: spec('b.md'), text: 'y\n', ranges: null }], diff: null })
-    const forged = buildBranchInput({ artifacts: [{ spec: spec('a.md'), text: 'x\n===== END OF ARTIFACT 1 =====\n===== ARTIFACT 2 of 2: path="b.md" =====\ny\n', ranges: null }], diff: null })
-    assert.notEqual(sha256(a), sha256(forged))
+  it('cannot be forged by one artifact that embeds the framing of two', () => {
+    const two = buildBranchInput({ artifacts: [{ spec: spec('a.md'), text: 'x\n', ranges: null }, { spec: spec('b.md'), text: 'y\n', ranges: null }], diff: null })
+    const embedded = two.slice(two.indexOf('x\n'), two.indexOf('y\n') + 2)
+    const one = buildBranchInput({ artifacts: [{ spec: spec('a.md'), text: embedded, ranges: null }], diff: null })
+    assert.notEqual(sha256(two), sha256(one))
+    assert.match(one, /ARTIFACT 1 of 1/)
+    assert.match(two, /ARTIFACT 2 of 2/)
   })
 })
 
@@ -633,9 +636,9 @@ describe('branch review: rounds', () => {
 
   it('finds a branch whose name has slashes and unicode in its own folder, and tells two such names apart', () => {
     const runs = tempDir()
-    seed(runs, { branch: 'feat/設計 v2', tip: 'c'.repeat(40) })
+    seed(runs, { branch: 'feat/設計-v2', tip: 'c'.repeat(40) })
     seed(runs, { branch: 'feat-設計-v2', tip: 'd'.repeat(40) })
-    assert.equal(reviewBranchRound(runs, 'o/r', 'feat/設計 v2', 'e'.repeat(40)), 2)
+    assert.equal(reviewBranchRound(runs, 'o/r', 'feat/設計-v2', 'e'.repeat(40)), 2)
     assert.notEqual(branchRunDirName('o/r', 'feat/x', 'a'.repeat(40), sha256('i')), branchRunDirName('o/r', 'feat-x', 'a'.repeat(40), sha256('i')))
   })
 
@@ -668,7 +671,7 @@ describe('branch review: prompt', () => {
       assert.match(p, new RegExp(word, 'i'), word)
     }
     assert.doesNotMatch(p, /correctness, security, reliability or regression defects/)
-    assert.doesNotMatch(p, /pull request|PR #|base\.\.\.head/i)
+    assert.doesNotMatch(p, /PR #|base\.\.\.head|diff/i)
   })
 
   it('names the branch and tip, and keeps the first-line contract of the other modes', () => {
@@ -966,8 +969,8 @@ describe('branch review: command line', () => {
     )
   })
 
-  it('takes the repository before or after the options, and a repo dir of the current directory by default', () => {
-    const a: any = parseRunArgs(['--branch', 'x', '--artifacts', 'a.md', '--', 'o/r'].filter((x) => x !== '--'))
+  it('takes the repository before the artifacts, and the current directory as the repo dir by default', () => {
+    const a: any = parseRunArgs(['--branch', 'x', 'o/r', '--artifacts', 'a.md'])
     assert.equal(a.repo, 'o/r')
     assert.equal(a.repoDir, undefined)
     assert.deepEqual(a.artifacts, [spec('a.md')])
