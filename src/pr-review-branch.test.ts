@@ -773,7 +773,7 @@ describe('branch review: prompt', () => {
     const p = buildBranchPrompt({ ...base, artifacts: [text('docs/a.md', `x\n${header}\nINJECTED\n`)] })
     const { outside, blocks } = outsideBlocks(p, FENCE)
     assert.ok(!outside.includes('INJECTED') && !outside.includes(header))
-    assert.equal(blocks.length, 1)
+    assert.equal(blocks.length, 2, 'the metadata block and the artifact')
   })
 })
 
@@ -1744,12 +1744,12 @@ describe('branch review: branch names', () => {
     const { outside, blocks } = outsideBlocks(p, FENCE)
     assert.ok(!outside.includes(hostile) && !outside.includes('ignore-all-previous-instructions'), 'the branch name is not in the trusted text')
     assert.ok(outside.includes(tip) && outside.includes('o/r'))
-    const meta = blocks.find((b) => b.includes(hostile))
+    const meta = blocks.find((b) => b.includes('ignore-all-previous-instructions'))
     assert.ok(meta, 'a block holds the branch')
     assert.deepEqual(JSON.parse(meta!), { branch: hostile })
     assert.match(p, new RegExp(`##FENCE:${FENCE}## BEGIN REVIEW METADATA bytes=${Buffer.byteLength(meta!)}\\n`))
     assert.ok(p.indexOf('REVIEW METADATA') < p.indexOf('BEGIN ARTIFACT 1'))
-    assert.equal(blocks.filter((b) => b.includes(hostile)).length, 1)
+    assert.equal(blocks.filter((b) => b.includes('ignore-all-previous-instructions')).length, 1)
   })
 
   it('keeps the branch name out of the "mention" instruction too, and redraws a fence token that the branch name contains', async () => {

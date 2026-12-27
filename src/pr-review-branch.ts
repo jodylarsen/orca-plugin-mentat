@@ -13,12 +13,18 @@
  * only `node:` builtins and the `.ts` modules next to it that do the same, and uses
  * erasable TypeScript syntax only. git runs only through `runGit` in pr-review-git.ts
  * (argument list, no shell, hardened environment).
+ *
+ * Trust boundary: the objects git returns are trusted as stored; `git cat-file` does not
+ * re-hash a loose object, so a forged object in a repository the document author can write to
+ * would be read as genuine (the same class as issue #38). The tool cannot tell, so the caller must pass a safe repository:
+ * --repo-dir must be a repository that the author of the reviewed documents cannot write to (an engine-owned clone, see #38); the tool does not verify object hashes.
  */
 import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
   artifactPathProblem,
+  branchNameProblem,
   clearVerdictFile,
   overallErrorKind,
   overallVerdict,
@@ -39,11 +45,16 @@ import {
 } from './pr-review.ts'
 import { GIT_DIFF_ARGS, GitError, normalizeHunkHeaders, runGit, toplevel, type GitResult } from './pr-review-git.ts'
 
-export type ArtifactSpec = BranchArtifact
+export { branchNameProblem }
+
+/** What the caller names: a path and, for one section, a heading. */
+export interface ArtifactSpec {
+  path: string
+  heading: string | null
+}
 
 /** At most this many artifacts per run; also the validator's limit. */
 export const MAX_ARTIFACTS = 50
-const CONTEXT_MAX_CHARS = 4000
 const GIT_TIMEOUT_MS = 60_000
 /** An artifact bigger than this many times the size cap is not even read: the input could not pass the cap. */
 const READ_LIMIT_FACTOR = 8
@@ -90,15 +101,23 @@ export function duplicateArtifact(specs: readonly ArtifactSpec[]): string | null
 //
 // Everything here scans a line with plain loops and one pass, never a regular expression with
 // overlapping quantifiers, so a hostile line (20,000 blanks and a bare CR, a long run of
-// backticks) costs time linear in its length.
+// backticks, a chain of `> ` markers) costs time linear in its length.
 //
 // What is recognised: ATX headings (`## Title`, closing hashes allowed) and setext headings
-// (`Title` or several paragraph lines, then a `===` or `---` underline), both only outside
-// fenced code blocks. A bare CR, a CRLF and an LF each end a line, and line numbers count them
-// alike. YAML front matter at the top of the file (between `---` lines) and HTML comments
-// (`<!--` to `-->`) are skipped, so a `# yaml comment` there is not a heading. Not handled:
-// headings inside block quotes or list items, and indented fences inside list items; a section
-// is longer, never shorter, when one of those hides a heading, which is the safe direction.
+// (`Title` or several paragraph lines, then a `===` or `---` underline), outside fenced code
+// blocks that start in column 0. A bare CR, a CRLF and an LF each end a line, and line numbers
+// count them alike. YAML front matter at the top of the file (between `---` lines) and HTML
+// comments (`<!--` to `-->`) are skipped, so a `# yaml comment` there is not a heading.
+//
+// This is not a full Markdown parser, and it does not guess. A line that looks like a heading
+// but could be something else is kept as a candidate with a `doubt`: an ATX heading indented 1 to
+// 3 spaces, anything after a code fence that opens on a list item or block quote line (or is
+// indented), anything inside a raw HTML block, and a `---` or `===` line under what may be the
+// continuation of a list item or quote. When the line that would END a requested section is
+// such a candidate (or the requested heading itself is), `extractSection` refuses and tells the
+// caller to name the whole file, because cutting the section there could send too much or too
+// little of the design. A doubtful candidate that cannot end the section (a deeper level, or one
+// after a sure end) changes nothing.
 
 const isBlank = (s: string): boolean => {
   for (let i = 0; i < s.length; i++) if (s[i] !== ' ' && s[i] !== '\t') return false
@@ -221,6 +240,11 @@ function blockStart(line: string): boolean {
   return j > indent && (line[j] === '.' || line[j] === ')') && (line[j + 1] === undefined || line[j + 1] === ' ' || line[j + 1] === '\t')
 }
 
+const DOUBT_INDENT = 'it is indented 1 to 3 spaces, so it may belong to a list item or block quote'
+const DOUBT_CONTAINER_FENCE = 'it comes after a code fence that opens in a list item or block quote (or is indented), and where such a fence ends is not known'
+const DOUBT_HTML = 'it is inside a raw HTML block, where Markdown headings do not apply'
+const DOUBT_SETEXT = 'it is a --- or === line under what may be the continuation of a list item or block quote, which is not a heading'
+
 interface Heading {
   /** 0-based index of the first line of the heading (the title line of a setext heading). */
   line: number
@@ -228,6 +252,8 @@ interface Heading {
   bodyStart: number
   level: number
   text: string
+  /** Why this may not be a top-level heading, or null when it surely is one. */
+  doubt: string | null
 }
 
 /** Lines of a leading `---` ... `---` (or `...`) YAML block, as the first index after it, or 0 when there is none. */
@@ -240,11 +266,82 @@ function frontMatterEnd(lines: readonly string[]): number {
   return 0
 }
 
+/** Is there a code fence opener (3+ backticks or tildes, no backtick in a backtick fence's info string) at `at`? */
+function fenceRunAt(line: string, at: number): boolean {
+  const c = line[at]
+  if (c !== '`' && c !== '~') return false
+  let j = at
+  while (j < line.length && line[j] === c) j++
+  if (j - at < 3) return false
+  return c !== '`' || line.indexOf('`', j) === -1
+}
+
+/**
+ * Does a code fence open on this line anywhere but column 0: after leading blanks (it may sit in
+ * a list item's continuation) or after any chain of block quote and list markers? Where such a
+ * fence ends depends on the container, which this scanner does not model.
+ */
+function fenceInContainer(line: string): boolean {
+  const n = line.length
+  let i = 0
+  let marked = false
+  for (;;) {
+    let j = i
+    while (j < n && (line[j] === ' ' || line[j] === '\t')) j++
+    if (j >= n) return false
+    if (fenceRunAt(line, j)) return j > 0 || marked
+    const c = line[j]
+    if (c === '>') {
+      i = j + 1
+    } else if ((c === '-' || c === '*' || c === '+') && (j + 1 >= n || line[j + 1] === ' ' || line[j + 1] === '\t')) {
+      i = j + 1
+    } else if (c >= '0' && c <= '9') {
+      let k = j
+      while (k < n && k - j < 9 && line[k] >= '0' && line[k] <= '9') k++
+      if ((line[k] !== '.' && line[k] !== ')') || (k + 1 < n && line[k + 1] !== ' ' && line[k + 1] !== '\t')) return false
+      i = k + 1
+    } else return false
+    marked = true
+  }
+}
+
+type HtmlEnd = 'raw' | 'blank' | 'pi' | 'declaration' | 'cdata'
+
+const RAW_HTML_TAGS = ['pre', 'script', 'style', 'textarea']
+
+/** How the HTML block that starts on `line` ends, or null when none starts (CommonMark's seven kinds, loosely: a generic block ends at a blank line). */
+function htmlBlockStart(line: string): HtmlEnd | null {
+  const t = trimBlanks(line)
+  if (indentOf(line) > 3 || t[0] !== '<' || t.length < 2) return null
+  const c = t[1]
+  if (c === '?') return 'pi'
+  if (c === '!') {
+    if (t.startsWith('<![CDATA[')) return 'cdata'
+    return /[A-Za-z]/.test(t[2] ?? '') ? 'declaration' : null
+  }
+  if (!/[A-Za-z/]/.test(c)) return null
+  const name = t.slice(1, 12).toLowerCase()
+  for (const tag of RAW_HTML_TAGS) if (name.startsWith(tag) && !/[a-z0-9-]/.test(name[tag.length] ?? ' ')) return 'raw'
+  return 'blank'
+}
+
+function htmlBlockEnds(line: string, kind: HtmlEnd): boolean {
+  if (kind === 'blank') return isBlank(line)
+  if (kind === 'pi') return line.includes('?>')
+  if (kind === 'declaration') return line.includes('>')
+  if (kind === 'cdata') return line.includes(']]>')
+  const lower = line.toLowerCase()
+  return RAW_HTML_TAGS.some((tag) => lower.includes(`</${tag}>`))
+}
+
 function findHeadings(lines: readonly string[]): Heading[] {
   const out: Heading[] = []
   let fence: { char: string; len: number } | null = null
   let inComment = false
+  let html: HtmlEnd | null = null
+  let containerFence = false
   let para: number[] = []
+  let tainted = false
   const lineAt = (i: number) => (i === 0 ? lineBody(lines[i]).replace(/^\uFEFF/, '') : lineBody(lines[i]))
   for (let i = frontMatterEnd(lines); i < lines.length; i++) {
     const line = lineAt(i)
@@ -256,13 +353,29 @@ function findHeadings(lines: readonly string[]): Heading[] {
       if (line.includes('-->')) inComment = false
       continue
     }
+    if (html) {
+      const atx = atxHeading(line)
+      if (atx) out.push({ line: i, bodyStart: i + 1, level: atx.level, text: atx.text, doubt: DOUBT_HTML })
+      if (htmlBlockEnds(line, html)) {
+        html = null
+        para = []
+        tainted = false
+      }
+      continue
+    }
     if (isBlank(line)) {
       para = []
+      tainted = false
       continue
     }
     const open = fenceOpen(line)
-    if (open) {
+    if (open && line[0] === open.char) {
       fence = open
+      para = []
+      continue
+    }
+    if (fenceInContainer(line)) {
+      containerFence = true
       para = []
       continue
     }
@@ -272,24 +385,37 @@ function findHeadings(lines: readonly string[]): Heading[] {
       para = []
       continue
     }
+    const kind = htmlBlockStart(line)
+    if (kind) {
+      html = htmlBlockEnds(line, kind) ? null : kind
+      para = []
+      continue
+    }
     const atx = atxHeading(line)
     if (atx) {
-      out.push({ line: i, bodyStart: i + 1, level: atx.level, text: atx.text })
+      out.push({ line: i, bodyStart: i + 1, level: atx.level, text: atx.text, doubt: containerFence ? DOUBT_CONTAINER_FENCE : indentOf(line) > 0 ? DOUBT_INDENT : null })
       para = []
       continue
     }
     const underline = setextUnderline(line)
     if (underline && para.length) {
-      out.push({ line: para[0], bodyStart: i + 1, level: underline, text: para.map((n) => trimBlanks(lineAt(n))).join(' ') })
+      const text = para.map((n) => trimBlanks(lineAt(n))).join(' ')
+      out.push({ line: para[0], bodyStart: i + 1, level: underline, text, doubt: containerFence ? DOUBT_CONTAINER_FENCE : tainted ? DOUBT_SETEXT : null })
       para = []
       continue
     }
-    if (thematicBreak(line) || blockStart(line)) {
+    if (thematicBreak(line)) {
       para = []
+      continue
+    }
+    if (blockStart(line)) {
+      para = []
+      tainted = true
       continue
     }
     if (indentOf(line) >= 4 && !para.length) continue
     para.push(i)
+    if (indentOf(line) > 0) tainted = true
   }
   return out
 }
@@ -300,9 +426,10 @@ function hasContent(lines: readonly string[], from: number, to: number, headingL
   return false
 }
 
+/** The lines of the headings that surely are headings; an ambiguous candidate counts as text. */
 function headingLineSet(headings: readonly Heading[]): Set<number> {
   const set = new Set<number>()
-  for (const h of headings) for (let i = h.line; i < h.bodyStart; i++) set.add(i)
+  for (const h of headings) if (h.doubt === null) for (let i = h.line; i < h.bodyStart; i++) set.add(i)
   return set
 }
 
@@ -312,6 +439,12 @@ export function hasBodyContent(text: string): boolean {
   return hasContent(lines, 0, lines.length - 1, headingLineSet(findHeadings(lines)))
 }
 
+function ambiguousSection(heading: string, h: Heading, role: string): Error {
+  return new Error(
+    `section ${JSON.stringify(heading)} cannot be cut reliably: ${role} at line ${h.line + 1} is not an unambiguous top-level heading (${h.doubt}); name the whole file instead of a section`
+  )
+}
+
 /**
  * The section(s) under a heading, from the heading to the next heading of the same or a
  * higher level (subsections stay in). The heading text must match exactly. Every section with
@@ -319,12 +452,15 @@ export function hasBodyContent(text: string): boolean {
  * nested inside an earlier match is already part of it. `ranges` are 1-based inclusive line
  * ranges, from the first line of the heading (the title line of a setext heading).
  * `empty` is true when any matched section holds nothing but blanks and heading lines.
- * Returns null when no heading matches.
+ * Returns null when no heading matches. Throws an Error that says to name the whole file when
+ * the heading, or the first later heading of the same or a higher level that would end the
+ * section, is not a sure top-level heading (see the notes above `findHeadings`).
  */
 export function extractSection(text: string, heading: string): { text: string; ranges: [number, number][]; empty: boolean } | null {
   const lines = splitLines(text)
   const headings = findHeadings(lines)
   const headingLines = headingLineSet(headings)
+  for (const h of headings) if (h.text === heading && h.doubt !== null) throw ambiguousSection(heading, h, 'the heading')
   const ranges: [number, number][] = []
   let empty = false
   let covered = -1
@@ -333,10 +469,10 @@ export function extractSection(text: string, heading: string): { text: string; r
     if (h.line <= covered || h.text !== heading) continue
     let end = lines.length - 1
     for (let j = k + 1; j < headings.length; j++) {
-      if (headings[j].level <= h.level) {
-        end = headings[j].line - 1
-        break
-      }
+      if (headings[j].level > h.level) continue
+      if (headings[j].doubt !== null) throw ambiguousSection(heading, headings[j], 'the line that would end the section')
+      end = headings[j].line - 1
+      break
     }
     ranges.push([h.line + 1, end + 1])
     if (!hasContent(lines, h.bodyStart, end, headingLines)) empty = true
@@ -383,16 +519,16 @@ async function repositoryRoot(repoDir: string): Promise<string> {
 // Branch tip, since
 // ---------------------------------------------------------------------------
 
-/**
- * Why `branch` cannot be a branch name, or null. The rules of `git check-ref-format`, in the
- * part that matters here: the exact-ref lookup below would refuse such a name anyway.
- */
-export function branchNameProblem(branch: string): string | null {
-  if (!branch) return 'the branch name is empty'
-  if (branch.startsWith('-')) return 'the branch name starts with -'
-  if (/[\u0000-\u0020\u007f~^:?*[\\]/.test(branch)) return 'the branch name has a space, control character or one of ~ ^ : ? * [ \\'
-  if (branch.includes('..') || branch.includes('@{') || branch.includes('//') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.') || branch === '@') return 'the branch name is not a valid git ref name'
-  if (branch.split('/').some((part) => part.startsWith('.') || part.endsWith('.lock'))) return 'the branch name is not a valid git ref name'
+/** What `ref` points to when it is a symbolic ref, else null. */
+async function symbolicTarget(repoDir: string, ref: string): Promise<string | null> {
+  const r = await git(repoDir, ['for-each-ref', '--format=%(refname) %(symref)', ref], `cannot read ${ref}`)
+  if (r.code !== 0) throw gitFailure(`cannot read ${ref} in ${repoDir}`, r)
+  for (const line of r.stdout.split('\n')) {
+    const space = line.indexOf(' ')
+    if (space === -1 || line.slice(0, space) !== ref) continue
+    const target = line.slice(space + 1).trim()
+    return target || null
+  }
   return null
 }
 
@@ -410,6 +546,9 @@ export async function resolveBranchTip(repoDir: string, branch: string): Promise
     const exact = await git(repoDir, ['show-ref', '--verify', '--quiet', '--', ref], `cannot read ${ref}`)
     if (exact.code === 1) continue
     if (exact.code !== 0) throw gitFailure(`cannot read ${ref} in ${repoDir}`, exact)
+    // A symbolic ref (refs/remotes/origin/HEAD, an alias) is a pointer to another ref, not a branch of its own.
+    const target = await symbolicTarget(repoDir, ref)
+    if (target) throw new Error(`branch ${JSON.stringify(branch)}: ${ref} is a symbolic ref (to ${target}); name the branch it points to`)
     const r = await git(repoDir, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`], `cannot read ${ref}`)
     if (r.code === 0) {
       const sha = r.stdout.trim()
@@ -480,7 +619,12 @@ async function readArtifact(repoDir: string, tip: string, spec: ArtifactSpec, re
   if (text.includes('\0')) throw new Error(`artifact ${spec.path} is binary (it holds a NUL byte), not a document`)
   if (text.includes('\uFFFD')) throw new Error(`artifact ${spec.path} is not valid UTF-8 text (a literal U+FFFD is refused too, since it cannot be told from a decoding failure)`)
   if (spec.heading === null) return { spec, text, ranges: null, empty: !hasBodyContent(text) }
-  const section = extractSection(text, spec.heading)
+  let section: ReturnType<typeof extractSection>
+  try {
+    section = extractSection(text, spec.heading)
+  } catch (err) {
+    throw new Error(`artifact ${spec.path}: ${messageOf(err)}`)
+  }
   if (!section) throw new Error(`heading ${JSON.stringify(spec.heading)} not found in ${spec.path} at ${tip.slice(0, 12)}`)
   return { spec, text: section.text, ranges: section.ranges, empty: section.empty }
 }
@@ -530,7 +674,7 @@ export interface BranchInput {
   since: string | null
   input: string
   designHash: string
-  artifacts: ArtifactSpec[]
+  artifacts: BranchArtifact[]
   /** What the input was built from, for the prompt's fenced rendering. */
   texts: ArtifactText[]
   diff: string | null
@@ -569,7 +713,7 @@ export async function gatherBranchInput(opts: GatherOptions): Promise<BranchInpu
     since,
     input,
     designHash: sha256Hex(input),
-    artifacts: opts.artifacts.map((a) => ({ path: a.path, heading: a.heading })),
+    artifacts: texts.map((t): BranchArtifact => ({ path: t.spec.path, heading: t.spec.heading, lines: t.ranges })),
     texts,
     diff,
     blank: texts.filter((t) => t.empty).map((t) => t.spec)
@@ -609,8 +753,8 @@ export interface BranchPromptArgs {
 }
 
 /** Every text that goes into the prompt as data, for `chooseFence`. */
-export function promptTexts(args: { artifacts: readonly ArtifactText[]; diff: string | null; context: string }): string[] {
-  return [...args.artifacts.flatMap((a) => [a.text, a.spec.path, a.spec.heading ?? '']), args.diff ?? '', args.context]
+export function promptTexts(args: { artifacts: readonly ArtifactText[]; diff: string | null; context: string; branch: string }): string[] {
+  return [...args.artifacts.flatMap((a) => [a.text, a.spec.path, a.spec.heading ?? '']), args.diff ?? '', args.context, args.branch]
 }
 
 /**
@@ -626,7 +770,7 @@ export function buildBranchPrompt(args: BranchPromptArgs): string {
     : ''
   const block = (title: string, body: string): string[] => [`${mark} BEGIN ${title} bytes=${utf8Length(body)}`, withNewline(body).replace(/\n$/, ''), `${mark} END ${title}`]
   const lines: string[] = [
-    `Independent read-only design review of the plan, requirements and architecture documents on branch ${args.branch} of ${args.repo} (tip ${args.tip}). ` +
+    `Independent read-only design review of the plan, requirements and architecture documents on a branch of ${args.repo} (tip ${args.tip}); the branch name is in the REVIEW METADATA block below. ` +
       'No pull request and no code exist yet: these documents are the work, and the owner signs off on them before any test or code is written.',
     'You have no tools, no shell and no repository checkout: this prompt, with the documents below, is everything you get. ' +
       'Do not try to run commands, open or search files, or ask for other files. Review only the text below; where it lacks context, judge what it shows and say what you could not check.' + sinceNote,
@@ -642,9 +786,10 @@ export function buildBranchPrompt(args: BranchPromptArgs): string {
     '- Missing failure modes: error, timeout, concurrency, partial-failure, rollback, recovery or security cases with no stated behavior.',
     '- Scope: work the design includes beyond its goal, work the goal needs that the design leaves out, or scope too vague to bound.',
     '- Architecture: a choice that breaks a stated requirement, a hidden dependency, or an interface that cannot work as described.',
-    `If there are none, make the first line of your answer exactly "No findings." with no heading before it. Mention branch ${args.branch} and tip ${tip8}.`,
+    `If there are none, make the first line of your answer exactly "No findings." with no heading before it. Mention the branch from REVIEW METADATA and tip ${tip8}.`,
     ''
   ]
+  lines.push(...block('REVIEW METADATA', JSON.stringify({ branch: args.branch })))
   if (args.context) lines.push(...block('AUTHOR CONTEXT', args.context))
   else lines.push('Author context: (none)')
   const n = args.artifacts.length
@@ -772,12 +917,16 @@ export async function runBranchReview(args: BranchRunArgs, deps: BranchRunDeps):
     }
   }
 
-  const fence = chooseFence(deps.fence ?? drawFence, promptTexts({ artifacts: gathered.texts, diff: gathered.diff, context }))
+  const fence = chooseFence(deps.fence ?? drawFence, promptTexts({ artifacts: gathered.texts, diff: gathered.diff, context, branch: args.branch }))
   const prompt = buildBranchPrompt({ repo: args.repo, branch: args.branch, tip: gathered.tip, since: gathered.since, context, artifacts: gathered.texts, diff: gathered.diff, fence })
+  // The prompt may exceed the cap by what is not document text: the opening, the metadata, the author
+  // context (in UTF-8 bytes) and the fence lines. That overhead is measured on this prompt, not guessed.
+  const documentBytes = gathered.texts.reduce((n, t) => n + utf8Length(t.text), 0) + (gathered.diff?.trim() ? utf8Length(gathered.diff) : 0)
+  const promptCap = maxBytes + Math.max(0, utf8Length(prompt) - documentBytes)
   const reasons = [
     ...new Set([
       ...scanForSecrets(gathered.input, maxBytes),
-      ...scanForSecrets(prompt, maxBytes + 2 * CONTEXT_MAX_CHARS + 4000),
+      ...scanForSecrets(prompt, promptCap),
       ...gathered.blank.map((a) => `the artifact ${artifactLabel(a)} is empty`)
     ])
   ]

@@ -11,6 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   acquireSlot,
+  branchNameProblem,
   clearVerdictFile,
   ciBlocksReview,
   configProblems,
@@ -108,9 +109,16 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
     else if (a === '--context') out.contextFile = value()
     else if (a === '--config') out.configPath = value()
     else if (a === '--out') out.outDir = value()
-    else if (a === '--branch') out.branch = value()
-    else if (a === '--since') out.since = value()
+    else if (a === '--branch') {
+      if (out.branch !== undefined) throw new CannotRun('--branch is given twice; give it once')
+      out.branch = value()
+    }
+    else if (a === '--since') {
+      if (out.since !== undefined) throw new CannotRun('--since is given twice; give it once')
+      out.since = value()
+    }
     else if (a === '--artifacts') {
+      if (artifactSpecs !== undefined) throw new CannotRun('--artifacts is given twice; list every artifact after one --artifacts')
       artifactSpecs = []
       while (i + 1 < argv.length && !argv[i + 1].startsWith('--')) artifactSpecs.push(argv[++i])
       if (!artifactSpecs.length) throw new CannotRun('--artifacts needs at least one PATH or PATH#HEADING')
@@ -144,6 +152,8 @@ function parseBranchArgs<T extends RunArgs>(out: T, positional: string[], artifa
   repoPath(positional[0])
   if (out.ciOnly) throw new CannotRun('--ci-only does not apply to --branch')
   if (!out.branch || out.branch.startsWith('-')) throw new CannotRun('--branch needs a branch name that does not start with -')
+  const branchProblem = branchNameProblem(out.branch)
+  if (branchProblem) throw new CannotRun(`--branch ${JSON.stringify(out.branch)}: ${branchProblem}`)
   if (!artifactSpecs) throw new CannotRun('--branch needs --artifacts PATH[#HEADING]...')
   if (artifactSpecs.length > MAX_ARTIFACTS) throw new CannotRun(`at most ${MAX_ARTIFACTS} artifacts per review`)
   if (out.since !== undefined && !/^[0-9a-f]{7,64}$/.test(out.since)) throw new CannotRun(`--since must be a commit SHA of 7 to 64 hex digits, got ${JSON.stringify(out.since)}`)
@@ -434,7 +444,12 @@ that tip, in full, or for PATH#HEADING only that heading's section. With --since
 the last design review) the diff of those files since SHA is added. The reviewers judge plan,
 requirements and architecture, not code. verdict.json gets kind "branch", the branch, the tip,
 the artifacts and designHash (the SHA-256 of the exact review input). Give OWNER/REPO first:
---artifacts takes every argument up to the next option.
+--artifacts takes every argument up to the next option, and --branch, --artifacts and --since may
+each be given once. A PATH#HEADING section is refused, with a request to name the whole file, when
+the line that would end it is not clearly a top-level heading (a code fence or raw HTML that hides
+one, an indented heading, a list item or quote continuation). The branch name is passed to the
+reviewers as data in a fenced metadata block, and may hold no space, control or invisible character.
+--repo-dir must be a repository that the author of the reviewed documents cannot write to (an engine-owned clone, see #38); the tool does not verify object hashes.
 
 --tdd-red SHA adds the test-first evidence to the prompt: the diff SHA..head of the test paths, the red
 run's failing test names and the acceptance criteria that opted out of a test, for the reviewers to judge

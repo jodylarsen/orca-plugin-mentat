@@ -556,10 +556,16 @@ export interface VerdictFile {
   finishedAt: string
 }
 
-/** One design document a branch review read: a repository-relative path and, when only a section was sent, its heading text. */
+/**
+ * One design document a branch review read: a repository-relative path and, when only a section
+ * was sent, its heading text and `lines`, the 1-based inclusive `[first, last]` line ranges of
+ * the matching sections (a heading that occurs twice gives two ranges). `lines` is null exactly
+ * when the whole file was sent.
+ */
 export interface BranchArtifact {
   path: string
   heading: string | null
+  lines: [number, number][] | null
 }
 
 /**
@@ -703,6 +709,35 @@ export function artifactPathProblem(p: string): string | null {
   return null
 }
 
+/**
+ * Why `branch` cannot be a branch name, or null. The rules of `git check-ref-format` in the part
+ * that matters here, plus: no space, control or invisible character of any kind (Unicode
+ * categories Z and C), so a name cannot pass for a sentence or hide text, at most 255 characters,
+ * and not `HEAD`. Used by the tool before it asks git, and by the verdict validator.
+ */
+export function branchNameProblem(branch: string): string | null {
+  if (!branch) return 'the branch name is empty'
+  if (branch.length > 255) return 'the branch name is longer than 255 characters'
+  if (branch.startsWith('-')) return 'the branch name starts with -'
+  if (/[\p{Z}\p{C}]/u.test(branch)) return 'the branch name has a space, control or invisible character'
+  if (/[~^:?*[\\]/.test(branch)) return 'the branch name has one of ~ ^ : ? * [ \\'
+  if (branch.toLowerCase() === 'head') return 'the branch name HEAD is not allowed: it names the checked-out commit, not a branch'
+  if (branch.includes('..') || branch.includes('@{') || branch.includes('//') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.') || branch === '@') return 'the branch name is not a valid git ref name'
+  if (branch.split('/').some((part) => part.startsWith('.') || part.endsWith('.lock'))) return 'the branch name is not a valid git ref name'
+  return null
+}
+
+function validateBranchLines(path: string, heading: string | null, lines: unknown): string | null {
+  if (heading === null) return lines === null ? null : `artifacts ${path}: lines must be null for a whole file`
+  if (!Array.isArray(lines) || lines.length === 0) return `artifacts ${path}: lines must be a non-empty list of [first, last] line pairs for a section`
+  for (const pair of lines) {
+    if (!Array.isArray(pair) || pair.length !== 2) return `artifacts ${path}: lines must hold [first, last] pairs`
+    const [from, to] = pair
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from) return `artifacts ${path}: lines needs whole numbers with 1 <= first <= last`
+  }
+  return null
+}
+
 function validateBranchArtifacts(raw: unknown): Checked<BranchArtifact[]> {
   const bad = (error: string) => ({ ok: false as const, error })
   if (!Array.isArray(raw) || raw.length === 0) return bad('artifacts must be a non-empty array')
@@ -714,10 +749,12 @@ function validateBranchArtifacts(raw: unknown): Checked<BranchArtifact[]> {
     const problem = artifactPathProblem(a.path)
     if (problem) return bad(`artifacts path ${JSON.stringify(a.path)}: ${problem}`)
     if (a.heading !== null && (typeof a.heading !== 'string' || !a.heading.trim())) return bad(`artifacts ${a.path}: heading must be null or a non-empty string`)
+    const linesProblem = validateBranchLines(a.path, a.heading as string | null, a.lines)
+    if (linesProblem) return bad(linesProblem)
     const key = JSON.stringify([a.path, a.heading])
     if (seen.has(key)) return bad(`artifacts lists ${a.path} twice with the same heading`)
     seen.add(key)
-    out.push({ path: a.path, heading: a.heading as string | null })
+    out.push({ path: a.path, heading: a.heading as string | null, lines: a.lines === null ? null : (a.lines as [number, number][]).map(([from, to]) => [from, to] as [number, number]) })
   }
   return { ok: true, value: out }
 }
@@ -731,9 +768,9 @@ function validateBranchVerdict(raw: Record<string, unknown>): { ok: true; verdic
   } catch {
     return bad('repo must be OWNER/REPO')
   }
-  if (typeof raw.branch !== 'string' || !raw.branch || raw.branch.length > 255 || /[\u0000-\u0020\u007f]/.test(raw.branch) || raw.branch.startsWith('-')) {
-    return bad('branch must be a branch name')
-  }
+  if (typeof raw.branch !== 'string') return bad('branch must be a branch name')
+  const branchProblem = branchNameProblem(raw.branch)
+  if (branchProblem) return bad(`branch must be a branch name: ${branchProblem}`)
   if (typeof raw.tip !== 'string' || !SHA_RE.test(raw.tip)) return bad('tip must be a commit SHA')
   if (raw.since !== null && (typeof raw.since !== 'string' || !SHA_RE.test(raw.since))) return bad('since must be a commit SHA or null')
   if (typeof raw.designHash !== 'string' || !SHA256_RE.test(raw.designHash)) return bad('designHash must be a SHA-256 hex digest')
