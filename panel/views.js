@@ -1,5 +1,6 @@
 import { launchCard } from './launch.js'
 import { esc } from './mindmap.js'
+import { ownerBriefingHtml } from './owner-briefing.js'
 import { activePromptCardHtml, applyReviewHtml, currentViewHtml, proposalViewHtml } from './prompt-proposals.js'
 import { promptPickerModel } from './logic.js'
 import { stateLabel } from './state-diagram.js'
@@ -88,7 +89,8 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
   container.prepend(launchCard())
 }
 
-export function renderBriefingsView(container, snap) {
+/** `briefingUi`: the owner briefing card's state (the briefing picked, what is busy), kept by owner-briefing-actions.js. */
+export function renderBriefingsView(container, snap, briefingUi = {}) {
   const hs = snap.hourlySummary || {
     lastHour: { activeAgents: 0, completedAgents: 0, messageCount: 0, ledgerEvents: 0, highlights: [] },
     nextHour: { inFlightCount: 0, eligibleBriefings: 0, pendingDecisions: 0, activeBlockers: 0, uncoveredProjects: [], highlights: [] }
@@ -152,6 +154,7 @@ export function renderBriefingsView(container, snap) {
     .join('')
 
   container.innerHTML = `
+    ${ownerBriefingHtml(snap.ownerBriefing, briefingUi)}
     <div class="grid-2">
       <section class="card">
         <div class="card-title">
