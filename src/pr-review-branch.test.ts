@@ -1490,15 +1490,21 @@ describe('branch review: command line', () => {
 
 // SHA-256 of the canonical JSON that `runWholeScenarios` (src/fixtures/whole-run-scenarios.ts)
 // observes: printed lines, the run folder's files, exit codes and the slot arguments. They were
-// recorded by running that same file against `git archive origin/main` at f11a621, the review
-// tool as it was before branch mode, so a changed hash means a whole-PR run changed.
+// recorded by running that same file against `git archive 25c709f` (main after the --tdd-red and
+// shared git module PRs, before branch mode) in a temp directory, so a changed hash means a
+// whole-PR run changed. (The first six scenarios hash the same against the older f11a621.)
 const GOLDEN_WHOLE_SCENARIOS: Record<string, string> = {
   findings: '268cc95354a1dadf093d401c7988265898c4b3796f99d9296455d24f7063bae1',
   secretsRefusal: 'e18b514f7e70a35abce9d2cca28a96f81611c0bebf5b8f79a05de7b6a363c95c',
   ciFailure: 'ef4e1bdf728ee8a35b3d313d253f2fc54a23fadb378bc16a913e473dba3a8c41',
   secondRound: 'a407a5fc3f74be23c0b5787cd2ced0910127d56512fb6483f1abf1007b01a088',
   outDirStale: '13b4ca074663fbe2d58a4282032443ac5e094f8accd138c7b7de3504fec7a97a',
-  outDirReview: 'b4b18f6e7bfc0c6385d6fe8ab3e83ddf64498fcfd52d29bc6054a2d03fdd9f8a'
+  outDirReview: 'b4b18f6e7bfc0c6385d6fe8ab3e83ddf64498fcfd52d29bc6054a2d03fdd9f8a',
+  reviewerEmptyAnswer: 'd7efb1cc87f0f7966cdcfe0d0d6739cefc205f19713425e3a5c1a732ed9f3ee4',
+  reviewerQuota: '29741580cf833d8dcba0ee7a2b36f098e4375c2fb4c6b58ae02e5c58ae5211fa',
+  reviewerTimeout: '9c48288ccdafe028d96ad65516b552d213360f1568243dbfa63b0c49e08497a3',
+  tooLarge: 'c10f1a997afa956880d0d56148b256f92dbf8e7a35f33090a65950658e985818',
+  ciOnly: '12590b9b2bf35a7638b2cb01c10b17651ce804aba46a3cad82d33a7eaef6bdc7'
 }
 
 describe('branch review: whole-PR run is unchanged', () => {
@@ -1508,7 +1514,7 @@ describe('branch review: whole-PR run is unchanged', () => {
     for (const [name, observed] of Object.entries(all)) assert.equal(sha256(JSON.stringify(observed)), GOLDEN_WHOLE_SCENARIOS[name], name)
   })
 
-  it('covers the secrets refusal, the CI failure, a stale --out verdict, a second round and the slot arguments', async () => {
+  it('covers the secrets refusal, the CI failure, a stale --out verdict, a second round, the slot arguments, reviewer errors, a too-large diff and --ci-only', async () => {
     const all = await runWholeScenarios()
     assert.equal(all.secretsRefusal[0].exit, EXIT.cannotRun)
     assert.match(all.secretsRefusal[0].printed.join('\n'), /not sending this PR to reviewers/)
@@ -1519,5 +1525,14 @@ describe('branch review: whole-PR run is unchanged', () => {
     assert.deepEqual(all.outDirReview[0].explicitOutFiles, ['claude.md', 'codex.md', 'google.md', 'verdict.json'])
     assert.deepEqual(all.secondRound.map((o) => JSON.parse(o.files['verdict.json']).round), [1, 2, 2])
     assert.deepEqual(all.findings[0].slotCalls, [['<state>/pr-review', 2]])
+    assert.equal(all.reviewerEmptyAnswer[0].exit, EXIT.reviewerError)
+    assert.match(Object.values(all.reviewerEmptyAnswer[0].folders)[0]['claude.md'], /^\(review error: /)
+    assert.equal(JSON.parse(Object.values(all.reviewerQuota[0].folders)[0]['verdict.json']).errorKind, 'quota')
+    assert.equal(JSON.parse(Object.values(all.reviewerTimeout[0].folders)[0]['verdict.json']).errorKind, 'timeout')
+    assert.equal(all.reviewerQuota[0].exit, EXIT.reviewerError)
+    assert.equal(all.tooLarge[0].exit, EXIT.cannotRun)
+    assert.equal(JSON.parse(Object.values(all.tooLarge[0].folders)[0]['verdict.json']).errorKind, 'too-large')
+    assert.equal(all.ciOnly[0].exit, EXIT.clean)
+    assert.deepEqual(all.ciOnly[0].folders, {})
   })
 })

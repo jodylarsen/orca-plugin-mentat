@@ -31,6 +31,9 @@ const ANSWERS: Record<string, ProcessOutcome> = {
   agy: googleOut('1. LOW x.ts: nit.')
 }
 
+/** Nothing to report from any reviewer, so an error is the only thing that can make a verdict. */
+const CLEAN_ANSWERS: Record<string, ProcessOutcome> = { codex: codexOut('No findings.'), claude: claudeOut('No findings.'), agy: googleOut('No findings.') }
+
 interface World {
   /** Head SHAs the PR has, one per run, the last one repeating. */
   heads: string[]
@@ -69,7 +72,7 @@ interface Observed {
 }
 
 /** Run the tool `runs` times on one state folder and observe each run. */
-async function scenario(opts: { world?: Partial<World>; runs?: number; argsFor?: (stateDir: string, run: number) => Partial<RunArgs>; before?: (stateDir: string) => void }): Promise<Observed[]> {
+async function scenario(opts: { world?: Partial<World>; answers?: Record<string, ProcessOutcome>; maxDiffKb?: number; runs?: number; argsFor?: (stateDir: string, run: number) => Partial<RunArgs>; before?: (stateDir: string) => void }): Promise<Observed[]> {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-whole-scenario-'))
   try {
     opts.before?.(stateDir)
@@ -81,7 +84,8 @@ async function scenario(opts: { world?: Partial<World>; runs?: number; argsFor?:
       prReviewCodexCommand: 'codex',
       prReviewClaudeCommand: 'claude',
       prReviewGoogleCommand: 'agy',
-      prReviewSlots: 2
+      prReviewSlots: 2,
+      ...(opts.maxDiffKb ? { prReviewMaxDiffKb: opts.maxDiffKb } : {})
     })
     const observed: Observed[] = []
     for (; run < (opts.runs ?? 1); run++) {
@@ -103,7 +107,7 @@ async function scenario(opts: { world?: Partial<World>; runs?: number; argsFor?:
           slotCalls.push([norm(dir), slots])
           return () => {}
         },
-        runReviewer: async (inv) => ANSWERS[inv.command]
+        runReviewer: async (inv) => (opts.answers ?? ANSWERS)[inv.command]
       }
       const args: RunArgs = { repo: 'o/r', number: 7, ciOnly: false, ...opts.argsFor?.(stateDir, run) }
       const r = await runPrReview(args, deps)
@@ -152,5 +156,14 @@ export async function runWholeScenarios(): Promise<Record<string, Observed[]>> {
     argsFor: (stateDir) => ({ outDir: custom(stateDir) }),
     before: (stateDir) => writeVerdictFile(custom(stateDir), STALE_VERDICT as any)
   })
+  // A reviewer that answers nothing is retried once, then reported as an error (exit 3) with its answer file.
+  out.reviewerEmptyAnswer = await scenario({ answers: { ...CLEAN_ANSWERS, claude: claudeOut('') } })
+  // Quota (HTTP 429) and timeout error kinds reach verdict.json and the exit code.
+  out.reviewerQuota = await scenario({ answers: { ...CLEAN_ANSWERS, agy: { code: 1, stdout: '', stderr: 'Error 429: RESOURCE_EXHAUSTED', timedOut: false } } })
+  out.reviewerTimeout = await scenario({ answers: { ...CLEAN_ANSWERS, claude: { code: null, stdout: '', stderr: '', timedOut: true } } })
+  // A diff over the cap is refused before any reviewer sees it.
+  out.tooLarge = await scenario({ maxDiffKb: 10, world: { diff: DIFF + '+' + 'word '.repeat(2500) + '\n' } })
+  // --ci-only stops after CI and writes no verdict.
+  out.ciOnly = await scenario({ argsFor: () => ({ ciOnly: true }) })
   return out
 }
