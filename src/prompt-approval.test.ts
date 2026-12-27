@@ -718,7 +718,7 @@ describe('self-review proposes, never activates', () => {
     assert.equal(fs.statSync(proposalsDir(paths)).isDirectory(), true)
     assert.doesNotMatch(body, /atomically repoint/)
     assert.doesNotMatch(body, /write a new versioned file/)
-    assert.ok(body.includes(`Do not write any supervisor-prompt-v<N>.txt file in ${paths.promptDir}`))
+    assert.ok(body.includes(`Do not write any supervisor-prompt-v<N>.md or supervisor-prompt-v<N>.txt file in ${paths.promptDir}`))
     assert.ok(body.includes(`do not create, edit or repoint ${paths.promptFile}`))
     assert.match(body, /owner approves or rejects/)
     assert.ok(body.includes(paths.reviewLogPath))
@@ -734,6 +734,17 @@ describe('self-review proposes, never activates', () => {
     }
     assert.ok(body.includes(`Do not modify ${paths.completedPath} during this self-review.`))
     assert.ok(body.includes('supervisor-prompt-v1.txt'))
+  })
+
+  it('names a markdown active version by its real file name, and offers versioned review with only .md versions', async () => {
+    const paths = makePaths()
+    writeVersion(paths, 'supervisor-prompt-v1.md', V1)
+    repoint(paths, 'supervisor-prompt-v1.md')
+
+    const body = await reviewBody(paths)
+
+    assert.ok(body.includes(`(the active prompt is supervisor-prompt-v1.md, ${V1.length} characters;`), body)
+    assert.doesNotMatch(body, /supervisor-prompt-v1\.md\.txt|supervisor-prompt-v1\.txt/)
   })
 
   it('says a proposal must be smaller when the active prompt is over the budget', async () => {
@@ -769,7 +780,7 @@ describe('prompt proposals', () => {
     const paths = approvedV1()
     writeProposal(paths, 'supervisor-prompt-proposal-12.txt', `${GOOD}\n`)
     writeProposal(paths, 'supervisor-prompt-proposal-18.txt', 'No placeholders')
-    writeProposal(paths, 'notes.md', 'not a proposal')
+    writeProposal(paths, 'notes.json', 'not a proposal')
     fs.mkdirSync(rejectedProposalsDir(paths), { recursive: true })
 
     const list = listPromptProposals(paths, { maxChars: 12000, activeChars: V1.length })
@@ -798,10 +809,10 @@ describe('prompt proposals', () => {
     const res = approvePromptProposal('supervisor-prompt-proposal-12.txt', proposalSha(paths, 'supervisor-prompt-proposal-12.txt'), paths, 12000)
 
     assert.equal(res.version, 'supervisor-prompt-v2')
-    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt'), 'utf8').trim(), GOOD)
-    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v2.txt')
+    assert.equal(fs.readFileSync(path.join(paths.promptDir, 'supervisor-prompt-v2.md'), 'utf8').trim(), GOOD)
+    assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v2.md')
     const { record } = readApprovedRecord(paths)
-    assert.equal(record?.fileName, 'supervisor-prompt-v2.txt')
+    assert.equal(record?.fileName, 'supervisor-prompt-v2.md')
     assert.equal(record?.source, 'proposal')
     assert.equal(fs.existsSync(file), false)
     const active = resolveActivePrompt(paths)
@@ -827,7 +838,7 @@ describe('prompt proposals', () => {
     assert.throws(() => approvePromptProposal(name, viewed, paths, 12000), /changed since you viewed it/)
 
     assert.equal(fs.existsSync(file), true)
-    assert.equal(fs.existsSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt')), false)
+    assert.deepEqual(fs.readdirSync(paths.promptDir).filter((f) => f.startsWith('supervisor-prompt-v2')), [])
     assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v1.txt')
     assert.equal(resolveActivePrompt(paths).text, V1)
   })
@@ -843,7 +854,7 @@ describe('prompt proposals', () => {
     assert.equal(fs.existsSync(noPlaceholders), true)
     assert.equal(fs.existsSync(tooBig), true)
     assert.equal(fs.readlinkSync(paths.promptFile), 'supervisor-prompt-v1.txt')
-    assert.equal(fs.existsSync(path.join(paths.promptDir, 'supervisor-prompt-v2.txt')), false)
+    assert.deepEqual(fs.readdirSync(paths.promptDir).filter((f) => f.startsWith('supervisor-prompt-v2')), [])
     assert.equal(readApprovedRecord(paths).record?.fileName, 'supervisor-prompt-v1.txt')
   })
 

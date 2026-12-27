@@ -1,5 +1,6 @@
 /**
- * Stored supervisor prompt versions (`supervisor-prompt-v<N>.txt` in the prompt directory) and the
+ * Stored supervisor prompt versions (`supervisor-prompt-v<N>.md` in the prompt directory; versions
+ * stored before as `.txt` are still read) and the
  * owner actions that make one active. Every function here that changes the active prompt also
  * writes the approved record (see `prompt-approval.ts`).
  */
@@ -11,9 +12,13 @@ import {
   BUILTIN_PROMPT_LABEL,
   BUILTIN_PROMPT_NAME,
   boundedDiff,
+  hasPromptExtension,
   lintPromptText,
   MAX_DIFF_LINES,
+  NEW_PROMPT_VERSION_EXTENSION,
+  PROMPT_EXTENSIONS,
   promptMaxChars,
+  promptVersionLabel,
   readCurrentForApproval,
   readPromptBytes,
   readPromptProposalBytes,
@@ -39,17 +44,25 @@ function isBuiltinPromptName(raw: string): boolean {
   return raw === BUILTIN_PROMPT_NAME || raw === BUILTIN_PROMPT_LABEL
 }
 
-/** Validate a stored prompt version name and return its file name; rejects traversal and current.txt. */
-function promptVersionFileName(versionName: string): string {
+/**
+ * Validate a stored prompt version name and return its file name; rejects traversal and
+ * current.txt. A name with `.md` or `.txt` is that file. A name without an extension is the file
+ * that exists, `.md` before `.txt`; when neither exists the error names both.
+ */
+function promptVersionFileName(versionName: string, paths: SupervisorPaths): string {
   const raw = String(versionName || '').trim()
   if (!raw || raw.includes('..') || !/^[A-Za-z0-9_.-]+$/.test(raw)) {
     throw new Error(`Invalid prompt version name: ${versionName}`)
   }
-  const fileName = /\.txt$/i.test(raw) ? raw : `${raw}.txt`
-  if (fileName.toLowerCase() === 'current.txt') {
+  const pointer = path.basename(paths.promptFile).toLowerCase()
+  if (raw.toLowerCase() === pointer || raw.toLowerCase() === promptVersionLabel(pointer)) {
     throw new Error('Cannot point current.txt to itself')
   }
-  return fileName
+  if (hasPromptExtension(raw)) return raw
+  const candidates = PROMPT_EXTENSIONS.map((ext) => `${raw}${ext}`)
+  const existing = candidates.find((fileName) => fs.existsSync(path.join(paths.promptDir, fileName)))
+  if (!existing) throw new Error(`Prompt version not found: ${raw} (no ${candidates.join(' or ')} in the prompt directory)`)
+  return existing
 }
 
 function promptVersionPath(fileName: string, paths: SupervisorPaths): string {
@@ -84,7 +97,7 @@ export function readPromptVersion(versionName: string, paths: SupervisorPaths): 
     const text = DEFAULT_SUPERVISOR_PROMPT.trim()
     return { text, sha256: sha256Hex(text) }
   }
-  const fileName = promptVersionFileName(raw)
+  const fileName = promptVersionFileName(raw, paths)
   const bytes = readPromptBytes(promptVersionPath(fileName, paths), fileName)
   return { text: bytes.toString('utf8').trim(), sha256: sha256Hex(bytes) }
 }
@@ -93,7 +106,7 @@ export function readPromptVersion(versionName: string, paths: SupervisorPaths): 
 export function promptVersionFile(versionName: string, paths: SupervisorPaths): string | null {
   const raw = String(versionName || '').trim()
   if (isBuiltinPromptName(raw)) return null
-  return promptVersionPath(promptVersionFileName(raw), paths)
+  return promptVersionPath(promptVersionFileName(raw, paths), paths)
 }
 
 /** Name of the view-only copy of the built-in default prompt, in the state directory. */
@@ -208,7 +221,7 @@ function repointCurrent(fileName: string, paths: SupervisorPaths): string {
 function activateVersion(fileName: string, bytes: Buffer, paths: SupervisorPaths, source: ApprovalSource): PromptSwitchResult {
   recordApprovedBytes(paths, fileName, bytes, source)
   const aside = repointCurrent(fileName, paths)
-  return { version: fileName.replace(/\.txt$/i, ''), ...(aside ? { note: movedAsideNote(aside) } : {}) }
+  return { version: promptVersionLabel(fileName), ...(aside ? { note: movedAsideNote(aside) } : {}) }
 }
 
 /**
@@ -231,7 +244,7 @@ export function switchPromptVersion(
     if (!aside) fs.rmSync(paths.promptFile, { force: true })
     return { version: BUILTIN_PROMPT_LABEL, ...(aside ? { note: movedAsideNote(aside) } : {}) }
   }
-  const fileName = promptVersionFileName(raw)
+  const fileName = promptVersionFileName(raw, paths)
   const bytes = readPromptBytes(promptVersionPath(fileName, paths), fileName)
   requireViewed(fileName, viewedSha256, bytes)
   // A version is now written in an editor, so what the pasted-prompt check refused is refused here.
@@ -259,20 +272,22 @@ function requireViewed(what: string, viewedSha256: unknown, bytes: Buffer): void
   }
 }
 
-function highestPromptVersion(promptDir: string): number {
-  let maxN = 0
+/** Numbers already used by a stored version, under either extension. */
+function usedPromptVersionNumbers(promptDir: string): Set<number> {
+  const used = new Set<number>()
   for (const file of fs.readdirSync(promptDir)) {
-    const match = file.match(/^(?:supervisor-prompt-)?v(\d+)\.txt$/i)
-    const n = match ? Number(match[1]) : 0
-    if (Number.isFinite(n) && n > maxN) maxN = n
+    const match = file.match(/^(?:supervisor-prompt-)?v(\d+)\.(?:md|txt)$/i)
+    const n = match ? Number(match[1]) : Number.NaN
+    if (Number.isSafeInteger(n)) used.add(n)
   }
-  return maxN
+  return used
 }
 
 /**
- * Store text as the next supervisor-prompt-v<N>.txt and return the file name and the bytes written. The file is written
- * to a temp name and hard-linked into place, which fails if another creator took N first; then
- * N+1 is tried.
+ * Store text as the next supervisor-prompt-v<N>.md and return the file name and the bytes written.
+ * N is one more than the highest number in use under either extension, so a number is never
+ * stored as both `.md` and `.txt`. The file is written to a temp name and hard-linked into place,
+ * which fails if another creator took N first; then N+1 is tried.
  */
 function storePromptVersion(text: string, paths: SupervisorPaths): { fileName: string; bytes: Buffer } {
   fs.mkdirSync(paths.promptDir, { recursive: true })
@@ -281,9 +296,11 @@ function storePromptVersion(text: string, paths: SupervisorPaths): { fileName: s
   const bytes = Buffer.from(`${text.trimEnd()}\n`, 'utf8')
   fs.writeFileSync(tmpFile, bytes)
   try {
-    let n = highestPromptVersion(paths.promptDir) + 1
+    let n = Math.max(0, ...usedPromptVersionNumbers(paths.promptDir)) + 1
     for (let attempt = 0; attempt < MAX_PROMPT_VERSION_ATTEMPTS; attempt++, n++) {
-      const fileName = `supervisor-prompt-v${n}.txt`
+      // The link below only catches a taken `.md` name; a `.txt` of this number written meanwhile is caught here.
+      if (PROMPT_EXTENSIONS.some((ext) => fs.existsSync(path.join(paths.promptDir, `supervisor-prompt-v${n}${ext}`)))) continue
+      const fileName = `supervisor-prompt-v${n}${NEW_PROMPT_VERSION_EXTENSION}`
       try {
         fs.linkSync(tmpFile, path.join(paths.promptDir, fileName))
       } catch (err: unknown) {
@@ -389,7 +406,7 @@ export function approveCurrentPrompt(viewedSha256: string, paths: SupervisorPath
   if (problems.length > 0) throw new Error(`current.txt cannot be approved: ${problems.join('; ')}`)
   requireShowable('current.txt', resolveActivePrompt(paths).text, text)
   recordApprovedBytes(paths, current.fileName, current.bytes, 'adopt')
-  return current.fileName.replace(/\.txt$/i, '')
+  return promptVersionLabel(current.fileName)
 }
 
 /**
@@ -430,5 +447,5 @@ export function restoreCurrentPrompt(paths: SupervisorPaths): PromptSwitchResult
     )
   }
   const aside = repointCurrent(approved.fileName, paths)
-  return { version: approved.fileName.replace(/\.txt$/i, ''), ...(aside ? { note: movedAsideNote(aside) } : {}) }
+  return { version: promptVersionLabel(approved.fileName), ...(aside ? { note: movedAsideNote(aside) } : {}) }
 }
