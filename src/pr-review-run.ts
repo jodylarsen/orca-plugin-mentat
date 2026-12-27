@@ -48,8 +48,10 @@ import {
   buildDelta,
   buildDeltaPrompt,
   deltaFieldsOf,
+  drawFence,
   emptyDeltaFields,
   parseExcludeList,
+  resolveDeltaFrom,
   type DeltaBuild,
   type DeltaVerdictFields,
   type GitRunner
@@ -233,11 +235,10 @@ function clearOldVerdict(deps: RunDeps, outDir: string): void {
  * delta's own (a commit the folder lacks, a fromHead that is not an ancestor of the head, a
  * coverage check that fails) is written to verdict.json as a delta error and stops the run.
  */
-async function buildDeltaOrStop(args: RunArgs, deps: RunDeps, head: string, outDir: string, id: VerdictIdentity): Promise<DeltaBuild> {
-  const fromHead = args.deltaFrom ?? ''
+async function buildDeltaOrStop(args: RunArgs, deps: RunDeps, fromHead: string, head: string, outDir: string, id: VerdictIdentity): Promise<DeltaBuild> {
   let built: DeltaBuild
   try {
-    built = await buildDelta({ repoDir: args.repoDir ?? '', fromHead, head, fullTextExclude: args.fullTextExclude, git: deps.git })
+    built = await buildDelta({ repoDir: args.repoDir ?? '', fromHead, head, fullTextExclude: args.fullTextExclude, maxInputBytes: deps.config.maxDiffKb * 1024, git: deps.git })
   } catch (err) {
     if (!(err instanceof DeltaError)) throw err
     saveVerdict(deps, outDir, id, { diffHash: null, round: null, verdict: 'error', errorKind: err.kind, providers: [] }, emptyDeltaFields(fromHead))
@@ -269,7 +270,14 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   if (!/^[0-9a-f]{7,64}$/.test(base) || !/^[0-9a-f]{7,64}$/.test(head)) throw new CannotRun('forge returned no base/head SHA')
   print(`${args.repo}#${args.number} head ${head} base ${pull?.base?.ref ?? base}`)
   const runsDir = path.join(deps.stateDir, 'pr-review')
-  const deltaSuffix = args.deltaFrom ? `-delta-${args.deltaFrom.slice(0, 12)}` : ''
+  // The full commit id, however --delta-from was typed, so the folder and the verdict's fromHead agree.
+  let deltaFrom = args.deltaFrom
+  if (deltaFrom) {
+    const resolved = await resolveDeltaFrom(args.repoDir ?? '', deltaFrom, deps.git)
+    if (!resolved.resolved) print(`--delta-from ${deltaFrom} could not be resolved in ${args.repoDir}; using it as typed`)
+    deltaFrom = resolved.sha
+  }
+  const deltaSuffix = deltaFrom ? `-delta-${deltaFrom.slice(0, 12)}` : ''
   const outDir = args.outDir ?? path.join(runsDir, `${args.repo.replace('/', '__')}-${args.number}-${head.slice(0, 12)}${deltaSuffix}`)
   if (!args.outDir && !args.ciOnly) clearOldVerdict(deps, outDir)
 
@@ -284,22 +292,23 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const identity = (ciOutcome: CiOutcome): VerdictIdentity => ({ repo: args.repo, number: args.number, head, base, startedAt, ci: ciOutcome })
   if (ciBlocksReview(ci)) {
     print(await failingCiReport(forge, args.repo, head))
-    saveVerdict(deps, outDir, identity(ci), { diffHash: null, round: null, verdict: 'error', errorKind: 'ci', providers: [] }, args.deltaFrom ? emptyDeltaFields(args.deltaFrom) : undefined)
+    saveVerdict(deps, outDir, identity(ci), { diffHash: null, round: null, verdict: 'error', errorKind: 'ci', providers: [] }, deltaFrom ? emptyDeltaFields(deltaFrom) : undefined)
     return { exitCode: EXIT.ci, verdict: 'ci-failed', outDir }
   }
   if (args.ciOnly) return { exitCode: EXIT.clean, verdict: 'ci-only' }
 
   const headNow = async () => String((await forge.json(pullPath))?.head?.sha ?? '')
   if ((await headNow()) !== head) throw new CannotRun('the PR head moved during the CI wait; rerun')
-  const delta = args.deltaFrom ? await buildDeltaOrStop(args, deps, head, outDir, identity(ci)) : undefined
+  const delta = deltaFrom ? await buildDeltaOrStop(args, deps, deltaFrom, head, outDir, identity(ci)) : undefined
   const diff = delta ? delta.input : await forge.text(`${pullPath}.diff`)
   if ((await headNow()) !== head) throw new CannotRun('the PR head moved while fetching the diff; rerun')
 
   const ciNote = ci === 'success' ? '' : ` CI on this head is "${ci}"; say so if tests look missing.`
   const title = String(pull?.title ?? '')
   const promptContext = context || String(pull?.body ?? '').slice(0, CONTEXT_MAX_CHARS)
+  const deltaFence = delta ? drawFence([delta.input, promptContext, title, args.repo]) : ''
   const prompt = delta
-    ? buildDeltaPrompt({ repo: args.repo, number: args.number, title, base, head, fromHead: delta.fromHead, ciNote, context: promptContext, input: delta.input })
+    ? buildDeltaPrompt({ repo: args.repo, number: args.number, title, base, head, fromHead: delta.fromHead, ciNote, context: promptContext, input: delta.renderInput(deltaFence), fence: deltaFence })
     : buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: promptContext, diff })
   const rejected = scanForSecrets(diff, config.maxDiffKb * 1024, [token])
   const promptRejected = scanForSecrets(prompt, config.maxDiffKb * 1024 + 2 * CONTEXT_MAX_CHARS + 2000, [token])

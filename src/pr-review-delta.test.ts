@@ -1427,6 +1427,8 @@ describe('delta: the verdict validator (round 1)', () => {
     rejects(delta({ fromHead: head }), /fromHead/)
     rejects(delta({ fromHead: head.slice(0, 12) }), /fromHead/)
     accepts(delta())
+    // the one honest report of that mistake is the empty-diff error
+    accepts(delta({ fromHead: head, verdict: 'error', errorKind: 'empty-diff', providers: [], round: null, files: [], fullTextFiles: [] }))
   })
 
   it('refuses full-text entries that are deleted, binary or not in files', () => {
