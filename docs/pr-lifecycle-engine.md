@@ -1183,8 +1183,9 @@ and trusts the objects stored there, because git does not check that an object h
 name. An agent that can write to that repository (its own worktree, with its loose objects,
 packs and `objects/info/alternates`) could therefore give the reviewers false text under
 genuine commit SHAs. The tool closes everything else it can (replacement refs, grafts, the
-commit graph, shallow files, repository config, attributes and lazy fetch, §16) but not
-this. The usage text for branch mode says `--repo-dir` must be a repository that the author
+commit graph, shallow files, attributes and lazy fetch, and the user, system and global git
+config, §16; it overrides the config keys it depends on and does not disable `.git/config`)
+but not this. The usage text for branch mode says `--repo-dir` must be a repository that the author
 of the reviewed documents cannot write to.
 
 So before the engine calls any of these modes in act mode, it must build them from an
@@ -2159,8 +2160,9 @@ The reviews of these PRs filed follow-up issues, none blocking. All are open:
   agent's object store (the requirement above);
 - #39: harden the `runGit` subcommand allow-list (global options that take a value,
   `--output`, `--textconv`, `--filters`, log signatures);
-- #40: the TDD binary-marker check and the hunk-header normalizer treat CR, U+2028 and U+2029
-  as line starts;
+- #40: leftovers of the CR, U+2028 and U+2029 line-start problem (the main fix, an LF-only
+  split of hunk headers and of the binary marker, landed in #35): the `GIT binary patch` check
+  still uses a multiline regex, and U+2028 and U+2029 render as visible escapes;
 - #41: the TDD "merge commits" sentence can excuse a weakened test, and blob classification
   spawns git for each file;
 - #42: `killTree` fallback on Windows or for a grandchild that left the process group, shallow
