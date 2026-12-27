@@ -42,6 +42,18 @@ import {
   type ReviewVerdict,
   type VerdictFile
 } from './pr-review.ts'
+import {
+  DEFAULT_DELTA_FULL_TEXT_EXCLUDE,
+  DeltaError,
+  buildDelta,
+  buildDeltaPrompt,
+  deltaFieldsOf,
+  emptyDeltaFields,
+  parseExcludeList,
+  type DeltaBuild,
+  type DeltaVerdictFields,
+  type GitRunner
+} from './pr-review-delta.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
 
@@ -51,6 +63,12 @@ export interface RunArgs {
   contextFile?: string
   ciOnly: boolean
   outDir?: string
+  /** Delta mode: review only the changes since this earlier head. Needs `repoDir`. */
+  deltaFrom?: string
+  /** A repository folder that holds both `deltaFrom` and the PR head. */
+  repoDir?: string
+  /** Delta mode: the full-text exclude list (`prLifecycleDeltaFullTextExclude` form). Unset means the default list, empty means none. */
+  fullTextExclude?: string
 }
 
 export interface RunDeps {
@@ -64,6 +82,8 @@ export interface RunDeps {
   stateDir: string
   acquireSlot?: (dir: string, slots: number) => Promise<() => void>
   runReviewer?: (inv: ReviewerInvocation, cwd: string, timeoutMs: number) => Promise<ProcessOutcome>
+  /** Delta mode: replaces how git is spawned (tests). */
+  git?: GitRunner
 }
 
 export interface RunResult {
@@ -92,6 +112,9 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
     else if (a === '--context') out.contextFile = value()
     else if (a === '--config') out.configPath = value()
     else if (a === '--out') out.outDir = value()
+    else if (a === '--delta-from') out.deltaFrom = value()
+    else if (a === '--repo-dir') out.repoDir = value()
+    else if (a === '--full-text-exclude') out.fullTextExclude = value()
     else if (a.startsWith('--')) throw new CannotRun(`unknown option ${a}`)
     else positional.push(a)
   }
@@ -101,7 +124,22 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
   if (!Number.isInteger(n) || n <= 0) throw new CannotRun(`PR number must be a positive integer, got ${positional[1]}`)
   out.repo = positional[0]
   out.number = n
+  checkDeltaArgs(out)
   return out
+}
+
+function checkDeltaArgs(a: RunArgs): void {
+  if (a.deltaFrom === undefined) {
+    if (a.repoDir !== undefined) throw new CannotRun('--repo-dir only applies with --delta-from')
+    if (a.fullTextExclude !== undefined) throw new CannotRun('--full-text-exclude only applies with --delta-from')
+    return
+  }
+  if (!/^[0-9a-f]{7,64}$/.test(a.deltaFrom)) throw new CannotRun(`--delta-from must be a commit SHA in lowercase hex, got ${a.deltaFrom}`)
+  if (!a.repoDir) throw new CannotRun('--delta-from needs --repo-dir, a repository folder that holds both commits')
+  if (a.fullTextExclude !== undefined) {
+    const { errors } = parseExcludeList(a.fullTextExclude)
+    if (errors.length) throw new CannotRun(`--full-text-exclude: ${errors.join('; ')}`)
+  }
 }
 
 export function buildPrompt(args: { repo: string; number: number; title: string; base: string; head: string; ciNote: string; context: string; diff: string }): string {
@@ -169,9 +207,16 @@ type VerdictIdentity = Pick<VerdictFile, 'repo' | 'number' | 'head' | 'base' | '
  * Write verdict.json into the run folder. A failure to write it is reported but never
  * changes the exit code: the review itself happened and its answers are printed.
  */
-function saveVerdict(deps: RunDeps, outDir: string, id: VerdictIdentity, rest: Pick<VerdictFile, 'diffHash' | 'round' | 'verdict' | 'errorKind' | 'providers'>): void {
+function saveVerdict(
+  deps: RunDeps,
+  outDir: string,
+  id: VerdictIdentity,
+  rest: Pick<VerdictFile, 'diffHash' | 'round' | 'verdict' | 'errorKind' | 'providers'>,
+  delta?: DeltaVerdictFields
+): void {
   try {
-    writeVerdictFile(outDir, { schema: VERDICT_SCHEMA, kind: 'whole', ...id, ...rest, finishedAt: new Date(deps.now()).toISOString() })
+    const finishedAt = new Date(deps.now()).toISOString()
+    writeVerdictFile(outDir, delta ? { schema: VERDICT_SCHEMA, kind: 'delta', ...id, ...delta, ...rest, finishedAt } : { schema: VERDICT_SCHEMA, kind: 'whole', ...id, ...rest, finishedAt })
   } catch (err: any) {
     deps.print(`warning: could not write ${VERDICT_FILE}: ${describeError(err)}`)
   }
@@ -181,6 +226,28 @@ function saveVerdict(deps: RunDeps, outDir: string, id: VerdictIdentity, rest: P
 function clearOldVerdict(deps: RunDeps, outDir: string): void {
   const err = clearVerdictFile(outDir)
   if (err) deps.print(`warning: could not remove the previous ${VERDICT_FILE}: ${describeError(err)}`)
+}
+
+/**
+ * Delta mode: build the review input from the repository folder. A failure that is the
+ * delta's own (a commit the folder lacks, a fromHead that is not an ancestor of the head, a
+ * coverage check that fails) is written to verdict.json as a delta error and stops the run.
+ */
+async function buildDeltaOrStop(args: RunArgs, deps: RunDeps, head: string, outDir: string, id: VerdictIdentity): Promise<DeltaBuild> {
+  const fromHead = args.deltaFrom ?? ''
+  let built: DeltaBuild
+  try {
+    built = await buildDelta({ repoDir: args.repoDir ?? '', fromHead, head, fullTextExclude: args.fullTextExclude, git: deps.git })
+  } catch (err) {
+    if (!(err instanceof DeltaError)) throw err
+    saveVerdict(deps, outDir, id, { diffHash: null, round: null, verdict: 'error', errorKind: err.kind, providers: [] }, emptyDeltaFields(fromHead))
+    throw new CannotRun(err.message)
+  }
+  if (!built.coverage.ok) {
+    saveVerdict(deps, outDir, id, { diffHash: built.diffHash, round: null, verdict: 'error', errorKind: 'coverage', providers: [] }, deltaFieldsOf(built))
+    throw new CannotRun(`the delta input does not cover every change, so it is not sent to reviewers: ${built.coverage.problems.slice(0, 5).join('; ')}`)
+  }
+  return built
 }
 
 async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
@@ -202,7 +269,8 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   if (!/^[0-9a-f]{7,64}$/.test(base) || !/^[0-9a-f]{7,64}$/.test(head)) throw new CannotRun('forge returned no base/head SHA')
   print(`${args.repo}#${args.number} head ${head} base ${pull?.base?.ref ?? base}`)
   const runsDir = path.join(deps.stateDir, 'pr-review')
-  const outDir = args.outDir ?? path.join(runsDir, `${args.repo.replace('/', '__')}-${args.number}-${head.slice(0, 12)}`)
+  const deltaSuffix = args.deltaFrom ? `-delta-${args.deltaFrom.slice(0, 12)}` : ''
+  const outDir = args.outDir ?? path.join(runsDir, `${args.repo.replace('/', '__')}-${args.number}-${head.slice(0, 12)}${deltaSuffix}`)
   if (!args.outDir && !args.ciOnly) clearOldVerdict(deps, outDir)
 
   const ci = await waitForCi(() => fetchCiStatus(forge, args.repo, head), {
@@ -216,25 +284,30 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const identity = (ciOutcome: CiOutcome): VerdictIdentity => ({ repo: args.repo, number: args.number, head, base, startedAt, ci: ciOutcome })
   if (ciBlocksReview(ci)) {
     print(await failingCiReport(forge, args.repo, head))
-    saveVerdict(deps, outDir, identity(ci), { diffHash: null, round: null, verdict: 'error', errorKind: 'ci', providers: [] })
+    saveVerdict(deps, outDir, identity(ci), { diffHash: null, round: null, verdict: 'error', errorKind: 'ci', providers: [] }, args.deltaFrom ? emptyDeltaFields(args.deltaFrom) : undefined)
     return { exitCode: EXIT.ci, verdict: 'ci-failed', outDir }
   }
   if (args.ciOnly) return { exitCode: EXIT.clean, verdict: 'ci-only' }
 
   const headNow = async () => String((await forge.json(pullPath))?.head?.sha ?? '')
   if ((await headNow()) !== head) throw new CannotRun('the PR head moved during the CI wait; rerun')
-  const diff = await forge.text(`${pullPath}.diff`)
+  const delta = args.deltaFrom ? await buildDeltaOrStop(args, deps, head, outDir, identity(ci)) : undefined
+  const diff = delta ? delta.input : await forge.text(`${pullPath}.diff`)
   if ((await headNow()) !== head) throw new CannotRun('the PR head moved while fetching the diff; rerun')
 
   const ciNote = ci === 'success' ? '' : ` CI on this head is "${ci}"; say so if tests look missing.`
   const title = String(pull?.title ?? '')
-  const prompt = buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: context || String(pull?.body ?? '').slice(0, CONTEXT_MAX_CHARS), diff })
+  const promptContext = context || String(pull?.body ?? '').slice(0, CONTEXT_MAX_CHARS)
+  const prompt = delta
+    ? buildDeltaPrompt({ repo: args.repo, number: args.number, title, base, head, fromHead: delta.fromHead, ciNote, context: promptContext, input: delta.input })
+    : buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: promptContext, diff })
   const rejected = scanForSecrets(diff, config.maxDiffKb * 1024, [token])
   const promptRejected = scanForSecrets(prompt, config.maxDiffKb * 1024 + 2 * CONTEXT_MAX_CHARS + 2000, [token])
   const reasons = [...new Set([...rejected, ...promptRejected])]
-  const diffHash = sha256Hex(diff)
+  const diffHash = delta ? delta.diffHash : sha256Hex(diff)
+  const deltaFields = delta ? deltaFieldsOf(delta) : undefined
   if (reasons.length) {
-    saveVerdict(deps, outDir, identity(ci), { diffHash, round: null, verdict: 'error', errorKind: scanErrorKind(reasons), providers: [] })
+    saveVerdict(deps, outDir, identity(ci), { diffHash, round: null, verdict: 'error', errorKind: scanErrorKind(reasons), providers: [] }, deltaFields)
     throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)
   }
 
@@ -262,7 +335,7 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     verdict,
     errorKind: overallErrorKind(results),
     providers: providerVerdicts(results, [token])
-  })
+  }, deltaFields)
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
   const exitCode = verdict === 'clean' ? EXIT.clean : verdict === 'findings' ? EXIT.findings : EXIT.reviewerError
   return { exitCode, verdict, outDir, results }
@@ -289,12 +362,21 @@ export async function runPrReview(args: RunArgs, deps: RunDeps): Promise<RunResu
 }
 
 export const USAGE = `Usage: mentat-pr-review OWNER/REPO PR_NUMBER [--context FILE] [--ci-only] [--out DIR] [--config FILE]
+       mentat-pr-review OWNER/REPO PR_NUMBER --delta-from SHA --repo-dir DIR [--full-text-exclude GLOBS] [...]
 
 Waits for CI on the PR's live head (prints failing job log tails and exits 2 on
 failure), then runs each reviewer configured in Mentat's settings read-only on
 the base...head diff. Exit 0 when every reviewer answers "No findings.",
 1 on findings, 3 when a reviewer errored or answered empty (after one retry), 4 when the review
 could not run.
+
+With --delta-from, only the changes since that earlier reviewed head are reviewed: every
+changed line of "git diff SHA HEAD" plus the full text of each changed source file that
+is not on --full-text-exclude (comma-separated globs; default
+"${DEFAULT_DELTA_FULL_TEXT_EXCLUDE}"; an empty value excludes nothing). --repo-dir is a repository
+folder that already holds both commits. SHA must be an ancestor of the PR head, else the
+run stops with exit 4 and an error verdict of kind not-ancestor. The run folder is
+"...-<head12>-delta-<sha12>".
 
 Besides the answer files, the run folder gets a verdict.json with the PR, head, diff hash,
 overall and per-provider verdicts and error kinds, so other tools need not read the prose.`
