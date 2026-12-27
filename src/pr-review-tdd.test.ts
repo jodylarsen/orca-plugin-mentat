@@ -435,6 +435,14 @@ describe('buildTddEvidence hardening', () => {
     assert.match((r as any).message, /UTF-8|U\+FFFD/)
   })
 
+  it('does not mistake a CR, U+2028 or U+2029 inside a content line for the start of a Binary files marker', () => {
+    const header = 'diff --git a/test/a.test.ts b/test/a.test.ts\nindex 1..2 100644\n--- a/test/a.test.ts\n+++ b/test/a.test.ts\n@@ -1 +1 @@\n'
+    for (const sep of ['\r', '\u2028', '\u2029']) {
+      assert.equal(diffCoverageProblem(`${header}+x${sep}Binary files a and b differ\n`, [{ paths: ['test/a.test.ts'] }]), null, JSON.stringify(sep))
+    }
+    assert.match(diffCoverageProblem(`${header}Binary files a/test/a.test.ts and b/test/a.test.ts differ\n`, [{ paths: ['test/a.test.ts'] }]), /Binary/)
+  })
+
   it('checks that the produced diff covers exactly the listed test files', () => {
     const header = (a: string, b = a) => `diff --git a/${a} b/${b}\nindex 1..2 100644\n--- a/${a}\n+++ b/${b}\n@@ -1 +1 @@\n-x\n+y\n`
     const one = [{ paths: ['test/a.test.ts'] }]
@@ -773,6 +781,17 @@ describe('a NUL byte in a test source file', () => {
   })
 })
 
+describe('a secret hidden behind a NUL byte', () => {
+  it('is refused as secrets, because the raw test diff is scanned before the NUL is escaped', async () => {
+    const fx = makeFixture()
+    const head = fx.commit({ 'test/leak.test.ts': `// key\0${FAKE_GITHUB}\n` }, 'leak behind a NUL')
+    const r = await buildTddEvidence({ ...baseOpts(fx), head })
+    assert.equal(r.ok, false)
+    assert.equal((r as any).errorKind, 'secrets')
+    assert.doesNotMatch((r as any).message, new RegExp(FAKE_GITHUB))
+  })
+})
+
 describe('--tdd-red in a review run', () => {
   /** The prompt a reviewer got: on stdin, or in the file the Google reviewer is told to read. */
   const promptOf = (inv: ReviewerInvocation) => inv.stdin || inv.files[0]?.content || ''
@@ -949,6 +968,17 @@ describe('--tdd-red in a review run', () => {
       assert.ok(!s.printed.join('\n').includes(FAKE_GITHUB), where)
       assert.ok(!fs.readFileSync(path.join(dir, 'verdict.json'), 'utf8').includes(FAKE_GITHUB), where)
     }
+  })
+
+  it('refuses a token-shaped string right after a NUL byte in the test diff, as secrets', async () => {
+    const fx = makeFixture()
+    const head = fx.commit({ 'test/leak.test.ts': `// key\0${FAKE_GITHUB}\n` }, 'leak behind a NUL')
+    const s = setup(fx, { head })
+    const r = await runPrReview(tddArgs(fx) as any, s.deps)
+    assert.equal(r.exitCode, EXIT.cannotRun)
+    assert.equal(s.invoked.length, 0)
+    assert.equal(readVerdict(outDirOf(s)).errorKind, 'secrets')
+    assert.ok(!s.printed.join('\n').includes(FAKE_GITHUB))
   })
 
   it('refuses the forge token inside a test name', async () => {

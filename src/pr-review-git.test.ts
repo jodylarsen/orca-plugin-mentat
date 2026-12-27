@@ -379,6 +379,23 @@ describe('normalizeHunkHeaders', () => {
   })
 })
 
+describe('normalizeHunkHeaders with odd line separators', () => {
+  const seps = [['a raw CR', '\r'], ['U+2028', '\u2028'], ['U+2029', '\u2029']] as const
+
+  for (const [name, sep] of seps) {
+    it(`leaves ${name} before a fake hunk header inside an added, removed or context line unchanged`, () => {
+      for (const prefix of ['+', '-', ' ']) {
+        const diff = `@@ -1 +1 @@\n${prefix}/*${sep}@@ -1 +1 @@*/ assert.throws(() => login())\n`
+        assert.equal(normalizeHunkHeaders(diff), diff, JSON.stringify(prefix))
+      }
+    })
+
+    it(`still cuts a real hunk header's function context, even when it holds ${name}`, () => {
+      assert.equal(normalizeHunkHeaders(`@@ -3,2 +3,2 @@ fn${sep}body ${sep} @@ more\n+x\n`), '@@ -3,2 +3,2 @@\n+x\n')
+    })
+  }
+})
+
 describe('runGit process handling', () => {
   it('rejects instead of crashing when git closes its input early', async () => {
     const { dir } = fixture()
