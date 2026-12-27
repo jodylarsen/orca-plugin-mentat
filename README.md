@@ -174,8 +174,14 @@ briefings:
   and refuses if it has changed since. A task is not offered for sending when
   its whole text cannot be shown: a file over 64,000 bytes, a subject over 140
   characters, a task over 20,000 characters, or a file that is not a regular
-  file or not a JSON object with a subject and a task. At most five tasks are
-  sent for one briefing, and a file is never sent twice.
+  file or not a JSON object with a subject and a task. A task is also not
+  offered when its subject or text contains characters you cannot see
+  (zero-width and bidirectional controls, tag characters, private-use or
+  unassigned code points, control characters other than line breaks and tabs
+  in the text): the tab shows them as `\u{...}` escapes and gives the reason.
+  Emoji and other visible characters are accepted, except emoji joined with
+  U+200D. At most five tasks are sent for one briefing, and a file is never
+  sent twice.
 - **Sent to the supervisor.** A task you send is mailed to the supervisor (an
   orchestration dispatch, as a check is sent) and listed under the thread with
   its subject, text, time and whether it was sent. The mail starts by saying
@@ -205,7 +211,13 @@ still connected is sent through standard input instead.
 Mentat keeps the agent sessions of the two newest briefings for follow-ups
 and closes older ones (`orca terminal close`), and closes the session of a
 briefing run that timed out. A briefing with a follow-up still waiting keeps
-its session. If a launch call fails, the briefing run is recorded as failed
+its session. Mentat records the terminal of each agent it launches, and the
+number of tasks sent per briefing, in the plugin's own storage, not in the
+briefing folder. A follow-up is delivered only to a recorded terminal and only
+recorded terminals are closed, never a supervisor terminal. While the
+supervisor's terminal is not known (no supervisor has been seen since the
+plugin started), no session is reused or closed: each follow-up then starts a
+new session, and sessions stay open until a supervisor terminal is known. If a launch call fails, the briefing run is recorded as failed
 with its launch outcome unknown (the agent may have started all the same),
 and no scheduled briefing run starts within ten minutes of it.
 
