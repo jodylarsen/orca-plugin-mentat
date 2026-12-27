@@ -11,10 +11,9 @@
  *
  * Like pr-review.ts this file is run directly by Node with type stripping: it imports
  * only `node:` builtins and the `.ts` modules next to it that do the same, and uses
- * erasable TypeScript syntax only. git is started with `execFile` and an argument list,
- * never a shell.
+ * erasable TypeScript syntax only. git runs only through `runGit` in pr-review-git.ts
+ * (argument list, no shell, hardened environment).
  */
-import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -38,6 +37,7 @@ import {
   type ReviewVerdict,
   type VerdictErrorKind
 } from './pr-review.ts'
+import { GIT_DIFF_ARGS, GitError, normalizeHunkHeaders, runGit, toplevel, type GitResult } from './pr-review-git.ts'
 
 export type ArtifactSpec = BranchArtifact
 
@@ -347,47 +347,52 @@ export function extractSection(text: string, heading: string): { text: string; r
 }
 
 // ---------------------------------------------------------------------------
-// git, through execFile with an argument list
+// git, only through the shared hardened module (pr-review-git.ts)
 // ---------------------------------------------------------------------------
+//
+// Every read here uses `runGit`: replacement refs, grafts, lazy fetch, repository config and
+// attributes cannot change what a read returns or run a program. Output is decoded by the
+// shared module as lossy UTF-8, so a U+FFFD in a text means either a decoding failure or a
+// literal U+FFFD; both are refused (fail closed).
 
-export interface GitResult {
-  code: number | string | null
-  stdout: Buffer
-  stderr: string
+/** Run git for `what`; a refusal, timeout or overflow becomes an Error that says what was being read. */
+async function git(repoDir: string, args: readonly string[], what: string, opts: { maxBuffer?: number } = {}): Promise<GitResult> {
+  try {
+    return await runGit(repoDir, args, opts)
+  } catch (err) {
+    if (err instanceof GitError) throw new Error(`${what}: ${err.message}`)
+    throw err
+  }
 }
-export type GitRunner = (repoDir: string, args: readonly string[], opts?: { maxBytes?: number }) => Promise<GitResult>
-
-/**
- * Run git in `repoDir`. Only plumbing that reads objects is used; external diff drivers, text
- * conversion, pagers and prompts are switched off so a repository's own configuration cannot
- * run a program or block on input.
- */
-export const runGit: GitRunner = (repoDir, args, opts = {}) =>
-  new Promise((resolve) => {
-    const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }
-    for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PAGER']) delete env[k]
-    const full = ['--no-pager', '--literal-pathspecs', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', '-C', repoDir, ...args]
-    execFile('git', full, { encoding: 'buffer', maxBuffer: opts.maxBytes ?? 32 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, windowsHide: true, env }, (err: any, stdout, stderr) => {
-      const code = err ? (typeof err.code === 'number' || typeof err.code === 'string' ? err.code : 1) : 0
-      // A spawn failure (no git on PATH) has no stderr; its message says why.
-      const detail = (stderr ?? Buffer.alloc(0)).toString('utf8').trim() || (typeof code === 'string' ? String(err?.message ?? code) : '')
-      resolve({ code, stdout: stdout ?? Buffer.alloc(0), stderr: detail })
-    })
-  })
 
 function gitFailure(what: string, r: GitResult): Error {
-  const detail = r.stderr.split('\n')[0] || `exit ${String(r.code)}`
+  const detail = r.stderr.split('\n')[0] || `exit ${r.code}`
   return new Error(`${what}: ${detail}`)
+}
+
+/** The work tree root that holds `repoDir`, so paths are resolved from the repository root; `repoDir` itself for a bare repository. */
+async function repositoryRoot(repoDir: string): Promise<string> {
+  try {
+    return await toplevel(repoDir)
+  } catch {
+    return repoDir
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Branch tip, since
 // ---------------------------------------------------------------------------
 
+/**
+ * Why `branch` cannot be a branch name, or null. The rules of `git check-ref-format`, in the
+ * part that matters here: the exact-ref lookup below would refuse such a name anyway.
+ */
 function branchNameProblem(branch: string): string | null {
   if (!branch) return 'the branch name is empty'
   if (branch.startsWith('-')) return 'the branch name starts with -'
-  if (/[\u0000-\u0020\u007f]/.test(branch)) return 'the branch name has a space or control character'
+  if (/[\u0000-\u0020\u007f~^:?*[\\]/.test(branch)) return 'the branch name has a space, control character or one of ~ ^ : ? * [ \\'
+  if (branch.includes('..') || branch.includes('@{') || branch.includes('//') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.') || branch === '@') return 'the branch name is not a valid git ref name'
+  if (branch.split('/').some((part) => part.startsWith('.') || part.endsWith('.lock'))) return 'the branch name is not a valid git ref name'
   return null
 }
 
@@ -396,20 +401,18 @@ function branchNameProblem(branch: string): string | null {
  * the remote-tracking `origin/` branch. Only branches count: a tag, a SHA or any other
  * revision expression is refused.
  */
-export async function resolveBranchTip(repoDir: string, branch: string, run: GitRunner = runGit): Promise<{ sha: string; ref: string }> {
+export async function resolveBranchTip(repoDir: string, branch: string): Promise<{ sha: string; ref: string }> {
   const problem = branchNameProblem(branch)
   if (problem) throw new Error(`branch ${JSON.stringify(branch)}: ${problem}`)
-  const check = await run(repoDir, ['check-ref-format', `refs/heads/${branch}`])
-  if (check.code !== 0) throw new Error(`branch ${JSON.stringify(branch)} is not a valid branch name`)
   const refs = [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]
   for (const ref of refs) {
     // `show-ref --verify` accepts only the exact ref, so a tag named like the ref cannot stand in for it.
-    const exact = await run(repoDir, ['show-ref', '--verify', '--quiet', '--', ref])
+    const exact = await git(repoDir, ['show-ref', '--verify', '--quiet', '--', ref], `cannot read ${ref}`)
     if (exact.code === 1) continue
     if (exact.code !== 0) throw gitFailure(`cannot read ${ref} in ${repoDir}`, exact)
-    const r = await run(repoDir, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`])
+    const r = await git(repoDir, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`], `cannot read ${ref}`)
     if (r.code === 0) {
-      const sha = r.stdout.toString('utf8').trim()
+      const sha = r.stdout.trim()
       if (!SHA_RE.test(sha)) throw new Error(`git returned no commit for ${ref}`)
       return { sha, ref }
     }
@@ -419,12 +422,12 @@ export async function resolveBranchTip(repoDir: string, branch: string, run: Git
 }
 
 /** Resolve `--since` to a full commit SHA. It must be a SHA, not a ref, so it cannot be mistaken for an option or move. */
-export async function resolveSince(repoDir: string, since: string, run: GitRunner = runGit): Promise<string> {
+export async function resolveSince(repoDir: string, since: string): Promise<string> {
   if (!SHA_RE.test(since)) throw new Error(`--since must be a commit SHA of 7 to 64 hex digits, got ${JSON.stringify(since)}`)
-  const r = await run(repoDir, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${since}^{commit}`])
+  const r = await git(repoDir, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${since}^{commit}`], `cannot resolve --since ${since}`)
   if (r.code === 1) throw new Error(`--since ${since} is not a commit in ${repoDir}`)
   if (r.code !== 0) throw gitFailure(`cannot resolve --since ${since} in ${repoDir}`, r)
-  const sha = r.stdout.toString('utf8').trim()
+  const sha = r.stdout.trim()
   // An abbreviation that matches a tag or branch name resolves to that ref, not to the commit it abbreviates.
   if (!SHA_RE.test(sha) || !sha.startsWith(since)) throw new Error(`--since ${since} is not a commit SHA prefix in ${repoDir} (it names a ref, or is ambiguous)`)
   return sha
@@ -451,10 +454,10 @@ interface TreeEntry {
   size: number
 }
 
-async function treeEntry(run: GitRunner, repoDir: string, tip: string, p: string): Promise<TreeEntry | null> {
-  const r = await run(repoDir, ['ls-tree', '-z', '-l', '--full-tree', tip, '--', p])
+async function treeEntry(repoDir: string, tip: string, p: string): Promise<TreeEntry | null> {
+  const r = await git(repoDir, ['ls-tree', '-z', '-l', '--full-tree', tip, '--', p], `cannot list ${p}`)
   if (r.code !== 0) throw gitFailure(`cannot list ${p} at ${tip.slice(0, 12)}`, r)
-  for (const record of r.stdout.toString('utf8').split('\0')) {
+  for (const record of r.stdout.split('\0')) {
     const tab = record.indexOf('\t')
     if (tab === -1 || record.slice(tab + 1) !== p) continue
     const m = /^(\d{6}) (\w+) ([0-9a-f]{40,64})\s+(\d+|-)$/.exec(record.slice(0, tab))
@@ -464,35 +467,31 @@ async function treeEntry(run: GitRunner, repoDir: string, tip: string, p: string
   return null
 }
 
-const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-
-async function readArtifact(run: GitRunner, repoDir: string, tip: string, spec: ArtifactSpec, readLimit: number): Promise<ArtifactText> {
-  const entry = await treeEntry(run, repoDir, tip, spec.path)
+async function readArtifact(repoDir: string, tip: string, spec: ArtifactSpec, readLimit: number): Promise<ArtifactText> {
+  const entry = await treeEntry(repoDir, tip, spec.path)
   if (!entry) throw new Error(`artifact ${spec.path} not found at ${tip.slice(0, 12)} (it must be a file committed on the branch)`)
   if (entry.mode === '120000') throw new Error(`artifact ${spec.path} is a symlink; name the file itself, a symlink is never followed`)
   if (entry.type === 'tree') throw new Error(`artifact ${spec.path} is a directory; name a file`)
   if (entry.type !== 'blob') throw new Error(`artifact ${spec.path} is a ${entry.type}, not a file`)
   if (entry.size > readLimit) throw new Error(`artifact ${spec.path} is ${entry.size} bytes, too large to read (limit ${readLimit})`)
-  const blob = await run(repoDir, ['cat-file', 'blob', entry.oid], { maxBytes: entry.size + 1024 })
+  const blob = await git(repoDir, ['cat-file', 'blob', entry.oid], `cannot read ${spec.path}`, { maxBuffer: entry.size + 1024 })
   if (blob.code !== 0) throw gitFailure(`cannot read ${spec.path} at ${tip.slice(0, 12)}`, blob)
-  if (blob.stdout.includes(0)) throw new Error(`artifact ${spec.path} is binary, not text`)
-  let text: string
-  try {
-    text = UTF8.decode(blob.stdout)
-  } catch {
-    throw new Error(`artifact ${spec.path} is not valid UTF-8 text`)
-  }
+  const text = blob.stdout
+  if (text.includes('\0')) throw new Error(`artifact ${spec.path} is binary (it holds a NUL byte), not a document`)
+  if (text.includes('\uFFFD')) throw new Error(`artifact ${spec.path} is not valid UTF-8 text (a literal U+FFFD is refused too, since it cannot be told from a decoding failure)`)
   if (spec.heading === null) return { spec, text, ranges: null, empty: !hasBodyContent(text) }
   const section = extractSection(text, spec.heading)
   if (!section) throw new Error(`heading ${JSON.stringify(spec.heading)} not found in ${spec.path} at ${tip.slice(0, 12)}`)
   return { spec, text: section.text, ranges: section.ranges, empty: section.empty }
 }
 
-async function diffSince(run: GitRunner, repoDir: string, since: string, tip: string, paths: readonly string[], readLimit: number): Promise<string> {
-  const args = ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--end-of-options', since, tip, '--', ...paths]
-  const r = await run(repoDir, args, { maxBytes: readLimit })
+/** The diff of the named files between two commits, with the same bytes whatever the repository's settings say. */
+async function diffSince(repoDir: string, since: string, tip: string, paths: readonly string[], readLimit: number): Promise<string> {
+  const r = await git(repoDir, ['diff', ...GIT_DIFF_ARGS, since, tip, '--', ...paths], 'cannot diff the artifacts', { maxBuffer: readLimit })
   if (r.code !== 0) throw gitFailure(`cannot diff the artifacts since ${since.slice(0, 12)}`, r)
-  return r.stdout.toString('utf8')
+  if (r.stdout.includes('\0')) throw new Error(`the diff since ${since.slice(0, 12)} holds a NUL byte: an artifact was binary then`)
+  if (r.stdout.includes('\uFFFD')) throw new Error(`the diff since ${since.slice(0, 12)} is not valid UTF-8 text (a literal U+FFFD is refused too)`)
+  return normalizeHunkHeaders(r.stdout)
 }
 
 // ---------------------------------------------------------------------------
@@ -548,22 +547,21 @@ export interface GatherOptions {
   maxBytes: number
   /** A tip already resolved by the caller; every file is read at this SHA. */
   tip?: string
-  run?: GitRunner
 }
 
 /** Resolve the tip once, read every artifact at it, and build the input and its hash. Throws a message that says what to fix. */
 export async function gatherBranchInput(opts: GatherOptions): Promise<BranchInput> {
-  const run = opts.run ?? runGit
   if (opts.artifacts.length === 0) throw new Error('name at least one artifact')
   if (opts.artifacts.length > MAX_ARTIFACTS) throw new Error(`at most ${MAX_ARTIFACTS} artifacts per review`)
   const dup = duplicateArtifact(opts.artifacts)
   if (dup) throw new Error(`artifact ${dup} is listed twice`)
-  const resolved = opts.tip ? { sha: opts.tip, ref: null } : await resolveBranchTip(opts.repoDir, opts.branch, run)
-  const since = opts.since ? await resolveSince(opts.repoDir, opts.since, run) : null
+  const resolved = opts.tip ? { sha: opts.tip, ref: null } : await resolveBranchTip(opts.repoDir, opts.branch)
+  const since = opts.since ? await resolveSince(opts.repoDir, opts.since) : null
+  const root = await repositoryRoot(opts.repoDir)
   const readLimit = opts.maxBytes * READ_LIMIT_FACTOR
   const texts: ArtifactText[] = []
-  for (const spec of opts.artifacts) texts.push(await readArtifact(run, opts.repoDir, resolved.sha, spec, readLimit))
-  const diff = since === null ? null : await diffSince(run, opts.repoDir, since, resolved.sha, [...new Set(opts.artifacts.map((a) => a.path))], readLimit)
+  for (const spec of opts.artifacts) texts.push(await readArtifact(root, resolved.sha, spec, readLimit))
+  const diff = since === null ? null : await diffSince(root, since, resolved.sha, [...new Set(opts.artifacts.map((a) => a.path))], readLimit)
   const input = buildBranchInput({ artifacts: texts, diff })
   return {
     tip: resolved.sha,
@@ -721,7 +719,6 @@ export interface BranchRunDeps {
   print: (line: string) => void
   /** Directory for per-run answer folders. */
   stateDir: string
-  run?: GitRunner
   /** Draws a fence token candidate; defaults to 128 random bits. Tests inject it. */
   fence?: () => string
   /** Run every reviewer on the prompt, write and print their answers into `outDir`, and return them. */
@@ -756,11 +753,10 @@ export async function runBranchReview(args: BranchRunArgs, deps: BranchRunDeps):
   if (!config.reviewers.length) throw new Error('PR review is not configured in Mentat settings: set at least one reviewer command (prReviewCodexCommand, prReviewClaudeCommand or prReviewGoogleCommand)')
   const context = args.readContext()
   const repoDir = args.repoDir ?? process.cwd()
-  const run = deps.run ?? runGit
   const maxBytes = config.maxDiffKb * 1024
 
-  const resolved = await resolveBranchTip(repoDir, args.branch, run)
-  const gathered = await gatherBranchInput({ repoDir, branch: args.branch, artifacts: args.artifacts, since: args.since, maxBytes, tip: resolved.sha, run })
+  const resolved = await resolveBranchTip(repoDir, args.branch)
+  const gathered = await gatherBranchInput({ repoDir, branch: args.branch, artifacts: args.artifacts, since: args.since, maxBytes, tip: resolved.sha })
   print(`${args.repo} branch ${args.branch} tip ${gathered.tip} (${resolved.ref})`)
   print(`design input: ${gathered.artifacts.length} artifact(s), ${utf8Length(gathered.input)} bytes, designHash ${gathered.designHash}`)
 
