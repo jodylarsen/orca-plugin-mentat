@@ -302,6 +302,8 @@ export interface SupervisorSnapshot {
   tickets?: TicketItem[]
   /** States and transitions of a session's status, for the session state diagram. */
   sessionStateMachine?: StateMachineView
+  /** The owner briefing shown at the top of the Briefings tab. */
+  ownerBriefing?: OwnerBriefingView
   summary: {
     totalAgents: number
     working: number
@@ -341,4 +343,81 @@ export interface PluginSettings {
   askPolicyForCustomPrompts?: boolean
   /** Size budget, in characters, for a new supervisor prompt version (1000-200000, default 12000). */
   promptMaxChars?: number
+  /** Hours between scheduled briefing runs (1-168); 0, the default, is off. */
+  briefingEveryHours?: number
+}
+
+export type BriefingRunStatus = 'running' | 'completed' | 'failed' | 'timed-out'
+
+/** One briefing run: the briefing agent asked to write one owner briefing. */
+export interface BriefingRun {
+  /** Also the name of the briefing's files (`<id>.md`, `<id>.thread.json`, `<id>.outbox`). */
+  id: string
+  status: BriefingRunStatus
+  trigger: 'manual' | 'scheduled'
+  startedAtMs: number
+  finishedAtMs?: number
+  /** Terminal of the agent session the run launched. */
+  terminalHandle?: string
+  /** Why the run failed or timed out. */
+  error?: string
+}
+
+export interface BriefingRunSummary extends BriefingRun {
+  /** The briefing file exists and is not empty. */
+  hasText: boolean
+}
+
+export type BriefingFollowUpStatus = 'pending' | 'answered' | 'failed' | 'timed-out'
+
+/** A question or instruction the owner sent about one owner briefing, and the briefing agent's answer. */
+export interface BriefingFollowUp {
+  id: string
+  text: string
+  askedAtMs: number
+  status: BriefingFollowUpStatus
+  answer?: string
+  answeredAtMs?: number
+  error?: string
+}
+
+/** A task the briefing agent handed to the supervisor for a follow-up, as Mentat mailed it. */
+export interface BriefingAssignment {
+  id: string
+  followUpId: string
+  subject: string
+  task: string
+  status: 'sending' | 'sent' | 'failed'
+  atMs: number
+  messageId?: string
+  error?: string
+}
+
+/** One owner briefing as the Briefings tab shows it. */
+export interface BriefingDetail {
+  run: BriefingRunSummary
+  text: string
+  /** The text was cut at the size cap; the whole briefing is in the file. */
+  truncated: boolean
+  followUps: BriefingFollowUp[]
+  assignments: BriefingAssignment[]
+  /** Assignment files not mailed yet (no supervisor terminal is known, or still being written). */
+  waitingAssignments: number
+  /** The thread file could not be read. */
+  error?: string
+}
+
+export interface OwnerBriefingView {
+  /** Hours between scheduled briefing runs; 0 is off. */
+  everyHours: number
+  nextRunAtMs: number | null
+  /** Scheduled briefing runs start from the built-in clock: they need it running. */
+  clockRunning: boolean
+  running: boolean
+  /** Newest first, at most ten. */
+  runs: BriefingRunSummary[]
+  /** The newest briefing that has text, else the newest run. */
+  shown: BriefingDetail | null
+  prompt: { custom: boolean; problems: string[] }
+  error?: string
 }
