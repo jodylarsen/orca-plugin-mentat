@@ -22,7 +22,7 @@ export interface PromptDirOptions {
   hostname?: string
 }
 
-/** Folders directly under home that hold credentials; the prompt folder may not be, or be inside, one. */
+/** Folders under home that hold credentials; the prompt folder may not be one, be inside one, or contain one. */
 const SENSITIVE_HOME_FOLDERS = ['.ssh', '.gnupg', '.aws', '.config', '.kube', '.docker', '.netrc', '.password-store', '.local/share/keyrings']
 /** More of them that exist on one platform family only. */
 const SENSITIVE_HOME_FOLDERS_BY_FAMILY = { posix: [] as string[], darwin: ['Library/Keychains'], win32: ['AppData'] }
@@ -103,10 +103,12 @@ function tooBroadReason(dir: string, home: string, options: PromptDirOptions, pa
     return 'is, or contains, the Mentat state folder'
   }
   const family = pathApi.sep === '\\' ? 'win32' : (options.platform ?? process.platform) === 'darwin' ? 'darwin' : 'posix'
-  const sensitive = [...SENSITIVE_HOME_FOLDERS, ...SENSITIVE_HOME_FOLDERS_BY_FAMILY[family]].find((name) =>
-    inside(pathApi.resolve(resolvedHome, name), dir)
-  )
-  if (sensitive) return `is, or is inside, the sensitive folder ${sensitive} under the home folder`
+  // Inside one, or above one: a folder that contains ~/.local/share/keyrings exposes it just the same.
+  const sensitive = [...SENSITIVE_HOME_FOLDERS, ...SENSITIVE_HOME_FOLDERS_BY_FAMILY[family]].find((name) => {
+    const entry = pathApi.resolve(resolvedHome, name)
+    return inside(entry, dir) || inside(dir, entry)
+  })
+  if (sensitive) return `is, contains, or is inside the sensitive folder ${sensitive} under the home folder`
   const under = (name: string) => pathApi.resolve(root, ...name.split('/'))
   const systemFolders = [...SYSTEM_TREES[family], ...(family === 'darwin' ? SYSTEM_TREES.posix : [])]
   const systemRoots = [...SYSTEM_ROOTS[family], ...(family === 'darwin' ? SYSTEM_ROOTS.posix : [])]

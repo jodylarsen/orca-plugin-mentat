@@ -252,6 +252,48 @@ describe('resolvePromptDirSetting: more credential folders under home', () => {
   })
 })
 
+describe('resolvePromptDirSetting: folders that contain a credential folder', () => {
+  const home = P_HOME
+  const winHome = WIN_HOME // a pure string input to path.win32
+  const linux = { platform: 'linux' as const }
+
+  it('refuses the folders above ~/.local/share/keyrings as well as inside it', () => {
+    for (const value of ['~/.local', '~/.local/share', '~/.local/share/keyrings', '~/.local/share/keyrings/x', `${home}/.local/share/`]) {
+      const res = resolvePromptDirSetting(value, home, path.posix, linux)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', /sensitive folder .*\.local\/share\/keyrings/, value)
+    }
+  })
+
+  it('allows a sibling that holds no credential folder', () => {
+    for (const value of ['~/.local/share/prompts', '~/.local/share/keyrings-old', '~/.local/bin', '~/.local/share/prompts/keyrings']) {
+      const res = resolvePromptDirSetting(value, home, path.posix, linux)
+      assert.ok(res.dir, `${value}: ${res.error}`)
+    }
+  })
+
+  it('refuses ~/Library, which holds Keychains, on macOS only', () => {
+    const mac = { platform: 'darwin' as const }
+    for (const value of ['~/Library', '~/Library/Keychains', '~/Library/Keychains/x']) {
+      assert.equal(resolvePromptDirSetting(value, home, path.posix, mac).dir, null, value)
+    }
+    for (const value of ['~/Library/Application Support/prompts', '~/Library/Prompts']) {
+      assert.ok(resolvePromptDirSetting(value, home, path.posix, mac).dir, value)
+    }
+    assert.ok(resolvePromptDirSetting('~/Library', home, path.posix, linux).dir, 'an ordinary folder on Linux')
+  })
+
+  it('refuses AppData and everything inside it on Windows, and allows its siblings', () => {
+    const win = { platform: 'win32' as const, hostname: 'ws01' }
+    for (const value of ['~/AppData', '~/AppData/Local/prompts', `${winHome}\\AppData\\Roaming`]) {
+      assert.equal(resolvePromptDirSetting(value, winHome, path.win32, win).dir, null, value)
+    }
+    for (const value of ['~/AppDataX', '~/Documents/prompts']) {
+      assert.ok(resolvePromptDirSetting(value, winHome, path.win32, win).dir, value)
+    }
+  })
+})
+
 describe('resolvePromptDirSetting: letter case', () => {
   it('ignores case under Windows rules and keeps the case the owner typed', () => {
     const home = WIN_HOME
