@@ -1,0 +1,473 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import {
+  COMMIT_IDENTITY,
+  commitSupervisorHome,
+  createSerialQueue,
+  defaultPromptDirCandidate,
+  ensureSupervisorHome,
+  findSupervisorHomeWorktree,
+  nodeGit,
+  nodeHomeFs,
+  promptDirInsideHome,
+  registerSupervisorHome,
+  supervisorHomeDir,
+  type GitResult,
+  type GitRunner
+} from './supervisor-home'
+import { SUPERVISOR_SETTINGS, supervisorSettingsText } from './supervisor-home-settings'
+
+const tempDirs: string[] = []
+const tempDir = (prefix = 'mentat-svhome-'): string => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+afterEach(() => {
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+const hasGit = spawnSync('git', ['--version']).status === 0
+const FIXTURE = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'supervisor-settings.json')
+
+/** Plain git for reading a repository the test built, without the user's configuration. */
+const git = (cwd: string, ...args: string[]): string =>
+  execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_SYSTEM: os.devNull }
+  }).trim()
+
+const io = { git: nodeGit, fs: nodeHomeFs }
+
+describe('supervisor home settings', () => {
+  it('equals the fixture copied from the reference supervisor home, byte for byte', () => {
+    assert.equal(supervisorSettingsText(), fs.readFileSync(FIXTURE, 'utf8'))
+    assert.deepEqual(SUPERVISOR_SETTINGS, JSON.parse(fs.readFileSync(FIXTURE, 'utf8')))
+  })
+
+  it('carries nothing that belongs to one machine or site', () => {
+    const text = fs.readFileSync(FIXTURE, 'utf8')
+    for (const needle of ['sup-forgejo', 'forgejo', '/home/', '/Users/', 'C:\\', os.hostname(), os.userInfo().username]) {
+      assert.equal(text.toLowerCase().includes(needle.toLowerCase()), false, `settings mention ${needle}`)
+    }
+    assert.equal(/\b[a-z0-9-]+\.(?:net|lan|local|internal|corp|com|org)\b/i.test(text), false, 'settings name a host')
+    assert.equal(supervisorSettingsText().includes('forgejo'), false)
+  })
+
+  it('is a locked-down profile: dontAsk, no Edit, Write or push allowed', () => {
+    assert.equal(SUPERVISOR_SETTINGS.permissions.defaultMode, 'dontAsk')
+    for (const tool of ['Edit', 'Write']) assert.ok(SUPERVISOR_SETTINGS.permissions.deny.includes(tool), `${tool} denied`)
+    assert.equal(SUPERVISOR_SETTINGS.permissions.allow.some((a) => a.includes('git push')), false)
+  })
+})
+
+describe('supervisor home paths', () => {
+  it('is <home>/.mentat/supervisor', () => {
+    assert.equal(supervisorHomeDir('/h'), path.join('/h', '.mentat', 'supervisor'))
+  })
+
+  it('prefers <home>/.mentat/supervisor/prompts, and the legacy folder only when it alone exists', () => {
+    const home = tempDir()
+    const fresh = path.join(home, '.mentat/supervisor/prompts')
+    const legacy = path.join(home, 'prompts/orca-supervisor')
+    assert.equal(defaultPromptDirCandidate(home, fs.existsSync), fresh)
+    fs.mkdirSync(legacy, { recursive: true })
+    assert.equal(defaultPromptDirCandidate(home, fs.existsSync), legacy)
+    fs.mkdirSync(fresh, { recursive: true })
+    assert.equal(defaultPromptDirCandidate(home, fs.existsSync), fresh)
+  })
+
+  it('judges whether the prompt folder is in the repository by real path, also for a folder not created yet', () => {
+    const base = tempDir()
+    const real = path.join(base, 'real-home')
+    fs.mkdirSync(path.join(real, 'prompts'), { recursive: true })
+    const link = path.join(base, 'link-home')
+    fs.symlinkSync(real, link)
+    const resolve = (p: string): string | null => {
+      try {
+        return fs.realpathSync(p)
+      } catch {
+        return path.join(fs.realpathSync(path.dirname(p)), path.basename(p))
+      }
+    }
+    assert.equal(promptDirInsideHome(real, path.join(real, 'prompts'), resolve), true)
+    assert.equal(promptDirInsideHome(real, path.join(link, 'prompts'), resolve), true, 'through a link')
+    assert.equal(promptDirInsideHome(link, path.join(real, 'prompts'), resolve), true, 'home named through a link')
+    assert.equal(promptDirInsideHome(real, path.join(real, 'later'), resolve), true, 'not created yet')
+    assert.equal(promptDirInsideHome(real, path.join(base, 'elsewhere'), resolve), false)
+    assert.equal(promptDirInsideHome(real, `${real}-sibling`, (p) => p), false, 'a name that only starts the same')
+    assert.equal(promptDirInsideHome(real, path.join(real, 'prompts'), () => null), false, 'unresolvable is not inside')
+  })
+})
+
+describe('ensureSupervisorHome with a recording git', () => {
+  /** A git stand-in: `init` makes the .git folder, everything else is recorded and succeeds. */
+  function fakeGit(options: { failInitialBranch?: boolean; missing?: boolean; stagedClean?: boolean } = {}) {
+    const calls: Array<{ cwd: string; args: string[] }> = []
+    const run: GitRunner = async (cwd, args) => {
+      calls.push({ cwd, args })
+      if (options.missing) throw Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' })
+      const ok: GitResult = { code: 0, stdout: '', stderr: '' }
+      if (args[0] === 'init') {
+        if (options.failInitialBranch && args.includes('--initial-branch=main')) {
+          return { code: 129, stdout: '', stderr: 'error: unknown option `initial-branch=main`' }
+        }
+        fs.mkdirSync(path.join(cwd, '.git'), { recursive: true })
+      }
+      return ok
+    }
+    return { run, calls }
+  }
+
+  it('starts with `git init --initial-branch=main`', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    const { run, calls } = fakeGit()
+    const res = await ensureSupervisorHome(dir, { git: run, fs: nodeHomeFs })
+    assert.equal(res.initialised, true)
+    const init = calls.find((c) => c.args[0] === 'init')!
+    assert.deepEqual(init.args, ['init', '--initial-branch=main'])
+    assert.equal(init.cwd, dir)
+  })
+
+  it('falls back to git init and symbolic-ref for git older than 2.28', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    const { run, calls } = fakeGit({ failInitialBranch: true })
+    await ensureSupervisorHome(dir, { git: run, fs: nodeHomeFs })
+    const verbs = calls.map((c) => c.args.join(' '))
+    assert.ok(verbs.includes('init'), verbs.join('\n'))
+    assert.ok(verbs.includes('symbolic-ref HEAD refs/heads/main'), verbs.join('\n'))
+    assert.ok(verbs.indexOf('init') < verbs.indexOf('symbolic-ref HEAD refs/heads/main'))
+  })
+
+  it('every commit sets the neutral identity per command and skips hooks and signing', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    const { run, calls } = fakeGit()
+    await ensureSupervisorHome(dir, { git: run, fs: nodeHomeFs })
+    const commits = calls.filter((c) => c.args.includes('commit'))
+    assert.equal(commits.length, 2)
+    for (const c of commits) {
+      assert.ok(c.args.includes(`user.name=${COMMIT_IDENTITY.name}`), c.args.join(' '))
+      assert.ok(c.args.includes(`user.email=${COMMIT_IDENTITY.email}`), c.args.join(' '))
+      assert.ok(c.args.includes('--no-verify'))
+      assert.ok(c.args.includes('--no-gpg-sign'))
+    }
+    // The user's configuration is neither read nor written.
+    assert.equal(calls.some((c) => c.args[0] === 'config'), false)
+  })
+
+  it('stages the README alone for the first commit and the other created files for the second', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    const { run, calls } = fakeGit()
+    const res = await ensureSupervisorHome(dir, { git: run, fs: nodeHomeFs })
+    const adds = calls.filter((c) => c.args[0] === 'add').map((c) => c.args)
+    assert.deepEqual(adds[0], ['add', '--', 'README.md'])
+    assert.deepEqual(adds[1].slice(0, 2), ['add', '--'])
+    assert.deepEqual([...adds[1].slice(2)].sort(), ['.claude/settings.json', '.gitignore', 'prompts/.gitkeep'])
+    assert.equal(adds.flat().includes('.claude/settings.local.json'), false, 'the local skeleton is never staged')
+    assert.ok(res.created.includes('.claude/settings.local.json'))
+  })
+
+  it('throws a clear error when git is not installed, before it touches the folder', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    const { run } = fakeGit({ missing: true })
+    await assert.rejects(ensureSupervisorHome(dir, { git: run, fs: nodeHomeFs }), /git/i)
+    assert.equal(fs.existsSync(dir), false)
+  })
+
+  it('reports a git failure with git’s own words', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    const run: GitRunner = async (_cwd, args) => {
+      if (args[0] === '--version') return { code: 0, stdout: 'git version 2', stderr: '' }
+      if (args[0] === 'init') return { code: 128, stdout: '', stderr: 'fatal: cannot mkdir .git: Permission denied' }
+      return { code: 0, stdout: '', stderr: '' }
+    }
+    await assert.rejects(ensureSupervisorHome(dir, { git: run, fs: nodeHomeFs }), /Permission denied/)
+  })
+})
+
+describe('ensureSupervisorHome with real git', { skip: !hasGit }, () => {
+  const log = (dir: string): string[] => git(dir, 'log', '--reverse', '--format=%s').split('\n')
+
+  it('makes the README-only first commit and a second commit with everything else, on main', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    const res = await ensureSupervisorHome(dir, io)
+    assert.equal(res.initialised, true)
+    assert.equal(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
+    assert.equal(git(dir, 'rev-list', '--count', 'HEAD'), '2')
+    const [first, second] = git(dir, 'rev-list', '--reverse', 'HEAD').split('\n')
+    assert.deepEqual(git(dir, 'show', '--name-only', '--format=', first).split('\n'), ['README.md'])
+    assert.deepEqual(git(dir, 'show', '--name-only', '--format=', second).split('\n').sort(), [
+      '.claude/settings.json',
+      '.gitignore',
+      'prompts/.gitkeep'
+    ])
+    assert.equal(git(dir, 'branch', '--format=%(refname:short)'), 'main', 'no other branch')
+    assert.equal(git(dir, 'status', '--porcelain'), '', 'nothing left over')
+  })
+
+  it('writes the generic settings, the ignore file, the local skeleton and the prompts folder', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    await ensureSupervisorHome(dir, io)
+    assert.equal(fs.readFileSync(path.join(dir, '.claude/settings.json'), 'utf8'), fs.readFileSync(FIXTURE, 'utf8'))
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, '.claude/settings.local.json'), 'utf8')), {})
+    assert.ok(fs.statSync(path.join(dir, 'prompts')).isDirectory())
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'prompts')), ['.gitkeep'], 'no prompt file is written')
+    const readme = fs.readFileSync(path.join(dir, 'README.md'), 'utf8')
+    for (const word of ['Mentat', 'settings.local.json', 'prompts/', '.claude/settings.json']) assert.ok(readme.includes(word), word)
+    assert.equal(/forgejo|sup-forgejo|\/home\//i.test(readme), false)
+  })
+
+  it('commits as the neutral identity, whatever the user’s git configuration says', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    const fakeHome = tempDir('mentat-svhome-cfg-')
+    fs.writeFileSync(path.join(fakeHome, '.gitconfig'), '[user]\n\tname = Someone Else\n\temail = else@example.com\n[commit]\n\tgpgsign = true\n')
+    const saved = { HOME: process.env.HOME, GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME, GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL }
+    process.env.HOME = fakeHome
+    process.env.GIT_AUTHOR_NAME = 'Env Author'
+    process.env.GIT_COMMITTER_EMAIL = 'env@example.com'
+    try {
+      await ensureSupervisorHome(dir, io)
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+    assert.equal(git(dir, 'log', '--format=%an <%ae>|%cn <%ce>').split('\n').every((l) => l === 'Mentat <mentat@localhost>|Mentat <mentat@localhost>'), true)
+    assert.equal(fs.existsSync(path.join(fakeHome, '.gitconfig')), true)
+    assert.match(fs.readFileSync(path.join(fakeHome, '.gitconfig'), 'utf8'), /Someone Else/, 'the user config is untouched')
+  })
+
+  it('keeps .claude/settings.local.json out of git', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    await ensureSupervisorHome(dir, io)
+    assert.equal(git(dir, 'check-ignore', '.claude/settings.local.json'), '.claude/settings.local.json')
+    assert.equal(git(dir, 'ls-files').split('\n').includes('.claude/settings.local.json'), false)
+    assert.match(fs.readFileSync(path.join(dir, '.gitignore'), 'utf8'), /^\.claude\/settings\.local\.json$/m)
+    assert.match(fs.readFileSync(path.join(dir, '.gitignore'), 'utf8'), /^__pycache__\/$/m)
+  })
+
+  it('is idempotent: a second run changes nothing and adds no commit', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    await ensureSupervisorHome(dir, io)
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const res = await ensureSupervisorHome(dir, io)
+    assert.deepEqual(res.created, [])
+    assert.equal(res.initialised, false)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+    assert.equal(git(dir, 'rev-list', '--count', 'HEAD'), '2')
+    assert.equal(git(dir, 'status', '--porcelain'), '')
+  })
+
+  it('leaves the history of an existing repository alone and creates only missing files, uncommitted', async () => {
+    const dir = tempDir()
+    git(dir, 'init', '--initial-branch=main')
+    fs.writeFileSync(path.join(dir, 'mine.txt'), 'mine\n')
+    fs.writeFileSync(path.join(dir, 'README.md'), 'my own readme\n')
+    git(dir, 'add', '--', 'mine.txt', 'README.md')
+    git(dir, '-c', 'user.name=Me', '-c', 'user.email=me@example.com', 'commit', '-m', 'my work')
+    const head = git(dir, 'rev-parse', 'HEAD')
+    fs.mkdirSync(path.join(dir, '.claude'))
+    fs.writeFileSync(path.join(dir, '.claude/settings.json'), '{"mine":true}\n')
+
+    const res = await ensureSupervisorHome(dir, io)
+
+    assert.equal(res.initialised, false)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head, 'no commit, no history change')
+    assert.equal(git(dir, 'rev-list', '--count', 'HEAD'), '1')
+    assert.equal(fs.readFileSync(path.join(dir, 'README.md'), 'utf8'), 'my own readme\n')
+    assert.equal(fs.readFileSync(path.join(dir, '.claude/settings.json'), 'utf8'), '{"mine":true}\n')
+    assert.deepEqual([...res.created].sort(), ['.claude/settings.local.json', '.gitignore', 'prompts/.gitkeep'])
+    assert.match(git(dir, 'status', '--porcelain'), /\.gitignore/)
+  })
+
+  it('in a folder with files that is not a repository: inits, never overwrites, commits only what it created', async () => {
+    const dir = tempDir()
+    fs.writeFileSync(path.join(dir, 'README.md'), 'my own readme\n')
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'notes\n')
+    fs.writeFileSync(path.join(dir, '.gitignore'), 'node_modules/\n')
+
+    const res = await ensureSupervisorHome(dir, io)
+
+    assert.equal(res.initialised, true)
+    assert.equal(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
+    assert.equal(fs.readFileSync(path.join(dir, 'README.md'), 'utf8'), 'my own readme\n')
+    assert.equal(fs.readFileSync(path.join(dir, '.gitignore'), 'utf8'), 'node_modules/\n')
+    // Only one commit: the README existed, so there is no README-only commit, and the plugin's own files follow.
+    assert.equal(git(dir, 'rev-list', '--count', 'HEAD'), '1')
+    assert.deepEqual(git(dir, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort(), ['.claude/settings.json', 'prompts/.gitkeep'])
+    assert.match(git(dir, 'status', '--porcelain'), /\?\? notes\.txt/, 'a file that was already there stays untouched and uncommitted')
+  })
+
+  it('does not run twice at the same time through a serial queue', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    const queue = createSerialQueue()
+    const results = await Promise.all([queue(() => ensureSupervisorHome(dir, io)), queue(() => ensureSupervisorHome(dir, io))])
+    assert.equal(results[0].initialised, true)
+    assert.equal(results[1].initialised, false)
+    assert.equal(git(dir, 'rev-list', '--count', 'HEAD'), '2')
+    assert.deepEqual(log(dir).length, 2)
+  })
+})
+
+describe('commitSupervisorHome', { skip: !hasGit }, () => {
+  async function homeRepo(): Promise<string> {
+    const dir = path.join(tempDir(), 'sv')
+    await ensureSupervisorHome(dir, io)
+    return dir
+  }
+
+  it('commits changed and new files, with the message, as the neutral identity', async () => {
+    const dir = await homeRepo()
+    fs.mkdirSync(path.join(dir, 'prompts/proposals'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'prompts/proposals/p1.md'), 'a proposal\n')
+    fs.writeFileSync(path.join(dir, 'README.md'), 'edited\n')
+    const res = await commitSupervisorHome(dir, 'chore: supervisor self-review after check #7', io)
+    assert.equal(res.committed, true)
+    assert.equal(git(dir, 'log', '-1', '--format=%s|%an|%ae'), 'chore: supervisor self-review after check #7|Mentat|mentat@localhost')
+    assert.deepEqual(git(dir, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort(), ['README.md', 'prompts/proposals/p1.md'])
+    assert.equal(git(dir, 'status', '--porcelain'), '')
+  })
+
+  it('makes no commit when the tree is clean', async () => {
+    const dir = await homeRepo()
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const res = await commitSupervisorHome(dir, 'chore: nothing', io)
+    assert.equal(res.committed, false)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+  })
+
+  it('a change only in the ignored local settings is not dirty, and the local settings never enter a commit', async () => {
+    const dir = await homeRepo()
+    fs.writeFileSync(path.join(dir, '.claude/settings.local.json'), '{"permissions":{"allow":["Bash(x:*)"]}}\n')
+    assert.equal((await commitSupervisorHome(dir, 'chore: x', io)).committed, false)
+    // Even when the ignore rule is gone, the local settings stay out.
+    fs.writeFileSync(path.join(dir, '.gitignore'), '')
+    fs.writeFileSync(path.join(dir, 'prompts/new.md'), 'x\n')
+    assert.equal((await commitSupervisorHome(dir, 'chore: y', io)).committed, true)
+    assert.equal(git(dir, 'ls-files').split('\n').includes('.claude/settings.local.json'), false)
+  })
+
+  it('leaves out the paths it is told to exclude', async () => {
+    const dir = await homeRepo()
+    fs.mkdirSync(path.join(dir, 'state'))
+    fs.writeFileSync(path.join(dir, 'state/prompt-approved.json'), '{}\n')
+    fs.writeFileSync(path.join(dir, 'prompts/new.md'), 'x\n')
+    await commitSupervisorHome(dir, 'chore: z', io, { exclude: [path.join(dir, 'state')] })
+    assert.deepEqual(git(dir, 'show', '--name-only', '--format=', 'HEAD').split('\n'), ['prompts/new.md'])
+  })
+
+  it('does nothing in a folder that is not a repository, and never creates one', async () => {
+    const dir = tempDir()
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'a')
+    const res = await commitSupervisorHome(dir, 'chore: a', io)
+    assert.equal(res.committed, false)
+    assert.equal(fs.existsSync(path.join(dir, '.git')), false)
+  })
+
+  it('does nothing on a detached HEAD, so work is not lost on no branch', async () => {
+    const dir = await homeRepo()
+    git(dir, 'checkout', '--detach')
+    fs.writeFileSync(path.join(dir, 'prompts/new.md'), 'x\n')
+    const res = await commitSupervisorHome(dir, 'chore: d', io)
+    assert.equal(res.committed, false)
+    assert.match(res.reason ?? '', /branch/i)
+  })
+
+  it('creates no branch', async () => {
+    const dir = await homeRepo()
+    fs.writeFileSync(path.join(dir, 'prompts/new.md'), 'x\n')
+    await commitSupervisorHome(dir, 'chore: e', io)
+    assert.equal(git(dir, 'branch', '--format=%(refname:short)'), 'main')
+  })
+})
+
+describe('registerSupervisorHome', () => {
+  const rows = (...paths: string[]) => ({ repos: paths.map((p, i) => ({ id: `repo-${i}`, path: p, displayName: 'supervisor' })) })
+
+  it('adds the folder as a git repo by path when no registered repo has that real path', async () => {
+    const calls: string[][] = []
+    const cli = async (args: string[]) => {
+      calls.push(args)
+      if (args[0] === 'repo' && args[1] === 'list') return rows('/somewhere/else/supervisor')
+      return { repo: { id: 'new-id' } }
+    }
+    const res = await registerSupervisorHome('/real/home/.mentat/supervisor', cli, (p) => p)
+    assert.deepEqual(res, { registered: true, id: 'new-id' })
+    assert.deepEqual(calls[1], ['repo', 'add', '--path', '/real/home/.mentat/supervisor', '--kind', 'git', '--environment', 'local'])
+  })
+
+  it('matches by real path, not by name: a same-named repo elsewhere does not count', async () => {
+    const cli = async (args: string[]) => (args[1] === 'list' ? rows('/other/supervisor') : { repo: { id: 'x' } })
+    const res = await registerSupervisorHome('/mine/.mentat/supervisor', cli, (p) => p)
+    assert.equal(res.registered, true)
+  })
+
+  it('does not add again when a repo is registered at the same real path, however it is spelled', async () => {
+    const calls: string[][] = []
+    const cli = async (args: string[]) => {
+      calls.push(args)
+      return rows('/link/supervisor')
+    }
+    const real = (p: string) => (p === '/link/supervisor' ? '/real/.mentat/supervisor' : p)
+    const res = await registerSupervisorHome('/real/.mentat/supervisor', cli, real)
+    assert.deepEqual(res, { registered: false, id: 'repo-0' })
+    assert.equal(calls.length, 1, 'only the list call')
+  })
+
+  it('does not add blindly when the list cannot be read: it throws', async () => {
+    const calls: string[][] = []
+    const cli = async (args: string[]) => {
+      calls.push(args)
+      throw new Error('orca is not running')
+    }
+    await assert.rejects(registerSupervisorHome('/h/.mentat/supervisor', cli, (p) => p), /not running/)
+    assert.equal(calls.some((a) => a[1] === 'add'), false)
+  })
+
+  it('does not add on an unexpected list answer', async () => {
+    const calls: string[][] = []
+    const cli = async (args: string[]) => {
+      calls.push(args)
+      return { nonsense: true }
+    }
+    await assert.rejects(registerSupervisorHome('/h/.mentat/supervisor', cli, (p) => p), /repo list/)
+    assert.equal(calls.some((a) => a[1] === 'add'), false)
+  })
+
+  it('a second run after the first finds the repo it added', async () => {
+    const registry: string[] = []
+    const cli = async (args: string[]) => {
+      if (args[1] === 'list') return rows(...registry)
+      registry.push(args[args.indexOf('--path') + 1])
+      return { repo: { id: 'r' } }
+    }
+    assert.equal((await registerSupervisorHome('/h/.mentat/supervisor', cli, (p) => p)).registered, true)
+    assert.equal((await registerSupervisorHome('/h/.mentat/supervisor', cli, (p) => p)).registered, false)
+    assert.equal(registry.length, 1)
+  })
+})
+
+describe('findSupervisorHomeWorktree', () => {
+  const wt = (p: string, extra: Record<string, unknown> = {}) => ({ path: p, isMainWorktree: true, ...extra })
+
+  it('finds the main worktree whose real path is the supervisor home', () => {
+    const found = findSupervisorHomeWorktree([wt('/a/other'), wt('/link/supervisor', { id: 'w' })], '/real/supervisor', (p) =>
+      p === '/link/supervisor' ? '/real/supervisor' : p
+    )
+    assert.equal(found?.id, 'w')
+  })
+
+  it('ignores linked worktrees and same-named folders elsewhere', () => {
+    assert.equal(findSupervisorHomeWorktree([wt('/x/supervisor'), wt('/real/supervisor', { isMainWorktree: false })], '/real/supervisor', (p) => p), undefined)
+  })
+
+  it('ignores malformed rows', () => {
+    assert.equal(findSupervisorHomeWorktree([null, {}, { path: 5 }] as any, '/real/supervisor', (p) => p), undefined)
+  })
+})
