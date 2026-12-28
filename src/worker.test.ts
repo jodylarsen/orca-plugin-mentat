@@ -2290,6 +2290,38 @@ describe('worker: supervisorPromptDir setting', () => {
     if (!canLink) t.diagnostic('symlink creation is not permitted here: the link case was skipped')
   })
 
+  it('applies the home rules to the real home when the home folder is reached through a link', async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-sup-homelink-'))
+    tempDirs.push(base)
+    const outer = path.join(base, 'outer')
+    const realHome = path.join(outer, 'user')
+    const linkHome = path.join(base, 'home-link')
+    fs.mkdirSync(realHome, { recursive: true })
+    try {
+      fs.symlinkSync(realHome, linkHome, 'dir')
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === 'EPERM') return t.skip('symlink creation is not permitted here')
+      throw err
+    }
+    // The worker is given the home folder as the link; the owner types real paths.
+    const paths = defaultPaths(linkHome)
+    for (const dir of [paths.briefingsDir, path.join(paths.plansDir, 'decisions'), path.join(paths.plansDir, 'audits'), paths.promptDir, path.dirname(paths.backlogReportPath)]) {
+      fs.mkdirSync(dir, { recursive: true })
+    }
+    fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'alpha\n', 'utf8')
+    fs.writeFileSync(paths.backlogReportPath, '# Backlog\n', 'utf8')
+    fs.writeFileSync(paths.promptFile, 'Check {cycle} write to {completed_path}', 'utf8')
+
+    for (const setting of [path.join(realHome, '.ssh'), path.join(realHome, '.local'), path.join(realHome, '.local', 'share'), realHome, outer, path.join(realHome, '.local/state'), path.join(realHome, '.local/state/orca-supervisor')]) {
+      const { w, snap } = await mountCustom(setting, paths)
+      assert.ok(snap.errors.some((e: string) => e.startsWith('supervisorPromptDir:')), `${setting} was accepted`)
+      await w.deactivate()
+    }
+    const { w, snap } = await mountCustom(path.join(realHome, 'prompts'), paths)
+    assert.deepEqual(snap.errors.filter((e: string) => e.includes('supervisorPromptDir')), [])
+    await w.deactivate()
+  })
+
   it('follows a change of the setting at once, with no stale folder', async () => {
     const first = customFolder()
     const second = customFolder()

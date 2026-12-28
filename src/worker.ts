@@ -367,12 +367,17 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       const through = resolveThroughLinks(named.dir)
       if ('unresolvable' in through) {
         error = `supervisorPromptDir: ${named.dir} cannot be checked (${through.unresolvable}), so it is not used; using the default folder`
-      } else if (through.real !== named.dir) {
+      } else {
+        // Always, also when no link was followed: home itself may be reached through a link, and then
+        // the lexical home would not match a real path the owner typed.
         const realOptions = { stateDir: realpathOrNull(basePaths.stateDir) ?? basePaths.stateDir }
         const realHome = realpathOrNull(basePaths.home) ?? basePaths.home
         const led = resolvePromptDirSetting(through.real, realHome, pathMod, realOptions)
         if (led.error) {
-          error = `supervisorPromptDir: ${named.dir} leads through a link to ${through.real}, which is not allowed: ${led.error.replace(/^supervisorPromptDir: /, '')}`
+          error =
+            through.real === named.dir
+              ? led.error
+              : `supervisorPromptDir: ${named.dir} leads through a link to ${through.real}, which is not allowed: ${led.error.replace(/^supervisorPromptDir: /, '')}`
         }
       }
     }
