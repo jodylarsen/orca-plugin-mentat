@@ -31,6 +31,7 @@ import {
   type BriefGap
 } from './blocker-brief'
 import { isExplicitAgentBlocker, normalizeAgentState } from './orca-collector'
+import { findSupervisorHomeWorktree, supervisorHomeDir } from './supervisor-home'
 import {
   WAKE_STATE_FILE,
   afterWake,
@@ -79,6 +80,8 @@ export function errorMessage(err: unknown): string {
 
 export interface SupervisorPaths {
   home: string
+  /** The supervisor home repository, `<home>/.mentat/supervisor`: where the supervisor session runs by default. */
+  supervisorHome: string
   stateDir: string
   briefingsDir: string
   ledgerPath: string
@@ -118,6 +121,7 @@ export function defaultPaths(homeDir = os.homedir(), options: { promptDir?: stri
   const promptDir = options.promptDir ?? path.join(homeDir, 'prompts/orca-supervisor')
   return {
     home: homeDir,
+    supervisorHome: supervisorHomeDir(homeDir),
     stateDir,
     briefingsDir,
     ledgerPath: path.join(briefingsDir, 'ledger.jsonl'),
@@ -1701,6 +1705,20 @@ function markDigestSent(paths: SupervisorPaths, slotKey: string | undefined): vo
   }
 }
 
+/** The supervisor home's main worktree in Orca, or why it is not there (never throws). */
+async function findSupervisorHomeForLaunch(cli: CliRunner, paths: SupervisorPaths): Promise<{ worktree?: any; why: string }> {
+  try {
+    const res = await cli(['worktree', 'list', '--environment', 'local', '--limit', WORKTREE_LIST_LIMIT])
+    const found = findSupervisorHomeWorktree(Array.isArray(res?.worktrees) ? res.worktrees : [], paths.supervisorHome)
+    if (found) return { worktree: found, why: '' }
+    return {
+      why: `The supervisor home ${paths.supervisorHome} is not a worktree known to Orca${res?.truncated ? ' (the worktree list was truncated)' : ''}`
+    }
+  } catch (err: unknown) {
+    return { why: `Could not look for the supervisor home among Orca's worktrees: ${errorMessage(err)}` }
+  }
+}
+
 export interface WakeOptions {
   paths?: SupervisorPaths
   cli?: CliRunner
@@ -1708,6 +1726,12 @@ export interface WakeOptions {
   skipLockCheck?: boolean
   /** Receives errors the owner must see that do not stop the wake (an unapproved current.txt). */
   logError?: (source: string, message: string) => void
+  /**
+   * Called once when the supervisor's self-review is over, with the completed check count it covered:
+   * at the `/compact` that follows it, or when a relaunched supervisor makes that `/compact` unnecessary.
+   * A failure is logged and never fails the wake.
+   */
+  onSelfReviewFinished?: (check: number) => void | Promise<void>
 }
 
 /**
@@ -1736,6 +1760,14 @@ export async function executeWake(
   }
   try {
     const res = await performWake(settings, mode, counted, record, { ...opts, paths, nowMs })
+    // The wake state says a review was owed a /compact and this wake settled that: the review is over.
+    if (opts.onSelfReviewFinished && read.state.compactPending && !next.compactPending) {
+      try {
+        await opts.onSelfReviewFinished(read.state.lastReviewCheck)
+      } catch (err: unknown) {
+        opts.logError?.('supervisor-home', `Self-review commit failed: ${errorMessage(err)}`)
+      }
+    }
     return mode === 'auto' ? { ...res, wake: counted.wakes } : res
   } finally {
     if (next !== read.state) {
@@ -1874,6 +1906,15 @@ async function performWake(
       }
       targetWorktree = `path:${matchWt.path}`
       targetLabel = String(chosenProj.displayName || chosenProj.name || matchWt.path)
+    } else {
+      // No project selected: the supervisor home repository's main worktree, found by real path.
+      const home = await findSupervisorHomeForLaunch(cli, paths)
+      if (home.worktree) {
+        targetWorktree = `path:${home.worktree.path}`
+        targetLabel = 'the supervisor home'
+      } else {
+        opts.logError?.('supervisor-home', `${home.why}; launching the supervisor in the home folder instead`)
+      }
     }
 
     const cycle = completed + 1

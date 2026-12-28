@@ -769,6 +769,196 @@ describe('Supervisor auto-launch', () => {
   })
 })
 
+describe('Supervisor home as the default launch folder', () => {
+  function launchCli(worktrees: unknown[], launched: string[][]) {
+    return async (args: string[]) => {
+      if (args[0] === 'project' && args[1] === 'list') return { projects: [] }
+      if (args[0] === 'worktree' && args[1] === 'list') return { worktrees }
+      if (args[0] === 'agent' && args[1] === 'list') return { agents: [] }
+      if (args[0] === 'terminal' && args[1] === 'list') return { terminals: [] }
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }] }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        launched.push(args)
+        return { outcome: { kind: 'terminal', handle: 'term_new_sup' } }
+      }
+      return {}
+    }
+  }
+  const unset = { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorProject: '' }
+
+  it('launches in the supervisor home main worktree, found by path, when no project is selected', async () => {
+    const paths = makeTempPaths()
+    fs.mkdirSync(paths.supervisorHome, { recursive: true })
+    const launched: string[][] = []
+    const cli = launchCli(
+      [
+        { repoId: 'other', isMainWorktree: true, path: path.join(paths.home, 'elsewhere', 'supervisor') },
+        { repoId: 'sv', isMainWorktree: false, path: paths.supervisorHome },
+        { repoId: 'sv', isMainWorktree: true, path: paths.supervisorHome }
+      ],
+      launched
+    )
+    const res = await executeWake(unset, 'auto', { paths, cli, skipLockCheck: true })
+    assert.equal(res.action, 'check', res.message)
+    assert.equal(launched.length, 1)
+    assert.ok(launched[0].includes(`path:${paths.supervisorHome}`), launched[0].join(' '))
+    assert.equal(launched[0].includes(`path:${paths.home}`), false)
+  })
+
+  it('finds it through a link, matching real paths and not names', async () => {
+    const paths = makeTempPaths()
+    fs.mkdirSync(paths.supervisorHome, { recursive: true })
+    const link = path.join(paths.home, 'sv-link')
+    fs.symlinkSync(paths.supervisorHome, link)
+    const launched: string[][] = []
+    const cli = launchCli([{ repoId: 'sv', isMainWorktree: true, path: link }], launched)
+    await executeWake(unset, 'auto', { paths, cli, skipLockCheck: true })
+    assert.ok(launched[0].includes(`path:${link}`), launched[0].join(' '))
+  })
+
+  it('keeps the selected project when one is set', async () => {
+    const paths = makeTempPaths()
+    fs.mkdirSync(paths.supervisorHome, { recursive: true })
+    const launched: string[][] = []
+    const base = launchCli([{ projectId: 'proj_1', repoId: 'repo_1', isMainWorktree: true, path: '/tmp/alpha' }, { repoId: 'sv', isMainWorktree: true, path: paths.supervisorHome }], launched)
+    const cli = async (args: string[]) =>
+      args[0] === 'project' && args[1] === 'list'
+        ? { projects: [{ id: 'proj_1', displayName: 'alpha', kind: 'git', sourceRepoIds: ['repo_1'] }] }
+        : base(args)
+    await executeWake({ ...unset, supervisorProject: 'alpha' }, 'auto', { paths, cli, skipLockCheck: true })
+    assert.ok(launched[0].includes('path:/tmp/alpha'))
+  })
+
+  it('falls back to the home folder, and says so, when the supervisor home is not an Orca worktree', async () => {
+    const paths = makeTempPaths()
+    const launched: string[][] = []
+    const errors: string[] = []
+    const cli = launchCli([{ repoId: 'other', isMainWorktree: true, path: '/tmp/alpha' }], launched)
+    const res = await executeWake(unset, 'auto', {
+      paths,
+      cli,
+      skipLockCheck: true,
+      logError: (source, message) => errors.push(`${source}: ${message}`)
+    })
+    assert.equal(res.action, 'check')
+    assert.ok(launched[0].includes(`path:${paths.home}`), launched[0].join(' '))
+    assert.ok(errors.some((e) => /supervisor home/i.test(e)), errors.join('\n'))
+  })
+
+  it('falls back when the worktree list cannot be read', async () => {
+    const paths = makeTempPaths()
+    const launched: string[][] = []
+    const base = launchCli([], launched)
+    const cli = async (args: string[]) => {
+      if (args[0] === 'worktree') throw new Error('orca busy')
+      return base(args)
+    }
+    const res = await executeWake(unset, 'auto', { paths, cli, skipLockCheck: true })
+    assert.equal(res.action, 'check')
+    assert.ok(launched[0].includes(`path:${paths.home}`))
+  })
+})
+
+describe('Self-review commit point', () => {
+  function reviewCli(supervisor: { state: string }) {
+    return async (args: string[]) => {
+      if (args[0] === 'automations' && args[1] === 'runs') return { runs: [] }
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return { terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }] }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return { agents: [{ paneKey: 't1:l1', state: supervisor.state, title: 'Supervisor' }] }
+      return { messageId: 'msg_1' }
+    }
+  }
+
+  it('reports the finished self-review once, at the /compact that follows it, with the check it covered', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.completedPath, '6\n', 'utf8')
+    fs.writeFileSync(paths.requestedPath, '6\n', 'utf8')
+    const supervisor = { state: 'done' }
+    const finished: number[] = []
+    const settings = { ...TEST_SETTINGS, selfReviewEveryWakes: 50 }
+    let nowMs = 1_000_000
+    const wake = (mode: 'auto' | 'self-review' = 'auto') =>
+      executeWake(settings, mode, {
+        paths,
+        cli: reviewCli(supervisor),
+        skipLockCheck: true,
+        nowMs: (nowMs += 60_000),
+        onSelfReviewFinished: (check) => {
+          finished.push(check)
+        }
+      })
+
+    assert.equal((await wake('self-review')).action, 'self-review')
+    assert.deepEqual(finished, [], 'the review has only been asked for')
+    supervisor.state = 'working'
+    assert.equal((await wake()).action, 'skipped')
+    assert.deepEqual(finished, [], 'still reviewing')
+    supervisor.state = 'done'
+    assert.equal((await wake()).action, 'compact')
+    assert.deepEqual(finished, [6])
+    fs.writeFileSync(paths.completedPath, '7\n', 'utf8')
+    assert.equal((await wake()).action, 'check')
+    assert.deepEqual(finished, [6], 'a later wake does not report it again')
+  })
+
+  it('reports it when a relaunched supervisor makes the /compact unnecessary', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.completedPath, '6\n', 'utf8')
+    fs.writeFileSync(paths.requestedPath, '6\n', 'utf8')
+    fs.writeFileSync(paths.wakeStatePath, JSON.stringify({ wakes: 3, lastReviewWake: 3, lastReviewCheck: 6, compactPending: true, lastReviewAtMs: 1 }))
+    const finished: number[] = []
+    const cli = async (args: string[]) => {
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }] }
+      if (args[0] === 'agent' && args[1] === 'launch') return { outcome: { handle: 'term_new' } }
+      return { agents: [], terminals: [], worktrees: [], projects: [], runs: [] }
+    }
+    const res = await executeWake({ ...TEST_SETTINGS, supervisorTerminal: '', automationId: '' }, 'auto', {
+      paths,
+      cli,
+      skipLockCheck: true,
+      onSelfReviewFinished: (check) => {
+        finished.push(check)
+      }
+    })
+    assert.equal(res.action, 'check', res.message)
+    assert.deepEqual(finished, [6])
+  })
+
+  it('does not report on an ordinary check, and a failing report never fails the wake', async () => {
+    const paths = makeTempPaths()
+    fs.writeFileSync(paths.completedPath, '2\n', 'utf8')
+    fs.writeFileSync(paths.requestedPath, '2\n', 'utf8')
+    const errors: string[] = []
+    let calls = 0
+    const settings = { ...TEST_SETTINGS, selfReviewEveryWakes: 50 }
+    const res = await executeWake(settings, 'auto', {
+      paths,
+      cli: reviewCli({ state: 'done' }),
+      skipLockCheck: true,
+      onSelfReviewFinished: () => {
+        calls += 1
+      }
+    })
+    assert.equal(res.action, 'check')
+    assert.equal(calls, 0)
+
+    fs.writeFileSync(paths.wakeStatePath, JSON.stringify({ wakes: 3, lastReviewWake: 3, lastReviewCheck: 2, compactPending: true, lastReviewAtMs: 1 }))
+    const compact = await executeWake(settings, 'auto', {
+      paths,
+      cli: reviewCli({ state: 'done' }),
+      skipLockCheck: true,
+      logError: (source, message) => errors.push(`${source}: ${message}`),
+      onSelfReviewFinished: () => {
+        throw new Error('commit failed')
+      }
+    })
+    assert.equal(compact.action, 'compact')
+    assert.ok(errors.some((e) => /commit failed/.test(e)), errors.join('\n'))
+  })
+})
+
 describe('Ticket transition safety', () => {
   it('uses --to for Jira/Linear close and does not close on "do not close" or hold', async () => {
     const paths = makeTempPaths()
