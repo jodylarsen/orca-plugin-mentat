@@ -228,6 +228,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
    * runs, so no one keeps a stale folder (the briefing runner is given a getter for that reason).
    */
   let paths: SupervisorPaths = basePaths
+  /** Why the supervisorPromptDir setting was ignored, shown in every snapshot; '' when it is used or empty. */
+  let promptDirError = ''
   const cli = deps.cli ?? defaultCliRunner
   const probeLock = deps.probeLock ?? probeClockLock
   const acquireLock = deps.acquireLock ?? acquireClockLock
@@ -366,6 +368,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const error = led?.error
       ? `supervisorPromptDir: ${named.dir} leads through a link to ${real}, which is not allowed: ${led.error.replace(/^supervisorPromptDir: /, '')}`
       : named.error
+    promptDirError = error ?? ''
     if (error) logError('settings', error)
     const next = dir && dir !== basePaths.promptDir ? withPromptDir(basePaths, dir) : basePaths
     if (next.promptDir !== paths.promptDir) orca.log(`Supervisor prompt folder: ${next.promptDir}`)
@@ -509,7 +512,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     // Self-heal: each good read brings the clock back to what the settings say, so one bad read
     // (in a settings change or anywhere else) is corrected by the next one.
     if ((await loadSettings()) && !deps.disableTimers && !clockMatchesSettings()) void syncClockLoop()
-    const snapshotErrors: string[] = []
+    const snapshotErrors: string[] = promptDirError ? [promptDirError] : []
 
     let briefings: ReturnType<typeof getBriefingStatuses> = []
     try {
