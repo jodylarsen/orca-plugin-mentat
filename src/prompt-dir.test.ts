@@ -380,6 +380,39 @@ describe('resolvePromptDirSetting: Windows spellings that name a folder another 
   })
 })
 
+describe('resolvePromptDirSetting: Windows alternate data streams and loopback spellings', () => {
+  // Pure string inputs to path.win32; nothing here touches a Windows file system.
+  const home = WIN_HOME
+  const opts = { stateDir: `${home}\\.local\\state\\orca-supervisor`, platform: 'win32' as const, hostname: 'WS01' }
+  const resolve = (value: string) => resolvePromptDirSetting(value, home, path.win32, opts)
+
+  it('refuses a colon in a component below the drive or the share (NTFS stream syntax)', () => {
+    for (const value of [`${home}\\.ssh::$INDEX_ALLOCATION`, `${home}\\.ssh:$I30:$INDEX_ALLOCATION`, 'D:\\prompts:stream', 'D:\\a\\b:c\\d', '\\\\server\\share\\dir:stream', '~/.ssh::$INDEX_ALLOCATION']) {
+      const res = resolve(value)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', /colon|stream/, value)
+    }
+  })
+
+  it('refuses a UNC host that is a trailing-dot, numeric or ipv6-literal spelling of this machine', () => {
+    for (const value of ['\\\\localhost.\\C$\\x', '\\\\localhost.\\share\\p', '\\\\LOCALHOST..\\share\\p', '\\\\ws01.\\share\\p',
+      '\\\\127.0.0.1\\share\\p', '\\\\127.1\\share\\p', '\\\\127.255.0.3\\share\\p', '\\\\127.0.0.1.\\share\\p', '\\\\0\\share\\p', '\\\\0.0.0.0\\share\\p',
+      '\\\\2130706433\\share\\p', '\\\\0x7f000001\\share\\p', '\\\\0x7f.1\\share\\p', '\\\\017700000001\\share\\p',
+      '\\\\0--1.ipv6-literal.net\\share\\p', '\\\\FE80--1s2.IPV6-LITERAL.NET\\share\\p']) {
+      const res = resolve(value)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', /UNC/, value)
+    }
+  })
+
+  it('still accepts ordinary folders', () => {
+    for (const value of ['D:\\prompts', '\\\\server\\share\\prompts', 'C:\\x\\v1.2\\prompts', '\\\\10.1.2.3\\share\\p', '\\\\128.0.0.1\\share\\p', '\\\\files.corp.example\\team\\p', '\\\\1270.example\\share\\p', '\\\\0day\\share\\p']) {
+      const res = resolve(value)
+      assert.ok(res.dir, `${value}: ${res.error}`)
+    }
+  })
+})
+
 describe('a prompt folder that is a symlink', () => {
   /** A real folder holding v1 with current.txt as a relative link, and a link to that folder. */
   function linkedFolder(): { real: string; link: string } | null {

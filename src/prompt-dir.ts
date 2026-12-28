@@ -56,23 +56,59 @@ function isAbsoluteOnItsOwn(text: string, pathApi: PromptDirPathApi): boolean {
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
 
+/** One part of an IPv4 literal as Windows reads it: decimal, 0x hex or leading-0 octal; null when it is none of them. */
+function ipv4Part(part: string): number | null {
+  if (/^0x[0-9a-f]+$/i.test(part)) return parseInt(part.slice(2), 16)
+  if (/^0[0-7]*$/.test(part)) return parseInt(part || '0', 8)
+  if (/^[1-9][0-9]*$/.test(part)) return parseInt(part, 10)
+  return null
+}
+
+/**
+ * True when `host` is an IPv4 literal (dotted quad, short form, or a single number, in decimal, hex or
+ * octal, the way inet_aton reads them) that is 0.0.0.0 or in 127.0.0.0/8, which reach this machine.
+ */
+function isLoopbackIpv4(host: string): boolean {
+  const parts = host.split('.')
+  if (parts.length > 4) return false
+  const values = parts.map(ipv4Part)
+  if (values.some((v) => v === null)) return false
+  const nums = values as number[]
+  const last = nums[nums.length - 1]
+  if (nums.slice(0, -1).some((n) => n > 255) || last >= 256 ** (5 - nums.length)) return false
+  const address = nums.slice(0, -1).reduce((acc, n, i) => acc + n * 256 ** (3 - i), 0) + last
+  return address === 0 || Math.floor(address / 256 ** 3) === 127
+}
+
 /**
  * Windows spellings that can name a refused folder in a way the text comparison cannot see (a
- * device or `\\?\` prefix, a UNC path back to this machine, an 8.3 short name, a name Windows
- * trims). Refused outright: canonicalising them without a file system would be a guess.
+ * device or `\\?\` prefix, a UNC path back to this machine, an NTFS stream suffix, an 8.3 short name,
+ * a name Windows trims). Refused outright: canonicalising them without a file system would be a guess.
+ * Out of scope: this machine's own non-loopback addresses and its aliases in DNS, which cannot be
+ * known here; a link or a share that leads back is caught by the real-path check in the worker.
  */
 function windowsSpellingReason(text: string, hostname: string): string | null {
   if (/^[\\/]{2}[?.][\\/]/.test(text)) return 'is an extended-length or device path (\\\\?\\ or \\\\.\\), which can hide where it leads'
   const unc = /^[\\/]{2}([^\\/]+)[\\/]+([^\\/]*)/.exec(text)
   if (unc) {
-    const host = unc[1].toLowerCase()
-    const machine = hostname.toLowerCase()
-    if (LOOPBACK_HOSTS.has(host) || (machine && (host === machine || host.startsWith(`${machine}.`)))) {
+    // A trailing dot on a host name is the same host.
+    const host = unc[1].toLowerCase().replace(/\.+$/, '')
+    const machine = hostname.toLowerCase().replace(/\.+$/, '')
+    if (
+      LOOPBACK_HOSTS.has(host) ||
+      host.endsWith('.ipv6-literal.net') ||
+      isLoopbackIpv4(host) ||
+      (machine && (host === machine || host.startsWith(`${machine}.`)))
+    ) {
       return 'is a UNC path back to this machine, which can hide where it leads'
     }
     if (unc[2].endsWith('$')) return 'is a UNC administrative share (a share name ending in $)'
   }
   const components = text.split(/[\\/]+/)
+  const skip = unc ? 2 : /^[A-Za-z]:$/.test(components[0]) ? 1 : 0
+  if (components.slice(skip).some((c) => c.includes(':'))) {
+    return 'has a component with a colon (NTFS alternate data stream syntax, such as ::$INDEX_ALLOCATION), which can hide where it leads'
+  }
   if (components.some((c) => /~\d/.test(c))) return 'has a component that looks like an 8.3 short name (~ and a digit), which can hide where it leads'
   if (components.some((c) => c !== '.' && c !== '..' && /[. ]$/.test(c))) return 'has a component that ends in a dot or a space, which Windows drops'
   return null
