@@ -60,7 +60,7 @@
       {
         "key": "supervisorTerminal",
         "title": "Supervisor terminal handle",
-        "description": "Terminal handle of the designated Orca supervisor session.",
+        "description": "Terminal handle of the supervisor session in use. Mentat sets it from the session picked in the Clock & Precheck card.",
         "type": "string",
         "default": "",
         "maxLength": 120
@@ -123,9 +123,9 @@
         "maxLength": 300
       },
       {
-        "key": "supervisorProject",
-        "title": "Supervisor project",
-        "description": "Project workspace to launch a new supervisor terminal in when none is running. Empty uses the supervisor home repository (<home>/.mentat/supervisor).",
+        "key": "supervisorTarget",
+        "title": "Supervisor session",
+        "description": "Which session the Mentat wakes use, set from the Clock & Precheck card: empty for the supervisor home repository (<home>/.mentat/supervisor), project:<project id> for a session in that project's own worktree called mentat (created when missing), or session:<terminal handle> for one session.",
         "type": "string",
         "default": "",
         "maxLength": 200

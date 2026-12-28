@@ -847,16 +847,18 @@ document.addEventListener('change', async (ev) => {
     if (holder) holder.hidden = ev.target.value !== 'answer'
     return
   }
-  if (ev.target.id === 'supervisor-project-select') {
-    const project = ev.target.value
+  if (ev.target.id === 'supervisor-target-select') {
+    const target = ev.target.value
+    const picked = ev.target.selectedOptions[0]?.textContent || 'the supervisor home'
     try {
-      snapshot = await api.plugin.request('supervisor.setSupervisorProject', { project })
-      showToast(`Supervisor project set to ${project || 'default'}`)
-      renderAll(true)
+      snapshot = await api.plugin.request('supervisor.setSupervisorTarget', { target })
+      showToast(`Wakes now use ${picked}`)
     } catch (err) {
-      reportError('panel:set-project', err)
-      showToast(`Failed to set project: ${err?.message || err}`, true)
+      reportError('panel:set-supervisor-target', err)
+      showToast(`Failed to set the supervisor session: ${err?.message || err}`, true)
     }
+    // Also after a refusal, so the picker shows the choice that is still in force.
+    renderAll(true)
     return
   }
   if (ev.target.id === 'prompt-version-select') {

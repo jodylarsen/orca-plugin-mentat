@@ -1,3 +1,4 @@
+import type { SupervisorTargetProject } from './supervisor-target'
 export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | 'error' | 'unknown'
 
 export type MindMapNodeKind = 'root' | 'supervisor' | 'project' | 'run' | 'agent'
@@ -239,7 +240,10 @@ export interface ClockStatus {
   unapprovedPrompt?: UnapprovedPrompt
   /** Proposals from the supervisor's self-review that the owner has not approved or rejected yet. */
   promptProposals?: PromptProposalSummary[]
-  supervisorProject?: string
+  /** The owner's pick for the wake session: '', `project:<id>` or `session:<handle>` (see supervisor-target.ts). */
+  supervisorTarget?: string
+  /** Every local project, alphabetical, with its connected sessions: the contents of the session picker. */
+  supervisorTargets?: SupervisorTargetProject[]
   promptVersions: Array<{ name: string; label: string; text: string }>
   lastWakeAt: number | null
   lastWakeMessage: string
@@ -342,7 +346,8 @@ export interface PluginSettings {
   includePairedHosts: boolean
   refreshSeconds: number
   excludedProjects: string
-  supervisorProject?: string
+  /** Which session the wakes use: '' (supervisor home), `project:<id>` or `session:<handle>`. */
+  supervisorTarget?: string
   /** Comma-separated extra hosts (`host` or `host:port`) `supervisor.openFile` may open links to. */
   allowedLinkHosts?: string
   /** Hold non-urgent owner questions for batches inside a local-time window (default true). */

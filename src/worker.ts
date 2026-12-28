@@ -44,6 +44,7 @@ import {
   sha256Hex
 } from './prompt-approval'
 import { collectOrcaMindMap } from './orca-collector'
+import { isSupervisorTargetValue, parseSupervisorTarget, supervisorTargetForPicker } from './supervisor-target'
 import { resolvePromptDirSetting } from './prompt-dir'
 import {
   LEGACY_PROMPTS_SUBDIR,
@@ -69,6 +70,7 @@ import {
   defaultPaths,
   errorMessage,
   executeWake,
+  listAllTerminals,
   getBriefingStatuses,
   getLatestReviewLog,
   getPlanCoverage,
@@ -111,7 +113,7 @@ const DEFAULT_SETTINGS: PluginSettings = {
   includePairedHosts: true,
   refreshSeconds: 15,
   excludedProjects: '',
-  supervisorProject: '',
+  supervisorTarget: '',
   allowedLinkHosts: '',
   askDigestEnabled: true,
   askDigestStart: '07:30',
@@ -377,18 +379,32 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           : res && typeof res === 'object' && !Array.isArray(res)
             ? res
             : {}
-      const storedProject = await orca.storage.get('supervisor.project').catch(() => undefined)
-      const nextSupervisorProject =
-        typeof raw.supervisorProject === 'string' && raw.supervisorProject
-          ? raw.supervisorProject
-          : typeof storedProject === 'string'
-            ? storedProject
-            : settings.supervisorProject || DEFAULT_SETTINGS.supervisorProject
+      // The pick made in the panel: the setting, else the stored copy, else the project name an older version stored.
+      // A failed read of the stored copy keeps the pick in force; it is not "never picked".
+      let storedTargetRead = true
+      const storedTarget = await orca.storage.get('supervisor.target').catch(() => {
+        storedTargetRead = false
+        return undefined
+      })
+      const legacyStored = await orca.storage.get('supervisor.project').catch(() => undefined)
+      const legacyProject = [raw.supervisorProject, legacyStored].find((v) => typeof v === 'string' && v.trim())
+      const nextSupervisorTarget =
+        raw.supervisorTarget && isSupervisorTargetValue(raw.supervisorTarget)
+          ? raw.supervisorTarget.trim()
+          : isSupervisorTargetValue(storedTarget)
+            ? storedTarget.trim()
+            : storedTargetRead && typeof legacyProject === 'string' && isSupervisorTargetValue(`project:${legacyProject.trim()}`)
+              ? `project:${legacyProject.trim()}`
+              : settings.supervisorTarget || ''
+      const pickedTarget = parseSupervisorTarget(nextSupervisorTarget)
       settings = {
+        // A picked session is the supervisor terminal, whatever the stored handle says.
         supervisorTerminal:
-          typeof raw.supervisorTerminal === 'string' && HANDLE_RE.test(raw.supervisorTerminal)
-            ? raw.supervisorTerminal
-            : DEFAULT_SETTINGS.supervisorTerminal,
+          pickedTarget.kind === 'session'
+            ? pickedTarget.handle
+            : typeof raw.supervisorTerminal === 'string' && HANDLE_RE.test(raw.supervisorTerminal)
+              ? raw.supervisorTerminal
+              : DEFAULT_SETTINGS.supervisorTerminal,
         automationId:
           typeof raw.automationId === 'string' && HANDLE_RE.test(raw.automationId)
             ? raw.automationId
@@ -401,7 +417,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         refreshSeconds: clampInt(raw.refreshSeconds, DEFAULT_SETTINGS.refreshSeconds, 5, 120),
         excludedProjects:
           typeof raw.excludedProjects === 'string' ? raw.excludedProjects : DEFAULT_SETTINGS.excludedProjects,
-        supervisorProject: nextSupervisorProject,
+        supervisorTarget: nextSupervisorTarget,
         allowedLinkHosts:
           typeof raw.allowedLinkHosts === 'string' ? raw.allowedLinkHosts : DEFAULT_SETTINGS.allowedLinkHosts,
         askDigestEnabled:
@@ -489,14 +505,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   /**
    * Record the supervisor handle found by a wake or a snapshot. It is persisted only when the
-   * stored setting is empty, or when a launch replaced the terminal the setting names.
+   * stored setting is empty, when a launch replaced the terminal the setting names, or when the
+   * wake chose the session of the picked project's "mentat" worktree.
    */
-  const noteSupervisorHandle = (handle: string | undefined, launched: boolean) => {
+  const noteSupervisorHandle = (handle: string | undefined, launched: boolean, fromWake = false) => {
     if (!handle || !HANDLE_RE.test(handle)) return
     resolvedSupervisorHandle = handle
     const stored = settings.supervisorTerminal
     if (stored === handle || persistedSupervisorHandle === handle) return
-    if (stored && !launched) return
+    const pickedByWake = fromWake && parseSupervisorTarget(settings.supervisorTarget).kind === 'project'
+    if (stored && !launched && !pickedByWake) return
     persistedSupervisorHandle = handle
     void orca.settings.set('supervisorTerminal', handle).catch((err: unknown) => {
       if (persistedSupervisorHandle === handle) persistedSupervisorHandle = '' // try again next time
@@ -653,9 +671,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       paths
     )
 
+    const targetAtCollect = settings.supervisorTarget
     const collected = await collectOrcaMindMap(settings, briefings, preClock.requested, cli)
-    noteSupervisorHandle(collected.supervisorHandle, false)
-    forgetSupervisorIfAbsent(collected.supervisorHandle, collected.errors)
+    // A pick made while this was collecting makes its supervisor the previous pick's: do not record it.
+    if (settings.supervisorTarget === targetAtCollect) {
+      noteSupervisorHandle(collected.supervisorHandle, false)
+      forgetSupervisorIfAbsent(collected.supervisorHandle, collected.errors)
+    }
     const clock = readClockState(
       settings,
       {
@@ -682,11 +704,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     )
 
     const activeCoverage = collected.coverage.filter((c) => !c.excluded)
-    const selectedSupervisorProject =
-      settings.supervisorProject && activeCoverage.some((c) => c.project === settings.supervisorProject)
-        ? settings.supervisorProject
-        : ''
-    clock.supervisorProject = selectedSupervisorProject
+    clock.supervisorTarget = supervisorTargetForPicker(settings.supervisorTarget || '', collected.supervisorTargets)
+    clock.supervisorTargets = collected.supervisorTargets
 
     const agentNodes = Object.values(collected.nodes).filter((n) => n.kind === 'agent')
     const working = agentNodes.filter((n) => n.state === 'working').length
@@ -922,9 +941,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     refreshTimer.unref?.()
   }
 
-  const applyWakeResult = async (res: WakeResult) => {
-    noteSupervisorHandle(res.launchedHandle, true)
-    noteSupervisorHandle(res.supervisorHandle, false)
+  const applyWakeResult = async (res: WakeResult, targetAtWake: string | undefined) => {
+    // A pick made while the wake ran makes its session the previous pick's: do not record it.
+    if (settings.supervisorTarget === targetAtWake) {
+      noteSupervisorHandle(res.launchedHandle, true, true)
+      noteSupervisorHandle(res.supervisorHandle, false, true)
+    }
     // A repeated identical skip (e.g. "Supervisor is currently working") keeps its first timestamp.
     if (!(res.action === 'skipped' && res.message === lastWakeMessage)) {
       lastWakeAt = Date.now()
@@ -956,6 +978,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           return { action: 'skipped', message: err?.message || 'External clock holds clock.lock; skipping.' }
         }
       }
+      const targetAtWake = settings.supervisorTarget
       const res = await executeWake(settings, mode, {
         paths,
         cli,
@@ -963,7 +986,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         logError,
         onSelfReviewFinished: (check) => commitSupervisorHomeChanges(`chore: supervisor self-review after check #${check}`)
       })
-      await applyWakeResult(res)
+      await applyWakeResult(res, targetAtWake)
       return res
     } finally {
       releaseLock(tempLock)
@@ -1406,12 +1429,26 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return (await buildSnapshot(true)) as any
   })
 
-  orca.panels.handle('supervisor.setSupervisorProject', async (input: any) => {
+  /** The owner's pick in the Clock & Precheck card: the supervisor home, a project, or one session. */
+  orca.panels.handle('supervisor.setSupervisorTarget', async (input: any) => {
     lastPanelPing = Date.now()
-    const project = String(input?.project || '').trim()
-    settings = { ...settings, supervisorProject: project }
-    await orca.storage.set('supervisor.project', project).catch(logFailure('Could not store supervisor project'))
-    await orca.settings.set('supervisorProject', project).catch(logFailure('Could not save supervisorProject'))
+    const value = typeof input?.target === 'string' ? input.target.trim() : ''
+    if (!isSupervisorTargetValue(value)) throw new Error('That is not a supervisor session choice.')
+    const target = parseSupervisorTarget(value)
+    if (target.kind === 'session') {
+      const live = (await listAllTerminals(cli)).terminals.find((t) => t.handle === target.handle)
+      if (!live?.connected) throw new Error(`Session ${target.handle} is not connected; pick another.`)
+    }
+    // The handle in use belongs to the previous pick: a session pick replaces it, anything else clears it for the next wake to set.
+    const handle = target.kind === 'session' ? target.handle : ''
+    settings = { ...settings, supervisorTarget: value, supervisorTerminal: handle }
+    resolvedSupervisorHandle = handle
+    persistedSupervisorHandle = handle
+    await orca.storage.set('supervisor.target', value).catch(logFailure('Could not store the supervisor session choice'))
+    // The project name an older version stored is replaced by this pick for good.
+    await orca.storage.set('supervisor.project', '').catch(logFailure('Could not clear the old supervisor project'))
+    await orca.settings.set('supervisorTarget', value).catch(logFailure('Could not save supervisorTarget'))
+    await orca.settings.set('supervisorTerminal', handle).catch(logFailure('Could not save supervisorTerminal'))
     return (await buildSnapshot(true)) as any
   })
 

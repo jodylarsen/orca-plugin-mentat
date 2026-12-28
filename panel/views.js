@@ -15,6 +15,40 @@ function fmtTime(ms) {
   }
 }
 
+const TARGET_LABEL_MAX = 60
+const shortLabel = (text) => (text.length > TARGET_LABEL_MAX ? `${text.slice(0, TARGET_LABEL_MAX - 1)}…` : text)
+
+/**
+ * The one picker for the session the wakes use: the supervisor home, then every project in the
+ * order the worker sent (alphabetical), each with "its mentat worktree" and its connected sessions.
+ * A pick that is no longer on offer (a closed session, a removed project) stays shown, marked.
+ */
+export function supervisorTargetSelectHtml(c) {
+  const selected = typeof c.supervisorTarget === 'string' ? c.supervisorTarget : ''
+  const option = (value, label, title) =>
+    `<option value="${esc(value)}" title="${esc(title || label)}" ${value === selected ? 'selected' : ''}>${esc(shortLabel(label))}</option>`
+  const projects = Array.isArray(c.supervisorTargets) ? c.supervisorTargets : []
+  const offered = new Set([''])
+  const groups = projects
+    .map((p) => {
+      const rows = []
+      if (p.canHostMentat) {
+        offered.add(`project:${p.id}`)
+        rows.push(option(`project:${p.id}`, `${p.name}: its "mentat" worktree`, `A session in the "mentat" worktree of ${p.name}; Mentat creates the worktree and the session when they are missing`))
+      }
+      for (const s of p.sessions || []) {
+        offered.add(`session:${s.handle}`)
+        rows.push(option(`session:${s.handle}`, s.label, `${s.label} — ${s.handle}`))
+      }
+      return rows.length ? `<optgroup label="${esc(p.name)}">${rows.join('')}</optgroup>` : ''
+    })
+    .join('')
+  const missing = offered.has(selected)
+    ? ''
+    : option(selected, selected.startsWith('session:') ? `${selected.slice(8)} (not connected)` : `${selected.replace(/^project:/, '')} (not found)`)
+  return `<select id="supervisor-target-select" class="theme-select proj-select" aria-label="Session the Mentat wakes use" title="Session the Mentat wakes use">${missing}${option('', 'Supervisor home (default)', 'A session in the supervisor home repository')}${groups}</select>`
+}
+
 /** `promptUi`: the opened proposal (`view`), current.txt review (`currentView`), prompt picker state (`selected`, `viewed`, `apply`, see promptPickerModel) and armed two-step action (`armedKey`), kept by app.js. */
 export function renderSupervisorView(container, snap, promptUi = {}) {
   const c = snap.clock
@@ -23,10 +57,6 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
 
   const supNode = snap.nodes?.['supervisor:main']
   const canOpenSup = Boolean(supNode && (supNode.terminalHandle || supNode.workspaceId))
-  const activeRunLabel = c.activeSupervisors.length ? esc(c.activeSupervisors.join(', ')) : 'none'
-  const activeRunHtml = canOpenSup
-    ? `<button type="button" class="ins-link" data-open-node="supervisor:main" title="Switch to supervisor tab">${activeRunLabel}</button>`
-    : activeRunLabel
 
   const clockRunning = Boolean(c.builtInClockRunning)
   const clockIconSvg = !clockRunning
@@ -34,17 +64,9 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
     : '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.5" height="8" fill="currentColor"/><rect x="6" y="1" width="2.5" height="8" fill="currentColor"/></svg>'
   const clockBtnHtml = `<button type="button" class="mm-pause-btn ${!clockRunning ? 'is-paused' : ''}" data-supervisor-clock="true" title="${clockRunning ? 'Pause Mentat clock' : 'Start Mentat clock'}">${clockIconSvg}</button>`
 
-  const projectList = (snap.coverage || []).filter((r) => !r.excluded).map((r) => r.project)
-  const selectedProject = c.supervisorProject && projectList.includes(c.supervisorProject) ? c.supervisorProject : ''
-  const truncProj = (p) => (p.length > 42 ? `${p.slice(0, 39)}…` : p)
-  const projectOptionsHtml =
-    `<option value="" ${selectedProject === '' ? 'selected' : ''}>None (~)</option>` +
-    projectList
-      .map(
-        (p) =>
-          `<option value="${esc(p)}" title="${esc(p)}" ${p === selectedProject ? 'selected' : ''}>${esc(truncProj(p))}</option>`
-      )
-      .join('')
+  const openSupHtml = canOpenSup
+    ? ` <button type="button" class="ins-link" data-open-node="supervisor:main" title="Switch to the supervisor session's tab">open</button>`
+    : ''
 
   const stateErrorHtml = c.stateError
     ? `<div class="avviso c-error" role="alert">Clock state files are unreadable: ${esc(c.stateError)}. Check and wake counts and precheck results may be wrong until this is fixed.</div>`
@@ -59,11 +81,10 @@ export function renderSupervisorView(container, snap, promptUi = {}) {
           ${clockBtnHtml}
         </div>
         <div class="ins-kv">
-          <span class="ins-k">Project</span>
-          <span class="ins-v"><select id="supervisor-project-select" class="theme-select proj-select" title="${esc(selectedProject || 'None (~)')}">${projectOptionsHtml}</select></span>
+          <span class="ins-k">Session</span>
+          <span class="ins-v target-row">${supervisorTargetSelectHtml(c)}${openSupHtml}</span>
           <span class="ins-k">Check</span><span class="ins-v">${c.requested}</span>
           <span class="ins-k">Terminal</span><span class="ins-v">${c.terminalConnected ? 'connected' : 'offline'}${c.terminalWritable ? ', writable' : ''}, state=${esc(stateLabel(snap.sessionStateMachine, c.supervisorAgentState))}</span>
-          <span class="ins-k">Active supervisor</span><span class="ins-v">${activeRunHtml}</span>
           <span class="ins-k">Self-review</span><span class="ins-v">${selfReviewHtml(c)}</span>
           <span class="ins-k">Last wake</span><span class="ins-v">${fmtTime(c.lastWakeAt)} — ${esc(c.lastWakeMessage)}</span>
         </div>

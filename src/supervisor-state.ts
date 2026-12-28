@@ -32,6 +32,7 @@ import {
 } from './blocker-brief'
 import { isExplicitAgentBlocker, normalizeAgentState } from './orca-collector'
 import { findSupervisorHomeWorktree, supervisorHomeDir } from './supervisor-home'
+import { MENTAT_WORKTREE_NAME, findMentatWorktree, findTargetProject, parseSupervisorTarget, pickWorktreeSession } from './supervisor-target'
 import {
   WAKE_STATE_FILE,
   afterWake,
@@ -1719,6 +1720,69 @@ async function findSupervisorHomeForLaunch(cli: CliRunner, paths: SupervisorPath
   }
 }
 
+interface ProjectTarget {
+  project: any
+  name: string
+  /** The project's "mentat" worktree, when it exists. */
+  worktree?: any
+}
+
+async function listProjectWorktrees(cli: CliRunner): Promise<{ worktrees: any[] } | { skip: string }> {
+  const res = await cli(['worktree', 'list', '--environment', 'local', '--limit', WORKTREE_LIST_LIMIT])
+  if (res?.truncated) return { skip: 'Worktree list was truncated; not choosing a supervisor session from part of it.' }
+  return { worktrees: Array.isArray(res?.worktrees) ? res.worktrees : [] }
+}
+
+/** The selected project and its "mentat" worktree, or why this wake cannot use it. */
+async function resolveProjectTarget(cli: CliRunner, key: string): Promise<ProjectTarget | { skip: string }> {
+  try {
+    const [projRes, listed] = await Promise.all([cli(['project', 'list', '--environment', 'local']), listProjectWorktrees(cli)])
+    if ('skip' in listed) return listed
+    const project = findTargetProject<any>(Array.isArray(projRes?.projects) ? projRes.projects : [], key)
+    if (!project) return { skip: `Selected supervisor project "${key}" is not a local git project in Orca; pick another in Mentat.` }
+    const name = String(project.displayName || project.name || project.id)
+    return { project, name, worktree: findMentatWorktree<any>(project, listed.worktrees) }
+  } catch (err: unknown) {
+    return { skip: `Could not look up the selected supervisor project "${key}": ${errorMessage(err)}` }
+  }
+}
+
+/** Projects whose created "mentat" worktree Orca did not list afterwards: not created a second time. */
+const unlistedMentatCreates = new Set<string>()
+
+/** Creates the project's "mentat" worktree and returns its row from a fresh worktree list. */
+async function createMentatWorktree(cli: CliRunner, project: any): Promise<{ worktree: any } | { skip: string }> {
+  const name = String(project.displayName || project.name || project.id)
+  if (unlistedMentatCreates.has(String(project.id))) {
+    return {
+      skip: `A ${MENTAT_WORKTREE_NAME} worktree was created for ${name} earlier, but Orca lists none by that name; not creating another. Name one of its worktrees ${MENTAT_WORKTREE_NAME}, or pick a session in Mentat.`
+    }
+  }
+  try {
+    await cli([
+      'worktree',
+      'create',
+      '--environment',
+      'local',
+      '--name',
+      MENTAT_WORKTREE_NAME,
+      '--project',
+      String(project.id),
+      '--host',
+      'local',
+      '--no-parent'
+    ])
+    const listed = await listProjectWorktrees(cli)
+    if ('skip' in listed) return listed
+    const worktree = findMentatWorktree<any>(project, listed.worktrees)
+    if (worktree) return { worktree }
+    unlistedMentatCreates.add(String(project.id))
+    return { skip: `Created a ${MENTAT_WORKTREE_NAME} worktree for ${name}, but Orca does not list it; not launching the supervisor.` }
+  } catch (err: unknown) {
+    return { skip: `Could not create the ${MENTAT_WORKTREE_NAME} worktree for ${name}: ${errorMessage(err)}` }
+  }
+}
+
 export interface WakeOptions {
   paths?: SupervisorPaths
   cli?: CliRunner
@@ -1790,7 +1854,6 @@ async function performWake(
   const paths = opts.paths
   const cli = opts.cli ?? defaultCliRunner
   const nowMs = opts.nowMs ?? Date.now()
-  const supervisor = settings.supervisorTerminal
   const decide = (presence: SupervisorPresence, supervisorState?: string): { decision: WakeDecision; completed: number } => {
     const completed = readCount(paths.completedPath)
     const requested = readCount(paths.requestedPath)
@@ -1851,9 +1914,23 @@ async function performWake(
 
   const agentRes = await cli(['agent', 'list', '--environment', 'local'])
   const agents: any[] = agentRes?.agents || []
-  blockedAgents = blockedAgentRefs(agents, terminals, supervisor)
+  // The session the owner picked: a named one, the one in a project's "mentat" worktree, or (default) the stored one.
+  const target = parseSupervisorTarget(settings.supervisorTarget)
+  let projectTarget: ProjectTarget | undefined
+  let supervisor = target.kind === 'session' ? target.handle : settings.supervisorTerminal
   let term = supervisor ? terminals.find((t) => t.handle === supervisor) : undefined
-  if (!term) {
+  if (target.kind === 'project') {
+    const resolved = await resolveProjectTarget(cli, target.project)
+    if ('skip' in resolved) return { action: 'skipped', warning: true, message: resolved.skip }
+    projectTarget = resolved
+    term = resolved.worktree ? pickWorktreeSession(resolved.worktree, terminals, agents, settings.supervisorTerminal) : undefined
+    supervisor = String(term?.handle || '')
+    if (!term && agentRes?.truncated) {
+      return { action: 'skipped', warning: true, message: 'Agent list was truncated; not choosing or launching a supervisor session from part of it.' }
+    }
+  }
+  blockedAgents = blockedAgentRefs(agents, terminals, supervisor)
+  if (!term && target.kind === 'home') {
     const fallbackAgent = agents.find((a) =>
       /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i.test(String(a.title || ''))
     )
@@ -1876,36 +1953,23 @@ async function performWake(
     if (termList.truncated) {
       return { action: 'skipped', warning: true, message: 'Terminal list was truncated; skipping auto-launch.' }
     }
+    if (target.kind === 'session') {
+      // A named session is never replaced by another one: the owner picks again.
+      return {
+        action: 'skipped',
+        warning: true,
+        message: `The selected supervisor session ${target.handle} is not connected; pick another session or a project in Mentat.`
+      }
+    }
     let targetWorktree = `path:${paths.home}`
     let targetLabel = '~'
-    const wanted = String(settings.supervisorProject || '').trim().toLowerCase()
-    if (wanted) {
-      const [projRes, wtRes] = await Promise.all([
-        cli(['project', 'list', '--environment', 'local']),
-        cli(['worktree', 'list', '--environment', 'local', '--limit', WORKTREE_LIST_LIMIT])
-      ])
-      if (wtRes?.truncated) {
-        return { action: 'skipped', message: 'Worktree list was truncated; skipping auto-launch.' }
-      }
-      const projs = (projRes?.projects || []).filter((p: any) => p.kind !== 'folder')
-      const wts: any[] = wtRes?.worktrees || []
-      const chosenProj = projs.find((p: any) => {
-        const name = String(p.displayName || p.name || '').toLowerCase()
-        return name === wanted || name.replace(/[^a-z0-9-]+/g, '-') === wanted
-      })
-      const repoIds = new Set((chosenProj?.sourceRepoIds || []).map(String))
-      const matchWt = chosenProj
-        ? wts.find((w) => w.isMainWorktree && (w.projectId === chosenProj.id || repoIds.has(String(w.repoId)))) ||
-          wts.find((w) => w.projectId === chosenProj.id || repoIds.has(String(w.repoId)))
-        : undefined
-      if (!chosenProj || !matchWt?.path) {
-        return {
-          action: 'skipped',
-          message: `Selected supervisor project "${settings.supervisorProject}" has no local worktree; skipping launch.`
-        }
-      }
-      targetWorktree = `path:${matchWt.path}`
-      targetLabel = String(chosenProj.displayName || chosenProj.name || matchWt.path)
+    if (projectTarget) {
+      const ensured = projectTarget.worktree
+        ? { worktree: projectTarget.worktree }
+        : await createMentatWorktree(cli, projectTarget.project)
+      if ('skip' in ensured) return { action: 'skipped', warning: true, message: ensured.skip }
+      targetWorktree = `path:${ensured.worktree.path}`
+      targetLabel = `the ${MENTAT_WORKTREE_NAME} worktree of ${projectTarget.name}`
     } else {
       // No project selected: the supervisor home repository's main worktree, found by real path.
       const home = await findSupervisorHomeForLaunch(cli, paths)
@@ -1947,6 +2011,14 @@ async function performWake(
   const found = (result: WakeResult): WakeResult => ({ ...result, supervisorHandle: activeHandle })
   const pane = `${term.tabId}:${term.leafId}`
   const agent = agents.find((a) => a.paneKey === pane)
+  if (!agent && target.kind === 'session') {
+    // Nothing would ever be sent to it, so say so instead of reporting it busy at every wake.
+    return found({
+      action: 'skipped',
+      warning: true,
+      message: `The selected supervisor session ${target.handle} has no agent running in it; pick another session or a project in Mentat.`
+    })
+  }
   const idle = Boolean(agent) && (agent.state === 'done' || agent.state === 'idle')
   const { decision, completed } = decide(idle ? 'idle' : 'busy', agent?.state || 'unknown')
   if (decision.action === 'skipped') return found({ action: 'skipped', message: decision.message })

@@ -699,16 +699,23 @@ describe('Jira and Linear integration', () => {
 })
 
 describe('Supervisor auto-launch', () => {
-  it('launches a new supervisor agent in the selected project (or ~ when unset)', async () => {
+  it('launches a new supervisor agent in the selected project\'s existing mentat worktree', async () => {
     const paths = makeTempPaths()
     const launchedCalls: string[][] = []
+    const created: string[][] = []
     const mockCli = async (args: string[]) => {
       if (args[0] === 'project' && args[1] === 'list') {
         return { projects: [{ id: 'proj_1', displayName: 'alpha', kind: 'git', sourceRepoIds: ['repo_1'] }] }
       }
       if (args[0] === 'worktree' && args[1] === 'list') {
-        return { worktrees: [{ projectId: 'proj_1', repoId: 'repo_1', isMainWorktree: true, path: '/tmp/alpha' }] }
+        return {
+          worktrees: [
+            { projectId: 'proj_1', repoId: 'repo_1', isMainWorktree: true, path: '/tmp/alpha' },
+            { projectId: 'proj_1', repoId: 'repo_1', isMainWorktree: false, path: '/tmp/ws/alpha/mentat' }
+          ]
+        }
       }
+      if (args[0] === 'worktree' && args[1] === 'create') created.push(args)
       if (args[0] === 'agent' && args[1] === 'list') return { agents: [] }
       if (args[0] === 'terminal' && args[1] === 'list') return { terminals: [] }
       if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }] }
@@ -720,7 +727,7 @@ describe('Supervisor auto-launch', () => {
     }
 
     const res = await executeWake(
-      { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorProject: 'alpha' },
+      { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorTarget: 'project:alpha' },
       'auto',
       {
         paths,
@@ -731,12 +738,13 @@ describe('Supervisor auto-launch', () => {
     assert.equal(res.action, 'check')
     assert.equal(res.launchedHandle, 'term_new_sup')
     assert.equal(launchedCalls.length, 1)
-    assert.ok(launchedCalls[0].includes('path:/tmp/alpha'))
+    assert.ok(launchedCalls[0].includes('path:/tmp/ws/alpha/mentat'), launchedCalls[0].join(' '))
+    assert.equal(created.length, 0)
     assert.ok(launchedCalls[0].includes('--agent') && launchedCalls[0].includes('codex'))
     assert.equal(readCount(paths.requestedPath), 1)
   })
 
-  it('skips offline self-review/compact and skips launch when selected project has no worktree', async () => {
+  it('skips offline self-review/compact and skips launch when the selected project is not in Orca', async () => {
     const paths = makeTempPaths()
     const launchedCalls: string[][] = []
     const mockCli = async (args: string[]) => {
@@ -760,12 +768,194 @@ describe('Supervisor auto-launch', () => {
     assert.equal(launchedCalls.length, 0)
 
     const missingWt = await executeWake(
-      { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorProject: 'missing-proj' },
+      { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorTarget: 'project:missing-proj' },
       'auto',
       { paths, cli: mockCli, skipLockCheck: true }
     )
     assert.equal(missingWt.action, 'skipped')
+    assert.equal(missingWt.warning, true)
     assert.equal(launchedCalls.length, 0)
+  })
+})
+
+describe('Supervisor session picked in the panel', () => {
+  const PROJECT = { id: 'proj_1', displayName: 'alpha', kind: 'git', sourceRepoIds: ['repo_1'] }
+  const MAIN = { id: 'repo_1::/tmp/alpha', projectId: 'proj_1', repoId: 'repo_1', isMainWorktree: true, path: '/tmp/alpha' }
+  const MENTAT = { id: 'repo_1::/tmp/ws/alpha/mentat', projectId: 'proj_1', repoId: 'repo_1', isMainWorktree: false, path: '/tmp/ws/alpha/mentat' }
+  const base = { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '' }
+
+  function targetCli(state: { worktrees: unknown[]; terminals?: unknown[]; agents?: unknown[]; createFails?: boolean }, calls: string[][]) {
+    return async (args: string[]) => {
+      calls.push(args)
+      if (args[0] === 'project' && args[1] === 'list') return { projects: [PROJECT] }
+      if (args[0] === 'worktree' && args[1] === 'list') return { worktrees: state.worktrees }
+      if (args[0] === 'worktree' && args[1] === 'create') {
+        if (state.createFails) throw new Error('branch already exists')
+        state.worktrees = [...state.worktrees, MENTAT]
+        return { worktree: MENTAT }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return { agents: state.agents || [] }
+      if (args[0] === 'terminal' && args[1] === 'list') return { terminals: state.terminals || [] }
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }] }
+      if (args[0] === 'agent' && args[1] === 'launch') return { outcome: { kind: 'terminal', handle: 'term_new_sup' } }
+      return {}
+    }
+  }
+  const of = (calls: string[][], a: string, b: string) => calls.filter((c) => c[0] === a && c[1] === b)
+
+  it('creates the project\'s mentat worktree when it is missing, then launches the session there', async () => {
+    const paths = makeTempPaths()
+    const calls: string[][] = []
+    const res = await executeWake({ ...base, supervisorTarget: 'project:proj_1' }, 'auto', {
+      paths,
+      cli: targetCli({ worktrees: [MAIN] }, calls),
+      skipLockCheck: true
+    })
+    assert.equal(res.action, 'check', res.message)
+    const created = of(calls, 'worktree', 'create')
+    assert.equal(created.length, 1)
+    assert.equal(created[0][created[0].indexOf('--name') + 1], 'mentat')
+    assert.equal(created[0][created[0].indexOf('--project') + 1], 'proj_1')
+    assert.ok(created[0].includes('--no-parent'))
+    const launched = of(calls, 'agent', 'launch')
+    assert.equal(launched.length, 1)
+    assert.ok(launched[0].includes('path:/tmp/ws/alpha/mentat'), launched[0].join(' '))
+    assert.match(res.message, /mentat worktree of alpha/)
+  })
+
+  it('does not launch, and warns, when the mentat worktree cannot be created', async () => {
+    const paths = makeTempPaths()
+    const calls: string[][] = []
+    const res = await executeWake({ ...base, supervisorTarget: 'project:proj_1' }, 'auto', {
+      paths,
+      cli: targetCli({ worktrees: [MAIN], createFails: true }, calls),
+      skipLockCheck: true
+    })
+    assert.equal(res.action, 'skipped')
+    assert.equal(res.warning, true)
+    assert.match(res.message, /branch already exists/)
+    assert.equal(of(calls, 'agent', 'launch').length, 0)
+    assert.equal(readCount(paths.requestedPath), 0)
+  })
+
+  it('uses the agent session already in the mentat worktree, not one elsewhere, and creates nothing', async () => {
+    const paths = makeTempPaths()
+    const calls: string[][] = []
+    const terminals = [
+      { handle: 'term_main', tabId: 't1', leafId: 'l', worktreeId: MAIN.id, connected: true, writable: true },
+      { handle: 'term_mentat', tabId: 't2', leafId: 'l', worktreeId: MENTAT.id, connected: true, writable: true }
+    ]
+    const agents = [
+      { paneKey: 't1:l', state: 'idle', title: 'Orca backlog supervisor' },
+      { paneKey: 't2:l', state: 'idle', title: 'anything' }
+    ]
+    const res = await executeWake({ ...base, supervisorTerminal: 'term_main', supervisorTarget: 'project:proj_1' }, 'auto', {
+      paths,
+      cli: targetCli({ worktrees: [MAIN, MENTAT], terminals, agents }, calls),
+      skipLockCheck: true
+    })
+    assert.equal(res.action, 'check', res.message)
+    assert.equal(res.supervisorHandle, 'term_mentat')
+    assert.equal(of(calls, 'worktree', 'create').length, 0)
+    assert.equal(of(calls, 'agent', 'launch').length, 0)
+    const sent = of(calls, 'orchestration', 'send')
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0][sent[0].indexOf('--to') + 1], 'term_mentat')
+  })
+
+  it('skips with a warning, launching nothing, when the picked session is gone', async () => {
+    const paths = makeTempPaths()
+    const calls: string[][] = []
+    const terminals = [{ handle: 'term_other', tabId: 't1', leafId: 'l', connected: true, writable: true }]
+    const agents = [{ paneKey: 't1:l', state: 'idle', title: 'Orca backlog supervisor' }]
+    const res = await executeWake({ ...base, supervisorTerminal: 'term_gone', supervisorTarget: 'session:term_gone' }, 'auto', {
+      paths,
+      cli: targetCli({ worktrees: [MAIN], terminals, agents }, calls),
+      skipLockCheck: true
+    })
+    assert.equal(res.action, 'skipped')
+    assert.equal(res.warning, true)
+    assert.match(res.message, /term_gone is not connected/)
+    assert.equal(of(calls, 'agent', 'launch').length, 0)
+    assert.equal(of(calls, 'orchestration', 'send').length, 0)
+  })
+
+  it('warns when the picked session has no agent in it, and sends nothing', async () => {
+    const paths = makeTempPaths()
+    const calls: string[][] = []
+    const terminals = [{ handle: 'term_shell', tabId: 't1', leafId: 'l', connected: true, writable: true }]
+    const res = await executeWake({ ...base, supervisorTerminal: 'term_shell', supervisorTarget: 'session:term_shell' }, 'auto', {
+      paths,
+      cli: targetCli({ worktrees: [MAIN], terminals, agents: [] }, calls),
+      skipLockCheck: true
+    })
+    assert.equal(res.action, 'skipped')
+    assert.equal(res.warning, true)
+    assert.match(res.message, /no agent running/)
+    assert.equal(of(calls, 'agent', 'launch').length + of(calls, 'orchestration', 'send').length, 0)
+  })
+
+  it('keeps the session it launched in the mentat worktree before its agent is listed, launching no second one', async () => {
+    const paths = makeTempPaths()
+    const calls: string[][] = []
+    const terminals = [{ handle: 'term_mentat', tabId: 't2', leafId: 'l', worktreeId: MENTAT.id, connected: true, writable: true }]
+    const res = await executeWake({ ...base, supervisorTerminal: 'term_mentat', supervisorTarget: 'project:proj_1' }, 'auto', {
+      paths,
+      cli: targetCli({ worktrees: [MAIN, MENTAT], terminals, agents: [] }, calls),
+      skipLockCheck: true
+    })
+    assert.equal(res.action, 'skipped', res.message)
+    assert.equal(res.supervisorHandle, 'term_mentat')
+    assert.equal(of(calls, 'agent', 'launch').length + of(calls, 'worktree', 'create').length, 0)
+  })
+})
+
+describe('worker: supervisor.setSupervisorTarget', () => {
+  it('stores a picked session as the supervisor terminal and lists projects with sessions in the snapshot', async () => {
+    const paths = makeTempPaths()
+    const world: FakeWorld = {
+      projects: [
+        { id: 'p2', displayName: 'beta', kind: 'git', sourceRepoIds: ['r2'] },
+        { id: 'p1', displayName: 'alpha', kind: 'git', sourceRepoIds: ['r1'] }
+      ],
+      terminals: [{ handle: 'term_w', title: 'Worker', tabId: 't2', leafId: 'l2', worktreeId: 'r1::/tmp/alpha', worktreePath: '/tmp/alpha', connected: true, writable: true }],
+      agents: [{ orcaSessionId: 's2', agent: 'codex', state: 'idle', title: 'Worker', paneKey: 't2:l2', worktreeId: 'r1::/tmp/alpha' }]
+    }
+    const { host, w } = await mountWith(paths, worldCli(world, []))
+
+    const snap: any = await w.request('supervisor.setSupervisorTarget', { target: 'session:term_w' })
+    assert.equal(snap.clock.supervisorTarget, 'session:term_w')
+    assert.equal(snap.clock.supervisorTerminal, 'term_w')
+    assert.deepEqual(snap.clock.supervisorTargets.map((p: any) => p.name), ['alpha', 'beta'])
+    assert.deepEqual(snap.clock.supervisorTargets[0].sessions.map((s: any) => s.handle), ['term_w'])
+    assert.equal(host.data().settings.supervisorTarget, 'session:term_w')
+    assert.equal(host.data().settings.supervisorTerminal, 'term_w')
+
+    const next: any = await w.request('supervisor.setSupervisorTarget', { target: 'project:p1' })
+    assert.equal(next.clock.supervisorTarget, 'project:p1')
+    assert.equal(host.data().settings.supervisorTerminal, '')
+    await w.deactivate()
+  })
+
+  it('takes over the project an older version stored, shown as its id, until the owner picks again', async () => {
+    const paths = makeTempPaths()
+    const { host, w } = await mountWith(paths, worldCli({ ...SUPERVISOR_WORLD }, []), { supervisorProject: 'alpha' })
+    const snap: any = await w.request('supervisor.snapshot')
+    assert.equal(snap.clock.supervisorTarget, 'project:p1')
+
+    const next: any = await w.request('supervisor.setSupervisorTarget', { target: '' })
+    assert.equal(next.clock.supervisorTarget, '')
+    assert.equal(host.data().storage['supervisor.target'], '')
+    await w.deactivate()
+  })
+
+  it('refuses a malformed choice and a session that is not connected', async () => {
+    const paths = makeTempPaths()
+    const { host, w } = await mountWith(paths, worldCli({ ...SUPERVISOR_WORLD }, []))
+    await assert.rejects(() => w.request('supervisor.setSupervisorTarget', { target: 'alpha' }), /not a supervisor session choice/)
+    await assert.rejects(() => w.request('supervisor.setSupervisorTarget', { target: 'session:term_nope' }), /not connected/)
+    assert.equal(host.data().settings.supervisorTarget ?? '', '')
+    await w.deactivate()
   })
 })
 
@@ -784,7 +974,7 @@ describe('Supervisor home as the default launch folder', () => {
       return {}
     }
   }
-  const unset = { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorProject: '' }
+  const unset = { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '', supervisorTarget: '' }
 
   it('launches in the supervisor home main worktree, found by path, when no project is selected', async () => {
     const paths = makeTempPaths()
@@ -820,13 +1010,20 @@ describe('Supervisor home as the default launch folder', () => {
     const paths = makeTempPaths()
     fs.mkdirSync(paths.supervisorHome, { recursive: true })
     const launched: string[][] = []
-    const base = launchCli([{ projectId: 'proj_1', repoId: 'repo_1', isMainWorktree: true, path: '/tmp/alpha' }, { repoId: 'sv', isMainWorktree: true, path: paths.supervisorHome }], launched)
+    const base = launchCli(
+      [
+        { projectId: 'proj_1', repoId: 'repo_1', isMainWorktree: true, path: '/tmp/alpha' },
+        { projectId: 'proj_1', repoId: 'repo_1', isMainWorktree: false, path: '/tmp/ws/alpha/mentat' },
+        { repoId: 'sv', isMainWorktree: true, path: paths.supervisorHome }
+      ],
+      launched
+    )
     const cli = async (args: string[]) =>
       args[0] === 'project' && args[1] === 'list'
         ? { projects: [{ id: 'proj_1', displayName: 'alpha', kind: 'git', sourceRepoIds: ['repo_1'] }] }
         : base(args)
-    await executeWake({ ...unset, supervisorProject: 'alpha' }, 'auto', { paths, cli, skipLockCheck: true })
-    assert.ok(launched[0].includes('path:/tmp/alpha'))
+    await executeWake({ ...unset, supervisorTarget: 'project:proj_1' }, 'auto', { paths, cli, skipLockCheck: true })
+    assert.ok(launched[0].includes('path:/tmp/ws/alpha/mentat'), launched[0].join(' '))
   })
 
   it('falls back to the home folder, and says so, when the supervisor home is not an Orca worktree', async () => {
@@ -2259,7 +2456,7 @@ describe('worker: clock wakes', () => {
     assert.equal(wakes(), 2)
 
     faults.badReads = 1
-    await w.request('supervisor.setSupervisorProject', { project: '' })
+    await w.request('supervisor.setSupervisorTarget', { target: '' })
     const before = wakes()
     await advance(400)
 
@@ -2302,7 +2499,7 @@ describe('worker: clock wakes', () => {
     await advance(130)
 
     faults.overlay = { intervalSeconds: 300 }
-    await w.request('supervisor.setSupervisorProject', { project: '' })
+    await w.request('supervisor.setSupervisorTarget', { target: '' })
     const before = wakes()
     await advance(910)
 

@@ -84,8 +84,15 @@ goes wrong (errors go to the error log):
   are never overwritten and an existing repository's history is never touched.
 - **Registers it with Orca** (`repo add --path <dir> --kind git`), matched by real
   path, never by name, and only when it is not registered yet.
-- **Launches the supervisor there** when the `supervisorProject` setting is empty
-  (the main worktree of this repository, found by path).
+- **Launches the supervisor there** by default (the main worktree of this
+  repository, found by path). The **Session** picker in the Clock & Precheck card
+  changes that: it lists every project in alphabetical order with its connected
+  sessions. Pick a session and the wakes use that session only (when it is gone
+  the wake is skipped with a warning, and you pick again). Pick a project and
+  the wakes use an agent session in that project's own worktree called `mentat`;
+  Mentat creates the worktree (`orca worktree create --name mentat`) and
+  launches the session when either is missing. The choice is the
+  `supervisorTarget` setting.
 - **Commits what changed in it**, as `Mentat <mentat@localhost>`, when the prompt
   folder is inside the repository: after a self-review (`chore: supervisor
   self-review after check #<n>`) and after you approve, reject or switch a prompt

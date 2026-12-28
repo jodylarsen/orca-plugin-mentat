@@ -9,6 +9,7 @@ import type {
   UnmappedAgent
 } from './protocol'
 import { deriveSessionState, isExplicitAgentBlocker, normalizeAgentState } from './session-states'
+import { parseSupervisorTarget, supervisorTargetProjects, type SupervisorTargetProject } from './supervisor-target'
 import { defaultCliRunner, mergeExcludedProjects, type CliRunner } from './supervisor-state'
 
 const TERMINAL_LIST_LIMIT = '2000'
@@ -123,6 +124,8 @@ export interface CollectedOrcaData {
   supervisorHandle: string
   supervisorAgentState: string
   discoveredSupervisorTerminal?: string
+  /** Every local project with its connected sessions, for the supervisor session picker. */
+  supervisorTargets: SupervisorTargetProject[]
   activeSupervisors: string[]
   automationEnabled: boolean
   automationLastRunAt: number | null
@@ -214,7 +217,8 @@ export async function collectOrcaMindMap(
   let supTerm = settings.supervisorTerminal
     ? allTerminals.find((t) => t.handle === settings.supervisorTerminal && t._host === 'local')
     : undefined
-  if (!supTerm) {
+  // The title fallback is only for the default; a picked session or project is never swapped for another.
+  if (!supTerm && parseSupervisorTarget(settings.supervisorTarget).kind === 'home') {
     const fallbackSup = allAgents.find(
       (a) =>
         a._host === 'local' &&
@@ -851,6 +855,11 @@ export async function collectOrcaMindMap(
     supervisorHandle,
     supervisorAgentState,
     discoveredSupervisorTerminal: supTerm?.handle || undefined,
+    supervisorTargets: supervisorTargetProjects(
+      allProjects.filter((p) => p._host === 'local'),
+      allTerminals.filter((t) => t._host === 'local'),
+      allAgents.filter((a) => a._host === 'local')
+    ),
     activeSupervisors,
     automationEnabled,
     automationLastRunAt,
