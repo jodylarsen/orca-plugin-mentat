@@ -26,7 +26,7 @@ import {
   proposalViewHtml
 } from './prompt-proposals.js'
 import { buildVisibleTree, resolveVisibleRelationships } from './mindmap.js'
-import { selfReviewHtml } from './views.js'
+import { selfReviewHtml, supervisorTargetSelectHtml } from './views.js'
 
 test('confirm gate: first press arms, second press within ttl confirms', () => {
   let t = 1000
@@ -667,4 +667,29 @@ test('Active Prompt card and views: a .md version or proposal is shown without i
 
   const currentView = { ...VIEW, fileName: 'supervisor-prompt-v9.md', approvedVersion: 'supervisor-prompt-v8' }
   assert.match(currentViewHtml({ unapprovedPrompt: { message: 'm', remedies: ['review'] } }, { currentView }), /current\.txt now: v9</)
+})
+
+test('supervisor session picker: home first, then each project with its mentat option and sessions', () => {
+  const html = supervisorTargetSelectHtml({
+    supervisorTarget: 'session:term_1',
+    supervisorTargets: [
+      { id: 'p1', name: 'alpha <b>', canHostMentat: true, sessions: [{ handle: 'term_1', label: 'main · Codex (idle)' }] },
+      { id: 'f1', name: 'notes', canHostMentat: false, sessions: [] }
+    ]
+  })
+  assert.match(html, /id="supervisor-target-select"/)
+  assert.ok(html.indexOf('value=""') < html.indexOf('<optgroup'))
+  assert.match(html, /<optgroup label="alpha &lt;b&gt;">/)
+  assert.match(html, /<option value="project:p1"[^>]*>alpha &lt;b&gt;: its &quot;mentat&quot; worktree<\/option>/)
+  assert.match(html, /<option value="session:term_1"[^>]* selected>/)
+  // A folder project with no session offers nothing, so it gets no group.
+  assert.doesNotMatch(html, /label="notes"/)
+  assert.doesNotMatch(html, /alpha <b>/)
+})
+
+test('supervisor session picker: a pick that is no longer offered stays shown, marked', () => {
+  const gone = supervisorTargetSelectHtml({ supervisorTarget: 'session:term_9', supervisorTargets: [] })
+  assert.match(gone, /<option value="session:term_9"[^>]* selected>term_9 \(not connected\)<\/option>/)
+  const none = supervisorTargetSelectHtml({ supervisorTarget: '', supervisorTargets: [] })
+  assert.match(none, /<option value=""[^>]* selected>Supervisor home \(default\)<\/option>/)
 })
