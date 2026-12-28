@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import {
   ASK_POLICY_MARKER,
+  askDelegationLine,
   askPolicyInstructions,
   checkStandingDefault,
   extractRefs,
@@ -308,9 +309,31 @@ describe('ask note', () => {
 
   it('urgent items bypass the hold at any hour', () => {
     const night = { due: false, next: '07:30 tomorrow', outsideWindow: true }
-    assert.match(formatAskNote({ ...base, status: night }), /Urgent items \(a security exposure, a risk of data loss, a live outage, a deadline today\) are asked at once, at any hour/)
-    assert.match(formatAskNote(base), /asked at once, at any hour/)
-    assert.match(askPolicyInstructions('/d'), /Interrupt at once, at any hour and inside or outside the window, only for an urgent item/)
+    assert.match(formatAskNote({ ...base, status: night }), /Urgent items \(a security exposure, a risk of data loss, a live outage, a deadline today\) are handed to the session that asks them at once, at any hour/)
+    assert.match(formatAskNote(base), /at once, at any hour/)
+    assert.match(askPolicyInstructions('/d'), /Hand one out at once, at any hour and inside or outside the window, only for an urgent item/)
+  })
+
+  it('never makes the supervisor the asker: the task session asks, or a new session in the supervisor worktree', () => {
+    const policy = askPolicyInstructions('/d')
+    assert.match(policy, /You never ask\. Never put a question to the owner in your own session/)
+    assert.match(policy, /asked by the session working on that task/)
+    assert.match(policy, /asked by a new session started in your own project and worktree, never in another one/)
+    assert.doesNotMatch(policy, /Only you ask|One asker|batched question set/)
+
+    // Every check carries the rule, whatever the digest says, and names the supervisor's own worktree.
+    for (const input of [base, { ...base, digestEnabled: false }, { ...base, status: { due: true, slotKey: '2026-12-24 08:30', next: '09:30', outsideWindow: false } }]) {
+      const note = formatAskNote({ ...input, supervisorWorktree: '/ws/alpha/mentat' })
+      assert.match(note, /never ask the owner in this session/)
+      assert.match(note, /orca agent launch --environment local --worktree path:'\/ws\/alpha\/mentat' --surface terminal/)
+      assert.doesNotMatch(note, /batched question set/)
+    }
+    assert.match(formatAskNote(base), /`--worktree` set to the worktree of your own session/)
+  })
+
+  it('quotes the worktree path for the shell it will be pasted into', () => {
+    assert.match(askDelegationLine("/ws/it's here/mentat", false), /path:'\/ws\/it'\\''s here\/mentat'/)
+    assert.match(askDelegationLine("C:\\ws\\it's\\mentat", true), /path:'C:\\ws\\it''s\\mentat'/)
   })
 
   it('lists earlier answers, defaults and refused defaults', () => {

@@ -785,8 +785,9 @@ describe('Supervisor session picked in the panel', () => {
   const base = { ...TEST_SETTINGS, supervisorTerminal: '', automationId: '' }
 
   function targetCli(state: { worktrees: unknown[]; terminals?: unknown[]; agents?: unknown[]; createFails?: boolean }, calls: string[][]) {
-    return async (args: string[]) => {
-      calls.push(args)
+    return async (args: string[], options?: { stdin?: string }) => {
+      // A body sent on stdin is kept as the last element, so a test can read what was sent.
+      calls.push(options?.stdin ? [...args, options.stdin] : args)
       if (args[0] === 'project' && args[1] === 'list') return { projects: [PROJECT] }
       if (args[0] === 'worktree' && args[1] === 'list') return { worktrees: state.worktrees }
       if (args[0] === 'worktree' && args[1] === 'create') {
@@ -821,6 +822,10 @@ describe('Supervisor session picked in the panel', () => {
     assert.equal(launched.length, 1)
     assert.ok(launched[0].includes('path:/tmp/ws/alpha/mentat'), launched[0].join(' '))
     assert.match(res.message, /mentat worktree of alpha/)
+    // The check tells the supervisor where a session for cross-task questions goes: its own worktree.
+    const prompt = launched[0][launched[0].indexOf('--prompt') + 1]
+    assert.match(prompt, /never ask the owner in this session/)
+    assert.match(prompt, /--worktree path:'\/tmp\/ws\/alpha\/mentat'/)
   })
 
   it('does not launch, and warns, when the mentat worktree cannot be created', async () => {
@@ -843,7 +848,7 @@ describe('Supervisor session picked in the panel', () => {
     const calls: string[][] = []
     const terminals = [
       { handle: 'term_main', tabId: 't1', leafId: 'l', worktreeId: MAIN.id, connected: true, writable: true },
-      { handle: 'term_mentat', tabId: 't2', leafId: 'l', worktreeId: MENTAT.id, connected: true, writable: true }
+      { handle: 'term_mentat', tabId: 't2', leafId: 'l', worktreeId: MENTAT.id, worktreePath: MENTAT.path, connected: true, writable: true }
     ]
     const agents = [
       { paneKey: 't1:l', state: 'idle', title: 'Orca backlog supervisor' },
@@ -861,6 +866,7 @@ describe('Supervisor session picked in the panel', () => {
     const sent = of(calls, 'orchestration', 'send')
     assert.equal(sent.length, 1)
     assert.equal(sent[0][sent[0].indexOf('--to') + 1], 'term_mentat')
+    assert.match(sent[0][sent[0].length - 1], /--worktree path:'\/tmp\/ws\/alpha\/mentat'/)
   })
 
   it('skips with a warning, launching nothing, when the picked session is gone', async () => {

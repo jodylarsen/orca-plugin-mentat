@@ -26,8 +26,11 @@ export function askPolicyInstructions(defaultsDir: string): string {
 - Look up before you ask. Search the whole decision ledger and every project's briefs for the item's ID and for each PR, branch, commit and ticket the question names, including answers given in other sessions. If the owner already answered it, act on that answer after re-checking live state, and do not ask again. If a question on the same item is still open, add to it instead of opening another. Re-ask only when a fact the answer rested on has changed: say what changed and use a new ID (<ID>-R2).
 - Read the standing defaults. Each project may have owner-written defaults in ${defaultsDir}/<project>.json; Mentat lists them, and any it refused, in each check. A default settles routine choices of the kind it describes and nothing else. Never write or edit a standing default yourself: propose one in a brief and let the owner add it.
 - Decide and report. When an existing rule, an earlier answer or a standing default settles the choice, or the only sensible option is to wait or do nothing, do not ask: act within that authority, name the rule or answer you relied on in the ledger detail and in your report, and move on.
-- Batch the rest. Follow the ask-digest line Mentat adds to each check. While no batch is due, record the blocker and write the brief as usual but do not interrupt the owner. When a batch is due, put every open question into one batched set, each labelled with its ID, and include reminders whose date has come. Outside the batch window nothing non-urgent is asked; it waits for the first batch of the next window. Interrupt at once, at any hour and inside or outside the window, only for an urgent item: a security exposure, a risk of data loss, a live outage, or a deadline today.
-- One asker. Only you ask the owner. A question another session or agent wants answered comes to you and joins the digest; do not let two sessions ask the same item.
+- You never ask. Never put a question to the owner in your own session by any means: no question tool, no prompt left waiting in your terminal, no message of yours that waits for the owner's reply. Every question is asked by another session, and each item by one session only:
+  - A question about one task is asked by the session working on that task. Mail that session the item's ID, the path of its brief, the options and your recommendation, and tell it to ask the owner there and mail you the owner's answer in the owner's words under that ID.
+  - A question that spans tasks or projects, or whose session is gone, is asked by a new session started in your own project and worktree, never in another one. Mentat gives the command in each check. Give it the same material and the same instruction, and put all such questions of one batch into one new session.
+  - A question another session wants answered stays with that session: it asks the owner itself, at the time the ask digest allows, and reports the answer to you. Record each answer in the ledger when the asking session reports it.
+- Batch the rest. Follow the ask-digest line Mentat adds to each check. While no batch is due, record the blocker and write the brief as usual but hand no question out. When a batch is due, hand out every open question, each labelled with its ID, with reminders whose date has come: one message per task session carrying all of its questions, and one new session for all the cross-task ones. Outside the batch window nothing non-urgent is handed out; it waits for the first batch of the next window. Hand one out at once, at any hour and inside or outside the window, only for an urgent item: a security exposure, a risk of data loss, a live outage, or a deadline today.
 - Recommend what the owner is likely to choose. For hardening or safety scope, lead with the thorough option. When the only cost of fixing a reviewer's finding is another review round, fix it instead of asking whether to decline it.`
 }
 
@@ -336,6 +339,8 @@ export function writeDigestSlot(file: string, slotKey: string): void {
 }
 
 export interface AskNoteInput {
+  /** Folder of the supervisor session's worktree, where a session for cross-task questions is started. */
+  supervisorWorktree?: string
   digestEnabled: boolean
   window: DigestWindow
   status: DigestStatus
@@ -356,30 +361,51 @@ function scheduleText(w: DigestWindow): string {
 }
 
 const URGENT_TEXT =
-  'Urgent items (a security exposure, a risk of data loss, a live outage, a deadline today) are asked at once, at any hour.'
+  'Urgent items (a security exposure, a risk of data loss, a live outage, a deadline today) are handed to the session that asks them at once, at any hour.'
 
 function digestLine(input: AskNoteInput): string {
   if (!input.digestEnabled) {
-    return 'Ask digest: off. Ask an open question when it arises, after the lookup step.'
+    return 'Ask digest: off. Hand an open question to the session that asks it when it arises, after the lookup step.'
   }
   const { status } = input
   if (status.due) {
     const at = status.slotKey ? status.slotKey.slice(11) : ''
-    return `Ask digest: the ${at} batch is due in this check. Put every open owner question into one batched question set, each labelled with its ID, plus any reminders whose time has come. Batches go out ${scheduleText(input.window)}.`
+    return `Ask digest: the ${at} batch is due in this check. Hand out every open owner question, each labelled with its ID, plus any reminders whose time has come: one message per task session with all of its questions, and one new session for all the cross-task ones. Batches go out ${scheduleText(input.window)}.`
   }
   const hold = status.outsideWindow
     ? `Outside the batch window (${scheduleText(input.window)}): hold every non-urgent question until the ${status.next} batch.`
     : `No batch due (batches go out ${scheduleText(input.window)}; the next is at ${status.next}): hold non-urgent questions.`
-  return `Ask digest: ${hold} Record the blocker and write the brief, but do not ask yet. ${URGENT_TEXT}`
+  return `Ask digest: ${hold} Record the blocker and write the brief, but hand no question out yet. ${URGENT_TEXT}`
 }
 
 function answeredAt(ms: number): string {
   return Number.isFinite(ms) && ms > 0 && !Number.isNaN(new Date(ms).getTime()) ? new Date(ms).toISOString() : 'at an unknown time'
 }
 
+/** Quoted for a POSIX shell or PowerShell alike: single quotes, with an inner one doubled or closed and reopened. */
+function quotedPath(p: string, windows: boolean): string {
+  return windows ? `'${p.replace(/'/g, "''")}'` : `'${p.replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * Who asks: never the supervisor. Added to every check, so it also holds for a prompt version
+ * written when the supervisor was the one asker. The command names the supervisor's own worktree.
+ */
+export function askDelegationLine(supervisorWorktree?: string, windows = process.platform === 'win32'): string {
+  const where = supervisorWorktree
+    ? `\`orca agent launch --environment local --worktree path:${quotedPath(supervisorWorktree, windows)} --surface terminal --prompt <the questions>\`, with the agent, model and effort from the Mentat launch preferences`
+    : '`orca agent launch` with `--worktree` set to the worktree of your own session (`orca worktree current`), with the agent, model and effort from the Mentat launch preferences'
+  return (
+    'Who asks (this replaces any rule above that makes you the one who asks the owner): never ask the owner in this session. ' +
+    'A question about one task goes by mail to the session working on that task, which asks the owner there. ' +
+    `A question across tasks or projects goes to a new session in your own project and worktree: ${where}. ` +
+    'Each asking session mails you the answer in the owner\'s words; you record it.'
+  )
+}
+
 /** The per-check ask note added after the prompt. */
 export function formatAskNote(input: AskNoteInput): string {
-  const parts: string[] = [`Ask policy for this check. ${digestLine(input)}`]
+  const parts: string[] = [`Ask policy for this check. ${digestLine(input)}`, askDelegationLine(input.supervisorWorktree)]
   if (input.priorAnswers.length > 0) {
     const lines = input.priorAnswers.map(
       (p) =>

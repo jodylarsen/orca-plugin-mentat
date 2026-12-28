@@ -1643,7 +1643,7 @@ export interface AskNote {
  * PR or ticket as an item about to be asked, and each project's standing
  * defaults. Unreadable briefs or ledger give an empty lookup, never a failed wake.
  */
-export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings, nowMs: number): AskNote {
+export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings, nowMs: number, supervisorWorktree?: string): AskNote {
   const digestEnabled = settings.askDigestEnabled !== false
   const window = digestWindow(settings.askDigestStart, settings.askDigestEnd, settings.askDigestIntervalMinutes)
   const status = digestStatus(nowMs, window, readDigestSlot(paths.askDigestPath), settings.intervalSeconds)
@@ -1657,7 +1657,7 @@ export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings,
   const ledger = readLedgerDetailed(paths).events
   const pending = statuses.flatMap((st) => st.pendingDrafts.map((draft) => ({ project: st.project, draft })))
   const defaults = statuses.map((st) => ({ project: st.project, ...readStandingDefaults(defaultsDir(paths), st.project) }))
-  const note = formatAskNote({ digestEnabled, window, status, priorAnswers: findPriorAnswers(pending, ledger), defaults })
+  const note = formatAskNote({ supervisorWorktree, digestEnabled, window, status, priorAnswers: findPriorAnswers(pending, ledger), defaults })
   return { note, digestSlot: digestEnabled && status.due ? status.slotKey : undefined }
 }
 
@@ -1870,7 +1870,8 @@ async function performWake(
 
   let blockedAgents: AgentRef[] = []
   let digestCarried: string | undefined
-  const buildCheckBody = (cycle: number): string => {
+  /** `supervisorWorktree`: the folder the supervisor session runs in, where it starts a session for cross-task questions. */
+  const buildCheckBody = (cycle: number, supervisorWorktree?: string): string => {
     // Only the prompt the owner approved: an out-of-band change to current.txt is reported, not used.
     const activePrompt = resolveActivePrompt(paths)
     if (activePrompt.warning) opts.logError?.('prompt-approval', activePrompt.warning.message)
@@ -1886,7 +1887,7 @@ async function performWake(
     if (!template.includes(ASK_POLICY_MARKER) && settings.askPolicyForCustomPrompts !== false) {
       body = `${body}\n\n${askPolicyInstructions(defaultsDir(paths))}`
     }
-    const ask = collectAskNote(paths, settings, nowMs)
+    const ask = collectAskNote(paths, settings, nowMs, supervisorWorktree)
     digestCarried = ask.digestSlot
     body = `${body}\n\n${ask.note}`
     const gapNote = formatBriefGapNote(collectBriefGaps(paths, settings.excludedProjects, blockedAgents))
@@ -1982,7 +1983,7 @@ async function performWake(
     }
 
     const cycle = completed + 1
-    const body = buildCheckBody(cycle)
+    const body = buildCheckBody(cycle, targetWorktree.slice('path:'.length))
     const args = await launchArgs(cli, readSelection(paths))
     const launched = await cli([
       'agent',
@@ -2105,7 +2106,7 @@ async function performWake(
   }
 
   const cycle = decision.cycle
-  const body = buildCheckBody(cycle)
+  const body = buildCheckBody(cycle, typeof term.worktreePath === 'string' && term.worktreePath ? term.worktreePath : undefined)
 
   const res = await cli(
     [
