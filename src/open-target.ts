@@ -89,6 +89,23 @@ export function realpathOrNull(p: string): string | null {
   }
 }
 
+/**
+ * Where `p` leads once links are followed, also when its last folders do not exist yet: the
+ * nearest existing ancestor's real path with the missing names put back. Null when nothing exists.
+ */
+export function realpathThroughMissing(p: string): string | null {
+  const missing: string[] = []
+  let current = pathMod.resolve(p)
+  for (;;) {
+    const real = realpathOrNull(current)
+    if (real) return pathMod.join(real, ...missing.reverse())
+    const parent = pathMod.dirname(current)
+    if (parent === current) return null
+    missing.push(pathMod.basename(current))
+    current = parent
+  }
+}
+
 export interface WorkspaceRoot {
   workspaceId?: string
   root: string

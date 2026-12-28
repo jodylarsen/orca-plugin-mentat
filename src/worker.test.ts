@@ -2257,7 +2257,8 @@ describe('worker: supervisorPromptDir setting', () => {
       if ((err as NodeJS.ErrnoException).code !== 'EPERM') throw err
       canLink = false
     }
-    const refusals = ['~/.ssh', paths.home, paths.stateDir, ...(canLink ? [link] : [])]
+    // A folder that does not exist yet under a link to a refused folder is refused too.
+    const refusals = ['~/.ssh', paths.home, paths.stateDir, ...(canLink ? [link, path.join(link, 'not-yet', 'created')] : [])]
     for (const setting of refusals) {
       const { w, snap } = await mountCustom(setting, paths)
       assert.equal(snap.clock.activePromptText, 'Check {cycle} write to {completed_path}', setting)
