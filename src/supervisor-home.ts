@@ -142,7 +142,7 @@ async function runGit(io: SupervisorHomeIo, cwd: string, args: string[], what: s
 }
 
 /** `git commit` with the neutral identity given per command, no hooks and no signing. */
-function commitArgs(message: string): string[] {
+function commitArgs(message: string, scope: string[] = []): string[] {
   return [
     '-c',
     `user.name=${COMMIT_IDENTITY.name}`,
@@ -154,7 +154,9 @@ function commitArgs(message: string): string[] {
     '--no-verify',
     '--no-gpg-sign',
     '-m',
-    message
+    message,
+    // With a scope, only that folder's changes are committed, whatever else is already staged.
+    ...(scope.length ? ['--', ...scope] : [])
   ]
 }
 
@@ -306,10 +308,10 @@ export async function commitSupervisorHome(
   await runGit(io, dir, ['add', '-A', '--', ...(scope.length ? scope : ['.'])], 'git add')
   // Unstaged again by name rather than excluded by pathspec: git refuses an exclude that names an ignored file.
   await runGit(io, dir, ['reset', '-q', '--', ...excluded], 'git reset')
-  const staged = await io.git(dir, ['diff', '--cached', '--quiet'])
+  const staged = await io.git(dir, ['diff', '--cached', '--quiet', ...(scope.length ? ['--', ...scope] : [])])
   if (staged.code === 0) return { committed: false }
   if (staged.code !== 1) throw failure('git diff --cached', staged)
-  await runGit(io, dir, commitArgs(message), 'git commit')
+  await runGit(io, dir, commitArgs(message, scope), 'git commit')
   return { committed: true }
 }
 

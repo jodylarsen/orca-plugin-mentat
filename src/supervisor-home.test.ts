@@ -391,6 +391,18 @@ describe('commitSupervisorHome', { skip: !hasGit }, () => {
     assert.match(git(dir, 'status', '--porcelain'), /notes-with-secrets\.txt/)
   })
 
+  it('with `only`, a file already staged outside the folder stays staged and uncommitted', async () => {
+    const dir = await homeRepo()
+    fs.writeFileSync(path.join(dir, 'staged-notes.txt'), 'x\n')
+    git(dir, 'add', 'staged-notes.txt')
+    fs.writeFileSync(path.join(dir, 'prompts/new.md'), 'x\n')
+    assert.equal((await commitSupervisorHome(dir, 'chore: scoped', io, { only: [path.join(dir, 'prompts')] })).committed, true)
+    assert.deepEqual(git(dir, 'show', '--name-only', '--format=', 'HEAD').split('\n'), ['prompts/new.md'])
+    assert.match(git(dir, 'status', '--porcelain'), /A\s+staged-notes\.txt/)
+    // Nothing in the folder changed: nothing to commit, although the index is not empty.
+    assert.equal((await commitSupervisorHome(dir, 'chore: again', io, { only: [path.join(dir, 'prompts')] })).committed, false)
+  })
+
   it('commits nothing when git resolves to a parent repository (an incomplete .git)', async () => {
     const parent = tempDir()
     git(parent, 'init', '-q')
