@@ -75,6 +75,7 @@ describe('supervisor home settings', () => {
     for (const exe of ['orca', 'orca-ide', 'timeout 60 orca', 'timeout 60 orca-ide', 'timeout 120 orca', 'timeout 120 orca-ide']) {
       assert.equal(deny.includes(`Bash(${exe} plugin:*)`), true, `${exe} plugin`)
       assert.equal(deny.includes(`Bash(${exe} --json plugin:*)`), true, `${exe} --json plugin`)
+      assert.equal(deny.includes(`Bash(${exe} -*)`), true, `${exe} with a flag before the command`)
     }
     assert.equal((SUPERVISOR_SETTINGS.permissions.allow as string[]).some((rule) => rule.includes('git rev-list:*')), false)
   })
