@@ -45,9 +45,18 @@ const git = (cwd: string, ...args: string[]): string =>
 const io = { git: nodeGit, fs: nodeHomeFs }
 
 describe('supervisor home settings', () => {
-  it('equals the fixture copied from the reference supervisor home, byte for byte', () => {
+  it('equals the stored fixture, byte for byte (the reference supervisor home plus the narrowed git rules of issue #57)', () => {
     assert.equal(supervisorSettingsText(), fs.readFileSync(FIXTURE, 'utf8'))
     assert.deepEqual(SUPERVISOR_SETTINGS, JSON.parse(fs.readFileSync(FIXTURE, 'utf8')))
+  })
+
+  it('allows no git option that writes a file or runs a program (issue #57)', () => {
+    const allow: string[] = SUPERVISOR_SETTINGS.permissions.allow
+    const gitRules = allow.filter((rule) => rule.startsWith('Bash(git '))
+    for (const rule of gitRules) {
+      if (/^Bash\(git (log|diff|show|fetch|remote|branch|merge)\b/.test(rule)) assert.equal(rule.includes(':*'), false, `open-ended git rule ${rule}`)
+    }
+    assert.equal(allow.some((rule) => /git (fetch|remote|merge|branch)/.test(rule)), false)
   })
 
   it('carries nothing that belongs to one machine or site', () => {
