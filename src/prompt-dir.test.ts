@@ -19,7 +19,9 @@ afterEach(() => {
   while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
 })
 
-const HOME = path.resolve('/home/someone')
+// Fixtures are built under the temp folder, so they are absolute on every platform and name no account.
+const HOME = path.resolve(path.join(os.tmpdir(), 'mentat-home-fixture'))
+const FIXTURE_DIR = path.resolve(path.join(os.tmpdir(), 'mentat-prompts-fixture'))
 
 describe('defaultPaths prompt folder', () => {
   it('is <home>/prompts/orca-supervisor when no folder is given', () => {
@@ -29,7 +31,7 @@ describe('defaultPaths prompt folder', () => {
   })
 
   it('uses a given folder and leaves every other path alone', () => {
-    const dir = path.resolve('/srv/prompts')
+    const dir = FIXTURE_DIR
     const paths = defaultPaths(HOME, { promptDir: dir })
     assert.equal(paths.promptDir, dir)
     assert.equal(paths.promptFile, path.join(dir, 'current.txt'))
@@ -38,8 +40,8 @@ describe('defaultPaths prompt folder', () => {
 
   it('withPromptDir returns a copy and keeps the original', () => {
     const base = defaultPaths(HOME)
-    const moved = withPromptDir(base, path.resolve('/srv/p'))
-    assert.equal(moved.promptFile, path.join(path.resolve('/srv/p'), 'current.txt'))
+    const moved = withPromptDir(base, path.join(FIXTURE_DIR, 'p'))
+    assert.equal(moved.promptFile, path.join(path.join(FIXTURE_DIR, 'p'), 'current.txt'))
     assert.equal(base.promptDir, path.join(HOME, 'prompts/orca-supervisor'))
     assert.equal(moved.stateDir, base.stateDir)
   })
@@ -53,7 +55,7 @@ describe('resolvePromptDirSetting', () => {
   })
 
   it('takes an absolute path, trimmed and normalised', () => {
-    const abs = path.resolve('/srv/prompts')
+    const abs = FIXTURE_DIR
     assert.deepEqual(resolvePromptDirSetting(`  ${abs}  `, HOME), { dir: abs })
     assert.deepEqual(resolvePromptDirSetting(`${abs}${path.sep}.${path.sep}x${path.sep}..`, HOME), { dir: abs })
     assert.deepEqual(resolvePromptDirSetting(`${abs}${path.sep}`, HOME), { dir: abs })
@@ -74,7 +76,7 @@ describe('resolvePromptDirSetting', () => {
   })
 
   it('refuses a NUL byte, a non-string, an over-long value, the home folder and a filesystem root', () => {
-    const cases: unknown[] = [path.resolve('/srv/a') + '\0b', 42, true, {}, `/${'a'.repeat(500)}`, '~/', '~/.', HOME, path.parse(HOME).root]
+    const cases: unknown[] = [path.join(FIXTURE_DIR, 'a') + '\0b', 42, true, {}, `/${'a'.repeat(500)}`, '~/', '~/.', HOME, path.parse(HOME).root]
     for (const value of cases) {
       const res = resolvePromptDirSetting(value, HOME)
       assert.equal(res.dir, null, String(value).slice(0, 20))
