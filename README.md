@@ -77,6 +77,18 @@ only when the owner approves it. An approval is always for exact bytes: the
 worker sends a sha256 with what it shows the owner, the panel sends it back,
 and a file that changed in between is refused ("changed since you viewed it").
 
+**Prompt folder.** The prompt directory is `<home>/prompts/orca-supervisor` unless
+the `supervisorPromptDir` setting names another: an absolute path, or one that
+starts with `~/` (your home folder), for example a folder inside a git
+checkout. It may be a symlink, and `current.txt` may be a relative link inside
+it. The setting also holds `proposals/` and `briefing-prompt.md`. Leave it
+empty for the default; a relative path is refused, logged, and the default is
+used. A change applies at once, with no restart. The approved record stays in
+the state directory and is not moved, so a folder whose `current.txt` differs
+from the approved text shows the warning below until the owner approves it.
+Mentat does not copy or move any file. Scripts outside Mentat that read the old
+folder (for example a `~/scripts` helper) must be updated separately.
+
 - **Supervisor tab.** Proposals are listed under the prompt version picker.
   **View** shows the text and a line diff against the active prompt.
   **Approve** works only for the proposal that is open; it stores that text as
