@@ -71,6 +71,16 @@ describe('resolveThroughLinks', () => {
     assert.deepEqual(resolveThroughLinks(path.join(root, 'sub', 'dangling')), { real: path.join(root, 'secret', 'future') })
   })
 
+  it('applies .. in a relative dangling target to the real folder that holds the link', (t) => {
+    const root = tempRoot()
+    fs.mkdirSync(path.join(root, 'dir', 'keys'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'p'))
+    if (!link(t, path.join(root, 'dir', 'keys'), path.join(root, 'p', 'L'), 'dir')) return
+    link(t, path.join('..', 'future'), path.join(root, 'dir', 'keys', 'd'))
+    // d is reached as p/L/d, but p/L is dir/keys, so ../future is dir/future and not p/future.
+    assert.deepEqual(resolveThroughLinks(path.join(root, 'p', 'L', 'd')), { real: path.join(root, 'dir', 'future') })
+  })
+
   it('follows a chain of dangling links', (t) => {
     const root = tempRoot()
     fs.mkdirSync(path.join(root, 'secret'))

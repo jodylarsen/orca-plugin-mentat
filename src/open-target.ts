@@ -131,7 +131,14 @@ export function resolveThroughLinks(p: string, depth = 0): LinkResolution {
       } catch (err: unknown) {
         return { unresolvable: `${errorCode(err)} reading the link ${current}` }
       }
-      return resolveThroughLinks(pathMod.join(pathMod.resolve(pathMod.dirname(current), target), ...below), depth + 1)
+      // `..` in the target counts from the real folder that holds the link, which may itself be reached through a link.
+      let holder = pathMod.dirname(current)
+      try {
+        holder = fs.realpathSync(holder)
+      } catch (err: unknown) {
+        if (!isMissing(errorCode(err))) return { unresolvable: `${errorCode(err)} at ${holder}` }
+      }
+      return resolveThroughLinks(pathMod.join(pathMod.resolve(holder, target), ...below), depth + 1)
     }
     if (stat) return { unresolvable: `${current} exists but cannot be resolved` }
     const parent = pathMod.dirname(current)
