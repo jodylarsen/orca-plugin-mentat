@@ -208,6 +208,45 @@ describe('resolvePromptDirSetting: folders that are too broad or sensitive', () 
   })
 })
 
+describe('resolvePromptDirSetting: more credential folders under home', () => {
+  const home = path.posix.join(path.posix.sep, 'mentat-fixture', 'home')
+  const winHome = 'C:\\Users\\fixture' // a pure string input to path.win32
+  const folders = (names: string[], base: string, api: typeof path.posix | typeof path.win32, platform: NodeJS.Platform) => {
+    for (const name of names) {
+      for (const value of [api.join(base, name), api.join(base, name, 'prompts'), `~/${name.split(/[\\/]/).join('/')}`]) {
+        const res = resolvePromptDirSetting(value, base, api, { platform, hostname: 'ws01' })
+        assert.equal(res.dir, null, value)
+        assert.match(res.error ?? '', /sensitive folder/, value)
+      }
+    }
+  }
+
+  it('refuses .kube, .docker, .netrc, .password-store and the keyrings folder everywhere', () => {
+    const names = ['.kube', '.docker', '.netrc', '.password-store', path.posix.join('.local', 'share', 'keyrings')]
+    folders(names, home, path.posix, 'linux')
+    folders(names, home, path.posix, 'darwin')
+    folders(names, winHome, path.win32, 'win32')
+  })
+
+  it('refuses AppData on Windows only', () => {
+    folders(['AppData', 'AppData\\Roaming\\x'], winHome, path.win32, 'win32')
+    assert.ok(resolvePromptDirSetting(path.posix.join(home, 'AppData'), home, path.posix, { platform: 'linux' }).dir)
+  })
+
+  it('refuses Library/Keychains on macOS only', () => {
+    folders([path.posix.join('Library', 'Keychains')], home, path.posix, 'darwin')
+    assert.ok(resolvePromptDirSetting(path.posix.join(home, 'Library', 'Keychains'), home, path.posix, { platform: 'linux' }).dir)
+    assert.ok(resolvePromptDirSetting(path.posix.join(home, 'Library', 'Prompts'), home, path.posix, { platform: 'darwin' }).dir, 'the rest of ~/Library is allowed')
+  })
+
+  it('allows names that only start like one of these', () => {
+    for (const name of ['.kubernetes', '.docker-notes', '.netrc2/x', '.password-store-old', '.local/share/keyrings-old', '.local/share/prompts']) {
+      assert.ok(resolvePromptDirSetting(path.posix.join(home, name), home, path.posix, { platform: 'linux' }).dir, name)
+    }
+    assert.ok(resolvePromptDirSetting('C:\\Users\\fixture\\AppDataX', winHome, path.win32, { platform: 'win32', hostname: 'ws01' }).dir)
+  })
+})
+
 describe('resolvePromptDirSetting: letter case', () => {
   it('ignores case under Windows rules and keeps the case the owner typed', () => {
     const home = 'C:\\Users\\me'
