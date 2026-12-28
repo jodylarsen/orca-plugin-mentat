@@ -1,6 +1,6 @@
 # Mentat factory roadmap
 
-Status: draft, 2026-12-15. Baseline: Mentat v0.1.4.
+Status: draft, 2026-12-15. Baseline: Mentat v0.1.4. Current release: v0.1.6 (2026-12-28).
 
 This document merges two inputs into one roadmap:
 
@@ -12,7 +12,9 @@ This document merges two inputs into one roadmap:
 
 ## Progress
 
-Updated 2026-12-19 (branches `feat/mentat-owner-briefs` and `fix/pr-review-runs-and-error-logging`).
+Updated 2026-12-28 (`main` at v0.1.6). The entries under "Done" below were written on 2026-12-19; the
+block "Done since 2026-12-19" follows them. Everything named there is merged to `main` and is live in
+the local Orca.
 
 Done:
 
@@ -42,15 +44,51 @@ Done:
 - **Editor opens into view:** project clicks call `workspace.open` after
   `editor.open`, so the blocker pane is shown.
 
+Done since 2026-12-19 (pull request numbers on GitHub, `jodylarsen/orca-plugin-mentat`):
+
+- **Waiting-on-owner items count as blockers in the default prompt** (#6, 2.1) and the owner briefs
+  and agent-reported blockers above (#3, v0.1.5).
+- **Review and CI on the plugin itself:** CI validates and tests the plugin on every PR (#8) and
+  type-checks `src` with `tsc` (#9); review findings passes 1 and 2 (#7); the PR review finds Forgejo
+  runs, retries an empty answer and logs every UI error (#4).
+- **Fewer owner questions** (#10): audit, ask policy, hourly batches and standing defaults.
+- **Mind-map and panel:** a session's state machine as a diagram on click (#12); excluded projects stay
+  visible, marked excluded (#13); Show Active leaves out excluded and Orca-hidden projects (#32).
+- **Supervisor prompt handling:** the self-review proposes a prompt and the owner approves it, hash
+  pinned (#15); a shorter default prompt with tools before prose (#27); a deterministic wake with a
+  self-review every N wakes (#28); the prompt is viewed and edited in the Orca editor (#29); unique
+  proposal names (#30); versions stored as markdown (#31); the prompt folder is a plugin setting,
+  `supervisorPromptDir`, with its path refused if it could expose a secret store (#49, v0.1.6).
+- **Briefing agent** with its own prompt, schedule, Run now and follow-ups (#34).
+- **PR lifecycle engine design** (#11, #16, #17, #33, #47) and its Phase 0 review-tool prerequisites:
+  `verdict.json` (#18), the GitHub forge adapter (#19), the test runner (#20), `--tdd-red` (#35),
+  branch mode (#36) and delta mode (#37). `docs/pr-lifecycle-engine.md` has the status of each.
+
+In flight on 2026-12-28:
+
+- **Supervisor home** (branch `feat-supervisor-home`, PR not yet merged): the plugin creates
+  `~/.mentat/supervisor` as a git repo (a README-only first commit, the generated files second), registers
+  it with Orca by path, launches the supervisor there by default, defaults `supervisorPromptDir` to its
+  `prompts/` folder, and commits after the supervisor's self-review and after prompt approvals. The
+  folder already exists on the owner's machine with the supervisor's prompts, scripts and permission
+  settings; the plugin does not yet create it.
+
+Follow-up issues open on 2026-12-28 (none blocks a merge): review-tool hardening #38 to #46 and #48;
+`supervisorPromptDir` #50 to #53 (a paths swap race, the briefing prompt without hash approval, the state
+folder behind a linked home, the length limit on a resolved path); prompt approval #14; the lifecycle
+test runner #25, #26; the GitHub adapter #23, #24; `verdict.json` and review rounds #21, #22.
+
+Not built from the lifecycle design (Phase 0): (c) the registration RPC and the pure `decide()`, (d) the
+Lifecycle subtab, (e) the Node lock. They wait for the owner.
+
 Partly done:
 
 - **2.1 Waiting-on-owner items** (remainder tracked in OpenProject #536): the decisions file is now the documented,
   supervisor-writable route, and each check names items without a brief. Still
   open: a CLI or file entry point for recording `block` and `answer` events
   under the ledger lock, the setup warning when the projects file is missing,
-  and a structured "question for owner" tag. Branch
-  `feat/user-waits-are-blockers` (another session, unmerged) changes the
-  prompt for the same problem.
+  and a structured "question for owner" tag. The prompt
+  change for the same problem merged as #6.
 - **2.2 Close action:** an option can now carry `"action": "close"`, set only
   by the brief. Nothing in the editor infers it.
 
