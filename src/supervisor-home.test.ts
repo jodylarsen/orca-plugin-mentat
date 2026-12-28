@@ -361,6 +361,47 @@ describe('commitSupervisorHome', { skip: !hasGit }, () => {
     assert.equal(git(dir, 'ls-files').split('\n').includes('.claude/settings.local.json'), false)
   })
 
+  it('with `only`, stages just that folder and leaves the rest of the repository alone', async () => {
+    const dir = await homeRepo()
+    fs.writeFileSync(path.join(dir, 'notes-with-secrets.txt'), 'x\n')
+    fs.writeFileSync(path.join(dir, 'prompts/new.md'), 'x\n')
+    const res = await commitSupervisorHome(dir, 'chore: scoped', io, { only: [path.join(dir, 'prompts')] })
+    assert.equal(res.committed, true)
+    assert.deepEqual(git(dir, 'show', '--name-only', '--format=', 'HEAD').split('\n'), ['prompts/new.md'])
+    assert.match(git(dir, 'status', '--porcelain'), /notes-with-secrets\.txt/)
+  })
+
+  it('commits nothing when git resolves to a parent repository (an incomplete .git)', async () => {
+    const parent = tempDir()
+    git(parent, 'init', '-q')
+    const dir = path.join(parent, 'sv')
+    fs.mkdirSync(path.join(dir, '.git'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'f.txt'), 'x\n')
+    const res = await commitSupervisorHome(dir, 'chore: nope', io)
+    assert.equal(res.committed, false)
+    assert.match(git(parent, 'status', '--porcelain'), /\?\? sv\//)
+    assert.equal(git(parent, 'diff', '--cached', '--name-only'), '')
+  })
+
+  it('ignores GIT_DIR and the repository-local hooks of the environment it runs in', async () => {
+    const dir = await homeRepo()
+    const other = tempDir()
+    git(other, 'init', '-q')
+    fs.writeFileSync(path.join(dir, 'prompts/e.md'), 'x\n')
+    const marker = path.join(tempDir(), 'hook-ran')
+    fs.writeFileSync(path.join(dir, '.git/hooks/post-commit'), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 })
+    const saved = process.env.GIT_DIR
+    process.env.GIT_DIR = path.join(other, '.git')
+    try {
+      assert.equal((await commitSupervisorHome(dir, 'chore: env', io)).committed, true)
+    } finally {
+      if (saved === undefined) delete process.env.GIT_DIR
+      else process.env.GIT_DIR = saved
+    }
+    assert.equal(git(dir, 'log', '-1', '--format=%s'), 'chore: env')
+    assert.equal(fs.existsSync(marker), false, 'no hook ran')
+  })
+
   it('leaves out the paths it is told to exclude', async () => {
     const dir = await homeRepo()
     fs.mkdirSync(path.join(dir, 'state'))

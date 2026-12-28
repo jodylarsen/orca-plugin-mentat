@@ -62,8 +62,10 @@ export interface SupervisorHomeIo {
 
 /** The environment that keeps git from reading the user's identity, signing or hooks configuration. */
 function neutralGitEnv(): NodeJS.ProcessEnv {
+  // Inherited GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG_COUNT, ...) could point git at another repository.
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')))
   return {
-    ...process.env,
+    ...inherited,
     GIT_CONFIG_GLOBAL: os.devNull,
     GIT_CONFIG_SYSTEM: os.devNull,
     GIT_CONFIG_NOSYSTEM: '1',
@@ -77,7 +79,9 @@ function neutralGitEnv(): NodeJS.ProcessEnv {
 
 export const nodeGit: GitRunner = (cwd, args) =>
   new Promise((resolve, reject) => {
-    execFile('git', args, { cwd, env: neutralGitEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    // No hooks and no fsmonitor from the repository's own configuration, whichever command runs.
+    const safeArgs = ['-c', `core.hooksPath=${os.devNull}`, '-c', 'core.fsmonitor=false', ...args]
+    execFile('git', safeArgs, { cwd, env: neutralGitEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (!err) return resolve({ code: 0, stdout: String(stdout), stderr: String(stderr) })
       const code = (err as NodeJS.ErrnoException & { code?: number | string }).code
       // A number is git's exit status; a string (ENOENT, ETIMEDOUT) means git did not run to its end.
@@ -277,17 +281,29 @@ export async function commitSupervisorHome(
   dir: string,
   message: string,
   io: SupervisorHomeIo,
-  options: { exclude?: string[] } = {}
+  options: { exclude?: string[]; only?: string[] } = {}
 ): Promise<CommitResult> {
   if (!io.fs.exists(path.join(dir, '.git'))) return { committed: false, reason: 'not a git repository' }
+  // An incomplete .git would make git use a parent repository: commit only where git's top level is this folder.
+  const top = await io.git(dir, ['rev-parse', '--show-toplevel'])
+  if (top.code !== 0 || !sameRealPath(top.stdout.trim(), dir)) return { committed: false, reason: 'not the top level of a git repository' }
   const head = await io.git(dir, ['symbolic-ref', '-q', 'HEAD'])
   if (head.code !== 0) return { committed: false, reason: 'HEAD is not on a branch' }
   const excluded = [LOCAL_SETTINGS_FILE]
+  const realDir = realOrSelf(dir)
   for (const abs of options.exclude ?? []) {
-    const rel = path.relative(dir, abs)
-    if (rel && isInside(dir, abs)) excluded.push(rel.split(path.sep).join('/'))
+    const real = realOrSelf(abs)
+    const rel = path.relative(realDir, real)
+    if (rel && isInside(realDir, real)) excluded.push(rel.split(path.sep).join('/'))
   }
-  await runGit(io, dir, ['add', '-A'], 'git add')
+  // `only` limits staging to those folders (inside the repository); without it the whole repository is staged.
+  const scope: string[] = []
+  for (const abs of options.only ?? []) {
+    const real = realOrSelf(abs)
+    if (isInside(realDir, real)) scope.push(path.relative(realDir, real).split(path.sep).join('/') || '.')
+  }
+  if (options.only && !scope.length) return { committed: false, reason: 'nothing to stage inside the repository' }
+  await runGit(io, dir, ['add', '-A', '--', ...(scope.length ? scope : ['.'])], 'git add')
   // Unstaged again by name rather than excluded by pathspec: git refuses an exclude that names an ignored file.
   await runGit(io, dir, ['reset', '-q', '--', ...excluded], 'git reset')
   const staged = await io.git(dir, ['diff', '--cached', '--quiet'])
@@ -297,9 +313,6 @@ export async function commitSupervisorHome(
   return { committed: true }
 }
 
-/** The Orca CLI as the plugin calls it: arguments in, parsed `result` out. */
-export type HomeCli = (args: string[]) => Promise<any>
-
 const realOrSelf = (p: string): string => {
   try {
     return fs.realpathSync(p)
@@ -307,6 +320,16 @@ const realOrSelf = (p: string): string => {
     return path.resolve(p)
   }
 }
+
+const sameRealPath = (a: string, b: string): boolean => {
+  const x = realOrSelf(a)
+  const y = realOrSelf(b)
+  return process.platform === 'win32' || process.platform === 'darwin' ? x.toLowerCase() === y.toLowerCase() : x === y
+}
+
+/** The Orca CLI as the plugin calls it: arguments in, parsed `result` out. */
+export type HomeCli = (args: string[]) => Promise<any>
+
 
 const samePath = (a: string, b: string): boolean =>
   process.platform === 'win32' || process.platform === 'darwin' ? a.toLowerCase() === b.toLowerCase() : a === b

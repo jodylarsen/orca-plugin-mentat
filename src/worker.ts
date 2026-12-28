@@ -306,7 +306,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     try {
       const dir = paths.supervisorHome
       if (!promptDirInsideHome(dir, paths.promptDir, realPathOf)) return
-      await homeQueue(() => commitSupervisorHome(dir, message, homeIo, { exclude: [paths.stateDir] }))
+      await homeQueue(() => commitSupervisorHome(dir, message, homeIo, { exclude: [paths.stateDir], only: [paths.promptDir] }))
     } catch (err: unknown) {
       logError('supervisor-home', `Could not commit in the supervisor home (${message}): ${errorMessage(err)}`)
     }

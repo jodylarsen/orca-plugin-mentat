@@ -89,7 +89,7 @@ goes wrong (errors go to the error log):
 - **Commits what changed in it**, as `Mentat <mentat@localhost>`, when the prompt
   folder is inside the repository: after a self-review (`chore: supervisor
   self-review after check #<n>`) and after you approve, reject or switch a prompt
-  in the panel. Only when the tree is dirty. Mentat's state folder (including the
+  in the panel. Only the prompt folder is staged (never the rest of the repository), only when git's top level is this folder, and only when the tree is dirty. Mentat's state folder (including the
   approval record) is never committed, and Mentat never approves a prompt itself.
 
 Your git configuration is neither read nor changed; every commit sets its identity
