@@ -90,7 +90,8 @@ const newest = <T>(entries: Record<string, T>): Record<string, T> =>
   Object.fromEntries(Object.entries(entries).sort(([a], [b]) => b.localeCompare(a)).slice(0, MAX_LEDGER_BRIEFINGS))
 
 export interface BriefingRunnerDeps {
-  paths: SupervisorPaths
+  /** The folders; a function when they can change while the runner lives (the prompt folder setting). */
+  paths: SupervisorPaths | (() => SupervisorPaths)
   cli: CliRunner
   /** The settings as they are now. */
   settings: () => PluginSettings
@@ -122,8 +123,9 @@ export interface BriefingRunner {
 }
 
 export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
-  const { paths, cli, logError } = deps
-  const bp = briefingPaths(paths)
+  const { cli, logError } = deps
+  const currentPaths = (): SupervisorPaths => (typeof deps.paths === 'function' ? deps.paths() : deps.paths)
+  const bp = () => briefingPaths(currentPaths())
   const now = deps.now ?? (() => Date.now())
   /** `<briefing id>/<assignment id>` of the mails being sent right now. */
   const sending = new Set<string>()
@@ -162,7 +164,7 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     const settings = deps.settings()
     const lines: string[] = [`Context from Mentat, read at ${new Date(now()).toISOString()}:`]
     try {
-      const items = getBriefingStatuses(settings.excludedProjects, paths).flatMap((b) => [
+      const items = getBriefingStatuses(settings.excludedProjects, currentPaths()).flatMap((b) => [
         ...b.activeBlockers.map((id) => `- ${b.project}: blocker ${id}`),
         ...b.pendingDrafts.map((d) => `- ${b.project}: decision ${d.id}: ${String(d.question).slice(0, MAX_CONTEXT_QUESTION_CHARS)}`)
       ])
@@ -171,28 +173,28 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
           ? `Open blockers and decisions waiting on the owner (${items.length}):\n${items.slice(0, MAX_CONTEXT_ITEMS).join('\n')}`
           : 'Mentat knows of no open blocker or decision waiting on the owner.'
       )
-      lines.push(`The decision ledger is ${paths.ledgerPath}.`)
+      lines.push(`The decision ledger is ${currentPaths().ledgerPath}.`)
     } catch (err: unknown) {
       lines.push(`Mentat could not read its blockers and decisions (${errorMessage(err)}): list that under what was not checked.`)
     }
     const excluded = Array.from(mergeExcludedProjects(settings.excludedProjects))
     if (excluded.length) lines.push(`Excluded projects (leave them out): ${excluded.join(', ')}.`)
-    const paused = readPausedState(paths)
+    const paused = readPausedState(currentPaths())
     if (paused.projects.length) lines.push(`Paused projects (report them as paused; do not disturb): ${paused.projects.join(', ')}.`)
     return lines.join('\n')
   }
 
   const launchAgent = async (prompt: string): Promise<string> => {
-    const args = await launchArgs(cli, readSelection(paths))
+    const args = await launchArgs(cli, readSelection(currentPaths()))
     const launched = await cli(
-      ['agent', 'launch', '--environment', 'local', '--worktree', `path:${paths.home}`, '--surface', 'terminal', ...args, '--prompt', prompt],
+      ['agent', 'launch', '--environment', 'local', '--worktree', `path:${currentPaths().home}`, '--surface', 'terminal', ...args, '--prompt', prompt],
       { timeoutMs: LAUNCH_TIMEOUT_MS }
     )
     return String(launched?.outcome?.handle || launched?.terminalHandle || '')
   }
 
   const runNow: BriefingRunner['runNow'] = async (trigger = 'manual') => {
-    const begun = beginBriefingRun(bp, now(), trigger)
+    const begun = beginBriefingRun(bp(), now(), trigger)
     if (!begun.ok) {
       const since = new Date(begun.running.startedAtMs).toISOString()
       throw new Error(`A briefing run is already in progress (started ${since}). Wait for it to finish or time out.`)
@@ -202,8 +204,8 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     try {
       const everyHours = briefingEveryHours(deps.settings().briefingEveryHours)
       const prompt =
-        formatBriefingPrompt(resolveBriefingPrompt(bp).text, {
-          briefingPath: briefingFiles(bp, run.id).text,
+        formatBriefingPrompt(resolveBriefingPrompt(bp()).text, {
+          briefingPath: briefingFiles(bp(), run.id).text,
           lookbackHours: briefingLookbackHours(everyHours)
         }) +
         '\n\n' +
@@ -213,15 +215,15 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
         terminalHandle = await launchAgent(prompt)
       } catch (err: unknown) {
         // The call failed (it may only have timed out): whether an agent started is not known.
-        patchBriefingRun(bp, run.id, { status: 'failed', finishedAtMs: now(), error: errorMessage(err), launchUnknown: true })
+        patchBriefingRun(bp(), run.id, { status: 'failed', finishedAtMs: now(), error: errorMessage(err), launchUnknown: true })
         launchRecorded = true
         throw err
       }
-      if (terminalHandle) patchBriefingRun(bp, run.id, { terminalHandle })
+      if (terminalHandle) patchBriefingRun(bp(), run.id, { terminalHandle })
       await recordSession(run.id, terminalHandle)
       return { run: { ...run, ...(terminalHandle ? { terminalHandle } : {}) }, message: `Briefing run started (${run.id}).` }
     } catch (err: unknown) {
-      if (!launchRecorded) patchBriefingRun(bp, run.id, { status: 'failed', finishedAtMs: now(), error: errorMessage(err) })
+      if (!launchRecorded) patchBriefingRun(bp(), run.id, { status: 'failed', finishedAtMs: now(), error: errorMessage(err) })
       throw err
     }
   }
@@ -229,8 +231,8 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
   const runIfDue: BriefingRunner['runIfDue'] = async () => {
     try {
       const nowMs = now()
-      reconcileBriefingRuns(bp, nowMs)
-      const { runs } = readBriefingState(bp).state
+      reconcileBriefingRuns(bp(), nowMs)
+      const { runs } = readBriefingState(bp()).state
       // Measured both ways, so a clock that was set back cannot shorten the hold.
       if (runs[0]?.launchUnknown && Math.abs(nowMs - runs[0].startedAtMs) < LAUNCH_UNKNOWN_HOLD_MS) {
         const minutes = LAUNCH_UNKNOWN_HOLD_MS / 60_000
@@ -277,14 +279,14 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
 
   const followUp: BriefingRunner['followUp'] = async (id, text) => {
     // Recorded as pending before anything is sent, so an answer can never arrive ahead of its follow-up.
-    const asked = addFollowUp(bp, id, text, now())
-    const files = briefingFiles(bp, id)
+    const asked = addFollowUp(bp(), id, text, now())
+    const files = briefingFiles(bp(), id)
     const base = {
       briefingId: id,
       followUpId: asked.id,
       text: asked.text,
       briefingPath: files.text,
-      answerPath: answerFile(bp, id, asked.id),
+      answerPath: answerFile(bp(), id, asked.id),
       outboxDir: files.outbox
     }
     try {
@@ -300,10 +302,10 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
         await recordSession(id, handle)
       }
     } catch (err: unknown) {
-      patchFollowUp(bp, id, asked.id, { status: 'failed', error: errorMessage(err) })
+      patchFollowUp(bp(), id, asked.id, { status: 'failed', error: errorMessage(err) })
       throw err
     }
-    return briefingDetail(bp, id, now())
+    return briefingDetail(bp(), id, now())
   }
 
   const assertId = (id: string): void => {
@@ -317,7 +319,7 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     // Recorded as sending and taken out of the outbox before the mail goes out: never sent twice.
     // The count of tasks sent is Mentat's own, so emptying the thread file does not reset the cap.
     const sentBefore = (await loadLedger()).sent[id] ?? 0
-    const assignment = claimTaskProposal(bp, id, file, String(sha256 ?? ''), now(), sentBefore)
+    const assignment = claimTaskProposal(bp(), id, file, String(sha256 ?? ''), now(), sentBefore)
     await updateLedger((current) => ({ ...current, sent: { ...current.sent, [id]: Math.max(current.sent[id] ?? 0, sentBefore) + 1 } }))
     const key = `${id}/${assignment.id}`
     sending.add(key)
@@ -327,20 +329,20 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
         ['orchestration', 'send', '--environment', 'local', '--from', supervisor, '--to', supervisor, '--type', 'dispatch', '--subject', mail.subject, '--body-file', '-'],
         { stdin: mail.body }
       )
-      settleAssignment(bp, id, assignment.id, { status: 'sent', ...(res?.messageId ? { messageId: String(res.messageId) } : {}) })
+      settleAssignment(bp(), id, assignment.id, { status: 'sent', ...(res?.messageId ? { messageId: String(res.messageId) } : {}) })
     } catch (err: unknown) {
-      settleAssignment(bp, id, assignment.id, { status: 'failed', error: errorMessage(err) })
+      settleAssignment(bp(), id, assignment.id, { status: 'failed', error: errorMessage(err) })
       throw err
     } finally {
       sending.delete(key)
     }
-    return briefingDetail(bp, id, now())
+    return briefingDetail(bp(), id, now())
   }
 
   const dismissTask: BriefingRunner['dismissTask'] = (id, file) => {
     assertId(id)
-    dismissTaskProposal(bp, id, file)
-    return briefingDetail(bp, id, now())
+    dismissTaskProposal(bp(), id, file)
+    return briefingDetail(bp(), id, now())
   }
 
   /**
@@ -359,7 +361,7 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
       const run = runs[index]
       if (run.status === 'running') return false
       if (index < BRIEFING_SESSIONS_KEPT && run.status !== 'timed-out') return false
-      return !readBriefingThread(bp, id).followUps.some((f) => f.status === 'pending')
+      return !readBriefingThread(bp(), id).followUps.some((f) => f.status === 'pending')
     })
     if (due.length === 0) return false
     const live = (await listAllTerminals(cli)).terminals
@@ -380,16 +382,16 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
 
   const pollOnce = async (): Promise<boolean> => {
     const nowMs = now()
-    let changed = reconcileBriefingRuns(bp, nowMs)
-    for (const run of readBriefingState(bp).state.runs.slice(0, BRIEFING_LIST_LIMIT)) {
+    let changed = reconcileBriefingRuns(bp(), nowMs)
+    for (const run of readBriefingState(bp()).state.runs.slice(0, BRIEFING_LIST_LIMIT)) {
       try {
-        if (reconcileBriefingThread(bp, run.id, nowMs, sending)) changed = true
+        if (reconcileBriefingThread(bp(), run.id, nowMs, sending)) changed = true
       } catch (err: unknown) {
         logError('briefing', `Briefing ${run.id}: ${errorMessage(err)}`)
       }
     }
     try {
-      if (await closeOldSessions(readBriefingState(bp).state.runs)) changed = true
+      if (await closeOldSessions(readBriefingState(bp()).state.runs)) changed = true
     } catch (err: unknown) {
       logError('briefing', `Briefing agent sessions were not checked: ${errorMessage(err)}`)
     }
@@ -404,10 +406,10 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     dismissTask,
     // One poll at a time: two would both close the same session.
     poll: () => (pollInFlight ??= pollOnce().finally(() => (pollInFlight = null))),
-    view: (clockRunning) => ownerBriefingView(bp, { everyHours: briefingEveryHours(deps.settings().briefingEveryHours), nowMs: now(), clockRunning }),
+    view: (clockRunning) => ownerBriefingView(bp(), { everyHours: briefingEveryHours(deps.settings().briefingEveryHours), nowMs: now(), clockRunning }),
     detail: (id) => {
       assertId(id)
-      return briefingDetail(bp, id, now())
+      return briefingDetail(bp(), id, now())
     }
   }
 }

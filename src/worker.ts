@@ -42,6 +42,7 @@ import {
   sha256Hex
 } from './prompt-approval'
 import { collectOrcaMindMap } from './orca-collector'
+import { resolvePromptDirSetting } from './prompt-dir'
 import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
@@ -69,6 +70,7 @@ import {
   isProjectExcluded,
   togglePausedItem,
   updateOpenProjectTicketsOnAnswer,
+  withPromptDir,
   type CliRunner,
   type SupervisorPaths,
   type WakeResult
@@ -103,7 +105,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   askDigestIntervalMinutes: 60,
   askPolicyForCustomPrompts: true,
   promptMaxChars: DEFAULT_PROMPT_MAX_CHARS,
-  briefingEveryHours: 0
+  briefingEveryHours: 0,
+  supervisorPromptDir: ''
 }
 
 const HANDLE_RE = /^[\w:.-]{1,120}$/
@@ -216,7 +219,14 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): P
 export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): void {
   deactivate()
 
-  const paths = deps.paths ?? defaultPaths()
+  /** The folders before the `supervisorPromptDir` setting is applied; its home is where `~/` points. */
+  const basePaths = deps.paths ?? defaultPaths()
+  /**
+   * What every handler and snapshot reads. Only the prompt folder ever differs from `basePaths`, and
+   * loadSettings replaces this whole object when the setting changes: code reads `paths` when it
+   * runs, so no one keeps a stale folder (the briefing runner is given a getter for that reason).
+   */
+  let paths: SupervisorPaths = basePaths
   const cli = deps.cli ?? defaultCliRunner
   const probeLock = deps.probeLock ?? probeClockLock
   const acquireLock = deps.acquireLock ?? acquireClockLock
@@ -246,7 +256,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   const resolveHomeWorkspace = createHomeWorkspaceResolver(cli, paths.home, (m) => orca.log(m))
   /** The briefing agent. It mails the supervisor only at a terminal a wake or a snapshot has seen. */
   const briefing = createBriefingRunner({
-    paths,
+    paths: () => paths,
     cli,
     settings: () => settings,
     supervisorHandle: () => resolvedSupervisorHandle,
@@ -330,14 +340,25 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
             ? raw.askPolicyForCustomPrompts
             : DEFAULT_SETTINGS.askPolicyForCustomPrompts,
         promptMaxChars: promptMaxChars(raw.promptMaxChars),
-        briefingEveryHours: briefingEveryHours(raw.briefingEveryHours)
+        briefingEveryHours: briefingEveryHours(raw.briefingEveryHours),
+        supervisorPromptDir: typeof raw.supervisorPromptDir === 'string' ? raw.supervisorPromptDir : ''
       }
+      applyPromptDirSetting(raw.supervisorPromptDir)
       syncPrReviewConfig(raw)
     } catch (err: unknown) {
       orca.log(`Settings unreadable, keeping previous values: ${errorMessage(err)}`)
       return false
     }
     return true
+  }
+
+  /** Points `paths` at the folder the setting names; the default folder when it is empty or refused (and logged). */
+  const applyPromptDirSetting = (value: unknown) => {
+    const { dir, error } = resolvePromptDirSetting(value, basePaths.home)
+    if (error) logError('settings', error)
+    const next = dir && dir !== basePaths.promptDir ? withPromptDir(basePaths, dir) : basePaths
+    if (next.promptDir !== paths.promptDir) orca.log(`Supervisor prompt folder: ${next.promptDir}`)
+    paths = next
   }
 
   const syncPrReviewConfig = (raw: Record<string, unknown>) => {
@@ -1231,6 +1252,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   })
 
   orca.panels.handle('mentat.wake', async (input: any) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const mode = String(input?.mode || 'auto')
     if (!(WAKE_MODES as readonly string[]).includes(mode)) {
@@ -1288,6 +1310,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   })
 
   orca.panels.handle('supervisor.setPromptVersion', async (input: any) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const version = String(input?.version || '')
     // `sha256` is what supervisor.reviewPromptVersion returned with the size and changes the owner confirmed.
@@ -1298,6 +1321,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   // A proposal from the supervisor's self-review: its text, lint problems and a line diff against the active prompt.
   orca.panels.handle('supervisor.promptProposal', async (input: unknown) => {
+    await settingsReady
     const { fileName } = inputRecord(input, 'supervisor.promptProposal')
     await loadSettings()
     // Read once: the text shown and its hash are of the same bytes. Approve sends the hash back.
@@ -1316,6 +1340,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   })
 
   orca.panels.handle('supervisor.approvePromptProposal', async (input: unknown) => {
+    await settingsReady
     lastPanelPing = Date.now()
     // The size budget decides this: read it now, not from the last snapshot.
     await loadSettings()
@@ -1326,6 +1351,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   })
 
   orca.panels.handle('supervisor.rejectPromptProposal', async (input: unknown) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const { fileName } = inputRecord(input, 'supervisor.rejectPromptProposal')
     rejectPromptProposal(paths, fileName)
@@ -1334,11 +1360,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   // What current.txt has now, with its hash and the changes from the approved text, for the owner to review.
   orca.panels.handle('supervisor.currentPrompt', async () => {
+    await settingsReady
     return viewCurrentPrompt(paths) as any
   })
 
   // The owner approves what supervisor.currentPrompt showed; `sha256` binds the approval to that text.
   orca.panels.handle('supervisor.approveCurrentPrompt', async (input: unknown) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const { sha256 } = inputRecord(input, 'supervisor.approveCurrentPrompt')
     approveCurrentPrompt(String(sha256 ?? ''), paths)
@@ -1347,6 +1375,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   // Point current.txt back at the approved version; the approved record does not change.
   orca.panels.handle('supervisor.restoreCurrentPrompt', async () => {
+    await settingsReady
     lastPanelPing = Date.now()
     const restored = restoreCurrentPrompt(paths)
     const snap = await buildSnapshot(true)
@@ -1362,6 +1391,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   // View: the selected version opens in an Orca editor tab. Nothing typed there is used until Apply.
   orca.panels.handle('supervisor.openPromptVersion', async (input: unknown) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const opened = await openPromptVersionInOrca(promptVersionInput(input, 'supervisor.openPromptVersion'))
     return { ok: true, ...opened } as any
@@ -1369,6 +1399,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   // New version: a copy of the approved prompt, stored but neither active nor approved, opened for editing.
   orca.panels.handle('supervisor.newPromptVersion', async () => {
+    await settingsReady
     lastPanelPing = Date.now()
     const version = createDraftPromptVersion(paths)
     const snapshot = await buildSnapshot(true)
@@ -1385,6 +1416,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   // First press of Apply: the file as it is now (hash, size, changes from the approved prompt).
   // The second press sends the hash back, binding the approval to these bytes.
   orca.panels.handle('supervisor.reviewPromptVersion', async (input: unknown) => {
+    await settingsReady
     const version = promptVersionInput(input, 'supervisor.reviewPromptVersion')
     await loadSettings()
     return reviewPromptVersion(version, paths, promptMaxChars(settings.promptMaxChars)) as any
@@ -1392,6 +1424,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   // The owner briefing at the top of the Briefings tab (see src/briefing-runner.ts).
   orca.panels.handle('briefing.runNow', async () => {
+    await settingsReady
     lastPanelPing = Date.now()
     await loadSettings()
     const res = await briefing.runNow('manual')
@@ -1411,12 +1444,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   // An earlier briefing with its thread; the id is a briefing name, never a path.
   orca.panels.handle('briefing.get', async (input: unknown) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const { id } = inputRecord(input, 'briefing.get')
     return briefing.detail(String(id ?? '')) as any
   })
 
   orca.panels.handle('briefing.followUp', async (input: unknown) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const { id, text } = inputRecord(input, 'briefing.followUp')
     const detail = await briefing.followUp(String(id ?? ''), typeof text === 'string' ? text : '')
@@ -1426,6 +1461,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   // The owner's Send on a proposed task: the only way a task reaches the supervisor. `sha256` is
   // of the text the panel showed; the file is read again and refused if it no longer matches.
   orca.panels.handle('briefing.sendTask', async (input: unknown) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const { briefingId, file, sha256 } = inputRecord(input, 'briefing.sendTask')
     if (typeof briefingId !== 'string' || typeof file !== 'string' || typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) {
@@ -1436,6 +1472,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   })
 
   orca.panels.handle('briefing.dismissTask', async (input: unknown) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const { briefingId, file } = inputRecord(input, 'briefing.dismissTask')
     if (typeof briefingId !== 'string' || typeof file !== 'string') throw new Error('briefing.dismissTask needs a briefing id and an assignment file name')
@@ -1446,6 +1483,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   // View opens the prompt in use (a read-only copy for the built-in default); Edit first creates
   // the owner's own file as a copy of the default. No path comes from the panel.
   orca.panels.handle('briefing.openPrompt', async (input: unknown) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const { edit } = inputRecord(input, 'briefing.openPrompt')
     const bp = briefingPaths(paths)
@@ -1921,6 +1959,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   })
 
   orca.panels.handle('supervisor.openFile', async (input: any) => {
+    await settingsReady
     lastPanelPing = Date.now()
     const rawTarget = String(input?.target || '').trim()
     const project = slugProject(input?.project)

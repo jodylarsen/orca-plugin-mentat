@@ -1,6 +1,7 @@
 import { ASK_POLICY_MARKER } from './ask-policy'
 import { launchArgs, launchNote, readSelection, saveSelection } from './launch'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -2117,6 +2118,182 @@ describe('worker: clock wakes', () => {
 
     assert.equal(wakes() - before, 3)
     assert.equal(lock.held, 1)
+    await w.deactivate()
+  })
+})
+
+describe('worker: supervisorPromptDir setting', () => {
+  const V1 = 'Custom one. Check {cycle}, then write {completed_path}.'
+  const V2 = 'Custom two. Check {cycle}, then write {completed_path}.'
+  const idleWorld = (): FakeWorld => ({
+    terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }],
+    agents: [{ orcaSessionId: 's1', agent: 'claude', state: 'idle', title: 'Orca backlog supervisor', paneKey: 't1:l1' }]
+  })
+  const sha = (text: string) => createHash('sha256').update(text).digest('hex')
+
+  /** A folder outside the home folder holding v1 (linked as current.txt) and v2; the default folder has other text. */
+  function customFolder(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-sup-customdir-'))
+    tempDirs.push(dir)
+    fs.writeFileSync(path.join(dir, 'supervisor-prompt-v1.txt'), V1, 'utf8')
+    fs.writeFileSync(path.join(dir, 'supervisor-prompt-v2.txt'), V2, 'utf8')
+    fs.symlinkSync('supervisor-prompt-v1.txt', path.join(dir, 'current.txt'))
+    return dir
+  }
+
+  async function mountCustom(setting: unknown, paths = makeTempPaths()) {
+    const calls: CliCall[] = []
+    const mounted = await mountWith(paths, worldCli(idleWorld(), calls), { supervisorTerminal: 'term_sup', supervisorPromptDir: setting as string })
+    // With timers off the worker reads its settings on the first snapshot.
+    const snap: any = await mounted.w.request('supervisor.snapshot')
+    return { ...mounted, paths, calls, snap }
+  }
+  /** The default folder as makeTempPaths left it: current.txt only. */
+  const untouched = (paths: SupervisorPaths) => {
+    assert.deepEqual(fs.readdirSync(paths.promptDir).sort(), ['current.txt'])
+    assert.equal(fs.readFileSync(paths.promptFile, 'utf8'), 'Check {cycle} write to {completed_path}')
+  }
+
+  it('keeps the default folder when the setting is blank', async () => {
+    const { w, paths, snap } = await mountCustom('  ')
+    assert.equal(snap.clock.activePromptText, 'Check {cycle} write to {completed_path}')
+    assert.equal(paths.promptDir, path.join(paths.home, 'prompts/orca-supervisor'))
+    await w.deactivate()
+  })
+
+  it('reads the active prompt and the versions from the configured folder, and sends that prompt', async () => {
+    const dir = customFolder()
+    const { w, paths, calls, snap } = await mountCustom(dir)
+    assert.equal(snap.clock.activePromptText, V1)
+    assert.equal(snap.clock.activePromptVersion, 'supervisor-prompt-v1')
+    assert.ok(snap.clock.promptVersions.some((v: any) => v.name === 'supervisor-prompt-v2.txt'))
+    const res: any = await w.request('mentat.wake', { mode: 'check' })
+    assert.equal(res.action, 'check', res.message)
+    const send = callsOf(calls, 'orchestration', 'send').find((c) => c.args.some((a) => a.startsWith('Scheduled backlog check')))
+    assert.ok(String(send?.stdin).includes('Custom one.'))
+    untouched(paths)
+    await w.deactivate()
+  })
+
+  it('expands ~/ with the home folder', async () => {
+    const paths = makeTempPaths()
+    const dir = path.join(paths.home, 'repo', 'prompts')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'supervisor-prompt-v1.txt'), V1, 'utf8')
+    fs.symlinkSync('supervisor-prompt-v1.txt', path.join(dir, 'current.txt'))
+    const { w, snap } = await mountCustom('~/repo/prompts', paths)
+    assert.equal(snap.clock.activePromptText, V1)
+    await w.deactivate()
+  })
+
+  it('approves and switches versions inside the configured folder only', async () => {
+    const dir = customFolder()
+    const { w, paths } = await mountCustom(dir)
+    const edited = `${V1}\nEdited.`
+    fs.writeFileSync(path.join(dir, 'supervisor-prompt-v1.txt'), edited, 'utf8')
+    const view: any = await w.request('supervisor.currentPrompt')
+    assert.equal(view.text, edited)
+    const approved: any = await w.request('supervisor.approveCurrentPrompt', { sha256: view.sha256 })
+    assert.equal(approved.clock.activePromptText, edited)
+
+    const review: any = await w.request('supervisor.reviewPromptVersion', { version: 'supervisor-prompt-v2' })
+    const switched: any = await w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v2', sha256: review.sha256 })
+    assert.equal(switched.clock.activePromptText, V2)
+    assert.equal(fs.readlinkSync(path.join(dir, 'current.txt')), 'supervisor-prompt-v2.txt')
+
+    const created: any = await w.request('supervisor.newPromptVersion')
+    assert.equal(fs.existsSync(path.join(dir, created.version)), true)
+    untouched(paths)
+    await w.deactivate()
+  })
+
+  it('lists, shows and approves a self-review proposal from the configured folder', async () => {
+    const dir = customFolder()
+    const { w, paths } = await mountCustom(dir)
+    const proposed = 'Proposed. Check {cycle}, then write {completed_path}.'
+    fs.mkdirSync(path.join(dir, 'proposals'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'proposals', 'supervisor-prompt-proposal-1.txt'), proposed, 'utf8')
+    const listed: any = await w.request('supervisor.refresh')
+    assert.deepEqual(listed.clock.promptProposals.map((p: any) => p.fileName), ['supervisor-prompt-proposal-1.txt'])
+    const shown: any = await w.request('supervisor.promptProposal', { fileName: 'supervisor-prompt-proposal-1.txt' })
+    assert.equal(shown.text, proposed)
+    const snap: any = await w.request('supervisor.approvePromptProposal', { fileName: 'supervisor-prompt-proposal-1.txt', sha256: shown.sha256 })
+    assert.equal(snap.clock.activePromptText, proposed)
+    assert.equal(fs.readFileSync(path.join(dir, 'supervisor-prompt-v3.md'), 'utf8').trim(), proposed)
+    untouched(paths)
+    assert.equal(fs.existsSync(path.join(paths.promptDir, 'proposals')), false)
+    await w.deactivate()
+  })
+
+  it('keeps the briefing prompt in the configured folder', async () => {
+    const dir = customFolder()
+    const { w, paths } = await mountCustom(dir)
+    const res: any = await w.request('briefing.openPrompt', { edit: true })
+    assert.equal(res.created, true)
+    assert.equal(fs.existsSync(path.join(dir, 'briefing-prompt.md')), true)
+    assert.equal(fs.existsSync(path.join(paths.promptDir, 'briefing-prompt.md')), false)
+    await w.deactivate()
+  })
+
+  it('refuses a relative path, says so in the log and uses the default folder', async () => {
+    const { w, paths, snap } = await mountCustom('prompts/orca')
+    assert.equal(snap.clock.activePromptText, 'Check {cycle} write to {completed_path}')
+    assert.ok(w.logs.some((l) => /supervisorPromptDir: .*not an absolute path.*using the default folder/.test(l)), w.logs.join('\n'))
+    untouched(paths)
+    await w.deactivate()
+  })
+
+  it('follows a change of the setting at once, with no stale folder', async () => {
+    const first = customFolder()
+    const second = customFolder()
+    fs.writeFileSync(path.join(second, 'supervisor-prompt-v1.txt'), 'Second folder. {cycle} {completed_path}', 'utf8')
+    const { w, host } = await mountCustom(first)
+    const base = { supervisorTerminal: 'term_sup', clockEnabled: false }
+    const settingsNow = (dir: string) => host.respond('settings.get', { settings: { ...base, supervisorPromptDir: dir } })
+
+    settingsNow(second)
+    // The second folder's current.txt differs from what the owner approved: it is shown for
+    // approval and not used until then (the same rule as for any edit made outside Mentat).
+    const moved: any = await w.request('supervisor.refresh')
+    assert.equal(moved.clock.activePromptText, V1)
+    assert.ok(moved.clock.unapprovedPrompt, 'the new folder holds an unapproved current.txt')
+    const view: any = await w.request('supervisor.currentPrompt')
+    assert.equal(view.text, 'Second folder. {cycle} {completed_path}')
+    const approved: any = await w.request('supervisor.approveCurrentPrompt', { sha256: view.sha256 })
+    assert.equal(approved.clock.activePromptText, 'Second folder. {cycle} {completed_path}')
+    // The next action writes the new folder too.
+    const created: any = await w.request('supervisor.newPromptVersion')
+    assert.equal(fs.existsSync(path.join(second, created.version)), true)
+    assert.equal(fs.existsSync(path.join(first, created.version)), false)
+
+    settingsNow('')
+    const back: any = await w.request('supervisor.refresh')
+    assert.ok(back.clock.unapprovedPrompt, 'the default folder holds another current.txt, which is not the approved one')
+    assert.equal((await w.request('supervisor.currentPrompt') as any).text, 'Check {cycle} write to {completed_path}')
+    await w.deactivate()
+  })
+
+  it('works when the configured folder is a symlink to the real folder', async (t) => {
+    const real = customFolder()
+    const link = `${real}-link`
+    try {
+      fs.symlinkSync(real, link, 'dir')
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === 'EPERM') return t.skip('symlink creation is not permitted here')
+      throw err
+    }
+    tempDirs.push(link)
+    const { w, snap } = await mountCustom(link)
+    assert.equal(snap.clock.activePromptText, V1)
+    const edited = `${V1}\nEdited.`
+    fs.writeFileSync(path.join(real, 'supervisor-prompt-v1.txt'), edited, 'utf8')
+    const view: any = await w.request('supervisor.currentPrompt')
+    assert.equal(view.sha256, sha(edited))
+    await w.request('supervisor.approveCurrentPrompt', { sha256: view.sha256 })
+    const review: any = await w.request('supervisor.reviewPromptVersion', { version: 'supervisor-prompt-v2' })
+    const switched: any = await w.request('supervisor.setPromptVersion', { version: 'supervisor-prompt-v2', sha256: review.sha256 })
+    assert.equal(switched.clock.activePromptText, V2)
+    assert.equal(fs.readlinkSync(path.join(real, 'current.txt')), 'supervisor-prompt-v2.txt')
     await w.deactivate()
   })
 })
