@@ -208,6 +208,32 @@ describe('resolvePromptDirSetting: folders that are too broad or sensitive', () 
   })
 })
 
+describe('resolvePromptDirSetting: letter case', () => {
+  it('ignores case under Windows rules and keeps the case the owner typed', () => {
+    const home = 'C:\\Users\\me'
+    const opts = { stateDir: `${home}\\.local\\state\\orca-supervisor`, platform: 'win32' as const }
+    for (const value of ['c:\\USERS\\ME', 'c:\\users', 'C:\\Users\\ME\\.SSH', '~/.Gnupg', 'c:\\windows\\system32', 'C:\\PROGRAM FILES', 'c:\\USERS\\me\\.LOCAL\\State', 'D:\\']) {
+      assert.equal(resolvePromptDirSetting(value, home, path.win32, opts).dir, null, value)
+    }
+    assert.deepEqual(resolvePromptDirSetting('d:\\Prompts\\Sup', home, path.win32, opts), { dir: 'd:\\Prompts\\Sup' })
+    assert.deepEqual(resolvePromptDirSetting('C:\\USERS\\ME\\Prompts', home, path.win32, opts), { dir: 'C:\\USERS\\ME\\Prompts' })
+  })
+
+  it('ignores case on macOS', () => {
+    const opts = { stateDir: '/Users/me/.local/state/orca-supervisor', platform: 'darwin' as const }
+    for (const value of ['/users/ME', '/USERS', '/Users/Me/.SSH/x', '/system/library', '/USERS/me/.LOCAL/state']) {
+      assert.equal(resolvePromptDirSetting(value, '/Users/me', path.posix, opts).dir, null, value)
+    }
+  })
+
+  it('is case-sensitive on Linux, where /home/ME is another folder', () => {
+    const opts = { stateDir: '/home/me/.local/state/orca-supervisor', platform: 'linux' as const }
+    for (const value of ['/home/ME', '/HOME/me/prompts', '/ETC', '/home/me/.SSH', '/home/ME/.ssh']) {
+      assert.ok(resolvePromptDirSetting(value, '/home/me', path.posix, opts).dir, value)
+    }
+  })
+})
+
 describe('a prompt folder that is a symlink', () => {
   /** A real folder holding v1 with current.txt as a relative link, and a link to that folder. */
   function linkedFolder(): { real: string; link: string } | null {

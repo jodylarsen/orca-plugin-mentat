@@ -49,28 +49,37 @@ function isAbsoluteOnItsOwn(text: string, pathApi: PromptDirPathApi): boolean {
   return pathApi.sep !== '\\' || /^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(text)
 }
 
+/** Windows and macOS (by default) treat `Users` and `users` as one folder. */
+function ignoresCase(pathApi: PromptDirPathApi, platform: NodeJS.Platform | undefined): boolean {
+  return pathApi.sep === '\\' || (platform ?? process.platform) === 'darwin'
+}
+
 /** True when `child` is `parent` or inside it; both already resolved with the same path API. */
-function isInside(parent: string, child: string, pathApi: PromptDirPathApi): boolean {
-  const prefix = parent.endsWith(pathApi.sep) ? parent : parent + pathApi.sep
-  return child === parent || child.startsWith(prefix)
+function isInside(parent: string, child: string, pathApi: PromptDirPathApi, fold: (p: string) => string): boolean {
+  const p = fold(parent)
+  const c = fold(child)
+  const prefix = p.endsWith(pathApi.sep) ? p : p + pathApi.sep
+  return c === p || c.startsWith(prefix)
 }
 
 /** Why `dir` (resolved) is not acceptable as the prompt folder because of where it is; null when it is fine. */
 function tooBroadReason(dir: string, home: string, options: PromptDirOptions, pathApi: PromptDirPathApi): string | null {
+  const fold = ignoresCase(pathApi, options.platform) ? (p: string) => p.toLowerCase() : (p: string) => p
+  const inside = (parent: string, child: string) => isInside(parent, child, pathApi, fold)
   const resolvedHome = pathApi.resolve(home)
-  if (isInside(dir, resolvedHome, pathApi)) return 'is the home folder or a folder that contains it'
+  if (inside(dir, resolvedHome)) return 'is the home folder or a folder that contains it'
   const { root } = pathApi.parse(dir)
-  if (dir === root) return 'is a filesystem root'
-  if (options.stateDir && isInside(dir, pathApi.resolve(options.stateDir), pathApi)) {
+  if (fold(dir) === fold(root)) return 'is a filesystem root'
+  if (options.stateDir && inside(dir, pathApi.resolve(options.stateDir))) {
     return 'is, or contains, the Mentat state folder'
   }
-  const sensitive = SENSITIVE_HOME_FOLDERS.find((name) => isInside(pathApi.resolve(resolvedHome, name), dir, pathApi))
+  const sensitive = SENSITIVE_HOME_FOLDERS.find((name) => inside(pathApi.resolve(resolvedHome, name), dir))
   if (sensitive) return `is, or is inside, the sensitive folder ${sensitive} under the home folder`
   const family = pathApi.sep === '\\' ? 'win32' : (options.platform ?? process.platform) === 'darwin' ? 'darwin' : 'posix'
   const under = (name: string) => pathApi.resolve(root, ...name.split('/'))
   const systemFolders = [...SYSTEM_TREES[family], ...(family === 'darwin' ? SYSTEM_TREES.posix : [])]
   const systemRoots = [...SYSTEM_ROOTS[family], ...(family === 'darwin' ? SYSTEM_ROOTS.posix : [])]
-  if (systemFolders.some((name) => isInside(under(name), dir, pathApi)) || systemRoots.some((name) => under(name) === dir)) {
+  if (systemFolders.some((name) => inside(under(name), dir)) || systemRoots.some((name) => fold(under(name)) === fold(dir))) {
     return 'is a system folder'
   }
   return null
