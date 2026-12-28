@@ -109,6 +109,105 @@ describe('resolvePromptDirSetting', () => {
   })
 })
 
+describe('resolvePromptDirSetting: folders that are too broad or sensitive', () => {
+  const posix = path.posix
+  const pHome = '/home/me'
+  const pState = '/home/me/.local/state/orca-supervisor'
+  const asLinux = { stateDir: pState, platform: 'linux' as const }
+
+  it('refuses the home folder, every ancestor of it, and the filesystem root', () => {
+    for (const value of ['/', '/home', '/home/me', '/home/me/', '/home/me/sub/..', '/home/me/..', '~/..', '~/', '~/../../']) {
+      const res = resolvePromptDirSetting(value, pHome, posix, asLinux)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', /home folder/, value)
+    }
+  })
+
+  it('refuses the Mentat state folder and any folder that contains it', () => {
+    for (const value of [pState, `${pState}/`, '/home/me/.local/state', '/home/me/.local', '~/.local/state/orca-supervisor']) {
+      const res = resolvePromptDirSetting(value, pHome, posix, asLinux)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', /state folder/, value)
+    }
+  })
+
+  it('allows a folder inside the state folder only if it is not the state folder itself', () => {
+    // Not asked to refuse it: the state folder has its own files, but nothing there is secret.
+    assert.deepEqual(resolvePromptDirSetting(`${pState}/prompts`, pHome, posix, asLinux), { dir: `${pState}/prompts` })
+  })
+
+  it('refuses the well-known secret folders under home, and anything inside them', () => {
+    for (const name of ['.ssh', '.gnupg', '.aws', '.config']) {
+      for (const value of [`~/${name}`, `~/${name}/prompts`, `/home/me/${name}/a/b`]) {
+        const res = resolvePromptDirSetting(value, pHome, posix, asLinux)
+        assert.equal(res.dir, null, value)
+        assert.match(res.error ?? '', new RegExp(`sensitive folder.*${name.replace('.', '\\.')}`), value)
+      }
+    }
+  })
+
+  it('refuses system folders', () => {
+    for (const value of ['/etc', '/etc/ssl/private', '/proc', '/proc/1', '/sys', '/dev', '/boot', '/bin', '/sbin', '/lib', '/lib64', '/usr', '/var', '/opt', '/srv', '/root', '/tmp']) {
+      const res = resolvePromptDirSetting(value, pHome, posix, asLinux)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', /system folder/, value)
+    }
+    for (const value of ['/System/Library', '/Library', '/Applications', '/private/etc/x', '/Users', '/Volumes']) {
+      const res = resolvePromptDirSetting(value, pHome, posix, { stateDir: pState, platform: 'darwin' })
+      assert.equal(res.dir, null, value)
+    }
+  })
+
+  it('allows ordinary folders, including names that only start like a refused one', () => {
+    for (const value of ['~/prompts', '~/Developer/prompts', '~/.ssh-notes/p', '~/.configs', '~/.local/share/prompts', '/home/me/.sshx', '/etc2/p', '/opt/mentat/prompts', '/srv/mentat/prompts', '/var/lib/mentat-prompts']) {
+      const res = resolvePromptDirSetting(value, pHome, posix, asLinux)
+      assert.ok(res.dir, `${value}: ${res.error}`)
+    }
+  })
+
+  it('works without a state folder given', () => {
+    assert.equal(resolvePromptDirSetting('~/.local/state', pHome, posix, { platform: 'linux' }).error, undefined)
+  })
+
+  const win = path.win32
+  const wHome = 'C:\\Users\\me'
+  const wState = 'C:\\Users\\me\\.local\\state\\orca-supervisor'
+  const asWin = { stateDir: wState, platform: 'win32' as const }
+
+  it('applies the same refusals under Windows rules', () => {
+    const cases: Array<[string, RegExp]> = [
+      ['C:\\Users', /home folder/],
+      ['C:\\Users\\me\\..', /home folder/],
+      ['C:\\Users\\me', /home folder/],
+      ['~/..', /home folder/],
+      ['C:\\', /home folder|root/],
+      ['D:\\', /root/],
+      ['\\\\server\\share', /root/],
+      [wState, /state folder/],
+      ['C:\\Users\\me\\.local', /state folder/],
+      ['C:\\Users\\me\\.ssh', /sensitive folder/],
+      ['C:\\Users\\me\\.gnupg\\x', /sensitive folder/],
+      ['C:\\Users\\me\\.aws', /sensitive folder/],
+      ['C:\\Users\\me\\.config\\y', /sensitive folder/],
+      ['C:\\Windows', /system folder/],
+      ['C:\\Windows\\System32\\x', /system folder/],
+      ['D:\\Windows', /system folder/],
+      ['C:\\Program Files\\x', /system folder/],
+      ['C:\\Program Files (x86)', /system folder/],
+      ['C:\\ProgramData', /system folder/]
+    ]
+    for (const [value, why] of cases) {
+      const res = resolvePromptDirSetting(value, wHome, win, asWin)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', why, value)
+    }
+    for (const value of ['D:\\prompts', 'C:\\Users\\me\\prompts', 'C:\\Users\\me\\.sshx', 'C:\\Windows2\\p', '~/Developer/prompts']) {
+      const res = resolvePromptDirSetting(value, wHome, win, asWin)
+      assert.ok(res.dir, `${value}: ${res.error}`)
+    }
+  })
+})
+
 describe('a prompt folder that is a symlink', () => {
   /** A real folder holding v1 with current.txt as a relative link, and a link to that folder. */
   function linkedFolder(): { real: string; link: string } | null {

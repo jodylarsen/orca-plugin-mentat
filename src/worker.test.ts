@@ -2243,6 +2243,28 @@ describe('worker: supervisorPromptDir setting', () => {
     await w.deactivate()
   })
 
+  it('refuses secret, state and home folders, also when reached through a symlink', async (t) => {
+    const paths = makeTempPaths()
+    fs.mkdirSync(path.join(paths.home, '.ssh'), { recursive: true })
+    const link = `${paths.home}-sshlink`
+    let canLink = true
+    try {
+      fs.symlinkSync(path.join(paths.home, '.ssh'), link, 'dir')
+      tempDirs.push(link)
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== 'EPERM') throw err
+      canLink = false
+    }
+    const refusals = ['~/.ssh', paths.home, paths.stateDir, ...(canLink ? [link] : [])]
+    for (const setting of refusals) {
+      const { w, snap } = await mountCustom(setting, paths)
+      assert.equal(snap.clock.activePromptText, 'Check {cycle} write to {completed_path}', setting)
+      assert.ok(w.logs.some((l) => l.includes('supervisorPromptDir:')), setting)
+      await w.deactivate()
+    }
+    if (!canLink) t.diagnostic('symlink creation is not permitted here: the link case was skipped')
+  })
+
   it('follows a change of the setting at once, with no stale folder', async () => {
     const first = customFolder()
     const second = customFolder()

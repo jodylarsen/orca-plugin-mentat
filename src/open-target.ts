@@ -81,7 +81,7 @@ export function isWithin(root: string, child: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel)
 }
 
-function realpathOrNull(p: string): string | null {
+export function realpathOrNull(p: string): string | null {
   try {
     return fs.realpathSync(p)
   } catch {

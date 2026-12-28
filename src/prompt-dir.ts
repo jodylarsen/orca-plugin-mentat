@@ -12,6 +12,28 @@ export const PROMPT_DIR_MAX_LENGTH = 500
 
 const SETTING = 'supervisorPromptDir'
 
+export interface PromptDirOptions {
+  /** Mentat's own state folder: the prompt folder may not be it or contain it. */
+  stateDir?: string
+  /** The platform whose system folders apply; Windows rules always follow a `\\` separator, otherwise this platform. */
+  platform?: NodeJS.Platform
+}
+
+/** Folders directly under home that hold credentials; the prompt folder may not be, or be inside, one. */
+const SENSITIVE_HOME_FOLDERS = ['.ssh', '.gnupg', '.aws', '.config']
+/** System folders (below the root, where the prompt folder may not be or be inside) by platform family. */
+const SYSTEM_TREES = {
+  posix: ['etc', 'proc', 'sys', 'dev', 'boot', 'bin', 'sbin', 'lib', 'lib64'],
+  darwin: ['System', 'Library', 'Applications', 'private/etc'],
+  win32: ['Windows', 'Program Files', 'Program Files (x86)', 'ProgramData']
+}
+/** System folders that are too broad as themselves but may have ordinary folders inside. */
+const SYSTEM_ROOTS = {
+  posix: ['usr', 'var', 'opt', 'srv', 'root', 'tmp'],
+  darwin: ['Users', 'Volumes'],
+  win32: ['Users']
+}
+
 export interface PromptDirResolution {
   /** The folder to use; null means the default folder (the setting is empty, or it was refused). */
   dir: string | null
@@ -27,12 +49,45 @@ function isAbsoluteOnItsOwn(text: string, pathApi: PromptDirPathApi): boolean {
   return pathApi.sep !== '\\' || /^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(text)
 }
 
+/** True when `child` is `parent` or inside it; both already resolved with the same path API. */
+function isInside(parent: string, child: string, pathApi: PromptDirPathApi): boolean {
+  const prefix = parent.endsWith(pathApi.sep) ? parent : parent + pathApi.sep
+  return child === parent || child.startsWith(prefix)
+}
+
+/** Why `dir` (resolved) is not acceptable as the prompt folder because of where it is; null when it is fine. */
+function tooBroadReason(dir: string, home: string, options: PromptDirOptions, pathApi: PromptDirPathApi): string | null {
+  const resolvedHome = pathApi.resolve(home)
+  if (isInside(dir, resolvedHome, pathApi)) return 'is the home folder or a folder that contains it'
+  const { root } = pathApi.parse(dir)
+  if (dir === root) return 'is a filesystem root'
+  if (options.stateDir && isInside(dir, pathApi.resolve(options.stateDir), pathApi)) {
+    return 'is, or contains, the Mentat state folder'
+  }
+  const sensitive = SENSITIVE_HOME_FOLDERS.find((name) => isInside(pathApi.resolve(resolvedHome, name), dir, pathApi))
+  if (sensitive) return `is, or is inside, the sensitive folder ${sensitive} under the home folder`
+  const family = pathApi.sep === '\\' ? 'win32' : (options.platform ?? process.platform) === 'darwin' ? 'darwin' : 'posix'
+  const under = (name: string) => pathApi.resolve(root, ...name.split('/'))
+  const systemFolders = [...SYSTEM_TREES[family], ...(family === 'darwin' ? SYSTEM_TREES.posix : [])]
+  const systemRoots = [...SYSTEM_ROOTS[family], ...(family === 'darwin' ? SYSTEM_ROOTS.posix : [])]
+  if (systemFolders.some((name) => isInside(under(name), dir, pathApi)) || systemRoots.some((name) => under(name) === dir)) {
+    return 'is a system folder'
+  }
+  return null
+}
+
 /**
  * Turn the setting into a folder. An empty value means the default. An absolute path or one that
  * starts with `~/` (home folder; `~\` too under Windows rules) is normalised; anything else is
- * refused with a message and falls back to the default. Never throws.
+ * refused with a message and falls back to the default. So are the home folder and its ancestors, the
+ * state folder and its ancestors, credential folders under home and system folders. Never throws.
  */
-export function resolvePromptDirSetting(value: unknown, home: string, pathApi: PromptDirPathApi = path): PromptDirResolution {
+export function resolvePromptDirSetting(
+  value: unknown,
+  home: string,
+  pathApi: PromptDirPathApi = path,
+  options: PromptDirOptions = {}
+): PromptDirResolution {
   if (value === undefined || value === null) return { dir: null }
   if (typeof value !== 'string') return refused('the value must be text')
   const text = value.trim()
@@ -46,9 +101,8 @@ export function resolvePromptDirSetting(value: unknown, home: string, pathApi: P
   else if (isAbsoluteOnItsOwn(text, pathApi)) dir = pathApi.resolve(text)
   else return refused(`"${text.slice(0, 80)}" is not an absolute path or a path starting with ~/`)
 
-  // The folder gets proposals, links and temporary files: never the whole home folder or a drive root.
-  if (dir === pathApi.resolve(home) || dir === pathApi.parse(dir).root) {
-    return refused(`"${text.slice(0, 80)}" is the home folder or a filesystem root, which is too broad for the prompt folder`)
-  }
+  // The folder gets proposals, links and temporary files, and `supervisor.openFile` may open files in it.
+  const reason = tooBroadReason(dir, home, options, pathApi)
+  if (reason) return refused(`"${text.slice(0, 80)}" ${reason}, so it cannot be the prompt folder`)
   return { dir }
 }

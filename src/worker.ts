@@ -27,6 +27,7 @@ import {
   looksLikeUrl,
   pickWorkspace,
   realAllowedRoots,
+  realpathOrNull,
   resolveContainedFile,
   snapshotWorkspaceRoots,
   validateLinkUrl
@@ -354,7 +355,17 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   /** Points `paths` at the folder the setting names; the default folder when it is empty or refused (and logged). */
   const applyPromptDirSetting = (value: unknown) => {
-    const { dir, error } = resolvePromptDirSetting(value, basePaths.home)
+    const options = { stateDir: basePaths.stateDir }
+    const named = resolvePromptDirSetting(value, basePaths.home, pathMod, options)
+    // The folder is an allowed root of supervisor.openFile, which follows links: judge where it leads too.
+    const real = named.dir ? realpathOrNull(named.dir) : null
+    const realOptions = { stateDir: realpathOrNull(basePaths.stateDir) ?? basePaths.stateDir }
+    const realHome = realpathOrNull(basePaths.home) ?? basePaths.home
+    const led = real && real !== named.dir ? resolvePromptDirSetting(real, realHome, pathMod, realOptions) : null
+    const dir = led?.error ? null : named.dir
+    const error = led?.error
+      ? `supervisorPromptDir: ${named.dir} leads through a link to ${real}, which is not allowed: ${led.error.replace(/^supervisorPromptDir: /, '')}`
+      : named.error
     if (error) logError('settings', error)
     const next = dir && dir !== basePaths.promptDir ? withPromptDir(basePaths, dir) : basePaths
     if (next.promptDir !== paths.promptDir) orca.log(`Supervisor prompt folder: ${next.promptDir}`)
