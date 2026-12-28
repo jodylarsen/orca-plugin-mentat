@@ -21,6 +21,11 @@ afterEach(() => {
 
 // Fixtures are built under the temp folder, so they are absolute on every platform and name no account.
 const HOME = path.resolve(path.join(os.tmpdir(), 'mentat-home-fixture'))
+// A neutral root for tests that run POSIX rules whatever the host is (so not os.tmpdir(), which is C:\ on Windows).
+const P_ROOT = path.posix.join(path.posix.sep, 'mentat-fixture')
+const P_HOME = path.posix.join(P_ROOT, 'home')
+// Tests that run Windows rules use literal C:\ paths: they are pure string inputs to path.win32 and touch no file system.
+const WIN_HOME = 'C:\\Users\\fixture'
 const FIXTURE_DIR = path.resolve(path.join(os.tmpdir(), 'mentat-prompts-fixture'))
 
 describe('defaultPaths prompt folder', () => {
@@ -90,13 +95,13 @@ describe('resolvePromptDirSetting', () => {
   })
 
   it('handles Windows paths without POSIX assumptions', () => {
-    const home = 'C:\\Users\\me'
+    const home = WIN_HOME
     const w = path.win32
     assert.deepEqual(resolvePromptDirSetting('D:\\prompts\\sup', home, w), { dir: 'D:\\prompts\\sup' })
     assert.deepEqual(resolvePromptDirSetting('d:/prompts/./sup/', home, w), { dir: 'd:\\prompts\\sup' })
     assert.deepEqual(resolvePromptDirSetting('\\\\server\\share\\prompts', home, w), { dir: '\\\\server\\share\\prompts' })
-    assert.deepEqual(resolvePromptDirSetting('~/prompts', home, w), { dir: 'C:\\Users\\me\\prompts' })
-    assert.deepEqual(resolvePromptDirSetting('~\\prompts', home, w), { dir: 'C:\\Users\\me\\prompts' })
+    assert.deepEqual(resolvePromptDirSetting('~/prompts', home, w), { dir: `${WIN_HOME}\\prompts` })
+    assert.deepEqual(resolvePromptDirSetting('~\\prompts', home, w), { dir: `${WIN_HOME}\\prompts` })
     assert.equal(resolvePromptDirSetting('prompts\\sup', home, w).dir, null)
     assert.equal(resolvePromptDirSetting('C:', home, w).dir, null)
     assert.equal(resolvePromptDirSetting('C:\\', home, w).dir, null)
@@ -111,12 +116,12 @@ describe('resolvePromptDirSetting', () => {
 
 describe('resolvePromptDirSetting: folders that are too broad or sensitive', () => {
   const posix = path.posix
-  const pHome = '/home/me'
-  const pState = '/home/me/.local/state/orca-supervisor'
+  const pHome = P_HOME
+  const pState = `${P_HOME}/.local/state/orca-supervisor`
   const asLinux = { stateDir: pState, platform: 'linux' as const }
 
   it('refuses the home folder, every ancestor of it, and the filesystem root', () => {
-    for (const value of ['/', '/home', '/home/me', '/home/me/', '/home/me/sub/..', '/home/me/..', '~/..', '~/', '~/../../']) {
+    for (const value of ['/', P_ROOT, pHome, `${pHome}/`, `${pHome}/sub/..`, `${pHome}/..`, '~/..', '~/', '~/../../']) {
       const res = resolvePromptDirSetting(value, pHome, posix, asLinux)
       assert.equal(res.dir, null, value)
       assert.match(res.error ?? '', /home folder/, value)
@@ -124,7 +129,7 @@ describe('resolvePromptDirSetting: folders that are too broad or sensitive', () 
   })
 
   it('refuses the Mentat state folder and any folder that contains it', () => {
-    for (const value of [pState, `${pState}/`, '/home/me/.local/state', '/home/me/.local', '~/.local/state/orca-supervisor']) {
+    for (const value of [pState, `${pState}/`, `${pHome}/.local/state`, `${pHome}/.local`, '~/.local/state/orca-supervisor']) {
       const res = resolvePromptDirSetting(value, pHome, posix, asLinux)
       assert.equal(res.dir, null, value)
       assert.match(res.error ?? '', /state folder/, value)
@@ -138,7 +143,7 @@ describe('resolvePromptDirSetting: folders that are too broad or sensitive', () 
 
   it('refuses the well-known secret folders under home, and anything inside them', () => {
     for (const name of ['.ssh', '.gnupg', '.aws', '.config']) {
-      for (const value of [`~/${name}`, `~/${name}/prompts`, `/home/me/${name}/a/b`]) {
+      for (const value of [`~/${name}`, `~/${name}/prompts`, `${pHome}/${name}/a/b`]) {
         const res = resolvePromptDirSetting(value, pHome, posix, asLinux)
         assert.equal(res.dir, null, value)
         assert.match(res.error ?? '', new RegExp(`sensitive folder.*${name.replace('.', '\\.')}`), value)
@@ -159,7 +164,7 @@ describe('resolvePromptDirSetting: folders that are too broad or sensitive', () 
   })
 
   it('allows ordinary folders, including names that only start like a refused one', () => {
-    for (const value of ['~/prompts', '~/Developer/prompts', '~/.ssh-notes/p', '~/.configs', '~/.local/share/prompts', '/home/me/.sshx', '/etc2/p', '/opt/mentat/prompts', '/srv/mentat/prompts', '/var/lib/mentat-prompts']) {
+    for (const value of ['~/prompts', '~/Developer/prompts', '~/.ssh-notes/p', '~/.configs', '~/.local/share/prompts', `${pHome}/.sshx`, '/etc2/p', '/opt/mentat/prompts', '/srv/mentat/prompts', '/var/lib/mentat-prompts']) {
       const res = resolvePromptDirSetting(value, pHome, posix, asLinux)
       assert.ok(res.dir, `${value}: ${res.error}`)
     }
@@ -170,25 +175,25 @@ describe('resolvePromptDirSetting: folders that are too broad or sensitive', () 
   })
 
   const win = path.win32
-  const wHome = 'C:\\Users\\me'
-  const wState = 'C:\\Users\\me\\.local\\state\\orca-supervisor'
+  const wHome = WIN_HOME
+  const wState = `${WIN_HOME}\\.local\\state\\orca-supervisor`
   const asWin = { stateDir: wState, platform: 'win32' as const }
 
   it('applies the same refusals under Windows rules', () => {
     const cases: Array<[string, RegExp]> = [
       ['C:\\Users', /home folder/],
-      ['C:\\Users\\me\\..', /home folder/],
-      ['C:\\Users\\me', /home folder/],
+      ['C:\\Users\\fixture\\..', /home folder/],
+      ['C:\\Users\\fixture', /home folder/],
       ['~/..', /home folder/],
       ['C:\\', /home folder|root/],
       ['D:\\', /root/],
       ['\\\\server\\share', /root/],
       [wState, /state folder/],
-      ['C:\\Users\\me\\.local', /state folder/],
-      ['C:\\Users\\me\\.ssh', /sensitive folder/],
-      ['C:\\Users\\me\\.gnupg\\x', /sensitive folder/],
-      ['C:\\Users\\me\\.aws', /sensitive folder/],
-      ['C:\\Users\\me\\.config\\y', /sensitive folder/],
+      ['C:\\Users\\fixture\\.local', /state folder/],
+      ['C:\\Users\\fixture\\.ssh', /sensitive folder/],
+      ['C:\\Users\\fixture\\.gnupg\\x', /sensitive folder/],
+      ['C:\\Users\\fixture\\.aws', /sensitive folder/],
+      ['C:\\Users\\fixture\\.config\\y', /sensitive folder/],
       ['C:\\Windows', /system folder/],
       ['C:\\Windows\\System32\\x', /system folder/],
       ['D:\\Windows', /system folder/],
@@ -201,7 +206,7 @@ describe('resolvePromptDirSetting: folders that are too broad or sensitive', () 
       assert.equal(res.dir, null, value)
       assert.match(res.error ?? '', why, value)
     }
-    for (const value of ['D:\\prompts', 'C:\\Users\\me\\prompts', 'C:\\Users\\me\\.sshx', 'C:\\Windows2\\p', '~/Developer/prompts']) {
+    for (const value of ['D:\\prompts', 'C:\\Users\\fixture\\prompts', 'C:\\Users\\fixture\\.sshx', 'C:\\Windows2\\p', '~/Developer/prompts']) {
       const res = resolvePromptDirSetting(value, wHome, win, asWin)
       assert.ok(res.dir, `${value}: ${res.error}`)
     }
@@ -249,26 +254,26 @@ describe('resolvePromptDirSetting: more credential folders under home', () => {
 
 describe('resolvePromptDirSetting: letter case', () => {
   it('ignores case under Windows rules and keeps the case the owner typed', () => {
-    const home = 'C:\\Users\\me'
+    const home = WIN_HOME
     const opts = { stateDir: `${home}\\.local\\state\\orca-supervisor`, platform: 'win32' as const }
-    for (const value of ['c:\\USERS\\ME', 'c:\\users', 'C:\\Users\\ME\\.SSH', '~/.Gnupg', 'c:\\windows\\system32', 'C:\\PROGRAM FILES', 'c:\\USERS\\me\\.LOCAL\\State', 'D:\\']) {
+    for (const value of ['c:\\USERS\\FIXTURE', 'c:\\users', 'C:\\Users\\FIXTURE\\.SSH', '~/.Gnupg', 'c:\\windows\\system32', 'C:\\PROGRAM FILES', 'c:\\USERS\\fixture\\.LOCAL\\State', 'D:\\']) {
       assert.equal(resolvePromptDirSetting(value, home, path.win32, opts).dir, null, value)
     }
     assert.deepEqual(resolvePromptDirSetting('d:\\Prompts\\Sup', home, path.win32, opts), { dir: 'd:\\Prompts\\Sup' })
-    assert.deepEqual(resolvePromptDirSetting('C:\\USERS\\ME\\Prompts', home, path.win32, opts), { dir: 'C:\\USERS\\ME\\Prompts' })
+    assert.deepEqual(resolvePromptDirSetting('C:\\USERS\\FIXTURE\\Prompts', home, path.win32, opts), { dir: 'C:\\USERS\\FIXTURE\\Prompts' })
   })
 
   it('ignores case on macOS', () => {
-    const opts = { stateDir: '/Users/me/.local/state/orca-supervisor', platform: 'darwin' as const }
-    for (const value of ['/users/ME', '/USERS', '/Users/Me/.SSH/x', '/system/library', '/USERS/me/.LOCAL/state']) {
-      assert.equal(resolvePromptDirSetting(value, '/Users/me', path.posix, opts).dir, null, value)
+    const opts = { stateDir: '/Users/fixture/.local/state/orca-supervisor', platform: 'darwin' as const }
+    for (const value of ['/users/FIXTURE', '/USERS', '/Users/Fixture/.SSH/x', '/system/library', '/USERS/fixture/.LOCAL/state']) {
+      assert.equal(resolvePromptDirSetting(value, '/Users/fixture', path.posix, opts).dir, null, value)
     }
   })
 
-  it('is case-sensitive on Linux, where /home/ME is another folder', () => {
-    const opts = { stateDir: '/home/me/.local/state/orca-supervisor', platform: 'linux' as const }
-    for (const value of ['/home/ME', '/HOME/me/prompts', '/ETC', '/home/me/.SSH', '/home/ME/.ssh']) {
-      assert.ok(resolvePromptDirSetting(value, '/home/me', path.posix, opts).dir, value)
+  it('is case-sensitive on Linux, where a differently cased home is another folder', () => {
+    const opts = { stateDir: `${P_HOME}/.local/state/orca-supervisor`, platform: 'linux' as const }
+    for (const value of [P_HOME.toUpperCase(), `${P_ROOT.toUpperCase()}/home/prompts`, '/ETC', `${P_HOME}/.SSH`, `${P_HOME.toUpperCase()}/.ssh`]) {
+      assert.ok(resolvePromptDirSetting(value, P_HOME, path.posix, opts).dir, value)
     }
   })
 })
