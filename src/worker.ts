@@ -379,23 +379,17 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           : res && typeof res === 'object' && !Array.isArray(res)
             ? res
             : {}
-      // The pick made in the panel: the setting, else the stored copy, else the project name an older version stored.
-      // A failed read of the stored copy keeps the pick in force; it is not "never picked".
-      let storedTargetRead = true
-      const storedTarget = await orca.storage.get('supervisor.target').catch(() => {
-        storedTargetRead = false
-        return undefined
-      })
-      const legacyStored = await orca.storage.get('supervisor.project').catch(() => undefined)
-      const legacyProject = [raw.supervisorProject, legacyStored].find((v) => typeof v === 'string' && v.trim())
+      // The pick made in the panel: the setting, else the stored copy, else what is in force.
+      // The project an older version stored (`supervisorProject`) is not carried over: it meant
+      // "launch in that project's main worktree", and reading it as a pick would create a
+      // "mentat" worktree and a second supervisor that the owner never asked for.
+      const storedTarget = await orca.storage.get('supervisor.target').catch(() => undefined)
       const nextSupervisorTarget =
         raw.supervisorTarget && isSupervisorTargetValue(raw.supervisorTarget)
           ? raw.supervisorTarget.trim()
           : isSupervisorTargetValue(storedTarget)
             ? storedTarget.trim()
-            : storedTargetRead && typeof legacyProject === 'string' && isSupervisorTargetValue(`project:${legacyProject.trim()}`)
-              ? `project:${legacyProject.trim()}`
-              : settings.supervisorTarget || ''
+            : settings.supervisorTarget || ''
       const pickedTarget = parseSupervisorTarget(nextSupervisorTarget)
       settings = {
         // A picked session is the supervisor terminal, whatever the stored handle says.
@@ -1445,8 +1439,6 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     resolvedSupervisorHandle = handle
     persistedSupervisorHandle = handle
     await orca.storage.set('supervisor.target', value).catch(logFailure('Could not store the supervisor session choice'))
-    // The project name an older version stored is replaced by this pick for good.
-    await orca.storage.set('supervisor.project', '').catch(logFailure('Could not clear the old supervisor project'))
     await orca.settings.set('supervisorTarget', value).catch(logFailure('Could not save supervisorTarget'))
     await orca.settings.set('supervisorTerminal', handle).catch(logFailure('Could not save supervisorTerminal'))
     return (await buildSnapshot(true)) as any
