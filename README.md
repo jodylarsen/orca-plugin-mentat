@@ -92,7 +92,8 @@ goes wrong (errors go to the error log):
   the wakes use an agent session in that project's own worktree called `mentat`;
   Mentat creates the worktree (`orca worktree create --name mentat`) and
   launches the session when either is missing. The choice is the
-  `supervisorTarget` setting.
+  `supervisorTarget` setting. The older `supervisorProject` setting is not
+  carried over, because it meant the project's main worktree: pick again.
 - **Commits what changed in it**, as `Mentat <mentat@localhost>`, when the prompt
   folder is inside the repository: after a self-review (`chore: supervisor
   self-review after check #<n>`) and after you approve, reject or switch a prompt

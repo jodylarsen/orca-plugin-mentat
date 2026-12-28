@@ -937,15 +937,32 @@ describe('worker: supervisor.setSupervisorTarget', () => {
     await w.deactivate()
   })
 
-  it('takes over the project an older version stored, shown as its id, until the owner picks again', async () => {
+  it('does not turn the project an older version stored into a pick: the supervisor in use stays', async () => {
     const paths = makeTempPaths()
-    const { host, w } = await mountWith(paths, worldCli({ ...SUPERVISOR_WORLD }, []), { supervisorProject: 'alpha' })
+    const calls: CliCall[] = []
+    const host = mockHost({
+      settings: { supervisorTerminal: 'term_sup', supervisorProject: 'alpha', clockEnabled: false },
+      results: { 'storage.get': ({ key }: { key: string }) => ({ value: key === 'supervisor.project' ? 'alpha' : null }) }
+    })
+    const w = await mountWorker(
+      {
+        default: (orca) =>
+          activate(orca, {
+            paths,
+            cli: worldCli({ ...SUPERVISOR_WORLD }, calls),
+            probeLock: async () => false,
+            acquireLock: async () => null as any,
+            releaseLock: () => {},
+            disableTimers: true
+          }),
+        deactivate
+      },
+      { host }
+    )
     const snap: any = await w.request('supervisor.snapshot')
-    assert.equal(snap.clock.supervisorTarget, 'project:p1')
-
-    const next: any = await w.request('supervisor.setSupervisorTarget', { target: '' })
-    assert.equal(next.clock.supervisorTarget, '')
-    assert.equal(host.data().storage['supervisor.target'], '')
+    assert.equal(snap.clock.supervisorTarget, '')
+    assert.equal(snap.clock.supervisorTerminal, 'term_sup')
+    assert.equal(callsOf(calls, 'worktree', 'create').length, 0)
     await w.deactivate()
   })
 
