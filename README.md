@@ -92,6 +92,12 @@ goes wrong (errors go to the error log):
   in the panel. Only the prompt folder is staged (never the rest of the repository), only when git's top level is this folder, and only when the tree is dirty. Mentat's state folder (including the
   approval record) is never committed, and Mentat never approves a prompt itself.
 
+The supervisor profile is deliberately an orchestrator's: it allows the Orca CLI
+(including `orca agent launch`, so the supervisor can delegate work to new agents)
+but denies editing, shell tools and merging. It allows `gh pr merge` nowhere (add
+it to your gitignored `.claude/settings.local.json` if your supervisor should
+merge) and `python3` only for `~/.mentat/supervisor/scripts/orca-sup/sup.py`.
+
 Your git configuration is neither read nor changed; every commit sets its identity
 on the command line.
 

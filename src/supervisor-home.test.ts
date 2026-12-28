@@ -59,6 +59,17 @@ describe('supervisor home settings', () => {
     assert.equal(allow.some((rule) => /git (fetch|remote|merge|branch)/.test(rule)), false)
   })
 
+  it('grants no merge power and allows python3 only for the one supervisor script (owner decisions on PR #56)', () => {
+    const { allow, deny } = SUPERVISOR_SETTINGS.permissions as { allow: string[]; deny: string[] }
+    assert.equal(allow.some((rule) => rule.startsWith('Bash(gh pr merge')), false)
+    assert.equal(deny.includes('Bash(gh pr merge --admin*)'), true)
+    assert.deepEqual(
+      allow.filter((rule) => rule.includes('python3')),
+      ['Bash(python3 -I ~/.mentat/supervisor/scripts/orca-sup/sup.py:*)']
+    )
+    assert.equal(deny.some((rule) => rule.includes('python3')), false)
+  })
+
   it('carries nothing that belongs to one machine or site', () => {
     const text = fs.readFileSync(FIXTURE, 'utf8')
     for (const needle of ['sup-forgejo', 'forgejo', '/home/', '/Users/', 'C:\\', os.hostname(), os.userInfo().username]) {

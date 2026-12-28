@@ -28,7 +28,6 @@ export const SUPERVISOR_SETTINGS = {
       'Bash(gh pr list:*)',
       'Bash(gh pr diff:*)',
       'Bash(gh pr status:*)',
-      'Bash(gh pr merge:*)',
       'Read',
       'Skill',
       'Workflow',
@@ -81,7 +80,8 @@ export const SUPERVISOR_SETTINGS = {
       'Bash(orca-ide terminal read:*)',
       'Bash(orca-ide terminal wait:*)',
       'Bash(orca-ide worktree list:*)',
-      'Bash(orca-ide worktree ps:*)'
+      'Bash(orca-ide worktree ps:*)',
+      'Bash(python3 -I ~/.mentat/supervisor/scripts/orca-sup/sup.py:*)'
     ],
     deny: [
       'Agent',
@@ -169,7 +169,6 @@ export const SUPERVISOR_SETTINGS = {
       'Bash(orca-ide terminal split:*)',
       'Bash(orca-ide worktree create:*)',
       'Bash(orca-ide worktree rm:*)',
-      'Bash(python3:*)',
       'Bash(python:*)',
       'Bash(rg:*)',
       'Bash(rm:*)',
@@ -348,6 +347,7 @@ export const SUPERVISOR_SETTINGS = {
       'Bash(git -C:*)',
       'Bash(git merge --no-ff:*)',
       'Bash(git merge --squash:*)',
+      'Bash(gh pr merge --admin*)',
       'Bash(gh pr merge * --admin*)',
       'Bash(gh api:*)',
       'Bash(gh pr close:*)',
