@@ -28,7 +28,7 @@ import {
   pickWorkspace,
   realAllowedRoots,
   realpathOrNull,
-  realpathThroughMissing,
+  resolveThroughLinks,
   resolveContainedFile,
   snapshotWorkspaceRoots,
   validateLinkUrl
@@ -361,14 +361,22 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const options = { stateDir: basePaths.stateDir }
     const named = resolvePromptDirSetting(value, basePaths.home, pathMod, options)
     // The folder is an allowed root of supervisor.openFile, which follows links: judge where it leads too.
-    const real = named.dir ? realpathThroughMissing(named.dir) : null
-    const realOptions = { stateDir: realpathOrNull(basePaths.stateDir) ?? basePaths.stateDir }
-    const realHome = realpathOrNull(basePaths.home) ?? basePaths.home
-    const led = real && real !== named.dir ? resolvePromptDirSetting(real, realHome, pathMod, realOptions) : null
-    const dir = led?.error ? null : named.dir
-    const error = led?.error
-      ? `supervisorPromptDir: ${named.dir} leads through a link to ${real}, which is not allowed: ${led.error.replace(/^supervisorPromptDir: /, '')}`
-      : named.error
+    // A folder whose path cannot be followed (a loop, no permission) is refused, not trusted.
+    let error = named.error
+    if (named.dir) {
+      const through = resolveThroughLinks(named.dir)
+      if ('unresolvable' in through) {
+        error = `supervisorPromptDir: ${named.dir} cannot be checked (${through.unresolvable}), so it is not used; using the default folder`
+      } else if (through.real !== named.dir) {
+        const realOptions = { stateDir: realpathOrNull(basePaths.stateDir) ?? basePaths.stateDir }
+        const realHome = realpathOrNull(basePaths.home) ?? basePaths.home
+        const led = resolvePromptDirSetting(through.real, realHome, pathMod, realOptions)
+        if (led.error) {
+          error = `supervisorPromptDir: ${named.dir} leads through a link to ${through.real}, which is not allowed: ${led.error.replace(/^supervisorPromptDir: /, '')}`
+        }
+      }
+    }
+    const dir = error ? null : named.dir
     promptDirError = error ?? ''
     if (error) logError('settings', error)
     const next = dir && dir !== basePaths.promptDir ? withPromptDir(basePaths, dir) : basePaths

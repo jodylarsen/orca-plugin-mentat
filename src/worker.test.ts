@@ -2266,6 +2266,27 @@ describe('worker: supervisorPromptDir setting', () => {
       assert.ok(snap.errors.some((e: string) => e.startsWith('supervisorPromptDir:')), `${setting}: ${snap.errors.join('; ')}`)
       await w.deactivate()
     }
+    // A link to a folder that does not exist yet inside a refused one, a link loop, and `..` after a missing segment.
+    if (canLink) {
+      const dangling = `${paths.home}-dangling`
+      fs.symlinkSync(path.join(paths.home, '.ssh', 'future'), dangling)
+      const loopA = `${paths.home}-loopa`
+      const loopB = `${paths.home}-loopb`
+      fs.symlinkSync(loopB, loopA)
+      fs.symlinkSync(loopA, loopB)
+      tempDirs.push(dangling, loopA, loopB)
+      for (const [setting, why] of [
+        [dangling, /not allowed/],
+        [path.join(dangling, 'x'), /not allowed/],
+        [loopA, /cannot be checked/],
+        [path.join(link, 'missing', '..'), /not allowed/]
+      ] as Array<[string, RegExp]>) {
+        const { w, snap } = await mountCustom(setting, paths)
+        assert.ok(snap.errors.some((e: string) => e.startsWith('supervisorPromptDir:') && why.test(e)), `${setting}: ${snap.errors.join('; ')}`)
+        assert.equal(snap.clock.activePromptText, 'Check {cycle} write to {completed_path}', setting)
+        await w.deactivate()
+      }
+    }
     if (!canLink) t.diagnostic('symlink creation is not permitted here: the link case was skipped')
   })
 
