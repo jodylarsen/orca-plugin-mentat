@@ -1747,9 +1747,17 @@ async function resolveProjectTarget(cli: CliRunner, key: string): Promise<Projec
   }
 }
 
+/** Projects whose created "mentat" worktree Orca did not list afterwards: not created a second time. */
+const unlistedMentatCreates = new Set<string>()
+
 /** Creates the project's "mentat" worktree and returns its row from a fresh worktree list. */
 async function createMentatWorktree(cli: CliRunner, project: any): Promise<{ worktree: any } | { skip: string }> {
   const name = String(project.displayName || project.name || project.id)
+  if (unlistedMentatCreates.has(String(project.id))) {
+    return {
+      skip: `A ${MENTAT_WORKTREE_NAME} worktree was created for ${name} earlier, but Orca lists none by that name; not creating another. Name one of its worktrees ${MENTAT_WORKTREE_NAME}, or pick a session in Mentat.`
+    }
+  }
   try {
     await cli([
       'worktree',
@@ -1768,6 +1776,7 @@ async function createMentatWorktree(cli: CliRunner, project: any): Promise<{ wor
     if ('skip' in listed) return listed
     const worktree = findMentatWorktree<any>(project, listed.worktrees)
     if (worktree) return { worktree }
+    unlistedMentatCreates.add(String(project.id))
     return { skip: `Created a ${MENTAT_WORKTREE_NAME} worktree for ${name}, but Orca does not list it; not launching the supervisor.` }
   } catch (err: unknown) {
     return { skip: `Could not create the ${MENTAT_WORKTREE_NAME} worktree for ${name}: ${errorMessage(err)}` }
@@ -1916,6 +1925,9 @@ async function performWake(
     projectTarget = resolved
     term = resolved.worktree ? pickWorktreeSession(resolved.worktree, terminals, agents, settings.supervisorTerminal) : undefined
     supervisor = String(term?.handle || '')
+    if (!term && agentRes?.truncated) {
+      return { action: 'skipped', warning: true, message: 'Agent list was truncated; not choosing or launching a supervisor session from part of it.' }
+    }
   }
   blockedAgents = blockedAgentRefs(agents, terminals, supervisor)
   if (!term && target.kind === 'home') {
@@ -1999,6 +2011,14 @@ async function performWake(
   const found = (result: WakeResult): WakeResult => ({ ...result, supervisorHandle: activeHandle })
   const pane = `${term.tabId}:${term.leafId}`
   const agent = agents.find((a) => a.paneKey === pane)
+  if (!agent && target.kind === 'session') {
+    // Nothing would ever be sent to it, so say so instead of reporting it busy at every wake.
+    return found({
+      action: 'skipped',
+      warning: true,
+      message: `The selected supervisor session ${target.handle} has no agent running in it; pick another session or a project in Mentat.`
+    })
+  }
   const idle = Boolean(agent) && (agent.state === 'done' || agent.state === 'idle')
   const { decision, completed } = decide(idle ? 'idle' : 'busy', agent?.state || 'unknown')
   if (decision.action === 'skipped') return found({ action: 'skipped', message: decision.message })

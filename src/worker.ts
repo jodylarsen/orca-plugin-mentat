@@ -44,7 +44,7 @@ import {
   sha256Hex
 } from './prompt-approval'
 import { collectOrcaMindMap } from './orca-collector'
-import { isSupervisorTargetValue, parseSupervisorTarget } from './supervisor-target'
+import { isSupervisorTargetValue, parseSupervisorTarget, supervisorTargetForPicker } from './supervisor-target'
 import { resolvePromptDirSetting } from './prompt-dir'
 import {
   LEGACY_PROMPTS_SUBDIR,
@@ -380,14 +380,20 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
             ? res
             : {}
       // The pick made in the panel: the setting, else the stored copy, else the project name an older version stored.
-      const storedTarget = await orca.storage.get('supervisor.target').catch(() => undefined)
-      const legacyProject = await orca.storage.get('supervisor.project').catch(() => undefined)
+      // A failed read of the stored copy keeps the pick in force; it is not "never picked".
+      let storedTargetRead = true
+      const storedTarget = await orca.storage.get('supervisor.target').catch(() => {
+        storedTargetRead = false
+        return undefined
+      })
+      const legacyStored = await orca.storage.get('supervisor.project').catch(() => undefined)
+      const legacyProject = [raw.supervisorProject, legacyStored].find((v) => typeof v === 'string' && v.trim())
       const nextSupervisorTarget =
         raw.supervisorTarget && isSupervisorTargetValue(raw.supervisorTarget)
           ? raw.supervisorTarget.trim()
           : isSupervisorTargetValue(storedTarget)
             ? storedTarget.trim()
-            : typeof legacyProject === 'string' && isSupervisorTargetValue(`project:${legacyProject.trim()}`)
+            : storedTargetRead && typeof legacyProject === 'string' && isSupervisorTargetValue(`project:${legacyProject.trim()}`)
               ? `project:${legacyProject.trim()}`
               : settings.supervisorTarget || ''
       const pickedTarget = parseSupervisorTarget(nextSupervisorTarget)
@@ -698,7 +704,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     )
 
     const activeCoverage = collected.coverage.filter((c) => !c.excluded)
-    clock.supervisorTarget = settings.supervisorTarget || ''
+    clock.supervisorTarget = supervisorTargetForPicker(settings.supervisorTarget || '', collected.supervisorTargets)
     clock.supervisorTargets = collected.supervisorTargets
 
     const agentNodes = Object.values(collected.nodes).filter((n) => n.kind === 'agent')
@@ -935,9 +941,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     refreshTimer.unref?.()
   }
 
-  const applyWakeResult = async (res: WakeResult) => {
-    noteSupervisorHandle(res.launchedHandle, true, true)
-    noteSupervisorHandle(res.supervisorHandle, false, true)
+  const applyWakeResult = async (res: WakeResult, targetAtWake: string | undefined) => {
+    // A pick made while the wake ran makes its session the previous pick's: do not record it.
+    if (settings.supervisorTarget === targetAtWake) {
+      noteSupervisorHandle(res.launchedHandle, true, true)
+      noteSupervisorHandle(res.supervisorHandle, false, true)
+    }
     // A repeated identical skip (e.g. "Supervisor is currently working") keeps its first timestamp.
     if (!(res.action === 'skipped' && res.message === lastWakeMessage)) {
       lastWakeAt = Date.now()
@@ -969,6 +978,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           return { action: 'skipped', message: err?.message || 'External clock holds clock.lock; skipping.' }
         }
       }
+      const targetAtWake = settings.supervisorTarget
       const res = await executeWake(settings, mode, {
         paths,
         cli,
@@ -976,7 +986,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         logError,
         onSelfReviewFinished: (check) => commitSupervisorHomeChanges(`chore: supervisor self-review after check #${check}`)
       })
-      await applyWakeResult(res)
+      await applyWakeResult(res, targetAtWake)
       return res
     } finally {
       releaseLock(tempLock)
@@ -1435,6 +1445,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     resolvedSupervisorHandle = handle
     persistedSupervisorHandle = handle
     await orca.storage.set('supervisor.target', value).catch(logFailure('Could not store the supervisor session choice'))
+    // The project name an older version stored is replaced by this pick for good.
+    await orca.storage.set('supervisor.project', '').catch(logFailure('Could not clear the old supervisor project'))
     await orca.settings.set('supervisorTarget', value).catch(logFailure('Could not save supervisorTarget'))
     await orca.settings.set('supervisorTerminal', handle).catch(logFailure('Could not save supervisorTerminal'))
     return (await buildSnapshot(true)) as any

@@ -879,6 +879,35 @@ describe('Supervisor session picked in the panel', () => {
     assert.equal(of(calls, 'agent', 'launch').length, 0)
     assert.equal(of(calls, 'orchestration', 'send').length, 0)
   })
+
+  it('warns when the picked session has no agent in it, and sends nothing', async () => {
+    const paths = makeTempPaths()
+    const calls: string[][] = []
+    const terminals = [{ handle: 'term_shell', tabId: 't1', leafId: 'l', connected: true, writable: true }]
+    const res = await executeWake({ ...base, supervisorTerminal: 'term_shell', supervisorTarget: 'session:term_shell' }, 'auto', {
+      paths,
+      cli: targetCli({ worktrees: [MAIN], terminals, agents: [] }, calls),
+      skipLockCheck: true
+    })
+    assert.equal(res.action, 'skipped')
+    assert.equal(res.warning, true)
+    assert.match(res.message, /no agent running/)
+    assert.equal(of(calls, 'agent', 'launch').length + of(calls, 'orchestration', 'send').length, 0)
+  })
+
+  it('keeps the session it launched in the mentat worktree before its agent is listed, launching no second one', async () => {
+    const paths = makeTempPaths()
+    const calls: string[][] = []
+    const terminals = [{ handle: 'term_mentat', tabId: 't2', leafId: 'l', worktreeId: MENTAT.id, connected: true, writable: true }]
+    const res = await executeWake({ ...base, supervisorTerminal: 'term_mentat', supervisorTarget: 'project:proj_1' }, 'auto', {
+      paths,
+      cli: targetCli({ worktrees: [MAIN, MENTAT], terminals, agents: [] }, calls),
+      skipLockCheck: true
+    })
+    assert.equal(res.action, 'skipped', res.message)
+    assert.equal(res.supervisorHandle, 'term_mentat')
+    assert.equal(of(calls, 'agent', 'launch').length + of(calls, 'worktree', 'create').length, 0)
+  })
 })
 
 describe('worker: supervisor.setSupervisorTarget', () => {
@@ -905,6 +934,18 @@ describe('worker: supervisor.setSupervisorTarget', () => {
     const next: any = await w.request('supervisor.setSupervisorTarget', { target: 'project:p1' })
     assert.equal(next.clock.supervisorTarget, 'project:p1')
     assert.equal(host.data().settings.supervisorTerminal, '')
+    await w.deactivate()
+  })
+
+  it('takes over the project an older version stored, shown as its id, until the owner picks again', async () => {
+    const paths = makeTempPaths()
+    const { host, w } = await mountWith(paths, worldCli({ ...SUPERVISOR_WORLD }, []), { supervisorProject: 'alpha' })
+    const snap: any = await w.request('supervisor.snapshot')
+    assert.equal(snap.clock.supervisorTarget, 'project:p1')
+
+    const next: any = await w.request('supervisor.setSupervisorTarget', { target: '' })
+    assert.equal(next.clock.supervisorTarget, '')
+    assert.equal(host.data().storage['supervisor.target'], '')
     await w.deactivate()
   })
 

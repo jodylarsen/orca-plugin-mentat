@@ -7,6 +7,7 @@ import {
   isSupervisorTargetValue,
   parseSupervisorTarget,
   pickWorktreeSession,
+  supervisorTargetForPicker,
   supervisorTargetProjects
 } from './supervisor-target'
 
@@ -57,7 +58,7 @@ describe('supervisor target: the project and its mentat worktree', () => {
     assert.equal(findMentatWorktree(ALPHA, [{ ...byFolder, path: 'C:\\ws\\alpha\\Mentat\\' }])?.path, 'C:\\ws\\alpha\\Mentat\\')
   })
 
-  it('picks an agent session in the worktree: the one in use, else the lowest handle', () => {
+  it('picks a session in the worktree: the one in use, else the lowest handle with an agent', () => {
     const wt = { id: 'r1::/ws/alpha/mentat', path: '/ws/alpha/mentat' }
     const term = (handle: string, n: number, extra: Record<string, unknown> = {}) => ({
       handle,
@@ -80,29 +81,48 @@ describe('supervisor target: the project and its mentat worktree', () => {
     assert.equal(pickWorktreeSession(wt, terminals, agents)?.handle, 'term_b')
     assert.equal(pickWorktreeSession(wt, terminals, agents, 'term_c')?.handle, 'term_c')
     assert.equal(pickWorktreeSession(wt, terminals, agents, 'term_gone')?.handle, 'term_b')
-    assert.equal(pickWorktreeSession(wt, terminals, [], 'term_c'), undefined)
+    // The one in use is kept even before its agent is listed, so a second one is never launched beside it.
+    assert.equal(pickWorktreeSession(wt, terminals, agents, 'term_shell')?.handle, 'term_shell')
+    assert.equal(pickWorktreeSession(wt, terminals, [], 'term_c')?.handle, 'term_c')
+    assert.equal(pickWorktreeSession(wt, terminals, [], 'term_elsewhere'), undefined)
+    assert.equal(pickWorktreeSession(wt, terminals, []), undefined)
   })
 })
 
 describe('supervisor target: the picker contents', () => {
-  it('lists every project alphabetically with its connected sessions, alphabetically', () => {
+  it('lists every project alphabetically with its connected agent sessions, alphabetically', () => {
     const terminals = [
       { handle: 'term_2', title: 'zeta', worktreeId: 'r1::/ws/alpha/fix', worktreePath: '/ws/alpha/fix', tabId: 't2', leafId: 'l', connected: true },
       { handle: 'term_1', title: 'Codex', worktreeId: 'r1::/src/alpha', worktreePath: '/src/alpha', tabId: 't1', leafId: 'l', connected: true },
       { handle: 'term_3', title: 'dead', worktreeId: 'r1::/src/alpha', worktreePath: '/src/alpha', tabId: 't3', leafId: 'l', connected: false },
       { handle: 'term_4', title: 'notes', worktreeId: 'r3::/notes', worktreePath: '/notes', tabId: 't4', leafId: 'l', connected: true }
     ]
-    const agents = [{ paneKey: 't1:l', state: 'working' }]
-    const list = supervisorTargetProjects([NOTES, BETA, ALPHA, { ...ALPHA, sourceRepoIds: ['r1b'] }], terminals, agents)
+    const terminalsWithShell = [...terminals, { handle: 'term_5', title: 'bash', worktreeId: 'r1::/src/alpha', worktreePath: '/src/alpha', tabId: 't5', leafId: 'l', connected: true }]
+    const agents = [
+      { paneKey: 't1:l', state: 'working' },
+      { paneKey: 't2:l', state: 'idle' },
+      { paneKey: 't3:l', state: 'idle' },
+      { paneKey: 't4:l' }
+    ]
+    const list = supervisorTargetProjects([NOTES, BETA, ALPHA, { ...ALPHA, sourceRepoIds: ['r1b'] }], terminalsWithShell, agents)
 
     assert.deepEqual(list.map((p) => p.name), ['Alpha App', 'beta', 'notes'])
     assert.deepEqual(list[0].sessions, [
       { handle: 'term_1', label: 'alpha · Codex (working)' },
-      { handle: 'term_2', label: 'fix · zeta (shell)' }
+      { handle: 'term_2', label: 'fix · zeta (idle)' }
     ])
     assert.deepEqual(list[1].sessions, [])
     assert.equal(list[0].canHostMentat, true)
     assert.equal(list[2].canHostMentat, false)
-    assert.deepEqual(list[2].sessions.map((s) => s.handle), ['term_4'])
+    assert.deepEqual(list[2].sessions, [{ handle: 'term_4', label: 'notes · notes (agent)' }])
+  })
+
+  it('shows a project stored by name as its id, and leaves every other value alone', () => {
+    const list = supervisorTargetProjects([NOTES, ALPHA], [], [])
+    assert.equal(supervisorTargetForPicker('project:alpha-app', list), 'project:git:host/alpha')
+    assert.equal(supervisorTargetForPicker('project:git:host/alpha', list), 'project:git:host/alpha')
+    assert.equal(supervisorTargetForPicker('project:notes', list), 'project:notes')
+    assert.equal(supervisorTargetForPicker('session:term_1', list), 'session:term_1')
+    assert.equal(supervisorTargetForPicker('', list), '')
   })
 })

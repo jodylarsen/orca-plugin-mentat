@@ -132,9 +132,10 @@ export function findMentatWorktree<W extends WorktreeRow>(project: ProjectRow, w
 }
 
 /**
- * The agent session to wake in a worktree: a connected, writable terminal with an agent in it.
- * The one already in use (`preferredHandle`) wins; otherwise the lowest handle, so the choice
- * never depends on list order.
+ * The session to wake in a worktree. The one already in use (`preferredHandle`) wins while its
+ * terminal is connected and writable there, even with no agent row yet (a session Mentat has just
+ * launched), so it is never replaced by a second launch. Otherwise a connected, writable terminal
+ * with an agent in it, the lowest handle first, so the choice never depends on list order.
  */
 export function pickWorktreeSession<T extends TerminalRow>(
   worktree: WorktreeRow,
@@ -143,17 +144,16 @@ export function pickWorktreeSession<T extends TerminalRow>(
   preferredHandle?: string
 ): T | undefined {
   const agentPanes = new Set(agents.map((a) => String(a.paneKey || '')).filter(Boolean))
-  const candidates = terminals
+  const usable = terminals
     .filter(
       (t) =>
         t.connected &&
         t.writable &&
         t.handle &&
-        ((worktree.id && t.worktreeId === worktree.id) || (worktree.path && t.worktreePath === worktree.path)) &&
-        agentPanes.has(paneOf(t))
+        ((worktree.id && t.worktreeId === worktree.id) || (worktree.path && t.worktreePath === worktree.path))
     )
     .sort((a, b) => String(a.handle).localeCompare(String(b.handle)))
-  return candidates.find((t) => preferredHandle && t.handle === preferredHandle) || candidates[0]
+  return usable.find((t) => preferredHandle && t.handle === preferredHandle) || usable.find((t) => agentPanes.has(paneOf(t)))
 }
 
 export interface SupervisorTargetSession {
@@ -172,8 +172,9 @@ export interface SupervisorTargetProject {
 const byText = (a: string, b: string): number => a.localeCompare(b, undefined, { sensitivity: 'base' }) || a.localeCompare(b)
 
 /**
- * The picker's contents: every project in alphabetical order, each with its connected sessions
- * (also in alphabetical order). Two copies of one project (same id) are listed once.
+ * The picker's contents: every project in alphabetical order, each with its connected agent
+ * sessions (also in alphabetical order). A terminal with no agent in it is a shell, which a wake
+ * cannot use, so it is not listed. Two copies of one project (same id) are listed once.
  */
 export function supervisorTargetProjects(projects: ProjectRow[], terminals: TerminalRow[], agents: AgentRow[]): SupervisorTargetProject[] {
   const agentByPane = new Map(agents.map((a) => [String(a.paneKey || ''), a]))
@@ -185,7 +186,7 @@ export function supervisorTargetProjects(projects: ProjectRow[], terminals: Term
     for (const rid of repoIdsOf(p)) entry.repoIds.add(rid)
     byId.set(id, entry)
   }
-  const live = terminals.filter((t) => t.connected && t.handle)
+  const live = terminals.filter((t) => t.connected && t.handle && agentByPane.has(paneOf(t)))
   return [...byId.values()]
     .map(({ repoIds, ...project }) => ({
       ...project,
@@ -195,10 +196,24 @@ export function supervisorTargetProjects(projects: ProjectRow[], terminals: Term
           const agent = agentByPane.get(paneOf(t))
           const where = lastSegment(String(t.worktreePath || ''))
           const title = String(t.title || agent?.title || t.handle)
-          const state = agent ? String(agent.state || 'agent') : 'shell'
+          const state = String(agent?.state || 'agent')
           return { handle: String(t.handle), label: `${where ? `${where} · ` : ''}${title} (${state})` }
         })
         .sort((a, b) => byText(a.label, b.label) || byText(a.handle, b.handle))
     }))
     .sort((a, b) => byText(a.name, b.name) || byText(a.id, b.id))
+}
+
+/**
+ * The picker value for a target: a project stored by name (an older setting) becomes its
+ * `project:<id>`, which is what the picker offers. Anything else is returned unchanged.
+ */
+export function supervisorTargetForPicker(value: string, projects: SupervisorTargetProject[]): string {
+  const target = parseSupervisorTarget(value)
+  if (target.kind !== 'project') return value
+  const found = findTargetProject(
+    projects.filter((p) => p.canHostMentat).map((p) => ({ id: p.id, displayName: p.name })),
+    target.project
+  )
+  return found ? formatSupervisorTarget({ kind: 'project', project: found.id }) : value
 }
