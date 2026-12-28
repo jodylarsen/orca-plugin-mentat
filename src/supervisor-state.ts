@@ -103,10 +103,19 @@ export interface SupervisorPaths {
   askDigestPath: string
 }
 
-export function defaultPaths(homeDir = os.homedir()): SupervisorPaths {
+/** `paths` with the supervisor prompt folder (and `current.txt` inside it) moved to `promptDir`. */
+export function withPromptDir(paths: SupervisorPaths, promptDir: string): SupervisorPaths {
+  return { ...paths, promptDir, promptFile: path.join(promptDir, 'current.txt') }
+}
+
+/**
+ * The folders and files Mentat uses under `homeDir`. `options.promptDir` (the `supervisorPromptDir`
+ * setting, already resolved) replaces the default prompt folder `<home>/prompts/orca-supervisor`.
+ */
+export function defaultPaths(homeDir = os.homedir(), options: { promptDir?: string } = {}): SupervisorPaths {
   const stateDir = path.join(homeDir, '.local/state/orca-supervisor')
   const briefingsDir = path.join(stateDir, 'briefings')
-  const promptDir = path.join(homeDir, 'prompts/orca-supervisor')
+  const promptDir = options.promptDir ?? path.join(homeDir, 'prompts/orca-supervisor')
   return {
     home: homeDir,
     stateDir,
