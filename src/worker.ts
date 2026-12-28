@@ -45,6 +45,18 @@ import {
 } from './prompt-approval'
 import { collectOrcaMindMap } from './orca-collector'
 import { resolvePromptDirSetting } from './prompt-dir'
+import {
+  LEGACY_PROMPTS_SUBDIR,
+  commitSupervisorHome,
+  createSerialQueue,
+  defaultPromptDirCandidate,
+  ensureSupervisorHome,
+  nodeGit,
+  nodeHomeFs,
+  promptDirInsideHome,
+  registerSupervisorHome,
+  type SupervisorHomeIo
+} from './supervisor-home'
 import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
@@ -156,6 +168,11 @@ export interface WorkerDeps {
   acquireLock?: (paths: SupervisorPaths) => Promise<ChildProcess>
   releaseLock?: (holder: ChildProcess | null) => void
   disableTimers?: boolean
+  /**
+   * The files and git the supervisor home uses. Left out, the real ones run at startup (unless timers are
+   * off); given, they run at startup whatever the timers; `false` turns the supervisor home off.
+   */
+  supervisorHome?: SupervisorHomeIo | false
 }
 
 /** Absolute path of the PR review CLI next to this file, or null when Orca loads the worker from a non-file URL. */
@@ -200,6 +217,12 @@ export function normaliseAnswerAction(raw: unknown): string | undefined {
   return typeof raw === 'string' && ANSWER_ACTIONS.has(raw) ? raw : 'custom'
 }
 
+/** True for a setting that is missing or only whitespace, which means the default. */
+const isBlankSetting = (value: unknown): boolean => value === undefined || value === null || (typeof value === 'string' && !value.trim())
+
+/** A name from the panel, bounded and on one line, for a commit message. */
+const commitLabel = (name: unknown): string => String(name ?? '').replace(/\s+/g, ' ').trim().slice(0, 120)
+
 /** `promise`, or a rejection naming `what` once `ms` pass first (the late result is ignored). */
 export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -240,6 +263,54 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   const logError = (source: string, err: unknown) => errorLog.logError(source, err)
   /** Handler form of logError for `.catch(...)`: logs `context` and the error. */
   const logFailure = (context: string) => (err: unknown) => logError(context, err)
+
+  // The supervisor home repository. Git and registration are slow, so they run here, never under a lock,
+  // one at a time (one queue for creating it and committing in it), and never throw: errors go to the log.
+  const homeIo: SupervisorHomeIo | null =
+    deps.supervisorHome === false ? null : (deps.supervisorHome ?? { git: nodeGit, fs: nodeHomeFs })
+  const homeQueue = createSerialQueue()
+  let homeSetUp: Promise<void> | null = null
+  const realPathOf = (p: string): string | null => {
+    const through = resolveThroughLinks(p)
+    return 'real' in through ? through.real : null
+  }
+
+  /** Creates the supervisor home when it is missing and registers it with Orca. Once per activation. */
+  const setUpSupervisorHome = (): Promise<void> => {
+    if (!homeIo) return Promise.resolve()
+    homeSetUp ??= (async () => {
+      const dir = basePaths.supervisorHome
+      try {
+        const res = await homeQueue(() => ensureSupervisorHome(dir, homeIo))
+        if (res.initialised) orca.log(`Supervisor home created at ${dir}`)
+      } catch (err: unknown) {
+        logError('supervisor-home', `Could not set up the supervisor home ${dir}: ${errorMessage(err)}`)
+        return
+      }
+      try {
+        const reg = await registerSupervisorHome(dir, (args) => cli(args))
+        if (reg.registered) orca.log(`Supervisor home registered with Orca: ${dir}`)
+      } catch (err: unknown) {
+        logError('supervisor-home', `Could not register the supervisor home ${dir} with Orca: ${errorMessage(err)}`)
+      }
+    })()
+    return homeSetUp
+  }
+
+  /**
+   * Commits what changed in the supervisor home, when the prompt folder lives inside it (by real path)
+   * and the tree is dirty. Never throws, never approves anything, and leaves the state folder out.
+   */
+  const commitSupervisorHomeChanges = async (message: string): Promise<void> => {
+    if (!homeIo || disposed) return
+    try {
+      const dir = paths.supervisorHome
+      if (!promptDirInsideHome(dir, paths.promptDir, realPathOf)) return
+      await homeQueue(() => commitSupervisorHome(dir, message, homeIo, { exclude: [paths.stateDir], only: [paths.promptDir] }))
+    } catch (err: unknown) {
+      logError('supervisor-home', `Could not commit in the supervisor home (${message}): ${errorMessage(err)}`)
+    }
+  }
 
   let settings: PluginSettings = { ...DEFAULT_SETTINGS }
   let latestSnapshot: SupervisorSnapshot | null = null
@@ -356,9 +427,26 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return true
   }
 
+  /** True while the base paths carry the built-in default prompt folder (a caller that passed its own keeps it). */
+  const usesHomeDefaultPromptDir = () => basePaths.promptDir === pathMod.join(basePaths.home, ...LEGACY_PROMPTS_SUBDIR.split('/'))
+  /** `<home>/.mentat/supervisor/prompts`, or the legacy folder while it alone holds the prompts. */
+  const defaultPromptDir = () =>
+    defaultPromptDirCandidate(basePaths.home, {
+      exists: (p) => fs.existsSync(p),
+      entries: (p) => {
+        try {
+          return fs.readdirSync(p)
+        } catch {
+          return []
+        }
+      }
+    })
+
   /** Points `paths` at the folder the setting names; the default folder when it is empty or refused (and logged). */
-  const applyPromptDirSetting = (value: unknown) => {
+  const applyPromptDirSetting = (setting: unknown) => {
     const options = { stateDir: basePaths.stateDir }
+    // An empty setting means the default folder, which goes through the same checks as one the owner typed.
+    const value = isBlankSetting(setting) && usesHomeDefaultPromptDir() ? defaultPromptDir() : setting
     const named = resolvePromptDirSetting(value, basePaths.home, pathMod, options)
     // The folder is an allowed root of supervisor.openFile, which follows links: judge where it leads too.
     // A folder whose path cannot be followed (a loop, no permission) is refused, not trusted.
@@ -872,7 +960,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         paths,
         cli,
         skipLockCheck: true,
-        logError
+        logError,
+        onSelfReviewFinished: (check) => commitSupervisorHomeChanges(`chore: supervisor self-review after check #${check}`)
       })
       await applyWakeResult(res)
       return res
@@ -1343,6 +1432,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const version = String(input?.version || '')
     // `sha256` is what supervisor.reviewPromptVersion returned with the size and changes the owner confirmed.
     const switched = switchPromptVersion(version, String(input?.sha256 || ''), paths)
+    await commitSupervisorHomeChanges(`chore: switch supervisor prompt to ${commitLabel(version)}`)
     const snap = await buildSnapshot(true)
     return (switched.note ? { ...snap, promptWarnings: [switched.note] } : snap) as any
   })
@@ -1375,6 +1465,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const { fileName, sha256 } = inputRecord(input, 'supervisor.approvePromptProposal')
     const res = approvePromptProposal(String(fileName ?? ''), String(sha256 ?? ''), paths, promptMaxChars(settings.promptMaxChars))
     if (res.cleanupError) logError('prompt-approval', res.cleanupError)
+    await commitSupervisorHomeChanges(`chore: approve supervisor prompt proposal ${commitLabel(fileName)}`)
     return (await buildSnapshot(true)) as any
   })
 
@@ -1383,6 +1474,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     lastPanelPing = Date.now()
     const { fileName } = inputRecord(input, 'supervisor.rejectPromptProposal')
     rejectPromptProposal(paths, fileName)
+    await commitSupervisorHomeChanges(`chore: reject supervisor prompt proposal ${commitLabel(fileName)}`)
     return (await buildSnapshot(true)) as any
   })
 
@@ -1397,7 +1489,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     await settingsReady
     lastPanelPing = Date.now()
     const { sha256 } = inputRecord(input, 'supervisor.approveCurrentPrompt')
-    approveCurrentPrompt(String(sha256 ?? ''), paths)
+    const approvedLabel = approveCurrentPrompt(String(sha256 ?? ''), paths)
+    await commitSupervisorHomeChanges(`chore: approve supervisor prompt ${commitLabel(approvedLabel)}`)
     return (await buildSnapshot(true)) as any
   })
 
@@ -1406,6 +1499,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     await settingsReady
     lastPanelPing = Date.now()
     const restored = restoreCurrentPrompt(paths)
+    await commitSupervisorHomeChanges(`chore: restore current.txt to the approved supervisor prompt ${commitLabel(restored.version)}`)
     const snap = await buildSnapshot(true)
     return (restored.note ? { ...snap, promptWarnings: [restored.note] } : snap) as any
   })
@@ -2141,6 +2235,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
     return 'Supervisor panel toggled.'
   })
+
+  // Once, after the settings are read, without holding anything up. It never throws.
+  if (homeIo && (deps.supervisorHome !== undefined || !deps.disableTimers)) {
+    const settingsLoaded = deps.disableTimers ? loadSettings() : settingsReady
+    void settingsLoaded.then(() => setUpSupervisorHome()).catch(logFailure('Supervisor home setup failed'))
+  }
 
   if (!deps.disableTimers) {
     void settingsReady.then(async () => {

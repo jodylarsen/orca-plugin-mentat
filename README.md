@@ -69,6 +69,38 @@ It validates the manifest, syntax-checks the panel and editor scripts and runs t
 - A **Close** is refused when the generated blocker document did not offer it for that item, and when Mentat cannot read its record of what the document offered. Refresh the blocker document and try again.
 - Sending mail, answering and blocking need a second press on the same button, at least 0.7 s after the first.
 
+## Supervisor home
+
+The supervisor session runs in a git repository called the supervisor home,
+`<home>/.mentat/supervisor` (`.mentat/supervisor` under your home folder). At
+startup Mentat, without holding anything up and without failing when something
+goes wrong (errors go to the error log):
+
+- **Creates it when it is not a git repository.** `git init` on branch `main`;
+  the first commit holds only `README.md`; the second holds `.claude/settings.json`
+  (a generic, locked-down permission profile for the supervisor), `.gitignore`
+  and `prompts/.gitkeep`. `.claude/settings.local.json` (an empty object) is
+  created for your machine-specific permissions and is gitignored. Existing files
+  are never overwritten and an existing repository's history is never touched.
+- **Registers it with Orca** (`repo add --path <dir> --kind git`), matched by real
+  path, never by name, and only when it is not registered yet.
+- **Launches the supervisor there** when the `supervisorProject` setting is empty
+  (the main worktree of this repository, found by path).
+- **Commits what changed in it**, as `Mentat <mentat@localhost>`, when the prompt
+  folder is inside the repository: after a self-review (`chore: supervisor
+  self-review after check #<n>`) and after you approve, reject or switch a prompt
+  in the panel. Only the prompt folder is staged (never the rest of the repository), only when git's top level is this folder, and only when the tree is dirty. Mentat's state folder (including the
+  approval record) is never committed, and Mentat never approves a prompt itself.
+
+The supervisor profile is deliberately an orchestrator's: it allows the Orca CLI
+(including `orca agent launch`, so the supervisor can delegate work to new agents)
+but denies editing, shell tools and merging. It allows `gh pr merge` nowhere (add
+it to your gitignored `.claude/settings.local.json` if your supervisor should
+merge) and `python3` only for `~/.mentat/supervisor/scripts/orca-sup/sup.py`.
+
+Your git configuration is neither read nor changed; every commit sets its identity
+on the command line.
+
 ## Supervisor prompt versions
 
 The supervisor cannot change its own prompt. Its periodic self-review may write
@@ -77,8 +109,9 @@ only when the owner approves it. An approval is always for exact bytes: the
 worker sends a sha256 with what it shows the owner, the panel sends it back,
 and a file that changed in between is refused ("changed since you viewed it").
 
-**Prompt folder.** The prompt directory is `<home>/prompts/orca-supervisor` unless
-the `supervisorPromptDir` setting names another: an absolute path, or one that
+**Prompt folder.** The prompt directory is `<home>/.mentat/supervisor/prompts` (the
+legacy `<home>/prompts/orca-supervisor` is kept while it exists and the new
+folder holds no prompts yet) unless the `supervisorPromptDir` setting names another: an absolute path, or one that
 starts with `~/` (your home folder), for example a folder inside a git
 checkout. It may be a symlink, and `current.txt` may be a relative link inside
 it. The setting also holds `proposals/` and `briefing-prompt.md`. Leave it
