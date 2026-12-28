@@ -2,6 +2,7 @@
  * The `supervisorPromptDir` setting: where the supervisor prompt files live. Pure (no file access)
  * so that a Windows path can be checked on any platform.
  */
+import * as os from 'node:os'
 import * as path from 'node:path'
 
 /** The part of `node:path` this module uses; `path.win32` fits it, so tests can try Windows rules anywhere. */
@@ -17,6 +18,8 @@ export interface PromptDirOptions {
   stateDir?: string
   /** The platform whose system folders apply; Windows rules always follow a `\\` separator, otherwise this platform. */
   platform?: NodeJS.Platform
+  /** This machine's name, to refuse a UNC path back to it under Windows rules; defaults to `os.hostname()`. */
+  hostname?: string
 }
 
 /** Folders directly under home that hold credentials; the prompt folder may not be, or be inside, one. */
@@ -47,6 +50,30 @@ const refused = (why: string): PromptDirResolution => ({ dir: null, error: `${SE
 function isAbsoluteOnItsOwn(text: string, pathApi: PromptDirPathApi): boolean {
   if (!pathApi.isAbsolute(text)) return false
   return pathApi.sep !== '\\' || /^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(text)
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+
+/**
+ * Windows spellings that can name a refused folder in a way the text comparison cannot see (a
+ * device or `\\?\` prefix, a UNC path back to this machine, an 8.3 short name, a name Windows
+ * trims). Refused outright: canonicalising them without a file system would be a guess.
+ */
+function windowsSpellingReason(text: string, hostname: string): string | null {
+  if (/^[\\/]{2}[?.][\\/]/.test(text)) return 'is an extended-length or device path (\\\\?\\ or \\\\.\\), which can hide where it leads'
+  const unc = /^[\\/]{2}([^\\/]+)[\\/]+([^\\/]*)/.exec(text)
+  if (unc) {
+    const host = unc[1].toLowerCase()
+    const machine = hostname.toLowerCase()
+    if (LOOPBACK_HOSTS.has(host) || (machine && (host === machine || host.startsWith(`${machine}.`)))) {
+      return 'is a UNC path back to this machine, which can hide where it leads'
+    }
+    if (unc[2].endsWith('$')) return 'is a UNC administrative share (a share name ending in $)'
+  }
+  const components = text.split(/[\\/]+/)
+  if (components.some((c) => /~\d/.test(c))) return 'has a component that looks like an 8.3 short name (~ and a digit), which can hide where it leads'
+  if (components.some((c) => c !== '.' && c !== '..' && /[. ]$/.test(c))) return 'has a component that ends in a dot or a space, which Windows drops'
+  return null
 }
 
 /** Windows and macOS (by default) treat `Users` and `users` as one folder. */
@@ -103,6 +130,11 @@ export function resolvePromptDirSetting(
   if (!text) return { dir: null }
   if (text.length > PROMPT_DIR_MAX_LENGTH) return refused(`the value is longer than ${PROMPT_DIR_MAX_LENGTH} characters`)
   if (text.includes('\0')) return refused('the value contains a NUL character')
+
+  if (pathApi.sep === '\\') {
+    const spelling = windowsSpellingReason(text, options.hostname ?? os.hostname())
+    if (spelling) return refused(`"${text.slice(0, 80)}" ${spelling}, so it cannot be the prompt folder`)
+  }
 
   const homeRelative = text.startsWith('~/') || (pathApi.sep === '\\' && text.startsWith('~\\'))
   let dir: string

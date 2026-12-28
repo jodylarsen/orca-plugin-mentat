@@ -234,6 +234,66 @@ describe('resolvePromptDirSetting: letter case', () => {
   })
 })
 
+describe('resolvePromptDirSetting: Windows spellings that name a folder another way', () => {
+  // These are pure string inputs to path.win32; nothing here touches a Windows file system.
+  const home = 'C:\\Users\\fixture'
+  const opts = { stateDir: `${home}\\.local\\state\\orca-supervisor`, platform: 'win32' as const, hostname: 'WS01' }
+  const resolve = (value: string) => resolvePromptDirSetting(value, home, path.win32, opts)
+
+  it('refuses extended-length and device paths, in both slash spellings', () => {
+    for (const value of ['\\\\?\\C:\\Users\\fixture\\.ssh', '//?/C:/Users/fixture/.ssh', '\\\\.\\C:\\Users\\fixture\\.ssh', '//./C:/prompts', '\\\\?\\D:\\prompts', '\\\\?\\UNC\\server\\share\\p']) {
+      const res = resolve(value)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', /extended-length|device/, value)
+    }
+  })
+
+  it('refuses a UNC path to this machine or an administrative share', () => {
+    for (const value of ['\\\\localhost\\C$\\Users\\fixture\\.ssh', '\\\\LOCALHOST\\share\\p', '\\\\127.0.0.1\\share\\p', '\\\\::1\\share\\p', '\\\\[::1]\\share\\p', '\\\\ws01\\share\\p', '\\\\WS01.corp.example\\share\\p', '\\\\server\\C$\\p', '\\\\server\\ADMIN$\\p', '//server/d$/p']) {
+      const res = resolve(value)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', /UNC|share/, value)
+    }
+  })
+
+  it('refuses 8.3 short names', () => {
+    for (const value of ['C:\\Users\\FIXTU~1\\.ssh', 'C:\\PROGRA~1\\x', 'D:\\prompts\\SUPERV~2', '~/PROMPT~1']) {
+      const res = resolve(value)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', /short name|8\.3/, value)
+    }
+  })
+
+  it('refuses a component that ends in a dot or a space, which Windows drops', () => {
+    for (const value of ['C:\\Users\\fixture\\.ssh.', 'C:\\Users\\fixture\\.ssh \\keys', 'D:\\prompts.\\x', '~/.ssh.', 'D:\\a \\b']) {
+      const res = resolve(value)
+      assert.equal(res.dir, null, value)
+      assert.match(res.error ?? '', /ends in a dot or a space/, value)
+    }
+  })
+
+  it('still accepts ordinary drive, home, other-drive and server-share folders', () => {
+    const accepted: Array<[string, string]> = [
+      ['C:\\Users\\fixture\\prompts', 'C:\\Users\\fixture\\prompts'],
+      ['D:\\prompts', 'D:\\prompts'],
+      ['d:/prompts/sup', 'd:\\prompts\\sup'],
+      ['~/Developer/prompts', 'C:\\Users\\fixture\\Developer\\prompts'],
+      ['\\\\server\\share\\prompts', '\\\\server\\share\\prompts'],
+      ['\\\\fileserver.corp.example\\team\\prompts', '\\\\fileserver.corp.example\\team\\prompts'],
+      ['C:\\Users\\fixture\\.hidden.d\\x', 'C:\\Users\\fixture\\.hidden.d\\x'],
+      ['C:\\Users\\fixture\\a..b', 'C:\\Users\\fixture\\a..b'],
+      ['C:\\Users\\fixture\\x\\..\\prompts', 'C:\\Users\\fixture\\prompts']
+    ]
+    for (const [value, dir] of accepted) assert.deepEqual(resolve(value), { dir }, value)
+  })
+
+  it('applies none of these rules under POSIX rules, where such names are ordinary', () => {
+    const base = path.posix.join(path.posix.sep, 'mentat-fixture')
+    const res = resolvePromptDirSetting(path.posix.join(base, 'prompts.d', 'SUPERV~2', 'x '), path.posix.join(base, 'home'), path.posix, { platform: 'linux' })
+    assert.ok(res.dir, res.error)
+  })
+})
+
 describe('a prompt folder that is a symlink', () => {
   /** A real folder holding v1 with current.txt as a relative link, and a link to that folder. */
   function linkedFolder(): { real: string; link: string } | null {
