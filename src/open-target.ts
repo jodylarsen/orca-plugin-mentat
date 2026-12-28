@@ -81,11 +81,70 @@ export function isWithin(root: string, child: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel)
 }
 
-function realpathOrNull(p: string): string | null {
+export function realpathOrNull(p: string): string | null {
   try {
     return fs.realpathSync(p)
   } catch {
     return null
+  }
+}
+
+/** Most links followed in a row before a path is called unresolvable. */
+const MAX_LINK_DEPTH = 40
+
+/** Where a path leads (`real`), or why that cannot be told (`unresolvable`). */
+export type LinkResolution = { real: string } | { unresolvable: string }
+
+const errorCode = (err: unknown): string => String((err as NodeJS.ErrnoException)?.code ?? 'error')
+const isMissing = (code: string) => code === 'ENOENT' || code === 'ENOTDIR'
+
+/**
+ * Where `p` leads once links are followed, also when its last folders do not exist yet: the nearest
+ * existing ancestor's real path with the missing names put back. A link that points nowhere is
+ * followed once (relative to the folder holding it) and what it points to is judged the same way,
+ * up to 40 links in a row. A loop, a folder that may not be read, and a chain that is too long are
+ * `unresolvable`, never treated as missing.
+ */
+export function resolveThroughLinks(p: string, depth = 0): LinkResolution {
+  if (depth > MAX_LINK_DEPTH) return { unresolvable: `too many links in a row at ${p}` }
+  const missing: string[] = []
+  let current = pathMod.resolve(p)
+  for (;;) {
+    const below = [...missing].reverse()
+    try {
+      return { real: pathMod.join(fs.realpathSync(current), ...below) }
+    } catch (err: unknown) {
+      const code = errorCode(err)
+      if (!isMissing(code)) return { unresolvable: `${code} at ${current}` }
+    }
+    let stat: fs.Stats | null = null
+    try {
+      stat = fs.lstatSync(current)
+    } catch (err: unknown) {
+      const code = errorCode(err)
+      if (!isMissing(code)) return { unresolvable: `${code} at ${current}` }
+    }
+    if (stat?.isSymbolicLink()) {
+      let target: string
+      try {
+        target = fs.readlinkSync(current)
+      } catch (err: unknown) {
+        return { unresolvable: `${errorCode(err)} reading the link ${current}` }
+      }
+      // `..` in the target counts from the real folder that holds the link, which may itself be reached through a link.
+      let holder = pathMod.dirname(current)
+      try {
+        holder = fs.realpathSync(holder)
+      } catch (err: unknown) {
+        if (!isMissing(errorCode(err))) return { unresolvable: `${errorCode(err)} at ${holder}` }
+      }
+      return resolveThroughLinks(pathMod.join(pathMod.resolve(holder, target), ...below), depth + 1)
+    }
+    if (stat) return { unresolvable: `${current} exists but cannot be resolved` }
+    const parent = pathMod.dirname(current)
+    if (parent === current) return { unresolvable: `no part of ${p} exists` }
+    missing.push(pathMod.basename(current))
+    current = parent
   }
 }
 

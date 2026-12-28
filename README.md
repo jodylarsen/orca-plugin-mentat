@@ -77,6 +77,30 @@ only when the owner approves it. An approval is always for exact bytes: the
 worker sends a sha256 with what it shows the owner, the panel sends it back,
 and a file that changed in between is refused ("changed since you viewed it").
 
+**Prompt folder.** The prompt directory is `<home>/prompts/orca-supervisor` unless
+the `supervisorPromptDir` setting names another: an absolute path, or one that
+starts with `~/` (your home folder), for example a folder inside a git
+checkout. It may be a symlink, and `current.txt` may be a relative link inside
+it. The setting also holds `proposals/` and `briefing-prompt.md`. Leave it
+empty for the default. A value that is refused is logged and shown as a warning
+in the panel footer, and the default is used: a relative path, the home folder or
+a folder that contains it, Mentat's state folder or a folder that contains it,
+`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/.docker`, `~/.netrc`,
+`~/.password-store`, `~/.local/share/keyrings` (and `AppData` on Windows,
+`Library/Keychains` on macOS), anything inside them, a folder that contains one of
+them (so `~/.local/share` is refused, `~/.local/share/prompts` is not), a system
+folder, or a link that leads to any of these (also when the folder does not exist
+yet, or the link points nowhere). A path that cannot be followed, such as a link
+loop, is refused. On Windows, spellings that can hide where a folder leads are
+refused too: `\\?\` and `\\.\` paths, a UNC path to this machine (`localhost`,
+a `127.x.y.z` or numeric address, `ipv6-literal.net`) or to a `$` share, `:`
+stream syntax such as `::$INDEX_ALLOCATION`, 8.3 short names such as `PROGRA~1`,
+and a name ending in a dot or a space. A change applies at once, with no restart. The approved record stays in
+the state directory and is not moved, so a folder whose `current.txt` differs
+from the approved text shows the warning below until the owner approves it.
+Mentat does not copy or move any file. Scripts outside Mentat that read the old
+folder (for example a `~/scripts` helper) must be updated separately.
+
 - **Supervisor tab.** Proposals are listed under the prompt version picker.
   **View** shows the text and a line diff against the active prompt.
   **Approve** works only for the proposal that is open; it stores that text as

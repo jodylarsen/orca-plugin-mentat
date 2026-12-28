@@ -359,6 +359,8 @@ export interface PluginSettings {
   promptMaxChars?: number
   /** Hours between scheduled briefing runs (1-168); 0, the default, is off. */
   briefingEveryHours?: number
+  /** Folder of the supervisor prompt files: absolute, or starting with `~/`; empty is `<home>/prompts/orca-supervisor`. */
+  supervisorPromptDir?: string
 }
 
 export type BriefingRunStatus = 'running' | 'completed' | 'failed' | 'timed-out'

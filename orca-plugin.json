@@ -196,6 +196,14 @@
         "maximum": 168
       },
       {
+        "key": "supervisorPromptDir",
+        "title": "Supervisor prompt folder",
+        "description": "Folder that holds the supervisor prompt files (current.txt, supervisor-prompt-v<N>.md and proposals/) and the briefing prompt. An absolute path, or one starting with ~/ for your home folder; it may be a symlink. Empty uses <home>/prompts/orca-supervisor. A refused value (relative path, home folder, state folder, ~/.ssh and similar, system folders) is logged and shown as a warning, and the default is used. Scripts outside Mentat that read the old folder must be updated separately.",
+        "type": "string",
+        "default": "",
+        "maxLength": 500
+      },
+      {
         "key": "prReviewForgeApiUrl",
         "title": "PR review: forge API URL",
         "description": "Forgejo/Gitea API base for `mentat-pr-review`, e.g. https://forge.example/api/v1. https only (http for localhost). Empty disables the tool.",
