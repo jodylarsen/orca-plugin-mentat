@@ -323,7 +323,11 @@ off:
   interval); a batch no check reached in time is skipped, not sent late. The
   check that carries a batch records it in
   `~/.local/state/orca-supervisor/ask-digest`.
-- **One asker.** Other sessions send their questions to the supervisor.
+- **The supervisor never asks.** A question about one task is asked in the
+  session working on that task; the supervisor mails it the question. A question
+  across tasks or projects is asked in a new session that the supervisor starts
+  in its own project and worktree (each check names that worktree). The asking
+  session reports the owner's answer and the supervisor records it.
 
 Each check also lists **possible earlier answers**: pending decisions that name
 the same PR (`owner/repo#N` or a PR URL) or ticket (`OP123`, `ABC-12`) as an
