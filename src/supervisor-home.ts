@@ -234,11 +234,20 @@ function isInside(parent: string, child: string): boolean {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
 }
 
-/** Where the prompt folder is relative to the home folder for the default; the legacy folder only when it alone exists. */
-export function defaultPromptDirCandidate(home: string, exists: (p: string) => boolean): string {
+/**
+ * The prompt folder when the setting is empty: `<home>/.mentat/supervisor/prompts`, or the legacy
+ * `<home>/prompts/orca-supervisor` when that exists and the new folder holds nothing yet. A new folder
+ * that holds only the `.gitkeep` Mentat itself writes still counts as holding nothing, so creating the
+ * supervisor home does not move an existing prompt library out from under its owner.
+ */
+export function defaultPromptDirCandidate(
+  home: string,
+  fsView: { exists: (p: string) => boolean; entries: (p: string) => string[] }
+): string {
   const fresh = path.join(supervisorHomeDir(home), SUPERVISOR_PROMPTS_SUBDIR)
   const legacy = path.join(home, ...LEGACY_PROMPTS_SUBDIR.split('/'))
-  return !exists(fresh) && exists(legacy) ? legacy : fresh
+  const freshHoldsFiles = fsView.exists(fresh) && fsView.entries(fresh).some((name) => name !== '.gitkeep')
+  return !freshHoldsFiles && fsView.exists(legacy) ? legacy : fresh
 }
 
 /**

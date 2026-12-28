@@ -71,15 +71,23 @@ describe('supervisor home paths', () => {
     assert.equal(supervisorHomeDir('/h'), path.join('/h', '.mentat', 'supervisor'))
   })
 
-  it('prefers <home>/.mentat/supervisor/prompts, and the legacy folder only when it alone exists', () => {
+  it('prefers <home>/.mentat/supervisor/prompts, and the legacy folder only when it exists and the new one holds nothing', () => {
     const home = tempDir()
     const fresh = path.join(home, '.mentat/supervisor/prompts')
     const legacy = path.join(home, 'prompts/orca-supervisor')
-    assert.equal(defaultPromptDirCandidate(home, fs.existsSync), fresh)
+    const view = { exists: fs.existsSync, entries: (p: string) => fs.readdirSync(p) }
+    assert.equal(defaultPromptDirCandidate(home, view), fresh, 'neither exists')
     fs.mkdirSync(legacy, { recursive: true })
-    assert.equal(defaultPromptDirCandidate(home, fs.existsSync), legacy)
+    assert.equal(defaultPromptDirCandidate(home, view), legacy, 'only the legacy folder exists')
     fs.mkdirSync(fresh, { recursive: true })
-    assert.equal(defaultPromptDirCandidate(home, fs.existsSync), fresh)
+    assert.equal(defaultPromptDirCandidate(home, view), legacy, 'an empty new folder is not a library')
+    fs.writeFileSync(path.join(fresh, '.gitkeep'), '')
+    assert.equal(defaultPromptDirCandidate(home, view), legacy, 'creating the supervisor home does not move the prompts')
+    fs.writeFileSync(path.join(fresh, 'supervisor-prompt-v1.md'), 'x')
+    assert.equal(defaultPromptDirCandidate(home, view), fresh, 'both hold prompts: the new folder wins')
+    fs.rmSync(legacy, { recursive: true })
+    fs.rmSync(path.join(fresh, 'supervisor-prompt-v1.md'))
+    assert.equal(defaultPromptDirCandidate(home, view), fresh, 'only the new folder exists')
   })
 
   it('judges whether the prompt folder is in the repository by real path, also for a folder not created yet', () => {
