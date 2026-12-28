@@ -82,8 +82,11 @@ the `supervisorPromptDir` setting names another: an absolute path, or one that
 starts with `~/` (your home folder), for example a folder inside a git
 checkout. It may be a symlink, and `current.txt` may be a relative link inside
 it. The setting also holds `proposals/` and `briefing-prompt.md`. Leave it
-empty for the default; a relative path is refused, logged, and the default is
-used. A change applies at once, with no restart. The approved record stays in
+empty for the default. A value that is refused is logged and shown as a warning
+in the panel footer, and the default is used: a relative path, the home folder or
+a folder that contains it, Mentat's state folder or a folder that contains it,
+`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config` (or anything inside them), a system
+folder, or a link that leads to any of these. A change applies at once, with no restart. The approved record stays in
 the state directory and is not moved, so a folder whose `current.txt` differs
 from the approved text shows the warning below until the owner approves it.
 Mentat does not copy or move any file. Scripts outside Mentat that read the old
