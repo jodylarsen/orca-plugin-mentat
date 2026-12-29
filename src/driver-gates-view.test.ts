@@ -57,6 +57,12 @@ describe('the gates as the panel shows them', () => {
     assert.equal(view.active?.[0].gates[0].last?.note, undefined)
   })
 
+  it('shows the approved rules also beside the same file when they have a problem', () => {
+    const same = state(RULES, RULES)
+    const view = detailedGatesView({ ...same, view: { ...same.view, activeProblems: ['a problem'] } }, [], machine)
+    assert.deepEqual([view.active?.[0].project, view.activeProblems], ['example', ['a problem']])
+  })
+
   it('gives the newest run of a gate in the project, with why it does not count', () => {
     const last = (...receipts: GateReceipt[]) => detailedGatesView(state(RULES, RULES), [record('a', [receipt({ at: T0 - 5, passed: false, exit: 1 })]), record('b', receipts)], machine).projects[0].gates[0].last
     assert.deepEqual(last(receipt()), { tip: TIP, at: T0, passed: true, durationMs: 1200 })

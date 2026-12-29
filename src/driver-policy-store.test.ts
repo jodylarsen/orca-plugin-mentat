@@ -8,6 +8,8 @@ import { afterEach, describe, it } from 'node:test'
 import { APPROVED_POLICY_FILE, MAX_POLICY_BYTES, approvePolicy, policyState, readApprovedPolicy, readRulesFile } from './driver-policy-store'
 import { driverPaths, writeJsonAtomic, type DriverPaths } from './driver-store'
 import { policySha256 } from './quality-gates'
+import { canApproveRules } from '../panel/driver-tab.js'
+import { defaultWorkCriteria } from './work-item'
 
 const NOW = 1_800_000_000_000
 const RULES = JSON.stringify({ schema: 1, projects: { example: { base: 'main', gates: [{ id: 'lint', kind: 'lint', argv: ['lint', '--all'] }] } } })
@@ -38,6 +40,48 @@ describe('an approved copy that breaks a check made since', () => {
     const state = policyState(s)
     assert.deepEqual([state.config, state.approvedSha256], [{ projects: {} }, ''])
     assert.match(state.error ?? '', /can no longer be used: .*file-exists/)
+  })
+})
+
+describe('an approved copy whose criteria leave out one that others need', () => {
+  const SHORT = JSON.stringify({ schema: 1, projects: { example: { base: 'main', gates: [], criteria: ['committed', 'pr-merged'] } } })
+  const FIXED = JSON.stringify({ schema: 1, projects: { example: { base: 'main', gates: [], criteria: ['committed', 'pushed', 'pr-merged'] } } })
+  const approvedBefore = (file: string | null) => {
+    const s = setup(file)
+    writeJsonAtomic(s.copy, { sha256: policySha256(SHORT), text: SHORT, approvedAt: NOW })
+    return s
+  }
+
+  for (const [name, file, canApprove] of [
+    ['the file is still the same', SHORT, false],
+    ['the file is corrected and waits for approval', FIXED, true],
+    ['the file is gone', null, false]
+  ] as const) {
+    it(`stays in use, and its problem is shown, when ${name}`, () => {
+      const state = policyState(approvedBefore(file))
+      assert.deepEqual([state.error, state.approvedSha256], [undefined, policySha256(SHORT)])
+      assert.match((state.view.activeProblems ?? []).join(), /"example".*"pushed" is missing/)
+      assert.equal(canApproveRules(state.view), canApprove)
+    })
+  }
+
+  it('is judged as if the missing criterion was in the list', () => {
+    const { config } = policyState(approvedBefore(SHORT))
+    const found = defaultWorkCriteria(config.projects.example, [])
+    assert.deepEqual('criteria' in found && found.criteria.map((c) => c.kind), ['committed', 'pushed', 'pr-merged'])
+  })
+
+  it('says nothing any more once a corrected file is approved', () => {
+    const s = approvedBefore(FIXED)
+    assert.ok(approve(s, policySha256(FIXED)).ok)
+    assert.equal('activeProblems' in policyState(s).view, false)
+  })
+
+  it('still cannot be used when something else is wrong with it too', () => {
+    const s = setup()
+    const text = SHORT.replace('"gates":[]', '"gates":[],"files":["a.md"]')
+    writeJsonAtomic(s.copy, { sha256: policySha256(text), text, approvedAt: NOW })
+    assert.match(policyState(s).error ?? '', /file-exists/)
   })
 })
 

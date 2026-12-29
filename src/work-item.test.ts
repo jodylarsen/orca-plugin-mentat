@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Criterion, CriterionKind, CriterionStatus, GateDef, GatesFact, GitFact, PrFact, ReviewFact, SessionFacts, SessionIdentity, WorkItem } from './driver-types'
-import { CRITERION_KINDS, adoptWork, allMet, buildCriteria, criteriaFor, criteriaProblems, effectiveDefaultCriteria, evaluateCriteria, mergeCoverage, mergedWithout, oneLine, parseCriteriaList, quoteName, shortSha, workKey } from './work-item'
+import { CRITERION_KINDS, adoptWork, allMet, buildCriteria, criteriaFor, criteriaProblems, defaultWorkCriteria, effectiveDefaultCriteria, evaluateCriteria, mergeCoverage, mergedWithout, oneLine, parseCriteriaList, quoteName, shortSha, workKey } from './work-item'
 
 const TIP = 'a'.repeat(40)
 const OTHER = 'b'.repeat(40)
@@ -106,6 +106,29 @@ describe('criteria lists', () => {
     assert.equal(criteriaFor([], ['a.md', '../b']).problems.length, 1)
     assert.equal(criteriaFor([], Array.from({ length: 20 }, (_, i) => `f${i}`)).problems.length, 0)
     assert.equal(criteriaFor([], Array.from({ length: 21 }, (_, i) => `f${i}`)).problems.length, 1)
+  })
+
+  const short: Array<[CriterionKind[], CriterionKind[]]> = [
+    [['pr-open'], ['committed', 'pushed']],
+    [['committed', 'ci-green'], ['pushed']],
+    [['pushed', 'review-clean'], ['committed']],
+    [['gates-pass', 'committed', 'pr-merged'], ['pushed']],
+    [['merged-to-base'], ['committed']]
+  ]
+  for (const [kinds, missing] of short) {
+    it(`names what ${kinds.join(', ')} lacks, and judges default work as if it was there`, () => {
+      const { problems } = criteriaFor(kinds)
+      assert.equal(problems.length, missing.length, problems.join('; '))
+      missing.forEach((kind, i) => assert.ok(problems[i].startsWith(`"${kind}" is missing`), problems[i]))
+      const found = defaultWorkCriteria({ base: 'main', gates: [], criteria: kinds }, [])
+      assert.ok('criteria' in found)
+      assert.deepEqual(found.criteria.map((x) => x.kind).sort(), [...kinds, ...missing].sort())
+    })
+  }
+
+  it('finds nothing missing in lists that can work', () => {
+    const lists: CriterionKind[][] = [['committed'], ['pushed'], ['gates-pass'], ['owner-accepted'], ['committed', 'merged-to-base'], ['pr-merged', 'pushed', 'committed']]
+    for (const kinds of lists) assert.deepEqual(criteriaFor(kinds).problems, [], kinds.join())
   })
 
   const c = (over: Partial<Criterion>): Criterion => ({ id: 'C1', kind: 'file-exists', path: 'a.md', ...over })

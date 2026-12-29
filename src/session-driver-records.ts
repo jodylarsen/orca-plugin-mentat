@@ -7,7 +7,7 @@ import type { Criterion, DriverHold, DriverIntent, DriverRecord, GateReceipt, Nu
 import { MAX_LOG_CHARS, MAX_RECEIPTS, MAX_TEXT } from './driver-limits'
 import { objectsIn } from './session-driver-guards'
 import { openMergesOf, shownMerge, withMergeAcknowledged, workByKey } from './session-driver-merge'
-import { criteriaProblems } from './work-item'
+import { criteriaProblems, prerequisiteProblems } from './work-item'
 
 /** Nudges kept in a record; well above any daily cap. */
 const MAX_NUDGE_HISTORY = 200
@@ -81,7 +81,7 @@ export function withReceipts(record: DriverRecord, receipts: readonly GateReceip
 }
 
 /**
- * The owner's criteria for this work. The caller has checked them with `criteriaProblems`. Work the
+ * The owner's criteria for this work. The caller has checked them with `criteriaProblems` and `prerequisiteProblems`. Work the
  * driver had given up on is looked at afresh, so its escalations may be raised again. A record with
  * no work item is returned as it is: pass the criteria to `decideSession` as `ownerCriteria`.
  */
@@ -148,7 +148,7 @@ function ownerActionProblem(record: DriverRecord, shown: ShownWork, action: Owne
   if (shown.workKey !== work.key) return 'The session is on other work than the one shown. Look at it again.'
   if (shown.workRev !== (work.rev ?? 0)) return CHANGED
   if (action.kind === 'criteria') {
-    const problems = criteriaProblems(action.criteria)
+    const problems = [...criteriaProblems(action.criteria), ...prerequisiteProblems(action.criteria.map((c) => c.kind))]
     return problems.length > 0 ? problems.join('; ') : null
   }
   if (action.kind === 'reset') return action.hold === undefined || holds?.includes(action.hold) ? null : 'The work is no longer held for that. Look at it again.'

@@ -173,7 +173,7 @@ describe('a second merge on the same branch', () => {
 
   it('goes when the owner takes the criterion away', () => {
     const { record } = decide({ record: followUp, facts: later({}, 'failure'), now: NOW + 2 * MIN })
-    const res = applyOwnerAction(record, { workKey: record.work!.key, workRev: record.work!.rev }, { kind: 'criteria', criteria: withKinds(['committed', 'gates-pass', 'pr-merged']).ownerCriteria! }, NOW)
+    const res = applyOwnerAction(record, { workKey: record.work!.key, workRev: record.work!.rev }, { kind: 'criteria', criteria: withKinds(['committed', 'pushed', 'gates-pass', 'pr-merged']).ownerCriteria! }, NOW)
     assert.ok(res.ok)
     assert.deepEqual(listOf(decide({ record: res.record, facts: later({}, 'failure'), now: NOW + 3 * MIN }).record), [[7, TIP, ['gates-pass']]])
   })
@@ -206,7 +206,7 @@ describe('a merge on a branch the session has left', () => {
   it('is forgotten last when the session remembers too many branches', () => {
     let record = working.record
     for (let n = 0; n < 12; n += 1) {
-      const owned = applyOwnerAction(record, { workKey: record.work!.key, workRev: record.work!.rev ?? 0 }, { kind: 'criteria', criteria: withKinds(['committed', 'pr-merged']).ownerCriteria! }, NOW)
+      const owned = applyOwnerAction(record, { workKey: record.work!.key, workRev: record.work!.rev ?? 0 }, { kind: 'criteria', criteria: withKinds(['committed', 'pushed', 'pr-merged']).ownerCriteria! }, NOW)
       assert.ok(owned.ok)
       record = decide({ record: owned.record, facts: facts({ git: git({ branch: `more-${n}` }) }), now: NOW + (n + 2) * MIN }).record
     }

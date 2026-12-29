@@ -12,6 +12,7 @@ import type { CriterionKind, DriverGateProjectView, DriverGatesView, DriverPolic
 import { DIFF_GUARDS_VERSION } from './diff-guards'
 import { commandHash } from './pr-lifecycle-test'
 import { clashingNames, findProjectName, isWritableName, writableName } from './project-name'
+import { prerequisiteProblems } from './work-item'
 
 export const POLICY_SCHEMA = 1
 /** The command name of the gate the driver runs in-process (`diff-guards.ts`). */
@@ -228,7 +229,7 @@ function readHost(value: unknown, report: Report): string | undefined {
   return undefined
 }
 
-function readProject(slug: string, value: unknown, reportFile: Report): ProjectPolicy {
+function readProject(slug: string, value: unknown, reportFile: Report, reportGap: Report): ProjectPolicy {
   let sound = true
   const report: Report = (problem) => {
     sound = false
@@ -259,6 +260,7 @@ function readProject(slug: string, value: unknown, reportFile: Report): ProjectP
   }
   // Only once every part was read: a part that was dropped would look like one that is missing.
   if (sound) reportContradictions(policy, report)
+  for (const gap of prerequisiteProblems(criteria ?? [])) reportGap(`project ${JSON.stringify(slug)}: ${gap}`)
   return policy
 }
 
@@ -270,13 +272,18 @@ function parseJson(text: string): { value: unknown } | { error: string } {
   }
 }
 
+interface ParsedPolicy {
+  config: DriverPolicyConfig
+  problems: string[]
+}
+
 /**
- * Read the project rules file. Never throws. Every departure from the schema is a problem that
- * names the project and gate, and a file with any problem yields an empty config, so a half-valid
- * file never runs anything.
+ * Read rules the owner has approved. `gaps` are the criteria that others need and the rules leave out
+ * (`prerequisiteProblems`): `defaultWorkCriteria` adds them, so they do not make approved rules
+ * useless. Any other problem yields an empty config, as in `parsePolicy`.
  */
-export function parsePolicy(text: string): { config: DriverPolicyConfig; problems: string[] } {
-  const reject = (...problems: string[]): { config: DriverPolicyConfig; problems: string[] } => ({ config: { projects: {} }, problems })
+export function parseApprovedPolicy(text: string): ParsedPolicy & { gaps: string[] } {
+  const reject = (...problems: string[]): ParsedPolicy & { gaps: string[] } => ({ config: { projects: {} }, problems, gaps: [] })
   // One byte order mark, as some Windows tools write, is no part of the rules. The hash covers it.
   const parsed = parseJson(text.replace(/^\uFEFF/, ''))
   if ('error' in parsed) return reject(`not valid JSON: ${parsed.error}`)
@@ -285,12 +292,24 @@ export function parsePolicy(text: string): { config: DriverPolicyConfig; problem
   if (root.schema !== POLICY_SCHEMA) return reject(`schema must be ${POLICY_SCHEMA}`)
 
   const problems: string[] = []
+  const gaps: string[] = []
   const report: Report = (problem) => void problems.push(problem)
+  const reportGap: Report = (gap) => void gaps.push(gap)
   reportUnknownKeys(root, FILE_KEYS, report)
   if (!isObject(root.projects)) return reject(...problems, 'projects must be an object')
-  const projects = Object.fromEntries(Object.entries(root.projects).map(([slug, value]) => [slug, readProject(slug, value, report)]))
+  const projects = Object.fromEntries(Object.entries(root.projects).map(([slug, value]) => [slug, readProject(slug, value, report, reportGap)]))
   for (const names of clashingNames(Object.keys(projects))) report(`projects ${names.map((n) => JSON.stringify(n)).join(' and ')}: these names stand for the same project; keep one of them`)
-  return problems.length > 0 ? reject(...problems) : { config: { projects }, problems }
+  return problems.length > 0 ? reject(...problems) : { config: { projects }, problems, gaps }
+}
+
+/**
+ * Read the project rules file. Never throws. Every departure from the schema is a problem that
+ * names the project and gate, and a file with any problem yields an empty config, so a half-valid
+ * file never runs anything.
+ */
+export function parsePolicy(text: string): ParsedPolicy {
+  const { config, problems, gaps } = parseApprovedPolicy(text)
+  return gaps.length > 0 ? { config: { projects: {} }, problems: gaps } : { config, problems }
 }
 
 /** The rules of one project under any spelling of its name, or null. Only the file's own entries count, so a name such as `constructor` finds nothing by accident. */

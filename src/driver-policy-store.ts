@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { writeJsonAtomic, type DriverPaths } from './driver-store'
 import type { DriverGatesView, DriverPolicyConfig } from './driver-types'
-import { gatesView, parsePolicy, policySha256 } from './quality-gates'
+import { gatesView, parseApprovedPolicy, parsePolicy, policySha256 } from './quality-gates'
 
 export interface ApprovedPolicy {
   sha256: string
@@ -163,14 +163,15 @@ function fileView(file: string, approvedSha256: string, readFile: PolicyReader):
 export function policyState(input: { paths: DriverPaths; policyFile: string; readFile?: PolicyReader }): PolicyState {
   const { paths, policyFile, readFile = readRulesFile } = input
   const { approved, error } = readApprovedPolicy(paths)
-  const parsed = approved ? parsePolicy(approved.text) : null
+  const parsed = approved ? parseApprovedPolicy(approved.text) : null
   const unusable = error ?? (parsed && parsed.problems.length > 0 ? `the approved project rules can no longer be used: ${parsed.problems.join('; ')}` : undefined)
   const approvedSha256 = unusable ? '' : (approved?.sha256 ?? '')
+  const gaps = unusable ? [] : (parsed?.gaps ?? [])
   const { view, fileConfig, refused } = fileView(policyFile, approvedSha256, readFile)
   return {
     config: unusable || !parsed ? EMPTY_CONFIG : parsed.config,
     approvedSha256,
-    view,
+    view: gaps.length > 0 ? { ...view, activeProblems: gaps } : view,
     ...(fileConfig ? { fileConfig } : {}),
     ...(refused ? { refused } : {}),
     changed: approvedSha256 !== '' && view.sha256 !== approvedSha256,

@@ -692,7 +692,9 @@ describe("the owner's actions", () => {
     ['an absolute path', { criteria: ['file-exists'], files: ['/etc/x'] }, /relative to the worktree/],
     ['a file without its criterion', { criteria: ['committed'], files: ['a.md'] }, /file-exists/],
     ['no criteria', { criteria: [] }, /no completion criteria/],
-    ['criteria that are no list', { criteria: 'committed' }, /list of names/]
+    ['criteria that are no list', { criteria: 'committed' }, /list of names/],
+    ['a pull request nobody has to push', { criteria: ['committed', 'pr-merged'] }, /"pushed" is missing/],
+    ['a merge of what nobody has to commit', { criteria: ['merged-to-base'] }, /"committed" is missing/]
   ]
   for (const [name, change, why] of refusedCriteria) {
     it(`refuses ${name}`, async () => {
@@ -765,7 +767,7 @@ describe("the owner's actions", () => {
     s.world.pr = pullRequest({ merged: true, closed: true, ci: 'failure' })
     await s.service.passNow()
     assert.deepEqual(s.service.view()?.escalations.map((r) => r.unverified), [['ci-green']])
-    await s.service.setCriteria({ ...shown(s), criteria: ['committed', 'pr-merged'] })
+    await s.service.setCriteria({ ...shown(s), criteria: ['committed', 'pushed', 'pr-merged'] })
     await s.service.passNow()
     assert.deepEqual(s.service.view()?.escalations, [])
   })

@@ -102,6 +102,8 @@ export interface DriverGatesView {
   projects: DriverGateProjectView[]
   /** The approved rules in force, when the file shown is not those. */
   active?: DriverGateProjectView[]
+  /** What the approved rules lack by a check made since; they stay in use, completed, until a corrected file is approved. */
+  activeProblems?: string[]
 }
 
 /**

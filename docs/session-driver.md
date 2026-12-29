@@ -104,6 +104,21 @@ Where criteria come from, first match:
    with `gates-pass` added when the project has a required gate in the approved rules and
    `driverRunGates` is on.
 
+**What a list needs.** Some criteria say something about the work only beside others
+(`prerequisiteProblems` in `src/work-item.ts`):
+
+| Criterion | Needs in the same list |
+|---|---|
+| `pr-open`, `ci-green`, `review-clean`, `pr-merged` | `committed` and `pushed` |
+| `merged-to-base` | `committed` (no push: a repository without a remote can meet it) |
+| the others | nothing; `gates-pass` looks at the tree itself |
+
+A list that leaves one out has a problem that names it. The owner's panel refuses the list and the
+criteria before stay; the setting keeps the list it had since the plugin was loaded, else its default;
+a rules file cannot be approved (§5.1). Rules approved before this was checked are judged as if the
+missing criteria were in the list. Criteria the owner set for one piece of work before this was
+checked stay as set.
+
 Criteria from 2 and 3 follow the rules file and the settings at every pass: a criterion the owner
 removes from a project is gone from its open work at the next pass. Criteria the owner set for one
 piece of work stay as set. The base of work with default criteria follows the approved rules in the
@@ -559,7 +574,10 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
   reason for having no work item gives the name.
 - A project has at most 20 gates. A file with a problem cannot be approved. An approved copy that
   breaks a check added later cannot be used until the file is fixed and approved again; the pass then
-  judges nothing, and the view names the problem.
+  judges nothing, and the view names the problem. One problem is different: `criteria` that leave out
+  one that others need (§3). It cannot be approved either, but a copy that was approved before stays in
+  use with the missing criteria added, which can only ask for more. The panel then shows the approved
+  rules with the problem until a corrected file is approved.
 - `required` defaults to true. A gate with `"required": false` is **advisory**: a failure is reported,
   blocks nothing and is not sent to the session. Advisory gates run on their own (§5.2), so a project
   can start with nothing else.
@@ -860,7 +878,7 @@ nor ends it. The stretch is kept in the heartbeat, so a reload does not repeat w
 | `driverNudgeMerge` | false | Ask a session to merge once every criterion before the merge is met, and say yes to its offer to. Off, because the default criteria do not check a review (§4.2) |
 
 `driverSettingsFrom` is the only place that judges them. A value it cannot use (another type, a
-fraction, a number out of range, an unknown name) gives the default and a line in the view; nothing is
+fraction, a number out of range, an unknown name) gives the default and a line in the view (`driverDefaultCriteria`: the list in use before, §3); nothing is
 rounded or moved into range without a word.
 
 **Names of projects.** The setting, the rules file, the pauses, the exclusions and Orca may each spell a

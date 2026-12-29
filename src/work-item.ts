@@ -116,11 +116,45 @@ export function buildCriteria(kinds: readonly CriterionKind[], filePaths: readon
   return all.map((c, i) => ({ id: `C${i + 1}`, ...c }))
 }
 
+const PULL_REQUEST_NEEDS: readonly CriterionKind[] = ['committed', 'pushed']
+/**
+ * What each criterion needs beside it in the same list. A pull request speaks of the commit that was
+ * pushed, so without these a changed file or a commit nobody pushed would be work that is finished.
+ * `merged-to-base` needs no push: a repository without a remote can meet it. `gates-pass` looks at the
+ * tree itself, and the others stand alone.
+ */
+const NEEDS: Partial<Record<CriterionKind, readonly CriterionKind[]>> = {
+  'pr-open': PULL_REQUEST_NEEDS,
+  'ci-green': PULL_REQUEST_NEEDS,
+  'review-clean': PULL_REQUEST_NEEDS,
+  'pr-merged': PULL_REQUEST_NEEDS,
+  'merged-to-base': ['committed']
+}
+
+const isMissing = (kinds: readonly CriterionKind[], needed: CriterionKind): boolean =>
+  !kinds.includes(needed) && kinds.some((k) => NEEDS[k]?.includes(needed))
+
+/** The criteria a list leaves out although others in it need them, each as a problem that names it. Empty: the list can work. */
+export function prerequisiteProblems(kinds: readonly CriterionKind[]): string[] {
+  return PULL_REQUEST_NEEDS.filter((needed) => isMissing(kinds, needed)).map((needed) => {
+    const by = [...new Set(kinds)].filter((k) => NEEDS[k]?.includes(needed))
+    return `"${needed}" is missing: ${by.join(', ')} ${by.length === 1 ? 'needs' : 'need'} it`
+  })
+}
+
+/** The list with what others in it need: `committed` first, `pushed` after it. */
+function withPrerequisites(kinds: readonly CriterionKind[]): readonly CriterionKind[] {
+  const all = isMissing(kinds, 'committed') ? (['committed', ...kinds] as const) : kinds
+  if (!isMissing(kinds, 'pushed')) return all
+  const at = all.indexOf('committed') + 1
+  return [...all.slice(0, at), 'pushed', ...all.slice(at)]
+}
+
 /** Criteria from kinds and paths, for the project's rules and for the owner, with everything that is wrong with them. */
 export function criteriaFor(kinds: readonly CriterionKind[], filePaths: readonly string[] = []): { criteria: Criterion[]; problems: string[] } {
   const criteria = buildCriteria(kinds, filePaths)
   if (kinds.includes('file-exists') && filePaths.length === 0) return { criteria, problems: ['file-exists needs a path'] }
-  return { criteria, problems: criteriaProblems(criteria) }
+  return { criteria, problems: [...criteriaProblems(criteria), ...prerequisiteProblems(kinds)] }
 }
 
 /** What is wrong with the path of a file inside the worktree, or null. */
@@ -132,7 +166,7 @@ export function filePathProblem(path: string): string | null {
   return safe ? null : 'the path must be relative to the worktree, with forward slashes and no "." or ".."'
 }
 
-/** What is wrong with a criteria list, in words for the owner. Empty: it can be used. */
+/** What is wrong with each criterion of a list, in words for the owner; `prerequisiteProblems` says what the list lacks. */
 export function criteriaProblems(criteria: readonly Criterion[]): string[] {
   if (criteria.length === 0) return ['no completion criteria']
   const seen = new Set<string>()
@@ -151,9 +185,13 @@ export function criteriaProblems(criteria: readonly Criterion[]): string[] {
   return files > MAX_FILES ? [...problems, `${files} files (limit ${MAX_FILES})`] : problems
 }
 
-/** The criteria of work nobody set any for: those of the project's rules, else the defaults. `none`: why there are none to use. */
+/**
+ * The criteria of work nobody set any for: those of the project's rules, else the defaults. `none`: why
+ * there are none to use. Rules approved before `prerequisiteProblems` was checked may lack a criterion
+ * that others need; the work is judged as if it was there.
+ */
 export function defaultWorkCriteria(policy: ProjectPolicy | null, defaults: readonly CriterionKind[]): { criteria: Criterion[] } | { none: string } {
-  const kinds = policy?.criteria ?? defaults
+  const kinds = withPrerequisites(policy?.criteria ?? defaults)
   if (kinds.length === 0) return { none: 'no completion criteria are set for this work' }
   // Without a criterion that asks for them, the files of the rules are for nobody.
   const { criteria, problems } = criteriaFor(kinds, kinds.includes('file-exists') ? policy?.files : [])

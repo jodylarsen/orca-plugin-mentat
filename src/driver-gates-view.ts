@@ -48,9 +48,10 @@ function detailed(config: DriverPolicyConfig, records: readonly DriverRecord[], 
 /** The gates view of `state` with what each gate's command and its runs say. Looks at files on the PATH, so not for every read of the rules. */
 export function detailedGatesView(state: PolicyState, records: readonly DriverRecord[], machine: MachineLookup): DriverGatesView {
   const { config, fileConfig, approvedSha256, changed, view } = state
+  const showActive = approvedSha256 !== '' && (changed || view.activeProblems !== undefined)
   return {
     ...view,
     ...(fileConfig ? { projects: detailed(fileConfig, records, machine) } : {}),
-    ...(approvedSha256 !== '' && changed ? { active: detailed(config, records, machine) } : {})
+    ...(showActive ? { active: detailed(config, records, machine) } : {})
   }
 }

@@ -169,6 +169,8 @@ describe('parsePolicy', () => {
       ['file-exists without files', { criteria: ['file-exists'] }, /file-exists.*files/],
       ['file-exists with an empty list', files(), /files/],
       ['files without file-exists', { criteria: ['committed'], files: ['out/report.md'] }, /file-exists/],
+      ['a pull request without a push', { criteria: ['committed', 'pr-open', 'ci-green'] }, /"pushed" is missing.*pr-open, ci-green/],
+      ['a merge without a commit', { criteria: ['merged-to-base'] }, /"committed" is missing/],
       ['files without criteria', { files: ['out/report.md'] }, /file-exists/],
       ['files that are not a list', { criteria: ['file-exists'], files: 'out/report.md' }, /files/],
       ['more than 20 files', files(...Array.from({ length: 21 }, (_, i) => `f${i}`)), /at most 20/],

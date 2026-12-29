@@ -8,7 +8,7 @@ import type { CriterionKind, DriverMode, DriverSettings, RuleId } from './driver
 import { clashingNames, isWritableName, writableName } from './project-name'
 import type { PluginSettings } from './protocol'
 import { DEFAULT_DRIVER_SETTINGS, NUDGE_RULES } from './session-driver'
-import { nameList, oneLine, parseCriteriaList } from './work-item'
+import { nameList, oneLine, parseCriteriaList, prerequisiteProblems } from './work-item'
 
 type DriverSettingKey = Extract<keyof PluginSettings, `driver${string}`>
 
@@ -135,18 +135,20 @@ function readDisabledRules(text: string): Read<ReadonlySet<RuleId>> {
 const switchedOffRules = (listed: ReadonlySet<RuleId>, nudgeMerge: boolean): ReadonlySet<RuleId> =>
   new Set(NUDGE_RULES.filter((rule) => listed.has(rule) || (rule === 'merge' && !nudgeMerge)))
 
-function readCriteria(text: string): Read<readonly CriterionKind[]> {
+/** A list with a problem is refused as a whole: `previous` stays in use, or the setting's own default when there is none. */
+function readCriteria(text: string, previous: readonly CriterionKind[] | undefined): Read<readonly CriterionKind[]> {
   const { kinds, problems } = parseCriteriaList(text)
   const misplaced = kinds.filter((k) => NOT_A_DEFAULT.includes(k))
   const why = [
     ...problems,
     ...(misplaced.length > 0 ? [`${nameList(misplaced)} can only be set for one piece of work`] : []),
-    ...(kinds.length === 0 && problems.length === 0 ? ['the list is empty'] : [])
+    ...(kinds.length === 0 && problems.length === 0 ? ['the list is empty'] : []),
+    ...(problems.length === 0 ? prerequisiteProblems(kinds) : [])
   ]
   if (why.length === 0) return { value: kinds, problems: [] }
   // The setting's own default, not DEFAULT_DRIVER_SETTINGS: that one names `gates-pass`, which would
   // block the work of every project that has no gates.
-  const fallback = parseCriteriaList(DRIVER_SETTING_DEFAULTS.driverDefaultCriteria).kinds
+  const fallback = previous ?? parseCriteriaList(DRIVER_SETTING_DEFAULTS.driverDefaultCriteria).kinds
   return { value: fallback, problems: [`driverDefaultCriteria: ${why.join('; ')}; using ${fallback.join(', ')}`] }
 }
 
@@ -172,14 +174,17 @@ function readPolicyFile(raw: string, home: string, pathApi: DriverPathApi): Read
   return isAbsoluteOnItsOwn(text, windows, pathApi) ? { value: text, problems: [] } : refused('the path must be absolute or start with ~/')
 }
 
-/** What a pass uses. Fields without a setting come from `DEFAULT_DRIVER_SETTINGS`. */
-export function driverSettingsFrom(settings: PluginSettings, home: string, pathApi: DriverPathApi = path): DriverRuntimeSettings {
+/**
+ * What a pass uses. Fields without a setting come from `DEFAULT_DRIVER_SETTINGS`. `previousCriteria` is
+ * the default list in use so far; it stays when the setting is changed to one that cannot be used.
+ */
+export function driverSettingsFrom(settings: PluginSettings, home: string, pathApi: DriverPathApi = path, previousCriteria?: readonly CriterionKind[]): DriverRuntimeSettings {
   const mode = readMode(settings.driverMode)
   const interval = readNumber(settings, 'driverIntervalSeconds')
   const idle = readNumber(settings, 'driverIdleMinutes')
   const perDay = readNumber(settings, 'driverMaxNudgesPerDay')
   const projects = readText(settings, 'driverActProjects', readProjects)
-  const criteria = readText(settings, 'driverDefaultCriteria', readCriteria)
+  const criteria = readText(settings, 'driverDefaultCriteria', (text) => readCriteria(text, previousCriteria))
   const policy = readText(settings, 'driverPolicyFile', (text) => readPolicyFile(text, home, pathApi))
   const runGates = readFlag(settings, 'driverRunGates')
   const answerNextStep = readFlag(settings, 'driverAnswerNextStep')

@@ -88,24 +88,25 @@ function approvalHtml(gates, ui) {
 const projectsHtml = (projects, criterionLabel, none) =>
   projects.map((p) => projectHtml(p, criterionLabel)).join('') || `<div class="ins-k">${esc(none)}</div>`
 
-/** The approved rules, shown when the file on disk says something else. */
-function activeHtml(active, criterionLabel) {
+/** The approved rules, shown when the file on disk says something else or when they have a problem of their own. */
+function activeHtml({ active, activeProblems }, criterionLabel) {
   if (!active) return ''
   return `
     <div><b>Rules in force (approved)</b></div>
+    ${problemsHtml('The approved rules leave out a criterion that others need. Work is judged as if it was listed. Approve a corrected file', activeProblems)}
     ${projectsHtml(active, criterionLabel, 'The approved rules list no projects.')}`
 }
 
 function bodyHtml(gates, ui, criterionLabel) {
   if (!gates.found) {
     return `
-      ${activeHtml(gates.active, criterionLabel)}
+      ${activeHtml(gates, criterionLabel)}
       <div>There is no project rules file yet. It says, for each project, what finished means and which quality gates the driver may run. To use it, create the file at the path above.</div>
       ${problemsHtml('Problems', gates.problems)}`
   }
   return `
     ${problemsHtml('The file cannot be approved until these are fixed', gates.problems)}
-    ${activeHtml(gates.active, criterionLabel)}
+    ${activeHtml(gates, criterionLabel)}
     ${gates.active ? '<div><b>Rules in the file, awaiting approval</b></div>' : ''}
     ${projectsHtml(gates.projects, criterionLabel, 'The file lists no projects.')}
     ${approvalHtml(gates, ui)}`

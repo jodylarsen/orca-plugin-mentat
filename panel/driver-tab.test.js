@@ -254,6 +254,9 @@ test('driver tab: the rules in force are shown beside the ones awaiting approval
   assert.ok(html.indexOf('old command') < html.indexOf('awaiting approval'))
   assert.ok(html.indexOf('awaiting approval') < html.indexOf('cargo clippy'))
   assert.match(render(view({ gates: rules({ found: false, projects: [], active }) })), /old command/)
+  const flawed = render(view({ gates: rules({ active, activeProblems: ['"pushed" is missing <b>'] }) }))
+  assert.match(flawed, /approved rules[^<]*corrected file/)
+  assert.match(flawed, /is missing &lt;b&gt;/)
   assert.doesNotMatch(render(view()), /Rules in force|awaiting approval/)
 })
 

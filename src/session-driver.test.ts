@@ -291,10 +291,10 @@ describe('bases and merges', () => {
 
   it('never calls the work merged into a base that was not compared', () => {
     const wrong = facts({ pr: 'none', git: git({ base: 'main', baseRef: 'origin/main', mergedIntoBase: true }) })
-    const { decision } = decide({ facts: { ...wrong, git: git({ dirty: 1, base: 'release', baseRef: null, mergedIntoBase: null, aheadOfBase: null }) }, policy: { ...RELEASE, criteria: ['merged-to-base'] } })
+    const { decision } = decide({ facts: { ...wrong, git: git({ dirty: 1, base: 'release', baseRef: null, mergedIntoBase: null, aheadOfBase: null }) }, policy: RELEASE, ...withKinds(['merged-to-base']) })
     assert.deepEqual([decision.state, decision.rule], ['blocked', 'unverifiable'])
     assert.match(decision.reason, /"release"/)
-    const other = decide({ facts: { ...wrong, git: { ...wrong.git!, dirty: 1 } }, policy: { ...RELEASE, criteria: ['merged-to-base'] } }).decision
+    const other = decide({ facts: { ...wrong, git: { ...wrong.git!, dirty: 1 } }, policy: RELEASE, ...withKinds(['merged-to-base']) }).decision
     assert.deepEqual([other.state, other.criteria[0].status], ['blocked', 'unknown'])
     assert.doesNotMatch(JSON.stringify(other), /the tip is in/)
   })
@@ -486,9 +486,9 @@ describe('work item', () => {
 
   it('follows the rules and settings with default criteria, and keeps the rest of the work item', () => {
     const first = { ...decide().record, failedCiHeads: [OTHER], escalated: ['x'] }
-    const policy: ProjectPolicy = { ...POLICY, criteria: ['committed', 'pr-open'] }
+    const policy: ProjectPolicy = { ...POLICY, criteria: ['committed', 'pushed', 'pr-open'] }
     const { record, decision } = decide({ record: first, now: NOW + MIN, policy })
-    assert.deepEqual(termsOf(record.work), { ...termsOf(first.work), criteria: buildCriteria(['committed', 'pr-open']), rev: 1 })
+    assert.deepEqual(termsOf(record.work), { ...termsOf(first.work), criteria: buildCriteria(['committed', 'pushed', 'pr-open']), rev: 1 })
     assert.deepEqual([decision.state, record.failedCiHeads, record.escalated], ['done', [OTHER], []])
     const off = decide({ record: first, settings: settings({ runGates: false }) }).record
     assert.ok(!off.work?.criteria.some((c) => c.kind === 'gates-pass'))
