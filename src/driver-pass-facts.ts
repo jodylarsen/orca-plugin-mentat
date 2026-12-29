@@ -96,6 +96,12 @@ export function createDriverMemory(): DriverMemory {
   return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set(), repoNames: null }
 }
 
+/** A copy that can be written to with no effect on the memory the passes and the events of the sessions share. */
+export function copyOfMemory(memory: DriverMemory): DriverMemory {
+  const { statusSince, turnOutcomes, wouldSeen, simulated, simulatedTimes, gitConfigChanged } = memory
+  return { ...memory, statusSince: new Map(statusSince), turnOutcomes: new Map(turnOutcomes), wouldSeen: new Set(wouldSeen), simulated: new Map(simulated), simulatedTimes: [...simulatedTimes], gitConfigChanged: new Set(gitConfigChanged) }
+}
+
 export interface FactDeps {
   cli: CliRunner
   git: GitRunner

@@ -1074,7 +1074,8 @@ worker checks criteria and paths again.
 Right after an action, also a refused one, the session is judged again on its record as it is now and
 on the facts of the last pass (`judgeAgain` in `src/driver-judge.ts`), with the sessions of its worktree
 that a merge held; the lists, the counts and the supervisor's check follow. No git and no forge is read
-for it, and the judgement is only shown: the next pass decides, stores and tells.
+for it, and the judgement is only shown: the next pass decides, stores and tells. It works on a copy of what
+the driver keeps in memory (`copyOfMemory`), so a turn that ended since the last pass is not forgotten.
 
 `uncertain` lifts the hold for messages that may have arrived; the step may then be sent again. `cap`
 lifts the limit on messages for a step and on fix rounds. Neither touches the daily limit. A review cap

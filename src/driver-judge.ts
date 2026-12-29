@@ -5,7 +5,7 @@
  * where the work stands; that judgement is only shown, never stored: the next pass reads, decides,
  * stores and tells.
  */
-import { completeFacts, knowsHolds, mergesOfOthers, type FactContext, type RemoteFacts, type Target, type World } from './driver-pass-facts'
+import { completeFacts, copyOfMemory, knowsHolds, mergesOfOthers, type FactContext, type RemoteFacts, type Target, type World } from './driver-pass-facts'
 import type { GateJobInFlight, Outcome } from './driver-pass-run'
 import type { DriverRuntimeSettings } from './driver-settings'
 import type { DriverRecord } from './driver-types'
@@ -50,15 +50,20 @@ const isSame = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.s
 
 /**
  * The last look with the sessions `keys` judged again on their records as they are now, and with them
- * the sessions of the same worktree that a merge of theirs held or holds. Reads no git and no forge.
+ * the sessions of the same worktree that a merge of theirs held or holds. Reads no git and no forge, and
+ * changes nothing a pass reads: the facts of the last pass are old, so what they would leave in the memory
+ * must not take the place of what happened since.
  */
 export function judgeAgain(look: LastLook, keys: ReadonlySet<string>, records: readonly DriverRecord[], at: { now: number; gateJob: GateJobInFlight | null }): LastLook {
   const byKey = new Map(records.map((r) => [r.key, r]))
+  const { ctx } = look
+  // Everything the pass judged with goes along; only the memory is a copy.
+  const bench: Bench = { ...look, ctx: { ...ctx, deps: { ...ctx.deps, memory: copyOfMemory(ctx.deps.memory) } } }
   const outcomes = look.outcomes.map((o): Outcome => {
     const { target, remote } = o
     const record = byKey.get(target.identity.key)
     const isAbout = keys.has(target.identity.key) || !isSame(o.worktreeMerges, mergesOfOthers(target.identity, records))
-    return record && isAbout ? { ...o, ...judge(look, { target, remote, record, records, ...at }) } : o
+    return record && isAbout ? { ...o, ...judge(bench, { target, remote, record, records, ...at }) } : o
   })
   return { ...look, outcomes }
 }

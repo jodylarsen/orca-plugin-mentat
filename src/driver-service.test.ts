@@ -460,6 +460,35 @@ describe('the gate job', () => {
       assert.equal(s.world.notes.filter((n) => /no access/.test(n)).length, 1, 'what was kept back is told then')
     })
 
+    it('raises nothing about a session after an owner action either, in the view as after the pass', async (t) => {
+      const s = setup({}, [session('s1'), tree()])
+      await s.service.passNow()
+      const row = () => s.service.view()!.sessions.find((x) => x.key === 'local:s1')!
+      const act = (workRev = row().workRev) => s.service.setCriteria({ key: 'local:s1', workKey: row().workKey, workRev, criteria: ['committed'] })
+      assert.deepEqual(await act(), { ok: true })
+      await s.service.passNow()
+      assert.equal(row().state, 'done')
+      const notes = s.world.notes.length
+      fs.chmodSync(s.deps.paths.dir, 0o777)
+      const { free } = stuck(t, s.deps.paths.dir)
+      s.world.trees.set('/work/s1', DIRTY)
+      s.world.now += MINUTE
+      await s.service.passNow()
+      const shown = () => { const { counts, sessions, escalations } = s.service.view()!; return { counts, sessions, escalations } }
+      const after = shown()
+      assert.equal(row().state, 'done', 'that the work is open again is news, so the pass keeps it to itself')
+      const refused = await act((row().workRev ?? 0) + 7)
+      assert.ok(!refused.ok)
+      assert.match(refused.error, /changed since/)
+      assert.deepEqual([shown(), s.service.note()], [after, ''])
+      assert.deepEqual(await act(), { ok: true })
+      assert.deepEqual([row().state, s.service.view()!.escalations, s.service.note()], ['done', [], ''])
+      assert.equal(s.world.notes.length, notes + 1, 'only the folder was told of')
+      free()
+      await s.service.passNow()
+      assert.equal(row().state, 'needs_commit', 'control: a pass that may tell shows it')
+    })
+
     it('is told of by itself, not also as a driver that can do nothing, however long it lasts', async (t) => {
       const s = await opened(t, 0o777)
       for (let pass = 0; pass < 5; pass++) await s.service.passNow()

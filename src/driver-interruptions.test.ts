@@ -93,3 +93,26 @@ describe('an interruption stays', () => {
     })
   }
 })
+
+describe('an owner action before the pass that would see the failed turn', () => {
+  for (const [name, plugin] of [['', {}], [' with the resume step switched off', { driverDisabledRules: 'interrupted' }]] as const) {
+    it(`does not make the driver forget it${name}`, async () => {
+      const s = serviceFake(dirs, plugin, [session('s1', { state: 'working' }), tree({ dirty: 1 })])
+      await s.pass()
+      assert.equal(state(s), 'working')
+      s.world.now += MINUTE
+      ended(s, 'failure')
+      const { workKey, workRev } = s.row('s1')!
+      assert.deepEqual(await s.service().setCriteria({ key: 'local:s1', workKey, workRev, criteria: ['committed'] }), { ok: true })
+      s.world.sessions[0].state = 'done'
+      s.world.sessions[0].updatedAt = s.world.now
+      for (let i = 0; i < 2; i++) {
+        await s.pass(20 * MINUTE)
+        assert.equal(state(s), 'interrupted', `pass ${i + 1}`)
+      }
+      // Never the ordinary message, which says nothing of the turn that was cut off.
+      assert.equal(s.world.sent.length, name ? 0 : 1)
+      if (!name) assert.doesNotMatch(step(s), /^commit/)
+    })
+  }
+})
