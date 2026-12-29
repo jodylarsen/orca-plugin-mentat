@@ -352,6 +352,27 @@ export function gateEnvironment(env: Environment, how: CommandLookup): { env: En
   return { env: { ...others, ...(key === undefined ? {} : { [key]: pathEnv }), ...(isWindows ? { [NO_CURRENT_FOLDER]: '1' } : {}) } }
 }
 
+/** The file a command starts, as far as the driver can tell; null when it is not found or the system decides. */
+function programOf(argv0: string, how: CommandLookup): string | null {
+  if (how.pathApi.isAbsolute(argv0)) return absoluteNames(argv0, how.platform).find(how.isFile) ?? null
+  const resolved = resolveCommand(argv0, how)
+  // A bare name that comes back as it is has not been looked up yet: the system does that at the start.
+  return resolved === argv0 ? findOnPath([argv0], how) : resolved
+}
+
+/**
+ * Why the program of a gate must not run, or null. A trusted folder can hold a link into the worktree,
+ * as `npm link` makes one, and then the agent writes the program. A command that names a file of the
+ * worktree itself is what the owner approved, and the diff guards report a change to it.
+ */
+export function programProblem(argv0: string, how: CommandLookup): string | null {
+  const { platform, pathApi, worktree } = how
+  if (worktree === null) return null
+  const isOwn = pathApi.isAbsolute(argv0) ? isInside(worktree, argv0, pathApi) : hasFolder(argv0, platform)
+  const program = isOwn ? null : programOf(argv0, how)
+  return program !== null && leadsInto(worktree, program, pathView(how)) ? `the program ${argv0} is a file of the worktree: ${program} links to it` : null
+}
+
 // ---------------------------------------------------------------------------
 // Whether the gates can run here
 // ---------------------------------------------------------------------------
@@ -371,7 +392,7 @@ export interface GateAvailability {
 const absoluteNames = (command: string, platform: NodeJS.Platform): string[] => (platform === 'win32' ? [command, `${command}.com`, `${command}.exe`] : [command])
 
 function commandAvailability(argv0: string, how: CommandLookup): Omit<GateAvailability, 'id'> {
-  const { platform, pathApi, isFile } = how
+  const { platform, pathApi } = how
   const notFound = { status: 'unavailable', reason: `command not found: ${argv0}` } as const
   const isAbsolute = pathApi.isAbsolute(argv0)
   if (hasNoTrustedFolder(how)) return { status: 'unavailable', reason: NO_TRUSTED_FOLDER }
@@ -379,8 +400,7 @@ function commandAvailability(argv0: string, how: CommandLookup): Omit<GateAvaila
   const resolved = resolveCommand(argv0, how)
   if (resolved === null) return notFound
   if (!isAbsolute && resolved === argv0 && how.pathEnv === undefined) return { status: 'unknown', reason: `there is no PATH, so the system decides where ${argv0} is looked up` }
-  // A bare name that comes back as it is has not been looked up yet: the system does that at the start.
-  const program = isAbsolute ? absoluteNames(argv0, platform).find(isFile) : resolved === argv0 ? findOnPath([argv0], how) : resolved
+  const program = programOf(argv0, how)
   if (!program) return notFound
   const batch = windowsBatchProblem(program, platform)
   return batch ? { status: 'unavailable', reason: batch } : { status: 'ok' }
@@ -446,6 +466,8 @@ async function runCommandGate(input: GateRunInput, gate: GateDef, logPath: strin
   if ('problem' in environment) return notRun(`not run: ${environment.problem}`)
   const command = resolveCommand(gate.argv[0], lookup)
   if (command === null) return notRun(`could not start: command not found: ${gate.argv[0]}`)
+  const problem = programProblem(gate.argv[0], lookup)
+  if (problem !== null) return notRun(`not run: ${problem}`)
   const result = await runCommand({
     argv: [command, ...gate.argv.slice(1)],
     cwd: place.folder,

@@ -662,7 +662,8 @@ through `runTestCommand` (no shell, allow-listed environment without tokens, tim
 tree kill, scrubbed log). Its `PATH` has only the folders that are absolute and outside the worktree, so
 neither the gate's command nor a program it starts by name comes from the worktree (§10). A folder is
 compared as it is written, with its links resolved and, where the file system numbers its files, by identity, so that
-one that is mounted twice is known (`src/driver-worktree-paths.ts`); on Windows `\\?\` and `\\.\` paths are left out. When no such
+one that is mounted twice is known (`src/driver-worktree-paths.ts`); on Windows `\\?\` and `\\.\` paths are left out. A gate whose program is found in a
+trusted folder but links to a file of the worktree, as after `npm link`, is not run either. When no such
 folder is left the gate is not run, and its receipt says why. After each gate the driver reads the tip and the tree again: if either
 changed, or a file under a git filter may have changed, the result is discarded and the run is given up. The panel shows why, and the same commit is
 not tried again for 30 minutes; a new commit is tried at once.
@@ -979,7 +980,8 @@ and from files in the state folder, and the worker runs as the same user as the 
   current folder first. Variables that name other places for code (`LD_LIBRARY_PATH`, `LD_PRELOAD`,
   `NODE_PATH`, `NODE_OPTIONS`, `PYTHONPATH`, `RUSTC_WRAPPER`, `CARGO_HOME`, `GOFLAGS` and the like) are not
   passed on at all. Not covered: `HOME`, `USERPROFILE`, `APPDATA`, the `XDG_` folders and the temporary folder are passed as Orca has
-  them, and tools read their settings there; a trusted `PATH` folder outside the worktree can be one an agent may write to;
+  them, and tools read their settings there; a trusted `PATH` folder outside the worktree can be one an agent may write to; only the gate's own program is checked for a link into
+  the worktree, not the programs it starts by name further down;
   and a tool can add folders of the worktree itself, as `npm run` does with `node_modules/.bin`.
 - `merged-to-base` and `pushed` are judged from the worktree's own git references, which are as of the
   last fetch or push. `pr-open`,

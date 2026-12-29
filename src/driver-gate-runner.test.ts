@@ -4,7 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { gateAvailability, gateEnvironment, machineLookup, resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
+import { gateAvailability, gateEnvironment, machineLookup, programProblem, resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
 import type { DriverPolicyConfig, GateDef, GateReceipt, GatesFact } from './driver-types'
 import { createSemaphore, runTestCommand, type Semaphore, type TestRunOptions, type TestRunResult } from './pr-lifecycle-test'
 import { BROKEN_GATE_RETRY_MS, DIFF_GUARDS_COMMAND, gateCommandHash, planGates } from './quality-gates'
@@ -776,6 +776,46 @@ describe('resolveCommand', () => {
       assert.equal(r.commandHash, gateCommandHash(gate('a')))
       if (!found) assert.match(r.logTail, /not run: PATH has no folder/)
     }
+  })
+})
+
+describe('runGates: a program that is a file of the worktree', () => {
+  /** A tool folder outside the worktree, with a link of this name to a file. */
+  const setup = (argv: (tools: string, worktree: string) => string[], target: (worktree: string, tools: string) => string) => {
+    const tools = fs.realpathSync(tempDir())
+    const h = harness([])
+    const { worktreePath } = h.input
+    for (const file of [path.join(worktreePath, 'cli.js'), path.join(tools, 'real')]) fs.writeFileSync(file, '', { mode: 0o755 })
+    fs.symlinkSync(target(worktreePath, tools), path.join(tools, 'tool'))
+    const gates = [gate('a', { argv: argv(tools, worktreePath) })]
+    return { h, run: () => runGates({ ...h.input, gates, deps: { ...h.input.deps, env: { ...ENV, PATH: tools }, platform: process.platform } }) }
+  }
+  const skip = process.platform === 'win32' && 'a link to a file needs a right on Windows'
+  const inWorktree = (worktree: string): string => path.join(worktree, 'cli.js')
+  for (const [name, argv] of [['a bare name', () => ['tool']], ['an absolute path', (tools: string) => [path.join(tools, 'tool')]]] as const) {
+    it(`is not run when a trusted folder links to it, for ${name}`, { skip }, async () => {
+      const { h, run } = setup(argv, inWorktree)
+      const [r] = (await run()).receipts
+      assert.deepEqual([h.ran.length, r?.exit, r?.passed], [0, null, false])
+      assert.match(r.logTail, /^not run: the program .*tool is a file of the worktree/)
+    })
+  }
+  it('is run when the link leads elsewhere, or the gate names the file of the worktree itself', { skip }, async () => {
+    for (const argv of [() => ['tool'], () => ['./cli.js'], (_tools: string, worktree: string) => [inWorktree(worktree)]]) {
+      const { h, run } = setup(argv, (_worktree, tools) => path.join(tools, 'real'))
+      const [r] = (await run()).receipts
+      assert.deepEqual([h.ran.length, r.passed], [1, true], r.logTail)
+    }
+  })
+  it('is told by the path rules of Windows as well', () => {
+    const how: CommandLookup = {
+      platform: 'win32', pathApi: path.win32, pathEnv: 'C:\\npm', pathExt: '.CMD;.EXE', cwd: 'C:\\work\\repo', worktree: 'C:\\work\\repo',
+      isFile: (p) => p.toLowerCase() === 'c:\\npm\\tool.exe', realPath: (p) => (p.toLowerCase() === 'c:\\npm\\tool.exe' ? 'c:\\WORK\\repo\\tool.exe' : p)
+    }
+    for (const name of ['tool', 'C:\\npm\\tool', 'C:\\npm\\tool.exe']) assert.match(programProblem(name, how) ?? '', /is a file of the worktree/, name)
+    assert.equal(programProblem('tool', { ...how, realPath: (p) => p }), null)
+    assert.equal(programProblem('.\\tool.exe', how), null)
+    assert.equal(programProblem('other', how), null, 'what is not found is reported elsewhere')
   })
 })
 
