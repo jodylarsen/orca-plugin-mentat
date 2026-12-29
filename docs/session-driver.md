@@ -505,8 +505,11 @@ is the cheap mistake. The only exception is a wh-question that is answered on th
   statement.
 
 "Why did it fail? The path was wrong. Fixed." and "## What changed?" over a list are therefore `none`, and "What
-should we do next? I will start on X." is a question. A line that ends in a colon and has a word of choice
-("Pick one:", "Options:") is one too when only list items, code and closing paragraphs follow it.
+should we do next? I will start on X." is a question. A line that ends in a colon is one too when it
+asks for a choice and only list items, code and closing paragraphs follow it: its last sentence begins with "pick",
+"choose", "select" or "decide" ("please" may come before it), it is only a label ("Options:", "The options are:"),
+or it has "which one" or "which option". "Added two new config options:" is a statement. A question mark inside
+inline code asks nothing, unless a backtick of its line is left over.
 
 Code is skipped only when it is certain where it is: the message was not cut and every fence is closed. Else
 its lines are read like any text. A fence is a line that, after at most three spaces, begins with three or more
@@ -1212,11 +1215,11 @@ Sessions:
   by handle, and whoever is under it then is bound again; one that had moved on by then is not.
 - A question that stands more than 2,000 characters before the end of the message is not seen, and an offer
   without a question mark more than 600. A choice without a question mark is seen only as a line that ends in a
-  colon, with a list after it.
+  colon and asks for one in the ways of §4.3, with a list after it.
 - A wh-question that sounds rhetorical but was meant for the owner, with a statement right after it and none of
   the words that address the owner, counts as answered.
-- A question mark in a report ("id = ?", a question with its answer in a list) can hold a session that asks
-  nothing. It is then listed as waiting for the owner until its next turn.
+- A question mark in a report (a yes/no question the agent answers itself, a wh-question with its answer in a
+  list) can hold a session that asks nothing. It is then listed as waiting for the owner until its next turn.
 - A session left waiting or blocked holds its worktree until it moves.
 - Projects of Orca whose names differ only in case or in characters such as `_` and `.` are one project for the driver:
   what is set for one holds for the others. The Driver tab says so (§8).

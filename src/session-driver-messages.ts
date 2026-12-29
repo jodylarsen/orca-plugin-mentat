@@ -4,7 +4,7 @@
  * message only ever holds a step back; it proves nothing.
  */
 import type { MessageClass, RuleId } from './driver-types'
-import { QUESTION_WINDOW_CHARS, asksForChoice, asksOwner, endsInQuestion, isItem, plain } from './session-driver-question'
+import { QUESTION_WINDOW_CHARS, asksForChoice, asksOwner, endsInQuestion, isItem, plain, withoutInlineCode } from './session-driver-question'
 import { isExplicitAgentBlocker } from './session-states'
 import { oneLine } from './work-item'
 
@@ -163,7 +163,7 @@ function sentencesOf(message: string): string[] {
  */
 export function offeredStep(message: string): OfferedStep | null {
   const sentences = sentencesOf(message)
-  const isAsking = (s: string): boolean => ASKING_RE.test(s) || endsInQuestion(s) || asksForChoice(s)
+  const isAsking = (s: string): boolean => ASKING_RE.test(s) || endsInQuestion(withoutInlineCode(s)) || asksForChoice(s)
   const first = sentences.findIndex(isAsking)
   // The start of a sentence that is cut may have said more.
   if (first === -1 || (first === 0 && message.length >= QUESTION_WINDOW_CHARS)) return null

@@ -25,8 +25,15 @@ const ADDRESSES_OWNER_RE = new RegExp(
 const OFFERS_ACT_RE = /[:;,\u2013\u2014-]\s(?:(?:and|so|then|also|now) ){0,3}(?:commit|push|merge|rebase|delete|remove|drop|deploy|release|publish|keep|rename|change|use|add|run|open|close|start|stop|continue|go|ready|fine)\b/i
 /** The driver knows these words in English only. A question in another script counts as one to the owner. */
 const OTHER_SCRIPT_RE = /(?!\p{Script=Latin})\p{L}/u
-/** A line that asks for a choice when it ends in a colon. */
-const CHOICE_RE = /\b(?:pick|choose|select|options?|choices?|alternatives?|which|decide|decision|prefer|preference|confirm|approve)\b/i
+/** What asks for a choice before a colon: "Pick one", nothing but a label such as "Your options", or "which one". "Added two options" says what was done. */
+const CHOICE_RE = new RegExp(
+  [
+    '^(?:please )?(?:pick|choose|select|decide)\\b',
+    '^(?:here are )?(?:(?:the|your|my|our) )?(?:(?:two|three|four|possible) ){0,2}(?:options?|choices?|alternatives?)(?: are)?[^\\p{L}\\p{N}]*$',
+    '\\bwhich (?:one|option)\\b'
+  ].join('|'),
+  'iu'
+)
 /** A sentence that only asks for the choice, recommends one, or says that the agent waits: no answer. */
 const CLOSING_RE = new RegExp(
   `^(?:${[
@@ -76,8 +83,27 @@ function endMarks(text: string): string {
 }
 export const endsInQuestion = (text: string): boolean => QUESTION_MARK_RE.test(endMarks(text))
 const endsInColon = (text: string): boolean => /[:\uff1a]/.test(endMarks(text))
-/** "Pick one:", "The options are:". */
-export const asksForChoice = (line: string): boolean => endsInColon(line) && CHOICE_RE.test(line)
+/** "Pick one:", "The options are:". The last sentence of the line decides. */
+export function asksForChoice(line: string): boolean {
+  if (!endsInColon(line)) return false
+  const last = undecorated(line.replace(BULLET_RE, '')).replace(ITEM_NUMBER_RE, '').split(/[.!?]\s+/).at(-1) ?? ''
+  return CHOICE_RE.test(undecorated(last))
+}
+
+/** The line with `code` for each inline code span, where a question mark asks nothing. As it is when a backtick is left over: what is code is then not certain. */
+export function withoutInlineCode(line: string): string {
+  let kept = ''
+  let from = 0
+  let open = ''
+  for (const { 0: run, index } of line.matchAll(/`+/g)) {
+    if (open !== '' && run !== open) continue
+    if (open === '') kept += line.slice(from, index)
+    else kept += '`code`'
+    open = open === '' ? run : ''
+    from = index + run.length
+  }
+  return open === '' ? kept + line.slice(from) : line
+}
 
 interface Block {
   kind: 'text' | 'heading' | 'item' | 'code'
@@ -138,10 +164,10 @@ interface Sentence {
   asks: boolean
 }
 
-/** Where a run of marks ends a question: before white space, before a bracket or a tag, or anywhere when the script needs no space. */
+/** Where a run of marks ends a question: before white space, before a bracket, a tag or a dash, or anywhere when the script needs no space. */
 function endOfQuestion(run: string, isLast: boolean): boolean {
   if (/[\uff1f\u061f]/.test(run)) return true
-  return run.includes('?') && (isLast || /(?<!\()\?[^?]*[(<]/.test(run))
+  return run.includes('?') && (isLast || /(?<!\()\?[^?]*(?:[(<\u2013\u2014]|--)/.test(run))
 }
 
 function endsStatement(run: string, isLast: boolean, before: string, next: string): boolean {
@@ -218,7 +244,9 @@ function isOnlyOptions(lines: readonly string[]): boolean {
 export function asksOwner(message: string): boolean {
   const isCut = message.length >= QUESTION_WINDOW_CHARS
   const lines = plain(message.trimEnd().slice(-QUESTION_WINDOW_CHARS)).split(LINE_BREAK_RE)
-  const blocks = blocksOf(lines, codeLines(lines, isCut))
+  // A line that is cut may begin inside a code span.
+  const text = lines.map((line, i) => (isCut && i === 0 ? line : withoutInlineCode(line)))
+  const blocks = blocksOf(text, codeLines(lines, isCut))
   if (isCut && isOnlyOptions(lines)) return true
   return endsOnChoice(blocks) || blocks.some((block, i) => hasOpenQuestion(block, block.kind === 'heading' ? blocks.slice(i + 1) : [], isCut && i === 0))
 }

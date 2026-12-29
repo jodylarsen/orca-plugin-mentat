@@ -105,6 +105,22 @@ describe('a question that is not answered on the spot', () => {
     'a cut message that starts in the second lines of an option': `Which one?\n1. Copy\n${'   It is copied one by one and checked.\n'.repeat(60)}2. In place`.slice(-LAST_MESSAGE_MAX_CHARS),
     'a cut message of a list longer than what is read': `${LONG_OPTIONS}\n${LONG_OPTIONS}`,
     'a cut message whose only paragraph before the list is the one it is cut in': `${'The tables are copied one by one and checked. '.repeat(60)}\n\n${LONG_OPTIONS}`,
+    'a dash right after the mark': 'Drop the column?\u2014nothing reads it.',
+    'a wh-question with a dash right after the mark, for the owner': 'Which column goes?\u2013nothing reads the old one.',
+    'two hyphens right after the mark': 'Drop the column?--nothing reads it.',
+    'inline code before the mark': 'Drop the column `a?b`?',
+    'a question between two code spans': 'The names are `old?` now. Rename to `new`? The tests pass.',
+    'a line with a backtick that is not closed': 'It`s in `old_name`. Rename it? The word `new` is free.',
+    'a cut line that starts inside a code span': `${'x'.repeat(2_000)}old\` is taken. Drop the column? Use \`new\` and \``,
+    'please choose': 'There are two names.\n\nPlease choose:\n- old\n- new',
+    'pick after a sentence': 'There are two names. Pick a name:\n- old\n- new',
+    'a list to choose from after a number': '2. Decide on the name:\n   - old\n   - new',
+    'your options': '**Your options:**\n- old\n- new',
+    'the options are': 'The options are:\n- old\n- new',
+    'here are the options': 'Here are the two options:\n- old\n- new',
+    'choices': 'Choices:\n- old\n- new',
+    'which one, with a colon': 'I do not know which one is right:\n- old\n- new',
+    'which option, with a colon': 'Tell me which option to take:\n- old\n- new',
     'a heading that asks the owner': '## Which name do you prefer?\n- old\n- new',
     'a heading with nothing after it': 'The change is in.\n\n## Two names?',
     'a heading with only a closing line after it': '## Two names?\n\nLet me know.',
@@ -147,6 +163,14 @@ describe('a question that is not answered on the spot', () => {
     'in a cut message with a paragraph after its list': `${LONG_OPTIONS}\n${LONG_OPTIONS}\n\nThe tests pass.`,
     'with a web address': 'The page is https://forge.example/pulls?state=open now.',
     'after a code block with a question': 'The prompt text is now:\n```\nWhich one do you prefer?\n```\nThe tests pass.',
+    'in inline code': 'The lookup is changed.\n- The lookup now uses `WHERE id = ?`',
+    'in inline code that is a whole item': 'New tests:\n- `it(\'is it ok?\')`\n- ``it(`is it ok?`)``',
+    'in inline code with a sentence after it': 'It runs `is it ok? yes` now. The tests pass.',
+    'new options that were added': 'Added two new config options:\n- driverMode\n- driverNudgeMerge',
+    'options that were removed': 'The change is in. These options were removed:\n- a\n- b',
+    'a decision that was recorded': 'The decision is recorded:\n- old stays',
+    'files that were selected': 'I picked the files that changed:\n- a.ts\n- b.ts',
+    'an answered wh-question with a dash right after the mark': 'Why did it fail?\u2014the path was wrong.',
     'after a code block with a title': 'The prompt text is now:\n```ts title="a.ts"\n// Which one do you prefer?\n```\nThe tests pass.',
     'after a code block indented by three spaces': 'The prompt text is now:\n   ~~~ text {1,3}\nWhich one do you prefer?\n   ~~~~\nThe tests pass.',
     'a code block with a question at the end': 'The query is now:\n```\nselect * from a where id = ?\n```',
@@ -162,8 +186,13 @@ describe('a question that is not answered on the spot', () => {
     })
   }
 
+  it('answers an offer beside inline code with a question mark in it', () => {
+    assert.equal(dirty('Added `it("is it ok?")`.\nShall I commit?', true).actions[0]?.kind, 'nudge')
+    assert.equal(dirty('Added a lookup with `id = ?`\n\nShall I commit?', true).actions[0]?.kind, 'nudge')
+  })
+
   it('takes no longer than the length of the message', () => {
-    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ']) {
+    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ']) {
       const started = process.hrtime.bigint()
       classifyLastMessage(part.repeat(200_000))
       offeredStep(`${part.repeat(200_000)}Shall I commit?`)
