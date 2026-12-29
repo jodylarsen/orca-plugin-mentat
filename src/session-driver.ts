@@ -18,7 +18,7 @@ import { couldNotRun, evaluateCriteria, mergeCoverage, mergedWithout, tipInBase,
 import { STALL_STATES, hasStalled, transitionKind } from './work-states'
 
 export { classifyLastMessage } from './session-driver-messages'
-export { NUDGE_RULES, driverNote, needsDecision, sessionView } from './session-driver-nudges'
+export { MAX_NOTE_CHARS, NUDGE_RULES, driverNote, needsDecision, sessionView } from './session-driver-nudges'
 export { applyOwnerAction, recordNudge, withAdvisoryRun, withIntent, withOwnerAccepted, withOwnerCriteria, withOwnerReset, withReceipts } from './session-driver-records'
 export type { OwnerAction, ShownWork } from './session-driver-records'
 export { transferWork } from './session-driver-work'

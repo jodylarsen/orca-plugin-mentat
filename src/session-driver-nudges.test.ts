@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import type { CriterionResult, DriverSessionView, GateFailure, GitFact, MessageClass, PrFact, RuleId, SessionFacts, SessionIdentity } from './driver-types'
+import type { CriterionKind, CriterionResult, DriverSessionView, GateFailure, GitFact, MessageClass, PrFact, RuleId, SessionFacts, SessionIdentity } from './driver-types'
 import { DEFAULT_DRIVER_SETTINGS, decideSession } from './session-driver'
 import {
   MAX_DATA_CHARS,
   MAX_SUBJECT_CHARS,
+  MAX_NOTE_CHARS,
   driverNote,
   exitRoutineStep,
   fixCiStep,
@@ -151,6 +152,18 @@ describe('driverNote', () => {
     const note = driverNote(Array.from({ length: 23 }, () => view()))
     assert.equal(note.match(/^\d+\. /gm)?.length, 20)
     assert.match(note, /and 3 more/)
+  })
+
+  it('keeps to its size however long the texts are, shows at least one session and counts the rest', () => {
+    const long = 'x'.repeat(5_000)
+    const merge = { workKey: 'k', workRev: 0, branch: long, pr: 7, tip: 'a'.repeat(40), unverified: ['gates-pass', 'ci-green', 'review-clean'] as CriterionKind[] }
+    const views = Array.from({ length: 23 }, () => view({ key: long, label: long, branch: long, worktreePath: long, reason: long, next: long, held: long, openMerges: Array.from({ length: 10 }, () => merge) }))
+    const note = driverNote(views)
+    assert.ok(note.length <= MAX_NOTE_CHARS, String(note.length))
+    const shown = note.match(/^\d+\. /gm)?.length ?? 0
+    assert.ok(shown >= 1)
+    assert.ok(note.endsWith(`...and ${23 - shown} more; the Driver tab lists them all.`))
+    assert.match(note, /^> merged without: 7 more merges$/m)
   })
 
   it('lists an unknown state only once it has lasted, when told the time', () => {

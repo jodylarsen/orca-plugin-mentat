@@ -24,8 +24,8 @@ import { appendJournal, listRecords, readRecord, writeRecord, type DriverPaths }
 import type { DriverGatesView, DriverMode, DriverRecord, DriverSessionView, DriverView } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, freshForMs, observedLately, settingsPart } from './driver-view'
 import { LONG_PASS_MS, createPassWatchdog } from './driver-watchdog'
-import { applyOwnerAction, driverNote, sessionView, type OwnerAction } from './session-driver'
-import { shortSha } from './work-item'
+import { MAX_NOTE_CHARS, applyOwnerAction, driverNote, sessionView, type OwnerAction } from './session-driver'
+import { oneLine, shortSha } from './work-item'
 
 /** Also the time in which several reasons for an early pass become one pass. */
 export const POKE_DELAY_MS = 5_000
@@ -74,7 +74,7 @@ export interface DriverService {
   passNow(): Promise<{ ok: boolean; error?: string }>
   /** The view of the last pass, with the settings as they are now. */
   view(): DriverView | undefined
-  /** The block for the supervisor's check; '' when code has a next step for everything. */
+  /** The block for the supervisor's check, at most MAX_CHECK_NOTE_CHARS. Only about projects the driver acts in: '' in observe mode. */
   note(): string
   onAgentStatusEvent(payload: unknown): void
   approvePolicy(sha256: unknown): Promise<OwnerResult>
@@ -405,8 +405,9 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     note(): string {
       const settings = deps.settings()
       const now = deps.now()
-      if (!last || settings.mode === 'off' || !observedLately(last, settings, now)) return ''
-      const list = driverNote(rows, { now, stallMinutes: settings.stallMinutes })
+      // What the driver only observes steers nobody: a supervisor that reads of it may act on it.
+      if (!last || settings.mode !== 'act' || !observedLately(last, settings, now)) return ''
+      const list = driverNote(rows.filter((r) => settings.actProjects.has(r.project)), { now, stallMinutes: settings.stallMinutes })
       const drives = blocked || watchdog.problem() ? '' : drivesLine(settings, list !== '')
       return drives || list ? [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n') : ''
     },
@@ -434,12 +435,23 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   }
 }
 
+/** Projects the note names. */
+const MAX_NOTE_PROJECTS = 10
+/** The most `note` can add to a check: the list (MAX_NOTE_CHARS), and the fixed lines and project names before it. */
+export const MAX_CHECK_NOTE_CHARS = MAX_NOTE_CHARS + 2_000
+
+function projectNames(projects: ReadonlySet<string>): string {
+  const names = [...projects].sort().slice(0, MAX_NOTE_PROJECTS).map((name) => oneLine(name, 80))
+  const more = projects.size - names.length
+  return `${names.join(', ')}${more > 0 ? ` and ${more} more, named on the Driver tab` : ''}`
+}
+
 /** So that the supervisor and the driver do not both push a session. */
-function drivesLine({ mode, actProjects, driveChats, disabledRules }: DriverRuntimeSettings, stuck: boolean): string {
-  if (mode !== 'act' || actProjects.size === 0) return ''
+function drivesLine({ actProjects, driveChats, disabledRules }: DriverRuntimeSettings, stuck: boolean): string {
+  if (actProjects.size === 0) return ''
   const chats = driveChats ? '' : ' It sends nothing to chats.'
   const off = disabledRules?.size ? ` It does not send these kinds of next step: ${[...disabledRules].join(', ')}.` : ''
-  return `The driver sends the next step to the sessions of these projects itself, so you need not: ${[...actProjects].sort().join(', ')}.${chats}${off} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
+  return `The driver sends the next step to the sessions of these projects itself, so you need not: ${projectNames(actProjects)}.${chats}${off} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
 }
 
 export const NOTE_HEADING = 'Mentat driver: work that needs a decision'

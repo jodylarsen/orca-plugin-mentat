@@ -7,7 +7,7 @@ import { ARCHIVE_DAYS, GATE_LOG_DAYS, cleanUpDriverFiles } from './driver-cleanu
 import { acquireDriverLock } from './driver-lock'
 import { createLockKeeper, LOCK_REFRESH_MS } from './driver-lock-keeper'
 import { MAX_POLICY_BYTES, readApprovedPolicy } from './driver-policy-store'
-import { EVENT_GAP_MS, NOTE_HEADING, POKE_DELAY_MS, createDriverService, type DriverService, type DriverServiceDeps } from './driver-service'
+import { EVENT_GAP_MS, MAX_CHECK_NOTE_CHARS, NOTE_HEADING, POKE_DELAY_MS, createDriverService, type DriverService, type DriverServiceDeps } from './driver-service'
 import { driverSettingsFrom } from './driver-settings'
 import { appendJournal, driverPaths, readHeartbeat, readJournalTail, writeRecord, type DriverPaths } from './driver-store'
 import { LONG_PASS_MS } from './driver-watchdog'
@@ -806,11 +806,12 @@ describe('when the sessions were last judged', () => {
 
   it('counts every session in the note and the totals, however many the lists show', async () => {
     const many = Array.from({ length: 105 }, (_, i): [FakeSession, FakeTree] => [session(`s${i}`, { message: 'BLOCKED: no access' }), tree()])
-    const s = setup({ driverMode: 'observe' }, ...many)
+    const s = setup({}, ...many)
     await s.service.passNow()
     const view = s.service.view()
     assert.deepEqual([view?.sessions.length, view?.sessionTotal, view?.escalations.length, view?.escalationTotal], [100, 105, 100, 105])
     assert.match(s.service.note(), /Sessions: 105 /)
+    assert.match(s.service.note(), /\.\.\.and \d+ more; the Driver tab lists them all\.$/)
   })
 })
 
@@ -914,7 +915,7 @@ describe('the note for the supervisor', () => {
   })
 
   it('lists what code cannot decide, and nothing otherwise', async () => {
-    const s = setup({ driverMode: 'observe' }, [session('s1', { message: 'BLOCKED: no access' }), tree()], [session('s2'), tree()])
+    const s = setup({}, [session('s1', { message: 'BLOCKED: no access' }), tree()])
     assert.equal(s.service.note(), '')
     await s.service.passNow()
     const note = s.service.note()
@@ -922,7 +923,43 @@ describe('the note for the supervisor', () => {
     assert.match(note, /facts the driver read[\s\S]*You decide[\s\S]*Do not ask the owner[\s\S]*no access/)
     s.world.sessions[0].message = 'Done.'
     await s.service.passNow()
+    assert.match(s.service.note(), /None is stuck now\.$/)
+    assert.doesNotMatch(s.service.note(), /Sessions:|no access/)
+  })
+
+  it('is nothing at all in observe mode, however much is stuck', async () => {
+    const s = setup({ driverMode: 'observe' }, [session('s1', { message: 'BLOCKED: no access' }), tree()], [session('s2'), tree({ upstream: null, ahead: null })])
+    await s.service.passNow()
+    s.world.now += 10 * HOUR
+    await s.service.passNow()
+    assert.equal(s.service.view()?.escalations.length, 2, 'control: the panel lists them')
     assert.equal(s.service.note(), '')
+  })
+
+  it('says nothing about a session of a project the driver only observes', async () => {
+    const blocked = { message: 'BLOCKED: no access' }
+    const s = setup({}, [session('s1', blocked), tree()], [session('s2', { ...blocked, project: 'watched', title: 'Watched one' }), tree({ branch: 'feat-watched' })])
+    await s.service.passNow()
+    assert.equal(s.service.view()?.escalations.length, 2, 'control: the panel lists both')
+    assert.match(s.service.note(), /Sessions: 1 blocked\.[\s\S]*^1\. blocked[\s\S]*Session s1/m)
+    assert.doesNotMatch(s.service.note(), /watched|Watched|^2\. /m)
+    s.world.sessions[0].message = 'Done.'
+    await s.service.passNow()
+    assert.doesNotMatch(s.service.note(), /watched|Watched|Sessions:/)
+    s.state.plugin = { ...s.state.plugin, driverActProjects: 'elsewhere' }
+    assert.doesNotMatch(s.service.note(), /watched|Watched|Sessions:/)
+  })
+
+  it('keeps to its size with many projects and long texts, and says what it left out', async () => {
+    const names = Array.from({ length: 30 }, (_, i) => `project-${String(i).padStart(2, '0')}-${'x'.repeat(40)}`)
+    const list = names.map((project, i): [FakeSession, FakeTree] => [session(`s${i}`, { project, title: 'T'.repeat(300), message: `BLOCKED: ${'r'.repeat(250)}` }), tree({ branch: 'b'.repeat(200) })])
+    const s = setup({ driverActProjects: names.join(',') }, ...list)
+    await s.service.passNow()
+    const note = s.service.note()
+    assert.ok(note.length <= MAX_CHECK_NOTE_CHARS, String(note.length))
+    assert.match(note, /and 20 more, named on the Driver tab\./)
+    const shown = note.match(/^\d+\. blocked/gm)?.length ?? 0
+    assert.ok(shown > 0 && note.endsWith(`...and ${30 - shown} more; the Driver tab lists them all.`))
   })
 
   it('is empty once the last pass is old or the driver is off', async () => {
