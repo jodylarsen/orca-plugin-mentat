@@ -6,13 +6,15 @@
  * A receipt is given only for a gate after which the tip and the tree were still the ones the run
  * started on. The worker controls the worktree, the index, `.git/info` and the repository's own
  * configuration, so the tree check does not take git's plain answer for it. What it does not catch
- * is in section 10 of the design. Every dependency is injected.
+ * is in section 10 of the design. Text from a command, git or a file name is redacted here, before it
+ * is cut to length or stored. Every dependency is injected.
  */
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { formatGuardFindings, packageFilesToCompare, scanDiff } from './diff-guards'
 import type { DriverPolicyConfig, GateDef, GateReceipt } from './driver-types'
+import { cleanText, errorText } from './driver-scrub'
 import { scriptsDiffer } from './gate-definitions'
 import { scrubSecrets, windowsBatchProblem, type Semaphore, type runTestCommand } from './pr-lifecycle-test'
 import { gateCommandHash, isDiffGuardsGate } from './quality-gates'
@@ -98,7 +100,6 @@ export interface GateRunOutcome {
 /** What one gate gave, before the tree is checked again. */
 type GateResult = Pick<GateReceipt, 'exit' | 'timedOut' | 'passed' | 'durationMs' | 'logTail'>
 
-const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 const notRun = (logTail: string): GateResult => ({ exit: null, timedOut: false, passed: false, durationMs: 0, logTail })
 
 /** The subcommand in a git argument list, after the global options. */
@@ -107,7 +108,7 @@ const gitCommand = (args: readonly string[]): string => args.find((a, i) => !a.s
 /** Run git and return its output. Throws with git's own words when it did not exit 0. */
 async function readGit(input: GateRunInput, args: readonly string[]): Promise<string> {
   const { code, stdout, stderr } = await input.deps.git(input.worktreePath, args, { timeoutMs: GIT_TIMEOUT_MS })
-  if (code !== 0) throw new Error(`git ${gitCommand(args)} failed (exit ${code}): ${stderr.trim().slice(0, MAX_GIT_ERROR_CHARS)}`)
+  if (code !== 0) throw new Error(`git ${gitCommand(args)} failed (exit ${code}): ${cleanText(stderr).trim().slice(0, MAX_GIT_ERROR_CHARS)}`)
   return stdout
 }
 
@@ -136,7 +137,7 @@ async function globalIgnoreFile(input: GateRunInput): Promise<string | undefined
   const { env = process.env, platform = process.platform, git } = input.deps
   const args = ['config', '--global', '--includes', '--type=path', '--get', 'core.excludesFile']
   const { code, stdout, stderr } = await git(input.worktreePath, args, { timeoutMs: GIT_TIMEOUT_MS })
-  if (code !== 0 && code !== 1) throw new Error(`git config failed (exit ${code}): ${stderr.trim().slice(0, MAX_GIT_ERROR_CHARS)}`)
+  if (code !== 0 && code !== 1) throw new Error(`git config failed (exit ${code}): ${cleanText(stderr).trim().slice(0, MAX_GIT_ERROR_CHARS)}`)
   const home = envValue(env, 'HOME', platform) || os.homedir()
   const configHome = envValue(env, 'XDG_CONFIG_HOME', platform) || path.join(home, '.config')
   const file = code === 0 ? stdout.replace(/\r?\n$/, '') : path.join(configHome, 'git', 'ignore') // exit 1: not set
@@ -155,7 +156,7 @@ async function unexplainedFiles(input: GateRunInput): Promise<string[]> {
 async function fileProblem(input: GateRunInput): Promise<string | undefined> {
   // Tags: a lower-case letter is assume-unchanged, S is skip-worktree. Git skips such files in every comparison.
   const hidden = (await readGit(input, [...TREE_READ, 'ls-files', '-v', '-z'])).split('\0').find((entry) => /^[a-zS] /.test(entry))
-  if (hidden !== undefined) return `the index hides changes to ${quoteName(hidden.slice(2))}`
+  if (hidden !== undefined) return `the index hides changes to ${quoteName(cleanText(hidden.slice(2)))}`
   // Tracked files only. Without the submodule flag git would run inside a submodule, where that
   // repository's own filter programs count; the git runner cannot add it behind the options of TREE_READ.
   const status = await readGit(input, [...TREE_READ, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=dirty'])
@@ -163,7 +164,7 @@ async function fileProblem(input: GateRunInput): Promise<string | undefined> {
   // .git/info/exclude and the repository's core.excludesFile are not in the commit, so they hide nothing here.
   const files = await unexplainedFiles(input)
   if (files.length === 0) return undefined
-  const names = files.slice(0, MAX_NAMED_FILES).map((f) => quoteName(f)).join(', ')
+  const names = files.slice(0, MAX_NAMED_FILES).map((f) => quoteName(cleanText(f))).join(', ')
   const more = files.length > MAX_NAMED_FILES ? ` and ${files.length - MAX_NAMED_FILES} more` : ''
   return `the worktree has untracked files that no .gitignore names: ${names}${more}; list them in .gitignore or remove them`
 }
@@ -397,7 +398,8 @@ async function runCommandGate(input: GateRunInput, gate: GateDef, logPath: strin
   })
   const { exit, timedOut, durationMs, spawnError, logError } = result
   const notes = [spawnError && `could not start: ${spawnError}`, logError].filter(Boolean)
-  return { exit, timedOut, passed: exit === 0 && !timedOut && !spawnError, durationMs, logTail: [result.logTail, ...notes].filter(Boolean).join('\n') }
+  // `runTestCommand` redacts its log; its notes are the system's words, which can quote the command.
+  return { exit, timedOut, passed: exit === 0 && !timedOut && !spawnError, durationMs, logTail: cleanText([result.logTail, ...notes].filter(Boolean).join('\n')) }
 }
 
 /** Run one gate. An error on the way is a failed gate, never a missing or passing one. */

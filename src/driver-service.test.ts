@@ -351,6 +351,58 @@ describe('the gate job', () => {
     assert.equal(recordOf(s.dir, 's1').state, 'gates_failed')
   })
 
+  describe('with a secret in what a gate or git printed', () => {
+    const SECRET = 'ghp_' + 'a'.repeat(36)
+    /** The secret is in no file of the driver, view, note, message, notification or logged error. */
+    const assertClean = (s: Awaited<ReturnType<typeof started>>): void => {
+      const { dir } = s.deps.paths
+      const files = fs.readdirSync(dir, { recursive: true, encoding: 'utf8' }).map((f) => path.join(dir, f)).filter((f) => fs.statSync(f).isFile())
+      assert.ok(files.length >= 4)
+      const seen: Array<[string, string]> = [...files.map((f): [string, string] => [path.relative(dir, f), fs.readFileSync(f, 'utf8')]), ['view', JSON.stringify(s.service.view())], ['note', s.service.note()], ['messages', JSON.stringify(s.world.sent)], ['notifications', s.world.notes.join()], ['errors', s.errors.join()]]
+      for (const [where, text] of seen) assert.doesNotMatch(text, /ghp_a/, where)
+    }
+
+    it('keeps it out of the receipt, the message, the gates view and the journal', async () => {
+      const s = await started()
+      s.gateCalls[0].finish({ exit: 1, logTail: `fetch with ${SECRET} was refused`, logError: `the log for ${SECRET} was not written` })
+      await s.timers.settle()
+      s.gateCalls[1].finish()
+      await s.timers.settle()
+      assert.match(recordOf(s.dir, 's1').receipts[0].logTail, /fetch with \[REDACTED.*\n.*the log for \[REDACTED/)
+      await s.timers.advance(POKE_DELAY_MS)
+      assert.match(s.world.sent[0].body, /fetch with \[REDACTED/)
+      assert.ok(s.service.view()?.gates.active?.[0].gates[0].last ?? s.service.view()?.gates.projects[0].gates[0].last)
+      assertClean(s)
+    })
+
+    it('keeps it out of the reason of gates that could not be started', async () => {
+      const s = await started()
+      for (const i of [0, 1]) {
+        s.gateCalls[i].finish({ exit: null, logTail: '', spawnError: `spawn ${SECRET} ENOENT` })
+        await s.timers.settle()
+      }
+      await s.timers.advance(POKE_DELAY_MS)
+      assert.match(JSON.stringify(recordOf(s.dir, 's1')), /could not start: spawn \[REDACTED/)
+      assertClean(s)
+    })
+
+    for (const [name, answer] of [
+      ['an error of git', { code: 128, stdout: '', stderr: `${'x'.repeat(280)} fatal: ${SECRET} refused` }],
+      ['the name of a file the gate left', { code: 0, stdout: `${SECRET}.txt\0`, stderr: '' }]
+    ] as const) {
+      it(`keeps ${name} out of the line about a run that was given up`, async () => {
+        const s = await started()
+        const git = s.world.git.bind(s.world)
+        Object.assign(s.world, { git: async (cwd: string, args: readonly string[]) => (args.includes('--others') ? answer : git(cwd, args)) })
+        s.gateCalls[0].finish()
+        await s.timers.settle()
+        await s.timers.advance(POKE_DELAY_MS)
+        assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), /the gate run was given up: after gate lint/)
+        assertClean(s)
+      })
+    }
+  })
+
   it('runs the gates of a project that has only advisory ones, and keeps a failure to itself', async () => {
     const worktree = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-gates-')))
     dirs.push(worktree)
