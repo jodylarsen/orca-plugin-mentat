@@ -291,7 +291,7 @@ describe('runGates: the built-in diff guards', () => {
     const out = await runGates(h.input)
     assert.deepEqual([out.receipts[0].passed, out.receipts[0].exit, h.ran.length], [true, 0, 0])
     const diff = h.gitCalls.find((c) => commandOf(c) === 'diff') ?? []
-    for (const flag of ['--unified=0', '--no-color', '-M', '--text', '--no-ext-diff', `${BASE}..${TIP}`]) assert.ok(diff.includes(flag), flag)
+    for (const flag of ['--unified=0', '--no-color', '--no-renames', '--text', '--no-ext-diff', `${BASE}..${TIP}`]) assert.ok(diff.includes(flag), flag)
   })
 
   it('records the merge base on the receipt of the guards only', async () => {
@@ -408,6 +408,35 @@ describe('runGates: real git and a real command', () => {
     r.write('check.sh', 'true\n')
     await r.commit()
     assert.equal(await tail(), 'gate-config check.sh: file changed; it says what the gate check does\ngate-config package.json: file changed; it says what the gate unit does')
+  })
+
+  describe('a file that moves without a change', () => {
+    const SCRIPTS = '{ "scripts": { "test": "run all" } }\n'
+    const unit = gate('unit', { argv: ['npm', 'test'] })
+    const check = gate('check', { argv: ['bash', 'check.sh'] })
+    const cases: Array<[name: string, gates: GateDef[], text: string, from: string, to: string, findings: string[]]> = [
+      ['a package.json that is renamed away', [unit], SCRIPTS, 'web/package.json', 'web/x.json', ['gate-config web/package.json: file deleted; it says what the gate unit does']],
+      ['a file that is renamed to package.json', [unit], SCRIPTS, 'web/x.json', 'web/package.json', ['gate-config web/package.json: file added; it says what the gate unit does']],
+      ['a package.json that moves to another folder', [unit], SCRIPTS, 'web/package.json', 'app/package.json', ['gate-config app/package.json: file added; it says what the gate unit does', 'gate-config web/package.json: file deleted; it says what the gate unit does']],
+      ['a package.json without scripts', [unit], '{ "name": "example" }\n', 'web/package.json', 'web/x.json', []],
+      ['the script of a gate', [check], 'run all\n', 'check.sh', 'old.sh', ['gate-config check.sh: file deleted; it says what the gate check does']],
+      ['a test file', [], 'run all\n', 'web/a.test.ts', 'web/b.test.ts', ['deleted-test web/a.test.ts: test file deleted']],
+      ['a test file that no longer is one', [], 'run all\n', 'web/a.test.ts', 'web/a.ts', ['deleted-test web/a.test.ts: test file deleted']]
+    ]
+    for (const [name, gates, text, from, to, findings] of cases) {
+      it(`${findings.length > 0 ? 'is found' : 'is no finding'}: ${name}`, async () => {
+        const r = await repo()
+        // What the repository's own configuration says about renames does not count.
+        await r.git('config', 'diff.renames', 'copies')
+        for (const file of [from, to]) fs.mkdirSync(path.dirname(path.join(r.root, file)), { recursive: true })
+        r.write(from, text)
+        const mergeBase = await r.commit()
+        await r.git('mv', from, to)
+        await r.commit()
+        const [receipt] = (await r.run([guards], mergeBase, undefined, [guards, ...gates])).receipts
+        assert.deepEqual([receipt.logTail.split('\n').filter(Boolean).sort(), receipt.passed], [findings, findings.length === 0])
+      })
+    }
   })
 
   it('takes a pass of the guards for its own merge base only', async () => {

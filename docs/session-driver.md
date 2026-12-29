@@ -585,6 +585,9 @@ reports, with file and line: deleted test files; added skip or ignore markers; a
 type-check suppressions; and changes to CI workflow and linter configuration files. It exits
 non-zero when it finds any. It is advisory unless the owner marks it required.
 
+The diff is taken without renames: a renamed file is a deletion and an addition. So a renamed test file is
+reported as deleted, also when the new name is one of a test, and every marker in a renamed file counts as added.
+
 It also reports a change to **what an approved gate runs**, because the owner approved the command and
 not the file behind it (`src/gate-definitions.ts`). It looks at every gate of the project, also those
 that are not due, and names the file and the gate:

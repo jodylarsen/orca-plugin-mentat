@@ -16,7 +16,7 @@ import { gatesDefinedBy, isPackageFile, runsPackageScripts } from './gate-defini
  * options `driver-gate-runner.ts` takes the diff with. It is part of a receipt's command hash, so
  * the results of the old guards stop counting.
  */
-export const DIFF_GUARDS_VERSION = 2
+export const DIFF_GUARDS_VERSION = 3
 
 export type GuardKind = 'deleted-test' | 'skip-marker' | 'suppression' | 'gate-config'
 
@@ -238,8 +238,9 @@ function scanFile(file: FileChange, sources: GateSources): GuardFinding[] {
 }
 
 /**
- * Scan the output of `git diff --unified=0 --no-color -M --text <merge-base>..<tip>`. Never throws:
- * text it cannot place in a file is skipped.
+ * Scan the output of `git diff --unified=0 --no-color --no-renames --text <merge-base>..<tip>`. Never throws:
+ * text it cannot place in a file is skipped. Rename lines are understood, but the runner asks for none: a
+ * renamed file with the same content would hide what its old or new name means.
  */
 export function scanDiff(diff: string, sources: GateSources = NO_SOURCES): GuardFinding[] {
   return readFiles(diff).flatMap((file) => scanFile(file, sources))

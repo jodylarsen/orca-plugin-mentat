@@ -425,9 +425,10 @@ async function runDiffGuards(run: GateRunInput, logPath: string): Promise<GateRe
   const started = input.deps.now()
   const gates = input.projectGates ?? input.gates
   // --text shows a file that attributes mark as binary. The options after it override settings that
-  // would change the diff's format or leave files out.
+  // would change the diff's format or leave files out. A rename is shown as a deletion and an addition, so
+  // that a file cannot take or lose the name that gives it its meaning without being seen.
   const diff = await readGit(input, [
-    '--no-replace-objects', 'diff', '--unified=0', '--no-color', '-M', '--text', '--no-ext-diff', '--no-textconv', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', `${input.mergeBase}..${input.tip}`
+    '--no-replace-objects', 'diff', '--unified=0', '--no-color', '--no-renames', '--text', '--no-ext-diff', '--no-textconv', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', `${input.mergeBase}..${input.tip}`
   ])
   const findings = scanDiff(diff, { gates, changedScripts: await changedScripts(input, diff, gates) })
   const log = scrubSecrets(formatGuardFindings(findings, Number.POSITIVE_INFINITY)).text
