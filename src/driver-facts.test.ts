@@ -3,16 +3,24 @@ import { describe, it } from 'node:test'
 import {
   LAST_MESSAGE_MAX_CHARS,
   bootTimeMs,
+  collectHoldSources,
+  collectRoleSources,
   holdFact,
   listSessions,
   openQuestionHandles,
+  orcaRuntimeId,
+  readFileFacts,
   readOwnerDraft,
   readPermissionWaits,
   roleFact,
   sessionFact,
   sessionIdentity,
   statusSinceFor,
-  terminalOf
+  terminalOf,
+  turnOutcomeFromEvent,
+  type FileReader,
+  type HoldSourceDeps,
+  type RoleSourceDeps
 } from './driver-facts'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
 import type { CliRunner } from './supervisor-state'
@@ -86,13 +94,22 @@ describe('sessionFact', () => {
     const chat = sessionFact(CHAT, undefined, SIGNALS)
     assert.deepEqual([chat.reachable, chat.present, chat.kind], [true, true, 'chat'])
   })
-  it('reads a main agent that is idle behind a monitoring loop as done', () => {
-    const got = sessionFact({ ...AGENT, state: 'Working', workingMode: 'monitoring' }, TERMINAL, SIGNALS)
-    assert.equal(got.rawState, 'working')
-    assert.equal(got.status, 'done')
-  })
+  const combinations: Array<[string, string, string | undefined, string]> = [
+    ['working', 'working', undefined, 'working'],
+    ['Working', 'done', 'monitoring', 'done'],
+    ['working', 'working', 'monitoring', 'working'],
+    ['working', 'done', undefined, 'working'],
+    ['done', 'done', undefined, 'done']
+  ]
+  for (const [state, mainAgentState, workingMode, want] of combinations) {
+    it(`reads state ${state}, main agent ${mainAgentState}, mode ${workingMode ?? 'none'} as ${want}`, () => {
+      const got = sessionFact({ ...AGENT, state, mainAgentState, workingMode }, TERMINAL, SIGNALS)
+      assert.equal(got.rawState, state.toLowerCase())
+      assert.equal(got.status, want)
+    })
+  }
   it('keeps a state that needs a person or failed, whatever the main agent does', () => {
-    assert.equal(sessionFact({ ...AGENT, state: 'waiting' }, TERMINAL, SIGNALS).status, 'waiting')
+    assert.equal(sessionFact({ ...AGENT, state: 'waiting', workingMode: 'monitoring' }, TERMINAL, SIGNALS).status, 'waiting')
     assert.equal(sessionFact({ ...AGENT, state: 'blocked', mainAgentState: 'working' }, TERMINAL, SIGNALS).status, 'blocked')
     assert.equal(sessionFact({ ...AGENT, state: 'error' }, TERMINAL, SIGNALS).status, 'error')
   })
@@ -232,5 +249,126 @@ describe('readOwnerDraft', () => {
     const calls: string[][] = []
     assert.equal(await readOwnerDraft(fakeCli({}, calls), ''), null)
     assert.equal(calls.length, 0)
+  })
+})
+
+describe('collectRoleSources', () => {
+  const deps: RoleSourceDeps = {
+    supervisorHandle: () => 'sup',
+    supervisorTerminal: 'configured',
+    readAskSessions: () => '["ask"]',
+    readBriefingRecord: async () => ({ sessions: { b1: ['brief1'], b2: ['brief2', 'brief1'] }, sent: {} })
+  }
+  const boom = () => {
+    throw new Error('unreadable')
+  }
+  it('reads every source', async () => {
+    assert.deepEqual(await collectRoleSources(deps), { supervisorHandles: ['sup', 'configured'], askSessions: ['ask'], briefingHandles: ['brief1', 'brief2'] })
+  })
+  it('reads what does not exist yet as empty', async () => {
+    const got = await collectRoleSources({ ...deps, supervisorHandle: () => '', supervisorTerminal: undefined, readAskSessions: () => null, readBriefingRecord: async () => undefined })
+    assert.deepEqual(got, { supervisorHandles: [], askSessions: [], briefingHandles: [] })
+  })
+  it('gives null for a source that cannot be read, and still reads the others', async () => {
+    assert.equal((await collectRoleSources({ ...deps, supervisorHandle: () => null })).supervisorHandles, null)
+    assert.equal((await collectRoleSources({ ...deps, supervisorHandle: boom })).supervisorHandles, null)
+    for (const text of ['', '{', '{}', '["a", 1]', 'null']) assert.equal((await collectRoleSources({ ...deps, readAskSessions: () => text })).askSessions, null, text)
+    const got = await collectRoleSources({ ...deps, readAskSessions: boom, readBriefingRecord: async () => boom() })
+    assert.deepEqual(got, { supervisorHandles: ['sup', 'configured'], askSessions: null, briefingHandles: null })
+    for (const raw of ['x', [], { sessions: [] }, { sessions: { b1: 'h' } }, { sessions: { b1: [1] } }]) {
+      assert.equal((await collectRoleSources({ ...deps, readBriefingRecord: async () => raw })).briefingHandles, null, JSON.stringify(raw))
+    }
+  })
+})
+
+describe('collectHoldSources', () => {
+  const status = (extra: Partial<ProjectBriefingStatus>) => ({ project: 'alpha', pendingDrafts: [], ...extra }) as unknown as ProjectBriefingStatus
+  const deps: HoldSourceDeps = {
+    readPaused: () => ({ projects: ['alpha'], agents: ['term_9'] }),
+    excludedProjects: 'Beta Site',
+    readBriefingStatuses: () => [status({ pendingDrafts: [{ terminal: 'term_1' }] as DecisionDraft[] })]
+  }
+  it('reads pauses, exclusions and open questions', () => {
+    const got = collectHoldSources(deps)
+    assert.ok('sources' in got)
+    assert.deepEqual([[...got.sources.pausedProjects], [...got.sources.pausedAgents], [...got.sources.openQuestionHandles]], [['alpha'], ['term_9'], ['term_1']])
+    assert.deepEqual([got.sources.excluded('beta-site'), got.sources.excluded('alpha')], [true, false])
+  })
+  it('is an error when any of them could not be read', () => {
+    const boom = () => {
+      throw new Error('disk\ngone')
+    }
+    const bad: Array<Partial<HoldSourceDeps>> = [
+      { readPaused: () => ({ projects: [], agents: [], error: 'Corrupt paused.json' }) },
+      { readPaused: boom },
+      { readBriefingStatuses: () => [status({}), status({ error: 'bad decisions file' })] },
+      { readBriefingStatuses: boom }
+    ]
+    for (const change of bad) {
+      const got = collectHoldSources({ ...deps, ...change })
+      assert.ok('error' in got && got.error.length > 0 && !got.error.includes('\n'))
+    }
+  })
+})
+
+describe('readFileFacts', () => {
+  const failure = (code: string) => Object.assign(new Error(code), { code })
+  /** Real path and size by path; a missing key is ENOENT, a string starting with `!` is another error. */
+  const reader = (files: Record<string, { real?: string; size?: number; file?: boolean } | string>): FileReader => {
+    const at = (p: string) => {
+      const key = p.replaceAll('\\', '/').replace(/^[A-Za-z]:/, '')
+      const f = files[key]
+      if (typeof f === 'string') throw failure(f.slice(1))
+      if (!f) throw failure('ENOENT')
+      return { key, ...f }
+    }
+    return {
+      realpath: (p) => at(p).real ?? at(p).key,
+      stat: (p) => ({ isFile: () => at(p).file ?? true, size: at(p).size ?? 0 })
+    }
+  }
+  const files = {
+    '/link': { real: '/work/repo' },
+    '/work/repo': { file: false },
+    '/work/repo/ok.md': { size: 3 },
+    '/work/repo/empty.md': { size: 0 },
+    '/work/repo/dir': { file: false, size: 4096 },
+    '/work/repo/..odd': { size: 1 },
+    '/link/ok.md': { real: '/work/repo/ok.md' },
+    '/link/empty.md': { real: '/work/repo/empty.md' },
+    '/link/dir': { real: '/work/repo/dir' },
+    '/link/..odd': { real: '/work/repo/..odd' },
+    '/link/out.md': { real: '/work/repo-other/secret' },
+    '/work/repo-other/secret': { size: 9 },
+    '/link/denied.md': '!EACCES',
+    '/link/file/child': '!ENOTDIR'
+  }
+  it('is true only for a non-empty regular file inside the worktree', () => {
+    const paths = ['ok.md', 'empty.md', 'dir', '..odd', 'gone.md', 'file/child', 'out.md', '../x', 'a/../ok.md', 'a\\..\\ok.md', '/work/repo/ok.md', 'C:\\x', '']
+    const got = readFileFacts('/link', paths, reader(files))
+    assert.deepEqual(Object.keys(got).filter((p) => got[p]), ['ok.md', '..odd'])
+    assert.deepEqual(Object.keys(got), paths)
+  })
+  it('leaves out what it could not look at', () => {
+    assert.deepEqual(readFileFacts('/link', ['ok.md', 'denied.md'], reader(files)), { 'ok.md': true })
+    assert.deepEqual(readFileFacts('/gone', ['ok.md', '../x'], reader(files)), { '../x': false })
+  })
+})
+
+it('orcaRuntimeId reads the runtime ID, or null', async () => {
+  assert.equal(await orcaRuntimeId(fakeCli({ 'status --environment': { runtime: { runtimeId: 'r1' } } })), 'r1')
+  assert.equal(await orcaRuntimeId(fakeCli({ 'status --environment': { runtime: {} } })), null)
+  assert.equal(await orcaRuntimeId(fakeCli({ 'status --environment': new Error('down') })), null)
+})
+
+describe('turnOutcomeFromEvent', () => {
+  const event = { paneKey: 'tab:leaf', state: 'done', receivedAt: 1, sessionId: 'p1', mainAgent: { state: 'done', outcome: 'interruption', stateStartedAt: 1 } }
+  it('reads the outcome, with or without a session ID', () => {
+    assert.deepEqual(turnOutcomeFromEvent(event), { paneKey: 'tab:leaf', sessionId: 'p1', outcome: 'interruption' })
+    assert.deepEqual(turnOutcomeFromEvent({ ...event, sessionId: undefined }), { paneKey: 'tab:leaf', outcome: 'interruption' })
+  })
+  it('is null for anything else', () => {
+    const bad = [null, 'x', {}, { ...event, paneKey: '' }, { ...event, mainAgent: undefined }, { ...event, mainAgent: { state: 'working' } }, { ...event, mainAgent: { outcome: 'toString' } }, { ...event, mainAgent: { outcome: 1 } }]
+    for (const payload of bad) assert.equal(turnOutcomeFromEvent(payload), null, JSON.stringify(payload))
   })
 })

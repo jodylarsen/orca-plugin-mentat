@@ -10,14 +10,17 @@
  *   `orca_session_id:<id>` for a chat) and agentWait: `{ source, since }` while the agent is parked
  *   on a prompt, null when Orca looked and found none, absent when it did not look
  * - `terminal read --screen`: terminal.source and terminal.draft
+ * - `status`: runtime.runtimeId
  *
  * What was not read is `null` or `unknown`, never "none".
  */
+import fs from 'node:fs'
+import path from 'node:path'
 import { slugProject } from './blocker-document'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
 import type { ProjectBriefingStatus } from './protocol'
 import { deriveSessionState } from './session-states'
-import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-state'
+import { TERMINAL_LIST_LIMIT, isProjectExcluded, type CliRunner } from './supervisor-state'
 
 /** An agent's last message is kept to this length. */
 export const LAST_MESSAGE_MAX_CHARS = 2_000
@@ -45,11 +48,6 @@ function list(v: unknown): readonly unknown[] | null {
 // ---------------------------------------------------------------------------
 // Identity
 // ---------------------------------------------------------------------------
-
-/** A session's identity with its pane, which the panel uses to pause a session that has no terminal. */
-export interface DriverSessionIdentity extends SessionIdentity {
-  paneKey?: string
-}
 
 function isChat(agent: Json): boolean {
   return agent.kind === 'chat'
@@ -83,7 +81,7 @@ function splitWorktreeId(worktreeId: string | undefined): { repo?: string; path?
  * Who a session is. Null when Orca gives no session ID (a terminal agent before its first report),
  * no worktree path or no project.
  */
-export function sessionIdentity(agent: unknown, terminal: unknown | undefined, host: string): DriverSessionIdentity | null {
+export function sessionIdentity(agent: unknown, terminal: unknown | undefined, host: string): SessionIdentity | null {
   const a = rec(agent)
   const t = rec(terminal)
   const fromId = splitWorktreeId(str(a.worktreeId))
@@ -123,15 +121,18 @@ export interface SessionSignals {
 /** Statuses that hold for the whole session even when the main agent itself is idle or working. */
 const NEEDS_ATTENTION: ReadonlySet<string> = new Set(['waiting', 'blocked', 'error'])
 
+/** Orca's `workingMode` for a session whose main agent is idle behind a background loop. */
+const MONITORING_MODE = 'monitoring'
+
 /**
- * The raw state the status is derived from. `state` stays `working` while a background loop runs
- * behind an idle main agent, so `mainAgentState` decides when present. The exception: a `state`
- * that needs a person or failed is never hidden by the main agent's.
+ * The raw state the status is derived from. A session Orca reports as working is working, also when
+ * its main agent has ended its turn: background agents may still run. Only in monitoring mode does
+ * the main agent's state decide, and never over a `state` that needs a person or failed.
  */
 function effectiveRawState(agent: Json): string | undefined {
   const state = str(agent.state)
-  const main = str(agent.mainAgentState)
-  return !main || NEEDS_ATTENTION.has(deriveSessionState(state)) ? state : main
+  const mainDecides = agent.workingMode === MONITORING_MODE && !NEEDS_ATTENTION.has(deriveSessionState(state))
+  return mainDecides ? str(agent.mainAgentState) ?? state : state
 }
 
 function isReachable(agent: Json, terminal: unknown | undefined): boolean {
@@ -196,7 +197,7 @@ export interface HoldSources {
  * is looked up by its name and by its slug. The panel pauses a session by its terminal handle, or
  * by its node ID (`agent:<host>:<pane>`) when it has none.
  */
-export function holdFact(identity: DriverSessionIdentity, sources: HoldSources): HoldFact {
+export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldFact {
   const names = [identity.project, slugProject(identity.project)]
   const pauseKeys = [identity.handle, `agent:${identity.host}:${identity.paneKey ?? identity.sessionId}`]
   return {
@@ -312,4 +313,202 @@ export async function readOwnerDraft(cli: CliRunner, handle: string): Promise<bo
     // Not known, which is what null says.
     return null
   }
+}
+
+/** Orca's runtime ID, which is new each time the app starts. Null when it cannot be read. */
+export async function orcaRuntimeId(cli: CliRunner): Promise<string | null> {
+  try {
+    return str(rec(rec(await cli(['status', '--environment', 'local'])).runtime).runtimeId) ?? null
+  } catch {
+    // Not known, which is what null says.
+    return null
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Strict readers of Mentat's own records
+// ---------------------------------------------------------------------------
+
+function errorCode(err: unknown): unknown {
+  return rec(err).code
+}
+
+/** A file's text, or null when it does not exist. Any other failure is thrown. */
+export function readTextIfPresent(file: string): string | null {
+  try {
+    return fs.readFileSync(file, 'utf8')
+  } catch (err: unknown) {
+    if (errorCode(err) === 'ENOENT') return null
+    throw err
+  }
+}
+
+export interface RoleSourceDeps {
+  /** The resolved supervisor handle; '' when there is none, null when it could not be resolved. */
+  supervisorHandle: () => string | null
+  /** The `supervisorTerminal` setting. */
+  supervisorTerminal?: string
+  /** Text of `ask-sessions.json`, or null when there is no such file: `() => readTextIfPresent(paths.askSessionsPath)`. */
+  readAskSessions: () => string | null
+  /** The briefing runner's record as stored (`briefing.ledger`); nothing when none was stored yet. */
+  readBriefingRecord: () => Promise<unknown>
+}
+
+/** The strings of a list, or null when it is not a list of non-empty strings only. */
+function handleList(v: unknown): string[] | null {
+  const items = list(v)?.map(str)
+  return items?.every((h) => h !== undefined) ? items : null
+}
+
+function parseAskSessions(text: string | null): string[] | null {
+  return text === null ? [] : handleList(JSON.parse(text))
+}
+
+function parseBriefingHandles(raw: unknown): string[] | null {
+  if (raw === undefined || raw === null) return []
+  const sessions = rec(raw).sessions
+  if (sessions === null || typeof sessions !== 'object' || Array.isArray(sessions)) return null
+  const lists = Object.values(sessions).map(handleList)
+  return lists.every((l) => l !== null) ? [...new Set(lists.flat())] : null
+}
+
+/** Null for a source whose read throws, so it is never taken as an empty list. */
+async function orNull<T>(read: () => T | Promise<T>): Promise<T | null> {
+  try {
+    return await read()
+  } catch {
+    return null
+  }
+}
+
+/** Where every role is read from. A source that cannot be read, or holds something else than handles, is null. */
+export async function collectRoleSources(deps: RoleSourceDeps): Promise<RoleSources> {
+  const [resolved, askSessions, briefingHandles] = await Promise.all([
+    orNull(deps.supervisorHandle),
+    orNull(() => parseAskSessions(deps.readAskSessions())),
+    orNull(async () => parseBriefingHandles(await deps.readBriefingRecord()))
+  ])
+  const supervisorHandles = resolved === null ? null : [...new Set([resolved, deps.supervisorTerminal ?? ''].filter(Boolean))]
+  return { supervisorHandles, askSessions, briefingHandles }
+}
+
+export interface HoldSourceDeps {
+  /** `readPausedState`. */
+  readPaused: () => { projects: string[]; agents: string[]; error?: string }
+  /** The `excludedProjects` setting. */
+  excludedProjects?: string
+  /** `getBriefingStatuses`. */
+  readBriefingStatuses: () => ProjectBriefingStatus[]
+}
+
+/** Everything that can hold a session back, or why it could not all be read: the pass then drives nothing. */
+export function collectHoldSources(deps: HoldSourceDeps): { sources: HoldSources } | { error: string } {
+  try {
+    const paused = deps.readPaused()
+    if (paused.error) return { error: reasonOf('paused list', paused.error) }
+    const statuses = deps.readBriefingStatuses()
+    const unread = statuses.find((s) => s.error)
+    if (unread) return { error: reasonOf(`owner questions of ${unread.project}`, unread.error) }
+    return {
+      sources: {
+        pausedProjects: new Set(paused.projects),
+        pausedAgents: new Set(paused.agents),
+        excluded: (project) => isProjectExcluded(project, deps.excludedProjects),
+        openQuestionHandles: openQuestionHandles(statuses)
+      }
+    }
+  } catch (err: unknown) {
+    return { error: reasonOf('holds', err) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Deliverable files
+// ---------------------------------------------------------------------------
+
+export interface FileReader {
+  realpath: (file: string) => string
+  stat: (file: string) => { isFile(): boolean; size: number }
+}
+
+const nodeFileReader: FileReader = { realpath: (file) => fs.realpathSync(file), stat: (file) => fs.statSync(file) }
+const MISSING_CODES: ReadonlySet<unknown> = new Set(['ENOENT', 'ENOTDIR'])
+
+/** Relative on every system, and without a step up. */
+function isPlainRelative(file: string): boolean {
+  return file !== '' && !path.posix.isAbsolute(file) && !path.win32.isAbsolute(file) && !/^[A-Za-z]:/.test(file) && !file.split(/[\\/]/).includes('..')
+}
+
+function isInside(root: string, file: string): boolean {
+  const rel = path.relative(root, file)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+}
+
+/** Undefined when the file could not be looked at. */
+function isDeliverable(root: string, worktreePath: string, file: string, reader: FileReader): boolean | undefined {
+  try {
+    const real = reader.realpath(path.join(worktreePath, file))
+    if (!isInside(root, real)) return false
+    const stat = reader.stat(real)
+    return stat.isFile() && stat.size > 0
+  } catch (err: unknown) {
+    return MISSING_CODES.has(errorCode(err)) ? false : undefined
+  }
+}
+
+/**
+ * Whether each path is a non-empty regular file inside the worktree, links followed. An absolute
+ * path, one with `..` and one that leads outside are false. A path that could not be looked at is
+ * left out, as is every path of a worktree that is itself not there.
+ */
+export function readFileFacts(worktreePath: string, paths: readonly string[], reader: FileReader = nodeFileReader): Record<string, boolean> {
+  let root: string | null = null
+  try {
+    root = reader.realpath(worktreePath)
+  } catch {
+    // No worktree to look in: the paths below stay out of the result.
+  }
+  const looked = paths.map((file): [string, boolean | undefined] => {
+    if (!isPlainRelative(file)) return [file, false]
+    return [file, root === null ? undefined : isDeliverable(root, worktreePath, file, reader)]
+  })
+  return Object.fromEntries(looked.filter((entry): entry is [string, boolean] => entry[1] !== undefined))
+}
+
+// ---------------------------------------------------------------------------
+// Turn outcomes
+// ---------------------------------------------------------------------------
+
+// Keyed by TurnOutcome so the compiler rejects a missing or an invented one.
+const TURN_OUTCOMES: Record<TurnOutcome, true> = {
+  success: true,
+  failure: true,
+  cancellation: true,
+  superseded: true,
+  interruption: true,
+  unconfirmed: true
+}
+
+function isTurnOutcome(v: unknown): v is TurnOutcome {
+  return typeof v === 'string' && Object.hasOwn(TURN_OUTCOMES, v)
+}
+
+export interface TurnOutcomeEvent {
+  /** Equal to `SessionIdentity.paneKey`: the key to join by. */
+  paneKey: string
+  /** The agent tool's own session ID (what `agent.resume` takes). It is NOT Orca's `orcaSessionId`. */
+  sessionId?: string
+  outcome: TurnOutcome
+}
+
+/**
+ * How a turn ended, from an `agent.status.changed` event (field names from Orca's plugin types).
+ * Null when the event carries no known outcome, as while the agent works.
+ */
+export function turnOutcomeFromEvent(payload: unknown): TurnOutcomeEvent | null {
+  const event = rec(payload)
+  const outcome = rec(event.mainAgent).outcome
+  const paneKey = str(event.paneKey)
+  const sessionId = str(event.sessionId)
+  return paneKey && isTurnOutcome(outcome) ? { paneKey, outcome, ...(sessionId ? { sessionId } : {}) } : null
 }
