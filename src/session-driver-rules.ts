@@ -25,7 +25,7 @@ import type {
   WorkState
 } from './driver-types'
 import type { ForgePart } from './driver-forge-types'
-import type { Due } from './session-driver-guards'
+import { isBlockedByText, type Due } from './session-driver-guards'
 import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
 import {
   commitStep,
@@ -324,7 +324,8 @@ function sessionRules(ctx: WorkContext, pipeline: Verdict | null, { isFinished =
   if (holds.ownerQuestionOpen) {
     return { state: 'needs_owner', rule: 'owner-question', reason: 'An owner question from this session is open.', next: 'answer the open question' }
   }
-  if (session.status === 'blocked') {
+  // Over finished work the words of the last message are judged below, by the line "BLOCKED: ..." alone.
+  if (session.status === 'blocked' && !(isFinished && isBlockedByText(session))) {
     return agentBlocked(ctx, session.quotable ?? session.lastMessage)
   }
   if (session.status === 'working') return { state: 'working', rule: 'working', reason: 'The agent is in a turn.' }
@@ -332,8 +333,8 @@ function sessionRules(ctx: WorkContext, pipeline: Verdict | null, { isFinished =
 }
 
 /**
- * What the session shows over finished work. A prompt, an open owner question and a reported blocker (the
- * status, or the line "BLOCKED: ...") always do. A
+ * What the session shows over finished work. A prompt, an open owner question and a reported blocker (Orca's
+ * own status, or the line "BLOCKED: ...") always do. A
  * running turn does over `done`, while merged work is not shown as working on its exit routine. A mere
  * question in the last message holds only the exit routine: "Want me to do more?" must not keep finished
  * work on the list. A session that is gone or cannot be reached shows nothing over `done`.

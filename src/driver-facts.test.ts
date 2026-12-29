@@ -121,6 +121,17 @@ describe('sessionFact', () => {
     assert.equal(sessionFact({ ...AGENT, state: 'blocked', mainAgentState: 'working' }, TERMINAL, SIGNALS).status, 'blocked')
     assert.equal(sessionFact({ ...AGENT, state: 'error' }, TERMINAL, SIGNALS).status, 'error')
   })
+  it('says what Orca itself reports when only the message made the status blocked', () => {
+    const read = (state: string, lastAssistantMessage: string, more = {}) => {
+      const { status, ownStatus } = sessionFact({ ...AGENT, state, lastAssistantMessage, ...more }, TERMINAL, SIGNALS)
+      return [status, ownStatus]
+    }
+    assert.deepEqual(read('done', 'It is blocked on the token.'), ['blocked', 'done'])
+    assert.deepEqual(read('idle', 'It is blocked on the token.'), ['blocked', 'idle'])
+    assert.deepEqual(read('working', 'It is blocked on the token.', { mainAgentState: 'done', workingMode: 'monitoring' }), ['blocked', 'done'])
+    assert.deepEqual(read('blocked', 'It is blocked on the token.'), ['blocked', undefined])
+    assert.deepEqual(read('done', 'The change is in.', { mainAgentState: 'done' }), ['done', undefined])
+  })
   it('uses the state alone when there is no main agent state, and is unknown without either', () => {
     assert.equal(sessionFact({ ...AGENT, state: 'working', mainAgentState: undefined }, TERMINAL, SIGNALS).status, 'working')
     assert.equal(sessionFact({ kind: 'chat' }, undefined, SIGNALS).status, 'unknown')

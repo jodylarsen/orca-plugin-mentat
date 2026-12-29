@@ -18,6 +18,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { DoubleListing } from './driver-listed-twice'
+import type { OwnStatus } from './session-driver-guards'
 import { errorText } from './driver-scrub'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
 import { findProjectName, slugProject } from './project-name'
@@ -175,14 +176,18 @@ function isReachable(agent: Json, terminal: unknown | undefined): boolean {
 }
 
 /** What a session is doing. The end of a long last message is kept, as that is where an agent asks. */
-export function sessionFact(agent: unknown, terminal: unknown | undefined, signals: SessionSignals): SessionFact {
+export function sessionFact(agent: unknown, terminal: unknown | undefined, signals: SessionSignals): SessionFact & OwnStatus {
   const a = rec(agent)
   const message = str(a.lastAssistantMessage) ?? ''
+  const raw = effectiveRawState(a)
+  const status = deriveSessionState(raw, message)
+  const ownStatus = deriveSessionState(raw)
   return {
     present: true,
     kind: isChat(a) ? 'chat' : 'terminal',
     rawState: (str(a.state) ?? '').toLowerCase(),
-    status: deriveSessionState(effectiveRawState(a), message),
+    status,
+    ...(status === 'blocked' && ownStatus !== 'blocked' ? { ownStatus } : {}),
     statusSince: signals.statusSince,
     reachable: isReachable(a, terminal),
     lastMessage: message.slice(-LAST_MESSAGE_MAX_CHARS),

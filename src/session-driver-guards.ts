@@ -4,6 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { DriverRecord, DueStep, DriverSettings, GuardId, NudgeRecord, RuleId, SessionFact, SessionFacts, SessionIdentity, WorkState } from './driver-types'
+import type { AgentState } from './protocol'
 import { siblingReason } from './driver-listed-twice'
 import type { NudgeStep } from './session-driver-nudges'
 import { findProjectName } from './project-name'
@@ -31,6 +32,12 @@ export type Due = { kind: 'nudge'; step: NudgeStep } | { kind: 'run-gates'; gate
 
 /** Statuses in which no turn runs and nobody is asked anything. */
 const IDLE_STATUSES: ReadonlySet<string> = new Set(['done', 'idle', 'error'])
+
+/** Part of a session's facts: the status Orca itself reports, when it is only the words of the last message that made `status` blocked. */
+export interface OwnStatus {
+  ownStatus?: AgentState
+}
+export const isBlockedByText = ({ ownStatus }: SessionFact & OwnStatus): boolean => ownStatus !== undefined
 
 /** Something that keeps an action back. */
 export interface Held {
@@ -60,7 +67,10 @@ export const idleSince = ({ statusSince, lastTurnEndedAt = 0 }: SessionFact): nu
 
 /** Guards 1 to 4 and the gate run's own condition, in their order: everything that keeps the action back now. */
 export function heldGuards({ settings, identity, facts, record, now }: GuardInput, due: Due): Held[] {
-  const { session, holds, git } = facts
+  const { holds, git } = facts
+  const session: SessionFact & OwnStatus = facts.session
+  // An action is due only when the rules did not take the message's words for a blocker.
+  const status = session.ownStatus ?? session.status
   const idleMs = now - idleSince(session)
   const list: Finding[] = [
     ['unreachable', !session.reachable && 'the session cannot be reached'],
@@ -69,7 +79,7 @@ export function heldGuards({ settings, identity, facts, record, now }: GuardInpu
     ['prompt-unknown', session.kind === 'terminal' && session.permissionWait === null && 'could not tell whether the session waits on a prompt'],
     ['owner-question', holds.ownerQuestionOpen && 'an owner question from this session is open'],
     ['sibling-busy', session.siblingBusy === true && siblingReason(session)],
-    ['not-idle', !IDLE_STATUSES.has(session.status) && `the session is not idle (status ${session.status})`],
+    ['not-idle', !IDLE_STATUSES.has(status) && `the session is not idle (status ${status})`],
     ['idle-time', idleMs < settings.idleMinutes * MINUTE_MS && `idle for ${Math.max(0, Math.floor(idleMs / MINUTE_MS))} of ${settings.idleMinutes} minutes`],
     ['draft', session.ownerDraft === true && 'the owner has unsent text in the session'],
     ['earlier-action', Boolean(record?.intent) && 'an earlier action is not confirmed yet'],

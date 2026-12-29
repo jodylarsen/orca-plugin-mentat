@@ -772,6 +772,32 @@ describe('the pull request', () => {
     })
   }
 
+  const LOOSE = 'This was blocked on the missing token earlier; everything is pushed now.'
+  const OVER_MERGED: Array<[string, Partial<FakeSession>, string]> = [
+    ['a blocker that is over, state done', { message: LOOSE }, 'exit-routine'],
+    ['a blocker that is over, state idle', { state: 'idle', message: LOOSE }, 'exit-routine'],
+    ["Orca's own status", { state: 'blocked', message: LOOSE }, 'agent-blocked'],
+    ['the line the messages ask for', { message: 'BLOCKED: missing access' }, 'agent-blocked']
+  ]
+  for (const [name, over, rule] of OVER_MERGED) {
+    it(`is merged, and the session shows ${name}: ${rule}`, async () => {
+      const { dir, world, pass, journal } = setup([session('s1', over), tree()])
+      world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+      const isAsked = rule === 'exit-routine'
+      await pass()
+      const record = recordOf(dir, 's1')
+      assert.deepEqual([record.rule, record.state], [rule, isAsked ? 'merged' : 'blocked'])
+      assert.deepEqual(world.sent.map((n) => /exit routine/.test(n.subject)), isAsked ? [true] : [])
+      assert.equal(journal('escalate').length, isAsked ? 0 : 1)
+    })
+  }
+
+  it('is blocked by the same words while the work is not finished', async () => {
+    const { dir, world, pass } = setup([session('s1', { message: LOOSE }), DIRTY])
+    await pass()
+    assert.deepEqual([recordOf(dir, 's1').rule, world.sent.length], ['agent-blocked', 0])
+  })
+
   it('is looked up when the branch was deleted at the merge', async () => {
     const { dir, world, pass } = setup([session('s1'), tree({ ahead: null })])
     world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })

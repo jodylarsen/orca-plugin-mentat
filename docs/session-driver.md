@@ -317,8 +317,10 @@ and the fact that was not read.
 Finished work whose session waits for a person is not shown as `done`: a prompt, an open owner question, a
 reported blocker and a running turn come first. A closing "Want me to do more?" does not, or finished work
 would stay on the list. When the session and its worktree then go away, the work is `done` again (rule 3a),
-whatever the session showed last. In the text of a last message only the line `BLOCKED: ...`, which the driver's
-messages ask for, is a blocker over finished work: "this was blocked on the token earlier" is none there.
+whatever the session showed last. Over finished work only two things are a blocker:
+Orca's own status `blocked`, and the line `BLOCKED: ...`, which the driver's messages ask for. Mentat's session
+status is also `blocked` when the words of a last message sound like it ("this was blocked on the token earlier");
+the session fact then keeps what Orca itself reports (`ownStatus`), and that decides here.
 
 **When a part of the forge's facts was not read** (the pull request, its CI state, its review verdict), the
 driver remembers one thing: a merge. It is the one fact about a pull request that cannot become untrue. When
