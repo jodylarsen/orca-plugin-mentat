@@ -222,6 +222,42 @@ describe('listSessions', () => {
   }
 })
 
+describe('a session listed twice', () => {
+  const listing = async (...agents: unknown[]) => {
+    const got = await listSessions(fakeCli({ 'agent list': { agents }, 'terminal list': { terminals: [TERMINAL] } }))
+    assert.ok(got.ok)
+    return got
+  }
+  it('is one session when the rows are the same, whatever the order of their fields', async () => {
+    const reordered = Object.fromEntries(Object.entries(AGENT).reverse())
+    const got = await listing(AGENT, CHAT, reordered)
+    assert.deepEqual([got.agents, got.ambiguous], [[AGENT, CHAT], undefined])
+  })
+  it('is unknown when the rows disagree, in either order, and is never driven', async () => {
+    const working = { ...AGENT, state: 'working', lastAssistantMessage: 'On it.' }
+    for (const rows of [[AGENT, working], [working, AGENT], [AGENT, { ...AGENT, lastAssistantMessage: 'Shall I merge?' }]]) {
+      const got = await listing(...rows, CHAT)
+      assert.equal(got.agents.length, 2, 'still listed')
+      const identity = sessionIdentity(got.agents[0], terminalOf(got.agents[0], got.terminals), 'local')!
+      const fact = sessionFact(got.agents[0], TERMINAL, SIGNALS)
+      assert.deepEqual([identity.key, fact.status, fact.lastMessage], ['local:s1', 'unknown', ''])
+      assert.deepEqual([...got.ambiguous!], ['s1'])
+      const roles = await collectRoleSources({ supervisorHandle: () => 'sup', readAskSessions: () => null, readBriefingRecord: async () => null }, got)
+      assert.equal(roleFact(identity, roles).unknown, true)
+      assert.equal(roleFact(chatIdent(), roles).unknown, false)
+    }
+  })
+  it('has no worktree when the rows disagree about it', async () => {
+    const got = await listing(AGENT, { ...AGENT, worktreeId: 'repo-id::/work/repo/y', paneKey: 'tab:other' })
+    assert.equal(sessionIdentity(got.agents[0], terminalOf(got.agents[0], got.terminals), 'local'), null)
+  })
+  it('does not mix sessions without an ID, or of another host', async () => {
+    const noId = { ...AGENT, orcaSessionId: undefined }
+    const got = await listing(noId, { ...noId, state: 'working' }, AGENT, { ...AGENT, hostId: 'elsewhere', state: 'working' })
+    assert.deepEqual([got.agents.length, got.ambiguous], [4, undefined])
+  })
+})
+
 describe('readPermissionWaits', () => {
   const ps = (agents: unknown[]) => fakeCli({ 'worktree ps': { worktrees: [{ agents }] } })
   it('gives a verdict only where Orca looked', async () => {
@@ -235,6 +271,12 @@ describe('readPermissionWaits', () => {
   })
   it('joins by pane when the caller has the terminals', async () => {
     assert.deepEqual([...(await readPermissionWaits(ps([{ paneKey: 'tab:leaf', agentWait: null }]), [TERMINAL]))!], [['term_1', false]])
+  })
+  it('is null when the list is truncated or shorter than its count', async () => {
+    const worktrees = [{ agents: [{ address: 'term_a', agentWait: null }] }]
+    assert.equal(await readPermissionWaits(fakeCli({ 'worktree ps': { worktrees, truncated: true } })), null)
+    assert.equal(await readPermissionWaits(fakeCli({ 'worktree ps': { worktrees, truncated: false, totalCount: 2 } })), null)
+    assert.equal((await readPermissionWaits(fakeCli({ 'worktree ps': { worktrees, truncated: false, totalCount: 1 } })))?.size, 1)
   })
   it('is null when the call fails or has no list', async () => {
     assert.equal(await readPermissionWaits(fakeCli({ 'worktree ps': new Error('down') })), null)

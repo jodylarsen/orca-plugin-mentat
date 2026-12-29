@@ -16,6 +16,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { slugProject } from './blocker-document'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
@@ -188,6 +189,8 @@ export interface RoleSources {
    * wired, and only the handles protect a session.
    */
   protectedSessions?: ReadonlyMap<string, ProtectedRole> | null
+  /** Sessions Orca listed twice with different facts: which handle is theirs is not known, so neither is their role. */
+  ambiguousSessions?: ReadonlySet<string>
 }
 
 export function roleFact(identity: SessionIdentity, sources: RoleSources): RoleFact {
@@ -195,7 +198,7 @@ export function roleFact(identity: SessionIdentity, sources: RoleSources): RoleF
   const holdsHandle = (handles: readonly string[] | null): boolean => identity.handle !== undefined && (handles ?? []).includes(identity.handle)
   const remembered = protectedSessions?.get(identity.sessionId)
   const noSupervisorKnown = (supervisorHandles ?? []).length === 0 && supervisorSessionIds.length === 0
-  const unread = [supervisorHandles, askSessions, briefingHandles, protectedSessions].includes(null)
+  const unread = [supervisorHandles, askSessions, briefingHandles, protectedSessions].includes(null) || sources.ambiguousSessions?.has(identity.sessionId) === true
   return {
     supervisor: holdsHandle(supervisorHandles) || supervisorSessionIds.includes(identity.sessionId) || remembered === 'supervisor',
     question: holdsHandle(askSessions) || remembered === 'question',
@@ -298,15 +301,43 @@ async function readList(cli: CliRunner, args: string[], key: string): Promise<{ 
   }
 }
 
-/** Every agent and terminal of this machine's Orca. Not ok when either list failed or is incomplete: the pass then does nothing. */
-export async function listSessions(cli: CliRunner): Promise<{ ok: true; agents: unknown[]; terminals: unknown[] } | { ok: false; reason: string }> {
+/** What a session is doing. Left out of a session whose rows disagree, so that its status is unknown. */
+const ACTIVITY_FIELDS: ReadonlySet<string> = new Set(['state', 'mainAgentState', 'workingMode', 'lastAssistantMessage', 'updatedAt'])
+
+/** What all rows of one session agree on, without its activity. */
+function agreedRow(rows: readonly Json[]): Json {
+  return Object.fromEntries(Object.entries(rows[0]).filter(([key, value]) => !ACTIVITY_FIELDS.has(key) && rows.every((r) => isDeepStrictEqual(r[key], value))))
+}
+
+/** One row for each session: equal rows are one, and rows that disagree leave only what they agree on. */
+function uniqueSessions(agents: readonly unknown[]): { agents: unknown[]; ambiguous: string[] } {
+  const groups = new Map<unknown, Json[]>()
+  for (const agent of agents) {
+    const row = rec(agent)
+    const id = str(row.orcaSessionId)
+    // A row without an ID is nobody's double: it stands by itself.
+    const key = id ? JSON.stringify([row.hostId ?? 'local', id]) : agent
+    groups.set(key, [...(groups.get(key) ?? []), row])
+  }
+  const all = [...groups.values()].map((rows) => ({ rows, same: rows.every((r) => isDeepStrictEqual(r, rows[0])) }))
+  return {
+    agents: all.map(({ rows, same }) => (same ? rows[0] : agreedRow(rows))),
+    ambiguous: all.flatMap(({ rows, same }) => (same ? [] : str(rows[0].orcaSessionId) ?? []))
+  }
+}
+
+/** Every agent and terminal of this machine's Orca. Not ok when either list failed or is incomplete: the pass then does nothing. A session listed twice with different facts is in `ambiguous`. */
+export async function listSessions(
+  cli: CliRunner
+): Promise<{ ok: true; agents: unknown[]; terminals: unknown[]; ambiguous?: ReadonlySet<string> } | { ok: false; reason: string }> {
   const [agents, terminals] = await Promise.all([
     readList(cli, ['agent', 'list', '--environment', 'local'], 'agents'),
     readList(cli, ['terminal', 'list', '--environment', 'local', '--limit', String(TERMINAL_LIST_LIMIT)], 'terminals')
   ])
   if (!agents.ok) return agents
   if (!terminals.ok) return terminals
-  return { ok: true, agents: agents.items, terminals: terminals.items }
+  const unique = uniqueSessions(agents.items)
+  return { ok: true, agents: unique.agents, terminals: terminals.items, ...(unique.ambiguous.length > 0 ? { ambiguous: new Set(unique.ambiguous) } : {}) }
 }
 
 /** `true` or `false` where Orca gave a verdict, undefined where it did not look. */
@@ -317,20 +348,15 @@ function waitVerdict(row: Json): boolean | undefined {
 
 /**
  * Whether each terminal's agent is parked on a prompt only a person may answer, by handle. Null when
- * the call failed. A handle missing from the map was not looked at. Rows carry their handle in
+ * the call failed or its list is incomplete. A handle missing from the map was not looked at. Rows carry their handle in
  * `address`; pass the terminals of the same pass to join by pane as well.
  */
 export async function readPermissionWaits(cli: CliRunner, terminals: readonly unknown[] = []): Promise<Map<string, boolean> | null> {
-  let worktrees: readonly unknown[] | null
-  try {
-    worktrees = list(rec(await cli(['worktree', 'ps', '--environment', 'local', '--agent-wait', '--limit', WORKTREE_PS_LIMIT])).worktrees)
-  } catch {
-    // Not looked at, which is what null says.
-    return null
-  }
-  if (!worktrees) return null
+  const read = await readList(cli, ['worktree', 'ps', '--environment', 'local', '--agent-wait', '--limit', WORKTREE_PS_LIMIT], 'worktrees')
+  // Not looked at everywhere, which is what null says.
+  if (!read.ok) return null
   const waits = new Map<string, boolean>()
-  for (const row of worktrees.flatMap((w) => list(rec(w).agents) ?? []).map(rec)) {
+  for (const row of read.items.flatMap((w) => list(rec(w).agents) ?? []).map(rec)) {
     const address = str(row.address)
     const handle = str(rec(terminalOf(row, terminals)).handle) ?? (address?.startsWith(TERMINAL_HANDLE_PREFIX) ? address : undefined)
     const verdict = waitVerdict(row)
@@ -428,6 +454,7 @@ async function orNull<T>(read: () => T | Promise<T>): Promise<T | null> {
 export interface SessionLists {
   agents: readonly unknown[]
   terminals: readonly unknown[]
+  ambiguous?: ReadonlySet<string>
 }
 
 /** The sessions the handles in `sources` belong to now, with their role. */
@@ -472,6 +499,7 @@ export async function collectRoleSources(deps: RoleSourceDeps, lists?: SessionLi
   return {
     ...sources,
     ...(seen ? { supervisorSessionIds: [...seen].filter(([, role]) => role === 'supervisor').map(([id]) => id) } : {}),
+    ...(lists?.ambiguous ? { ambiguousSessions: lists.ambiguous } : {}),
     ...(memory ? { protectedSessions: seen && lists ? await orNull(() => rememberRoles(memory, lists, seen)) : null } : {})
   }
 }
