@@ -201,6 +201,13 @@ session takes the work over, `transferWork` gives it the criteria with their sou
 the fix rounds with a cap that was reached, the exit marker and the gate receipts. The nudges stay
 with the session they went to.
 
+**A session Orca lists twice** with different facts is one session of which nothing the rows disagree on is
+known, its role included (`src/driver-listed-twice.ts`). It never carries the work: another session of the
+worktree takes it over. Every worktree that one of its rows names counts as busy as soon as one row is in a turn, waits
+for input, has a state that cannot be told, or names a terminal whose prompt was not looked at. The other
+session is then held like beside any busy one, and the reason of the hold and of the stall alarm say that
+Orca lists a session twice. The Driver tab says how many there are.
+
 **Coming back to a branch.** A record remembers the last ten pieces of work its session left, those
 with a merge that waits for the owner the longest, then those the owner had a say in. When the session returns to a branch, its criteria, acceptance,
 rounds and exit marker are there again.
@@ -366,7 +373,7 @@ reason and, once per facts key, the journal gets a `would` entry.
 2. The session has been idle for `driverIdleMinutes` (default 10). Every turn starts the time
    again, a turn the owner started included: the time counts from the later of the status and the end of the
    last turn. No other session in the worktree is in a turn or waits
-   for input.
+   for input, and none that Orca lists twice may be (§3).
 3. The owner has no unsent text in the session.
 4. No earlier action for this session is unconfirmed (`intent`).
 5. Fewer than `maxNudgesPerFacts` (2) nudges went out for this step (its progress key, below), and

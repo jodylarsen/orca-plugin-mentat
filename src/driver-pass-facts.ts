@@ -27,6 +27,7 @@ import {
 import { pinnedHost, remoteMatchesPin, type CachedPrLookup, type PrLookup, type ReviewLookup } from './driver-forge'
 import type { ForgeMeter } from './driver-forge-reads'
 import type { MergeRead } from './driver-forge-types'
+import { doubleListingProblems, type DoubleListing, type SiblingListing } from './driver-listed-twice'
 import { GitConfigChangedError, collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
 import type {
   CriterionKind,
@@ -112,7 +113,7 @@ export interface SessionEntry {
   terminal: unknown
   updatedAt: number
   reachable: boolean
-  /** The session has a role of its own and is never driven. */
+  /** The session has a role of its own, or its rows disagree so that it may have one: it is never driven and carries no work. */
   hasRole: boolean
 }
 
@@ -123,7 +124,7 @@ export interface World {
   /** Sessions Orca places in no repository: never driven, only their stops are counted. */
   homeless: SessionEntry[]
   /** The rows of `agent list` whose agent is in a turn, waits for input or cannot be told, by worktree. */
-  busy: ReadonlyArray<{ place: string; agent: unknown }>
+  busy: ReadonlyArray<{ place: string; agent: unknown; listedTwice?: true }>
   /** Session IDs Orca lists, also of sessions without a usable identity. */
   listed: ReadonlySet<string>
   waits: Map<string, boolean> | null
@@ -134,6 +135,8 @@ export interface World {
   rememberedHolds?: HoldSources
   /** Why nothing may be sent or run on what was read here. */
   problems: string[]
+  /** What else is wrong with the lists, for the pass's error. */
+  warnings: string[]
 }
 
 function field(value: unknown, key: string): unknown {
@@ -156,7 +159,7 @@ function readEntry(agent: unknown, terminals: readonly unknown[], roles: RoleSou
     terminal,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : 0,
     reachable: sessionFact(agent, terminal, { statusSince: 0, permissionWait: null, ownerDraft: null }).reachable,
-    hasRole: role.supervisor || role.question || role.briefing
+    hasRole: role.supervisor || role.question || role.briefing || roles.ambiguousSessions?.has(identity.sessionId) === true
   }
 }
 
@@ -170,13 +173,32 @@ function isBusy(agent: unknown, terminal: unknown, waits: ReadonlyMap<string, bo
   return reachable && (!AT_REST.has(status) || (typeof handle === 'string' && waits?.get(handle) === true))
 }
 
-function busyAgents(agents: readonly unknown[], terminals: readonly unknown[], waits: ReadonlyMap<string, boolean> | null): World['busy'] {
-  return agents.flatMap((agent) => {
+/** Whether one row of a session that is listed twice leaves a doubt that the session is at rest. Its terminal may be the other row's, so one that is gone says nothing. */
+function mayBeBusy(row: unknown, terminal: unknown, waits: ReadonlyMap<string, boolean> | null): boolean {
+  const { kind, status } = sessionFact(row, terminal, { statusSince: 0, permissionWait: null, ownerDraft: null })
+  const handle = field(terminal, 'handle') ?? field(row, 'terminalHandle')
+  return !AT_REST.has(status) || (kind === 'terminal' && (typeof handle !== 'string' || waits?.get(handle) !== false))
+}
+
+/** A session listed twice holds every worktree one of its rows names, as soon as one of them may be busy. */
+function busyDoubles(doubles: readonly DoubleListing[], terminals: readonly unknown[], waits: ReadonlyMap<string, boolean> | null): World['busy'] {
+  return doubles.flatMap(({ agent, rows }) => {
+    const seen = rows.map((row) => ({ row, terminal: terminalOf(row, terminals) }))
+    if ((field(agent, 'hostId') ?? LOCAL_HOST) !== LOCAL_HOST || !seen.some(({ row, terminal }) => mayBeBusy(row, terminal, waits))) return []
+    const worktrees = seen.flatMap(({ row, terminal }) => [agentWorktree(row, terminal), agentWorktree(row, undefined)]).filter((w): w is string => w !== undefined)
+    return [...new Set(worktrees.map(canonicalPath))].map((place) => ({ place, agent, listedTwice: true as const }))
+  })
+}
+
+function busyAgents({ agents, terminals, doubles = [] }: SessionLists & { doubles?: readonly DoubleListing[] }, waits: ReadonlyMap<string, boolean> | null): World['busy'] {
+  const isDouble = new Set(doubles.map(({ agent }) => agent))
+  const once = agents.filter((agent) => !isDouble.has(agent)).flatMap((agent) => {
     const host = field(agent, 'hostId') ?? LOCAL_HOST
     const terminal = terminalOf(agent, terminals)
     const worktree = agentWorktree(agent, terminal)
     return host === LOCAL_HOST && worktree && isBusy(agent, terminal, waits) ? [{ place: canonicalPath(worktree), agent }] : []
   })
+  return [...once, ...busyDoubles(doubles, terminals, waits)]
 }
 
 function unreadRoles(roles: RoleSources): string[] {
@@ -223,7 +245,7 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
     ...('error' in holds ? [`what holds sessions back could not be read (${cleanText(holds.error)})`] : []),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
-  return { ok: true, world: { at: now, entries: read(sessionIdentity), homeless: read(folderSessionIdentity), busy: busyAgents(listing.agents, listing.terminals, waits), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}) } : { holds: holds.sources }), problems } }
+  return { ok: true, world: { at: now, entries: read(sessionIdentity), homeless: read(folderSessionIdentity), busy: busyAgents(listing, waits), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}) } : { holds: holds.sources }), problems, warnings: doubleListingProblems(listing.doubles?.length ?? 0) } }
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +435,7 @@ function statusSince(memory: DriverMemory, key: string, status: AgentState, upda
   return since
 }
 
-function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact {
+function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing {
   const { identity, agent, terminal, updatedAt } = entry
   const permissionWait = identity.handle ? (world.waits?.get(identity.handle) ?? null) : null
   const read = sessionFact(agent, terminal, { statusSince: now, permissionWait, ownerDraft })
@@ -424,8 +446,8 @@ function presentSession(entry: SessionEntry, world: World, memory: DriverMemory,
   // The outcome is of the turn before the one that runs now.
   if (paneKey && read.status === 'working') memory.turnOutcomes.delete(paneKey)
   const ended = paneKey ? memory.turnOutcomes.get(paneKey) : undefined
-  const siblingBusy = world.busy.some((b) => b.place === entry.place && b.agent !== agent)
-  return { ...read, quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(siblingBusy ? { siblingBusy } : {}) }
+  const holding = world.busy.filter((b) => b.place === entry.place && b.agent !== agent)
+  return { ...read, quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(holding.length > 0 ? { siblingBusy: true } : {}), ...(holding.some((b) => b.listedTwice) ? { siblingListedTwice: true as const } : {}) }
 }
 
 /** What `completeFacts` puts together. */

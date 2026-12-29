@@ -18,6 +18,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { slugProject } from './blocker-document'
+import type { DoubleListing } from './driver-listed-twice'
 import { errorText } from './driver-scrub'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
@@ -380,7 +381,7 @@ function agreedRow(rows: readonly Json[]): Json {
 }
 
 /** One row for each session: equal rows are one, and rows that disagree leave only what they agree on. */
-function uniqueSessions(agents: readonly unknown[]): { agents: unknown[]; ambiguous: string[] } {
+function uniqueSessions(agents: readonly unknown[]): { agents: unknown[]; doubles: DoubleListing[] } {
   const groups = new Map<unknown, Json[]>()
   for (const agent of agents) {
     const row = rec(agent)
@@ -389,17 +390,14 @@ function uniqueSessions(agents: readonly unknown[]): { agents: unknown[]; ambigu
     const key = id ? JSON.stringify([row.hostId ?? 'local', id]) : agent
     groups.set(key, [...(groups.get(key) ?? []), row])
   }
-  const all = [...groups.values()].map((rows) => ({ rows, same: rows.every((r) => isDeepStrictEqual(r, rows[0])) }))
-  return {
-    agents: all.map(({ rows, same }) => (same ? rows[0] : agreedRow(rows))),
-    ambiguous: all.flatMap(({ rows, same }) => (same ? [] : str(rows[0].orcaSessionId) ?? []))
-  }
+  const all = [...groups.values()].map((rows): DoubleListing => (rows.every((r) => isDeepStrictEqual(r, rows[0])) ? { agent: rows[0], rows: [rows[0]] } : { agent: agreedRow(rows), rows }))
+  return { agents: all.map(({ agent }) => agent), doubles: all.filter(({ rows }) => rows.length > 1) }
 }
 
-/** Every agent and terminal of this machine's Orca. Not ok when either list failed or is incomplete: the pass then does nothing. A session listed twice with different facts is in `ambiguous`. */
+/** Every agent and terminal of this machine's Orca. Not ok when either list failed or is incomplete: the pass then does nothing. A session listed twice with different facts is in `ambiguous`, and with all its rows in `doubles`. */
 export async function listSessions(
   cli: CliRunner
-): Promise<{ ok: true; agents: unknown[]; terminals: unknown[]; ambiguous?: ReadonlySet<string> } | { ok: false; reason: string }> {
+): Promise<{ ok: true; agents: unknown[]; terminals: unknown[]; ambiguous?: ReadonlySet<string>; doubles?: readonly DoubleListing[] } | { ok: false; reason: string }> {
   const [agents, terminals] = await Promise.all([
     readList(cli, ['agent', 'list', '--environment', 'local'], 'agents'),
     readList(cli, ['terminal', 'list', '--environment', 'local', '--limit', String(TERMINAL_LIST_LIMIT)], 'terminals')
@@ -407,7 +405,8 @@ export async function listSessions(
   if (!agents.ok) return agents
   if (!terminals.ok) return terminals
   const unique = uniqueSessions(agents.items)
-  return { ok: true, agents: unique.agents, terminals: terminals.items, ...(unique.ambiguous.length > 0 ? { ambiguous: new Set(unique.ambiguous) } : {}) }
+  const ambiguous = new Set(unique.doubles.flatMap(({ agent }) => str(rec(agent).orcaSessionId) ?? []))
+  return { ok: true, agents: unique.agents, terminals: terminals.items, ...(ambiguous.size > 0 ? { ambiguous, doubles: unique.doubles } : {}) }
 }
 
 /** `true` or `false` where Orca gave a verdict, undefined where it did not look. */

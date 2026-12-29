@@ -4,6 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { DriverRecord, DueStep, DriverSettings, GuardId, NudgeRecord, RuleId, SessionFact, SessionFacts, SessionIdentity, WorkState } from './driver-types'
+import { siblingReason } from './driver-listed-twice'
 import type { NudgeStep } from './session-driver-nudges'
 import { quoteName } from './work-item'
 import { MERGE_WAIT_LONG_MINUTES } from './work-states'
@@ -66,7 +67,7 @@ export function heldGuards({ settings, identity, facts, record, now }: GuardInpu
     // A chat's status says when it waits; a terminal's prompt has to be looked at.
     ['prompt-unknown', session.kind === 'terminal' && session.permissionWait === null && 'could not tell whether the session waits on a prompt'],
     ['owner-question', holds.ownerQuestionOpen && 'an owner question from this session is open'],
-    ['sibling-busy', session.siblingBusy === true && 'another session in this worktree is in a turn or waits for input'],
+    ['sibling-busy', session.siblingBusy === true && siblingReason(session)],
     ['not-idle', !IDLE_STATUSES.has(session.status) && `the session is not idle (status ${session.status})`],
     ['idle-time', idleMs < settings.idleMinutes * MINUTE_MS && `idle for ${Math.max(0, Math.floor(idleMs / MINUTE_MS))} of ${settings.idleMinutes} minutes`],
     ['draft', session.ownerDraft === true && 'the owner has unsent text in the session'],

@@ -9,6 +9,7 @@
 import { createHash } from 'node:crypto'
 import type { UnreadStretch } from './driver-forge-types'
 import type { DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import { siblingNote } from './driver-listed-twice'
 import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { MERGE_NOT_ASKED, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
@@ -328,7 +329,7 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, c
   // A new commit starts the time again: CI on a new head is not a stall. An unknown state is only listed.
   if (verdict.state !== 'unknown' && STALL_STATES.has(verdict.state) && hasStalled(timing.quietSince, { now, stallMinutes: timing.stallMinutes })) {
     const still = timing.waitsForMerge ? `waiting for a merge for ${Math.floor(minutes(timing.quietSince) / 60)} hours` : `no change for ${minutes(timing.quietSince)} minutes`
-    tell('stall', `${still}: ${verdict.reason}`, String(timing.quietSince))
+    tell('stall', `${still}: ${verdict.reason}${siblingNote(facts.session)}`, String(timing.quietSince))
   }
   const { slotWait } = timing
   if (slotWait && now - slotWait.since >= GATE_SLOT_WAIT_ALARM_MINUTES * MINUTE_MS && facts.gates?.slotHeldBy !== undefined) {
