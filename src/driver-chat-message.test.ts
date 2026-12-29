@@ -242,9 +242,11 @@ describe('the memory of the chats', () => {
     const before = used()
     for (let i = 0; i < 4; i++) await readChats(cli, Array.from({ length: 30 }, (_, k) => row(`c${i}-${k}`, long(`c${i}-${k}`))), memory, 1)
     assert.equal(memory.known.size, 120)
-    // The messages have 22 million characters together, the ends 240,000.
+    // The messages have 22 million characters together, the ends 240,000. Kept whole they take at least a byte
+    // a character; half of that is far above what any engine's heap moves by on its own (Bun: about 6 MB).
+    const whole = memory.known.size * long('c0-0').length
     const grown = used() - before
-    assert.ok(grown < 5_000_000, `${grown} bytes for ${memory.known.size} chats`)
+    assert.ok(grown < whole / 2, `${grown} bytes for ${memory.known.size} chats of ${whole} characters`)
   })
 })
 
