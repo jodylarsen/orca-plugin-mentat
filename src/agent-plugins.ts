@@ -575,6 +575,8 @@ function safeState(setup: AgentPluginSetup): AgentPluginState {
 export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPluginAgentId): Promise<AgentPluginOutcome> {
   const ran: string[] = []
   try {
+    const blocked = clearStatePath(setup)
+    if (blocked) return blockedOutcome(setup, blocked)
     const agent = agentDef(id)
     const executable = lookUp(setup, agent)
     const at = stamp(setup.io)
@@ -611,6 +613,32 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
   }
 }
 
+/**
+ * On the owner's press, before any command: a state path that is no regular file (a folder, a
+ * link) cannot be written over, so every press would run its commands and then fail to store what
+ * they did. It is moved aside, with what it holds. Returns '' or, when it could not be moved, what
+ * the owner has to do; then no command may run.
+ */
+function clearStatePath(setup: AgentPluginSetup): string {
+  const file = stateFile(setup.stateDir)
+  let kind: ReturnType<TreeFs['kind']>
+  try {
+    kind = setup.io.fs.kind(file)
+  } catch {
+    return '' // what cannot be looked at is told by the read
+  }
+  if (kind === 'missing' || kind === 'file' || halted(setup)) return ''
+  try {
+    setup.io.fs.rename(file, `${file}.corrupt-${stamp(setup.io).replace(/[:.]/g, '-')}`)
+    return ''
+  } catch (err: unknown) {
+    const why = errorText(err).slice(0, 160)
+    return scrubDetail(`Mentat's record of the agent plugins is not a regular file and could not be moved aside (${why}). No command was run. Remove it by hand: ${file}`, setup.io.home)
+  }
+}
+
+const blockedOutcome = (setup: AgentPluginSetup, stateProblem: string): AgentPluginOutcome => ({ state: {}, tree: currentTree(setup).tree, problem: '', stateProblem, ran: [] })
+
 const REMOVE_PENDING = 'You pressed Remove, and it has not finished. Press Remove again to take the plugin out; Mentat leaves this tool alone until you press Install.'
 
 /**
@@ -619,6 +647,8 @@ const REMOVE_PENDING = 'You pressed Remove, and it has not finished. Press Remov
  * and the next start leaves the tool alone. Synchronous; what the removal did is stored afterwards.
  */
 export function noteRemoveWish(setup: AgentPluginSetup, id: AgentPluginAgentId): StoredAgentPluginState {
+  const blocked = clearStatePath(setup)
+  if (blocked) return { state: {}, problem: blocked }
   const executable = lookUp(setup, agentDef(id))
   const at = stamp(setup.io)
   return changeState(setup, (state) => {
@@ -635,7 +665,8 @@ export function noteRemoveWish(setup: AgentPluginSetup, id: AgentPluginAgentId):
 export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPluginAgentId): Promise<AgentPluginOutcome> {
   const ran: string[] = []
   try {
-    noteRemoveWish(setup, id)
+    const wish = noteRemoveWish(setup, id)
+    if (wish.problem) return blockedOutcome(setup, wish.problem)
     const agent = agentDef(id)
     const executable = lookUp(setup, agent)
     const at = stamp(setup.io)

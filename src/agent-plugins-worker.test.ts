@@ -147,6 +147,24 @@ describe('worker: agent plugins at start-up', () => {
     await w.deactivate()
   })
 
+  it('says on the card which path to remove by hand when a state path that is a folder cannot be moved aside', async () => {
+    const paths = freshPaths()
+    const fake = fakeDeps(paths, ['codex'])
+    const file = path.join(paths.stateDir, AGENT_PLUGIN_STATE_FILE)
+    fs.mkdirSync(file, { recursive: true })
+    fake.deps.io.fs = {
+      ...nodeTreeFs,
+      rename: () => {
+        throw new Error('EBUSY: resource busy')
+      }
+    }
+    const { w } = await mount(paths, fake.deps)
+    const snap: any = await w.request('agentPlugins.install', { agent: 'codex' })
+    assert.deepEqual(fake.calls, [])
+    assert.match(snap.agentPlugins.problem, /could not be moved aside \(EBUSY: resource busy\)\. No command was run\. Remove it by hand: /)
+    await w.deactivate()
+  })
+
   it('starts no further command and writes no state once the worker is deactivated', async () => {
     const paths = freshPaths()
     const fake = fakeDeps(paths)

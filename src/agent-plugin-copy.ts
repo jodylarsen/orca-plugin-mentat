@@ -51,6 +51,8 @@ export interface TreeFs {
   write(file: string, data: Buffer, how: { tmpDir: string; mode: number }): void
   /** Removes a file, a link, or a folder with all it holds. */
   remove(target: string): void
+  /** Moves a file, link or folder to a name that is free. Throws when it is not, or when the move fails. */
+  rename(from: string, to: string): void
   /** Gives a file or folder this mode when it has another. Nothing where modes do not exist. */
   protect(target: string, mode: number): void
   /**
@@ -278,6 +280,10 @@ export const nodeTreeFs: TreeFs = {
     }
   },
   remove: (target) => fs.rmSync(target, { recursive: true, force: true }),
+  rename: (from, to) => {
+    if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new Error(`${to} is already there`)
+    renameWithRetry(from, to)
+  },
   protect: (target, mode) => {
     if (process.platform === 'win32') return
     const stat = fs.lstatSync(target, { throwIfNoEntry: false })

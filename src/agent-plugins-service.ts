@@ -85,12 +85,16 @@ export function createAgentPluginsService(options: {
   const queue = createSerialQueue()
   let tree: CurrentTree | null = null
   let problem = ''
+  /** What the owner's last press said of a stored state it could not start again; shown while the state still cannot be read. */
+  let stateProblem = ''
   let started: Promise<void> | null = null
 
   /** Keeps what a run found out and writes its commands and failures to the log. */
   const take = (out: AgentPluginOutcome, only?: AgentPluginAgentId): void => {
     if (out.tree) tree = out.tree
     problem = out.problem
+    // Only the owner's press says more than the read does: why the record could not be started again.
+    if (only) stateProblem = out.stateProblem
     for (const line of out.ran) log(`Agent plugins: ran ${line}`)
     if (out.problem) logError('agent-plugins', out.problem)
     if (out.stateProblem) logError('agent-plugins', out.stateProblem)
@@ -153,7 +157,7 @@ export function createAgentPluginsService(options: {
       }
       // Read at every view: the problem goes away when the file can be read again.
       const stored = loadAgentPluginState(stateDir, setup?.io.fs ?? nodeTreeFs, setup?.io.home)
-      return agentPluginsView({ state: stored.state, tree, problem: stored.problem || problem, autoInstall: options.autoInstall(), stateDir, available: Boolean(setup) })
+      return agentPluginsView({ state: stored.state, tree, problem: stored.problem ? stateProblem || stored.problem : problem, autoInstall: options.autoInstall(), stateDir, available: Boolean(setup) })
     }
   }
 }

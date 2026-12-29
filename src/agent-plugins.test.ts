@@ -482,6 +482,49 @@ describe('agent plugins: start-up', () => {
     assert.deepEqual(w.calls, ['codex plugin add mentat@mentat --json'], 'only the tool the owner installed into is refreshed')
   })
 
+  for (const press of ['Install', 'Remove'] as const) {
+    it(`moves a state path that is a folder aside when the owner presses ${press}, before any command, and starts the record again`, async () => {
+      const w = world({ found: ['codex'] })
+      const file = path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE)
+      fs.mkdirSync(path.join(file, 'kept'), { recursive: true })
+      w.answer.fn = () => {
+        assert.equal(fs.existsSync(file) && fs.statSync(file).isDirectory(), false, 'moved aside before the first command')
+        return undefined
+      }
+      const out = press === 'Install' ? await installAgentPlugin(w.setup, 'codex') : await removeAgentPlugin(w.setup, 'codex')
+      assert.equal(out.stateProblem, '')
+      assert.equal(w.calls.length, 2)
+      assert.equal(stored(w).codex?.status, press === 'Install' ? 'installed' : 'removed')
+      const aside = fs.readdirSync(w.stateDir).filter((name) => name.startsWith(`${AGENT_PLUGIN_STATE_FILE}.corrupt-`))
+      assert.deepEqual(aside, [`${AGENT_PLUGIN_STATE_FILE}.corrupt-2026-12-29T12-00-00-000Z`])
+      assert.deepEqual(fs.readdirSync(path.join(w.stateDir, aside[0])), ['kept'], 'what was in it is kept')
+      // A second press finds a file and moves nothing.
+      await installAgentPlugin(w.setup, 'codex')
+      assert.equal(fs.readdirSync(w.stateDir).filter((name) => name.includes('.corrupt-')).length, 1)
+    })
+  }
+
+  it('runs no command and names the path to remove by hand when a state path that is a folder cannot be moved aside', async () => {
+    const w = world({ found: ['codex'] })
+    const file = path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE)
+    fs.mkdirSync(file, { recursive: true })
+    w.setup.io.fs = {
+      ...nodeTreeFs,
+      rename: () => {
+        throw new Error(`EACCES: permission denied, rename '${file}'`)
+      }
+    }
+    for (const run of [() => installAgentPlugin(w.setup, 'codex'), () => removeAgentPlugin(w.setup, 'codex')]) {
+      const out = await run()
+      assert.deepEqual(w.calls, [])
+      assert.match(out.stateProblem, /is not a regular file and could not be moved aside \(EACCES: permission denied.*\)\. No command was run\. Remove it by hand: ~.state.agent-plugins\.json$/)
+      assert.equal(out.stateProblem.includes(w.home), false)
+    }
+    assert.equal(noteRemoveWish(w.setup, 'codex').problem.includes('Remove it by hand'), true)
+    assert.equal(fs.statSync(file).isDirectory(), true)
+    assert.equal(fs.existsSync(stableCopyDir(w.stateDir)), false, 'nothing was copied either')
+  })
+
   it('starts the record again when the owner presses Remove', async () => {
     const w = world({ found: ['agy'] })
     fs.mkdirSync(w.stateDir, { recursive: true })
