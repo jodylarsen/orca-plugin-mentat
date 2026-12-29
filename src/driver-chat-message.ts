@@ -5,9 +5,11 @@
  * fixed reasons below. Of a conversation only the end of that one message is kept, in memory, and only
  * when the redaction finds nothing in it.
  *
- * Fields read, as Orca CLI 1.4.324 returns them: orcaSessionId, state (`working`, `done`, or absent when that
- * is not known) and entries, oldest first: `{ kind: 'message', role, text }`, `{ kind: 'tool', state }`,
- * `{ kind: 'question' | 'approval', pending }`, `{ kind: 'error' }`; `shortened: true` on an entry Orca cut.
+ * Fields read: orcaSessionId, state and entries, oldest first. In the conversations of 75 sessions (the newest
+ * 100 entries of each) Orca CLI 1.4.326 gave: state `done`, `working` or none, which means not known; kinds
+ * `message` (roles assistant, user, system), `tool` (states completed, failed), `question` (pending false) and
+ * `error`. Not seen there but in Orca's own code: kind `approval`, pending true, a tool `running`, and
+ * `shortened: true` on a message Orca cut. Anything else is not understood, and the chat stays held.
  */
 import type { ChatProblem, ChatReadCounts } from './driver-chat-types'
 import { LAST_MESSAGE_MAX_CHARS, chatMayBeCut, ownStateOf, reasonOf, statusFrom, type AgentStatus } from './driver-facts'
@@ -36,6 +38,10 @@ export interface ChatMessage extends AgentStatus {
 }
 export type ChatRead = { message: ChatMessage } | { problem: ChatProblem }
 
+const ENTRY_KINDS: ReadonlySet<string> = new Set(['message', 'tool', 'question', 'approval', 'error'])
+const ROLES: ReadonlySet<string> = new Set(['assistant', 'user', 'system'])
+const ENDED_TOOL_STATES: ReadonlySet<string> = new Set(['completed', 'failed'])
+
 type Json = Readonly<Record<string, unknown>>
 const rec = (v: unknown): Json => (v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : {})
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
@@ -49,20 +55,37 @@ const text = (v: unknown): string => (typeof v === 'string' ? v : '')
 export const listedForm = (message: string): string => message.replace(/\s+/g, ' ').trim().slice(0, LISTED_CHARS).replace(LONE_SURROGATE_RE, '').trimEnd()
 
 const isMessage = (entry: Json): boolean => entry.kind === 'message'
-/** The turn still runs, or waits for somebody, whatever the list says. A tool left running before the newest message says nothing about it. */
-const isOpen = (entries: readonly Json[]): boolean =>
-  entries.some((e) => e.pending === true) || entries.slice(entries.map(isMessage).lastIndexOf(true) + 1).some((e) => e.kind === 'tool' && e.state === 'running')
+const isPrompt = (entry: Json): boolean => entry.kind === 'question' || entry.kind === 'approval'
 
-/** The whole text of the listed message, or why the answer does not prove that it has it. */
+/** An entry of a form that is known. A prompt has to say whether it waits. */
+function isKnownEntry(entry: unknown): entry is Json {
+  const { kind, role, pending } = rec(entry)
+  if (pending !== undefined && typeof pending !== 'boolean') return false
+  return typeof kind === 'string' && ENTRY_KINDS.has(kind) && (kind !== 'message' || ROLES.has(text(role))) && (!isPrompt(rec(entry)) || pending !== undefined)
+}
+
+/** Why what comes after the newest message does not leave it the last word of an ended turn, or null: only tools that ended may follow. */
+function afterProblem(after: readonly Json[]): ChatProblem | null {
+  const states = after.filter((e) => e.kind === 'tool').map((e) => e.state)
+  if (states.includes('running')) return 'unfinished'
+  if (states.some((state) => !ENDED_TOOL_STATES.has(text(state)))) return 'not-understood'
+  return states.length < after.length ? 'newer-message' : null
+}
+
+/** The whole text of the listed message, or why the answer does not prove that it has it. Only what is known is accepted. */
 export function wholeMessage(answer: unknown, { sessionId, listed }: { sessionId: string; listed: string }): { text: string } | { problem: ChatProblem } {
-  const { orcaSessionId, state, entries: given } = rec(answer)
-  if (!Array.isArray(given) || typeof orcaSessionId !== 'string') return { problem: 'not-understood' }
+  const { orcaSessionId, state, entries } = rec(answer)
+  if (!Array.isArray(entries) || typeof orcaSessionId !== 'string') return { problem: 'not-understood' }
   if (orcaSessionId !== sessionId) return { problem: 'other-session' }
-  const entries = given.map(rec)
-  if (state === 'working' || isOpen(entries)) return { problem: 'unfinished' }
-  const newest = entries.filter(isMessage).at(-1)
-  if (!newest || !entries.some((e) => isMessage(e) && e.role === 'assistant')) return { problem: 'no-message' }
+  if (state === 'working') return { problem: 'unfinished' }
+  if ((state !== undefined && state !== 'done') || !entries.every(isKnownEntry)) return { problem: 'not-understood' }
+  if (entries.some((e) => e.pending === true)) return { problem: 'unfinished' }
+  const at = entries.map(isMessage).lastIndexOf(true)
+  if (!entries.some((e) => e.role === 'assistant')) return { problem: 'no-message' }
+  const newest = entries[at]
   if (newest.role !== 'assistant') return { problem: 'newer-message' }
+  const after = afterProblem(entries.slice(at + 1))
+  if (after) return { problem: after }
   if (typeof newest.text !== 'string') return { problem: 'not-understood' }
   if (newest.shortened !== undefined && newest.shortened !== false) return { problem: 'shortened' }
   if (newest.text.length > CHAT_MESSAGE_MAX_CHARS) return { problem: 'too-long' }

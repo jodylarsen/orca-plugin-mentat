@@ -51,8 +51,8 @@ describe('the whole message', () => {
     assert.deepEqual(wholeMessage(conversation('s1', LONG, { state: undefined }), about()), { text: LONG })
   })
 
-  it('may have a failed tool, an answered question or an error beside it', () => {
-    const entries = [{ kind: 'question', text: 'a or b?', pending: false }, { kind: 'tool', name: 'Bash', state: 'running' }, assistant(LONG), { kind: 'error', text: 'x' }, { kind: 'tool', name: 'Bash', state: 'failed' }]
+  it('may have an answered question, an error or any tool before it, and tools that ended after it', () => {
+    const entries = [{ kind: 'question', text: 'a or b?', pending: false }, { kind: 'error', text: 'x' }, { kind: 'tool', name: 'Bash', state: 'running' }, assistant(LONG), { kind: 'tool', name: 'Bash', state: 'completed' }, { kind: 'tool', name: 'Bash', state: 'failed' }]
     assert.deepEqual(wholeMessage(conversation('s1', LONG, { entries }), about()), { text: LONG })
   })
 
@@ -73,6 +73,17 @@ describe('the whole message', () => {
     ['a message of Orca after it', conversation('s1', LONG, { entries: [assistant(LONG), { kind: 'message', role: 'system', text: 'x' }] }), 'newer-message'],
     ['a message without text', conversation('s1', LONG, { entries: [assistant(LONG), { kind: 'message', role: 'assistant' }] }), 'not-understood'],
     ['a message Orca shortened', conversation('s1', LONG, { entries: [assistant(LONG, { shortened: true })] }), 'shortened'],
+    ['a state nobody knows', conversation('s1', LONG, { state: 'queued' }), 'not-understood'],
+    ['a state that is no text', conversation('s1', LONG, { state: null }), 'not-understood'],
+    ['an entry that is no object', conversation('s1', LONG, { entries: ['x', assistant(LONG)] }), 'not-understood'],
+    ['an entry of an unknown kind', conversation('s1', LONG, { entries: [{ kind: 'plan', text: 'x' }, assistant(LONG)] }), 'not-understood'],
+    ['a message of nobody known', conversation('s1', LONG, { entries: [{ kind: 'message', role: 'tool', text: 'x' }, assistant(LONG)] }), 'not-understood'],
+    ['a prompt that may wait', conversation('s1', LONG, { entries: [{ kind: 'approval', pending: 'yes' }, assistant(LONG)] }), 'not-understood'],
+    ['a prompt that does not say whether it waits', conversation('s1', LONG, { entries: [{ kind: 'question', text: 'a or b?' }, assistant(LONG)] }), 'not-understood'],
+    ['a tool in an unknown state after it', conversation('s1', LONG, { entries: [assistant(LONG), { kind: 'tool', name: 'Bash', state: 'paused' }] }), 'not-understood'],
+    ['a tool without a state after it', conversation('s1', LONG, { entries: [assistant(LONG), { kind: 'tool', name: 'Bash' }] }), 'not-understood'],
+    ['an error after it', conversation('s1', LONG, { entries: [assistant(LONG), { kind: 'error', text: 'x' }] }), 'newer-message'],
+    ['an answered question after it', conversation('s1', LONG, { entries: [assistant(LONG), { kind: 'question', text: 'a or b?', pending: false }] }), 'newer-message'],
     ['a message past the limit', conversation('s1', LONG + 'x'.repeat(CHAT_MESSAGE_MAX_CHARS)), 'too-long'],
     ['a message with the same first words', conversation('s1', other), 'other-message'],
     ['the listed message before another one', conversation('s1', LONG, { entries: [assistant(LONG), assistant('Now it is all done.')] }), 'other-message'],

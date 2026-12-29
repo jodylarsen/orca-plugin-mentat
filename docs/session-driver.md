@@ -579,8 +579,8 @@ Before the sessions are judged, a pass calls `orca agent read` for each such cha
 newest assistant message is taken for the listed one only when all of this holds:
 
 - the answer is for the same session ID;
-- no turn runs: its `state` is not `working`, no prompt is pending, and no tool runs after the newest message;
-- the newest message of the conversation is one of the agent, so nobody wrote anything after it;
+- its `state` is `done`, or there is none, no prompt is pending, and every entry has a kind and a role the driver knows;
+- the newest message of the conversation is one of the agent, and nothing but tools that ended comes after it;
 - it has text, Orca did not mark it `shortened`, and it has at most 200,000 characters;
 - the redaction (§6) changes nothing in its last 2,000 characters: what it takes away may be the question;
 - what the list makes of a message, made of this one, is exactly the listed text (`listedForm`): each run of white space
