@@ -46,6 +46,41 @@ describe('cleanText: who a URL signs in as', () => {
   for (const text of unchanged) it(`leaves ${text}`, () => assert.equal(cleanText(text), text))
 })
 
+describe('cleanText: the value after a command-line flag', () => {
+  const cases: Array<[text: string, clean: string]> = [
+    ['tool --token abc123 --all', 'tool --token [REDACTED] --all'],
+    ["tool --password 'a b' next", "tool --password '[REDACTED]' next"],
+    ['tool --password "a \\" b" next', 'tool --password "[REDACTED]" next'],
+    ["tool --password='a b' next", "tool --password='[REDACTED]' next"],
+    ['tool --password=X next', 'tool --password=[REDACTED] next'],
+    ['tool --password "never closed', 'tool --password "[REDACTED]'],
+    ['{"cmd":"tool --token \\"a b\\" next"}', '{"cmd":"tool --token \\"[REDACTED]\\" next"}'],
+    ["spawnargs: [ '--token', 'abc123', '--all' ]", "spawnargs: [ '--token', '[REDACTED]', '--all' ]"],
+    ['["--api-key","abc123"]', '["--api-key","[REDACTED]"]'],
+    ['tool --auth-token\tabc123', 'tool --auth-token\t[REDACTED]'],
+    ['tool --accessToken abc123', 'tool --accessToken [REDACTED]'],
+    ['tool -token abc123', 'tool -token [REDACTED]'],
+    ['tool --pass abc123 --client-secret def456', 'tool --pass [REDACTED] --client-secret [REDACTED]'],
+    ['sshpass -p abc123 ssh host', 'sshpass -p [REDACTED] ssh host'],
+    ['sshpass -pabc123 ssh host', 'sshpass -p[REDACTED] ssh host'],
+    ['docker login -u me -p abc123 forge.example', 'docker login -u me -p [REDACTED] forge.example'],
+    ['mysql -u root -pabc123 shop', 'mysql -u root -p[REDACTED] shop']
+  ]
+  for (const [text, clean] of cases) {
+    it(`redacts it in ${text}`, () => {
+      assert.equal(cleanText(text), clean)
+      assert.equal(cleanText(clean), clean, 'a second time changes nothing')
+    })
+  }
+
+  const unchanged = [
+    'tool --token-file path/to/file', 'tool --no-password word', 'tool --tokenizer fast', 'tool --passes 3', 'tool --max-tokens 4096', 'tool --bypass cache', 'tool --password --user me',
+    'tool --password-stdin next', 'the option --token is missing', "error: '--token' is required", 'mkdir -p dir/sub', 'tsc -p tsconfig.json', 'cargo test -p core', 'docker run -p 8080:80 web', 'mysql -p shop',
+    'the access-token test'
+  ]
+  for (const text of unchanged) it(`leaves ${text}`, () => assert.equal(cleanText(text), text))
+})
+
 describe('a token in a URL, over a whole pass', () => {
   // The second one is longer than what is kept of a reason, so that a cut before the redaction would leave a piece of the token.
   for (const before of ['', 'x '.repeat(58)]) {

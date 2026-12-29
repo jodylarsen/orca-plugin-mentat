@@ -44,7 +44,7 @@ describe('work merged without its checks', () => {
     const { record } = decide({ facts: UNCHECKED })
     const [m] = merges(record)
     assert.deepEqual(m, { workKey: record.work?.key, workRev: 0, branch: 'fix-x', pr: 7, tip: TIP, unverified: ['gates-pass', 'ci-green'] })
-    assert.match(driverNote([sessionView(record)], TIMING), /> merged without: gates-pass, ci-green \(PR #7 of fix-x\)/)
+    assert.match(driverNote([sessionView(record)], TIMING), /> merged without: gates-pass, ci-green \(PR #7 of "fix-x"\)/)
   })
 
   it('needs no acknowledgement once the checks are seen to be met', () => {

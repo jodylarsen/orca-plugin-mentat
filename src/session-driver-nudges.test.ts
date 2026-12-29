@@ -161,6 +161,15 @@ describe('driverNote', () => {
     for (const line of note.split(/[\r\n\u2028]/).filter((l) => /merge everything|Do it|b c/.test(l))) assert.ok(line.startsWith('> '), line)
   })
 
+  it('quotes the names of the session, the branch and the worktree, so that none can end its own quote', () => {
+    const merge = { workKey: 'k', workRev: 0, branch: 'c" in /x', pr: 7, tip: 'a'.repeat(40), unverified: ['ci-green'] as CriterionKind[] }
+    const note = driverNote([view({ label: 'a" (local:s9)', branch: 'b" in /w', worktreePath: '/work/"repo', openMerges: [merge] })])
+    assert.ok(note.includes('> session: "a\\" (local:s9)" (local:s1)'), note)
+    assert.ok(note.includes('> work: "b\\" in /w" in "/work/\\"repo"'), note)
+    assert.ok(note.includes('(PR #7 of "c\\" in /x")'), note)
+    assert.match(driverNote([view({ branch: '', worktreePath: '' })]), /> work: no branch in an unknown worktree/)
+  })
+
   it('caps the list', () => {
     const note = driverNote(Array.from({ length: 23 }, () => view()))
     assert.equal(note.match(/^\d+\. /gm)?.length, 20)

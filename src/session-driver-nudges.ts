@@ -42,6 +42,8 @@ export const NOTE_LIST_LIMIT = 20
 export const MAX_NOTE_CHARS = 4_000
 // With these limits the longest entry fits in MAX_NOTE_CHARS, so the list always has its first one.
 const MAX_NOTE_TEXT = 300
+/** The names of a session and of a branch, in quotes. */
+const MAX_NOTE_NAME = 200
 const MAX_NOTE_MERGES = 3
 
 const LINE_BREAK_RE = /\r\n|[\r\n\v\f\u0085\u2028\u2029]/
@@ -282,12 +284,12 @@ export function needsDecision(row: DriverSessionView, timing: { now: number; sta
 function noteEntry(view: DriverSessionView, index: number): string {
   const merges = view.openMerges ?? []
   const quoted = [
-    `session: ${oneLine(view.label)} (${oneLine(view.key)})`,
-    `work: ${oneLine(view.branch) || 'no branch'} in ${oneLine(view.worktreePath, MAX_NOTE_TEXT) || 'an unknown worktree'}`,
+    `session: ${quoteName(view.label, MAX_NOTE_NAME)} (${oneLine(view.key)})`,
+    `work: ${view.branch ? quoteName(view.branch, MAX_NOTE_NAME) : 'no branch'} in ${view.worktreePath ? quoteName(view.worktreePath, MAX_NOTE_TEXT) : 'an unknown worktree'}`,
     `why: ${oneLine(view.reason, MAX_NOTE_TEXT)}`,
     ...(view.next ? [`next: ${oneLine(view.next)}`] : []),
     ...(view.held ? [`held: ${oneLine(view.held, MAX_NOTE_TEXT)}`] : []),
-    ...merges.slice(0, MAX_NOTE_MERGES).map((m) => `merged without: ${m.unverified.join(', ')} (PR #${m.pr} of ${oneLine(m.branch)})`),
+    ...merges.slice(0, MAX_NOTE_MERGES).map((m) => `merged without: ${m.unverified.join(', ')} (PR #${m.pr} of ${quoteName(m.branch, MAX_NOTE_NAME)})`),
     ...(merges.length > MAX_NOTE_MERGES ? [`merged without: ${merges.length - MAX_NOTE_MERGES} more merges`] : [])
   ]
   return [`${index + 1}. ${workStateLabel(view.state)} (${view.rule})`, ...quoted.map((line) => `> ${line}`)].join('\n')

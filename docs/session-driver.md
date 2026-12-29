@@ -621,7 +621,8 @@ policy-approved.json                 the approved copy of the project rules
   (`src/driver-scrub.ts`). Text is redacted whole and cut to length afterwards. The redaction
   goes by known shapes and by names such as `token:`; it does not find every secret. Of an `http` or
   `https` address everything between `://` and `@` is redacted, because a token can stand there alone;
-  `ssh://git@host` stays as it is. The names of
+  `ssh://git@host` stays as it is. The value after a flag whose name ends as a secret's does (`--token x`,
+  `--password='a b'`) is redacted too; one after `-p` only for `sshpass`, a registry login and the MySQL tools. The names of
   branches, worktrees and files are stored as they are.
 - **Delivery ledger.** `deliveries.json` holds the messages of all sessions and is read and written
   under the lock. A message is entered before it is sent, as `unknown`, and settled afterwards; one that

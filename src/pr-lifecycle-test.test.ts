@@ -612,7 +612,7 @@ describe('scrubSecrets: linear time on hostile input', () => {
   })
 
   it('keeps every rule linear on lines just under the cap, for each rule family', () => {
-    const units = ['.token', 'a-', 'eyJ', 'eyJaaaaaaaa.', 'ghp_', 'github_pat_', 'sk-', 'xoxb-', 'AKIA', 'Bearer ', 'authorization:', '://a:', 'https://', 'https://a:', 'http://a@', '=', ': ', 'token=', '"', ' ', '\u001b[', '-----BEGIN ']
+    const units = ['.token', 'a-', 'eyJ', 'eyJaaaaaaaa.', 'ghp_', 'github_pat_', 'sk-', 'xoxb-', 'AKIA', 'Bearer ', 'authorization:', '://a:', 'https://', 'https://a:', 'http://a@', '=', ': ', 'token=', '--token ', '--token "', '--', '-p', 'sshpass ', 'docker login ', 'mysql ', '--a-', '"', ' ', '\u001b[', '-----BEGIN ']
     const slow: string[] = []
     for (const unit of units) {
       const body = Array.from({ length: 100 }, () => unit.repeat(Math.floor(10_000 / unit.length))).join('\n')
