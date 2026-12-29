@@ -10,18 +10,16 @@ import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-heal
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
 import { storedSender, trackSender, type SenderHealth } from './driver-sender'
 import { bootTimeMs, orcaRuntimeId } from './driver-facts'
+import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
 import {
   LOCAL_HOST,
   collectRemoteFacts,
-  completeFacts,
   createGitReader,
   drivenByWorktree,
   eachLimited,
   goneIdentity,
-  knowsHolds,
   heldDoubleOf,
-  mergesOfOthers,
   readWorld,
   sessionLabel,
   shadowOf,
@@ -38,13 +36,12 @@ import type { PolicyState } from './driver-policy-store'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
-import { RECENT_ENTRIES, buildDriverView, driverRows } from './driver-view'
+import { RECENT_ENTRIES, buildDriverView, checkRows } from './driver-view'
 import { isObserved } from './session-driver-guards'
 import { openMerges } from './session-driver-merge'
-import { decideSession, initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
+import { initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
 import { hasOwnersSay } from './session-driver-work'
 import { workKey } from './work-item'
-import { withoutNews } from './driver-withheld-news'
 import { workStateLabel } from './work-states'
 
 export type { DriverPassDeps, GateRunRequest, NudgeRequest, NudgeSendResult } from './driver-pass-run'
@@ -64,6 +61,8 @@ export interface DriverPassResult {
   view: DriverView
   /** The rows for the supervisor's check, also those the view leaves out. Absent when the sessions were not judged. */
   rows?: DriverSessionView[]
+  /** What the view's rows and those for the supervisor's check are made from; its sessions are judged again after an owner action. Absent when the sessions were not judged. */
+  look?: LastLook
   /** Why the pass sent and ran nothing, or null. */
   blocked?: string | null
   /** Another process holds the lock: nothing was read or written. */
@@ -165,28 +164,16 @@ function decisionEntries(run: PassRun, o: Outcome, before: DriverRecord | null):
 }
 
 /** Read the record, decide and write, in one synchronous step. */
-function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: ReadonlyMap<string, DriverRecord>): void {
+function decideOne(run: PassRun, bench: Bench, target: Target, remote: RemoteFacts, records: ReadonlyMap<string, DriverRecord>): void {
   const { key } = target.identity
-  const { deps, now, ctx, world } = run
+  const { deps, now } = run
   const read = readRecord(deps.paths, key, now)
   if (read.error) storeFailed(run, read.error)
   const before = takeOverWork(run, target, remote, read.record, records)
   const { record, recovered } = recoverIntent(run, before)
-  const facts = completeFacts({ ctx, world, target, remote, record, gateJob: deps.gateJob(), now })
-  const worktreeMerges = mergesOfOthers(target.identity, records.values())
-  const judged = decideSession({
-    record,
-    identity: target.identity,
-    facts,
-    policy: remote.policy,
-    settings: deps.settings,
-    now,
-    worktreeMerges,
-    ...(target.shadowedBy !== undefined ? { shadowedBy: target.shadowedBy } : {})
-  })
-  const decided = knowsHolds(world) ? judged : withoutNews(record, judged)
-  const stored = store(run, before, decided.record)
-  const outcome: Outcome = { target, remote, facts, decision: decided.decision, record: stored ?? decided.record, recovered, worktreeMerges }
+  const judged = judge(bench, { target, remote, record, records: [...records.values()], gateJob: deps.gateJob(), now })
+  const stored = store(run, before, judged.record)
+  const outcome: Outcome = { target, remote, recovered, ...judged, record: stored ?? judged.record }
   run.outcomes.set(key, outcome)
   // Without a stored record the next pass finds the same news again: it is told then.
   if (stored) journal(run, decisionEntries(run, outcome, read.record))
@@ -264,7 +251,7 @@ function enterLostMessages(run: PassRun, records: readonly DriverRecord[]): void
   }
 }
 
-async function judgeSessions(run: PassRun): Promise<void> {
+async function judgeSessions(run: PassRun, bench: Bench): Promise<void> {
   const { deps, world } = run
   const listed = listRecords(deps.paths, run.now)
   for (const error of listed.errors) storeFailed(run, error)
@@ -282,7 +269,7 @@ async function judgeSessions(run: PassRun): Promise<void> {
         return
       }
       if (remote.problem) run.errors.push(`${sessionLabel(target.identity)}: ${remote.problem}`)
-      decideOne(run, target, remote, records)
+      decideOne(run, bench, target, remote, records)
     } catch (err: unknown) {
       run.errors.push(`${sessionLabel(target.identity)}: ${errorText(err)}`)
     }
@@ -351,6 +338,7 @@ function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, resta
 
 interface Work {
   run?: PassRun
+  bench?: Bench
   error?: string
   runtimeId?: string
   forges?: ReturnType<typeof noteForges>
@@ -378,14 +366,14 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, folder:
   const ctx = contextOf(deps, policy, now, restarted)
   const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems, ...world.warnings], blocked: (folder.unsafe ? folder.problem : null) ?? world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0, waitingForSender: 0, simulated: { sent: 0, refused: 0, started: 0 } }
   deps.onStep?.('reading and judging the work of each session')
-  await judgeSessions(run)
+  await judgeSessions(run, { ctx, world })
   notifyNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
   const forges = noteForges(run, lastBeat?.forges)
   const projectProblems = projectNameProblems({ settings: deps.settings, rules: policy.config, repos: world.repos })
   const health = noteSender(run, lastBeat?.noSender)
-  return { run, forges, projectProblems, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+  return { run, bench: { ctx, world }, forges, projectProblems, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
 }
 
 /** The pass's own report: heartbeat and view. Both are written also when the pass ended early. */
@@ -408,9 +396,9 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
   const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
-  // The check says nothing of sessions the owner may have paused.
-  const rows = outcomes && run && !knowsHolds(run.world) ? [] : outcomes && driverRows(outcomes, { now, stallMinutes: deps.settings.stallMinutes })
-  return { view, ...(rows ? { rows } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
+  const look = run && work.bench && { ...work.bench, settings: run.deps.settings, outcomes: [...run.outcomes.values()] }
+  const rows = look ? checkRows(look, now) : off ? [] : undefined
+  return { view, ...(rows ? { rows } : {}), ...(look ? { look } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
 }
 
 function tail(deps: DriverPassDeps, errors: string[]): JournalEntry[] {

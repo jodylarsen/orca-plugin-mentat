@@ -220,6 +220,7 @@ const isWork = shape({
   acceptedAt: optional(isNumber),
   acceptedTip: optional(isText),
   rev: optional(isCount),
+  marksRev: optional(isCount),
   exitAskedTip: optional(isText),
   uncheckedMerge: optional(isUncheckedMerge),
   uncheckedMerges: optional(listOf(isUncheckedMerge, MAX_UNCHECKED_MERGES))

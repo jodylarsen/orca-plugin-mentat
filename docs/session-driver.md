@@ -83,7 +83,8 @@ found this way.
 ## 3. Work items and completion criteria
 
 A work item is `{ host, worktree, branch, base, project, criteria[] }`, with a revision (`rev`) that
-goes up whenever its base, its criteria or its acceptance change. Criteria kinds:
+goes up whenever its base, its criteria, its acceptance or its marks of merges without their checks
+change. Criteria kinds:
 
 | Kind | Met when |
 |---|---|
@@ -241,7 +242,9 @@ rounds and exit marker are there again.
 
 **What the owner does applies to what the owner saw.** An owner action names the work item, its
 revision and, for an acceptance, the tip that were shown (`applyOwnerAction`). When one of them has
-changed, nothing is done and the owner is told why. An acceptance counts for one tip: a new commit
+changed, nothing is done and the owner is told why: whether it was the criteria or acceptance, or a merge
+without its checks, which the view did not show as it is. An acknowledgement names the checks the merge
+was shown to lack instead, and applies when what is still missing is a part of them. An acceptance counts for one tip: a new commit
 needs a new one. The owner can also lift the limits of a piece of work (`withOwnerReset`): fix
 rounds, nudge caps and messages whose delivery is not known. The daily cap stays.
 
@@ -1038,11 +1041,16 @@ Handlers:
 | `driver.setCriteria` | `key, workKey, workRev, criteria`, and `files` with `file-exists` |
 | `driver.accept` | `key, workKey, workRev, tip` |
 | `driver.clearHold` | `key, workKey, workRev, hold`: `uncertain` or `cap` |
-| `driver.acknowledgeMerge` | `key, workKey, workRev, tip, pr`: the merge that was shown. Without `pr` the tip has to tell which one it is |
+| `driver.acknowledgeMerge` | `key, workKey, workRev, tip, pr, unverified`: the merge that was shown and the checks it lacked. Without `pr` the tip has to tell which one it is; without `unverified` the revision has to be the current one |
 
 The last four carry the work the owner was looking at. When its key, its revision or, for an
-acceptance or an acknowledgement, its tip is no longer the current one, the request is refused with the reason, and the view
-shows the work as it is now. The worker checks criteria and paths again.
+acceptance or an acknowledgement, its tip is no longer the current one, the request is refused with the reason (§3 for an acknowledgement). The
+worker checks criteria and paths again.
+
+Right after an action, also a refused one, the session is judged again on its record as it is now and
+on the facts of the last pass (`judgeAgain` in `src/driver-judge.ts`), with the sessions of its worktree
+that a merge held; the lists, the counts and the supervisor's check follow. No git and no forge is read
+for it, and the judgement is only shown: the next pass decides, stores and tells.
 
 `uncertain` lifts the hold for messages that may have arrived; the step may then be sent again. `cap`
 lifts the limit on messages for a step and on fix rounds. Neither touches the daily limit. A review cap

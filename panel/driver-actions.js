@@ -218,12 +218,13 @@ export function createDriverController(deps) {
     })
   }
 
-  /** The merge the owner looked at still waits: the same pull request, at the same commit. */
-  const mergeStands = (asked) => Boolean(rowOf(asked.key)?.openMerges?.some((m) => sameWork(m, asked) && m.pr === asked.pr && m.tip === asked.tip))
+  /** The merge the owner looked at still waits: the same pull request, at the same commit, for no check that was not shown. */
+  const mergeStands = (asked) =>
+    Boolean(rowOf(asked.key)?.openMerges?.some((m) => m.workKey === asked.workKey && m.pr === asked.pr && m.tip === asked.tip && m.unverified.every((kind) => asked.unverified.includes(kind))))
 
   function askMerge(data) {
     if (ui.busy) return
-    const asked = { kind: 'acknowledge-merge', ...boundWork(data), tip: data.tip, pr: Number(data.pr) }
+    const asked = { kind: 'acknowledge-merge', ...boundWork(data), tip: data.tip, pr: Number(data.pr), unverified: (data.unverified || '').split(',').filter(Boolean) }
     if (mergeStands(asked)) ask(asked)
     else refuse('panel:driver-acknowledge', MERGE_CHANGED)
   }

@@ -9,7 +9,8 @@
  * Only types live here, so every driver module can import this file without a cycle.
  */
 import type { AgentState } from './protocol'
-import type { FactSource, ForgeFailure, ForgePart, MergeRead, RequiredRefusal } from './driver-forge-types'
+import type { FactSource, ForgeFailure, ForgePart, RequiredRefusal } from './driver-forge-types'
+import type { MergeHistory } from './driver-record-types'
 import type { NoWorkCode } from './driver-view-types'
 
 /** `off`: no passes. `observe`: passes read and journal what they would do. `act`: passes also do it. */
@@ -67,7 +68,7 @@ export interface CriterionResult {
 /** Where a work item's criteria came from. */
 export type WorkSource = 'default' | 'owner'
 
-export interface WorkItem {
+export interface WorkItem extends MergeHistory {
   /** `${host}:${worktreePath}#${branch}`. */
   key: string
   host: string
@@ -90,7 +91,6 @@ export interface WorkItem {
   /** Merges of this work that went ahead before its checks were met, one for each pull request, oldest first, capped. */
   uncheckedMerges?: UncheckedMerge[]
   uncheckedMerge?: UncheckedMerge // The one the previous version stored: only read, the next pass moves it.
-  mergeRead?: MergeRead // Its pull request as last read, when that was merged.
   createdAt: number
 }
 

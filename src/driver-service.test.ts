@@ -749,7 +749,7 @@ describe("the owner's actions", () => {
     const s = await known()
     assert.deepEqual(await s.service.setCriteria({ ...shown(s), criteria: ['committed', 'owner-accepted'] }), { ok: true })
     const row = s.service.view()?.sessions[0]
-    assert.deepEqual([row?.criteriaSource, row?.criteria.map((c) => [c.id, c.kind, c.status])], ['owner', [['C1', 'committed', 'unmet'], ['C2', 'owner-accepted', 'unknown']]])
+    assert.deepEqual([row?.criteriaSource, row?.criteria.map((c) => [c.id, c.kind, c.status])], ['owner', [['C1', 'committed', 'unmet'], ['C2', 'owner-accepted', 'unmet']]])
     assert.deepEqual(await s.service.accept(accepting(s)), { ok: true })
     assert.equal(s.service.view()?.sessions[0].criteria[1].status, 'met')
     assert.equal(recordOf(s.dir, 's1').work?.acceptedAt, T0)
@@ -782,7 +782,7 @@ describe("the owner's actions", () => {
     const record = recordOf(s.dir, 's1')
     writeRecord(s.deps.paths, { ...record, criteria: [{ id: 'C1', kind: 'file-exists', status: 'met', evidence: 'a.md' }, { id: 'C2', kind: 'file-exists', status: 'unmet', evidence: 'b.md' }] }, record.rev)
     await s.service.setCriteria({ ...shown(s), criteria: ['file-exists'], files: ['b.md', 'c.md', 'a.md'] })
-    assert.deepEqual(s.service.view()?.sessions[0].criteria.map((c) => c.status), ['unmet', 'unknown', 'met'])
+    assert.deepEqual(recordOf(s.dir, 's1').criteria.map((c) => c.status), ['unmet', 'unknown', 'met'])
   })
 
   it('acknowledges a merge without its checks, and only then asks the session to close out', async () => {

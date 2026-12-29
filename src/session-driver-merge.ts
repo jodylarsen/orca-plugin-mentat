@@ -97,6 +97,12 @@ function withMark(marks: readonly UncheckedMerge[], mark: UncheckedMerge): Unche
   return settled < 0 ? [...marks] : [...marks.filter((_, i) => i !== settled), mark]
 }
 
+/** The marks changed: what the owner does on a view of the work as it was before does not apply, the first mark included. */
+function marksChanged(work: WorkItem): Pick<WorkItem, 'rev' | 'marksRev'> {
+  const rev = (work.rev ?? 0) + 1
+  return { rev, marksRev: rev }
+}
+
 /** The work item with what is known of its merges now; the same object when nothing changed. */
 export function withMergeMarks(work: WorkItem, facts: SessionFacts, results: readonly CriterionResult[], now: number): WorkItem {
   const { uncheckedMerge: legacy, uncheckedMerges: _before, ...rest } = work
@@ -107,8 +113,7 @@ export function withMergeMarks(work: WorkItem, facts: SessionFacts, results: rea
   const marks = isNew ? withMark(kept, { ...seen, at: now }) : kept
   const changed = marks.length !== before.length || marks.some((mark, i) => mark !== before[i])
   if (!changed && !legacy) return work
-  // An acknowledgement of what was shown before must not cover what is new.
-  return { ...rest, ...(changed && before.length > 0 ? { rev: (work.rev ?? 0) + 1 } : {}), ...(marks.length > 0 ? { uncheckedMerges: marks } : {}) }
+  return { ...rest, ...(changed ? marksChanged(work) : {}), ...(marks.length > 0 ? { uncheckedMerges: marks } : {}) }
 }
 
 /** The merge of this pass when it lacks a check and the work item has no room for its mark. */
@@ -166,7 +171,7 @@ export function withMergeAcknowledged(record: DriverRecord, { workKey, pr }: Pic
     if (work.key !== workKey) return work
     const { uncheckedMerge: _legacy, ...rest } = work
     const uncheckedMerges = marksOf(work).map((mark) => (mark.pr === pr ? { ...mark, acknowledged: { kinds: [...mark.kinds], at: now } } : mark))
-    return { ...rest, rev: (work.rev ?? 0) + 1, uncheckedMerges }
+    return { ...rest, ...marksChanged(work), uncheckedMerges }
   }
   return {
     ...record,

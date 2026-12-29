@@ -291,7 +291,7 @@ test('driver tab: holds are shown with a button that carries the work shown', ()
 
 test('driver tab: a merge without its checks has a button for the work it was of', () => {
   const s = session({ workKey: 'w#main', workRev: 9, tip: 'fff', openMerges: [{ workKey: 'w#fix', workRev: 3, tip: 'abc', branch: 'fix', pr: 7, unverified: ['gates-pass'] }] })
-  const button = /data-driver-action="acknowledge-merge"[^>]* data-key="local:s1" data-work-key="w#fix" data-work-rev="3" data-tip="abc" data-pr="7"/
+  const button = /data-driver-action="acknowledge-merge"[^>]* data-key="local:s1" data-work-key="w#fix" data-work-rev="3" data-tip="abc" data-pr="7" data-unverified="gates-pass"/
   for (const over of [{ sessions: [s] }, { escalations: [s] }, { sessions: [s], escalations: [s] }]) {
     const html = render(view(over))
     assert.match(html, button)

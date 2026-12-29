@@ -1,5 +1,6 @@
 /** What the panel shows of the session driver (docs/session-driver.md section 9), built after each pass. Pure. */
-import { sessionLabel } from './driver-pass-facts'
+import type { LastLook } from './driver-judge'
+import { knowsHolds, sessionLabel } from './driver-pass-facts'
 import type { Outcome } from './driver-pass-run'
 import { forgeViews } from './driver-forge-health'
 import type { ForgeHostReads } from './driver-forge-types'
@@ -91,8 +92,13 @@ export function observedLately(view: Pick<DriverView, 'lastObservedAt'>, setting
   return typeof at === 'number' && now - at <= freshForMs(settings)
 }
 
-/** What the supervisor's check is made from: every row with work and every row that needs a decision, but none of a paused session. */
-export function driverRows(outcomes: readonly Outcome[], timing: { now: number; stallMinutes: number }): DriverSessionView[] {
+/**
+ * What the supervisor's check is made from: every row with work and every row that needs a decision, but
+ * none of a paused session, and none at all when it is not known who is paused.
+ */
+export function checkRows({ outcomes, world, settings }: LastLook, now: number): DriverSessionView[] {
+  if (!knowsHolds(world)) return []
+  const timing = { now, stallMinutes: settings.stallMinutes }
   return outcomes
     .filter((o) => !isPaused(o.facts.holds))
     .map((o) => ({ row: rowOf(o), driven: o.record.work !== null }))
@@ -108,6 +114,11 @@ function sessionPart(input: ViewInput): SessionPart {
     const { counts, withoutCriteria, withoutWork, withoutWorkTotal, sessions, escalations, sessionTotal, escalationTotal } = previous
     return { counts, withoutCriteria, withoutWork, withoutWorkTotal, sessions, escalations, sessionTotal, escalationTotal, lastObservedAt }
   }
+  return { lastObservedAt: input.off ? (previous?.lastObservedAt ?? null) : now, ...sessionsSeen(outcomes, settings, now) }
+}
+
+/** The rows, the lists and the counts of the sessions as they were judged. */
+export function sessionsSeen(outcomes: readonly Outcome[], settings: DriverRuntimeSettings, now: number): Omit<SessionPart, 'lastObservedAt'> {
   const counts = zeroCounts()
   for (const o of outcomes) counts[o.record.state] += 1
   const rows = outcomes.map((o) => ({ row: shownRow(o, settings), record: o.record }))
@@ -115,7 +126,6 @@ function sessionPart(input: ViewInput): SessionPart {
   const undecided = rows.filter((r) => isListed(r.row, r.record, { now, stallMinutes: settings.stallMinutes })).map((r) => r.row)
   const leftAlone = withoutWork(outcomes, settings, now)
   return {
-    lastObservedAt: input.off ? (previous?.lastObservedAt ?? null) : now,
     counts,
     withoutCriteria: outcomes.filter((o) => lacksCriteria(o, settings)).length,
     withoutWork: leftAlone.slice(0, MAX_VIEW_SESSIONS),

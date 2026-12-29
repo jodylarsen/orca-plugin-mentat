@@ -244,7 +244,7 @@ test('driver actions: the Driver tab is remembered across panel loads', () => {
 })
 
 const merge = { workKey: 'w#old', workRev: 2, tip: 'def', branch: 'old', pr: 7, unverified: ['ci-green'] }
-const mergePress = { key: 'k1', workKey: 'w#old', workRev: '2', tip: 'def', pr: '7' }
+const mergePress = { key: 'k1', workKey: 'w#old', workRev: '2', tip: 'def', pr: '7', unverified: 'ci-green' }
 
 test('driver actions: a merge is acknowledged after a confirmation, for the work of that merge', async () => {
   const h = harness()
@@ -254,7 +254,7 @@ test('driver actions: a merge is acknowledged after a confirmation, for the work
   assert.deepEqual(h.sent, [], 'a double-click does not confirm')
   h.now += CONFIRM_GAP_MS
   await h.press('confirm')
-  assert.deepEqual(h.sent, [['driver.acknowledgeMerge', { key: 'k1', workKey: 'w#old', workRev: 2, tip: 'def', pr: 7 }]])
+  assert.deepEqual(h.sent, [['driver.acknowledgeMerge', { key: 'k1', workKey: 'w#old', workRev: 2, tip: 'def', pr: 7, unverified: ['ci-green'] }]])
   assert.equal(h.controller.ui.confirm, null)
 })
 
@@ -265,12 +265,24 @@ test('driver actions: a merge that changed while the question was open is not ac
   assert.equal(h.controller.ui.confirm, null)
   assert.match(h.controller.ui.error, /was not acknowledged/)
   await h.press('acknowledge-merge', mergePress)
-  h.driver = driverView({ sessions: [bound({ openMerges: [{ ...merge, workRev: 3 }] })] })
+  h.driver = driverView({ sessions: [bound({ openMerges: [{ ...merge, workRev: 3, unverified: ['ci-green', 'gates-pass'] }] })] })
   h.now += CONFIRM_GAP_MS
   await h.press('confirm')
   assert.deepEqual(h.sent, [])
-  await h.press('acknowledge-merge', { ...mergePress, workRev: '3' })
+  await h.press('acknowledge-merge', { ...mergePress, workRev: '3', unverified: 'ci-green,gates-pass' })
   h.driver = driverView()
   h.controller.onSnapshot()
   assert.equal(h.controller.ui.confirm, null)
+})
+
+test('driver actions: a merge that lacks less than was shown is acknowledged', async () => {
+  const h = harness()
+  const two = { ...merge, unverified: ['gates-pass', 'ci-green'] }
+  h.driver = driverView({ sessions: [bound({ openMerges: [two] })] })
+  await h.press('acknowledge-merge', { ...mergePress, unverified: 'gates-pass,ci-green' })
+  h.driver = driverView({ sessions: [bound({ openMerges: [{ ...two, workRev: 3, unverified: ['ci-green'] }] })] })
+  h.controller.onSnapshot()
+  h.now += CONFIRM_GAP_MS
+  await h.press('confirm')
+  assert.deepEqual(h.sent.map(([, data]) => data.unverified), [['gates-pass', 'ci-green']])
 })

@@ -43,7 +43,7 @@ describe('work merged without its checks', () => {
   it('names the pull request, the branch and the checks, for the panel and the supervisor', () => {
     const { record } = decide({ facts: UNCHECKED })
     const [m] = merges(record)
-    assert.deepEqual(m, { workKey: record.work?.key, workRev: 0, branch: 'fix-x', pr: 7, tip: TIP, unverified: ['gates-pass', 'ci-green'] })
+    assert.deepEqual(m, { workKey: record.work?.key, workRev: 1, branch: 'fix-x', pr: 7, tip: TIP, unverified: ['gates-pass', 'ci-green'] })
     assert.match(driverNote([sessionView(record)], TIMING), /> merged without: gates-pass, ci-green \(PR #7 of "fix-x"\)/)
   })
 
@@ -252,6 +252,42 @@ describe('the acknowledgement', () => {
       assert.match(res.reason, why)
     })
   }
+
+  // Shown: the gates and CI are missing, the review was clean.
+  const reviewed = decide({ facts: UNCHECKED, ...withKinds(REVIEWED) }).record
+  const [seen] = merges(reviewed)
+  const nowMissing = (over: Partial<SessionFacts>) => {
+    const next = decide({ record: reviewed, facts: { ...UNCHECKED, ...over }, now: NOW + MIN }).record
+    return { missing: merges(next)[0]?.unverified, res: applyOwnerAction(next, seen, { kind: 'acknowledge' }, NOW + 2 * MIN) }
+  }
+  const DIRTY_REVIEW = { review: review({ verdict: 'findings' }) }
+
+  it('is accepted when one of the checks that were shown is met by now', () => {
+    const { missing, res } = nowMissing({ gates: gates() })
+    assert.deepEqual(missing, ['ci-green'])
+    assert.ok(res.ok)
+    assert.deepEqual(merges(res.record), [])
+  })
+
+  it('is refused when one more check is missing, and names it', () => {
+    const { missing, res } = nowMissing(DIRTY_REVIEW)
+    assert.deepEqual(missing, ['gates-pass', 'ci-green', 'review-clean'])
+    assert.ok(!res.ok)
+    assert.match(res.reason, /PR #7 of this work lacks more than was shown: review-clean\./)
+  })
+
+  it('is refused when one check was met and another is missing instead', () => {
+    const { missing, res } = nowMissing({ ...DIRTY_REVIEW, gates: gates() })
+    assert.deepEqual(missing, ['ci-green', 'review-clean'])
+    assert.ok(!res.ok && /lacks more than was shown: review-clean/.test(res.reason))
+  })
+
+  it('without the checks that were shown is refused for any change of the merge', () => {
+    const next = decide({ record: reviewed, facts: { ...UNCHECKED, gates: gates() }, now: NOW + MIN }).record
+    const { unverified: _shown, ...older } = seen
+    const res = applyOwnerAction(next, older, { kind: 'acknowledge' }, NOW + 2 * MIN)
+    assert.ok(!res.ok && /merge of this work.*changed since/.test(res.reason))
+  })
 
   it('is refused when nothing is open', () => {
     const done = acknowledged(record)

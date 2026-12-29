@@ -72,7 +72,7 @@ function mergeHtml(s, m, ui) {
   const missing = m.unverified.map(criterionLabel).join(', ')
   const button = driverButton({
     action: 'acknowledge-merge', label: 'Acknowledge the merge', focus: `merge:${s.key}:${m.workKey}:${m.pr}`, aria: `Acknowledge the merge of PR #${m.pr} of ${s.label || s.key}`,
-    disabled: ui.busy, data: { ...boundData(bound, true), pr: m.pr }
+    disabled: ui.busy, data: { ...boundData(bound, true), pr: m.pr, unverified: m.unverified.join(',') }
   })
   const question = `PR #${m.pr} of ${m.branch} was merged before this was verified: ${missing}. Acknowledge it? It then leaves this list, and its session may be asked to close out.`
   return `

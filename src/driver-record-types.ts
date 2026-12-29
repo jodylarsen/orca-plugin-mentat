@@ -3,8 +3,16 @@
  * disk. Types only; import them from `driver-types.ts`, which exports them too.
  */
 import type { AgentState } from './protocol'
-import type { UnreadStretch } from './driver-forge-types'
+import type { MergeRead, UnreadStretch } from './driver-forge-types'
 import type { CriterionKind, CriterionResult, DriverAction, GateReceipt, RuleId, WorkItem, WorkState } from './driver-types'
+
+/** What a work item remembers of its merges, besides the marks of those without their checks. */
+export interface MergeHistory {
+  /** Its pull request as last read, when that was merged. */
+  mergeRead?: MergeRead
+  /** The work's `rev` when those marks last changed: a view of an older one did not show them as they are. */
+  marksRev?: number
+}
 
 export interface NudgeRecord {
   at: number

@@ -22,11 +22,12 @@ import { gatePlaceProblem } from './driver-pass-look'
 import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './driver-runner'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { drivenNames } from './driver-shared-names'
-import { appendJournal, listRecords, readRecord, writeRecord, type DriverPaths } from './driver-store'
-import type { DriverGatesView, DriverMode, DriverRecord, DriverSessionView, DriverView } from './driver-types'
-import { RECENT_ENTRIES, buildDriverView, freshForMs, observedLately, settingsPart } from './driver-view'
+import { appendJournal, listRecords, writeRecord, type DriverPaths } from './driver-store'
+import type { DriverGatesView, DriverMode, DriverSessionView, DriverView } from './driver-types'
+import { RECENT_ENTRIES, buildDriverView, checkRows, freshForMs, observedLately, sessionsSeen, settingsPart } from './driver-view'
+import { judgeAgain, type LastLook } from './driver-judge'
 import { LONG_PASS_MS, createPassWatchdog } from './driver-watchdog'
-import { MAX_NOTE_CHARS, applyOwnerAction, driverNote, sessionView, type OwnerAction } from './session-driver'
+import { MAX_NOTE_CHARS, applyOwnerAction, driverNote, type OwnerAction } from './session-driver'
 import { isObserved, observedBecause } from './session-driver-guards'
 import { oneLine, shortSha } from './work-item'
 
@@ -121,7 +122,9 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   let lastEndedAt = 0
   let lastMs = 0
   let last: DriverView | undefined
-  /** The rows of the last look at the sessions, uncut. */
+  /** What the last pass that judged the sessions knew, with what the owner did since. */
+  let look: LastLook | null = null
+  /** Its rows for the supervisor's check, uncut. */
   let rows: DriverSessionView[] = []
   /** Why the last pass sent nothing, or null. */
   let blocked: string | null = null
@@ -244,6 +247,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     lastMs = lastEndedAt - began
     last = { ...result.view, gates: gatesNow() }
     rows = result.rows ?? rows
+    look = result.look ?? (settings.mode === 'off' ? null : look)
     blocked = result.blocked ?? null
     showChangedMeanwhile()
     if (!result.skipped && settings.mode !== 'off') cleanUp()
@@ -294,26 +298,27 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     planPass(deps.now() + POKE_DELAY_MS)
   }
 
-  /** Show a record as it is now, without waiting for a pass. */
-  const showRecord = (record: DriverRecord): void => {
-    if (running) changedMeanwhile.add(record.key)
-    putInView(record)
+  /** Show how a session's work stands with its record as it is now, without waiting for a pass. */
+  const showSession = (key: string): void => {
+    if (running) changedMeanwhile.add(key)
+    showAgain(new Set([key]))
   }
 
-  const putInView = (record: DriverRecord): void => {
-    const swap = (row: DriverSessionView): DriverSessionView => (row.key === record.key ? { ...sessionView(record, row.prUrl), ...(row.nameNote ? { nameNote: row.nameNote } : {}) } : row)
-    rows = rows.map(swap)
-    if (last) last = { ...last, sessions: last.sessions.map(swap), escalations: last.escalations.map(swap) }
+  /** Judge these sessions again on what the last pass read, and list and count anew. What is too old to be shown stays away. */
+  const showAgain = (keys: ReadonlySet<string>): void => {
+    if (!look || keys.size === 0) return
+    const now = deps.now()
+    look = judgeAgain(look, keys, listRecords(paths, now).records, { now, gateJob: gates.current() })
+    const { settings, outcomes } = look
+    rows = checkRows(look, now)
+    if (last && observedLately(last, settings, now)) last = { ...last, ...sessionsSeen(outcomes, settings, now) }
   }
 
   /** A pass may have judged a record as it was before the owner changed it: its view gets the record as it is. */
   const showChangedMeanwhile = (): void => {
-    const keys = [...changedMeanwhile]
+    const keys = new Set(changedMeanwhile)
     changedMeanwhile.clear()
-    for (const key of keys) {
-      const { record } = readRecord(paths, key, deps.now())
-      if (record) putInView(record)
-    }
+    showAgain(keys)
   }
 
   /** The change is made already: a journal that cannot be written is reported, not taken for a failed action. */
@@ -336,13 +341,13 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     if (!before) return refuse('That session is not known to the driver.')
     const res = applyOwnerAction(before, shown, action, now)
     if (!res.ok) {
-      showRecord(before)
+      showSession(before.key)
       deps.onView(false)
       return refuse(res.reason)
     }
     const written = writeRecord(paths, { ...res.record, criteria: knownResults(before, res.record) }, before.rev)
     if (!written.ok) return refuse('The change could not be stored: another process changed the record.')
-    showRecord(written.record)
+    showSession(before.key)
     journalOwner(actionText(action, shown, before), written.record)
     poke()
     return { ok: true }

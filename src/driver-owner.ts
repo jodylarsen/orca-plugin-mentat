@@ -16,15 +16,15 @@ export type Shown = ShownWork & { key: string }
 
 const fieldsOf = (request: unknown): Record<string, unknown> => (typeof request === 'object' && request !== null ? (request as Record<string, unknown>) : {})
 
+const isTextList = (value: unknown): value is string[] => Array.isArray(value) && value.every((v) => typeof v === 'string')
+
 /** Reads which session and work a request is about. */
 export function readShown(request: unknown): Shown | { error: string } {
-  const { key, workKey, workRev, tip, pr } = fieldsOf(request)
+  const { key, workKey, workRev, tip, pr, unverified } = fieldsOf(request)
   if (typeof key !== 'string') return { error: 'That session is not known to the driver.' }
   if (typeof workKey !== 'string' || typeof workRev !== 'number' || !Number.isInteger(workRev)) return { error: 'The request does not say which work it is about. Look at the session again.' }
-  return { key, workKey, workRev, ...(typeof tip === 'string' ? { tip } : {}), ...(typeof pr === 'number' ? { pr } : {}) }
+  return { key, workKey, workRev, ...(typeof tip === 'string' ? { tip } : {}), ...(typeof pr === 'number' ? { pr } : {}), ...(isTextList(unverified) ? { unverified } : {}) }
 }
-
-const isTextList = (value: unknown): value is string[] => Array.isArray(value) && value.every((v) => typeof v === 'string')
 
 /** The criteria the owner entered, checked again whatever the panel checked. */
 export function readCriteria(request: unknown): OwnerAction | { error: string } {

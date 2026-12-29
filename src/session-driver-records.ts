@@ -123,6 +123,8 @@ export interface ShownWork {
   workRev?: number
   tip?: string
   pr?: number
+  /** For a merge: the checks it was shown to lack. */
+  unverified?: readonly string[]
 }
 
 export type OwnerAction = { kind: 'criteria'; criteria: readonly Criterion[] } | { kind: 'accept' } | { kind: 'reset'; hold?: DriverHold } | { kind: 'acknowledge' }
@@ -130,14 +132,26 @@ export type OwnerAction = { kind: 'criteria'; criteria: readonly Criterion[] } |
 const ANOTHER_COMMIT = 'The work has another commit than the one shown. Look at it again.'
 const ANOTHER_MERGE = 'The merge that waits is of another commit or pull request than the one shown. Look at it again.'
 const CHANGED = 'The criteria or the acceptance of this work changed since they were shown. Look at them again.'
+const MARKS_CHANGED = 'A merge of this work without its checks, or what such a merge lacks, changed since the work was shown. Look at it again.'
+
+/** What changed since the work was shown at the revision the owner names. */
+const changedSince = (shown: ShownWork, { marksRev = 0 }: WorkItem): string => (shown.workRev !== undefined && shown.workRev < marksRev ? MARKS_CHANGED : CHANGED)
+
+/** Why the merge that waits is not the one that was shown. With the checks that were shown, only one that was not among them counts; without them, any change of the work. */
+function mergeProblem(work: WorkItem, shown: ShownWork): string | null {
+  const merge = shownMerge(work, shown)
+  if (!merge) return ANOTHER_MERGE
+  if (!shown.unverified) return shown.workRev === (work.rev ?? 0) ? null : changedSince(shown, work)
+  const others = merge.unverified.filter((kind) => !shown.unverified?.includes(kind))
+  return others.length > 0 ? `PR #${merge.pr} of this work lacks more than was shown: ${others.join(', ')}. Look at it again.` : null
+}
 
 /** The merge may be of a branch the session has left since. */
 function acknowledgeProblem(record: DriverRecord, shown: ShownWork): string | null {
   const work = workByKey(record, shown.workKey)
   if (!work) return 'The session is on other work than the one shown. Look at it again.'
   if (openMergesOf(work).length === 0) return 'That merge was acknowledged already, or its checks are met now.'
-  if (shown.workRev !== (work.rev ?? 0)) return CHANGED
-  return shownMerge(work, shown) ? null : ANOTHER_MERGE
+  return mergeProblem(work, shown)
 }
 
 /** Why the action does not apply to the work as it is now, or null. */
@@ -146,7 +160,7 @@ function ownerActionProblem(record: DriverRecord, shown: ShownWork, action: Owne
   const { work, lastTip, holds } = record
   if (!work) return 'This session has no work item now.'
   if (shown.workKey !== work.key) return 'The session is on other work than the one shown. Look at it again.'
-  if (shown.workRev !== (work.rev ?? 0)) return CHANGED
+  if (shown.workRev !== (work.rev ?? 0)) return changedSince(shown, work)
   if (action.kind === 'criteria') {
     const problems = [...criteriaProblems(action.criteria), ...prerequisiteProblems(action.criteria.map((c) => c.kind))]
     return problems.length > 0 ? problems.join('; ') : null
