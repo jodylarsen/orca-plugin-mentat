@@ -364,6 +364,80 @@ describe('bases and merges', () => {
   })
 })
 
+describe('finished work whose session waits for a person', () => {
+  const DELIVERED = { files: { 'a.md': true } }
+  const own = withKinds(['committed'], ['a.md'])
+  const run = (over: Partial<SessionFacts>, record: DriverRecord | null = null, now = NOW) => decide({ facts: facts({ ...DELIVERED, ...over }), record, now, ...(record ? {} : own) })
+  const cases: Array<[string, Partial<SessionFacts>, WorkState, RuleId]> = [
+    ['a permission prompt', { session: session({ permissionWait: true }) }, 'needs_owner', 'permission-wait'],
+    ['an open owner question', { holds: holds({ ownerQuestionOpen: true }) }, 'needs_owner', 'owner-question'],
+    ['a blocker in the last message', { session: session({ lastMessage: 'BLOCKED: no access' }) }, 'blocked', 'agent-blocked'],
+    ['the status blocked', { session: session({ status: 'blocked' }) }, 'blocked', 'agent-blocked'],
+    ['a running turn', { session: session({ status: 'working' }) }, 'working', 'working'],
+    ['nothing', {}, 'done', 'done'],
+    ['a question in the last message', { session: session({ lastMessage: 'Want me to do more?' }) }, 'done', 'done'],
+    ['a turn that was cut off', { session: session({ lastTurnOutcome: 'failure' }) }, 'done', 'done'],
+    ['a prompt of a session that is gone', { session: session({ present: false, permissionWait: true }) }, 'done', 'done'],
+    ['a turn of a session that cannot be reached', { session: session({ reachable: false, status: 'working' }) }, 'done', 'done']
+  ]
+  for (const [name, over, state, rule] of cases) {
+    it(`shows ${name}`, () => {
+      const { decision } = run(over)
+      assert.deepEqual([decision.state, decision.rule, decision.actions.map((a) => a.kind)], [state, rule, state === 'blocked' ? ['escalate'] : []])
+    })
+  }
+
+  it('is done again when the session and its worktree go away, whatever it showed last', () => {
+    for (const [name, over, state] of cases) {
+      const before = run(over).record
+      assert.equal(before.state, state)
+      const gone = run({ git: null, gates: null, files: {}, worktreeGone: true, session: session({ present: false, reachable: false }) }, before, NOW + MIN).decision
+      assert.deepEqual([gone.state, gone.rule], ['done', 'done'], name)
+    }
+    const inReview = withKinds(['committed', 'pr-open'])
+    for (const [name, over, state] of cases.slice(0, 5)) {
+      const silent = { pr: null, prSource: 'error' as const }
+      const before = [over, { ...over, ...silent }, { ...over, ...silent }].reduce<DriverRecord | null>((record, facts_, i) => decide({ facts: facts(facts_), record, now: NOW + i * MIN, ...inReview }).record, null)
+      assert.equal(before?.state, state, name)
+      const gone = run({ ...silent, git: null, gates: null, worktreeGone: true, session: session({ present: false, reachable: false }) }, before, NOW + 3 * MIN).decision
+      assert.equal(gone.state, 'done', `${name}, while the forge did not answer`)
+    }
+    const open = decide({ facts: facts({ session: session({ status: 'working' }) }) }).record
+    const lost = run({ git: null, gates: null, worktreeGone: true, session: session({ present: false, reachable: false }) }, open, NOW + MIN).decision
+    assert.equal(lost.state, 'unknown', 'work that was not finished is not done')
+  })
+})
+
+describe('work merged without its checks', () => {
+  const red = { ...MERGED, pr: pr({ merged: true, closed: true, ci: 'failure' }) }
+  const noMerge = withKinds(['committed', 'pr-open', 'ci-green'])
+
+  it('waits for the owner also when no criterion asks for the merge', () => {
+    const { decision, record } = decide({ facts: red, ...noMerge })
+    assert.deepEqual([decision.state, decision.rule, decision.actions], ['merged', 'merged-unverified', []])
+    assert.equal(needsDecision(sessionView(record), { now: NOW, stallMinutes: 120 }), true)
+    assert.equal(decide({ facts: { ...red, session: session({ present: false }) }, ...noMerge }).decision.state, 'done')
+  })
+
+  it('waits for the owner on the next branch, whose work is finished without a merge', () => {
+    const first = decide({ facts: red }).record
+    const { decision } = decide({ record: first, facts: facts({ git: git({ branch: 'fix-y' }), pr: 'none' }), ...withKinds(['committed']) })
+    assert.deepEqual([decision.state, decision.rule], ['merged', 'merged-unverified'])
+  })
+
+  it('is not hidden by a question in the last message, and is by a prompt', () => {
+    for (const kinds of [{}, noMerge]) {
+      const said = (over: Partial<SessionFact>) => decide({ facts: { ...red, session: session(over) }, ...kinds }).decision.rule
+      assert.equal(said({ lastMessage: 'Should I merge?' }), 'merged-unverified')
+      assert.equal(said({ lastMessage: 'Which one do you prefer?' }), 'merged-unverified')
+      assert.equal(said({ lastMessage: 'BLOCKED: no access' }), 'agent-blocked')
+      assert.equal(said({ permissionWait: true }), 'permission-wait')
+    }
+    const clean = decide({ facts: { ...MERGED, session: session({ lastMessage: 'Which one do you prefer?' }) } }).decision
+    assert.equal(clean.rule, 'asked-owner', 'the exit routine still waits for the answer')
+  })
+})
+
 describe('a file and the acceptance by the owner before the merge', () => {
   const EXISTS = { 'a.md': true }
   const LANDS: Array<[string, CriterionKind[], Partial<SessionFacts>, WorkState]> = [

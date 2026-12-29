@@ -13,7 +13,7 @@ import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { MERGE_NOT_ASKED, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { openMergesOf, shownUnverified, unlistedMerge, withKnownMerge, withMergeMarks, withMergeRead } from './session-driver-merge'
-import { applyRules, capIsPast, newsAbout, type Context, type DecideInput, type Verdict } from './session-driver-rules'
+import { applyRules, capIsPast, newsAbout, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
 import { STALL_STATES, hasStalled, transitionKind } from './work-states'
@@ -365,12 +365,12 @@ function escalationKey(verdict: Verdict, factsKey: string, { quietSince, stallMi
  * is not known for it, until everything was read again. A pass that did not come to look (git not read,
  * no branch) ends nothing.
  */
-function trackUnread(verdict: Verdict, base: DriverRecord, isOtherWork: boolean, { work, input: { facts, now } }: Context): UnreadStretch | undefined {
+function trackUnread({ verdict, finished }: Pick<Judged, 'verdict' | 'finished'>, base: DriverRecord, isOtherWork: boolean, { work, input: { facts, now } }: Context): UnreadStretch | undefined {
   const before = isOtherWork ? undefined : base.unread
   if (!work || !facts.git) return before && { tip: before.tip, since: before.since }
   const { tip } = facts.git
-  const stretch = before?.tip === tip ? { tip, since: before.since } : { tip, since: now }
-  if (!verdict.unread) return before && !isForgeRead(work, facts) ? stretch : undefined
+  const stretch = { tip, since: before?.tip === tip ? before.since : now, ...(finished ? { finished } : {}) }
+  if (!verdict.unread) return (before || finished) && !isForgeRead(work, facts) ? stretch : undefined
   const state = before?.held ?? { from: isOtherWork ? ('unknown' as const) : base.state, ...(base.lastTip !== undefined ? { fromTip: base.lastTip } : {}) }
   return { ...stretch, held: { ...state, part: verdict.unread } }
 }
@@ -480,7 +480,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
   const facts = known ? withKnownMerge(given.facts, known) : given.facts
   const input: DecideInput = { ...given, facts }
   const ctx = buildContext(input, base, resolved)
-  const { verdict: ruled, roundCap, workStep } = applyRules(ctx)
+  const { verdict: ruled, roundCap, workStep, finished } = applyRules(ctx)
   // The key of the state the rules gave: at a nudge cap it stays the key the nudges were counted for.
   const factsKey = computeFactsKey(ruled.state, facts, {
     asksForGates: ctx.criteria.some((c) => c.kind === 'gates-pass'),
@@ -498,7 +498,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
   const stateSince = stateChanged ? now : base.stateSince
   const lastProgressAt = stateChanged || tipChanged ? now : base.lastProgressAt
 
-  const unread = trackUnread(verdict, base, resolved.changed, ctx)
+  const unread = trackUnread({ verdict, finished }, base, resolved.changed, ctx)
   const from = input.record && !resolved.changed ? was : undefined
   const waited = resolved.changed ? undefined : base.slotWait
   const slotWait = isHeld ? waited : trackSlotWait(guards, waited, input)

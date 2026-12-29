@@ -75,8 +75,10 @@ export interface MergeRead {
 /** A stretch of passes in which something the work needs of the forge was not read. */
 export interface UnreadStretch {
   tip: string
-  /** The first pass at this tip whose state was `unknown` for it. */
+  /** The first pass at this tip whose state was `unknown` for it, or in which finished work showed what its session says. */
   since: number
+  /** The work was finished when it was last read, and nothing read since says otherwise. */
+  finished?: 'merged' | 'done'
   /** Only while the state is `unknown` for it: what was not read, and the state before with its tip. The record's clocks are still those of that state. */
   held?: { part: ForgePart; from: WorkState; fromTip?: string }
 }

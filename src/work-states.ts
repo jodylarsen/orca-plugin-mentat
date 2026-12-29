@@ -92,12 +92,12 @@ const STATES: Record<WorkState, WorkStateDef> = {
   merged: {
     label: 'merged',
     meaning: 'The work is merged and its session is still open.',
-    enterWhen: 'Every criterion is met, a merge among them, and Orca still lists the session.'
+    enterWhen: 'Every criterion is met, Orca still lists the session, and a merge is among the criteria or went ahead without its checks.'
   },
   done: {
     label: 'done',
     meaning: 'Every completion criterion is met.',
-    enterWhen: 'Every criterion is met and there is no session left to close out.'
+    enterWhen: 'Every criterion is met, there is no session left to close out, and the session waits for nobody.'
   },
   working: {
     label: 'working',

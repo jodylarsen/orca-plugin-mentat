@@ -231,9 +231,9 @@ action is due, subject to the guards in §4.2.
 | 3a | As 3, and the session and its worktree are both gone: work that was finished at the last pass that could tell | `done` | `done` | none |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused | `paused` | `paused` | none |
-| 5a | As 6, but this work or work on an earlier branch of the session was merged without a check, and the owner has not acknowledged that | `merged` | `merged-unverified` | none; on the list |
+| 5a | Every criterion met or merged without it (§3), session still open, and this work or work on an earlier branch of the session was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list |
 | 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 hold it |
-| 7 | Every criterion met or merged without it | `done` | `done` | none |
+| 7 | Every criterion met or merged without it. For a session that is listed and can be reached, rules 9 to 12 come before it; a question in the last message (14) does not | `done` | `done` | none |
 | 8 | Session not listed or not reachable, and a criterion is known to be unmet, or what is not known can never be read (no forge set up, no CI) | `session_lost` | `session-lost` | escalate |
 | 8a | As 8, no criterion is known to be unmet, and one is not known because its fact was not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 9 | Permission wait, or status `waiting` | `needs_owner` | `permission-wait` | none; stall alarm |
@@ -284,6 +284,11 @@ missing. When the forge does not answer and everything that was read is met, the
 rule 8a then gives the state a session that is there would get, and the reason names both the session
 and the fact that was not read.
 
+Finished work whose session waits for a person is not shown as `done`: a prompt, an open owner question, a
+reported blocker and a running turn come first. A closing "Want me to do more?" does not, or finished work
+would stay on the list. When the session and its worktree then go away, the work is `done` again (rule 3a),
+whatever the session showed last.
+
 **When a part of the forge's facts was not read** (the pull request, its CI state, its review verdict), the
 driver remembers one thing: a merge. It is the one fact about a pull request that cannot become untrue. When
 a pass reads the work's pull request as merged, the work item keeps it as read, with the tip, the base and the
@@ -307,8 +312,8 @@ Nothing else is remembered. Other work is judged by the facts of the pass:
   what was not read give `unknown` and send nothing. A `failure` or a conflict that was read stands when only
   another part is missing.
 - No turn is resumed on an unknown state (rule 13): what stopped the work may be what nobody could read.
-- What the session itself reports still shows: a prompt, an open question, a blocker, a turn. Work that was
-  finished is not shown as working, as with the forge answering.
+- What the session itself reports still shows: a prompt, an open question, a blocker, a turn. Merged work
+  is not shown as working, as with the forge answering.
 - No merge is marked as one without a check that was not read, and no mark is changed or cleared by such a pass.
 - An answer that says "not known" is an answer: a forge that works out whether a pull request can be merged, or
   says "blocked", "behind" or "draft", leaves nothing unread, and rule 33a keeps the merge message back.

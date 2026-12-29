@@ -294,13 +294,13 @@ describe('a session rule during an outage', () => {
     assert.match(out.reason, /not known whether its work is finished.*did not answer/)
   })
 
-  it('shows no finished work as working', () => {
+  it('shows no merged work as working, and other finished work as it does when the forge answers', () => {
     const pass = player()
     pass(0, { ...f, session: session({ permissionWait: true }) })
     assert.equal(pass(2, silent({ ...f, session: session({ status: 'working' }) })).state, 'merged')
     const open = player(withKinds(['committed', 'pushed', 'pr-open']))
     assert.equal(open(0, facts()).state, 'done')
-    assert.equal(open(2, silent(facts({ session: session({ status: 'working' }) }))).state, 'unknown')
+    assert.equal(open(2, silent(facts({ session: session({ status: 'working' }) }))).state, 'working')
   })
 
   it('shows a prompt of a session that came back to merged work', () => {

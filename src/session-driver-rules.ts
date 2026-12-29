@@ -163,14 +163,27 @@ function mergesText([first, ...more]: readonly OpenMerge[]): string {
   return `PR #${first.pr} of ${quoteName(first.branch)} was merged without ${first.unverified.join(', ')}${rest}`
 }
 
+/** States in which a session shows something of its own over finished work. */
+const OVER_FINISHED: ReadonlySet<WorkState> = new Set<WorkState>(['needs_owner', 'blocked', 'working'])
+
+/** What the stored criteria say of work whose session showed something else at the last pass. */
+function finishedUnder({ state, criteria, unverified = [] }: DriverRecord): 'merged' | 'done' | null {
+  if (!OVER_FINISHED.has(state) || criteria.length === 0) return null
+  if (criteria.some((c) => c.status !== 'met' && !unverified.includes(c.kind))) return null
+  return criteria.some((c) => MERGE_KINDS.includes(c.kind)) ? 'merged' : 'done'
+}
+
 /**
  * How the work stood at this tip when it was finished and nothing has been read since that says otherwise.
  * A pass that did not read what the work needs of the forge decided nothing about that.
  */
 function finishedBefore(record: DriverRecord | null, tip: string | undefined): 'merged' | 'done' | null {
-  const held = record?.unread?.held
+  const { finished, held } = record?.unread ?? {}
+  if (finished && record?.unread?.tip === tip) return finished
   const [state, at] = held ? [held.from, held.fromTip] : [record?.state, record?.lastTip]
-  return at === tip && (state === 'merged' || state === 'done') ? state : null
+  if (at !== tip) return null
+  if (state === 'merged' || state === 'done') return state
+  return record && !record.unread ? finishedUnder(record) : null
 }
 
 /** Rule 3a. The session and its worktree are gone: what was finished then stays as it was, and there is nothing left to read. */
@@ -201,15 +214,15 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   return null
 }
 
-/** Rules 6 and 7, before the holds. */
+/** Rules 5a to 7, before the holds. */
 function finishedRules(ctx: WorkContext): Verdict | null {
   if (!isFinished(ctx)) return null
-  const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
-  if (merged && ctx.input.facts.session.present) {
-    if (ctx.unacknowledged.length > 0) {
-      const reason = `${mergesText(ctx.unacknowledged)}, and the owner has not acknowledged that.`
-      return { state: 'merged', rule: 'merged-unverified', reason, next: 'acknowledge the merge in the Driver tab' }
-    }
+  const { present } = ctx.input.facts.session
+  if (present && ctx.unacknowledged.length > 0) {
+    const reason = `${mergesText(ctx.unacknowledged)}, and the owner has not acknowledged that.`
+    return { state: 'merged', rule: 'merged-unverified', reason, next: 'acknowledge the merge in the Driver tab' }
+  }
+  if (present && MERGE_KINDS.some((kind) => wants(ctx, kind))) {
     // The exit routine may remove the worktree.
     if (ctx.git.treeUnknown !== undefined) return treeUnknown(ctx.git.treeUnknown)
     return nudge('merged', 'exit-routine', `The work is merged${ctx.unverified.length > 0 ? ` without ${ctx.unverified.join(', ')}` : ''} and its session is still open.`, exitRoutineStep())
@@ -294,10 +307,19 @@ function sessionRules(ctx: WorkContext, pipeline: Verdict | null): Verdict | nul
   return lastMessageRules(ctx, pipeline)
 }
 
-/** What the session shows over finished work: nothing once all is done, and not that it works on the exit routine. */
+/**
+ * What the session shows over finished work. A prompt, an open owner question and a blocker always do. A
+ * running turn does over `done`, while merged work is not shown as working on its exit routine. A mere
+ * question in the last message holds only the exit routine: "Want me to do more?" must not keep finished
+ * work on the list. A session that is gone or cannot be reached shows nothing over `done`.
+ */
 function finishedSession(ctx: WorkContext, verdict: Verdict, state: WorkState): Verdict | null {
-  const held = state === 'done' ? null : sessionRules(ctx, verdict)
-  return held?.rule === 'working' ? null : held
+  const isDone = state === 'done'
+  if (isDone && goneText(ctx.input.facts.session) !== null) return null
+  const held = sessionRules(ctx, verdict)
+  if (held?.rule === 'working' && !isDone) return null
+  if (held?.rule === 'asked-owner' && (isDone || ctx.unacknowledged.length > 0)) return null
+  return held
 }
 
 /**
@@ -580,6 +602,8 @@ export interface Judged {
   roundCap?: RoundCap
   /** The rule of the step the work itself needs, whatever hides it. */
   workStep?: RuleId
+  /** This pass did not read what the work needs of the forge, and the work was finished before. */
+  finished?: 'merged' | 'done'
 }
 
 export function applyRules(ctx: Context): Judged {
@@ -598,5 +622,5 @@ export function applyRules(ctx: Context): Judged {
   const wasFinished = pipeline.unread && ctx.input.record?.work?.key === ctx.work.key ? finishedBefore(ctx.input.record, git.tip) : null
   const bySession = wasFinished ? finishedSession(withWork, pipeline, wasFinished) : sessionRules(withWork, pipeline)
   const verdict = lostRule(withWork) ?? bySession ?? interruptedRule(withWork, pipeline) ?? pipeline
-  return { verdict, ...(due ? { workStep: due } : {}), ...(cap ? { roundCap: cap } : {}) }
+  return { verdict, ...(due ? { workStep: due } : {}), ...(cap ? { roundCap: cap } : {}), ...(wasFinished ? { finished: wasFinished } : {}) }
 }
