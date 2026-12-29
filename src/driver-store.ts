@@ -188,6 +188,16 @@ const isReceipt: Check = value => isReceiptShape(value) && isObject(value) && (!
 const isResult = shape({ id: isText, kind: isText, status: isText, evidence: isText })
 const isKindList = listOf(oneOf(CRITERION_KINDS), CRITERION_KINDS.length)
 const isUncheckedMerge = shape({ pr: isNumber, tip: isText, kinds: isKindList, at: isNumber, acknowledged: optional(shape({ kinds: isKindList, at: isNumber })) })
+const isLastRead = shape({
+  tip: isText,
+  base: isText,
+  rev: isCount,
+  rule: isText,
+  state: isText,
+  about: isText,
+  read: listOf(oneOf(['pr', 'ci', 'review', 'mergeable']), 4),
+  mergedPr: optional(isNumber)
+})
 const isWork = shape({
   key: isText,
   worktreePath: isText,
@@ -199,7 +209,7 @@ const isWork = shape({
   acceptedTip: optional(isText),
   rev: optional(isCount),
   exitAskedTip: optional(isText),
-  mergeRead: optional(shape({ pr: isNumber, tip: isText, base: isText })),
+  lastRead: optional(isLastRead),
   uncheckedMerge: optional(isUncheckedMerge),
   uncheckedMerges: optional(listOf(isUncheckedMerge, MAX_UNCHECKED_MERGES))
 })

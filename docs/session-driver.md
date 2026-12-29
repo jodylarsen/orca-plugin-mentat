@@ -214,7 +214,6 @@ action is due, subject to the guards in §4.2.
 | 3 | Git facts not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused | `paused` | `paused` | none |
-| 5b | Checked before 5a: this work was read as merged at this tip, and what that rests on was not read in this pass (below) | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 5a | As 6, but this work or work on an earlier branch of the session was merged without a check, and the owner has not acknowledged that | `merged` | `merged-unverified` | none; on the list |
 | 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 hold it |
 | 7 | Every criterion met or merged without it | `done` | `done` | none |
@@ -254,6 +253,7 @@ action is due, subject to the guards in §4.2.
 | 35 | A `file-exists` criterion unmet | `unfinished` | `continue` | nudge |
 | 36 | Only `owner-accepted` unmet | `needs_owner` | `owner-accept` | none |
 | 37 | Nothing above | `blocked` | `no-rule` | escalate |
+| 38 | Checked after the rules, over all of them: this pass did not read a part of the forge's facts that the last decision at this tip rests on, and its verdict is another one (below) | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 
 Rules 16 to 19 apply only when the criteria include `gates-pass`; 20 only with `pushed` (19a too); 21 to 34
 only with a pull-request criterion (`pr-open`, `ci-green`, `review-clean`, `pr-merged`) or
@@ -264,16 +264,26 @@ missing. When the forge does not answer and everything that was read is met, the
 rule 8a then gives the state a session that is there would get, and the reason names both the session
 and the fact that was not read.
 
-**A pass that cannot read a merge does not undo it.** The work item keeps the merge the forge last reported
-(`mergeRead`: pull request, tip and base). While the pull request is not read, or it is and the CI state or
-review verdict that was met before is not, rule 5b holds: no gate run, no message, no alarm, and the marks of
-merges without their checks stay as they are. The reason names the fact and says that the work was merged when
-it was last read. A dirty tree gets no message either: whether it is new work or what the exit routine clears
-away is decided once the merge is known again. A prompt or a question the session waits on still shows, as it
-does for merged work. The merge counts for that work item, tip and base only; anything else is judged
-from the facts of the pass, and an answer that says otherwise ends it. When the forge answers again the
-work is where it was, and the exit routine is asked for if it was due and not asked for yet. Work whose
-criteria name no pull request and are met in git does not need the forge, so an outage does not touch it.
+**Losing a fact can make a decision unknown; it can never make it another decision.** The work item
+remembers the decision made on the fullest read of the forge at its tip (`lastRead`,
+`src/session-driver-reads.ts`): the rule, the state, and which parts were read (the pull request, its CI state,
+its review verdict, whether it can be merged). When a pass did not read one of those parts, its verdict stands
+only when it is the same decision; otherwise the state is `unknown` with rule `facts-unknown`, and the reason
+names the part and the state when it was last read. Then nothing is sent, run, raised or counted: the marks of
+merges, the nudge counts and the fix rounds stay as they are, and the first pass that reads as much again goes
+on from there. It is one check over all rules, so a new rule needs none of its own.
+
+- It holds for the same work, base and tip. A new tip is judged from the facts of its own pass: new commits on a
+  branch whose pull request was read as closed get the push message during an outage. So is work whose
+  criteria or acceptance changed, unless it was merged: a merge counts whatever the criteria are.
+- A part that was never read for this tip is no loss. A forge that is not set up or never answered holds
+  nothing back, and a new pull request may wait for its first CI state. Parts that do not apply are no loss
+  either: whether a merged pull request can be merged, or the CI of a closed one.
+- Rules about the session itself read nothing from the forge and still show: a prompt, an open question, a
+  blocker and, for unfinished work, a turn or a session that is gone. A question in the last message is
+  judged with the step that is due, so a new one shows once the forge answers.
+- Work whose criteria name no pull request and that needs nothing more from the forge is not touched.
+- A dirty tree on merged work gets no message: whether it is new work or leftovers depends on the merge.
 
 Fix rounds are counted from facts: one round per distinct tip whose required gates failed, per
 distinct head whose CI failed, and the review tool's own round number. Defaults: gates 3, CI 2,
@@ -893,9 +903,8 @@ Work and criteria:
   and back, and each change is a journal line. A forge that comes and goes fills the journal faster.
 - A merge that no pass has read yet is not known during an outage, so the work is judged as if it were open.
   One that is first seen while its CI state cannot be read is listed as merged without it until it can.
-- While a forge does not answer, a wrong base, a closed pull request or a missing CI it reported before does
-  not hold a message back: a session whose turn was cut off can be asked to resume, and commits that `origin`
-  lacks can be asked for after a merge into another base.
+- A forge that turns "can be merged" into "not known" for good at the same tip leaves the work `unknown` until it
+  says so again or a commit follows, also when its CI has failed meanwhile. It is listed after `stallMinutes`.
 - When the base branch cannot be resolved, a clean branch stays `unmanaged`; only the reason says so.
 
 Pushed (§3):

@@ -77,8 +77,6 @@ export interface Context {
   unverified: CriterionKind[]
   /** The merges without all their checks that the owner has not acknowledged, of this work and of the branches the session left. */
   unacknowledged: OpenMerge[]
-  /** The work was read as merged at this tip, and this pass could not read what that rests on: which fact. */
-  unreadMerge?: string
   interrupted: boolean
   failedGateTips: string[]
   failedCiHeads: string[]
@@ -165,7 +163,9 @@ function mergesText([first, ...more]: readonly OpenMerge[]): string {
 function goneForGood({ input: { record, facts }, unacknowledged }: Context): Verdict | null {
   if (!facts.worktreeGone || facts.session.present) return null
   if (record?.state === 'unmanaged') return { state: 'unmanaged', rule: 'no-work', reason: 'The session and its worktree are gone.' }
-  if (record?.state !== 'merged' && record?.state !== 'done') return null
+  // After a pass that could not read the forge, what the last full read gave.
+  const state = record?.state === 'unknown' ? record.work?.lastRead?.state : record?.state
+  if (state !== 'merged' && state !== 'done') return null
   const missing = unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''
   return { state: 'done', rule: 'done', reason: `The session and its worktree are gone${missing}.` }
 }
@@ -242,16 +242,10 @@ function goneText({ present, reachable }: SessionFacts['session']): string | nul
   return present ? 'The session cannot be reached' : 'Orca no longer lists the session'
 }
 
-/**
- * Rule 5b, before anything that a merge ends: no gate, commit or push is due for merged work, so nothing is
- * asked for while it is not known. What the session itself waits for shows as it does for merged work.
- */
-function unreadMergeRule(ctx: WorkContext, unread: string): Verdict {
-  const { session } = ctx.input.facts
-  const held = session.present && MERGE_KINDS.some((kind) => wants(ctx, kind)) ? sessionRules(ctx, 'exit-routine') : null
-  if (held && held.rule !== 'working') return held
+/** The verdict of a pass that lacks a fact the last decision rests on: nothing is decided. */
+export function undecided({ session }: SessionFacts, why: string): Verdict {
   const gone = goneText(session)
-  return factsUnknown(`${gone ? `${gone}, and it is not known whether its work is finished. ` : ''}${unread}`)
+  return factsUnknown(`${gone ? `${gone}, and it is not known whether its work is finished. ` : ''}${why}`)
 }
 
 /** Rules 8 and 8a. Work is called unfinished only when something is known to be missing. */
@@ -549,7 +543,6 @@ export function applyRules(ctx: Context): Judged {
   const { git } = ctx.input.facts
   if (!git || !ctx.work) return { verdict: gitUnknown(ctx.input.facts), ...keep }
   const withWork: WorkContext = { ...ctx, git, work: ctx.work }
-  if (ctx.unreadMerge !== undefined) return { verdict: unreadMergeRule(withWork, ctx.unreadMerge), ...keep }
   const finished = finishedRules(withWork)
   if (finished) {
     const held = finished.state !== 'done' ? sessionRules(withWork, finished.rule) : null

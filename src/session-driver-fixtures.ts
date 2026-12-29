@@ -12,7 +12,8 @@ import type {
   RoleFact,
   SessionFact,
   SessionFacts,
-  SessionIdentity
+  SessionIdentity,
+  WorkItem
 } from './driver-types'
 import { DEFAULT_DRIVER_SETTINGS, decideSession, type DecideInput } from './session-driver'
 import { buildCriteria } from './work-item'
@@ -137,6 +138,13 @@ export function deepFreeze<T>(value: T): T {
 export const decide = (over: Partial<DecideInput> = {}) =>
   decideSession(deepFreeze({ record: null, identity, facts: facts(), policy: POLICY, settings: settings(), now: NOW, ...over }))
 export const withKinds = (kinds: CriterionKind[], paths: string[] = []): Partial<DecideInput> => ({ ownerCriteria: buildCriteria(kinds, paths) })
+
+/** A work item without the decision the last pass made about it. */
+export function termsOf(work: WorkItem | null | undefined): Omit<WorkItem, 'lastRead'> | null {
+  if (!work) return null
+  const { lastRead: _decision, ...terms } = work
+  return terms
+}
 
 export const REVIEWED: CriterionKind[] = ['committed', 'pushed', 'gates-pass', 'pr-open', 'ci-green', 'review-clean', 'pr-merged']
 export const MERGED = facts({ pr: pr({ merged: true, closed: true }) })

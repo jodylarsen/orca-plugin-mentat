@@ -3,7 +3,7 @@ import { describe, it } from 'node:test'
 import { recordProblem } from './driver-store'
 import type { CriterionKind, DriverRecord, GateReceipt, SessionFacts } from './driver-types'
 import { applyOwnerAction, initialRecord, needsDecision, recordNudge, sessionView, transferWork, withOwnerAccepted, withOwnerCriteria, withReceipts, type OwnerAction, type ShownWork } from './session-driver'
-import { MERGED, MIN, NOW, OTHER, POLICY, REVIEWED, TIP, decide, facts, failure, gates, git, identity, pr, review, sha, withKinds } from './session-driver-fixtures'
+import { MERGED, MIN, NOW, OTHER, POLICY, REVIEWED, termsOf, TIP, decide, facts, failure, gates, git, identity, pr, review, sha, withKinds } from './session-driver-fixtures'
 import { buildCriteria } from './work-item'
 
 const ASKS: CriterionKind[] = ['committed', 'owner-accepted']
@@ -148,7 +148,7 @@ describe('work a session comes back to', () => {
     assert.deepEqual([b.work?.branch, b.work?.source, b.failedCiHeads, b.pastWork?.length], ['fix-y', 'default', [], 1])
     assert.equal(recordProblem(b), null)
     const back = decide({ record: b, now: NOW + MIN })
-    assert.deepEqual([back.record.work, back.record.failedGateTips, back.record.failedCiHeads], [a.work, [OTHER], [OTHER]])
+    assert.deepEqual([termsOf(back.record.work), back.record.failedGateTips, back.record.failedCiHeads], [termsOf(a.work), [OTHER], [OTHER]])
     assert.equal(back.decision.state, 'done')
     assert.deepEqual(back.record.pastWork?.map((p) => p.work.branch), ['fix-y'])
   })
@@ -171,12 +171,12 @@ describe('work a session comes back to', () => {
       assert.equal(away.record.work, null)
       const twice = decide({ record: away.record, ...pass })
       assert.equal(twice.record.pastWork?.length, 1)
-      assert.deepEqual(decide({ record: twice.record }).record.work, accepted.work)
+      assert.deepEqual(termsOf(decide({ record: twice.record }).record.work), termsOf(accepted.work))
     }
     const first = decide().record
     const off = decide({ record: first, policy: { ...POLICY, criteria: [] } }).record
     assert.equal(off.work, null)
-    assert.deepEqual(decide({ record: off }).record.work, first.work)
+    assert.deepEqual(termsOf(decide({ record: off }).record.work), termsOf(first.work))
   })
 
   it('remembers ten pieces of work and forgets those of the owner last', () => {

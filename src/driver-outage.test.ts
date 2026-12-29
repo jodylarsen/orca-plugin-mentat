@@ -122,3 +122,37 @@ describe('merged work in a pass in which the forge refuses', () => {
     })
   }
 })
+
+describe('work that code had stopped, in a pass in which the forge refuses every request', () => {
+  it('gets no message and no gate run, and nothing is raised again', async () => {
+    const { dir, world, pass, told, lists } = setup(
+      [
+        [session('ahead'), tree({ ahead: 2 })],
+        [session('cut'), tree()],
+        [session('idle'), tree()]
+      ],
+      { settings: actSettings({ driverRunGates: true }) }
+    )
+    const ids = ['ahead', 'cut', 'idle']
+    const rules = () => ids.map((id) => recordOf(dir, id).rule)
+    world.pr = pullRequest({ base: 'parent', merged: true, closed: true, ci: 'success' })
+    // An error is a turn that was cut off.
+    world.sessions[1].state = 'error'
+    await pass()
+    await pass()
+    assert.deepEqual(rules(), ids.map(() => 'pr-base-mismatch'))
+    const seen = () => [told(), lists(...ids), ids.map((id) => recordOf(dir, id).work), world.notes.length, world.sent.length, world.started.length]
+    const before = seen()
+    const answer = world.pr
+    world.pr = null
+    for (const minutes of [2, 30]) {
+      await pass(minutes)
+      assert.deepEqual(rules(), ids.map(() => 'facts-unknown'))
+      assert.deepEqual(seen(), before)
+    }
+    world.pr = answer
+    await pass()
+    assert.deepEqual(rules(), ids.map(() => 'pr-base-mismatch'))
+    assert.deepEqual([seen(), world.sent.length, world.started.length], [before, 0, 0])
+  })
+})

@@ -60,6 +60,7 @@ import {
   session,
   settings,
   sha,
+  termsOf,
   TIP,
   withKinds
 } from './session-driver-fixtures'
@@ -373,7 +374,7 @@ describe('work item', () => {
     const first = { ...decide().record, failedCiHeads: [OTHER], escalated: ['x'] }
     const policy: ProjectPolicy = { ...POLICY, criteria: ['committed', 'pr-open'] }
     const { record, decision } = decide({ record: first, now: NOW + MIN, policy })
-    assert.deepEqual(record.work, { ...first.work, criteria: buildCriteria(['committed', 'pr-open']), rev: 1 })
+    assert.deepEqual(termsOf(record.work), { ...termsOf(first.work), criteria: buildCriteria(['committed', 'pr-open']), rev: 1 })
     assert.deepEqual([decision.state, record.failedCiHeads, record.escalated], ['done', [OTHER], []])
     const off = decide({ record: first, settings: settings({ runGates: false }) }).record
     assert.ok(!off.work?.criteria.some((c) => c.kind === 'gates-pass'))
@@ -1224,6 +1225,6 @@ describe('record helpers', () => {
   it('agrees with adoptWork on the default criteria', () => {
     const adopted = adoptWork({ identity, git: git(), policy: POLICY, defaultCriteria: effectiveDefaultCriteria(POLICY, settings()), now: NOW })
     assert.ok('work' in adopted)
-    assert.deepEqual(record.work, adopted.work)
+    assert.deepEqual(termsOf(record.work), adopted.work)
   })
 })

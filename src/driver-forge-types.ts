@@ -2,6 +2,7 @@
  * How the session driver's reads of a forge ended (docs/session-driver.md section 2). Types only.
  * None of them has a token, a request header or the text of an answer in it.
  */
+import type { RuleId, WorkState } from './driver-types'
 
 /** `ok`: the fact was read. `error`: the read failed, try again next pass. `unconfigured`: nothing can read it until the owner sets it up. */
 export type FactSource = 'ok' | 'error' | 'unconfigured'
@@ -39,4 +40,23 @@ export interface ForgeHostView extends ForgeHostReads {
   problem?: string
   /** Something to know that is no fault: no forge is set up for this host. */
   note?: string
+}
+
+/** What a forge can fail to say separately: the pull request itself, its CI, its review, and whether it can be merged. */
+export type ForgePart = 'pr' | 'ci' | 'review' | 'mergeable'
+
+/** The decision about a work item on the fullest read of the forge at its tip. A pass that reads less makes no other one. */
+export interface LastRead {
+  tip: string
+  /** The base and the revision of the work it was made for. */
+  base: string
+  rev: number
+  rule: RuleId
+  state: WorkState
+  /** A hash of what makes it the same decision. */
+  about: string
+  /** The parts that were read. One that did not apply, or was not read then either, is not among them. */
+  read: ForgePart[]
+  /** The pull request that had delivered the work. */
+  mergedPr?: number
 }

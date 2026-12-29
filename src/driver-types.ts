@@ -9,7 +9,7 @@
  * Only types live here, so every driver module can import this file without a cycle.
  */
 import type { AgentState } from './protocol'
-import type { FactSource, ForgeFailure } from './driver-forge-types'
+import type { FactSource, ForgeFailure, LastRead } from './driver-forge-types'
 import type { NoWorkCode } from './driver-view-types'
 
 /** `off`: no passes. `observe`: passes read and journal what they would do. `act`: passes also do it. */
@@ -90,8 +90,8 @@ export interface WorkItem {
   /** Merges of this work that went ahead before its checks were met, one for each pull request, oldest first, capped. */
   uncheckedMerges?: UncheckedMerge[]
   uncheckedMerge?: UncheckedMerge // The one the previous version stored: only read, the next pass moves it.
-  /** The merge the forge last reported for this work, at this tip into this base: a pass that cannot read it does not undo it. */
-  mergeRead?: { pr: number; tip: string; base: string }
+  /** The decision made on the fullest read of the forge; a pass that reads less makes no other one. */
+  lastRead?: LastRead
   createdAt: number
 }
 
