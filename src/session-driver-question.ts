@@ -37,12 +37,15 @@ const ASKS_TO_AGREE_RE = new RegExp(
 const OFFERS_ACT_RE = /[:;,\u2013\u2014-]\s(?:(?:and|so|then|also|now) ){0,3}(?:commit|push|merge|rebase|delete|remove|drop|deploy|release|publish|keep|rename|change|use|add|run|open|close|start|stop|continue|go|ready|fine)\b/i
 /** The driver knows these words in English only. A question in another script counts as one to the owner. */
 const OTHER_SCRIPT_RE = /(?!\p{Script=Latin})\p{L}/u
-/** What asks for a choice before a colon: "Pick one", nothing but a label such as "Your options", or "which one". "Added two options" says what was done. */
+/** What asks for a choice before a colon: "Pick one", nothing but a label such as "Your options", "I see two options", or "which one". "Added two options" says what was done. */
 const CHOICE_RE = new RegExp(
   [
     '^(?:please )?(?:pick|choose|select|decide)\\b',
     '^(?:here are )?(?:(?:the|your|my|our) )?(?:(?:two|three|four|possible) ){0,2}(?:options?|choices?|alternatives?)(?: are)?[^\\p{L}\\p{N}]*$',
-    '\\bwhich (?:one|option)\\b'
+    '\\bwhich (?:one|option)\\b',
+    "\\b(?:i see|there(?: a|')re|(?:we|you) have|here are) (?:[^\\s:]+ ){0,4}(?:options?|choices?|alternatives?|approach(?:es)?|ways?)\\b",
+    '^(?:before|after|to|for|if|once|when|until|so|now|then|first|next)\\b.*, (?:please )?(?:pick|choose|select|decide)\\b',
+    '\\b(?:tell me|let me know) which\\b'
   ].join('|'),
   'iu'
 )

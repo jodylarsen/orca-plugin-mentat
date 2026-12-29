@@ -516,8 +516,9 @@ is the cheap mistake. The only exception is a wh-question that is answered on th
 "Why did it fail? The path was wrong. Fixed." and "## What changed?" over a list are therefore `none`, and "What
 should we do next? I will start on X." is a question. A line that ends in a colon is one too when it
 asks for a choice and only list items, code and closing paragraphs follow it: its last sentence begins with "pick",
-"choose", "select" or "decide" ("please" may come before it), it is only a label ("Options:", "The options are:"),
-or it has "which one" or "which option". "Added two new config options:" is a statement. A question mark inside
+"choose", "select" or "decide" ("please" or a clause such as "Before I continue," may come before it), it is only a
+label ("Options:", "The options are:"), it says that there is a choice ("I see two options:", "There are two ways:"),
+or it has "which one", "which option" or "tell me which". "Added two new config options:" is a statement. A question mark inside
 inline code asks nothing, unless a backtick of its line is left over.
 
 Code is skipped only when it is certain where it is: the message was not cut and every fence is closed. Else

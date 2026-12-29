@@ -118,6 +118,15 @@ describe('a question that is not answered on the spot', () => {
     'your options': '**Your options:**\n- old\n- new',
     'the options are': 'The options are:\n- old\n- new',
     'here are the options': 'Here are the two options:\n- old\n- new',
+    'I see two options': 'The name is taken. I see two options:\n- old\n- new',
+    'there are two options': 'There are two options:\n- old\n- new',
+    'there are ways': 'There are two possible ways to do it:\n- old\n- new',
+    'we have choices': 'We have two choices:\n- old\n- new',
+    'you have an alternative': 'You have one alternative:\n- old',
+    'here are the approaches': 'Here are the approaches I looked at:\n- old\n- new',
+    'choose after a clause': 'Before I continue, choose one:\n- old\n- new',
+    'please pick after a clause': 'To go on, please pick a name:\n- old\n- new',
+    'which you prefer, far from the end': `Tell me which you prefer:\n${LONG_OPTIONS}`,
     'choices': 'Choices:\n- old\n- new',
     'which one, with a colon': 'I do not know which one is right:\n- old\n- new',
     'which option, with a colon': `Tell me which option to take:\n${LONG_OPTIONS}`,
@@ -193,6 +202,9 @@ describe('a question that is not answered on the spot', () => {
     'in inline code that is a whole item': 'New tests:\n- `it(\'is it ok?\')`\n- ``it(`is it ok?`)``',
     'in inline code with a sentence after it': 'It runs `is it ok? yes` now. The tests pass.',
     'new options that were added': 'Added two new config options:\n- driverMode\n- driverNudgeMerge',
+    'a summary of decisions': 'Summary of decisions:\n- old stays',
+    'verbs in a list of what was done': 'Fixed join, select and where:\n- a.ts\n- b.ts',
+    'things there are': 'There are three new files:\n- a.ts\n- b.ts\n- c.ts',
     'options that were removed': 'The change is in. These options were removed:\n- a\n- b',
     'a decision that was recorded': 'The decision is recorded:\n- old stays',
     'files that were selected': 'I picked the files that changed:\n- a.ts\n- b.ts',
@@ -218,7 +230,7 @@ describe('a question that is not answered on the spot', () => {
   })
 
   it('takes no longer than the length of the message', () => {
-    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ', 'why? a\n\n', 'BLOCKED:\n', 'BLOCKED: none\n', '* ', '# why?\n\n1. a\n\n']) {
+    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ', 'why? a\n\n', 'BLOCKED:\n', 'BLOCKED: none\n', '* ', 'before a, ', 'there are ', '# why?\n\n1. a\n\n']) {
       const started = process.hrtime.bigint()
       classifyLastMessage(part.repeat(200_000))
       offeredStep(`${part.repeat(200_000)}Shall I commit?`)
