@@ -426,6 +426,9 @@ function projectView(project: string, policy: ProjectPolicy): DriverGateProjectV
   }
 }
 
+/** The projects of a set of rules for the panel. */
+export const projectViews = (config: DriverPolicyConfig): DriverGateProjectView[] => Object.entries(config.projects).map(([slug, policy]) => projectView(slug, policy))
+
 /** The rules file for the panel. `text` is null when the file does not exist, which is not a problem. */
 export function gatesView(input: { file: string; text: string | null; approvedSha256: string }): DriverGatesView {
   const { file, text, approvedSha256 } = input
@@ -438,6 +441,6 @@ export function gatesView(input: { file: string; text: string | null; approvedSh
     sha256,
     approved: problems.length === 0 && sha256 === approvedSha256,
     problems,
-    projects: Object.entries(config.projects).map(([slug, policy]) => projectView(slug, policy))
+    projects: projectViews(config)
   }
 }

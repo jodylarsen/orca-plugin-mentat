@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { APPROVED_POLICY_FILE, MAX_POLICY_BYTES, approvePolicy, policyState, readApprovedPolicy } from './driver-policy-store'
-import { driverPaths, type DriverPaths } from './driver-store'
+import { driverPaths, writeJsonAtomic, type DriverPaths } from './driver-store'
 import { policySha256 } from './quality-gates'
 
 const NOW = 1_800_000_000_000
@@ -26,6 +26,18 @@ function setup(text: string | null = RULES): { paths: DriverPaths; policyFile: s
 }
 
 const approve = (s: { paths: DriverPaths; policyFile: string }, shownSha256: string) => approvePolicy({ ...s, shownSha256, now: NOW })
+
+describe('an approved copy that breaks a check made since', () => {
+  it('cannot be used, and the problem is named', () => {
+    const s = setup()
+    // Written as an older version would have: it lists files and no criterion for them.
+    const text = JSON.stringify({ schema: 1, projects: { example: { base: 'main', gates: [], criteria: ['committed'], files: ['docs/a.md'] } } })
+    writeJsonAtomic(s.copy, { sha256: policySha256(text), text, approvedAt: NOW })
+    const state = policyState(s)
+    assert.deepEqual([state.config, state.approvedSha256], [{ projects: {} }, ''])
+    assert.match(state.error ?? '', /can no longer be used: .*file-exists/)
+  })
+})
 
 describe('approvePolicy', () => {
   it('stores the bytes it checked, readable by the owner only', () => {

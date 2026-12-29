@@ -625,6 +625,11 @@ describe("the owner's actions", () => {
     assert.equal(readApprovedPolicy(s.deps.paths).approved, null)
     assert.deepEqual(await s.service.approvePolicy(policySha256(RULES)), { ok: true })
     assert.equal(s.service.view()?.gates.approved, true)
+    fs.writeFileSync(s.policyFile, RULES.replace('["lint"]', '["lint","--all"]'))
+    await s.service.passNow()
+    const { gates, error } = s.service.view()!
+    assert.deepEqual([gates.projects[0].gates[0].command, gates.active?.[0].gates[0].command, typeof gates.active?.[0].gates[0].available], ['lint --all', 'lint', 'string'])
+    assert.match(error ?? '', /differs from the approved copy/)
     fs.writeFileSync(s.policyFile, ' '.repeat(MAX_POLICY_BYTES + 1))
     assert.equal((await s.service.approvePolicy(policySha256(RULES))).ok, false)
   })

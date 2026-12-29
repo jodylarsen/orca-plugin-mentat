@@ -9,6 +9,8 @@ import { holdFact, turnOutcomeFromEvent } from './driver-facts'
 import { cleanUpDriverFiles, type CleanupFs } from './driver-cleanup'
 import { createDeliveryLedger } from './driver-deliveries'
 import { createGateJob, type GateJobDeps } from './driver-gate-job'
+import { machineLookup, type MachineLookup } from './driver-gate-runner'
+import { detailedGatesView } from './driver-gates-view'
 import type { LockDeps } from './driver-lock'
 import { createLockKeeper } from './driver-lock-keeper'
 import { createDriverMemory, type FactDeps } from './driver-pass-facts'
@@ -18,7 +20,7 @@ import { approvePolicy, policyState } from './driver-policy-store'
 import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './driver-runner'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { appendJournal, listRecords, readRecord, writeRecord, type DriverPaths } from './driver-store'
-import type { DriverMode, DriverRecord, DriverSessionView, DriverView } from './driver-types'
+import type { DriverGatesView, DriverMode, DriverRecord, DriverSessionView, DriverView } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, freshForMs, observedLately, settingsPart } from './driver-view'
 import { LONG_PASS_MS, createPassWatchdog } from './driver-watchdog'
 import { applyOwnerAction, driverNote, sessionView, type OwnerAction } from './session-driver'
@@ -57,6 +59,8 @@ export interface DriverServiceDeps {
   clearTimer: (timer: unknown) => void
   lockDeps?: Partial<LockDeps>
   cleanupFs?: CleanupFs
+  /** Where the commands of gates are looked for; this machine when absent. */
+  machine?: () => MachineLookup
 }
 
 export interface DriverService {
@@ -172,6 +176,17 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     return { ...buildDriverView({ settings, policy, now: deps.now(), durationMs: 0, running: true, errors: [], recent: [], outcomes: null }), lastPassAt: null, lastPassMs: null }
   }
 
+  /** The rules as they are now, with each gate's availability and newest run. */
+  const gatesNow = (): DriverGatesView => {
+    const state = policyState({ paths, policyFile: deps.settings().policyFile })
+    try {
+      return detailedGatesView(state, listRecords(paths, deps.now()).records, (deps.machine ?? machineLookup)())
+    } catch (err: unknown) {
+      report(`the state of the gates could not be read: ${errorText(err)}`)
+      return state.view
+    }
+  }
+
   const passDeps = (settings: DriverRuntimeSettings, carriedErrors: string[]): DriverPassDeps => ({
     ...deps.facts,
     paths,
@@ -210,7 +225,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     const result = await runDriverPass(passDeps(settings, late))
     lastEndedAt = deps.now()
     lastMs = lastEndedAt - began
-    last = result.view
+    last = { ...result.view, gates: gatesNow() }
     rows = result.rows ?? rows
     blocked = result.blocked ?? null
     showChangedMeanwhile()
@@ -338,7 +353,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     const { policyFile } = deps.settings()
     const res = approvePolicy({ paths, policyFile, shownSha256: sha256, now: deps.now() })
     if (!res.ok) return res
-    if (last) last = { ...last, gates: policyState({ paths, policyFile }).view }
+    if (last) last = { ...last, gates: gatesNow() }
     journalOwner(`approved the project rules (${shortSha(sha256)})`, { ...ABOUT_DRIVER, key: 'project-rules', label: 'Project rules' })
     poke()
     return { ok: true }

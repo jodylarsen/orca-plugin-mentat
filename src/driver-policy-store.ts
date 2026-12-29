@@ -102,6 +102,8 @@ export interface PolicyState {
   config: DriverPolicyConfig
   /** Empty when there is no usable approved copy. */
   approvedSha256: string
+  /** The rules the file holds now, approved or not: only to be shown. Absent when it cannot be read. */
+  fileConfig?: DriverPolicyConfig
   /** The rules file as it is now, for the panel. */
   view: DriverGatesView
   /** The file is gone or is no longer the approved one; the approved copy stays in use. */
@@ -111,12 +113,13 @@ export interface PolicyState {
 }
 
 /** The rules file for the panel. A file that cannot be read has a problem and nothing to approve. */
-function fileView(file: string, approvedSha256: string, readFile: PolicyReader): DriverGatesView {
+function fileView(file: string, approvedSha256: string, readFile: PolicyReader): Pick<PolicyState, 'view' | 'fileConfig'> {
   try {
-    return gatesView({ file, text: readLimited(file, readFile), approvedSha256 })
+    const text = readLimited(file, readFile)
+    return { view: gatesView({ file, text, approvedSha256 }), fileConfig: parsePolicy(text).config }
   } catch (err: unknown) {
     const none = gatesView({ file, text: null, approvedSha256 })
-    return isMissing(err) ? none : { ...none, found: true, problems: [errorText(err)] }
+    return { view: isMissing(err) ? none : { ...none, found: true, problems: [errorText(err)] } }
   }
 }
 
@@ -127,11 +130,12 @@ export function policyState(input: { paths: DriverPaths; policyFile: string; rea
   const parsed = approved ? parsePolicy(approved.text) : null
   const unusable = error ?? (parsed && parsed.problems.length > 0 ? `the approved project rules can no longer be used: ${parsed.problems.join('; ')}` : undefined)
   const approvedSha256 = unusable ? '' : (approved?.sha256 ?? '')
-  const view = fileView(policyFile, approvedSha256, readFile)
+  const { view, fileConfig } = fileView(policyFile, approvedSha256, readFile)
   return {
     config: unusable || !parsed ? EMPTY_CONFIG : parsed.config,
     approvedSha256,
     view,
+    ...(fileConfig ? { fileConfig } : {}),
     changed: approvedSha256 !== '' && view.sha256 !== approvedSha256,
     ...(unusable ? { error: unusable } : {})
   }
