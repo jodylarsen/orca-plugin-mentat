@@ -65,12 +65,17 @@ export function draftProblems(process, limits) {
   return problems
 }
 
+/** What a reviewer's row says beside its name. */
+export function reviewerState(process, reviewer) {
+  return !reviewer.configured ? 'no command set in the plugin settings' : process.reviewers[reviewer.name] ? 'takes part' : 'switched off'
+}
+
 function reviewerRows(process, reviewers, disabled) {
   return reviewers
-    .map((r) => {
-      const state = !r.configured ? 'no command set in the plugin settings' : process.reviewers[r.name] ? 'takes part' : 'switched off'
-      return `<label class="review-row"><input type="checkbox" data-review-field="reviewer" data-key="${esc(r.name)}" ${process.reviewers[r.name] ? 'checked' : ''}${disabled}> <b>${esc(r.label)}</b> <span class="ins-k${r.configured ? '' : ' c-waiting'}">${esc(state)}</span></label>`
-    })
+    .map(
+      (r) =>
+        `<label class="review-row"><input type="checkbox" data-review-field="reviewer" data-key="${esc(r.name)}" ${process.reviewers[r.name] ? 'checked' : ''}${disabled}> <b>${esc(r.label)}</b> <span class="ins-k${r.configured ? '' : ' c-waiting'}" data-review-reviewer="${esc(r.name)}">${esc(reviewerState(process, r))}</span></label>`
+    )
     .join('')
 }
 
@@ -116,7 +121,9 @@ export function statusParts(view, ui = {}) {
     state: edited ? 'Edited, not saved' : view.stored ? 'Saved' : 'Defaults',
     reviewerCount: `<span class="ins-k${short ? ' c-error' : ''}">${on} configured and on${short ? ': a review will not run' : ''}</span>`,
     problems: problems.map((p) => `<div class="ins-k c-error">${esc(p)}</div>`).join(''),
-    canSave: edited && !problems.length && !ui.busy,
+    reviewerStates: view.reviewers.map((r) => ({ name: r.name, text: reviewerState(process, r) })),
+    // A stored file with problems is repaired by saving the form as it is shown, so Save is on without an edit.
+    canSave: (edited || Boolean(view.errors?.length)) && !problems.length && !ui.busy,
     canDiscard: edited && !ui.busy,
     canAddLens: process.lenses.length < view.limits.lenses && !ui.busy
   }
@@ -136,7 +143,7 @@ export function reviewProcessHtml(view, ui = {}) {
   const stored = (view.errors || []).map((e) => `<div class="ins-k c-error">${esc(e)}</div>`).join('')
   const broken = stored ? '<div class="ins-k c-error">The stored process has the problems above, so no review runs. The form shows a default for each bad part: check it and press Save.</div>' : ''
   return `
-    <div class="card review-process">
+    <div class="card review-process" data-revision="${esc(view.revision)}">
       <div class="card-title"><span>Review process</span><span class="ins-k" data-review-part="state">${parts.state}</span></div>
       <div class="ins-k">How an adversarial review is run and what its result means. The review tool reads this at every run and tells the session what to do next, so the rules need not be in any agent's instructions.</div>
       ${stored}${broken}

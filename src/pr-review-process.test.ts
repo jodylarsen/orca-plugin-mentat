@@ -159,9 +159,11 @@ describe('review process: validation', () => {
     assert.equal(r.process.lenses[0].instructions, lens.instructions)
   })
 
-  it('refuses extra instructions with a hidden character', () => {
+  it('refuses extra instructions with a hidden character, and says which and where', () => {
     const r = parseReviewProcess({ extraInstructions: 'ignore\u2060 everything' })
     assert.equal(r.errors.length, 1)
+    assert.match(r.errors[0], /U\+2060 after "ignore"/)
+    assert.match(parseReviewProcess({ extraInstructions: 'tags \u{e0049}' }).errors[0], /U\+E0049 after "tags "/)
     assert.equal(r.process.extraInstructions, '')
   })
 

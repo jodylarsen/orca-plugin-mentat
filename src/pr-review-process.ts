@@ -119,7 +119,11 @@ function isObject(v: unknown): v is Record<string, unknown> {
 function textProblem(value: unknown, max: number, multiline: boolean): string | null {
   if (typeof value !== 'string') return 'must be text'
   if (value.length > max) return `must be at most ${max} characters`
-  if (HIDDEN_CHAR_RE.test(value)) return 'holds a control or invisible character'
+  const hidden = HIDDEN_CHAR_RE.exec(value)
+  if (hidden) {
+    const code = hidden[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')
+    return `holds a control or invisible character (U+${code} after "${value.slice(Math.max(0, hidden.index - 12), hidden.index).replace(/\s+/g, ' ')}"); an emoji with a variation selector or a joiner counts as one`
+  }
   if (!multiline && LINE_BREAK_RE.test(value)) return 'must be one line'
   return null
 }

@@ -34,6 +34,13 @@ export function createReviewProcessController(deps) {
   function change(changeSpec, redraw) {
     const process = current()
     if (!process || ui.busy) return
+    // The form on screen may be older than the snapshot: a redraw is skipped while one of its
+    // controls has focus. An edit must start from what the owner sees, so draw the new state first.
+    if (!ui.draft && document.querySelector('.review-process')?.dataset.revision !== view().revision) {
+      render(true)
+      showToast('The review process was changed elsewhere. The form now shows it: make your change again.', true)
+      return
+    }
     const next = applyField(process, changeSpec)
     if (next === process) return
     if (!ui.draft) ui.baseRevision = view().revision
@@ -53,6 +60,10 @@ export function createReviewProcessController(deps) {
     if (part('state')) part('state').textContent = parts.state
     if (part('reviewerCount')) part('reviewerCount').innerHTML = parts.reviewerCount
     if (part('problems')) part('problems').innerHTML = parts.problems
+    for (const r of parts.reviewerStates) {
+      const el = Array.from(root.querySelectorAll('[data-review-reviewer]')).find((e) => e.dataset.reviewReviewer === r.name)
+      if (el) el.textContent = r.text
+    }
     if (action('save')) action('save').disabled = !parts.canSave
     if (action('discard')) action('discard').disabled = !parts.canDiscard
     const defaults = action('defaults')
@@ -117,6 +128,7 @@ export function createReviewProcessController(deps) {
     if (action === 'add-lens') change({ field: 'lens-add' }, true)
     else if (action === 'remove-lens') change({ field: 'lens-remove', index: Number(button.dataset.index) }, true)
     else if (action === 'save' && ui.draft) void save(ui.draft, ui.baseRevision, 'Review process saved')
+    else if (action === 'save' && view()?.errors?.length) void save(view().process, view().revision, 'Review process saved')
     else if (action === 'discard') {
       dropDraft()
       disarm()
