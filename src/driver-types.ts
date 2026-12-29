@@ -289,6 +289,14 @@ export interface ProjectPolicy {
   base: string
   /** Completion criteria for work in this project; absent: the `driverDefaultCriteria` setting. */
   criteria?: CriterionKind[]
+  /**
+   * The project's repository on its forge, as `owner/name`. When set, pull requests and CI are read
+   * only for a worktree whose `origin` is this repository; a worktree that points elsewhere has no
+   * forge facts. Absent: the worktree's own `origin` decides which repository is asked.
+   */
+  repo?: string
+  /** Host name of that forge (for example `github.com`); absent: any configured forge. */
+  host?: string
   gates: GateDef[]
 }
 

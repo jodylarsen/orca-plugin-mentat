@@ -264,6 +264,11 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
   the approved copy and one alarm says the rules file changed and waits for approval. So a worker
   can neither weaken nor remove a gate by editing the file, and none of its worktree's files
   decide what runs.
+- **Which repository.** `repo` (`owner/name`) and optionally `host` name the project's repository
+  on its forge. With them, pull requests and CI are read only for a worktree whose `origin` is that
+  repository; a worktree whose `origin` was pointed at a fork gets no forge facts and an alarm.
+  Without them the worktree's own `origin` decides which repository is asked, which a worker can
+  change.
 - **Coverage check.** For every project the driver reports which of the kinds `lint`, `test` and
   one of `typecheck` or `static-analysis` are missing. Missing kinds are shown; they do not block.
 
@@ -359,6 +364,21 @@ Approve button bound to the hash shown; the last journal entries. Handlers: `dri
 `driver.accept { key }`.
 
 ## 10. Safety
+
+What the checks are worth. The driver's facts come from the session's own worktree, from the forge
+and from files in the state folder, and the worker runs as the same user as the driver. So:
+
+- Gates run in the worker's worktree. They catch honest mistakes and the usual shortcuts (a
+  skipped test, a suppression, a changed gate file), and the runner refuses a tree that is marked
+  to hide changes. They do not hold against a worker that sets out to cheat, for example by
+  changing files git ignores. The forge's CI on the pushed commit is the independent check, which
+  is why `ci-green` is in the default criteria.
+- `merged-to-base` and `pushed` are judged from the worktree's own git references. `pr-open`,
+  `ci-green` and `pr-merged` come from the forge and do not depend on them.
+- A review verdict is a file the review tool wrote. `review-clean` is as trustworthy as that file.
+- The driver never runs a program that a worktree's git configuration names: it reads git with
+  filters, hooks, replacement objects and fetches turned off, and reads no git facts at all from a
+  repository whose own configuration defines a filter program.
 
 - The driver never sends keys to a terminal, never answers a permission prompt, never interrupts
   a turn, never launches or closes a session, never merges, approves, pushes or edits a file in a
