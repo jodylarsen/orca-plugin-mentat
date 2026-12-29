@@ -1,0 +1,480 @@
+/**
+ * The review process: the one definition of how an adversarial review is run and what
+ * its result means. It holds the stances the reviewers take (lenses), which reviewers
+ * take part and how many must, how many whole-PR rounds there are before reviews turn
+ * into delta reviews, and which severities block at each stage.
+ *
+ * The owner edits it in Mentat's Review tab. The worker stores it as
+ * `<stateDir>/review-process.json`, beside `pr-review.json`, and the review tool reads it
+ * from there at every run. A field that is missing or invalid falls back to its default,
+ * and is reported: the defaults are the stricter rules.
+ *
+ * Like the other `pr-review-*.ts` files this one is run by Node directly: `node:` builtins
+ * and sibling `pr-review-*.ts` imports only, erasable TypeScript only.
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import { VERDICT_FILE, readVerdictFile, renameWithRetry, sha256Hex, type PrReviewConfig, type ReviewVerdict, type ReviewerName } from './pr-review.ts'
+
+export type Severity = 'critical' | 'high' | 'medium' | 'low'
+export const SEVERITIES: readonly Severity[] = ['critical', 'high', 'medium', 'low']
+const REVIEWERS: readonly ReviewerName[] = ['codex', 'claude', 'google']
+
+/** One stance a reviewer takes. Its instructions go into the reviewers' prompt as written. */
+export interface ReviewLens {
+  id: string
+  title: string
+  instructions: string
+  enabled: boolean
+}
+
+/** Which severities block, by stage. A finding whose severity is not on the list is filed as a follow-up. */
+export interface BlockingRules {
+  /** Whole-PR rounds before the last one. */
+  beforeCap: Severity[]
+  /** The last whole-PR round. */
+  atCap: Severity[]
+  /** Delta reviews, and there only for findings in the changed lines. */
+  delta: Severity[]
+}
+
+export interface ReviewProcess {
+  schema: 1
+  lenses: ReviewLens[]
+  /** A reviewer switched off here takes no part, even with a command configured. */
+  reviewers: Record<ReviewerName, boolean>
+  /** A review with fewer reviewers than this does not run. */
+  minReviewers: number
+  /** Whole-PR rounds on one pull request. Every later head gets a delta review. */
+  wholeRoundCap: number
+  blocking: BlockingRules
+  /** Free text for the reviewers, after the lenses. */
+  extraInstructions: string
+}
+
+export const REVIEW_PROCESS_FILE = 'review-process.json'
+export const REVIEW_PROCESS_SCHEMA = 1
+export const MAX_LENSES = 8
+export const MAX_LENS_TITLE_CHARS = 80
+export const MAX_LENS_INSTRUCTION_CHARS = 1200
+export const MAX_EXTRA_INSTRUCTION_CHARS = 2000
+export const MAX_WHOLE_ROUND_CAP = 10
+const LENS_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/
+/**
+ * Characters the owner could not see in the panel: controls, format characters (zero-width,
+ * direction marks, the tag block), unassigned and private-use code points, lone surrogates, line
+ * and paragraph separators, variation selectors and the fillers that draw as nothing. Newline and
+ * tab are allowed in multi-line text.
+ */
+const HIDDEN_CHAR_RE = /[\p{Cf}\p{Cn}\p{Co}\p{Cs}\p{Zl}\p{Zp}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\uffa0\ufe00-\ufe0f\u{e0100}-\u{e01ef}]|[^\P{Cc}\n\t]/u
+const LINE_BREAK_RE = /[\n\t]/
+
+const DEFAULT_LENSES: readonly ReviewLens[] = [
+  {
+    id: 'break-it',
+    title: 'Break it',
+    instructions:
+      'Assume the change is wrong. Look for an input, a state, an ordering of events or a failure of something it calls that makes it give a wrong result, lose data, hang or crash. Report a defect only with the concrete case that shows it.',
+    enabled: true
+  },
+  {
+    id: 'claims',
+    title: 'Claims against evidence',
+    instructions:
+      'Treat every statement by the author as unverified. Check each one against the diff. Report a test that would also pass without the change, a check that cannot fail, and a claim the diff does not support.',
+    enabled: true
+  },
+  {
+    id: 'attacker',
+    title: 'Attacker',
+    instructions:
+      'Read the change as someone who controls its inputs: file names, paths, text from other programs and from models, configuration, the network. Report injection, a path that leaves its folder, a secret that is printed or stored, a missing permission check, and anything that fails open.',
+    enabled: true
+  },
+  {
+    id: 'regression',
+    title: 'What it broke',
+    instructions:
+      'Look at what the change removes or alters: a guard, a default, an error path, a caller that relied on the old behaviour. Report what worked before and does not now.',
+    enabled: true
+  }
+]
+
+export function defaultReviewProcess(): ReviewProcess {
+  return {
+    schema: REVIEW_PROCESS_SCHEMA,
+    lenses: DEFAULT_LENSES.map((l) => ({ ...l })),
+    reviewers: { codex: true, claude: true, google: true },
+    minReviewers: 1,
+    wholeRoundCap: 3,
+    blocking: { beforeCap: [...SEVERITIES], atCap: ['critical', 'high'], delta: ['critical', 'high'] },
+    extraInstructions: ''
+  }
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+function textProblem(value: unknown, max: number, multiline: boolean): string | null {
+  if (typeof value !== 'string') return 'must be text'
+  if (value.length > max) return `must be at most ${max} characters`
+  const hidden = HIDDEN_CHAR_RE.exec(value)
+  if (hidden) {
+    const code = hidden[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')
+    return `holds a control or invisible character (U+${code} after "${value.slice(Math.max(0, hidden.index - 12), hidden.index).replace(/\s+/g, ' ')}"); an emoji with a variation selector or a joiner counts as one`
+  }
+  if (!multiline && LINE_BREAK_RE.test(value)) return 'must be one line'
+  return null
+}
+
+function parseLens(raw: unknown, where: string, seen: Set<string>, errors: string[]): ReviewLens | null {
+  if (!isObject(raw)) {
+    errors.push(`${where} must be an object; left out`)
+    return null
+  }
+  if (typeof raw.id !== 'string' || !LENS_ID_RE.test(raw.id)) {
+    errors.push(`${where}.id must be lower-case letters, digits and hyphens (at most 40); left out`)
+    return null
+  }
+  if (seen.has(raw.id)) {
+    errors.push(`${where}.id "${raw.id}" is used twice; the second is left out`)
+    return null
+  }
+  const titleProblem = textProblem(raw.title, MAX_LENS_TITLE_CHARS, false)
+  const title = typeof raw.title === 'string' ? raw.title.trim() : ''
+  if (titleProblem || !title) {
+    errors.push(`${where}.title ${titleProblem ?? 'must not be empty'}; left out`)
+    return null
+  }
+  const instructionProblem = textProblem(raw.instructions, MAX_LENS_INSTRUCTION_CHARS, true)
+  const instructions = typeof raw.instructions === 'string' ? raw.instructions.trim() : ''
+  if (instructionProblem || !instructions) {
+    errors.push(`${where}.instructions ${instructionProblem ?? 'must not be empty'}; left out`)
+    return null
+  }
+  seen.add(raw.id)
+  return { id: raw.id, title, instructions, enabled: raw.enabled !== false }
+}
+
+function parseLenses(raw: unknown, fallback: ReviewLens[], errors: string[]): ReviewLens[] {
+  if (raw === undefined) return fallback
+  if (!Array.isArray(raw)) {
+    errors.push('lenses must be a list; using the default lenses')
+    return fallback
+  }
+  if (raw.length > MAX_LENSES) errors.push(`lenses holds more than ${MAX_LENSES}; the rest are left out`)
+  const seen = new Set<string>()
+  const lenses: ReviewLens[] = []
+  raw.slice(0, MAX_LENSES).forEach((item, i) => {
+    const lens = parseLens(item, `lenses[${i}]`, seen, errors)
+    if (lens) lenses.push(lens)
+  })
+  return lenses
+}
+
+/** A list of severities. It must name `critical`: no stage may let a Critical finding through. */
+function parseSeverities(raw: unknown, where: string, fallback: Severity[], errors: string[]): Severity[] {
+  if (raw === undefined) return fallback
+  if (!Array.isArray(raw) || raw.some((s) => !SEVERITIES.includes(s as Severity))) {
+    errors.push(`${where} must be a list of critical, high, medium, low; using ${fallback.join(', ')}`)
+    return fallback
+  }
+  if (!raw.includes('critical')) {
+    errors.push(`${where} must include critical; using ${fallback.join(', ')}`)
+    return fallback
+  }
+  return SEVERITIES.filter((s) => raw.includes(s))
+}
+
+function parseWhole(raw: unknown, where: string, min: number, max: number, fallback: number, errors: string[]): number {
+  if (raw === undefined) return fallback
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < min || raw > max) {
+    errors.push(`${where} must be a whole number from ${min} to ${max}; using ${fallback}`)
+    return fallback
+  }
+  return raw
+}
+
+/** Validate a stored or submitted review process. Never throws: every invalid part falls back to its default and is named in `errors`. */
+export function parseReviewProcess(raw: unknown): { process: ReviewProcess; errors: string[] } {
+  const d = defaultReviewProcess()
+  if (!isObject(raw)) return { process: d, errors: ['the review process must be a JSON object; using the defaults'] }
+  const errors: string[] = []
+  if (raw.schema !== undefined && raw.schema !== REVIEW_PROCESS_SCHEMA) errors.push(`schema must be ${REVIEW_PROCESS_SCHEMA}; reading it as ${REVIEW_PROCESS_SCHEMA}`)
+  const reviewers = { ...d.reviewers }
+  if (raw.reviewers !== undefined) {
+    if (!isObject(raw.reviewers)) errors.push('reviewers must be an object; every reviewer stays on')
+    else {
+      for (const name of REVIEWERS) {
+        const v = raw.reviewers[name]
+        if (v === undefined) continue
+        if (typeof v !== 'boolean') errors.push(`reviewers.${name} must be true or false; it stays on`)
+        else reviewers[name] = v
+      }
+    }
+  }
+  const blockingRaw = raw.blocking
+  if (blockingRaw !== undefined && !isObject(blockingRaw)) errors.push('blocking must be an object; using the default rules')
+  const b = isObject(blockingRaw) ? blockingRaw : {}
+  let extraInstructions = d.extraInstructions
+  if (raw.extraInstructions !== undefined) {
+    const problem = textProblem(raw.extraInstructions, MAX_EXTRA_INSTRUCTION_CHARS, true)
+    if (problem) errors.push(`extraInstructions ${problem}; left out`)
+    else extraInstructions = (raw.extraInstructions as string).trim()
+  }
+  const process: ReviewProcess = {
+    schema: REVIEW_PROCESS_SCHEMA,
+    lenses: parseLenses(raw.lenses, d.lenses, errors),
+    reviewers,
+    minReviewers: parseWhole(raw.minReviewers, 'minReviewers', 1, REVIEWERS.length, d.minReviewers, errors),
+    wholeRoundCap: parseWhole(raw.wholeRoundCap, 'wholeRoundCap', 1, MAX_WHOLE_ROUND_CAP, d.wholeRoundCap, errors),
+    blocking: {
+      beforeCap: parseSeverities(b.beforeCap, 'blocking.beforeCap', d.blocking.beforeCap, errors),
+      atCap: parseSeverities(b.atCap, 'blocking.atCap', d.blocking.atCap, errors),
+      delta: parseSeverities(b.delta, 'blocking.delta', d.blocking.delta, errors)
+    },
+    extraInstructions
+  }
+  return { process, errors }
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+/** What identifies one stored state of the process: a hash of the file's text, or of nothing when there is no file. */
+function revisionOf(text: string | null): string {
+  return sha256Hex(text === null ? 'none' : `file:${text}`)
+}
+
+export interface StoredReviewProcess {
+  process: ReviewProcess
+  /** Problems of the stored file. With any, the review tool does not run: a rule the owner set may be the part that was lost. */
+  errors: string[]
+  stored: boolean
+  /** Changes whenever the stored file does. A save names the revision its form was drawn from. */
+  revision: string
+}
+
+/** Read `<stateDir>/review-process.json`. No file is the default process; an unreadable or invalid one is the defaults for the bad parts, plus an error for each. */
+export function readReviewProcessFile(stateDir: string): StoredReviewProcess {
+  const file = path.join(stateDir, REVIEW_PROCESS_FILE)
+  let text: string
+  try {
+    text = fs.readFileSync(file, 'utf8')
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'ENOENT') return { process: defaultReviewProcess(), errors: [], stored: false, revision: revisionOf(null) }
+    return { process: defaultReviewProcess(), errors: [`cannot read ${file} (${code ?? 'error'})`], stored: true, revision: revisionOf(`unreadable:${code}`) }
+  }
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return { process: defaultReviewProcess(), errors: [`${file} is not valid JSON`], stored: true, revision: revisionOf(text) }
+  }
+  return { ...parseReviewProcess(raw), stored: true, revision: revisionOf(text) }
+}
+
+/**
+ * Store a review process atomically, readable by the owner only. It is validated first: a
+ * process with any error is refused, never stored in part. With `baseRevision`, the save is
+ * refused when the stored file is no longer the one the caller's form was drawn from.
+ */
+export function writeReviewProcessFile(stateDir: string, raw: unknown, baseRevision?: string): { process: ReviewProcess; file: string } {
+  const { process: checked, errors } = parseReviewProcess(raw)
+  if (errors.length) throw new Error(`review process not saved: ${errors.join('; ')}`)
+  if (baseRevision !== undefined && readReviewProcessFile(stateDir).revision !== baseRevision) {
+    throw new Error('review process not saved: it was changed elsewhere since this form was opened. Discard your changes to see what is stored now, then edit again.')
+  }
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  const file = path.join(stateDir, REVIEW_PROCESS_FILE)
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(checked, null, 2) + '\n', { mode: 0o600 })
+    renameWithRetry(tmp, file)
+  } catch (err) {
+    fs.rmSync(tmp, { force: true })
+    throw err
+  }
+  return { process: checked, file }
+}
+
+/** What the Review tab shows. `config` is the review tool's parsed settings: a reviewer is configured when it has a usable command. */
+export function reviewProcessView(stateDir: string, config: PrReviewConfig): {
+  process: ReviewProcess
+  defaults: ReviewProcess
+  errors: string[]
+  stored: boolean
+  revision: string
+  reviewers: { name: ReviewerName; label: string; configured: boolean }[]
+  limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; reviewers: number }
+} {
+  const read = readReviewProcessFile(stateDir)
+  const labels: Record<ReviewerName, string> = { codex: 'Codex', claude: 'Claude', google: 'Google' }
+  return {
+    ...read,
+    defaults: defaultReviewProcess(),
+    reviewers: REVIEWERS.map((name) => ({ name, label: labels[name], configured: config.reviewers.some((r) => r.name === name) })),
+    limits: {
+      lenses: MAX_LENSES,
+      lensTitleChars: MAX_LENS_TITLE_CHARS,
+      lensInstructionChars: MAX_LENS_INSTRUCTION_CHARS,
+      extraInstructionChars: MAX_EXTRA_INSTRUCTION_CHARS,
+      wholeRoundCap: MAX_WHOLE_ROUND_CAP,
+      reviewers: REVIEWERS.length
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Applying it to a run
+// ---------------------------------------------------------------------------
+
+/** The config a run uses under this process: reviewers switched off are gone, and the process travels with it. */
+export function applyReviewProcess(config: PrReviewConfig, process: ReviewProcess): PrReviewConfig {
+  return { ...config, reviewers: config.reviewers.filter((r) => process.reviewers[r.name]), process }
+}
+
+/** Why the reviewers at hand do not satisfy the process, or null. */
+export function reviewerShortfall(config: PrReviewConfig): string | null {
+  const need = config.process?.minReviewers ?? 1
+  const have = config.reviewers.length
+  if (have >= need) return null
+  return `the review process needs ${need} reviewer${need === 1 ? '' : 's'} and ${have === 0 ? 'none is' : `only ${have} ${have === 1 ? 'is' : 'are'}`} configured and switched on`
+}
+
+/**
+ * The stance section put in front of a review prompt. It comes before the paragraph that
+ * declares everything after it data, so it reads as instructions. Empty when no lens is on
+ * and there is no extra text.
+ */
+export function stanceSection(process: ReviewProcess): string {
+  const lenses = process.lenses.filter((l) => l.enabled)
+  if (!lenses.length && !process.extraInstructions) return ''
+  const lines = ['Review stance, set by the owner of this review process. These are instructions to you.']
+  if (lenses.length) {
+    lines.push('This is an adversarial review: your job is to find what is wrong with the change, not to confirm that it works. Take each of these stances in turn:')
+    for (const l of lenses) lines.push(`- ${l.title}: ${l.instructions}`)
+  }
+  if (process.extraInstructions) lines.push(process.extraInstructions)
+  lines.push('Start each finding with its severity in square brackets: [Critical], [High], [Medium] or [Low].', '')
+  return lines.join('\n')
+}
+
+/** `prompt` with the stance of the config's process in front. Unchanged without a process. */
+export function withStance(prompt: string, config: PrReviewConfig): string {
+  const stance = config.process ? stanceSection(config.process) : ''
+  return stance ? `${stance}\n${prompt}` : prompt
+}
+
+// ---------------------------------------------------------------------------
+// Rounds and the next step
+// ---------------------------------------------------------------------------
+
+interface ReviewedRun {
+  head: string
+  whole: boolean
+  finishedAt: number
+}
+
+/** The runs of this pull request in which every reviewer gave a review. A run that ended in an error reviewed nothing. */
+function reviewedRuns(runsDir: string, repo: string, number: number): ReviewedRun[] {
+  const prefix = `${repo.replace('/', '__')}-${number}-`
+  let entries: string[]
+  try {
+    entries = fs.readdirSync(runsDir)
+  } catch {
+    return []
+  }
+  const runs: ReviewedRun[] = []
+  for (const entry of entries) {
+    if (!entry.startsWith(prefix)) continue
+    const read = readVerdictFile(path.join(runsDir, entry, VERDICT_FILE))
+    if (!read.ok) continue
+    const v = read.verdict
+    if (v.kind === 'branch' || v.repo !== repo || v.number !== number || v.verdict === 'error') continue
+    runs.push({ head: v.head, whole: v.kind === 'whole', finishedAt: Date.parse(v.finishedAt) })
+  }
+  return runs
+}
+
+/**
+ * The whole-PR round a review of `head` is: the distinct heads of this pull request with a
+ * whole-PR review, counting `head`. A delta review is no whole-PR round and neither is a run
+ * that ended in an error, as the session driver counts them (`basisOf` in driver-forge.ts).
+ */
+export function wholeRound(runsDir: string, repo: string, number: number, head: string): number {
+  const heads = new Set([head])
+  for (const run of reviewedRuns(runsDir, repo, number)) if (run.whole) heads.add(run.head)
+  return heads.size
+}
+
+/**
+ * The head of this pull request that was reviewed last, other than `head`: whole or delta,
+ * the one whose review finished latest. A delta review starts there, so that the chain of
+ * reviews has no gap. Null when no other head was reviewed.
+ */
+export function lastReviewedHead(runsDir: string, repo: string, number: number, head: string): string | null {
+  const others = reviewedRuns(runsDir, repo, number).filter((r) => r.head !== head)
+  return others.reduce<ReviewedRun | null>((best, r) => (!best || r.finishedAt > best.finishedAt ? r : best), null)?.head ?? null
+}
+
+function severityWords(list: readonly Severity[], joiner: 'and' | 'or'): string {
+  const names = list.map((s) => s[0].toUpperCase() + s.slice(1))
+  if (names.length <= 1) return names.join('')
+  return `${names.slice(0, -1).join(', ')} ${joiner} ${names[names.length - 1]}`
+}
+
+function followUpWords(blocking: readonly Severity[]): string {
+  const rest = SEVERITIES.filter((s) => !blocking.includes(s))
+  return rest.length ? ` File each ${severityWords(rest, 'or')} finding as a follow-up issue linked from the pull request; it then counts as resolved.` : ''
+}
+
+/** Why a whole-PR review of this round is refused, or null. `lastHead` is where the delta review it asks for starts. */
+export function wholeRoundRefusal(process: ReviewProcess, round: number, lastHead: string | null): string | null {
+  if (round <= process.wholeRoundCap) return null
+  const from = lastHead ?? 'SHA'
+  return (
+    `whole-PR rounds stop at round ${process.wholeRoundCap}, and this would be round ${round}. ` +
+    `Review only the changes since the last reviewed head: add --delta-from ${from} --repo-dir DIR. ` +
+    'To review the whole pull request again all the same, add --whole-after-cap.'
+  )
+}
+
+export interface NextStepInput {
+  kind: 'whole' | 'delta'
+  verdict: ReviewVerdict
+  /** The whole-PR round of this run (`wholeRound`). Not read for a delta run. */
+  round: number
+  head: string
+}
+
+/**
+ * What the session that asked for the review does next, by the process. One line, made of
+ * the process's own numbers and severities, so the rule need not live in any agent's prompt.
+ */
+export function nextStep(process: ReviewProcess, input: NextStepInput): string {
+  const { kind, verdict, round, head } = input
+  const short = head.slice(0, 12)
+  const delta = `--delta-from ${short} --repo-dir DIR`
+  if (verdict === 'error') return 'A reviewer gave no review, so this run is neither clean nor a round. Run the same review again; if it errors again, report the reviewer error and do not merge on this result.'
+  if (verdict === 'clean') {
+    return kind === 'delta'
+      ? `The review is clean for head ${short} only. Say in the merge note that the merge rests on a delta review.`
+      : `The review is clean for head ${short} only. A new commit needs a new review.`
+  }
+  const cap = process.wholeRoundCap
+  if (kind === 'delta') {
+    return (
+      `Only ${severityWords(process.blocking.delta, 'and')} findings in the changed lines block. Fix each of those, push, and review the new changes with ${delta}.` +
+      ` File every other finding, also a ${severityWords(process.blocking.delta, 'or')} one on unchanged code, as a follow-up issue linked from the pull request; it then counts as resolved.`
+    )
+  }
+  if (round >= cap) {
+    const which = round === cap ? `This was the last whole-PR round (${round} of ${cap}).` : `This whole-PR review was past the round cap (round ${round}, cap ${cap}); the rules of the last round apply.`
+    return `${which} Fix every ${severityWords(process.blocking.atCap, 'or')} finding.` + followUpWords(process.blocking.atCap) + ` Then push and review only the changes with ${delta}.`
+  }
+  return `Fix every ${severityWords(process.blocking.beforeCap, 'or')} finding (this was round ${round} of ${cap}).` + followUpWords(process.blocking.beforeCap) + ' Then push and review the new head.'
+}

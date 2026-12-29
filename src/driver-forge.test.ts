@@ -695,6 +695,15 @@ describe('reviewFactFor', () => {
         assert.equal(basis(dir, head), want)
       })
     }
+    it('takes the number of whole rounds a delta needs from the caller, which passes the review process\'s round cap', () => {
+      const dir = runs()
+      rounds(dir, R1, R2)
+      writeDelta(dir, D1, R2, 3, at(5))
+      const basisWith = (minWhole: number) => (reviewFactFor(dir, 'owner/repo', 7, D1, Date.now(), minWhole).review as { basis: string }).basis
+      assert.equal(basisWith(2), 'delta-chain')
+      assert.equal(basisWith(3), 'delta-unanchored')
+      assert.equal(basis(dir, D1), 'delta-unanchored', 'three by default')
+    })
     it('and prefers the whole review, then the chained delta, when a head has several clean runs', () => {
       const dir = runs()
       rounds(dir, R1, R2, R3)

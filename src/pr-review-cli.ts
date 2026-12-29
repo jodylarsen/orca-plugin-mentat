@@ -7,6 +7,7 @@
 import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
+import { applyReviewProcess, readReviewProcessFile } from './pr-review-process.ts'
 import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
 
 async function main(argv: string[]): Promise<number> {
@@ -30,7 +31,15 @@ async function main(argv: string[]): Promise<number> {
     return EXIT.cannotRun
   }
   for (const e of loaded.errors) process.stderr.write(`setting: ${e}\n`)
-  const { config } = loaded
+  const stateDir = path.dirname(configPath)
+  const stored = readReviewProcessFile(stateDir)
+  if (stored.errors.length) {
+    // A rule the owner set may be the part that cannot be read: reviewing under the defaults could be looser than what they chose.
+    for (const e of stored.errors) process.stderr.write(`review process: ${e}\n`)
+    process.stderr.write('cannot review: the stored review process has the problems above. Open the Review tab in Mentat, check it and save it.\n')
+    return EXIT.cannotRun
+  }
+  const config = applyReviewProcess(loaded.config, stored.process)
   const result = await runPrReview(args, {
     config,
     readToken: () => readTokenFile(config.tokenFile),
@@ -38,7 +47,7 @@ async function main(argv: string[]): Promise<number> {
     now: Date.now,
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     print: (line) => process.stdout.write(line + '\n'),
-    stateDir: path.dirname(configPath)
+    stateDir
   })
   return result.exitCode
 }

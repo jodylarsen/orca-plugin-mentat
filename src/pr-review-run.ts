@@ -62,6 +62,8 @@ import {
 import { duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, type ArtifactSpec } from './pr-review-branch.ts'
 import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFlags, renderTdd, tddHeader, type TddArgs, type TddChecked, type TddFlags } from './pr-review-tdd.ts'
 
+import { lastReviewedHead, nextStep, reviewerShortfall, wholeRound, wholeRoundRefusal, withStance } from './pr-review-process.ts'
+
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
 
 export interface RunArgs {
@@ -82,6 +84,8 @@ export interface RunArgs {
   deltaFrom?: string
   /** Delta mode: the full-text exclude list (`prLifecycleDeltaFullTextExclude` form). Unset means the default list, empty means none. */
   fullTextExclude?: string
+  /** Review the whole pull request although the process's whole-PR rounds are used up. */
+  wholeAfterCap?: boolean
 }
 
 export interface RunDeps {
@@ -107,6 +111,8 @@ export interface RunResult {
   /** The run folder, when the run wrote one (answers and `verdict.json`). */
   outDir?: string
   results?: ReviewerResult[]
+  /** What the review process says to do next, when the run reached the reviewers under a process. */
+  next?: string
 }
 
 const CONTEXT_MAX_CHARS = 4000
@@ -126,6 +132,7 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
       return v
     }
     if (a === '--ci-only') out.ciOnly = true
+    else if (a === '--whole-after-cap') out.wholeAfterCap = true
     else if (a === '--context') out.contextFile = value()
     else if (a === '--config') out.configPath = value()
     else if (a === '--out') out.outDir = value()
@@ -291,12 +298,15 @@ function readContext(file: string | undefined, forbidden?: string): string {
  */
 async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outDir: string): Promise<ReviewerResult[]> {
   const { config, print } = deps
+  const shortfall = reviewerShortfall(config)
+  if (shortfall) throw new CannotRun(`${shortfall}; see the Review tab in Mentat`)
+  const stanced = withStance(prompt, config)
   fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
   const release = await (deps.acquireSlot ?? ((d, s) => acquireSlot(d, s, deps.sleep, () => print('waiting for a free review slot'))))(runsDir, config.slots)
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
   let results: ReviewerResult[]
   try {
-    results = await Promise.all(config.reviewers.map((spec) => runOneReviewer(spec, prompt, deps, workRoot)))
+    results = await Promise.all(config.reviewers.map((spec) => runOneReviewer(spec, stanced, deps, workRoot)))
   } finally {
     release()
     fs.rmSync(workRoot, { recursive: true, force: true })
@@ -379,6 +389,8 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   if (args.outDir && !args.ciOnly) clearOldVerdict(deps, args.outDir)
   const problems = configProblems(config)
   if (problems.length) throw new CannotRun(`PR review is not configured in Mentat settings: ${problems.join('; ')}`)
+  const shortfall = args.ciOnly ? null : reviewerShortfall(config)
+  if (shortfall) throw new CannotRun(`${shortfall}; see the Review tab in Mentat`)
   const context = readContext(args.contextFile)
   const token = deps.readToken()
   const forge = createForgeClient(config.forgeApiUrl, token, deps.fetch)
@@ -399,6 +411,11 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   }
   const deltaSuffix = deltaFrom ? `-delta-${deltaFrom.slice(0, 12)}` : ''
   const outDir = args.outDir ?? path.join(runsDir, `${args.repo.replace('/', '__')}-${args.number}-${head.slice(0, 12)}${deltaSuffix}`)
+  // Before this head's earlier verdict is cleared: a refused run reviews nothing and must leave that result standing.
+  if (config.process && !deltaFrom && !args.ciOnly && !args.wholeAfterCap) {
+    const refusal = wholeRoundRefusal(config.process, wholeRound(runsDir, args.repo, args.number, head), lastReviewedHead(runsDir, args.repo, args.number, head))
+    if (refusal) throw new CannotRun(refusal)
+  }
   if (!args.outDir && !args.ciOnly) clearOldVerdict(deps, outDir)
   const identity = (ciOutcome: CiOutcome | null): VerdictIdentity => ({ repo: args.repo, number: args.number, head, base, startedAt, ci: ciOutcome })
   const capBytes = config.maxDiffKb * 1024
@@ -475,17 +492,20 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
 
   const results = await runReviewers(prompt, deps, runsDir, outDir)
   const verdict = overallVerdict(results)
+  const round = reviewRound(runsDir, args.repo, args.number, head)
   saveVerdict(deps, outDir, identity(ci), {
     diffHash,
-    round: reviewRound(runsDir, args.repo, args.number, head),
+    round,
     verdict,
     errorKind: overallErrorKind(results),
     providers: providerVerdicts(results, [token]),
     ...(tddRed ? { tddRed } : {})
   }, deltaFields)
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
+  const next = config.process ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round: wholeRound(runsDir, args.repo, args.number, head), head }) : undefined
+  if (next) print(`NEXT: ${next}`)
   const exitCode = verdict === 'clean' ? EXIT.clean : verdict === 'findings' ? EXIT.findings : EXIT.reviewerError
-  return { exitCode, verdict, outDir, results }
+  return { exitCode, verdict, outDir, results, ...(next ? { next } : {}) }
 }
 
 /** Branch (design review) mode: no PR, no forge call, no token. See pr-review-branch.ts. */
@@ -518,7 +538,7 @@ export async function runPrReview(args: RunArgs, deps: RunDeps): Promise<RunResu
   }
 }
 
-export const USAGE = `Usage: mentat-pr-review OWNER/REPO PR_NUMBER [--context FILE] [--ci-only] [--out DIR] [--config FILE]
+export const USAGE = `Usage: mentat-pr-review OWNER/REPO PR_NUMBER [--context FILE] [--ci-only] [--whole-after-cap] [--out DIR] [--config FILE]
        mentat-pr-review OWNER/REPO PR_NUMBER --delta-from SHA --repo-dir DIR [--full-text-exclude GLOBS] [...]
          [--repo-dir DIR --tdd-red SHA [--tdd-failing-tests-file FILE] [--tdd-opt-out "ID: REASON"]... [--tdd-test-paths GLOB,GLOB]]
 
@@ -535,6 +555,12 @@ is not on --full-text-exclude (comma-separated globs; default
 folder that already holds both commits. SHA must be an ancestor of the PR head, else the
 run stops with exit 4 and an error verdict of kind not-ancestor. The run folder is
 "...-<head12>-delta-<sha12>".
+
+The review process the owner set in Mentat's Review tab applies to every run: its stances go in
+front of the reviewers' prompt, a reviewer it switches off takes no part, and a run with fewer
+reviewers than it asks for stops with exit 4. A whole-PR review past its round cap stops with exit 4
+and names the --delta-from to use; --whole-after-cap reviews the whole pull request all the same.
+After the verdict the tool prints a line starting "NEXT: " that says what the process asks for now.
 
 Besides the answer files, the run folder gets a verdict.json with the PR, head, diff hash,
 overall and per-provider verdicts and error kinds, so other tools need not read the prose.

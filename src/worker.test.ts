@@ -1,4 +1,5 @@
 import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
+import { REVIEW_PROCESS_FILE, defaultReviewProcess, readReviewProcessFile } from './pr-review-process'
 import { ASK_POLICY_MARKER } from './ask-policy'
 import { launchArgs, launchNote, readSelection, saveSelection } from './launch'
 import assert from 'node:assert/strict'
@@ -3564,6 +3565,70 @@ describe('worker: owner briefing', () => {
     assert.equal(callsOf(calls, 'agent', 'launch').length, 1, 'the clock fired three times: one briefing run')
     const state = JSON.parse(fs.readFileSync(path.join(ownerDir(paths), 'state.json'), 'utf8'))
     assert.deepEqual(state.runs.map((r: any) => [r.status, r.trigger, r.startedAtMs]), [['running', 'scheduled', 1_060_000]])
+    await w.deactivate()
+  })
+})
+
+describe('worker: review process', () => {
+  const world = (): FakeWorld => ({
+    terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }],
+    agents: [{ orcaSessionId: 's1', agent: 'claude', state: 'done', title: 'Orca backlog supervisor', paneKey: 't1:l1' }]
+  })
+
+  it('shows the default process, with no reviewer configured, before anything is saved', async () => {
+    const paths = makeTempPaths()
+    const { w } = await mountWith(paths, worldCli(world(), []))
+    const snap: any = await w.request('supervisor.snapshot')
+    assert.deepEqual(snap.review.process, defaultReviewProcess())
+    assert.deepEqual(snap.review.defaults, defaultReviewProcess())
+    assert.equal(snap.review.stored, false)
+    assert.deepEqual(snap.review.errors, [])
+    assert.deepEqual(snap.review.reviewers, [
+      { name: 'codex', label: 'Codex', configured: false },
+      { name: 'claude', label: 'Claude', configured: false },
+      { name: 'google', label: 'Google', configured: false }
+    ])
+    assert.equal(fs.existsSync(path.join(paths.stateDir, REVIEW_PROCESS_FILE)), false, 'showing it stores nothing')
+    await w.deactivate()
+  })
+
+  it('saves what the owner set, where the review tool reads it, and shows it', async () => {
+    const paths = makeTempPaths()
+    const { w } = await mountWith(paths, worldCli(world(), []))
+    const wanted = { ...defaultReviewProcess(), wholeRoundCap: 2, minReviewers: 2, reviewers: { codex: true, claude: true, google: false } }
+    const shown: any = await w.request('supervisor.snapshot')
+    const snap: any = await w.request('review.saveProcess', { process: wanted, revision: shown.review.revision } as any)
+    assert.notEqual(snap.review.revision, shown.review.revision)
+    assert.deepEqual(snap.review.process, wanted)
+    assert.equal(snap.review.stored, true)
+    assert.deepEqual(readReviewProcessFile(paths.stateDir).process, wanted)
+    await w.deactivate()
+  })
+
+  it('refuses a process with an error and keeps the stored one', async () => {
+    const paths = makeTempPaths()
+    const { w } = await mountWith(paths, worldCli(world(), []))
+    const first: any = await w.request('supervisor.snapshot')
+    const saved: any = await w.request('review.saveProcess', { process: { ...defaultReviewProcess(), wholeRoundCap: 2 }, revision: first.review.revision } as any)
+    const revision = saved.review.revision
+    await assert.rejects(w.request('review.saveProcess', { process: { ...defaultReviewProcess(), blocking: { beforeCap: ['high'], atCap: ['critical'], delta: ['critical'] } }, revision } as any), /must include critical/)
+    await assert.rejects(w.request('review.saveProcess', { process: 'x', revision } as any), /not saved/)
+    await assert.rejects(w.request('review.saveProcess', { revision } as any), /not saved/)
+    await assert.rejects(w.request('review.saveProcess', { process: defaultReviewProcess() } as any), /needs the revision/)
+    await assert.rejects(w.request('review.saveProcess', { process: defaultReviewProcess(), revision: first.review.revision } as any), /changed elsewhere/)
+    assert.equal(readReviewProcessFile(paths.stateDir).process.wholeRoundCap, 2)
+    await w.deactivate()
+  })
+
+  it('names a broken stored file among the snapshot warnings and shows the defaults', async () => {
+    const paths = makeTempPaths()
+    fs.mkdirSync(paths.stateDir, { recursive: true })
+    fs.writeFileSync(path.join(paths.stateDir, REVIEW_PROCESS_FILE), '{ broken')
+    const { w } = await mountWith(paths, worldCli(world(), []))
+    const snap: any = await w.request('supervisor.snapshot')
+    assert.deepEqual(snap.review.process, defaultReviewProcess())
+    assert.equal(snap.review.errors.length, 1)
+    assert.ok(snap.errors.some((e: string) => e.startsWith('Review process: ')))
     await w.deactivate()
   })
 })

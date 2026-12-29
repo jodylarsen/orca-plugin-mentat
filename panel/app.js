@@ -19,6 +19,8 @@ import { createDriverController } from './driver-actions.js'
 import { driverTabHtml } from './driver-tab.js'
 import { createOwnerBriefingController } from './owner-briefing-actions.js'
 import { proposalActionKey } from './prompt-proposals.js'
+import { createReviewProcessController } from './review-process-actions.js'
+import { reviewProcessHtml } from './review-process.js'
 import { createDetailController } from './session-detail.js'
 import { renderBriefingsView, renderCoverageView, renderSupervisorView, renderTicketsView } from './views.js'
 
@@ -78,6 +80,18 @@ const ownerBriefing = createOwnerBriefingController({
   showToast
 })
 ownerBriefing.init(document)
+
+// The Review tab: the review process form, its draft and its own listeners.
+const reviewProcess = createReviewProcessController({
+  api,
+  getSnapshot: () => snapshot,
+  setSnapshot: (snap) => {
+    snapshot = snap
+  },
+  render: (force) => renderAll(force),
+  showToast
+})
+reviewProcess.init(document)
 
 // The Driver tab: its state (open criteria editor, confirmation waiting) and its own listeners.
 const driver = createDriverController({
@@ -229,6 +243,7 @@ function renderTabs(snap) {
     { id: 'mindmap', label: 'Agents', count: s.totalAgents },
     { id: 'tickets', label: 'Tickets', count: (snap.tickets || []).length },
     { id: 'briefings', label: 'Briefings', count: s.pendingDecisions + s.activeBlockers, warn: s.activeBlockers > 0 },
+    { id: 'review', label: 'Review', count: null, warn: Boolean(snap.review?.errors?.length) },
     { id: 'coverage', label: 'Coverage', count: `${s.projectsCovered}/${s.projectsTotal}` }
   ]
   $('tabs').innerHTML = tabs
@@ -292,6 +307,7 @@ function renderAll(force = false) {
     else if (activeTab === 'driver') main.innerHTML = driverTabHtml(snapshot.driver, driver.ui, { machine: snapshot.workStateMachine })
     else if (activeTab === 'tickets') renderTicketsView(main, snapshot)
     else if (activeTab === 'briefings') renderBriefingsView(main, snapshot, ownerBriefing.ui)
+    else if (activeTab === 'review') main.innerHTML = reviewProcessHtml(snapshot.review, reviewProcess.ui)
     else if (activeTab === 'coverage') renderCoverageView(main, snapshot)
 
     if (activeWakeMode) {
