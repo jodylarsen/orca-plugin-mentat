@@ -589,7 +589,11 @@ export interface DriverView {
   running: boolean
   lastPassAt: number | null
   lastPassMs: number | null
+  /** Seconds between passes, so the panel can tell a late pass. */
+  intervalSeconds?: number
   error?: string
+  /** What is wrong in the driver's settings; the default is used for each. */
+  settingsProblems?: string[]
   actProjects: string[]
   /** Sessions per state, every state present. */
   counts: Record<string, number>
