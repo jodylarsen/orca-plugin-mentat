@@ -127,7 +127,8 @@ checked stay as set.
 Criteria from 2 and 3 follow the rules file and the settings at every pass: a criterion the owner
 removes from a project is gone from its open work at the next pass. Criteria the owner set for one
 piece of work stay as set. The base of work with default criteria follows the approved rules in the
-same way; a base that cannot be resolved replaces nothing.
+same way; a base that git does not have replaces nothing: the work keeps the one it has until the new one
+is there, and its reason says so (`baseKept`).
 
 `file-exists` takes its paths from the project's `files` or from the owner, one criterion for each:
 relative to the worktree, forward slashes, no `.`, `..` or empty part, at most 200 characters and 20

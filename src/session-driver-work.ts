@@ -4,13 +4,13 @@
  * to a branch or that moves to the session taking the work over. Pure.
  */
 import type { SiblingListing } from './driver-listed-twice'
-import type { Criterion, DriverRecord, GitFact, PastWork, SessionFact, WorkItem } from './driver-types'
+import type { Criterion, DriverRecord, GitFact, PastWork, ProjectPolicy, SessionFact, WorkItem } from './driver-types'
 import { MAX_PAST_WORK } from './driver-limits'
 import { objectsIn } from './session-driver-guards'
 import { openMergesOf } from './session-driver-merge'
 import { withReceipts } from './session-driver-records'
 import type { DecideInput } from './session-driver-rules'
-import { adoptWork, baseBranch, criteriaProblems, defaultWorkCriteria, effectiveDefaultCriteria, newWorkItem, oneLine, workKey } from './work-item'
+import { adoptWork, baseBranch, baseNotFound, criteriaProblems, defaultWorkCriteria, effectiveDefaultCriteria, newWorkItem, oneLine, quoteName, workKey } from './work-item'
 
 /** The fix rounds of one work item. */
 export type Rounds = Pick<PastWork, 'failedGateTips' | 'failedCiHeads' | 'failedReviewHeads' | 'roundsPr' | 'roundCap'>
@@ -41,10 +41,18 @@ function refreshed(changed: WorkItem): Resolution {
   return { work, kept: work, none: '', changed: false, newCriteria: true }
 }
 
-/** The base and the criteria of default work follow the project rules and the settings at every pass; the owner's own stay as set. */
+/** Says that default work keeps its base, because git does not have the one the project's rules name now; undefined when it follows them. */
+export function baseKept(work: WorkItem | null, policy: ProjectPolicy | null, git: GitFact | null): string | undefined {
+  if (!work?.base || work.source !== 'default' || !git || baseBranch(policy, git) === work.base) return undefined
+  const missing = baseNotFound(policy, git)
+  return missing && `${missing}; the base of this work stays ${quoteName(work.base)}`
+}
+
+/** The base and the criteria of default work follow the project rules and the settings at every pass; the owner's own stay as set. A base git does not have replaces none that is known. */
 function refreshDefaults(current: WorkItem, git: GitFact, { policy, settings, facts }: DecideInput): Resolution {
   const same: Resolution = { work: current, kept: current, none: '', changed: false }
-  const base = (current.source === 'default' || !current.base ? baseBranch(policy, git) : '') || current.base
+  const isFollowed = !current.base || (current.source === 'default' && baseKept(current, policy, git) === undefined)
+  const base = (isFollowed ? baseBranch(policy, git) : '') || current.base
   if (current.source !== 'default') return base === current.base ? same : refreshed({ ...current, base })
   const found = defaultWorkCriteria(policy, effectiveDefaultCriteria(policy, settings))
   // Lost work stays on the list under the terms it had: nothing is sent to a session that is gone.

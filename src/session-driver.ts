@@ -15,7 +15,7 @@ import { nudgeText } from './session-driver-nudges'
 import { mergeNews, openMergesOf, shownUnverified, withKnownMerge, withMergesOfOthers, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, offersDueStep, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { trackInterruption, type Interruption } from './session-driver-interruption'
-import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
+import { baseKept, resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
 import { stallKey, stallText, trackWait, type StallClock } from './session-driver-stall'
 import { transitionKind } from './work-states'
@@ -484,6 +484,12 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
   }
 }
 
+/** The judgement with a reason that says so when the base the project's rules name is not there and the work goes on with the one it has. */
+function withBaseNote(judged: Judged, { work, input: { policy, facts } }: Context): Judged {
+  const note = baseKept(work, policy, facts.git)
+  return note ? { ...judged, verdict: { ...judged.verdict, reason: `${judged.verdict.reason} Mind that ${note}.` } } : judged
+}
+
 /** The whole rule set for one session: the next record and the decision. The input is not changed. */
 export function decideSession(given: DecideInput): { record: DriverRecord; decision: DriverDecision } {
   const { identity, now } = given
@@ -495,7 +501,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
   const facts = known ? withKnownMerge(given.facts, known) : given.facts
   const input: DecideInput = { ...given, facts }
   const ctx = buildContext(input, base, resolved)
-  const { verdict: ruled, roundCap, workStep, finished } = applyRules(ctx)
+  const { verdict: ruled, roundCap, workStep, finished } = withBaseNote(applyRules(ctx), ctx)
   // The key of the state the rules gave: at a nudge cap it stays the key the nudges were counted for.
   const factsKey = computeFactsKey(ruled.state, facts, {
     asksForGates: ctx.criteria.some((c) => c.kind === 'gates-pass'),

@@ -234,3 +234,26 @@ describe('merged work the driver sees for the first time', () => {
     assert.deepEqual([decision.rule, decision.actions, decision.unverified], ['merged-unverified', [], ['gates-pass']])
   })
 })
+
+describe('a base the project rules name anew', () => {
+  const RELEASE = { ...POLICY, base: 'release-2.0' }
+  const missing = facts({ git: git({ base: 'release-2.0', baseRef: null, aheadOfBase: null, mergedIntoBase: null }) })
+
+  it('takes the place of the known one only once git has it, and the reason says that it does not', () => {
+    const { record, decision } = decide()
+    assert.deepEqual([record.work?.base, decision.state], ['main', 'merge_ready'])
+    const next = decide({ record, facts: missing, policy: RELEASE, now: NOW + MIN })
+    assert.deepEqual([next.record.work?.base, next.record.work?.rev, next.decision.state], ['main', record.work?.rev, 'merge_ready'])
+    assert.match(next.decision.reason, /the base branch "release-2.0" was not found, neither on origin nor as a local branch; .*"main"/)
+    assert.match(next.record.reason, /was not found/)
+    const there = decide({ record: next.record, facts: facts({ git: git({ base: 'release-2.0', baseRef: 'origin/release-2.0' }), pr: pr({ base: 'release-2.0' }) }), policy: RELEASE, now: NOW + 2 * MIN })
+    assert.deepEqual([there.record.work?.base, there.decision.state], ['release-2.0', 'merge_ready'])
+    assert.doesNotMatch(there.decision.reason, /not found/)
+  })
+
+  it('changes nothing about work whose base cannot be compared and is the configured one', () => {
+    const { record } = decide({ policy: RELEASE, facts: facts({ git: git({ base: 'release-2.0' }), pr: pr({ base: 'release-2.0' }) }) })
+    const next = decide({ record, facts: { ...missing, pr: pr({ base: 'release-2.0' }) }, policy: RELEASE })
+    assert.deepEqual([next.record.work?.base, /was not found/.test(next.decision.reason)], ['release-2.0', false])
+  })
+})
