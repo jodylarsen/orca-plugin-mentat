@@ -282,7 +282,7 @@ action is due, subject to the guards in §4.2.
 | 11 | Status `blocked` | `blocked` | `agent-blocked` | escalate |
 | 12 | Status `working` | `working` | `working` | none; `stuck` alarm after `stuckMinutes` without a new commit |
 | 13 | Turn cut off (§4.1) | `interrupted` | `interrupted` | nudge: resume, with the next step. Not when the work itself is to be escalated, or when its state is `unknown` |
-| 14 | Last message asks the owner something (§4.3) | `needs_owner` | `asked-owner` | none, unless it offers the due step and `driverAnswerNextStep` is on. An offer while it is not known which step is due is neither answered nor listed: the state is `unknown` |
+| 14 | Last message asks the owner something (§4.3) | `needs_owner` | `asked-owner` | none, unless it offers the due step and `driverAnswerNextStep` is on. An offer while it is not known which step is due is neither answered nor listed: the state is `unknown`. Nor is any question over merged work whose tree is not known |
 | 15 | Tree dirty or untracked files, and `committed` wanted or a gate is due | `needs_commit` | `commit` | nudge |
 | 16 | `gates-pass` wanted, gates not defined, not approved, or gate runs off | `blocked` | `unverifiable` | escalate |
 | 17 | A gate run in progress | `gates_running` | `gates-running` | none |

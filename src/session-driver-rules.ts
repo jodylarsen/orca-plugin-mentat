@@ -650,6 +650,12 @@ function pipelineRules(ctx: WorkContext): Verdict {
   )
 }
 
+/** Merged work whose tree nobody knows waits for that fact: a question in the last message ("Want me to clean up?") does not make it one for the owner. */
+function unsureAfterMerge({ git, work, input: { facts } }: WorkContext, verdict: Verdict | null): Verdict | null {
+  const isUnsure = git.treeUnknown !== undefined && mergeCoverage(facts, work)?.state === 'covered'
+  return isUnsure && verdict?.rule === 'asked-owner' ? null : verdict
+}
+
 /** The verdict, and the fix-round cap to remember, also while something else hides it. */
 export interface Judged {
   verdict: Verdict
@@ -679,7 +685,7 @@ export function applyRules(ctx: Context): Judged {
   const cap = pipeline.cap ?? ctx.roundCap
   const due = pipeline.due ? pipeline.rule : null
   const wasFinished = pipeline.unread && ctx.input.record?.work?.key === ctx.work.key ? finishedBefore(ctx.input.record, git.tip) : null
-  const bySession = wasFinished ? finishedSession(withWork, pipeline, wasFinished) : sessionRules(withWork, pipeline)
+  const bySession = wasFinished ? finishedSession(withWork, pipeline, wasFinished) : unsureAfterMerge(withWork, sessionRules(withWork, pipeline))
   const verdict = lostRule(withWork) ?? bySession ?? interruptedRule(withWork, pipeline) ?? pipeline
   return { verdict, ...(due ? { workStep: due } : {}), ...(cap ? { roundCap: cap } : {}), ...(wasFinished ? { finished: wasFinished } : {}) }
 }

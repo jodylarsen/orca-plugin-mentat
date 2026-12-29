@@ -255,6 +255,13 @@ describe('a tree that may have changed', () => {
     assert.equal(decide({ facts: facts({ git: unsure, session: session({ present: false }) }) }).decision.rule, 'session-lost')
   })
 
+  it('stays unknown on merged work whose session asks something in its last message', () => {
+    const say = (lastMessage: string, over: Partial<GitFact> = {}) => decide({ facts: facts({ git: { ...unsure, ...over }, pr: merged, session: session({ lastMessage }) }) }).decision
+    for (const text of ['Merged. Want me to clean up?', 'Which name do you prefer?']) assert.deepEqual([say(text).state, say(text).rule], ['unknown', 'facts-unknown'], text)
+    assert.equal(say('BLOCKED: no access').rule, 'agent-blocked')
+    assert.equal(decide({ facts: { ...MERGED, session: session({ lastMessage: 'Which name do you prefer?' }) } }).decision.rule, 'asked-owner')
+  })
+
   it('is other facts than a tree known to be changed', () => {
     const key = (over: Partial<GitFact>): string => computeFactsKey('unknown', facts({ git: git({ dirty: 1, ...over }) }))
     assert.notEqual(key({ treeUnknown: UNSURE }), key({}))
