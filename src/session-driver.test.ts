@@ -1025,6 +1025,14 @@ describe('a pull request GitHub blocks for a reason the token may not read', () 
     assert.equal(alarm.kind, 'stall')
     assert.match(alarm.detail, /a required check or an approval is missing/)
   })
+  it('is another wait than the one for checks that run, so the stall time starts again', () => {
+    const at = (over: Partial<PrFact>): SessionFacts => facts({ pr: pr({ ci: 'pending', ...over }) })
+    const runs = decide({ facts: at({}) })
+    const blocked = at({ requiredUnread: 'blocked', mergeable: 'unknown' })
+    const later = decide({ record: runs.record, facts: blocked, now: NOW + 100 * MIN })
+    const stalled = (minutes: number): string[] => decide({ record: later.record, facts: blocked, now: NOW + minutes * MIN }).decision.alarms.map((a) => a.kind)
+    assert.deepEqual([stalled(125), stalled(220)], [[], ['stall']])
+  })
 })
 
 describe('interrupted turns', () => {

@@ -67,7 +67,7 @@ export interface Verdict {
    */
   newsKey?: string
   /** Which of the rule's reasons this is, when it has several: the stall time starts again with another one. */
-  wait?: 'head' | 'ci' | 'mergeable' | 'whole-review' | 'merge-base'
+  wait?: 'head' | 'ci' | 'blocked' | 'mergeable' | 'whole-review' | 'merge-base'
   /** The state is `unknown` because this was not read from the forge. */
   unread?: ForgePart
 }
@@ -471,7 +471,10 @@ function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (!lacks(ctx, 'ci-green')) return null
   const { maxCiRounds } = ctx.input.settings
   const where = `PR #${pr.number} at ${shortSha(pr.head)}`
-  if (pr.ci === 'pending') return { state: 'ci_pending', rule: 'wait-ci', reason: `${blockedMerge(pr, where) ?? `CI is running on ${where}`}.`, wait: 'ci' }
+  if (pr.ci === 'pending') {
+    const blocked = blockedMerge(pr, where)
+    return { state: 'ci_pending', rule: 'wait-ci', reason: `${blocked ?? `CI is running on ${where}`}.`, wait: blocked ? 'blocked' : 'ci' }
+  }
   if (pr.ci === 'failure') {
     const rounds = ctx.failedCiHeads.length
     if (rounds > maxCiRounds) return roundCap(ctx, 'fix-ci', `CI failed on ${rounds} heads of PR #${pr.number} (limit ${maxCiRounds}).`)
