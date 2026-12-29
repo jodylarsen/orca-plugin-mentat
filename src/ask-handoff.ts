@@ -45,6 +45,26 @@ export interface HandoffPlanInput {
   liveSessions: ReadonlySet<string>
   /** Never mailed a question: it is the session that must not ask. */
   supervisorHandle?: string
+  /** Paused projects and paused agents (terminal handles): nothing of theirs goes out. */
+  pausedProjects?: ReadonlySet<string>
+  pausedAgents?: ReadonlySet<string>
+  /** True when the owner put the item on hold (a "reported" ledger event under its ID). */
+  onHold?: (project: string, id: string) => boolean
+  /** For an item that names the same PR or ticket as an answered one: that answered item. The supervisor reads it first. */
+  priorAnswer?: (project: string, id: string) => string | undefined
+  /** Apply the one-hour cooldown per project. Off while batches pace the hand-outs; on when the digest is off. */
+  respectCooldown?: boolean
+}
+
+/** An ID Mentat passes on: the same shape the ledger accepts, so it cannot carry a line of its own. */
+const SAFE_ID_RE = /^[A-Za-z0-9_.-]{1,80}$/
+/** One new session takes this many questions and this much text; the rest wait for the next batch. */
+export const MAX_CROSS_TASK_QUESTIONS = 8
+export const MAX_CROSS_TASK_CHARS = 24_000
+
+/** An ID for display in Mentat's own text: never more than one short line. */
+function shownId(id: string): string {
+  return SAFE_ID_RE.test(id) ? id : JSON.stringify(id.slice(0, 40))
 }
 
 export function emptyHandoffPlan(): HandoffPlan {
@@ -60,24 +80,39 @@ export function planAskHandoff(input: HandoffPlanInput): HandoffPlan {
   const bySession = new Map<string, HandoffQuestion[]>()
   const crossTask: HandoffQuestion[] = []
   const held: HeldQuestion[] = []
+  let crossChars = 0
   for (const st of input.statuses) {
     for (const draft of st.pendingDrafts) {
       const id = String(draft.id)
-      const hold = (reason: string): void => void held.push({ project: st.project, id, reason })
-      if (st.error) hold(`the project's briefing has a problem (${st.error})`)
+      const hold = (reason: string): void => void held.push({ project: st.project, id: shownId(id), reason })
+      const handle = typeof draft.terminal === 'string' ? draft.terminal.trim() : ''
+      const prior = input.priorAnswer?.(st.project, id)
+      if (!SAFE_ID_RE.test(id)) hold('its ID has characters Mentat does not pass on (use letters, digits, ".", "_" and "-"); rename it')
+      else if (input.pausedProjects?.has(st.project)) hold('the project is paused')
+      else if (handle && input.pausedAgents?.has(handle)) hold('the agent that raised it is paused')
+      else if (input.onHold?.(st.project, id)) hold('the owner put it on hold')
       else if (!st.hasPlan) hold('the project has no plan file')
-      else if (!st.eligible) hold('the project is inside its one-hour cooldown after the last hand-out')
-      else {
+      else if (input.respectCooldown && !st.eligible) hold('the project is inside its one-hour cooldown after the last hand-out')
+      else if (prior) {
+        hold(
+          `${prior} was already answered and names the same PR or ticket: read that answer first. If it settles this item, record the answer; if not, hand this one out yourself and record it as sent`
+        )
+      } else {
         const problems = briefProblems(draft)
         if (problems.length > 0) {
           hold(`the brief is incomplete (${problems.join(', ')})`)
           continue
         }
         const question: HandoffQuestion = { project: st.project, id, draft, briefPath: input.briefPath(st.project) }
-        const handle = typeof draft.terminal === 'string' ? draft.terminal.trim() : ''
         if (handle && handle !== input.supervisorHandle && input.liveSessions.has(handle)) {
           bySession.set(handle, [...(bySession.get(handle) || []), question])
+        } else if (
+          crossTask.length >= MAX_CROSS_TASK_QUESTIONS ||
+          (crossTask.length > 0 && crossChars + questionBlock(question).length > MAX_CROSS_TASK_CHARS)
+        ) {
+          hold('the new question session is full; it goes out with the next batch')
         } else {
+          crossChars += questionBlock(question).length
           crossTask.push(question)
         }
       }
@@ -95,7 +130,7 @@ function one(v: unknown): string {
 /** A brief quoted line by line, so text an agent wrote cannot pass for Mentat's instructions. */
 function quoted(text: string): string {
   return text
-    .split(/\r?\n/)
+    .split(/\r\n|[\r\n\u0085\u2028\u2029]/)
     .map((line) => `> ${line}`)
     .join('\n')
 }

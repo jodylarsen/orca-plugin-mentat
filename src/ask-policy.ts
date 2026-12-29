@@ -23,6 +23,7 @@ export const ASK_POLICY_MARKER = 'Asking the owner (Mentat ask policy)'
 
 export function askPolicyInstructions(defaultsDir: string): string {
   return `${ASK_POLICY_MARKER}: these rules exist to ask the owner less. They never widen what you may do: anything the guardrails reserve for the owner (approving or merging outside a rule the owner wrote, deploying, spending, credentials, permissions, deleting or closing anything, destructive or production changes) still needs the owner's explicit answer.
+- A brief is a question. Mentat hands out every open item in the decisions file that has a complete brief, so do the lookup and apply the standing defaults before you write one, and record the answer for an item that turns out to be settled.
 - Look up before you ask. Search the whole decision ledger and every project's briefs for the item's ID and for each PR, branch, commit and ticket the question names, including answers given in other sessions. If the owner already answered it, act on that answer after re-checking live state, and do not ask again. If a question on the same item is still open, add to it instead of opening another. Re-ask only when a fact the answer rested on has changed: say what changed and use a new ID (<ID>-R2).
 - Read the standing defaults. Each project may have owner-written defaults in ${defaultsDir}/<project>.json; Mentat lists them, and any it refused, in each check. A default settles routine choices of the kind it describes and nothing else. Never write or edit a standing default yourself: propose one in a brief and let the owner add it.
 - Decide and report. When an existing rule, an earlier answer or a standing default settles the choice, or the only sensible option is to wait or do nothing, do not ask: act within that authority, name the rule or answer you relied on in the ledger detail and in your report, and move on.
@@ -366,7 +367,7 @@ const URGENT_TEXT =
   'Urgent items (a security exposure, a risk of data loss, a live outage, a deadline today) are handed to the session that asks them at once, at any hour.'
 
 const URGENT_BY_YOU =
-  'Only an urgent item (a security exposure, a risk of data loss, a live outage, a deadline today) do you hand to the session that asks it yourself, at once.'
+  'Only an urgent item (a security exposure, a risk of data loss, a live outage, a deadline today) do you hand to the session that asks it yourself, at once; record it as sent in the ledger under its ID in the same step, so Mentat does not hand it out again.'
 
 function digestLine(input: AskNoteInput): string {
   if (!input.digestEnabled) {

@@ -1686,24 +1686,26 @@ export function collectAskNote(
   const defaults = statuses.map((st) => ({ project: st.project, ...readStandingDefaults(defaultsDir(paths), st.project) }))
   // Mentat hands the questions out itself when a batch is due, or at every check with the digest off.
   const handsOut = Boolean(sessions) && (!digestEnabled || status.due)
-  const handoff =
-    handsOut && sessions
-      ? planAskHandoff({
-          statuses,
-          briefPath: (project) => path.join(decisionsDir(paths), `${project}.json`),
-          liveSessions: sessions.live,
-          supervisorHandle: sessions.supervisorHandle
-        })
-      : emptyHandoffPlan()
-  const askNote = formatAskNote({
-    supervisorWorktree,
-    digestEnabled,
-    window,
-    status,
-    priorAnswers: findPriorAnswers(pending, ledger),
-    defaults,
-    handoffByMentat: handsOut
-  })
+  const priorAnswers = findPriorAnswers(pending, ledger)
+  let handoff = emptyHandoffPlan()
+  if (handsOut && sessions) {
+    const paused = readPausedState(paths)
+    const prior = new Map(priorAnswers.map((p) => [`${p.project}/${p.id}`, `${p.answeredProject}/${p.answeredId}`]))
+    handoff = planAskHandoff({
+      statuses,
+      briefPath: (project) => path.join(decisionsDir(paths), `${project}.json`),
+      liveSessions: sessions.live,
+      supervisorHandle: sessions.supervisorHandle,
+      pausedProjects: new Set(paused.projects),
+      pausedAgents: new Set(paused.agents),
+      // The owner's "hold" is a "reported" event under the item's ID.
+      onHold: (project, id) => ledger.some((e) => e.kind === 'reported' && e.project === project && (e.ids || []).map(String).includes(id)),
+      priorAnswer: (project, id) => prior.get(`${project}/${id}`),
+      // Batches already pace the hand-outs; without them the one-hour cooldown per project does.
+      respectCooldown: !digestEnabled
+    })
+  }
+  const askNote = formatAskNote({ supervisorWorktree, digestEnabled, window, status, priorAnswers, defaults, handoffByMentat: handsOut })
   const handed = handoffNote(handoff, Boolean(supervisorWorktree))
   return {
     note: handed ? `${askNote}\n\n${handed}` : askNote,
@@ -1748,6 +1750,8 @@ export function blockedAgentRefs(agents: any[], terminals: any[], supervisorHand
 }
 
 const MAX_ASK_SESSIONS = 50
+/** A launch that timed out may still have started a session, which would ask twice: wait longer than for other calls. */
+const ASK_LAUNCH_TIMEOUT_MS = 60_000
 
 /** Handles of the question sessions Mentat started. Unreadable is none. */
 export function readAskSessions(paths: SupervisorPaths): string[] {
@@ -1828,19 +1832,22 @@ async function runAskHandoff(plan: HandoffPlan, run: HandoffRun): Promise<string
     await attempt(plan.crossTask, 'a new question session in the supervisor worktree', async () => {
       if (!supervisorWorktree) throw new Error('the supervisor worktree is not known')
       const args = await launchArgs(cli, readSelection(paths))
-      const launched = await cli([
-        'agent',
-        'launch',
-        '--environment',
-        'local',
-        '--worktree',
-        `path:${supervisorWorktree}`,
-        '--surface',
-        'terminal',
-        ...args,
-        '--prompt',
-        crossTaskPrompt(plan.crossTask, supervisorHandle)
-      ])
+      const launched = await cli(
+        [
+          'agent',
+          'launch',
+          '--environment',
+          'local',
+          '--worktree',
+          `path:${supervisorWorktree}`,
+          '--surface',
+          'terminal',
+          ...args,
+          '--prompt',
+          crossTaskPrompt(plan.crossTask, supervisorHandle)
+        ],
+        { timeoutMs: ASK_LAUNCH_TIMEOUT_MS }
+      )
       const handle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
       if (handle) noteAskSession(paths, handle)
     })
@@ -2097,7 +2104,9 @@ async function performWake(
       return { action: 'skipped', warning: true, message: 'Agent list was truncated; not choosing or launching a supervisor session from part of it.' }
     }
   }
-  blockedAgents = blockedAgentRefs(agents, terminals, supervisor)
+  // A question session waiting on the owner is not a blocked agent that needs a brief.
+  const questionSessions = new Set(readAskSessions(paths))
+  blockedAgents = blockedAgentRefs(agents, terminals, supervisor).filter((a) => !questionSessions.has(a.handle))
   if (!term && target.kind === 'home') {
     const fallbackAgent = agents.find((a) =>
       /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i.test(String(a.title || ''))

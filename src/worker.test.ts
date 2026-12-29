@@ -950,6 +950,60 @@ describe('Supervisor session picked in the panel', () => {
       assert.deepEqual(readAskSessions(paths), ['term_new_sup'])
     })
 
+    it('hands out nothing of a paused project or an item the owner put on hold', async () => {
+      const paths = makeTempPaths()
+      writeBriefs(paths)
+      fs.writeFileSync(paths.pausedPath, JSON.stringify({ projects: ['alpha'], agents: [] }))
+      const calls: string[][] = []
+      const res = await wakeAt(paths, calls, at(8, 32))
+      assert.equal(res.action, 'check', res.message)
+      assert.equal(of(calls, 'agent', 'launch').length, 0)
+      assert.equal(of(calls, 'orchestration', 'send').length, 1)
+      assert.deepEqual(sentIds(paths), [])
+
+      const held = makeTempPaths()
+      writeBriefs(held)
+      fs.writeFileSync(held.ledgerPath, `${JSON.stringify({ kind: 'reported', project: 'alpha', ids: ['A2'], detail: 'Held: later', at: 1 })}\n`)
+      const heldCalls: string[][] = []
+      await wakeAt(held, heldCalls, at(8, 32))
+      assert.equal(of(heldCalls, 'agent', 'launch').length, 0)
+      assert.deepEqual(sentIds(held), ['A1'])
+    })
+
+    it('with the digest off hands out at a check and then keeps the one-hour cooldown', async () => {
+      const paths = makeTempPaths()
+      writeBriefs(paths)
+      const off = { ...settings, askDigestEnabled: false }
+      const cli = (calls: string[][]) => targetCli({ worktrees: [MAIN], terminals, agents }, calls)
+      const first: string[][] = []
+      await executeWake(off, 'auto', { paths, nowMs: at(10, 0), cli: cli(first), skipLockCheck: true })
+      assert.deepEqual(sentIds(paths), ['A1', 'A2'])
+      // A new question in the same project waits: the hand-out a moment ago started the cooldown.
+      fs.writeFileSync(path.join(paths.plansDir, 'decisions', 'alpha.json'), JSON.stringify([brief('A1'), brief('A2'), brief('A4')]))
+      fs.writeFileSync(paths.completedPath, '1\n')
+      const second: string[][] = []
+      const res = await executeWake(off, 'auto', { paths, nowMs: at(10, 10), cli: cli(second), skipLockCheck: true })
+      assert.equal(res.action, 'check', res.message)
+      assert.equal(of(second, 'agent', 'launch').length, 0)
+      assert.deepEqual(sentIds(paths), ['A1', 'A2'])
+    })
+
+    it('never takes a question session it started for the supervisor of a project target', async () => {
+      const paths = makeTempPaths()
+      fs.writeFileSync(paths.askSessionsPath, JSON.stringify(['term_ask']))
+      const calls: string[][] = []
+      const inMentat = [{ handle: 'term_ask', tabId: 't9', leafId: 'l', connected: true, writable: true, worktreeId: MENTAT.id, worktreePath: MENTAT.path }]
+      const res = await executeWake({ ...base, supervisorTarget: 'project:proj_1' }, 'auto', {
+        paths,
+        cli: targetCli({ worktrees: [MAIN, MENTAT], terminals: inMentat, agents: [{ paneKey: 't9:l', state: 'idle', title: 'Mentat question session' }] }, calls),
+        skipLockCheck: true
+      })
+      // No supervisor in the worktree: one is launched, and the question session gets no check.
+      assert.equal(res.action, 'check', res.message)
+      assert.equal(of(calls, 'agent', 'launch').length, 1)
+      assert.equal(of(calls, 'orchestration', 'send').length, 0)
+    })
+
     it('hands nothing out between batches', async () => {
       const paths = makeTempPaths()
       writeBriefs(paths)

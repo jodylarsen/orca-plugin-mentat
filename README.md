@@ -332,8 +332,10 @@ off:
   worktree. Mentat quotes the supervisor's brief and records the question as
   sent only after the hand-out succeeded, so a failed one goes out with the next
   batch. A question is held back, and the check says why, while its brief is
-  incomplete, its project has no plan file, or the project is inside the
-  one-hour cooldown after its last hand-out. The asking session reports the
+  incomplete, its project has no plan file, its project or agent is paused, you
+  put it on hold, or it names the same PR or ticket as an item you already
+  answered (the supervisor reads that answer first). With the digest off, a
+  project also waits one hour after its last hand-out. The asking session reports the
   owner's answer to the supervisor, which records it. The supervisor hands a
   question out itself only when it is urgent.
 
