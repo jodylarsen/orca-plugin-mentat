@@ -42,6 +42,7 @@ import { RECENT_ENTRIES, buildDriverView, driverRows } from './driver-view'
 import { isObserved } from './session-driver-guards'
 import { openMerges } from './session-driver-merge'
 import { decideSession, initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
+import { hasOwnersSay } from './session-driver-work'
 import { workKey } from './work-item'
 import { withoutNews } from './driver-withheld-news'
 import { workStateLabel } from './work-states'
@@ -195,41 +196,49 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
 // The pass
 // ---------------------------------------------------------------------------
 
-/** How long after its session was last seen a record is kept. Unfinished work in a worktree that is there can still be lost. */
-const keptForMs = ({ work, state }: DriverRecord, worktreeGone: boolean): number => (work && !worktreeGone && !FINISHED.has(state) ? LOST_WORK_KEPT_MS : ARCHIVE_AFTER_MS)
-
-function archive(run: PassRun, { key }: DriverRecord): void {
-  try {
-    archiveRecord(run.deps.paths, key, run.now)
-    run.changed = true
-  } catch (err: unknown) {
-    storeFailed(run, errorText(err))
-  }
-}
+const isLost = ({ work, state }: DriverRecord): boolean => work !== null && !FINISHED.has(state)
 
 /** The worktree of a session that is gone went to another branch, so the changes the record was kept for cannot be told any more. On no branch it may be in the middle of a rebase. */
 const isLeftBehind = (record: DriverRecord, { worktreeOn }: RemoteFacts, now: number): boolean =>
   Boolean(worktreeOn) && now - record.lastSeenAt >= ARCHIVE_AFTER_MS && openMerges(record).length === 0
 
-/** Sessions Orca no longer lists whose work is still looked at. The others are archived in time, but never before the owner acknowledged a merge without its checks. */
-function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, SessionIdentity>): Target[] {
+/** How long after its session was last seen a record is kept. In a worktree that is there, unfinished work can still be lost, and the next session goes on with what the owner said. */
+const keptForMs = (record: DriverRecord, worktreeGone: boolean): number => (!worktreeGone && (isLost(record) || hasOwnersSay(record)) ? LOST_WORK_KEPT_MS : ARCHIVE_AFTER_MS)
+
+/** The records of sessions Orca no longer lists: those whose work is still looked at, and those whose time is over. A merge without its checks that the owner has not acknowledged keeps its record. */
+function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, SessionIdentity>): { targets: Target[]; over: DriverRecord[] } {
   const { deps, now, world } = run
-  return records
+  const over: DriverRecord[] = []
+  const targets = records
     .filter((r) => r.host === LOCAL_HOST && !world.listed.has(r.sessionId))
     .flatMap((record): Target[] => {
       const identity = goneIdentity(record)
       const worktreeGone = !deps.worktreeExists(identity.worktreePath)
       const settled = FINISHED.has(record.state) && worktreeGone
       const waitsForOwner = openMerges(record).length > 0
-      if (!waitsForOwner && (settled || now - record.lastSeenAt >= keptForMs(record, worktreeGone))) {
-        archive(run, record)
+      const goneMs = now - record.lastSeenAt
+      if (!waitsForOwner && (settled || goneMs >= keptForMs(record, worktreeGone))) {
+        over.push(record)
         return []
       }
-      // Without a work item nothing is lost, and a session that is gone is given no new one.
-      if (!record.work && !waitsForOwner) return []
+      // Without a work item nothing is lost, and a session that is gone is given no new one. Finished work is only kept for the next session after a day.
+      if (!waitsForOwner && (!record.work || (!isLost(record) && goneMs >= ARCHIVE_AFTER_MS))) return []
       const other = driven.get(canonicalPath(identity.worktreePath))
       return [{ identity, entry: null, ...(worktreeGone ? { worktreeGone } : {}), ...(other ? { shadowedBy: sessionLabel(other) } : {}) }]
     })
+  return { targets, over }
+}
+
+/** After every session was judged: one of them may have taken the work over. */
+function archiveAll(run: PassRun, records: readonly DriverRecord[]): void {
+  for (const { key } of records) {
+    try {
+      archiveRecord(run.deps.paths, key, run.now)
+      run.changed = true
+    } catch (err: unknown) {
+      storeFailed(run, errorText(err))
+    }
+  }
 }
 
 function liveTargets(world: World, driven: ReadonlyMap<string, SessionIdentity>, records: ReadonlyMap<string, DriverRecord>): Target[] {
@@ -262,18 +271,23 @@ async function judgeSessions(run: PassRun): Promise<void> {
   enterLostMessages(run, listed.records)
   const records = new Map(listed.records.map((r) => [r.key, r]))
   const driven = drivenByWorktree(world.entries, records)
-  const targets = [...liveTargets(world, driven, records), ...goneTargets(run, listed.records, driven)]
-  await eachLimited(targets, CONCURRENCY, async (target) => {
+  const gone = goneTargets(run, listed.records, driven)
+  await eachLimited([...liveTargets(world, driven, records), ...gone.targets], CONCURRENCY, async (target) => {
     try {
       const record = records.get(target.identity.key) ?? null
       const remote = await collectRemoteFacts(run.ctx, target, record)
-      if (record && isLeftBehind(record, remote, run.now)) return archive(run, record)
+      if (record && isLeftBehind(record, remote, run.now)) {
+        // What the owner said about it waits for a session that comes back to the branch, and nobody is shown it meanwhile.
+        if (!hasOwnersSay(record)) gone.over.push(record)
+        return
+      }
       if (remote.problem) run.errors.push(`${sessionLabel(target.identity)}: ${remote.problem}`)
       decideOne(run, target, remote, records)
     } catch (err: unknown) {
       run.errors.push(`${sessionLabel(target.identity)}: ${errorText(err)}`)
     }
   })
+  archiveAll(run, gone.over)
 }
 
 const hasNews = ({ decision: { alarms, actions } }: Outcome): boolean => alarms.length > 0 || actions.some((a) => a.kind === 'escalate')

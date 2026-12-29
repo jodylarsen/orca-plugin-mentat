@@ -62,6 +62,12 @@ function readable(work: WorkItem | null | undefined): WorkItem | null {
 /** What a remembered work item is worth: 2 when the owner still has to see a merge of it, 1 when the owner had a say in it, 0 when adoption would give the same again. */
 const worthOf = ({ work }: PastWork): number => (openMergesOf(work).length > 0 ? 2 : work.source === 'owner' || work.acceptedAt !== undefined ? 1 : 0)
 
+/** Whether the record has work, on this branch or an earlier one, that the next session in the worktree could not be given anew: the owner's criteria or acceptance, or a fix-round cap that was reached. */
+export function hasOwnersSay(record: DriverRecord): boolean {
+  const { work } = record
+  return [...(work ? [{ ...record, work, leftAt: 0 }] : []), ...pastWorkOf(record)].some((p) => p.work.source === 'owner' || p.work.acceptedAt !== undefined || p.roundCap !== undefined)
+}
+
 /** One entry per work item, newest last. Over the limit the oldest of those worth least goes. */
 function remember(list: readonly PastWork[], entry: PastWork): PastWork[] {
   const all = [...list.filter((p) => p.work.key !== entry.work.key), entry]
