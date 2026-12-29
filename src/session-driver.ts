@@ -535,9 +535,10 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
 
   const escalatedBefore = resolved.changed || resolved.newCriteria ? [] : base.escalated
   const about = escalationKey(verdict, factsKey, timing, escalatedBefore, ctx)
-  // A stall must not take the place of the step that is due.
-  const escalate = about !== null && !escalatedBefore.includes(about) && (verdict.escalate || guarded.length === 0)
-  const escalated = escalate ? addCapped(escalatedBefore, about, MAX_ESCALATED) : [...escalatedBefore]
+  const isNews = about !== null && !escalatedBefore.includes(about)
+  // A stall must not take the place of the step that is due. Its alarm tells of it in this pass, so it is no news in the next one.
+  const escalate = isNews && (verdict.escalate || guarded.length === 0)
+  const escalated = isNews ? addCapped(escalatedBefore, about, MAX_ESCALATED) : [...escalatedBefore]
   // While nothing is known of the work, what was open stays open.
   const isOpen = about !== null ? escalated.includes(about) : isHeld && escalated.length > 0 && base.escalationOpen === true && !SAID_BY_SESSION.has(base.rule)
   const summary = oneLine(`${ctx.work ? `${quoteName(ctx.work.branch)}: ` : ''}${verdict.reason}`, 1_000)

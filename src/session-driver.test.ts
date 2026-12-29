@@ -1185,8 +1185,11 @@ describe('alarms and timing', () => {
   it('still sends the nudge that is due when the stall alarm goes out', () => {
     const green = facts()
     const first = decide({ facts: green, settings: settings({ mode: 'observe' }) }).record
-    const { decision } = decide({ record: first, facts: green, now: NOW + 130 * MIN })
+    const { decision, record } = decide({ record: first, facts: green, now: NOW + 130 * MIN })
     assert.deepEqual([decision.alarms.map((a) => a.kind), decision.actions.map((a) => a.kind)], [['stall'], ['nudge']])
+    const sent = recordNudge(record, { at: NOW + 130 * MIN, rule: decision.rule, factsKey: decision.factsKey, result: 'sent' })
+    const next = decide({ record: sent, facts: green, now: NOW + 132 * MIN }).decision
+    assert.deepEqual([next.alarms, next.actions], [[], []], 'the stall was told with the message')
   })
 
   it('does not repeat the stall alarm when an unrelated fact changes', () => {
