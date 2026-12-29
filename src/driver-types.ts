@@ -184,8 +184,10 @@ export interface ReviewFact {
   /** Head SHA the verdict was written for. */
   head: string
   verdict: 'clean' | 'findings' | 'error'
-  /** Whole-PR round number of that verdict (1 for the first). */
+  /** Whole-PR round number of that verdict (1 for the first). Delta runs are not counted. */
   round: number
+  /** `delta`: the verdict covers only the changes since an earlier round. Absent: the whole pull request. */
+  scope?: 'whole' | 'delta'
   /** Folder of the review run, for the nudge. */
   runDir: string
 }
@@ -201,7 +203,7 @@ export interface GateFailure {
 
 /** What the gate plan says for one tip (`planGates` in quality-gates.ts). */
 export interface GatesFact {
-  /** The project has at least one gate defined. */
+  /** The project has at least one required gate in the rules the owner approved. */
   configured: boolean
   /** The gate definitions in use are the ones the owner approved. False stops every run. */
   approved: boolean
@@ -258,6 +260,8 @@ export interface SessionIdentity {
   /** Project slug, lower case. */
   project: string
   worktreePath: string
+  /** Orca's pane key, when the session has one: the panel pauses a session without a terminal by it. */
+  paneKey?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -300,7 +304,7 @@ export interface GateReceipt {
   kind: GateKind
   /** Full SHA the gate ran on. */
   tip: string
-  /** `commandHash` of the gate's argv, so a changed command voids the receipt. */
+  /** Hash of the gate's argv and folder, so a changed command or folder voids the receipt. */
   commandHash: string
   exit: number | null
   timedOut: boolean
@@ -482,6 +486,9 @@ export interface DriverRecord {
   kind: 'terminal' | 'chat'
   agent?: string
   label?: string
+  /** Last seen project slug and worktree, so a session without a work item can still be shown. */
+  project?: string
+  worktreePath?: string
   work: WorkItem | null
   state: WorkState
   stateSince: number
