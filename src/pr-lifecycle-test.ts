@@ -4,13 +4,14 @@
 // decide anything: the engine turns the result into a receipt.
 //
 // Constraints (section 16): `node:` built-ins only, no imports of other plugin
-// modules, erasable TypeScript, and no shell. The test runner never receives a
+// modules but its own part `pr-lifecycle-scrub-flags.ts`, erasable TypeScript, and no shell. The test runner never receives a
 // forge or reviewer token: the child's environment is an allowlist.
 
 import { execFile as nodeExecFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { NOTHING_OPEN, REDACTED, scrubCommandLine, type OpenCommand } from './pr-lifecycle-scrub-flags.ts'
 
 // ---------------------------------------------------------------------------
 // Options and result
@@ -77,7 +78,8 @@ const WINDOWS_ENV_NAMES = new Set(
   [
     'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'APPDATA', 'LOCALAPPDATA',
     'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'CommonProgramFiles', 'CommonProgramFiles(x86)',
-    'CommonProgramW6432', 'HOMEDRIVE', 'HOMEPATH', 'COMPUTERNAME', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS'
+    'CommonProgramW6432', 'HOMEDRIVE', 'HOMEPATH', 'COMPUTERNAME', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
+    'NoDefaultCurrentDirectoryInExePath'
   ].map((n) => n.toUpperCase())
 )
 const ENV_NAME_SHAPE = /^[A-Za-z_][A-Za-z0-9_()]*$/
@@ -139,11 +141,12 @@ export function buildTestEnv(
 //   alphabet, so it can start only at the beginning of a run of those characters
 //   and a run is scanned about once. No rule has two unbounded runs of overlapping
 //   classes, and every run that is followed by something that can fail is bounded.
+// - A flag's value may stand on the next line, so each line is read with what the one before left
+//   open: a few fields, never text.
 // - The name=value rule finds the separator first, then looks back at most
 //   MAX_NAME_CHARS characters for the name, so the name is never matched by a
 //   pattern that can backtrack.
 
-const REDACTED = '[REDACTED]'
 const MIN_KNOWN_SECRET_LENGTH = 8
 const MAX_SCRUB_LINE_CHARS = 16 * 1024
 const MAX_NAME_CHARS = 128
@@ -179,8 +182,15 @@ const SCRUB_RULES: readonly ScrubRule[] = [
     replace: (_m, head, value) => (value.trim() === REDACTED ? `${head}${value}` : `${head}${REDACTED}`)
   },
   { re: /(?<![A-Za-z0-9_])(bearer|basic)([ \t]+)[A-Za-z0-9._~+/=-]{12,}/gi, replace: (_m, scheme, space) => `${scheme}${space}${REDACTED}` },
+  // Who a web address signs in as: a token can stand there alone, as the user or as the password. The
+  // class has no slash, so two addresses never share a run; the last `@` before the path ends it.
   {
-    re: /(:\/\/[^\s/:@]{0,128}:)([^\s/@]{1,256})@/g,
+    re: /(https?:(?:\\?\/){2})([^\s/?#"<>]+)@/gi,
+    replace: (m, head, userinfo) => (userinfo === REDACTED ? m : `${head}${REDACTED}@`)
+  },
+  // The password in any other address: `ssh://git@host` has none and stays readable.
+  {
+    re: /(:\/\/[^\s/:@"<>]{0,128}:)([^\s/@]{1,256})@/g,
     replace: (m, head, password) => (password === REDACTED ? m : `${head}${REDACTED}@`)
   }
 ]
@@ -240,17 +250,30 @@ function scrubNameValues(line: string, onRedact: () => void): string {
   return copied === 0 ? line : out + line.slice(copied)
 }
 
-function scrubLine(line: string, onRedact: () => void): string {
-  let out = line
-  for (const rule of SCRUB_RULES) {
-    out = out.replace(rule.re, (...args: unknown[]) => {
+interface Replacer {
+  re: RegExp
+  replace: (...args: unknown[]) => string
+}
+
+/** The rules with their counting, made once for a text and not for each of its lines. */
+function replacersFor(onRedact: () => void): readonly Replacer[] {
+  return SCRUB_RULES.map((rule) => ({
+    re: rule.re,
+    replace: (...args) => {
       const groups = args.slice(0, -2) as string[] // the last two are the offset and the whole input
       const replaced = rule.replace(groups[0], ...groups.slice(1))
       if (replaced !== groups[0]) onRedact()
       return replaced
-    })
-  }
-  return scrubNameValues(out, onRedact)
+    }
+  }))
+}
+
+/** `open` is what the line before left open, and the answer has what this one leaves (`pr-lifecycle-scrub-flags.ts`). */
+function scrubLine(line: string, replacers: readonly Replacer[], open: OpenCommand, onRedact: () => void): { text: string; open: OpenCommand } {
+  let out = line
+  for (const { re, replace } of replacers) out = out.replace(re, replace)
+  const command = scrubCommandLine(out, open, onRedact)
+  return { text: scrubNameValues(command.text, onRedact), open: command.open }
 }
 
 const KEY_TAIL = 'PRIVATE KEY-----'
@@ -273,6 +296,7 @@ function scrubKeyMarkers(
   onRedact: () => void,
   scrub: (segment: string) => string
 ): { text: string | null; inKey: boolean } {
+  if (!inKey && !line.includes(KEY_BEGIN)) return { text: scrub(line), inKey }
   let tailAt = -2 // the first KEY_TAIL at or after the last search start; -1 for none; -2 for unknown
   const findMarker = (open: string, from: number): { start: number; end: number } | null => {
     for (let start = line.indexOf(open, from); start >= 0; start = line.indexOf(open, start + open.length)) {
@@ -330,15 +354,23 @@ export function scrubSecrets(text: string, knownSecrets: readonly string[] = [])
 
   const result: string[] = []
   let inPrivateKey = false
+  let open = NOTHING_OPEN
+  const replacers = replacersFor(onRedact)
+  const scrub = (segment: string): string => {
+    const scrubbed = scrubLine(segment, replacers, open, onRedact)
+    open = scrubbed.open
+    return scrubbed.text
+  }
   for (const line of out.split('\n')) {
     if (line.length > MAX_SCRUB_LINE_CHARS) {
       // Not scanned: only the key markers are followed, so a key that starts or ends here is still tracked.
       inPrivateKey = scrubKeyMarkers(line, inPrivateKey, onRedact, () => '').inKey
+      open = NOTHING_OPEN
       count++
       result.push(`[REDACTED: ${line.length} character line omitted]`)
       continue
     }
-    const scrubbed = scrubKeyMarkers(line, inPrivateKey, onRedact, (segment) => scrubLine(segment, onRedact))
+    const scrubbed = scrubKeyMarkers(line, inPrivateKey, onRedact, scrub)
     inPrivateKey = scrubbed.inKey
     if (scrubbed.text !== null) result.push(scrubbed.text)
   }
@@ -521,7 +553,7 @@ interface LogSink {
 }
 
 function createLogSink(logPath: string, maxBytes: number): LogSink {
-  fs.mkdirSync(path.dirname(logPath), { recursive: true })
+  fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 })
   const fd = fs.openSync(logPath, 'w', 0o600)
   const tailLimit = Math.min(MAX_RETAINED_TAIL_BYTES, Math.floor(maxBytes / 2))
   const headLimit = maxBytes - tailLimit

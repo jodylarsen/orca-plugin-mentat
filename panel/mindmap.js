@@ -266,19 +266,9 @@ function remoteHostPills(node) {
     .join('')
 }
 
-// Pausing is independent of the supervisor clock (an external clock may be running),
-// so only a paused ancestor project counts as an inherited pause.
-function isInheritedPause(n, snapshot) {
-  const nodes = snapshot?.nodes || {}
-  let cur = n.parentId ? nodes[n.parentId] : null
-  const seen = new Set([n.id])
-  while (cur && !seen.has(cur.id)) {
-    seen.add(cur.id)
-    if (cur.paused) return 'Paused by parent project'
-    cur = cur.parentId ? nodes[cur.parentId] : null
-  }
-  return ''
-}
+// Pausing is independent of the supervisor clock (an external clock may be running). The worker says what
+// a session is paused with, by the rule the driver holds it by; the tree alone does not decide it.
+const PAUSED_BY = { project: 'Paused by parent project', coordinator: 'Paused with its coordinator' }
 
 // Text marking for a project in the excludedProjects setting, so the state is not shown by styling alone.
 function excludedBadgeHtml(n) {
@@ -294,7 +284,7 @@ function hiddenInOrcaBadgeHtml(n) {
     : ''
 }
 
-function pauseButtonHtml(n, snapshot) {
+export function pauseButtonHtml(n, snapshot) {
   // An excluded project is not supervised, so there is nothing to pause or resume.
   if (n.excluded) return ''
   if (n.kind === 'supervisor') {
@@ -309,15 +299,41 @@ function pauseButtonHtml(n, snapshot) {
   const targetId =
     n.kind === 'project'
       ? (n.label || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-')
-      : n.terminalHandle || n.id
-  const inheritedReason = isInheritedPause(n, snapshot)
+      : n.pauseKey || n.terminalHandle || n.id
+  const inheritedReason = PAUSED_BY[n.pausedBy] || ''
   const isPaused = Boolean(n.paused) || Boolean(inheritedReason)
-  const disabledAttr = inheritedReason ? 'disabled' : ''
+  // While the stored pauses cannot be read the worker refuses a click, and "Pause" would say that it is not paused.
+  const unknownReason = snapshot?.paused?.error ? 'Whether this is paused is not known: the stored pauses could not be read' : ''
+  const disabledAttr = inheritedReason || unknownReason ? 'disabled' : ''
   const iconSvg = isPaused
     ? '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><polygon points="2,1 9,5 2,9" fill="currentColor"/></svg>'
     : '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.5" height="8" fill="currentColor"/><rect x="6" y="1" width="2.5" height="8" fill="currentColor"/></svg>'
-  const title = inheritedReason || (isPaused ? 'Resume supervision' : 'Pause supervision')
-  return `<button type="button" class="mm-pause-btn ${isPaused ? 'is-paused' : ''}" data-pause-kind="${esc(n.kind)}" data-pause-id="${esc(targetId)}" title="${esc(title)}" ${disabledAttr}>${iconSvg}</button>`
+  const title = unknownReason || inheritedReason || (isPaused ? 'Resume supervision' : 'Pause supervision')
+  return `<button type="button" class="mm-pause-btn ${isPaused ? 'is-paused' : ''}" data-pause-kind="${esc(n.kind)}" data-pause-id="${esc(targetId)}" data-pause-to="${isPaused ? 'resumed' : 'paused'}"${n.kind === 'agent' && n.sessionId ? ` data-pause-session="${esc(n.sessionId)}"` : ''} title="${esc(title)}" ${disabledAttr}>${iconSvg}</button>`
+}
+
+/** What a click on a pause button came to. */
+export function pauseToast(res, id) {
+  if (res?.notListed) return `Stored the pause for ${id}, but Orca no longer lists that session: it holds the session once it is back, and you can lift it under "Other paused sessions".`
+  return `${res?.paused ? 'Paused' : 'Resumed'} supervision for ${id}`
+}
+
+// Without this the tree would show nothing as paused, which is not what is known.
+export function pausesUnreadHtml(paused) {
+  if (!paused?.error) return ''
+  return `<section class="card" role="alert"><div class="card-title"><span>Pauses not known</span></div><p>The stored pauses could not be read, so the tree does not show what is paused, and nothing can be paused or resumed until the file is repaired: ${esc(paused.error)}</p></section>`
+}
+
+// Pauses of sessions the tree has no node for: without this list nobody could see or lift them.
+export function unseenPausesHtml(pauses = []) {
+  if (!pauses.length) return ''
+  const row = (p) => `
+      <div class="ins-actions">
+        <span>${esc(p.label)}</span>
+        <span class="mm-badge">${p.gone ? 'terminal gone' : 'not shown in the tree'}</span>
+        <button type="button" class="mm-btn" data-pause-kind="agent" data-pause-id="${esc(p.id)}" data-pause-to="resumed" aria-label="Resume supervision of ${esc(p.label)}">Resume</button>
+      </div>`
+  return `<section class="card" aria-label="Other paused sessions"><div class="card-title"><span>Other paused sessions</span></div>${pauses.map(row).join('')}</section>`
 }
 
 export function renderMindMap(container, fullSnapshot, state) {
@@ -339,6 +355,8 @@ export function renderMindMap(container, fullSnapshot, state) {
   const allExpanded = expandableIds.length > 0 && expandableIds.every((id) => state.expanded.has(id))
 
   const toolbarHtml = `
+    ${pausesUnreadHtml(fullSnapshot.paused)}
+    ${unseenPausesHtml(fullSnapshot.unseenPauses)}
     <div class="mm-toolbar">
       <button type="button" class="mm-btn ${allExpanded ? 'active' : ''}" data-action="toggle-expand-all">${allExpanded ? 'Contract all' : 'Expand all'}</button>
       <button type="button" class="mm-btn ${state.showActive !== false ? 'active' : ''}" data-action="toggle-show-active" aria-pressed="${state.showActive !== false}" title="On: only projects and sessions that need attention or are working, without excluded projects and projects hidden in Orca's sidebar. Off: everything.">Show Active</button>

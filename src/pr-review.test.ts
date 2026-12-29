@@ -8,6 +8,7 @@ import {
   classifyAnswer,
   configProblems,
   overallVerdict,
+  expandHome,
   parsePrReviewSettings,
   parseReviewerOutput,
   readPrReviewConfig,
@@ -900,4 +901,32 @@ describe('pr-review verdict.json', () => {
       assert.equal(r.ok, false)
     })
   })
+})
+
+describe('the path of the token file', () => {
+  const HOMES = { win32: 'C:\\Users\\example', linux: '/home/example' } as const
+  /** The file each system reads; null: refused. */
+  const rows: Array<[text: string, onWindows: string | null, elsewhere: string | null]> = [
+    ['C:\\Users\\a\\token', 'C:\\Users\\a\\token', null],
+    ['c:/Users/a/token', 'c:/Users/a/token', null],
+    ['\\\\server\\share\\token', '\\\\server\\share\\token', null],
+    ['~\\.mentat\\token', 'C:\\Users\\example\\.mentat\\token', null],
+    ['~/.mentat/token', 'C:\\Users\\example\\.mentat\\token', '/home/example/.mentat/token'],
+    ['/work/token', '/work/token', '/work/token'],
+    ['C:token', null, null],
+    ['\\work\\token', null, null],
+    ['\\\\.\\pipe\\token', null, null],
+    ['\\\\?\\C:\\token', null, null],
+    ['token', null, null],
+    ['.\\token', null, null]
+  ]
+  for (const [text, onWindows, elsewhere] of rows) {
+    for (const [platform, file] of [['win32', onWindows], ['linux', elsewhere]] as const) {
+      it(`${text} on ${platform}: ${file ?? 'refused'}`, () => {
+        const { config, errors } = parsePrReviewSettings({ prReviewTokenFile: text }, platform)
+        assert.deepEqual([config.tokenFile, errors.length], [file === null ? '' : text, file === null ? 1 : 0])
+        if (file !== null) assert.equal(expandHome(config.tokenFile, HOMES[platform], platform), file)
+      })
+    }
+  }
 })

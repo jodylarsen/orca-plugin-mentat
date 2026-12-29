@@ -228,6 +228,14 @@ describe('runTestCommand: secret scrub', () => {
   })
 })
 
+describe('runTestCommand: the log folder', { skip: process.platform === 'win32' && 'Windows has no such modes' }, () => {
+  it('is made for the owner alone', async () => {
+    const logPath = path.join(tempDir(), 'logs', 'run.log')
+    await runTestCommand(nodeRun('console.log(1)', { logPath }))
+    assert.deepEqual([path.dirname(logPath), logPath].map((p) => fs.statSync(p).mode & 0o777), [0o700, 0o600])
+  })
+})
+
 describe('runTestCommand: colour codes around secrets', () => {
   const token = 'ghp_' + 'A1b2C3d4E5'.repeat(4)
 
@@ -304,8 +312,8 @@ describe('runTestCommand: environment', () => {
   })
 
   it('buildTestEnv: matches Windows names case-insensitively and keeps SystemRoot', () => {
-    const { env } = buildTestEnv({ Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe', Foo: 'bar' }, [], 'win32')
-    assert.deepEqual(env, { Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe' })
+    const { env } = buildTestEnv({ Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe', NoDefaultCurrentDirectoryInExePath: '1', Foo: 'bar' }, [], 'win32')
+    assert.deepEqual(env, { Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe', NoDefaultCurrentDirectoryInExePath: '1' })
   })
 
   it('buildTestEnv: returns the values it added for extras even when the configured name differs in case (Windows)', () => {
@@ -450,7 +458,7 @@ describe('scrubSecrets: formats', () => {
   it('keeps the shape of a key=value line so the log stays readable', () => {
     assert.equal(scrubSecrets('TOKEN=abc rest').text, 'TOKEN=[REDACTED] rest')
     assert.equal(scrubSecrets('{"password":"hunter2hunter2"}').text, '{"password":"[REDACTED]"}')
-    assert.equal(scrubSecrets('https://deploy:s3cretPassw0rd@host/x').text, 'https://deploy:[REDACTED]@host/x')
+    assert.equal(scrubSecrets('https://deploy:s3cretPassw0rd@host/x').text, 'https://[REDACTED]@host/x')
   })
 
   it('finds a secret after a name=value pair whose value is not secret', () => {
@@ -612,14 +620,67 @@ describe('scrubSecrets: linear time on hostile input', () => {
   })
 
   it('keeps every rule linear on lines just under the cap, for each rule family', () => {
-    const units = ['.token', 'a-', 'eyJ', 'eyJaaaaaaaa.', 'ghp_', 'github_pat_', 'sk-', 'xoxb-', 'AKIA', 'Bearer ', 'authorization:', '://a:', '=', ': ', 'token=', '"', ' ', '\u001b[', '-----BEGIN ']
+    const units = ['.token', 'a-', 'eyJ', 'eyJaaaaaaaa.', 'ghp_', 'github_pat_', 'sk-', 'xoxb-', 'AKIA', 'Bearer ', 'authorization:', '://a:', 'https://', 'https://a:', 'http://a@', '=', ': ', 'token=', '--token ', '--token "', '--', '-p', 'sshpass ', 'docker login ', 'mysql ', '--a-', '"', ' ', '\u001b[', '-----BEGIN ', 'curl ', 'curl -u', '-u a:', '--user ', '--user', '\\', "',", '--token \\', "'--token',", 'docker  ', 'sshpass "', 'sshpass;', 'sshpass -p "']
+    // A few hundredths of a second for each; a rule that backtracks over a line needs several seconds.
     const slow: string[] = []
     for (const unit of units) {
-      const body = Array.from({ length: 100 }, () => unit.repeat(Math.floor(10_000 / unit.length))).join('\n')
+      const body = Array.from({ length: 50 }, () => unit.repeat(Math.floor(10_000 / unit.length))).join('\n')
       const { ms } = timed(body)
       if (ms >= LIMIT_MS) slow.push(`${JSON.stringify(unit)}: ${Math.round(ms)} ms`)
     }
     assert.deepEqual(slow, [])
+  })
+
+  /** Twice the text takes about twice the time, and four times when each part of it looks at all the others. */
+  const assertInProportion = (once: string, twice: string, what: string): void => {
+    const MAX_GROWTH = 3
+    timed(twice) // compiled before anything is measured
+    let [short, long] = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY]
+    // The best of three. Other work on the machine can spoil them all, so a bad result is measured again.
+    for (let run = 1; run <= 12; run++) {
+      short = Math.min(short, timed(once).ms)
+      long = Math.min(long, timed(twice).ms)
+      if (run >= 3 && long < MAX_GROWTH * short) return
+    }
+    assert.fail(`${what} took ${short.toFixed(1)} ms and twice as many ${long.toFixed(1)} ms`)
+  }
+
+  // The cost of short lines is per line and not per character, so a fixed time would only measure the machine.
+  for (const unit of ['--token\n', '--token \\\n', "'--token',\n", "'curl',\n", 'docker login \\\n', '\n']) {
+    it(`takes time in proportion to the number of lines, for ${JSON.stringify(unit)}`, () => {
+      const LINES = 5_000
+      assertInProportion(unit.repeat(LINES), unit.repeat(2 * LINES), `${LINES} lines`)
+    })
+  }
+
+  // One word that is the value of every flag in it. A line stays under the length over which it is left out.
+  const words: Array<[string, (chars: number) => string]> = [
+    ['no password', (chars) => '-u,'.repeat(chars / 3)],
+    ['an address after each flag', (chars) => '-u://,'.repeat(chars / 6)],
+    ['one address at the end', (chars) => `${'-u,'.repeat(chars / 3)}://x`]
+  ]
+  const lines: Array<[string, (chars: number) => string]> = [
+    ...words.map(([name, word]): [string, (chars: number) => string] => [name, (chars) => `curl ${word(chars)}`]),
+    ['a user and a group', (chars) => `${'--user,'.repeat(chars / 14)}:${'1'.repeat(chars / 2)}`]
+  ]
+  for (const [name, line] of lines) {
+    it(`takes time in proportion to the length of a line full of user flags, with ${name}`, () => {
+      const [LINES, CHARS] = [20, 8_000]
+      const text = (chars: number): string => `${line(chars)}\n`.repeat(LINES)
+      assertInProportion(text(CHARS), text(2 * CHARS), `lines of ${CHARS} characters`)
+    })
+  }
+
+  it('finds the password behind user flags that have none', () => {
+    const rows = [
+      ['curl -ux,-u me:abc123', 'curl -ux,-u me:[REDACTED]'],
+      ['curl -u,-u,-u me:abc123', 'curl -u,-u,-u me:[REDACTED]'],
+      ['curl -u -u me:abc123', 'curl -u -u me:[REDACTED]'],
+      ['curl -u://,-u,me:abc123', 'curl -u://,-u,me:[REDACTED]'],
+      ['--user,curl,--user,1:1000', '--user,curl,--user,1:[REDACTED]'],
+      ['curl -u,-u\\"me:abc123\\"', 'curl -u,-u\\"me:[REDACTED]\\"']
+    ]
+    for (const [text, wanted] of rows) assert.equal(scrubSecrets(text).text, wanted)
   })
 
   it('redacts a real secret that follows hostile text on another line', () => {

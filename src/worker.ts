@@ -20,6 +20,7 @@ import { ensureOwnerBriefingPrompt, writeBuiltinBriefingCopy } from './briefing-
 import { createBriefingRunner } from './briefing-runner'
 import { gitCommitExists, loadAgentMessages, loadSourceMessages, sourceFileExists } from './brief-sources'
 import { containingWorkspace, ensureGitExcluded, findProject, mentatLocation, type MentatLocation } from './mentat-location'
+import { DRIVER_SETTING_DEFAULTS, storedDriverSettings } from './driver-settings'
 import { createErrorLogger } from './error-log'
 import {
   buildAllowedHosts,
@@ -60,8 +61,13 @@ import {
 } from './supervisor-home'
 import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
-import type { PluginSettings, SupervisorSnapshot } from './protocol'
+import type { MindMapNode, PluginSettings, SupervisorSnapshot } from './protocol'
 import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } from './session-states'
+import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses } from './driver-held-sessions'
+import { isPausedAsWorker } from './driver-facts'
+import { withProjects } from './coordinator-links'
+import { holdsAsStored, registerDriverHandlers, setupDriver } from './driver-wiring'
+import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
   acquireClockLock,
@@ -134,7 +140,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   askPolicyForCustomPrompts: true,
   promptMaxChars: DEFAULT_PROMPT_MAX_CHARS,
   briefingEveryHours: 0,
-  supervisorPromptDir: ''
+  supervisorPromptDir: '',
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 const HANDLE_RE = /^[\w:.-]{1,120}$/
@@ -329,6 +336,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   let settings: PluginSettings = { ...DEFAULT_SETTINGS }
   let latestSnapshot: SupervisorSnapshot | null = null
+  /** The handles, node and session IDs of the last snapshot's listing; null when a list was missing. */
+  let listedNow: ReadonlySet<string> | null = null
   let inFlight: Promise<SupervisorSnapshot> | null = null
   let rebuildQueued = false
   let lastPanelPing = 0
@@ -340,6 +349,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   let opIndexInFlight = false
   /** Runtime source of truth for the supervisor terminal (setting, title fallback, or a launch). */
   let resolvedSupervisorHandle = ''
+  /** The lists were read, so an empty `resolvedSupervisorHandle` means there is no supervisor. */
+  let supervisorKnown = false
   let persistedSupervisorHandle = ''
   /** `${project}\0${id}` -> option actions offered in the last .mentat document generated for that project. */
   const issuedOptions = new Map<string, Set<string>>()
@@ -379,6 +390,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
     releaseLock(clockLockHolder)
     clockLockHolder = null
+    driver.stop()
   }
   activeCleanup = cleanup
 
@@ -441,7 +453,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
             : DEFAULT_SETTINGS.askPolicyForCustomPrompts,
         promptMaxChars: promptMaxChars(raw.promptMaxChars),
         briefingEveryHours: briefingEveryHours(raw.briefingEveryHours),
-        supervisorPromptDir: typeof raw.supervisorPromptDir === 'string' ? raw.supervisorPromptDir : ''
+        supervisorPromptDir: typeof raw.supervisorPromptDir === 'string' ? raw.supervisorPromptDir : '',
+        // As stored: driverSettingsFrom judges every value and names what is wrong.
+        ...storedDriverSettings(raw)
       }
       applyPromptDirSetting(raw.supervisorPromptDir)
       syncPrReviewConfig(raw)
@@ -520,6 +534,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   const noteSupervisorHandle = (handle: string | undefined, launched: boolean, fromWake = false) => {
     if (!handle || !HANDLE_RE.test(handle)) return
     resolvedSupervisorHandle = handle
+    supervisorKnown = true
     const stored = settings.supervisorTerminal
     if (stored === handle || persistedSupervisorHandle === handle) return
     const pickedByWake = fromWake && parseSupervisorTarget(settings.supervisorTarget).kind === 'project'
@@ -538,7 +553,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   const forgetSupervisorIfAbsent = (handle: string, errors: string[]) => {
     if (handle) return
     const incomplete = errors.some((e) => e.startsWith('local terminal list') || e.startsWith('local agent list'))
-    if (!incomplete) resolvedSupervisorHandle = ''
+    if (incomplete) return
+    resolvedSupervisorHandle = ''
+    supervisorKnown = true
   }
 
   const readStoredString = async (key: string): Promise<string> => {
@@ -574,6 +591,27 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     lastWarningKey = ''
     void orca.storage.set(WAKE_WARNING_STORAGE_KEY, '').catch(logFailure('Could not clear wake warning'))
   }
+
+  /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */
+  const driver = setupDriver({
+    settings: () => settings,
+    paths: () => paths,
+    cli,
+    supervisorHandle: () => (supervisorKnown ? resolvedSupervisorHandle : null),
+    readStored: (key) => orca.storage.get(key),
+    notify: (title, body) => void showNotification(title, body),
+    logError,
+    onView: (changed) => {
+      if (disposed || !latestSnapshot) return
+      latestSnapshot = { ...latestSnapshot, driver: driver.view() }
+      if (!changed) return
+      try {
+        orca.panels.post('supervisor.changed', { generatedAt: Date.now() })
+      } catch {
+        // ignore if no panels open
+      }
+    }
+  })
 
   const updateStatusBar = async (snap: SupervisorSnapshot) => {
     const { working, waiting, activeBlockers, pendingDecisions } = snap.summary
@@ -782,32 +820,38 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (pausedState.error) snapshotErrors.push(pausedState.error)
     const pausedProjectSet = new Set(pausedState.projects)
     const pausedAgentSet = new Set(pausedState.agents)
+    const stored = holdsAsStored({ settings: () => settings, paths: () => paths })
+    let holds: ReturnType<typeof bindShownHolds> = { held: new Map(), sources: stored }
+    try {
+      holds = { ...holds, held: readHeldSessions(paths.stateDir) }
+      const projectsAt = (handle: string): string[] => agentNodes.filter((n) => n.terminalHandle === handle).flatMap((n) => collected.nodes[n.projectId ?? '']?.label ?? [])
+      holds = bindShownHolds(paths.stateDir, stored, agentNodes, collected.coordinators && withProjects(collected.coordinators, projectsAt))
+    } catch (err: unknown) {
+      snapshotErrors.push(`Whose the pauses are could not be read or stored, so some may be shown by terminal only: ${errorMessage(err)}`)
+    }
+    const { held: heldSessions } = holds
+    const shownPauses = new Set<string>()
 
-    const markDescendantsPaused = (nodeId: string, visited = new Set<string>()) => {
-      if (visited.has(nodeId)) return
-      visited.add(nodeId)
-      const node = collected.nodes[nodeId]
-      if (!node) return
+    const showPaused = (node: MindMapNode, by?: MindMapNode['pausedBy']): void => {
       node.paused = true
       node.badge = 'paused'
-      for (const cid of node.childrenIds || []) {
-        markDescendantsPaused(cid, visited)
-      }
+      if (by) node.pausedBy = by
+    }
+    // An excluded project is not supervised, so it is never shown as paused.
+    const isPausedProject = (node: MindMapNode | undefined): boolean => node?.kind === 'project' && !node.excluded && pausedProjectSet.has(slugProject(node.label))
+    for (const node of Object.values(collected.nodes)) if (isPausedProject(node)) showPaused(node)
+    for (const node of agentNodes) {
+      // Held as in the driver: under its present handle or node, by a pause made for it under another, with its project or with its coordinator.
+      const { keys, button } = pausesOf(node, pausedAgentSet, heldSessions)
+      if (button !== (node.terminalHandle || node.id)) node.pauseKey = button
+      for (const key of keys) shownPauses.add(key)
+      const isWorkerOfPaused = !pausedState.error && isPausedAsWorker(node.terminalHandle, holds.sources)
+      const by = isPausedProject(collected.nodes[node.projectId ?? '']) ? 'project' : isWorkerOfPaused ? 'coordinator' : undefined
+      if (keys.length > 0 || by) showPaused(node, by)
     }
 
-    for (const node of Object.values(collected.nodes)) {
-      if (node.kind === 'project') {
-        // An excluded project is not supervised, so it is never shown as paused.
-        if (!node.excluded && pausedProjectSet.has(slugProject(node.label))) {
-          markDescendantsPaused(node.id)
-        }
-      } else if (node.kind === 'agent') {
-        const pauseKey = node.terminalHandle || node.id
-        if (pausedAgentSet.has(pauseKey) || pausedAgentSet.has(node.id)) {
-          markDescendantsPaused(node.id)
-        }
-      }
-    }
+    listedNow = collected.listedSessions
+    const unseen = unseenPauses(pausedState.agents, shownPauses, heldSessions, collected.listedSessions)
 
     const eligibleBriefingProjects = briefings.filter(
       (b) => !pausedProjectSet.has(b.project) && b.eligible && (b.pendingDrafts.length > 0 || b.unreportedAudits.length > 0)
@@ -850,6 +894,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       messages: collected.messages,
       clock,
       paused: pausedState,
+      ...(unseen.length > 0 ? { unseenPauses: unseen } : {}),
       briefings,
       hourlySummary: {
         lastHour: {
@@ -875,6 +920,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       latestReview,
       tickets,
       sessionStateMachine: sessionStateMachineView(),
+      driver: driver.view(),
+      workStateMachine: workStateMachineView(),
       ownerBriefing,
       summary: {
         totalAgents: agentNodes.length,
@@ -1001,6 +1048,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         cli,
         skipLockCheck: true,
         logError,
+        driverNote: driver.note,
         onSelfReviewFinished: (check) => commitSupervisorHomeChanges(`chore: supervisor self-review after check #${check}`)
       })
       await applyWakeResult(res, targetAtWake)
@@ -1432,9 +1480,22 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const id = String(input?.id || '').trim()
     if (!kind || !id) throw new Error('Valid kind (project|agent) and id are required')
     if (kind === 'project') await refuseExcludedProject(slugProject(id))
-    const res = togglePausedItem(kind, id, paths)
+    const clicked = kind === 'agent' && typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
+    const wasPaused = kind === 'agent' && readPausedState(paths).agents.includes(id)
+    const res = togglePausedItem(kind, id, paths, typeof input.paused === 'boolean' ? input.paused : undefined)
+    // A pause that was there already keeps the sessions it was made for, and gets the clicked one.
+    if (kind === 'project' || res.paused !== wasPaused || (res.paused && clicked)) {
+      try {
+        if (kind === 'project') noteProjectPause(paths.stateDir, id, res.paused)
+        else noteAgentPause(paths.stateDir, id, res.paused, Object.values(latestSnapshot?.nodes ?? {}).filter((n) => n.kind === 'agent'), { sessionId: clicked, wasPaused })
+      } catch (err: unknown) {
+        logError('driver', `Whose pause this is could not be stored: ${errorMessage(err)}`)
+      }
+    }
     const snap = await buildSnapshot(true)
-    return { ...res, snapshot: snap } as any
+    // The session may have gone, or have become another one, since the page was drawn.
+    const notListed = res.paused && clicked !== '' && listedNow !== null && !listedNow.has(clicked) && !listedNow.has(id)
+    return { ...res, ...(notListed ? { notListed } : {}), snapshot: snap } as any
   })
 
   orca.panels.handle('supervisor.toggleClock', async (input: any) => {
@@ -1460,6 +1521,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const handle = target.kind === 'session' ? target.handle : ''
     settings = { ...settings, supervisorTarget: value, supervisorTerminal: handle }
     resolvedSupervisorHandle = handle
+    supervisorKnown = handle !== ''
     persistedSupervisorHandle = handle
     await orca.storage.set('supervisor.target', value).catch(logFailure('Could not store the supervisor session choice'))
     await orca.settings.set('supervisorTarget', value).catch(logFailure('Could not save supervisorTarget'))
@@ -2255,6 +2317,22 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return { result: res, snapshot: snap } as any
   })
 
+  registerDriverHandlers({
+    driver,
+    handle: (name, handler) =>
+      orca.panels.handle(name, async (input: any) => {
+        lastPanelPing = Date.now()
+        return (await handler(input)) as any
+      }),
+    ready: () => settingsReady,
+    saveMode: async (mode) => {
+      await orca.settings.set('driverMode', mode)
+      settings = { ...settings, driverMode: mode }
+    },
+    snapshot: () => buildSnapshot(true),
+    logError
+  })
+
   // Events
   const onOrcaEvent = () => {
     if (disposed || deps.disableTimers) return
@@ -2264,7 +2342,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }, 1500)
     eventDebounce.unref?.()
   }
-  orca.events.on('agent.status.changed', onOrcaEvent)
+  orca.events.on('agent.status.changed', (payload: unknown) => {
+    driver.onAgentStatusEvent(payload)
+    onOrcaEvent()
+  })
   orca.events.on('workspace.changed', onOrcaEvent)
   orca.events.on('workspace.created', onOrcaEvent)
   orca.events.on('workspace.removed', onOrcaEvent)
@@ -2274,6 +2355,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     void loadSettings()
       .then(async () => {
         await syncClockLoop()
+        driver.poke('the settings changed')
         void buildSnapshot(true).catch(logFailure('Settings snapshot failed'))
       })
       .catch(logFailure('Settings change failed'))
@@ -2297,7 +2379,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   if (!deps.disableTimers) {
     void settingsReady.then(async () => {
       await syncClockLoop()
-      void buildSnapshot(false).catch((err) => logError('snapshot', `Initial snapshot error: ${errorMessage(err)}`))
+      void buildSnapshot(false)
+        .catch((err) => logError('snapshot', `Initial snapshot error: ${errorMessage(err)}`))
+        // The first snapshot finds the supervisor, which the driver must know before it looks at any session.
+        .then(() => {
+          if (!disposed) driver.start()
+        })
       scheduleRefresh()
     })
   }

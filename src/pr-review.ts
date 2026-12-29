@@ -106,9 +106,17 @@ function parseForgeUrl(value: string, errors: string[]): string {
   return url.toString()
 }
 
-function parsePathSetting(key: string, value: string, errors: string[]): string {
+/** An absolute path of the platform, or one below the home folder. On Windows `C:x` and a device path (`\\.\`, `\\?\`) are neither. */
+function isPathSetting(value: string, platform: NodeJS.Platform): boolean {
+  if (value.startsWith('~/')) return true
+  if (platform !== 'win32') return value.startsWith('/')
+  if (/^[\\/]{2}[.?][\\/]/.test(value)) return false
+  return /^(?:\/|~\\|[A-Za-z]:[\\/]|\\\\[^\\/])/.test(value)
+}
+
+function parsePathSetting(key: string, value: string, errors: string[], platform: NodeJS.Platform): string {
   if (!value) return ''
-  if (value.includes('\0') || value.length > 400 || !(value.startsWith('/') || value.startsWith('~/'))) {
+  if (value.includes('\0') || value.length > 400 || !isPathSetting(value, platform)) {
     errors.push(`${key} must be an absolute or ~/ path`)
     return ''
   }
@@ -131,7 +139,7 @@ function readIntSetting(raw: Record<string, unknown>, s: IntSetting, errors: str
 }
 
 /** Validate the raw plugin settings. Invalid values fall back to safe defaults and are reported. */
-export function parsePrReviewSettings(raw: Record<string, unknown>): { config: PrReviewConfig; errors: string[] } {
+export function parsePrReviewSettings(raw: Record<string, unknown>, platform: NodeJS.Platform = process.platform): { config: PrReviewConfig; errors: string[] } {
   const errors: string[] = []
   const reviewers: ReviewerSpec[] = []
   for (const name of REVIEWER_NAMES) {
@@ -152,7 +160,7 @@ export function parsePrReviewSettings(raw: Record<string, unknown>): { config: P
   }
   const config: PrReviewConfig = {
     forgeApiUrl: parseForgeUrl(str(raw, 'prReviewForgeApiUrl'), errors),
-    tokenFile: parsePathSetting('prReviewTokenFile', str(raw, 'prReviewTokenFile'), errors),
+    tokenFile: parsePathSetting('prReviewTokenFile', str(raw, 'prReviewTokenFile'), errors, platform),
     reviewers,
     slots: 0,
     ciWaitMinutes: 0,
@@ -174,8 +182,9 @@ export function configProblems(config: PrReviewConfig): string[] {
   return problems
 }
 
-export function expandHome(p: string, home = os.homedir()): string {
-  return p.startsWith('~/') ? path.join(home, p.slice(2)) : p
+export function expandHome(p: string, home = os.homedir(), platform: NodeJS.Platform = process.platform): string {
+  const isWindows = platform === 'win32'
+  return p.startsWith('~/') || (isWindows && p.startsWith('~\\')) ? (isWindows ? path.win32 : path.posix).join(home, p.slice(2)) : p
 }
 
 // ---------------------------------------------------------------------------

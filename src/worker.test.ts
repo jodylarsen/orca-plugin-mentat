@@ -1,3 +1,4 @@
+import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { ASK_POLICY_MARKER } from './ask-policy'
 import { launchArgs, launchNote, readSelection, saveSelection } from './launch'
 import assert from 'node:assert/strict'
@@ -60,7 +61,8 @@ const TEST_SETTINGS: PluginSettings = {
   intervalSeconds: 600,
   includePairedHosts: false,
   refreshSeconds: 15,
-  excludedProjects: 'itmc'
+  excludedProjects: 'itmc',
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 afterEach(() => {
@@ -1042,6 +1044,24 @@ describe('Supervisor session picked in the panel', () => {
       assert.equal(of(calls, 'agent', 'launch').length, 1)
       assert.equal(of(calls, 'orchestration', 'send').length, 0)
     })
+
+    for (const truncated of [false, true]) {
+      it(`remembers a question session of long ago while its terminal is ${truncated ? 'not known to be gone' : 'there'}`, async () => {
+        const paths = makeTempPaths()
+        writeBriefs(paths)
+        const old = Array.from({ length: 50 }, (_, i) => `term_old_${i}`)
+        fs.writeFileSync(paths.askSessionsPath, JSON.stringify(old))
+        const listed = [...terminals, { handle: 'term_old_0', tabId: 't8', leafId: 'l', connected: true, writable: true }]
+        const cli = targetCli({ worktrees: [MAIN], terminals: listed, agents }, [])
+        const cutCli = async (args: string[], options?: { stdin?: string }) => {
+          const res = await cli(args, options)
+          return truncated && args[0] === 'terminal' && args[1] === 'list' ? { ...res, truncated: true } : res
+        }
+        await executeWake(settings, 'auto', { paths, nowMs: at(8, 32), cli: cutCli, skipLockCheck: true })
+        const kept = readAskSessions(paths)
+        assert.deepEqual([kept[0], kept.length], ['term_old_0', 51])
+      })
+    }
 
     it('hands nothing out between batches', async () => {
       const paths = makeTempPaths()
@@ -3321,6 +3341,41 @@ describe('worker: excluded projects', () => {
     const agent: any = await w.request('supervisor.togglePause', { kind: 'agent', id: 'beta-site' })
     assert.equal(agent.paused, true)
     assert.deepEqual(readPausedState(paths), { projects: ['alpha'], agents: ['beta-site'] })
+    await w.deactivate()
+  })
+
+  it('shows and lifts a pause on the session it was made for, whatever terminal that has now', async () => {
+    const paths = makeTempPaths()
+    const live: FakeWorld = { ...world }
+    const show = (...list: Array<[id: string, handle: string]>): void => {
+      live.agents = list.map(([id, handle]) => ({ orcaSessionId: id, agent: 'claude', state: 'done', worktreeId: `r1::/work/${id}`, paneKey: `tab-${id}:leaf`, title: `Session ${id}`, terminalHandle: handle }))
+      live.terminals = list.map(([id, handle]) => ({ handle, tabId: `tab-${id}`, leafId: 'leaf', connected: true, writable: true }))
+    }
+    const { w } = await mountWith(paths, worldCli(live, []))
+    const seen = async () => {
+      const snap: any = await w.request('supervisor.refresh')
+      return {
+        sessions: Object.values(snap.nodes as Record<string, any>).filter((n) => n.kind === 'agent').map((n) => [n.sessionId, Boolean(n.paused), n.pauseKey ?? n.terminalHandle]),
+        unseen: snap.unseenPauses
+      }
+    }
+    show(['s1', 'term_1'])
+    await seen()
+    await w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1' })
+    assert.deepEqual(await seen(), { sessions: [['s1', true, 'term_1']], unseen: undefined })
+
+    show(['s1', 'term_2'], ['s2', 'term_1'])
+    assert.deepEqual(await seen(), { sessions: [['s1', true, 'term_1'], ['s2', true, 'term_1']], unseen: undefined })
+
+    show(['s2', 'term_1'])
+    assert.deepEqual(await seen(), { sessions: [['s2', true, 'term_1']], unseen: undefined })
+    show(['s2', 'term_2'])
+    assert.deepEqual(await seen(), { sessions: [['s2', true, 'term_1']], unseen: undefined })
+    show(['s3', 'term_3'])
+    assert.deepEqual((await seen()).unseen, [{ id: 'term_1', label: 'Session s1', gone: true }])
+    await w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1' })
+    assert.deepEqual(await seen(), { sessions: [['s3', false, 'term_3']], unseen: undefined })
+    assert.deepEqual(readPausedState(paths).agents, [])
     await w.deactivate()
   })
 

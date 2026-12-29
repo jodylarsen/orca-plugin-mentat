@@ -25,7 +25,7 @@ import {
   proposalActionKey,
   proposalViewHtml
 } from './prompt-proposals.js'
-import { buildVisibleTree, resolveVisibleRelationships } from './mindmap.js'
+import { buildVisibleTree, pauseButtonHtml, pausesUnreadHtml, pauseToast, resolveVisibleRelationships, unseenPausesHtml } from './mindmap.js'
 import { selfReviewHtml, supervisorTargetSelectHtml } from './views.js'
 
 test('confirm gate: first press arms, second press within ttl confirms', () => {
@@ -692,4 +692,44 @@ test('supervisor session picker: a pick that is no longer offered stays shown, m
   assert.match(gone, /<option value="session:term_9"[^>]* selected>term_9 \(not connected\)<\/option>/)
   const none = supervisorTargetSelectHtml({ supervisorTarget: '', supervisorTargets: [] })
   assert.match(none, /<option value=""[^>]* selected>Supervisor home \(default\)<\/option>/)
+})
+
+test('pauses that could not be read are not shown as nothing paused', () => {
+  const node = { id: 'agent:1', kind: 'agent', label: 'A', terminalHandle: 'term_1' }
+  const unread = { paused: { projects: [], agents: [], error: 'Corrupt paused.json: <x>' }, nodes: { 'agent:1': node } }
+  const html = pauseButtonHtml(node, unread)
+  assert.match(html, / disabled/)
+  assert.match(html, /title="[^"]*not known/)
+  assert.doesNotMatch(html, /Pause supervision/)
+  assert.match(pausesUnreadHtml(unread.paused), /role="alert"[\s\S]*Corrupt paused\.json: &lt;x&gt;/)
+  assert.equal(pausesUnreadHtml({ projects: [], agents: [] }), '')
+  assert.doesNotMatch(pauseButtonHtml(node, { paused: { projects: [], agents: [] }, nodes: unread.nodes }), / disabled/)
+})
+
+test('a session paused with something else says with what, and offers no resume of its own', () => {
+  const node = { id: 'agent:1', kind: 'agent', label: 'A', paused: true }
+  assert.match(pauseButtonHtml({ ...node, pausedBy: 'coordinator' }, {}), /title="Paused with its coordinator" disabled/)
+  assert.match(pauseButtonHtml({ ...node, pausedBy: 'project' }, {}), /title="Paused by parent project" disabled/)
+  assert.match(pauseButtonHtml(node, {}), /title="Resume supervision" >/)
+})
+
+test('a pause button names the session its node showed', () => {
+  const snap = { paused: { projects: [], agents: [] }, nodes: {} }
+  assert.match(pauseButtonHtml({ id: 'agent:1', kind: 'agent', label: 'A', terminalHandle: 'term_1', sessionId: 's"1' }, snap), / data-pause-session="s&quot;1"/)
+  assert.doesNotMatch(pauseButtonHtml({ id: 'project:1', kind: 'project', label: 'A' }, snap), /data-pause-session/)
+})
+
+test('the answer to a pause says when the session is no longer listed', () => {
+  assert.equal(pauseToast({ paused: true }, 'term_1'), 'Paused supervision for term_1')
+  assert.equal(pauseToast({ paused: false }, 'term_1'), 'Resumed supervision for term_1')
+  assert.match(pauseToast({ paused: true, notListed: true }, 'term_1'), /^Stored the pause for term_1, but Orca no longer lists that session/)
+})
+
+test('paused sessions the tree does not show can be seen and resumed', () => {
+  assert.equal(unseenPausesHtml(undefined), '')
+  const html = unseenPausesHtml([{ id: 'term_1', label: '<b>Fix the parser</b>', gone: true }, { id: 'term_2"', label: 'Other', gone: false }])
+  assert.match(html, /&lt;b&gt;Fix the parser&lt;\/b&gt;<\/span>\s*<span class="mm-badge">terminal gone/)
+  assert.match(html, /data-pause-kind="agent" data-pause-id="term_1" data-pause-to="resumed"/)
+  assert.match(html, /not shown in the tree/)
+  assert.doesNotMatch(html, /<b>|term_2""/)
 })

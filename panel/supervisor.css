@@ -237,6 +237,23 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 .briefing-msg, .briefing-assignment { display: flex; flex-direction: column; gap: 4px; }
 .briefing-assignment .c-error { color: var(--rosso); }
 
+/* Driver tab: sessions the driver looks at, their completion criteria, the project rules and the journal */
+.driver-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.driver-item { display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.driver-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.driver-list { display: flex; flex-direction: column; gap: 3px; padding-left: 14px; font-size: 11px; color: var(--testo2); overflow-wrap: anywhere; }
+.driver-recent { list-style: none; padding-left: 0; max-height: 320px; overflow-y: auto; }
+.driver-mark { color: var(--c, var(--tenue)); font-weight: 600; white-space: nowrap; }
+.driver-command { display: block; padding: 3px 6px; background: var(--pan2); border-radius: 3px; font-family: var(--mono); font-variant-ligatures: none; color: var(--testo); white-space: pre-wrap; overflow-wrap: anywhere; }
+.driver-editor { display: flex; flex-direction: column; gap: 4px; margin: 0; border: 1px solid var(--riga); border-radius: 3px; padding: 6px 8px; }
+.driver-check { display: flex; align-items: center; gap: 6px; }
+.driver-note { margin: 0; }
+.driver-files { display: flex; flex-direction: column; gap: 4px; }
+.driver-file { display: flex; align-items: center; gap: 6px; }
+.driver-path { flex: 1; min-width: 120px; padding: 3px 7px; background: var(--bg); border: 1px solid var(--riga2); border-radius: 3px; color: var(--testo); font-family: var(--mono); }
+.driver-problem { font-size: 11px; }
+.driver-confirm { display: flex; flex-direction: column; gap: 6px; }
+
 /* Footer */
 .piede-dock { position: sticky; bottom: 0; z-index: 10; background: var(--riga-piede); border-top: 1px solid var(--riga2); }
 .piede-toast { margin: 6px 12px 2px; }

@@ -1,3 +1,4 @@
+import type { DriverMode, DriverView } from './driver-types'
 import type { SupervisorTargetProject } from './supervisor-target'
 export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | 'error' | 'unknown'
 
@@ -24,6 +25,10 @@ export interface MindMapNode {
   updatedAt?: number
   badge?: string
   paused?: boolean
+  /** Session nodes only. It is paused with its project or with the session that coordinates it, so its own button does nothing. */
+  pausedBy?: 'project' | 'coordinator'
+  /** Session nodes only. The stored pause its button lifts, or the name a new pause gets, when that is not its present terminal handle (or node ID). */
+  pauseKey?: string
   /**
    * Project nodes only. The project is listed in the `excludedProjects` setting: it is shown so the
    * owner can see it exists, but it is not supervised, has no agent nodes and offers no actions.
@@ -330,7 +335,11 @@ export interface SupervisorSnapshot {
   paused: {
     projects: string[]
     agents: string[]
+    /** The stored pauses could not be read: what is paused is not known. */
+    error?: string
   }
+  /** Stored pauses of sessions no node shows: the owner lifts them by `id`. `gone`: Orca no longer lists the session. Absent when there are none. */
+  unseenPauses?: Array<{ id: string; label: string; gone: boolean }>
   briefings: ProjectBriefingStatus[]
   hourlySummary: HourlySummary
   coverage: CoverageRow[]
@@ -345,6 +354,10 @@ export interface SupervisorSnapshot {
   sessionStateMachine?: StateMachineView
   /** The owner briefing shown at the top of the Briefings tab. */
   ownerBriefing?: OwnerBriefingView
+  /** The session driver, for the Driver tab. Absent until the driver has reported. */
+  driver?: DriverView
+  /** States and transitions of a session's work (`workStateMachineView()`): the Driver tab's labels and diagram. */
+  workStateMachine?: StateMachineView
   summary: {
     totalAgents: number
     working: number
@@ -393,6 +406,30 @@ export interface PluginSettings {
   briefingEveryHours?: number
   /** Folder of the supervisor prompt files: absolute, or starting with `~/`; empty is `<home>/prompts/orca-supervisor`. */
   supervisorPromptDir?: string
+  /** The session driver's switch; an unknown value is read as `observe`. */
+  driverMode: DriverMode
+  /** Seconds between the driver's passes (30-3600). */
+  driverIntervalSeconds: number
+  /** Project slugs the driver may act in, separated by commas; empty: none. */
+  driverActProjects: string
+  /** Completion criteria for work nobody set any for, separated by commas. */
+  driverDefaultCriteria: string
+  /** Minutes a session must have been idle before a nudge (2-1440). */
+  driverIdleMinutes: number
+  /** Most nudges to one session in 24 hours (1-50). */
+  driverMaxNudgesPerDay: number
+  /** The driver runs the approved quality gates itself (in `act` mode). */
+  driverRunGates: boolean
+  /** The project rules file: absolute, or starting with `~/`; empty is `<home>/.mentat/driver-projects.json`. */
+  driverPolicyFile: string
+  /** Send the next-step nudge to a session that asked about that same step. */
+  driverAnswerNextStep: boolean
+  /** Act on chats too; unsent text of the owner in a chat cannot be seen. */
+  driverDriveChats: boolean
+  /** Rule IDs of the nudges the driver does not send, separated by commas; empty: it sends every kind. */
+  driverDisabledRules: string
+  /** Send the message that asks a session to merge. Off by default: a merge has rules the driver does not check. */
+  driverNudgeMerge: boolean
 }
 
 export type BriefingRunStatus = 'running' | 'completed' | 'failed' | 'timed-out'

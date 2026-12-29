@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { after, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
+import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { collectOrcaMindMap } from './orca-collector'
 import type { AgentState, MindMapNode, PluginSettings } from './protocol'
 import {
@@ -106,7 +107,8 @@ const TEST_SETTINGS: PluginSettings = {
   intervalSeconds: 600,
   includePairedHosts: false,
   refreshSeconds: 15,
-  excludedProjects: ''
+  excludedProjects: '',
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 describe('session state definition', () => {
@@ -194,6 +196,14 @@ describe('session status logic uses the definition without changing behaviour', 
 
   it('isExplicitAgentBlocker matches the previous implementation', () => {
     for (const msg of MESSAGES) assert.equal(isExplicitAgentBlocker(msg), oldIsExplicitAgentBlocker(msg), `msg=${msg}`)
+  })
+
+  it('reads "Blocker: text" as a blocker, and "Blocker: none" as no blocker', () => {
+    for (const msg of ['Blocker: the test database is down.', 'Done so far.\nBLOCKER: no access to the registry']) {
+      assert.equal(isExplicitAgentBlocker(msg), true, msg)
+      assert.equal(deriveSessionState('done', msg), 'blocked', msg)
+    }
+    for (const msg of ['Blocker: none', 'Blocker: none.\nAll tests pass.', 'Blocker: n/a', 'Blocker: nothing.']) assert.equal(isExplicitAgentBlocker(msg), false, msg)
   })
 
   it('keeps the label the session list shows for every state', () => {

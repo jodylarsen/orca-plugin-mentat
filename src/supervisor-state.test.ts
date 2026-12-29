@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { ASK_POLICY_MARKER } from './ask-policy'
 import { DEFAULT_SELF_REVIEW_INSTRUCTIONS } from './default-supervisor'
 import { readSelection } from './launch'
@@ -34,7 +35,8 @@ const SETTINGS: PluginSettings = {
   intervalSeconds: 600,
   includePairedHosts: false,
   refreshSeconds: 15,
-  excludedProjects: ''
+  excludedProjects: '',
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 const RUNTIME = {
@@ -1198,6 +1200,33 @@ describe('ask policy in the supervisor check', () => {
     assert.equal(body.split(ASK_POLICY_MARKER).length - 1, 1)
     assert.ok(body.includes(path.join(paths.plansDir, 'defaults', '<project>.json')))
     assert.doesNotMatch(body, /\{defaults_dir\}/)
+  })
+
+  it("ends with the driver's list, also when the check is sent again, and is the same without one", async () => {
+    const NOTE = 'Mentat driver: work that needs a decision\n- one session'
+    const bodyWith = async (driverNote?: () => string) => {
+      const paths = askPaths()
+      const { cli, calls } = supervisorCli()
+      const errors: string[] = []
+      const opts = { paths, cli, skipLockCheck: true, logError: (_: string, m: string) => void errors.push(m), ...(driverNote ? { driverNote } : {}) }
+      await executeWake(SETTINGS, 'auto', { ...opts, nowMs: EARLY })
+      const resent = await executeWake(SETTINGS, 'auto', { ...opts, nowMs: EARLY + 40 * 60_000 })
+      assert.match(resent.message, /again|re-send/i)
+      const bodies = calls.filter((c) => c.args[1] === 'send').map((c) => String(c.stdin).replaceAll(paths.home, ''))
+      const log = fs.readFileSync(paths.wakeLogPath, 'utf8').replaceAll(paths.home, '')
+      return { bodies, errors, log, counters: fs.readFileSync(paths.wakeStatePath, 'utf8') }
+    }
+    const plain = await bodyWith()
+    const noted = await bodyWith(() => NOTE)
+    assert.equal(plain.bodies.length, 2)
+    assert.deepEqual(noted.bodies, plain.bodies.map((b) => `${b}\n\n${NOTE}`))
+    assert.deepEqual([noted.log, noted.counters], [plain.log, plain.counters])
+    assert.deepEqual((await bodyWith(() => '')).bodies, plain.bodies)
+    const broken = await bodyWith(() => {
+      throw new Error('no view')
+    })
+    assert.deepEqual(broken.bodies, plain.bodies)
+    assert.match(broken.errors[0], /driver's note is missing/)
   })
 
   it('sends each batch once inside the window and records it', async () => {

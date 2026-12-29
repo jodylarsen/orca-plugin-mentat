@@ -45,9 +45,9 @@ export function expandTransitions(machine: StateMachineView | undefined): Array<
 export function isAllowedTransition(machine: StateMachineView | undefined, from: string, to: string): boolean
 export function buildDiagramModel(
   machine: StateMachineView | undefined,
-  marks?: { current?: string; previous?: string }
+  marks?: { current?: string; previous?: string; boxWidth?: number }
 ): DiagramModel
-export function renderStateDiagramSvg(model: DiagramModel, opts: { esc: (value: unknown) => string; idPrefix?: string }): string
+export function renderStateDiagramSvg(model: DiagramModel, opts: { esc: (value: unknown) => string; idPrefix?: string; label?: string }): string
 export function renderStateSection(
   node: MindMapNode,
   machine: StateMachineView | undefined,

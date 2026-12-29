@@ -95,6 +95,58 @@ terms, with these meanings, in new code, UI text and agent-facing text.
 : A proposed task the owner sent. Mentat mails it to the supervisor and lists
   it under the thread. Only the owner's Send creates one.
 
+**Session driver** (short: *driver*)
+: Mentat's own loop that moves worker sessions to a finished result
+  (`docs/session-driver.md`). It calls no model. It has its own timer and does
+  not depend on Mentat wakes. One round of it is a *pass*.
+
+**Observe / act**
+: The driver's modes. In *observe* it judges every session and writes down what
+  it would do. In *act* it also does it, in the projects the owner listed.
+
+**Observed session**
+: One the driver judges and does not act for: the mode is *observe*, or its project
+  is not one the owner listed. It gets no message, gate run or notification and is
+  not in the supervisor's check. The Driver tab and the journal have it.
+
+**Work item**
+: What one session is working on: a branch in a worktree, its pull request and
+  its completion criteria. Its state (*work state*) says what is missing, and is
+  not the session's status.
+
+**Completion criterion**
+: One checkable condition for finished work, such as `committed`, `ci-green` or
+  `pr-merged`. The driver checks it on facts, never on what the agent says.
+
+**Nudge**
+: A message the driver sends to an idle session, with the one step to take next.
+  Its text is a fixed template.
+
+**Gate**
+: A command from the project rules (lint, tests and so on), or a built-in check,
+  that the driver runs on a commit. Not an Orca *decision gate*.
+
+**Receipt**
+: The stored result of one gate for one commit and one command. A new commit or a
+  changed command needs a new receipt.
+
+**Advisory gate**
+: A gate the work does not wait for (`"required": false`). Its result is shown and
+  nobody is asked to fix it.
+
+**Acknowledged merge**
+: The owner has said that work merged without one of its checks is known. It is
+  not a passed check.
+
+**Facts key**
+: A hash of a work state and the facts behind it. While it stays the same, nothing
+  has moved, and the driver sends at most two nudges for it.
+
+**Escalation list**
+: Work the driver has no further step for. It is shown on the Driver tab and, in
+  *act* mode, notified once. Notifications and the supervisor's check leave out
+  observed sessions. The supervisor decides each entry.
+
 **Run**
 : Only an Orca orchestration Run. Do not call a wake, check or self-review a
   run. A *briefing run* is always written in full.

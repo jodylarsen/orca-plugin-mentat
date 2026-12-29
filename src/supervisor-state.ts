@@ -189,6 +189,17 @@ export function resolveOrcaCli(): string {
 
 export type CliRunner = (args: string[], options?: { timeoutMs?: number; stdin?: string }) => Promise<any>
 
+/** Orca answered the command with an error, so it refused it. Every other failure leaves open what happened. */
+export class OrcaCliError extends Error {
+  readonly code: string
+
+  constructor(message: string, code: string) {
+    super(message)
+    this.name = 'OrcaCliError'
+    this.code = code
+  }
+}
+
 export const defaultCliRunner: CliRunner = async (args, options = {}) => {
   const cli = resolveOrcaCli()
   const timeoutMs = options.timeoutMs ?? 20000
@@ -213,7 +224,7 @@ export const defaultCliRunner: CliRunner = async (args, options = {}) => {
               return
             }
             const msg = parsed?.error?.message || parsed?.error || `Orca CLI error: ${args.slice(0, 2).join(' ')}`
-            reject(new Error(String(msg)))
+            reject(parsed?.ok === false ? new OrcaCliError(String(msg), String(parsed.error?.code ?? '')) : new Error(String(msg)))
             return
           } catch {
             // fall through
@@ -251,38 +262,42 @@ export function mergeExcludedProjects(excludedProjectsRaw?: string): Set<string>
   return excluded
 }
 
+/** The stored pauses. `error`: they could not be read, and the lists say nothing. */
 export function readPausedState(paths: SupervisorPaths = defaultPaths()): {
   projects: string[]
   agents: string[]
   error?: string
 } {
   try {
-    if (!fs.existsSync(paths.pausedPath)) return { projects: [], agents: [] }
-    const raw = JSON.parse(fs.readFileSync(paths.pausedPath, 'utf8'))
-    return {
-      projects: Array.isArray(raw?.projects) ? raw.projects.map(String) : [],
-      agents: Array.isArray(raw?.agents) ? raw.agents.map(String) : []
-    }
+    const raw: unknown = JSON.parse(fs.readFileSync(paths.pausedPath, 'utf8'))
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('the file does not hold lists of projects and agents')
+    const { projects = [], agents = [] } = raw as { projects?: unknown; agents?: unknown }
+    if (!Array.isArray(projects) || !Array.isArray(agents)) throw new Error('the file does not hold lists of projects and agents')
+    return { projects: projects.map(String), agents: agents.map(String) }
   } catch (err: any) {
+    if (err?.code === 'ENOENT') return { projects: [], agents: [] }
     return { projects: [], agents: [], error: `Corrupt paused.json: ${err?.message || err}` }
   }
 }
 
+/**
+ * Turns the pause of `id` over, or to `wanted` when that is given: what a button said it would do, however
+ * old the page was. Throws, and writes nothing, while the stored pauses cannot be read: they would be lost.
+ */
 export function togglePausedItem(
   kind: 'project' | 'agent',
   id: string,
-  paths: SupervisorPaths = defaultPaths()
+  paths: SupervisorPaths = defaultPaths(),
+  wanted?: boolean
 ): { projects: string[]; agents: string[]; paused: boolean } {
   const cur = readPausedState(paths)
+  if (cur.error) throw new Error(`The stored pauses could not be read, so nothing was paused or resumed. Repair the file ${paths.pausedPath}, or delete it to start without pauses. ${cur.error}`)
   const key = kind === 'project' ? 'projects' : 'agents'
   const set = new Set(cur[key])
-  let paused = false
-  if (set.has(id)) {
-    set.delete(id)
-  } else {
-    set.add(id)
-    paused = true
-  }
+  const paused = wanted ?? !set.has(id)
+  if (paused === set.has(id)) return { ...cur, paused }
+  if (paused) set.add(id)
+  else set.delete(id)
   const next = {
     projects: kind === 'project' ? Array.from(set).sort() : cur.projects,
     agents: kind === 'agent' ? Array.from(set).sort() : cur.agents
@@ -1772,6 +1787,7 @@ export function blockedAgentRefs(agents: any[], terminals: any[], supervisorHand
     .filter((a) => a.handle && a.handle !== supervisorHandle)
 }
 
+/** How many of the newest question sessions are remembered whether or not Orca still lists them. */
 const MAX_ASK_SESSIONS = 50
 /** A launch that timed out may still have started a session, which would ask twice: wait longer than for other calls. */
 const ASK_LAUNCH_TIMEOUT_MS = 60_000
@@ -1787,8 +1803,14 @@ export function readAskSessions(paths: SupervisorPaths): string[] {
   }
 }
 
-function noteAskSession(paths: SupervisorPaths, handle: string): void {
-  const next = [...readAskSessions(paths).filter((h) => h !== handle), handle].slice(-MAX_ASK_SESSIONS)
+/**
+ * Remember a question session. An older one is forgotten only when its terminal is gone: the session
+ * driver tells a question session by this list. `listed`: every terminal Orca has, null when that is
+ * not known, and then none is forgotten.
+ */
+export function noteAskSession(paths: SupervisorPaths, handle: string, listed: ReadonlySet<string> | null): void {
+  const all = [...readAskSessions(paths).filter((h) => h !== handle), handle]
+  const next = all.filter((h, i) => i >= all.length - MAX_ASK_SESSIONS || listed === null || listed.has(h))
   const tmp = `${paths.askSessionsPath}.${process.pid}.tmp`
   fs.mkdirSync(path.dirname(paths.askSessionsPath), { recursive: true })
   fs.writeFileSync(tmp, `${JSON.stringify(next)}\n`, 'utf8')
@@ -1813,6 +1835,8 @@ interface HandoffRun {
   paths: SupervisorPaths
   supervisorHandle?: string
   supervisorWorktree?: string
+  /** Every terminal Orca has; null when the list was cut. */
+  listedTerminals: ReadonlySet<string> | null
   logError?: (source: string, message: string) => void
 }
 
@@ -1872,7 +1896,7 @@ async function runAskHandoff(plan: HandoffPlan, run: HandoffRun): Promise<string
         { timeoutMs: ASK_LAUNCH_TIMEOUT_MS }
       )
       const handle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
-      if (handle) noteAskSession(paths, handle)
+      if (handle) noteAskSession(paths, handle, run.listedTerminals)
     })
   }
   return `; handed out ${handed} owner question(s)${failed ? `, ${failed} failed and wait for the next batch` : ''}`
@@ -1978,6 +2002,8 @@ export interface WakeOptions {
    * A failure is logged and never fails the wake.
    */
   onSelfReviewFinished?: (check: number) => void | Promise<void>
+  /** The session driver's list for the supervisor, added at the end of every check; '' adds nothing. */
+  driverNote?: () => string
 }
 
 /** What a wake reports while it runs, so its state and its log line can be written at the end. */
@@ -2133,6 +2159,16 @@ function liveAgentSessions(terminals: any[], agents: any[]): Set<string> {
   )
 }
 
+/** The driver's list; a check goes out without it when it cannot be made. */
+function readDriverNote(opts: WakeOptions): string {
+  try {
+    return opts.driverNote?.() ?? ''
+  } catch (err: unknown) {
+    opts.logError?.('driver', `The driver's note is missing from the check: ${errorMessage(err)}`)
+    return ''
+  }
+}
+
 async function performWake(
   settings: PluginSettings,
   mode: WakeMode,
@@ -2176,6 +2212,7 @@ async function performWake(
 
   const termList = await listAllTerminals(cli)
   const terminals = termList.terminals
+  const listedTerminals = termList.truncated ? null : new Set(terminals.map((t) => String(t.handle)))
   const precheck = await runSupervisorPrecheck(settings, paths, cli, terminals)
   if (!precheck.ok) {
     if (precheck.active.length > 0) {
@@ -2231,6 +2268,8 @@ async function performWake(
       }
       body = `${body}\n\n${notes.join(' ')}`
     }
+    const driver = readDriverNote(opts)
+    if (driver) body = `${body}\n\n${driver}`
     return check.resend ? `${resendNote(wake, cycle, nowMs)}\n\n${body}` : body
   }
 
@@ -2338,6 +2377,7 @@ async function performWake(
       paths,
       supervisorHandle: launchedHandle || undefined,
       supervisorWorktree: launchWorktree,
+      listedTerminals,
       logError: opts.logError
     })
     return {
@@ -2470,6 +2510,6 @@ async function performWake(
   recorder.decision(decision, completed)
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)
-  const handedOut = await runAskHandoff(handoffPlan, { cli, paths, supervisorHandle: activeHandle, supervisorWorktree, logError: opts.logError })
+  const handedOut = await runAskHandoff(handoffPlan, { cli, paths, supervisorHandle: activeHandle, supervisorWorktree, listedTerminals, logError: opts.logError })
   return found(checkResult(decision, `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})${handedOut}`))
 }

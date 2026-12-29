@@ -29,6 +29,8 @@ export interface CiFacts {
   missing: string[]
   failing: string[]
   pending: string[]
+  /** The error of a request that would have given the state (only with `keepPull`). */
+  unread?: unknown
 }
 
 export type ApprovalState = 'approved' | 'changes_requested' | 'dismissed'
@@ -72,6 +74,11 @@ export interface PrFacts {
 
 export interface CollectOptions {
   wipPrefixes?: readonly string[]
+  /**
+   * Keep the pull request when a request about its CI or its reviews fails: the CI state is then `unknown`
+   * with `unread`, or the approvals are not known. Without it, such a failure throws.
+   */
+  keepPull?: true
 }
 
 const GITHUB_API_VERSION = '2022-11-28'
@@ -292,6 +299,29 @@ async function readCi(client: ForgeClient, base: string, sha: string, required: 
   return rollUpCi(contexts, required)
 }
 
+async function readRequired(client: ForgeClient, protectionPath: string): Promise<{ required: RequiredContexts; problem?: unknown }> {
+  try {
+    const { status, value } = await tolerant(() => client.json(protectionPath))
+    return { required: parseProtection(status, value) }
+  } catch (problem: unknown) {
+    return { required: { status: 0, contexts: null, approvals: null }, problem }
+  }
+}
+
+/**
+ * The checks of the head and what the base branch requires. A failed request leaves its error in
+ * `ci.unread`. The checks are read also when the list of required ones could not be: one that failed decides alone.
+ */
+async function readChecks(client: ForgeClient, base: string, sha: string, protectionPath: string): Promise<{ ci: CiFacts; approvals: number | null }> {
+  const { required, problem } = await readRequired(client, protectionPath)
+  try {
+    const ci = await readCi(client, base, sha, required)
+    return { ci: problem === undefined ? ci : { ...ci, unread: problem }, approvals: required.approvals }
+  } catch (unread: unknown) {
+    return { ci: { state: 'unknown', required: null, requiredStatus: 0, contexts: [], missing: [], failing: [], pending: [], unread }, approvals: null }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Approvals
 // ---------------------------------------------------------------------------
@@ -364,12 +394,12 @@ export async function collectGithubPrFacts(client: ForgeClient, repo: string, nu
     throw new Error(`pull request ${repo}#${number} has no usable base`)
   }
 
-  const [protection, reviews] = await Promise.all([
-    tolerant(() => client.json(`${base}/branches/${branchPath(baseRef)}/protection`)),
-    tolerant(() => listAll(client, `${base}/pulls/${number}/reviews`, null))
+  const readReviews = tolerant(() => listAll(client, `${base}/pulls/${number}/reviews`, null))
+  const [{ ci, approvals }, reviews] = await Promise.all([
+    readChecks(client, base, head, `${base}/branches/${branchPath(baseRef)}/protection`),
+    opts.keepPull ? readReviews.catch(() => ({ value: null })) : readReviews
   ])
-  const required = parseProtection(protection.status, protection.value)
-  const ci = await readCi(client, base, head, required)
+  if (ci.unread !== undefined && !opts.keepPull) throw ci.unread
 
   const title = typeof pull.title === 'string' ? pull.title : ''
   const merged = pull.merged === true || typeof pull.merged_at === 'string'
@@ -393,6 +423,6 @@ export async function collectGithubPrFacts(client: ForgeClient, repo: string, nu
     mergeable: mergeableFact(pull.mergeable, mergeableState),
     mergeableState,
     ci,
-    approvals: parseReviews(reviews.value, head, required.approvals)
+    approvals: parseReviews(reviews.value, head, approvals)
   }
 }
