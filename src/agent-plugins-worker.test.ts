@@ -181,6 +181,36 @@ describe('worker: agent plugins at start-up', () => {
     assert.equal(fs.existsSync(path.join(paths.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
   })
 
+  it("keeps the owner's Remove that was still queued when the worker stopped: the next start leaves the tool alone", async () => {
+    const paths = freshPaths()
+    const fake = fakeDeps(paths, ['codex', 'agy'])
+    const make = () => createAgentPluginsService({ deps: fake.deps, stateDir: paths.stateDir, autoInstall: () => true, log: () => {}, logError: () => {} })
+    let release: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const run = fake.deps.io.run
+    fake.deps.io.run = async (executable, args, options) => {
+      const res = await run(executable, args, options)
+      await gate
+      return res
+    }
+    const first = make()
+    const starting = first.start()
+    await waitFor(() => fake.calls.length === 1, 'the first command of the start-up run')
+    const removing = first.remove('antigravity') // queued behind the start-up run
+    assert.equal(stored(paths).antigravity?.removedByOwner, true, 'stored when it was pressed')
+    first.stop()
+    release!()
+    await Promise.all([starting, removing])
+    assert.deepEqual(fake.calls.filter((call) => call.startsWith('agy ')), [], 'neither installed nor removed by the stopped worker')
+    fake.deps.io.run = run
+    fake.calls.length = 0
+    const second = make()
+    await second.start()
+    assert.deepEqual(fake.calls.filter((call) => call.startsWith('agy ')), [], fake.calls.join('\n'))
+    assert.equal(stored(paths).antigravity?.removedByOwner, true)
+    assert.equal(second.view().agents[2].removedByOwner, true)
+  })
+
   it('installs nothing at start with the setting off, and says what it found', async () => {
     const paths = freshPaths()
     const fake = fakeDeps(paths, ['codex'])

@@ -611,10 +611,31 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
   }
 }
 
+const REMOVE_PENDING = 'You pressed Remove, and it has not finished. Press Remove again to take the plugin out; Mentat leaves this tool alone until you press Install.'
+
+/**
+ * Stores the owner's wish to have the plugin out of a tool, at once and before any command: a
+ * Remove that is still waiting in the queue, or half done, when the worker stops is then not lost,
+ * and the next start leaves the tool alone. Synchronous; what the removal did is stored afterwards.
+ */
+export function noteRemoveWish(setup: AgentPluginSetup, id: AgentPluginAgentId): StoredAgentPluginState {
+  const executable = lookUp(setup, agentDef(id))
+  const at = stamp(setup.io)
+  return changeState(setup, (state) => {
+    const prev = state[id]
+    const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
+    const fresh: AgentPluginRecord = { found: Boolean(executable), executable: executable ?? '', status: executable ? 'removed' : 'not-found', treeHash: '', pluginVersion: '', hasTools: false, detail: '', at }
+    // What is in the tool is still there until the commands have run: only the wish is new.
+    const record: AgentPluginRecord = known ? { ...known, detail: known.status === 'removed' ? known.detail : REMOVE_PENDING } : fresh
+    return { ...state, [id]: { ...record, removedByOwner: true } }
+  }, id)
+}
+
 /** The owner's Remove: takes the plugin and its marketplace out of the agent tool. It stays out until the owner installs it again. */
 export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPluginAgentId): Promise<AgentPluginOutcome> {
   const ran: string[] = []
   try {
+    noteRemoveWish(setup, id)
     const agent = agentDef(id)
     const executable = lookUp(setup, agent)
     const at = stamp(setup.io)

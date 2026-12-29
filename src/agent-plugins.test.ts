@@ -20,6 +20,7 @@ import {
   installSteps,
   isAgentPluginAgentId,
   loadAgentPluginState,
+  noteRemoveWish,
   readAgentPluginState,
   refreshSteps,
   removeAgentPlugin,
@@ -920,6 +921,40 @@ describe('agent plugins: a run that is overtaken', () => {
     await removeAgentPlugin(w.setup, 'codex')
     assert.deepEqual(w.calls, [])
     assert.equal(fs.existsSync(path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
+  })
+
+  it("stores the owner's Remove before its commands, so that a worker stopping half way does not lose it", async () => {
+    const w = world({ found: ['codex'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.calls.length = 0
+    w.answer.fn = () => {
+      assert.equal(stored(w).codex?.removedByOwner, true, 'stored before the first command ran')
+      w.stop.now = true
+      return undefined
+    }
+    await removeAgentPlugin(w.setup, 'codex')
+    assert.deepEqual(w.calls, ['codex plugin remove mentat@mentat --json'], 'half done')
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.removedByOwner], ['installed', true])
+    assert.match(stored(w).codex?.detail ?? '', /^You pressed Remove, and it has not finished\. Press Remove again/)
+    // The next worker: nothing for that tool, whatever changed.
+    w.stop.now = false
+    w.answer.fn = () => undefined
+    w.calls.length = 0
+    put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    // Remove again finishes it.
+    await removeAgentPlugin(w.setup, 'codex')
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.removedByOwner, stored(w).codex?.detail], ['removed', true, ''])
+  })
+
+  it("stores the owner's Remove at once with noteRemoveWish, for a tool with and without a record", () => {
+    const w = world({ found: ['codex'] })
+    noteRemoveWish(w.setup, 'codex')
+    noteRemoveWish(w.setup, 'claude')
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.removedByOwner, stored(w).codex?.found], ['removed', true, true])
+    assert.deepEqual([stored(w).claude?.status, stored(w).claude?.removedByOwner, stored(w).claude?.found], ['not-found', true, false])
+    assert.deepEqual(w.calls, [])
   })
 
   it('does not undo a Remove that was stored while its commands ran', async () => {

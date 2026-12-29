@@ -13,6 +13,7 @@ import {
   installAgentPlugin,
   isAgentPluginAgentId,
   loadAgentPluginState,
+  noteRemoveWish,
   removeAgentPlugin,
   syncAgentPlugins,
   type AgentPluginAgentId,
@@ -130,6 +131,14 @@ export function createAgentPluginsService(options: {
     },
     remove: (agent) => {
       const id = agentId(agent, 'agentPlugins.remove')
+      // The wish is stored now, before the removal waits its turn: a worker that stops first does not lose it.
+      if (setup && !stopped) {
+        try {
+          noteRemoveWish(setup, id)
+        } catch (err: unknown) {
+          logError('agent-plugins', `The Remove could not be stored: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
       return run('Agent plugin removal', (s) => removeAgentPlugin(s, id), id)
     },
     stop: () => {
