@@ -107,7 +107,8 @@ export interface DecideInput {
 
 const PR_KINDS: readonly CriterionKind[] = ['pr-open', 'ci-green', 'review-clean', 'pr-merged']
 const MERGE_KINDS: readonly CriterionKind[] = ['pr-merged', 'merged-to-base']
-const BEFORE_MERGE: readonly CriterionKind[] = ['committed', 'pushed', 'gates-pass', 'pr-open', 'ci-green', 'review-clean']
+/** A merge cannot be taken back, so a file and the owner's word come before it like any check. */
+const BEFORE_MERGE: readonly CriterionKind[] = ['committed', 'pushed', 'gates-pass', 'pr-open', 'ci-green', 'review-clean', 'file-exists', 'owner-accepted']
 
 const wants = (ctx: Context, kind: CriterionKind): boolean => ctx.criteria.some((c) => c.kind === kind)
 /** The criteria something is still to be done for: not met, and no check a merge went ahead without. */
@@ -499,7 +500,7 @@ function mergeableUnknown(pr: PrFact): Verdict {
   return { state: 'ci_pending', rule: 'wait-ci', reason }
 }
 
-/** Rule 34. */
+/** Rule 34. Null while anything before the merge is missing, a file and the acceptance (rules 35 and 36) among them. */
 function mergeRule(ctx: WorkContext): Verdict | null {
   if (!MERGE_KINDS.some((kind) => lacks(ctx, kind))) return null
   if (BEFORE_MERGE.some((kind) => lacks(ctx, kind))) return null
@@ -518,7 +519,7 @@ function mergeRule(ctx: WorkContext): Verdict | null {
   return nudge('merge_ready', 'merge', reason, mergeStep(known, work.base || known?.base || '', reviewed))
 }
 
-/** Rules 35 to 37. */
+/** Rules 35 to 37. The first two also come before a merge. */
 function remainingRules(ctx: WorkContext): Verdict {
   const { files } = ctx.input.facts
   const wanted = ctx.work.criteria.filter((c) => c.kind === 'file-exists').map((c) => c.path)
@@ -528,8 +529,11 @@ function remainingRules(ctx: WorkContext): Verdict {
   if (paths.some((p) => !Object.hasOwn(files, p))) return factsUnknown('A file the work has to deliver was not looked at.')
   if (paths.length < wanted.length) return unverifiable(newsAbout('file-unnamed', ctx.work, ctx.git), 'A file-exists criterion names no file.', 'name the file or drop the criterion')
   const open = openCriteria(ctx)
-  if (open.length > 0 && open.every((c) => c.kind === 'owner-accepted')) {
-    return { state: 'needs_owner', rule: 'owner-accept', reason: 'Only the acceptance by the owner is missing.', next: 'accept the work in Mentat' }
+  // A merge that is still open waits for the acceptance.
+  const isBeforeMerge = open.some((c) => MERGE_KINDS.includes(c.kind))
+  if (lacks(ctx, 'owner-accepted') && open.every((c) => c.kind === 'owner-accepted' || MERGE_KINDS.includes(c.kind))) {
+    const reason = `Only the acceptance by the owner is missing${isBeforeMerge ? ' before the merge' : ''}.`
+    return { state: 'needs_owner', rule: 'owner-accept', reason, next: 'accept the work in Mentat' }
   }
   const names = open.map((c) => `${c.id} ${c.kind}`)
   return { state: 'blocked', rule: 'no-rule', reason: `No rule covers what is left: ${nameList(names) || 'no criteria'}.`, escalate: true, newsKey: newsAbout('no-rule', ctx.work, ctx.git, names) }

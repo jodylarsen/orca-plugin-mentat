@@ -265,15 +265,19 @@ action is due, subject to the guards in §4.2.
 | 31 | No verdict for the head, the last run errored, or a clean delta without the whole-PR rounds before it | `review_due` | `run-review` | nudge |
 | 32 | Verdict has findings | `review_findings`, or `blocked` at `maxReviewRounds` | `fix-review` / `round-cap` | nudge / escalate |
 | 33 | Pull request is a draft | `pr_draft` | `undraft` | nudge |
+| 33b | A `file-exists` or `owner-accepted` criterion unmet, a merge still to come and all other criteria before it met | as 35 or 36 | `continue` / `owner-accept` | as 35 or 36: the file first, then the acceptance. A file that was not looked at gives `unknown` |
 | 33a | As 34, and the forge has not said that the pull request can be merged, or reported a conflict that is not confirmed | `ci_pending` | `wait-ci` | none; stall alarm |
-| 34 | `pr-merged` or `merged-to-base` unmet, all before it met | `merge_ready` | `merge` | none by default: listed as waiting for a merge. With `driverNudgeMerge` on: nudge to merge under the session's standing rules. Stall alarm |
+| 34 | `pr-merged` or `merged-to-base` unmet, all other criteria met | `merge_ready` | `merge` | none by default: listed as waiting for a merge. With `driverNudgeMerge` on: nudge to merge under the session's standing rules. Stall alarm |
 | 35 | A `file-exists` criterion unmet | `unfinished` | `continue` | nudge |
-| 36 | Only `owner-accepted` unmet | `needs_owner` | `owner-accept` | none |
+| 36 | Only `owner-accepted` unmet, or it and the merge | `needs_owner` | `owner-accept` | none |
 | 37 | Nothing above | `blocked` | `no-rule` | escalate |
 
 Rules 16 to 19 apply only when the criteria include `gates-pass`; 20 only with `pushed` (19a too); 21 to 34
 only with a pull-request criterion (`pr-open`, `ci-green`, `review-clean`, `pr-merged`) or
 `merged-to-base`. A criterion the work does not have is skipped.
+
+No merge is ready while a file the work has to deliver or the owner's acceptance is missing: a merge cannot
+be taken back. After a merge both are judged by rules 35 and 36.
 
 A session that is gone is called lost, with work that is "unfinished", only when something is known to be
 missing. When the forge does not answer and everything that was read is met, the work may be merged:

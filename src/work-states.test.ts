@@ -54,6 +54,7 @@ describe('work state machine', () => {
     ['done', 'unknown', 'hold'],
     ['done', 'needs_commit', 'reopen'],
     ['merged', 'merge_ready', 'reopen'],
+    ['unfinished', 'merge_ready', 'forward'],
     ['done', 'unfinished', 'reopen']
   ]
   for (const [from, to, kind] of kinds) it(`${from ?? 'nothing'} to ${to} is ${kind}`, () => assert.equal(transitionKind(from, to), kind))

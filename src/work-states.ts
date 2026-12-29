@@ -279,8 +279,8 @@ const PIPELINE: readonly WorkState[] = [
   'review_due',
   'review_findings',
   'pr_draft',
-  'merge_ready',
   'unfinished',
+  'merge_ready',
   'merged',
   'done'
 ]

@@ -364,6 +364,46 @@ describe('bases and merges', () => {
   })
 })
 
+describe('a file and the acceptance by the owner before the merge', () => {
+  const EXISTS = { 'a.md': true }
+  const LANDS: Array<[string, CriterionKind[], Partial<SessionFacts>, WorkState]> = [
+    ['pr-merged', ['committed', 'pushed', 'pr-open', 'ci-green', 'owner-accepted', 'pr-merged'], {}, 'merge_ready'],
+    ['merged-to-base', ['committed', 'owner-accepted', 'merged-to-base'], { pr: 'none' }, 'merge_ready'],
+    ['pr-merged, not known whether it can be merged', ['pr-open', 'owner-accepted', 'pr-merged'], { pr: pr({ mergeable: 'unknown' }) }, 'ci_pending']
+  ]
+  for (const [name, kinds, over, next] of LANDS) {
+    it(`come before it: ${name}`, () => {
+      const own = withKinds(kinds, ['a.md'])
+      const run = (files: SessionFacts['files'], record: DriverRecord | null = null) => decide({ facts: facts({ ...over, files }), record, ...(record ? {} : own) })
+      const missing = run({ 'a.md': false }).decision
+      assert.deepEqual([missing.state, missing.rule, missing.actions[0]?.kind], ['unfinished', 'continue', 'nudge'])
+      const unread = run({}).decision
+      assert.deepEqual([unread.state, unread.rule, unread.actions], ['unknown', 'facts-unknown', []])
+      const there = run(EXISTS)
+      assert.deepEqual([there.decision.state, there.decision.rule, there.decision.actions], ['needs_owner', 'owner-accept', []])
+      const accepted = run(EXISTS, withOwnerAccepted(there.record, NOW)).decision
+      assert.equal(accepted.state, next, accepted.reason)
+    })
+  }
+
+  it('keep an offer to merge with the owner', () => {
+    const { decision } = decide({ facts: facts({ files: { 'a.md': false }, session: session({ lastMessage: 'Should I merge?' }) }), ...withKinds(['pr-merged'], ['a.md']) })
+    assert.deepEqual([decision.state, decision.actions], ['needs_owner', []])
+  })
+
+  it('are judged after a merge as before', () => {
+    const merged = (files: SessionFacts['files'], kinds: CriterionKind[]) => decide({ facts: { ...MERGED, files }, ...withKinds(kinds, ['a.md']) }).decision
+    assert.equal(merged(EXISTS, ['pr-merged', 'owner-accepted']).rule, 'owner-accept')
+    assert.equal(merged({ 'a.md': false }, ['pr-merged', 'owner-accepted']).rule, 'continue')
+    assert.equal(merged(EXISTS, ['pr-merged']).rule, 'exit-routine')
+  })
+
+  it('are checked once the pull request needs nothing more', () => {
+    const { decision } = decide({ facts: facts({ pr: pr({ ci: 'failure' }), files: { 'a.md': false } }), ...withKinds(['ci-green', 'pr-merged'], ['a.md']) })
+    assert.equal(decision.rule, 'fix-ci')
+  })
+})
+
 describe('work item', () => {
   it('keeps the work item while the branch stays the same', () => {
     const first = decide().record
