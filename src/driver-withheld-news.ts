@@ -23,19 +23,34 @@ function finishedBefore(before: DriverRecord | null, record: DriverRecord): Part
   return { state, stateSince, previous, rule, reason, next, criteria, lastProgressAt, unread }
 }
 
-/** `told`: the one kind of alarm that is raised all the same, if any. */
-export function withoutNews(before: DriverRecord | null, { record, decision }: { record: DriverRecord; decision: DriverDecision }, told: string | null = ALWAYS_TOLD): { record: DriverRecord; decision: DriverDecision } {
-  const isEscalated = decision.actions.some((a) => a.kind === 'escalate')
-  const { escalationOpen: _open, ...rest } = record
-  const kept = withoutUndefined({ ...(isEscalated ? rest : record), ...finishedBefore(before, record) })
+interface Judged {
+  record: DriverRecord
+  decision: DriverDecision
+}
+
+/**
+ * `record` without what the judgement noted as raised, so that a later one finds the same news again. It
+ * can be a later state of the record: only the marks of this judgement go, and those not in it are not missed.
+ */
+export function withoutMarks(before: DriverRecord | null, judged: Judged, record: DriverRecord, told: string | null = null): DriverRecord {
   const raised = before?.alarmsRaised ?? []
+  const marks = judged.record.alarmsRaised.filter((key) => !raised.includes(key) && key !== told)
+  // What a judgement escalates is the last of its list.
+  const about = judged.decision.actions.some((a) => a.kind === 'escalate') ? judged.record.escalated.at(-1) : undefined
+  const isEscalated = about !== undefined && record.escalated.includes(about)
+  const { escalationOpen: _open, ...rest } = record
   return {
-    record: {
-      ...kept,
-      alarmsRaised: record.alarmsRaised.filter((key) => raised.includes(key) || key === told),
-      // What this pass escalates is the last of the list.
-      escalated: isEscalated ? record.escalated.slice(0, -1) : record.escalated
-    },
+    ...withoutUndefined({ ...(isEscalated ? rest : record), ...finishedBefore(before, record) }),
+    alarmsRaised: record.alarmsRaised.filter((key) => !marks.includes(key)),
+    escalated: record.escalated.filter((key) => key !== about)
+  }
+}
+
+/** `told`: the one kind of alarm that is raised all the same, if any. */
+export function withoutNews(before: DriverRecord | null, judged: Judged, told: string | null = ALWAYS_TOLD): Judged {
+  const { record, decision } = judged
+  return {
+    record: withoutMarks(before, judged, record, told),
     decision: { ...decision, alarms: decision.alarms.filter((a) => a.kind === told), actions: decision.actions.filter((a) => a.kind !== 'escalate') }
   }
 }

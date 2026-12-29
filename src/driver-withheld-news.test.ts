@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { DriverDecision, DriverRecord, SessionFacts } from './driver-types'
-import { withoutNews } from './driver-withheld-news'
+import { withoutMarks, withoutNews } from './driver-withheld-news'
 import { recordNudge, type DecideInput } from './session-driver'
 import { MERGED, MIN, NOW, OTHER, REVIEWED, decide, facts, gates, git, pr, review, session, withKinds } from './session-driver-fixtures'
 
@@ -81,5 +81,17 @@ describe('news a pass kept back', () => {
     const other = facts({ git: git({ branch: 'fix-y', tip: OTHER, dirty: 1, upstream: null, ahead: null }), pr: 'none' })
     const { told } = play([{ at: 0, facts: MERGED }, { at: 2, facts: other, withheld: true }, { at: 4, facts: other }])
     assert.deepEqual(told, play([{ at: 0, facts: MERGED }, { at: 2, facts: other }, { at: 4, facts: other }]).told)
+  })
+
+  it('is taken out of a later state of the record without the marks of news that was told', () => {
+    const first = decide({ facts: facts(), now: NOW }).record
+    const silent = decide({ record: first, facts: SILENT, now: NOW + 2 * MIN }).record
+    const judged = decide({ record: silent, facts: SILENT, now: NOW + 124 * MIN })
+    assert.deepEqual(newsOf(judged.decision).filter((n) => n.startsWith('escalate')), ['escalate facts-unknown'], 'control')
+    const mark = judged.record.escalated.at(-1) ?? ''
+    // The store may never have got the judgement, or have more from the owner since.
+    assert.deepEqual(withoutMarks(silent, judged, { ...silent, escalated: ['told before'], alarmsRaised: ['raised before'] }), { ...silent, escalated: ['told before'], alarmsRaised: ['raised before'] })
+    const later = withoutMarks(silent, judged, { ...judged.record, rev: 9, escalated: ['told before', mark] })
+    assert.deepEqual([later.rev, later.escalated, later.escalationOpen, later.alarmsRaised], [9, ['told before'], undefined, silent.alarmsRaised])
   })
 })

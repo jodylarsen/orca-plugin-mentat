@@ -623,6 +623,98 @@ describe('the gate job', () => {
       assert.match(s.service.note(), /no access/)
     })
 
+    describe('when it is opened in the middle of a pass', () => {
+      /** `onOpen` runs when the owner is told of the folder: after the sessions were judged, before anything about them is told, sent or started. */
+      const openedMidPass = async (t: TestContext, s: ReturnType<typeof setup>, onOpen: (free: () => void) => void) => {
+        const { prLookup } = s.deps.facts
+        const { notify } = s.deps
+        let free = (): void => {}
+        s.deps.facts.prLookup = (...args) => {
+          s.deps.facts.prLookup = prLookup
+          fs.chmodSync(s.deps.paths.dir, 0o777)
+          free = stuck(t, s.deps.paths.dir).free
+          return prLookup(...args)
+        }
+        s.deps.notify = (title, body) => {
+          notify(title, body)
+          s.deps.notify = notify
+          onOpen(free)
+        }
+        await s.service.passNow()
+        free()
+        await s.timers.settle()
+      }
+      const blocked = () => setup({}, [session('s1', { message: 'BLOCKED: no access' }), tree()])
+      const told = (s: ReturnType<typeof setup>): number => s.world.notes.filter((n) => /no access/.test(n)).length
+      const onlyTheFolder = (s: ReturnType<typeof setup>): void => {
+        assert.equal(s.world.notes.length, 1, s.world.notes.join('\n'))
+        assert.match(s.world.notes[0], /the driver's folder .* can be changed/)
+      }
+      /** Another process changes a record between the read and the write, this many times. */
+      const stale = (t: TestContext, { sessionsDir }: DriverPaths, times: number): (() => void) => {
+        const read = nodeFs.readFileSync
+        let reads = 0
+        const mocked = t.mock.method(nodeFs, 'readFileSync', (...args: Parameters<typeof read>) => {
+          const text = read(...args)
+          if (path.dirname(String(args[0])) !== sessionsDir || ++reads % 2 === 1 || reads > 2 * times) return text
+          return JSON.stringify({ ...(JSON.parse(String(text)) as object), rev: 99 })
+        })
+        return () => mocked.mock.restore()
+      }
+
+      it('raises nothing about a session when its record cannot be written, and tells it with the first safe pass', async (t) => {
+        const s = blocked()
+        const { sessionsDir } = s.deps.paths
+        await openedMidPass(t, s, () => {
+          fs.renameSync(sessionsDir, `${sessionsDir}-aside`)
+          fs.writeFileSync(sessionsDir, 'in the way')
+        })
+        onlyTheFolder(s)
+        assert.match(readHeartbeat(s.deps.paths)?.errors.join('\n') ?? '', /the driver's records: /)
+        fs.rmSync(sessionsDir)
+        fs.renameSync(`${sessionsDir}-aside`, sessionsDir)
+        for (let pass = 0; pass < 3; pass++) await s.service.passNow()
+        assert.equal(told(s), 1, s.world.notes.join('\n'))
+      })
+
+      it('tells it with the first safe pass when another process kept changing the record', async (t) => {
+        const s = blocked()
+        let settle = (): void => {}
+        await openedMidPass(t, s, () => void (settle = stale(t, s.deps.paths, 5)))
+        settle()
+        onlyTheFolder(s)
+        for (let pass = 0; pass < 3; pass++) await s.service.passNow()
+        assert.equal(told(s), 1, s.world.notes.join('\n'))
+      })
+
+      it('takes the news back in the record itself when it was changed once, so that a restart loses nothing', async (t) => {
+        const s = blocked()
+        let settle = (): void => {}
+        await openedMidPass(t, s, () => void (settle = stale(t, s.deps.paths, 1)))
+        settle()
+        onlyTheFolder(s)
+        const again = createDriverService(s.deps)
+        services.push(again)
+        await again.passNow()
+        assert.equal(told(s), 1, s.world.notes.join('\n'))
+      })
+
+      it('sends no message and starts no gate that was due in that pass, also when it is private again by then', async (t) => {
+        const s = setup({ driverRunGates: true }, [session('s1', { worktree: fs.realpathSync(os.tmpdir()) }), tree()], [session('s2'), DIRTY])
+        fs.writeFileSync(s.policyFile, RULES)
+        assert.deepEqual(await s.service.approvePolicy(policySha256(RULES)), { ok: true })
+        await openedMidPass(t, s, (free) => {
+          free()
+          fs.chmodSync(s.deps.paths.dir, 0o700)
+        })
+        onlyTheFolder(s)
+        assert.deepEqual([s.world.sent.length, s.gateCalls.length], [0, 0])
+        await s.service.passNow()
+        await s.timers.settle()
+        assert.deepEqual([s.world.sent.length, s.gateCalls.length], [1, 1], 'control: both were due')
+      })
+    })
+
     it('gives the check nothing from the moment others may write there', async (t) => {
       const s = setup({}, [session('s1', { message: 'BLOCKED: no access' }), tree()])
       await s.service.passNow()

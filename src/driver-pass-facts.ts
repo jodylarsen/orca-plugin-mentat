@@ -84,6 +84,8 @@ export interface DriverMemory {
   standstill?: Stretch | undefined
   /** What the owner was told of the driver's folder. Never read from a file: it would lie in that folder. */
   folder: FolderTold
+  /** Per session key: takes the marks of news that was withheld out of its record, while that could not be done in the store. */
+  untold: Map<string, (record: DriverRecord) => DriverRecord>
 }
 
 /** What stands in for a record's nudges in observe mode, where the record itself gets none. */
@@ -94,13 +96,13 @@ export interface SimulatedNudges {
 }
 
 export function createDriverMemory(): DriverMemory {
-  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set(), repoNames: null, folder: {} }
+  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set(), repoNames: null, folder: {}, untold: new Map() }
 }
 
 /** A copy that can be written to with no effect on the memory the passes and the events of the sessions share. */
 export function copyOfMemory(memory: DriverMemory): DriverMemory {
   const { statusSince, turnOutcomes, wouldSeen, simulated, simulatedTimes, gitConfigChanged } = memory
-  return { ...memory, statusSince: new Map(statusSince), turnOutcomes: new Map(turnOutcomes), wouldSeen: new Set(wouldSeen), simulated: new Map(simulated), simulatedTimes: [...simulatedTimes], gitConfigChanged: new Set(gitConfigChanged) }
+  return { ...memory, statusSince: new Map(statusSince), turnOutcomes: new Map(turnOutcomes), wouldSeen: new Set(wouldSeen), simulated: new Map(simulated), simulatedTimes: [...simulatedTimes], gitConfigChanged: new Set(gitConfigChanged), untold: new Map(memory.untold) }
 }
 
 export interface FactDeps {

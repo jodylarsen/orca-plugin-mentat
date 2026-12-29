@@ -29,7 +29,7 @@ import {
   type Target,
   type World
 } from './driver-pass-facts'
-import { entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
+import { changeRecord, entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
 import { canonicalPath } from './driver-place'
 import { projectNameProblems } from './driver-project-names'
 import type { PolicyState } from './driver-policy-store'
@@ -42,7 +42,7 @@ import { mergeReadAt, openMerges } from './session-driver-merge'
 import { initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
 import { hasOwnersSay } from './session-driver-work'
 import { isForgeRead, workKey } from './work-item'
-import { withoutNews } from './driver-withheld-news'
+import { withoutMarks, withoutNews } from './driver-withheld-news'
 import { workStateLabel } from './work-states'
 
 export type { DriverPassDeps, GateRunRequest, NudgeRequest, NudgeSendResult } from './driver-pass-run'
@@ -171,14 +171,18 @@ function decideOne(run: PassRun, bench: Bench, target: Target, remote: RemoteFac
   const read = readRecord(deps.paths, key, now)
   if (read.error) storeFailed(run, read.error)
   const before = takeOverWork(run, target, remote, read.record, records)
-  const { record, recovered } = recoverIntent(run, before)
+  const { record: found, recovered } = recoverIntent(run, before)
+  const undo = deps.memory.untold.get(key)
+  const record = found && undo ? undo(found) : found
   const judged = judge(bench, { target, remote, record, records: [...records.values()], gateJob: deps.gateJob(), now })
   const stored = store(run, before, judged.record)
   const outcome: Outcome = { target, remote, recovered, ...judged, record: stored ?? judged.record }
   run.outcomes.set(key, outcome)
   run.judgedWith.set(key, record)
   // Without a stored record the next pass finds the same news again: it is told then.
-  if (stored) journal(run, decisionEntries(run, outcome, read.record))
+  if (!stored) return
+  deps.memory.untold.delete(key)
+  journal(run, decisionEntries(run, outcome, read.record))
 }
 
 // ---------------------------------------------------------------------------
@@ -231,6 +235,7 @@ function archiveAll(run: PassRun, records: readonly DriverRecord[]): void {
   for (const { key } of records) {
     try {
       archiveRecord(run.deps.paths, key, run.now)
+      run.deps.memory.untold.delete(key)
       run.changed = true
     } catch (err: unknown) {
       storeFailed(run, errorText(err))
@@ -365,19 +370,24 @@ function noteFolder(deps: DriverPassDeps): FolderNote {
   return { unsafe: state.unsafe, problem: state.problem, errors, isNews: lines.length > 0, ...(health ? { health } : {}) }
 }
 
-/** A session's news as if it had not been found: the first pass over a safe folder finds and tells it. */
+/**
+ * A session's news as if it had not been found: the first pass over a safe folder finds and tells it. The
+ * outcome goes first, so that nothing is told whatever the store does. While the store does not take the
+ * change, the marks to take out are kept in memory for the next pass.
+ */
 function takeBackNews(run: PassRun, key: string, outcome: Outcome): void {
-  const { paths } = run.deps
-  try {
-    // An owner action can have changed the record since it was judged.
-    const record = readRecord(paths, key, run.now).record ?? outcome.record
-    const kept = withoutNews(run.judgedWith.get(key) ?? null, { record, decision: outcome.decision }, null)
-    const written = writeRecord(paths, kept.record, record.rev)
-    run.outcomes.set(key, { ...outcome, decision: kept.decision, record: written.ok ? written.record : kept.record })
-    if (!written.ok) storeFailed(run, 'another process changed a record')
-  } catch (err: unknown) {
-    storeFailed(run, errorText(err))
-  }
+  const { paths, memory } = run.deps
+  const before = run.judgedWith.get(key) ?? null
+  const kept: Outcome = { ...outcome, ...withoutNews(before, outcome, null) }
+  run.outcomes.set(key, kept)
+  // On the record as it is now: an owner action can have changed it since it was judged.
+  const undo = (record: DriverRecord): DriverRecord => withoutMarks(before, outcome, record)
+  memory.untold.set(key, undo)
+  const first = changeRecord(paths, key, run.now, undo)
+  const res = 'error' in first ? changeRecord(paths, key, run.now, undo) : first
+  if ('error' in res) return storeFailed(run, res.error)
+  memory.untold.delete(key)
+  run.outcomes.set(key, { ...kept, record: res.record })
 }
 
 /** The folder looked at again right before sessions are told of: it can have been opened, and records been changed, since the pass began. */

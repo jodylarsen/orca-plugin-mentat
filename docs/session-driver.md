@@ -844,7 +844,10 @@ policy-approved.json                 the approved copy of the project rules
   the supervisor's check gets no block. What was kept back is told by the first pass after it. One notification goes out about
   the folder, in both modes, because it is about the driver; the next needs a folder that was safe in between, or a restart
   of the plugin. The folder is looked at again right before sessions are told of, and news found by then is taken back
-  (`src/driver-folder-health.ts`). The reason is on the Driver tab, in the heartbeat's errors and in the journal. A folder that others can only read is
+  (`src/driver-folder-health.ts`): it is not told, whether or not the record can be written. A record that cannot be
+  written then is tried once more; after that the process remembers which marks to take out, and the next pass judges
+  the session without them. Only a restart before that pass loses such news as a notification; the session's row on
+  the Driver tab still shows it. The reason is on the Driver tab, in the heartbeat's errors and in the journal. A folder that others can only read is
   told of in the same places, and the driver acts (`src/driver-private-dir.ts`). Windows has no such modes: there the driver checks only that the folder can
   be made, not who may write in it; that follows from the permissions of the folder above, by default the
   user's own profile. Secrets are redacted where
