@@ -619,7 +619,9 @@ policy-approved.json                 the approved copy of the project rules
   request's URL, base and check names, a gate's output, the lines the diff guards quote, git's own
   errors and configuration keys, the names of files a gate left behind, and the text of errors
   (`src/driver-scrub.ts`). Text is redacted whole and cut to length afterwards. The redaction
-  goes by known shapes and by names such as `token:`; it does not find every secret. The names of
+  goes by known shapes and by names such as `token:`; it does not find every secret. Of an `http` or
+  `https` address everything between `://` and `@` is redacted, because a token can stand there alone;
+  `ssh://git@host` stays as it is. The names of
   branches, worktrees and files are stored as they are.
 - **Delivery ledger.** `deliveries.json` holds the messages of all sessions and is read and written
   under the lock. A message is entered before it is sent, as `unknown`, and settled afterwards; one that

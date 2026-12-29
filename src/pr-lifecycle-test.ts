@@ -179,8 +179,15 @@ const SCRUB_RULES: readonly ScrubRule[] = [
     replace: (_m, head, value) => (value.trim() === REDACTED ? `${head}${value}` : `${head}${REDACTED}`)
   },
   { re: /(?<![A-Za-z0-9_])(bearer|basic)([ \t]+)[A-Za-z0-9._~+/=-]{12,}/gi, replace: (_m, scheme, space) => `${scheme}${space}${REDACTED}` },
+  // Who a web address signs in as: a token can stand there alone, as the user or as the password. The
+  // class has no slash, so two addresses never share a run; the last `@` before the path ends it.
   {
-    re: /(:\/\/[^\s/:@]{0,128}:)([^\s/@]{1,256})@/g,
+    re: /(https?:(?:\\?\/){2})([^\s/?#"<>]+)@/gi,
+    replace: (m, head, userinfo) => (userinfo === REDACTED ? m : `${head}${REDACTED}@`)
+  },
+  // The password in any other address: `ssh://git@host` has none and stays readable.
+  {
+    re: /(:\/\/[^\s/:@"<>]{0,128}:)([^\s/@]{1,256})@/g,
     replace: (m, head, password) => (password === REDACTED ? m : `${head}${REDACTED}@`)
   }
 ]

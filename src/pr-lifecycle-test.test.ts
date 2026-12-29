@@ -450,7 +450,7 @@ describe('scrubSecrets: formats', () => {
   it('keeps the shape of a key=value line so the log stays readable', () => {
     assert.equal(scrubSecrets('TOKEN=abc rest').text, 'TOKEN=[REDACTED] rest')
     assert.equal(scrubSecrets('{"password":"hunter2hunter2"}').text, '{"password":"[REDACTED]"}')
-    assert.equal(scrubSecrets('https://deploy:s3cretPassw0rd@host/x').text, 'https://deploy:[REDACTED]@host/x')
+    assert.equal(scrubSecrets('https://deploy:s3cretPassw0rd@host/x').text, 'https://[REDACTED]@host/x')
   })
 
   it('finds a secret after a name=value pair whose value is not secret', () => {
@@ -612,7 +612,7 @@ describe('scrubSecrets: linear time on hostile input', () => {
   })
 
   it('keeps every rule linear on lines just under the cap, for each rule family', () => {
-    const units = ['.token', 'a-', 'eyJ', 'eyJaaaaaaaa.', 'ghp_', 'github_pat_', 'sk-', 'xoxb-', 'AKIA', 'Bearer ', 'authorization:', '://a:', '=', ': ', 'token=', '"', ' ', '\u001b[', '-----BEGIN ']
+    const units = ['.token', 'a-', 'eyJ', 'eyJaaaaaaaa.', 'ghp_', 'github_pat_', 'sk-', 'xoxb-', 'AKIA', 'Bearer ', 'authorization:', '://a:', 'https://', 'https://a:', 'http://a@', '=', ': ', 'token=', '"', ' ', '\u001b[', '-----BEGIN ']
     const slow: string[] = []
     for (const unit of units) {
       const body = Array.from({ length: 100 }, () => unit.repeat(Math.floor(10_000 / unit.length))).join('\n')
