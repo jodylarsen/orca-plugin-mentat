@@ -1,0 +1,717 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import type {
+  CriterionKind,
+  DriverRecord,
+  DriverSettings,
+  GateFailure,
+  GateReceipt,
+  GatesFact,
+  GitFact,
+  HoldFact,
+  MessageClass,
+  NudgeRecord,
+  PrFact,
+  ReviewFact,
+  RoleFact,
+  RuleId,
+  SessionFact,
+  SessionFacts,
+  SessionIdentity,
+  WorkState
+} from './driver-types'
+import {
+  DEFAULT_DRIVER_SETTINGS,
+  classifyLastMessage,
+  computeFactsKey,
+  decideSession,
+  initialRecord,
+  recordNudge,
+  sessionView,
+  withIntent,
+  withOwnerAccepted,
+  withOwnerCriteria,
+  withReceipts,
+  type DecideInput
+} from './session-driver'
+import { adoptWork, buildCriteria } from './work-item'
+
+const MIN = 60_000
+const NOW = 1_000_000 * MIN
+const sha = (c: string): string => c.repeat(40)
+const TIP = sha('a')
+const OTHER = sha('b')
+
+const identity: SessionIdentity = {
+  key: 'local:s1',
+  host: 'local',
+  sessionId: 's1',
+  handle: 'term_1',
+  kind: 'terminal',
+  agent: 'claude',
+  label: 'worker',
+  project: 'example',
+  worktreePath: '/work/repo'
+}
+const session = (over: Partial<SessionFact> = {}): SessionFact => ({
+  present: true,
+  kind: 'terminal',
+  rawState: 'done',
+  status: 'done',
+  statusSince: NOW - 30 * MIN,
+  reachable: true,
+  lastMessage: 'The change is in.',
+  lastTurnOutcome: 'success',
+  permissionWait: false,
+  ownerDraft: false,
+  ...over
+})
+const git = (over: Partial<GitFact> = {}): GitFact => ({
+  tip: TIP,
+  branch: 'fix-x',
+  dirty: 0,
+  untracked: 0,
+  upstream: 'origin/fix-x',
+  ahead: 0,
+  base: 'main',
+  aheadOfBase: 2,
+  mergedIntoBase: false,
+  mainCheckout: false,
+  remoteRepo: 'owner/repo',
+  remoteHost: 'forge.example',
+  lastCommitAt: 1,
+  ...over
+})
+const pr = (over: Partial<PrFact> = {}): PrFact => ({
+  number: 7,
+  url: 'https://forge.example/owner/repo/pulls/7',
+  head: TIP,
+  base: 'main',
+  draft: false,
+  merged: false,
+  closed: false,
+  mergeable: 'yes',
+  ci: 'success',
+  ciFailing: [],
+  ...over
+})
+const review = (over: Partial<ReviewFact> = {}): ReviewFact => ({ head: TIP, verdict: 'clean', round: 1, runDir: '/work/reviews/1', ...over })
+const gates = (over: Partial<GatesFact> = {}): GatesFact => ({
+  configured: true,
+  approved: true,
+  tip: TIP,
+  due: [],
+  failing: [],
+  advisoryFailing: [],
+  running: false,
+  ...over
+})
+const failure: GateFailure = { id: 'lint', kind: 'lint', exit: 1, timedOut: false, logTail: 'boom' }
+const role = (over: Partial<RoleFact> = {}): RoleFact => ({ supervisor: false, question: false, briefing: false, unknown: false, ...over })
+const holds = (over: Partial<HoldFact> = {}): HoldFact => ({
+  projectPaused: false,
+  agentPaused: false,
+  projectExcluded: false,
+  ownerQuestionOpen: false,
+  ...over
+})
+/** An idle session whose branch is clean, pushed, gated, open as a pull request and green: only the merge is left. */
+const facts = (over: Partial<SessionFacts> = {}): SessionFacts => ({
+  observedAt: NOW,
+  session: session(),
+  role: role(),
+  holds: holds(),
+  git: git(),
+  pr: pr(),
+  prSource: 'ok',
+  review: review(),
+  reviewSource: 'ok',
+  gates: gates(),
+  files: {},
+  ...over
+})
+const settings = (over: Partial<DriverSettings> = {}): DriverSettings => ({
+  ...DEFAULT_DRIVER_SETTINGS,
+  mode: 'act',
+  actProjects: new Set(['example']),
+  runGates: true,
+  ...over
+})
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const v of Object.values(value)) deepFreeze(v)
+  }
+  return value
+}
+
+/** Every decision in this file runs on frozen input, so a mutation anywhere fails the test. */
+const decide = (over: Partial<DecideInput> = {}) =>
+  decideSession(deepFreeze({ record: null, identity, facts: facts(), policy: null, settings: settings(), now: NOW, ...over }))
+const withKinds = (kinds: CriterionKind[], paths: string[] = []): Partial<DecideInput> => ({ ownerCriteria: buildCriteria(kinds, paths) })
+
+const REVIEWED: CriterionKind[] = ['committed', 'pushed', 'gates-pass', 'pr-open', 'ci-green', 'review-clean', 'pr-merged']
+const MERGED = facts({ pr: pr({ merged: true, closed: true }) })
+const MERGED_DONE: Partial<DecideInput> = { facts: { ...MERGED, session: session({ present: false }) } }
+
+type Row = [name: string, input: Partial<DecideInput>, state: WorkState, rule: RuleId, action: 'nudge' | 'run-gates' | 'escalate' | null]
+
+describe('the rule table', () => {
+  const rows: Row[] = [
+    ['1 role unknown', { facts: facts({ role: role({ unknown: true }) }) }, 'unmanaged', 'role', null],
+    ['1 supervisor', { facts: facts({ role: role({ supervisor: true }) }) }, 'unmanaged', 'role', null],
+    ['1 question session', { facts: facts({ role: role({ question: true }) }) }, 'unmanaged', 'role', null],
+    ['1 briefing session', { facts: facts({ role: role({ briefing: true }) }) }, 'unmanaged', 'role', null],
+    ['1 before 3', { facts: facts({ role: role({ unknown: true }), git: null }) }, 'unmanaged', 'role', null],
+    ['2 excluded project', { facts: facts({ holds: holds({ projectExcluded: true }) }) }, 'unmanaged', 'role', null],
+    ['3 git not read', { facts: facts({ git: null }) }, 'unknown', 'facts-unknown', null],
+    ['4 no work item', { facts: facts({ git: git({ branch: 'main', aheadOfBase: 0 }) }) }, 'unmanaged', 'no-work', null],
+    ['5 project paused', { facts: facts({ holds: holds({ projectPaused: true }) }) }, 'paused', 'paused', null],
+    ['5 agent paused', { facts: facts({ holds: holds({ agentPaused: true }) }) }, 'paused', 'paused', null],
+    ['5 before 6', { facts: { ...MERGED, holds: holds({ agentPaused: true }) } }, 'paused', 'paused', null],
+    ['6 merged, session open', { facts: MERGED }, 'merged', 'exit-routine', 'nudge'],
+    ['7 merged, session closed', MERGED_DONE, 'done', 'done', null],
+    ['7 all met without a merge criterion', withKinds(['committed', 'pushed']), 'done', 'done', null],
+    ['8 not listed', { facts: facts({ session: session({ present: false }) }) }, 'session_lost', 'session-lost', 'escalate'],
+    ['8 not reachable', { facts: facts({ session: session({ reachable: false }) }) }, 'session_lost', 'session-lost', 'escalate'],
+    ['9 permission prompt', { facts: facts({ session: session({ permissionWait: true }) }) }, 'needs_owner', 'permission-wait', null],
+    ['9 status waiting', { facts: facts({ session: session({ status: 'waiting' }) }) }, 'needs_owner', 'permission-wait', null],
+    ['10 owner question open', { facts: facts({ holds: holds({ ownerQuestionOpen: true }) }) }, 'needs_owner', 'owner-question', null],
+    ['11 status blocked', { facts: facts({ session: session({ status: 'blocked' }) }) }, 'blocked', 'agent-blocked', 'escalate'],
+    ['11 answered BLOCKED:', { facts: facts({ session: session({ lastMessage: 'BLOCKED: my rules reserve this merge' }) }) }, 'blocked', 'agent-blocked', 'escalate'],
+    ['12 working', { facts: facts({ session: session({ status: 'working', lastMessage: 'BLOCKED: old text' }) }) }, 'working', 'working', null],
+    ['13 turn failed', { facts: facts({ session: session({ lastTurnOutcome: 'failure' }) }) }, 'interrupted', 'interrupted', 'nudge'],
+    ['14 asked the owner', { facts: facts({ session: session({ lastMessage: 'Want me to merge it?' }) }) }, 'needs_owner', 'asked-owner', null],
+    ['15 dirty', { facts: facts({ git: git({ dirty: 1 }) }) }, 'needs_commit', 'commit', 'nudge'],
+    ['15 untracked', { facts: facts({ git: git({ untracked: 1 }) }) }, 'needs_commit', 'commit', 'nudge'],
+    ['16 no gates', { facts: facts({ gates: gates({ configured: false }) }) }, 'blocked', 'unverifiable', 'escalate'],
+    ['16 gates not approved', { facts: facts({ gates: gates({ approved: false }) }) }, 'blocked', 'unverifiable', 'escalate'],
+    ['16 gate runs off', { facts: facts({ gates: gates({ due: ['lint'] }) }), settings: settings({ runGates: false }) }, 'blocked', 'unverifiable', 'escalate'],
+    ['16 gate plan not read', { facts: facts({ gates: null }) }, 'unknown', 'facts-unknown', null],
+    ['16 gate plan for another tip', { facts: facts({ gates: gates({ tip: OTHER }) }) }, 'unknown', 'facts-unknown', null],
+    ['17 gates running', { facts: facts({ gates: gates({ running: true, due: ['lint'] }) }) }, 'gates_running', 'gates-running', null],
+    ['18 gate failed', { facts: facts({ gates: gates({ failing: [failure], due: ['test'] }) }) }, 'gates_failed', 'fix-gates', 'nudge'],
+    ['19 gates due', { facts: facts({ gates: gates({ due: ['lint', 'test'] }) }) }, 'gates_due', 'run-gates', 'run-gates'],
+    ['20 no upstream', { facts: facts({ git: git({ upstream: null, ahead: null }) }) }, 'needs_push', 'push', 'nudge'],
+    ['20 ahead', { facts: facts({ git: git({ ahead: 1 }) }) }, 'needs_push', 'push', 'nudge'],
+    ['20 distance not read', { facts: facts({ git: git({ ahead: null }) }) }, 'unknown', 'facts-unknown', null],
+    ['21 no forge', { facts: facts({ pr: null, prSource: 'unconfigured' }) }, 'blocked', 'unverifiable', 'escalate'],
+    ['22 forge read failed', { facts: facts({ pr: null, prSource: 'error' }) }, 'unknown', 'facts-unknown', null],
+    ['23 no pull request', { facts: facts({ pr: 'none' }) }, 'needs_pr', 'open-pr', 'nudge'],
+    ['24 closed', { facts: facts({ pr: pr({ closed: true }) }) }, 'blocked', 'pr-closed', 'escalate'],
+    ['24 closed, only pr-open wanted', { facts: facts({ pr: pr({ closed: true }) }), ...withKinds(['pr-open']) }, 'blocked', 'pr-closed', 'escalate'],
+    ['25 head is not the tip', { facts: facts({ pr: pr({ head: OTHER, mergeable: 'no', ci: 'failure' }) }) }, 'ci_pending', 'wait-ci', null],
+    ['26 conflict before CI', { facts: facts({ pr: pr({ mergeable: 'no', ci: 'pending' }) }) }, 'conflict', 'resolve-conflict', 'nudge'],
+    ['27 CI pending', { facts: facts({ pr: pr({ ci: 'pending' }) }) }, 'ci_pending', 'wait-ci', null],
+    ['27 CI not read', { facts: facts({ pr: pr({ ci: 'unknown' }) }) }, 'unknown', 'facts-unknown', null],
+    ['28 CI failed', { facts: facts({ pr: pr({ ci: 'failure', ciFailing: ['build'] }) }) }, 'ci_failed', 'fix-ci', 'nudge'],
+    ['29 no CI', { facts: facts({ pr: pr({ ci: 'none' }) }) }, 'blocked', 'unverifiable', 'escalate'],
+    ['30 no review tool', { facts: facts({ review: null, reviewSource: 'unconfigured' }), ...withKinds(REVIEWED) }, 'blocked', 'unverifiable', 'escalate'],
+    ['30 review not read', { facts: facts({ review: null, reviewSource: 'error' }), ...withKinds(REVIEWED) }, 'unknown', 'facts-unknown', null],
+    ['31 no verdict', { facts: facts({ review: 'none' }), ...withKinds(REVIEWED) }, 'review_due', 'run-review', 'nudge'],
+    ['31 run errored', { facts: facts({ review: review({ verdict: 'error', round: 9 }) }), ...withKinds(REVIEWED) }, 'review_due', 'run-review', 'nudge'],
+    ['31 verdict for another head', { facts: facts({ review: review({ head: OTHER }) }), ...withKinds(REVIEWED) }, 'review_due', 'run-review', 'nudge'],
+    ['32 findings, round 2', { facts: facts({ review: review({ verdict: 'findings', round: 2 }) }), ...withKinds(REVIEWED) }, 'review_findings', 'fix-review', 'nudge'],
+    ['32 findings, round 3', { facts: facts({ review: review({ verdict: 'findings', round: 3 }) }), ...withKinds(REVIEWED) }, 'blocked', 'round-cap', 'escalate'],
+    ['33 draft', { facts: facts({ pr: pr({ draft: true }) }) }, 'pr_draft', 'undraft', 'nudge'],
+    ['34 ready to merge', {}, 'merge_ready', 'merge', 'nudge'],
+    ['34 reviewed and ready', withKinds(REVIEWED), 'merge_ready', 'merge', 'nudge'],
+    ['34 no pull request wanted', { facts: facts({ pr: 'none' }), ...withKinds(['committed', 'merged-to-base']) }, 'merge_ready', 'merge', 'nudge'],
+    ['34 base distance not read', { facts: facts({ git: git({ mergedIntoBase: null }) }), ...withKinds(['merged-to-base']) }, 'unknown', 'facts-unknown', null],
+    ['35 file missing', { facts: facts({ files: { 'a.md': false } }), ...withKinds([], ['a.md']) }, 'unfinished', 'continue', 'nudge'],
+    ['35 file not looked at', withKinds([], ['a.md']), 'unknown', 'facts-unknown', null],
+    ['36 owner acceptance', withKinds(['committed', 'owner-accepted']), 'needs_owner', 'owner-accept', null],
+    ['37 merged with findings', { facts: { ...MERGED, review: review({ verdict: 'findings' }) }, ...withKinds(REVIEWED) }, 'blocked', 'no-rule', 'escalate'],
+    ['merged without a verdict', { facts: { ...MERGED, review: 'none' }, ...withKinds(REVIEWED) }, 'blocked', 'unverifiable', 'escalate']
+  ]
+  for (const [name, input, state, rule, action] of rows) {
+    it(name, () => {
+      const { decision, record } = decide(input)
+      assert.deepEqual([decision.state, decision.rule, decision.actions[0]?.kind ?? null], [state, rule, action])
+      assert.ok(decision.actions.length <= 1)
+      assert.ok(decision.reason.endsWith('.'), decision.reason)
+      assert.deepEqual([record.state, record.rule, record.reason, record.next], [decision.state, decision.rule, decision.reason, decision.next])
+      if (action === 'nudge' || action === 'run-gates') assert.ok(decision.next)
+    })
+  }
+
+  it('skips a rule whose criterion the work does not have', () => {
+    const red = facts({ git: git({ dirty: 1, ahead: 1 }), gates: null, pr: pr({ head: TIP, ci: 'failure' }) })
+    assert.equal(decide({ facts: red, ...withKinds(['pr-merged']) }).decision.state, 'merge_ready')
+  })
+
+  it('passes gates-pass on receipts that exist, also with gate runs off', () => {
+    assert.equal(decide({ settings: settings({ runGates: false }) }).decision.state, 'merge_ready')
+  })
+
+  it('names the gates and the tip to run', () => {
+    const [action] = decide({ facts: facts({ gates: gates({ due: ['lint', 'test'] }) }) }).decision.actions
+    assert.deepEqual(action, { kind: 'run-gates', rule: 'run-gates', gates: ['lint', 'test'], tip: TIP })
+  })
+
+  it('sets the alarm that goes with a criterion nothing can check', () => {
+    const kinds = (f: Partial<SessionFacts>): string[] => decide({ facts: facts(f) }).decision.alarms.map((a) => a.kind)
+    assert.deepEqual(kinds({ gates: gates({ configured: false }) }), ['no-gates'])
+    assert.deepEqual(kinds({ gates: gates({ approved: false }) }), ['gates-unapproved'])
+    assert.deepEqual(kinds({ pr: null, prSource: 'unconfigured' }), ['criterion-unverifiable'])
+  })
+})
+
+describe('work item', () => {
+  it('keeps the work item while the branch stays the same', () => {
+    const first = decide().record
+    const second = decide({ record: first, now: NOW + MIN, settings: settings({ defaultCriteria: ['committed'] }) }).record
+    assert.deepEqual(second.work, first.work)
+  })
+
+  it('starts rounds and escalations again on another branch, and keeps the nudge history', () => {
+    const sent: NudgeRecord = { at: NOW, rule: 'push', factsKey: 'k', result: 'sent' }
+    const before: DriverRecord = {
+      ...recordNudge(decide().record, sent),
+      state: 'done',
+      failedGateTips: [OTHER],
+      failedCiHeads: [OTHER],
+      escalated: ['x'],
+      interruptedAt: 5
+    }
+    const { record, decision } = decide({ record: before, facts: facts({ git: git({ branch: 'fix-y', dirty: 1 }) }) })
+    assert.equal(record.work?.branch, 'fix-y')
+    assert.deepEqual([record.failedGateTips, record.failedCiHeads, record.escalated, record.interruptedAt], [[], [], [], undefined])
+    assert.deepEqual(record.nudges, [sent])
+    assert.deepEqual(decision.alarms, [], 'new work on another branch is not reopened work')
+  })
+
+  it('keeps the owner criteria through a detached HEAD and a failed git read', () => {
+    const first = decide(withKinds(['committed'])).record
+    const detached = decide({ record: first, facts: facts({ git: git({ branch: '' }) }) })
+    assert.equal(detached.decision.rule, 'no-work')
+    const unread = decide({ record: detached.record, facts: facts({ git: null }) }).record
+    assert.deepEqual(unread.work, first.work)
+    assert.equal(decide({ record: unread }).decision.state, 'done')
+  })
+
+  it('uses owner criteria on a branch with no commit yet, and refuses broken ones', () => {
+    const bare = facts({ git: git({ aheadOfBase: 0 }), files: { 'a.md': false } })
+    const { record } = decide({ facts: bare, ...withKinds([], ['a.md']) })
+    assert.equal(record.work?.source, 'owner')
+    const broken = decide({ facts: bare, ...withKinds([], ['../a.md']) }).decision
+    assert.equal(broken.rule, 'no-work')
+    assert.match(broken.reason, /criteria the owner set/)
+  })
+})
+
+describe('guards', () => {
+  const dirty = (over: Partial<SessionFact> = {}): SessionFacts => facts({ git: git({ dirty: 1 }), session: session(over) })
+  const due = facts({ gates: gates({ due: ['lint'] }) })
+  const pending = withIntent(decide().record, { action: 'nudge', rule: 'commit', factsKey: 'k', requestKey: 'r', startedAt: NOW })
+  const rows: Array<[string, Partial<DecideInput>, RegExp]> = [
+    ['1 observe mode', { settings: settings({ mode: 'observe' }) }, /observe mode/],
+    ['1 mode off', { settings: settings({ mode: 'off' }) }, /off/],
+    ['1 project not listed', { settings: settings({ actProjects: new Set() }) }, /project "example"/],
+    ['2 idle 9 minutes', { facts: dirty({ statusSince: NOW - 10 * MIN + 1 }) }, /idle for 9 of 10 minutes/],
+    ['2 status unknown', { facts: dirty({ status: 'unknown' }) }, /not idle/],
+    ['3 owner draft', { facts: dirty({ ownerDraft: true }) }, /unsent text/],
+    ['4 unconfirmed action', { record: pending }, /not confirmed/]
+  ]
+  for (const [name, input, why] of rows) {
+    it(`${name} holds a nudge and keeps the step`, () => {
+      const { decision, record } = decide({ facts: dirty(), ...input })
+      assert.equal(decision.state, 'needs_commit')
+      assert.deepEqual(decision.actions, [])
+      assert.match(decision.held ?? '', why)
+      assert.equal(record.held, decision.held)
+      assert.equal(decision.next, 'commit the changes')
+    })
+  }
+  for (const [name, input, why] of rows.filter(([n]) => !n.startsWith('2') && !n.startsWith('3'))) {
+    it(`${name} holds a gate run`, () => {
+      const { decision } = decide({ ...input, facts: due })
+      assert.deepEqual([decision.state, decision.actions.length], ['gates_due', 0])
+      assert.match(decision.held ?? '', why)
+    })
+  }
+
+  it('2 lets a nudge out at 10 minutes', () => {
+    const { decision, record } = decide({ facts: dirty({ statusSince: NOW - 10 * MIN }), record: { ...decide().record, held: 'old' } })
+    assert.equal(decision.actions.length, 1)
+    assert.ok(!('held' in decision) && !('held' in record))
+  })
+
+  it('does not hold on a draft nobody could read', () => {
+    assert.equal(decide({ facts: dirty({ ownerDraft: null, permissionWait: null }) }).decision.actions.length, 1)
+  })
+
+  it('runs no gate on a tree with changes', () => {
+    const f = facts({ git: git({ untracked: 1 }), gates: gates({ due: ['lint'] }) })
+    assert.match(decide({ facts: f, ...withKinds(['gates-pass']) }).decision.held ?? '', /not clean/)
+  })
+
+  it('escalates in observe mode too: the list is sent to nobody', () => {
+    const f = facts({ pr: pr({ closed: true }) })
+    assert.equal(decide({ facts: f, settings: settings({ mode: 'observe' }) }).decision.actions[0]?.kind, 'escalate')
+  })
+})
+
+describe('nudge caps', () => {
+  const f = facts({ git: git({ dirty: 1 }) })
+  const key = computeFactsKey('needs_commit', f)
+  const sent = (minutesAgo: number, over: Partial<NudgeRecord> = {}): NudgeRecord => ({
+    at: NOW - minutesAgo * MIN,
+    rule: 'commit',
+    factsKey: key,
+    result: 'sent',
+    ...over
+  })
+  const base = decide({ facts: f }).record
+  const run = (nudges: NudgeRecord[], over: Partial<DecideInput> = {}) => decide({ record: { ...base, nudges }, facts: f, ...over })
+  const body = (r: ReturnType<typeof decide>): string => {
+    const [a] = r.decision.actions
+    return a?.kind === 'nudge' ? a.body : ''
+  }
+
+  it('waits out the renudge time, then sends the second nudge', () => {
+    assert.match(run([sent(60)]).decision.held ?? '', /60 of 60 minutes/)
+    assert.match(body(run([sent(61)])), /nudge 2 of 2/)
+  })
+
+  it('blocks instead of a third nudge, and escalates once', () => {
+    const first = run([sent(130), sent(61, { result: 'unknown' })])
+    assert.deepEqual([first.decision.state, first.decision.rule, first.decision.actions.map((a) => a.kind)], ['blocked', 'nudge-cap', ['escalate']])
+    assert.equal(first.decision.factsKey, key)
+    assert.deepEqual(first.decision.alarms.map((a) => a.kind), ['nudge-cap'])
+    assert.equal(first.decision.next, 'commit the changes')
+    const second = decide({ record: first.record, facts: f, now: NOW + MIN })
+    assert.deepEqual([second.decision.state, second.decision.actions, second.decision.alarms], ['blocked', [], []])
+  })
+
+  it('gives the last nudge its full wait before the cap', () => {
+    const r = run([sent(130), sent(5)])
+    assert.equal(r.decision.state, 'needs_commit')
+    assert.match(r.decision.held ?? '', /5 of 60 minutes/)
+  })
+
+  it('does not count a failed nudge', () => {
+    assert.match(body(run([sent(1, { result: 'failed' }), sent(2, { result: 'failed' })])), /nudge 1 of 2/)
+  })
+
+  it('starts a fresh count at a new tip', () => {
+    const moved = facts({ git: git({ dirty: 1, tip: OTHER }) })
+    assert.match(body(run([sent(130), sent(61)], { facts: moved })), /nudge 1 of 2/)
+  })
+
+  it('blocks at the daily cap over all facts, and only counts 24 hours', () => {
+    const many = (n: number, minutesAgo: number): NudgeRecord[] => Array.from({ length: n }, (_, i) => sent(minutesAgo, { factsKey: `k${i}` }))
+    assert.equal(run(many(7, 90)).decision.state, 'needs_commit')
+    const capped = run(many(8, 90)).decision
+    assert.deepEqual([capped.state, capped.rule], ['blocked', 'nudge-cap'])
+    assert.equal(run(many(8, 24 * 60)).decision.state, 'needs_commit')
+  })
+
+  it('asks for the exit routine once and never calls finished work blocked', () => {
+    const open = decide({ facts: MERGED })
+    assert.match(body(open), /nudge 1 of 1/)
+    const asked = recordNudge(open.record, { at: NOW, rule: 'exit-routine', factsKey: open.decision.factsKey, result: 'sent' })
+    const later = decide({ record: asked, facts: MERGED, now: NOW + 100 * MIN }).decision
+    assert.deepEqual([later.state, later.actions], ['merged', []])
+    assert.match(later.held ?? '', /already asked/)
+  })
+})
+
+describe('fix rounds', () => {
+  const failGates = (record: DriverRecord | null, tip: string) =>
+    decide({ record, facts: facts({ git: git({ tip }), gates: gates({ tip, failing: [failure] }) }) })
+  const failCi = (record: DriverRecord | null, tip: string) =>
+    decide({ record, facts: facts({ git: git({ tip }), gates: gates({ tip }), pr: pr({ head: tip, ci: 'failure' }) }) })
+
+  it('allows 3 gate rounds and blocks the 4th; the same tip counts once', () => {
+    let record: DriverRecord | null = null
+    for (const tip of ['1', '1', '2', '3'].map(sha)) {
+      const r = failGates(record, tip)
+      assert.equal(r.decision.state, 'gates_failed')
+      record = r.record
+    }
+    assert.equal(record?.failedGateTips.length, 3)
+    const last = failGates(record, sha('4')).decision
+    assert.deepEqual([last.state, last.rule, last.actions[0]?.kind, last.alarms[0]?.kind], ['blocked', 'round-cap', 'escalate', 'round-cap'])
+  })
+
+  it('allows 2 CI rounds and blocks the 3rd', () => {
+    const one = failCi(null, sha('1'))
+    const two = failCi(one.record, sha('2'))
+    assert.equal(two.decision.state, 'ci_failed')
+    const three = failCi(two.record, sha('3')).decision
+    assert.deepEqual([three.state, three.rule], ['blocked', 'round-cap'])
+  })
+})
+
+describe('interrupted turns', () => {
+  const working = decide({ facts: facts({ session: session({ status: 'working' }) }) }).record
+  const after = (over: Partial<SessionFacts>, record = working) => decide({ record, now: NOW + 20 * MIN, facts: facts(over) })
+  const idle = (over: Partial<SessionFact> = {}) => session({ statusSince: NOW, ...over })
+
+  it('is set by a restart after a pass that saw the session working', () => {
+    for (const f of [{ bootAt: NOW + 1 }, { orcaStartedAt: NOW + 1 }]) {
+      const r = after({ ...f, session: idle() })
+      assert.equal(r.decision.state, 'interrupted')
+      assert.equal(r.record.interruptedAt, NOW + 20 * MIN)
+    }
+    assert.notEqual(after({ bootAt: NOW, session: idle() }).decision.state, 'interrupted')
+  })
+
+  it('is set by status error and by an interruption', () => {
+    assert.equal(after({ session: idle({ status: 'error' }) }).decision.state, 'interrupted')
+    assert.equal(after({ session: idle({ lastTurnOutcome: 'interruption' }) }).decision.state, 'interrupted')
+  })
+
+  it('is not set by a turn the owner cancelled', () => {
+    const r = after({ bootAt: NOW + 1, session: idle({ lastTurnOutcome: 'cancellation' }) })
+    assert.equal(r.record.interruptedAt, undefined)
+    assert.notEqual(r.decision.state, 'interrupted')
+  })
+
+  it('stays set until the session works again', () => {
+    const set = after({ bootAt: NOW + 1, session: idle() }).record
+    const still = decide({ record: set, now: NOW + 40 * MIN, facts: facts() })
+    assert.equal(still.decision.state, 'interrupted')
+    const cleared = decide({ record: still.record, now: NOW + 41 * MIN, facts: facts({ session: session({ status: 'working' }) }) }).record
+    assert.ok(!('interruptedAt' in cleared))
+  })
+
+  it('is noticed when Orca did not list the session in between', () => {
+    const gone = after({ session: session({ present: false, status: 'unknown' }) }).record
+    assert.equal(after({ bootAt: NOW + 1, session: idle() }, gone).decision.state, 'interrupted')
+  })
+
+  it('carries the step that comes next, with its data', () => {
+    const r = after({ session: idle({ lastTurnOutcome: 'failure' }), gates: gates({ failing: [failure] }) })
+    const [action] = r.decision.actions
+    assert.ok(action.kind === 'nudge')
+    assert.match(action.body, /Continue from where you stopped\. After that: fix what these quality gates report/)
+    assert.match(action.body, /^> boom$/m)
+  })
+})
+
+describe('alarms and timing', () => {
+  const pendingCi = facts({ pr: pr({ ci: 'pending' }) })
+  it('raises a stall once, after stallMinutes in the state', () => {
+    const first = decide({ facts: pendingCi }).record
+    assert.deepEqual(decide({ record: first, facts: pendingCi, now: NOW + 120 * MIN }).decision.alarms, [])
+    const late = decide({ record: first, facts: pendingCi, now: NOW + 121 * MIN })
+    assert.deepEqual(late.decision.alarms.map((a) => a.kind), ['stall'])
+    assert.deepEqual(decide({ record: late.record, facts: pendingCi, now: NOW + 130 * MIN }).decision.alarms, [])
+  })
+
+  it('raises stuck after stuckMinutes of work with no new commit', () => {
+    const busy = facts({ session: session({ status: 'working', statusSince: NOW }) })
+    const first = decide({ facts: busy }).record
+    const at = (minutes: number, f = busy) => decide({ record: first, facts: f, now: NOW + minutes * MIN }).decision
+    assert.deepEqual(at(90).alarms, [])
+    assert.deepEqual(at(91).alarms.map((a) => a.kind), ['stuck'])
+    assert.equal(at(91).rule, 'working')
+    assert.deepEqual(at(91, { ...busy, git: git({ tip: OTHER }) }).alarms, [])
+  })
+
+  it('raises reopened when finished work has a step again', () => {
+    const done = decide({ facts: MERGED }).record
+    assert.deepEqual(decide({ record: done, facts: { ...MERGED, git: git({ dirty: 1 }) } }).decision.alarms.map((a) => a.kind), ['reopened'])
+  })
+
+  it('puts a lasting unknown on the list after stallMinutes, once', () => {
+    const unread = facts({ git: null })
+    const first = decide({ facts: unread })
+    assert.deepEqual(decide({ record: first.record, facts: unread, now: NOW + 119 * MIN }).decision.actions, [])
+    const late = decide({ record: first.record, facts: unread, now: NOW + 120 * MIN })
+    assert.deepEqual(late.decision.actions.map((a) => a.kind), ['escalate'])
+    assert.deepEqual(decide({ record: late.record, facts: unread, now: NOW + 125 * MIN }).decision.actions, [])
+  })
+
+  it('moves stateSince only on a change of state and lastProgressAt also on a new tip', () => {
+    const first = decide().record
+    assert.ok(!('previous' in first))
+    const same = decide({ record: first, now: NOW + MIN }).record
+    assert.deepEqual([same.stateSince, same.lastProgressAt, same.lastSeenAt], [NOW, NOW, NOW + MIN])
+    const moved = facts({ git: git({ tip: OTHER }), gates: gates({ tip: OTHER }), pr: pr({ head: OTHER }) })
+    const tip = decide({ record: same, now: NOW + 2 * MIN, facts: moved }).record
+    assert.deepEqual([tip.state, tip.stateSince, tip.lastProgressAt], ['merge_ready', NOW, NOW + 2 * MIN])
+    const state = decide({ record: tip, now: NOW + 3 * MIN, facts: facts({ git: git({ tip: OTHER, dirty: 1 }) }) }).record
+    assert.deepEqual([state.previous, state.stateSince, state.lastProgressAt], ['merge_ready', NOW + 3 * MIN, NOW + 3 * MIN])
+  })
+})
+
+describe('computeFactsKey', () => {
+  const key = (over: Partial<SessionFacts> = {}, state: WorkState = 'ci_failed'): string => computeFactsKey(state, facts(over))
+  it('is 16 hex characters and ignores time, status, message and boot', () => {
+    assert.match(key(), /^[0-9a-f]{16}$/)
+    assert.equal(key({ observedAt: 1, bootAt: 5, session: session({ statusSince: 1, lastMessage: 'x', status: 'working', lastTurnOutcome: 'failure' }) }), key())
+    assert.equal(key({ git: git({ dirty: 1 }) }), key({ git: git({ dirty: 4 }) }))
+    assert.equal(key({ pr: pr({ ciFailing: ['a', 'b'] }) }), key({ pr: pr({ ciFailing: ['b', 'a'] }) }))
+  })
+  it('changes with the state and every fact behind it', () => {
+    const variants = [
+      key(),
+      key({}, 'needs_push'),
+      key({ git: git({ tip: OTHER }) }),
+      key({ git: git({ dirty: 1 }) }),
+      key({ git: git({ ahead: 1 }) }),
+      key({ git: null }),
+      key({ pr: 'none' }),
+      key({ pr: null, prSource: 'error' }),
+      key({ pr: null, prSource: 'unconfigured' }),
+      key({ pr: pr({ ci: 'failure' }) }),
+      key({ pr: pr({ draft: true }) }),
+      key({ pr: pr({ mergeable: 'no' }) }),
+      key({ review: review({ verdict: 'findings' }) }),
+      key({ review: review({ round: 2 }) }),
+      key({ gates: gates({ failing: [failure] }) }),
+      key({ gates: gates({ due: ['lint'] }) }),
+      key({ files: { 'a.md': false } })
+    ]
+    assert.equal(new Set(variants).size, variants.length)
+  })
+})
+
+describe('classifyLastMessage', () => {
+  const samples: Record<MessageClass, string[]> = {
+    question: [
+      'I suggest I start on the builder fixes in a new worktree and open a PR. Shall I?',
+      'Want me to merge it?',
+      'Should I push this now, or wait for CI',
+      'Do you want the longer version',
+      'Would you like a second pass',
+      'Which of the two names is right?',
+      'May I delete the old branch',
+      'Is **this** the right base?**\n\n'
+    ],
+    'waiting-owner': [
+      "Say the word and I'll remove the two files and the worktree",
+      'It needs your review like any other PR; merging is your call',
+      'I am waiting for your answer on the schema.',
+      'Awaiting your review.',
+      'The release needs your go-ahead.',
+      'Let me know which one to keep.',
+      'It is up to you.',
+      'I will merge once you approve.',
+      'Want me to merge it? Let me know if so.'
+    ],
+    blocker: [
+      'BLOCKED: my rules reserve this merge for the owner',
+      'I tried twice.\n**BLOCKED:** no access to the registry',
+      'Blocked: no write access',
+      'I am blocked on the API schema.',
+      'I cannot proceed without the file.',
+      'Missing credentials for the package registry.',
+      'Blocker: the test database is down.',
+      'BLOCKED: need a token. Shall I ask?'
+    ],
+    none: [
+      '',
+      'The note passes validation and is committed locally. No remote push was made',
+      'A background job is waiting for CI and will then run review round 8',
+      'Open, ready for review. Working tree: clean',
+      'Nothing is blocked. The change is in.',
+      'No blockers. All checks pass.',
+      'BLOCKED: none',
+      'The work is not blocked on anything.',
+      'Is it fast? Yes: 3 ms.\nThe change is in.',
+      `Shall I start?\n${'Work log line.\n'.repeat(60)}Done.`
+    ]
+  }
+  for (const [kind, texts] of Object.entries(samples)) {
+    for (const text of texts) it(`${kind}: ${JSON.stringify(text.slice(0, 60))}`, () => assert.equal(classifyLastMessage(text), kind))
+  }
+
+  it('answers a question about the next step only when allowed, and only such a question', () => {
+    const ask = (lastMessage: string, answerNextStep: boolean): WorkState =>
+      decide({ facts: facts({ session: session({ lastMessage }) }), settings: settings({ answerNextStep }) }).decision.state
+    assert.equal(ask('Want me to merge it?', true), 'merge_ready')
+    assert.equal(ask('Want me to merge it?', false), 'needs_owner')
+    assert.equal(ask('Which colour should the button be?', true), 'needs_owner')
+    assert.equal(ask('Merging is your call', true), 'needs_owner')
+    assert.equal(ask('BLOCKED: the merge is reserved', true), 'blocked')
+  })
+})
+
+describe('record helpers', () => {
+  const record = deepFreeze(decide().record)
+  const receipt = (over: Partial<GateReceipt> = {}): GateReceipt => ({
+    gateId: 'lint',
+    kind: 'lint',
+    tip: TIP,
+    commandHash: 'h',
+    exit: 0,
+    timedOut: false,
+    passed: true,
+    durationMs: 1,
+    logPath: '/work/log',
+    logTail: '',
+    at: 1,
+    ...over
+  })
+
+  it('starts with an empty record for the session', () => {
+    const r = initialRecord(identity, NOW)
+    assert.deepEqual([r.key, r.handle, r.label, r.work, r.intent, r.rev, r.stateSince], ['local:s1', 'term_1', 'worker', null, null, 0, NOW])
+  })
+
+  it('keeps nudges, intent, receipts and rev through a decision', () => {
+    const intent = { action: 'nudge', rule: 'merge', factsKey: 'k', requestKey: 'r', startedAt: 1 } as const
+    const before = { ...withReceipts(withIntent(record, intent), [receipt()]), rev: 4 }
+    const next = decide({ record: before }).record
+    assert.deepEqual([next.intent, next.receipts, next.rev], [intent, [receipt()], 4])
+    assert.equal(withIntent(next, null).intent, null)
+  })
+
+  it('keeps the newest receipt per gate, tip and command, for the two newest tips', () => {
+    const r = withReceipts(withReceipts(record, [receipt({ at: 1 }), receipt({ at: 2, tip: OTHER }), receipt({ at: 3, commandHash: 'h2' })]), [
+      receipt({ at: 5, passed: false }),
+      receipt({ at: 4, tip: sha('c') })
+    ])
+    assert.deepEqual(
+      r.receipts.map((x) => [x.tip[0], x.commandHash, x.at, x.passed]),
+      [
+        ['a', 'h2', 3, true],
+        ['c', 'h', 4, true],
+        ['a', 'h', 5, false]
+      ]
+    )
+  })
+
+  it('takes criteria and acceptance from the owner', () => {
+    const own = withOwnerCriteria({ ...record, escalated: ['x'] }, buildCriteria(['committed', 'owner-accepted']), NOW)
+    assert.deepEqual([own.work?.source, own.work?.criteria.length, own.escalated], ['owner', 2, []])
+    assert.equal(decide({ record: own }).decision.rule, 'owner-accept')
+    assert.equal(decide({ record: withOwnerAccepted(own, NOW) }).decision.state, 'done')
+    const bare = initialRecord(identity, NOW)
+    assert.equal(withOwnerCriteria(bare, buildCriteria(['committed']), NOW), bare)
+    assert.equal(withOwnerAccepted(bare, NOW), bare)
+  })
+
+  it('makes the panel row', () => {
+    const sent = recordNudge(recordNudge(record, { at: 5, rule: 'merge', factsKey: 'k', result: 'sent' }), { at: 9, rule: 'merge', factsKey: 'k', result: 'failed' })
+    const view = sessionView(sent, 'https://forge.example/pr/7')
+    assert.deepEqual(
+      [view.label, view.project, view.branch, view.state, view.nudges, view.lastNudgeAt, view.criteriaSource, view.prUrl],
+      ['worker', 'example', 'fix-x', 'merge_ready', 1, 5, 'default', 'https://forge.example/pr/7']
+    )
+    assert.equal(sessionView(initialRecord({ ...identity, label: undefined, agent: undefined }, NOW)).label, 's1')
+  })
+
+  it('caps the lists it keeps', () => {
+    const full: DriverRecord = {
+      ...record,
+      escalated: Array.from({ length: 20 }, (_, i) => `e${i}`),
+      alarmsRaised: Array.from({ length: 50 }, (_, i) => `a${i}`),
+      failedCiHeads: Array.from({ length: 10 }, (_, i) => `h${i}`)
+    }
+    const next = decide({ record: full, facts: facts({ pr: pr({ ci: 'failure' }) }) }).record
+    assert.deepEqual([next.escalated.length, next.alarmsRaised.length, next.failedCiHeads.length], [20, 50, 10])
+    assert.equal(next.failedCiHeads.at(-1), TIP)
+  })
+
+  it('agrees with adoptWork on the default criteria', () => {
+    const adopted = adoptWork({ identity, git: git(), policy: null, defaultCriteria: DEFAULT_DRIVER_SETTINGS.defaultCriteria, now: NOW })
+    assert.ok('work' in adopted)
+    assert.deepEqual(record.work, adopted.work)
+  })
+})
