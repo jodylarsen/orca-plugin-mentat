@@ -667,24 +667,30 @@ since the head reviewed last, when --repo-dir holds both commits and one leads t
 whole pull request otherwise, with a line that says why.
 
 Work mode (--work) reviews committed work before a pull request exists, on any repository, with no
-forge call, no token and no CI wait. --repo-dir is a folder of the worktree; the head is its HEAD
+forge call and no CI wait. A configured forge token is read only to keep it out of what reviewers are
+sent and of what is stored; a token file that is configured and cannot be read stops the run. --repo-dir is a folder of the worktree; the head is its HEAD
 commit. The base is --base REF (a branch, tag or commit id), else the default branch of origin
 (origin/HEAD, else origin/main, else origin/master; with none of them the run stops with exit 4 and
 asks for --base). What is reviewed is the diff from the merge base of base and head to head; an empty
 one stops with exit 4. Uncommitted changes are not reviewed, and one line says so when there are
 any. The review process applies by itself: whole rounds are counted for the repository and branch,
-and past the round cap the tool reviews only the changes since the head reviewed last (the delta
-input described above), or the whole diff, with a line that says why, when the history was
-rewritten. No git call runs a filter, hook, text conversion, external diff or file system monitor of
+and an earlier review counts only when its head is this head or an ancestor of it and its range
+started at this merge base or an ancestor of it (a delta review only when the review it started from
+counts too). Past the round cap the tool reviews only the changes since the head reviewed last that
+counts (the delta input described above), and the whole diff when there is none. No git call runs a filter, hook, text conversion, external diff or file system monitor of
 the repository. The run folder is "work/<repository>--<branch>-<id>-<head12>[-delta-<sha12>]" under
 the same pr-review folder, and its verdict.json has kind "work" (repo, branch, head, base, baseRef,
 fromHead, diffHash, round). The repository is named OWNER/REPO from the URL of origin, else
 local/<folder name>.
 
 --result-file FILE (not with --ci-only) writes, at the end of every run, also one that stopped
-early, one JSON object: { exitCode, verdict, outDir, round, next, detail }. verdict is clean,
-findings, error, ci-failed or cannot-run; detail gives the reason for the last three. While the run
-goes on, FILE.alive is rewritten every few seconds.
+early, one JSON object: { exitCode, verdict, outDir, round, next, detail, head, base, baseRef,
+fromHead, scope, answers }. verdict is clean, findings, error, ci-failed or cannot-run; detail gives
+the reason for the last three. head is the commit reviewed, base the commit it was measured from,
+scope whole or delta, fromHead the earlier head of a delta review; answers are this run's reviewer
+answers, one withheld when it holds the forge token or what looks like a secret. A file an earlier run
+left at FILE is removed before the run starts (exit 4 when it cannot be). While the run goes on,
+FILE.alive is rewritten every few seconds.
 
 Besides the answer files, the run folder gets a verdict.json with the PR, head, diff hash,
 overall and per-provider verdicts and error kinds, so other tools need not read the prose.
