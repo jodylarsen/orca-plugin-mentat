@@ -113,7 +113,7 @@ export function withOwnerReset(record: DriverRecord, now: number, hold?: DriverH
   const nudges = objectsIn(record.nudges).map((n) => (lifted(n) ? { ...n, clearedAt: now } : n))
   const next: DriverRecord = { ...held, nudges, escalated: [], lastProgressAt: now, ...(left.length > 0 ? { holds: left } : {}) }
   if (hold === 'uncertain') return next
-  const { roundCap: _roundCap, failedReviewHeads: _heads, ...uncapped } = next
+  const { roundCap: _roundCap, failedReviewHeads: _heads, roundsPr: _pr, ...uncapped } = next
   return { ...uncapped, failedGateTips: [], failedCiHeads: [] }
 }
 

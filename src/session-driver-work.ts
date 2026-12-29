@@ -12,7 +12,7 @@ import type { DecideInput } from './session-driver-rules'
 import { adoptWork, baseBranch, criteriaProblems, defaultWorkCriteria, effectiveDefaultCriteria, newWorkItem, oneLine, workKey } from './work-item'
 
 /** The fix rounds of one work item. */
-export type Rounds = Pick<PastWork, 'failedGateTips' | 'failedCiHeads' | 'failedReviewHeads' | 'roundCap'>
+export type Rounds = Pick<PastWork, 'failedGateTips' | 'failedCiHeads' | 'failedReviewHeads' | 'roundsPr' | 'roundCap'>
 
 export interface ResolvedWork {
   /** The work item to decide on. */
@@ -70,8 +70,8 @@ function remember(list: readonly PastWork[], entry: PastWork): PastWork[] {
   return all.filter((_, i) => i !== goes).slice(-MAX_PAST_WORK)
 }
 
-function roundsOf({ failedGateTips, failedCiHeads, failedReviewHeads, roundCap }: Rounds): Rounds {
-  return { failedGateTips: [...failedGateTips], failedCiHeads: [...failedCiHeads], ...(failedReviewHeads ? { failedReviewHeads: [...failedReviewHeads] } : {}), ...(roundCap ? { roundCap } : {}) }
+function roundsOf({ failedGateTips, failedCiHeads, failedReviewHeads, roundsPr, roundCap }: Rounds): Rounds {
+  return { failedGateTips: [...failedGateTips], failedCiHeads: [...failedCiHeads], ...(failedReviewHeads ? { failedReviewHeads: [...failedReviewHeads] } : {}), ...(roundsPr !== undefined ? { roundsPr } : {}), ...(roundCap ? { roundCap } : {}) }
 }
 
 const pastWorkOf = (record: DriverRecord | null): PastWork[] => objectsIn(record?.pastWork).filter((p) => readable(p.work) !== null)
@@ -138,14 +138,14 @@ export function transferWork(from: DriverRecord, to: DriverRecord, key: string, 
   if (!moved) return null
   if (to.work?.key === key && to.work.source === 'owner' && moved.work.source !== 'owner') return null
   const { pastWork: fromPast, ...fromRest } = from
-  const { roundCap: _cap, failedReviewHeads: _heads, unverified: _unverified, step: _step, unread: _unread, escalationOpen: _open, ...cleared } = fromRest
+  const { roundCap: _cap, failedReviewHeads: _heads, roundsPr: _pr, unverified: _unverified, step: _step, unread: _unread, escalationOpen: _open, ...cleared } = fromRest
   const kept = objectsIn(fromPast).filter((p) => p.work?.key !== key)
   const stays: DriverRecord = mine ? { ...cleared, work: null, failedGateTips: [], failedCiHeads: [], receipts: [] } : fromRest
   return { from: { ...stays, ...(kept.length > 0 ? { pastWork: kept } : {}) }, to: takeOver(to, moved, from, now) }
 }
 
 function takeOver(to: DriverRecord, moved: PastWork, from: DriverRecord, now: number): DriverRecord {
-  const { roundCap: _cap, failedReviewHeads: _heads, unverified: _unverified, step: _step, pastWork: _past, unread: _unread, escalationOpen: _open, ...rest } = to
+  const { roundCap: _cap, failedReviewHeads: _heads, roundsPr: _pr, unverified: _unverified, step: _step, pastWork: _past, unread: _unread, escalationOpen: _open, ...rest } = to
   const past = pastWorkOf(to)
   const other = to.work && to.work.key !== moved.work.key ? remember(past, { work: to.work, ...roundsOf(to), leftAt: now }) : past
   const kept = other.filter((p) => p.work.key !== moved.work.key)

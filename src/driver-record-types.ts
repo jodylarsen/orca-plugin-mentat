@@ -49,6 +49,7 @@ export interface PastWork {
   failedGateTips: string[]
   failedCiHeads: string[]
   failedReviewHeads?: string[]
+  roundsPr?: number
   roundCap?: RoundCap
   leftAt: number
 }
@@ -111,6 +112,8 @@ export interface DriverRecord {
   failedCiHeads: string[]
   /** The same for heads whose review, of the whole pull request or of a delta, has findings. Absent when there is none. */
   failedReviewHeads?: string[]
+  /** The pull request those heads were in: the next one of the branch starts both counts again. Absent without such heads. */
+  roundsPr?: number
   nudges: NudgeRecord[]
   intent: DriverIntent | null
   /** A run of advisory gates alone. Beside `intent`, because it holds no message back. */

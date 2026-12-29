@@ -303,6 +303,14 @@ function trackReviewRounds(list: readonly string[], work: WorkItem | null, { fac
   return failed ? addCapped(list, pr.head, Math.max(MAX_ROUND_ENTRIES, settings.maxReviewRounds + 1)) : [...list]
 }
 
+/** The rounds as they count for the pull request of this pass. The numbers of a repository only go up, so a higher one is a new pull request. */
+function roundsForPull(rounds: Rounds, { pr }: SessionFacts): Rounds {
+  const { failedReviewHeads: _heads, roundsPr, roundCap, ...rest } = rounds
+  if (!pr || pr === 'none' || (roundsPr !== undefined && pr.number <= roundsPr)) return rounds
+  if (roundsPr === undefined) return { ...rounds, roundsPr: pr.number }
+  return { ...rest, failedCiHeads: [], roundsPr: pr.number, ...(roundCap?.rule === 'fix-gates' ? { roundCap } : {}) }
+}
+
 // ---------------------------------------------------------------------------
 // Alarms and escalation
 // ---------------------------------------------------------------------------
@@ -399,6 +407,7 @@ const SAID_BY_SESSION: ReadonlySet<RuleId> = new Set<RuleId>(['permission-wait',
 
 interface PassContext extends Context {
   interruptedAt?: number
+  roundsPr?: number
 }
 
 function buildContext(input: DecideInput, base: DriverRecord, resolved: ResolvedWork): PassContext {
@@ -406,7 +415,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
   const interruptedAt = trackInterruption(changed ? undefined : base.interruptedAt, input)
   const criteria = found ? evaluateCriteria(found, input.facts, input.settings.runGates) : []
   const work = found && withMergeMarks(found, input.facts, criteria, input.now)
-  const rounds: Rounds = changed ? (resolved.rounds ?? NO_ROUNDS) : base
+  const rounds = roundsForPull(changed ? (resolved.rounds ?? NO_ROUNDS) : base, input.facts)
   const cap = rounds.roundCap
   const past = cap && capIsPast(cap, input.facts.git?.tip, criteria) ? cap.rule : null
   return {
@@ -423,6 +432,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
     failedGateTips: trackGateRounds(past === 'fix-gates' ? [] : rounds.failedGateTips, work, input),
     failedCiHeads: trackCiRounds(past === 'fix-ci' ? [] : rounds.failedCiHeads, work, input),
     failedReviewHeads: trackReviewRounds(past === 'fix-review' ? [] : (rounds.failedReviewHeads ?? []), work, input),
+    ...(rounds.roundsPr !== undefined ? { roundsPr: rounds.roundsPr } : {}),
     ...(cap && !past ? { roundCap: cap } : {})
   }
 }
@@ -450,7 +460,7 @@ interface Outcome {
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, wait: _wait, notedStop, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, roundsPr: _pr, wait: _wait, notedStop, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -470,6 +480,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     failedGateTips: ctx.failedGateTips,
     failedCiHeads: ctx.failedCiHeads,
     ...(ctx.failedReviewHeads.length > 0 ? { failedReviewHeads: ctx.failedReviewHeads } : {}),
+    ...(ctx.roundsPr !== undefined && ctx.failedCiHeads.length + ctx.failedReviewHeads.length > 0 ? { roundsPr: ctx.roundsPr } : {}),
     // A turn that runs ends the stop.
     ...(notedStop && facts.session.status !== 'working' ? { notedStop } : {}),
     ...(outcome.slotWait ? { slotWait: outcome.slotWait } : {}),

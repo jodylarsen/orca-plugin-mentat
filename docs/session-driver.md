@@ -360,12 +360,15 @@ Fix rounds are counted from facts: one round per distinct tip whose required gat
 distinct head whose CI failed, and per distinct head whose review has findings, of the whole pull request
 or of a delta. The review tool counts whole reviews only, so the review cap goes by the larger of its round
 number and the driver's own count (`failedReviewHeads`), which starts again when a review of the whole pull
-request is clean at a new head. Defaults: gates 3, CI 2,
+request is clean at a new head. The rounds of CI and of the review belong to one pull request (`roundsPr`): a new
+one of the same branch, which has a higher number, starts both again and ends their cap. Those of the gates belong
+to the work. Defaults: gates 3, CI 2,
 review 3. At the review cap the owner's round rule needs judgement, so the work goes to the list.
 
 A cap that was reached stays with the work. At the same tip nothing else that changes (a conflict,
 a CI rerun, a draft flag) starts nudges again, and at a new tip none goes out until the check that
-failed is met there. It also ends when the work no longer has that criterion, or the owner resets it.
+failed is met there. It also ends when the work no longer has that criterion, the owner resets it, or, for CI and
+the review, the branch has a new pull request.
 
 **Stalls.** Every state in which something is due, or waited for, raises one `stall` alarm when
 neither the state, nor the tip, nor what is waited for has changed for `stallMinutes` (120), and the session

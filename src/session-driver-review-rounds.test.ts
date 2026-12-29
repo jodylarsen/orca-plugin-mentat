@@ -72,6 +72,46 @@ describe('the review cap', () => {
   })
 })
 
+describe('the fix rounds of the next pull request of the branch', () => {
+  /** The same as `at`, in pull request 8. */
+  const next = (head: string, over: Partial<ReviewFact>, ci: 'success' | 'failure' = 'success'): SessionFacts => at(head, over, { pr: pr({ number: 8, head, ci }) })
+  const cleanDelta: Partial<ReviewFact> = { scope: 'delta', basis: 'delta-chain' }
+  const merged = at(HEADS[2], cleanDelta, { pr: pr({ head: HEADS[2], merged: true, closed: true }) })
+  const redAt = (head: string): SessionFacts => at(head, {}, { pr: pr({ head, ci: 'failure' }) })
+
+  for (const [how, between] of [['merged', [at(HEADS[2], cleanDelta), merged]], ['closed', []]] as const) {
+    it(`do not count the reviews of the one that was ${how}`, () => {
+      const { decision, record } = play([at(HEADS[0], whole), at(HEADS[1], delta), ...between, next(HEADS[3], whole)])
+      assert.deepEqual([decision.state, decision.rule, decision.actions.map((a) => a.kind)], ['review_findings', 'fix-review', ['nudge']])
+      assert.deepEqual(record.failedReviewHeads, [HEADS[3]])
+      assert.equal(recordProblem(JSON.parse(JSON.stringify(record))), null)
+    })
+  }
+
+  it('do not count the CI failures of the one before', () => {
+    const { decision, record } = play([redAt(HEADS[0]), redAt(HEADS[1]), next(HEADS[3], {}, 'failure')])
+    assert.deepEqual([decision.rule, record.failedCiHeads], ['fix-ci', [HEADS[3]]])
+    assert.equal(play([redAt(HEADS[0]), redAt(HEADS[1]), redAt(HEADS[3])]).decision.rule, 'round-cap', 'control: within one pull request')
+  })
+
+  it('are not held by a cap of the one before, and reach their own', () => {
+    const first = play([at(HEADS[0], whole), at(HEADS[1], delta), at(HEADS[2], delta), next(HEADS[3], whole)])
+    assert.deepEqual([first.decision.rule, first.record.roundCap], ['fix-review', undefined])
+    const { decision } = play([next(HEADS[4], delta), next(HEADS[0], delta)], first.record)
+    assert.match(decision.reason, /3 heads of PR #8 /)
+  })
+
+  it('go on while the pull request is not read, on another branch and with another session', () => {
+    const silent = facts({ git: git({ tip: HEADS[1] }), pr: null, prSource: 'error', review: null })
+    const two = play([at(HEADS[0], whole), at(HEADS[1], delta), silent]).record
+    assert.equal(play([at(HEADS[2], delta)], two).decision.rule, 'round-cap')
+    const moved = transferWork(two, initialRecord({ ...identity, key: 'local:s2', sessionId: 's2' }, NOW), two.work!.key, NOW)!.to
+    assert.equal(play([next(HEADS[3], whole)], moved).decision.rule, 'fix-review')
+    const away = decide({ record: two, facts: facts({ git: git({ branch: 'fix-y' }), pr: 'none', review: 'none' }), now: NOW + 5 * HOUR }).record
+    assert.equal(play([next(HEADS[3], whole)], away).decision.rule, 'fix-review')
+  })
+})
+
 describe('the count of reviews with findings', () => {
   const two = play([at(HEADS[0], whole), at(HEADS[1], delta)]).record
 

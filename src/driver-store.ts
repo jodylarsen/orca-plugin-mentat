@@ -230,7 +230,7 @@ const isIntent = shape({ action: isText, rule: isText, factsKey: isText, request
 /** For `failedReviewHeads` it is asked apart from the check of a record: a bad list is dropped alone (`withoutBadParts`). */
 const isTextList = listOf(isText, MAX_LIST)
 const isRoundCap = shape({ rule: oneOf(['fix-gates', 'fix-ci', 'fix-review']), tip: isText, reason: isText, at: isNumber })
-const isPastWork = shape({ work: isWork, failedGateTips: isTextList, failedCiHeads: isTextList, roundCap: optional(isRoundCap), leftAt: isNumber })
+const isPastWork = shape({ work: isWork, failedGateTips: isTextList, failedCiHeads: isTextList, roundsPr: optional(isNumber), roundCap: optional(isRoundCap), leftAt: isNumber })
 
 /** Every field that later code reads. The key is the field's name. */
 const RECORD_CHECKS: Record<string, Check> = {
@@ -260,6 +260,7 @@ const RECORD_CHECKS: Record<string, Check> = {
   criteria: listOf(isResult, MAX_CRITERIA),
   failedGateTips: isTextList,
   failedCiHeads: isTextList,
+  roundsPr: optional(isNumber),
   alarmsRaised: isTextList,
   escalated: isTextList,
   nudges: listOf(isNudge, MAX_NUDGES),
