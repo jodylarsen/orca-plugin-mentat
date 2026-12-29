@@ -174,8 +174,8 @@ describe('work a session comes back to', () => {
     }
     const first = decide().record
     const off = decide({ record: first, policy: { ...POLICY, criteria: [] } }).record
-    assert.equal(off.work, null)
-    assert.deepEqual(termsOf(decide({ record: off }).record.work), termsOf(first.work))
+    assert.deepEqual([off.state, off.work, off.pastWork], ['unmanaged', first.work, undefined])
+    assert.deepEqual(decide({ record: off }).record.work, first.work)
   })
 
   it('remembers ten pieces of work and forgets those of the owner last', () => {

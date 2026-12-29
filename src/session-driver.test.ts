@@ -526,7 +526,7 @@ describe('work item', () => {
     const off = decide({ record: first, settings: settings({ runGates: false }) }).record
     assert.ok(!off.work?.criteria.some((c) => c.kind === 'gates-pass'))
     const dropped = decide({ record: first, policy: { ...POLICY, criteria: [] } })
-    assert.deepEqual([dropped.record.work, dropped.decision.rule], [null, 'no-work'])
+    assert.deepEqual([dropped.record.work, dropped.decision.rule, dropped.decision.criteria], [first.work, 'no-work', []])
   })
 
   it('keeps the work of a session that is gone while no default criteria can be used', () => {
@@ -534,7 +534,29 @@ describe('work item', () => {
     const none = settings({ defaultCriteria: [] })
     const later = decide({ record, settings: none, policy: null, facts: facts({ git: git({ dirty: 1 }), session: session({ present: false, reachable: false }) }) })
     assert.deepEqual([later.record.work?.criteria, later.decision.state], [record.work?.criteria, 'session_lost'])
-    assert.equal(decide({ record, settings: none, policy: null }).record.work, null, 'a live session is not driven')
+  })
+
+  it('keeps the work of a live session undriven while no default criteria can be used, and drives it again after', () => {
+    const none = settings({ defaultCriteria: [] })
+    const messy = facts({ git: git({ dirty: 1 }) })
+    const cap = { rule: 'fix-ci' as const, tip: TIP, reason: 'CI failed.', at: NOW }
+    const before = { ...decide({ policy: null, facts: messy }).record, failedCiHeads: [OTHER], roundCap: cap }
+    const off = decide({ record: before, settings: none, policy: null, facts: messy })
+    assert.deepEqual([off.decision.state, off.decision.rule, off.decision.actions, off.decision.alarms], ['unmanaged', 'no-work', [], []])
+    assert.match(off.decision.reason, /^The work on "fix-x" is not driven: .*criteria/)
+    assert.deepEqual([off.record.work, off.record.pastWork, off.record.failedCiHeads, off.record.roundCap], [before.work, undefined, [OTHER], cap])
+    const on = decide({ record: off.record, policy: null, facts: messy })
+    assert.deepEqual([on.record.work, on.record.failedCiHeads, on.record.roundCap?.rule], [before.work, [OTHER], 'fix-ci'])
+  })
+
+  it('takes earlier work up again undriven, with its counts, when the session comes back to it meanwhile', () => {
+    const none = settings({ defaultCriteria: [] })
+    const elsewhere = facts({ git: git({ branch: '', tip: OTHER }) })
+    const first = { ...decide({ policy: null }).record, failedCiHeads: [OTHER] }
+    const past = { ...first, work: null, failedCiHeads: [], pastWork: [{ work: first.work!, failedGateTips: [], failedCiHeads: [OTHER], leftAt: NOW }] }
+    const away = decide({ record: past, settings: none, policy: null, facts: elsewhere }).record
+    const back = decide({ record: away, settings: none, policy: null }).record
+    assert.deepEqual([back.work, back.failedCiHeads, back.pastWork], [first.work, [OTHER], undefined])
   })
 
   it('leaves a session alone while another one in the worktree carries the work', () => {

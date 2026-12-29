@@ -55,8 +55,8 @@ function refreshDefaults(current: WorkItem, git: GitFact, { policy, settings, fa
   const base = (isFollowed ? baseBranch(policy, git) : '') || current.base
   if (current.source !== 'default') return base === current.base ? same : refreshed({ ...current, base })
   const found = defaultWorkCriteria(policy, effectiveDefaultCriteria(policy, settings))
-  // Lost work stays on the list under the terms it had: nothing is sent to a session that is gone.
-  if ('none' in found) return facts.session.present ? { work: null, kept: null, none: found.none, changed: true } : same
+  // The record keeps the work: a session that is there is not driven until there are criteria again, and one that is gone has lost work under the terms it had.
+  if ('none' in found) return facts.session.present ? { ...same, work: null, none: found.none } : same
   return base === current.base && termsOf(found.criteria) === termsOf(current.criteria) ? same : refreshed({ ...current, base, criteria: found.criteria })
 }
 
@@ -129,7 +129,7 @@ function resolve(input: DecideInput, current: WorkItem | null, past: readonly Pa
   if (session.doubleHeld) return keep('a session that is held carries it')
   const found = workOnBranch(input, git, past.find((p) => p.work.key === key))
   // A session that had no work and has none now went through no change.
-  return found.work || current ? found : { ...found, changed: false }
+  return found.kept || current ? found : { ...found, changed: false }
 }
 
 /** The work of this pass, and what the record remembers of the branches the session left. */

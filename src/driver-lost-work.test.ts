@@ -9,6 +9,7 @@ import { driverPaths } from './driver-store'
 import type { PluginSettings } from './protocol'
 import { isFolderGone } from './driver-wiring'
 import { FakeWorld, HOUR, MINUTE, actSettings, passDeps, pullRequest, recordFiles, recordOf, session, tree, type FakeTree } from './fixtures/driver-fakes'
+import { serviceFake } from './fixtures/driver-service-fake'
 
 const DAY = 24 * HOUR
 const dirs: string[] = []
@@ -177,6 +178,53 @@ describe('lost work whose worktree is on another branch now', () => {
     world.paused.add('example')
     world.trees.set('/work/s1', tree({ branch: 'feat-b' }))
     assert.deepEqual([await after(2 * MINUTE), recordOf(dir, 's1').state], [[], 'paused'])
+  })
+})
+
+describe('work that is not driven because the default criteria cannot be used', () => {
+  const UNUSABLE = { driverDefaultCriteria: 'committed,no-such-check' }
+  async function undriven(t: FakeTree) {
+    const s = serviceFake(dirs, {}, [session('s1'), t])
+    await s.pass()
+    const { work } = s.record('s1')
+    s.set(UNUSABLE)
+    await s.pass(2 * MINUTE)
+    return { s, work }
+  }
+
+  it('is lost work, told of once, when its session goes meanwhile', async () => {
+    const { s, work } = await undriven(tree({ dirty: 6 }))
+    assert.deepEqual([s.row('s1')?.state, s.record('s1').work], ['unmanaged', work])
+    assert.match(s.row('s1')?.reason ?? '', /is not driven: /)
+    const [sent, notes] = [s.world.sent.length, s.world.notes.length]
+    s.world.sessions = []
+    // The first pass after the session went comes late.
+    for (const wait of [2 * DAY, 2 * MINUTE]) {
+      await s.pass(wait)
+      assert.deepEqual([s.listed(), s.record('s1').state, s.world.notes.length], [['s1'], 'session_lost', notes + 1])
+    }
+    assert.equal(s.world.sent.length, sent)
+  })
+
+  it('is not archived at once when its worktree goes with the session, unless it was finished', async () => {
+    for (const [t, merged, state] of [[tree({ dirty: 6 }), false, 'unknown'], [tree(), true, 'unmanaged']] as const) {
+      const s = serviceFake(dirs, {}, [session('s1'), t])
+      if (merged) s.world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+      await s.pass()
+      s.set(UNUSABLE)
+      await s.pass(2 * MINUTE)
+      s.world.sessions = []
+      s.world.trees.clear()
+      await s.pass(2 * MINUTE)
+      assert.equal(s.record('s1').state, state)
+    }
+  })
+
+  it('is driven again once the setting is corrected', async () => {
+    const { s, work } = await undriven(tree({ dirty: 6 }))
+    s.set({ driverDefaultCriteria: '' })
+    await s.pass(2 * MINUTE)
+    assert.deepEqual([s.record('s1').state, s.record('s1').work, s.row('s1')?.state], ['needs_commit', work, 'needs_commit'])
   })
 })
 

@@ -121,7 +121,9 @@ criteria before stay; a rules file cannot be approved (§5.1). The setting, and 
 judged as if the missing criteria were in the list, and the problem is shown until they are corrected.
 What the owner wrote is never replaced by a list that asks for less: a setting with a name that cannot
 be checked (unknown, or one that only one piece of work can have) gives no list, so work without
-criteria of its own is not driven until the setting is corrected. Its rounds and marks are kept. Criteria the owner set for one piece of work before this was
+criteria of its own is not driven until the setting is corrected: no message, no gate run, and its reason
+says why. The record keeps the work with its rounds and marks, so it goes on where it was after that, and it is
+listed as lost work, under the criteria it had, when its session goes meanwhile. Criteria the owner set for one piece of work before this was
 checked stay as set.
 
 Criteria from 2 and 3 follow the rules file and the settings at every pass: a criterion the owner

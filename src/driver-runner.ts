@@ -185,7 +185,8 @@ function decideOne(run: PassRun, bench: Bench, target: Target, remote: RemoteFac
 // The pass
 // ---------------------------------------------------------------------------
 
-const isLost = ({ work, state }: DriverRecord): boolean => work !== null && !FINISHED.has(state)
+/** Also work that was not driven when its session went, for want of usable criteria or of a branch: how it stands was not judged. */
+const isLost = ({ work, state, rule }: DriverRecord): boolean => work !== null && (!FINISHED.has(state) || rule === 'no-work')
 
 /** The worktree of a session that is gone has been on another branch for a day, so the changes the record was kept for cannot be told any more. On no branch it may be in the middle of a rebase. */
 const isLeftBehind = (record: DriverRecord, { worktreeOn }: RemoteFacts, now: number): boolean =>
@@ -203,7 +204,7 @@ function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: Rea
     .flatMap((record): Target[] => {
       const identity = goneIdentity(record)
       const worktreeGone = !deps.worktreeExists(identity.worktreePath)
-      const settled = FINISHED.has(record.state) && worktreeGone
+      const settled = FINISHED.has(record.state) && !isLost(record) && worktreeGone
       const waitsForOwner = openMerges(record).length > 0
       const goneMs = now - record.lastSeenAt
       if (!waitsForOwner && (settled || goneMs >= keptForMs(record, worktreeGone))) {

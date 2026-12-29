@@ -410,6 +410,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
     input,
     work,
     noWork: resolved.none,
+    ...(!found && resolved.kept ? { undriven: resolved.kept } : {}),
     criteria,
     unverified: work ? mergedWithout(work, input.facts, criteria) : [],
     unacknowledged,

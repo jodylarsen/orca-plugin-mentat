@@ -80,6 +80,8 @@ export interface Context {
   work: WorkItem | null
   /** Why there is no work item. */
   noWork: string
+  /** The work the record keeps although this pass has none to decide on. */
+  undriven?: WorkItem
   criteria: CriterionResult[]
   /** The checks the merge went ahead without. Nothing is due for them any more; they are reported. */
   unverified: CriterionKind[]
@@ -212,7 +214,8 @@ function finishedBefore(record: DriverRecord | null, tip: string | undefined): '
 /** Rule 3a. The session and its worktree are gone: what was finished then stays as it was, and there is nothing left to read. */
 function goneForGood({ input: { record, facts }, unacknowledged }: Context): Verdict | null {
   if (!facts.worktreeGone || facts.session.present) return null
-  if (record?.state === 'unmanaged') return { state: 'unmanaged', rule: 'no-work', reason: 'The session and its worktree are gone.' }
+  // Work that was not driven for want of usable criteria is nothing left behind when it was finished before that.
+  if (record?.state === 'unmanaged' && (!record.work || record.previous === 'merged' || record.previous === 'done')) return { state: 'unmanaged', rule: 'no-work', reason: 'The session and its worktree are gone.' }
   if (!finishedBefore(record, record?.lastTip)) return null
   const missing = unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''
   return { state: 'done', rule: 'done', reason: `The session and its worktree are gone${missing}.` }
@@ -268,7 +271,7 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   // A pause is known whatever git says: what cannot be read is no news while the owner wants nothing done.
   if (!git && ctx.input.facts.worktreeOn === undefined) return goneForGood(ctx) ?? pausedRule(ctx) ?? gitUnknown(ctx.input.facts)
   if (!ctx.work && doubleHeld) return heldWithDouble(doubleHeld)
-  if (!ctx.work) return leave('no-work', `There is no work item: ${ctx.noWork}.`)
+  if (!ctx.work) return leave('no-work', ctx.undriven ? `The work on ${quoteName(ctx.undriven.branch)} is not driven: ${ctx.noWork}.` : `There is no work item: ${ctx.noWork}.`)
   return pausedRule(ctx)
 }
 
