@@ -14,7 +14,7 @@ import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { openMergesOf, shownUnverified, unlistedMerge, withKnownMerge, withMergeMarks, withMergeRead } from './session-driver-merge'
-import { applyRules, capIsPast, newsAbout, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
+import { applyRules, capIsPast, newsAbout, offersDueStep, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
 import { stallKey, stallText, trackWait, type StallClock } from './session-driver-stall'
@@ -175,6 +175,7 @@ function applyGuards(ctx: Context, ruled: Verdict, factsKey: string): Guarded {
     reason: verdict.reason,
     criteria: ctx.criteria,
     step: due.step,
+    answersOffer: offersDueStep(ctx.input.facts.session.lastMessage, verdict.then ?? verdict.rule, ctx.input.facts),
     count: budget.sent + 1,
     max: budget.max
   })

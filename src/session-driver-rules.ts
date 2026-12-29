@@ -255,7 +255,7 @@ function finishedRules(ctx: WorkContext): Verdict | null {
 }
 
 /** The agent's question is an offer of the very step that is due, for the pull request that is there. */
-function offersDueStep(message: string, due: RuleId | null, { pr }: SessionFacts): boolean {
+export function offersDueStep(message: string, due: RuleId | null, { pr }: SessionFacts): boolean {
   const offer = offeredStep(message)
   if (!offer || !due || !offer.rules.includes(due)) return false
   return offer.prs.every((n) => pr !== null && pr !== 'none' && pr.number === n)

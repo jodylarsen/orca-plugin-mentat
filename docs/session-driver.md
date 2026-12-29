@@ -521,6 +521,10 @@ a bare run closes one. The driver keeps the last 2,000 characters of a message
 left of it is nothing but items of a list and closing lines, the question over them may have been cut off, so it
 counts as one; with a paragraph of prose in it, it is a report.
 
+Reading the last message is the first line of defence, and it misses some questions (§12, known limits). The second is in
+every message itself: an agent with an open question the step depends on answers `BLOCKED:` and repeats it, which
+puts the question on the owner's list (rule `agent-blocked`).
+
 Sessions stop on an offer of the next step more often than on anything else, and the owner's
 answer is nearly always yes. The driver works out the due step first and then reads the offer
 (`offeredStep`): commit, run the checks, push, open the pull request, fix CI, fix the review
@@ -541,8 +545,10 @@ routine and the resume nudge included.
 Fixed templates in `src/session-driver-nudges.ts`. Every nudge has: who sends it ("Mentat driver"), the
 branch and worktree, the state and why, the criteria with a mark for each, exactly one step to
 take, any quoted data (failed gate log tail, failed CI checks, verdict path), the count ("nudge 1
-of 2"), and two standing lines: do not ask the owner for a step your standing rules already
-allow; if you cannot do the step, answer with one line starting `BLOCKED:` and the reason.
+of 2"), and the standing lines: do not ask the owner for a step your standing rules already
+allow; if you cannot do the step, answer with one line starting `BLOCKED:` and the reason; if you asked the
+owner a question that is still open and the step depends on the answer, do not do the step, answer `BLOCKED:` and
+repeat the question. A message that answers an offer of the very step says so before that last line.
 Mentat writes no owner-facing question text.
 
 The merge message says not to pull or merge the target branch into the work's branch afterwards. After a
@@ -1215,11 +1221,16 @@ Sessions:
   like any other. Nothing is sent or run meanwhile.
 - Two Orca processes that store this memory at the very same moment can lose a binding. The hold still goes
   by handle, and whoever is under it then is bound again; one that had moved on by then is not.
-- A question that stands more than 2,000 characters before the end of the message is not seen, and an offer
-  without a question mark more than 600. A choice without a question mark is seen only as a line that ends in a
-  colon and asks for one in the ways of §4.3, with a list after it.
-- A wh-question that sounds rhetorical but was meant for the owner, with a statement right after it and none of
-  the words that address the owner, counts as answered.
+- Reading the last message misses some questions. The sentence about an open question in every message (§4.3) is
+  what is left for them. Missed are:
+  - a question more than 2,000 characters before the end of the message, and an offer without a question mark
+    more than 600;
+  - a wh-question that sounds rhetorical but was meant for the owner, with a statement right after it and none of
+    the words that address the owner;
+  - a question inside a complete fenced code block, such as a whole summary that was wrapped in one;
+  - a choice without a question mark, unless a line asks for it in the ways of §4.3 and ends in a colon, with a
+    list after it;
+  - an offer or a wait without a question mark in another language than English.
 - A question mark in a report (a yes/no question the agent answers itself, a wh-question with its answer in a
   list) can hold a session that asks nothing. It is then listed as waiting for the owner until its next turn.
 - A session left waiting or blocked holds its worktree until it moves.

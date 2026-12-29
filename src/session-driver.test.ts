@@ -25,6 +25,7 @@ import {
   DEFAULT_DRIVER_SETTINGS,
   computeFactsKey,
   decideSession,
+  NUDGE_RULES,
   driverNote,
   initialRecord,
   needsDecision,
@@ -1337,6 +1338,43 @@ describe('answering the next step', () => {
       }
     })
   }
+
+  it('says in every message what to do when a question to the owner is open', () => {
+    const sent: string[] = []
+    const cutOff = { lastTurnOutcome: 'failure' as const }
+    for (const [due, f] of DUE) {
+      const kinds = due === 'continue' ? withKinds([], ['a.md']) : withKinds(REVIEWED)
+      const offer = OFFERS.find(([, rules]) => rules.includes(due))?.[0]
+      for (const [over, answers] of [[{}, false], [cutOff, false], ...(offer ? [[{ lastMessage: offer }, true], [{ ...cutOff, lastMessage: offer }, true]] as const : [])] as const) {
+        const { actions } = decide({ facts: { ...f, session: session(over) }, settings: settings({ answerNextStep: true }), ...kinds }).decision
+        const [action] = actions
+        if (action?.kind !== 'nudge') continue
+        sent.push(action.rule)
+        // Gates are run by Mentat: a cut-off turn is then asked to go on with nothing but itself.
+        const isAnswer = answers && due !== 'run-gates'
+        assert.match(action.body, /If you asked the owner a question that is still open and this step depends on the answer, do not do the step: answer with one line starting "BLOCKED:" and repeat the question\. A question that does not affect this step is no reason to wait\.$/)
+        assert.equal(/You asked whether to do this step\. The owner's settings allow it, so this message is the answer\./.test(action.body), isAnswer, `${due}: ${JSON.stringify(over)}`)
+      }
+    }
+    assert.deepEqual([...new Set(sent)].sort(), [...NUDGE_RULES].sort(), 'every kind of message was looked at')
+  })
+
+  it('puts the question an agent repeats after BLOCKED: on the list, once for a tip', () => {
+    const secret = `ghp_${'a1B2'.repeat(9)}`
+    const reply = 'BLOCKED: waiting for the owner: is the staging database the right target?'
+    for (const base of [facts({ git: git({ dirty: 1 }) }), MERGED]) {
+      const said = (lastMessage: string, record: DriverRecord | null) =>
+        decide({ record, facts: { ...base, session: session({ lastMessage: `${lastMessage} ${secret}`, quotable: `${lastMessage} [redacted]` }) } })
+      const first = said(reply, null)
+      assert.deepEqual([first.decision.state, first.decision.rule, first.decision.actions.map((a) => a.kind)], ['blocked', 'agent-blocked', ['escalate']])
+      assert.match(first.decision.reason, /"waiting for the owner: is the staging database the right target\? \[redacted\]"/)
+      const note = driverNote([sessionView(first.record)], { now: NOW, stallMinutes: 120 })
+      assert.match(note, /is the staging database the right target\?/)
+      assert.ok(!JSON.stringify([first, note]).includes(secret))
+      const second = said('BLOCKED: waiting for the owner: which database?', first.record)
+      assert.deepEqual([second.decision.rule, second.decision.actions], ['agent-blocked', []])
+    }
+  })
 
   it('applies every hold before the exit routine and before an interrupted turn goes on', () => {
     const interrupted = { lastTurnOutcome: 'failure' as const }
