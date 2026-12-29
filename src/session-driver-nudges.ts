@@ -109,17 +109,20 @@ export function openPrStep(base: string, merged?: PrFact): NudgeStep {
   return { short: 'open a pull request', instruction: `open a pull request for this branch${target ? ` into ${target}` : ''}` }
 }
 
+/** Where a fix goes: a bare `git push` may go to the branch this one was made from, so the pull request's own branch is named. */
+const pushToPr = (pr: PrFact): string => `commit, and push to the branch PR #${pr.number} was opened from (name that branch in the push)`
+
 export function resolveConflictStep(pr: PrFact): NudgeStep {
   return {
     short: `resolve the conflict on PR #${pr.number}`,
-    instruction: `PR #${pr.number} conflicts with ${quoteName(pr.base)}. Bring the base branch into your branch, resolve the conflict, commit and push`
+    instruction: `PR #${pr.number} conflicts with ${quoteName(pr.base)}. Bring the base branch into your branch, resolve the conflict, ${pushToPr(pr)}`
   }
 }
 
 export function fixCiStep(pr: PrFact): NudgeStep {
   return {
     short: `fix CI on PR #${pr.number}`,
-    instruction: `CI failed on PR #${pr.number} at head ${shortSha(pr.head)}. Read the logs of the failed checks, fix the cause, commit and push`,
+    instruction: `CI failed on PR #${pr.number} at head ${shortSha(pr.head)}. Read the logs of the failed checks, fix the cause, ${pushToPr(pr)}`,
     ...(pr.ciFailing.length > 0 ? { data: [{ title: 'failed checks', text: pr.ciFailing.map((n) => oneLine(n)).join('\n') }] } : {})
   }
 }
@@ -133,7 +136,7 @@ export function runReviewStep(pr: PrFact, whole = false): NudgeStep {
 export function fixReviewStep(pr: PrFact, review: ReviewFact): NudgeStep {
   return {
     short: `fix the review findings on PR #${pr.number}`,
-    instruction: `the review of PR #${pr.number} at head ${shortSha(pr.head)} has findings (round ${review.round}). Read them in the review folder named below, fix them, commit and push`,
+    instruction: `the review of PR #${pr.number} at head ${shortSha(pr.head)} has findings (round ${review.round}). Read them in the review folder named below, fix them, ${pushToPr(pr)}`,
     data: [{ title: 'review folder', text: oneLine(review.runDir, 1_000) }]
   }
 }

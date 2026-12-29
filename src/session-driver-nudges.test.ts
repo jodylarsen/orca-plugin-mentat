@@ -10,11 +10,13 @@ import {
   exitRoutineStep,
   fixCiStep,
   fixGatesStep,
+  fixReviewStep,
   interruptedStep,
   mergeStep,
   nudgeText,
   pushStep,
   quoteData,
+  resolveConflictStep,
   type NudgeInput
 } from './session-driver-nudges'
 import { classifyLastMessage, offeredStep } from './session-driver-messages'
@@ -109,6 +111,17 @@ describe('nudge text', () => {
     assert.match(interruptedStep(null).instruction, /cut off \(restart, error or limit\)\. Continue from where you stopped$/)
     assert.match(interruptedStep(pushStep('fix-x')).instruction, /After that: push/)
     assert.match(exitRoutineStep().instruction, /exit routine/)
+  })
+})
+
+describe('a fix that has to be pushed', () => {
+  // A branch tracks what it was made from, so "commit and push" alone may put the fix on that branch.
+  it('names the branch of the pull request as the target, for a conflict, failed CI and review findings', () => {
+    const review = { verdict: 'findings', head: pr.head, round: 2, runDir: '/state/pr-review/run-2' } as unknown as Parameters<typeof fixReviewStep>[1]
+    for (const step of [resolveConflictStep(pr), fixCiStep(pr), fixReviewStep(pr, review)]) {
+      assert.match(step.instruction, /push to the branch PR #7 was opened from \(name that branch in the push\)$/)
+      assert.doesNotMatch(step.instruction, /commit and push/)
+    }
   })
 })
 
