@@ -36,6 +36,14 @@ describe('the files that say what a gate does', () => {
     assert.deepEqual(gatesDefinedBy('package.json', [gate(['make', 'test'])], true), [])
   })
 
+  it('has package.json for node --run', () => {
+    for (const argv of [['node', '--run', 'test'], ['node.exe', '--run=test'], ['sh', '-c', 'cd web && node --run test']]) {
+      assert.deepEqual(gatesDefinedBy('web/package.json', [gate(argv)], true), ['check'], argv.join(' '))
+      assert.equal(packageFilesToCompare(changed('web/package.json'), [gate(argv)]).length, 1, argv.join(' '))
+    }
+    for (const argv of [['node', 'scripts/check.js'], ['node', '--test'], ['lint', '--run']]) assert.deepEqual(gatesDefinedBy('package.json', [gate(argv)], true), [], argv.join(' '))
+  })
+
   it('compares the scripts only, whatever their order, and takes what it cannot read as a change', () => {
     const a = '{"version":"1","scripts":{"a":"1","b":"2"}}'
     assert.equal(scriptsDiffer(a, '{ "scripts": { "b": "2", "a": "1" }, "version": "2" }'), false)
@@ -56,12 +64,16 @@ describe('the configuration files of the tools a gate runs', () => {
       counts: ['jest.config.js', 'web/jest.config.mjs', 'jest.config.json', 'jest.e2e.config.ts', 'jest.config.unit.cjs', 'vitest.config.ts', 'web/vitest.workspace.mts', 'playwright.config.ts', 'cypress.config.js', 'ava.config.js', 'karma.conf.js', '.mocharc.json', 'web/.mocharc.cjs', '.mocharc.yml'],
       not: ['docs/jest.config.md', 'src/jest.ts', 'myjest.config.js', 'vite.config.ts', 'playwright.config.ts.snap']
     },
+    'JavaScript package managers': {
+      counts: ['.npmrc', 'web/.npmrc', '.yarnrc', '.yarnrc.yml', '.pnpmfile.cjs', '.pnpmfile.mjs', 'pnpm-workspace.yaml', 'bunfig.toml'],
+      not: ['pnpm-lock.yaml', 'yarn.lock', 'docs/npmrc.md', 'my.npmrc', '.yarnrc.md', 'package-lock.json']
+    },
     'Cargo and Rust tools': {
       counts: ['.cargo/config.toml', 'crates/core/.cargo/config', 'rust-toolchain', 'rust-toolchain.toml', '.config/nextest.toml', 'clippy.toml', '.clippy.toml', 'rustfmt.toml', '.rustfmt.toml', 'deny.toml'],
       not: ['Cargo.toml', 'Cargo.lock', 'cargo/config.toml', 'src/config.toml']
     },
     'Go tools': { counts: ['.golangci.yml', '.golangci.yaml', 'svc/.golangci.toml', '.golangci.json'], not: ['go.mod', 'go.sum', 'golangci.yml'] },
-    'Python tools': { counts: ['pytest.ini', '.pytest.ini', 'svc/tox.ini', 'ruff.toml', '.ruff.toml'], not: ['pyproject.toml', 'setup.cfg', 'my-tox.ini'] },
+    'Python tools': { counts: ['pytest.ini', '.pytest.ini', 'svc/tox.ini', 'ruff.toml', '.ruff.toml', 'conftest.py', 'tests/unit/conftest.py'], not: ['my_conftest.py', 'conftest.pyc', 'pyproject.toml', 'setup.cfg', 'my-tox.ini'] },
     'other checks': { counts: ['.gitleaks.toml', 'typos.toml', '.pre-commit-config.yaml', '.ansible-lint', '.shellcheckrc', '.gitattributes', 'web/.gitattributes'], not: ['.gitignore'] }
   }
   it('are tested row by row', () => assert.deepEqual(Object.keys(samples).sort(), TOOL_CONFIG_FILES.map((row) => row.tools).sort()))

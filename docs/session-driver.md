@@ -681,8 +681,8 @@ minutes; then the gate is due again on the same tip.
 
 `mentat:diff-guards` is a gate the driver runs in-process on `git diff <merge-base>..<tip>`. It
 reports, with file and line: deleted test files; added skip or ignore markers; added lint or
-type-check suppressions; and changes to the configuration of CI, linters and test runners, among them
-`.cargo/config.toml`, `.golangci.yml`, `jest.config.*`, `vitest.config.*`, `playwright.config.*`, `pytest.ini` and
+type-check suppressions; and changes to the configuration of CI, linters, test runners and package
+managers, among them `.npmrc`, `.yarnrc.yml`, `conftest.py`, `.cargo/config.toml`, `.golangci.yml`, `jest.config.*`, `vitest.config.*`, `playwright.config.*`, `pytest.ini` and
 `tox.ini` (the table is `TOOL_CONFIG_FILES` in `src/gate-definitions.ts`). Files that change with every
 dependency (`Cargo.toml`, `go.mod`, `pyproject.toml`) are not among them. It exits
 non-zero when it finds any. It is advisory unless the owner marks it required.
@@ -697,7 +697,7 @@ that are not due, and names the file and the gate:
 - a file the gate's `argv` names by its path in the repository, from the gate's folder, also behind an
   interpreter, an option (`--config=x`) or in a command line (`sh -c "..."`);
 - a `package.json` whose `scripts` differ between the merge base and the tip, when a gate runs `npm`,
-  `pnpm`, `yarn` or `bun`. One that cannot be read or is no JSON counts as changed;
+  `pnpm`, `yarn`, `bun` or `node --run`. One that cannot be read or is no JSON counts as changed;
 - a `Makefile`, `GNUmakefile` or `*.mk`, when a gate runs `make`.
 
 ### 5.4 Not in this version
@@ -1221,7 +1221,8 @@ Forges and gates:
 - A rules file on a network share that stops answering can still hold up the worker for as long as the
   system's own time limit.
 - The diff guards follow what a gate's command names, not what that file calls in turn. Nor do they
-  see test settings kept in `vite.config.*`, `pyproject.toml`, `setup.cfg` or outside the `scripts` of a `package.json`.
+  see test settings kept in `vite.config.*`, `pyproject.toml`, `setup.cfg` or outside the `scripts` of a `package.json`
+  (its `packageManager` among them), nor a changed copy of Yarn or a plugin in `.yarn/` that `.yarnrc.yml` already names.
 - A gate's raw output is in its log file until the command ends and the log is redacted. When that
   rewriting fails the raw log stays there, readable by the owner only; no receipt or message quotes it.
 

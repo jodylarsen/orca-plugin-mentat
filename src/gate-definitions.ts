@@ -25,9 +25,11 @@ export const TOOL_CONFIG_FILES: ReadonlyArray<{ tools: string; file: RegExp }> =
     tools: 'JavaScript test runners',
     file: /(?:^|\/)(?:(?:jest|vitest|playwright|cypress|ava)(?:\.[\w-]+)?\.config(?:\.[\w-]+)?\.(?:[cm]?[jt]s|json)|vitest\.workspace\.(?:[cm]?[jt]s|json)|karma\.conf\.[cm]?[jt]s|\.mocharc\.(?:[cm]?js|jsonc?|ya?ml))$/
   },
+  // They can name the shell a script runs in (`script-shell`), the package manager itself (`yarnPath`) or code it loads.
+  { tools: 'JavaScript package managers', file: /(?:^|\/)(?:\.npmrc|\.yarnrc(?:\.yml)?|\.pnpmfile\.[cm]?js|pnpm-workspace\.yaml|bunfig\.toml)$/ },
   { tools: 'Cargo and Rust tools', file: /(?:^|\/)(?:\.cargo\/config(?:\.toml)?|\.config\/nextest\.toml|rust-toolchain(?:\.toml)?|\.?clippy\.toml|\.?rustfmt\.toml|deny\.toml)$/ },
   { tools: 'Go tools', file: /(?:^|\/)\.golangci\.(?:ya?ml|toml|json)$/ },
-  { tools: 'Python tools', file: /(?:^|\/)(?:\.?pytest\.ini|tox\.ini|\.?ruff\.toml)$/ },
+  { tools: 'Python tools', file: /(?:^|\/)(?:\.?pytest\.ini|tox\.ini|\.?ruff\.toml|conftest\.py)$/ },
   { tools: 'other checks', file: /(?:^|\/)(?:\.gitleaks\.toml|typos\.toml|\.pre-commit-config\.yaml|\.ansible-lint|\.shellcheckrc|\.gitattributes)$/ }
 ]
 
@@ -46,7 +48,9 @@ function namesFile(gate: GateDef, file: string): boolean {
 }
 
 export const isPackageFile = (file: string): boolean => PACKAGE_FILE.test(file)
-export const runsPackageScripts = (gate: GateDef): boolean => runsOneOf(gate, PACKAGE_RUNNERS)
+/** `node --run <script>` takes its command from package.json as well. */
+const runsNodeScript = (gate: GateDef): boolean => runsOneOf(gate, new Set(['node'])) && wordsOf(gate).includes('--run')
+export const runsPackageScripts = (gate: GateDef): boolean => runsOneOf(gate, PACKAGE_RUNNERS) || runsNodeScript(gate)
 
 /** The gates for which this file says what they do. `scriptsChanged`: the `scripts` of a package.json differ. */
 export function gatesDefinedBy(file: string, gates: readonly GateDef[], scriptsChanged: boolean): string[] {

@@ -16,7 +16,7 @@ import { gatesDefinedBy, isPackageFile, isToolConfig, runsPackageScripts } from 
  * options `driver-gate-runner.ts` takes the diff with. It is part of a receipt's command hash, so
  * the results of the old guards stop counting.
  */
-export const DIFF_GUARDS_VERSION = 3
+export const DIFF_GUARDS_VERSION = 4
 
 export type GuardKind = 'deleted-test' | 'skip-marker' | 'suppression' | 'gate-config'
 
