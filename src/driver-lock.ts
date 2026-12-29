@@ -51,6 +51,8 @@ type LockResult = { ok: true; lock: DriverLock } | { ok: false; holder: LockOwne
 interface LockFile {
   text: string
   owner: LockOwner | null
+  /** A JSON object without two finite times: not a half-written file, and it can never age. */
+  badTimes: boolean
   mtimeMs: number
 }
 
@@ -71,25 +73,36 @@ function processExists(pid: number): boolean {
   }
 }
 
-function parseOwner(text: string): LockOwner | null {
-  let raw: unknown
+/** The lock file as an object; null for anything else, a half-written file included. */
+function parseFields(text: string): Record<string, unknown> | null {
   try {
-    raw = JSON.parse(text)
+    const raw: unknown = JSON.parse(text)
+    return typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null
   } catch {
     // An unusable file is reported as having no known owner.
     return null
   }
-  if (typeof raw !== 'object' || raw === null) return null
-  const { pid, startedAt, refreshedAt, token } = raw as Record<string, unknown>
+}
+
+function hasBadTimes(text: string): boolean {
+  const fields = parseFields(text)
+  return fields !== null && !(Number.isFinite(fields.startedAt) && Number.isFinite(fields.refreshedAt))
+}
+
+function parseOwner(text: string): LockOwner | null {
+  const fields = parseFields(text)
+  if (!fields) return null
+  const { pid, startedAt, refreshedAt, token } = fields
   // A pid of 0 or below would address a process group.
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null
   if (typeof startedAt !== 'number' || typeof refreshedAt !== 'number') return null
+  if (!Number.isFinite(startedAt) || !Number.isFinite(refreshedAt)) return null
   return typeof token === 'string' && token ? { pid, startedAt, refreshedAt, token } : null
 }
 
 function readLockFile(file: string): LockFile {
   const text = fs.readFileSync(file, 'utf8')
-  return { text, owner: parseOwner(text), mtimeMs: fs.statSync(file).mtimeMs }
+  return { text, owner: parseOwner(text), badTimes: hasBadTimes(text), mtimeMs: fs.statSync(file).mtimeMs }
 }
 
 /** Creates the file only when it does not exist. False when it does. */
@@ -112,9 +125,15 @@ function createExclusive(file: string, text: string): boolean {
   return true
 }
 
+/**
+ * A time further than `staleMs` ahead of the clock is as stale as an old one: a planted value, or a
+ * clock set back after a crash, would otherwise hold the lock for good.
+ */
 function isStale(found: LockFile, staleMs: number, deps: LockDeps): boolean {
-  if (!found.owner) return deps.now() - found.mtimeMs > staleMs
-  return !deps.isAlive(found.owner.pid) || deps.now() - found.owner.refreshedAt > staleMs
+  if (found.badTimes) return true
+  const outOfDate = (at: number): boolean => Math.abs(deps.now() - at) > staleMs
+  if (!found.owner) return outOfDate(found.mtimeMs)
+  return !deps.isAlive(found.owner.pid) || outOfDate(found.owner.refreshedAt)
 }
 
 /** Removes the lock that was judged stale. False when another process got there first. */
@@ -211,8 +230,8 @@ function tryAcquire(file: string, staleMs: number, deps: LockDeps): LockResult {
 }
 
 /**
- * Takes the lock, replacing a stale one: its process is gone, it was not refreshed for `staleMs`, or
- * it is unusable and older than `staleMs`. The same pid holding a live lock (a plugin reload in one
+ * Takes the lock, replacing a stale one: its process is gone, its refresh time is more than `staleMs`
+ * away from the clock or its times are not numbers, or it is unusable and that far from its mtime. The same pid holding a live lock (a plugin reload in one
  * process) counts as live. A file system failure refuses the lock and says why.
  */
 export function acquireDriverLock(lockPath: string, staleMs: number, deps: Partial<LockDeps> = {}): LockResult {

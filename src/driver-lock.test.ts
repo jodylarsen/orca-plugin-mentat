@@ -76,7 +76,7 @@ describe('acquireDriverLock', () => {
     acquired({ now: () => NOW + STALE_MS + 1 })
   })
 
-  for (const text of ['', '{', '{"pid":0}']) {
+  for (const text of ['', '{', JSON.stringify({ pid: 0, startedAt: NOW, refreshedAt: NOW })]) {
     it(`leaves a fresh unusable file ${JSON.stringify(text)} alone and replaces an old one`, () => {
       putLock(text)
       const fresh = acquireDriverLock(lockPath, STALE_MS, deps())
@@ -85,6 +85,33 @@ describe('acquireDriverLock', () => {
       acquired()
     })
   }
+
+  it('takes a lock refreshed far in the future even though its process exists', () => {
+    putLock(ownerText('future', 9e15))
+    acquired()
+  })
+
+  it('keeps a live lock refreshed slightly in the future', () => {
+    putLock(ownerText('ahead', NOW + STALE_MS))
+    assert.equal(acquireDriverLock(lockPath, STALE_MS, deps()).ok, false)
+  })
+
+  for (const [name, times] of [
+    ['an infinite refreshedAt', '"startedAt":1,"refreshedAt":1e999'],
+    ['an infinite startedAt', `"startedAt":1e999,"refreshedAt":${NOW}`],
+    ['a textual refreshedAt', '"startedAt":1,"refreshedAt":"now"'],
+    ['no times', '"other":1']
+  ]) {
+    it(`takes a lock with ${name}`, () => {
+      putLock(`{"pid":1,"token":"odd",${times}}`)
+      acquired()
+    })
+  }
+
+  it('takes an old unusable file stamped far in the future', () => {
+    putLock('', NOW + STALE_MS + 60_000)
+    acquired()
+  })
 
   it('puts back a lock that changed between judging it stale and renaming it', () => {
     putLock(ownerText('dead'))
