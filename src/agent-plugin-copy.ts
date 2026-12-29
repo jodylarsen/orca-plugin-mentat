@@ -28,7 +28,11 @@ const REVIEW_CONFIG_FILE = 'pr-review.json'
 const MAX_FILES = 2000
 const MAX_TREE_BYTES = 20 * 1024 * 1024
 const MAX_DEPTH = 12
-const FILE_MODE = 0o644
+/** The copy is the owner's alone: whoever may write there decides what the agent tools load. */
+const FILE_MODE = 0o600
+const DIR_MODE = 0o700
+/** A temporary folder older than this belongs to a run that is over. */
+const STALE_TMP_MS = 60 * 60 * 1000
 
 export type TreeEntryKind = 'file' | 'dir' | 'other'
 export interface TreeEntry {
@@ -43,10 +47,23 @@ export interface TreeFs {
   /** The entries of a folder, sorted by name. */
   list(dir: string): TreeEntry[]
   read(file: string): Buffer
-  /** Writes through a new temporary file in `how.tmpDir` and a rename; creates the folders. Never writes through a file or link that is already there. */
+  /** Writes through a new temporary file in `how.tmpDir` and a rename; creates the folders, for the owner only. Never writes through a file or link that is already there. */
   write(file: string, data: Buffer, how: { tmpDir: string; mode: number }): void
   /** Removes a file, a link, or a folder with all it holds. */
   remove(target: string): void
+  /** Gives a file or folder this mode when it has another. Nothing where modes do not exist. */
+  protect(target: string, mode: number): void
+  /** Why what is in this folder cannot be trusted: another user owns it or may write to it. '' when it can, when it is missing, and where there are no such rules. */
+  folderProblem(dir: string): string
+  /** Milliseconds since it was last changed; null when it is missing. */
+  ageMs(target: string): number | null
+}
+
+/** The rule behind `folderProblem`: the folder is this user's and no one else may write to it. Others may read it. */
+export function folderModeProblem(stat: { mode: number; uid: number }, uid: number | undefined): string {
+  if (uid === undefined) return ''
+  if (stat.uid !== uid) return 'belongs to another user'
+  return stat.mode & 0o022 ? 'can be written by other users' : ''
 }
 
 /** How an agent tool starts the review tool's MCP server. */
@@ -151,6 +168,10 @@ function wantedFolders(files: ReadonlyMap<string, Buffer>): Set<string> {
 
 /** Makes `stableDir` hold exactly `files`. Removes first, so that a file may take the place of a folder. */
 function syncTree(files: ReadonlyMap<string, Buffer>, stableDir: string, tfs: TreeFs): { written: string[]; removed: string[] } {
+  // Whoever may write in the state folder can swap the copy for another: then nothing is put there for an agent tool to load.
+  const stateDir = path.dirname(stableDir)
+  const unsafe = tfs.folderProblem(stateDir)
+  if (unsafe) throw new Error(`${stateDir} ${unsafe}, so the plugin is not copied there`)
   const root = tfs.kind(stableDir)
   if (root !== 'missing' && root !== 'dir') throw new Error(`${stableDir} is not a folder, so the plugin is not copied there`)
   const folders = wantedFolders(files)
@@ -167,18 +188,38 @@ function syncTree(files: ReadonlyMap<string, Buffer>, stableDir: string, tfs: Tr
   }
   if (root === 'dir') prune('')
   const written: string[] = []
-  const tmpDir = `${stableDir}.tmp`
-  // Left by a run that was cut off, or put there by someone else: never write through it.
-  if (tfs.kind(tmpDir) !== 'missing') tfs.remove(tmpDir)
-  for (const rel of [...files.keys()].sort()) {
-    const target = onDisk(stableDir, rel)
-    const data = files.get(rel)!
-    if (tfs.kind(target) === 'file' && tfs.read(target).equals(data)) continue
-    tfs.write(target, data, { tmpDir, mode: FILE_MODE })
-    written.push(rel)
+  clearOldTmp(stableDir, tfs)
+  // A folder of this run's own: another run, of this worker or another, never has its files taken away.
+  const tmpDir = `${stableDir}${TMP_SUFFIX}-${randomUUID()}`
+  try {
+    for (const rel of [...files.keys()].sort()) {
+      const target = onDisk(stableDir, rel)
+      const data = files.get(rel)!
+      if (tfs.kind(target) === 'file' && tfs.read(target).equals(data)) tfs.protect(target, FILE_MODE)
+      else {
+        tfs.write(target, data, { tmpDir, mode: FILE_MODE })
+        written.push(rel)
+      }
+    }
+    for (const rel of ['', ...folders]) tfs.protect(rel ? onDisk(stableDir, rel) : stableDir, DIR_MODE)
+  } finally {
+    if (tfs.kind(tmpDir) !== 'missing') tfs.remove(tmpDir)
   }
-  if (tfs.kind(tmpDir) !== 'missing') tfs.remove(tmpDir)
   return { written, removed }
+}
+
+const TMP_SUFFIX = '.tmp'
+
+/** Removes what earlier runs left beside the copy: the one folder older versions shared, and a run's own folder once it is old. */
+function clearOldTmp(stableDir: string, tfs: TreeFs): void {
+  const parent = path.dirname(stableDir)
+  if (tfs.kind(parent) !== 'dir') return
+  const shared = `${path.basename(stableDir)}${TMP_SUFFIX}`
+  for (const entry of tfs.list(parent)) {
+    const target = path.join(parent, entry.name)
+    const isOld = entry.name.startsWith(`${shared}-`) && (tfs.ageMs(target) ?? 0) > STALE_TMP_MS
+    if (entry.name === shared || isOld) tfs.remove(target)
+  }
 }
 
 /** Brings the stable copy up to date with the source and the MCP entry. Throws with a message for the owner. */
@@ -202,8 +243,8 @@ export const nodeTreeFs: TreeFs = {
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
   read: (file) => fs.readFileSync(file),
   write: (file, data, how) => {
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.mkdirSync(how.tmpDir, { recursive: true, mode: 0o700 })
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE })
+    fs.mkdirSync(how.tmpDir, { recursive: true, mode: DIR_MODE })
     // A name nobody can guess, created exclusively: a link planted under that name is an error, not a way out of the folder.
     const tmp = path.join(how.tmpDir, `${randomUUID()}.tmp`)
     fs.writeFileSync(tmp, data, { mode: how.mode, flag: 'wx' })
@@ -214,5 +255,20 @@ export const nodeTreeFs: TreeFs = {
       throw err
     }
   },
-  remove: (target) => fs.rmSync(target, { recursive: true, force: true })
+  remove: (target) => fs.rmSync(target, { recursive: true, force: true }),
+  protect: (target, mode) => {
+    if (process.platform === 'win32') return
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false })
+    // Never through a link: its target is not ours to change.
+    if (stat && !stat.isSymbolicLink() && (stat.mode & 0o777) !== mode) fs.chmodSync(target, mode)
+  },
+  folderProblem: (dir) => {
+    if (process.platform === 'win32') return ''
+    const stat = fs.statSync(dir, { throwIfNoEntry: false })
+    return stat ? folderModeProblem(stat, process.getuid?.()) : ''
+  },
+  ageMs: (target) => {
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false })
+    return stat ? Date.now() - stat.mtimeMs : null
+  }
 }

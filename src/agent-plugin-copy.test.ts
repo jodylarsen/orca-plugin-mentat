@@ -10,6 +10,7 @@ import { afterEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   MCP_FILES,
+  folderModeProblem,
   hashTree,
   mcpServerEntry,
   nodeTreeFs,
@@ -171,6 +172,75 @@ describe('agent plugin copy: the tree', () => {
     assert.equal(fs.readFileSync(path.join(dir, 'a.json'), 'utf8'), '2')
     assert.deepEqual(fs.readdirSync(dir), ['a.json'])
     assert.equal(fs.statSync(path.join(dir, 'a.json')).mode & 0o777, 0o600)
+  })
+
+  it('keeps the copy to the owner: folders 0700 and files 0600, also ones that were there with wider modes', { skip: process.platform === 'win32' }, () => {
+    const source = sourceTree()
+    const stable = path.join(tempDir(), 'agent-plugin')
+    prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: ENTRY }, nodeTreeFs)
+    const mode = (rel: string) => fs.statSync(path.join(stable, ...rel.split('/'))).mode & 0o777
+    assert.deepEqual([mode('.'), mode('mentat'), mode('mentat/skills/tdd'), mode('mentat/plugin.json'), mode('mentat/.mcp.json')], [0o700, 0o700, 0o700, 0o600, 0o600])
+    fs.chmodSync(path.join(stable, 'mentat', 'skills'), 0o755)
+    fs.chmodSync(path.join(stable, 'mentat', 'plugin.json'), 0o644)
+    fs.chmodSync(stable, 0o755)
+    const again = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: ENTRY }, nodeTreeFs)
+    assert.deepEqual(again.written, [], 'a mode is put right without writing the file again')
+    assert.deepEqual([mode('.'), mode('mentat/skills'), mode('mentat/plugin.json')], [0o700, 0o700, 0o600])
+  })
+
+  it('refuses a state folder others may write to, and takes one they may only read', { skip: process.platform === 'win32' }, () => {
+    const source = sourceTree()
+    for (const [mode, refused] of [[0o775, true], [0o757, true], [0o777, true], [0o755, false], [0o700, false]] as const) {
+      const state = tempDir()
+      fs.chmodSync(state, mode)
+      const run = () => prepareStableCopy({ sourceDir: source, stableDir: path.join(state, 'agent-plugin'), mcp: null }, nodeTreeFs)
+      if (refused) {
+        assert.throws(run, /can be written by other users, so the plugin is not copied there/, mode.toString(8))
+        assert.deepEqual(fs.readdirSync(state), [], mode.toString(8))
+      } else assert.doesNotThrow(run, mode.toString(8))
+    }
+  })
+
+  it('says what is wrong with a folder by its owner and mode', () => {
+    assert.equal(folderModeProblem({ mode: 0o40755, uid: 1000 }, 1000), '')
+    assert.equal(folderModeProblem({ mode: 0o40700, uid: 1000 }, 1000), '')
+    assert.match(folderModeProblem({ mode: 0o40775, uid: 1000 }, 1000), /can be written by other users/)
+    assert.match(folderModeProblem({ mode: 0o40702, uid: 1000 }, 1000), /can be written by other users/)
+    assert.match(folderModeProblem({ mode: 0o40700, uid: 0 }, 1000), /belongs to another user/)
+    assert.equal(folderModeProblem({ mode: 0o40777, uid: 5 }, undefined), '', 'no user numbers on this system: nothing to judge')
+  })
+
+  it('writes through a temporary folder of its own for each run, and removes it', () => {
+    const source = sourceTree()
+    const state = tempDir()
+    const stable = path.join(state, 'agent-plugin')
+    const seen: string[] = []
+    const spy: TreeFs = { ...nodeTreeFs, write: (file, data, how) => (seen.push(how.tmpDir), nodeTreeFs.write(file, data, how)) }
+    prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, spy)
+    const first = new Set(seen)
+    seen.length = 0
+    put(source, 'mentat/plugin.json', '{"name":"mentat","version":"0.1.1"}')
+    prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, spy)
+    assert.equal(first.size, 1)
+    assert.equal(new Set(seen).size, 1)
+    assert.match([...first][0], /agent-plugin\.tmp-[0-9a-f-]{36}$/)
+    assert.notEqual(seen[0], [...first][0])
+    assert.deepEqual(fs.readdirSync(state), ['agent-plugin'])
+  })
+
+  it('clears away a temporary folder a run left long ago, and leaves one that may be in use', () => {
+    const source = sourceTree()
+    const state = tempDir()
+    const stable = path.join(state, 'agent-plugin')
+    const old = `${stable}.tmp-old-run`
+    const fresh = `${stable}.tmp-other-run`
+    fs.mkdirSync(old)
+    fs.mkdirSync(fresh)
+    const hoursAgo = new Date(Date.now() - 3 * 3600_000)
+    fs.utimesSync(old, hoursAgo, hoursAgo)
+    put(state, 'agent-plugin.txt', 'not a temporary folder')
+    prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    assert.deepEqual(fs.readdirSync(state).sort(), ['agent-plugin', 'agent-plugin.tmp-other-run', 'agent-plugin.txt'])
   })
 
   it('does not copy a link found in the source', { skip: process.platform === 'win32' }, () => {
