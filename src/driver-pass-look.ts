@@ -7,6 +7,7 @@
 import { listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
 import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, readWorld, shadowOf, type FactContext, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
 import { errorText, type Outcome, type PassRun } from './driver-pass-run'
+import { cleanText } from './driver-scrub'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { readRecord } from './driver-store'
 import type { DriverDecision, DriverRecord, NudgeRecord, SessionFacts, SessionIdentity } from './driver-types'
@@ -91,7 +92,7 @@ function movedProblem(judged: SessionIdentity, now: SessionIdentity | undefined)
 /** The session as Orca lists it now; read before git and the forge are asked, so that they are asked about the right place. */
 async function relist(run: PassRun, judged: SessionIdentity): Promise<string | null> {
   const listing = await listSessions(run.deps.cli)
-  if (!listing.ok) return listing.reason
+  if (!listing.ok) return cleanText(listing.reason)
   const found = listing.agents.map((a) => sessionIdentity(a, terminalOf(a, listing.terminals), LOCAL_HOST)).find((i) => i?.key === judged.key)
   return movedProblem(judged, found ?? undefined)
 }
@@ -129,7 +130,7 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   if (draft) return draft
   // From here to the act nothing is waited for.
   const holds = deps.holds()
-  if ('error' in holds) return `what holds sessions back could not be read (${holds.error})`
+  if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`
   const world: World = { ...read.world, holds: holds.sources }
   run.world = world
   if (world.problems[0]) return world.problems[0]

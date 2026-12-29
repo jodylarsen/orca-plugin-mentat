@@ -18,6 +18,7 @@ import { actionText, knownResults, ownerEntry, readCriteria, readHold, readShown
 import { errorText, type GateRunRequest } from './driver-pass-run'
 import { approvePolicy, policyState } from './driver-policy-store'
 import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './driver-runner'
+import { cleanText } from './driver-scrub'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { appendJournal, listRecords, readRecord, writeRecord, type DriverPaths } from './driver-store'
 import type { DriverGatesView, DriverMode, DriverRecord, DriverSessionView, DriverView } from './driver-types'
@@ -163,7 +164,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     const rules = policyState({ paths, policyFile: settings.policyFile })
     if (rules.approvedSha256 !== policySha256) return 'the approved project rules changed'
     const holds = deps.facts.holds()
-    if ('error' in holds) return `what holds sessions back could not be read (${holds.error})`
+    if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`
     const { projectPaused, agentPaused, projectExcluded } = holdFact(identity, holds.sources)
     if (projectPaused || agentPaused) return `the ${projectPaused ? 'project' : 'session'} is paused`
     return projectExcluded ? 'the project is excluded' : null
