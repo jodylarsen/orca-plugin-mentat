@@ -62,9 +62,10 @@ const isRecord = (raw: unknown): raw is Record<string, unknown> => typeof raw ==
 /**
  * The caller id Orca gives a request from `orca plugin dev request`, unless `--panel` names another
  * (see that command's `--help`). A panel or editor that is open gets its id from Orca and cannot choose
- * it, so the check keeps this plugin's own webviews out: a script in one of them must not send the forge
- * token elsewhere or choose the programs Mentat starts. It does not prove who is at the command line: any
- * process with a shell can call the CLI, and has the owner's rights without it.
+ * it, so the check keeps this plugin's own webviews out of these two requests. It does not keep them from
+ * the settings: with the `settings:own` capability Orca lets a webview call `orca.settings` itself. Nor does
+ * it prove who is at the command line: any process with a shell can call the CLI, and has the owner's
+ * rights without it.
  */
 export const CLI_CALLER_ID = 'orca-cli'
 const CLI_ONLY =
