@@ -9,7 +9,7 @@ import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { appendJournal, driverPaths, readJournalTail } from './driver-store'
 import { stopNote } from './driver-stops'
 import type { JournalEntry, SessionFact } from './driver-types'
-import { FakeWorld, HOUR, MINUTE, T0, actSettings, passDeps, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { FakeWorld, agentRow, HOUR, MINUTE, T0, actSettings, passDeps, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import { NOW, decide, facts, git, session as sessionFact, settings } from './session-driver-fixtures'
 import { progressKey } from './session-driver-guards'
 
@@ -67,6 +67,20 @@ describe('the line about a stop', () => {
       assert.deepEqual([entry.key, entry.rule, entry.to, entry.mode, entry.at], ['local:s1', 'commit', 'needs_commit', name, T0])
       assert.equal(entry.detail, 'due: commit; kept back by idle-time; 7 minutes of idle time to go')
       assert.doesNotMatch(JSON.stringify(entry), /Private/)
+    })
+  }
+
+  for (const [name, own] of [['with work', DIRTY], ['without a work item', tree({ branch: 'main', aheadOfBase: 0 })]] as const) {
+    it(`is written once for the first stop of a session ${name}, when its turn ended a little after the status changed`, async () => {
+      const { dir, world, deps, pass, stops } = setup([session('s1', { updatedAt: T0 - MINUTE }), own])
+      const [{ paneKey }] = [agentRow(world.sessions[0])]
+      deps.memory.turnOutcomes.set(String(paneKey), { outcome: 'success', at: T0 - MINUTE + 25 })
+      for (let i = 0; i < 3; i++) {
+        await pass(observing)
+        world.now += MINUTE
+      }
+      assert.deepEqual(stops().map((e) => e.stop?.since), [T0 - MINUTE + 25])
+      assert.equal(recordOf(dir, 's1').noWorkStops?.length ?? 1, 1)
     })
   }
 

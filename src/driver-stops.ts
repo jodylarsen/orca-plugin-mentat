@@ -24,11 +24,12 @@ export type NotedStop = NonNullable<DriverRecord['notedStop']>
 export function currentStop({ session }: SessionFacts, before: DriverRecord['notedStop']): { stop: NotedStop; isNew: boolean } | null {
   const { status, statusSince: at, lastTurnEndedAt } = session
   if (!session.present || status === 'working' || status === 'unknown') return null
-  const stop = { status, at }
-  if (!before) return { stop, isNew: true }
-  if (lastTurnEndedAt !== undefined && lastTurnEndedAt > before.at) return { stop: { status, at: Math.max(at, lastTurnEndedAt) }, isNew: true }
+  // The end of the turn may be told some milliseconds after the status changed: that is one stop.
+  const latest = { status, at: Math.max(at, lastTurnEndedAt ?? at) }
+  if (!before) return { stop: latest, isNew: true }
+  if (lastTurnEndedAt !== undefined && lastTurnEndedAt > before.at) return { stop: latest, isNew: true }
   if (at <= before.at) return { stop: before, isNew: false }
-  return { stop, isNew: status === before.status || !(AT_REST.has(status) && AT_REST.has(before.status)) }
+  return { stop: { status, at }, isNew: status === before.status || !(AT_REST.has(status) && AT_REST.has(before.status)) }
 }
 
 /** Whether the work lacks a criterion something is still to be done for. */
