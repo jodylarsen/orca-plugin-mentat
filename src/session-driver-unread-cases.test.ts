@@ -517,3 +517,50 @@ describe('marks of a merge without its checks', () => {
     assert.deepEqual(pass(20, facts({ pr: pr(merged), review: 'none' })).record.work?.uncheckedMerges?.map((m) => m.kinds), [['review-clean']])
   })
 })
+
+describe('a turn that was cut off, while the state of the work is not known', () => {
+  const cut = session({ lastTurnOutcome: 'failure' })
+  const stops: Array<[string, Partial<PrFact>, string]> = [
+    ['a wrong base', { base: 'parent' }, 'pr-base-mismatch'],
+    ['a closed pull request', { closed: true }, 'pr-closed'],
+    ['no CI', { ci: 'none' }, 'unverifiable']
+  ]
+  for (const [name, over, rule] of stops) {
+    it(`gets no message: ${name}`, () => {
+      const f = facts({ session: cut, pr: pr(over) })
+      const pass = player()
+      const first = pass(0, f)
+      assert.equal(first.rule, rule)
+      const unread = [{ ...silent(f), prFailure: undefined }, silent(f), { ...f, ...OTHER_REPOSITORY }, facts({ session: cut, pr: noCi(over) })]
+      for (const [i, less] of unread.entries()) {
+        const out = pass(2 + 2 * i, less)
+        assert.deepEqual([out.act, out.alarms], [[], []], out.reason)
+      }
+      const back = pass(20, f)
+      assert.deepEqual([back.rule, back.act, back.alarms, back.record.stateSince], [rule, [], [], NOW])
+    })
+  }
+
+  it('gets the message when a step is due that the pass did read', () => {
+    const pass = player()
+    pass(0, facts({ session: cut }))
+    assert.deepEqual(pass(120, silent(facts({ session: cut, git: git({ dirty: 1 }) }))).act, ['nudge interrupted'])
+  })
+
+  it('gets none on a tree nobody knows either', () => {
+    assert.deepEqual(decide({ facts: facts({ session: cut, git: git({ dirty: 1, treeUnknown: '"big.bin" may have changed' }) }) }).decision.actions, [])
+  })
+})
+
+describe('an offer of the next step, while nobody knows which step is due', () => {
+  it('is neither answered nor made a question for the owner', () => {
+    const offer = facts({ session: session({ lastMessage: 'Shall I merge it?' }) })
+    const pass = player()
+    assert.equal(pass(0, offer).rule, 'merge')
+    const out = pass(2, silent(offer))
+    assert.deepEqual([out.state, out.act], ['unknown', []])
+    assert.equal(pass(4, offer).record.stateSince, NOW)
+    const other = player()
+    assert.equal(other(0, silent(facts({ session: session({ lastMessage: 'Which one do you prefer?' }) }))).rule, 'asked-owner')
+  })
+})

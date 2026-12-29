@@ -242,6 +242,8 @@ function lastMessageRules(ctx: WorkContext, pipeline: Verdict | null): Verdict |
   const isAnswered = (rule: RuleId): boolean => settings.answerNextStep && !settings.disabledRules?.has(rule)
   const due = pipeline?.due ? pipeline.rule : null
   if (kind === 'question' && due !== null && isAnswered(due) && offersDueStep(lastMessage, due, facts)) return null
+  // Whether that step is due was not read, so it is neither answered nor made a question for the owner.
+  if (kind === 'question' && pipeline?.unread && offeredStep(lastMessage)?.rules.some(isAnswered)) return null
   return { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
 }
 
@@ -297,9 +299,12 @@ function finishedSession(ctx: WorkContext, verdict: Verdict, state: WorkState): 
   return held?.rule === 'working' ? null : held
 }
 
-/** Rule 13. Work code has no step for stays escalated: a cut-off turn is no reason to push on past a cap. */
+/**
+ * Rule 13. Work code has no step for stays escalated: a cut-off turn is no reason to push on past a cap.
+ * Nor is it one while the state of the work is not known: something nobody read may have stopped it.
+ */
 function interruptedRule(ctx: WorkContext, pipeline: Verdict): Verdict | null {
-  if (!ctx.interrupted || pipeline.escalate || ctx.git.treeUnknown !== undefined) return null
+  if (!ctx.interrupted || pipeline.escalate || pipeline.rule === 'facts-unknown') return null
   const { due } = pipeline
   const step = due?.kind === 'nudge' ? due.step : null
   return { ...nudge('interrupted', 'interrupted', "The agent's last turn was cut off.", interruptedStep(step)), ...(step ? { then: pipeline.rule } : {}) }
