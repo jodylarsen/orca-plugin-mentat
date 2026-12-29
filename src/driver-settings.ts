@@ -53,6 +53,15 @@ const PROJECT_RE = /^[a-z0-9._-]{1,80}$/
 /** Criteria about one piece of work only: a named file, or the owner's word for it. */
 const NOT_A_DEFAULT: readonly CriterionKind[] = ['file-exists', 'owner-accepted']
 
+/**
+ * The driver's settings as Orca stored them, whatever their type; one nobody made is the default.
+ * Nothing is corrected here: `driverSettingsFrom`, which every reader goes through, judges the values.
+ */
+export function storedDriverSettings(raw: object): Pick<PluginSettings, DriverSettingKey> {
+  const made = Object.entries(raw).filter(([key, value]) => Object.hasOwn(DRIVER_SETTING_DEFAULTS, key) && value !== undefined && value !== null)
+  return { ...DRIVER_SETTING_DEFAULTS, ...Object.fromEntries(made) }
+}
+
 export function isDriverMode(value: unknown): value is DriverMode {
   return (MODES as readonly unknown[]).includes(value)
 }
@@ -69,6 +78,23 @@ function readNumber(settings: PluginSettings, key: keyof typeof DRIVER_SETTING_R
   if (typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max) return { value, problems: [] }
   const fallback = DRIVER_SETTING_DEFAULTS[key]
   return { value: fallback, problems: [`${key}: not a whole number from ${min} to ${max}; using ${fallback}`] }
+}
+
+type TextKey = 'driverActProjects' | 'driverDefaultCriteria' | 'driverPolicyFile'
+type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats'
+
+/** The text of a setting, read further by `read`; another type is the default and a problem. */
+function readText<T>(settings: PluginSettings, key: TextKey, read: (text: string) => Read<T>): Read<T> {
+  const value: unknown = settings[key]
+  if (typeof value === 'string') return read(value)
+  return { value: read(DRIVER_SETTING_DEFAULTS[key]).value, problems: [`${key}: not a text; using the default`] }
+}
+
+function readFlag(settings: PluginSettings, key: FlagKey): Read<boolean> {
+  const value: unknown = settings[key]
+  if (typeof value === 'boolean') return { value, problems: [] }
+  const fallback = DRIVER_SETTING_DEFAULTS[key]
+  return { value: fallback, problems: [`${key}: not on or off; using ${fallback ? 'on' : 'off'}`] }
 }
 
 function readProjects(text: string): Read<Set<string>> {
@@ -121,9 +147,12 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
   const interval = readNumber(settings, 'driverIntervalSeconds')
   const idle = readNumber(settings, 'driverIdleMinutes')
   const perDay = readNumber(settings, 'driverMaxNudgesPerDay')
-  const projects = readProjects(settings.driverActProjects)
-  const criteria = readCriteria(settings.driverDefaultCriteria)
-  const policy = readPolicyFile(settings.driverPolicyFile, home, pathApi)
+  const projects = readText(settings, 'driverActProjects', readProjects)
+  const criteria = readText(settings, 'driverDefaultCriteria', readCriteria)
+  const policy = readText(settings, 'driverPolicyFile', (text) => readPolicyFile(text, home, pathApi))
+  const runGates = readFlag(settings, 'driverRunGates')
+  const answerNextStep = readFlag(settings, 'driverAnswerNextStep')
+  const driveChats = readFlag(settings, 'driverDriveChats')
   return {
     ...DEFAULT_DRIVER_SETTINGS,
     mode: mode.value,
@@ -131,11 +160,11 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
     defaultCriteria: criteria.value,
     idleMinutes: idle.value,
     maxNudgesPerDay: perDay.value,
-    runGates: settings.driverRunGates,
-    answerNextStep: settings.driverAnswerNextStep,
-    driveChats: settings.driverDriveChats === true,
+    runGates: runGates.value,
+    answerNextStep: answerNextStep.value,
+    driveChats: driveChats.value,
     intervalSeconds: interval.value,
     policyFile: policy.value,
-    problems: [mode, interval, projects, criteria, idle, perDay, policy].flatMap((r) => r.problems)
+    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats].flatMap((r) => r.problems)
   }
 }

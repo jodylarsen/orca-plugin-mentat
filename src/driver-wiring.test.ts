@@ -346,6 +346,17 @@ describe('the worker', () => {
     await w.deactivate()
   })
 
+  it('uses the default for a setting it cannot use, and says so', async () => {
+    const { w } = await mount({ driverMode: 'ACT', driverIntervalSeconds: 90.5, driverMaxNudgesPerDay: 500, driverActProjects: 7, driverRunGates: 'yes' })
+    await w.request('supervisor.refresh')
+    const { driver } = ((await w.request('driver.passNow', {})) as any).snapshot
+    assert.deepEqual([driver.mode, driver.intervalSeconds, driver.actProjects], ['observe', 120, []])
+    for (const key of ['driverMode', 'driverIntervalSeconds', 'driverMaxNudgesPerDay', 'driverActProjects', 'driverRunGates']) {
+      assert.equal(driver.settingsProblems.filter((p: string) => p.startsWith(`${key}: `)).length, 1, key)
+    }
+    await w.deactivate()
+  })
+
   it('stores a mode it knows and refuses any other', async () => {
     const { host, w } = await mount()
     await w.request('supervisor.refresh')

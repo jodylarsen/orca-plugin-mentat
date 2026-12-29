@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
-import { DRIVER_SETTING_DEFAULTS, driverSettingsFrom } from './driver-settings'
+import { DRIVER_SETTING_DEFAULTS, driverSettingsFrom, storedDriverSettings } from './driver-settings'
 import type { PluginSettings } from './protocol'
 import { DEFAULT_DRIVER_SETTINGS } from './session-driver'
 import { parseCriteriaList } from './work-item'
@@ -66,6 +66,16 @@ describe('driver settings', () => {
       assert.equal(res.problems.length, 1)
       assert.match(res.problems[0], problem)
       assert.deepEqual([res.mode, res.intervalSeconds, res.idleMinutes, res.maxNudgesPerDay], ['observe', 120, 10, 8])
+    }
+  })
+
+  it('takes a setting nobody made as the default, and names one of another type', () => {
+    assert.deepEqual(storedDriverSettings({ driverMode: undefined, driverRunGates: null, other: 1 }), DRIVER_SETTING_DEFAULTS)
+    for (const key of Object.keys(DRIVER_SETTING_DEFAULTS)) {
+      const res = driverSettingsFrom(settings(storedDriverSettings({ [key]: { not: 'usable' } })), HOME, path.posix)
+      assert.deepEqual({ ...res, problems: [] }, from(), key)
+      assert.equal(res.problems.length, 1, key)
+      assert.ok(res.problems[0].startsWith(`${key}: `), key)
     }
   })
 
