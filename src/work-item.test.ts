@@ -183,6 +183,15 @@ describe('adoption', () => {
     assert.equal('none' in r && r.code, 'no-criteria')
   })
 
+  it('does not take a tree that may have changed for a clean or a dirty one', () => {
+    const unsure = { dirty: 1, treeUnknown: 'UNSURE' }
+    const r = adopt(git({ ...unsure, aheadOfBase: 0 }))
+    assert.ok('none' in r)
+    assert.deepEqual([r.code, r.unfinished], ['tree-unknown', false])
+    assert.match(r.none, /UNSURE/)
+    assert.ok('work' in adopt(git(unsure)), 'commits ahead are work all the same')
+  })
+
   it('adopts a dirty tree with no commit yet', () => assert.ok('work' in adopt(git({ aheadOfBase: 0, untracked: 1 }))))
   it('takes the files of the project rules, and refuses file-exists without any', () => {
     const files = adopt(git(), { policy: { base: '', criteria: ['committed', 'file-exists'], files: ['out/a.md', 'out/b.md'], gates: [] } })
@@ -236,6 +245,9 @@ describe('evaluateCriteria', () => {
   const rows: Array<[CriterionKind, string, Partial<SessionFacts>, CriterionStatus]> = [
     ['committed', 'clean', {}, 'met'],
     ['committed', 'dirty', { git: git({ dirty: 1 }) }, 'unmet'],
+    ['committed', 'not known whether the tree is clean', { git: git({ dirty: 1, untracked: 1, treeUnknown: 'UNSURE' }) }, 'unknown'],
+    ['gates-pass', 'not known whether the tree is clean', { git: git({ dirty: 1, treeUnknown: 'UNSURE' }) }, 'unknown'],
+    ['pushed', 'not known whether the tree is clean', { git: git({ dirty: 1, treeUnknown: 'UNSURE' }) }, 'met'],
     ['committed', 'untracked', { git: git({ untracked: 1 }) }, 'unmet'],
     ['pushed', 'up to date', {}, 'met'],
     ['pushed', 'ahead', { git: git({ ahead: 1 }) }, 'unmet'],

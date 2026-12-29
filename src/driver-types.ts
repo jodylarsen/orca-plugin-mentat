@@ -175,6 +175,12 @@ export interface GitFact {
   dirty: number
   /** Untracked files that no ignore rule covers. */
   untracked: number
+  /**
+   * Why it is not known whether the tree is clean: a file under a git filter looks changed, and the
+   * driver runs no filter program. The tree is then neither clean nor dirty, whatever the counts say;
+   * they are what git reports without the filter.
+   */
+  treeUnknown?: string
   /** The remote branch HEAD tracks, e.g. `origin/fix-x`; null when it has none. */
   upstream: string | null
   /** Commits on HEAD that the upstream lacks; null without an upstream. */

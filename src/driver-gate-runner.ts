@@ -14,6 +14,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { formatGuardFindings, packageFilesToCompare, scanDiff } from './diff-guards'
 import type { DriverPolicyConfig, GateDef, GateReceipt } from './driver-types'
+import { parseStatusV2 } from './driver-git'
+import { CONFIG_LIST, FILTER_QUESTION, filtersOff, uncertainChange, withGitOptions } from './driver-git-filters'
 import { cleanText, errorText } from './driver-scrub'
 import { scriptsDiffer } from './gate-definitions'
 import { scrubSecrets, windowsBatchProblem, type Semaphore, type runTestCommand } from './pr-lifecycle-test'
@@ -23,7 +25,7 @@ import { quoteName } from './work-item'
 export type GitRunner = (
   cwd: string,
   args: readonly string[],
-  opts?: { timeoutMs?: number }
+  opts?: { timeoutMs?: number; input?: string }
 ) => Promise<{ code: number | null; stdout: string; stderr: string }>
 
 export const MAX_GATE_LOG_BYTES = 2 * 1024 * 1024
@@ -106,10 +108,20 @@ const notRun = (logTail: string): GateResult => ({ exit: null, timedOut: false, 
 const gitCommand = (args: readonly string[]): string => args.find((a, i) => !a.startsWith('-') && args[i - 1] !== '-c') ?? ''
 
 /** Run git and return its output. Throws with git's own words when it did not exit 0. */
-async function readGit(input: GateRunInput, args: readonly string[]): Promise<string> {
-  const { code, stdout, stderr } = await input.deps.git(input.worktreePath, args, { timeoutMs: GIT_TIMEOUT_MS })
+async function readGit(input: GateRunInput, args: readonly string[], stdin?: string): Promise<string> {
+  const { code, stdout, stderr } = await input.deps.git(input.worktreePath, args, { timeoutMs: GIT_TIMEOUT_MS, ...(stdin !== undefined ? { input: stdin } : {}) })
   if (code !== 0) throw new Error(`git ${gitCommand(args)} failed (exit ${code}): ${cleanText(stderr).trim().slice(0, MAX_GIT_ERROR_CHARS)}`)
   return stdout
+}
+
+/**
+ * The run with every filter program switched off for its git calls. Read anew for each look at the
+ * tree, because a gate can change the configuration. Throws when a filter cannot be switched off.
+ */
+async function withoutFilters(input: GateRunInput): Promise<{ input: GateRunInput; names: ReadonlySet<string> }> {
+  const off = filtersOff(await readGit(input, CONFIG_LIST))
+  if ('problem' in off) throw new Error(off.problem)
+  return { input: { ...input, deps: { ...input.deps, git: withGitOptions(input.deps.git, off.options) } }, names: off.names }
 }
 
 function isAgentState(file: string): boolean {
@@ -152,15 +164,23 @@ async function unexplainedFiles(input: GateRunInput): Promise<string[]> {
   return listed.split('\0').filter((file) => file !== '' && !isAgentState(file))
 }
 
+/** Why the tracked files are not, or may not be, the ones of the tip. */
+async function trackedChange(input: GateRunInput, filters: ReadonlySet<string>): Promise<string | undefined> {
+  // Without the submodule flag git would run inside a submodule, where that repository's own filter
+  // programs count and are not switched off; the git runner cannot add it behind the options of TREE_READ.
+  const status = await readGit(input, [...TREE_READ, 'status', '--porcelain=v2', '-z', '--untracked-files=no', '--ignore-submodules=dirty'])
+  if (status.trim() === '') return undefined
+  const uncertain = await uncertainChange(parseStatusV2(status).worktreeChanges, filters, (paths) => readGit(input, [...TREE_READ, ...FILTER_QUESTION], paths))
+  return uncertain === null ? 'the worktree has uncommitted changes' : `it is not known whether the worktree is clean: ${uncertain}`
+}
+
 /** Why the files on disk are not the ones of the tip, as far as git can tell. */
-async function fileProblem(input: GateRunInput): Promise<string | undefined> {
+async function fileProblem(input: GateRunInput, filters: ReadonlySet<string>): Promise<string | undefined> {
   // Tags: a lower-case letter is assume-unchanged, S is skip-worktree. Git skips such files in every comparison.
   const hidden = (await readGit(input, [...TREE_READ, 'ls-files', '-v', '-z'])).split('\0').find((entry) => /^[a-zS] /.test(entry))
   if (hidden !== undefined) return `the index hides changes to ${quoteName(cleanText(hidden.slice(2)))}`
-  // Tracked files only. Without the submodule flag git would run inside a submodule, where that
-  // repository's own filter programs count; the git runner cannot add it behind the options of TREE_READ.
-  const status = await readGit(input, [...TREE_READ, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=dirty'])
-  if (status.trim() !== '') return 'the worktree has uncommitted changes'
+  const changed = await trackedChange(input, filters)
+  if (changed !== undefined) return changed
   // .git/info/exclude and the repository's core.excludesFile are not in the commit, so they hide nothing here.
   const files = await unexplainedFiles(input)
   if (files.length === 0) return undefined
@@ -170,11 +190,12 @@ async function fileProblem(input: GateRunInput): Promise<string | undefined> {
 }
 
 /** Why the worktree is not what the run was planned for, or undefined. A read that fails is a reason too. */
-async function treeProblem(input: GateRunInput): Promise<string | undefined> {
+async function treeProblem(run: GateRunInput): Promise<string | undefined> {
   try {
+    const { input, names } = await withoutFilters(run)
     const head = (await readGit(input, ['rev-parse', 'HEAD'])).trim()
     if (head !== input.tip) return `the tip moved from ${input.tip.slice(0, 12)} to ${head.slice(0, 12)}`
-    return await fileProblem(input)
+    return await fileProblem(input, names)
   } catch (err) {
     return `could not read the worktree: ${errorText(err)}`
   }
@@ -365,8 +386,9 @@ async function changedScripts(input: GateRunInput, diff: string, gates: readonly
   return changed
 }
 
-async function runDiffGuards(input: GateRunInput, logPath: string): Promise<GateResult> {
-  if (!input.mergeBase) return notRun('no merge base known')
+async function runDiffGuards(run: GateRunInput, logPath: string): Promise<GateResult> {
+  if (!run.mergeBase) return notRun('no merge base known')
+  const { input } = await withoutFilters(run)
   const started = input.deps.now()
   const gates = input.projectGates ?? input.gates
   // --text shows a file that attributes mark as binary. The options after it override settings that

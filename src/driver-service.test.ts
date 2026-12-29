@@ -422,14 +422,14 @@ describe('the gate job', () => {
       assertClean(s)
     })
 
-    it('keeps a key of the git configuration out of the line about a run that was called off', async () => {
+    it('keeps a key of the git configuration out of the line about a run that was given up', async () => {
       const s = await started(RULES, (world) => {
         let reads = 0
-        // The pass and the second look read the repository; what comes after is the check right before the start.
-        world.gitConfig = () => (++reads > 2 ? `local\0${cutAt(80, 'filter.')}.clean\ncat\0` : '')
+        // The pass and the second look read the repository; what comes after is the look of the run itself.
+        world.gitConfig = () => (++reads > 2 ? `${cutAt(80, 'filter.x=')}.clean\ncat\0` : '')
       })
       assert.equal(s.gateCalls.length, 0)
-      assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), /called off: the repository's own git configuration defines a filter program/)
+      assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), /given up: could not read the worktree: the git configuration defines a filter program/)
       assertClean(s)
     })
 

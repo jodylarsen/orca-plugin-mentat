@@ -139,6 +139,9 @@ const MAX_PROBLEM_CHARS = 400
 
 const gitUnknown = ({ gitProblem }: SessionFacts): Verdict => factsUnknown(gitProblem ? `Git was not read: ${oneLine(gitProblem, MAX_PROBLEM_CHARS)}.` : 'Git could not be read in the worktree.')
 
+/** A file under a git filter may have changed. No step is asked for on a tree nobody knows. */
+const treeUnknown = (reason: string): Verdict => factsUnknown(`It is not known whether the worktree is clean: ${oneLine(reason, MAX_PROBLEM_CHARS)}.`)
+
 /** The merges that wait for the owner: the oldest, and how many more. */
 function mergesText([first, ...more]: readonly OpenMerge[]): string {
   const rest = more.length > 0 ? ` (and ${more.length} more such ${more.length === 1 ? 'merge' : 'merges'})` : ''
@@ -182,6 +185,8 @@ function finishedRules(ctx: WorkContext): Verdict | null {
       const reason = `${mergesText(ctx.unacknowledged)}, and the owner has not acknowledged that.`
       return { state: 'merged', rule: 'merged-unverified', reason, next: 'acknowledge the merge in the Driver tab' }
     }
+    // The exit routine may remove the worktree.
+    if (ctx.git.treeUnknown !== undefined) return treeUnknown(ctx.git.treeUnknown)
     return nudge('merged', 'exit-routine', `The work is merged${ctx.unverified.length > 0 ? ` without ${ctx.unverified.join(', ')}` : ''} and its session is still open.`, exitRoutineStep())
   }
   const reason = ctx.unverified.length > 0 ? `The work is merged, without ${ctx.unverified.join(', ')}.` : 'Every completion criterion is met.'
@@ -230,7 +235,7 @@ function sessionRules(ctx: WorkContext, due: RuleId | null): Verdict | null {
 
 /** Rule 13. Work code has no step for stays escalated: a cut-off turn is no reason to push on past a cap. */
 function interruptedRule(ctx: WorkContext, pipeline: Verdict): Verdict | null {
-  if (!ctx.interrupted || pipeline.escalate) return null
+  if (!ctx.interrupted || pipeline.escalate || ctx.git.treeUnknown !== undefined) return null
   const { due } = pipeline
   const step = due?.kind === 'nudge' ? due.step : null
   return { ...nudge('interrupted', 'interrupted', "The agent's last turn was cut off.", interruptedStep(step)), ...(step ? { then: pipeline.rule } : {}) }
@@ -466,6 +471,7 @@ function cappedPipeline(ctx: WorkContext): Verdict {
 
 /** Rules 15 to 37: the next step the work itself needs. */
 function pipelineRules(ctx: WorkContext): Verdict {
+  if (ctx.git.treeUnknown !== undefined) return treeUnknown(ctx.git.treeUnknown)
   if (lacks(ctx, 'committed')) return commitVerdict(ctx.git)
   return gateRules(ctx) ?? mergedElsewhere(ctx) ?? pushRule(ctx) ?? pullRequestRules(ctx) ?? mergeRule(ctx) ?? remainingRules(ctx)
 }
@@ -487,7 +493,7 @@ export function applyRules(ctx: Context): Judged {
   const withWork: WorkContext = { ...ctx, git, work: ctx.work }
   const finished = finishedRules(withWork)
   if (finished) {
-    const held = finished.state === 'merged' ? sessionRules(withWork, finished.rule) : null
+    const held = finished.state !== 'done' ? sessionRules(withWork, finished.rule) : null
     // Finished work stays finished while its session works on the exit routine.
     return { verdict: held && held.rule !== 'working' ? held : finished }
   }

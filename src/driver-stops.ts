@@ -43,6 +43,7 @@ export const NO_WORK_TEXT: Readonly<Record<NoWorkCode, string>> = {
   'base-branch': 'its worktree is on the base branch',
   'no-change': 'its branch has no change of its own',
   'distance-unknown': 'it is not known how far its branch is from the base branch',
+  'tree-unknown': 'it is not known whether its worktree has changes, because the driver runs no git filter program',
   'no-branch': 'its worktree is on no branch',
   'no-base': 'the base branch of its repository is not known',
   'no-criteria': 'no completion criteria are set for its work',

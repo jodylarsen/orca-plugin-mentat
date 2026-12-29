@@ -54,7 +54,7 @@ function harness(gates: GateDef[], onRun: (id: string, state: Harness['state']) 
     gitCalls.push([...args])
     const command = commandOf(args)
     if (command === state.failGit) return { code: 128, stdout: '', stderr: 'fatal: broken' }
-    if (command === 'config') return { code: 1, stdout: '', stderr: '' } // not set
+    if (command === 'config') return { code: args.includes('--list') ? 0 : 1, stdout: '', stderr: '' } // nothing is set
     const answers: Record<string, string> = { 'rev-parse': `${state.head}\n`, status: state.status, 'ls-files': args.includes('--others') ? state.others : state.tags, diff: state.diff }
     return { code: 0, stdout: answers[command], stderr: '' }
   }

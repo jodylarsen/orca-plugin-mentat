@@ -216,7 +216,7 @@ function mergedAtTip(pr: SessionFacts['pr'] | undefined, git: GitFact, base: str
  * Adoption: a session's branch becomes a work item when it is not the base branch and has a commit
  * the base lacks or a dirty tree. A clean branch with nothing left is adopted as finished work when
  * `pr` shows that its tip was merged, so that its session is asked to close out. Otherwise `none` says why not, and `unfinished` whether the facts
- * show uncommitted or unmerged work. A distance that is not known is not counted as unfinished.
+ * show uncommitted or unmerged work. A distance or a tree that is not known is not counted as unfinished.
  */
 export function adoptWork(input: {
   identity: SessionIdentity
@@ -228,7 +228,7 @@ export function adoptWork(input: {
 }): { work: WorkItem } | { none: string; code: NoWorkCode; unfinished: boolean } {
   const { git, policy } = input
   const base = baseBranch(policy, git)
-  const dirty = git.dirty > 0 || git.untracked > 0
+  const dirty = git.treeUnknown === undefined && (git.dirty > 0 || git.untracked > 0)
   const distance = comparedWith(git, base) ? git.aheadOfBase : null
   const ahead = (distance ?? 0) > 0
   const none = (code: NoWorkCode, reason: string): { none: string; code: NoWorkCode; unfinished: boolean } => ({ none: reason, code, unfinished: dirty || ahead })
@@ -236,6 +236,7 @@ export function adoptWork(input: {
   if (!base) return none('no-base', 'the base branch could not be resolved')
   if (git.branch === base) return none(git.mainCheckout ? 'main-checkout' : 'base-branch', `the worktree is on the base branch ${quoteName(base)}`)
   if (!dirty && !ahead && !mergedAtTip(input.pr, git, base)) {
+    if (git.treeUnknown !== undefined) return none('tree-unknown', `it is not known whether the worktree has changes: ${git.treeUnknown}`)
     return distance === null ? none('distance-unknown', 'the distance to the base branch is not known') : none('no-change', 'the branch has no change of its own')
   }
   const found = defaultWorkCriteria(policy, input.defaultCriteria)
@@ -336,6 +337,7 @@ export function maybeDeletedAtMerge(facts: SessionFacts, work: WorkItem): boolea
 
 function committed({ git }: SessionFacts): Finding {
   if (!git) return NO_GIT
+  if (git.treeUnknown !== undefined) return ['unknown', git.treeUnknown]
   if (git.dirty === 0 && git.untracked === 0) return ['met', `the tree is clean at ${shortSha(git.tip)}`]
   return ['unmet', `${git.dirty} modified and ${git.untracked} untracked files`]
 }
@@ -380,6 +382,7 @@ function gatesPass(facts: SessionFacts, work: WorkItem, runGates: boolean): Find
   const found = gateFinding(gates, runGates)
   const merged = mergeCoverage(facts, work)?.state === 'covered'
   // What is not committed was in no gate run. Once the work is merged only the merged commit counts.
+  if (found[0] === 'met' && !merged && git.treeUnknown !== undefined) return ['unknown', git.treeUnknown]
   return found[0] === 'met' && !merged && git.dirty + git.untracked > 0 ? ['unmet', 'the worktree has changes no gate has seen'] : found
 }
 

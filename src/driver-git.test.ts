@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFile, execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -7,9 +7,11 @@ import { after, describe, it } from 'node:test'
 import { GIT_MAX_CONCURRENT, GIT_MAX_OUTPUT_BYTES, buildGitArgs, buildGitEnv, collectGitFact, createGitRunner, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitExec, type GitRunner } from './driver-git'
 
 const OID = 'a'.repeat(40)
-const header = (...extra: string[]): string => [`# branch.oid ${OID}`, '# branch.head fix-x', ...extra].join('\n')
+/** As `git status -z` prints it: every line and every old name ends in a NUL. */
+const z = (...lines: string[]): string => lines.map((l) => `${l}\0`).join('')
+const header = (...extra: string[]): string => z(`# branch.oid ${OID}`, '# branch.head fix-x', ...extra)
 const CHANGED = `1 .M N... 100644 100644 100644 ${OID} ${OID} src/a.ts`
-const RENAMED = `2 R. N... 100644 100644 100644 ${OID} ${OID} R100 new.ts\told.ts`
+const RENAMED = `2 R. N... 100644 100644 100644 ${OID} ${OID} R100 new.ts\0old.ts`
 const UNMERGED = `u UU N... 100644 100644 100644 100644 ${OID} ${OID} ${OID} c.ts`
 
 describe('parseStatusV2', () => {
@@ -20,9 +22,11 @@ describe('parseStatusV2', () => {
     ['dirty', header(CHANGED), { dirty: 1, untracked: 0 }],
     ['renamed and unmerged', header(RENAMED, UNMERGED), { dirty: 2 }],
     ['untracked and ignored', header('? new file.txt', '! dist/'), { dirty: 0, untracked: 1 }],
-    ['detached', `# branch.oid ${OID}\n# branch.head (detached)\n`, { branch: '', detached: true }],
-    ['initial', '# branch.oid (initial)\n# branch.head main\n? a\n', { branch: 'main', detached: false, untracked: 1 }],
-    ['CRLF line ends', header('# branch.upstream origin/fix-x', '# branch.ab +0 -0').replace(/\n/g, '\r\n'), { branch: 'fix-x', upstream: 'origin/fix-x', ahead: 0 }]
+    ['detached', z(`# branch.oid ${OID}`, '# branch.head (detached)'), { branch: '', detached: true }],
+    ['initial', z('# branch.oid (initial)', '# branch.head main', '? a'), { branch: 'main', detached: false, untracked: 1 }],
+    ['an old name that looks like an entry', header(RENAMED.replace('old.ts', '? old.ts'), RENAMED.replace('old.ts', CHANGED)), { dirty: 2, untracked: 0, worktreeChanges: [] }],
+    ['a name with line breaks', header('? a\r\n? b\n# branch.upstream x'), { untracked: 1, upstream: null }],
+    ['which files differ from the index', header(CHANGED, CHANGED.replace('.M', 'MM').replace('src/a.ts', 'b c.ts'), CHANGED.replace('.M', 'M.'), CHANGED.replace('.M', '.D'), CHANGED.replace('N...', 'SC..'), RENAMED.replace('R.', 'RM'), UNMERGED), { dirty: 7, worktreeChanges: ['src/a.ts', 'b c.ts', 'new.ts'] }]
   ]
   for (const [name, text, want] of cases) {
     it(name, () => {
@@ -160,19 +164,6 @@ describe('createGitRunner', () => {
 /** git as a plain caller would run it: the control that shows a planted program does run without the driver's settings. */
 const plainGit = (dir: string, ...args: string[]) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' })
 
-/**
- * The driver's runner with the owner's global configuration taken from `globalConfig`, and the
- * machine's from `systemConfig`. Without one the machine's own is not read: a build machine with
- * git-lfs installed for every user would otherwise decide these tests.
- */
-const runnerWithGlobal = (globalConfig: string, systemConfig?: string): GitRunner => (cwd, args) =>
-  new Promise((resolve) => {
-    const machine = systemConfig ? { GIT_CONFIG_SYSTEM: systemConfig } : { GIT_CONFIG_NOSYSTEM: '1' }
-    execFile('git', buildGitArgs(cwd, args), { env: { ...buildGitEnv(process.env), GIT_CONFIG_GLOBAL: globalConfig, ...machine } }, (err, stdout, stderr) =>
-      resolve({ code: err ? (typeof err.code === 'number' ? err.code : null) : 0, stdout, stderr })
-    )
-  })
-
 /** A command, for a git setting, that leaves `marker` behind and passes its input through. */
 const markerCommand = (marker: string): string => `touch '${marker.replaceAll('\\', '/')}'; cat`
 
@@ -185,100 +176,6 @@ function touchTracked(dir: string, file = 'a.txt'): void {
 
 describe('collectGitFact on a hostile repository', { skip: hasGit ? false : 'git is not installed' }, () => {
   after(() => tmpDirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true })))
-
-  function filterRepo(): { dir: string; git: (...args: string[]) => string; marker: string } {
-    const { dir, git } = makeRepo()
-    fs.writeFileSync(path.join(dir, '.gitattributes'), '* filter=x\n')
-    return { dir, git, marker: path.join(path.dirname(dir), 'marker') }
-  }
-
-  it('never runs a filter the repository defines, and says why there is no fact', async () => {
-    const { dir, git, marker } = filterRepo()
-    git('config', 'filter.x.clean', markerCommand(marker))
-    touchTracked(dir)
-    assert.equal(await collectGitFact(nodeGitRunner, dir, 'main'), null)
-    assert.ok(!fs.existsSync(marker))
-    assert.match((await gitFactProblem(nodeGitRunner, dir)) ?? '', /own git configuration defines a filter program \(filter\.x\.clean\)/)
-    plainGit(dir, 'status')
-    assert.ok(fs.existsSync(marker), 'control: plain git does run it')
-  })
-
-  it('refuses a filter from an included file, from the worktree configuration, and one added to git-lfs', async () => {
-    const included = filterRepo()
-    fs.writeFileSync(path.join(included.dir, '.git', 'extra'), '[filter "a.b"]\n\tprocess = cat\n')
-    included.git('config', 'include.path', 'extra')
-    assert.match((await gitFactProblem(nodeGitRunner, included.dir)) ?? '', /filter\.a\.b\.process/)
-    const perWorktree = filterRepo()
-    perWorktree.git('config', 'extensions.worktreeConfig', 'true')
-    perWorktree.git('config', '--worktree', 'filter.w.smudge', 'cat')
-    assert.match((await gitFactProblem(nodeGitRunner, perWorktree.dir)) ?? '', /filter\.w\.smudge/)
-    const lfs = filterRepo()
-    lfs.git('config', 'lfs.extension.foo.clean', 'cat')
-    assert.match((await gitFactProblem(nodeGitRunner, lfs.dir)) ?? '', /lfs\.extension\.foo\.clean/)
-    for (const { dir } of [included, perWorktree, lfs]) assert.equal(await collectGitFact(nodeGitRunner, dir, 'main'), null)
-  })
-
-  it('accepts a filter from the owner\'s global configuration', async () => {
-    const { dir } = filterRepo()
-    const globalConfig = path.join(path.dirname(dir), 'global')
-    fs.writeFileSync(globalConfig, '[filter "x"]\n\tclean = cat\n')
-    const run = runnerWithGlobal(globalConfig)
-    assert.match((await run(dir, ['config', '--list', '--show-scope'])).stdout, /global\s+filter\.x\.clean/)
-    assert.equal(await gitFactProblem(run, dir), null)
-    assert.ok(await collectGitFact(run, dir, 'main'))
-  })
-
-  describe('a local filter with a global one of the same name', () => {
-    const LFS = { clean: 'git-lfs clean -- %f', smudge: 'git-lfs smudge -- %f', process: 'git-lfs filter-process', required: 'true' }
-    type Filter = Partial<typeof LFS>
-    const problem = async (local: Filter, owner: Filter | null, earlier?: Filter): Promise<string | null> => {
-      const { dir, git } = makeRepo()
-      const globalConfig = path.join(path.dirname(dir), 'global')
-      const section = (f: Filter): string => `[filter "lfs"]\n${Object.entries(f).map(([k, v]) => `\t${k} = ${v}\n`).join('')}`
-      fs.writeFileSync(globalConfig, [earlier, owner].flatMap((f) => (f ? [section(f)] : [])).join(''))
-      for (const [key, value] of Object.entries(local)) git('config', `filter.lfs.${key}`, value)
-      const run = runnerWithGlobal(globalConfig)
-      const reason = await gitFactProblem(run, dir)
-      assert.equal((await collectGitFact(run, dir, 'main')) === null, reason !== null, 'a fact exactly when there is no problem')
-      return reason
-    }
-    it('is accepted when everything it sets is identical', async () => {
-      assert.equal(await problem(LFS, LFS), null)
-      assert.equal(await problem({ clean: LFS.clean }, LFS), null, 'part of the owner\'s filter')
-    })
-    it('is refused when any key differs or the global one lacks it', async () => {
-      assert.match((await problem({ ...LFS, clean: 'evil' }, LFS)) ?? '', /\(filter\.lfs\.clean\)/)
-      assert.match((await problem({ ...LFS, required: 'false' }, LFS)) ?? '', /\(filter\.lfs\.required\)/)
-      const { process: _process, ...noProcess } = LFS
-      assert.match((await problem(LFS, noProcess)) ?? '', /\(filter\.lfs\.process\)/)
-      assert.match((await problem(LFS, null)) ?? '', /\(filter\.lfs\./)
-    })
-    it('is accepted when it is identical to the filter the machine sets for every user', async () => {
-      const { dir, git } = makeRepo()
-      const base = path.dirname(dir)
-      const [globalConfig, systemConfig] = [path.join(base, 'global'), path.join(base, 'system')]
-      fs.writeFileSync(globalConfig, '')
-      fs.writeFileSync(systemConfig, `[filter "lfs"]\n${Object.entries(LFS).map(([k, v]) => `\t${k} = ${v}\n`).join('')}`)
-      for (const [key, value] of Object.entries(LFS)) git('config', `filter.lfs.${key}`, value)
-      assert.equal(await gitFactProblem(runnerWithGlobal(globalConfig, systemConfig), dir), null)
-      // The control: with the machine's configuration left out, the same repository is refused.
-      assert.match((await gitFactProblem(runnerWithGlobal(globalConfig), dir)) ?? '', /\(filter\.lfs\./)
-    })
-    it('is compared with the value in force, not an overridden one', async () => {
-      assert.match((await problem({ clean: 'old' }, LFS, { clean: 'old' })) ?? '', /\(filter\.lfs\.clean\)/)
-    })
-    it('is refused when a second value hides behind an identical one', async () => {
-      const { dir, git } = makeRepo()
-      const globalConfig = path.join(path.dirname(dir), 'global')
-      fs.writeFileSync(globalConfig, `[filter "lfs"]\n\tclean = ${LFS.clean}\n`)
-      git('config', '--add', 'filter.lfs.clean', 'evil')
-      git('config', '--add', 'filter.lfs.clean', LFS.clean)
-      assert.match((await gitFactProblem(runnerWithGlobal(globalConfig), dir)) ?? '', /filter\.lfs\.clean/)
-    })
-    it('never quotes a value in the reason', async () => {
-      assert.ok(!((await problem({ clean: 'MARKERSECRET' }, LFS)) ?? 'MARKERSECRET').includes('MARKERSECRET'))
-    })
-  })
 
   it('gives no output and no exit code when git writes more than the limit', async () => {
     const { dir, commit } = makeRepo()

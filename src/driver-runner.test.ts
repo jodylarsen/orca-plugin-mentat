@@ -787,16 +787,34 @@ describe('gate runs', () => {
     assert.ok(recordOf(dir, 's1').intent, 'the intent stays while the job runs')
   })
 
-  it('starts nothing in a worktree whose git configuration came to name a program', async () => {
+  it('starts nothing in a worktree whose git configuration came to have a filter that cannot be switched off', async () => {
     const { dir, world, pass, journal } = setup([session('s1'), tree()])
     world.policy = WITH_GATES
-    // Clean for the pass and for the second look, changed before the start.
+    // Readable for the pass, no longer for the second look.
     let asked = 0
-    world.gitConfig = () => (++asked > 2 ? 'local\0filter.x.clean\0' : '')
+    world.gitConfig = () => (++asked > 1 ? 'filter.x=y.clean\ncat\0' : '')
     const res = await pass({ settings: gateSettings })
-    assert.deepEqual([asked, world.started.length, recordOf(dir, 's1').intent ?? null], [3, 0, null])
-    assert.match(journal('run-gates')[0].detail ?? '', /filter program \(filter\.x\.clean\)/)
-    assert.match(res.view.error ?? '', /Session s1: the gates were not started: .*filter\.x\.clean/)
+    assert.deepEqual([res.started, world.started.length, recordOf(dir, 's1').intent ?? null], [0, 0, null])
+    assert.match(journal('run-gates')[0].detail ?? '', /called off: the work is now unknown/)
+    world.now += 2 * MINUTE
+    await pass({ settings: gateSettings })
+    assert.match(recordOf(dir, 's1').reason, /filter program .*\(filter\.x=y\.clean\)/, 'the next pass says why')
+  })
+
+  it('starts nothing, required or advisory, while a changed file is under a git filter', async () => {
+    for (const policy of [WITH_GATES, policyWith({ example: { base: 'main', gates: [{ ...LINT, required: false }] } })]) {
+      const { dir, world, pass } = setup([session('s1'), tree({ dirty: 1, filtered: true })])
+      world.policy = policy
+      world.gitConfig = () => 'filter.lfs.clean\ngit-lfs clean\0'
+      const res = await pass({ settings: gateSettings })
+      assert.deepEqual([res.started, res.sent, recordOf(dir, 's1').state], [0, 0, 'unknown'])
+      assert.match(recordOf(dir, 's1').reason, /"file0" may have changed; only the git filter "lfs" can tell/)
+      // Restored: the next pass goes on as ever, with the gates or the step that comes before advisory ones.
+      world.trees.set('/work/s1', tree())
+      world.now += 2 * MINUTE
+      const next = await pass({ settings: gateSettings })
+      assert.equal(next.started + next.sent, 1)
+    }
   })
 
   const REQUIRED_GUARD: GateDef = { ...LINT, id: 'diff', kind: 'guard', argv: [DIFF_GUARDS_COMMAND] }
@@ -918,9 +936,9 @@ describe('secrets in what the driver reads', () => {
 
   it('says why git was not read', async () => {
     const { dir, world, pass } = setup([session('s1'), DIRTY])
-    world.gitConfig = () => 'local\0filter.x.clean\0'
+    world.gitConfig = () => 'filter.x=y.clean\ncat\0'
     await pass()
-    assert.match(recordOf(dir, 's1').reason, /Git was not read: .*filter program \(filter\.x\.clean\)/)
+    assert.match(recordOf(dir, 's1').reason, /Git was not read: .*filter program .*\(filter\.x=y\.clean\)/)
   })
 })
 

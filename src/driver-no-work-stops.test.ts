@@ -89,6 +89,13 @@ describe('a stop of a session without a work item', () => {
     assert.deepEqual((await pass(act)).view.escalations, [], 'it is never listed as stuck')
   })
 
+  it('says so when only a git filter could tell whether there is work', async () => {
+    const { world, pass, stops } = setup([session('s1'), tree({ aheadOfBase: 0, dirty: 1, filtered: true })])
+    world.gitConfig = () => 'filter.lfs.clean\ngit-lfs clean\0'
+    const { view } = await pass()
+    assert.deepEqual([stops().map((e) => e.stop?.noWork), view.withoutWork?.map((s) => s.code), view.withoutCriteria], [['tree-unknown'], ['tree-unknown'], 0])
+  })
+
   it('leaves the record of a session alone whose worktree Orca does not name for a moment', async () => {
     const { dir, world, pass } = setup([session('s1'), tree({ dirty: 1 })])
     await pass()

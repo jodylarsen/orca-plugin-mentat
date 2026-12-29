@@ -99,7 +99,8 @@ export interface DriverGatesView {
 
 /**
  * Why a session has no work item, by name, so that the journal can be counted. `main-checkout`: on the
- * base branch in the repository's main checkout; `base-branch`: the same in a worktree of its own.
+ * base branch in the repository's main checkout; `base-branch`: the same in a worktree of its own;
+ * `tree-unknown`: only a git filter could tell whether the worktree has changes, and none is run.
  */
 export type NoWorkCode =
   | 'no-repository'
@@ -108,6 +109,7 @@ export type NoWorkCode =
   | 'base-branch'
   | 'no-change'
   | 'distance-unknown'
+  | 'tree-unknown'
   | 'no-branch'
   | 'no-base'
   | 'no-criteria'

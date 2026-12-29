@@ -224,6 +224,42 @@ describe('the rule table', () => {
   })
 })
 
+describe('a tree that may have changed', () => {
+  const UNSURE = '"big.bin" may have changed'
+  const unsure = git({ dirty: 1, treeUnknown: UNSURE })
+  const merged = pr({ merged: true, closed: true })
+  const cases: Array<[string, Partial<DecideInput>]> = [
+    ['nothing else to do', { facts: facts({ git: unsure }) }],
+    ['commits to push', { facts: facts({ git: { ...unsure, ahead: 2 } }) }],
+    ['gates that are due', { facts: facts({ git: unsure, gates: gates({ due: ['lint'] }) }) }],
+    ['advisory gates that are due', { facts: facts({ git: unsure, gates: gates({ advisoryDue: ['lint'] }) }) }],
+    ['a failed gate', { facts: facts({ git: unsure, gates: gates({ failing: [failure] }) }) }],
+    ['a turn that was cut off', { facts: facts({ git: unsure, session: session({ lastTurnOutcome: 'failure' }) }) }],
+    ['work that is merged', { facts: facts({ git: unsure, pr: merged }) }],
+    ['merged work that need not be committed', { facts: facts({ git: unsure, pr: merged }), ...withKinds(['pr-merged']) }],
+    ['criteria without the commit', { facts: facts({ git: { ...unsure, ahead: 2 } }), ...withKinds(['pushed', 'pr-merged']) }]
+  ]
+  for (const [name, input] of cases) {
+    it(`gets no message and no gate run, with the reason: ${name}`, () => {
+      const { decision } = decide(input)
+      assert.deepEqual([decision.state, decision.rule, decision.actions], ['unknown', 'facts-unknown', []])
+      assert.ok(decision.reason.includes(UNSURE), decision.reason)
+    })
+  }
+
+  it('still shows what the session itself waits for, and a session that is gone', () => {
+    assert.equal(decide({ facts: facts({ git: unsure, session: session({ permissionWait: true }) }) }).decision.rule, 'permission-wait')
+    assert.equal(decide({ facts: facts({ git: unsure, session: session({ status: 'working' }) }) }).decision.rule, 'working')
+    assert.equal(decide({ facts: facts({ git: unsure, session: session({ present: false }) }) }).decision.rule, 'session-lost')
+  })
+
+  it('is other facts than a tree known to be changed', () => {
+    const key = (over: Partial<GitFact>): string => computeFactsKey('unknown', facts({ git: git({ dirty: 1, ...over }) }))
+    assert.notEqual(key({ treeUnknown: UNSURE }), key({}))
+    assert.equal(key({ treeUnknown: UNSURE }), key({ treeUnknown: 'another file' }), 'one more file is no news')
+  })
+})
+
 describe('after the merge', () => {
   const gone = { upstream: 'origin/fix-x', ahead: null }
   const mergedPr = pr({ merged: true, closed: true })

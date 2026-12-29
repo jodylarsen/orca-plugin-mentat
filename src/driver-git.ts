@@ -5,15 +5,14 @@
  * A worktree whose required reads do not all succeed gives no fact at all, so a half-read tree
  * can never look clean, pushed or merged.
  *
- * The worktree and its repository's own configuration belong to the agent, so nothing they name is
- * run. Settings that name a program are overridden, and a repository that defines a filter program,
- * which `git status` would run and no setting turns off, is not read at all, unless it is an exact
- * copy of the owner's own.
+ * Nothing a git configuration names is run, whoever wrote it. Settings that name a program are
+ * overridden, and so is every filter (src/driver-git-filters.ts). Without its filter git cannot tell
+ * whether a file changed: the tree is then unknown, neither clean nor dirty.
  */
-import { execFile, type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
+import { execFile, type ChildProcess, type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
-import { cleanText } from './driver-scrub'
+import { CONFIG_LIST, FILTER_QUESTION, filtersOff, uncertainChange, withGitOptions } from './driver-git-filters'
 import type { GitFact } from './driver-types'
 import { buildTestEnv } from './pr-lifecycle-test'
 
@@ -24,7 +23,13 @@ export interface GitResult {
   stderr: string
 }
 
-export type GitRunner = (cwd: string, args: readonly string[], opts?: { timeoutMs?: number }) => Promise<GitResult>
+export interface GitCallOptions {
+  timeoutMs?: number
+  /** Text for git's standard input. */
+  input?: string
+}
+
+export type GitRunner = (cwd: string, args: readonly string[], opts?: GitCallOptions) => Promise<GitResult>
 
 const GIT_TIMEOUT_MS = 15_000
 /** Room for a full file list or the text diff of a large branch. */
@@ -117,7 +122,7 @@ async function withGitSlot<T>(task: () => Promise<T>): Promise<T> {
 /**
  * Runs git with an argument list and no shell. Never throws: a failure to run is `code: null`.
  * A command that reads tracked files of the worktree (`status`, `diff` against it) can still run a
- * filter program: ask `gitFactProblem` first.
+ * filter program: give it the options of `filtersOff`.
  */
 export const nodeGitRunner: GitRunner = createGitRunner()
 
@@ -127,28 +132,37 @@ export type GitExec = (
   args: readonly string[],
   options: ExecFileOptionsWithStringEncoding,
   done: (err: ExecFileException | null, stdout: string, stderr: string) => void
-) => void
+) => ChildProcess | void
+
+/** Writes git's standard input. That git ended before it read all of it shows in its exit code. */
+function feed(child: ChildProcess | void, input: string): void {
+  child?.stdin?.on('error', () => {})
+  child?.stdin?.end(input)
+}
 
 /** `nodeGitRunner` with an output limit of its own. Output over the limit is dropped whole, never cut. */
 export function createGitRunner(maxOutputBytes: number = GIT_MAX_OUTPUT_BYTES, exec: GitExec = execFile): GitRunner {
-  const run = (cwd: string, args: readonly string[], timeout: number): Promise<GitResult> => new Promise((resolve) => {
+  const run = (cwd: string, args: readonly string[], { timeoutMs: timeout = GIT_TIMEOUT_MS, input }: GitCallOptions): Promise<GitResult> => new Promise((resolve) => {
     const options = { env: buildGitEnv(), timeout, maxBuffer: maxOutputBytes, encoding: 'utf8' as const, windowsHide: true }
     try {
-      exec('git', buildGitArgs(cwd, args), options, (err, stdout, stderr) => {
+      const child = exec('git', buildGitArgs(cwd, args), options, (err, stdout, stderr) => {
         if (!err) resolve({ code: 0, stdout, stderr })
         else if ((err as NodeJS.ErrnoException).code === OUTPUT_LIMIT_ERROR) resolve({ code: null, stdout: '', stderr: `git wrote more than ${maxOutputBytes} bytes` })
         else if (typeof err.code === 'number') resolve({ code: err.code, stdout, stderr })
         else resolve({ code: null, stdout, stderr: stderr || err.message })
       })
+      if (input !== undefined) feed(child, input)
     } catch (err: unknown) {
       // An argument git cannot be given at all, such as a path with a NUL in it.
       resolve({ code: null, stdout: '', stderr: err instanceof Error ? err.message : String(err) })
     }
   })
-  return (cwd, args, opts = {}) => withGitSlot(() => run(cwd, args, opts.timeoutMs ?? GIT_TIMEOUT_MS))
+  return (cwd, args, opts = {}) => withGitSlot(() => run(cwd, args, opts))
 }
 
 export interface StatusV2 {
+  /** The commit HEAD was at; empty when git gave none. */
+  oid: string
   /** Empty when HEAD is detached. */
   branch: string
   detached: boolean
@@ -158,32 +172,58 @@ export interface StatusV2 {
   behind: number | null
   dirty: number
   untracked: number
+  /**
+   * Files on disk that git compared with the index and found different: the ones whose filter
+   * matters. Staged changes, deletions, conflicts and submodules are not among them.
+   */
+  worktreeChanges: string[]
 }
 
+const OID_PREFIX = '# branch.oid '
 const HEAD_PREFIX = '# branch.head '
 const UPSTREAM_PREFIX = '# branch.upstream '
 const AHEAD_BEHIND_RE = /^# branch\.ab \+(\d+) -(\d+)$/
 const CHANGED_ENTRY_RE = /^[12u] /
+const RENAMED_ENTRY_RE = /^2 /
 const UNTRACKED_ENTRY_RE = /^\? /
+/** An ordinary or renamed entry that is no submodule: its state in the worktree, and its path after the fields before it. */
+const FILE_ENTRY_RE = /^(?:1 .(.) N\S* (?:\S+ ){5}|2 .(.) N\S* (?:\S+ ){6})([^]*)$/
+/** Nothing on disk to compare: the same as the index, or gone. */
+const NOT_COMPARED: ReadonlySet<string> = new Set(['.', 'D'])
 
 function valueAfter(lines: readonly string[], prefix: string): string | null {
   return lines.find((l) => l.startsWith(prefix))?.slice(prefix.length) || null
 }
 
-/** Reads the output of `git status --porcelain=v2 --branch`. Ignored files and unknown headers are skipped. */
+/** The headers and entries of `git status -z`, without the old name that follows a renamed entry. */
+function statusLines(text: string): string[] {
+  const fields = text.split('\0')
+  const lines: string[] = []
+  for (let i = 0; i < fields.length; i += RENAMED_ENTRY_RE.test(fields[i]) ? 2 : 1) lines.push(fields[i])
+  return lines
+}
+
+function worktreeChange(line: string): string[] {
+  const m = FILE_ENTRY_RE.exec(line)
+  return m && !NOT_COMPARED.has(m[1] ?? m[2]) ? [m[3]] : []
+}
+
+/** Reads the output of `git status --porcelain=v2 -z`, with or without `--branch`. Ignored files and unknown headers are skipped. */
 export function parseStatusV2(text: string): StatusV2 {
-  const lines = text.split(/\r?\n/)
+  const lines = statusLines(text)
   const head = valueAfter(lines, HEAD_PREFIX) ?? ''
   const detached = head === '(detached)'
   const counts = lines.map((l) => AHEAD_BEHIND_RE.exec(l)).find((m) => m !== null)
   return {
+    oid: valueAfter(lines, OID_PREFIX) ?? '',
     branch: detached ? '' : head,
     detached,
     upstream: valueAfter(lines, UPSTREAM_PREFIX),
     ahead: counts ? Number(counts[1]) : null,
     behind: counts ? Number(counts[2]) : null,
     dirty: lines.filter((l) => CHANGED_ENTRY_RE.test(l)).length,
-    untracked: lines.filter((l) => UNTRACKED_ENTRY_RE.test(l)).length
+    untracked: lines.filter((l) => UNTRACKED_ENTRY_RE.test(l)).length,
+    worktreeChanges: lines.flatMap(worktreeChange)
   }
 }
 
@@ -226,10 +266,13 @@ class GitReadError extends Error {}
 
 type Git = (...args: string[]) => Promise<GitResult>
 
+function requiredOutput(res: GitResult, command: string): string {
+  if (res.code !== 0) throw new GitReadError(`git ${command} failed`)
+  return res.stdout
+}
+
 async function required(git: Git, ...args: string[]): Promise<string> {
-  const res = await git(...args)
-  if (res.code !== 0) throw new GitReadError(`git ${args[0]} failed`)
-  return res.stdout.trim()
+  return requiredOutput(await git(...args), args[0]).trim()
 }
 
 /** For commands where exit 1 is the answer "no such thing". Any other failure is a failed read. */
@@ -240,54 +283,22 @@ async function optional(git: Git, ...args: string[]): Promise<string | null> {
   throw new GitReadError(`git ${args[0]} failed`)
 }
 
-/** Scopes the owner controls. Every other scope, or one git does not name, counts as the repository's. */
-const OWNER_SCOPES: ReadonlySet<string> = new Set(['system', 'global'])
-/** What defines a filter program: git's own keys, and the programs git-lfs runs inside its filter. */
-const FILTER_KEY_RE = /^filter\.[^]*\.(?:clean|smudge|process|required)$/i
-const LFS_EXTENSION_KEY_RE = /^lfs\.extension\.[^]*\.(?:clean|smudge)$/i
-const MAX_KEY_CHARS = 80
-
-interface ConfigEntry {
-  owner: boolean
-  key: string
-  /** Undefined for a key written without a value, which is not the same as an empty one. */
-  value: string | undefined
-}
-
-/** Reads `config --list --show-scope -z`: scope, then the key and its value on separate lines, each ended by a NUL. */
-function parseConfigList(text: string): ConfigEntry[] {
-  const fields = text.split('\0')
-  return fields.flatMap((field, i) => {
-    if (i % 2 === 0) return []
-    const at = field.indexOf('\n')
-    const [key, value] = at < 0 ? [field, undefined] : [field.slice(0, at), field.slice(at + 1)]
-    return [{ owner: OWNER_SCOPES.has(fields[i - 1]), key, value }]
-  })
+/** The runner with every filter program switched off, and the names of those; or why that cannot be done. */
+async function withoutFilters(git: GitRunner, worktreePath: string): Promise<{ git: GitRunner; names: ReadonlySet<string> } | { problem: string }> {
+  const res = await git(worktreePath, CONFIG_LIST)
+  if (res.code !== 0) return { problem: 'the git configuration could not be read' }
+  const off = filtersOff(res.stdout)
+  return 'problem' in off ? off : { git: withGitOptions(git, off.options), names: off.names }
 }
 
 /**
- * The first key by which the repository names a program the owner's configuration does not. A copy
- * of the owner's own filter, as `git lfs install --local` writes, runs what the owner trusts
- * already: each value must equal the owner's value in force, which git lists last.
- */
-function foreignFilterKey(entries: readonly ConfigEntry[]): string | undefined {
-  const trusted = new Map(entries.filter((e) => e.owner).map((e) => [e.key, e.value]))
-  const isCopy = (e: ConfigEntry): boolean => trusted.has(e.key) && trusted.get(e.key) === e.value
-  return entries.find((e) => !e.owner && (LFS_EXTENSION_KEY_RE.test(e.key) || (FILTER_KEY_RE.test(e.key) && !isCopy(e))))?.key
-}
-
-/**
- * Why the driver does not read this repository, as one line with secrets redacted; null when it may. It reads
- * configuration only, so it is safe on any repository, and never quotes a value. Filters from the
- * owner's own global or system configuration, such as git-lfs, and exact copies are no problem.
+ * Why the driver reads nothing in this repository, as one line with secrets redacted; null when it
+ * may: the configuration cannot be read, or it has a filter that cannot be switched off. It reads
+ * configuration only, so it is safe on any repository.
  */
 export async function gitFactProblem(git: GitRunner, worktreePath: string): Promise<string | null> {
-  const res = await git(worktreePath, ['config', '--list', '--show-scope', '-z'])
-  if (res.code !== 0) return "the repository's git configuration could not be read"
-  const foreign = foreignFilterKey(parseConfigList(res.stdout))
-  if (foreign === undefined) return null
-  const key = cleanText(foreign).replace(/[\p{C}\p{Z}]+/gu, ' ').slice(0, MAX_KEY_CHARS)
-  return `the repository's own git configuration defines a filter program (${key}) that is not the owner's; the driver does not run it`
+  const off = await withoutFilters(git, worktreePath)
+  return 'problem' in off ? off.problem : null
 }
 
 /** The worktree's own git folders. Fails unless `cwd` is the top of a work tree. */
@@ -364,8 +375,8 @@ async function compareWithBase(git: Git, tip: string, baseRef: string): Promise<
 }
 
 /** Fails when HEAD moved between reading the tip and the status: the two would describe different commits. */
-function checkSameCommit(tip: string, statusText: string): void {
-  if (/^# branch\.oid (\S+)/m.exec(statusText)?.[1] !== tip) throw new GitReadError('HEAD moved during the read')
+function checkSameCommit(tip: string, { oid }: StatusV2): void {
+  if (oid !== tip) throw new GitReadError('HEAD moved during the read')
 }
 
 const NO_UPSTREAM: Pick<GitFact, 'upstream' | 'ahead'> = { upstream: null, ahead: null }
@@ -382,20 +393,27 @@ async function readUpstream(git: Git, status: StatusV2): Promise<Pick<GitFact, '
   return { upstream: `origin/${ref.slice(REMOTE_REF_PREFIX.length)}`, ahead: status.ahead }
 }
 
-async function readFact(git: Git, cwd: string, baseHint: string): Promise<{ fact: GitFact; mergeBase: string | null }> {
+/** What `readFact` needs besides git: the filters that are switched off, and who asks which files are under them. */
+interface FilterQuestion {
+  names: ReadonlySet<string>
+  ask: (input: string) => Promise<string>
+}
+
+async function readFact(git: Git, cwd: string, baseHint: string, filters: FilterQuestion): Promise<{ fact: GitFact; mergeBase: string | null }> {
   const [layout, tip, statusText, remoteUrl, base] = await Promise.all([
     readLayout(git, cwd),
     required(git, 'rev-parse', '--verify', 'HEAD'),
-    required(git, '--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--untracked-files=normal'),
+    required(git, '--no-optional-locks', 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=normal'),
     optional(git, 'config', '--get', 'remote.origin.url'),
     resolveBase(git, baseHint)
   ])
-  checkSameCommit(tip, statusText)
   const status = parseStatusV2(statusText)
-  const [compared, tracked, commitSeconds] = await Promise.all([
+  checkSameCommit(tip, status)
+  const [compared, tracked, commitSeconds, treeUnknown] = await Promise.all([
     base?.ref ? compareWithBase(git, tip, base.ref) : NO_COMPARISON,
     readUpstream(git, status),
-    required(git, 'log', '-1', '--no-show-signature', '--format=%ct', tip)
+    required(git, 'log', '-1', '--no-show-signature', '--format=%ct', tip),
+    uncertainChange(status.worktreeChanges, filters.names, filters.ask)
   ])
   if (!/^\d+$/.test(commitSeconds)) throw new GitReadError('git log gave no commit time')
   const remote = remoteUrl ? parseRemoteUrl(remoteUrl) : null
@@ -404,6 +422,7 @@ async function readFact(git: Git, cwd: string, baseHint: string): Promise<{ fact
     branch: status.branch,
     dirty: status.dirty,
     untracked: status.untracked,
+    ...(treeUnknown !== null ? { treeUnknown } : {}),
     upstream: tracked.upstream,
     ahead: tracked.ahead,
     base: base?.name ?? null,
@@ -420,14 +439,17 @@ async function readFact(git: Git, cwd: string, baseHint: string): Promise<{ fact
 
 /**
  * The git facts of one worktree, and the merge base with its base branch. Null when the folder is
- * missing, is not the top of a work tree, has no commit, defines a filter program (see
+ * missing, is not the top of a work tree, has no commit, has a filter that cannot be switched off (see
  * `gitFactProblem`), or a required read failed. The upstream and base are as of the last fetch: this
  * reads no network. Changes inside a submodule are not counted, only a changed submodule commit is.
  */
 export async function collectGitFact(git: GitRunner, worktreePath: string, baseHint: string): Promise<{ fact: GitFact; mergeBase: string | null } | null> {
-  if ((await gitFactProblem(git, worktreePath)) !== null) return null
+  const off = await withoutFilters(git, worktreePath)
+  if ('problem' in off) return null
+  const run: Git = (...args) => off.git(worktreePath, args)
+  const ask = async (input: string): Promise<string> => requiredOutput(await off.git(worktreePath, FILTER_QUESTION, { input }), 'check-attr')
   try {
-    return await readFact((...args) => git(worktreePath, args), worktreePath, baseHint)
+    return await readFact(run, worktreePath, baseHint, { names: off.names, ask })
   } catch (err: unknown) {
     if (err instanceof GitReadError) return null
     throw err

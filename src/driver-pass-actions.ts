@@ -7,7 +7,6 @@
  */
 import { isDeepStrictEqual } from 'node:util'
 import { HOUR_MS, MAX_NUDGES_PER_HOUR, type DeliveryLedger } from './driver-deliveries'
-import { gitFactProblem } from './driver-git'
 import { canonicalPath, sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts'
 import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, type Plan, type SecondLook } from './driver-pass-look'
 import { entryFor, errorText, journal, updateOutcome, type GateRunRequest, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
@@ -251,7 +250,7 @@ function bindingProblem(before: GateBinding, now: GateBinding): string | null {
 }
 
 /** The request, made from the second look only, or why the run is off. */
-async function gateRequest(run: PassRun, look: SecondLook | string, planned: GatePlan, requestKey: string): Promise<GateRunRequest | string> {
+function gateRequest(run: PassRun, look: SecondLook | string, planned: GatePlan, requestKey: string): GateRunRequest | string {
   if (typeof look === 'string') return look
   const action = gateRunOf(look.decision)
   const { identity } = look.target
@@ -260,12 +259,6 @@ async function gateRequest(run: PassRun, look: SecondLook | string, planned: Gat
   const { gates, binding } = gatePlan(look.target, action, look.remote, look.record, look.policySha256, run.deps.now())
   const changed = bindingProblem(planned.binding, binding)
   if (changed) return changed
-  // The gate runner runs `git status` itself, which would start a program the worktree's configuration names.
-  const problem = await gitFactProblem(run.deps.git, identity.worktreePath)
-  if (problem) {
-    run.errors.push(`${sessionLabel(identity)}: the gates were not started: ${problem}`)
-    return problem
-  }
   const { mergeBase, policy } = look.remote
   const currentHashes = new Set((policy?.gates ?? []).map((g) => gateCommandHash(g, mergeBase)))
   return { key: identity.key, requestKey, identity, policySha256: look.policySha256, worktreePath: binding.worktreePath, tip: action.tip, ...(mergeBase ? { mergeBase } : {}), gates, projectGates: policy?.gates ?? [], ...(action.advisory ? { advisory: true } : {}), currentHashes }
@@ -280,7 +273,7 @@ async function startOne(run: PassRun, plan: Plan, planned: GatePlan): Promise<vo
   const action = gateRunOf(plan.decision)!
   const requestKey = writeIntent(run, o, action, planned.binding)
   if (!requestKey) return
-  const request = await gateRequest(run, await secondLook(run, plan), planned, requestKey)
+  const request = gateRequest(run, await secondLook(run, plan), planned, requestKey)
   if (typeof request === 'string') return cancel(run, o, action, request)
   if (!run.deps.startGateRun(request)) return cancel(run, o, action, 'another gate run is in progress')
   run.started += 1
@@ -288,7 +281,7 @@ async function startOne(run: PassRun, plan: Plan, planned: GatePlan): Promise<vo
 }
 
 async function simulateStart(run: PassRun, plan: Plan, planned: GatePlan): Promise<void> {
-  const request = await gateRequest(run, await secondLook(run, plan), planned, '')
+  const request = gateRequest(run, await secondLook(run, plan), planned, '')
   if (typeof request === 'string') return noteHold(run, plan, 'run-gates', `called off: ${request}`)
   run.simulated.started += 1
   rememberOnce(run, plan, 'run-gates')

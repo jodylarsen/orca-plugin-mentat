@@ -30,6 +30,8 @@ export interface FakeTree {
   mergeBase: string | null
   merged: boolean
   origin: string
+  /** One of the changed files is under a git filter: needs a `gitConfig` that defines `lfs`. */
+  filtered?: boolean
   fails?: boolean
 }
 
@@ -156,7 +158,7 @@ export class FakeWorld {
   /** Called when a message goes out: a test can change the world before the next one. */
   onSend: (request: NudgeRequest) => void = () => {}
   sendResult: NudgeSendResult | Error = { result: 'sent', requestId: 'req-1' }
-  /** What `git config --list --show-scope --name-only -z` prints, in every worktree. */
+  /** What `git config --list -z` prints, in every worktree. */
   gitConfig: () => string = () => ''
   /** Called with each CLI call before it is answered: a test can change the world half way. */
   onCli: (args: readonly string[]) => void = () => {}
@@ -196,11 +198,14 @@ export class FakeWorld {
     throw new Error(`unexpected call: ${call}`)
   }
 
-  readonly git: GitRunner = async (cwd, args) => {
+  readonly git: GitRunner = async (cwd, given, opts) => {
+    // What switches filters off stands before the command.
+    const args = given.slice(given.findIndex((a, i) => a !== '-c' && given[i - 1] !== '-c'))
     this.gitCwds.push(cwd)
     const t = this.trees.get(cwd)
     if (!t || t.fails) return { code: 128, stdout: '', stderr: 'fatal: not a git repository' }
     if (args[0] === 'config' && args.includes('--list')) return { code: 0, stdout: this.gitConfig(), stderr: '' }
+    if (args.includes('check-attr')) return { code: 0, stdout: filterAnswer(t, opts?.input ?? ''), stderr: '' }
     return { stderr: '', ...gitAnswer(t, args.join(' ')) }
   }
 }
@@ -237,15 +242,17 @@ function statusText(t: FakeTree): string {
     ...(t.upstream && t.ahead !== null ? [`# branch.ab +${t.ahead} -0`] : []),
     ...Array.from({ length: t.dirty }, (_, i) => `1 .M N... 100644 100644 100644 0 0 file${i}`),
     ...Array.from({ length: t.untracked }, (_, i) => `? new${i}`)
-  ].join('\n')
+  ].map((line) => `${line}\0`).join('')
 }
+
+const filterAnswer = (t: FakeTree, paths: string): string => paths.split('\0').filter(Boolean).map((p) => `${p}\0filter\0${t.filtered ? 'lfs' : 'unspecified'}\0`).join('')
 
 function gitAnswer(t: FakeTree, command: string): { code: number; stdout: string } {
   const ok = (stdout: string): { code: number; stdout: string } => ({ code: 0, stdout })
   if (command.startsWith('rev-parse --is-inside')) return ok('true\n\n/repo/.git/worktrees/x\n/repo/.git\n')
   if (command.startsWith('rev-parse')) return ok(`${t.tip}\n`)
-  if (command.includes('--porcelain=v2')) return ok(statusText(t))
-  if (command.includes('status --porcelain')) return ok(t.dirty + t.untracked > 0 ? ' M file' : '')
+  if (command.includes('--branch')) return ok(statusText(t))
+  if (command.includes('status --porcelain')) return ok(t.dirty + t.untracked > 0 ? '1 .M N... 100644 100644 100644 0 0 file\0' : '')
   if (command.startsWith('config')) return t.origin ? ok(`${t.origin}\n`) : { code: 1, stdout: '' }
   if (command.startsWith('show-ref')) return { code: command.endsWith('refs/remotes/origin/main') ? 0 : 1, stdout: '' }
   if (command.startsWith('rev-list')) return ok(`${t.aheadOfBase}\n`)
@@ -274,7 +281,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     uptime: () => 30 * 24 * 3600,
     pid: 4242,
     cli: (args, options) => world.cli(args, options),
-    git: (cwd, args) => world.git(cwd, args),
+    git: (cwd, args, opts) => world.git(cwd, args, opts),
     prLookup: async (host, repo, branch) => {
       world.prAsked.push(`${host} ${repo} ${branch}`)
       return { pr: world.pr, source: world.pr === null ? 'error' : 'ok' }
