@@ -50,6 +50,32 @@ merge must not rest on parsing them: the session that asked reads the findings a
 the `NEXT` line. A design review (`--branch`) gets the stances and the reviewer rules but
 has its own round count and no `NEXT` line.
 
+## Work reviews and reviews the tool picks itself
+
+A work review (`--work`) reviews committed work on a local branch before a pull request
+exists. The same process applies, with two differences.
+
+- **Rounds are counted for the repository and branch**, not for a pull request
+  (`workWholeRound`: the distinct heads of that branch with a whole review in which the
+  reviewers gave a review, plus this one). The repository is named `OWNER/REPO` from the URL
+  of `origin`, else `local/<folder name>`. These runs lie in their own folder (`work/`) and
+  have their own kind of verdict (`work`), so they are no round of any pull request and the
+  session driver does not read them.
+- **The tool picks the kind of review** (`chooseReviewScope`). Up to the cap it reviews the
+  whole diff from the merge base to the head. Past the cap it reviews only the changes since
+  the head reviewed last, whole or delta, when that head is an ancestor of this one. When it
+  is not (the history was rewritten), or no reviewed head is on record, it reviews the whole
+  diff and prints a line that says why. It never stops and asks for a flag.
+
+The `NEXT` line is worded for that (`flow: 'work'` of `nextStep`): it says what to fix and
+what to file, and then to commit and start the review again. It never names `--delta-from`.
+
+`--auto-delta --repo-dir DIR` gives a pull-request review the same choice (`flow: 'pr-auto'`):
+past the cap, a delta review from the head reviewed last when `DIR` holds both commits and
+one leads to the other, else the whole pull request. The MCP tool `review_work` uses it for
+its `pr` argument, because an agent calling a tool cannot add a flag. Without `--auto-delta`
+the pull-request flow is as described above.
+
 ## The session driver
 
 The driver lets a clean delta review stand for a whole one only after enough whole-PR
