@@ -516,6 +516,10 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
   the approved copy, and the panel shows both and says which one is in use. So a worker
   can neither weaken nor remove a gate by editing the file, and none of its worktree's files
   decide what runs.
+- **What is read.** Only a regular file of at most 256 KiB, also behind a link or on a network share. A pipe,
+  a device, a folder or a larger file is not read: the panel names the problem, nothing can be approved, and
+  no gate starts until it is put right, while work is still judged by the approved copy. The look at the
+  opened file counts, and opening never waits, because a read that does not return would stop the whole worker.
 - **Which repository.** `repo` (`owner/name`) and optionally `host` name the project's repository
   on its forge. With them, pull requests and CI are read only for a worktree whose `origin` is that
   repository; a worktree whose `origin` was pointed at a fork gets no forge facts and an alarm.
@@ -1053,6 +1057,8 @@ Forges and gates:
 - One long advisory run can keep another session's required gates waiting, because a run that has begun
   keeps the slot. A session that changes its worktree while its advisory gates run voids that run; it is
   tried again after 30 minutes.
+- A rules file on a network share that stops answering can still hold up the worker for as long as the
+  system's own time limit.
 - The diff guards follow what a gate's command names, not what that file calls in turn. When the owner
   approves other gates, a guard's receipt for the present tip is not made again.
 - A gate's raw output is in its log file until the command ends and the log is redacted. When that

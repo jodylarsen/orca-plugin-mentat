@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { APPROVED_POLICY_FILE, MAX_POLICY_BYTES, approvePolicy, policyState, readApprovedPolicy } from './driver-policy-store'
+import { APPROVED_POLICY_FILE, MAX_POLICY_BYTES, approvePolicy, policyState, readApprovedPolicy, readRulesFile } from './driver-policy-store'
 import { driverPaths, writeJsonAtomic, type DriverPaths } from './driver-store'
 import { policySha256 } from './quality-gates'
 
@@ -122,4 +123,71 @@ describe('policyState', () => {
       assert.deepEqual([state.config, state.approvedSha256, state.view.approved], [{ projects: {} }, '', false])
     })
   }
+})
+
+describe('a rules file that is no regular file, or too large', () => {
+  const onPosix = { skip: process.platform === 'win32' && 'there are no such files' }
+  const makePipe = (file: string): void => void execFileSync('mkfifo', [file])
+  const OVER = ' '.repeat(MAX_POLICY_BYTES + 1)
+
+  it('is not read from a pipe that has rules in it', onPosix, async () => {
+    const s = setup()
+    approve(s, policySha256(RULES))
+    fs.rmSync(s.policyFile)
+    makePipe(s.policyFile)
+    const writer = spawn('sh', ['-c', 'printf %s "$1" > "$2"', 'sh', RULES, s.policyFile], { stdio: 'ignore' })
+    try {
+      assert.match(policyState(s).view.problems.join(), /not a regular file/)
+    } finally {
+      writer.kill('SIGKILL')
+    }
+  })
+
+  const kinds: Array<[name: string, make: (file: string) => void, problem: RegExp]> = [
+    ['a pipe nobody writes to', makePipe, /not a regular file/],
+    ['a folder', (file) => fs.mkdirSync(file), /not a regular file/],
+    ['a device', (file) => fs.symlinkSync('/dev/zero', file), /not a regular file/],
+    ['a file over the limit', (file) => fs.writeFileSync(file, OVER), /larger than 256 KiB/]
+  ]
+  for (const [name, make, problem] of kinds) {
+    for (const linked of [false, true]) {
+      it(`is a problem at once for ${linked ? 'a link to ' : ''}${name}, and no gate may start`, onPosix, () => {
+        const s = setup()
+        approve(s, policySha256(RULES))
+        fs.rmSync(s.policyFile)
+        const target = linked ? path.join(path.dirname(s.policyFile), 'target') : s.policyFile
+        make(target)
+        if (linked) fs.symlinkSync(target, s.policyFile)
+        const state = policyState(s)
+        assert.match(state.view.problems.join(), problem)
+        assert.match(state.refused ?? '', problem)
+        assert.deepEqual([state.view.found, state.view.approved, state.changed], [true, false, true])
+        assert.equal(state.config.projects.example.gates[0].id, 'lint', 'the work is still judged by the approved copy')
+        const res = approve(s, policySha256(RULES))
+        assert.match(res.ok ? '' : res.error, problem)
+      })
+    }
+  }
+
+  it('is judged by the file that was opened, whatever stood there before', onPosix, () => {
+    const s = setup(null)
+    const regular = fs.statSync(path.dirname(s.policyFile) + '/..')
+    makePipe(s.policyFile)
+    assert.throws(() => readRulesFile(s.policyFile, () => Object.assign(regular, { isFile: () => true, size: 1 })), /not a regular file/)
+  })
+
+  it('is read through a link to a regular file, and a missing or edited file stops no gate', () => {
+    const s = setup()
+    approve(s, policySha256(RULES))
+    if (process.platform !== 'win32') {
+      const real = `${s.policyFile}.real`
+      fs.renameSync(s.policyFile, real)
+      fs.symlinkSync(real, s.policyFile)
+      assert.deepEqual([policyState(s).view.approved, policyState(s).refused], [true, undefined])
+    }
+    fs.writeFileSync(s.policyFile, OTHER)
+    assert.equal(policyState(s).refused, undefined)
+    fs.rmSync(s.policyFile)
+    assert.equal(policyState(s).refused, undefined)
+  })
 })

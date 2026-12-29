@@ -134,6 +134,8 @@ describe('driver settings', () => {
       [path.win32, '\\\\server\\share\\a.json', '\\\\server\\share\\a.json', false],
       [path.win32, '~/rules/a.json', 'C:\\Users\\example\\rules\\a.json', false],
       [path.win32, '~\\rules\\a.json', 'C:\\Users\\example\\rules\\a.json', false],
+      [path.win32, '\\\\.\\pipe\\rules', winDefault, true],
+      [path.win32, '//?/C:/rules/a.json', winDefault, true],
       [path.win32, 'rules\\a.json', winDefault, true],
       [path.win32, 'C:a.json', winDefault, true],
       [path.win32, '/srv/a.json', winDefault, true]

@@ -17,6 +17,7 @@ export interface ApprovedPolicy {
   approvedAt: number
 }
 
+/** Throws when the file cannot be read. */
 export type PolicyReader = (file: string) => string
 
 export const APPROVED_POLICY_FILE = 'policy-approved.json'
@@ -30,10 +31,42 @@ function isMissing(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT'
 }
 
-/** The file as text. Bytes that are not UTF-8 are refused: the text would not be the bytes the hash stands for. */
-const readUtf8: PolicyReader = (file) => {
-  if (fs.statSync(file).size > MAX_POLICY_BYTES) throw new Error(tooLarge())
-  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(file))
+/** What stands at the path is not read at all. */
+class RefusedFileError extends Error {}
+
+const notRegular = (file: string): Error => new RefusedFileError(`${file} is not a regular file, so it is not read`)
+/** Opening a pipe would wait for a writer, and a terminal could become this process's own. Windows has neither flag. */
+const OPEN_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOCTTY ?? 0)
+
+/** At most one byte more than the limit, whatever size the file said it has. */
+function readBytes(fd: number): Buffer {
+  const buffer = Buffer.alloc(MAX_POLICY_BYTES + 1)
+  let length = 0
+  while (length < buffer.length) {
+    const read = fs.readSync(fd, buffer, length, buffer.length - length, null)
+    if (read === 0) break
+    length += read
+  }
+  return buffer.subarray(0, length)
+}
+
+/**
+ * The file as text. Only a regular file is read, because a read from a pipe or a device may never
+ * return, and the whole worker would wait with it. The path is looked at first, since opening a device
+ * can have an effect; what counts is the look at the opened file. Bytes that are not UTF-8 are refused:
+ * the text would not be the bytes the hash stands for.
+ */
+export function readRulesFile(file: string, look: (file: string) => Pick<fs.Stats, 'isFile'> = fs.statSync): string {
+  if (!look(file).isFile()) throw notRegular(file)
+  const fd = fs.openSync(file, OPEN_FLAGS)
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw notRegular(file)
+    const bytes = readBytes(fd)
+    if (bytes.length > MAX_POLICY_BYTES) throw new RefusedFileError(tooLarge())
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 function tooLarge(): string {
@@ -42,7 +75,7 @@ function tooLarge(): string {
 
 function readLimited(file: string, readFile: PolicyReader): string {
   const text = readFile(file)
-  if (Buffer.byteLength(text, 'utf8') > MAX_POLICY_BYTES) throw new Error(tooLarge())
+  if (Buffer.byteLength(text, 'utf8') > MAX_POLICY_BYTES) throw new RefusedFileError(tooLarge())
   return text
 }
 
@@ -76,7 +109,7 @@ export function approvePolicy(input: {
   now: number
   readFile?: PolicyReader
 }): { ok: true; approved: ApprovedPolicy } | { ok: false; error: string } {
-  const { paths, policyFile, shownSha256, now, readFile = readUtf8 } = input
+  const { paths, policyFile, shownSha256, now, readFile = readRulesFile } = input
   let text: string
   try {
     text = readLimited(policyFile, readFile)
@@ -108,34 +141,38 @@ export interface PolicyState {
   view: DriverGatesView
   /** The file is gone or is no longer the approved one; the approved copy stays in use. */
   changed: boolean
+  /** There is something at the path that is not read: no regular file, or too large. No gate starts until that is put right. */
+  refused?: string
   /** The approved copy cannot be used: `config` is empty because nothing is known, not because there are no rules. */
   error?: string
 }
 
 /** The rules file for the panel. A file that cannot be read has a problem and nothing to approve. */
-function fileView(file: string, approvedSha256: string, readFile: PolicyReader): Pick<PolicyState, 'view' | 'fileConfig'> {
+function fileView(file: string, approvedSha256: string, readFile: PolicyReader): Pick<PolicyState, 'view' | 'fileConfig' | 'refused'> {
   try {
     const text = readLimited(file, readFile)
     return { view: gatesView({ file, text, approvedSha256 }), fileConfig: parsePolicy(text).config }
   } catch (err: unknown) {
     const none = gatesView({ file, text: null, approvedSha256 })
-    return { view: isMissing(err) ? none : { ...none, found: true, problems: [errorText(err)] } }
+    if (isMissing(err)) return { view: none }
+    return { view: { ...none, found: true, problems: [errorText(err)] }, ...(err instanceof RefusedFileError ? { refused: `the project rules file cannot be used: ${err.message}` } : {}) }
   }
 }
 
 /** What one pass needs to know about the rules. */
 export function policyState(input: { paths: DriverPaths; policyFile: string; readFile?: PolicyReader }): PolicyState {
-  const { paths, policyFile, readFile = readUtf8 } = input
+  const { paths, policyFile, readFile = readRulesFile } = input
   const { approved, error } = readApprovedPolicy(paths)
   const parsed = approved ? parsePolicy(approved.text) : null
   const unusable = error ?? (parsed && parsed.problems.length > 0 ? `the approved project rules can no longer be used: ${parsed.problems.join('; ')}` : undefined)
   const approvedSha256 = unusable ? '' : (approved?.sha256 ?? '')
-  const { view, fileConfig } = fileView(policyFile, approvedSha256, readFile)
+  const { view, fileConfig, refused } = fileView(policyFile, approvedSha256, readFile)
   return {
     config: unusable || !parsed ? EMPTY_CONFIG : parsed.config,
     approvedSha256,
     view,
     ...(fileConfig ? { fileConfig } : {}),
+    ...(refused ? { refused } : {}),
     changed: approvedSha256 !== '' && view.sha256 !== approvedSha256,
     ...(unusable ? { error: unusable } : {})
   }

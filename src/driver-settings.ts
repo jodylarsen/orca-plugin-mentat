@@ -148,6 +148,7 @@ function readPolicyFile(raw: string, home: string, pathApi: DriverPathApi): Read
   const text = raw.trim()
   if (!text) return { value: fallback, problems: [] }
   const windows = pathApi.normalize('a/b') !== 'a/b'
+  if (windows && /^[\\/]{2}[.?][\\/]/.test(text)) return refused('the path names a device, not a file')
   if (text.startsWith('~/') || (windows && text.startsWith('~\\'))) {
     const file = pathApi.join(home, text.slice(2))
     // What every path inside home starts with: the home folder and its separator.

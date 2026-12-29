@@ -352,6 +352,28 @@ describe('the gate job', () => {
     assert.equal(recordOf(s.dir, 's1').state, 'gates_failed')
   })
 
+  it('starts no gate, and no further one, while the rules file is something else than a file', async () => {
+    const s = await started()
+    const swap = (make: () => void): void => {
+      fs.rmSync(s.policyFile, { recursive: true })
+      make()
+    }
+    swap(() => fs.mkdirSync(s.policyFile))
+    s.gateCalls[0].finish()
+    await s.timers.settle()
+    assert.equal(s.gateCalls.length, 1)
+    assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), /called off: the project rules file cannot be used: .*not a regular file/)
+    await s.service.passNow()
+    await s.timers.settle()
+    assert.equal(s.gateCalls.length, 1)
+    assert.match(readJournalTail(s.deps.paths, 50).filter((e) => e.event === 'run-gates').map((e) => e.detail).join('\n'), /the project rules file cannot be used/)
+    assert.match(s.service.view()?.gates.problems.join() ?? '', /not a regular file/)
+    swap(() => fs.writeFileSync(s.policyFile, RULES))
+    await s.service.passNow()
+    await s.timers.settle()
+    assert.equal(s.gateCalls.length, 2)
+  })
+
   describe('with a secret in what a gate or git printed', () => {
     const SECRET = 'ghp_' + 'a'.repeat(36)
     /** The secret is in no file of the driver, view, note, message, notification or logged error. */

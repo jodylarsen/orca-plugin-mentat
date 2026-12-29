@@ -310,7 +310,7 @@ function startStopped(run: PassRun, { o, real }: Plan, { tip, advisory = false }
   // The session may go on while its advisory gates run, so that a run of those is given up is no fault.
   if (givenUp && !advisory) run.errors.push(`${sessionLabel(identity)}: the last gate run was given up: ${givenUp}`)
   const taken = deps.gateJob() || (!real && simulated.started > 0) ? 'another gate run is in progress' : null
-  return run.blocked ?? (real ? deps.mayAct(identity.project) : null) ?? givenUp ?? taken
+  return run.blocked ?? (real ? deps.mayAct(identity.project) : null) ?? deps.readPolicy().refused ?? givenUp ?? taken
 }
 
 /** Start one gate job, required gates first, then for the session idle longest. The others wait: one runs on the machine at a time. */

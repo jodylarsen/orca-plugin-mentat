@@ -170,6 +170,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     if (!settings.runGates) return 'gate runs are off now'
     const rules = policyState({ paths, policyFile: settings.policyFile })
     if (rules.approvedSha256 !== policySha256) return 'the approved project rules changed'
+    if (rules.refused) return rules.refused
     const holds = deps.facts.holds()
     if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`
     const { projectPaused, agentPaused, projectExcluded } = holdFact(identity, holds.sources)
