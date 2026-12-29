@@ -475,6 +475,11 @@ reason and, once per facts key, the journal gets a `would` entry.
     the facts say, and the next step in the panel and in the supervisor's check says that the tree has to be
     settled first.
 
+14. The last message of a chat is listed whole (`chat-cut`). Orca cuts it (§4.3), and a question at an end nobody
+    saw may be open, so such a chat gets no message, whatever the step and also with `driverDriveChats` on. The state
+    stays what the facts say. Like the other guards on the session it holds a gate run too, as a question that is
+    seen does.
+
 **Merges are off by default.** The kind `merge` has a setting of its own, `driverNudgeMerge`, off until
 the owner turns it on, whatever `driverDisabledRules` says. The default criteria check commits, CI and
 the pull request, not a review, and most projects have rules for a merge that the driver cannot check.
@@ -557,6 +562,12 @@ a bare run closes one. The driver keeps the last 2,000 characters of a message
 (`LAST_MESSAGE_MAX_CHARS`). All of them are read for a question and for the line `BLOCKED: ...`, and the last 600 for the other patterns. When a message was cut and what is
 left of it is nothing but items of a list and closing lines, the question over them may have been cut off, so it
 counts as one; with a paragraph of prose in it, it is a report.
+
+**A chat's message is cut from the other side.** Orca's agent list gives only about the first 200 characters of a
+chat's last message, with no mark that there was more; a terminal's is whole. The end, where an agent asks, is then
+missing. A chat whose listed message has 195 characters or more counts as cut (`messageMayBeCut`; the limit was observed and
+is not documented). What its start says is still read and can hold the session, but nothing it says leads to a message:
+the guard `chat-cut` holds every one (§4.2), an answer to an offer included.
 
 Reading the last message is the first line of defence, and it misses some questions (§12, known limits). The second is in
 every message itself: an agent with an open question the step depends on answers `BLOCKED:` and repeats it, which
@@ -1027,7 +1038,7 @@ driver's folder: the owner is told of that at once and by itself (§6), and the 
 | `driverRunGates` | false | The driver runs quality gates (act mode) |
 | `driverPolicyFile` | empty | Project rules file; empty is `<home>/.mentat/driver-projects.json` |
 | `driverAnswerNextStep` | true | Send the next-step nudge to a session that asked about or offered that same step |
-| `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10) |
+| `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10); not to one whose last message is cut (§4.2, guard 14) |
 | `driverDisabledRules` | empty | Comma-separated kinds of nudge that are not sent: `interrupted`, `continue`, `commit`, `fix-gates`, `push`, `open-pr`, `resolve-conflict`, `fix-ci`, `run-review`, `fix-review`, `undraft`, `merge`, `exit-routine` (§4.2) |
 | `driverNudgeMerge` | false | Ask a session to merge once every criterion before the merge is met, and say yes to its offer to. Off, because the default criteria do not check a review (§4.2) |
 
@@ -1183,9 +1194,10 @@ and from files in the state folder, and the worker runs as the same user as the 
 - It never nudges the supervisor, a question session or a briefing session, and does nothing
   while it cannot tell which sessions those are.
 - A chat's unsent text cannot be read. What is not read is unknown, and unknown never leads to a
-  message, so chats are judged and never sent to unless `driverDriveChats` is on. With it on, a message
-  can arrive while the owner is typing there. In a terminal the text is looked for before each message,
-  and nothing is sent when the screen cannot be read.
+  message, so chats are judged and never sent to unless `driverDriveChats` is on. With it on, a chat
+  whose last message is listed only in part still gets none, and a message can arrive while the owner is
+  typing there. In a terminal the text is looked for before each message, and nothing is sent when the
+  screen cannot be read.
 - A session is not sent to, and no gate runs in its worktree, while another session there is in a turn
   or waits for input.
 - Paused and excluded projects are never acted on.
@@ -1215,7 +1227,7 @@ reviews are read only when the forge is set up (`prReview*` settings, or `GH_TOK
    Merges are not asked for until `driverNudgeMerge` is on. Before that, add `review-clean` to the criteria
    of each project that wants a review before a merge.
    Chats get no message until `driverDriveChats` is on; look at how many `stop` lines name the guard
-   `chat` before deciding.
+   `chat` before deciding, and how many also name `chat-cut`: those chats get no message with it on either.
 3. **Advisory gates in that project.** Write the project rules with every gate `"required": false` and
    no `gates-pass`, approve them in the panel, and set `driverRunGates` = on. The gates run on each tip and
    are shown, and no work waits for them. Watch how long they take, whether they fail on work that is
@@ -1360,6 +1372,9 @@ Sessions:
 - **What is held without need.** A yes/no question the agent answers itself, a wh-question answered in a list, "I'll
   hold off until ..." about a person other than the owner, and a cut message of nothing but list items. Such a session
   is listed as waiting for the owner until its next turn.
+- **Chats with long last messages.** A chat whose last message is about 200 characters or longer is never sent to, so with
+  `driverDriveChats` on only chats with short last messages are driven, until the driver reads the whole message (not
+  built). The state shown for such a chat can be wrong: one that waits for the owner can show as ready to merge.
 - A session that is `blocked` only from its words still counts as busy for the others in its worktree.
 - Over finished work a refusal in plain words, without a line `BLOCKED: ...`, is no blocker: it does not hold the exit
   routine, and is not put on the list for it. The exit routine is asked for once for a tip, so a refusal that is the

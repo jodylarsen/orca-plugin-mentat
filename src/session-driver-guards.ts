@@ -38,6 +38,10 @@ const IDLE_STATUSES: ReadonlySet<string> = new Set(['done', 'idle', 'error'])
 export interface OwnStatus {
   ownStatus?: AgentState
 }
+/** Part of a session's facts: only the start of its last message may be listed, so what the agent asks at its end is not known. */
+export interface CutMessage {
+  messageMayBeCut?: true
+}
 export const isBlockedByText = ({ ownStatus }: SessionFact & OwnStatus): boolean => ownStatus !== undefined
 
 /** Something that keeps an action back. */
@@ -82,7 +86,7 @@ export const idleSince = ({ statusSince, lastTurnEndedAt = 0 }: SessionFact): nu
 /** Guards 1 to 4 and the gate run's own condition, in their order: everything that keeps the action back now. */
 export function heldGuards({ settings, identity, facts, record, now }: GuardInput, due: Due): Held[] {
   const { holds, git } = facts
-  const session: SessionFact & OwnStatus = facts.session
+  const session: SessionFact & OwnStatus & CutMessage = facts.session
   // An action is due only when the rules did not take the message's words for a blocker.
   const status = session.ownStatus ?? session.status
   const idleMs = now - idleSince(session)
@@ -99,6 +103,7 @@ export function heldGuards({ settings, identity, facts, record, now }: GuardInpu
     ['earlier-action', Boolean(record?.intent) && 'an earlier action is not confirmed yet'],
     // Whether the owner is typing in a chat cannot be read, and what is not known holds.
     ['chat', session.kind === 'chat' && !settings.driveChats && 'chats are not driven (driverDriveChats is off)'],
+    ['chat-cut', session.messageMayBeCut === true && "Orca lists only the start of this chat's last message, so a question at its end cannot be seen"],
     ['dirty', due.kind === 'run-gates' && git !== null && git.dirty + git.untracked > 0 && 'the worktree is not clean']
   ]
   return [...observedBecause(settings, identity.project), ...findings(list)]

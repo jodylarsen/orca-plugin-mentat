@@ -415,7 +415,7 @@
       {
         "key": "driverDriveChats",
         "title": "Session driver: act on chats",
-        "description": "Off: chats are only observed. The driver shows the state of their work, sends them nothing and runs no gates for them, because it cannot see whether you have unsent text in a chat. On: chats are treated like terminals, and a message can arrive while you are typing there.",
+        "description": "Off: chats are only observed. The driver shows the state of their work, sends them nothing and runs no gates for them, because it cannot see whether you have unsent text in a chat. On: chats are treated like terminals, except that one whose last message Orca lists only in part (about 200 characters or longer) still gets no message and no gate run. A message can arrive while you are typing there.",
         "type": "boolean",
         "default": false
       },

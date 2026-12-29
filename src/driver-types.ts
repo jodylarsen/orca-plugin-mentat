@@ -562,7 +562,7 @@ export type GuardId =
   | 'idle-time'
   | 'draft'
   | 'earlier-action'
-  | 'chat'
+  | 'chat' | 'chat-cut'
   | 'dirty'
   | 'gate-slot'
   | 'exit-asked'

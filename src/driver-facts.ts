@@ -19,7 +19,7 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { isPausedWithCoordinator, type CoordinatorLinks, type Coordinators } from './coordinator-links'
 import type { DoubleListing } from './driver-listed-twice'
-import type { OwnStatus } from './session-driver-guards'
+import type { CutMessage, OwnStatus } from './session-driver-guards'
 import { errorText } from './driver-scrub'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
 import { findProjectName, slugProject } from './project-name'
@@ -38,6 +38,12 @@ import {
 
 /** An agent's last message is kept to this length. */
 export const LAST_MESSAGE_MAX_CHARS = 2_000
+/**
+ * From this length on a chat's listed message may be only its start. `orca agent list` was seen to cut the
+ * message of a chat at 200 characters, 199 when a space was last, without a mark; that of a terminal is whole.
+ * An observation and no documented limit, so a little less counts too.
+ */
+const CHAT_MESSAGE_CUT_CHARS = 195
 const REASON_MAX_CHARS = 200
 /** An update time before this is not a time in ms (seconds, zero, a counter). */
 const EARLIEST_SANE_MS = Date.UTC(2020, 0, 1)
@@ -177,7 +183,7 @@ function isReachable(agent: Json, terminal: unknown | undefined): boolean {
 }
 
 /** What a session is doing. The end of a long last message is kept, as that is where an agent asks. */
-export function sessionFact(agent: unknown, terminal: unknown | undefined, signals: SessionSignals): SessionFact & OwnStatus {
+export function sessionFact(agent: unknown, terminal: unknown | undefined, signals: SessionSignals): SessionFact & OwnStatus & CutMessage {
   const a = rec(agent)
   const message = str(a.lastAssistantMessage) ?? ''
   const raw = effectiveRawState(a)
@@ -192,6 +198,7 @@ export function sessionFact(agent: unknown, terminal: unknown | undefined, signa
     statusSince: signals.statusSince,
     reachable: isReachable(a, terminal),
     lastMessage: message.slice(-LAST_MESSAGE_MAX_CHARS),
+    ...(isChat(a) && message.length >= CHAT_MESSAGE_CUT_CHARS ? { messageMayBeCut: true as const } : {}),
     permissionWait: signals.permissionWait,
     ownerDraft: signals.ownerDraft,
     ...(signals.lastTurnOutcome ? { lastTurnOutcome: signals.lastTurnOutcome } : {})
