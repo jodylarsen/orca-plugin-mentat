@@ -321,16 +321,17 @@ describe('turn outcomes', () => {
 })
 
 describe('the gate job', () => {
-  const started = async () => {
+  const started = async (rules = RULES, prepare: (world: FakeWorld) => void = () => {}) => {
     // The gate runner looks at the folder itself.
     const worktree = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-gates-')))
     dirs.push(worktree)
     const s = { ...setup({ driverRunGates: true }, [session('s1', { worktree }), tree()]), worktree }
-    fs.writeFileSync(s.policyFile, RULES)
-    assert.deepEqual(await s.service.approvePolicy(policySha256(RULES)), { ok: true })
+    prepare(s.world)
+    fs.writeFileSync(s.policyFile, rules)
+    assert.deepEqual(await s.service.approvePolicy(policySha256(rules)), { ok: true })
     s.service.start()
     await s.timers.advance(POKE_DELAY_MS)
-    assert.deepEqual(s.gateCalls.map((c) => c.argv), [['lint']])
+    if (rules === RULES && s.world.gitConfig() === '') assert.deepEqual(s.gateCalls.map((c) => c.argv), [['lint']])
     return s
   }
 
@@ -401,6 +402,46 @@ describe('the gate job', () => {
         assertClean(s)
       })
     }
+
+    /** Longer than what is kept of a line, with the start of the secret inside: the cut leaves a piece no pattern knows. */
+    const cutAt = (chars: number, before = ''): string => `${before.padEnd(chars - 20, 'x')} ${SECRET}`
+
+    it('keeps the piece a cut would leave out of what the diff guards quote', async () => {
+      const guards = JSON.stringify({ schema: 1, projects: { example: { base: 'main', gates: [{ id: 'guards', kind: 'guard', argv: ['mentat:diff-guards'] }] } } })
+      const added = cutAt(200, "it.skip('")
+      const diff = `diff --git a/src/a.test.ts b/src/a.test.ts\n--- a/src/a.test.ts\n+++ b/src/a.test.ts\n@@ -0,0 +1 @@\n+${added}\n`
+      const s = await started(guards, (world) => {
+        const git = world.git.bind(world)
+        Object.assign(world, { git: async (cwd: string, args: readonly string[]) => (args.includes('diff') ? { code: 0, stdout: diff, stderr: '' } : git(cwd, args)) })
+      })
+      const [receipt] = recordOf(s.dir, 's1').receipts
+      assert.deepEqual([receipt.gateId, receipt.passed], ['guards', false])
+      assert.match(receipt.logTail, /skip-marker src\/a\.test\.ts:1: it\.skip\(/)
+      await s.timers.advance(POKE_DELAY_MS)
+      assert.match(s.world.sent[0].body, /it\.skip\(/)
+      assertClean(s)
+    })
+
+    it('keeps a key of the git configuration out of the line about a run that was called off', async () => {
+      const s = await started(RULES, (world) => {
+        let reads = 0
+        // The pass and the second look read the repository; what comes after is the check right before the start.
+        world.gitConfig = () => (++reads > 2 ? `local\0${cutAt(80, 'filter.')}.clean\ncat\0` : '')
+      })
+      assert.equal(s.gateCalls.length, 0)
+      assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), /called off: the repository's own git configuration defines a filter program/)
+      assertClean(s)
+    })
+
+    it('keeps the piece a cut would leave out of an error of the session list', async () => {
+      const s = await started()
+      s.world.onCli = (args) => {
+        if (args[0] === 'agent') throw new Error(cutAt(200 - 'agent list: '.length))
+      }
+      await s.timers.advance(INTERVAL)
+      assert.match(s.service.view()?.error ?? '', /agent list: x/)
+      assertClean(s)
+    })
   })
 
   it('runs the gates of a project that has only advisory ones, and keeps a failure to itself', async () => {

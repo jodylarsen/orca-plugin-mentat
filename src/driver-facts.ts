@@ -18,6 +18,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { slugProject } from './blocker-document'
+import { errorText } from './driver-scrub'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
 import { deriveSessionState } from './session-states'
@@ -316,8 +317,8 @@ export function bootTimeMs(now: number, uptimeSeconds: number): number {
 // ---------------------------------------------------------------------------
 
 function reasonOf(what: string, err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err)
-  return `${what}: ${text.replace(/\s+/g, ' ').trim()}`.slice(0, REASON_MAX_CHARS)
+  // Redacted before it is cut to length.
+  return `${what}: ${errorText(err).replace(/\s+/g, ' ').trim()}`.slice(0, REASON_MAX_CHARS)
 }
 
 /** One complete list from Orca, or why it cannot be used. */

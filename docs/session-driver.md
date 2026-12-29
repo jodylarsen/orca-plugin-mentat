@@ -482,8 +482,9 @@ policy-approved.json                 the approved copy of the project rules
   owner only (mode `0600`, new folders `0700`); a journal that was open to others is closed at the next
   line. Windows has no such modes and relies on the folder's own permissions. Secrets are redacted where
   text comes in, with the scrubber gate logs go through: a session's title and last message, a pull
-  request's URL, base and check names, a gate's output, git's own errors, the names of files a gate
-  left behind, and the text of errors (`src/driver-scrub.ts`). The redaction
+  request's URL, base and check names, a gate's output, the lines the diff guards quote, git's own
+  errors and configuration keys, the names of files a gate left behind, and the text of errors
+  (`src/driver-scrub.ts`). Text is redacted whole and cut to length afterwards. The redaction
   goes by known shapes and by names such as `token:`; it does not find every secret. The names of
   branches, worktrees and files are stored as they are.
 - **Delivery ledger.** `deliveries.json` holds the messages of all sessions and is read and written

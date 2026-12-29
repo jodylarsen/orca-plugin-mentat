@@ -13,6 +13,7 @@
 import { execFile, type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
+import { cleanText } from './driver-scrub'
 import type { GitFact } from './driver-types'
 import { buildTestEnv } from './pr-lifecycle-test'
 
@@ -276,7 +277,7 @@ function foreignFilterKey(entries: readonly ConfigEntry[]): string | undefined {
 }
 
 /**
- * Why the driver does not read this repository, as one line; null when it may. It reads
+ * Why the driver does not read this repository, as one line with secrets redacted; null when it may. It reads
  * configuration only, so it is safe on any repository, and never quotes a value. Filters from the
  * owner's own global or system configuration, such as git-lfs, and exact copies are no problem.
  */
@@ -285,7 +286,7 @@ export async function gitFactProblem(git: GitRunner, worktreePath: string): Prom
   if (res.code !== 0) return "the repository's git configuration could not be read"
   const foreign = foreignFilterKey(parseConfigList(res.stdout))
   if (foreign === undefined) return null
-  const key = foreign.replace(/[\p{C}\p{Z}]+/gu, ' ').slice(0, MAX_KEY_CHARS)
+  const key = cleanText(foreign).replace(/[\p{C}\p{Z}]+/gu, ' ').slice(0, MAX_KEY_CHARS)
   return `the repository's own git configuration defines a filter program (${key}) that is not the owner's; the driver does not run it`
 }
 

@@ -7,6 +7,7 @@
  *
  * Pure. Only added lines count for markers, since removing a suppression is an improvement.
  */
+import { cleanText } from './driver-scrub'
 import type { GateDef } from './driver-types'
 import { gatesDefinedBy, isPackageFile, runsPackageScripts } from './gate-definitions'
 
@@ -229,7 +230,9 @@ function scanFile(file: FileChange, sources: GateSources): GuardFinding[] {
   const rules = LINE_RULES.filter((rule) => (rule.files ? rule.files.test(file.newPath) : !PROSE_FILES.test(file.newPath)))
   for (const { line, text } of file.added) {
     const kinds = new Set(rules.filter((rule) => rule.line.test(text)).map((rule) => rule.kind))
-    for (const kind of kinds) findings.push({ kind, file: file.newPath, line, text: text.trim().slice(0, MAX_FINDING_TEXT_CHARS) })
+    // Redacted before it is cut: a cut leaves a piece of a secret that no pattern knows.
+    const quoted = kinds.size > 0 ? cleanText(text.trim()).slice(0, MAX_FINDING_TEXT_CHARS) : ''
+    for (const kind of kinds) findings.push({ kind, file: file.newPath, line, text: quoted })
   }
   return findings
 }
