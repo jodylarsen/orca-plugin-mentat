@@ -36,6 +36,15 @@ describe('the files that say what a gate does', () => {
     assert.deepEqual(gatesDefinedBy('package.json', [gate(['make', 'test'])], true), [])
   })
 
+  it('does not regard the case of a name, as the file systems of macOS and Windows do not', () => {
+    for (const file of ['MAKEFILE', 'makeFile', 'gnumakefile', 'build/RULES.MK']) assert.deepEqual(gatesDefinedBy(file, [gate(['make'])], false), ['check'], file)
+    assert.deepEqual(gatesDefinedBy('web/Package.JSON', [gate(['npm', 'test'])], true), ['check'])
+    assert.deepEqual(gatesDefinedBy('Scripts/Check.sh', [gate(['scripts/check.sh'])], false), ['check'])
+    for (const file of ['Jest.config.js', '.NPMRC', 'web/TSConfig.json', '.GitHub/Workflows/ci.yml', 'ConfTest.py', 'Clippy.toml', '.GolangCI.yml', '.GitAttributes']) {
+      assert.deepEqual(scan(changed(file), []), [['gate-config', file, 'file changed']], file)
+    }
+  })
+
   it('has package.json for node --run', () => {
     for (const argv of [['node', '--run', 'test'], ['node.exe', '--run=test'], ['sh', '-c', 'cd web && node --run test']]) {
       assert.deepEqual(gatesDefinedBy('web/package.json', [gate(argv)], true), ['check'], argv.join(' '))

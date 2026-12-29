@@ -692,7 +692,8 @@ reported as deleted, also when the new name is one of a test, and every marker i
 
 It also reports a change to **what an approved gate runs**, because the owner approved the command and
 not the file behind it (`src/gate-definitions.ts`). It looks at every gate of the project, also those
-that are not due, and names the file and the gate:
+that are not due, and names the file and the gate. The case of a file's name does not count,
+as it does not on macOS and Windows:
 
 - a file the gate's `argv` names by its path in the repository, from the gate's folder, also behind an
   interpreter, an option (`--config=x`) or in a command line (`sh -c "..."`);

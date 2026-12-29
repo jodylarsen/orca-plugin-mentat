@@ -10,27 +10,28 @@ import type { GateDef } from './driver-types'
 /** Programs that take their commands from the `scripts` of a package.json. */
 const PACKAGE_RUNNERS: ReadonlySet<string> = new Set(['npm', 'pnpm', 'yarn', 'bun'])
 const MAKE_PROGRAMS: ReadonlySet<string> = new Set(['make', 'gmake'])
-const MAKE_FILE = /(?:^|\/)(?:GNUmakefile|[Mm]akefile|[^/]+\.mk)$/
-const PACKAGE_FILE = /(?:^|\/)package\.json$/
+const MAKE_FILE = /(?:^|\/)(?:GNUmakefile|makefile|[^/]+\.mk)$/i
+const PACKAGE_FILE = /(?:^|\/)package\.json$/i
 
 /**
  * The files that tell a common tool what to check, whichever gate starts it: the guards report a change
  * to one also when no gate names it. Left out are files that change with every dependency
- * (`Cargo.toml`, `go.mod`, `pyproject.toml`, `package.json` but for its scripts).
+ * (`Cargo.toml`, `go.mod`, `pyproject.toml`, `package.json` but for its scripts). Here and below the
+ * case of a name does not count: on macOS and Windows a tool opens the file whatever its case.
  */
 export const TOOL_CONFIG_FILES: ReadonlyArray<{ tools: string; file: RegExp }> = [
-  { tools: 'forge workflows', file: /^\.(?:github|forgejo|gitea)\/workflows\// },
-  { tools: 'JavaScript linters and compilers', file: /(?:^|\/)(?:\.eslintrc[^/]*|eslint\.config\.[^/]+|biome\.json[^/]*|tsconfig[^/]*\.json)$/ },
+  { tools: 'forge workflows', file: /^\.(?:github|forgejo|gitea)\/workflows\//i },
+  { tools: 'JavaScript linters and compilers', file: /(?:^|\/)(?:\.eslintrc[^/]*|eslint\.config\.[^/]+|biome\.json[^/]*|tsconfig[^/]*\.json)$/i },
   {
     tools: 'JavaScript test runners',
-    file: /(?:^|\/)(?:(?:jest|vitest|playwright|cypress|ava)(?:\.[\w-]+)?\.config(?:\.[\w-]+)?\.(?:[cm]?[jt]s|json)|vitest\.workspace\.(?:[cm]?[jt]s|json)|karma\.conf\.[cm]?[jt]s|\.mocharc\.(?:[cm]?js|jsonc?|ya?ml))$/
+    file: /(?:^|\/)(?:(?:jest|vitest|playwright|cypress|ava)(?:\.[\w-]+)?\.config(?:\.[\w-]+)?\.(?:[cm]?[jt]s|json)|vitest\.workspace\.(?:[cm]?[jt]s|json)|karma\.conf\.[cm]?[jt]s|\.mocharc\.(?:[cm]?js|jsonc?|ya?ml))$/i
   },
   // They can name the shell a script runs in (`script-shell`), the package manager itself (`yarnPath`) or code it loads.
-  { tools: 'JavaScript package managers', file: /(?:^|\/)(?:\.npmrc|\.yarnrc(?:\.yml)?|\.pnpmfile\.[cm]?js|pnpm-workspace\.yaml|bunfig\.toml)$/ },
-  { tools: 'Cargo and Rust tools', file: /(?:^|\/)(?:\.cargo\/config(?:\.toml)?|\.config\/nextest\.toml|rust-toolchain(?:\.toml)?|\.?clippy\.toml|\.?rustfmt\.toml|deny\.toml)$/ },
-  { tools: 'Go tools', file: /(?:^|\/)\.golangci\.(?:ya?ml|toml|json)$/ },
-  { tools: 'Python tools', file: /(?:^|\/)(?:\.?pytest\.ini|tox\.ini|\.?ruff\.toml|conftest\.py)$/ },
-  { tools: 'other checks', file: /(?:^|\/)(?:\.gitleaks\.toml|typos\.toml|\.pre-commit-config\.yaml|\.ansible-lint|\.shellcheckrc|\.gitattributes)$/ }
+  { tools: 'JavaScript package managers', file: /(?:^|\/)(?:\.npmrc|\.yarnrc(?:\.yml)?|\.pnpmfile\.[cm]?js|pnpm-workspace\.yaml|bunfig\.toml)$/i },
+  { tools: 'Cargo and Rust tools', file: /(?:^|\/)(?:\.cargo\/config(?:\.toml)?|\.config\/nextest\.toml|rust-toolchain(?:\.toml)?|\.?clippy\.toml|\.?rustfmt\.toml|deny\.toml)$/i },
+  { tools: 'Go tools', file: /(?:^|\/)\.golangci\.(?:ya?ml|toml|json)$/i },
+  { tools: 'Python tools', file: /(?:^|\/)(?:\.?pytest\.ini|tox\.ini|\.?ruff\.toml|conftest\.py)$/i },
+  { tools: 'other checks', file: /(?:^|\/)(?:\.gitleaks\.toml|typos\.toml|\.pre-commit-config\.yaml|\.ansible-lint|\.shellcheckrc|\.gitattributes)$/i }
 ]
 
 export const isToolConfig = (file: string): boolean => TOOL_CONFIG_FILES.some((row) => row.file.test(file))
@@ -44,7 +45,7 @@ const runsOneOf = (gate: GateDef, programs: ReadonlySet<string>): boolean => wor
 /** Whether the command names this file, from the folder the gate runs in. A bare first word is a program on PATH, not a file. */
 function namesFile(gate: GateDef, file: string): boolean {
   const words = /[\\/]/.test(gate.argv[0] ?? '') ? wordsOf(gate) : wordsOf({ ...gate, argv: gate.argv.slice(1) })
-  return words.some((word) => path.posix.join(gate.cwd || '.', word.replaceAll('\\', '/')) === file)
+  return words.some((word) => path.posix.join(gate.cwd || '.', word.replaceAll('\\', '/')).toLowerCase() === file.toLowerCase())
 }
 
 export const isPackageFile = (file: string): boolean => PACKAGE_FILE.test(file)
