@@ -1,0 +1,120 @@
+/**
+ * What the panel shows of the session driver (docs/session-driver.md section 9): the shape of the
+ * view the worker sends. Types only; import them from `driver-types.ts`.
+ */
+import type { CriterionKind, CriterionResult, DriverHold, DriverMode, GateKind, JournalEntry, RuleId, WorkSource, WorkState } from './driver-types'
+
+export interface DriverSessionView {
+  key: string
+  label: string
+  project: string
+  host: string
+  worktreePath: string
+  branch: string
+  agent?: string
+  handle?: string
+  state: WorkState
+  since: number
+  rule: RuleId
+  reason: string
+  next: string | null
+  held?: string
+  criteria: CriterionResult[]
+  criteriaSource?: WorkSource
+  /** The work item shown, its revision and tip: an owner action sends them back and is refused when they changed. */
+  workKey?: string
+  workRev?: number
+  tip?: string
+  /** Paths of the work's `file-exists` criteria. */
+  files?: string[]
+  /** The pull request is merged and these criteria were not met by a check of their own. */
+  unverified?: CriterionKind[]
+  /** Since when nothing moved: the later of `since` and the last progress. What a stall is counted from. */
+  quietSince?: number
+  /** What the owner can lift with `driver.clearHold`; absent when nothing. */
+  holds?: DriverHold[]
+  nudges: number
+  lastNudgeAt?: number
+  prUrl?: string
+}
+
+/** One gate of the rules, as the panel shows it. */
+export interface DriverGateView {
+  id: string
+  kind: GateKind
+  command: string
+  cwd: string
+  timeoutSeconds: number
+  required: boolean
+  /** `''`: the command can run on this machine; other text: why not; absent: that cannot be told here. */
+  available?: string
+  /** The newest run in this project. `note`: why it does not count (any more), or how it ended. */
+  last?: { tip: string; at: number; passed: boolean; durationMs: number; note?: string }
+}
+
+export interface DriverGateProjectView {
+  project: string
+  base: string
+  /** The repository the project is pinned to (`owner/name`); absent: the worktree's own remote is asked. */
+  repo?: string
+  /** The forge host the project is pinned to; absent: any configured forge. */
+  host?: string
+  /** The project's own completion criteria; absent: the default applies. */
+  criteria?: CriterionKind[]
+  /** Paths of the project's `file-exists` criteria; absent when it has none. */
+  files?: string[]
+  /** The project's required gates are left out of its criteria on purpose. */
+  gatesWaived?: boolean
+  gates: DriverGateView[]
+  /** Gate kinds the project should have and lacks (lint, test, ...). */
+  missingKinds: GateKind[]
+}
+
+export interface DriverGatesView {
+  /** The project rules file. */
+  file: string
+  found: boolean
+  /** sha256 of the file's bytes; empty when it is missing. */
+  sha256: string
+  /** The owner approved exactly these bytes. */
+  approved: boolean
+  problems: string[]
+  projects: DriverGateProjectView[]
+  /** The approved rules in force, when the file shown is not those. */
+  active?: DriverGateProjectView[]
+}
+
+export interface DriverView {
+  mode: DriverMode
+  /** The driver's loop holds its lock and is scheduled. */
+  running: boolean
+  lastPassAt: number | null
+  lastPassMs: number | null
+  /** Seconds between passes, so the panel can tell a late pass. */
+  intervalSeconds?: number
+  error?: string
+  /** What is wrong in the driver's settings; the default is used for each. */
+  settingsProblems?: string[]
+  actProjects: string[]
+  /** The driver may act on chats (`driverDriveChats`). */
+  driveChats?: boolean
+  /** A pass that has run for too long, and the step it is in; absent when there is none. */
+  watchdog?: string
+  /** Sessions per state, every state present. */
+  counts: Record<string, number>
+  /** Sessions with unfinished-looking work and no completion criteria. */
+  withoutCriteria: number
+  /** When sessions were last judged. A pass that failed before judging leaves it alone; `lastPassAt` is the last attempt. */
+  lastObservedAt?: number | null
+  /** Driven sessions, most urgent first, capped. */
+  sessions: DriverSessionView[]
+  /** How many there are when `sessions` was capped. */
+  sessionTotal?: number
+  /** Sessions code has no further step for (`blocked`, `session_lost`, `unknown` that lasts). */
+  escalations: DriverSessionView[]
+  /** How many there are when `escalations` was capped. */
+  escalationTotal?: number
+  gates: DriverGatesView
+  /** Newest first, capped. */
+  recent: JournalEntry[]
+}
