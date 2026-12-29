@@ -201,7 +201,7 @@ function busyDoubles(doubles: readonly DoubleListing[], terminals: readonly unkn
   })
 }
 
-function busyAgents({ agents, terminals, doubles = [] }: SessionLists & { doubles?: readonly DoubleListing[] }, waits: ReadonlyMap<string, boolean> | null): World['busy'] {
+function busyAgents({ agents, terminals, doubles = [] }: SessionLists, waits: ReadonlyMap<string, boolean> | null): World['busy'] {
   const isDouble = new Set(doubles.map(({ agent }) => agent))
   const once = agents.filter((agent) => !isDouble.has(agent)).flatMap((agent) => {
     const host = field(agent, 'hostId') ?? LOCAL_HOST

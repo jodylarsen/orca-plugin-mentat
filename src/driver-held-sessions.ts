@@ -114,13 +114,20 @@ interface SeenSession {
   label?: string
 }
 
-function seenIn({ agents, terminals }: SessionLists): SeenSession[] {
+/** The handles a row of a listing gives its session: that of its terminal first. A chat has none. */
+function handlesIn(agent: Json, terminals: SessionLists['terminals']): string[] {
+  const terminal = terminalOf(agent, terminals)
+  return agent.kind === 'chat' ? [] : [isObject(terminal) ? terminal.handle : undefined, agent.terminalHandle].flatMap((h) => text(h) ?? [])
+}
+
+/** The sessions of a listing. One that is listed twice is seen under every name one of its rows has: a hold may be stored under any. */
+function seenIn({ agents, terminals, doubles = [] }: SessionLists): SeenSession[] {
+  const rowsOf = new Map(doubles.map(({ agent, rows }) => [agent, rows.filter(isObject)]))
   return agents.filter(isObject).flatMap((agent) => {
     const id = text(agent.orcaSessionId)
     if (!id || (agent.hostId ?? LOCAL_HOST) !== LOCAL_HOST) return []
-    const terminal = terminalOf(agent, terminals)
-    const handles = agent.kind === 'chat' ? [] : [isObject(terminal) ? terminal.handle : undefined, agent.terminalHandle].flatMap((h) => text(h) ?? [])
-    return [{ id, handle: handles[0], names: [...handles, paneNode(LOCAL_HOST, text(agent.paneKey) ?? id)], label: text(agent.title) }]
+    const names = [agent, ...(rowsOf.get(agent) ?? [])].flatMap((row) => [...handlesIn(row, terminals), paneNode(LOCAL_HOST, text(row.paneKey) ?? id)])
+    return [{ id, handle: handlesIn(agent, terminals)[0], names: [...new Set(names)], label: text(agent.title) }]
   })
 }
 

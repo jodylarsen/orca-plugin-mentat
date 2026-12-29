@@ -552,6 +552,8 @@ export interface SessionLists {
   ambiguous?: ReadonlySet<string>
   /** Whose workers there are; null when Orca did not say. Absent when nobody asked, because nothing is paused. */
   coordinators?: CoordinatorLinks | null
+  /** The rows of the sessions in `ambiguous`, of which `agents` has only what they agree on. */
+  doubles?: readonly DoubleListing[]
 }
 
 /** The sessions the handles in `sources` belong to now, with their role. */

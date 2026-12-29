@@ -809,7 +809,8 @@ policy-approved.json                 the approved copy of the project rules
   every session under that handle or node, whoever is there now, and also for every session bound to it,
   under any handle that session has now. `held-sessions.json` has the session IDs behind each stored hold
   and the last known handle of each (`src/driver-held-sessions.ts`): while a hold is stored, every session
-  that a pass sees under its name is bound to it, and so is every one the mind map shows there. A pass
+  that a pass sees under its name is bound to it, and so is every one the mind map shows there. A session
+  Orca lists twice (§3) is seen under the terminal and pane of each of its rows. A pass
   that cannot read the stored holds does that too, for those it remembers. A pause made in the panel is
   also for the session whose button was clicked, whatever is under the name by then; when Orca no longer
   lists that session, the answer says so.

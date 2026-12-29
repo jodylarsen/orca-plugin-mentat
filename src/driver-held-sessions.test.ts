@@ -10,7 +10,7 @@ import { driverPaths, readJournalTail } from './driver-store'
 import type { JournalEntry } from './driver-types'
 import { readHolds, type DriverWiringDeps } from './driver-wiring'
 import type { GateDef } from './driver-types'
-import { actSettings, FakeWorld, MINUTE, passDeps, pluginSettings, policyWith, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { actSettings, agentRow, FakeWorld, MINUTE, passDeps, pluginSettings, policyWith, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import { defaultPaths, togglePausedItem, type SupervisorPaths } from './supervisor-state'
 
 const dirs: string[] = []
@@ -39,6 +39,37 @@ function setup(...list: Array<[FakeSession, FakeTree]>) {
   const stops = (): JournalEntry[] => readJournalTail(driverPaths(home), 500).filter((e) => e.event === 'stop')
   return { home, paths, world, owner, wiring, pass, pause, stops }
 }
+
+describe('a hold on a session that Orca lists twice', () => {
+  const TWO = { title: 'Another title', terminalHandle: 'term_b', paneKey: 'tab-b:leaf-b' }
+  for (const [where, name] of [['the terminal', 'term_b'], ['the pane', 'agent:local:tab-b:leaf-b'], ['the terminal of the first row', 'term_1']]) {
+    it(`stays with it when it is listed once again, stored under ${where} that only one row names`, async () => {
+      const { home, world, pass, pause } = setup([session('s1', { handle: 'term_1' }), DIRTY])
+      world.extraAgents = [{ ...agentRow(world.sessions[0]), ...TWO }]
+      pause(name)
+      await pass()
+      world.extraAgents = []
+      world.sessions[0].handle = 'term_c'
+      assert.equal((await pass()).sent, 0)
+      assert.equal(recordOf(home, 's1').state, 'paused')
+      pause(name)
+      assert.equal((await pass()).sent, 1)
+    })
+  }
+
+  it('stays with it for an open owner question too', async () => {
+    const { home, paths, world, pass } = setup([session('s1', { handle: 'term_1' }), DIRTY])
+    world.extraAgents = [{ ...agentRow(world.sessions[0]), ...TWO }]
+    fs.mkdirSync(path.join(paths.plansDir, 'decisions'), { recursive: true })
+    fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'example\n')
+    const draft = { id: 'EX-1', tasks: 'T1', evidence: 'e', question: 'Go on?', options: ['yes', 'no'], recommendation: 'yes', impact: 'i', parallel: 'p', terminal: 'term_b' }
+    fs.writeFileSync(path.join(paths.plansDir, 'decisions', 'example.json'), JSON.stringify([draft]))
+    await pass()
+    world.extraAgents = []
+    assert.equal((await pass()).sent, 0)
+    assert.equal(recordOf(home, 's1').rule, 'owner-question')
+  })
+})
 
 describe('a paused session', () => {
   it('stays paused under another terminal handle until the owner lifts the pause', async () => {
