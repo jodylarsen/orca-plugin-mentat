@@ -200,10 +200,10 @@ describe('work review: rounds', () => {
     put(runs, work({ ...found(sha('3'), 4), base: sha('2') }))
     assert.deepEqual(await history(runs, HEAD, M, order), { wholeRound: 1, round: 1, lastHead: null, ignored: 3 }, 'nobody was shown e and f, so nothing counts against the base M')
     assert.deepEqual(await history(runs, HEAD, sha('f'), order), { wholeRound: 2, round: 2, lastHead: sha('1'), ignored: 2 }, 'against f, only the run whose range started at f')
-    // A range that started further back covers this one.
+    // A range that started further back does not count either: the base moved since, and what a merge of it did to the branch is in no reviewed diff.
     put(runs, work({ ...found(sha('2'), 6), base: sha('0') }))
-    const wider = await history(runs, HEAD, M, order)
-    assert.deepEqual([wider.wholeRound, wider.lastHead], [2, sha('2')])
+    assert.deepEqual(await history(runs, HEAD, M, order), { wholeRound: 1, round: 1, lastHead: null, ignored: 3 })
+    assert.deepEqual([(await history(runs, HEAD, sha('0'), order)).wholeRound, (await history(runs, HEAD, sha('0'), order)).lastHead], [2, sha('2')], 'only against the very base it recorded')
   })
 
   it('counts a delta run only when what it started from counts, back to a whole review', async () => {

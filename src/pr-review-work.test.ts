@@ -621,6 +621,32 @@ describe('work mode: rounds under the review process', () => {
     assert.match(second.next ?? '', /clean/)
   })
 
+  it('reviews the whole diff again after the base moved and was merged in, so that a change of the base that the merge dropped is seen', async () => {
+    const repo = makeRepo()
+    const s = setup({ cap: 1 })
+    repo.put('src/a.ts', 'export const a = 2\n')
+    repo.commitAll('one')
+    assert.equal((await s.review(repo)).exitCode, EXIT.clean, s.out())
+    // The base gets a fix, F. The branch merges the base and keeps its own side: F is gone from the branch, in a merge commit.
+    repo.git('checkout', '-q', 'main')
+    repo.put('src/fix.ts', 'export const fixOfMain = true\n')
+    const moved = repo.commitAll('F: a fix on main')
+    repo.git('update-ref', 'refs/remotes/origin/main', moved)
+    repo.git('checkout', '-q', 'feat/x')
+    repo.git('merge', '-q', '-s', 'ours', '-m', 'merge main, keeping ours', 'origin/main')
+    repo.put('src/b.ts', 'export const b = 1\n')
+    const head = repo.commitAll('trivial')
+    assert.equal(fs.existsSync(path.join(repo.dir, 'src', 'fix.ts')), false, 'the merge dropped F')
+    const r = await s.review(repo)
+    assert.equal(r.exitCode, EXIT.clean, s.out())
+    assert.ok(s.printed.includes(`local/repo branch feat/x head ${head} base origin/main (merge base ${moved})`), s.out())
+    assert.equal(s.prompts[1].includes('This is a delta review'), false, s.out())
+    assert.ok(s.prompts[1].includes('-export const fixOfMain = true'), 'the reviewers are shown that the fix of main is removed')
+    assert.deepEqual(r.reviewed, { head, base: moved, baseRef: 'origin/main', fromHead: null, scope: 'whole' })
+    assert.equal(r.round, 1, 'after the base moved, the count starts again')
+    assert.equal(s.printed.filter((l) => /^note: 1 earlier review under this branch name does not count here: /.test(l)).length, 1, s.out())
+  })
+
   it('counts no round for reviews that were each measured against the commit before', async () => {
     const repo = makeRepo()
     const s = setup({ cap: 3, reply: () => answer('[High] src/a.ts: still wrong. Reproducer: x. Fix: y.') })

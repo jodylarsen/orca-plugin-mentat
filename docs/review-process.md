@@ -66,10 +66,14 @@ exists. The same process applies, with two differences.
   **only for runs that the commits say reviewed this work** (`workHistory`). A branch name
   says little: it is reused, a detached head has none (all detached work is filed under
   `HEAD`), and the caller names the base of every run. So an earlier run counts only when
-  its head is this head or an ancestor of it, and the merge base it recorded is this run's
-  merge base or an ancestor of it, which means its range reached back at least as far. A
-  delta run counts only when, besides, the run it started from counts, back to a whole
-  review. The whole round is the number of heads whose whole review counts, plus this one.
+  its head is this head or an ancestor of it, and the merge base it recorded equals this
+  run's merge base. An older merge base does not count, although its range reaches further
+  back: when the base moved and was merged into the branch with the branch's side kept
+  (`git merge -s ours`, or a conflict resolved that way), a change of the base is undone
+  in the merge, and the diff between two reviewed heads of the branch does not show it.
+  **So after the base moves and is merged or rebased in, the next review is a whole one and
+  the count starts again at 1.** A delta run counts only when, besides, the run it started
+  from counts, back to a whole review. The whole round is the number of heads whose whole review counts, plus this one.
   A review measured against the branch below a stacked branch, or against the commit before,
   is therefore no round of a later review against the default base, and no start of a delta.
   One printed line says how many earlier runs under the branch name did not count. The
@@ -79,7 +83,7 @@ exists. The same process applies, with two differences.
 - **The tool picks the kind of review** (`chooseReviewScope`). Up to the cap it reviews the
   whole diff from the merge base to the head. Past the cap it reviews only the changes since
   the head reviewed last among the runs that count. With none (the history was rewritten,
-  the base moved down, another line of work) it reviews the whole diff, under the rules of
+  the base moved, another base was named, another line of work) it reviews the whole diff, under the rules of
   the round it is then on. It never stops and asks for a flag.
 - **A clean result names what it covers.** The `NEXT` line of a clean work review names
   the base ref and the merge base, and the result (`--result-file`, `review_result`) carries

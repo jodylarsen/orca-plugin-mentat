@@ -617,7 +617,7 @@ export interface WorkHistory {
   round: number
   /** The head a delta review may start from: the one reviewed last whose review counts, other than this head. */
   lastHead: string | null
-  /** Runs on record under this branch name that count for nothing here: another line of work, or a narrower range. */
+  /** Runs on record under this branch name that count for nothing here: another line of work, or another merge base. */
   ignored: number
 }
 
@@ -625,9 +625,13 @@ export interface WorkHistory {
  * What the earlier runs of a branch count for in a review of `head` whose range starts at the
  * merge base `base`. A branch name says little: it is reused, a detached head has none, and the
  * caller names the base of each run. So a run counts only when the commits say that it reviewed
- * this work: its head is this head or an ancestor of it, and its base is this base or an ancestor
- * of it (its range reaches back at least as far). A delta run counts only when, besides, the run
- * it started from counts, back to a whole review. `isAncestor(a, b)` says whether commit `a` is an
+ * this work: its head is this head or an ancestor of it, and the merge base it recorded is this
+ * very merge base. An older merge base is not enough, although its range reaches further back:
+ * the base has moved since, and when it was merged into the branch with the branch's side kept, a
+ * change of the base is undone in a merge commit that no diff between two reviewed heads of the
+ * branch shows as such. So after the base moves, the next review is a whole one and the count
+ * starts again. A delta run counts only when, besides, the run it started from counts, back to a
+ * whole review. `isAncestor(a, b)` says whether commit `a` is an
  * ancestor of `b`; it must say no when it cannot tell.
  */
 export async function workHistory(runs: readonly WorkRun[], head: string, base: string, isAncestor: (earlier: string, later: string) => Promise<boolean>): Promise<WorkHistory> {
@@ -640,7 +644,7 @@ export async function workHistory(runs: readonly WorkRun[], head: string, base: 
     return answer
   }
   const within: boolean[] = []
-  for (const run of runs) within.push((await leadsTo(run.head, head)) && (await leadsTo(run.base, base)))
+  for (const run of runs) within.push(run.base === base && (await leadsTo(run.head, head)))
   const counted = new Map<number, boolean>()
   const counts = (i: number, behind: ReadonlySet<number>): boolean => {
     const known = counted.get(i)

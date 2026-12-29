@@ -674,9 +674,10 @@ commit. The base is --base REF (a branch, tag or commit id), else the default br
 asks for --base). What is reviewed is the diff from the merge base of base and head to head; an empty
 one stops with exit 4. Uncommitted changes are not reviewed, and one line says so when there are
 any. The review process applies by itself: whole rounds are counted for the repository and branch,
-and an earlier review counts only when its head is this head or an ancestor of it and its range
-started at this merge base or an ancestor of it (a delta review only when the review it started from
-counts too). Past the round cap the tool reviews only the changes since the head reviewed last that
+and an earlier review counts only when its head is this head or an ancestor of it and it was
+measured from this very merge base (a delta review only when the review it started from counts too).
+After the base moved and was merged or rebased in, the next review is therefore a whole one and the
+count starts again. Past the round cap the tool reviews only the changes since the head reviewed last that
 counts (the delta input described above), and the whole diff when there is none. No git call runs a filter, hook, text conversion, external diff or file system monitor of
 the repository. The run folder is "work/<repository>--<branch>-<id>-<head12>[-delta-<sha12>]" under
 the same pr-review folder, and its verdict.json has kind "work" (repo, branch, head, base, baseRef,

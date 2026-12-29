@@ -133,7 +133,7 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   const runsDir = path.join(deps.stateDir, 'pr-review')
   // Which earlier runs count is told by the commits, never by the branch name alone (pr-review-process.ts, `workHistory`).
   const history = await workHistory(workRuns(runsDir, repo, branch), head, base, (earlier, later) => isAncestor(run, root, earlier, later))
-  if (history.ignored) print(`note: ${history.ignored} earlier review${history.ignored === 1 ? '' : 's'} under this branch name ${history.ignored === 1 ? 'does' : 'do'} not count here: the reviewed head does not lead to this one (another line of work, or the history was rewritten), or the review started above this base.`)
+  if (history.ignored) print(`note: ${history.ignored} earlier review${history.ignored === 1 ? '' : 's'} under this branch name ${history.ignored === 1 ? 'does' : 'do'} not count here: the reviewed head does not lead to this one (another line of work, or the history was rewritten), or the review was measured from another merge base (the base has moved, or another base was named).`)
   const scope = await chooseReviewScope(config.process, history.wholeRound, history.lastHead, async () => true)
   const fromHead = scope.kind === 'delta' ? scope.fromHead : null
   if (scope.kind === 'whole' && scope.note) print(`note: ${scope.note}.`)
