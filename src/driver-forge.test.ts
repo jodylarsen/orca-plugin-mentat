@@ -351,14 +351,14 @@ describe('createPrFactCache', () => {
     assert.ok(f.urls.length > used)
   })
   describe('with a fresh read', () => {
-    /** One open pull request whose CI is `ci.state`; answers wait for `gate` when it is set. */
+    /** One open pull request whose CI is `ci.state`; a CI answer already given waits for `gate` when it is set. */
     const world = () => {
       const ci = { state: 'success' as string, down: false, gate: null as Promise<void> | null }
       const f = fake((u) => (ci.down ? { status: 500 } : u.pathname.endsWith('/status') ? { total_count: 1, statuses: [{ context: 'ci', status: ci.state }] } : [gtPull('fix-x')]))
       const fetchFn: FetchFn = async (url, init) => {
         const res = await f.fetchFn(url, init)
         const body = await res.json()
-        if (ci.gate) await ci.gate
+        if (ci.gate && url.endsWith('/status')) await ci.gate
         return { ...res, json: async () => body }
       }
       const find = createPrFactCache(sources({ ...f, fetchFn }))
@@ -396,7 +396,7 @@ describe('createPrFactCache', () => {
       ci.state = 'failure'
       assert.equal(await read(true), 'failure')
       open()
-      await old
+      assert.equal(await old, 'success', 'the read that was overtaken')
       assert.equal(await read(), 'failure')
     })
   })
