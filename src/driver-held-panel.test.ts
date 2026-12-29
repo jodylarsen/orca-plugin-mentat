@@ -120,6 +120,19 @@ describe('a pause made in the panel', () => {
     assert.deepEqual(await paused(), [['n1', false], ['s9', false]])
   })
 
+  it('binds the sessions of open questions as well, while no pass runs', async () => {
+    const { paths, world, pass, paused } = await setup([session('s1', { handle: 'term_1', pane: PANE }), DIRTY])
+    fs.mkdirSync(path.join(paths.plansDir, 'decisions'), { recursive: true })
+    fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'example\n')
+    fs.writeFileSync(path.join(paths.plansDir, 'decisions', 'example.json'), JSON.stringify([{ id: 'EX-1', tasks: 'T1', evidence: 'e', question: 'Go on?', options: ['yes', 'no'], recommendation: 'yes', impact: 'i', parallel: 'p', terminal: 'term_1' }]))
+    assert.deepEqual(await paused(), [['s1', false]], 'a question is no pause')
+    world.sessions[0].id = 's9'
+    await paused()
+    world.sessions[0].handle = 'term_2'
+    await pass()
+    assert.equal(world.sent.length, 0)
+  })
+
   it('of a project is remembered at once, and so is its end', async () => {
     const { paths, w } = await setup([session('s1', { handle: 'term_1' }), DIRTY])
     const remembered = () => readHeldSessions(paths.stateDir).has('project:example')

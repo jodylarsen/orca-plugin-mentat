@@ -144,6 +144,12 @@ const storedPauses = (sources: HoldSources): StoredHold[] => [...sources.pausedA
 const storedQuestions = ({ openQuestionHandles, openQuestions }: HoldSources): StoredHold[] =>
   (openQuestions ?? [...openQuestionHandles].map((handle) => ({ key: handle, handle }))).map(({ key, handle }) => [QUESTION_PREFIX + key, handle])
 
+/** The name a remembered hold is stored under. */
+const nameOf = (key: string): string => {
+  const rest = key.slice(key.indexOf(':') + 1)
+  return key.startsWith(QUESTION_PREFIX) ? (questionHandle(rest) ?? rest) : rest
+}
+
 const projectOfQuestion = (key: string): string | undefined => (key.startsWith(QUESTION_PREFIX) ? questionProject(key.slice(QUESTION_PREFIX.length)) : undefined)
 
 /** An excluded project's questions are not read, so whether one is still open is not known: what is remembered of it is kept, and holds nobody meanwhile. */
@@ -160,17 +166,23 @@ function isUnread(key: string, { unread }: HoldSources): boolean {
   return unread.questions === 'all' || (project !== undefined && unread.questions.has(project))
 }
 
+/**
+ * Every hold with everybody seen under it: those that were read, and those that are only remembered,
+ * because a pass that cannot read a hold still sees who comes under its name.
+ */
+function boundHolds(sources: HoldSources, known: HeldSessions, seen: readonly SeenSession[]): Array<[string, HeldEntry]> {
+  const remembered = [...known.keys()]
+    .filter((key) => isUnread(key, sources) || isOfExcluded(key, sources))
+    .map((key): StoredHold => [key, nameOf(key)])
+  return [...remembered, ...storedPauses(sources), ...storedQuestions(sources)]
+    .map(([key, name]) => [key, key.startsWith(PROJECT_PREFIX) ? PROJECT_ENTRY : bind(known.get(key), name, seen)])
+}
+
 /** What is remembered, brought in line with the holds that are stored now. */
 function remember(stateDir: string, sources: HoldSources, lists: SessionLists): HeldMemory {
   const { whole, holds: known } = readMemory(stateDir)
-  const seen = seenIn(lists)
-  const bound = (key: string, name: string): [string, HeldEntry] => [key, bind(known.get(key), name, seen)]
-  const unread = [...known].filter(([key]) => isUnread(key, sources))
-  // A question of an excluded project goes on through the handles of its sessions.
-  const ofExcluded = [...known.keys()].filter((key) => isOfExcluded(key, sources))
   const projects = [...sources.pausedProjects].map((slug): [string, HeldEntry] => [PROJECT_PREFIX + slug, PROJECT_ENTRY])
-  const stored = [...storedPauses(sources), ...storedQuestions(sources)]
-  const next = new Map([...unread, ...projects, ...ofExcluded.map((key) => bound(key, '')), ...stored.map(([key, name]) => bound(key, name))])
+  const next = new Map([...projects, ...boundHolds(sources, known, seenIn(lists))])
   const isSame = next.size === known.size && [...next].every(([key, entry]) => isDeepStrictEqual(known.get(key), entry))
   // Also when nothing is held: a memory that is not whole means that nobody knows.
   const memory = { whole: whole || !sources.unread, holds: next }
@@ -181,14 +193,14 @@ function remember(stateDir: string, sources: HoldSources, lists: SessionLists): 
 /** The holds as they were read, with what is remembered of those that were not, and the sessions and handles bound to them. */
 function joined(sources: HoldSources, { holds }: HeldMemory): HoldSources {
   const remembered = [...holds.keys()].filter((key) => isUnread(key, sources) && !isOfExcluded(key, sources))
-  const rest = (prefix: string): string[] => remembered.filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length))
-  const pauses = [...storedPauses(sources), ...rest(PAUSE_PREFIX).map((name): StoredHold => [pauseHoldKey(name), name])]
-  const questions = [...storedQuestions(sources), ...rest(QUESTION_PREFIX).map((key): StoredHold => [QUESTION_PREFIX + key, questionHandle(key) ?? key])]
+  const rest = (prefix: string): StoredHold[] => remembered.filter((key) => key.startsWith(prefix)).map((key) => [key, nameOf(key)])
+  const pauses = [...storedPauses(sources), ...rest(PAUSE_PREFIX)]
+  const questions = [...storedQuestions(sources), ...rest(QUESTION_PREFIX)]
   const sessionsOf = (stored: readonly StoredHold[]): Set<string> => new Set(stored.flatMap(([key]) => holds.get(key)?.sessions ?? []))
   const namesOf = (stored: readonly StoredHold[]): Set<string> => new Set(stored.flatMap(([key, name]) => [name, ...laterHandles(holds.get(key))]))
   return {
     ...sources,
-    pausedProjects: new Set([...sources.pausedProjects, ...rest(PROJECT_PREFIX)]),
+    pausedProjects: new Set([...sources.pausedProjects, ...rest(PROJECT_PREFIX).map(([, slug]) => slug)]),
     pausedAgents: namesOf(pauses),
     openQuestionHandles: namesOf(questions),
     heldSessions: { paused: sessionsOf(pauses), asked: sessionsOf(questions) }
@@ -279,17 +291,13 @@ function seenOnMap(nodes: readonly PauseNode[]): SeenSession[] {
 }
 
 /**
- * What is remembered, with the sessions the map shows under a paused name bound to that pause, as a pass
- * does: while the driver is off only the map sees them. Written outside the lock, like `noteAgentPause`.
+ * What is remembered, with the sessions the map shows under the name of a hold, a pause or an open
+ * question, bound to it, as a pass does: while the driver is off only the map sees them. Written outside
+ * the lock, like `noteAgentPause`.
  */
-export function bindShownPauses(stateDir: string, paused: ReadonlySet<string>, nodes: readonly PauseNode[]): HeldSessions {
+export function bindShownHolds(stateDir: string, sources: HoldSources, nodes: readonly PauseNode[]): HeldSessions {
   const { whole, holds: known } = readMemory(stateDir)
-  const shown = seenOnMap(nodes)
-  const changed = [...paused].flatMap((name): Array<[string, HeldEntry]> => {
-    const key = pauseHoldKey(name)
-    const entry = bind(known.get(key), name, shown)
-    return entry !== known.get(key) ? [[key, entry]] : []
-  })
+  const changed = boundHolds(sources, known, seenOnMap(nodes)).filter(([key, entry]) => entry !== known.get(key) && !key.startsWith(PROJECT_PREFIX))
   if (changed.length === 0) return known
   const next = new Map([...known, ...changed])
   writeMemory(stateDir, { whole, holds: next })

@@ -10,7 +10,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
-import { collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
+import { collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
 import { createPrFactCache, reviewFactFor, type CachedPrLookup } from './driver-forge'
 import { createForgeMeter, type ForgeMeter } from './driver-forge-reads'
 import { nodeGitRunner } from './driver-git'
@@ -135,6 +135,12 @@ function readStoredHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, rep
     },
     readOpenDrafts: () => readOpenDrafts(paths, excludedProjects)
   })
+}
+
+/** The stored holds as far as they can be read, for the mind map. */
+export function holdsAsStored(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>): HoldSources {
+  const stored = readStoredHolds(deps)
+  return 'error' in stored ? stored.read : stored.sources
 }
 
 /**

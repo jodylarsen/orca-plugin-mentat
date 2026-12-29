@@ -63,8 +63,8 @@ import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
 import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } from './session-states'
-import { bindShownPauses, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses, type HeldSessions } from './driver-held-sessions'
-import { registerDriverHandlers, setupDriver } from './driver-wiring'
+import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses, type HeldSessions } from './driver-held-sessions'
+import { holdsAsStored, registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
@@ -819,7 +819,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     let heldSessions: HeldSessions = new Map()
     try {
       heldSessions = readHeldSessions(paths.stateDir)
-      heldSessions = bindShownPauses(paths.stateDir, pausedAgentSet, Object.values(collected.nodes).filter((n) => n.kind === 'agent'))
+      heldSessions = bindShownHolds(paths.stateDir, holdsAsStored({ settings: () => settings, paths: () => paths }), Object.values(collected.nodes).filter((n) => n.kind === 'agent'))
     } catch (err: unknown) {
       snapshotErrors.push(`Whose the pauses are could not be read or stored, so some may be shown by terminal only: ${errorMessage(err)}`)
     }

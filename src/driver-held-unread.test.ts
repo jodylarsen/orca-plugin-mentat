@@ -106,6 +106,29 @@ describe('a pass that cannot read the holds', () => {
 })
 
 describe('passes that cannot read one of the sources', () => {
+  for (const source of ['questions', 'pauses'] as const) {
+    it(`still bind whoever they see under a held name: the ${source}`, async () => {
+      const { home, paths, world, pass, pause, damage } = setup()
+      const questions = ask(paths)
+      if (source === 'pauses') {
+        fs.rmSync(path.join(paths.plansDir, 'decisions', 'example.json'))
+        pause('agent')
+      }
+      await pass()
+      const stored = fs.existsSync(paths.pausedPath) ? fs.readFileSync(paths.pausedPath, 'utf8') : ''
+      if (source === 'pauses') damage(paths.pausedPath)
+      else questions.corrupt()
+      const [s1] = world.sessions
+      Object.assign(s1, { id: 'b', pane: 'tab-s1:leaf-s1' })
+      await pass('b')
+      Object.assign(s1, { handle: 'term_2' })
+      if (source === 'pauses') fs.writeFileSync(paths.pausedPath, stored)
+      else questions.repair()
+      await pass('b')
+      assert.equal(recordOf(home, 'b').rule, source === 'pauses' ? 'paused' : 'owner-question')
+    })
+  }
+
   it('go by the pauses as they read them when only the questions are damaged', async () => {
     for (const kind of ['agent', 'project'] as const) {
       const { paths, pass, pause } = setup()
