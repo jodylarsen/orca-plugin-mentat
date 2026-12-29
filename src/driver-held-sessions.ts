@@ -307,17 +307,19 @@ export function bindShownHolds(stateDir: string, sources: HoldSources, nodes: re
 /**
  * The stored pauses that hold a session, by the rule the driver goes by, and what its button is for:
  * the first of them, or the name a pause of it is stored under when nothing holds it. A session can be
- * held by its own pause and by one it shares; each Resume lifts one, its own first.
+ * held by its own pause and by one it shares; each Resume lifts one: first the one made for it, then those under a name it has now.
  */
 export function pausesOf(node: PauseNode, paused: ReadonlySet<string>, held: HeldSessions): { keys: string[]; button: string } {
   const names = pauseNamesOf(node)
+  const isItsOwn = (name: string): boolean => node.sessionId !== undefined && held.get(pauseHoldKey(name))?.sessions[0] === node.sessionId
   const isBound = (name: string): boolean => {
     const entry = held.get(pauseHoldKey(name))
     const isKnown = node.sessionId !== undefined && entry?.sessions.includes(node.sessionId) === true
     return isKnown || (node.terminalHandle !== undefined && laterHandles(entry).includes(node.terminalHandle))
   }
-  const bound = [...paused].filter(isBound)
-  const keys = [...bound, ...names.filter((name) => paused.has(name) && !bound.includes(name))]
+  const holding = [...paused].filter((name) => isBound(name) || names.includes(name))
+  const rank = (name: string): number => (isItsOwn(name) ? 0 : names.includes(name) ? 1 : 2)
+  const keys = holding.sort((a, b) => rank(a) - rank(b))
   return { keys, button: keys[0] ?? names[0] }
 }
 

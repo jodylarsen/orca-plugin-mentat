@@ -133,6 +133,18 @@ describe('a pause made in the panel', () => {
     assert.equal(world.sent.length, 0)
   })
 
+  it('resumes the pause made for the session before one it shares', async () => {
+    const { paths, world, paused, click } = await setup([session('a', { handle: 'term_1' }), DIRTY], [session('x', { handle: 'term_9' }), DIRTY])
+    await click('a')
+    await click('x')
+    // x comes under the pause of a, which stands first in the file.
+    world.sessions[0].handle = 'term_5'
+    world.sessions[1].handle = 'term_1'
+    assert.deepEqual(await paused(), [['a', true], ['x', true]])
+    await click('x')
+    assert.deepEqual(readPausedState(paths).agents, ['term_1'])
+  })
+
   it('of a project is remembered at once, and so is its end', async () => {
     const { paths, w } = await setup([session('s1', { handle: 'term_1' }), DIRTY])
     const remembered = () => readHeldSessions(paths.stateDir).has('project:example')
