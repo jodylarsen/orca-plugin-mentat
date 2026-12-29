@@ -478,31 +478,77 @@ function writeDelta(dir: string, head: string, fromHead: string, round: number, 
   return out
 }
 
+/** A whole-PR run whose only reviewer failed. */
+function writeFailed(dir: string, head: string, finishedAt: string): void {
+  writeVerdictFile(path.join(dir, `owner__repo-7-${head.slice(0, 12)}`), {
+    schema: 1, kind: 'whole', repo: 'owner/repo', number: 7, head, base: BASE, diffHash: 'd'.repeat(64), round: 3, ci: 'success',
+    verdict: 'error', errorKind: 'timeout', providers: [{ name: 'codex', verdict: 'error', errorKind: 'timeout' }], startedAt: '2026-01-01T00:00:00.000Z', finishedAt
+  })
+}
+
 describe('reviewFactFor', () => {
   after(() => tmpDirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true })))
 
   it('reads a clean verdict', () => {
     const dir = runs()
     const runDir = writeRun(dir, HEAD, 'clean', 1)
-    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD), { review: { head: HEAD, verdict: 'clean', round: 1, scope: 'whole', runDir }, source: 'ok' })
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD), { review: { head: HEAD, verdict: 'clean', round: 1, scope: 'whole', basis: 'whole', runDir }, source: 'ok' })
     assert.equal((reviewFactFor(dir, 'Owner/Repo', 7, HEAD).review as { verdict: string }).verdict, 'clean')
   })
   it('reads findings of round 2', () => {
     const dir = runs()
     writeRun(dir, OTHER, 'findings', 1)
     const runDir = writeRun(dir, HEAD, 'findings', 2)
-    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD).review, { head: HEAD, verdict: 'findings', round: 2, scope: 'whole', runDir })
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD).review, { head: HEAD, verdict: 'findings', round: 2, scope: 'whole', basis: 'whole', runDir })
   })
   it('counts whole-PR rounds only, and marks a delta run', () => {
     const dir = runs()
     writeRun(dir, OTHER, 'findings', 1, '2026-01-01T01:00:00.000Z')
     writeRun(dir, BASE, 'findings', 2, '2026-01-01T02:00:00.000Z')
     const delta = writeDelta(dir, HEAD, BASE, 3, '2026-01-01T03:00:00.000Z')
-    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD).review, { head: HEAD, verdict: 'clean', round: 2, scope: 'delta', runDir: delta })
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD).review, { head: HEAD, verdict: 'clean', round: 2, scope: 'delta', fromHead: BASE, basis: 'delta-unanchored', runDir: delta })
     const next = 'e'.repeat(40)
     writeRun(dir, next, 'clean', 4, '2026-01-01T04:00:00.000Z')
     assert.equal((reviewFactFor(dir, 'owner/repo', 7, next).review as { round: number }).round, 3)
     assert.equal((reviewFactFor(dir, 'owner/repo', 7, HEAD).review as { round: number }).round, 2, 'a later whole round is not counted')
+  })
+  describe('says what a delta verdict rests on', () => {
+    const sha = (c: string) => c.repeat(40)
+    const at = (hour: number) => `2026-01-01T${String(hour).padStart(2, '0')}:00:00.000Z`
+    const [R1, R2, R3, D1, D2] = ['1', '2', '3', '4', '5'].map(sha)
+    const rounds = (dir: string, ...heads: string[]) => heads.forEach((h, i) => writeRun(dir, h, 'findings', i + 1, at(i + 1)))
+    const basis = (dir: string, head: string) => (reviewFactFor(dir, 'owner/repo', 7, head).review as { basis: string }).basis
+    const cases: Array<[string, (dir: string) => void, string, string]> = [
+      ['a delta from the third whole round', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D1, R3, 4, at(5)) }, D1, 'delta-chain'],
+      ['a delta from a delta from the third whole round', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D1, R3, 4, at(5), 'findings'); writeDelta(d, D2, D1, 5, at(6)) }, D2, 'delta-chain'],
+      ['a delta after no whole round', (d) => { writeDelta(d, D1, R3, 1, at(5)) }, D1, 'delta-unanchored'],
+      ['a delta after two whole rounds', (d) => { rounds(d, R1, R2); writeDelta(d, D1, R2, 3, at(5)) }, D1, 'delta-unanchored'],
+      ['a third whole round that came after the delta', (d) => { rounds(d, R1, R2); writeDelta(d, D1, R2, 3, at(5)); writeRun(d, R3, 'findings', 4, at(6)) }, D1, 'delta-unanchored'],
+      ['a delta from a head nobody reviewed', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D2, D1, 4, at(5)) }, D2, 'delta-unanchored'],
+      ['a delta from a round before the last one', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D1, R2, 4, at(5)) }, D1, 'delta-unanchored'],
+      ['a gap in the chain', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D1, sha('6'), 4, at(5)); writeDelta(d, D2, D1, 5, at(6)) }, D2, 'delta-unanchored'],
+      ['a link that was reviewed only later', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D2, D1, 4, at(5)); writeDelta(d, D1, R3, 5, at(6)) }, D2, 'delta-unanchored'],
+      ['deltas that start from each other', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D1, D2, 4, at(5)); writeDelta(d, D2, D1, 5, at(5)) }, D1, 'delta-unanchored'],
+      ['a last round whose reviewers failed', (d) => { rounds(d, R1, R2); writeFailed(d, R3, at(3)); writeDelta(d, D1, R3, 4, at(5)) }, D1, 'delta-unanchored']
+    ]
+    for (const [name, write, head, want] of cases) {
+      it(`${name}: ${want}`, () => {
+        const dir = runs()
+        write(dir)
+        assert.equal(basis(dir, head), want)
+      })
+    }
+    it('and prefers the whole review, then the chained delta, when a head has several clean runs', () => {
+      const dir = runs()
+      rounds(dir, R1, R2, R3)
+      writeDelta(dir, D1, R3, 4, at(5))
+      writeDelta(dir, D1, R1, 4, at(6))
+      const review = reviewFactFor(dir, 'owner/repo', 7, D1).review as { basis: string; fromHead?: string }
+      assert.deepEqual([review.basis, review.fromHead], ['delta-chain', R3])
+      writeRun(dir, D1, 'clean', 4, at(4))
+      const whole = reviewFactFor(dir, 'owner/repo', 7, D1).review as { basis: string; fromHead?: string }
+      assert.deepEqual([whole.basis, 'fromHead' in whole], ['whole', false])
+    })
   })
   it('takes the run that finished last on a head', () => {
     const dir = runs()
