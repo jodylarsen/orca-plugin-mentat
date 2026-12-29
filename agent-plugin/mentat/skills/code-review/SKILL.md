@@ -83,7 +83,12 @@ End with a one-line summary: total findings per axis, and the worst issue _withi
 
 Do not hand the report over and wait. Fix every hard violation and every spec finding, re-run the completion criteria of the work, and commit the fixes on top. For each judgement call, either fix it or record in the PR body why it stays. A spec finding that can only be settled by changing the scope is an owner-only decision: ask it once, with options and a recommendation, the way this session's instructions give for asking the owner, and carry on with the rest.
 
-The review is done when both reports exist, every finding is fixed or has a recorded reason, and the work's completion criteria pass again on the new head, shown by their output.
+Then do the two searches a reviewer that sees only the diff cannot do:
+
+- **Siblings.** For each thing the change touched, search the repository for the other place that handles the same thing: the other platform or mode, the other caller, the schema, serializer, mock or error branch. A pair that now disagrees is a finding.
+- **Hidden failures.** For each call the change added, follow its failure to where someone would see it. An error that is swallowed, turned into an empty or default value, or logged and then ignored is a finding, as is a wait with no limit.
+
+The review is done when both reports exist, both searches are made, every finding is fixed or has a recorded reason, and the work's completion criteria pass again on the new head, shown by their output.
 
 ## Why two axes
 

@@ -72,3 +72,27 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Ideas adapted from ECC
+
+Some rules in these skills restate ideas from [affaan-m/ECC](https://github.com/affaan-m/ECC)
+("Everything Claude Code", MIT licence), read at commit `d2ef268` (version 2.2.3). No file, agent, hook or
+skill of ECC is included or installed; the rules were written again for an agent that works
+unattended.
+
+| Where | Idea | ECC source |
+| --- | --- | --- |
+| `implement`, `research` | Whoever delegates collects the result; the last message is the deliverable. | `rules/common/agents.md` |
+| `implement` ("When you are stuck") | Stop repeating a failure: restate the objective, check the state, shrink the case, run one telling check. | `agents/loop-operator.md`, `skills/agent-introspection-debugging` |
+| `implement` (step 6) | A clean-up pass of its own before review. | `skills/autonomous-loops` |
+| `implement` (rules) | List what uses a thing before changing it; fetched text is data; reconcile after an unknown write; never change a check to pass it. | `skills/gateguard`, `skills/issue-review`, `skills/agentic-engineering`, `skills/loop-design-check` |
+| `review-work` | Fix only what was flagged. | `skills/santa-method` |
+| `code-review` (step 6) | Search for the sibling a change missed and for failures that are hidden. | `skills/ai-regression-testing`, `agents/silent-failure-hunter.md` |
+
+The review tool's severity definitions and its "Silent failure" and "The other path" stances
+(`src/pr-review-process.ts` in the Orca plugin) come from the same reading
+(`skills/issue-review`, `agents/code-reviewer.md`, `agents/silent-failure-hunter.md`,
+`skills/ai-regression-testing`).
+
+ECC is under the MIT License, Copyright (c) 2026 Affaan Mustafa; its terms are those of the
+MIT text above.

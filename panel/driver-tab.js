@@ -86,6 +86,9 @@ function chatsHtml(driveChats) {
   return `<span class="ins-k">Chats</span><span class="ins-v">${esc(text)}</span>`
 }
 
+/** How the chats with a long last message were read, and why some are held; nothing when there are none. */
+const chatReadsHtml = (text) => (text ? `<span class="ins-k">Long chat messages</span><span class="ins-v">${esc(text)}</span>` : '')
+
 /** The kinds of nudge that are switched off, the merge apart from the others; nothing when there are none. */
 function disabledHtml(rules = []) {
   const others = rules.filter((r) => r !== 'merge')
@@ -110,6 +113,7 @@ function statusHtml(view, nowMs) {
       ${seen ? `<span class="ins-k">Sessions judged</span><span class="ins-v">${esc(seen.text)}</span>` : ''}
       <span class="ins-k">May act in</span><span class="ins-v">${esc(projects)}</span>
       ${chatsHtml(view.driveChats)}
+      ${chatReadsHtml(view.chats)}
       ${disabledHtml(view.disabledRules)}
     </div>
     ${warningHtml(beat.warning)}

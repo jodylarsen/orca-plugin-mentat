@@ -368,3 +368,8 @@ test('driver tab: says that the driver closed its folder', () => {
 test('driver tab: says in one line that messages wait for a session to send them as', () => {
   assert.match(render(view({ noSender: '2 messages wait: there is no supervisor session.' })), /Warning: 2 messages wait: there is no supervisor session\./)
 })
+
+test('driver tab: says how the long messages of chats were read, escaped, and nothing without them', () => {
+  assert.match(render(view({ chats: '2 read whole; 1 held <b>' })), /Long chat messages<\/span><span class="ins-v">2 read whole; 1 held &lt;b&gt;/)
+  assert.doesNotMatch(render(view()), /Long chat messages/)
+})
