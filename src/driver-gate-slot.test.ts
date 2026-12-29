@@ -8,7 +8,7 @@ import type { DriverPassDeps } from './driver-pass-run'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readJournalTail, recordProblem } from './driver-store'
 import type { DriverRecord, GateDef, GatesFact, SessionFacts } from './driver-types'
-import { FakeWorld, HOUR, MINUTE, T0, actSettings, passDeps, policyWith, recordOf, session, tree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, passDeps, policyWith, recordOf, session, tree } from './fixtures/driver-fakes'
 import { GATE_SLOT_WAIT_ALARM_MINUTES, needsDecision, sessionView } from './session-driver'
 import { MIN, NOW, OTHER, decide, facts, gates, git, pr, session as sessionFact, settings } from './session-driver-fixtures'
 
@@ -77,6 +77,20 @@ describe('a session that waits for the gate slot', () => {
     assert.deepEqual(decide({ record: quiet.record, facts: guard, now: now + 120 * MIN }).decision.alarms.map((a) => a.kind), ['stall'])
   })
 
+  it('counts the time in which the slot is free and the run still does not start', () => {
+    const first = wait(decide({ facts: waiting() }).record, waiting(), NOW, 60)
+    const free = waiting({ slotHeldBy: undefined })
+    let { record } = first
+    const alarms: Array<[number, string]> = []
+    for (let minute = 10; minute <= 180; minute += 10) {
+      const res = decide({ record, facts: free, now: first.now + minute * MIN })
+      assert.equal(res.decision.actions[0]?.kind, 'run-gates')
+      record = res.record
+      alarms.push(...res.decision.alarms.map((a): [number, string] => [minute, a.kind]))
+    }
+    assert.deepEqual([alarms, listed(record, first.now + 180 * MIN)], [[[120, 'stall']], true])
+  })
+
   it('does not count the time its own advisory gates run', () => {
     const f = facts({ pr: pr({ ci: 'pending' }), gates: gates({ advisoryRunning: true }) })
     assert.deepEqual(wait(decide({ facts: f }).record, f, NOW, 5 * 60).alarms, [])
@@ -89,6 +103,27 @@ describe('a session that waits for the gate slot', () => {
 })
 
 describe('passes while one gate job runs', () => {
+  it('alarm for a run that is called off at every pass once the slot is free', async () => {
+    const LINT: GateDef = { id: 'lint', kind: 'lint', argv: ['lint'], cwd: '.', timeoutSeconds: 60, required: true }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-slot-'))
+    dirs.push(dir)
+    const world = new FakeWorld()
+    world.add([session('s1'), tree()])
+    world.policy = policyWith({ example: { base: 'main', gates: [LINT] } })
+    const used = actSettings({ driverRunGates: true })
+    const deps: DriverPassDeps = { ...passDeps(world, dir), settings: used, settingsNow: () => used, startGateRun: () => false }
+    world.job = { key: 'local:other', tip: TIP, requestKey: 'k', identity: { key: 'local:other', host: 'local', sessionId: 'other', kind: 'terminal', project: 'example', worktreePath: '/work/other' } }
+    await runDriverPass(deps)
+    assert.ok(recordOf(dir, 's1').slotWait)
+    world.job = null
+    for (let i = 0; i < 13; i++) {
+      world.now += 10 * MINUTE
+      await runDriverPass(deps)
+    }
+    assert.deepEqual([world.notes.length, recordOf(dir, 's1').state], [1, 'gates_due'])
+    assert.match(world.notes[0], /no change for \d+ minutes/)
+  })
+
   it('name the session that holds the slot, and alarm for nobody who waits', async () => {
     const LINT: GateDef = { id: 'lint', kind: 'lint', argv: ['lint'], cwd: '.', timeoutSeconds: 60, required: true }
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-slot-'))

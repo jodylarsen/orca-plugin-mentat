@@ -239,8 +239,10 @@ neither the state nor the tip has changed for `stallMinutes` (120), and the sess
 escalation list. An `unknown` that lasts is only listed. `hasStalled` in `src/work-states.ts` is the
 one comparison and `needsDecision` the one definition of the list, for alarm, panel and check.
 Time in which required gates only wait for the machine's one gate slot (§5.2), or in which the
-session's own advisory gates run, is not counted. A wait for the slot that lasts 120 minutes
-(`GATE_SLOT_WAIT_ALARM_MINUTES`) raises one alarm of its own, `gate-slot`.
+session's own advisory gates run, is not counted. The wait counts as one only in a pass that sees another
+session in the slot: gates that are due with a free slot and still do not start are a stall like any other. A wait for the slot that lasts 120 minutes
+(`GATE_SLOT_WAIT_ALARM_MINUTES`) raises one alarm of its own, `gate-slot`; a moment in which the slot is
+free does not start that count again.
 
 ### 4.1 Interrupted turns
 

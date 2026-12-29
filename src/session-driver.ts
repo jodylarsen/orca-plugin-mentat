@@ -328,7 +328,8 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, c
 
 /**
  * The wait for the gate slot, from the first pass that found it taken. It goes on while the same gates
- * are due, also in a pass that found the slot free: another session may get it first.
+ * are due, also in a pass that found the slot free: another session may get it first. It is what the
+ * `gate-slot` alarm counts from; what a stall is counted from is `excusedUntil`.
  */
 function trackSlotWait({ slotWait, actions }: Guarded, before: DriverRecord['slotWait'], { facts, now }: DecideInput): DriverRecord['slotWait'] {
   const tip = facts.gates?.tip
@@ -446,8 +447,9 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
 
   const from = input.record && !resolved.changed ? base.state : undefined
   const slotWait = trackSlotWait(guards, resolved.changed ? undefined : base.slotWait, input)
+  // Only while another session is seen in the slot: a run that could start and does not is a standstill.
   // A run of the required gates has a state of its own, which is no stall.
-  const excused = slotWait !== undefined || facts.gates?.advisoryRunning === true
+  const excused = guards.slotWait === true || facts.gates?.advisoryRunning === true
   const excusedUntil = excused ? now : base.excusedUntil
   const quietSince = quietSinceOf({ stateSince, lastProgressAt, excusedUntil })
   const news = dueAlarms(verdict, factsKey, { quietSince, lastProgressAt, ...(slotWait ? { slotWait } : {}), from }, ctx, input).filter((n) => !base.alarmsRaised.includes(n.key))
