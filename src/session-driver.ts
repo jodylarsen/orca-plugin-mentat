@@ -10,10 +10,9 @@ import { createHash } from 'node:crypto'
 import type { UnreadStretch } from './driver-forge-types'
 import type { DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { siblingNote } from './driver-listed-twice'
-import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
-import { openMergesOf, shownUnverified, unlistedMerge, withKnownMerge, withMergesOfOthers, withMergeMarks, withMergeRead } from './session-driver-merge'
+import { mergeNews, openMergesOf, shownUnverified, withKnownMerge, withMergesOfOthers, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, offersDueStep, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { trackInterruption, type Interruption } from './session-driver-interruption'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
@@ -325,11 +324,7 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, raised: r
   // One key for ever: a configuration that keeps changing is told of once for the session.
   if (facts.gitConfigChanged && verdict.rule !== 'role' && shadowedBy === undefined) news.push({ alarm: { kind: 'git-config-changed', detail: GIT_CONFIG_CHANGED }, key: 'git-config-changed' })
   if (verdict.alarm) tell(verdict.alarm, verdict.reason, verdict.newsKey)
-  const tellMerge = (pr: number, tip: string, kinds: readonly string[], more = ''): void =>
-    void news.push({ alarm: { kind: 'merged-unverified', detail: `PR #${pr} was merged without ${kinds.join(', ')}${more}` }, key: `merged-unverified:${pr}:${tip}` })
-  if (work) for (const { pr, tip, unverified } of openMergesOf(work)) tellMerge(pr, tip, unverified)
-  const unlisted = work && unlistedMerge(work, facts, criteria)
-  if (unlisted) tellMerge(unlisted.pr, unlisted.tip, unlisted.kinds, `; it is not on the list, because ${MAX_UNCHECKED_MERGES} merges of this branch wait there: acknowledge one of them`)
+  if (work) for (const { key, detail } of mergeNews(work, facts, criteria, raised)) news.push({ alarm: { kind: 'merged-unverified', detail }, key })
   if (verdict.state === 'working') {
     const since = Math.max(facts.session.statusSince, timing.lastProgressAt)
     if (now - since > settings.stuckMinutes * MINUTE_MS) tell('stuck', `working for ${minutes(since)} minutes with no new commit`, newsAbout('stuck', work, facts.git))

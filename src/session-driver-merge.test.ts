@@ -297,3 +297,64 @@ describe('the acknowledgement', () => {
     assert.equal(applyOwnerAction(clean, { workKey: clean.work?.key, workRev: 0, tip: TIP }, { kind: 'acknowledge' }, NOW).ok, false)
   })
 })
+
+describe('a merge that is open again after the owner acknowledged it', () => {
+  const clean = decide({ facts: UNCHECKED, ...withKinds(['committed', 'pushed', 'gates-pass', 'pr-merged']) })
+  /** What each pass tells of the merge, one after the other. */
+  function passes(start: DriverRecord) {
+    let record = start
+    let now = NOW
+    return {
+      pass: (over: Partial<SessionFacts> = {}, settle = false): string[] => {
+        now += MIN
+        const res = decide({ record, facts: { ...UNCHECKED, ...over }, now })
+        record = settle ? acknowledged(res.record) : res.record
+        assert.equal(recordProblem(JSON.parse(JSON.stringify(record))), null)
+        return res.decision.alarms.map((a) => a.detail)
+      },
+      criteria: (...kinds: Parameters<typeof withKinds>[0]): void => {
+        const res = applyOwnerAction(record, { workKey: record.work!.key, workRev: record.work!.rev ?? 0 }, { kind: 'criteria', criteria: withKinds(kinds).ownerCriteria! }, now)
+        assert.ok(res.ok)
+        record = res.record
+      }
+    }
+  }
+  const BASE = ['committed', 'pushed', 'gates-pass', 'pr-merged'] as const
+
+  it('is told of once for each time a check turns out missing', () => {
+    assert.equal(clean.decision.alarms.length, 1)
+    const s = passes(acknowledged(clean.record))
+    assert.deepEqual(s.pass(), [], 'nothing changed')
+    s.criteria(...BASE, 'ci-green')
+    assert.match(s.pass().join('|'), /^PR #7 was merged without ci-green[^|]*not what you acknowledged/)
+    assert.deepEqual(s.pass(), [], 'told already')
+    s.criteria(...BASE)
+    assert.deepEqual(s.pass(), [], 'one that goes away is no news')
+    s.criteria(...BASE, 'ci-green')
+    assert.equal(s.pass().length, 1, 'missing again')
+  })
+
+  it('is told of once when several checks are missing at once', () => {
+    const s = passes(acknowledged(clean.record))
+    s.criteria(...BASE, 'ci-green', 'review-clean')
+    const told = s.pass({ review: review({ verdict: 'findings' }) })
+    assert.equal(told.length, 1)
+    assert.match(told[0], /ci-green, review-clean/)
+  })
+
+  it('is told of when a check that had been met failed again', () => {
+    const kept = decide({ facts: UNCHECKED }).record
+    const s = passes(acknowledged(kept))
+    const green = { pr: MERGED.pr }
+    assert.deepEqual(s.pass(green), [])
+    assert.match(s.pass().join('|'), /^PR #7 was merged without ci-green/, 'beside a check that is still missing')
+    const only = passes(acknowledged(decide({ facts: { ...UNCHECKED, gates: gates() } }).record))
+    assert.deepEqual(only.pass({ ...green, gates: gates() }), [])
+    assert.match(only.pass({ gates: gates() }).join('|'), /^PR #7 was merged without ci-green/, 'the only one')
+  })
+
+  it('that the previous version told of is not told of again', () => {
+    const old = { ...clean.record, alarmsRaised: [`merged-unverified:7:${TIP}`] }
+    assert.deepEqual(passes(old).pass(), [])
+  })
+})

@@ -74,20 +74,34 @@ function seenMerge(work: WorkItem, facts: SessionFacts, results: readonly Criter
   return merge?.state === 'covered' && facts.git ? { pr: merge.pr.number, tip: facts.git.tip, kinds: mergedWithout(work, facts, results) } : null
 }
 
+/** What a pass knows of the merges. */
+interface Seen {
+  work: WorkItem
+  /** The merge it sees itself. */
+  seen: SeenMerge | null
+  facts: SessionFacts
+  results: readonly CriterionResult[]
+  now: number
+}
+
 /**
  * The mark with what this pass knows of it, or null when nothing is missing any more. A check only goes
  * when it is seen met for this very pull request, or when the owner took it out of the criteria. CI and
  * the review are judged on the head that was merged; gates on the local tip, so at another tip they say
- * nothing about the merge. A check that was not read stays as it is.
+ * nothing about the merge. A check that was not read stays as it is. The acknowledgement of a check goes
+ * with it: missing once more it is open again, and `at` says since when.
  */
-function updated(mark: UncheckedMerge, work: WorkItem, seen: SeenMerge | null, facts: SessionFacts, results: readonly CriterionResult[]): UncheckedMerge | null {
+function updated(mark: UncheckedMerge, { work, seen, facts, results, now }: Seen): UncheckedMerge | null {
   const own = seen?.pr === mark.pr ? seen : null
   const isJudged = (kind: CriterionKind): boolean => own !== null && !checkUnread(kind, facts) && (kind !== 'gates-pass' || own.tip === mark.tip)
   const isWanted = (kind: CriterionKind): boolean => results.some((r) => r.kind === kind)
   const stands = (kind: CriterionKind): boolean => (isWanted(kind) ? !isJudged(kind) || own?.kinds.includes(kind) === true : work.source !== 'owner')
   const kinds = [...mark.kinds.filter(stands), ...(own?.kinds ?? []).filter((kind) => isJudged(kind) && !mark.kinds.includes(kind))]
   if (kinds.length === 0) return null
-  return isSameList(kinds, mark.kinds) ? mark : { ...mark, kinds }
+  if (isSameList(kinds, mark.kinds)) return mark
+  const { acknowledged } = mark
+  const next: UncheckedMerge = { ...mark, kinds, ...(acknowledged ? { acknowledged: { ...acknowledged, kinds: acknowledged.kinds.filter((kind) => kinds.includes(kind)) } } : {}) }
+  return openKinds(mark).length === 0 && openKinds(next).length > 0 ? { ...next, at: now } : next
 }
 
 /** Room for one more: over the limit the oldest acknowledged mark goes. One the owner has not seen never does, so without such a mark the new one waits. */
@@ -108,7 +122,7 @@ export function withMergeMarks(work: WorkItem, facts: SessionFacts, results: rea
   const { uncheckedMerge: legacy, uncheckedMerges: _before, ...rest } = work
   const before = marksOf(work)
   const seen = seenMerge(work, facts, results)
-  const kept = before.flatMap((mark) => updated(mark, work, seen, facts, results) ?? [])
+  const kept = before.flatMap((mark) => updated(mark, { work, seen, facts, results, now }) ?? [])
   const isNew = seen !== null && seen.kinds.length > 0 && !before.some((mark) => mark.pr === seen.pr)
   const marks = isNew ? withMark(kept, { ...seen, at: now }) : kept
   const changed = marks.length !== before.length || marks.some((mark, i) => mark !== before[i])
@@ -120,6 +134,30 @@ export function withMergeMarks(work: WorkItem, facts: SessionFacts, results: rea
 export function unlistedMerge(work: WorkItem, facts: SessionFacts, results: readonly CriterionResult[]): SeenMerge | null {
   const seen = seenMerge(work, facts, results)
   return seen && seen.kinds.length > 0 && !marksOf(work).some((mark) => mark.pr === seen.pr) ? seen : null
+}
+
+/** What is told once of a merge without its checks. */
+export interface MergeNews {
+  key: string
+  detail: string
+}
+
+const NOT_LISTED = `it is not on the list, because ${MAX_UNCHECKED_MERGES} merges of this branch wait there: acknowledge one of them`
+
+/**
+ * The merges of this work to tell of: one entry for each time a merge begins to wait for the owner,
+ * however many checks it lacks. `raised`: the keys told already; the previous version's named no time.
+ */
+export function mergeNews(work: WorkItem, facts: SessionFacts, results: readonly CriterionResult[], raised: readonly string[]): MergeNews[] {
+  const keyOf = (pr: number, tip: string): string => `merged-unverified:${pr}:${tip}`
+  const listed = marksOf(work).flatMap((mark): MergeNews[] => {
+    const { pr, tip, at, acknowledged } = mark
+    const open = openKinds(mark)
+    if (open.length === 0 || (!acknowledged && raised.includes(keyOf(pr, tip)))) return []
+    return [{ key: `${keyOf(pr, tip)}:${at}`, detail: `PR #${pr} was merged without ${open.join(', ')}${acknowledged ? ', which is not what you acknowledged' : ''}` }]
+  })
+  const unlisted = unlistedMerge(work, facts, results)
+  return unlisted ? [...listed, { key: keyOf(unlisted.pr, unlisted.tip), detail: `PR #${unlisted.pr} was merged without ${unlisted.kinds.join(', ')}; ${NOT_LISTED}` }] : listed
 }
 
 /** The checks the merge at hand lacks. Without the facts, those of the newest merge known; none when later commits have checks of their own. */

@@ -182,7 +182,9 @@ Such a merge is marked on the work item (`uncheckedMerges`, one mark for each pu
 for the owner: the session is not asked for the exit routine, and its record is not archived, until the
 checks are seen met or the owner presses **Acknowledge the merge**. That says only that the owner knows;
 it meets no criterion. It counts for one pull request and the checks that were missing then: another
-merge, or another missing check, is open again. The mark stays when the session goes on to another branch,
+merge, or another missing check, is open again, and so is a check that was met since and failed once more.
+Each time a merge begins to wait there is one notification (`mergeNews`), however many checks it lacks and
+also after an acknowledgement; none when a check goes away. The mark stays when the session goes on to another branch,
 and it holds the exit routine there too: a session is asked to close out only when no merge of any of its
 branches waits for the owner. The same holds for a merge another session made in the same worktree, whether
 that session is there or gone (`mergesOfOthers`): an exit routine may remove the worktree the owner wants to

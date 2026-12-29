@@ -125,3 +125,19 @@ describe('the view right after an owner action, before the next pass', () => {
     assert.deepEqual([view(fake).sessions, view(fake).escalationTotal, fake.service().note()], [[], 0, ''])
   })
 })
+
+it('an acknowledged merge that is open again is notified once', async () => {
+  const fake = setup()
+  fake.world.pr = RED
+  await fake.pass()
+  await acknowledge(fake, 's1')
+  await fake.pass(MINUTE)
+  const told = fake.world.notes.length
+  fake.world.pr = { ...RED, ci: 'success' }
+  await fake.pass(MINUTE)
+  assert.equal(fake.world.notes.length, told)
+  fake.world.pr = RED
+  for (let i = 0; i < 2; i++) await fake.pass(MINUTE)
+  assert.deepEqual([fake.listed(), fake.world.notes.length], [['s1'], told + 1])
+  assert.match(fake.world.notes.at(-1) ?? '', /PR #7 was merged without ci-green/)
+})
