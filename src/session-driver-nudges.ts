@@ -84,8 +84,15 @@ export function pushStep(): NudgeStep {
   return { short: 'push the branch', instruction: 'push your branch to its remote and set the upstream if it has none' }
 }
 
-export function openPrStep(base: string): NudgeStep {
+/** `merged`: an earlier pull request of this branch that is merged and lacks its newer commits. */
+export function openPrStep(base: string, merged?: PrFact): NudgeStep {
   const target = oneLine(base, 80)
+  if (merged) {
+    return {
+      short: 'open a new pull request',
+      instruction: `PR #${merged.number} is already merged and does not have the newer commits of this branch; open a new pull request for them${target ? ` into ${target}` : ''}`
+    }
+  }
   return { short: 'open a pull request', instruction: `open a pull request for this branch${target ? ` into ${target}` : ''}` }
 }
 
@@ -245,26 +252,36 @@ export function nudgeText(input: NudgeInput): { subject: string; body: string } 
 /** The line a nudge asks for (or "Blocker: ..."), with any Markdown around it, and an answer that says there is none. */
 const BLOCKED_LINE_RE = /^[\s*_`#-]*BLOCKE[DR][*_`]*:(.*)$/gim
 const NOTHING_RE = /^[\s*_`]*(?:none|nothing|no|n\/a|no blockers?|nothing (?:is )?blocked)?[\s*_`.!]*$/i
+/** The agent says it waits for the owner. */
 const WAITING_OWNER_RE = new RegExp(
   [
-    'waiting (?:for|on) your',
-    'awaiting your',
-    'needs? your (?:approval|decision|confirmation|go-ahead)',
-    'say the word',
-    'let me know (?:if|when|whether|how|which)',
-    'is your call',
-    'up to you',
-    'once you (?:approve|confirm|decide)'
-  ]
-    .map((p) => `\\b${p}\\b`)
-    .join('|'),
+    '\\bwaiting (?:for|on) your\\b',
+    '\\bawaiting your\\b',
+    '\\bneeds? your (?:approval|decision|confirmation|go-ahead|input|answer)\\b',
+    "(?:\\bis|'s) your call\\b",
+    "(?:\\bis|'s) up to you\\b",
+    '\\bonce you (?:approve|confirm|decide)\\b',
+    '\\bplease (?:confirm|approve|decide|advise)\\b'
+  ].join('|'),
   'i'
 )
-const QUESTION_RE = /\b(?:want me to|shall i|should i|do you want|would you like|may i)\b/i
-const NEXT_STEP_RE = /\b(?:commit|push|pull request|pr|review|merge|clean-?\s?up|worktree)\b/i
+/** A direct question, or an offer that waits for a yes. A bare courtesy ("let me know if you have questions") is neither. */
+const ASKING_RE = new RegExp(
+  [
+    '\\b(?:want me to|shall i|should i|do you want|would you like|may i)\\b',
+    '\\bsay the word\\b',
+    "\\blet me know (?:if|when|whether) you(?:(?:'d| would) like| want) me to\\b",
+    "\\bif you(?:'d like| want),? i(?:'ll| can| will| could)\\b",
+    '\\bhappy to\\b(?=[^.?!\\n]{1,160}\\bif you\\b(?! (?:have|need|run|hit|see)\\b))'
+  ].join('|'),
+  'i'
+)
+/** A sentence that ends in a question mark, with any Markdown after it. */
+const ENDS_IN_QUESTION_RE = /\?[\s*_`"')\]]*$/
 
+/** The end of a message, with typographic apostrophes made plain for the patterns. */
 function messageTail(text: string): string {
-  return text.trimEnd().slice(-MESSAGE_TAIL_CHARS)
+  return text.trimEnd().slice(-MESSAGE_TAIL_CHARS).replace(/\u2019/g, "'")
 }
 
 /**
@@ -278,12 +295,53 @@ export function classifyLastMessage(text: string): MessageClass {
   if (isExplicitAgentBlocker(tail)) return 'blocker'
   if (WAITING_OWNER_RE.test(tail)) return 'waiting-owner'
   const lastLine = tail.split(/\r?\n/).filter((l) => l.trim()).pop() ?? ''
-  return QUESTION_RE.test(tail) || /\?[\s*_`"')\]]*$/.test(lastLine) ? 'question' : 'none'
+  return ASKING_RE.test(tail) || ENDS_IN_QUESTION_RE.test(lastLine) ? 'question' : 'none'
 }
 
-/** The message names a step the driver itself would ask for (setting `driverAnswerNextStep`). */
+/** How far after the question or offer the step has to be named. */
+const STEP_WINDOW_CHARS = 80
+/** A choice between alternatives. "or not" and "or wait" are none, but waiting for the owner is. */
+const CHOICE_RE = /\bor\b(?! not\b| wait\b(?! (?:for|on) you))|\bvs\b|\bversus\b/i
+/** Words that make the question about something other than the plain step. */
+const NOT_THE_PLAIN_STEP_RE = /\b(?:force|bypass|skip|without|hold|revert|reset|yourself|directly|despite|anyway|instead|deploy|production)\b/i
+/** The steps the driver itself asks for. Look-aheads keep out other uses: "merge the two helpers", "commit to the API". */
+const STEP_RE = new RegExp(
+  [
+    'commit(?! to\\b)',
+    'push(?! back\\b)',
+    '(?:open|create|raise|file) (?:(?:a|the|another|new|draft) ){0,3}(?:pull request|pr)',
+    'merge(?! (?:the |these |those )?(?:two|three|both|functions?|modules?|configs?|files?|class|classes|logic|tables?|helpers?)\\b)',
+    'rebase',
+    '(?:re-?)?run (?:[\\w-]+ ){0,2}(?:review|tests|gates|checks)',
+    'fix (?:the )?(?:[\\w-]+ )?(?:ci|checks?|tests?|lint|findings?)',
+    'mark\\b[^.?!]{0,40}\\bready',
+    'clean-? ?up',
+    'close(?! (?:the |this |that |your )?(?:ticket|issue|pr|pull request|work package|milestone)\\b)',
+    'remove (?:the |this )?worktree'
+  ]
+    .map((p) => `\\b${p}\\b`)
+    .join('|'),
+  'i'
+)
+/** "Go on", with nothing after it that names other work: "continue with the migration" is a question about the migration. */
+const GO_ON_RE =
+  /\b(?:proceed|continue|go ahead|carry on|move on)\b(?: (?:now|as planned|(?:with|to|on) (?:this|that|it|the next step)))*[\s,.?!*_`"')\]]*$/i
+
+function isNextStepSentence(sentence: string): boolean {
+  const asking = ASKING_RE.exec(sentence)
+  if (!asking || CHOICE_RE.test(sentence) || NOT_THE_PLAIN_STEP_RE.test(sentence)) return false
+  const after = sentence.slice(asking.index + asking[0].length)
+  return STEP_RE.test(after.slice(0, STEP_WINDOW_CHARS)) || (after.length <= STEP_WINDOW_CHARS && GO_ON_RE.test(after))
+}
+
+/**
+ * Whether all the message asks for or offers is a step the driver itself would ask for (setting
+ * `driverAnswerNextStep`). One question about anything else keeps the whole message with the owner.
+ */
 export function namesNextStep(message: string): boolean {
-  return NEXT_STEP_RE.test(messageTail(message))
+  const sentences = messageTail(message).split(/(?<=[.!?][*_`"')\]]*)\s+|\n+/)
+  const asking = sentences.filter((s) => ASKING_RE.test(s) || ENDS_IN_QUESTION_RE.test(s))
+  return asking.length > 0 && asking.every(isNextStepSentence)
 }
 
 /** The agent's own words for a blocker, as quoted data on one line. */
@@ -321,6 +379,8 @@ export function heldReason(input: GuardInput, due: Due): string | null {
   if (!settings.actProjects.has(identity.project)) return `the driver may not act in project ${JSON.stringify(oneLine(identity.project, 80))}`
   if (!session.reachable) return 'the session cannot be reached'
   if (session.permissionWait === true) return 'the session waits on a prompt'
+  // A chat's status says when it waits; a terminal's prompt has to be looked at.
+  if (session.kind === 'terminal' && session.permissionWait === null) return 'could not tell whether the session waits on a prompt'
   if (holds.ownerQuestionOpen) return 'an owner question from this session is open'
   if (!IDLE_STATUSES.has(session.status)) return `the session is not idle (status ${session.status})`
   const idleMs = now - session.statusSince
@@ -412,7 +472,7 @@ export function driverNote(views: readonly DriverSessionView[], lasting?: { now:
   ].join('\n')
 }
 
-/** One row of the Driver tab. Without a work item the record names no project, worktree or branch. */
+/** One row of the Driver tab. Without a work item it names the last seen project and worktree, and no branch. */
 export function sessionView(record: DriverRecord, prUrl?: string): DriverSessionView {
   const { work } = record
   const counted = countedNudges(record)
@@ -420,9 +480,9 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
   return {
     key: record.key,
     label: record.label || record.agent || record.sessionId,
-    project: work?.project ?? '',
+    project: work?.project ?? record.project ?? '',
     host: record.host,
-    worktreePath: work?.worktreePath ?? '',
+    worktreePath: work?.worktreePath ?? record.worktreePath ?? '',
     branch: work?.branch ?? '',
     ...(record.agent ? { agent: record.agent } : {}),
     ...(record.handle ? { handle: record.handle } : {}),

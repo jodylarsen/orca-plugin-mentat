@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import type { Criterion, CriterionKind, CriterionStatus, GatesFact, GitFact, PrFact, ReviewFact, SessionFacts, SessionIdentity, WorkItem } from './driver-types'
-import { CRITERION_KINDS, adoptWork, allMet, buildCriteria, criteriaProblems, evaluateCriteria, oneLine, parseCriteriaList, workKey } from './work-item'
+import type { Criterion, CriterionKind, CriterionStatus, GateDef, GatesFact, GitFact, PrFact, ReviewFact, SessionFacts, SessionIdentity, WorkItem } from './driver-types'
+import { CRITERION_KINDS, adoptWork, allMet, buildCriteria, criteriaProblems, effectiveDefaultCriteria, evaluateCriteria, oneLine, parseCriteriaList, workKey } from './work-item'
 
 const TIP = 'a'.repeat(40)
 const OTHER = 'b'.repeat(40)
@@ -162,6 +162,24 @@ describe('adoption', () => {
   })
 })
 
+describe('effectiveDefaultCriteria', () => {
+  const gate = (required: boolean): GateDef => ({ id: 'lint', kind: 'lint', argv: ['lint'], cwd: '.', timeoutSeconds: 1, required })
+  const policy = (required: boolean) => ({ base: '', gates: [gate(required)] })
+  const list = (kinds: CriterionKind[], runGates = true, p: ReturnType<typeof policy> | null = policy(true)) =>
+    effectiveDefaultCriteria(p, { defaultCriteria: kinds, runGates })
+  it('adds gates-pass after committed when a required gate can run', () => {
+    assert.deepEqual(list(['committed', 'pushed']), ['committed', 'gates-pass', 'pushed'])
+    assert.deepEqual(list(['pushed']), ['gates-pass', 'pushed'])
+    assert.deepEqual(list(['pushed', 'gates-pass']), ['pushed', 'gates-pass'])
+  })
+  it('adds nothing with runs off, without a required gate, or to an empty list', () => {
+    assert.deepEqual(list(['committed'], false), ['committed'])
+    assert.deepEqual(list(['committed'], true, null), ['committed'])
+    assert.deepEqual(list(['committed'], true, policy(false)), ['committed'])
+    assert.deepEqual(list([]), [])
+  })
+})
+
 describe('evaluateCriteria', () => {
   const rows: Array<[CriterionKind, string, Partial<SessionFacts>, CriterionStatus]> = [
     ['committed', 'clean', {}, 'met'],
@@ -170,11 +188,14 @@ describe('evaluateCriteria', () => {
     ['pushed', 'up to date', {}, 'met'],
     ['pushed', 'ahead', { git: git({ ahead: 1 }) }, 'unmet'],
     ['pushed', 'no upstream', { git: git({ upstream: null, ahead: null }) }, 'unmet'],
-    ['pushed', 'distance not known', { git: git({ ahead: null }) }, 'unknown'],
+    ['pushed', 'remote branch gone', { git: git({ ahead: null }) }, 'unmet'],
+    ['pushed', 'remote branch gone, forge not read', { git: git({ ahead: null }), pr: null, prSource: 'error' }, 'unknown'],
     ['gates-pass', 'all passed', {}, 'met'],
     ['gates-pass', 'due', { gates: gates({ due: ['lint'] }) }, 'unmet'],
     ['gates-pass', 'running', { gates: gates({ running: true }) }, 'unmet'],
     ['gates-pass', 'failed', { gates: gates({ failing: [{ id: 'lint', kind: 'lint', exit: 1, timedOut: false, logTail: '' }] }) }, 'unmet'],
+    ['gates-pass', 'could not be run', { gates: gates({ failing: [{ id: 'lint', kind: 'lint', exit: null, timedOut: false, logTail: '' }] }) }, 'unknown'],
+    ['gates-pass', 'timed out', { gates: gates({ failing: [{ id: 'lint', kind: 'lint', exit: null, timedOut: true, logTail: '' }] }) }, 'unmet'],
     ['gates-pass', 'not defined', { gates: gates({ configured: false }) }, 'unknown'],
     ['gates-pass', 'not approved', { gates: gates({ approved: false }) }, 'unknown'],
     ['gates-pass', 'plan for another tip', { gates: gates({ tip: OTHER }) }, 'unknown'],
@@ -220,6 +241,31 @@ describe('evaluateCriteria', () => {
       assert.ok(r.evidence.length > 0 && !r.evidence.includes('\n'))
     })
   }
+
+  const CLOSED_BY_MERGE = buildCriteria(['pushed', 'gates-pass', 'pr-open', 'ci-green', 'pr-merged'])
+  const gone = { upstream: 'origin/fix-x', ahead: null }
+  it('lets a merged pull request close what came before it', () => {
+    for (const f of [
+      facts({ pr: pr({ merged: true, closed: true, ci: 'none' }), git: git(gone), gates: null }),
+      facts({ pr: pr({ merged: true, head: OTHER }), git: git({ ...gone, mergedIntoBase: true }), gates: null })
+    ]) {
+      for (const r of evaluateCriteria(work(CLOSED_BY_MERGE), f)) assert.deepEqual([r.status, r.evidence], ['met', 'PR #7 is merged'], r.kind)
+    }
+  })
+
+  it('counts a merged pull request for nothing when the branch has commits it did not carry', () => {
+    const f = facts({ pr: pr({ merged: true, head: OTHER }), git: git(gone), gates: gates({ due: ['lint'] }), review: review({ head: OTHER }) })
+    const results = evaluateCriteria(work(buildCriteria([...CLOSED_BY_MERGE.map((c) => c.kind), 'review-clean'])), f)
+    assert.deepEqual(results.map((r) => r.status), Array(6).fill('unmet'))
+    for (const r of results.slice(2)) assert.equal(r.evidence, 'PR #7 was merged at bbbbbbbbbbbb; the tip aaaaaaaaaaaa has commits it did not carry')
+    assert.match(results[0].evidence, /no longer exists/)
+    assert.match(results[1].evidence, /not run on this tip/)
+  })
+
+  it('says a gate could not be run', () => {
+    const f = facts({ gates: gates({ failing: [{ id: 'lint', kind: 'lint', exit: null, timedOut: false, logTail: '' }] }) })
+    assert.match(evaluateCriteria(work(buildCriteria(['gates-pass'])), f)[0].evidence, /could not be run: lint/)
+  })
 
   it('is unknown for every git criterion without git facts', () => {
     const list = buildCriteria(['committed', 'pushed', 'gates-pass', 'merged-to-base'])

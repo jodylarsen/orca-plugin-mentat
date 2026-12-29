@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import type { CriterionResult, DriverSessionView, GateFailure, PrFact } from './driver-types'
+import type { CriterionResult, DriverSessionView, GateFailure, MessageClass, PrFact } from './driver-types'
 import {
   MAX_DATA_CHARS,
   MAX_SUBJECT_CHARS,
+  classifyLastMessage,
   driverNote,
   exitRoutineStep,
   fixCiStep,
   fixGatesStep,
   interruptedStep,
   mergeStep,
+  namesNextStep,
   nudgeText,
   pushStep,
   quoteData,
@@ -155,5 +157,145 @@ describe('driverNote', () => {
     assert.equal(driverNote([v], { now: 119 * 60_000, stallMinutes: 120 }), '')
     assert.notEqual(driverNote([v], { now: 120 * 60_000, stallMinutes: 120 }), '')
     assert.notEqual(driverNote([v]), '')
+  })
+})
+
+describe('classifyLastMessage', () => {
+  const samples: Record<MessageClass, string[]> = {
+    question: [
+      'I suggest I start on the builder fixes in a new worktree and open a PR. Shall I?',
+      'Want me to merge it?',
+      'Should I push this now, or wait for CI',
+      'Do you want the longer version',
+      'Would you like a second pass',
+      'Which of the two names is right?',
+      'May I delete the old branch',
+      'Is **this** the right base?**\n\n',
+      "Say the word and I'll remove the two files and the worktree",
+      "Let me know if you'd like me to merge.",
+      'Let me know if you\u2019d like me to merge.',
+      'Let me know when you want me to push.',
+      "If you'd like, I can open the PR.",
+      "If you want I'll clean up the worktree.",
+      'Happy to open the PR if you want.',
+      'Want me to merge it? Let me know if so.'
+    ],
+    'waiting-owner': [
+      'It needs your review like any other PR; merging is your call',
+      'I am waiting for your answer on the schema.',
+      'Awaiting your review.',
+      'The release needs your go-ahead.',
+      'This needs your input before I go on.',
+      'It is up to you.',
+      "It\u2019s up to you whether we keep it.",
+      'I will merge once you approve.',
+      'Please confirm the base branch.',
+      "Shall I merge? It's your call."
+    ],
+    blocker: [
+      'BLOCKED: my rules reserve this merge for the owner',
+      'I tried twice.\n**BLOCKED:** no access to the registry',
+      'Blocked: no write access',
+      'I am blocked on the API schema.',
+      'I cannot proceed without the file.',
+      'Missing credentials for the package registry.',
+      'Blocker: the test database is down.',
+      'BLOCKED: need a token. Shall I ask?'
+    ],
+    none: [
+      '',
+      'The note passes validation and is committed locally. No remote push was made',
+      'A background job is waiting for CI and will then run review round 8',
+      'Open, ready for review. Working tree: clean',
+      'Nothing is blocked. The change is in.',
+      'No blockers. All checks pass.',
+      'BLOCKED: none',
+      'Blocker: none',
+      'The work is not blocked on anything.',
+      'Is it fast? Yes: 3 ms.\nThe change is in.',
+      `Shall I start?\n${'Work log line.\n'.repeat(60)}Done.`,
+      'The PR is open. Let me know if you have questions.',
+      'Let me know if you have any questions or want changes.',
+      'Let me know if anything looks off.',
+      'Let me know how it goes.',
+      'Let me know which one to keep.',
+      'Happy to help if you have questions.'
+    ]
+  }
+  for (const [kind, texts] of Object.entries(samples)) {
+    for (const text of texts) it(`${kind}: ${JSON.stringify(text.slice(0, 60))}`, () => assert.equal(classifyLastMessage(text), kind))
+  }
+})
+
+describe('namesNextStep', () => {
+  const yes = [
+    'Want me to open the PR?',
+    'The branch is pushed. Want me to open a pull request now?',
+    'Should I proceed?',
+    'Shall I go ahead?',
+    'Should I continue with the next step?',
+    "Let me know if you'd like me to merge.",
+    'Let me know if you\u2019d like me to merge.',
+    'Let me know when you want me to push.',
+    "All checks pass. Say the word and I'll merge PR #7.",
+    "Say the word and I'll push.",
+    "Say the word and I'll remove the worktree and close out.",
+    "If you'd like, I can open the PR.",
+    "If you want, I'll clean up the worktree.",
+    'Happy to open the PR if you want.',
+    'Do you want me to commit these changes?',
+    'Would you like me to create a draft PR?',
+    'Shall I merge it, or not?',
+    'Should I merge now or wait for CI?',
+    'Shall I rebase on main?',
+    'Want me to run the tests?',
+    'Should I run the three-provider review on this head?',
+    'Do you want me to fix the lint findings?',
+    'Shall I fix CI?',
+    'Want me to mark PR #7 as ready for review?',
+    '**Want me to push the branch and open the PR?**',
+    'Two commits, tests green (src/a.ts changed). Shall I commit and push?',
+    'May I go ahead and merge?',
+    'Would you like me to carry on?',
+    'Shall I merge PR #7?\n\n(CI is green, review is clean.)'
+  ]
+  const no = [
+    'Should I use approach A or B for the merge logic?',
+    'Shall I merge now or wait for your review?',
+    'Should I merge now, or wait for you to look at it?',
+    'Which of the two schemas do you prefer?',
+    'Do you want the retry limit to be 3 or 5?',
+    'Shall I open one PR or two?',
+    'Want me to rename the module?',
+    'Should I start on ticket 12 next?',
+    'Do you want a longer summary?',
+    'Should I delete the old database?',
+    'Would you like the button in blue?',
+    'What should the timeout be?',
+    'Is this the behaviour you expect?',
+    'Shall I merge? Which release should it go into?',
+    'Which release should it go into? And shall I merge?',
+    'Should I force-push the branch?',
+    'Shall I merge without the review?',
+    'Do you want to merge it yourself?',
+    'Should I commit to the new API?',
+    'Should I push back on that finding?',
+    'Should I merge the two helper functions?',
+    'Should I continue with the database migration?',
+    'Shall I proceed with deleting the tables?',
+    'Should I close the ticket?',
+    'Say the word and I will write the second report.',
+    "Let me know if you'd like me to change the wording.",
+    'Happy to add more tests if you want.',
+    'I pushed the branch and will merge later. Shall I also translate the docs?',
+    'Shall I deploy after the merge?',
+    'The merge is done.'
+  ]
+  assert.ok(yes.length >= 25 && no.length >= 25)
+  for (const text of yes) it(`yes: ${JSON.stringify(text)}`, () => assert.deepEqual([classifyLastMessage(text), namesNextStep(text)], ['question', true]))
+  for (const text of no) it(`no: ${JSON.stringify(text)}`, () => assert.equal(namesNextStep(text), false))
+
+  it('reads only the end of a long message', () => {
+    assert.equal(namesNextStep(`Shall I merge?\n${'Work log line.\n'.repeat(60)}Done.`), false)
   })
 })

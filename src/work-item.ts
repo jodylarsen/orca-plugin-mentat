@@ -8,8 +8,11 @@ import type {
   CriterionKind,
   CriterionResult,
   CriterionStatus,
+  DriverSettings,
+  GateFailure,
   GatesFact,
   GitFact,
+  PrFact,
   ProjectPolicy,
   SessionFacts,
   SessionIdentity,
@@ -104,6 +107,22 @@ export function criteriaProblems(criteria: readonly Criterion[]): string[] {
   return problems
 }
 
+/**
+ * The criteria for work in a project whose rules name none: the setting, with `gates-pass` after
+ * `committed` when the approved rules have a required gate and the driver may run it. An empty
+ * setting stays empty: such work is not driven.
+ */
+export function effectiveDefaultCriteria(
+  policy: ProjectPolicy | null,
+  settings: Pick<DriverSettings, 'defaultCriteria' | 'runGates'>
+): CriterionKind[] {
+  const kinds = [...settings.defaultCriteria]
+  const canRun = settings.runGates && (policy?.gates.some((g) => g.required) ?? false)
+  if (!canRun || kinds.length === 0 || kinds.includes('gates-pass')) return kinds
+  const at = kinds.indexOf('committed') + 1
+  return [...kinds.slice(0, at), 'gates-pass', ...kinds.slice(at)]
+}
+
 export function workKey(host: string, worktreePath: string, branch: string): string {
   return `${host}:${worktreePath}#${branch}`
 }
@@ -172,23 +191,70 @@ type Finding = [status: CriterionStatus, evidence: string]
 
 const NO_GIT: Finding = ['unknown', 'git was not read']
 
+/**
+ * Whether a merged pull request carried everything on the branch. `closed`: the tip is its head, or is
+ * in the base branch, so nothing before the merge is left to do. `left-behind`: the branch has commits
+ * it did not carry. Null: there is no merged pull request, or git was not read.
+ */
+export function mergeCoverage({ pr, git }: SessionFacts): { pr: PrFact; state: 'closed' | 'left-behind' } | null {
+  if (!pr || pr === 'none' || !pr.merged || !git) return null
+  return { pr, state: pr.head === git.tip || git.mergedIntoBase === true ? 'closed' : 'left-behind' }
+}
+
+/** What a merged pull request says about the criteria before the merge. */
+function closedByMerge(facts: SessionFacts): Finding | null {
+  const merge = mergeCoverage(facts)
+  return merge?.state === 'closed' ? ['met', `PR #${merge.pr.number} is merged`] : null
+}
+
+/** The finding of every pull-request criterion when the merged pull request lacks commits of the branch. */
+function leftBehind(facts: SessionFacts): Finding | null {
+  const merge = mergeCoverage(facts)
+  if (merge?.state !== 'left-behind') return null
+  const tip = shortSha(facts.git?.tip ?? '')
+  return ['unmet', `PR #${merge.pr.number} was merged at ${shortSha(merge.pr.head)}; the tip ${tip} has commits it did not carry`]
+}
+
+/** A gate that did not start (or was killed) says nothing about the code, so the worker cannot fix it. */
+export function couldNotRun(failure: GateFailure): boolean {
+  return failure.exit === null && !failure.timedOut
+}
+
+/**
+ * The branch had a remote branch that is gone, and the forge was not read: it may have been deleted at
+ * a merge, so nobody may be asked to push it again.
+ */
+export function maybeDeletedAtMerge({ git, pr, prSource }: SessionFacts): boolean {
+  return Boolean(git?.upstream) && git?.ahead === null && pr === null && prSource !== 'unconfigured'
+}
+
 function committed({ git }: SessionFacts): Finding {
   if (!git) return NO_GIT
   if (git.dirty === 0 && git.untracked === 0) return ['met', `the tree is clean at ${shortSha(git.tip)}`]
   return ['unmet', `${git.dirty} modified and ${git.untracked} untracked files`]
 }
 
-function pushed({ git }: SessionFacts): Finding {
+function pushed(facts: SessionFacts): Finding {
+  const { git } = facts
   if (!git) return NO_GIT
+  const closed = closedByMerge(facts)
+  if (closed) return closed
   if (!git.upstream) return ['unmet', 'the branch has no remote branch']
   const upstream = oneLine(git.upstream, 80)
-  if (git.ahead === null) return ['unknown', `the distance to ${upstream} is not known`]
+  // Git gives no distance when the remote branch no longer exists.
+  if (git.ahead === null) {
+    return maybeDeletedAtMerge(facts) ? ['unknown', `${upstream} is gone and the forge was not read`] : ['unmet', `${upstream} no longer exists`]
+  }
   if (git.ahead > 0) return ['unmet', `${git.ahead} commits are not on ${upstream}`]
   return ['met', `tip ${shortSha(git.tip)} is on ${upstream}`]
 }
 
 function gateFinding(gates: GatesFact, runGates: boolean): Finding {
-  if (gates.failing.length > 0) return ['unmet', `failed: ${nameList(gates.failing.map((f) => f.id))}`]
+  const broken = gates.failing.filter(couldNotRun).map((f) => f.id)
+  const failed = gates.failing.filter((f) => !couldNotRun(f)).map((f) => f.id)
+  const notRun = broken.length > 0 ? `could not be run: ${nameList(broken)}` : ''
+  if (failed.length > 0) return ['unmet', `failed: ${nameList(failed)}${notRun ? `; ${notRun}` : ''}`]
+  if (notRun) return ['unknown', notRun]
   if (gates.running) return ['unmet', 'a gate run is in progress']
   if (gates.due.length > 0) {
     return runGates ? ['unmet', `not run on this tip: ${nameList(gates.due)}`] : ['unknown', 'gate runs are turned off']
@@ -196,8 +262,11 @@ function gateFinding(gates: GatesFact, runGates: boolean): Finding {
   return ['met', `every required gate passed on ${shortSha(gates.tip)}`]
 }
 
-function gatesPass({ git, gates }: SessionFacts, runGates: boolean): Finding {
+function gatesPass(facts: SessionFacts, runGates: boolean): Finding {
+  const { git, gates } = facts
   if (!git) return NO_GIT
+  const closed = closedByMerge(facts)
+  if (closed) return closed
   if (!gates) return ['unknown', 'the gate plan was not read']
   if (!gates.configured) return ['unknown', 'the project has no gates']
   if (!gates.approved) return ['unknown', 'the gate definitions are not approved']
@@ -214,14 +283,14 @@ function noPr(facts: SessionFacts): Finding {
 function prOpen(facts: SessionFacts): Finding {
   const { pr } = facts
   if (!pr || pr === 'none') return noPr(facts)
-  if (pr.merged) return ['met', `PR #${pr.number} is merged`]
+  if (pr.merged) return closedByMerge(facts) ?? leftBehind(facts) ?? NO_GIT
   return pr.closed ? ['unmet', `PR #${pr.number} was closed without a merge`] : ['met', `PR #${pr.number} is open`]
 }
 
 function ciGreen(facts: SessionFacts): Finding {
   const { pr, git } = facts
   if (!pr || pr === 'none') return noPr(facts)
-  if (pr.merged) return ['met', `PR #${pr.number} is merged`]
+  if (pr.merged) return closedByMerge(facts) ?? leftBehind(facts) ?? NO_GIT
   if (!git) return NO_GIT
   const head = shortSha(pr.head)
   if (pr.head !== git.tip) return ['unmet', `PR head ${head} is not the local tip ${shortSha(git.tip)}`]
@@ -242,6 +311,8 @@ function ciGreen(facts: SessionFacts): Finding {
 function reviewClean(facts: SessionFacts): Finding {
   const { pr, review } = facts
   if (!pr || pr === 'none') return noPr(facts)
+  const behind = leftBehind(facts)
+  if (behind) return behind
   const head = shortSha(pr.head)
   if (!review) return ['unknown', facts.reviewSource === 'unconfigured' ? 'the review tool is not set up' : 'the review verdict was not read']
   if (review === 'none' || review.head !== pr.head || review.verdict === 'error') {
@@ -255,7 +326,8 @@ function reviewClean(facts: SessionFacts): Finding {
 function prMerged(facts: SessionFacts): Finding {
   const { pr } = facts
   if (!pr || pr === 'none') return noPr(facts)
-  return pr.merged ? ['met', `PR #${pr.number} is merged`] : ['unmet', `PR #${pr.number} is not merged`]
+  if (pr.merged) return closedByMerge(facts) ?? leftBehind(facts) ?? NO_GIT
+  return ['unmet', `PR #${pr.number} is not merged`]
 }
 
 function mergedToBase({ git }: SessionFacts, work: WorkItem): Finding {

@@ -196,6 +196,14 @@ describe('session status logic uses the definition without changing behaviour', 
     for (const msg of MESSAGES) assert.equal(isExplicitAgentBlocker(msg), oldIsExplicitAgentBlocker(msg), `msg=${msg}`)
   })
 
+  it('reads "Blocker: text" as a blocker, and "Blocker: none" as no blocker', () => {
+    for (const msg of ['Blocker: the test database is down.', 'Done so far.\nBLOCKER: no access to the registry']) {
+      assert.equal(isExplicitAgentBlocker(msg), true, msg)
+      assert.equal(deriveSessionState('done', msg), 'blocked', msg)
+    }
+    for (const msg of ['Blocker: none', 'Blocker: none.\nAll tests pass.', 'Blocker: n/a', 'Blocker: nothing.']) assert.equal(isExplicitAgentBlocker(msg), false, msg)
+  })
+
   it('keeps the label the session list shows for every state', () => {
     // Before the extraction the panel showed `done` as "idle" and every other state under its own name.
     for (const s of SESSION_STATE_MACHINE.states) assert.equal(s.label, s.id === 'done' ? 'idle' : s.id, s.id)

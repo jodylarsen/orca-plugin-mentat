@@ -17,6 +17,7 @@ import type {
   DriverIntent,
   DriverRecord,
   DriverSettings,
+  GateFailure,
   GateReceipt,
   GitFact,
   NudgeRecord,
@@ -51,7 +52,22 @@ import {
   type Due,
   type NudgeStep
 } from './session-driver-nudges'
-import { adoptWork, allMet, criteriaProblems, evaluateCriteria, nameList, newWorkItem, oneLine, shortSha, workKey } from './work-item'
+import {
+  adoptWork,
+  allMet,
+  buildCriteria,
+  couldNotRun,
+  criteriaProblems,
+  effectiveDefaultCriteria,
+  evaluateCriteria,
+  maybeDeletedAtMerge,
+  mergeCoverage,
+  nameList,
+  newWorkItem,
+  oneLine,
+  shortSha,
+  workKey
+} from './work-item'
 import { transitionKind } from './work-states'
 
 export { classifyLastMessage, driverNote, sessionView } from './session-driver-nudges'
@@ -66,7 +82,7 @@ const MAX_NUDGE_HISTORY = 200
 export const DEFAULT_DRIVER_SETTINGS: DriverSettings = {
   mode: 'observe',
   actProjects: new Set<string>(),
-  defaultCriteria: ['committed', 'pushed', 'gates-pass', 'pr-open', 'ci-green', 'pr-merged'],
+  defaultCriteria: ['committed', 'pushed', 'pr-open', 'ci-green', 'pr-merged'],
   idleMinutes: 10,
   renudgeMinutes: 60,
   maxNudgesPerFacts: 2,
@@ -77,7 +93,7 @@ export const DEFAULT_DRIVER_SETTINGS: DriverSettings = {
   stuckMinutes: 90,
   stallMinutes: 120,
   runGates: false,
-  answerNextStep: false
+  answerNextStep: true
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +169,8 @@ export interface DecideInput {
   settings: DriverSettings
   now: number
   ownerCriteria?: readonly Criterion[]
+  /** Label of the session in the same worktree that carries the work. This one is then not driven. */
+  shadowedBy?: string
 }
 
 const PR_KINDS: readonly CriterionKind[] = ['pr-open', 'ci-green', 'review-clean', 'pr-merged']
@@ -197,6 +215,8 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   if (role.question) return leave('role', 'This is a question session Mentat started.')
   if (role.briefing) return leave('role', 'This is a briefing agent session.')
   if (holds.projectExcluded) return leave('role', 'The project is excluded.')
+  const { shadowedBy } = ctx.input
+  if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${oneLine(shadowedBy, 80)}.`)
   if (!git) return factsUnknown('Git could not be read in the worktree.')
   if (!ctx.work) return leave('no-work', `There is no work item: ${ctx.noWork}.`)
   if (holds.projectPaused) return { state: 'paused', rule: 'paused', reason: 'The project is paused.' }
@@ -248,6 +268,14 @@ function sessionRules(ctx: WorkContext): Verdict | null {
   return lastMessageRules(ctx)
 }
 
+/** Rule 18a: the worker cannot fix a gate that did not start, so it is no fix round. */
+function brokenGates(broken: readonly GateFailure[], tip: string): Verdict {
+  const line = broken[0].logTail.split(/\r?\n/).filter((l) => l.trim()).pop() ?? ''
+  const why = line ? `: ${JSON.stringify(oneLine(line, 160))}` : ''
+  const reason = `Gate ${nameList(broken.map((f) => f.id))} could not be run on ${shortSha(tip)}${why}.`
+  return unverifiable(reason, 'fix the gate command or the machine', 'gate-broken')
+}
+
 /** Rules 16 to 19. A receipt that is there counts, also when gate runs are off now. */
 function gateRules(ctx: WorkContext): Verdict | null {
   if (!lacks(ctx, 'gates-pass')) return null
@@ -259,6 +287,8 @@ function gateRules(ctx: WorkContext): Verdict | null {
   if (!gates) return factsUnknown('The gate plan could not be read.')
   if (gates.running) return { state: 'gates_running', rule: 'gates-running', reason: 'A gate run for this work is in progress.' }
   if (gates.tip !== ctx.git.tip) return factsUnknown('The gate plan is for another commit than the tip.')
+  const broken = gates.failing.filter(couldNotRun)
+  if (broken.length > 0) return brokenGates(broken, gates.tip)
   if (gates.failing.length > 0) {
     const rounds = ctx.failedGateTips.length
     const names = nameList(gates.failing.map((f) => f.id))
@@ -278,8 +308,9 @@ function gateRules(ctx: WorkContext): Verdict | null {
 function pushRule(ctx: WorkContext): Verdict | null {
   if (!lacks(ctx, 'pushed')) return null
   const { upstream, ahead } = ctx.git
-  if (upstream && ahead === null) return factsUnknown('The distance to the remote branch could not be read.')
-  return nudge('needs_push', 'push', upstream ? `${ahead} commits are not on the remote branch.` : 'The branch has no remote branch.', pushStep())
+  if (maybeDeletedAtMerge(ctx.input.facts)) return factsUnknown('The remote branch is gone and the forge could not be read.')
+  const reason = !upstream ? 'The branch has no remote branch.' : ahead === null ? 'The remote branch no longer exists.' : `${ahead} commits are not on the remote branch.`
+  return nudge('needs_push', 'push', reason, pushStep())
 }
 
 /** Rules 27 to 29. */
@@ -324,6 +355,9 @@ function pullRequestRules(ctx: WorkContext): Verdict | null {
     return factsUnknown('The pull request could not be read from the forge.')
   }
   if (pr === 'none') return nudge('needs_pr', 'open-pr', 'The branch has no pull request.', openPrStep(ctx.work.base))
+  if (mergeCoverage(ctx.input.facts)?.state === 'left-behind') {
+    return nudge('needs_pr', 'open-pr', `PR #${pr.number} is merged and lacks commits of this branch, so they need a new pull request.`, openPrStep(ctx.work.base, pr))
+  }
   if (pr.merged) return reviewRules(ctx, pr)
   if (pr.closed) {
     return { state: 'blocked', rule: 'pr-closed', reason: `PR #${pr.number} was closed without a merge.`, next: 'decide whether the work goes on', escalate: 'now' }
@@ -456,10 +490,16 @@ export function initialRecord(identity: SessionIdentity, now: number): DriverRec
   }
 }
 
-/** The optional identity fields that are known, so a missing one does not erase the last seen value. */
-function identityFields(identity: SessionIdentity): Pick<DriverRecord, 'handle' | 'agent' | 'label'> {
-  const { handle, agent, label } = identity
-  return { ...(handle ? { handle } : {}), ...(agent ? { agent } : {}), ...(label ? { label } : {}) }
+/** The identity fields that are known, so a missing one does not erase the last seen value. */
+function identityFields(identity: SessionIdentity): Pick<DriverRecord, 'handle' | 'agent' | 'label' | 'project' | 'worktreePath'> {
+  const { handle, agent, label, project, worktreePath } = identity
+  return {
+    ...(handle ? { handle } : {}),
+    ...(agent ? { agent } : {}),
+    ...(label ? { label } : {}),
+    ...(project ? { project } : {}),
+    ...(worktreePath ? { worktreePath } : {})
+  }
 }
 
 interface ResolvedWork {
@@ -468,8 +508,21 @@ interface ResolvedWork {
   /** The work item the record keeps. It outlives a pass that cannot tell the branch (a rebase, a failed read). */
   kept: WorkItem | null
   none: string
-  /** Another branch than before: rounds and escalations start again. */
+  /** Another branch than before, or the work item was dropped: rounds and escalations start again. */
   changed: boolean
+  /** The criteria follow new rules or settings: what was given up on may be raised again. */
+  newCriteria?: boolean
+}
+
+/** Default criteria follow the project rules and the settings at every pass; the owner's own stay as set. */
+function refreshDefaults(current: WorkItem, { policy, settings }: DecideInput): ResolvedWork {
+  const same: ResolvedWork = { work: current, kept: current, none: '', changed: false }
+  if (current.source !== 'default') return same
+  const criteria = buildCriteria(policy?.criteria ?? effectiveDefaultCriteria(policy, settings))
+  if (criteria.length === 0) return { work: null, kept: null, none: 'no completion criteria are set for this work', changed: true }
+  if (criteria.map((c) => c.kind).join() === current.criteria.map((c) => c.kind).join()) return same
+  const work: WorkItem = { ...current, criteria }
+  return { work, kept: work, none: '', changed: false, newCriteria: true }
 }
 
 function resolveWork(input: DecideInput): ResolvedWork {
@@ -478,9 +531,10 @@ function resolveWork(input: DecideInput): ResolvedWork {
   const current = input.record?.work ?? null
   const keep = (none: string, work: WorkItem | null = null): ResolvedWork => ({ work, kept: current, none, changed: false })
   if (role.unknown || role.supervisor || role.question || role.briefing || holds.projectExcluded) return keep('the driver leaves this session alone')
+  if (input.shadowedBy !== undefined) return { work: null, kept: null, none: 'another session carries the work', changed: current !== null }
   if (!git) return keep('git was not read', current)
   if (!git.branch) return keep('HEAD is not on a branch')
-  if (current && current.key === workKey(identity.host, identity.worktreePath, git.branch)) return keep('', current)
+  if (current && current.key === workKey(identity.host, identity.worktreePath, git.branch)) return refreshDefaults(current, input)
   const changed = current !== null
   if (ownerCriteria && ownerCriteria.length > 0) {
     const problems = criteriaProblems(ownerCriteria)
@@ -488,7 +542,7 @@ function resolveWork(input: DecideInput): ResolvedWork {
     const work = newWorkItem({ identity, git, policy, criteria: ownerCriteria, source: 'owner', now })
     return { work, kept: work, none: '', changed }
   }
-  const adopted = adoptWork({ identity, git, policy, defaultCriteria: settings.defaultCriteria, now })
+  const adopted = adoptWork({ identity, git, policy, defaultCriteria: effectiveDefaultCriteria(policy, settings), now })
   if ('none' in adopted) return { work: null, kept: null, none: adopted.none, changed }
   return { work: adopted.work, kept: adopted.work, none: '', changed }
 }
@@ -510,10 +564,10 @@ function addCapped(list: readonly string[], value: string, max: number): string[
   return list.includes(value) ? [...list] : [...list, value].slice(-max)
 }
 
-/** One fix round per distinct tip whose required gates failed. The list always has room to pass the cap. */
+/** One fix round per distinct tip whose required gates ran and failed. The list always has room to pass the cap. */
 function trackGateRounds(list: readonly string[], work: WorkItem | null, { facts, settings }: DecideInput): string[] {
   const { git, gates } = facts
-  const failed = gates && git && gates.tip === git.tip && gates.failing.length > 0 && work?.criteria.some((c) => c.kind === 'gates-pass')
+  const failed = gates && git && gates.tip === git.tip && gates.failing.some((f) => !couldNotRun(f)) && work?.criteria.some((c) => c.kind === 'gates-pass')
   return failed ? addCapped(list, git.tip, Math.max(MAX_ROUND_ENTRIES, settings.maxGateRounds + 1)) : [...list]
 }
 
@@ -546,8 +600,10 @@ function dueAlarms(verdict: Verdict, timing: Timing, { facts, settings, now }: D
     const since = Math.max(facts.session.statusSince, timing.lastProgressAt)
     if (now - since > settings.stuckMinutes * MINUTE_MS) alarms.push({ kind: 'stuck', detail: `working for ${minutes(since)} minutes with no new commit` })
   }
-  if (STALL_STATES.has(verdict.state) && now - timing.stateSince > settings.stallMinutes * MINUTE_MS) {
-    alarms.push({ kind: 'stall', detail: `no change for ${minutes(timing.stateSince)} minutes: ${verdict.reason}` })
+  // A new commit starts the time again: CI on a new head is not a stall.
+  const quietSince = Math.max(timing.stateSince, timing.lastProgressAt)
+  if (STALL_STATES.has(verdict.state) && now - quietSince > settings.stallMinutes * MINUTE_MS) {
+    alarms.push({ kind: 'stall', detail: `no change for ${minutes(quietSince)} minutes: ${verdict.reason}` })
   }
   if (transitionKind(timing.from, verdict.state) === 'reopen') {
     alarms.push({ kind: 'reopened', detail: `the work was finished and has a step to do again: ${verdict.reason}` })
@@ -639,7 +695,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const alarmKey = (a: DriverAlarm): string => `${a.kind}:${verdict.state}:${factsKey}`
   const alarms = dueAlarms(verdict, { stateSince, lastProgressAt, from }, input).filter((a) => !base.alarmsRaised.includes(alarmKey(a)))
 
-  const escalatedBefore = resolved.changed ? [] : base.escalated
+  const escalatedBefore = resolved.changed || resolved.newCriteria ? [] : base.escalated
   const escalate = escalationDue(verdict, stateSince, input) && !escalatedBefore.includes(factsKey)
   const summary = oneLine(`${ctx.work ? `${ctx.work.branch}: ` : ''}${verdict.reason}`, 400)
   const actions: DriverAction[] = escalate ? [{ kind: 'escalate', rule: verdict.rule, summary }] : guarded

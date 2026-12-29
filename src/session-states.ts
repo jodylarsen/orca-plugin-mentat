@@ -15,7 +15,7 @@ export const ANY_STATE = '*'
 
 const WAIT_RE = /\b(?:waiting for|awaiting|needs?|requires?|pending)\s+(?:your |user |manual )?(?:approval|permission|confirmation)\b/i
 const EXPLICIT_BLOCKER_RE =
-  /\b(?:blocked on|blocker:|cannot proceed|unable to proceed|missing (?:credentials?|token|access|permission)|awaiting your decision)\b/i
+  /\b(?:blocked on|cannot proceed|unable to proceed|missing (?:credentials?|token|access|permission)|awaiting your decision)\b|\bblocker:(?!\s*(?:none|nothing|no|n\/a)\s*(?:[.,;!]|$))/im
 const NO_BLOCKER_RE = /\b(?:nothing (?:was |is )?blocked|not blocked|no blockers?)\b/i
 
 export function isExplicitAgentBlocker(lastMsg?: string | null): boolean {
