@@ -1,0 +1,341 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { after, describe, it } from 'node:test'
+import { createPrFactCache, findPrFact, reviewFactFor, type ForgeSources } from './driver-forge'
+import { writeVerdictFile, type FetchFn, type ProviderVerdict } from './pr-review'
+
+const TOKEN = 'MARKERTOKEN0123456789'
+const HEAD = 'a'.repeat(40)
+const OTHER = 'b'.repeat(40)
+const BASE = 'c'.repeat(40)
+const API = 'https://forge.example/api/v1/'
+
+type Answer = unknown | { status: number; body?: unknown }
+interface Fake {
+  fetchFn: FetchFn
+  urls: URL[]
+}
+
+/** A forge that answers each URL through `route`; `{ status }` is an HTTP failure and an Error a network one. */
+function fake(route: (u: URL) => Answer): Fake {
+  const urls: URL[] = []
+  const fetchFn: FetchFn = async (url, init) => {
+    const u = new URL(url)
+    urls.push(u)
+    assert.equal(init.redirect, 'error')
+    assert.ok(init.signal)
+    assert.ok(!url.includes(TOKEN), 'no token in a URL')
+    const a = route(u)
+    if (a instanceof Error) throw a
+    const status = (a as { status?: unknown } | null)?.status
+    const failed = typeof status === 'number'
+    const body = failed ? (a as { body?: unknown }).body : a
+    return { ok: !failed, status: failed ? status : 200, json: async () => body, text: async () => JSON.stringify(body ?? '') }
+  }
+  return { fetchFn, urls }
+}
+
+const sources = (f: Fake, extra: Partial<ForgeSources> = {}): ForgeSources => ({
+  fetchFn: f.fetchFn,
+  githubToken: () => TOKEN,
+  gitea: { apiUrl: API, token: () => TOKEN },
+  now: () => 0,
+  ...extra
+})
+
+// --- GitHub ---
+
+const ghPull = (extra: Record<string, unknown> = {}) => ({
+  number: 7,
+  state: 'open',
+  html_url: 'https://github.com/owner/repo/pull/7',
+  title: 'Add it',
+  draft: false,
+  merged_at: null,
+  updated_at: '2026-01-02T00:00:00Z',
+  mergeable: true,
+  mergeable_state: 'clean',
+  head: { sha: HEAD, ref: 'fix-x', repo: { full_name: 'Owner/Repo' } },
+  base: { sha: BASE, ref: 'main' },
+  ...extra
+})
+
+interface GhWorld {
+  pulls?: Record<string, any>[]
+  runs?: unknown[]
+  protection?: Answer
+}
+
+function github(w: GhWorld): Fake {
+  const pulls = w.pulls ?? [ghPull()]
+  return fake((u) => {
+    const p = u.pathname
+    if (p.endsWith('/pulls')) return pulls
+    if (p.endsWith('/reviews')) return []
+    if (p.endsWith('/check-runs')) return { check_runs: w.runs ?? [{ id: 1, name: 'test', status: 'completed', conclusion: 'success' }] }
+    if (p.endsWith('/status')) return { statuses: [] }
+    if (p.endsWith('/protection')) return w.protection ?? { required_status_checks: { contexts: [] } }
+    return pulls.find((x) => p.endsWith(`/pulls/${x.number}`)) ?? { status: 404 }
+  })
+}
+const findGh = (f: Fake, extra: Partial<ForgeSources> = {}) => findPrFact(sources(f, extra), 'github.com', 'owner/repo', 'fix-x')
+
+describe('findPrFact on GitHub', () => {
+  it('finds the open pull request', async () => {
+    const f = github({ pulls: [ghPull({ number: 9, state: 'closed', updated_at: '2026-02-02T00:00:00Z' }), ghPull()] })
+    assert.deepEqual(await findGh(f), {
+      pr: { number: 7, url: 'https://github.com/owner/repo/pull/7', head: HEAD, base: 'main', draft: false, merged: false, closed: false, mergeable: 'yes', ci: 'success', ciFailing: [] },
+      source: 'ok'
+    })
+    assert.equal(f.urls[0].searchParams.get('head'), 'owner:fix-x')
+    assert.equal(f.urls[0].searchParams.get('state'), 'all')
+  })
+  it('takes the most recently updated when none is open', async () => {
+    const merged = ghPull({ number: 8, state: 'closed', merged_at: '2026-03-01T00:00:00Z', updated_at: '2026-03-01T00:00:00Z' })
+    const { pr } = await findGh(github({ pulls: [ghPull({ state: 'closed' }), merged] }))
+    assert.ok(pr && pr !== 'none')
+    assert.deepEqual([pr.number, pr.merged, pr.closed], [8, true, true])
+  })
+  it('is none with no match, and does not take another branch or a fork', async () => {
+    assert.deepEqual(await findGh(github({ pulls: [] })), { pr: 'none', source: 'ok' })
+    const others = [ghPull({ head: { sha: HEAD, ref: 'other', repo: { full_name: 'owner/repo' } } }), ghPull({ head: { sha: HEAD, ref: 'fix-x', repo: { full_name: 'fork/repo' } } })]
+    assert.deepEqual(await findGh(github({ pulls: others })), { pr: 'none', source: 'ok' })
+  })
+  it('says no only for a conflict', async () => {
+    const mergeable = async (state: string, value: boolean | null) => {
+      const { pr } = await findGh(github({ pulls: [ghPull({ mergeable_state: state, mergeable: value })] }))
+      return pr && pr !== 'none' ? pr.mergeable : pr
+    }
+    assert.equal(await mergeable('dirty', false), 'no')
+    assert.equal(await mergeable('blocked', true), 'unknown')
+    assert.equal(await mergeable('behind', true), 'unknown')
+    assert.equal(await mergeable('unknown', null), 'unknown')
+  })
+  it('maps CI: failed names capped and on one line, a missing required check pending, no checks none', async () => {
+    const runs = Array.from({ length: 12 }, (_, i) => ({ id: i, name: `job ${i}\n${'x'.repeat(200)}`, status: 'completed', conclusion: 'failure' }))
+    const failed = (await findGh(github({ runs }))).pr
+    assert.ok(failed && failed !== 'none')
+    assert.equal(failed.ci, 'failure')
+    assert.equal(failed.ciFailing.length, 10)
+    assert.ok(failed.ciFailing.every((n) => n.length <= 100 && !/[\r\n]/.test(n)))
+    const ci = async (w: GhWorld) => ((await findGh(github(w))).pr as { ci: string }).ci
+    assert.equal(await ci({ protection: { required_status_checks: { contexts: ['must'] } } }), 'pending')
+    assert.equal(await ci({ runs: [] }), 'none')
+    assert.equal(await ci({ protection: { status: 404 } }), 'unknown')
+  })
+  it('is an error on 404, a rate limit, a network failure and an odd answer, and never shows the token', async () => {
+    for (const a of [{ status: 404 }, { status: 403, body: 'API rate limit exceeded' }, new Error(`refused ${TOKEN}`), { odd: true }]) {
+      const got = await findGh(fake(() => a))
+      assert.deepEqual(got, { pr: null, source: 'error' })
+      assert.ok(!JSON.stringify(got).includes(TOKEN))
+    }
+  })
+  it('is unconfigured without a token, with no request', async () => {
+    const f = github({})
+    assert.deepEqual(await findGh(f, { githubToken: () => null }), { pr: null, source: 'unconfigured' })
+    assert.deepEqual(await findGh(f, { githubToken: undefined }), { pr: null, source: 'unconfigured' })
+    assert.equal(f.urls.length, 0)
+    const throws = () => { throw new Error(TOKEN) }
+    assert.deepEqual(await findGh(f, { githubToken: throws }), { pr: null, source: 'error' })
+  })
+})
+
+// --- Forgejo / Gitea ---
+
+const gtPull = (label: string, extra: Record<string, unknown> = {}) => ({
+  number: 3,
+  state: 'open',
+  html_url: 'https://forge.example/owner/repo/pulls/3',
+  draft: false,
+  merged: false,
+  mergeable: true,
+  updated_at: '2026-01-01T00:00:00Z',
+  head: { label, ref: label, sha: HEAD, repo_id: 1 },
+  base: { ref: 'main', sha: BASE, repo_id: 1 },
+  ...extra
+})
+
+interface GtWorld {
+  open?: unknown[][]
+  closed?: unknown[][]
+  status?: Answer
+}
+
+function gitea(w: GtWorld): Fake {
+  return fake((u) => {
+    if (u.pathname.endsWith('/status')) return w.status === undefined ? { state: 'success', total_count: 1, statuses: [{ context: 'ci', status: 'success' }] } : w.status
+    const pages = u.searchParams.get('state') === 'open' ? w.open : w.closed
+    return pages?.[Number(u.searchParams.get('page')) - 1] ?? []
+  })
+}
+const findGt = (f: Fake, extra: Partial<ForgeSources> = {}) => findPrFact(sources(f, extra), 'forge.example', 'owner/repo', 'fix-x')
+const fullPage = Array.from({ length: 50 }, (_, i) => gtPull(`other-${i}`))
+
+describe('findPrFact on Forgejo or Gitea', () => {
+  it('finds the branch on the second page', async () => {
+    const f = gitea({ open: [fullPage, [gtPull('fix-x')]] })
+    assert.deepEqual(await findGt(f), {
+      pr: { number: 3, url: 'https://forge.example/owner/repo/pulls/3', head: HEAD, base: 'main', draft: false, merged: false, closed: false, mergeable: 'yes', ci: 'success', ciFailing: [] },
+      source: 'ok'
+    })
+    assert.equal(f.urls[0].pathname, '/api/v1/repos/owner/repo/pulls')
+  })
+  it('finds a merged one whose branch is deleted', async () => {
+    const head = { label: 'fix-x', ref: 'refs/pull/3/head', sha: HEAD, repo_id: 1 }
+    const { pr } = await findGt(gitea({ closed: [[gtPull('x', { head, state: 'closed', merged: true })]] }))
+    assert.ok(pr && pr !== 'none')
+    assert.deepEqual([pr.merged, pr.closed], [true, true])
+  })
+  it('is none with no match, and does not take a fork', async () => {
+    const fork = gtPull('fix-x', { head: { label: 'fix-x', ref: 'fix-x', sha: HEAD, repo_id: 2 } })
+    assert.deepEqual(await findGt(gitea({ open: [[fork]] })), { pr: 'none', source: 'ok' })
+  })
+  it('does not say none when it could not see every open pull request', async () => {
+    assert.deepEqual(await findGt(gitea({ open: Array(9).fill(fullPage) })), { pr: null, source: 'error' })
+    assert.deepEqual(await findGt(gitea({ open: [[null]] })), { pr: null, source: 'error' })
+  })
+  it('stops after two pages of closed ones', async () => {
+    const f = gitea({ closed: Array(9).fill(fullPage) })
+    assert.deepEqual(await findGt(f), { pr: 'none', source: 'ok' })
+    assert.equal(f.urls.filter((u) => u.searchParams.get('state') === 'closed').length, 2)
+  })
+  it('does not call a draft conflicted: the forge reports every draft as not mergeable', async () => {
+    const mergeable = async (extra: Record<string, unknown>) => ((await findGt(gitea({ open: [[gtPull('fix-x', extra)]] }))).pr as { mergeable: string }).mergeable
+    assert.equal(await mergeable({ mergeable: false }), 'no')
+    assert.equal(await mergeable({ mergeable: false, draft: true }), 'unknown')
+    assert.equal(await mergeable({ mergeable: undefined }), 'unknown')
+  })
+  it('maps the commit statuses', async () => {
+    const ci = async (status: Answer) => {
+      const { pr } = await findGt(gitea({ open: [[gtPull('fix-x')]], status }))
+      assert.ok(pr && pr !== 'none')
+      return [pr.ci, pr.ciFailing]
+    }
+    const of = (...states: string[]) => ({ total_count: states.length, statuses: states.map((s, i) => ({ context: `c${i}`, status: s })) })
+    assert.deepEqual(await ci(of('success', 'skipped')), ['success', []])
+    assert.deepEqual(await ci(of('pending', 'error', 'failure')), ['failure', ['c1', 'c2']])
+    assert.deepEqual(await ci(of('success', 'pending', 'warning')), ['pending', []])
+    assert.deepEqual(await ci(of('success', 'warning')), ['unknown', []])
+    assert.deepEqual(await ci(of('skipped')), ['none', []])
+    assert.deepEqual(await ci(null), ['none', []])
+    assert.deepEqual(await ci({ ...of('success'), total_count: 40 }), ['unknown', []])
+  })
+  it('is an error when a list or the CI read fails', async () => {
+    assert.deepEqual(await findGt(fake(() => ({ status: 500 }))), { pr: null, source: 'error' })
+    assert.deepEqual(await findGt(gitea({ open: [[gtPull('fix-x')]], status: { status: 404 } })), { pr: null, source: 'error' })
+  })
+  it('is unconfigured for another host, no token, and an API URL that is not https', async () => {
+    const f = gitea({})
+    const want = { pr: null, source: 'unconfigured' }
+    assert.deepEqual(await findPrFact(sources(f), 'other.example', 'owner/repo', 'fix-x'), want)
+    assert.deepEqual(await findGt(f, { gitea: { apiUrl: API, token: () => null } }), want)
+    assert.deepEqual(await findGt(f, { gitea: { apiUrl: 'http://forge.example/api/v1/', token: () => TOKEN } }), want)
+    assert.deepEqual(await findGt(f, { gitea: { apiUrl: 'nonsense', token: () => TOKEN } }), want)
+    assert.equal(f.urls.length, 0)
+  })
+  it('allows plain http on loopback, and a base URL without a final slash', async () => {
+    const f = gitea({ open: [[gtPull('fix-x')]] })
+    const got = await findPrFact(sources(f, { gitea: { apiUrl: 'http://127.0.0.1:3000/api/v1', token: () => TOKEN } }), '127.0.0.1', 'owner/repo', 'fix-x')
+    assert.equal(got.source, 'ok')
+    assert.equal(f.urls[0].pathname, '/api/v1/repos/owner/repo/pulls')
+  })
+})
+
+describe('createPrFactCache', () => {
+  it('answers from memory within the time limit, per branch, and shares a read in progress', async () => {
+    let now = 0
+    const f = gitea({ open: [[gtPull('fix-x')]] })
+    const find = createPrFactCache(sources(f, { now: () => now }), 1000)
+    const [a, b] = await Promise.all([find('forge.example', 'owner/repo', 'fix-x'), find('forge.example', 'owner/repo', 'fix-x')])
+    assert.deepEqual(a, b)
+    const used = f.urls.length
+    assert.equal(used, 2, 'one list and one status call')
+    now = 999
+    await find('forge.example', 'owner/repo', 'fix-x')
+    assert.equal(f.urls.length, used)
+    await find('forge.example', 'owner/repo', 'other')
+    assert.ok(f.urls.length > used)
+    const later = f.urls.length
+    now = 1000
+    await find('forge.example', 'owner/repo', 'fix-x')
+    assert.ok(f.urls.length > later)
+  })
+  it('does not keep an error', async () => {
+    let down = true
+    const f = fake(() => (down ? { status: 500 } : []))
+    const find = createPrFactCache(sources(f))
+    assert.equal((await find('forge.example', 'owner/repo', 'fix-x')).source, 'error')
+    down = false
+    assert.deepEqual(await find('forge.example', 'owner/repo', 'fix-x'), { pr: 'none', source: 'ok' })
+  })
+})
+
+// --- Review verdicts ---
+
+const tmpDirs: string[] = []
+function runs(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'driver-forge-'))
+  tmpDirs.push(dir)
+  return dir
+}
+
+function writeRun(dir: string, head: string, verdict: 'clean' | 'findings', round: number, finishedAt = '2026-01-01T01:00:00.000Z', folder = `owner__repo-7-${head.slice(0, 12)}`): string {
+  const providers: ProviderVerdict[] = [{ name: 'codex', verdict, errorKind: null }]
+  const out = path.join(dir, folder)
+  writeVerdictFile(out, {
+    schema: 1, kind: 'whole', repo: 'owner/repo', number: 7, head, base: BASE, diffHash: 'd'.repeat(64), round, ci: 'success',
+    verdict, errorKind: null, providers, startedAt: '2026-01-01T00:00:00.000Z', finishedAt
+  })
+  return out
+}
+
+describe('reviewFactFor', () => {
+  after(() => tmpDirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true })))
+
+  it('reads a clean verdict', () => {
+    const dir = runs()
+    const runDir = writeRun(dir, HEAD, 'clean', 1)
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD), { review: { head: HEAD, verdict: 'clean', round: 1, runDir }, source: 'ok' })
+    assert.equal((reviewFactFor(dir, 'Owner/Repo', 7, HEAD).review as { verdict: string }).verdict, 'clean')
+  })
+  it('reads findings of round 2', () => {
+    const dir = runs()
+    writeRun(dir, OTHER, 'findings', 1)
+    const runDir = writeRun(dir, HEAD, 'findings', 2)
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD).review, { head: HEAD, verdict: 'findings', round: 2, runDir })
+  })
+  it('takes the run that finished last on a head', () => {
+    const dir = runs()
+    writeRun(dir, HEAD, 'findings', 1)
+    const runDir = writeRun(dir, HEAD, 'clean', 1, '2026-01-01T02:00:00.000Z', `owner__repo-7-${HEAD.slice(0, 12)}-again`)
+    assert.equal((reviewFactFor(dir, 'owner/repo', 7, HEAD).review as { runDir: string }).runDir, runDir)
+  })
+  it('is none for another head, another pull request, and a tool that never ran', () => {
+    const dir = runs()
+    writeRun(dir, OTHER, 'clean', 1)
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD), { review: 'none', source: 'ok' })
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 70, OTHER), { review: 'none', source: 'ok' })
+    assert.deepEqual(reviewFactFor(path.join(dir, 'gone'), 'owner/repo', 7, HEAD), { review: 'none', source: 'ok' })
+  })
+  it('does not believe a folder name over the recorded head', () => {
+    const dir = runs()
+    writeRun(dir, OTHER, 'clean', 1, undefined, `owner__repo-7-${HEAD.slice(0, 12)}`)
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD), { review: 'none', source: 'ok' })
+  })
+  it('is none while a run has no verdict yet, and an error for a broken verdict', () => {
+    const dir = runs()
+    const run = path.join(dir, `owner__repo-7-${HEAD.slice(0, 12)}`)
+    fs.mkdirSync(run)
+    assert.equal(reviewFactFor(dir, 'owner/repo', 7, HEAD).review, 'none')
+    fs.writeFileSync(path.join(run, 'verdict.json'), '{')
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD), { review: null, source: 'error' })
+  })
+  it('is unconfigured without a folder and an error when it cannot be read', () => {
+    assert.deepEqual(reviewFactFor(null, 'owner/repo', 7, HEAD), { review: null, source: 'unconfigured' })
+    const file = path.join(runs(), 'file')
+    fs.writeFileSync(file, '')
+    assert.deepEqual(reviewFactFor(file, 'owner/repo', 7, HEAD), { review: null, source: 'error' })
+  })
+})
