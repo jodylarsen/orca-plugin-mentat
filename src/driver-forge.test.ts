@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
-import { createPrFactCache, findPrFact, reviewFactFor, type ForgeSources } from './driver-forge'
+import { createPrFactCache, findPrFact, remoteMatchesPin, reviewFactFor, type ForgeSources } from './driver-forge'
 import { writeVerdictFile, type FetchFn, type ProviderVerdict } from './pr-review'
 
 const TOKEN = 'MARKERTOKEN0123456789'
@@ -343,6 +343,25 @@ describe('createPrFactCache', () => {
   })
 })
 
+describe('remoteMatchesPin', () => {
+  const cases: Array<[Parameters<typeof remoteMatchesPin>[0], string, string, boolean]> = [
+    [undefined, 'forge.example', 'owner/repo', true],
+    [null, 'forge.example', 'owner/repo', true],
+    [{}, 'forge.example', 'owner/repo', true],
+    [{ repo: 'owner/repo' }, 'any.example', 'owner/repo', true],
+    [{ repo: 'Owner/Repo.git' }, 'any.example', 'owner/repo', true],
+    [{ repo: 'owner/repo' }, 'any.example', 'OWNER/repo.git', true],
+    [{ repo: 'owner/repo' }, 'any.example', 'fork/repo', false],
+    [{ repo: 'owner/repo' }, 'any.example', 'owner/repo2', false],
+    [{ repo: 'owner/repo' }, 'any.example', '', false],
+    [{ repo: 'owner/repo', host: 'Forge.Example' }, 'forge.example', 'owner/repo', true],
+    [{ repo: 'owner/repo', host: 'forge.example' }, 'evil.example', 'owner/repo', false]
+  ]
+  for (const [pin, host, repo, want] of cases) {
+    it(`${JSON.stringify(pin)} and ${host} ${repo} is ${want}`, () => assert.equal(remoteMatchesPin(pin, host, repo), want))
+  }
+})
+
 // --- Review verdicts ---
 
 const tmpDirs: string[] = []
@@ -362,11 +381,11 @@ function writeRun(dir: string, head: string, verdict: 'clean' | 'findings', roun
   return out
 }
 
-function writeDelta(dir: string, head: string, fromHead: string, round: number, finishedAt: string): string {
+function writeDelta(dir: string, head: string, fromHead: string, round: number, finishedAt: string, verdict: 'clean' | 'findings' = 'clean'): string {
   const out = path.join(dir, `owner__repo-7-${head.slice(0, 12)}-delta-${fromHead.slice(0, 12)}`)
   writeVerdictFile(out, {
     schema: 1, kind: 'delta', repo: 'owner/repo', number: 7, head, base: BASE, fromHead, deltaHash: 'f'.repeat(64), diffHash: 'd'.repeat(64), round, ci: 'success',
-    verdict: 'clean', errorKind: null, providers: [{ name: 'codex', verdict: 'clean', errorKind: null }], files: [{ path: 'a.ts', oldPath: null, status: 'M', binary: false, hunks: [] }],
+    verdict, errorKind: null, providers: [{ name: 'codex', verdict, errorKind: null }], files: [{ path: 'a.ts', oldPath: null, status: 'M', binary: false, hunks: [] }],
     fullTextFiles: ['a.ts'], coverage: { ok: true, problems: [] }, startedAt: '2026-01-01T00:00:00.000Z', finishedAt
   })
   return out
@@ -403,6 +422,38 @@ describe('reviewFactFor', () => {
     writeRun(dir, HEAD, 'findings', 1)
     const runDir = writeRun(dir, HEAD, 'clean', 1, '2026-01-01T02:00:00.000Z', `owner__repo-7-${HEAD.slice(0, 12)}-again`)
     assert.equal((reviewFactFor(dir, 'owner/repo', 7, HEAD).review as { runDir: string }).runDir, runDir)
+  })
+  describe('with several runs on one head', () => {
+    const T1 = '2026-01-01T01:00:00.000Z'
+    const T2 = '2026-01-01T02:00:00.000Z'
+    const again = `owner__repo-7-${HEAD.slice(0, 12)}-again`
+    const verdictOf = (dir: string) => (reviewFactFor(dir, 'owner/repo', 7, HEAD).review as { verdict: string }).verdict
+    it('lets a later whole-PR clean run replace findings, and nothing else', () => {
+      const cases: Array<[string, (dir: string) => void, string]> = [
+        ['whole findings, later whole clean', (d) => { writeRun(d, HEAD, 'findings', 1, T1); writeRun(d, HEAD, 'clean', 1, T2, again) }, 'clean'],
+        ['whole clean, later whole findings', (d) => { writeRun(d, HEAD, 'clean', 1, T1); writeRun(d, HEAD, 'findings', 1, T2, again) }, 'findings'],
+        ['both at the same time', (d) => { writeRun(d, HEAD, 'clean', 1, T1); writeRun(d, HEAD, 'findings', 1, T1, again) }, 'findings'],
+        ['whole findings, later delta clean', (d) => { writeRun(d, HEAD, 'findings', 1, T1); writeDelta(d, HEAD, OTHER, 1, T2) }, 'findings'],
+        ['whole clean, later delta findings', (d) => { writeRun(d, HEAD, 'clean', 1, T1); writeDelta(d, HEAD, OTHER, 1, T2, 'findings') }, 'findings'],
+        ['delta findings, later whole clean', (d) => { writeDelta(d, HEAD, OTHER, 1, T1, 'findings'); writeRun(d, HEAD, 'clean', 1, T2) }, 'clean']
+      ]
+      for (const [name, write, want] of cases) {
+        const dir = runs()
+        write(dir)
+        assert.equal(verdictOf(dir), want, name)
+      }
+    })
+    it('is an error for a verdict from the future, whatever else is there', () => {
+      const dir = runs()
+      writeRun(dir, HEAD, 'findings', 1, T1)
+      writeRun(dir, HEAD, 'clean', 1, '2099-01-01T00:00:00.000Z', again)
+      assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD), { review: null, source: 'error' })
+      const soon = runs()
+      writeRun(soon, HEAD, 'clean', 1, T2)
+      const at = (ms: number) => reviewFactFor(soon, 'owner/repo', 7, HEAD, Date.parse(T2) - ms).source
+      assert.equal(at(5 * 60_000), 'ok', 'a clock five minutes off')
+      assert.equal(at(5 * 60_000 + 1), 'error')
+    })
   })
   it('is none for another head, another pull request, and a tool that never ran', () => {
     const dir = runs()
