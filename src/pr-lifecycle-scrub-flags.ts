@@ -53,11 +53,15 @@ interface Value {
   quoted: boolean
 }
 
-/** Where the value that begins at `from` starts and ends, inside its quotes. Without a closing quote it goes to the end of the line. */
-function valueAt(line: string, from: number): Value {
+/**
+ * Where the value that begins at `from` starts and ends, inside its quotes. Without a closing quote it
+ * goes to the end of the line. `wordEnd`: where a bare value that began further left ended; one that
+ * begins before that is in the same word.
+ */
+function valueAt(line: string, from: number, wordEnd = 0): Value {
   const open = matchAt(OPEN_QUOTE_RE, line, from)
   const start = from + open.length
-  if (open === '') return { start, end: start + matchAt(BARE_VALUE_RE, line, start).length, quoted: false }
+  if (open === '') return { start, end: start < wordEnd ? wordEnd : start + matchAt(BARE_VALUE_RE, line, start).length, quoted: false }
   if (open.length === 1) return { start, end: start + matchAt(QUOTED_TEXT[open], line, start).length, quoted: true }
   const close = line.indexOf(open, start) // an escaped quote, in text that is quoted itself
   return { start, end: close < 0 ? line.length : close, quoted: true }
@@ -111,6 +115,28 @@ function passwordIn(line: string, { start, end }: Value, isCurl: boolean): numbe
   const password = colon < 0 ? '' : line.slice(start + colon + 1, end)
   if (password === '' || password.startsWith(REDACTED) || password.startsWith('//')) return null
   return !isCurl && /^[0-9]+$/.test(password) ? null : start + colon + 1 // `--user 1000:1000` is a user and a group
+}
+
+/**
+ * `passwordIn` for the flags of one line from left to right. One word can be the value of every flag in
+ * it, so where it ends, its next colon and the answer for that colon are kept and not looked for again.
+ */
+function passwordFinder(line: string): (from: number, isCurl: boolean) => { password: number | null; end: number } {
+  let wordEnd = 0
+  let colon = -1
+  let last = { colon: -1, end: -1, isCurl: false, password: null as number | null }
+  return (from, isCurl) => {
+    const value = valueAt(line, from, wordEnd)
+    const { start, end, quoted } = value
+    if (!quoted) wordEnd = end
+    if (colon < start) {
+      const next = line.indexOf(':', start)
+      colon = next < 0 ? line.length : next
+    }
+    if (colon >= end) return { password: null, end }
+    if (last.colon !== colon || last.end !== end || last.isCurl !== isCurl) last = { colon, end, isCurl, password: passwordIn(line, value, isCurl) }
+    return { password: last.password, end }
+  }
 }
 
 /** The value a flag at the end of an earlier line is waiting for. */
@@ -212,6 +238,7 @@ const USER_RE = /(?<![A-Za-z0-9_-])(?:(curl)(?:\.exe)?(?![A-Za-z0-9_-])|(--(?:pr
 function scrubUsers(line: string, before: boolean, onRedact: () => void): Scrubbed & { curl: boolean } {
   const { redact, text } = redactor(line, onRedact)
   const lineEnd = endOf(line)
+  const find = passwordFinder(line)
   let curl = before
   USER_RE.lastIndex = 0
   for (let m = USER_RE.exec(line); m; m = USER_RE.exec(line)) {
@@ -219,11 +246,10 @@ function scrubUsers(line: string, before: boolean, onRedact: () => void): Scrubb
     if (m[1] || (!m[2] && !curl)) continue
     const at = m.index + m[0].length
     if (leftOpen(line, at, lineEnd) === 'secret') return { text: text(), value: 'user', curl }
-    const value = valueAt(line, at + matchAt(FLAG_SEPARATOR_RE, line, at).length)
-    const password = passwordIn(line, value, curl)
+    const { password, end } = find(at + matchAt(FLAG_SEPARATOR_RE, line, at).length, curl)
     if (password === null) continue
-    redact(password, value.end)
-    USER_RE.lastIndex = value.end
+    redact(password, end)
+    USER_RE.lastIndex = end
   }
   return { text: text(), value: null, curl }
 }

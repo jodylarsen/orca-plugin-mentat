@@ -631,24 +631,57 @@ describe('scrubSecrets: linear time on hostile input', () => {
     assert.deepEqual(slow, [])
   })
 
-  // The cost of short lines is per line and not per character, so a fixed time would only measure the
-  // machine. Twice the lines take about twice the time, and four times when each line looks at those before.
+  /** Twice the text takes about twice the time, and four times when each part of it looks at all the others. */
+  const assertInProportion = (once: string, twice: string, what: string): void => {
+    const MAX_GROWTH = 3
+    timed(twice) // compiled before anything is measured
+    let [short, long] = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY]
+    // The best of three. Other work on the machine can spoil them all, so a bad result is measured again.
+    for (let run = 1; run <= 12; run++) {
+      short = Math.min(short, timed(once).ms)
+      long = Math.min(long, timed(twice).ms)
+      if (run >= 3 && long < MAX_GROWTH * short) return
+    }
+    assert.fail(`${what} took ${short.toFixed(1)} ms and twice as many ${long.toFixed(1)} ms`)
+  }
+
+  // The cost of short lines is per line and not per character, so a fixed time would only measure the machine.
   for (const unit of ['--token\n', '--token \\\n', "'--token',\n", "'curl',\n", 'docker login \\\n', '\n']) {
     it(`takes time in proportion to the number of lines, for ${JSON.stringify(unit)}`, () => {
       const LINES = 5_000
-      const MAX_GROWTH = 3
-      const [once, twice] = [unit.repeat(LINES), unit.repeat(2 * LINES)]
-      timed(twice) // compiled before anything is measured
-      let [short, long] = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY]
-      // The best of three. Other work on the machine can spoil them all, so a bad result is measured again.
-      for (let run = 1; run <= 12; run++) {
-        short = Math.min(short, timed(once).ms)
-        long = Math.min(long, timed(twice).ms)
-        if (run >= 3 && long < MAX_GROWTH * short) return
-      }
-      assert.fail(`${LINES} lines took ${short.toFixed(1)} ms and twice as many ${long.toFixed(1)} ms`)
+      assertInProportion(unit.repeat(LINES), unit.repeat(2 * LINES), `${LINES} lines`)
     })
   }
+
+  // One word that is the value of every flag in it. A line stays under the length over which it is left out.
+  const words: Array<[string, (chars: number) => string]> = [
+    ['no password', (chars) => '-u,'.repeat(chars / 3)],
+    ['an address after each flag', (chars) => '-u://,'.repeat(chars / 6)],
+    ['one address at the end', (chars) => `${'-u,'.repeat(chars / 3)}://x`]
+  ]
+  const lines: Array<[string, (chars: number) => string]> = [
+    ...words.map(([name, word]): [string, (chars: number) => string] => [name, (chars) => `curl ${word(chars)}`]),
+    ['a user and a group', (chars) => `${'--user,'.repeat(chars / 14)}:${'1'.repeat(chars / 2)}`]
+  ]
+  for (const [name, line] of lines) {
+    it(`takes time in proportion to the length of a line full of user flags, with ${name}`, () => {
+      const [LINES, CHARS] = [20, 8_000]
+      const text = (chars: number): string => `${line(chars)}\n`.repeat(LINES)
+      assertInProportion(text(CHARS), text(2 * CHARS), `lines of ${CHARS} characters`)
+    })
+  }
+
+  it('finds the password behind user flags that have none', () => {
+    const rows = [
+      ['curl -ux,-u me:abc123', 'curl -ux,-u me:[REDACTED]'],
+      ['curl -u,-u,-u me:abc123', 'curl -u,-u,-u me:[REDACTED]'],
+      ['curl -u -u me:abc123', 'curl -u -u me:[REDACTED]'],
+      ['curl -u://,-u,me:abc123', 'curl -u://,-u,me:[REDACTED]'],
+      ['--user,curl,--user,1:1000', '--user,curl,--user,1:[REDACTED]'],
+      ['curl -u,-u\\"me:abc123\\"', 'curl -u,-u\\"me:[REDACTED]\\"']
+    ]
+    for (const [text, wanted] of rows) assert.equal(scrubSecrets(text).text, wanted)
+  })
 
   it('redacts a real secret that follows hostile text on another line', () => {
     const { out } = timed('.token'.repeat(1000) + '\nTOKEN=abc')
