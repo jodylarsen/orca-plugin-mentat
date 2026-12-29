@@ -146,6 +146,27 @@ test('driver tab: the criteria editor ticks what is chosen and warns about a fil
   assert.match(html, /Saving here removes that criterion/)
 })
 
+test('driver tab: the rules in force are shown beside the ones awaiting approval', () => {
+  const active = [{ project: 'example', base: 'main', gates: [gate({ command: 'old command' })], missingKinds: [] }]
+  const html = render(view({ gates: rules({ active }) }))
+  assert.ok(html.indexOf('Rules in force') < html.indexOf('old command'))
+  assert.ok(html.indexOf('old command') < html.indexOf('awaiting approval'))
+  assert.ok(html.indexOf('awaiting approval') < html.indexOf('cargo clippy'))
+  assert.match(render(view({ gates: rules({ found: false, projects: [], active }) })), /old command/)
+  assert.doesNotMatch(render(view()), /Rules in force|awaiting approval/)
+})
+
+test('driver tab: each gate says whether it can run here and how its last run went', () => {
+  const shown = (over) => render(view({ gates: rules({ projects: [{ project: 'example', base: 'main', gates: [gate(over)], missingKinds: [] }] }) }))
+  assert.match(shown({}), /On this machine:<\/span> not checked/)
+  assert.doesNotMatch(shown({}), /Last run/)
+  assert.match(shown({ available: '' }), /On this machine:<\/span> can run/)
+  assert.match(shown({ available: 'cargo was not found' }), /cannot run: cargo was not found/)
+  const last = { tip: '1a2b3c4d5e6f', at: T0, passed: true, durationMs: 12_300 }
+  assert.match(shown({ last }), /Last run:<\/span> passed on 1a2b3c4 · .+ · took 12\.3 s/)
+  assert.match(shown({ last: { ...last, passed: false, note: 'the command changed' } }), /Last run:<\/span> failed .+ · the command changed/)
+})
+
 test('driver tab: journal lines tell sent, would, held and alarm apart', () => {
   const e = { at: T0, key: 'k', to: 'needs_push', rule: 'push', event: 'nudge', result: 'done', mode: 'act' }
   assert.equal(journalText(e, machine), 'sent a message (needs a push)')

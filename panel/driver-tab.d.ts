@@ -1,8 +1,21 @@
-import type { CriterionKind, DriverGatesView, DriverView, JournalEntry, WorkState } from '../src/driver-types'
+import type { CriterionKind, DriverGateProjectView, DriverGatesView, DriverView, JournalEntry, WorkState } from '../src/driver-types'
 import type { StateMachineView } from '../src/protocol'
 
+/** A gate, with what the tab shows of it when the worker sends it. */
+export type DriverTabGate = DriverGateProjectView['gates'][number] & {
+  /** `''`: the command can run on this machine; otherwise why not; absent: not checked. */
+  available?: string
+  last?: { tip: string; at: number; passed: boolean; durationMs: number; note?: string }
+}
+export type DriverTabProject = Omit<DriverGateProjectView, 'gates'> & { gates: DriverTabGate[] }
+export type DriverTabGates = Omit<DriverGatesView, 'projects' | 'active'> & {
+  projects: DriverTabProject[]
+  /** The approved rules in force, when they differ from the file shown. */
+  active?: DriverTabProject[]
+}
 /** The view, plus two fields the tab shows when the worker sends them. */
-export type DriverTabView = DriverView & {
+export type DriverTabView = Omit<DriverView, 'gates'> & {
+  gates: DriverTabGates
   /** Seconds between passes, to tell a late pass; absent: 120. */
   intervalSeconds?: number
   /** `problems` of `driverSettingsFrom`. */
@@ -30,7 +43,7 @@ export function workStateText(machine: StateMachineView | undefined, state: stri
 export function heartbeat(view: DriverTabView, nowMs: number): { text: string; warning: string }
 export function journalText(entry: JournalEntry, machine: StateMachineView | undefined): string
 export function pathMachine(machine: StateMachineView): StateMachineView
-export function canApproveRules(gates: DriverGatesView | undefined): boolean
+export function canApproveRules(gates: DriverTabGates | undefined): boolean
 export function driverTabHtml(
   view: DriverTabView | undefined,
   ui?: DriverTabUi,

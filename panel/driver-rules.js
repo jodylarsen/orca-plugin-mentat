@@ -1,10 +1,11 @@
 // The Project Rules card of the Driver tab (pure): every gate command in full, and the approval that is
 // bound to the hash of the file as it is shown here.
-import { confirmHtml, driverButton, plural, problemsHtml } from './driver-html.js'
+import { confirmHtml, driverButton, fmtWhen, plural, problemsHtml } from './driver-html.js'
 import { esc } from './mindmap.js'
 
 const SHA256_RE = /^[0-9a-f]{64}$/
 const SHORT_HASH = 12
+const SHORT_TIP = 7
 
 /** The rules on screen may be approved: read, without problems, not approved yet, and with a hash to bind to. */
 export function canApproveRules(gates) {
@@ -17,11 +18,27 @@ function missingText(kinds) {
   return [...new Set(notes)].join(', ')
 }
 
+/** Whether the command can run here: `''` is runnable, any other text the reason; absent: not checked. */
+function availabilityText(available) {
+  if (available === undefined) return 'not checked'
+  return available === '' ? 'can run' : `cannot run: ${available}`
+}
+
+function lastRunHtml(last) {
+  if (!last) return ''
+  const took = Number.isFinite(last.durationMs) ? ` · took ${(last.durationMs / 1000).toFixed(1)} s` : ''
+  const note = last.note ? ` · ${last.note}` : ''
+  const text = `${last.passed ? 'passed' : 'failed'} on ${String(last.tip).slice(0, SHORT_TIP)} · ${fmtWhen(last.at)}${took}${note}`
+  return `<div><span class="ins-k">Last run:</span> ${esc(text)}</div>`
+}
+
 function gateHtml(g) {
   return `
     <li>
       <div><b>${esc(g.id)}</b> <span class="ins-k">${esc(g.kind)} · ${g.required ? 'required' : 'advisory'} · folder ${esc(g.cwd)} · stops after ${esc(plural(g.timeoutSeconds, 'second'))}</span></div>
       <code class="driver-command">${esc(g.command)}</code>
+      <div><span class="ins-k">On this machine:</span> ${esc(availabilityText(g.available))}</div>
+      ${lastRunHtml(g.last)}
     </li>`
 }
 
@@ -66,15 +83,29 @@ function approvalHtml(gates, ui) {
     ${confirm}`
 }
 
+const projectsHtml = (projects, criterionLabel, none) =>
+  projects.map((p) => projectHtml(p, criterionLabel)).join('') || `<div class="ins-k">${esc(none)}</div>`
+
+/** The approved rules, shown when the file on disk says something else. */
+function activeHtml(active, criterionLabel) {
+  if (!active) return ''
+  return `
+    <div><b>Rules in force (approved)</b></div>
+    ${projectsHtml(active, criterionLabel, 'The approved rules list no projects.')}`
+}
+
 function bodyHtml(gates, ui, criterionLabel) {
   if (!gates.found) {
     return `
+      ${activeHtml(gates.active, criterionLabel)}
       <div>There is no project rules file yet. It says, for each project, what finished means and which quality gates the driver may run. To use it, create the file at the path above.</div>
       ${problemsHtml('Problems', gates.problems)}`
   }
   return `
     ${problemsHtml('The file cannot be approved until these are fixed', gates.problems)}
-    ${gates.projects.map((p) => projectHtml(p, criterionLabel)).join('') || '<div class="ins-k">The file lists no projects.</div>'}
+    ${activeHtml(gates.active, criterionLabel)}
+    ${gates.active ? '<div><b>Rules in the file, awaiting approval</b></div>' : ''}
+    ${projectsHtml(gates.projects, criterionLabel, 'The file lists no projects.')}
     ${approvalHtml(gates, ui)}`
 }
 
