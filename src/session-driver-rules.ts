@@ -84,6 +84,8 @@ export interface Context {
   unverified: CriterionKind[]
   /** The merges without all their checks that the owner has not acknowledged, of this work and of the branches the session left. */
   unacknowledged: OpenMerge[]
+  /** Those, and the ones other sessions made in this worktree. While there is one, nobody is asked to close out. */
+  mergesInWorktree: OpenMerge[]
   interrupted: boolean
   failedGateTips: string[]
   failedCiHeads: string[]
@@ -106,6 +108,8 @@ export interface DecideInput {
   settings: DriverSettings
   now: number
   ownerCriteria?: readonly Criterion[]
+  /** Merges other sessions made in the same worktree that wait for the owner: closing out may remove what the owner wants to look at. */
+  worktreeMerges?: readonly OpenMerge[]
   /** Label of the session in the same worktree that carries the work. This one is then not driven. */
   shadowedBy?: string
 }
@@ -258,8 +262,8 @@ function leaveAloneRules(ctx: Context): Verdict | null {
 function finishedRules(ctx: WorkContext): Verdict | null {
   if (!isFinished(ctx)) return null
   const { present } = ctx.input.facts.session
-  if (present && ctx.unacknowledged.length > 0) {
-    const reason = `${mergesText(ctx.unacknowledged)}, and the owner has not acknowledged that.`
+  if (present && ctx.mergesInWorktree.length > 0) {
+    const reason = `${mergesText(ctx.mergesInWorktree)}, and the owner has not acknowledged that.`
     return { state: 'merged', rule: 'merged-unverified', reason, next: 'acknowledge the merge in the Driver tab' }
   }
   if (present && MERGE_KINDS.some((kind) => wants(ctx, kind))) {
@@ -361,7 +365,7 @@ function finishedSession(ctx: WorkContext, verdict: Verdict, state: WorkState): 
   if (isDone && goneText(ctx.input.facts.session) !== null) return null
   const held = sessionRules(ctx, verdict, { isFinished: true })
   if (held?.rule === 'working' && !isDone) return null
-  if (held?.rule === 'asked-owner' && (isDone || ctx.unacknowledged.length > 0)) return null
+  if (held?.rule === 'asked-owner' && (isDone || ctx.mergesInWorktree.length > 0)) return null
   return held
 }
 

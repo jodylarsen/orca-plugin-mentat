@@ -183,7 +183,9 @@ checks are seen met or the owner presses **Acknowledge the merge**. That says on
 it meets no criterion. It counts for one pull request and the checks that were missing then: another
 merge, or another missing check, is open again. The mark stays when the session goes on to another branch,
 and it holds the exit routine there too: a session is asked to close out only when no merge of any of its
-branches waits for the owner.
+branches waits for the owner. The same holds for a merge another session made in the same worktree, whether
+that session is there or gone (`mergesOfOthers`): an exit routine may remove the worktree the owner wants to
+look into. The merge stays with the session that made it, so it is on the list once.
 
 A mark speaks of its own pull request only. A check leaves it when it is seen met for that pull request
 (CI and the review on the head that was merged, gates on the tip the mark was made at), or when the owner
@@ -264,7 +266,7 @@ action is due, subject to the guards in §4.2.
 | 3b | The session is gone, and its worktree is on another branch than its work, or on none | `session_lost` with a reason that says so; `done` when the work was finished; `paused` as in 5 | `session-lost` / `done` / `paused` | escalate, once for the tip |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused; comes before 3, not before 3a or 4 | `paused` | `paused` | none; never in the supervisor's check (§4.5) |
-| 5a | Every criterion met or merged without it (§3), session still open, and this work or work on an earlier branch of the session was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list |
+| 5a | Every criterion met or merged without it (§3), session still open, and this work, work on an earlier branch of the session or work of another session in the same worktree was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list |
 | 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 or guard 13 (§4.2) hold it |
 | 7 | Every criterion met or merged without it. For a session that is listed and can be reached, rules 9 to 12 come before it; a question in the last message (14) does not | `done` | `done` | none |
 | 8 | Session not listed or not reachable, and a criterion is known to be unmet, or what is not known can never be read (no forge set up, no CI) | `session_lost` | `session-lost` | escalate |

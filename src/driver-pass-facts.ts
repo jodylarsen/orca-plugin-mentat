@@ -41,6 +41,7 @@ import type {
   GitFact,
   HoldFact,
   NudgeRecord,
+  OpenMerge,
   PrFact,
   ProjectPolicy,
   SessionFact,
@@ -52,7 +53,7 @@ import { cleanPr, cleanText } from './driver-scrub'
 import type { AgentState } from './protocol'
 import { planGates, projectPolicy, runnableAdvisoryGates } from './quality-gates'
 import type { CliRunner } from './supervisor-state'
-import { mergeReadAt, workByKey } from './session-driver-merge'
+import { mergeReadAt, openMerges, openMergesIn, workByKey } from './session-driver-merge'
 import { adoptWork, baseBranch, effectiveDefaultCriteria, workKey } from './work-item'
 
 /** Only sessions of this machine's Orca are driven in this version. */
@@ -294,6 +295,14 @@ export function drivenByWorktree(entries: readonly SessionEntry[], records: Read
 export function shadowOf(entry: SessionEntry, driven: ReadonlyMap<string, SessionIdentity>): string | undefined {
   const other = driven.get(entry.place)
   return other && other.key !== entry.identity.key && !entry.hasRole ? sessionLabel(other) : undefined
+}
+
+/** The merges that wait for the owner and were made in the worktree of this session by another one. */
+export function mergesOfOthers({ key, worktreePath }: SessionIdentity, records: Iterable<DriverRecord>): OpenMerge[] {
+  const waiting = [...records].filter((r) => r.key !== key && openMerges(r).length > 0)
+  if (waiting.length === 0 || !worktreePath) return []
+  const place = canonicalPath(worktreePath)
+  return waiting.flatMap((r) => openMergesIn(r, (other) => other === worktreePath || canonicalPath(other) === place))
 }
 
 /** Who a session was, from its record, once Orca no longer lists it. */

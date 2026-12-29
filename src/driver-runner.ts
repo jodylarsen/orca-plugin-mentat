@@ -21,6 +21,7 @@ import {
   goneIdentity,
   knowsHolds,
   heldDoubleOf,
+  mergesOfOthers,
   readWorld,
   sessionLabel,
   shadowOf,
@@ -171,6 +172,7 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
   const before = takeOverWork(run, target, remote, read.record, records)
   const { record, recovered } = recoverIntent(run, before)
   const facts = completeFacts({ ctx, world, target, remote, record, gateJob: deps.gateJob(), now })
+  const worktreeMerges = mergesOfOthers(target.identity, records.values())
   const judged = decideSession({
     record,
     identity: target.identity,
@@ -178,11 +180,12 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
     policy: remote.policy,
     settings: deps.settings,
     now,
+    worktreeMerges,
     ...(target.shadowedBy !== undefined ? { shadowedBy: target.shadowedBy } : {})
   })
   const decided = knowsHolds(world) ? judged : withoutNews(record, judged)
   const stored = store(run, before, decided.record)
-  const outcome: Outcome = { target, remote, facts, decision: decided.decision, record: stored ?? decided.record, recovered }
+  const outcome: Outcome = { target, remote, facts, decision: decided.decision, record: stored ?? decided.record, recovered, worktreeMerges }
   run.outcomes.set(key, outcome)
   // Without a stored record the next pass finds the same news again: it is told then.
   if (stored) journal(run, decisionEntries(run, outcome, read.record))

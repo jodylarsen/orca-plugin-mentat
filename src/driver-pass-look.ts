@@ -7,11 +7,11 @@
 import { holdFact, holdReason, listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
 import { doubleHold } from './driver-double-holds'
 import { canonicalPath } from './driver-place'
-import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, pinProblemOf, readWorld, rulesFor, shadowOf, type FactContext, type FactDeps, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
+import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, mergesOfOthers, pinProblemOf, readWorld, rulesFor, shadowOf, type FactContext, type FactDeps, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
 import { errorText, type DriverPassDeps, type GateRunRequest, type Outcome, type PassRun } from './driver-pass-run'
 import { cleanText } from './driver-scrub'
 import type { DriverRuntimeSettings } from './driver-settings'
-import { readRecord } from './driver-store'
+import { listRecords, readRecord } from './driver-store'
 import type { DriverDecision, DriverRecord, NudgeRecord, SessionFacts, SessionIdentity } from './driver-types'
 import { decideSession, withIntent } from './session-driver'
 import { isObserved } from './session-driver-guards'
@@ -61,7 +61,7 @@ export function planFor(run: PassRun, o: Outcome): Plan {
   const real = !isObserved(settings, identity.project)
   if (real) return { o, real, decision: o.decision, record: o.record }
   const record = withSimulated(run, o.record)
-  const { decision } = decideSession({ record, identity, facts: o.facts, policy: o.remote.policy, settings: asIfAllowed(settings, identity.project), now: run.now, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
+  const { decision } = decideSession({ record, identity, facts: o.facts, policy: o.remote.policy, settings: asIfAllowed(settings, identity.project), now: run.now, worktreeMerges: o.worktreeMerges, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
   return { o, real, decision, record }
 }
 
@@ -149,12 +149,14 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   const now = deps.now()
   const { record: stored, error } = readRecord(deps.paths, judged.key, now)
   if (!stored) return error ?? 'the record is gone'
+  const all = listRecords(deps.paths, now)
+  if (all.errors[0]) return all.errors[0]
   // The intent is this action's own; the guard on it is for actions of an earlier pass.
   const record = real ? withIntent(stored, null) : withSimulated(run, stored)
   const shadowedBy = shadowNow(run, entry, now)
   const target: Target = { identity: entry.identity, entry, ...(shadowedBy !== undefined ? { shadowedBy } : {}) }
   const facts = completeFacts({ ctx: { ...context.ctx, settings }, world, target, remote, record, gateJob: deps.gateJob(), now })
-  const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings, now, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
+  const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings, now, worktreeMerges: mergesOfOthers(target.identity, all.records), ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
   if (shadowedBy !== undefined) return `the work is carried by another session now: ${shadowedBy}`
   return (real ? deps.mayAct(target.identity.project) : null) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }
 }

@@ -139,6 +139,18 @@ const worksOf = ({ work, pastWork }: DriverRecord): WorkItem[] => [...(work ? [w
 /** The merges of this session, on this branch and on earlier ones, that wait for the owner. None for a session that is not driven at all. */
 export const openMerges = (record: DriverRecord): OpenMerge[] => (record.rule === 'role' ? [] : worksOf(record).flatMap(openMergesOf))
 
+/** The merges of `record` that wait for the owner and were made in a worktree for which `isHere` holds. */
+export const openMergesIn = (record: DriverRecord, isHere: (worktreePath: string) => boolean): OpenMerge[] => {
+  const keys = new Set(worksOf(record).filter((w) => isHere(w.worktreePath)).map((w) => w.key))
+  return openMerges(record).filter((m) => keys.has(m.workKey))
+}
+
+/** A session's own open merges and those of others. One that just moved with its work counts once. */
+export const withMergesOfOthers = (own: readonly OpenMerge[], others: readonly OpenMerge[] = []): OpenMerge[] => [
+  ...own,
+  ...others.filter((o) => !own.some((m) => m.workKey === o.workKey && m.pr === o.pr))
+]
+
 /** Current or earlier work of the session, by its key. */
 export const workByKey = (record: DriverRecord, key: string | undefined): WorkItem | undefined => worksOf(record).find((w) => w.key === key)
 

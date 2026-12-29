@@ -13,7 +13,7 @@ import { siblingNote } from './driver-listed-twice'
 import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
-import { openMergesOf, shownUnverified, unlistedMerge, withKnownMerge, withMergeMarks, withMergeRead } from './session-driver-merge'
+import { openMergesOf, shownUnverified, unlistedMerge, withKnownMerge, withMergesOfOthers, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, offersDueStep, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
@@ -419,14 +419,16 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
   const rounds = roundsForPull(changed ? (resolved.rounds ?? NO_ROUNDS) : base, input.facts)
   const cap = rounds.roundCap
   const past = cap && capIsPast(cap, input.facts.git?.tip, criteria) ? cap.rule : null
+  // Of every branch: the session is asked to close out as a whole.
+  const unacknowledged = [...(work ? [work] : []), ...resolved.pastWork.map((p) => p.work)].flatMap(openMergesOf)
   return {
     input,
     work,
     noWork: resolved.none,
     criteria,
     unverified: work ? mergedWithout(work, input.facts, criteria) : [],
-    // Of every branch: the session is asked to close out as a whole.
-    unacknowledged: [...(work ? [work] : []), ...resolved.pastWork.map((p) => p.work)].flatMap(openMergesOf),
+    unacknowledged,
+    mergesInWorktree: withMergesOfOthers(unacknowledged, input.worktreeMerges),
     interrupted: interruptedAt !== undefined,
     interruptedAt,
     // Work that got past the check starts its rounds again.
