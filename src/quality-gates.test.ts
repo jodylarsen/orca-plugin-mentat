@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { describe, it } from 'node:test'
+import { DIFF_GUARDS_VERSION } from './diff-guards'
 import type { GateDef, GateReceipt, ProjectPolicy } from './driver-types'
 import {
   DEFAULT_GATE_TIMEOUT_SECONDS,
@@ -18,6 +19,8 @@ import {
 
 const TIP = 'a'.repeat(40)
 const OTHER_TIP = 'b'.repeat(40)
+const BASE = 'c'.repeat(40)
+const OTHER_BASE = 'd'.repeat(40)
 
 const gate = (over: Partial<GateDef> = {}): GateDef => ({
   id: 'lint',
@@ -193,6 +196,16 @@ describe('hashes', () => {
     assert.notEqual(gateCommandHash(gate({ cwd: 'sub' })), base)
     assert.equal(gateCommandHash(gate({ timeoutSeconds: 61 })), base)
   })
+
+  it('covers the merge base and the version of the guards for the diff guards only', () => {
+    const guards = gate({ id: 'guards', kind: 'guard', argv: [DIFF_GUARDS_COMMAND] })
+    const hash = gateCommandHash(guards, BASE)
+    assert.equal(gateCommandHash(guards, BASE), hash)
+    assert.notEqual(gateCommandHash(guards, OTHER_BASE), hash)
+    assert.notEqual(gateCommandHash(guards), hash)
+    assert.notEqual(gateCommandHash(guards, BASE, DIFF_GUARDS_VERSION + 1), hash)
+    assert.equal(gateCommandHash(gate(), BASE), gateCommandHash(gate()))
+  })
 })
 
 describe('missingGateKinds', () => {
@@ -212,7 +225,8 @@ describe('planGates', () => {
   const guards = gate({ id: 'guards', kind: 'guard', argv: [DIFF_GUARDS_COMMAND], required: false })
   const p = policy(lint, test, guards)
   const plan = (receipts: GateReceipt[], over: Partial<Parameters<typeof planGates>[0]> = {}): ReturnType<typeof planGates> =>
-    planGates({ policy: p, approved: true, tip: TIP, receipts, running: false, ...over })
+    planGates({ policy: p, approved: true, tip: TIP, mergeBase: BASE, receipts, running: false, ...over })
+  const ofGuards = (over: Partial<GateReceipt> = {}): GateReceipt => failed(guards, { commandHash: gateCommandHash(guards, BASE), mergeBase: BASE, ...over })
   const empty = { configured: true, approved: true, tip: TIP, due: [], failing: [], advisoryFailing: [], running: false }
 
   it('is not configured without a policy or without a required gate', () => {
@@ -220,7 +234,7 @@ describe('planGates', () => {
     assert.equal(plan([], { policy: policy(guards) }).configured, false)
   })
   it('plans nothing while the rules are not approved', () => {
-    assert.deepEqual(plan([failed(lint), failed(guards)], { approved: false }), { ...empty, approved: false })
+    assert.deepEqual(plan([failed(lint), ofGuards()], { approved: false }), { ...empty, approved: false })
   })
   it('lists required gates with no receipt as due', () => {
     assert.deepEqual(plan([receipt(lint)]), { ...empty, due: ['test'] })
@@ -229,7 +243,7 @@ describe('planGates', () => {
     assert.deepEqual(plan([receipt(lint), receipt(test)]), empty)
   })
   it('reports failing required and advisory gates', () => {
-    const got = plan([failed(lint), receipt(test), failed(guards)])
+    const got = plan([failed(lint), receipt(test), ofGuards()])
     assert.deepEqual(got.failing, [{ id: 'lint', kind: 'lint', exit: 1, timedOut: false, logTail: 'boom' }])
     assert.deepEqual(got.advisoryFailing, ['guards'])
     assert.deepEqual(got.due, [])
@@ -248,11 +262,63 @@ describe('planGates', () => {
     assert.equal(plan([], { running: true }).running, true)
   })
   it('lists advisory gates that have not run on the tip', () => {
-    assert.deepEqual(dueAdvisoryGates(p, TIP, [receipt(lint)]), ['guards'])
-    assert.deepEqual(dueAdvisoryGates(p, TIP, [failed(guards)]), [])
-    assert.deepEqual(dueAdvisoryGates(p, OTHER_TIP, [failed(guards)]), ['guards'])
+    assert.deepEqual(dueAdvisoryGates(p, TIP, [receipt(lint)], { mergeBase: BASE }), ['guards'])
+    assert.deepEqual(dueAdvisoryGates(p, TIP, [ofGuards()], { mergeBase: BASE }), [])
+    assert.deepEqual(dueAdvisoryGates(p, OTHER_TIP, [ofGuards()], { mergeBase: BASE }), ['guards'])
     assert.deepEqual(dueAdvisoryGates(null, TIP, []), [])
   })
+
+  describe('a diff-guard receipt is for one diff', () => {
+    const guarded = policy({ ...guards, required: true })
+    const passing = ofGuards({ exit: 0, passed: true })
+    const due = (receipts: GateReceipt[], mergeBase?: string | null): string[] => plan(receipts, { policy: guarded, mergeBase }).due
+    it('counts for the merge base it was taken from', () => {
+      assert.deepEqual(due([passing], BASE), [])
+    })
+    const unusable: Array<[string, GateReceipt, string | null | undefined]> = [
+      ['another merge base', passing, OTHER_BASE],
+      ['no merge base known', passing, undefined],
+      ['a merge base that could not be read', passing, null],
+      ['an empty merge base', passing, ''],
+      ['a receipt that names no merge base', { ...passing, mergeBase: undefined }, BASE],
+      ['a receipt that names another merge base than its hash', { ...passing, mergeBase: OTHER_BASE }, BASE],
+      ['a receipt from a run without a merge base', ofGuards({ commandHash: gateCommandHash(guards), mergeBase: undefined }), undefined],
+      ['another version of the guards', { ...passing, commandHash: gateCommandHash(guards, BASE, DIFF_GUARDS_VERSION + 1) }, BASE]
+    ]
+    for (const [name, r, mergeBase] of unusable) {
+      it(`is due with ${name}`, () => {
+        assert.deepEqual(due([r], mergeBase), ['guards'])
+        assert.deepEqual(dueAdvisoryGates(p, TIP, [r], { mergeBase }), ['guards'])
+      })
+    }
+    it('says that a run cannot settle the guards without a merge base', () => {
+      const both = policy(lint, { ...guards, required: true })
+      const got = plan([], { policy: both, mergeBase: null })
+      assert.deepEqual([got.due, got.noMergeBase], [['lint', 'guards'], ['guards']])
+      assert.equal(Object.hasOwn(plan([], { policy: both }), 'noMergeBase'), false)
+    })
+    it('is due for the advisory gates of a caller that passes no merge base', () => {
+      assert.deepEqual(dueAdvisoryGates(p, TIP, [passing]), ['guards'])
+    })
+    it('does not tie the receipt of a command to the merge base', () => {
+      assert.deepEqual(plan([receipt(lint), receipt(test)], { mergeBase: OTHER_BASE }).due, [])
+    })
+  })
+
+  const contradictions: Array<[string, Partial<GateReceipt>]> = [
+    ['a non-zero exit', { exit: 1 }],
+    ['no exit', { exit: null }],
+    ['a timeout', { timedOut: true }],
+    ['a non-zero exit and a timeout', { exit: 1, timedOut: true }]
+  ]
+  for (const [name, over] of contradictions) {
+    it(`does not use a receipt that says passed with ${name}`, () => {
+      const got = plan([receipt(lint, over), receipt(test)])
+      assert.deepEqual([got.due, got.failing], [['lint'], []])
+      // Nor does an older pass count when the newest answer cannot be trusted.
+      assert.deepEqual(plan([receipt(lint, { at: 1 }), receipt(lint, { ...over, at: 2 }), receipt(test)]).due, ['lint'])
+    })
+  }
 })
 
 describe('gatesView', () => {

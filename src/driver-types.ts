@@ -242,6 +242,11 @@ export interface GatesFact {
   tip: string
   /** IDs of required gates with no receipt for this tip and their current command. */
   due: string[]
+  /**
+   * Those of `due` that a run cannot settle now: diff guards while the merge base is not known.
+   * Absent when there are none. Starting them would only make receipts that do not count.
+   */
+  noMergeBase?: string[]
   /** Required gates that failed on this tip. */
   failing: GateFailure[]
   /** Advisory (not required) gates that failed on this tip. */

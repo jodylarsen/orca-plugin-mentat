@@ -5,9 +5,9 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
-import type { GateDef } from './driver-types'
+import type { GateDef, GateReceipt, GatesFact } from './driver-types'
 import { createSemaphore, runTestCommand, type Semaphore, type TestRunOptions, type TestRunResult } from './pr-lifecycle-test'
-import { DIFF_GUARDS_COMMAND, gateCommandHash } from './quality-gates'
+import { DIFF_GUARDS_COMMAND, gateCommandHash, planGates } from './quality-gates'
 
 const TIP = 'a'.repeat(40)
 const BASE = 'c'.repeat(40)
@@ -218,6 +218,12 @@ describe('runGates: the built-in diff guards', () => {
     for (const flag of ['--unified=0', '--no-color', '-M', '--text', '--no-ext-diff', `${BASE}..${TIP}`]) assert.ok(diff.includes(flag), flag)
   })
 
+  it('records the merge base on the receipt of the guards only', async () => {
+    const [ofGuards, ofCommand] = (await runGates(harness([guards, gate('a')]).input)).receipts
+    assert.deepEqual([ofGuards.mergeBase, ofGuards.commandHash], [BASE, gateCommandHash(guards, BASE)])
+    assert.deepEqual([Object.hasOwn(ofCommand, 'mergeBase'), ofCommand.commandHash], [false, gateCommandHash(gate('a'))])
+  })
+
   it('fails with findings and logs them', async () => {
     const h = harness([guards])
     h.state.diff = GUARD_DIFF
@@ -310,6 +316,22 @@ describe('runGates: real git and a real command', () => {
     assert.deepEqual(out.receipts.map((x) => [x.gateId, x.passed]), [['guards', false], ['ignored', true]])
     assert.equal(out.receipts[0].logTail, 'suppression a.py:2: y = 2  # noqa')
     assert.match(out.voided ?? '', /untracked/)
+  })
+
+  it('takes a pass of the guards for its own merge base only', async () => {
+    const r = await repo()
+    const first = await r.git('rev-parse', 'HEAD')
+    r.write('a.py', 'fail\ny = 2  # noqa\n')
+    const second = await r.commit()
+    r.write('b.py', 'z = 3\n')
+    const tip = await r.commit()
+    const plan = (receipts: GateReceipt[], mergeBase: string): GatesFact => planGates({ policy: { base: 'main', gates: [guards] }, approved: true, tip, mergeBase, receipts, running: false })
+    const { receipts } = await r.run([guards], second)
+    assert.deepEqual([plan(receipts, second).due, plan(receipts, second).failing], [[], []])
+    assert.deepEqual(plan(receipts, first).due, ['guards'], 'the marker is in this diff and no run has seen it')
+    const again = [...receipts, ...(await r.run([guards], first)).receipts]
+    assert.match(plan(again, first).failing[0].logTail, /a\.py:2/)
+    assert.deepEqual(plan(again, second).failing, [])
   })
 
   for (const flag of ['--skip-worktree', '--assume-unchanged']) {

@@ -7,6 +7,13 @@
  *
  * Pure. Only added lines count for markers, since removing a suppression is an improvement.
  */
+/**
+ * Bump on every change to what the guards find: the rules here, how the diff is read, or the git
+ * options `driver-gate-runner.ts` takes the diff with. It is part of a receipt's command hash, so
+ * the results of the old guards stop counting.
+ */
+export const DIFF_GUARDS_VERSION = 1
+
 export type GuardKind = 'deleted-test' | 'skip-marker' | 'suppression' | 'gate-config'
 
 export interface GuardFinding {
