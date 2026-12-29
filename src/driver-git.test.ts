@@ -158,7 +158,7 @@ describe('createGitRunner', () => {
       peak = Math.max(peak, waiting.length)
     }
     const runners = [createGitRunner(1000, exec), createGitRunner(2000, exec)]
-    const calls = Array.from({ length: 11 }, (_, i) => runners[i % 2]('/work/repo', ['status']))
+    const calls = Array.from({ length: 11 }, (_, i) => runners[i % 2](os.tmpdir(), ['status']))
     let ended = 0
     while (ended < calls.length) {
       await new Promise((resolve) => setImmediate(resolve))
@@ -172,8 +172,14 @@ describe('createGitRunner', () => {
   describe('the PATH git gets', () => {
     const before = process.env.PATH
     after(() => void (process.env.PATH = before))
-    const worktree = path.join(os.tmpdir(), 'driver-git-path', 'repo')
-    const tools = path.resolve(os.tmpdir(), 'driver-git-path', 'tools')
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'driver-git-path-')))
+    tmpDirs.push(root)
+    const [worktree, tools] = ['repo', 'tools'].map((name) => path.join(root, name))
+    for (const dir of [path.join(worktree, 'bin'), tools]) fs.mkdirSync(dir, { recursive: true })
+    const link = (name: string, target: string): string => {
+      fs.symlinkSync(target, path.join(root, name), 'junction')
+      return path.join(root, name)
+    }
     /** What git is started with; null when it is not started. */
     async function started(entries: string[]): Promise<{ env: Record<string, string | undefined> | null; result: Awaited<ReturnType<GitRunner>>; problem: string | null }> {
       let env: Record<string, string | undefined> | null = null
@@ -189,6 +195,28 @@ describe('createGitRunner', () => {
     it('has no relative or empty entry and none in the worktree', async () => {
       const { env } = await started(['bin', '.', '', path.join(worktree, 'bin'), worktree, tools])
       assert.equal(env?.PATH ?? env?.Path, tools)
+    })
+
+    it('has no entry that leads to a folder of the worktree which is not there now, and no missing one', async () => {
+      const { env } = await started([link('later', path.join(worktree, 'dist')), path.join(root, 'gone'), tools])
+      assert.equal(env?.PATH ?? env?.Path, tools)
+    })
+
+    it('has the folder a link leads to, not the link', async () => {
+      const { env } = await started([link('tools-link', tools)])
+      assert.equal(env?.PATH ?? env?.Path, tools)
+    })
+
+    it('with only an entry that cannot be read git is not started, and the reason says so', async () => {
+      const { env, result, problem } = await started([link('alone', path.join(worktree, 'dist'))])
+      assert.deepEqual([env, result.code], [null, null])
+      assert.match(problem ?? '', /^git is not run: PATH has no folder .*missing/)
+    })
+
+    it('in a worktree that is gone git is not started, and the reason is the worktree', async () => {
+      process.env.PATH = tools
+      const run = createGitRunner(1000, () => assert.fail('git was started'))
+      assert.match((await gitFactProblem(run, path.join(root, 'no-such-worktree'))) ?? '', /^git is not run: the folder .*no-such-worktree cannot be read/)
     })
 
     it('without a trusted folder git is not started, and the reason says so', async () => {
@@ -223,9 +251,9 @@ describe('createGitRunner', () => {
       return waiting.map((w) => w.name).sort()
     }
     const run = createGitRunner(1000, exec)
-    const fact = collectGitFact(run, '/work/repo', 'main')
+    const fact = collectGitFact(run, os.tmpdir(), 'main')
     // Three take the other places, and five more wait for one.
-    const others = Array.from({ length: 8 }, () => run('/work/other', ['other']))
+    const others = Array.from({ length: 8 }, () => run(os.tmpdir(), ['other']))
     await settle()
     const seen = [waiting.map((w) => w.name).sort()]
     for (const name of ['list', 'status', 'list']) if (waiting.some((w) => w.name === name)) seen.push(await end(name))
@@ -248,7 +276,7 @@ describe('createGitRunner', () => {
     }
     for (const exec of [failed, throws]) {
       const run = createGitRunner(1000, exec)
-      const got = await Promise.all(Array.from({ length: 9 }, () => run('/work/repo', ['status'])))
+      const got = await Promise.all(Array.from({ length: 9 }, () => run(os.tmpdir(), ['status'])))
       assert.ok(got.every((r) => r.code === null && r.stderr !== ''))
     }
   })

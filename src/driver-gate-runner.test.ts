@@ -837,7 +837,7 @@ describe('gateEnvironment', () => {
   for (const [name, { env, platform, worktree }, expected] of rows) {
     it(name, () => {
       const pathApi = platform === 'win32' ? path.win32 : path.posix
-      const got = gateEnvironment(env, { ...machineLookup(env, platform), pathApi, realPath: (p) => p, cwd: worktree, worktree })
+      const got = gateEnvironment(env, { ...machineLookup(env, platform), pathApi, realPath: (p) => p, identity: () => null, cwd: worktree, worktree })
       if (expected) assert.deepEqual(got, { env: expected })
       else assert.match('problem' in got ? got.problem : '', /PATH has no folder/)
     })
@@ -862,6 +862,49 @@ describe('gateEnvironment', () => {
       const PATH = [path.join(root, 'two', 'bin'), root].join(path.delimiter)
       const got = gateEnvironment({ PATH }, { ...machineLookup({ PATH }), cwd: path.join(root, 'one'), worktree: path.join(root, 'one') })
       assert.equal('env' in got ? got.env.PATH : null, root)
+    })
+  })
+
+  describe('a PATH entry on this machine', () => {
+    const pathWith = (entries: string[], worktree: string): string[] => {
+      const PATH = entries.join(path.delimiter)
+      const got = gateEnvironment({ PATH }, { ...machineLookup({ PATH }), cwd: worktree, worktree })
+      return 'env' in got ? (got.env.PATH ?? '').split(path.delimiter) : []
+    }
+    const place = () => {
+      const root = fs.realpathSync(tempDir())
+      for (const dir of ['repo', 'tools', 'prefix']) fs.mkdirSync(path.join(root, dir))
+      return { root, worktree: path.join(root, 'repo'), tools: path.join(root, 'tools') }
+    }
+    it('that links to a folder of the worktree which is not there now is dropped', () => {
+      const { root, worktree, tools } = place()
+      fs.symlinkSync(path.join(worktree, 'dist'), path.join(root, 'later'), 'junction')
+      assert.deepEqual(pathWith([path.join(root, 'later'), tools], worktree), [tools])
+    })
+    it('that is missing is dropped, as it supplies nothing', () => {
+      const { root, worktree, tools } = place()
+      assert.deepEqual(pathWith([path.join(root, 'gone'), tools], worktree), [tools])
+      assert.deepEqual(pathWith([path.join(root, 'gone')], worktree), [])
+    })
+    it('is passed on as the folder it leads to', () => {
+      const { root, worktree, tools } = place()
+      fs.symlinkSync(tools, path.join(root, 'link'), 'junction')
+      assert.deepEqual(pathWith([path.join(root, 'link')], worktree), [tools])
+    })
+    it('is dropped when the folder it leads to would be read as two', { skip: process.platform === 'win32' && 'a drive has a colon' }, () => {
+      const { root, worktree, tools } = place()
+      fs.mkdirSync(path.join(root, `a${path.delimiter}b`))
+      fs.symlinkSync(path.join(root, `a${path.delimiter}b`), path.join(root, 'link'))
+      assert.deepEqual(pathWith([path.join(root, 'link'), tools], worktree), [tools])
+    })
+    it('is dropped when its identity cannot be read', () => {
+      const identity = (p: string): string | null => {
+        if (p === '/opt/bin') throw new Error('EACCES')
+        return p
+      }
+      const PATH = '/opt/bin:/usr/bin'
+      const got = gateEnvironment({ PATH }, { ...machineLookup({ PATH }, 'linux'), pathApi: path.posix, realPath: (p) => p, identity, cwd: '/work/repo', worktree: '/work/repo' })
+      assert.deepEqual(got, { env: { PATH: '/usr/bin' } })
     })
   })
 

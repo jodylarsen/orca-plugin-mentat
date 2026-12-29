@@ -3,7 +3,7 @@ import * as fs from 'node:fs'
 import nodeFs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { afterEach, describe, it, type TestContext } from 'node:test'
+import { after, afterEach, before, describe, it, type TestContext } from 'node:test'
 import { ARCHIVE_DAYS, GATE_LOG_DAYS, cleanUpDriverFiles } from './driver-cleanup'
 import { acquireDriverLock } from './driver-lock'
 import { createLockKeeper, LOCK_REFRESH_MS } from './driver-lock-keeper'
@@ -23,6 +23,10 @@ const RULES = JSON.stringify({ schema: 1, projects: { example: { base: 'main', g
 
 const dirs: string[] = []
 const services: DriverService[] = []
+// A folder that is there: with a missing one in PATH the driver looks the made-up programs up itself.
+const ownPath = process.env.PATH
+before(() => void (process.env.PATH = path.dirname(fs.realpathSync(process.execPath))))
+after(() => void (process.env.PATH = ownPath))
 afterEach(() => {
   while (services.length) services.pop()!.stop()
   while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true })

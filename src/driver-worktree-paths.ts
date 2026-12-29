@@ -9,9 +9,9 @@ import type { PlatformPath } from 'node:path'
 
 export interface PathView {
   pathApi: PlatformPath
-  /** The path with its links resolved, as the system spells it. */
+  /** The path with its links resolved, as the system spells it. Throws when it cannot be read. */
   realPath: (place: string) => string
-  /** The same text for the same file under any name; null when the file system gives none. */
+  /** The same text for the same file under any name; null when the file system gives none. Throws when it cannot be read. */
   identity: (place: string) => string | null
 }
 
@@ -24,21 +24,9 @@ export function isInside(root: string, target: string, pathApi: PlatformPath): b
 /** The native call, because only it gives the real case of a name on macOS and Windows. */
 export const realPath = (place: string): string => fs.realpathSync.native(place)
 
-export function realPathOrSelf(place: string): string {
-  try {
-    return realPath(place)
-  } catch {
-    return place // what cannot be read supplies no program either
-  }
-}
-
 export function fileIdentity(place: string): string | null {
-  try {
-    const { dev, ino } = fs.statSync(place, { bigint: true })
-    return ino === 0n ? null : `${dev}:${ino}` // some file systems of Windows number nothing
-  } catch {
-    return null
-  }
+  const { dev, ino } = fs.statSync(place, { bigint: true })
+  return ino === 0n ? null : `${dev}:${ino}` // some file systems of Windows number nothing
 }
 
 function withParents(place: string, pathApi: PlatformPath): string[] {
@@ -46,7 +34,10 @@ function withParents(place: string, pathApi: PlatformPath): string[] {
   return parent === place ? [place] : [place, ...withParents(parent, pathApi)]
 }
 
-/** Whether a place, or what it links to, is in the worktree. */
+/**
+ * Whether a place, or what it links to, is in the worktree. Throws when that cannot be told: what is
+ * missing now can be there a moment later, so the caller must not trust it.
+ */
 export function leadsInto(worktree: string, place: string, { pathApi, realPath: resolved, identity }: PathView): boolean {
   const roots = [worktree, resolved(worktree)]
   const real = resolved(place)

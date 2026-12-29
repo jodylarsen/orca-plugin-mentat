@@ -11,6 +11,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile, type ChildProcess, type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { CONFIG_LIST, FILTER_QUESTION, filtersOff, isSameFilters, uncertainChange, withGitOptions } from './driver-git-filters'
@@ -178,7 +179,8 @@ export function createGitRunner(maxOutputBytes: number = GIT_MAX_OUTPUT_BYTES, e
   const run = (cwd: string, args: readonly string[], { timeoutMs: timeout = GIT_TIMEOUT_MS, input }: GitCallOptions): Promise<GitResult> => new Promise((resolve) => {
     const env = gitEnvironment(cwd)
     if (!env) {
-      const notRun = `git is not run: ${noTrustedFolder('it')}`
+      // Of a worktree that is gone nobody can tell what leads into it.
+      const notRun = `git is not run: ${fs.existsSync(cwd) ? noTrustedFolder('it') : `the folder ${cwd} cannot be read`}`
       resolve({ code: null, stdout: '', stderr: notRun, notRun })
       return
     }

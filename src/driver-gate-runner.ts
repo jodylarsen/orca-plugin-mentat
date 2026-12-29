@@ -323,7 +323,12 @@ export function programProblem(argv0: string, how: CommandLookup): string | null
   if (worktree === null) return null
   const isOwn = pathApi.isAbsolute(argv0) ? isInside(worktree, argv0, pathApi) : hasFolder(argv0, platform)
   const program = isOwn ? null : programOf(argv0, how)
-  return program !== null && leadsInto(worktree, program, pathView(how)) ? `the program ${argv0} is a file of the worktree: ${program} links to it` : null
+  if (program === null) return null
+  try {
+    return leadsInto(worktree, program, pathView(how)) ? `the program ${argv0} is a file of the worktree: ${program} links to it` : null
+  } catch (err: unknown) {
+    return `where the program ${program} leads cannot be told: ${errorText(err)}`
+  }
 }
 
 // ---------------------------------------------------------------------------
