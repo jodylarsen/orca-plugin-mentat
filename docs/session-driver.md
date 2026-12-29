@@ -114,7 +114,9 @@ Such a merge is marked on the work item (`uncheckedMerges`, one mark for each pu
 for the owner: the session is not asked for the exit routine, and its record is not archived, until the
 checks are seen met or the owner presses **Acknowledge the merge**. That says only that the owner knows;
 it meets no criterion. It counts for one pull request and the checks that were missing then: another
-merge, or another missing check, is open again. The mark stays when the session goes on to another branch.
+merge, or another missing check, is open again. The mark stays when the session goes on to another branch,
+and it holds the exit routine there too: a session is asked to close out only when no merge of any of its
+branches waits for the owner.
 
 A mark speaks of its own pull request only. A check leaves it when it is seen met for that pull request
 (CI and the review on the head that was merged, gates on the tip the mark was made at), or when the owner
@@ -154,7 +156,7 @@ the fix rounds with a cap that was reached, the exit marker and the gate receipt
 with the session they went to.
 
 **Coming back to a branch.** A record remembers the last ten pieces of work its session left, those
-the owner had a say in the longest. When the session returns to a branch, its criteria, acceptance,
+with a merge that waits for the owner the longest, then those the owner had a say in. When the session returns to a branch, its criteria, acceptance,
 rounds and exit marker are there again.
 
 **What the owner does applies to what the owner saw.** An owner action names the work item, its
@@ -182,7 +184,7 @@ action is due, subject to the guards in §4.2.
 | 3 | Git facts not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused | `paused` | `paused` | none |
-| 5a | As 6, but merged without a check, and the owner has not acknowledged that | `merged` | `merged-unverified` | none; on the list |
+| 5a | As 6, but this work or work on an earlier branch of the session was merged without a check, and the owner has not acknowledged that | `merged` | `merged-unverified` | none; on the list |
 | 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 hold it |
 | 7 | Every criterion met or merged without it | `done` | `done` | none |
 | 8 | Session not listed or not reachable | `session_lost` | `session-lost` | escalate |

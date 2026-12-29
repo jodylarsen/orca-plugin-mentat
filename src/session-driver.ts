@@ -361,7 +361,8 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
     noWork: resolved.none,
     criteria,
     unverified: work ? mergedWithout(work, input.facts, criteria) : [],
-    unacknowledged: work ? openMergesOf(work) : [],
+    // Of every branch: the session is asked to close out as a whole.
+    unacknowledged: [...(work ? [work] : []), ...resolved.pastWork.map((p) => p.work)].flatMap(openMergesOf),
     interrupted: interruptedAt !== undefined,
     interruptedAt,
     // Work that got past the check starts its rounds again.

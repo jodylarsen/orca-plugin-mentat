@@ -70,7 +70,7 @@ export interface Context {
   criteria: CriterionResult[]
   /** The checks the merge went ahead without. Nothing is due for them any more; they are reported. */
   unverified: CriterionKind[]
-  /** The merges without all their checks that the owner has not acknowledged. */
+  /** The merges without all their checks that the owner has not acknowledged, of this work and of the branches the session left. */
   unacknowledged: OpenMerge[]
   interrupted: boolean
   failedGateTips: string[]

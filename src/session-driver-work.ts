@@ -57,15 +57,16 @@ function readable(work: WorkItem | null | undefined): WorkItem | null {
   return criteria.length === work.criteria?.length ? work : { ...work, criteria }
 }
 
-/** Work items worth more than what adoption would give again: the owner had a say in them, or still has to. */
-const hasOwnerMark = ({ work }: PastWork): boolean => work.source === 'owner' || work.acceptedAt !== undefined || openMergesOf(work).length > 0
+/** What a remembered work item is worth: 2 when the owner still has to see a merge of it, 1 when the owner had a say in it, 0 when adoption would give the same again. */
+const worthOf = ({ work }: PastWork): number => (openMergesOf(work).length > 0 ? 2 : work.source === 'owner' || work.acceptedAt !== undefined ? 1 : 0)
 
-/** One entry per work item, newest last. Over the limit the oldest goes that the owner had no say in, then the oldest. */
+/** One entry per work item, newest last. Over the limit the oldest of those worth least goes. */
 function remember(list: readonly PastWork[], entry: PastWork): PastWork[] {
   const all = [...list.filter((p) => p.work.key !== entry.work.key), entry]
   if (all.length <= MAX_PAST_WORK) return all
-  const plain = all.findIndex((p) => !hasOwnerMark(p))
-  return all.filter((_, i) => i !== Math.max(plain, 0)).slice(-MAX_PAST_WORK)
+  const least = Math.min(...all.map(worthOf))
+  const goes = all.findIndex((p) => worthOf(p) === least)
+  return all.filter((_, i) => i !== goes).slice(-MAX_PAST_WORK)
 }
 
 function roundsOf({ failedGateTips, failedCiHeads, roundCap }: Rounds): Rounds {

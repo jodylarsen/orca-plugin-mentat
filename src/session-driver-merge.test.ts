@@ -187,6 +187,33 @@ describe('a second merge on the same branch', () => {
   })
 })
 
+describe('a merge on a branch the session has left', () => {
+  const first = decide({ facts: UNCHECKED }).record
+  const onB = (over: Partial<SessionFacts>): SessionFacts => ({ ...facts({ gates: gates({ tip: NEXT }) }), ...over, git: git({ branch: 'fix-b', tip: NEXT, upstream: 'origin/fix-b' }) })
+  const mergedB = onB({ pr: pr({ number: 9, head: NEXT, merged: true, closed: true }) })
+  const working = decide({ record: first, facts: onB({ pr: pr({ number: 9, head: NEXT }) }), now: NOW + MIN })
+
+  it('holds the exit routine when the next branch is merged with every check met', () => {
+    assert.deepEqual([working.decision.rule, listOf(working.record).length], ['merge', 1], 'the work on the second branch goes on')
+    const { decision, record } = decide({ record: working.record, facts: mergedB, now: NOW + 2 * MIN })
+    assert.deepEqual([decision.state, decision.rule, decision.actions, listed(record)], ['merged', 'merged-unverified', [], true])
+    assert.match(decision.reason, /PR #7 of "fix-x" was merged without gates-pass, ci-green/)
+    assert.deepEqual([record.work?.branch, decision.unverified], ['fix-b', undefined])
+    const after = decide({ record: acknowledged(record), facts: mergedB, now: NOW + 3 * MIN })
+    assert.deepEqual([after.decision.rule, after.decision.actions[0]?.kind], ['exit-routine', 'nudge'])
+  })
+
+  it('is forgotten last when the session remembers too many branches', () => {
+    let record = working.record
+    for (let n = 0; n < 12; n += 1) {
+      const owned = applyOwnerAction(record, { workKey: record.work!.key, workRev: record.work!.rev ?? 0 }, { kind: 'criteria', criteria: withKinds(['committed', 'pr-merged']).ownerCriteria! }, NOW)
+      assert.ok(owned.ok)
+      record = decide({ record: owned.record, facts: facts({ git: git({ branch: `more-${n}` }) }), now: NOW + (n + 2) * MIN }).record
+    }
+    assert.deepEqual(merges(record).map((m) => m.branch), ['fix-x'])
+  })
+})
+
 describe('more merges than a work item keeps', () => {
   const merged = (n: number): SessionFacts => {
     const tip = n.toString(16).padStart(40, '0')

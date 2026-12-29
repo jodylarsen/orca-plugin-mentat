@@ -7,6 +7,7 @@ import { describe, it } from 'node:test'
 import { recordProblem } from './driver-store'
 import type { CriterionKind, DriverDecision, DriverRecord, NudgeRecord, SessionFacts } from './driver-types'
 import { NUDGE_RULES, decideSession, needsDecision, recordNudge, sessionView, withOwnerReset } from './session-driver'
+import { openMerges } from './session-driver-merge'
 import { MIN, NOW, POLICY, broken, facts, failure, gates, git, holds, identity, pr, review, role, session, settings, sha } from './session-driver-fixtures'
 import { buildCriteria } from './work-item'
 
@@ -159,8 +160,7 @@ describe('many passes over changing facts', () => {
   it('asks no session to close out while the owner has not acknowledged a merge without its checks', () => {
     let open = 0
     each(({ decision, record }, where) => {
-      const [mark] = record.work?.uncheckedMerges ?? []
-      if (!mark) return
+      if (openMerges({ ...record, rule: 'done' }).length === 0) return
       open += 1
       assert.notEqual(decision.rule, 'exit-routine', where)
       if (decision.rule !== 'role') assert.ok(needsDecision(sessionView(record), { now: -Infinity, stallMinutes: 120 }), `${where}: not listed`)
