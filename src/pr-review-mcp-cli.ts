@@ -1,0 +1,54 @@
+/**
+ * Entry point of the `mentat` MCP server (pr-review-mcp.ts), which an agent CLI starts as
+ *
+ *   node --use-system-ca src/pr-review-mcp-cli.ts --config <stateDir>/pr-review.json
+ *
+ * It reads one JSON-RPC message per line from standard input and writes one per line to standard
+ * output, and nothing else there: diagnostics go to standard error. Requests are handled side by
+ * side, so a `review_result` that waits does not hold up a `ping`. It ends when its input ends;
+ * the reviews it started go on without it.
+ */
+import os from 'node:os'
+import path from 'node:path'
+import readline from 'node:readline'
+import { fileURLToPath } from 'node:url'
+import { PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
+import { createMcpServer, isProcessAlive, randomRunId, startDetachedReview } from './pr-review-mcp.ts'
+
+function configPathOf(argv: readonly string[]): string {
+  const at = argv.indexOf('--config')
+  const value = at >= 0 ? argv[at + 1] : undefined
+  return path.resolve(value && !value.startsWith('--') ? value : path.join(os.homedir(), '.local/state/orca-supervisor', PR_REVIEW_CONFIG_FILE))
+}
+
+const log = (line: string): void => {
+  process.stderr.write(`mentat-mcp: ${line}\n`)
+}
+
+const configPath = configPathOf(process.argv.slice(2))
+const cliPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pr-review-cli.ts')
+const server = createMcpServer({
+  stateDir: path.dirname(configPath),
+  configPath,
+  now: Date.now,
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  newRunId: randomRunId,
+  startReview: (args, logFile) => startDetachedReview(cliPath, args, logFile),
+  isProcessAlive,
+  log
+})
+
+// A client that goes away closes the pipe: writing to it must not end the process with an error.
+process.stdout.on('error', () => process.exit(0))
+
+const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+input.on('line', (line) => {
+  if (!line.trim()) return
+  server.handleLine(line).then(
+    (answer) => {
+      if (answer !== null) process.stdout.write(answer + '\n')
+    },
+    (err) => log(`a message could not be handled: ${err?.stack || err}`)
+  )
+})
+input.on('close', () => process.exit(0))
