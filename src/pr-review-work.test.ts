@@ -60,16 +60,16 @@ function makeRepo(opts: { origin?: boolean; folder?: string } = {}): Repo {
 
 const answer = (text: string): ProcessOutcome => ({ code: 0, stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: text }), stderr: '', timedOut: false })
 
-function setup(opts: { cap?: number; reply?: (prompt: string) => ProcessOutcome; maxDiffKb?: number } = {}) {
+function setup(opts: { cap?: number; reply?: (prompt: string) => ProcessOutcome; maxDiffKb?: number; token?: string | (() => string) } = {}) {
   const printed: string[] = []
   const prompts: string[] = []
   const stateDir = tempDir()
   const parsed = prReview.parsePrReviewSettings({ prReviewClaudeCommand: 'claude', ...(opts.maxDiffKb ? { prReviewMaxDiffKb: opts.maxDiffKb } : {}) })
-  const config = applyReviewProcess(parsed.config, { ...defaultReviewProcess(), wholeRoundCap: opts.cap ?? 3 })
+  const config = { ...applyReviewProcess(parsed.config, { ...defaultReviewProcess(), wholeRoundCap: opts.cap ?? 3 }), ...(opts.token === undefined ? {} : { tokenFile: path.join(stateDir, 'forge-token') }) }
   let t = 1_700_000_000_000
   const deps: RunDeps = {
     config,
-    readToken: () => assert.fail('work mode reads no token'),
+    readToken: () => (opts.token === undefined ? assert.fail('work mode reads no token when none is configured') : typeof opts.token === 'string' ? opts.token : opts.token()),
     fetch: async () => assert.fail('work mode calls no forge'),
     now: () => (t += 1000),
     sleep: async () => {},
@@ -396,6 +396,78 @@ describe('work mode: one review', () => {
     assert.deepEqual(s.prompts, [])
     assert.equal(s.verdicts()[0].errorKind, 'secrets')
     assert.equal(JSON.stringify([r.detail, s.printed, s.verdicts()]).includes(token), false)
+  })
+
+  describe('the forge token, when one is configured', () => {
+    const TOKEN = 'forge-token-0123456789abcdef-not-a-known-shape'
+    const leaks = (s: ReturnType<typeof setup>, r: { detail?: string }) => [s.out(), r.detail ?? '', JSON.stringify(s.verdicts()), s.prompts.join('\n')].some((t) => t.includes(TOKEN))
+
+    it('sends no diff that holds it', async () => {
+      const repo = makeRepo()
+      repo.put('src/config.ts', `export const forge = "${TOKEN}"\n`)
+      repo.commitAll('add the token')
+      const s = setup({ token: TOKEN })
+      const r = await s.review(repo)
+      assert.equal(r.exitCode, EXIT.cannotRun, s.out())
+      assert.match(r.detail ?? '', /it contains the forge token/)
+      assert.deepEqual(s.prompts, [])
+      assert.equal(s.verdicts()[0].errorKind, 'secrets')
+      assert.equal(leaks(s, r), false)
+    })
+
+    it('sends no author context that holds it', async () => {
+      const repo = makeRepo()
+      repo.put('src/a.ts', 'export const a = 2\n')
+      repo.commitAll('change')
+      const context = path.join(tempDir(), 'context.txt')
+      fs.writeFileSync(context, `I called the forge with ${TOKEN} and it answered.`)
+      const s = setup({ token: TOKEN })
+      const r = await s.review(repo, { contextFile: context })
+      assert.equal(r.exitCode, EXIT.cannotRun, s.out())
+      assert.match(r.detail ?? '', /it contains the forge token/)
+      assert.deepEqual(s.prompts, [])
+      assert.equal(leaks(s, r), false)
+    })
+
+    it('sends no delta that holds it', async () => {
+      const repo = makeRepo()
+      const s = setup({ cap: 1, token: TOKEN })
+      repo.put('src/a.ts', 'export const a = 2\n')
+      repo.commitAll('one')
+      assert.equal((await s.review(repo)).exitCode, EXIT.clean, s.out())
+      repo.put('src/config.ts', `export const forge = "${TOKEN}"\n`)
+      repo.commitAll('add the token')
+      const r = await s.review(repo)
+      assert.ok(s.printed.some((l) => l.startsWith('delta review')), s.out())
+      assert.equal(r.exitCode, EXIT.cannotRun, s.out())
+      assert.match(r.detail ?? '', /it contains the forge token/)
+      assert.equal(s.prompts.length, 1, 'only the first review reached a reviewer')
+      assert.equal(leaks(s, r), false)
+    })
+
+    it('keeps it out of what a failed reviewer leaves behind', async () => {
+      const repo = makeRepo()
+      repo.put('src/a.ts', 'export const a = 2\n')
+      repo.commitAll('change')
+      const s = setup({ token: TOKEN, reply: () => ({ code: null, stdout: '', stderr: '', timedOut: false, spawnError: `spawn /opt/${TOKEN}/claude ENOENT` }) })
+      const r = await s.review(repo)
+      assert.equal(r.exitCode, EXIT.reviewerError, s.out())
+      assert.match(r.detail ?? '', /claude: /)
+      assert.equal((r.detail ?? '').includes(TOKEN), false, r.detail)
+      assert.equal(JSON.stringify(s.verdicts()).includes(TOKEN), false)
+    })
+
+    it('stops the run when the token file is configured and cannot be read', async () => {
+      const repo = makeRepo()
+      repo.put('src/a.ts', 'export const a = 2\n')
+      repo.commitAll('change')
+      const s = setup({ token: () => { throw new Error('token file /x/forge-token does not exist') } })
+      const r = await s.review(repo)
+      assert.equal(r.exitCode, EXIT.cannotRun, s.out())
+      assert.match(r.detail ?? '', /forge token.*cannot be read.*token file \/x\/forge-token does not exist/)
+      assert.deepEqual(s.prompts, [])
+      assert.deepEqual(s.verdicts(), [])
+    })
   })
 
   it('sends no diff over the size cap', async () => {

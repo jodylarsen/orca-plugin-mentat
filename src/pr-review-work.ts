@@ -62,6 +62,11 @@ export interface WorkRunDeps {
   git?: GitRunner
   /** Draws the fence of a delta review's input (tests). */
   fence?: (texts: readonly string[]) => string
+  /**
+   * Secrets of this machine that must never reach a reviewer or a file: the forge token, when one
+   * is configured. Read for the scan and for redaction only.
+   */
+  knownSecrets?: readonly string[]
   /** Runs the reviewers on the prompt and writes their answers into `outDir`. */
   review: (prompt: string, runsDir: string, outDir: string) => Promise<ReviewerResult[]>
 }
@@ -92,6 +97,7 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   const { config, print } = deps
   const run = deps.git ?? runGit
   const startedAt = new Date(deps.now()).toISOString()
+  const secrets = deps.knownSecrets ?? []
   const warn = (what: string, err: unknown) => print(`warning: ${what}: ${messageOf(err)}`)
   const clearOld = (dir: string) => {
     const err = clearVerdictFile(dir)
@@ -166,10 +172,10 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   // As the pull-request flow scans: the input under the size cap, the whole prompt, and what git printed before a NUL or a name was escaped.
   const reasons = [
     ...new Set([
-      ...scanForSecrets(input, capBytes),
-      ...scanForSecrets(prompt, capBytes + PROMPT_OVERHEAD_BYTES),
-      ...(built.rawInput.trim() ? scanForSecrets(built.rawInput, Number.MAX_SAFE_INTEGER) : []),
-      ...(built.rawPaths.length ? scanForSecrets(built.rawPaths.join('\n'), Number.MAX_SAFE_INTEGER) : [])
+      ...scanForSecrets(input, capBytes, secrets),
+      ...scanForSecrets(prompt, capBytes + PROMPT_OVERHEAD_BYTES, secrets),
+      ...(built.rawInput.trim() ? scanForSecrets(built.rawInput, Number.MAX_SAFE_INTEGER, secrets) : []),
+      ...(built.rawPaths.length ? scanForSecrets(built.rawPaths.join('\n'), Number.MAX_SAFE_INTEGER, secrets) : [])
     ])
   ]
   if (reasons.length) return stop(scanErrorKind(reasons), built.diffHash, `not sending this work to reviewers: ${reasons.join('; ')}.`)
@@ -177,7 +183,7 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   const results = await deps.review(prompt, runsDir, outDir)
   const verdict = overallVerdict(results)
   const round = history.round
-  save({ diffHash: built.diffHash, round, verdict, errorKind: overallErrorKind(results), providers: providerVerdicts(results) })
+  save({ diffHash: built.diffHash, round, verdict, errorKind: overallErrorKind(results), providers: providerVerdicts(results, secrets) })
   print(`\nVERDICT ${verdict.toUpperCase()} ${repo} branch ${branch} ${head}`)
   const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: history.wholeRound, head, flow: 'work' }) : undefined
   if (next) print(`NEXT: ${next}`)

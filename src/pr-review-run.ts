@@ -573,13 +573,29 @@ function errorDetail(results: readonly ReviewerResult[], redact: readonly string
   return { detail: failed.length ? failed.map((p) => `${p.name}: ${p.detail ?? p.errorKind}`).join('; ') : 'no reviewer ran' }
 }
 
-/** Work mode: no PR, no forge call, no token, no CI wait. See pr-review-work.ts. */
+/**
+ * The forge token as a secret to scan for and to redact, in a mode that calls no forge. With no
+ * token file configured there is none. One that is configured and cannot be read stops the run:
+ * going on would send work to reviewers without the check the owner's settings ask for.
+ */
+function knownSecretsOf(deps: RunDeps): string[] {
+  if (!deps.config.tokenFile) return []
+  try {
+    const token = deps.readToken()
+    return token ? [token] : []
+  } catch (err) {
+    throw new CannotRun(`the forge token is configured (prReviewTokenFile) and cannot be read, so the work cannot be checked for it before it is sent to reviewers: ${describeError(err)}`)
+  }
+}
+
+/** Work mode: no PR, no forge call, no CI wait. The token is read only to keep it out of what is sent and stored. See pr-review-work.ts. */
 async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
+  const secrets = knownSecretsOf(deps)
   const r = await runWorkReview(
     { repoDir: args.repoDir ?? '', base: args.base, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
-    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir) }
+    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir) }
   )
-  return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...errorDetail(r.results) }
+  return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...errorDetail(r.results, secrets) }
 }
 
 /** Branch (design review) mode: no PR, no forge call, no token. See pr-review-branch.ts. */
