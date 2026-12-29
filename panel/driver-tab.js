@@ -2,11 +2,15 @@
 // `ui` is the panel's own state for the tab (see driver-actions.js); `machine` is the snapshot's
 // `workStateMachine`, which carries the words for every state. The project rules card is in
 // driver-rules.js.
-import { confirmHtml, driverButton, plural, problemsHtml } from './driver-html.js'
+import { criterionLabel } from './driver-criteria.js'
+import { confirmHtml, driverButton, fmtWhen, own, plural, problemsHtml, stateTone, workStateText } from './driver-html.js'
 import { projectRulesHtml } from './driver-rules.js'
+import { escalationsHtml, sessionsHtml } from './driver-sessions.js'
 import { esc } from './mindmap.js'
 import { buildDiagramModel, renderStateDiagramSvg } from './state-diagram.js'
 
+export { CRITERION_LABELS, criterionLabel, EDITABLE_CRITERIA } from './driver-criteria.js'
+export { workStateText } from './driver-html.js'
 export { canApproveRules } from './driver-rules.js'
 
 /** Every work state in the order of `workStateUrgency` (src/work-states.ts); a test compares the two. */
@@ -17,64 +21,16 @@ export const STATE_ORDER = [
   'gates_due', 'gates_running', 'ci_pending', 'working', 'paused', 'merged', 'done', 'unmanaged'
 ]
 
-/** The completion criteria in the owner's words; a test checks that every kind is here. */
-export const CRITERION_LABELS = {
-  committed: 'everything is committed',
-  pushed: 'the branch is pushed',
-  'gates-pass': 'the quality gates pass',
-  'pr-open': 'a pull request exists',
-  'ci-green': 'CI succeeded',
-  'review-clean': 'the review is clean',
-  'pr-merged': 'the pull request is merged',
-  'merged-to-base': 'the work is in the base branch',
-  'file-exists': 'the file it has to deliver exists',
-  'owner-accepted': 'you accepted the work'
-}
-/** What the criteria editor offers: `file-exists` needs a path, which this tab cannot ask for. */
-export const EDITABLE_CRITERIA = Object.keys(CRITERION_LABELS).filter((k) => k !== 'file-exists')
-
 const MODES = [
   { id: 'off', label: 'Off', text: 'The driver does not run.' },
   { id: 'observe', label: 'Observe', text: 'The driver reads every session and records what it would do. It sends nothing.' },
   { id: 'act', label: 'Act', text: 'The driver sends the next step to idle sessions, only in the projects listed below.' }
 ]
-const STATE_TONES = {
-  blocked: 'c-error', session_lost: 'c-error', unknown: 'c-unknown', paused: 'c-unknown', unmanaged: 'c-unknown',
-  working: 'c-working', gates_due: 'c-working', gates_running: 'c-working', ci_pending: 'c-working', merged: 'c-done', done: 'c-done'
-}
-const STATUS_MARKS = {
-  met: { icon: '✓', text: 'met', tone: 'c-done' },
-  unmet: { icon: '✗', text: 'not met', tone: 'c-waiting' },
-  unknown: { icon: '?', text: 'not known', tone: 'c-unknown' }
-}
 /** Used when the view does not say how often the driver runs: the default of `driverIntervalSeconds`. */
 const DEFAULT_INTERVAL_SECONDS = 120
 const LATE_AFTER_INTERVALS = 3
 /** Wide enough for the longest state name on the forward path. */
 const DIAGRAM_BOX_WIDTH = 124
-
-// Own-property lookup: a value from the worker can never pick something this file did not define.
-const own = (table, key, fallback) => (Object.hasOwn(table, key) ? table[key] : fallback)
-
-export function criterionLabel(kind) {
-  return own(CRITERION_LABELS, kind, String(kind))
-}
-
-/** The words for a state; plain text, escape before inserting. */
-export function workStateText(machine, state) {
-  const found = machine?.states?.find((s) => s.id === state)
-  return found ? found.label : String(state ?? '').replace(/_/g, ' ')
-}
-
-function fmtWhen(ms) {
-  if (!Number.isFinite(ms)) return '—'
-  try {
-    return new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-  } catch {
-    // not an error: an unformattable time shows as a dash
-    return '—'
-  }
-}
 
 function fmtAge(ms) {
   const seconds = Math.max(0, Math.round(ms / 1000))
@@ -94,10 +50,6 @@ export function heartbeat(view, nowMs) {
   if (view.mode === 'off') return { text, warning: '' }
   if (ran && nowMs - view.lastPassAt > LATE_AFTER_INTERVALS * intervalMs) return { text, warning: 'The last pass is older than it should be.' }
   return { text, warning: view.running ? '' : 'The driver is switched on, but its loop is not running.' }
-}
-
-function statePill(machine, state) {
-  return `<span class="pill ${own(STATE_TONES, state, 'c-waiting')}">${esc(workStateText(machine, state))}</span>`
 }
 
 function actConfirmHtml(ui) {
@@ -137,7 +89,7 @@ function headerHtml(view, ui, nowMs) {
 
 function countsHtml(view, machine) {
   const chips = STATE_ORDER.filter((s) => view.counts[s] > 0).map(
-    (s) => `<span class="pill ${own(STATE_TONES, s, 'c-waiting')}">${esc(workStateText(machine, s))} <b>${esc(view.counts[s])}</b></span>`
+    (s) => `<span class="pill ${stateTone(s)}">${esc(workStateText(machine, s))} <b>${esc(view.counts[s])}</b></span>`
   )
   const n = view.withoutCriteria
   const without = n > 0 ? `<div class="ins-k">${esc(plural(n, 'session'))} with unfinished-looking work and no completion criteria</div>` : ''
@@ -146,100 +98,6 @@ function countsHtml(view, machine) {
       <div class="card-title"><span>Sessions by State</span></div>
       ${chips.length ? `<div class="driver-chips">${chips.join('')}</div>` : '<div class="ins-k">No sessions counted yet.</div>'}
       ${without}
-    </section>`
-}
-
-function sessionHeadHtml(s, machine) {
-  const where = [s.project, s.branch, s.host && s.host !== 'local' ? s.host : '', s.agent].filter(Boolean).join(' · ')
-  return `
-    <div class="driver-head"><b>${esc(s.label || s.key)}</b> ${statePill(machine, s.state)}</div>
-    <div class="ins-k" title="${esc(s.worktreePath)}">${esc(where)} · since ${esc(fmtWhen(s.since))}</div>
-    <div>${esc(s.reason)}</div>
-    <div><span class="ins-k">Next step:</span> ${esc(s.next || 'none')}</div>`
-}
-
-function escalationsHtml(view, machine) {
-  const items = view.escalations.map((s) => `<div class="brief-draft driver-item">${sessionHeadHtml(s, machine)}</div>`).join('')
-  return `
-    <section class="card" aria-label="Needs a decision">
-      <div class="card-title"><span>Needs a Decision</span><span class="pill ${view.escalations.length ? 'c-waiting' : 'c-done'}">${view.escalations.length}</span></div>
-      ${items ? `<div class="ins-k">The driver has no further step for this work.</div>${items}` : '<div class="ins-k">Nothing needs a decision.</div>'}
-    </section>`
-}
-
-function criteriaHtml(s) {
-  if (!s.criteria.length) return '<div class="ins-k">No completion criteria.</div>'
-  const rows = s.criteria
-    .map((c) => {
-      const mark = own(STATUS_MARKS, c.status, STATUS_MARKS.unknown)
-      return `<li><span class="driver-mark ${mark.tone}"><span aria-hidden="true">${mark.icon}</span> ${mark.text}</span> ${esc(criterionLabel(c.kind))} <span class="ins-k">· ${esc(c.evidence)}</span></li>`
-    })
-    .join('')
-  const source = s.criteriaSource === 'owner' ? ' (set by you)' : s.criteriaSource === 'default' ? ' (the default)' : ''
-  return `<div class="ins-k">Finished when${source}:</div><ul class="driver-list">${rows}</ul>`
-}
-
-function criteriaEditorHtml(s, ui) {
-  if (ui.editor?.key !== s.key) return ''
-  const boxes = EDITABLE_CRITERIA.map(
-    (kind) =>
-      `<label class="driver-check"><input type="checkbox" data-driver-criterion="${esc(kind)}" data-driver-focus="criterion-${esc(kind)}"${ui.editor.kinds.includes(kind) ? ' checked' : ''}${ui.busy ? ' disabled' : ''}> ${esc(CRITERION_LABELS[kind])}</label>`
-  ).join('')
-  const file = s.criteria.some((c) => c.kind === 'file-exists')
-    ? '<div class="ins-k">This work also has to deliver a file. Saving here removes that criterion.</div>'
-    : ''
-  return `
-    <fieldset class="driver-editor">
-      <legend>This work is finished when</legend>
-      ${boxes}
-      ${file}
-      <div class="ins-actions">
-        ${driverButton({ action: 'save-criteria', label: 'Save', focus: 'save-criteria', disabled: ui.busy })}
-        ${driverButton({ action: 'cancel-criteria', label: 'Cancel', focus: 'cancel-criteria', disabled: ui.busy })}
-      </div>
-    </fieldset>`
-}
-
-/** The pull request: a link for an https address, otherwise plain text. The worker checks the host before it opens it. */
-function prHtml(url) {
-  if (!url) return ''
-  let https = false
-  try {
-    https = /^https:\/\//i.test(url) && new URL(url).protocol === 'https:'
-  } catch {
-    // not an error: text that is no address is shown as text
-  }
-  const text = https ? `<button type="button" class="ins-link" data-open-url="${esc(url)}" title="Open the pull request">${esc(url)}</button>` : esc(url)
-  return `<div><span class="ins-k">Pull request:</span> ${text}</div>`
-}
-
-function sessionHtml(s, ui, machine) {
-  const name = s.label || s.key
-  const canAccept = s.criteria.some((c) => c.kind === 'owner-accepted' && c.status !== 'met')
-  const last = s.nudges > 0 && s.lastNudgeAt ? `, last ${fmtWhen(s.lastNudgeAt)}` : ''
-  const accept = canAccept
-    ? driverButton({ action: 'accept', label: 'Accept', focus: `accept:${s.key}`, title: 'Record that you accept this work', aria: `Accept the work of ${name}`, disabled: ui.busy, data: { key: s.key } })
-    : ''
-  return `
-    <div class="brief-draft driver-item">
-      ${sessionHeadHtml(s, machine)}
-      ${s.held ? `<div><span class="ins-k">Held back:</span> ${esc(s.held)}</div>` : ''}
-      <div class="ins-k">${esc(plural(s.nudges, 'message'))} sent${esc(last)}</div>
-      ${prHtml(s.prUrl)}
-      ${criteriaHtml(s)}
-      <div class="ins-actions">
-        ${driverButton({ action: 'edit-criteria', label: 'Set criteria', focus: `edit:${s.key}`, title: 'Choose what finished means for this work', aria: `Set criteria for ${name}`, disabled: ui.busy, expanded: ui.editor?.key === s.key, data: { key: s.key } })}
-        ${accept}
-      </div>
-      ${criteriaEditorHtml(s, ui)}
-    </div>`
-}
-
-function sessionsHtml(view, ui, machine) {
-  return `
-    <section class="card" aria-label="Driven sessions">
-      <div class="card-title"><span>Driven Sessions</span></div>
-      ${view.sessions.map((s) => sessionHtml(s, ui, machine)).join('') || '<div class="ins-k">No session is driven now.</div>'}
     </section>`
 }
 
