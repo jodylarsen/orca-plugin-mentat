@@ -312,6 +312,8 @@ function projectView(project: string, policy: ProjectPolicy): DriverGateProjectV
   return {
     project,
     base: displayText(policy.base),
+    ...(policy.repo ? { repo: policy.repo } : {}),
+    ...(policy.host ? { host: policy.host } : {}),
     ...(policy.criteria ? { criteria: policy.criteria } : {}),
     gates: policy.gates.map(({ id, kind, argv, cwd, timeoutSeconds, required }) => ({ id, kind, command: argv.map(displayArg).join(' '), cwd: displayText(cwd), timeoutSeconds, required })),
     missingKinds: missingGateKinds(policy)
