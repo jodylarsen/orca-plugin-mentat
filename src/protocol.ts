@@ -25,7 +25,7 @@ export interface MindMapNode {
   updatedAt?: number
   badge?: string
   paused?: boolean
-  /** Session nodes only. What the session's pause is stored under, or would be, when that is not its present terminal handle. */
+  /** Session nodes only. The stored pause its button lifts, or the name a new pause gets, when that is not its present terminal handle (or node ID). */
   pauseKey?: string
   /**
    * Project nodes only. The project is listed in the `excludedProjects` setting: it is shown so the

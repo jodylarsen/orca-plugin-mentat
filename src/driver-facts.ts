@@ -239,7 +239,7 @@ export interface HoldSources {
   pausedAgents: ReadonlySet<string>
   excluded: (project: string) => boolean
   openQuestionHandles: ReadonlySet<string>
-  /** Orca session IDs that holds were made for; `withHeldSessions` then leaves only the other holds in the sets above. */
+  /** Orca session IDs that holds were made for: held as well as everybody under the names in the sets above. */
   heldSessions?: { paused: ReadonlySet<string>; asked: ReadonlySet<string> }
   /** The open questions behind `openQuestionHandles`, each by itself: one terminal can have several. */
   openQuestions?: readonly OpenQuestion[]
@@ -254,7 +254,8 @@ export interface OpenQuestion {
 /**
  * What holds a session back. The paused list and the exclusions hold project slugs, so a project
  * is looked up by its name and by its slug. The panel pauses a session by its terminal handle, or
- * by its node ID (`agent:<host>:<pane>`) when it has none.
+ * by its node ID (`agent:<host>:<pane>`) when it has none. Either that name or the session's ID is
+ * enough: a session is never let go because the hold is also known to be another's.
  */
 export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldFact {
   const names = [identity.project, slugProject(identity.project)]

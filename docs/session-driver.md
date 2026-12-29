@@ -52,7 +52,7 @@ Per session, each pass (`SessionFacts`):
 | Session status, last message, kind, reachability | `orca agent list`, `orca terminal list --limit 2000` | A truncated list ends the pass with no action. A session Orca reports as working is working, also when its main agent has ended its turn (background agents may still run); the one exception is a session in Orca's monitoring mode, where the main agent's state decides |
 | Permission wait | `orca worktree ps --agent-wait` | `null` when not looked at |
 | Role | The supervisor target with the pass's own lists (below), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
-| Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting. A pause follows the session it was made for, not its terminal handle (§6) |
+| Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting. A pause holds whoever is under the terminal it was made for, and the session it was made for under any handle (§6) |
 | Open owner question | Ledger and decisions files | Holds the session that raised it, under any handle (§6) |
 | Git | `git config --list` before and after `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `show-ref`, `for-each-ref`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
 | Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked and the pull request counts as not read. How each request ended is counted (§7) |
@@ -629,14 +629,17 @@ policy-approved.json                 the approved copy of the project rules
   remembered by its ID, because its handle changes when it reconnects. It is forgotten 30 days after
   Orca last listed it.
 - **Held sessions.** A pause is stored under a terminal handle, or under a node of the mind map for a
-  session without one, and an open owner question names the terminal that raised it. `held-sessions.json` has the session ID behind each stored hold: bound when the
-  owner pauses in the panel, else by the first pass that lists the handle, and dropped by the first pass
-  after the hold is lifted or the question is answered (`src/driver-held-sessions.ts`). A bound hold follows that session under any
-  handle, and another session that gets the handle is not held by it. When two sessions have the handle at
-  that moment, both are held. When none is listed under it, or one has no session ID yet, the hold goes by
-  handle as it is stored. When the file cannot be read or written, nothing is sent or run. The mind map
-  shows and lifts a pause by the same rule, and lists the pauses of sessions it has no node for
-  ("terminal gone" when Orca no longer lists them), so that every stored pause can be lifted.
+  session without one, and an open owner question names the terminal that raised it. Such a hold is for
+  every session under that handle or node, whoever is there now, and also for the sessions it was bound
+  to, under any handle they have now. `held-sessions.json` has the session IDs behind each stored hold
+  (`src/driver-held-sessions.ts`): all that are under the name when the owner pauses in the panel, else by
+  the first pass that lists one there. Being bound only adds sessions to a hold: one held too many can be
+  resumed, one held too few gets a message the owner had stopped. The first pass after the hold is lifted
+  or the question is answered drops the entry, and all its sessions are free again. When the file cannot be
+  read or written, nothing is sent or run. The mind map shows a session as paused by the same rule, and
+  its button lifts the pause that holds it, for everybody under that pause.  A session held by two pauses needs two Resumes.
+  The map also lists the pauses that hold no session it has a node for ("terminal gone" when Orca no
+  longer lists them), so that every stored pause can be lifted.
 - **Lock.** A pass, a gate run and an owner action share it, and it is kept while any of them needs
   it. A lock file created with exclusive create, holding the process ID and refreshed with
   the heartbeat. A lock whose process is gone or whose heartbeat is older than three intervals is
@@ -1004,9 +1007,13 @@ Sessions:
   has created it. With the clock off none does.
 - A former supervisor stays protected until 30 days after Orca stops listing it.
 - A hold that was stored while no pass ran and nobody used the panel, and whose session got another handle
-  before the next pass, goes by its old handle: whose it was cannot be learned any more.
-- A hold is for one Orca session. A new session started by hand in a paused terminal is not held, and the
-  mind map shows it as not paused.
+  before the next pass, goes by its old handle: whose it was cannot be learned any more. The same goes for
+  a question asked while its project was excluded.
+- `/clear` in a terminal starts a session with a new ID (a chat keeps its ID). It is still held by the
+  terminal's handle, but it was not bound: when the terminal reconnects under another handle after that,
+  the hold is lost.
+- A pause clicked in one Orca process at the very moment a pass of another one stores its memory can lose its
+  binding. It still holds by handle, and the next pass binds it again.
 - A session left waiting or blocked holds its worktree until it moves.
 - When a session takes over work while that work's gates run, the results are stored with the old
   session and the gates run once more.

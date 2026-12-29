@@ -3347,12 +3347,14 @@ describe('worker: excluded projects', () => {
     assert.deepEqual(await seen(), { sessions: [['s1', true, 'term_1']], unseen: undefined })
 
     show(['s1', 'term_2'], ['s2', 'term_1'])
-    assert.deepEqual(await seen(), { sessions: [['s1', true, 'term_1'], ['s2', false, 'agent:local:tab-s2:leaf']], unseen: undefined })
+    assert.deepEqual(await seen(), { sessions: [['s1', true, 'term_1'], ['s2', true, 'term_1']], unseen: undefined })
 
     show(['s2', 'term_1'])
+    assert.deepEqual(await seen(), { sessions: [['s2', true, 'term_1']], unseen: undefined })
+    show(['s2', 'term_2'])
     assert.deepEqual((await seen()).unseen, [{ id: 'term_1', label: 'Session s1', gone: true }])
     await w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1' })
-    assert.deepEqual(await seen(), { sessions: [['s2', false, 'term_1']], unseen: undefined })
+    assert.deepEqual(await seen(), { sessions: [['s2', false, 'term_2']], unseen: undefined })
     assert.deepEqual(readPausedState(paths).agents, [])
     await w.deactivate()
   })

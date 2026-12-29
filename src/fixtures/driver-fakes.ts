@@ -40,6 +40,8 @@ export interface FakeTree {
 }
 
 export interface FakeSession {
+  /** `<tab>:<leaf>`, when it is not a pane of the session's own. */
+  pane?: string
   id: string
   kind: 'terminal' | 'chat'
   worktree: string
@@ -220,7 +222,7 @@ export class FakeWorld {
   }
 }
 
-const paneKey = (s: FakeSession): string => `tab-${s.id}:leaf-${s.id}`
+const paneKey = (s: FakeSession): string => s.pane ?? `tab-${s.id}:leaf-${s.id}`
 
 export function agentRow(s: FakeSession): Record<string, unknown> {
   return {
@@ -241,7 +243,8 @@ export function agentRow(s: FakeSession): Record<string, unknown> {
 }
 
 export function terminalRow(s: FakeSession): Record<string, unknown> {
-  return { handle: s.handle, tabId: `tab-${s.id}`, leafId: `leaf-${s.id}`, worktreePath: s.worktree, connected: s.connected, writable: s.connected }
+  const [tabId, leafId] = paneKey(s).split(':')
+  return { handle: s.handle, tabId, leafId, worktreePath: s.worktree, connected: s.connected, writable: s.connected }
 }
 
 const tracksOf = (t: FakeTree): string | null => (t.tracks === undefined ? t.upstream : t.tracks)

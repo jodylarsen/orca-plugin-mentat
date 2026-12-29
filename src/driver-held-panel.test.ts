@@ -1,0 +1,100 @@
+/** What a pause made with the panel's button holds in the driver, and what the mind map shows of it (docs/session-driver.md section 6). */
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { mockHost, mountWorker } from 'orca/testing'
+import { runDriverPass } from './driver-runner'
+import { readHolds, type DriverWiringDeps } from './driver-wiring'
+import { actSettings, FakeWorld, MINUTE, passDeps, pluginSettings, policyWith, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import type { MindMapNode, SupervisorSnapshot } from './protocol'
+import type { GateDef } from './driver-types'
+import { defaultPaths, readPausedState, type SupervisorPaths } from './supervisor-state'
+import activate, { deactivate } from './worker'
+
+const dirs: string[] = []
+afterEach(() => {
+  deactivate()
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+})
+
+const DIRTY = tree({ dirty: 1 })
+const LINT: GateDef = { id: 'lint', kind: 'lint', argv: ['lint'], cwd: '.', timeoutSeconds: 60, required: true }
+const PANE = 'tab-p:leaf-p'
+const chat = (id: string, pane: string): FakeSession => session(id, { kind: 'chat', pane })
+
+/** The worker behind the panel and the driver's passes, over one fake Orca and one state folder. */
+async function setup(...list: Array<[FakeSession, FakeTree]>) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-held-panel-'))
+  dirs.push(home)
+  const stateDir = path.join(home, 'state')
+  const paths: SupervisorPaths = { ...defaultPaths(home), stateDir, pausedPath: path.join(stateDir, 'paused.json'), plansDir: path.join(home, 'plans') }
+  for (const dir of [stateDir, paths.plansDir]) fs.mkdirSync(dir, { recursive: true })
+  const world = new FakeWorld()
+  world.add(...list)
+  world.projects = [{ id: 'p1', displayName: 'Example', kind: 'git', sourceRepoIds: ['/repos/example'] }]
+  const known = new Set(['agent list', 'terminal list', 'project list', 'worktree list'])
+  const cli = async (args: string[]): Promise<unknown> => (known.has(args.slice(0, 2).join(' ')) ? world.cli(args) : {})
+  const w = await mountWorker(
+    { default: (orca) => activate(orca, { paths, cli: cli as never, probeLock: async () => false, disableTimers: true }), deactivate },
+    { host: mockHost({ settings: { supervisorTerminal: '', clockEnabled: false } }) }
+  )
+  const wiring = { settings: () => pluginSettings(), paths: () => paths } as DriverWiringDeps
+  const pass = async (): Promise<void> => {
+    await runDriverPass(passDeps(world, stateDir, { settings: actSettings({ driverRunGates: true, driverDriveChats: true }), holds: (lists) => readHolds(wiring, lists) }))
+    world.now += 2 * MINUTE
+  }
+  const nodes = async (): Promise<MindMapNode[]> => Object.values(((await w.request('supervisor.refresh')) as SupervisorSnapshot).nodes).filter((n) => n.kind === 'agent')
+  const paused = async (): Promise<Array<[string | undefined, boolean]>> => (await nodes()).map((n): [string | undefined, boolean] => [n.sessionId, n.paused === true]).sort()
+  /** The button of a session's node, which says Pause or Resume by what the map showed last. */
+  const click = async (sessionId: string): Promise<void> => {
+    const node = (await nodes()).find((n) => n.sessionId === sessionId)
+    assert.ok(node)
+    await w.request('supervisor.togglePause', { kind: 'agent', id: node.pauseKey ?? node.terminalHandle ?? node.id })
+  }
+  return { paths, world, w, pass, paused, click }
+}
+
+describe('a pause made in the panel', () => {
+  it('holds both sessions of one terminal, under any handle they get', async () => {
+    const pane = PANE
+    const { world, pass, paused, click } = await setup(
+      [session('s1', { handle: 'term_1', pane }), DIRTY],
+      [session('s2', { handle: 'term_1', pane }), DIRTY],
+      [session('g2', { handle: 'term_1', pane }), tree()]
+    )
+    world.policy = policyWith({ example: { base: 'main', gates: [LINT] } })
+    await click('s1')
+    await pass()
+    assert.deepEqual([world.sent, world.started], [[], []])
+    assert.deepEqual(await paused(), [['g2', true], ['s1', true], ['s2', true]])
+    world.sessions.forEach((s, i) => Object.assign(s, { handle: `term_${i + 5}`, pane: undefined }))
+    await pass()
+    assert.deepEqual([world.sent, world.started], [[], []])
+    await click('s2')
+    await pass()
+    assert.deepEqual([world.sent.map((n) => n.identity.sessionId).sort(), world.started.length], [['s1', 's2'], 1])
+  })
+
+  it('holds a chat that moved to another pane and the chat that took its place, until one Resume', async () => {
+    const { paths, world, pass, paused, click } = await setup([chat('c1', PANE), DIRTY])
+    await click('c1')
+    Object.assign(world.sessions[0], { pane: 'tab-q:leaf-q' })
+    world.add([chat('c2', PANE), DIRTY])
+    await pass()
+    assert.equal(world.sent.length, 0)
+    assert.deepEqual(await paused(), [['c1', true], ['c2', true]])
+    await click('c2')
+    assert.deepEqual([readPausedState(paths).agents, await paused()], [[], [['c1', false], ['c2', false]]])
+    await pass()
+    assert.deepEqual(world.sent.map((n) => n.identity.sessionId).sort(), ['c1', 'c2'])
+  })
+
+  it('pauses the pane, not a number in the list, when two chats show the same pane', async () => {
+    const { world, pass, click } = await setup([chat('c1', PANE), DIRTY], [chat('c2', PANE), DIRTY])
+    await click('c2')
+    await pass()
+    assert.deepEqual(world.sent, [])
+  })
+})

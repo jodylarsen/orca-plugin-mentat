@@ -63,7 +63,7 @@ import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
 import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } from './session-states'
-import { noteAgentPause, pauseOf, readHeldSessions, unseenPauses, type HeldSessions } from './driver-held-sessions'
+import { noteAgentPause, pausesOf, readHeldSessions, unseenPauses, type HeldSessions } from './driver-held-sessions'
 import { registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
@@ -843,14 +843,11 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           markDescendantsPaused(node.id)
         }
       } else if (node.kind === 'agent') {
-        // The pause follows the session, as in the driver, also when its terminal handle has changed.
-        const { key, newKey } = pauseOf(node, pausedAgentSet, heldSessions)
-        const pauseKey = key ?? newKey
-        if (pauseKey !== (node.terminalHandle || node.id)) node.pauseKey = pauseKey
-        if (key !== null) {
-          shownPauses.add(key)
-          markDescendantsPaused(node.id)
-        }
+        // Held as in the driver: under its present handle or node, and by a pause made for it under another.
+        const { keys, button } = pausesOf(node, pausedAgentSet, heldSessions)
+        if (button !== (node.terminalHandle || node.id)) node.pauseKey = button
+        for (const key of keys) shownPauses.add(key)
+        if (keys.length > 0) markDescendantsPaused(node.id)
       }
     }
 
@@ -1485,9 +1482,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (kind === 'project') await refuseExcludedProject(slugProject(id))
     const res = togglePausedItem(kind, id, paths)
     if (kind === 'agent') {
-      const shown = Object.values(latestSnapshot?.nodes ?? {}).find((n) => n.kind === 'agent' && n.host === 'local' && (n.pauseKey ?? n.terminalHandle ?? n.id) === id)
       try {
-        noteAgentPause(paths.stateDir, id, res.paused, shown)
+        noteAgentPause(paths.stateDir, id, res.paused, Object.values(latestSnapshot?.nodes ?? {}).filter((n) => n.kind === 'agent'))
       } catch (err: unknown) {
         logError('driver', `Whose pause this is could not be stored: ${errorMessage(err)}`)
       }
