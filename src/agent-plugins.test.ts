@@ -528,6 +528,13 @@ describe('agent plugins: text from an agent tool', () => {
     assert.equal(scrubDetail('at C:/Users/u/.codex and C:\\Users\\u\\x', 'C:\\Users\\u'), 'at ~/.codex and ~\\x')
   })
 
+  it('cuts a long text to the limit and marks the cut', () => {
+    const out = scrubDetail('x'.repeat(MAX_DETAIL_CHARS * 3), '/home/u')
+    assert.equal(out.length, MAX_DETAIL_CHARS)
+    assert.equal(out.endsWith('…'), true)
+    assert.equal(scrubDetail('x'.repeat(MAX_DETAIL_CHARS), '/home/u'), 'x'.repeat(MAX_DETAIL_CHARS))
+  })
+
   it('takes a token out before it cuts', () => {
     const token = `ghp_${'a1B2'.repeat(9)}`
     const out = scrubDetail(`${'x'.repeat(MAX_DETAIL_CHARS - 20)} ${token}`, '/home/u')
@@ -601,7 +608,9 @@ describe('agent plugins: starting a program', () => {
   })
 
   it('keeps only the start of a very long output', async () => {
-    const res = await runProcess(process.execPath, ['-e', `process.stdout.write("y".repeat(${MAX_OUTPUT_BYTES * 3}))`], { timeoutMs: 20_000, cwd: tempDir() })
+    // Two writes, so that the output does not arrive in pieces that happen to end at the limit.
+    const script = `process.stdout.write("y".repeat(1000)); setTimeout(() => process.stdout.write("y".repeat(${MAX_OUTPUT_BYTES * 3})), 200)`
+    const res = await runProcess(process.execPath, ['-e', script], { timeoutMs: 20_000, cwd: tempDir() })
     assert.equal(res.stdout.length, MAX_OUTPUT_BYTES)
     assert.equal(res.code, 0)
   })

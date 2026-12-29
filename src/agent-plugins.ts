@@ -224,7 +224,6 @@ function changeState(setup: AgentPluginSetup, change: (state: AgentPluginState) 
 // ---------------------------------------------------------------------------
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g
-// eslint-disable-next-line no-control-regex
 const CONTROL = /[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g
 
 /**
