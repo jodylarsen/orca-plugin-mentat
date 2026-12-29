@@ -44,6 +44,7 @@ import {
   namesNextStep,
   nudgeBudget,
   nudgeText,
+  objectsIn,
   openPrStep,
   pushStep,
   resolveConflictStep,
@@ -65,6 +66,8 @@ import {
   nameList,
   newWorkItem,
   oneLine,
+  quoteName,
+  quotedNames,
   shortSha,
   workKey
 } from './work-item'
@@ -216,7 +219,7 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   if (role.briefing) return leave('role', 'This is a briefing agent session.')
   if (holds.projectExcluded) return leave('role', 'The project is excluded.')
   const { shadowedBy } = ctx.input
-  if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${oneLine(shadowedBy, 80)}.`)
+  if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(shadowedBy, 80)}.`)
   if (!git) return factsUnknown('Git could not be read in the worktree.')
   if (!ctx.work) return leave('no-work', `There is no work item: ${ctx.noWork}.`)
   if (holds.projectPaused) return { state: 'paused', rule: 'paused', reason: 'The project is paused.' }
@@ -271,8 +274,8 @@ function sessionRules(ctx: WorkContext): Verdict | null {
 /** Rule 18a: the worker cannot fix a gate that did not start, so it is no fix round. */
 function brokenGates(broken: readonly GateFailure[], tip: string): Verdict {
   const line = broken[0].logTail.split(/\r?\n/).filter((l) => l.trim()).pop() ?? ''
-  const why = line ? `: ${JSON.stringify(oneLine(line, 160))}` : ''
-  const reason = `Gate ${nameList(broken.map((f) => f.id))} could not be run on ${shortSha(tip)}${why}.`
+  const why = line ? `: ${quoteName(line.trim(), 160)}` : ''
+  const reason = `Gate ${quotedNames(broken.map((f) => f.id))} could not be run on ${shortSha(tip)}${why}.`
   return unverifiable(reason, 'fix the gate command or the machine', 'gate-broken')
 }
 
@@ -291,7 +294,7 @@ function gateRules(ctx: WorkContext): Verdict | null {
   if (broken.length > 0) return brokenGates(broken, gates.tip)
   if (gates.failing.length > 0) {
     const rounds = ctx.failedGateTips.length
-    const names = nameList(gates.failing.map((f) => f.id))
+    const names = quotedNames(gates.failing.map((f) => f.id))
     if (rounds > settings.maxGateRounds) return roundCap(`Required gates failed on ${rounds} commits (limit ${settings.maxGateRounds}), last: ${names}.`)
     return nudge('gates_failed', 'fix-gates', `Required gates failed on ${shortSha(gates.tip)}: ${names}.`, fixGatesStep(gates.failing))
   }
@@ -299,7 +302,7 @@ function gateRules(ctx: WorkContext): Verdict | null {
     state: 'gates_due',
     rule: 'run-gates',
     reason: `Required gates have not run on ${shortSha(gates.tip)}.`,
-    next: `run the gates: ${nameList(gates.due)}`,
+    next: `run the gates: ${quotedNames(gates.due)}`,
     due: { kind: 'run-gates', gates: [...gates.due], tip: gates.tip }
   }
 }
@@ -525,10 +528,18 @@ function refreshDefaults(current: WorkItem, { policy, settings }: DecideInput): 
   return { work, kept: work, none: '', changed: false, newCriteria: true }
 }
 
+/** The record's work item without criteria that are not objects. */
+function readableWork(record: DriverRecord | null): WorkItem | null {
+  const work = record?.work
+  if (!work) return null
+  const criteria = objectsIn(work.criteria)
+  return criteria.length === work.criteria?.length ? work : { ...work, criteria }
+}
+
 function resolveWork(input: DecideInput): ResolvedWork {
   const { identity, facts, policy, settings, now, ownerCriteria } = input
   const { git, role, holds } = facts
-  const current = input.record?.work ?? null
+  const current = readableWork(input.record)
   const keep = (none: string, work: WorkItem | null = null): ResolvedWork => ({ work, kept: current, none, changed: false })
   if (role.unknown || role.supervisor || role.question || role.briefing || holds.projectExcluded) return keep('the driver leaves this session alone')
   if (input.shadowedBy !== undefined) return { work: null, kept: null, none: 'another session carries the work', changed: current !== null }
@@ -697,7 +708,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
 
   const escalatedBefore = resolved.changed || resolved.newCriteria ? [] : base.escalated
   const escalate = escalationDue(verdict, stateSince, input) && !escalatedBefore.includes(factsKey)
-  const summary = oneLine(`${ctx.work ? `${ctx.work.branch}: ` : ''}${verdict.reason}`, 400)
+  const summary = oneLine(`${ctx.work ? `${quoteName(ctx.work.branch)}: ` : ''}${verdict.reason}`, 1_000)
   const actions: DriverAction[] = escalate ? [{ kind: 'escalate', rule: verdict.rule, summary }] : guarded
 
   const decision: DriverDecision = {
@@ -740,7 +751,7 @@ export function withIntent(record: DriverRecord, intent: DriverIntent | null): D
 /** Add gate receipts: the newest per gate, tip and command, for the two tips with the newest runs. */
 export function withReceipts(record: DriverRecord, receipts: readonly GateReceipt[]): DriverRecord {
   const newest = new Map<string, GateReceipt>()
-  for (const r of [...record.receipts, ...receipts]) {
+  for (const r of [...objectsIn(record.receipts), ...receipts]) {
     const key = JSON.stringify([r.gateId, r.tip, r.commandHash])
     const known = newest.get(key)
     if (!known || r.at >= known.at) newest.set(key, r)
