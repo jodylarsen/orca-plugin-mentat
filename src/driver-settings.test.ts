@@ -57,10 +57,10 @@ describe('driver settings', () => {
   it('reads the kinds of nudge that are switched off, and reports what is none', () => {
     const res = from({ driverDisabledRules: ' Merge, push,,push ' })
     assert.deepEqual([[...(res.disabledRules ?? [])], res.problems], [['push', 'merge'], []])
-    assert.deepEqual([...(from().disabledRules ?? [])], [])
+    assert.deepEqual([...(from().disabledRules ?? [])], ['merge'], 'the merge has a switch of its own, which is off')
     // A rule that only tells or escalates, and the driver's own gate runs, have no such switch.
     const wrong = from({ driverDisabledRules: 'commit, facts-unknown, run-gates, mrege' })
-    assert.deepEqual([...(wrong.disabledRules ?? [])], ['commit'])
+    assert.deepEqual([...(wrong.disabledRules ?? [])], ['commit', 'merge'])
     assert.deepEqual(wrong.problems, ['facts-unknown', 'run-gates', 'mrege'].map((id) => `driverDisabledRules: "${id}" is not a kind of nudge; it is left out`))
     assert.match(from({ driverDisabledRules: 3 as unknown as string }).problems[0], /driverDisabledRules: not a text/)
   })

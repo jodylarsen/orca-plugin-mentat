@@ -131,8 +131,9 @@ export function pluginSettings(over: Partial<PluginSettings> = {}): PluginSettin
   }
 }
 
+/** Acts in the project `example`, and asks for merges, which the driver does not do by default. */
 export const actSettings = (over: Partial<PluginSettings> = {}): DriverRuntimeSettings =>
-  driverSettingsFrom(pluginSettings({ driverMode: 'act', driverActProjects: 'example', ...over }), '/home/example')
+  driverSettingsFrom(pluginSettings({ driverMode: 'act', driverActProjects: 'example', driverNudgeMerge: true, ...over }), '/home/example')
 
 /** Everything a test may change between passes, and what the driver did. */
 export class FakeWorld {

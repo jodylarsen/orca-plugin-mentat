@@ -422,10 +422,17 @@
       {
         "key": "driverDisabledRules",
         "title": "Session driver: kinds of nudge switched off",
-        "description": "Comma-separated kinds of nudge the driver does not send: interrupted, continue, commit, fix-gates, push, open-pr, resolve-conflict, fix-ci, run-review, fix-review, undraft, merge, exit-routine. The state of the work, alarms and escalations stay as they are. Empty: every kind is sent.",
+        "description": "Comma-separated kinds of nudge the driver does not send: interrupted, continue, commit, fix-gates, push, open-pr, resolve-conflict, fix-ci, run-review, fix-review, undraft, merge, exit-routine. The state of the work, alarms and escalations stay as they are. Empty: every kind is sent, except merge, which has a switch of its own (driverNudgeMerge).",
         "type": "string",
         "default": "",
         "maxLength": 300
+      },
+      {
+        "key": "driverNudgeMerge",
+        "title": "Session driver: ask for merges",
+        "description": "Off: the driver never asks a session to merge, and does not say yes when one offers to. Work that is ready to merge is listed on the Driver tab as waiting for a merge. On: it asks the session to merge once every criterion before the merge is met. A review counts only when review-clean is among the criteria, and the default criteria do not have it.",
+        "type": "boolean",
+        "default": false
       }
     ]
   },

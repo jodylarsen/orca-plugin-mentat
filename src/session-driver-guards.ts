@@ -3,9 +3,10 @@
  * guards on the session and the settings, and the budgets that keep nudges bounded. Pure.
  */
 import { createHash } from 'node:crypto'
-import type { DriverRecord, DueStep, DriverSettings, GuardId, NudgeRecord, RuleId, SessionFacts, SessionIdentity } from './driver-types'
+import type { DriverRecord, DueStep, DriverSettings, GuardId, NudgeRecord, RuleId, SessionFacts, SessionIdentity, WorkState } from './driver-types'
 import type { NudgeStep } from './session-driver-nudges'
 import { quoteName } from './work-item'
+import { MERGE_WAIT_LONG_MINUTES } from './work-states'
 
 const MINUTE_MS = 60_000
 const DAY_MS = 24 * 60 * MINUTE_MS
@@ -68,6 +69,16 @@ export function slotReason({ gates }: SessionFacts): string | null {
 
 /** Since when nothing moved: neither the state nor the tip, and no wait that is not the work's own. What a stall is counted from. */
 export const quietSince = ({ stateSince, lastProgressAt, excusedUntil = 0 }: Pick<DriverRecord, 'stateSince' | 'lastProgressAt' | 'excusedUntil'>): number => Math.max(stateSince, lastProgressAt, excusedUntil)
+
+/** Why no message asks for a merge, unless the owner switched that on (`driverNudgeMerge`). */
+export const MERGE_NOT_ASKED = 'the driver does not ask for merges'
+
+/** The work is done up to the merge, and the merge is a step for somebody else. */
+export const waitsForMerge = ({ state, held }: { state: WorkState; held?: string }): boolean => state === 'merge_ready' && held === MERGE_NOT_ASKED
+
+/** How long work may stand still before it counts as stalled: a wait for somebody else's merge is no stall for a day. */
+export const stallMinutesOf = (work: { state: WorkState; held?: string }, stallMinutes: number): number =>
+  waitsForMerge(work) ? Math.max(stallMinutes, MERGE_WAIT_LONG_MINUTES) : stallMinutes
 
 /** Whether a hold only is time that has to pass (the idle time, the wait after a message), which is no news. */
 export function isTimeWait(held: string): boolean {

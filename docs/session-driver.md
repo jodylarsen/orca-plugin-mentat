@@ -233,7 +233,7 @@ action is due, subject to the guards in §4.2.
 | 32 | Verdict has findings | `review_findings`, or `blocked` at `maxReviewRounds` | `fix-review` / `round-cap` | nudge / escalate |
 | 33 | Pull request is a draft | `pr_draft` | `undraft` | nudge |
 | 33a | As 34, and the forge has not said that the pull request can be merged, or reported a conflict that is not confirmed | `ci_pending` | `wait-ci` | none; stall alarm |
-| 34 | `pr-merged` or `merged-to-base` unmet, all before it met | `merge_ready` | `merge` | nudge: merge under the session's standing rules; stall alarm |
+| 34 | `pr-merged` or `merged-to-base` unmet, all before it met | `merge_ready` | `merge` | none by default: listed as waiting for a merge. With `driverNudgeMerge` on: nudge to merge under the session's standing rules. Stall alarm |
 | 35 | A `file-exists` criterion unmet | `unfinished` | `continue` | nudge |
 | 36 | Only `owner-accepted` unmet | `needs_owner` | `owner-accept` | none |
 | 37 | Nothing above | `blocked` | `no-rule` | escalate |
@@ -252,7 +252,9 @@ failed is met there. It also ends when the work no longer has that criterion, or
 
 **Stalls.** Every state in which something is due, or waited for, raises one `stall` alarm when
 neither the state nor the tip has changed for `stallMinutes` (120), and the session goes on the
-escalation list. An `unknown` that lasts is only listed. `hasStalled` in `src/work-states.ts` is the
+escalation list. Work that waits for a merge the driver does not ask for (§4.2, 11) is no stall for a
+day (`MERGE_WAIT_LONG_MINUTES`, or `stallMinutes` when that is longer); then it is told of once as
+"waiting for a merge for 24 hours" and listed. An `unknown` that lasts is only listed. `hasStalled` in `src/work-states.ts` is the
 one comparison and `needsDecision` the one definition of the list, for alarm, panel and check.
 Time in which required gates only wait for the machine's one gate slot (§5.2), or in which the
 session's own advisory gates run, is not counted. The wait counts as one only in a pass that sees another
@@ -299,7 +301,16 @@ reason and, once per facts key, the journal gets a `would` entry.
     the stall and every alarm and escalation stay as they are; `held` says "this kind of nudge is
     switched off". It is asked before the caps, so such work does not become `blocked` by a cap. A
     resume nudge names the step after it, so that step's switch holds it too. Only rules that send a
-    nudge have a switch.
+    nudge have a switch. A session that offers a step whose kind is off gets no answer; its question
+    stays with the owner.
+
+**Merges are off by default.** The kind `merge` has a setting of its own, `driverNudgeMerge`, off until
+the owner turns it on, whatever `driverDisabledRules` says. The default criteria check commits, CI and
+the pull request, not a review, and most projects have rules for a merge that the driver cannot check.
+Work that is ready stays `merge_ready` and is shown as "Waiting for a merge", with the reason "the
+driver does not ask for merges". Its `stop` line names the step `merge` and the guard `rule-off`; there
+is no `would` line, since no message waits to be sent. When the criteria do not have `review-clean`, the
+reason and the nudge both say that the driver has not checked a review.
 
 In `observe` mode the journal gets a `would` entry only for a nudge that `act` mode would really send
 then, so an entry means a message.
@@ -327,14 +338,14 @@ nudge back (rule 14), never to count anything as done.
 |---|---|---|
 | `blocker` | a line starting `BLOCKED:` or `Blocker:` with a reason | `blocked`, on the list |
 | `waiting-owner` | "waiting for your approval", "this is your call", "once you confirm" | `needs_owner` |
-| `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", a last line ending in `?` | `needs_owner`, unless the one step it offers is the very step that is due and `driverAnswerNextStep` is on (the default): then that nudge goes |
+| `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", a last line ending in `?` | `needs_owner`, unless the one step it offers is the very step that is due and `driverAnswerNextStep` is on (the default): then that nudge goes, unless its kind is off, as `merge` is by default (§4.2) |
 | `none` | everything else, a closing courtesy included ("let me know if you have questions") | the pipeline rules decide |
 
 Sessions stop on an offer of the next step more often than on anything else, and the owner's
 answer is nearly always yes. The driver works out the due step first and then reads the offer
 (`offeredStep`): commit, run the checks, push, open the pull request, fix CI, fix the review
 findings, merge or the exit routine. With `driverAnswerNextStep` on it answers only when that is the
-due step, for the pull request that is there. A question about another step, about several, or about
+due step, for the pull request that is there, and that kind of nudge is not off (§4.2). A question about another step, about several, or about
 none stays with the owner. A question, a wait for the owner and a blocker hold every nudge, the exit
 routine and the resume nudge included.
 
@@ -636,6 +647,7 @@ decision is the same as before: the pull request is unknown, and nothing is sent
 | `driverAnswerNextStep` | true | Send the next-step nudge to a session that asked about or offered that same step |
 | `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10) |
 | `driverDisabledRules` | empty | Comma-separated kinds of nudge that are not sent: `interrupted`, `continue`, `commit`, `fix-gates`, `push`, `open-pr`, `resolve-conflict`, `fix-ci`, `run-review`, `fix-review`, `undraft`, `merge`, `exit-routine` (§4.2) |
+| `driverNudgeMerge` | false | Ask a session to merge once every criterion before the merge is met, and say yes to its offer to. Off, because the default criteria do not check a review (§4.2) |
 
 `driverSettingsFrom` is the only place that judges them. A value it cannot use (another type, a
 fraction, a number out of range, an unknown name) gives the default and a line in the view; nothing is
@@ -643,7 +655,7 @@ rounded or moved into range without a word.
 
 ## 9. Panel
 
-A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer (§7); the kinds of nudge that are switched off; counts per state;
+A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer (§7); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
 the sessions without a work item that stopped in the last day (§3); the escalation list, with
 **Acknowledge the merge** for a merge without its checks; the driven
 sessions with state, reason, next step, criteria marks and why an action is held; the state
@@ -752,7 +764,9 @@ reviews are read only when the forge is set up (`prReview*` settings, or `GH_TOK
    is `blocked` as `unverifiable`. Acknowledge the merges the list shows from before the driver.
 2. **Nudges in one project.** `driverMode` = `act`, `driverActProjects` = that project, a live supervisor
    session to send as. Start with the kinds of nudge that proved right in stage 1 and switch the others
-   off with `driverDisabledRules`, for example `merge,exit-routine`; take one out of the list at a time.
+   off with `driverDisabledRules`, for example `undraft,exit-routine`; take one out of the list at a time.
+   Merges are not asked for until `driverNudgeMerge` is on. Before that, add `review-clean` to the criteria
+   of each project that wants a review before a merge.
    Chats are only observed until `driverDriveChats` is on; look at how many `stop` lines name the guard
    `chat` before deciding.
 3. **Advisory gates in that project.** Write the project rules with every gate `"required": false` and
@@ -763,7 +777,7 @@ reviews are read only when the forge is set up (`prReview*` settings, or `GH_TOK
    again. `gates-pass` is then added to the work of a project without `criteria` of its own; a project with
    `criteria` has to name it. From here on a failed gate is sent to the session. This and stage 3 need `act`
    mode and the project in `driverActProjects`.
-5. **More projects.** Add each to `driverActProjects`. `driverRunGates`, `driverDisabledRules` and
+5. **More projects.** Add each to `driverActProjects`. `driverRunGates`, `driverDisabledRules`, `driverNudgeMerge` and
    `driverDriveChats` hold for all of them; per project the owner chooses by its gates in the rules file. A
    project without rules gets nudges only.
 
@@ -777,8 +791,10 @@ up") per day, not by merges.
    because the clock also starts the supervisor model and was off most of the time. One switch
    for both is a possible alternative.
 2. The driver answers a session's offer of exactly the step that is due, and no other question
-   (`driverAnswerNextStep`, on). It acts only in `act` mode in the projects listed, and a merge
-   nudge always says to follow the session's standing merge rules and to answer `BLOCKED:` when
+   (`driverAnswerNextStep`, on). It acts only in `act` mode in the projects listed. Asking for a merge,
+   and saying yes to an offer to merge, is off until the owner turns `driverNudgeMerge` on: work can meet
+   the default criteria without any review, and a wrong merge is hard to take back. When it is on, a merge
+   nudge says when no review was checked, and always says to follow the session's standing merge rules and to answer `BLOCKED:` when
    they reserve the merge for the owner. Turn the setting off to keep every question with the
    owner.
 3. Whether to resume or relaunch a lost session from code. Not in this version.

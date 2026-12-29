@@ -23,7 +23,8 @@ export const DRIVER_SETTING_DEFAULTS: Readonly<Pick<PluginSettings, DriverSettin
   driverPolicyFile: '',
   driverAnswerNextStep: true,
   driverDriveChats: false,
-  driverDisabledRules: ''
+  driverDisabledRules: '',
+  driverNudgeMerge: false
 }
 
 /** Smallest and largest value of the number settings, as in orca-plugin.json. */
@@ -82,7 +83,7 @@ function readNumber(settings: PluginSettings, key: keyof typeof DRIVER_SETTING_R
 }
 
 type TextKey = 'driverActProjects' | 'driverDefaultCriteria' | 'driverPolicyFile' | 'driverDisabledRules'
-type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats'
+type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats' | 'driverNudgeMerge'
 
 /** The text of a setting, read further by `read`; another type is the default and a problem. */
 function readText<T>(settings: PluginSettings, key: TextKey, read: (text: string) => Read<T>): Read<T> {
@@ -115,6 +116,10 @@ function readDisabledRules(text: string): Read<ReadonlySet<RuleId>> {
     problems: ids.filter((id) => !known.has(id)).map((id) => `driverDisabledRules: "${oneLine(id, 60)}" is not a kind of nudge; it is left out`)
   }
 }
+
+/** The kinds of nudge that are off: those the owner listed, and the merge unless it has been switched on by its own setting. */
+const switchedOffRules = (listed: ReadonlySet<RuleId>, nudgeMerge: boolean): ReadonlySet<RuleId> =>
+  new Set(NUDGE_RULES.filter((rule) => listed.has(rule) || (rule === 'merge' && !nudgeMerge)))
 
 function readCriteria(text: string): Read<readonly CriterionKind[]> {
   const { kinds, problems } = parseCriteriaList(text)
@@ -165,6 +170,7 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
   const answerNextStep = readFlag(settings, 'driverAnswerNextStep')
   const driveChats = readFlag(settings, 'driverDriveChats')
   const disabled = readText(settings, 'driverDisabledRules', readDisabledRules)
+  const nudgeMerge = readFlag(settings, 'driverNudgeMerge')
   return {
     ...DEFAULT_DRIVER_SETTINGS,
     mode: mode.value,
@@ -175,9 +181,9 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
     runGates: runGates.value,
     answerNextStep: answerNextStep.value,
     driveChats: driveChats.value,
-    disabledRules: disabled.value,
+    disabledRules: switchedOffRules(disabled.value, nudgeMerge.value),
     intervalSeconds: interval.value,
     policyFile: policy.value,
-    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, disabled].flatMap((r) => r.problems)
+    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, disabled, nudgeMerge].flatMap((r) => r.problems)
   }
 }

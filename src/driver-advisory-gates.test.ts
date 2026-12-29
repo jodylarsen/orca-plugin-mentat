@@ -178,7 +178,7 @@ describe('a pass with advisory gates', () => {
 
   it('changes nothing about the lines for messages that are held back meanwhile', async () => {
     const { dir, world, deps, pass, journal } = setup(ADVISORY, [session('s1'), tree()])
-    const over = { settings: actSettings({ driverRunGates: true, driverDisabledRules: 'undraft,merge' }), startGateRun: () => false }
+    const over = { settings: actSettings({ driverRunGates: true, driverDisabledRules: 'undraft,fix-ci' }), startGateRun: () => false }
     const held = (): string[] => journal('nudge').map((e) => `${e.held} ${e.rule}`)
     const next = (): Promise<DriverPassResult> => {
       world.now += 2 * MINUTE
@@ -188,13 +188,13 @@ describe('a pass with advisory gates', () => {
     await next()
     await next()
     assert.deepEqual(held(), ['true undraft'])
-    world.pr = pullRequest({ ci: 'success' })
+    world.pr = pullRequest({ ci: 'failure' })
     await next()
-    assert.deepEqual(held(), ['true undraft', 'true merge'], 'another message at the same commit has its own line')
+    assert.deepEqual(held(), ['true undraft', 'true fix-ci'], 'another message at the same commit has its own line')
     const record = recordOf(dir, 's1')
     writeRecord(deps.paths, withReceipts(record, [receipt(LINT, true), receipt(GUARDS, true)]), record.rev)
     await next()
-    assert.deepEqual(held(), ['true undraft', 'true merge'], 'the results are no news about the message')
+    assert.deepEqual(held(), ['true undraft', 'true fix-ci'], 'the results are no news about the message')
   })
 
   it('raises an escalation once when the project waived its gates, whatever their run finds', async () => {

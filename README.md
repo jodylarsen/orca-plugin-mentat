@@ -353,6 +353,10 @@ needs one is not called finished.
 3. Approve the project rules and turn `driverRunGates` on.
 4. Add projects.
 
+The driver does not ask for merges. Work that is ready is shown as waiting for a
+merge. To have it ask, turn `driverNudgeMerge` on. It checks a review only when
+`review-clean` is among a project's criteria, which it is not by default.
+
 Work the driver has no further step for is listed on the Driver tab. In
 `act` mode it is also notified once and, for the projects in
 `driverActProjects`, added to the supervisor's next check.

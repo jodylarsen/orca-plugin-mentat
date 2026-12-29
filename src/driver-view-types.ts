@@ -31,6 +31,8 @@ export interface DriverSessionView {
   reason: string
   next: string | null
   held?: string
+  /** Only the merge is left, and the driver does not ask for merges: somebody else's step. */
+  waitsForMerge?: true
   criteria: CriterionResult[]
   criteriaSource?: WorkSource
   /** The work item shown, its revision and tip: an owner action sends them back and is refused when they changed. */

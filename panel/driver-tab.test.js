@@ -212,7 +212,8 @@ test('driver tab: a stuck pass and the chat setting are shown, and nothing when 
   assert.match(render(view({ driveChats: false })), /driverDriveChats is off/)
   assert.match(render(view({ driveChats: true })), /driverDriveChats is on/)
   assert.doesNotMatch(render(view()), /driverDriveChats/)
-  assert.match(render(view({ disabledRules: ['push', 'merge'] })), /nudges of the kind push, merge \(driverDisabledRules\)/)
+  assert.match(render(view({ disabledRules: ['push', 'merge'] })), /nudges of the kind push \(driverDisabledRules\).*Merges.*does not ask for them.*driverNudgeMerge/)
+  assert.doesNotMatch(render(view({ disabledRules: ['merge'] })), /nudges of the kind/)
   assert.doesNotMatch(render(view({ disabledRules: [] })), /driverDisabledRules/)
 })
 
@@ -337,4 +338,11 @@ test('driver tab: a forge that does not answer is a problem line, one that is no
   assert.match(html, /<div class="ins-k">No forge is set up for b\.example\.<\/div>/)
   assert.equal(html.includes('c.example'), false)
   assert.equal(journalText({ event: 'forge', to: 'unmanaged', detail: 'The forge answers again.' }, machine), 'The forge answers again.')
+})
+
+test('driver tab: work that only lacks its merge is shown as waiting for one, not as held back', () => {
+  const held = 'the driver does not ask for merges'
+  const shown = (over) => render(view({ sessions: [session({ held, ...over })] }))
+  assert.match(shown({ waitsForMerge: true }), /Waiting for a merge:<\/span> the driver does not ask for merges/)
+  assert.match(shown({}), /Held back:<\/span> the driver does not ask for merges/)
 })

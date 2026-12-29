@@ -67,7 +67,7 @@ function setup(plugin: Partial<PluginSettings> = {}, ...list: Array<[FakeSession
   world.add(...list)
   const timers = fakeTimers(world)
   const policyFile = path.join(dir, 'rules.json')
-  const state = { plugin: pluginSettings({ driverMode: 'act', driverActProjects: 'example', driverPolicyFile: policyFile, ...plugin }) }
+  const state = { plugin: pluginSettings({ driverMode: 'act', driverActProjects: 'example', driverPolicyFile: policyFile, driverNudgeMerge: true, ...plugin }) }
   const errors: string[] = []
   const views: boolean[] = []
   const gateCalls: Array<{ argv: readonly string[]; finish: (r?: Partial<TestRunResult>) => void }> = []
@@ -899,6 +899,8 @@ describe('the note for the supervisor', () => {
     s.state.plugin = { ...s.state.plugin, driverDriveChats: true }
     assert.doesNotMatch(s.service.note(), /chat|kinds of next step/)
     s.state.plugin = { ...s.state.plugin, driverDisabledRules: 'merge' }
+    assert.match(s.service.note(), /does not send these kinds of next step: merge\./)
+    s.state.plugin = { ...s.state.plugin, driverDisabledRules: '', driverNudgeMerge: false }
     assert.match(s.service.note(), /does not send these kinds of next step: merge\./)
     s.state.plugin = { ...s.state.plugin, driverMode: 'observe' }
     assert.equal(s.service.note(), '')

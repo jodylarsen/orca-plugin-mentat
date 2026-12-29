@@ -18,7 +18,7 @@ import type {
   WorkState
 } from './driver-types'
 import { openMerges } from './session-driver-merge'
-import { countedNudges, objectsIn, quietSince } from './session-driver-guards'
+import { countedNudges, objectsIn, quietSince, stallMinutesOf, waitsForMerge } from './session-driver-guards'
 import { oneLine, quoteName, shortSha } from './work-item'
 import { STALL_STATES, WORK_STATES, hasStalled, workStateLabel, workStateUrgency } from './work-states'
 
@@ -139,18 +139,21 @@ export function undraftStep(pr: PrFact): NudgeStep {
 
 const RESERVED_MERGE = 'If your rules reserve this merge for the owner, answer BLOCKED: with that reason'
 
-/** `pr` null: work that lands without a pull request. */
-export function mergeStep(pr: PrFact | null, base: string): NudgeStep {
+const NO_REVIEW = 'The driver has not checked a review of this work, because its criteria do not ask for one. '
+
+/** `pr` null: work that lands without a pull request. `reviewed`: a clean review is among the criteria that are met. */
+export function mergeStep(pr: PrFact | null, base: string, reviewed: boolean): NudgeStep {
+  const rest = `${reviewed ? '' : NO_REVIEW}${RESERVED_MERGE}`
   const target = base ? quoteName(base, MAX_SHORT_NAME) : 'the base branch'
   if (!pr) {
     return {
       short: `merge into ${target}`,
-      instruction: `every criterion before the merge is met; merge this branch into ${target} under your standing merge rules. ${RESERVED_MERGE}`
+      instruction: `every criterion before the merge is met; merge this branch into ${target} under your standing merge rules. ${rest}`
     }
   }
   return {
     short: `merge PR #${pr.number}`,
-    instruction: `every criterion before the merge is met for PR #${pr.number} at ${shortSha(pr.head)}; merge it under your standing merge rules, then pull the target branch. ${RESERVED_MERGE}`
+    instruction: `every criterion before the merge is met for PR #${pr.number} at ${shortSha(pr.head)}; merge it under your standing merge rules, then pull the target branch. ${rest}`
   }
 }
 
@@ -262,7 +265,7 @@ export function nudgeText(input: NudgeInput): { subject: string; body: string } 
 export function needsDecision(row: DriverSessionView, timing: { now: number; stallMinutes: number }): boolean {
   if (row.state === 'blocked' || row.state === 'session_lost') return true
   if ((row.openMerges?.length ?? 0) > 0 || row.holds?.includes('uncertain')) return true
-  return STALL_STATES.has(row.state) && hasStalled(Math.max(row.since, row.quietSince ?? row.since), timing)
+  return STALL_STATES.has(row.state) && hasStalled(Math.max(row.since, row.quietSince ?? row.since), { now: timing.now, stallMinutes: stallMinutesOf(row, timing.stallMinutes) })
 }
 
 function noteEntry(view: DriverSessionView, index: number): string {
@@ -352,6 +355,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     reason: record.reason,
     next: record.next,
     ...(record.held ? { held: record.held } : {}),
+    ...(waitsForMerge(record) ? { waitsForMerge: true as const } : {}),
     criteria: objectsIn(record.criteria),
     ...(work ? shownWork(work, record.lastTip) : {}),
     ...(record.unverified?.length ? { unverified: [...record.unverified] } : {}),

@@ -262,6 +262,9 @@ export function hasStalled(quietSince: number, { now, stallMinutes }: { now: num
   return now - quietSince >= stallMinutes * 60_000
 }
 
+/** Work that waits for somebody else's merge is listed once it has waited this long. */
+export const MERGE_WAIT_LONG_MINUTES = 24 * 60
+
 /** The pipeline in order. A state missing here holds the work where it is. */
 const PIPELINE: readonly WorkState[] = [
   'needs_commit',

@@ -147,7 +147,7 @@ function sessionHtml(s, ui, machine) {
   return `
     <div class="brief-draft driver-item">
       ${sessionHeadHtml(s, machine)}
-      ${s.held ? `<div><span class="ins-k">Held back:</span> ${esc(s.held)}</div>` : ''}
+      ${s.held ? `<div><span class="ins-k">${s.waitsForMerge ? 'Waiting for a merge:' : 'Held back:'}</span> ${esc(s.held)}</div>` : ''}
       ${holdsHtml(s, ui)}
       ${mergesHtml(s, ui)}
       <div class="ins-k">${esc(plural(s.nudges, 'message'))} sent${esc(last)}</div>

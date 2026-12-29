@@ -420,6 +420,8 @@ export interface PluginSettings {
   driverDriveChats: boolean
   /** Rule IDs of the nudges the driver does not send, separated by commas; empty: it sends every kind. */
   driverDisabledRules: string
+  /** Send the message that asks a session to merge. Off by default: a merge has rules the driver does not check. */
+  driverNudgeMerge: boolean
 }
 
 export type BriefingRunStatus = 'running' | 'completed' | 'failed' | 'timed-out'

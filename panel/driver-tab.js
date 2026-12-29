@@ -86,9 +86,15 @@ function chatsHtml(driveChats) {
   return `<span class="ins-k">Chats</span><span class="ins-v">${esc(text)}</span>`
 }
 
-/** The kinds of nudge the owner switched off; nothing when there are none. */
-const disabledHtml = (rules) =>
-  rules?.length ? `<span class="ins-k">Switched off</span><span class="ins-v">${esc(`nudges of the kind ${rules.join(', ')} (driverDisabledRules)`)}</span>` : ''
+/** The kinds of nudge that are switched off, the merge apart from the others; nothing when there are none. */
+function disabledHtml(rules = []) {
+  const others = rules.filter((r) => r !== 'merge')
+  const line = (key, text) => `<span class="ins-k">${key}</span><span class="ins-v">${esc(text)}</span>`
+  return [
+    others.length ? line('Switched off', `nudges of the kind ${others.join(', ')} (driverDisabledRules)`) : '',
+    rules.length > others.length ? line('Merges', 'the driver does not ask for them; work that is ready waits for somebody to merge it (driverNudgeMerge switches it on, unless driverDisabledRules names merge)') : ''
+  ].join('')
+}
 
 /** One line per forge that did not answer, and a calm one per host without a forge. */
 const forgesHtml = (forges = []) =>

@@ -207,7 +207,9 @@ function lastMessageRules(ctx: WorkContext, due: RuleId | null): Verdict | null 
   const kind = classifyLastMessage(lastMessage)
   if (kind === 'blocker') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(quotable), escalate: true }
   if (kind === 'none') return null
-  if (kind === 'question' && settings.answerNextStep && offersDueStep(lastMessage, due, facts)) return null
+  // A step whose message is switched off gets no answer, so the question stays with the owner.
+  const answers = settings.answerNextStep && due !== null && !settings.disabledRules?.has(due)
+  if (kind === 'question' && answers && offersDueStep(lastMessage, due, facts)) return null
   return { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
 }
 
@@ -429,7 +431,9 @@ function mergeRule(ctx: WorkContext): Verdict | null {
   const { pr } = ctx.input.facts
   const known = PR_KINDS.some((kind) => wants(ctx, kind)) && pr && pr !== 'none' ? pr : null
   if (known && known.mergeable !== 'yes') return mergeableUnknown(known)
-  return nudge('merge_ready', 'merge', 'Every criterion before the merge is met.', mergeStep(known, work.base || known?.base || ''))
+  const reviewed = wants(ctx, 'review-clean')
+  const reason = `Every criterion before the merge is met.${reviewed ? '' : ' No review was checked by the driver.'}`
+  return nudge('merge_ready', 'merge', reason, mergeStep(known, work.base || known?.base || '', reviewed))
 }
 
 /** Rules 35 to 37. */

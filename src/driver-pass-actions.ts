@@ -14,7 +14,7 @@ import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, 
 import { dueAdvisoryGates, gateCommandHash, isDiffGuardsGate } from './quality-gates'
 import { currentStop, hasOpenWork, noWorkCode, noWorkNote, stopNote, stopText, withStop } from './driver-stops'
 import { recordNudge, withAdvisoryRun, withIntent } from './session-driver'
-import { isTimeWait } from './session-driver-guards'
+import { isTimeWait, waitsForMerge } from './session-driver-guards'
 
 export const MAX_NUDGES_PER_PASS = 3
 /** Attempts Orca refused in one pass. They are no messages, so they do not use up the limit on those. */
@@ -341,6 +341,8 @@ export async function carryOut(run: PassRun): Promise<void> {
   for (const plan of plans) {
     noteStop(run, plan)
     const { held, rule } = plan.decision
+    // A merge the driver does not ask for is no message that waits: the stop line has the step and the guard.
+    if (waitsForMerge(plan.decision)) continue
     // Time that has to pass is no news where nothing goes out anyway.
     if (held && (plan.real || !isTimeWait(held))) noteHold(run, plan, rule === 'run-gates' ? 'run-gates' : 'nudge', held)
   }

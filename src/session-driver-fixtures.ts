@@ -117,6 +117,8 @@ export const settings = (over: Partial<DriverSettings> = {}): DriverSettings => 
   mode: 'act',
   actProjects: new Set(['example']),
   runGates: true,
+  // Merge nudges are off by default; most tests are about the rule and not about that switch.
+  disabledRules: new Set(),
   ...over
 })
 
