@@ -13,6 +13,7 @@ import type {
   GateFailure,
   PrFact,
   ReviewFact,
+  RuleId,
   WorkItem,
   WorkState
 } from './driver-types'
@@ -211,6 +212,11 @@ export function quoteData(blocks: readonly DataBlock[]): string {
 }
 
 const MARKS: Record<CriterionResult['status'], string> = { met: 'x', unmet: ' ', unknown: '?' }
+
+/** The rules that send a message to a session: the kinds of nudge the owner can switch off. */
+export const NUDGE_RULES: readonly RuleId[] = [
+  'interrupted', 'continue', 'commit', 'fix-gates', 'push', 'open-pr', 'resolve-conflict', 'fix-ci', 'run-review', 'fix-review', 'undraft', 'merge', 'exit-routine'
+]
 
 export interface NudgeInput {
   branch: string

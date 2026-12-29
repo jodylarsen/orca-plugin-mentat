@@ -521,11 +521,14 @@ export interface DriverSettings {
   answerNextStep: boolean
   /** Act on chats too. The owner's unsent text in a chat cannot be read, so without this they are only observed. */
   driveChats?: boolean
+  /** Kinds of nudge the owner switched off, by the rule that sends them. Their states, alarms and escalations stay. */
+  disabledRules?: ReadonlySet<RuleId>
 }
 
 /** What can keep a due action back, by name, so that the journal can be counted. In the order they are asked, the budgets last. */
 export type GuardId =
   | 'mode'
+  | 'rule-off'
   | 'project'
   | 'unreachable'
   | 'prompt'

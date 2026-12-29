@@ -771,7 +771,9 @@ describe('the note for the supervisor', () => {
     assert.ok(note.startsWith(NOTE_HEADING))
     assert.match(note, /driver sends the next step.*need not: example\..*chats.*None is stuck/)
     s.state.plugin = { ...s.state.plugin, driverDriveChats: true }
-    assert.doesNotMatch(s.service.note(), /chat/)
+    assert.doesNotMatch(s.service.note(), /chat|kinds of next step/)
+    s.state.plugin = { ...s.state.plugin, driverDisabledRules: 'merge' }
+    assert.match(s.service.note(), /does not send these kinds of next step: merge\./)
     s.state.plugin = { ...s.state.plugin, driverMode: 'observe' }
     assert.equal(s.service.note(), '')
     s.state.plugin = { ...s.state.plugin, driverMode: 'act', driverActProjects: '' }

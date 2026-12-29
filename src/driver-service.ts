@@ -435,10 +435,11 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
 }
 
 /** So that the supervisor and the driver do not both push a session. */
-function drivesLine({ mode, actProjects, driveChats }: DriverRuntimeSettings, stuck: boolean): string {
+function drivesLine({ mode, actProjects, driveChats, disabledRules }: DriverRuntimeSettings, stuck: boolean): string {
   if (mode !== 'act' || actProjects.size === 0) return ''
   const chats = driveChats ? '' : ' It sends nothing to chats.'
-  return `The driver sends the next step to the sessions of these projects itself, so you need not: ${[...actProjects].sort().join(', ')}.${chats} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
+  const off = disabledRules?.size ? ` It does not send these kinds of next step: ${[...disabledRules].join(', ')}.` : ''
+  return `The driver sends the next step to the sessions of these projects itself, so you need not: ${[...actProjects].sort().join(', ')}.${chats}${off} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
 }
 
 export const NOTE_HEADING = 'Mentat driver: work that needs a decision'

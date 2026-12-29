@@ -418,6 +418,14 @@
         "description": "Off: chats are only observed. The driver shows the state of their work, sends them nothing and runs no gates for them, because it cannot see whether you have unsent text in a chat. On: chats are treated like terminals, and a message can arrive while you are typing there.",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "driverDisabledRules",
+        "title": "Session driver: kinds of nudge switched off",
+        "description": "Comma-separated kinds of nudge the driver does not send: interrupted, continue, commit, fix-gates, push, open-pr, resolve-conflict, fix-ci, run-review, fix-review, undraft, merge, exit-routine. The state of the work, alarms and escalations stay as they are. Empty: every kind is sent.",
+        "type": "string",
+        "default": "",
+        "maxLength": 300
       }
     ]
   },

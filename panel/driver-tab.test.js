@@ -47,7 +47,7 @@ test('driver tab: every dynamic field is escaped', () => {
   const run = { tip: XSS, at: XSS, passed: false, durationMs: XSS, note: XSS }
   const project = { project: XSS, base: XSS, repo: XSS, host: XSS, criteria: [XSS], gates: [gate({ id: XSS, kind: XSS, command: XSS, cwd: XSS, timeoutSeconds: XSS, available: XSS, last: run })], missingKinds: [XSS] }
   const v = view({
-    mode: XSS, error: XSS, watchdog: XSS, driveChats: XSS, actProjects: [XSS], settingsProblems: [XSS], sessions: [s, { ...s, prUrl: XSS }], escalations: [s, { ...s, key: `${XSS}2` }], counts: { blocked: XSS },
+    mode: XSS, error: XSS, watchdog: XSS, driveChats: XSS, disabledRules: [XSS], actProjects: [XSS], settingsProblems: [XSS], sessions: [s, { ...s, prUrl: XSS }], escalations: [s, { ...s, key: `${XSS}2` }], counts: { blocked: XSS },
     sessionTotal: XSS, escalationTotal: XSS, lastObservedAt: XSS,
     gates: rules({ file: XSS, sha256: XSS, problems: [XSS], projects: [project], active: [project] }),
     recent: [entry, { ...entry, event: XSS, result: XSS }, { ...entry, event: 'alarm' }, { ...entry, event: 'stop' }, { ...entry, event: 'owner' }]
@@ -212,6 +212,8 @@ test('driver tab: a stuck pass and the chat setting are shown, and nothing when 
   assert.match(render(view({ driveChats: false })), /driverDriveChats is off/)
   assert.match(render(view({ driveChats: true })), /driverDriveChats is on/)
   assert.doesNotMatch(render(view()), /driverDriveChats/)
+  assert.match(render(view({ disabledRules: ['push', 'merge'] })), /nudges of the kind push, merge \(driverDisabledRules\)/)
+  assert.doesNotMatch(render(view({ disabledRules: [] })), /driverDisabledRules/)
 })
 
 test('driver tab: criteria a merge did not verify are marked as such', () => {

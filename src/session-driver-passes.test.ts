@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { recordProblem } from './driver-store'
 import type { CriterionKind, DriverDecision, DriverRecord, NudgeRecord, SessionFacts } from './driver-types'
-import { decideSession, needsDecision, recordNudge, sessionView, withOwnerReset } from './session-driver'
+import { NUDGE_RULES, decideSession, needsDecision, recordNudge, sessionView, withOwnerReset } from './session-driver'
 import { MIN, NOW, POLICY, broken, facts, failure, gates, git, holds, identity, pr, review, role, session, settings, sha } from './session-driver-fixtures'
 import { buildCriteria } from './work-item'
 
@@ -122,6 +122,12 @@ describe('many passes over changing facts', () => {
     each(({ facts: f, decision }, where) => {
       const { supervisor, question, briefing, unknown } = f.role
       if (supervisor || question || briefing || unknown) assert.deepEqual([decision.state, decision.actions], ['unmanaged', []], where)
+    })
+  })
+
+  it('sends no nudge the owner has no switch for', () => {
+    each(({ decision }, where) => {
+      for (const a of decision.actions) if (a.kind === 'nudge') assert.ok(NUDGE_RULES.includes(a.rule), where)
     })
   })
 

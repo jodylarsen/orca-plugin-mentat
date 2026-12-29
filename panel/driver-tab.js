@@ -86,6 +86,10 @@ function chatsHtml(driveChats) {
   return `<span class="ins-k">Chats</span><span class="ins-v">${esc(text)}</span>`
 }
 
+/** The kinds of nudge the owner switched off; nothing when there are none. */
+const disabledHtml = (rules) =>
+  rules?.length ? `<span class="ins-k">Switched off</span><span class="ins-v">${esc(`nudges of the kind ${rules.join(', ')} (driverDisabledRules)`)}</span>` : ''
+
 function statusHtml(view, nowMs) {
   const beat = heartbeat(view, nowMs)
   const seen = judged(view, nowMs)
@@ -96,6 +100,7 @@ function statusHtml(view, nowMs) {
       ${seen ? `<span class="ins-k">Sessions judged</span><span class="ins-v">${esc(seen.text)}</span>` : ''}
       <span class="ins-k">May act in</span><span class="ins-v">${esc(projects)}</span>
       ${chatsHtml(view.driveChats)}
+      ${disabledHtml(view.disabledRules)}
     </div>
     ${warningHtml(beat.warning)}
     ${warningHtml(seen?.warning)}

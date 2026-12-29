@@ -418,6 +418,8 @@ export interface PluginSettings {
   driverAnswerNextStep: boolean
   /** Act on chats too; unsent text of the owner in a chat cannot be seen. */
   driverDriveChats: boolean
+  /** Rule IDs of the nudges the driver does not send, separated by commas; empty: it sends every kind. */
+  driverDisabledRules: string
 }
 
 export type BriefingRunStatus = 'running' | 'completed' | 'failed' | 'timed-out'

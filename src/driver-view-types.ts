@@ -111,6 +111,8 @@ export interface DriverView {
   actProjects: string[]
   /** The driver may act on chats (`driverDriveChats`). */
   driveChats?: boolean
+  /** Kinds of nudge the owner switched off (`driverDisabledRules`). */
+  disabledRules?: string[]
   /** A pass that has run for too long, and the step it is in; absent when there is none. */
   watchdog?: string
   /** Sessions per state, every state present. */

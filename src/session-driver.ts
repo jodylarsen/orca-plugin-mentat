@@ -17,7 +17,7 @@ import { couldNotRun, evaluateCriteria, mergeCoverage, mergedWithout, tipInBase,
 import { STALL_STATES, hasStalled, transitionKind } from './work-states'
 
 export { classifyLastMessage } from './session-driver-messages'
-export { driverNote, needsDecision, sessionView } from './session-driver-nudges'
+export { NUDGE_RULES, driverNote, needsDecision, sessionView } from './session-driver-nudges'
 export { applyOwnerAction, recordNudge, withAdvisoryRun, withIntent, withOwnerAccepted, withOwnerCriteria, withOwnerReset, withReceipts } from './session-driver-records'
 export type { OwnerAction, ShownWork } from './session-driver-records'
 export { transferWork } from './session-driver-work'
@@ -45,7 +45,8 @@ export const DEFAULT_DRIVER_SETTINGS: DriverSettings = {
   stallMinutes: 120,
   runGates: false,
   answerNextStep: true,
-  driveChats: false
+  driveChats: false,
+  disabledRules: new Set<RuleId>()
 }
 
 // ---------------------------------------------------------------------------
@@ -125,6 +126,15 @@ function atNudgeCap(verdict: Verdict, { rule, reason, daily }: NonNullable<Nudge
 
 const heldBy = (list: readonly Held[]): Pick<Guarded, 'held' | 'guards'> => ({ held: list[0].reason, guards: list.map((h) => h.guard) })
 
+/**
+ * The owner switched this kind of nudge off. A message to a cut-off turn also asks for the step after
+ * it, so that step's switch holds it too.
+ */
+function switchedOff({ rule, then }: Verdict, { disabledRules }: DriverSettings): Held[] {
+  const off = disabledRules?.has(rule) || (then !== undefined && disabledRules?.has(then))
+  return off ? [{ guard: 'rule-off', reason: 'this kind of nudge is switched off' }] : []
+}
+
 /** The action the verdict asks for, or why it does not go out; at a nudge cap the state becomes `blocked`. */
 function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded {
   const { due } = verdict
@@ -137,6 +147,9 @@ function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded 
     return { verdict, actions: [{ kind: 'run-gates', rule: verdict.rule, gates: due.gates, tip: due.tip }] }
   }
   const step = dueStep(ctx, verdict.rule, factsKey)
+  const off = switchedOff(verdict, ctx.input.settings)
+  // Before the caps: a nudge that is not wanted does not block the work.
+  if (off.length > 0) return { verdict, actions: [], ...heldBy([...off, ...held]), step }
   const budget = budgetOf(ctx, verdict, step)
   if (budget.capped) return atNudgeCap(verdict, budget.capped, step, due.step.short)
   // An uncertain message is the reason to tell: the other holds pass by themselves.

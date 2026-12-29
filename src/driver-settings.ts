@@ -4,9 +4,9 @@
  * named in `problems`, so the panel can say so. Pure: no file access.
  */
 import * as path from 'node:path'
-import type { CriterionKind, DriverMode, DriverSettings } from './driver-types'
+import type { CriterionKind, DriverMode, DriverSettings, RuleId } from './driver-types'
 import type { PluginSettings } from './protocol'
-import { DEFAULT_DRIVER_SETTINGS } from './session-driver'
+import { DEFAULT_DRIVER_SETTINGS, NUDGE_RULES } from './session-driver'
 import { nameList, oneLine, parseCriteriaList } from './work-item'
 
 type DriverSettingKey = Extract<keyof PluginSettings, `driver${string}`>
@@ -22,7 +22,8 @@ export const DRIVER_SETTING_DEFAULTS: Readonly<Pick<PluginSettings, DriverSettin
   driverRunGates: false,
   driverPolicyFile: '',
   driverAnswerNextStep: true,
-  driverDriveChats: false
+  driverDriveChats: false,
+  driverDisabledRules: ''
 }
 
 /** Smallest and largest value of the number settings, as in orca-plugin.json. */
@@ -80,7 +81,7 @@ function readNumber(settings: PluginSettings, key: keyof typeof DRIVER_SETTING_R
   return { value: fallback, problems: [`${key}: not a whole number from ${min} to ${max}; using ${fallback}`] }
 }
 
-type TextKey = 'driverActProjects' | 'driverDefaultCriteria' | 'driverPolicyFile'
+type TextKey = 'driverActProjects' | 'driverDefaultCriteria' | 'driverPolicyFile' | 'driverDisabledRules'
 type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats'
 
 /** The text of a setting, read further by `read`; another type is the default and a problem. */
@@ -102,6 +103,16 @@ function readProjects(text: string): Read<Set<string>> {
   return {
     value: new Set(names.filter((n) => PROJECT_RE.test(n))),
     problems: names.filter((n) => !PROJECT_RE.test(n)).map((n) => `driverActProjects: "${oneLine(n, 60)}" is not a project name; it is left out`)
+  }
+}
+
+/** Only a rule that sends a nudge can be switched off: one that only tells or escalates is none. */
+function readDisabledRules(text: string): Read<ReadonlySet<RuleId>> {
+  const ids = [...new Set(text.toLowerCase().split(/[\s,]+/).filter(Boolean))]
+  const known = new Set<string>(NUDGE_RULES)
+  return {
+    value: new Set(NUDGE_RULES.filter((rule) => ids.includes(rule))),
+    problems: ids.filter((id) => !known.has(id)).map((id) => `driverDisabledRules: "${oneLine(id, 60)}" is not a kind of nudge; it is left out`)
   }
 }
 
@@ -153,6 +164,7 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
   const runGates = readFlag(settings, 'driverRunGates')
   const answerNextStep = readFlag(settings, 'driverAnswerNextStep')
   const driveChats = readFlag(settings, 'driverDriveChats')
+  const disabled = readText(settings, 'driverDisabledRules', readDisabledRules)
   return {
     ...DEFAULT_DRIVER_SETTINGS,
     mode: mode.value,
@@ -163,8 +175,9 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
     runGates: runGates.value,
     answerNextStep: answerNextStep.value,
     driveChats: driveChats.value,
+    disabledRules: disabled.value,
     intervalSeconds: interval.value,
     policyFile: policy.value,
-    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats].flatMap((r) => r.problems)
+    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, disabled].flatMap((r) => r.problems)
   }
 }
