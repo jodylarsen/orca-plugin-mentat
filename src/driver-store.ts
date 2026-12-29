@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { DriverRecord, JournalEntry } from './driver-types'
+import { WORK_STATES } from './work-states'
 
 export interface DriverPaths {
   dir: string
@@ -33,6 +34,14 @@ export interface DriverHeartbeat {
 
 export const JOURNAL_MAX_BYTES = 5 * 1024 * 1024
 const JOURNAL_TAIL_BYTES = 512 * 1024
+
+// Far above what the driver writes: a file past these is damaged or planted.
+const MAX_RECORD_BYTES = 10 * 1024 * 1024
+const MAX_TEXT = 20_000
+const MAX_NUDGES = 1_000
+const MAX_RECEIPTS = 500
+const MAX_CRITERIA = 100
+const MAX_LIST = 1_000
 
 const MAX_FILE_NAME = 120
 const HASH_LENGTH = 8
@@ -127,26 +136,88 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-const RECORD_STRINGS = ['key', 'host', 'sessionId', 'state', 'rule', 'reason']
-const RECORD_NUMBERS = ['stateSince', 'lastProgressAt', 'lastSeenAt', 'rev']
-const RECORD_ARRAYS = ['criteria', 'failedGateTips', 'failedCiHeads', 'nudges', 'receipts', 'alarmsRaised', 'escalated']
-const RECORD_NULLABLE_OBJECTS = ['work', 'intent']
+type Check = (value: unknown) => boolean
 
-/** Shape check of a parsed record. Returns a problem or null. Does not check every nested field. */
+const isText: Check = value => typeof value === 'string' && value.length <= MAX_TEXT
+const isNumber: Check = value => Number.isFinite(value)
+const isFlag: Check = value => typeof value === 'boolean'
+const optional = (check: Check): Check => value => value === undefined || check(value)
+const nullable = (check: Check): Check => value => value === null || check(value)
+const oneOf = (allowed: readonly unknown[]): Check => value => allowed.includes(value)
+const listOf = (item: Check, max: number): Check => value => Array.isArray(value) && value.length <= max && value.every(item)
+
+/** An object whose listed fields pass; other fields are not looked at. */
+const shape = (fields: Record<string, Check>): Check => value =>
+  isObject(value) && Object.entries(fields).every(([name, check]) => check(value[name]))
+
+const isNudge = shape({ at: isNumber, rule: isText, factsKey: isText, requestId: optional(isText), result: oneOf(['sent', 'failed', 'unknown']) })
+const isReceipt = shape({
+  gateId: isText,
+  kind: isText,
+  tip: isText,
+  commandHash: isText,
+  exit: nullable(isNumber),
+  timedOut: isFlag,
+  passed: isFlag,
+  logTail: isText,
+  at: isNumber
+})
+const isResult = shape({ id: isText, kind: isText, status: isText, evidence: isText })
+const isWork = shape({
+  key: isText,
+  worktreePath: isText,
+  branch: isText,
+  base: isText,
+  project: isText,
+  criteria: listOf(shape({ id: isText, kind: isText, path: optional(isText) }), MAX_CRITERIA)
+})
+const isIntent = shape({ action: isText, rule: isText, factsKey: isText, requestKey: isText, startedAt: isNumber })
+const isTextList = listOf(isText, MAX_LIST)
+
+/** Every field that later code reads. The key is the field's name. */
+const RECORD_CHECKS: Record<string, Check> = {
+  key: isText,
+  host: isText,
+  sessionId: isText,
+  kind: oneOf(['terminal', 'chat']),
+  handle: optional(isText),
+  agent: optional(isText),
+  label: optional(isText),
+  project: optional(isText),
+  worktreePath: optional(isText),
+  work: nullable(isWork),
+  state: oneOf(WORK_STATES),
+  previous: optional(oneOf(WORK_STATES)),
+  stateSince: isNumber,
+  rule: value => isText(value) && value !== '',
+  reason: isText,
+  next: nullable(isText),
+  held: optional(isText),
+  lastStatus: optional(isText),
+  lastTip: optional(isText),
+  interruptedAt: optional(isNumber),
+  criteria: listOf(isResult, MAX_CRITERIA),
+  failedGateTips: isTextList,
+  failedCiHeads: isTextList,
+  alarmsRaised: isTextList,
+  escalated: isTextList,
+  nudges: listOf(isNudge, MAX_NUDGES),
+  receipts: listOf(isReceipt, MAX_RECEIPTS),
+  intent: nullable(isIntent),
+  lastProgressAt: isNumber,
+  lastSeenAt: isNumber,
+  rev: value => Number.isInteger(value) && (value as number) >= 0
+}
+
+/**
+ * Shape and size check of a parsed record: the fields later code reads, down to the items of its
+ * lists. Returns a problem or null.
+ */
 export function recordProblem(raw: unknown): string | null {
   if (!isObject(raw)) return 'not a JSON object'
   if (raw.schema !== 1) return 'schema is not 1'
-  const text = RECORD_STRINGS.find(field => typeof raw[field] !== 'string')
-  if (text) return `${text} is not a string`
-  const num = RECORD_NUMBERS.find(field => !Number.isFinite(raw[field]))
-  if (num) return `${num} is not a number`
-  if (!Number.isInteger(raw.rev) || (raw.rev as number) < 0) return 'rev is not a whole number'
-  if (raw.kind !== 'terminal' && raw.kind !== 'chat') return 'kind is not terminal or chat'
-  if (raw.next !== null && typeof raw.next !== 'string') return 'next is not a string or null'
-  const list = RECORD_ARRAYS.find(field => !Array.isArray(raw[field]))
-  if (list) return `${list} is not an array`
-  const nested = RECORD_NULLABLE_OBJECTS.find(field => raw[field] !== null && !isObject(raw[field]))
-  return nested ? `${nested} is not an object or null` : null
+  const bad = Object.entries(RECORD_CHECKS).find(([field, check]) => !check(raw[field]))
+  return bad ? `${bad[0]} is not valid` : null
 }
 
 interface RecordRead {
@@ -168,6 +239,7 @@ function setAside(file: string, now: number, problem: string): RecordRead {
 function readRecordFile(file: string, now: number): RecordRead {
   let raw: unknown
   try {
+    if (fs.statSync(file).size > MAX_RECORD_BYTES) return setAside(file, now, 'too large to be a record')
     raw = JSON.parse(fs.readFileSync(file, 'utf8'))
   } catch (err: unknown) {
     if (errorCode(err) === 'ENOENT') return { record: null }
@@ -329,7 +401,8 @@ function parseJson(text: string): unknown {
 }
 
 function isJournalEntry(value: unknown): value is JournalEntry {
-  return isObject(value) && typeof value.at === 'number' && typeof value.key === 'string'
+  if (!isObject(value) || !Number.isFinite(value.at)) return false
+  return [value.key, value.event, value.result].every(field => typeof field === 'string')
 }
 
 /**

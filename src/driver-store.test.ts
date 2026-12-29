@@ -18,7 +18,8 @@ import {
   writeRecord,
   type DriverPaths
 } from './driver-store'
-import type { DriverRecord, JournalEntry } from './driver-types'
+import type { DriverRecord, GateReceipt, JournalEntry, SessionFacts, SessionIdentity } from './driver-types'
+import { DEFAULT_DRIVER_SETTINGS, decideSession, initialRecord, recordNudge, withIntent, withReceipts } from './session-driver'
 
 const NOW = 1_000_000
 
@@ -174,6 +175,154 @@ describe('recordProblem', () => {
   })
 })
 
+const identity: SessionIdentity = {
+  key: 'local:s1',
+  host: 'local',
+  sessionId: 's1',
+  handle: 'term_1',
+  kind: 'terminal',
+  agent: 'claude',
+  label: 'worker',
+  project: 'example',
+  worktreePath: '/work/repo'
+}
+
+const facts: SessionFacts = {
+  observedAt: NOW,
+  session: {
+    present: true,
+    kind: 'terminal',
+    rawState: 'done',
+    status: 'done',
+    statusSince: 0,
+    reachable: true,
+    lastMessage: 'The change is in.',
+    lastTurnOutcome: 'success',
+    permissionWait: false,
+    ownerDraft: false
+  },
+  role: { supervisor: false, question: false, briefing: false, unknown: false },
+  holds: { projectPaused: false, agentPaused: false, projectExcluded: false, ownerQuestionOpen: false },
+  git: {
+    tip: 'a'.repeat(40),
+    branch: 'fix-x',
+    dirty: 1,
+    untracked: 0,
+    upstream: null,
+    ahead: null,
+    base: 'main',
+    aheadOfBase: 1,
+    mergedIntoBase: false,
+    mainCheckout: false,
+    remoteRepo: 'owner/repo',
+    remoteHost: 'forge.example',
+    lastCommitAt: 1
+  },
+  pr: 'none',
+  prSource: 'ok',
+  review: 'none',
+  reviewSource: 'ok',
+  gates: null,
+  files: {}
+}
+
+const receipt: GateReceipt = {
+  gateId: 'lint',
+  kind: 'lint',
+  tip: 'a'.repeat(40),
+  commandHash: 'abc',
+  exit: null,
+  timedOut: true,
+  passed: false,
+  durationMs: 5,
+  logPath: '/work/logs/lint.log',
+  logTail: 'x'.repeat(16_000),
+  at: NOW
+}
+
+/** A record the way the driver builds one: a work item, a receipt, a nudge and an intent. */
+function drivenRecord(): DriverRecord {
+  const settings = { ...DEFAULT_DRIVER_SETTINGS, mode: 'act' as const, actProjects: new Set(['example']) }
+  const input = { record: initialRecord(identity, NOW), identity, facts, policy: null, settings, now: NOW }
+  const { record: decided } = decideSession(input)
+  const nudged = recordNudge(decided, { at: NOW, rule: 'commit', factsKey: 'k', requestId: 'r', result: 'sent' })
+  const intent = { action: 'nudge' as const, rule: 'commit' as const, factsKey: 'k', requestKey: 'q', startedAt: NOW }
+  return withIntent(withReceipts(nudged, [receipt]), intent)
+}
+
+describe('recordProblem on records the driver builds', () => {
+  it('accepts a new record', () => {
+    assert.equal(recordProblem(initialRecord(identity, NOW)), null)
+  })
+
+  it('accepts a driven record after a round trip through the file', () => {
+    const built = drivenRecord()
+    assert.ok(built.work && built.work.criteria.length > 0 && built.criteria.length > 0)
+    assert.ok(writeRecord(paths, built, 0).ok)
+    const read = readRecord(paths, built.key, NOW)
+    assert.equal(read.error, undefined)
+    assert.equal(read.record?.receipts.length, 1)
+    assert.equal(read.record?.nudges.length, 1)
+  })
+})
+
+describe('recordProblem on damaged or planted records', () => {
+  const built = drivenRecord()
+  const work = built.work!
+  const many = (count: number, item: unknown): unknown[] => Array.from({ length: count }, () => item)
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ['unknown state', { state: 'exploded' }],
+    ['inherited name as state', { state: 'toString' }],
+    ['unknown previous state', { previous: 'exploded' }],
+    ['empty rule', { rule: '' }],
+    ['null nudge', { nudges: [null] }],
+    ['nudge without time', { nudges: [{ ...built.nudges[0], at: '1' }] }],
+    ['nudge with unknown result', { nudges: [{ ...built.nudges[0], result: 'maybe' }] }],
+    ['receipt without passed', { receipts: [{ ...receipt, passed: 'yes' }] }],
+    ['receipt without log tail', { receipts: [{ ...receipt, logTail: 4 }] }],
+    ['criterion without evidence', { criteria: [{ id: 'C1', kind: 'committed', status: 'met' }] }],
+    ['number in a string list', { failedGateTips: [1] }],
+    ['null in the escalations', { escalated: [null] }],
+    ['work without branch', { work: { ...work, branch: undefined } }],
+    ['work with a null criterion', { work: { ...work, criteria: [null] } }],
+    ['intent without request key', { intent: { ...built.intent, requestKey: 1 } }],
+    ['label that is not text', { label: {} }],
+    ['too many nudges', { nudges: many(1001, built.nudges[0]) }],
+    ['too many receipts', { receipts: many(501, receipt) }],
+    ['too many criteria', { criteria: many(101, built.criteria[0]) }],
+    ['too many alarms', { alarmsRaised: many(1001, 'a') }],
+    ['too long a string', { reason: 'x'.repeat(20_001) }],
+    ['too long a nested string', { receipts: [{ ...receipt, logTail: 'x'.repeat(20_001) }] }]
+  ]
+
+  for (const [name, change] of cases) {
+    it(`refuses ${name}`, () => {
+      assert.equal(typeof recordProblem({ ...built, ...change }), 'string')
+    })
+  }
+
+  it('refuses a number that JSON reads as infinite', () => {
+    assert.equal(typeof recordProblem({ ...built, stateSince: Infinity }), 'string')
+  })
+
+  it('sets a bad record aside and still lists the others', () => {
+    writeRecord(paths, record('local:good'), 0)
+    putRecordText('local:bad', JSON.stringify({ ...record('local:bad'), nudges: [null] }))
+    const result = listRecords(paths, NOW)
+    assert.deepEqual(result.records.map(r => r.key), ['local:good'])
+    assert.equal(result.errors.length, 1)
+    assert.ok(fs.existsSync(`${recordPath('local:bad')}.corrupt-${NOW}`))
+  })
+
+  it('sets a huge file aside without loading it', () => {
+    putRecordText('local:s1', JSON.stringify({ ...record(), padding: 'x'.repeat(11 * 1024 * 1024) }))
+    const result = readRecord(paths, 'local:s1', NOW)
+    assert.equal(result.record, null)
+    assert.match(result.error ?? '', /too large/)
+    assert.ok(fs.existsSync(`${recordPath('local:s1')}.corrupt-${NOW}`))
+  })
+})
+
 describe('readRecord', () => {
   it('returns null without an error for a missing file', () => {
     assert.deepEqual(readRecord(paths, 'local:s1', NOW), { record: null })
@@ -310,6 +459,28 @@ describe('journal', () => {
     const tail = readJournalTail(paths, 10_000)
     assert.equal(tail[0].at, 699)
     assert.ok(tail.length > 400 && tail.length < 520)
+  })
+})
+
+describe('journal tail of planted lines', () => {
+  it('returns only objects of the entry shape, at most count', () => {
+    appendJournal(paths, [entry(1), entry(2), entry(3)])
+    const planted = [
+      'null',
+      '7',
+      '"text"',
+      '[]',
+      '{}',
+      '{"at":9,"key":"k"}',
+      '{"at":"9","key":"k","event":"state","result":"done"}',
+      '{"at":1e999,"key":"k","event":"state","result":"done"}',
+      '{"at":9,"key":1,"event":"state","result":"done"}',
+      '{"at":9,"key":"k","event":1,"result":"done"}',
+      '{"at":9,"key":"k","event":"state","result":null}'
+    ]
+    fs.appendFileSync(paths.journalPath, `${planted.join('\n')}\n`)
+    assert.deepEqual(readJournalTail(paths, 10).map(e => e.at), [3, 2, 1])
+    assert.deepEqual(readJournalTail(paths, 2).map(e => e.at), [3, 2])
   })
 })
 
