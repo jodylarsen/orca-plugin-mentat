@@ -1,25 +1,28 @@
 /**
  * Whether an agent's last message holds a question the owner has not answered (docs/session-driver.md,
- * section 4.3). It fails closed: a question mark is a question unless it is plainly answered on the spot,
- * so a form nobody thought of holds a message back and never sends one. Fixed patterns only, and pure.
+ * section 4.3). It fails closed: a question mark is a question unless it is a wh-question that is plainly
+ * answered on the spot, so a form nobody thought of holds a message back. Fixed patterns only, and pure.
  */
 
 /** How much of the end of a message is read: all the driver keeps of one (`LAST_MESSAGE_MAX_CHARS` in `driver-facts.ts`). */
 export const QUESTION_WINDOW_CHARS = 2_000
 
-/** A question with one of these addresses the owner, offers an act or asks for a choice: a statement after it is no answer. */
+/** Only a question that begins like this can be answered on the spot: a yes/no question, a bare verb or a fragment never is. */
+const WH_QUESTION_RE = /^(?:why|what|how|where|when|who)\b/i
+/** A question with one of these addresses the owner, proposes something or asks for a choice: a statement after it is no answer. */
 const ADDRESSES_OWNER_RE = new RegExp(
   `\\b(?:${[
     'you|your|yours|shall|should|let me|want me|like me',
     '(?:may|can|could|do|would|will|must|might|am) i',
-    'which|prefer|preferences?|choose|pick|select|decide',
+    'which|or|prefer|preferences?|choose|pick|select|decide',
     'ok|okay|proceed|go ahead|confirm|approve|approval|permission|allowed|agreed?|objections?|thoughts|opinions?|feedback',
-    'sounds? (?:good|right|ok)|makes? sense|good to go'
+    'sounds? (?:good|right|ok)|makes? sense|good to go',
+    '(?:what|how) about|what if|why not'
   ].join('|')})\\b`,
   'i'
 )
-/** "Delete the old table?": an act that is offered without a word for the owner. */
-const OFFERS_ACT_RE = /(?:^|[:;,\u2013\u2014-]\s)(?:(?:and|or|so|then|also|now) ){0,3}(?:commit|push|merge|rebase|delete|remove|drop|deploy|release|publish|keep|rename|change|use|add|run|open|close|start|stop|continue|go|ready|fine)\b/i
+/** "What now, merge it?": an act that is offered without a word for the owner. */
+const OFFERS_ACT_RE = /[:;,\u2013\u2014-]\s(?:(?:and|so|then|also|now) ){0,3}(?:commit|push|merge|rebase|delete|remove|drop|deploy|release|publish|keep|rename|change|use|add|run|open|close|start|stop|continue|go|ready|fine)\b/i
 /** The driver knows these words in English only. A question in another script counts as one to the owner. */
 const OTHER_SCRIPT_RE = /(?!\p{Script=Latin})\p{L}/u
 /** A line that asks for a choice when it ends in a colon. */
@@ -44,6 +47,8 @@ const BULLET_RE = /^(?:[-*+\u2022\u2023\u25e6\u2013]\s|\|)/
 /** "1.", "(b)", "Option C". */
 const ORDERED_ITEM_RE = /^(?:\(?(?:\d{1,3}|[a-z])[.):](?=\s|[*_`]|$)|(?:option|choice|alternative|variant|approach|plan) (?:[a-z]|\d{1,3})\b)/i
 const ITEM_NUMBER_RE = /^\(?(?:\d{1,3}|[a-z])[.):]\s/i
+/** "Question:" before what is asked. */
+const LABEL_RE = /^[\p{L}\p{N} ]{1,30}:(?=[\s*_`])/u
 /** Markdown before the first word of a line. */
 const LINE_DECORATION_RE = /^[#>*_`~\s]+/
 const QUOTE_PREFIX_RE = /^\s*(?:>\s?)+/
@@ -169,9 +174,10 @@ function isStatement({ text, asks }: Sentence): boolean {
   return !asks && HAS_WORD_RE.test(words) && !/^[([\uff08]/.test(words) && !isItem(text) && !isClosing(text) && !endsInColon(text) && !ALTERNATIVES_RE.test(words)
 }
 
-function addressesOwner(question: string): boolean {
-  const words = undecorated(undecorated(question.replace(BULLET_RE, '')).replace(ITEM_NUMBER_RE, ''))
-  return ADDRESSES_OWNER_RE.test(words) || OFFERS_ACT_RE.test(words) || OTHER_SCRIPT_RE.test(words)
+/** A question that a statement right after it can answer. */
+function canBeAnswered(question: string): boolean {
+  const asked = [BULLET_RE, ITEM_NUMBER_RE, LABEL_RE].reduce((text, prefix) => undecorated(text.replace(prefix, '')), question)
+  return WH_QUESTION_RE.test(asked) && !ADDRESSES_OWNER_RE.test(asked) && !OFFERS_ACT_RE.test(asked) && !OTHER_SCRIPT_RE.test(asked)
 }
 
 /** There is text under the heading that is more than a closing line. */
@@ -183,7 +189,7 @@ function hasOpenQuestion({ kind, text }: Block, after: readonly Block[], isPart:
   // From the end, so that every question knows the first sentence after it that is none.
   for (const [i, sentence] of [...sentencesOf(text).entries()].reverse()) {
     if (!sentence.asks) isAnswered = isStatement(sentence)
-    else if (!isAnswered || (isPart && i === 0) || addressesOwner(sentence.text)) return true
+    else if (!isAnswered || (isPart && i === 0) || !canBeAnswered(sentence.text)) return true
   }
   return false
 }

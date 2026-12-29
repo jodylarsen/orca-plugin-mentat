@@ -491,13 +491,15 @@ nudge back (rule 14), never to count anything as done.
 | `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", a question mark that is not answered on the spot, or "Pick one:" and a list (below) | `needs_owner`, unless the one step it offers is the very step that is due and `driverAnswerNextStep` is on (the default): then that nudge goes, unless its kind is off, as `merge` is by default (§4.2) |
 | `none` | everything else, a closing courtesy included ("let me know if you have questions") | the pipeline rules decide |
 
-**Questions** (`src/session-driver-question.ts`). A question mark is a question unless it is plainly answered
-on the spot, whatever comes after it: options, a recommendation, a table or a long report. So a form nobody
-thought of holds a message back, which is the cheap mistake. A question is answered on the spot only when both
-hold:
+**Questions** (`src/session-driver-question.ts`). A question mark is a question, whatever comes after it:
+options, a recommendation, a table or a long report. So a form nobody thought of holds a message back, which
+is the cheap mistake. The only exception is a wh-question that is answered on the spot. All of this must hold:
 
-- It has no word that addresses the owner, offers an act or asks for a choice (`you`, `should`, `which`, `ok`,
-  "Delete ...?"; the lists are constants there), and is written in the Latin script.
+- After Markdown, a list marker and a label such as "Question:" it begins with `why`, `what`, `how`, `where`,
+  `when` or `who`. A yes/no question ("Is that fine?"), a bare verb ("Force-push the branch?") and a fragment
+  ("LGTM?") are questions whatever follows.
+- It has no word that addresses the owner, proposes something or asks for a choice (`you`, `should`, `which`,
+  `or`, "why not"; the lists are constants there), and is written in the Latin script.
 - A statement follows it in the same paragraph, or it is a heading or a bold line with content under it. "Let me
   know.", "I recommend the first.", text in brackets, an item of a list and a sentence with "or" are no
   statement.
@@ -1207,8 +1209,8 @@ Sessions:
 - A question that stands more than 2,000 characters before the end of the message is not seen, and an offer
   without a question mark more than 600. A choice without a question mark is seen only as a line that ends in a
   colon, with a list after it.
-- The words that address the owner are known in English only. In another language of the Latin script, a
-  question with a statement right after it counts as answered.
+- A wh-question that sounds rhetorical but was meant for the owner, with a statement right after it and none of
+  the words that address the owner, counts as answered.
 - A question mark in a report ("id = ?", a question with its answer in a list) can hold a session that asks
   nothing. It is then listed as waiting for the owner until its next turn.
 - A session left waiting or blocked holds its worktree until it moves.

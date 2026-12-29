@@ -257,7 +257,7 @@ describe('classifyLastMessage', () => {
       'BLOCKED: none',
       'Blocker: none',
       'The work is not blocked on anything.',
-      'Is it fast? Yes: 3 ms.\nThe change is in.',
+      'How fast is it? It takes 3 ms.\nThe change is in.',
       'The PR is open. Let me know if you have questions.',
       'Let me know if you have any questions or want changes.',
       'Let me know if anything looks off.',
