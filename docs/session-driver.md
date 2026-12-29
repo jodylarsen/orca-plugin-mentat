@@ -302,7 +302,7 @@ action is due, subject to the guards in §4.2.
 | 18a | A required gate could not be run on this tip (command not found, folder missing), and none failed | `blocked` | `unverifiable` | escalate; the run is tried again after 30 minutes, before a fix round for another gate, and is no fix round |
 | 18 | A required gate failed on this tip | `gates_failed`, or `blocked` past `maxGateRounds` | `fix-gates` / `round-cap` | nudge with the failures / escalate |
 | 19 | A required gate has no receipt for this tip | `gates_due` | `run-gates` | run the gates; a diff guard without a merge base is not started and waits with that reason |
-| 19a | As 20, and the branch tracks another remote than `origin` | `blocked` | `unverifiable` | escalate |
+| 19a | As 20, and the branch tracks, or is set to push to, another remote than `origin` | `blocked` | `unverifiable` | escalate |
 | 20 | `pushed` wanted, and no branch of `origin` that counts for the work (§3) has the tip | `needs_push` | `push` | nudge |
 | 21 | A pull-request criterion wanted, forge not set up | `blocked` | `unverifiable` | escalate |
 | 22 | The pull request, or below its CI state or review verdict, was not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes`, once for the work and its tip |
