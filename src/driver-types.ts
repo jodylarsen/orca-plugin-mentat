@@ -79,6 +79,12 @@ export interface WorkItem {
   source: WorkSource
   /** When the owner accepted the work (`owner-accepted`), in ms since the epoch. */
   acceptedAt?: number
+  /** The tip the owner accepted. A commit after it needs a new acceptance. */
+  acceptedTip?: string
+  /** Increases when the criteria or the acceptance change, so an owner action can name the work it was shown. */
+  rev?: number
+  /** The tip the exit routine was asked for. It is asked once for a work item and tip. */
+  exitAskedTip?: string
   createdAt: number
 }
 
@@ -108,6 +114,10 @@ export interface SessionFact {
   permissionWait: boolean | null
   /** The owner has unsent text in the session's composer. `null`: not known. */
   ownerDraft: boolean | null
+  /** When Orca reported `lastTurnOutcome`, ms since the epoch; absent when no report was seen. */
+  lastTurnEndedAt?: number
+  /** Another session in the same worktree is in a turn or waiting for input. The driver then acts on neither. */
+  siblingBusy?: boolean
 }
 
 /** Why the driver leaves a session alone whatever its work looks like. */
@@ -148,6 +158,12 @@ export interface GitFact {
   ahead: number | null
   /** The base branch the collector resolved (project rules, then the remote's default branch); null when none. */
   base: string | null
+  /**
+   * The exact ref the base comparisons used, for example `origin/main`; null when the base could
+   * not be resolved. A base the project rules name is never replaced by another branch: when it
+   * does not resolve, `base` still names it and the comparisons are null.
+   */
+  baseRef?: string | null
   /** Commits on HEAD that the base branch lacks; null when the base could not be resolved. */
   aheadOfBase: number | null
   /** HEAD is contained in the base branch; null when not known. */
@@ -173,8 +189,14 @@ export interface PrFact {
   draft: boolean
   merged: boolean
   closed: boolean
-  /** `no`: the forge reports a conflict with the base. */
+  /** `no`: the forge reports a conflict with the base. Only `yes` allows a merge nudge. */
   mergeable: 'yes' | 'no' | 'unknown'
+  /** The forge reported a conflict once and it is not confirmed yet (`mergeable` is then `unknown`). */
+  conflictSuspected?: boolean
+  /**
+   * `success` needs at least one check that ran and succeeded on the head. `none`: the forge
+   * answered and there are no checks. `unknown`: the answer was incomplete or could not be read.
+   */
   ci: CiState
   /** Names of failed CI checks, capped. */
   ciFailing: string[]
@@ -188,6 +210,15 @@ export interface ReviewFact {
   round: number
   /** `delta`: the verdict covers only the changes since an earlier round. Absent: the whole pull request. */
   scope?: 'whole' | 'delta'
+  /** Delta runs: the head the delta starts from, when the run recorded it. */
+  fromHead?: string
+  /**
+   * What the verdict rests on. `whole`: a whole-PR review of this head. `delta-chain`: a delta
+   * review whose start chains back, through the earlier delta runs, to the head of the last
+   * whole-PR round, and enough whole-PR rounds came first. `delta-unanchored`: a delta review
+   * without that chain. Only `whole` and `delta-chain` can meet `review-clean`. Absent: `whole`.
+   */
+  basis?: 'whole' | 'delta-chain' | 'delta-unanchored'
   /** Folder of the review run, for the nudge. */
   runDir: string
 }
@@ -290,6 +321,16 @@ export interface ProjectPolicy {
   /** Completion criteria for work in this project; absent: the `driverDefaultCriteria` setting. */
   criteria?: CriterionKind[]
   /**
+   * Paths for the `file-exists` criterion, one criterion for each: relative to the worktree,
+   * forward slashes, no `..`. Required when `criteria` names `file-exists`.
+   */
+  files?: string[]
+  /**
+   * The project lists required gates and its `criteria` leave out `gates-pass` on purpose. Without
+   * this the rules file has a problem: required gates that nothing waits for.
+   */
+  gatesWaived?: boolean
+  /**
    * The project's repository on its forge, as `owner/name`. When set, pull requests and CI are read
    * only for a worktree whose `origin` is this repository; a worktree that points elsewhere has no
    * forge facts. Absent: the worktree's own `origin` decides which repository is asked.
@@ -312,8 +353,14 @@ export interface GateReceipt {
   kind: GateKind
   /** Full SHA the gate ran on. */
   tip: string
-  /** Hash of the gate's argv and folder, so a changed command or folder voids the receipt. */
+  /**
+   * Hash of the gate's argv and folder, so a changed command or folder voids the receipt. For the
+   * built-in diff guards it also covers the merge base the diff was taken from and the version of
+   * the guards, so the same tip against another base needs a new run.
+   */
   commandHash: string
+  /** Diff guards only: the merge base the diff was taken from. */
+  mergeBase?: string
   exit: number | null
   timedOut: boolean
   /** Exit 0, not timed out, started, and the tip and tree were unchanged when it ended. */
@@ -534,8 +581,8 @@ export interface JournalEntry {
   from?: WorkState
   to: WorkState
   rule: RuleId
-  /** `state`: a state change. Otherwise the action kind or `alarm`. */
-  event: 'state' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result'
+  /** `state`: a state change. `owner`: something the owner did in the panel. Otherwise the action kind or `alarm`. */
+  event: 'state' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result' | 'owner'
   /** `would`: observe mode, or an action a guard held back. */
   result: 'done' | 'would' | 'failed' | 'unknown'
   mode: DriverMode
@@ -564,6 +611,14 @@ export interface DriverSessionView {
   held?: string
   criteria: CriterionResult[]
   criteriaSource?: WorkSource
+  /** The work item shown, its revision and tip: an owner action sends them back and is refused when they changed. */
+  workKey?: string
+  workRev?: number
+  tip?: string
+  /** Paths of the work's `file-exists` criteria. */
+  files?: string[]
+  /** The pull request is merged and these criteria were not met by a check of their own. */
+  unverified?: CriterionKind[]
   nudges: number
   lastNudgeAt?: number
   prUrl?: string
@@ -611,10 +666,16 @@ export interface DriverView {
   counts: Record<string, number>
   /** Sessions with unfinished-looking work and no completion criteria. */
   withoutCriteria: number
+  /** When sessions were last judged. A pass that failed before judging leaves it alone; `lastPassAt` is the last attempt. */
+  lastObservedAt?: number | null
   /** Driven sessions, most urgent first, capped. */
   sessions: DriverSessionView[]
+  /** How many there are when `sessions` was capped. */
+  sessionTotal?: number
   /** Sessions code has no further step for (`blocked`, `session_lost`, `unknown` that lasts). */
   escalations: DriverSessionView[]
+  /** How many there are when `escalations` was capped. */
+  escalationTotal?: number
   gates: DriverGatesView
   /** Newest first, capped. */
   recent: JournalEntry[]
