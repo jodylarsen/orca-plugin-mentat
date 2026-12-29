@@ -75,7 +75,7 @@ export interface WorkRunResult {
 }
 
 /** Room in the prompt above the diff cap for what is not the diff: the opening, the branch line and the author context. */
-const PROMPT_OVERHEAD_BYTES = 2 * 4000 + 2000
+const PROMPT_OVERHEAD_BYTES = 2 * 4000 + 3000
 /** Sends every changed file as its diff only: a whole review has no full-text part. */
 const NO_FULL_TEXT: readonly string[] = ['*']
 
@@ -157,11 +157,11 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   // A whole review sends the diff alone; a delta review the diff and the full text of the changed source files.
   const input = fromHead ? built.input : built.diff
   let prompt: string
+  const fence = (deps.fence ?? drawFence)([input, context, branch, repo])
   if (fromHead) {
-    const fence = (deps.fence ?? drawFence)([built.input, context, branch, repo])
     prompt = buildDeltaPrompt({ repo, number: 0, title: '', base, head, fromHead, ciNote: '', context, input: built.renderInput(fence), fence, work: { branch } })
   } else {
-    prompt = buildWorkPrompt({ repo, branch, base, baseRef: baseRef.ref, head, context, diff: built.diff })
+    prompt = buildWorkPrompt({ repo, branch, base, baseRef: baseRef.ref, head, context, diff: built.diff, fence })
   }
   // As the pull-request flow scans: the input under the size cap, the whole prompt, and what git printed before a NUL or a name was escaped.
   const reasons = [
