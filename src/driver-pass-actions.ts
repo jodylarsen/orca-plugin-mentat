@@ -7,18 +7,19 @@
  */
 import { isDeepStrictEqual } from 'node:util'
 import { listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
+import { HOUR_MS, MAX_NUDGES_PER_HOUR, type DeliveryLedger } from './driver-deliveries'
 import { gitFactProblem } from './driver-git'
 import { LOCAL_HOST, collectRemoteFacts, completeFacts, canonicalPath, createGitReader, drivenByWorktree, readWorld, sessionLabel, shadowOf, type FactContext, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
 import { entryFor, errorText, journal, updateOutcome, type GateRunRequest, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
 import { readRecord } from './driver-store'
-import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, SessionFacts, SessionIdentity } from './driver-types'
+import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, NudgeRecord, SessionFacts, SessionIdentity } from './driver-types'
 import { dueAdvisoryGates, gateCommandHash, isDiffGuardsGate } from './quality-gates'
 import { decideSession, recordNudge, withIntent } from './session-driver'
 import { workStateLabel } from './work-states'
 
 export const MAX_NUDGES_PER_PASS = 3
-export const MAX_NUDGES_PER_HOUR = 12
-export const HOUR_MS = 60 * 60_000
+/** Attempts Orca refused in one pass. They are no messages, so they do not use up the limit on those. */
+export const MAX_REFUSED_PER_PASS = 10
 /** Orca refused a message: the same one is not tried again for this long. */
 const REFUSED_WAIT_MS = 30 * 60_000
 const MAX_WOULD_SEEN = 5_000
@@ -183,15 +184,31 @@ function cancel(run: PassRun, o: Outcome, event: 'nudge' | 'run-gates', why: str
 // Messages
 // ---------------------------------------------------------------------------
 
+/** Messages of the last hour, over all sessions; text when that is not known. */
+function sentLastHour({ deps }: PassRun): number | string {
+  try {
+    return deps.deliveries.times().filter((at) => deps.now() - at < HOUR_MS).length
+  } catch (err: unknown) {
+    return `it is not known how many messages went out: ${errorText(err)}`
+  }
+}
+
+/** Orca refused a message about this very step a short time ago. */
+function refusedLately({ record, decision }: Outcome, now: number): boolean {
+  const isSame = (n: NudgeRecord): boolean => (n.progressKey !== undefined ? n.progressKey === decision.progressKey : n.factsKey === decision.factsKey)
+  return record.nudges.some((n) => n.result === 'failed' && n.clearedAt === undefined && isSame(n) && now - n.at < REFUSED_WAIT_MS)
+}
+
 /** Why no message goes out now whatever the session needs, or null. */
 function sendingStopped(run: PassRun, o: Outcome): string | null {
   const { deps } = run
-  const lastHour = deps.nudgeTimes().filter((at) => deps.now() - at < HOUR_MS).length
   if (run.blocked) return run.blocked
+  const lastHour = sentLastHour(run)
+  if (typeof lastHour === 'string') return lastHour
   if (run.sent >= MAX_NUDGES_PER_PASS) return `${MAX_NUDGES_PER_PASS} messages went out in this pass`
+  if (run.refused >= MAX_REFUSED_PER_PASS) return `Orca refused ${run.refused} messages in this pass`
   if (lastHour >= MAX_NUDGES_PER_HOUR) return `${lastHour} messages went out in the last hour (limit ${MAX_NUDGES_PER_HOUR})`
-  const refused = o.record.nudges.at(-1)
-  if (refused?.result === 'failed' && refused.factsKey === o.decision.factsKey && deps.now() - refused.at < REFUSED_WAIT_MS) return 'Orca refused this message a short time ago'
+  if (refusedLately(o, deps.now())) return 'Orca refused this message a short time ago'
   return deps.mayAct(o.target.identity.project)
 }
 
@@ -204,6 +221,19 @@ async function trySend(run: PassRun, look: SecondLook, nudge: Nudge, requestKey:
   }
 }
 
+/** Change the ledger; when that fails nothing more goes out in this pass, and the text says why. */
+function inLedger(run: PassRun, change: (ledger: DeliveryLedger) => void): string | null {
+  try {
+    change(run.deps.deliveries)
+    return null
+  } catch (err: unknown) {
+    const why = `the list of messages sent could not be written: ${errorText(err)}`
+    run.errors.push(why)
+    run.blocked ??= why
+    return why
+  }
+}
+
 const JOURNAL_RESULT = { sent: 'done', failed: 'failed', unknown: 'unknown' } as const
 
 async function sendOne(run: PassRun, o: Outcome, planned: Nudge): Promise<void> {
@@ -212,13 +242,17 @@ async function sendOne(run: PassRun, o: Outcome, planned: Nudge): Promise<void> 
   const look = await secondLook(run, o)
   if (typeof look === 'string') return cancel(run, o, 'nudge', look)
   const nudge = nudgeOf(look.decision)
-  const { factsKey } = o.decision
-  if (!nudge || nudge.rule !== planned.rule || look.decision.factsKey !== factsKey) return cancel(run, o, 'nudge', changedReason(look.decision))
-  run.sent += 1
+  const { factsKey, progressKey } = o.decision
+  if (!nudge || nudge.rule !== planned.rule || look.decision.factsKey !== factsKey || look.decision.progressKey !== progressKey) return cancel(run, o, 'nudge', changedReason(look.decision))
   const at = run.deps.now()
+  // Entered first: a message that is not in the ledger must not go out.
+  const notEntered = inLedger(run, (ledger) => ledger.note({ id: requestKey, at, result: 'unknown' }))
+  if (notEntered) return cancel(run, o, 'nudge', notEntered)
   const { result, requestId, detail } = await trySend(run, look, nudge, requestKey)
-  if (result !== 'failed') run.deps.noteNudge(at)
-  updateOutcome(run, o, (r) => withIntent(recordNudge(r, { at, rule: nudge.rule, factsKey, result, ...(requestId ? { requestId } : {}) }), null))
+  if (result === 'failed') run.refused += 1
+  else run.sent += 1
+  inLedger(run, (ledger) => ledger.settle(requestKey, result))
+  updateOutcome(run, o, (r) => withIntent(recordNudge(r, { at, rule: nudge.rule, factsKey, ...(progressKey !== undefined ? { progressKey } : {}), result, ...(requestId ? { requestId } : {}) }), null))
   journal(run, [entryFor(run, o, { event: 'nudge', result: JOURNAL_RESULT[result], detail: detail ?? nudge.subject })])
 }
 

@@ -197,6 +197,37 @@ describe('what a pass sends', () => {
     assert.equal(refused.world.sent.length, 2)
   })
 
+  it('does not let refused messages use up the messages of a pass', async () => {
+    const list = Array.from({ length: 4 }, (_, i): [FakeSession, FakeTree] => [session(`s${i}`, { updatedAt: T0 - HOUR - i * MINUTE }), DIRTY])
+    const { world, pass } = setup(...list)
+    world.onSend = ({ identity }) => void (world.sendResult = identity.sessionId === 's0' ? { result: 'sent' } : { result: 'failed', detail: 'refused' })
+    const res = await pass()
+    assert.deepEqual([world.sent.length, res.sent, world.nudgeTimes.length], [4, 1, 1])
+  })
+
+  it('tries a bounded number of messages in a pass when Orca refuses them all', async () => {
+    const list = Array.from({ length: 20 }, (_, i): [FakeSession, FakeTree] => [session(`s${i}`), DIRTY])
+    const { world, pass } = setup(...list)
+    world.sendResult = { result: 'failed', detail: 'refused' }
+    await pass()
+    assert.equal(world.sent.length, 10)
+  })
+
+  it('waits after a refusal also when other facts moved, and not when the step did', async () => {
+    const { world, pass } = setup([session('s1'), DIRTY])
+    world.sendResult = { result: 'failed', detail: 'refused' }
+    await pass()
+    // CI has nothing to do with the commit that is due.
+    world.pr = pullRequest({ ci: 'failure', ciFailing: ['build'] })
+    world.now += 2 * MINUTE
+    await pass()
+    assert.equal(world.sent.length, 1)
+    world.trees.set('/work/s1', tree({ dirty: 1, tip: 'd'.repeat(40) }))
+    world.now += 2 * MINUTE
+    await pass()
+    assert.equal(world.sent.length, 2)
+  })
+
   it('counts a message an earlier process may have sent and sends none in its place', async () => {
     const { dir, world, deps, pass, journal } = setup([session('s1'), DIRTY])
     await pass({ settings: actSettings({ driverMode: 'observe' }) })

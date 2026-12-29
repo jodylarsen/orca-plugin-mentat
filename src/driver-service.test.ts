@@ -218,6 +218,61 @@ describe('the limits over a reload', () => {
     assert.equal(s.world.sent.length, 1)
   })
 
+  const many = (count: number): Array<[FakeSession, FakeTree]> => Array.from({ length: count }, (_, i) => [session(`s${i}`, { updatedAt: T0 - HOUR - i * MINUTE }), DIRTY])
+
+  it('is one hourly limit for two windows that take turns', async () => {
+    const s = setup({}, ...many(30))
+    const other = createDriverService(s.deps)
+    services.push(other)
+    for (let i = 0; i < 5; i++) {
+      for (const service of [s.service, other]) {
+        await service.passNow()
+        s.world.now += 30_000
+      }
+    }
+    assert.equal(s.world.sent.length, 12)
+  })
+
+  it('holds after a reload when the journal has moved on or was rotated', async () => {
+    const s = setup({}, ...many(30))
+    for (let i = 0; i < 4; i++) {
+      await s.service.passNow()
+      s.world.now += MINUTE
+    }
+    assert.equal(s.world.sent.length, 12)
+    const line = { key: 'local:x', to: 'working', rule: 'working', event: 'state', mode: 'act', result: 'done', at: s.world.now } as const
+    appendJournal(s.deps.paths, Array.from({ length: 501 }, () => line))
+    const reloaded = createDriverService(s.deps)
+    services.push(reloaded)
+    await reloaded.passNow()
+    fs.renameSync(s.deps.paths.journalPath, `${s.deps.paths.journalPath}.1`)
+    const again = createDriverService(s.deps)
+    services.push(again)
+    await again.passNow()
+    assert.equal(s.world.sent.length, 12)
+  })
+
+  it('counts a message a stopped process may have sent', async () => {
+    const s = setup({}, ...many(30))
+    await s.service.passNow()
+    for (let i = 0; i < 10; i++) {
+      const record = recordOf(s.dir, `s${i}`)
+      writeRecord(s.deps.paths, { ...record, intent: { action: 'nudge', rule: 'commit', factsKey: 'k', requestKey: `lost-${i}`, startedAt: s.world.now } }, record.rev)
+    }
+    s.world.now += MINUTE
+    await s.service.passNow()
+    await s.service.passNow()
+    assert.equal(s.world.sent.length, 3, '3 sent, 10 that may have been')
+  })
+
+  it('sends nothing when the ledger cannot be written', async () => {
+    const s = setup({}, [session('s1'), DIRTY])
+    fs.mkdirSync(path.join(s.deps.paths.dir, 'deliveries.json'), { recursive: true })
+    await s.service.passNow()
+    assert.equal(s.world.sent.length, 0)
+    assert.match(s.service.view()?.error ?? '', /how many messages/)
+  })
+
   it('sends nothing once the mode was switched during the pass', async () => {
     const s = setup({}, [session('s1'), DIRTY])
     let lists = 0

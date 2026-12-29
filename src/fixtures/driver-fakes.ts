@@ -162,7 +162,11 @@ export class FakeWorld {
   readonly sent: NudgeRequest[] = []
   readonly started: GateRunRequest[] = []
   readonly notes: string[] = []
-  readonly nudgeTimes: number[] = []
+  /** The messages that count for the hour, by request key. */
+  readonly delivered = new Map<string, number>()
+  get nudgeTimes(): number[] {
+    return [...this.delivered.values()]
+  }
   readonly prAsked: string[] = []
   readonly gitCwds: string[] = []
 
@@ -287,8 +291,11 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
       if (world.sendResult instanceof Error) throw world.sendResult
       return world.sendResult
     },
-    nudgeTimes: () => world.nudgeTimes,
-    noteNudge: (at) => void world.nudgeTimes.push(at),
+    deliveries: {
+      times: () => world.nudgeTimes,
+      note: ({ id, at }) => void world.delivered.set(id, at),
+      settle: (id, result) => void (result === 'failed' && world.delivered.delete(id))
+    },
     gateJob: () => world.job,
     gatesGivenUp: () => null,
     startGateRun: (request) => {

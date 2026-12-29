@@ -6,6 +6,7 @@
 import type { DriverPolicyConfig, DriverDecision, DriverRecord, DriverView, GateDef, JournalEntry, NudgeRecord, SessionFacts, SessionIdentity } from './driver-types'
 import type { FactContext, FactDeps, RemoteFacts, Target, World } from './driver-pass-facts'
 import { sessionLabel } from './driver-pass-facts'
+import type { DeliveryLedger } from './driver-deliveries'
 import type { PolicyState } from './driver-policy-store'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { appendJournal, readRecord, writeRecord, type DriverPaths } from './driver-store'
@@ -57,9 +58,8 @@ export interface DriverPassDeps extends FactDeps {
   readPolicy: () => PolicyState
   worktreeExists: (worktreePath: string) => boolean
   sendNudge: (request: NudgeRequest) => Promise<NudgeSendResult>
-  /** Times of the messages sent lately, over all sessions. */
-  nudgeTimes: () => readonly number[]
-  noteNudge: (at: number) => void
+  /** The messages of the last day, over all sessions and processes. */
+  deliveries: DeliveryLedger
   /** The gate job in flight, if any. */
   gateJob: () => GateJobInFlight | null
   /** Why the gates of this session are not run again yet at this commit, or null. */
@@ -100,7 +100,10 @@ export interface PassRun {
   blocked: string | null
   readonly outcomes: Map<string, Outcome>
   changed: boolean
+  /** Messages that went out, or may have. */
   sent: number
+  /** Messages Orca refused. */
+  refused: number
   started: number
 }
 

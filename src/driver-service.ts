@@ -7,16 +7,16 @@
  */
 import { holdFact, turnOutcomeFromEvent } from './driver-facts'
 import { cleanUpDriverFiles, type CleanupFs } from './driver-cleanup'
+import { createDeliveryLedger } from './driver-deliveries'
 import { createGateJob, type GateJobDeps } from './driver-gate-job'
 import type { LockDeps } from './driver-lock'
 import { createLockKeeper } from './driver-lock-keeper'
-import { HOUR_MS } from './driver-pass-actions'
 import { createDriverMemory, type FactDeps } from './driver-pass-facts'
 import { changeRecord, errorText, type GateRunRequest } from './driver-pass-run'
 import { approvePolicy, policyState } from './driver-policy-store'
 import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './driver-runner'
 import type { DriverRuntimeSettings } from './driver-settings'
-import { appendJournal, listRecords, readJournalTail, type DriverPaths } from './driver-store'
+import { appendJournal, listRecords, type DriverPaths } from './driver-store'
 import type { CriterionKind, CriterionResult, DriverRecord, DriverSessionView, DriverView } from './driver-types'
 import { settingsPart } from './driver-view'
 import { driverNote, sessionView, withOwnerAccepted, withOwnerCriteria } from './session-driver'
@@ -29,7 +29,6 @@ export const EVENT_GAP_MS = 30_000
 export const LONG_PASS_MS = 10 * 60_000
 const MIN_STALE_MS = 10 * 60_000
 const STALE_INTERVALS = 3
-const SEED_ENTRIES = 500
 const MAX_OUTCOMES = 2_000
 const SHA256_RE = /^[0-9a-f]{64}$/
 const BUSY = 'The driver is busy in another Orca window. Try again in a moment.'
@@ -102,6 +101,7 @@ const asksAcceptance = (record: DriverRecord): boolean => record.work?.criteria.
 export function createDriverService(deps: DriverServiceDeps): DriverService {
   const { paths } = deps
   const memory = createDriverMemory()
+  const deliveries = createDeliveryLedger(paths, deps.now)
   let started = false
   let stopped = false
   let running: Promise<DriverPassResult> | null = null
@@ -113,7 +113,6 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   let lastEndedAt = 0
   let lastMs = 0
   let last: DriverView | undefined
-  let nudgeTimes: number[] | null = null
 
   const report = (what: unknown): void => deps.logError('driver', what)
   const keeper = createLockKeeper({
@@ -139,21 +138,8 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     }
   })
 
-  /** Messages of the last hour. After a start they are read from the journal, so a reload does not lift the limit. */
-  const seedNudges = (): string | null => {
-    if (nudgeTimes) return null
-    try {
-      const sent = readJournalTail(paths, SEED_ENTRIES).filter((e) => e.event === 'nudge' && (e.result === 'done' || e.result === 'unknown'))
-      nudgeTimes = sent.map((e) => e.at)
-      return null
-    } catch (err: unknown) {
-      return `the journal could not be read, so it is not known how many messages went out: ${errorText(err)}`
-    }
-  }
-
   const mayAct = (project: string): string | null => {
     if (stopped) return 'the driver was stopped'
-    if (!nudgeTimes) return 'it is not known how many messages went out lately'
     const { mode, actProjects } = deps.settings()
     if (mode !== 'act') return `the mode is now ${mode}`
     if (!actProjects.has(project)) return 'the driver may no longer act in this project'
@@ -188,10 +174,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     readPolicy: () => policyState({ paths, policyFile: settings.policyFile }),
     worktreeExists: deps.worktreeExists,
     sendNudge: deps.sendNudge,
-    nudgeTimes: () => nudgeTimes ?? [],
-    noteNudge: (at) => {
-      nudgeTimes = [...(nudgeTimes ?? []).filter((t) => at - t < HOUR_MS), at]
-    },
+    deliveries,
     gateJob: gates.current,
     gatesGivenUp: gates.gaveUp,
     startGateRun: gates.start,
@@ -209,10 +192,9 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
 
   const onePass = async (): Promise<DriverPassResult> => {
     const began = deps.now()
-    const seedProblem = seedNudges()
     const late = lastMs > LONG_PASS_MS ? [`the pass before took ${Math.round(lastMs / 60_000)} minutes`] : []
     const settings = deps.settings()
-    const result = await runDriverPass(passDeps(settings, [...late, ...(seedProblem ? [seedProblem] : [])]))
+    const result = await runDriverPass(passDeps(settings, late))
     lastEndedAt = deps.now()
     lastMs = lastEndedAt - began
     last = result.view

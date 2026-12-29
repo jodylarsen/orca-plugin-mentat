@@ -186,10 +186,24 @@ function liveTargets(world: World, driven: ReadonlyMap<string, SessionIdentity>)
   })
 }
 
+/** A message whose sending was never settled may have arrived: it counts for the limits of every session. */
+function enterLostMessages(run: PassRun, records: readonly DriverRecord[]): void {
+  const { deliveries } = run.deps
+  try {
+    for (const { intent } of records) if (intent?.action === 'nudge') deliveries.note({ id: intent.requestKey, at: intent.startedAt, result: 'unknown' })
+    deliveries.times()
+  } catch (err: unknown) {
+    const why = `it is not known how many messages went out: ${errorText(err)}`
+    run.errors.push(why)
+    run.blocked ??= why
+  }
+}
+
 async function judgeSessions(run: PassRun): Promise<void> {
   const { deps, world } = run
   const listed = listRecords(deps.paths, run.now)
   for (const error of listed.errors) storeFailed(run, error)
+  enterLostMessages(run, listed.records)
   const records = new Map(listed.records.map((r) => [r.key, r]))
   const driven = drivenByWorktree(world.entries, records)
   const targets = [...liveTargets(world, driven), ...goneTargets(run, listed.records, driven)]
@@ -249,7 +263,7 @@ async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: num
   const runtimeId = (await orcaRuntimeId(deps.cli)) ?? before
   const restarted = before !== undefined && runtimeId !== before
   const ctx = contextOf(deps, policy, now, restarted)
-  const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems], blocked: world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, started: 0 }
+  const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems], blocked: world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0 }
   await judgeSessions(run)
   notifyNews(run)
   noteHeld(run)
