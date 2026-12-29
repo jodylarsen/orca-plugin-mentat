@@ -135,6 +135,7 @@ describe('a pass with advisory gates', () => {
     world.now += 2 * MINUTE
     await pass()
     assert.deepEqual(world.started.slice(1).map((r) => [r.advisory, r.gates.map((g) => g.id)]), [[true, ['lint']]])
+    assert.deepEqual(world.started.slice(1).map((r) => r.projectGates.map((g) => g.id)), [['test', 'lint']], 'the diff guards know every gate of the project')
     world.pr = pullRequest({ ci: 'success' })
     world.now += 2 * MINUTE
     await pass()

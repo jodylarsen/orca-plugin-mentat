@@ -3,16 +3,19 @@
  *
  * `scanDiff` reads a branch's diff and reports changes that can make a check pass without fixing
  * anything: a deleted test, a new skip marker, a new lint or type-check suppression, a change to
- * CI or linter configuration. It finds candidates for a person to judge; it proves nothing.
+ * CI or linter configuration, a change to a file that says what an approved gate does. It finds candidates for a person to judge; it proves nothing.
  *
  * Pure. Only added lines count for markers, since removing a suppression is an improvement.
  */
+import type { GateDef } from './driver-types'
+import { gatesDefinedBy, isPackageFile, runsPackageScripts } from './gate-definitions'
+
 /**
  * Bump on every change to what the guards find: the rules here, how the diff is read, or the git
  * options `driver-gate-runner.ts` takes the diff with. It is part of a receipt's command hash, so
  * the results of the old guards stop counting.
  */
-export const DIFF_GUARDS_VERSION = 1
+export const DIFF_GUARDS_VERSION = 2
 
 export type GuardKind = 'deleted-test' | 'skip-marker' | 'suppression' | 'gate-config'
 
@@ -193,11 +196,32 @@ function lostTest({ change, oldPath, newPath }: FileChange): GuardFinding[] {
   return text === '' ? [] : [{ kind: 'deleted-test', file: oldPath, line: null, text }]
 }
 
-function scanFile(file: FileChange): GuardFinding[] {
+/** What the guards know of the project's gates. */
+export interface GateSources {
+  /** Every approved gate of the project, not only those that are due. */
+  gates: readonly GateDef[]
+  /** Changed package.json files, by their new path, whose `scripts` differ or could not be compared. */
+  changedScripts: ReadonlySet<string>
+}
+
+const NO_SOURCES: GateSources = { gates: [], changedScripts: new Set() }
+
+/** The finding for a file that decides what gates and linters check, or none. */
+function gateConfig(file: FileChange, unreadable: string, { gates, changedScripts }: GateSources): GuardFinding[] {
+  const paths = [...new Set([file.newPath, file.oldPath])]
+  const scriptsChanged = changedScripts.has(file.newPath)
+  const source = paths.map((p) => ({ p, ids: gatesDefinedBy(p, gates, scriptsChanged) })).find(({ ids }) => ids.length > 0)
+  const config = source?.p ?? paths.find((p) => GATE_CONFIG_FILE.test(p))
+  if (config === undefined) return []
+  const used = source ? `; it says what the ${source.ids.length === 1 ? 'gate' : 'gates'} ${source.ids.join(', ')} ${source.ids.length === 1 ? 'does' : 'do'}` : ''
+  return [{ kind: 'gate-config', file: config, line: null, text: `${unreadable || `file ${file.change}`}${used}` }]
+}
+
+function scanFile(file: FileChange, sources: GateSources): GuardFinding[] {
   const findings = lostTest(file)
   const unreadable = file.binary && file.change !== 'deleted' ? `the change to ${file.newPath} cannot be read as text` : ''
-  const config = [file.newPath, file.oldPath].find((p) => GATE_CONFIG_FILE.test(p))
-  if (config !== undefined) findings.push({ kind: 'gate-config', file: config, line: null, text: unreadable || `file ${file.change}` })
+  const config = gateConfig(file, unreadable, sources)
+  if (config.length > 0) findings.push(...config)
   else if (unreadable && (SOURCE_FILES.test(file.newPath) || isTestFile(file.newPath))) {
     // What it hides is not known; "suppression" is the nearest kind.
     findings.push({ kind: 'suppression', file: file.newPath, line: null, text: unreadable })
@@ -214,8 +238,16 @@ function scanFile(file: FileChange): GuardFinding[] {
  * Scan the output of `git diff --unified=0 --no-color -M --text <merge-base>..<tip>`. Never throws:
  * text it cannot place in a file is skipped.
  */
-export function scanDiff(diff: string): GuardFinding[] {
-  return readFiles(diff).flatMap(scanFile)
+export function scanDiff(diff: string, sources: GateSources = NO_SOURCES): GuardFinding[] {
+  return readFiles(diff).flatMap((file) => scanFile(file, sources))
+}
+
+/** The changed package.json files a gate takes its command from, with the path of each side (null: not there), so that the caller can read and compare them. */
+export function packageFilesToCompare(diff: string, gates: readonly GateDef[]): Array<{ before: string | null; after: string | null; file: string }> {
+  if (!gates.some(runsPackageScripts)) return []
+  return readFiles(diff)
+    .filter(({ oldPath, newPath }) => isPackageFile(oldPath) || isPackageFile(newPath))
+    .map(({ oldPath, newPath, change }) => ({ before: change === 'added' ? null : oldPath, after: change === 'deleted' ? null : newPath, file: newPath }))
 }
 
 /** One line per finding, at most `max` of them, then how many were left out. */

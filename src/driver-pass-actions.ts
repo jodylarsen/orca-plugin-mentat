@@ -268,7 +268,7 @@ async function gateRequest(run: PassRun, look: SecondLook | string, planned: Gat
   }
   const { mergeBase, policy } = look.remote
   const currentHashes = new Set((policy?.gates ?? []).map((g) => gateCommandHash(g, mergeBase)))
-  return { key: identity.key, requestKey, identity, policySha256: look.policySha256, worktreePath: binding.worktreePath, tip: action.tip, ...(mergeBase ? { mergeBase } : {}), gates, ...(action.advisory ? { advisory: true } : {}), currentHashes }
+  return { key: identity.key, requestKey, identity, policySha256: look.policySha256, worktreePath: binding.worktreePath, tip: action.tip, ...(mergeBase ? { mergeBase } : {}), gates, projectGates: policy?.gates ?? [], ...(action.advisory ? { advisory: true } : {}), currentHashes }
 }
 
 /** The gates of a run, for the journal. */

@@ -37,6 +37,8 @@ export interface GateRunRequest {
   tip: string
   mergeBase?: string
   gates: GateDef[]
+  /** Every approved gate of the project, for the diff guards. */
+  projectGates: readonly GateDef[]
   /** Only gates the work does not wait for. */
   advisory?: boolean
   /** Command hashes of all the project's gates as they are now. */

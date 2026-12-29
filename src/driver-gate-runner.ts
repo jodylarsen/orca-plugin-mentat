@@ -11,8 +11,9 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { formatGuardFindings, scanDiff } from './diff-guards'
+import { formatGuardFindings, packageFilesToCompare, scanDiff } from './diff-guards'
 import type { DriverPolicyConfig, GateDef, GateReceipt } from './driver-types'
+import { scriptsDiffer } from './gate-definitions'
 import { scrubSecrets, windowsBatchProblem, type Semaphore, type runTestCommand } from './pr-lifecycle-test'
 import { gateCommandHash, isDiffGuardsGate } from './quality-gates'
 import { quoteName } from './work-item'
@@ -71,6 +72,8 @@ export interface GateRunInput {
   /** Where the branch left its base, for the built-in diff guards. Without it that gate fails. */
   mergeBase?: string
   gates: readonly GateDef[]
+  /** Every approved gate of the project: the diff guards report a change to what these run. Default: `gates`. */
+  projectGates?: readonly GateDef[]
   /**
    * Asked right before every gate and once after the last: a reason not to go on (the driver was
    * switched off, the project paused, the lock lost), or null. An error counts as a reason. Default:
@@ -347,15 +350,30 @@ export function gateAvailability(config: DriverPolicyConfig, lookup: MachineLook
 // Gates
 // ---------------------------------------------------------------------------
 
+/**
+ * The changed package.json files whose `scripts` differ. Read from the commits; `cat-file blob` runs no
+ * text conversion. A side that cannot be read counts as a change.
+ */
+async function changedScripts(input: GateRunInput, diff: string, gates: readonly GateDef[]): Promise<Set<string>> {
+  const read = async (commit: string, file: string | null): Promise<string | null> =>
+    file === null ? null : readGit(input, ['--no-replace-objects', 'cat-file', 'blob', `${commit}:${file}`]).catch((err: unknown) => `cannot be read: ${errorText(err)}`)
+  const changed = new Set<string>()
+  for (const { before, after, file } of packageFilesToCompare(diff, gates)) {
+    if (scriptsDiffer(await read(input.mergeBase ?? '', before), await read(input.tip, after))) changed.add(file)
+  }
+  return changed
+}
+
 async function runDiffGuards(input: GateRunInput, logPath: string): Promise<GateResult> {
   if (!input.mergeBase) return notRun('no merge base known')
   const started = input.deps.now()
+  const gates = input.projectGates ?? input.gates
   // --text shows a file that attributes mark as binary. The options after it override settings that
   // would change the diff's format or leave files out.
   const diff = await readGit(input, [
     '--no-replace-objects', 'diff', '--unified=0', '--no-color', '-M', '--text', '--no-ext-diff', '--no-textconv', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', `${input.mergeBase}..${input.tip}`
   ])
-  const findings = scanDiff(diff)
+  const findings = scanDiff(diff, { gates, changedScripts: await changedScripts(input, diff, gates) })
   const log = scrubSecrets(formatGuardFindings(findings, Number.POSITIVE_INFINITY)).text
   fs.writeFileSync(logPath, log === '' ? 'no findings\n' : `${log}\n`, { mode: 0o600 })
   const passed = findings.length === 0

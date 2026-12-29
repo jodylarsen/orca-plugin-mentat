@@ -349,7 +349,7 @@ describe('runGates: real git and a real command', () => {
     git: (...args: string[]) => Promise<string>
     write: (file: string, text: string) => void
     commit: () => Promise<string>
-    run: (gates: GateDef[], mergeBase?: string, env?: Record<string, string | undefined>) => ReturnType<typeof runGates>
+    run: (gates: GateDef[], mergeBase?: string, env?: Record<string, string | undefined>, projectGates?: GateDef[]) => ReturnType<typeof runGates>
   }
   /** A repository with `a.py` holding `fail` and a `.gitignore` for `out/`, committed. */
   async function repo(): Promise<Repo> {
@@ -376,7 +376,7 @@ describe('runGates: real git and a real command', () => {
     const slot = createSemaphore(1)
     return {
       root, home, globalConfig, git: run, write, commit,
-      run: async (gates, mergeBase, env = { XDG_CONFIG_HOME: NO_CONFIG }) => runGates({ worktreePath: root, tip: await run('rev-parse', 'HEAD'), mergeBase, gates, deps: { runCommand: runTestCommand, git, now: () => NOW, logDir: tempDir(), slot, env: { ...process.env, HOME: home, USERPROFILE: home, ...env } } })
+      run: async (gates, mergeBase, env = { XDG_CONFIG_HOME: NO_CONFIG }, projectGates) => runGates({ worktreePath: root, tip: await run('rev-parse', 'HEAD'), mergeBase, gates, ...(projectGates ? { projectGates } : {}), deps: { runCommand: runTestCommand, git, now: () => NOW, logDir: tempDir(), slot, env: { ...process.env, HOME: home, USERPROFILE: home, ...env } } })
     }
   }
   /** Passes only when the file on disk says so, whatever the commit says. */
@@ -392,6 +392,22 @@ describe('runGates: real git and a real command', () => {
     assert.deepEqual(out.receipts.map((x) => [x.gateId, x.passed]), [['guards', false], ['ignored', true]])
     assert.equal(out.receipts[0].logTail, 'suppression a.py:2: y = 2  # noqa')
     assert.match(out.voided ?? '', /untracked/)
+  })
+
+  it('reports a change to what a gate of the project runs, also when only the guards are due', async () => {
+    const r = await repo()
+    r.write('package.json', '{ "version": "1", "scripts": { "test": "run all" } }\n')
+    r.write('check.sh', 'run all\n')
+    const mergeBase = await r.commit()
+    const projectGates = [guards, gate('check', { argv: ['bash', 'check.sh'] }), gate('unit', { argv: ['npm', 'test'] })]
+    const tail = async (): Promise<string> => (await r.run([guards], mergeBase, undefined, projectGates)).receipts[0].logTail
+    r.write('package.json', '{ "version": "2", "scripts": { "test": "run all" } }\n')
+    await r.commit()
+    assert.equal(await tail(), '', 'a new version changes no script')
+    r.write('package.json', '{ "version": "2", "scripts": { "test": "true" } }\n')
+    r.write('check.sh', 'true\n')
+    await r.commit()
+    assert.equal(await tail(), 'gate-config check.sh: file changed; it says what the gate check does\ngate-config package.json: file changed; it says what the gate unit does')
   })
 
   it('takes a pass of the guards for its own merge base only', async () => {

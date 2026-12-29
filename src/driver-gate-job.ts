@@ -110,8 +110,8 @@ export function createGateJob(deps: GateJobDeps): GateJob {
   const run = async (request: GateRunRequest, held: Held): Promise<void> => {
     try {
       const logDir = path.join(deps.paths.gateLogsDir, recordFileName(request.key).replace(/\.json$/, ''))
-      const { worktreePath, tip, mergeBase, gates } = request
-      const outcome = await runGates({ worktreePath, tip, ...(mergeBase ? { mergeBase } : {}), gates, mayContinue: () => stopReason(request, held), deps: { runCommand, git: deps.git, now: deps.now, logDir, slot } })
+      const { worktreePath, tip, mergeBase, gates, projectGates } = request
+      const outcome = await runGates({ worktreePath, tip, ...(mergeBase ? { mergeBase } : {}), gates, projectGates, mayContinue: () => stopReason(request, held), deps: { runCommand, git: deps.git, now: deps.now, logDir, slot } })
       noteEnd(request, outcome.voided)
       const lost = held.lost()
       if (lost) deps.onError(`the gate results of ${request.key} were dropped: ${lost}`)
