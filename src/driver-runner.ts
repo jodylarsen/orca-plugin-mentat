@@ -390,7 +390,7 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   } catch (err: unknown) {
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
-  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
+  const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
   // The check says nothing of sessions the owner may have paused.
   const rows = outcomes && run && !knowsHolds(run.world) ? [] : outcomes && driverRows(outcomes, { now, stallMinutes: deps.settings.stallMinutes })
   return { view, ...(rows ? { rows } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }

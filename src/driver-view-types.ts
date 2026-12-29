@@ -51,6 +51,8 @@ export interface DriverSessionView {
   quietSince?: number
   /** Since when it waits for what it waits for now, when that is known. */
   waitSince?: number
+  /** Said of a repository that is driven under a name another one, which is excluded, has too. */
+  nameNote?: string
   /** What the owner can lift with `driver.clearHold`; absent when nothing. */
   holds?: DriverHold[]
   nudges: number

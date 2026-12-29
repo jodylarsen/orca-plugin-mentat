@@ -5,9 +5,10 @@
  */
 import { readList } from './driver-facts'
 import { cleanText } from './driver-scrub'
-import { entryMeaning, onlyOneLeft, sharingName, splitExclusions, type RepoNames } from './driver-shared-names'
+import { entryMeaning, onlyOneLeft, sharingName, splitExclusions, type ActSettings, type RepoNames } from './driver-shared-names'
 import type { DriverPolicyConfig, DriverSettings } from './driver-types'
 import { findProjectName, slugProject, writableName } from './project-name'
+import { isObserved } from './session-driver-guards'
 import { isProjectExcluded, type CliRunner } from './supervisor-state'
 import { oneLine, quoteName } from './work-item'
 
@@ -68,6 +69,13 @@ function sharedNames(lists: ReadonlyArray<[where: string, names: string[]]>, rep
     }
     return entryMeaning([name], left, repos) === undefined ? [`${where}: ${quoteName(name, 80)} is the name of an excluded repository; write "${namesThere([left])}" for the one that is left`] : []
   }))
+}
+
+/** What the tab says beside a session of a repository that is driven only because the others of its name are excluded, or undefined. */
+export function nameNote(settings: ActSettings, project: string): string | undefined {
+  const others = sharingName(settings, project).filter((name) => name !== project.toLowerCase())
+  if (others.length === 0 || isObserved(settings, project)) return undefined
+  return `Driven under a name that another repository has too: ${groupNames(others)}, which is excluded.`
 }
 
 /** One line for each list with a name Orca does not know, and for each name several repositories have. */

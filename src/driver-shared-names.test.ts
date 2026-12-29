@@ -4,6 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { driverTabHtml } from '../panel/driver-tab.js'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import type { GateDef, ProjectPolicy } from './driver-types'
 import { FakeWorld, HOUR, T0, actSettings, passDeps, policyWith, pullRequest, recordOf, session, tree } from './fixtures/driver-fakes'
@@ -106,6 +107,9 @@ describe('two repositories with one name for the driver', () => {
     assert.deepEqual(acts(), [['app-web/edit'], ['app-web/gate']])
     assert.equal(recordOf(dir, 'app.web/edit').state, 'unmanaged')
     assert.equal(view.projectProblems, undefined)
+    const line = /Driven under a name that another repository has too: app\.web, which is excluded\./
+    assert.deepEqual(view.sessions.map((s) => [s.project, line.test(s.nameNote ?? '')]), [['app-web', true], ['app-web', true]])
+    assert.match(driverTabHtml(view, {}, { nowMs: T0 }), line)
   })
 
   it('still drives none of three when one is excluded', async () => {
@@ -150,6 +154,7 @@ describe('two repositories with one name for the driver', () => {
     const { view } = await pass()
     assert.deepEqual(acts(), [['app.web/edit'], ['app.web/gate']])
     assert.equal(view.projectProblems, undefined)
+    assert.ok(view.sessions.every((s) => s.nameNote === undefined))
   })
 
   it('forgets the names it read before when the list cannot be read any more', async () => {

@@ -988,7 +988,8 @@ cannot be told, so for acting it means none and for holding it means all (`src/d
 - The driver only observes the sessions of every repository of such a group, whatever the setting says: no message, gate run or
   notification. The rules under that name are applied to none of them, so their work is judged by the default criteria.
 - A pause under the name holds all of them. So does an exclusion, unless it is spelled exactly like one of them and is not the canonical
-  name. When such exclusions leave one repository, that one is driven again, and its rules apply. `app.web` in the exclusions
+  name. When such exclusions leave one repository, that one is driven again, and its rules apply; the rows of its sessions on the
+  Driver tab name the excluded ones it shares its name with. `app.web` in the exclusions
   leaves `app-web`; `app-web` excludes both, since it is the canonical name, so rename a repository to keep `app.web`.
 - An entry of the setting or the rules that is spelled exactly like an excluded one of the group is not taken for the one that is left.
 

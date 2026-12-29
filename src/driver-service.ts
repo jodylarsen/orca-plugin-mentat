@@ -301,7 +301,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   }
 
   const putInView = (record: DriverRecord): void => {
-    const swap = (row: DriverSessionView): DriverSessionView => (row.key === record.key ? sessionView(record, row.prUrl) : row)
+    const swap = (row: DriverSessionView): DriverSessionView => (row.key === record.key ? { ...sessionView(record, row.prUrl), ...(row.nameNote ? { nameNote: row.nameNote } : {}) } : row)
     rows = rows.map(swap)
     if (last) last = { ...last, sessions: last.sessions.map(swap), escalations: last.escalations.map(swap) }
   }

@@ -4,6 +4,7 @@ import type { Outcome } from './driver-pass-run'
 import { forgeViews } from './driver-forge-health'
 import type { ForgeHostReads } from './driver-forge-types'
 import type { PolicyState } from './driver-policy-store'
+import { nameNote } from './driver-project-names'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { NO_WORK_TEXT, noWorkCode, recentStops } from './driver-stops'
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, WithoutWorkView } from './driver-types'
@@ -46,6 +47,12 @@ const byUrgency = (a: DriverSessionView, b: DriverSessionView): number => workSt
 function rowOf({ record, facts }: Outcome): DriverSessionView {
   const { pr } = facts
   return sessionView(record, pr && pr !== 'none' ? pr.url : undefined)
+}
+
+/** The row as the tab shows it. */
+function shownRow(o: Outcome, settings: DriverRuntimeSettings): DriverSessionView {
+  const note = nameNote(settings, o.target.identity.project)
+  return { ...rowOf(o), ...(note ? { nameNote: note } : {}) }
 }
 
 /** Work that looks unfinished and that nobody said when it is finished. */
@@ -101,7 +108,7 @@ function sessionPart(input: ViewInput): SessionPart {
   }
   const counts = zeroCounts()
   for (const o of outcomes) counts[o.record.state] += 1
-  const rows = outcomes.map((o) => ({ row: rowOf(o), record: o.record }))
+  const rows = outcomes.map((o) => ({ row: shownRow(o, settings), record: o.record }))
   const driven = rows.filter((r) => r.record.work !== null).map((r) => r.row)
   const undecided = rows.filter((r) => isListed(r.row, r.record, { now, stallMinutes: settings.stallMinutes })).map((r) => r.row)
   const leftAlone = withoutWork(outcomes, settings, now)

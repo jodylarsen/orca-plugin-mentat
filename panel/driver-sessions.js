@@ -45,6 +45,7 @@ function sessionHeadHtml(s, machine) {
     <div class="driver-head"><b>${esc(s.label || s.key)}</b> ${statePill(machine, s.state)}</div>
     ${unreadHtml(s)}
     <div class="ins-k" title="${esc(s.worktreePath)}">${esc(where)} · since ${esc(fmtWhen(s.since))}</div>
+    ${s.nameNote ? `<div class="ins-k">${esc(s.nameNote)}</div>` : ''}
     <div>${esc(s.reason)}</div>
     <div><span class="ins-k">Next step:</span> ${esc(s.next || 'none')}</div>`
 }
