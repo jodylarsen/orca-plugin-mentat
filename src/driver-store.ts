@@ -1,0 +1,370 @@
+/**
+ * The session driver's files under `<stateDir>/driver/` (docs/session-driver.md §6):
+ * one record per session, the journal and the heartbeat.
+ *
+ * Synchronous Node file calls only, so the same code works on Windows, macOS and
+ * Linux, and nothing in this process can run between a read and the write that
+ * depends on it. No CLI, git or network call belongs here.
+ *
+ * A read that fails is reported as a problem, never as "nothing there".
+ */
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import type { DriverRecord, JournalEntry } from './driver-types'
+
+export interface DriverPaths {
+  dir: string
+  sessionsDir: string
+  journalPath: string
+  heartbeatPath: string
+  lockPath: string
+  gateLogsDir: string
+  archiveDir: string
+}
+
+export interface DriverHeartbeat {
+  at: number
+  durationMs: number
+  sessions: number
+  errors: string[]
+  pid: number
+}
+
+export const JOURNAL_MAX_BYTES = 5 * 1024 * 1024
+const JOURNAL_TAIL_BYTES = 512 * 1024
+
+const MAX_FILE_NAME = 120
+const HASH_LENGTH = 8
+/** Sets the hash apart. Sanitising never produces it, so a hashed name never equals an unhashed one. */
+const HASH_MARK = '~'
+const RECORD_SUFFIX = '.json'
+const WINDOWS_DEVICE = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i
+
+const RENAME_RETRIES = 5
+const RENAME_BACKOFF_MS = 20
+const TRANSIENT_RENAME = ['EPERM', 'EACCES', 'EBUSY']
+/** Failures of this process rather than of the file: a record must not be set aside for them. */
+const PROCESS_LIMITS = ['EMFILE', 'ENFILE', 'ENOMEM']
+
+let tmpCounter = 0
+
+export function driverPaths(stateDir: string): DriverPaths {
+  const dir = path.join(stateDir, 'driver')
+  return {
+    dir,
+    sessionsDir: path.join(dir, 'sessions'),
+    journalPath: path.join(dir, 'journal.jsonl'),
+    heartbeatPath: path.join(dir, 'heartbeat.json'),
+    lockPath: path.join(dir, 'driver.lock'),
+    gateLogsDir: path.join(dir, 'gate-logs'),
+    archiveDir: path.join(dir, 'archive')
+  }
+}
+
+function errorCode(err: unknown): string {
+  return typeof err === 'object' && err !== null && 'code' in err ? String(err.code) : ''
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/** Rename, retried while a Windows scanner or reader holds one of the files. */
+function renameWithRetry(from: string, to: string): void {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(from, to)
+      return
+    } catch (err: unknown) {
+      if (attempt >= RENAME_RETRIES || !TRANSIENT_RENAME.includes(errorCode(err))) throw err
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RENAME_BACKOFF_MS * attempt)
+    }
+  }
+}
+
+/** Temp file in the same folder, then rename with the Windows retry. Creates the folder. Removes the temp file on failure. */
+export function writeJsonAtomic(file: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  tmpCounter += 1
+  const tmp = `${file}.tmp.${process.pid}.${tmpCounter}`
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(value)}\n`, 'utf8')
+    renameWithRetry(tmp, file)
+  } catch (err: unknown) {
+    fs.rmSync(tmp, { force: true })
+    throw err
+  }
+}
+
+function sanitise(part: string): string {
+  return part.replace(/[^A-Za-z0-9._-]/g, '_').replace(/\.{2,}/g, '_')
+}
+
+/**
+ * A file name safe on every OS for a record key `${host}:${sessionId}`: `<host>__<sessionId>.json`.
+ * A hash of the key is added whenever the plain name could also stand for another key: a character
+ * was replaced, the name is too long, the `__` joint could be read elsewhere, or the key has capital
+ * letters (Windows and macOS ignore case in file names).
+ */
+export function recordFileName(key: string): string {
+  const colon = key.indexOf(':')
+  const host = colon < 0 ? key : key.slice(0, colon)
+  const session = colon < 0 ? '' : key.slice(colon + 1)
+  const plain = colon < 0 ? sanitise(key) : `${sanitise(host)}__${sanitise(session)}`
+  const exact = colon >= 0 && plain === `${host}__${session}`
+  const oneJoint = !host.includes('__') && !host.endsWith('_')
+  const device = WINDOWS_DEVICE.test(plain)
+  const fits = plain.length + RECORD_SUFFIX.length <= MAX_FILE_NAME
+  if (exact && oneJoint && !device && fits && key === key.toLowerCase()) return `${plain}${RECORD_SUFFIX}`
+  const hash = createHash('sha256').update(key).digest('hex').slice(0, HASH_LENGTH)
+  const room = MAX_FILE_NAME - RECORD_SUFFIX.length - HASH_MARK.length - HASH_LENGTH
+  const stem = (device ? `_${plain}` : plain).slice(0, room)
+  return `${stem}${HASH_MARK}${hash}${RECORD_SUFFIX}`
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+const RECORD_STRINGS = ['key', 'host', 'sessionId', 'state', 'rule', 'reason']
+const RECORD_NUMBERS = ['stateSince', 'lastProgressAt', 'lastSeenAt', 'rev']
+const RECORD_ARRAYS = ['criteria', 'failedGateTips', 'failedCiHeads', 'nudges', 'receipts', 'alarmsRaised', 'escalated']
+const RECORD_NULLABLE_OBJECTS = ['work', 'intent']
+
+/** Shape check of a parsed record. Returns a problem or null. Does not check every nested field. */
+export function recordProblem(raw: unknown): string | null {
+  if (!isObject(raw)) return 'not a JSON object'
+  if (raw.schema !== 1) return 'schema is not 1'
+  const text = RECORD_STRINGS.find(field => typeof raw[field] !== 'string')
+  if (text) return `${text} is not a string`
+  const num = RECORD_NUMBERS.find(field => !Number.isFinite(raw[field]))
+  if (num) return `${num} is not a number`
+  if (!Number.isInteger(raw.rev) || (raw.rev as number) < 0) return 'rev is not a whole number'
+  if (raw.kind !== 'terminal' && raw.kind !== 'chat') return 'kind is not terminal or chat'
+  if (raw.next !== null && typeof raw.next !== 'string') return 'next is not a string or null'
+  const list = RECORD_ARRAYS.find(field => !Array.isArray(raw[field]))
+  if (list) return `${list} is not an array`
+  const nested = RECORD_NULLABLE_OBJECTS.find(field => raw[field] !== null && !isObject(raw[field]))
+  return nested ? `${nested} is not an object or null` : null
+}
+
+interface RecordRead {
+  record: DriverRecord | null
+  error?: string
+}
+
+/** Rename a file that cannot be used to `<name>.corrupt-<now>`, so the next pass rebuilds the record. */
+function setAside(file: string, now: number, problem: string): RecordRead {
+  const error = `${path.basename(file)}: ${problem}`
+  try {
+    renameWithRetry(file, `${file}.corrupt-${now}`)
+    return { record: null, error }
+  } catch (err: unknown) {
+    return { record: null, error: `${error}; not renamed: ${errorText(err)}` }
+  }
+}
+
+function readRecordFile(file: string, now: number): RecordRead {
+  let raw: unknown
+  try {
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch (err: unknown) {
+    if (errorCode(err) === 'ENOENT') return { record: null }
+    if (PROCESS_LIMITS.includes(errorCode(err))) return { record: null, error: errorText(err) }
+    return setAside(file, now, errorText(err))
+  }
+  const problem = recordProblem(raw)
+  return problem ? setAside(file, now, problem) : { record: raw as DriverRecord }
+}
+
+function recordPath(paths: DriverPaths, key: string): string {
+  return path.join(paths.sessionsDir, recordFileName(key))
+}
+
+/**
+ * Missing file: `{ record: null }`. Unreadable, unparsable or wrong-shape file: it is renamed aside
+ * and `{ record: null, error }` is returned. A process-wide limit (too many open files) leaves it.
+ */
+export function readRecord(paths: DriverPaths, key: string, now: number): RecordRead {
+  return readRecordFile(recordPath(paths, key), now)
+}
+
+export function listRecords(paths: DriverPaths, now: number): { records: DriverRecord[]; errors: string[] } {
+  let names: string[]
+  try {
+    names = fs.readdirSync(paths.sessionsDir)
+  } catch (err: unknown) {
+    return { records: [], errors: errorCode(err) === 'ENOENT' ? [] : [errorText(err)] }
+  }
+  const reads = names
+    .filter(name => name.endsWith(RECORD_SUFFIX))
+    .sort()
+    .map(name => readRecordFile(path.join(paths.sessionsDir, name), now))
+  return {
+    records: reads.flatMap(read => (read.record ? [read.record] : [])),
+    errors: reads.flatMap(read => (read.error ? [read.error] : []))
+  }
+}
+
+/** The `rev` on disk; 0 when there is no file. Throws when a file is there and its `rev` cannot be read. */
+function currentRev(file: string): number {
+  let text: string
+  try {
+    text = fs.readFileSync(file, 'utf8')
+  } catch (err: unknown) {
+    if (errorCode(err) === 'ENOENT') return 0
+    throw err
+  }
+  const raw: unknown = JSON.parse(text)
+  if (!isObject(raw) || typeof raw.rev !== 'number') throw new Error(`${path.basename(file)} has no rev`)
+  return raw.rev
+}
+
+/**
+ * Optimistic write: nothing is written when the `rev` on disk is not `expectedRev`. Throws when the
+ * file on disk cannot be read (`readRecord` sets such a file aside).
+ *
+ * The check closes the race between writers in this process, since every call here is synchronous.
+ * Two processes could still both pass it; that is accepted, because only the holder of the driver
+ * lock writes records.
+ */
+export function writeRecord(
+  paths: DriverPaths,
+  record: DriverRecord,
+  expectedRev: number
+): { ok: true; record: DriverRecord } | { ok: false; reason: 'stale'; currentRev: number } {
+  const file = recordPath(paths, record.key)
+  const found = currentRev(file)
+  if (found !== expectedRev) return { ok: false, reason: 'stale', currentRev: found }
+  const next: DriverRecord = { ...record, rev: expectedRev + 1 }
+  writeJsonAtomic(file, next)
+  return { ok: true, record: next }
+}
+
+/** Moves the record file to `archive/` (name plus `.<now>`). Missing file: no error. */
+export function archiveRecord(paths: DriverPaths, key: string, now: number): void {
+  fs.mkdirSync(paths.archiveDir, { recursive: true })
+  try {
+    renameWithRetry(recordPath(paths, key), path.join(paths.archiveDir, `${recordFileName(key)}.${now}`))
+  } catch (err: unknown) {
+    if (errorCode(err) !== 'ENOENT') throw err
+  }
+}
+
+function journalLine(entry: JournalEntry): string {
+  return `${JSON.stringify(entry).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')}\n`
+}
+
+/** The size of the journal and whether its last line was cut off (a crash during an append). */
+function journalEnd(file: string): { size: number; cutOff: boolean } {
+  let fd: number
+  try {
+    fd = fs.openSync(file, 'r')
+  } catch (err: unknown) {
+    if (errorCode(err) === 'ENOENT') return { size: 0, cutOff: false }
+    throw err
+  }
+  try {
+    const { size } = fs.fstatSync(fd)
+    const last = Buffer.alloc(1)
+    const cutOff = size > 0 && fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a
+    return { size, cutOff }
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+/**
+ * Appends one JSON line per entry with a single `appendFileSync` call. A file larger than `maxBytes`
+ * is first renamed to `journal.jsonl.1`. When that rename fails the entries are still appended and
+ * the failure is thrown afterwards.
+ */
+export function appendJournal(paths: DriverPaths, entries: readonly JournalEntry[], maxBytes: number = JOURNAL_MAX_BYTES): void {
+  if (entries.length === 0) return
+  fs.mkdirSync(paths.dir, { recursive: true })
+  const lines = entries.map(journalLine).join('')
+  const end = journalEnd(paths.journalPath)
+  const rotate = end.size > maxBytes
+  let rotated = false
+  try {
+    if (rotate) {
+      renameWithRetry(paths.journalPath, `${paths.journalPath}.1`)
+      rotated = true
+    }
+  } finally {
+    fs.appendFileSync(paths.journalPath, end.cutOff && !rotated ? `\n${lines}` : lines, 'utf8')
+  }
+}
+
+/** The end of a file as whole lines: at most `maxBytes`, without a first line that starts before them. */
+function readTailLines(file: string, maxBytes: number): string[] {
+  let fd: number
+  try {
+    fd = fs.openSync(file, 'r')
+  } catch (err: unknown) {
+    if (errorCode(err) === 'ENOENT') return []
+    throw err
+  }
+  try {
+    const { size } = fs.fstatSync(fd)
+    // One byte more than asked for, to tell whether the window starts on a line boundary.
+    const start = Math.max(0, size - maxBytes - 1)
+    const buffer = Buffer.alloc(size - start)
+    const read = fs.readSync(fd, buffer, 0, buffer.length, start)
+    const lines = buffer.toString('utf8', 0, read).split('\n')
+    return start > 0 ? lines.slice(1) : lines
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    // Not JSON (a line cut off by a crash, a damaged file): the callers treat it as unreadable.
+    return undefined
+  }
+}
+
+function isJournalEntry(value: unknown): value is JournalEntry {
+  return isObject(value) && typeof value.at === 'number' && typeof value.key === 'string'
+}
+
+/**
+ * The last `count` entries of the current journal file, newest first. Lines that do not parse are
+ * skipped. A missing file is empty; any other read failure is thrown.
+ */
+export function readJournalTail(paths: DriverPaths, count: number): JournalEntry[] {
+  if (count <= 0) return []
+  return readTailLines(paths.journalPath, JOURNAL_TAIL_BYTES)
+    .map(parseJson)
+    .filter(isJournalEntry)
+    .slice(-count)
+    .reverse()
+}
+
+export function writeHeartbeat(paths: DriverPaths, beat: DriverHeartbeat): void {
+  writeJsonAtomic(paths.heartbeatPath, beat)
+}
+
+function isHeartbeat(value: unknown): value is DriverHeartbeat {
+  if (!isObject(value)) return false
+  const numbers = [value.at, value.durationMs, value.sessions, value.pid]
+  const { errors } = value
+  return numbers.every(n => Number.isFinite(n)) && Array.isArray(errors) && errors.every(e => typeof e === 'string')
+}
+
+/** The last heartbeat; null when it is unknown (no file, or one that cannot be read or used). */
+export function readHeartbeat(paths: DriverPaths): DriverHeartbeat | null {
+  let text: string
+  try {
+    text = fs.readFileSync(paths.heartbeatPath, 'utf8')
+  } catch {
+    // Missing or unreadable: both mean nothing is known about the last pass.
+    return null
+  }
+  const raw = parseJson(text)
+  return isHeartbeat(raw) ? raw : null
+}

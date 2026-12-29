@@ -1,0 +1,332 @@
+import { afterEach, beforeEach, describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import {
+  appendJournal,
+  archiveRecord,
+  driverPaths,
+  listRecords,
+  readHeartbeat,
+  readJournalTail,
+  readRecord,
+  recordFileName,
+  recordProblem,
+  writeHeartbeat,
+  writeJsonAtomic,
+  writeRecord,
+  type DriverPaths
+} from './driver-store'
+import type { DriverRecord, JournalEntry } from './driver-types'
+
+const NOW = 1_000_000
+
+let root = ''
+let paths: DriverPaths
+
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'driver-store-'))
+  paths = driverPaths(root)
+})
+afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
+
+function record(key = 'local:s1', extra: Partial<DriverRecord> = {}): DriverRecord {
+  const [host, sessionId] = key.split(':')
+  return {
+    schema: 1,
+    key,
+    host,
+    sessionId,
+    kind: 'terminal',
+    work: null,
+    state: 'working',
+    stateSince: NOW,
+    rule: 'working',
+    reason: 'The agent is in a turn.',
+    next: null,
+    criteria: [],
+    failedGateTips: [],
+    failedCiHeads: [],
+    nudges: [],
+    intent: null,
+    receipts: [],
+    alarmsRaised: [],
+    escalated: [],
+    lastProgressAt: NOW,
+    lastSeenAt: NOW,
+    rev: 0,
+    ...extra
+  }
+}
+
+function entry(n: number, extra: Partial<JournalEntry> = {}): JournalEntry {
+  return { at: n, key: 'local:s1', to: 'working', rule: 'working', event: 'state', result: 'done', mode: 'observe', ...extra }
+}
+
+function recordPath(key: string): string {
+  return path.join(paths.sessionsDir, recordFileName(key))
+}
+
+function putRecordText(key: string, text: string): void {
+  fs.mkdirSync(paths.sessionsDir, { recursive: true })
+  fs.writeFileSync(recordPath(key), text)
+}
+
+describe('driverPaths', () => {
+  it('puts everything under <stateDir>/driver', () => {
+    const dir = path.join(root, 'driver')
+    assert.deepEqual(paths, {
+      dir,
+      sessionsDir: path.join(dir, 'sessions'),
+      journalPath: path.join(dir, 'journal.jsonl'),
+      heartbeatPath: path.join(dir, 'heartbeat.json'),
+      lockPath: path.join(dir, 'driver.lock'),
+      gateLogsDir: path.join(dir, 'gate-logs'),
+      archiveDir: path.join(dir, 'archive')
+    })
+  })
+})
+
+describe('writeJsonAtomic', () => {
+  it('creates the folder, replaces the content and leaves no temp file', () => {
+    const file = path.join(root, 'a', 'b', 'x.json')
+    writeJsonAtomic(file, { v: 1 })
+    writeJsonAtomic(file, { v: 2 })
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 2 })
+    assert.deepEqual(fs.readdirSync(path.dirname(file)), ['x.json'])
+  })
+
+  it('removes the temp file when the rename fails', () => {
+    const file = path.join(root, 'taken')
+    fs.mkdirSync(path.join(file, 'inside'), { recursive: true })
+    assert.throws(() => writeJsonAtomic(file, { v: 1 }))
+    assert.deepEqual(fs.readdirSync(root), ['taken'])
+  })
+})
+
+describe('recordFileName', () => {
+  it('keeps an ordinary key readable', () => {
+    assert.equal(recordFileName('local:abc-123.x'), 'local__abc-123.x.json')
+  })
+
+  it('never yields a separator or "..", and hashes what it changed', () => {
+    for (const key of ['local:a/b', 'local:a\\b', 'local:a:b', 'local:../../etc', '..:..', 'local:..', 'no-colon', '']) {
+      const name = recordFileName(key)
+      assert.match(name, /^[A-Za-z0-9._~-]+\.json$/, key)
+      assert.ok(!name.includes('..'), key)
+      assert.match(name, /~[0-9a-f]{8}\.json$/, key)
+    }
+  })
+
+  it('caps very long keys and keeps them apart', () => {
+    const a = recordFileName(`local:${'x'.repeat(500)}a`)
+    const b = recordFileName(`local:${'x'.repeat(500)}b`)
+    assert.ok(a.length <= 120 && b.length <= 120)
+    assert.notEqual(a, b)
+  })
+
+  it('gives different names to keys that could read the same', () => {
+    const pairs: Array<[string, string]> = [
+      ['local:a/b', 'local:a\\b'],
+      ['local:a/b', 'local:a_b'],
+      ['a_:b', 'a:_b'],
+      ['a__b:c', 'a:b__c'],
+      ['local:ABC', 'local:abc'],
+      ['local:Abc', 'local:aBc'],
+      ['local:x', 'local__x']
+    ]
+    for (const [one, two] of pairs) {
+      assert.notEqual(recordFileName(one).toLowerCase(), recordFileName(two).toLowerCase(), `${one} ${two}`)
+    }
+    const hashed = recordFileName('local:a/b')
+    const lookalike = `local:${hashed.slice('local__'.length, -'.json'.length).replace('~', '-')}`
+    assert.notEqual(recordFileName(lookalike), hashed)
+  })
+
+  it('does not start a name with a Windows device name', () => {
+    assert.ok(!/^(con|nul)\./i.test(recordFileName('con.example:s1')))
+  })
+})
+
+describe('recordProblem', () => {
+  it('accepts a complete record', () => {
+    assert.equal(recordProblem(record()), null)
+  })
+
+  it('names what is wrong', () => {
+    const bad: unknown[] = [
+      null,
+      [],
+      'text',
+      { ...record(), schema: 2 },
+      { ...record(), key: 1 },
+      { ...record(), kind: 'other' },
+      { ...record(), rev: -1 },
+      { ...record(), rev: 1.5 },
+      { ...record(), lastSeenAt: 'now' },
+      { ...record(), next: 4 },
+      { ...record(), nudges: {} },
+      { ...record(), work: 'w' },
+      { ...record(), intent: [] }
+    ]
+    for (const raw of bad) assert.equal(typeof recordProblem(raw), 'string', JSON.stringify(raw))
+  })
+})
+
+describe('readRecord', () => {
+  it('returns null without an error for a missing file', () => {
+    assert.deepEqual(readRecord(paths, 'local:s1', NOW), { record: null })
+  })
+
+  it('reads a written record', () => {
+    writeRecord(paths, record(), 0)
+    assert.deepEqual(readRecord(paths, 'local:s1', NOW), { record: record('local:s1', { rev: 1 }) })
+  })
+
+  for (const [name, text] of [
+    ['corrupt', '{"schema":1,'],
+    ['wrong-shape', '{"schema":1}']
+  ]) {
+    it(`renames a ${name} file aside and reports it`, () => {
+      putRecordText('local:s1', text)
+      const result = readRecord(paths, 'local:s1', NOW)
+      assert.equal(result.record, null)
+      assert.ok(result.error)
+      assert.deepEqual(fs.readdirSync(paths.sessionsDir), [`${recordFileName('local:s1')}.corrupt-${NOW}`])
+    })
+  }
+
+  it('reports an unreadable entry instead of calling it missing', () => {
+    fs.mkdirSync(recordPath('local:s1'), { recursive: true })
+    const result = readRecord(paths, 'local:s1', NOW)
+    assert.equal(result.record, null)
+    assert.ok(result.error)
+  })
+})
+
+describe('writeRecord', () => {
+  it('increments rev', () => {
+    const first = writeRecord(paths, record(), 0)
+    assert.ok(first.ok && first.record.rev === 1)
+    const second = writeRecord(paths, record(), 1)
+    assert.ok(second.ok && second.record.rev === 2)
+  })
+
+  it('refuses a stale expectedRev and leaves the file alone', () => {
+    writeRecord(paths, record(), 0)
+    const before = fs.readFileSync(recordPath('local:s1'), 'utf8')
+    assert.deepEqual(writeRecord(paths, record('local:s1', { reason: 'other' }), 0), { ok: false, reason: 'stale', currentRev: 1 })
+    assert.equal(fs.readFileSync(recordPath('local:s1'), 'utf8'), before)
+  })
+
+  it('reports a missing file as rev 0 to a writer that expected more', () => {
+    assert.deepEqual(writeRecord(paths, record(), 3), { ok: false, reason: 'stale', currentRev: 0 })
+    assert.equal(fs.existsSync(recordPath('local:s1')), false)
+  })
+
+  it('does not overwrite a file whose rev it cannot read', () => {
+    putRecordText('local:s1', 'not json')
+    assert.throws(() => writeRecord(paths, record(), 0))
+    assert.equal(fs.readFileSync(recordPath('local:s1'), 'utf8'), 'not json')
+  })
+})
+
+describe('listRecords', () => {
+  it('is empty before anything was written', () => {
+    assert.deepEqual(listRecords(paths, NOW), { records: [], errors: [] })
+  })
+
+  it('skips non-JSON files and reports corrupt ones', () => {
+    writeRecord(paths, record('local:s1'), 0)
+    writeRecord(paths, record('local:s2'), 0)
+    fs.writeFileSync(path.join(paths.sessionsDir, 'notes.txt'), 'x')
+    fs.writeFileSync(`${recordPath('local:s1')}.tmp.1.1`, '{')
+    putRecordText('local:bad', '{')
+    const result = listRecords(paths, NOW)
+    assert.deepEqual(result.records.map(r => r.key), ['local:s1', 'local:s2'])
+    assert.equal(result.errors.length, 1)
+    assert.ok(fs.existsSync(`${recordPath('local:bad')}.corrupt-${NOW}`))
+  })
+
+  it('reports a folder it cannot list', () => {
+    fs.mkdirSync(paths.dir, { recursive: true })
+    fs.writeFileSync(paths.sessionsDir, 'a file')
+    assert.equal(listRecords(paths, NOW).errors.length, 1)
+  })
+})
+
+describe('archiveRecord', () => {
+  it('moves the record to the archive', () => {
+    writeRecord(paths, record(), 0)
+    archiveRecord(paths, 'local:s1', NOW)
+    assert.equal(fs.existsSync(recordPath('local:s1')), false)
+    assert.deepEqual(fs.readdirSync(paths.archiveDir), [`${recordFileName('local:s1')}.${NOW}`])
+  })
+
+  it('does nothing for a missing record', () => {
+    assert.doesNotThrow(() => archiveRecord(paths, 'local:none', NOW))
+  })
+})
+
+describe('journal', () => {
+  it('is empty before anything was written', () => {
+    assert.deepEqual(readJournalTail(paths, 5), [])
+  })
+
+  it('returns the last entries, newest first', () => {
+    appendJournal(paths, [entry(1), entry(2)])
+    appendJournal(paths, [entry(3)])
+    assert.deepEqual(readJournalTail(paths, 2).map(e => e.at), [3, 2])
+    assert.deepEqual(readJournalTail(paths, 0), [])
+  })
+
+  it('rotates a file over the limit and replaces the older copy', () => {
+    for (const n of [1, 2, 3]) appendJournal(paths, [entry(n)], 1)
+    assert.deepEqual(readJournalTail(paths, 10).map(e => e.at), [3])
+    assert.match(fs.readFileSync(`${paths.journalPath}.1`, 'utf8'), /"at":2,/)
+  })
+
+  it('keeps an entry with line separators on one line', () => {
+    const detail = 'a\u2028b\u2029c\nd'
+    appendJournal(paths, [entry(1, { detail })])
+    const text = fs.readFileSync(paths.journalPath, 'utf8')
+    assert.ok(!text.includes('\u2028') && !text.includes('\u2029'))
+    assert.equal(text.split('\n').length, 2)
+    assert.equal(readJournalTail(paths, 1)[0].detail, detail)
+  })
+
+  it('skips a truncated last line and appends after it on a new line', () => {
+    appendJournal(paths, [entry(1)])
+    fs.appendFileSync(paths.journalPath, '{"at":2,"key"')
+    assert.deepEqual(readJournalTail(paths, 5).map(e => e.at), [1])
+    appendJournal(paths, [entry(3)])
+    assert.deepEqual(readJournalTail(paths, 5).map(e => e.at), [3, 1])
+  })
+
+  it('reads only the end of a large file', () => {
+    const detail = 'x'.repeat(1024)
+    appendJournal(paths, Array.from({ length: 700 }, (_, n) => entry(n, { detail })))
+    const tail = readJournalTail(paths, 10_000)
+    assert.equal(tail[0].at, 699)
+    assert.ok(tail.length > 400 && tail.length < 520)
+  })
+})
+
+describe('heartbeat', () => {
+  const beat = { at: NOW, durationMs: 12, sessions: 3, errors: ['one'], pid: 42 }
+
+  it('round-trips', () => {
+    writeHeartbeat(paths, beat)
+    assert.deepEqual(readHeartbeat(paths), beat)
+  })
+
+  it('is null when missing or unusable', () => {
+    assert.equal(readHeartbeat(paths), null)
+    fs.mkdirSync(paths.dir, { recursive: true })
+    for (const text of ['{', '{"at":1}', 'null']) {
+      fs.writeFileSync(paths.heartbeatPath, text)
+      assert.equal(readHeartbeat(paths), null, text)
+    }
+  })
+})
