@@ -379,6 +379,7 @@ describe('collectGitFact on a real repository', { skip: hasGit ? false : 'git is
       upstream: null,
       ahead: null,
       base: 'main',
+      baseRef: 'main',
       aheadOfBase: 1,
       mergedIntoBase: false,
       mainCheckout: true,
@@ -423,13 +424,38 @@ describe('collectGitFact on a real repository', { skip: hasGit ? false : 'git is
     assert.equal((await collectGitFact(nodeGitRunner, dir, 'main'))?.fact.mainCheckout, true)
   })
 
+  it('never compares with another branch when the named base is missing', async () => {
+    const { dir, git } = makeRepo()
+    git('update-ref', 'refs/remotes/origin/main', 'fix-x')
+    const got = await collectGitFact(nodeGitRunner, dir, 'release')
+    assert.ok(got)
+    const { base, baseRef, aheadOfBase, mergedIntoBase } = got.fact
+    assert.deepEqual([base, baseRef, aheadOfBase, mergedIntoBase, got.mergeBase], ['release', null, null, null, null])
+    git('update-ref', 'refs/remotes/origin/release', 'main')
+    const found = await collectGitFact(nodeGitRunner, dir, 'release')
+    assert.deepEqual([found?.fact.baseRef, found?.fact.aheadOfBase, found?.fact.mergedIntoBase], ['origin/release', 1, false], 'once it is there')
+  })
+
+  it('names the exact ref it compared with: the remote branch, a local one without a remote, or the default', async () => {
+    const { dir, git } = makeRepo()
+    const refs = async (hint: string) => {
+      const fact = (await collectGitFact(nodeGitRunner, dir, hint))?.fact
+      return [fact?.base, fact?.baseRef]
+    }
+    assert.deepEqual(await refs('main'), ['main', 'main'], 'only a local base')
+    assert.deepEqual(await refs(''), [null, null], 'a local branch is never the default')
+    git('update-ref', 'refs/remotes/origin/main', 'main')
+    assert.deepEqual(await refs('main'), ['main', 'origin/main'])
+    assert.deepEqual(await refs(''), ['main', 'origin/main'], 'no base named')
+  })
+
   it('prefers the remote branch, then the remote default, then main, and has no base without one', async () => {
     const { dir, git } = makeRepo()
     assert.equal((await collectGitFact(nodeGitRunner, dir, ''))?.fact.base, null)
     assert.equal((await collectGitFact(nodeGitRunner, dir, ''))?.fact.aheadOfBase, null)
     git('update-ref', 'refs/remotes/origin/main', 'fix-x')
     assert.equal((await collectGitFact(nodeGitRunner, dir, 'main'))?.fact.aheadOfBase, 0, 'origin/main, not the local main')
-    assert.equal((await collectGitFact(nodeGitRunner, dir, 'no-such'))?.fact.base, 'main')
+    assert.equal((await collectGitFact(nodeGitRunner, dir, ''))?.fact.base, 'main')
     git('update-ref', 'refs/remotes/origin/develop', 'main')
     git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/develop')
     assert.equal((await collectGitFact(nodeGitRunner, dir, ''))?.fact.base, 'develop')

@@ -281,19 +281,34 @@ interface BaseRef {
   ref: string
 }
 
+/** A base branch, and the ref to compare with; null when the named base has none here. */
+type ResolvedBase = BaseRef | { name: string; ref: null }
+
 const REMOTE_REF_PREFIX = 'refs/remotes/origin/'
+const LOCAL_REF_PREFIX = 'refs/heads/'
 const DEFAULT_BRANCH_NAMES: readonly string[] = ['main', 'master']
 
-/** The hint when a ref for it exists (the remote's first), else the remote's default branch, else main or master there. */
-async function resolveBase(git: Git, hint: string): Promise<BaseRef | null> {
+/**
+ * The named base (the remote's branch first, then a local one). One that is not here has no ref and
+ * is never replaced: a comparison with another branch would be reported as one with it. With no base
+ * named, the remote's default branch, else main or master there.
+ */
+async function resolveBase(git: Git, hint: string): Promise<ResolvedBase | null> {
   const exists = async (ref: string): Promise<boolean> => (await optional(git, 'show-ref', '--verify', '--quiet', ref)) !== null
   const remote = (name: string): BaseRef => ({ name, ref: `${REMOTE_REF_PREFIX}${name}` })
-  const hinted = hint ? [remote(hint), { name: hint, ref: `refs/heads/${hint}` }] : []
-  for (const candidate of hinted) if (await exists(candidate.ref)) return candidate
+  if (hint) {
+    for (const ref of [remote(hint).ref, `${LOCAL_REF_PREFIX}${hint}`]) if (await exists(ref)) return { name: hint, ref }
+    return { name: hint, ref: null }
+  }
   const target = await optional(git, 'symbolic-ref', '--quiet', `${REMOTE_REF_PREFIX}HEAD`)
   const defaults = target?.startsWith(REMOTE_REF_PREFIX) ? [target.slice(REMOTE_REF_PREFIX.length)] : []
   for (const candidate of [...defaults, ...DEFAULT_BRANCH_NAMES].map(remote)) if (await exists(candidate.ref)) return candidate
   return null
+}
+
+/** As git shortens it: `origin/main`, or `main` for a local branch. */
+function shortRef(ref: string): string {
+  return ref.startsWith(LOCAL_REF_PREFIX) ? ref.slice(LOCAL_REF_PREFIX.length) : `origin/${ref.slice(REMOTE_REF_PREFIX.length)}`
 }
 
 interface BaseComparison {
@@ -309,11 +324,11 @@ const EXIT_TO_BOOLEAN: Readonly<Record<string, boolean | undefined>> = { '0': tr
  * How `tip` relates to the base. Each part is null when it could not be read. All are when the
  * ancestor check fails, as with a missing commit: `rev-list` then still gives a number, a wrong one.
  */
-async function compareWithBase(git: Git, tip: string, base: BaseRef): Promise<BaseComparison> {
+async function compareWithBase(git: Git, tip: string, baseRef: string): Promise<BaseComparison> {
   const [count, ancestor, common] = await Promise.all([
-    git('rev-list', '--count', `${base.ref}..${tip}`),
-    git('merge-base', '--is-ancestor', tip, base.ref),
-    git('merge-base', tip, base.ref)
+    git('rev-list', '--count', `${baseRef}..${tip}`),
+    git('merge-base', '--is-ancestor', tip, baseRef),
+    git('merge-base', tip, baseRef)
   ])
   const mergedIntoBase = EXIT_TO_BOOLEAN[String(ancestor.code)]
   if (mergedIntoBase === undefined) return NO_COMPARISON
@@ -355,7 +370,7 @@ async function readFact(git: Git, cwd: string, baseHint: string): Promise<{ fact
   checkSameCommit(tip, statusText)
   const status = parseStatusV2(statusText)
   const [compared, tracked, commitSeconds] = await Promise.all([
-    base ? compareWithBase(git, tip, base) : NO_COMPARISON,
+    base?.ref ? compareWithBase(git, tip, base.ref) : NO_COMPARISON,
     readUpstream(git, status),
     required(git, 'log', '-1', '--no-show-signature', '--format=%ct', tip)
   ])
@@ -369,6 +384,7 @@ async function readFact(git: Git, cwd: string, baseHint: string): Promise<{ fact
     upstream: tracked.upstream,
     ahead: tracked.ahead,
     base: base?.name ?? null,
+    baseRef: base?.ref ? shortRef(base.ref) : null,
     aheadOfBase: compared.aheadOfBase,
     mergedIntoBase: compared.mergedIntoBase,
     mainCheckout: layout.mainCheckout,
