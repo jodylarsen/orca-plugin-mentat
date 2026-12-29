@@ -10,6 +10,11 @@ import type { PrFact, WorkState } from './driver-types'
  */
 export type FactSource = 'ok' | 'error' | 'unconfigured' | 'not-asked'
 
+/** Part of a session's facts: why nothing is known of the work, when the project's rules are for another repository than the worktree's origin. */
+export interface PinFact {
+  pinProblem?: string
+}
+
 /**
  * Why a request brought no fact. `unreachable`: network, TLS, a timeout or a server error. `refused`:
  * the forge does not let the token see it (HTTP 401, 403, 404). `limited`: too many requests.

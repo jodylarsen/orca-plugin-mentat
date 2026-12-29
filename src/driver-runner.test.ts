@@ -828,7 +828,7 @@ describe('the pull request', () => {
     world.policy = policyWith({ example: pinned })
     const res = await pass()
     assert.deepEqual([world.prAsked, recordOf(dir, 's1').state], [[], 'unknown'])
-    assert.match(res.view.error ?? '', /Session s1: the pull request was not looked up: the worktree's origin is "forge\.example\/owner\/repo", the project's rules name "owner\/other"/)
+    assert.match(res.view.error ?? '', /Session s1: the project's rules are for another repository: the worktree's origin is "forge\.example\/owner\/repo", the project's rules name "owner\/other"/)
   })
 
   it('takes no rules from a project with the name of a built-in property', async () => {

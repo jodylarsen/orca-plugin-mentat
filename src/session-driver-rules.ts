@@ -24,7 +24,7 @@ import type {
   WorkItem,
   WorkState
 } from './driver-types'
-import type { ForgePart } from './driver-forge-types'
+import type { ForgePart, PinFact } from './driver-forge-types'
 import { isBlockedByText, type Due } from './session-driver-guards'
 import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
 import {
@@ -155,7 +155,7 @@ const roundCap = (ctx: WorkContext, rule: RoundCap['rule'], reason: string): Ver
 
 const MAX_PROBLEM_CHARS = 400
 
-const gitUnknown = ({ gitProblem }: SessionFacts): Verdict => factsUnknown(gitProblem ? `Git was not read: ${oneLine(gitProblem, MAX_PROBLEM_CHARS)}.` : 'Git could not be read in the worktree.')
+const gitUnknown = ({ gitProblem, pinProblem }: SessionFacts & PinFact): Verdict => factsUnknown(pinProblem ? `Nothing is done here: ${oneLine(pinProblem, MAX_PROBLEM_CHARS)}.` : gitProblem ? `Git was not read: ${oneLine(gitProblem, MAX_PROBLEM_CHARS)}.` : 'Git could not be read in the worktree.')
 
 /** A file under a git filter may have changed. No step is asked for on a tree nobody knows. */
 const treeUnknown = (reason: string): Verdict => factsUnknown(`It is not known whether the worktree is clean: ${oneLine(reason, MAX_PROBLEM_CHARS)}.`)

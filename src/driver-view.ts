@@ -63,7 +63,7 @@ function withoutWork(outcomes: readonly Outcome[], settings: DriverRuntimeSettin
       const { identity, shadowedBy } = target
       const stops = recentStops(record.noWorkStops, now)
       const code = stops.length > 0 && noWorkCode({ identity, ...(shadowedBy !== undefined ? { shadowedBy } : {}), decision, facts, record, policy: remote.policy, settings })
-      const missing = code === 'distance-unknown' ? baseNotFound(remote.policy, facts.git) : undefined
+      const missing = code === 'distance-unknown' ? baseNotFound(remote.policy, facts.git) : remote.pinProblem
       return code ? [{ key: record.key, label: sessionLabel(identity), project: identity.project, code, reason: missing ?? NO_WORK_TEXT[code], stops: stops.length, lastAt: Math.max(...stops) }] : []
     })
     .sort((a, b) => b.stops - a.stops || b.lastAt - a.lastAt)

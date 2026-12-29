@@ -28,7 +28,7 @@ import { pinnedHost, remoteMatchesPin, type CachedPrLookup, type PrLookup, type 
 import type { ForgeMeter } from './driver-forge-reads'
 import { readRepoNames, type RepoNamesRead } from './driver-project-names'
 import { entryMeaning, type RepoNames } from './driver-shared-names'
-import type { MergeRead } from './driver-forge-types'
+import type { MergeRead, PinFact } from './driver-forge-types'
 import { doubleListingProblems, type DoubleListing, type SiblingListing } from './driver-listed-twice'
 import { GitConfigChangedError, collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
 import type {
@@ -354,6 +354,8 @@ export interface RemoteFacts {
   gitConfigChanged?: true
   /** As in `SessionFacts`. */
   worktreeOn?: string
+  /** The rules are for another repository; `git` is null then too. */
+  pinProblem?: string
   mergeBase: string | null
   policy: ProjectPolicy | null
   pr: SessionFacts['pr']
@@ -387,15 +389,13 @@ function mayHaveWork(target: Target, record: DriverRecord | null, git: GitFact, 
   return 'work' in adoptWork({ identity: target.identity, git, pr, policy, defaultCriteria, now: 0 })
 }
 
-/** Why the forge is not asked: the worktree's origin is not the repository the project's rules name. */
+/** Why nothing is done in a worktree: its origin is not the repository the project's rules name. */
 function wrongRepository(pin: ProjectPolicy, git: GitFact): string {
   const named = (host: string | null | undefined, repo: string | null | undefined): string => JSON.stringify([host, repo].filter(Boolean).join('/') || 'no remote')
-  return `the pull request was not looked up: the worktree's origin is ${named(git.remoteHost, git.remoteRepo)}, the project's rules name ${named(pin.host && pinnedHost(pin.host), pin.repo)}`
+  return `the project's rules are for another repository: the worktree's origin is ${named(git.remoteHost, git.remoteRepo)}, the project's rules name ${named(pin.host && pinnedHost(pin.host), pin.repo)}`
 }
 
-async function readPullRequest(ctx: FactContext, git: GitFact, pin: ProjectPolicy | null, fresh: boolean): Promise<PrLookup & { problem?: string }> {
-  // Before anything is asked: an agent can change its worktree's origin, and another repository's CI proves nothing.
-  if (pin && !remoteMatchesPin(pin, git.remoteHost ?? '', git.remoteRepo ?? '')) return { pr: null, source: 'not-asked', problem: wrongRepository(pin, git) }
+async function readPullRequest(ctx: FactContext, git: GitFact, fresh: boolean): Promise<PrLookup> {
   if (!git.branch || git.branch === git.base) return { pr: null, source: 'error' }
   if (!git.remoteHost || !git.remoteRepo) return { pr: null, source: 'unconfigured' }
   // Also without a remote branch: a branch deleted at the merge must still find its merged pull request.
@@ -413,6 +413,19 @@ function knownMerge(record: DriverRecord, { host, worktreePath }: SessionIdentit
   return work ? mergeReadAt(work, git) : null
 }
 
+/**
+ * The facts of a worktree whose origin is not the repository the project's rules name. Of these rules
+ * nothing counts there, the base included. A session with work, or that would get some, is not driven
+ * and says why; any other has nothing to do with the rules.
+ */
+async function elsewhere(ctx: FactContext, target: Target, record: DriverRecord | null, pin: ProjectPolicy, judged: GitFact): Promise<RemoteFacts> {
+  const again = pin.base ? await ctx.readGit(target.identity.worktreePath, '') : { fact: judged }
+  const git = again && 'fact' in again ? again.fact : null
+  if (git && !mayHaveWork(target, record, git, null, ctx)) return { git, mergeBase: null, policy: null, ...NOT_READ }
+  const problem = cleanText(wrongRepository(pin, judged))
+  return { git: null, pinProblem: problem, mergeBase: null, policy: null, ...NOT_READ, prSource: 'not-asked', problem }
+}
+
 /** `fresh`: the forge is asked now, past the memory of its answers, as before an action. */
 export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null, fresh = false): Promise<RemoteFacts> {
   const { identity } = target
@@ -428,8 +441,10 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   const { fact: git, mergeBase } = read
   // What somebody does in its worktree later is not the work of a session that is gone.
   if (!target.entry && record?.work && git.branch !== record.work.branch) return { git: null, worktreeOn: git.branch, mergeBase: null, policy, ...NOT_READ }
+  // Before the rules are used or a forge is asked: an agent can change its worktree's origin, and another repository's CI proves nothing.
+  if (policy && !remoteMatchesPin(policy, git.remoteHost ?? '', git.remoteRepo ?? '')) return elsewhere(ctx, target, record, policy, git)
   if (!mayHaveWork(target, record, git, policy, ctx)) return { git, mergeBase, policy, ...NOT_READ }
-  const { pr: found, source: prSource, failure: prFailure, problem } = await readPullRequest(ctx, git, policy, fresh)
+  const { pr: found, source: prSource, failure: prFailure } = await readPullRequest(ctx, git, fresh)
   const pr = found && found !== 'none' ? cleanPr(found) : found
   // The verdicts are files of this machine: those of a merge that was read before can be read without the forge.
   const known = pr === null && record ? knownMerge(record, identity, git) : null
@@ -437,7 +452,7 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   const repo = known ? known.repo : git.remoteRepo
   const asked = pull && pull !== 'none' && repo && wantedKinds(record, policy, ctx.settings).includes('review-clean')
   const { review, source: reviewSource } = asked ? ctx.deps.reviewLookup(repo, pull.number, pull.head) : { review: null, source: 'error' as const }
-  return { git, mergeBase, policy, pr, prSource, ...(prFailure ? { prFailure } : {}), review, reviewSource, ...(problem ? { problem } : {}) }
+  return { git, mergeBase, policy, pr, prSource, ...(prFailure ? { prFailure } : {}), review, reviewSource }
 }
 
 /**
@@ -539,7 +554,7 @@ function runningGates(job: GateJobLike | null, key: string, tip: string | undefi
  * The whole set of facts, from what was read and the record as it is now. Synchronous, so that no
  * other write can come between this record and the decision made on it.
  */
-export function completeFacts(input: FactInput): SessionFacts {
+export function completeFacts(input: FactInput): SessionFacts & PinFact {
   const { ctx, world, target, remote, record, ownerDraft = null, now } = input
   const { identity, entry } = target
   const { git, pr, prSource, prFailure, review, reviewSource } = remote
@@ -555,6 +570,7 @@ export function completeFacts(input: FactInput): SessionFacts {
     ...(ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
     git,
     ...(remote.gitProblem ? { gitProblem: remote.gitProblem } : {}),
+    ...(remote.pinProblem ? { pinProblem: remote.pinProblem } : {}),
     ...(gitConfigChanged.has(identity.key) ? { gitConfigChanged: true } : {}),
     pr,
     prSource,

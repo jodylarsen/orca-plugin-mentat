@@ -4,22 +4,25 @@
  */
 import { gateAvailability, type MachineLookup } from './driver-gate-runner'
 import type { PolicyState } from './driver-policy-store'
+import { entryMeaning, type RepoNames } from './driver-shared-names'
 import type { DriverGateProjectView, DriverGatesView, DriverGateView, DriverPolicyConfig, DriverRecord, GateDef, GateReceipt } from './driver-types'
-import { slugProject } from './project-name'
 import { gateCommandHash, isDiffGuardsGate, projectViews } from './quality-gates'
 
 type SeenReceipt = { receipt: GateReceipt; tipNow: string | undefined }
 
-/** The newest run of each gate, over every session of the project. */
-function newestRun(records: readonly DriverRecord[], project: string, gateId: string): SeenReceipt | undefined {
+/** Whether the rules under this name are the ones a session of `project` is judged by. */
+const isRunOf = (name: string, project: string, repos: RepoNames): boolean => name === project.toLowerCase() || entryMeaning([name], project, repos) !== undefined
+
+/** The newest run of a gate, over every session of the project. */
+function newestRun(records: readonly DriverRecord[], project: string, gateId: string, repos: RepoNames): SeenReceipt | undefined {
   return records
-    .filter((r) => slugProject(r.work?.project ?? r.project ?? '') === slugProject(project))
+    .filter((r) => isRunOf(project, r.work?.project ?? r.project ?? '', repos))
     .flatMap((r) => r.receipts.filter((x) => x.gateId === gateId).map((receipt) => ({ receipt, tipNow: r.lastTip })))
     .reduce<SeenReceipt | undefined>((last, x) => (last && last.receipt.at > x.receipt.at ? last : x), undefined)
 }
 
-function lastRun(records: readonly DriverRecord[], project: string, gate: GateDef, projectGates: readonly GateDef[]): DriverGateView['last'] {
-  const newest = newestRun(records, project, gate.id)
+function lastRun(records: readonly DriverRecord[], project: string, gate: GateDef, projectGates: readonly GateDef[], repos: RepoNames): DriverGateView['last'] {
+  const newest = newestRun(records, project, gate.id, repos)
   if (!newest) return undefined
   const { receipt, tipNow } = newest
   const { tip, at, passed, durationMs, exit, timedOut } = receipt
@@ -31,7 +34,7 @@ function lastRun(records: readonly DriverRecord[], project: string, gate: GateDe
   return { tip, at, passed, durationMs, ...(notes.length > 0 ? { note: notes.join('; ') } : {}) }
 }
 
-function detailed(config: DriverPolicyConfig, records: readonly DriverRecord[], machine: MachineLookup): DriverGateProjectView[] {
+function detailed(config: DriverPolicyConfig, records: readonly DriverRecord[], machine: MachineLookup, repos: RepoNames): DriverGateProjectView[] {
   const found = new Map(gateAvailability(config, machine).map(({ project, gates }) => [project, new Map(gates.map((g) => [g.id, g]))]))
   return projectViews(config).map((view) => ({
     ...view,
@@ -39,19 +42,19 @@ function detailed(config: DriverPolicyConfig, records: readonly DriverRecord[], 
       const { status = 'unknown', reason = 'it cannot run here' } = found.get(view.project)?.get(gate.id) ?? {}
       const { gates: projectGates } = config.projects[view.project]
       const def = projectGates.find((g) => g.id === gate.id)
-      const last = def && lastRun(records, view.project, def, projectGates)
+      const last = def && lastRun(records, view.project, def, projectGates, repos)
       return { ...gate, ...(status === 'unknown' ? {} : { available: status === 'ok' ? '' : reason }), ...(last ? { last } : {}) }
     })
   }))
 }
 
 /** The gates view of `state` with what each gate's command and its runs say. Looks at files on the PATH, so not for every read of the rules. */
-export function detailedGatesView(state: PolicyState, records: readonly DriverRecord[], machine: MachineLookup): DriverGatesView {
+export function detailedGatesView(state: PolicyState, records: readonly DriverRecord[], machine: MachineLookup, repos: RepoNames = {}): DriverGatesView {
   const { config, fileConfig, approvedSha256, changed, view } = state
   const showActive = approvedSha256 !== '' && (changed || view.activeProblems !== undefined)
   return {
     ...view,
-    ...(fileConfig ? { projects: detailed(fileConfig, records, machine) } : {}),
-    ...(showActive ? { active: detailed(config, records, machine) } : {})
+    ...(fileConfig ? { projects: detailed(fileConfig, records, machine, repos) } : {}),
+    ...(showActive ? { active: detailed(config, records, machine, repos) } : {})
   }
 }

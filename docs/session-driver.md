@@ -55,7 +55,7 @@ Per session, each pass (`SessionFacts`):
 | Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting. A pause holds whoever is under the terminal it was made for, and the session it was made for under any handle (§6) |
 | Open owner question | Ledger and decisions files | Holds the session that raised it, under any handle (§6) |
 | Git | `git config --list` before and after `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `show-ref`, `for-each-ref`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
-| Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked and the pull request counts as not read. How each request ended is counted (§7) |
+| Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked (§5.1). How each request ended is counted (§7) |
 | Review verdict | The review tool's `verdict.json` for the pull request's exact head | |
 | Gates | The driver's own receipts for the exact tip | §5 |
 | Boot time, Orca restart | The operating system; Orca's runtime ID, which changes when the app starts | To recognise a turn cut off by a restart |
@@ -637,8 +637,10 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
   no gate starts until it is put right, while work is still judged by the approved copy. The look at the
   opened file counts, and opening never waits, because a read that does not return would stop the whole worker.
 - **Which repository.** `repo` (`owner/name`) and optionally `host` name the project's repository
-  on its forge. With them, pull requests and CI are read only for a worktree whose `origin` is that
-  repository; a worktree whose `origin` was pointed at a fork gets no forge facts and an alarm.
+  on its forge. With them, the project's rules apply only to a worktree whose `origin` is that
+  repository, which is checked at each look, also right before a message or a gate run. Where `origin` is another one,
+  such as a fork, or there is none, no gate runs, the base and criteria of the rules are not used, the forge is not asked and
+  the session gets no message: its work is `unknown`, and the reason and the Driver tab name both repositories.
   A port in `host` is allowed and not compared, because the ssh and the web address of one repository have
   different ones; the panel says so beside the rules before they are approved.
   Without them the worktree's own `origin` decides which repository is asked, which a worker can

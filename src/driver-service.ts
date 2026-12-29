@@ -195,7 +195,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   const gatesNow = (): DriverGatesView => {
     const state = policyState({ paths, policyFile: deps.settings().policyFile })
     try {
-      return detailedGatesView(state, listRecords(paths, deps.now()).records, (deps.machine ?? machineLookup)())
+      return detailedGatesView(state, listRecords(paths, deps.now()).records, (deps.machine ?? machineLookup)(), settingsNow())
     } catch (err: unknown) {
       report(`the state of the gates could not be read: ${errorText(err)}`)
       return state.view
