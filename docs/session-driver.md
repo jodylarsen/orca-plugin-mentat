@@ -427,8 +427,17 @@ nudge back (rule 14), never to count anything as done.
 |---|---|---|
 | `blocker` | a line starting `BLOCKED:` or `Blocker:` with a reason | `blocked`, on the list |
 | `waiting-owner` | "waiting for your approval", "this is your call", "once you confirm" | `needs_owner` |
-| `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", a last line ending in `?` | `needs_owner`, unless the one step it offers is the very step that is due and `driverAnswerNextStep` is on (the default): then that nudge goes, unless its kind is off, as `merge` is by default (§4.2) |
+| `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", a sentence ending in `?` with nothing after it but its options and closing words (below) | `needs_owner`, unless the one step it offers is the very step that is due and `driverAnswerNextStep` is on (the default): then that nudge goes, unless its kind is off, as `merge` is by default (§4.2) |
 | `none` | everything else, a closing courtesy included ("let me know if you have questions") | the pipeline rules decide |
+
+**A question and its options.** A sentence that ends in `?` is a question when nothing follows it but list
+items (numbered, lettered, bulleted, "Option A", a table) with their further lines, text in brackets, a code
+block, or closing words that only ask for the choice, recommend one or say that the agent waits ("Let me
+know.", "Your call.", "I will wait for your answer."). Words that report something end it: "Why did it fail?
+The path was wrong. Fixed." is `none`. Where that cannot be told it is a question: doubt holds a message
+back. The driver keeps the last 2,000 characters of a message (`LAST_MESSAGE_MAX_CHARS`). All of them are read
+for such a question, and the last 600 for the other patterns. A message that is cut inside a list and has
+nothing after the list counts as a question.
 
 Sessions stop on an offer of the next step more often than on anything else, and the owner's
 answer is nearly always yes. The driver works out the due step first and then reads the offer
@@ -1042,6 +1051,8 @@ Sessions:
   the hold is lost.
 - A pause clicked in one Orca process at the very moment a pass of another one stores its memory can lose its
   binding. It still holds by handle, and the next pass binds it again.
+- A choice that is asked for without a question mark or one of the known phrases ("Pick one:" and a list) is
+  not seen as a question, nor is a question whose options are described in plain sentences after it.
 - A session left waiting or blocked holds its worktree until it moves.
 - When a session takes over work while that work's gates run, the results are stored with the old
   session and the gates run once more.
