@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test'
 import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { BRIEFING_RUN_TIMEOUT_MS, briefingFiles, briefingPaths, patchBriefingRun, readBriefingState, readBriefingThread } from './briefing-agent'
 import { supervisorTaskMail } from './briefing-prompt'
-import { createBriefingRunner } from './briefing-runner'
+import { BRIEFING_LEDGER_KEY, createBriefingRunner } from './briefing-runner'
 import type { PluginSettings } from './protocol'
 import { defaultPaths, type SupervisorPaths } from './supervisor-state'
 
@@ -48,6 +48,7 @@ function harness(over: { settings?: Partial<PluginSettings>; supervisor?: string
     supervisor: over.supervisor ?? 'term_sup',
     /** Terminals `terminal list` reports. */
     terminals: [] as Array<{ handle: string; connected: boolean; writable: boolean }>,
+    truncated: false,
     launches: 0,
     /** Mentat's own storage, which the briefing agent's folder does not hold. */
     store: new Map<string, unknown>()
@@ -58,7 +59,7 @@ function harness(over: { settings?: Partial<PluginSettings>; supervisor?: string
     if (failure) throw new Error(failure)
     if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'agent-a', name: 'Agent A', default: true }] }
     if (args[0] === 'agent' && args[1] === 'launch') return { outcome: { handle: `term_brief_${++h.launches}` } }
-    if (args[0] === 'terminal' && args[1] === 'list') return { terminals: h.terminals }
+    if (args[0] === 'terminal' && args[1] === 'list') return { terminals: h.terminals, truncated: h.truncated }
     if (args[0] === 'orchestration' && args[1] === 'send') return { messageId: `msg_${calls.length}` }
     return {}
   }
@@ -279,6 +280,41 @@ describe('briefing runner: agent sessions', () => {
     t.h.now += BRIEFING_RUN_TIMEOUT_MS
     await t.runner.poll()
     assert.deepEqual(closed(t), [])
+  })
+
+  const remembered = (t: ReturnType<typeof harness>) => Object.values((t.h.store.get(BRIEFING_LEDGER_KEY) as { sessions: Record<string, string[]> }).sessions).flat()
+
+  it('remembers a session it could not close and tries again at the next poll', async () => {
+    let refuse = true
+    const t = harness({ fail: (args) => (refuse && args[1] === 'close' ? 'the terminal is busy' : undefined) })
+    await t.runner.runNow()
+    t.h.terminals = live('term_brief_1')
+    t.h.now += BRIEFING_RUN_TIMEOUT_MS
+    await t.runner.poll()
+    assert.deepEqual([closed(t).length, remembered(t)], [1, ['term_brief_1']])
+    assert.equal(await t.runner.poll(), false, 'nothing changed')
+    assert.deepEqual([closed(t).length, remembered(t)], [2, ['term_brief_1']])
+    assert.ok(t.errors.every((e) => /term_brief_1.*was not closed: the terminal is busy/.test(e)))
+    refuse = false
+    assert.equal(await t.runner.poll(), true)
+    assert.deepEqual([closed(t).length, remembered(t)], [3, []])
+  })
+
+  it('forgets a session whose terminal is gone, and closes nothing for it', async () => {
+    const t = harness()
+    await t.runner.runNow()
+    t.h.now += BRIEFING_RUN_TIMEOUT_MS
+    await t.runner.poll()
+    assert.deepEqual([closed(t), remembered(t)], [[], []])
+  })
+
+  it('does not take a terminal that a cut list leaves out for one that is gone', async () => {
+    const t = harness()
+    await t.runner.runNow()
+    t.h.truncated = true
+    t.h.now += BRIEFING_RUN_TIMEOUT_MS
+    await t.runner.poll()
+    assert.deepEqual([closed(t), remembered(t)], [[], ['term_brief_1']])
   })
 
   it('closes the session of a briefing run that timed out', async () => {

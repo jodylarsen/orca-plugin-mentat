@@ -90,6 +90,14 @@ function parseLedger(raw: unknown): BriefingLedger {
 const newest = <T>(entries: Record<string, T>): Record<string, T> =>
   Object.fromEntries(Object.entries(entries).sort(([a], [b]) => b.localeCompare(a)).slice(0, MAX_LEDGER_BRIEFINGS))
 
+/** The sessions without these handles, and without a briefing that has none left. */
+const withoutHandles = (sessions: BriefingLedger['sessions'], gone: ReadonlySet<string>): BriefingLedger['sessions'] =>
+  Object.fromEntries(
+    Object.entries(sessions)
+      .map(([id, handles]): [string, string[]] => [id, handles.filter((h) => !gone.has(h))])
+      .filter(([, handles]) => handles.length > 0)
+  )
+
 export interface BriefingRunnerDeps {
   /** The folders; a function when they can change while the runner lives (the prompt folder setting). */
   paths: SupervisorPaths | (() => SupervisorPaths)
@@ -346,12 +354,24 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     return briefingDetail(bp(), id, now())
   }
 
+  const closeSession = async (id: string, handle: string): Promise<boolean> => {
+    try {
+      await cli(['terminal', 'close', '--environment', 'local', '--terminal', handle])
+      return true
+    } catch (err: unknown) {
+      logError('briefing', `The agent session ${handle} of briefing ${id} was not closed: ${errorMessage(err)}`)
+      return false
+    }
+  }
+
   /**
    * Close the agent sessions of briefings that no longer need one: every briefing but the newest
    * few, and a briefing run that timed out. A briefing with a follow-up still waiting keeps its
    * session. Only handles in Mentat's own launch record are closed, never one read from the
    * briefing folder, never a supervisor terminal, and nothing while the supervisor's terminal is
-   * not known. A briefing's handles leave the record once they were closed.
+   * not known. A handle leaves the record once its terminal was closed or is no longer connected, or
+   * when it is a supervisor terminal now. One that could not be closed stays: the record is what says
+   * that the session is Mentat's own, and the next poll tries again.
    */
   const closeOldSessions = async (runs: BriefingRun[]): Promise<boolean> => {
     if (!deps.supervisorHandle()) return false
@@ -365,19 +385,18 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
       return !readBriefingThread(bp(), id).followUps.some((f) => f.status === 'pending')
     })
     if (due.length === 0) return false
-    const live = (await listAllTerminals(cli)).terminals
+    const { terminals, truncated } = await listAllTerminals(cli)
     const supervisors = supervisorHandles()
+    const done = new Set<string>()
     for (const id of due) {
       for (const handle of sessions[id]) {
-        if (supervisors.has(handle) || !live.some((t) => t.handle === handle && t.connected)) continue
-        try {
-          await cli(['terminal', 'close', '--environment', 'local', '--terminal', handle])
-        } catch (err: unknown) {
-          logError('briefing', `The agent session ${handle} of briefing ${id} was not closed: ${errorMessage(err)}`)
-        }
+        const listed = terminals.find((t) => t.handle === handle)
+        const isOver = supervisors.has(handle) || (listed ? !listed.connected : !truncated)
+        if (isOver || (listed && (await closeSession(id, handle)))) done.add(handle)
       }
     }
-    await updateLedger((ledger) => ({ ...ledger, sessions: Object.fromEntries(Object.entries(ledger.sessions).filter(([id]) => !due.includes(id))) }))
+    if (done.size === 0) return false
+    await updateLedger((ledger) => ({ ...ledger, sessions: withoutHandles(ledger.sessions, done) }))
     return true
   }
 
