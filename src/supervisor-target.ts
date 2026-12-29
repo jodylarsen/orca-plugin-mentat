@@ -16,7 +16,8 @@ export const MENTAT_WORKTREE_NAME = 'mentat'
 
 const PROJECT_PREFIX = 'project:'
 const SESSION_PREFIX = 'session:'
-const HANDLE_RE = /^[\w:.-]{1,120}$/
+/** A terminal handle, or an automation ID. */
+export const HANDLE_RE = /^[\w:.-]{1,120}$/
 const MAX_PROJECT_KEY_CHARS = 200
 /** No control characters in a project key: it is shown in messages and passed to the CLI. */
 const PROJECT_KEY_RE = /^[^\u0000-\u001f\u007f]+$/

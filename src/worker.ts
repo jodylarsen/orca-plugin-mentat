@@ -45,8 +45,9 @@ import {
   sha256Hex
 } from './prompt-approval'
 import { collectOrcaMindMap } from './orca-collector'
-import { isSupervisorTargetValue, parseSupervisorTarget, supervisorTargetForPicker } from './supervisor-target'
-import { resolvePromptDirSetting } from './prompt-dir'
+import { HANDLE_RE, isSupervisorTargetValue, parseSupervisorTarget, supervisorTargetForPicker } from './supervisor-target'
+import { resolvePromptDirSetting, type PromptDirResolution } from './prompt-dir'
+import { createSettingRequests, manifestFile } from './setting-requests'
 import {
   LEGACY_PROMPTS_SUBDIR,
   commitSupervisorHome,
@@ -145,7 +146,6 @@ const DEFAULT_SETTINGS: PluginSettings = {
   ...DRIVER_SETTING_DEFAULTS
 }
 
-const HANDLE_RE = /^[\w:.-]{1,120}$/
 const HOST_RE = /^[\w:.-]{1,80}$/
 const VALID_MAIL_TYPES = new Set(['dispatch', 'handoff', 'question'])
 const ANSWER_ACTIONS = new Set(['proceed', 'hold', 'close', 'custom'])
@@ -196,6 +196,8 @@ export interface WorkerDeps {
    * off); given, they run at startup whatever the timers; `false` turns the supervisor home off.
    */
   supervisorHome?: SupervisorHomeIo | false
+  /** The orca-plugin.json that `mentat.setSetting` judges by; left out, the one next to `src/`. */
+  settingsManifest?: string | null
 }
 
 /** Absolute path of the PR review CLI next to this file, or null when Orca loads the worker from a non-file URL. */
@@ -395,16 +397,20 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   }
   activeCleanup = cleanup
 
+  /** The settings as Orca has them, unchecked; throws when they cannot be read. */
+  const readRawSettings = async () => {
+    const res = await orca.settings.get()
+    return res?.settings && typeof res.settings === 'object' && !Array.isArray(res.settings)
+      ? res.settings
+      : res && typeof res === 'object' && !Array.isArray(res)
+        ? res
+        : {}
+  }
+
   /** Reads the settings; false (previous values kept) when the read failed. */
   const loadSettings = async (): Promise<boolean> => {
     try {
-      const res = await orca.settings.get()
-      const raw =
-        res?.settings && typeof res.settings === 'object' && !Array.isArray(res.settings)
-          ? res.settings
-          : res && typeof res === 'object' && !Array.isArray(res)
-            ? res
-            : {}
+      const raw = await readRawSettings()
       // The pick made in the panel: the setting, else the stored copy, else what is in force.
       // The project an older version stored (`supervisorProject`) is not carried over: it meant
       // "launch in that project's main worktree", and reading it as a pick would create a
@@ -482,8 +488,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     })
 
-  /** Points `paths` at the folder the setting names; the default folder when it is empty or refused (and logged). */
-  const applyPromptDirSetting = (setting: unknown) => {
+  /** The folder the setting names, or why it is refused. Changes nothing. */
+  const judgePromptDirSetting = (setting: unknown): PromptDirResolution => {
     const options = { stateDir: basePaths.stateDir }
     // An empty setting means the default folder, which goes through the same checks as one the owner typed.
     const value = isBlankSetting(setting) && usesHomeDefaultPromptDir() ? defaultPromptDir() : setting
@@ -509,7 +515,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         }
       }
     }
-    const dir = error ? null : named.dir
+    return error ? { dir: null, error } : { dir: named.dir }
+  }
+
+  /** Points `paths` at the folder the setting names; the default folder when it is empty or refused (and logged). */
+  const applyPromptDirSetting = (setting: unknown) => {
+    const { dir, error } = judgePromptDirSetting(setting)
     promptDirError = error ?? ''
     if (error) logError('settings', error)
     const next = dir && dir !== basePaths.promptDir ? withPromptDir(basePaths, dir) : basePaths
@@ -2375,14 +2386,46 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   orca.events.on('workspace.removed', onOrcaEvent)
 
   // syncClockLoop compares the settings with what actually runs, so it is called unconditionally.
-  orca.settings.onDidChange(() => {
-    void loadSettings()
+  const takeUpSettings = (): Promise<void> =>
+    loadSettings()
       .then(async () => {
         await syncClockLoop()
         driver.poke('the settings changed')
         void buildSnapshot(true).catch(logFailure('Settings snapshot failed'))
       })
       .catch(logFailure('Settings change failed'))
+  /** Per setting, the work the newest change of it started. */
+  const takeUps = new Map<string, Promise<void>>()
+  orca.settings.onDidChange((change) => {
+    takeUps.set(String(change?.key ?? ''), takeUpSettings())
+  })
+
+  // Settings from the command line: `orca plugin dev request <plugin-key> mentat.setSetting --data '{"key":…,"value":…}'`.
+  const settingRequests = createSettingRequests({
+    manifest: deps.settingsManifest === undefined ? manifestFile() : deps.settingsManifest,
+    context: async () => {
+      const stored: Record<string, unknown> = await readRawSettings()
+      return { stored, settings, home: basePaths.home, promptDirProblem: (value) => judgePromptDirSetting(value).error }
+    },
+    // Orca tells the listener of the worker's own change before it answers the call, so the work is
+    // under way by then; it is started here only when the listener heard nothing.
+    store: async (key, value) => {
+      takeUps.delete(key)
+      await orca.settings.set(key, value)
+      await (takeUps.get(key) ?? takeUpSettings())
+    },
+    inForce: (key) => (Object.hasOwn(settings, key) ? settings[key as keyof PluginSettings] : undefined),
+    log: (line) => orca.log(line),
+    logError
+  })
+  const settingQueue = createSerialQueue()
+  orca.panels.handle('mentat.getSettings', async () => {
+    await settingsReady
+    return (await settingRequests.get()) as any
+  })
+  orca.panels.handle('mentat.setSetting', async (input: unknown) => {
+    await settingsReady
+    return (await settingQueue(() => settingRequests.set(input))) as any
   })
 
   orca.commands.register('show', async () => {

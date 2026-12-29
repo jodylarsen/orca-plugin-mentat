@@ -176,6 +176,14 @@ export function parsePrReviewSettings(raw: Record<string, unknown>, platform: No
   return { config, errors }
 }
 
+/** What is wrong with `value` for the one setting `key`, or null. The other settings have no say in it. */
+export function prReviewSettingProblem(key: string, value: string | number | boolean, platform: NodeJS.Platform = process.platform): string | null {
+  // A model is only looked at together with a command.
+  const reviewer = REVIEWER_NAMES.find((name) => REVIEWER_KEYS[name].model === key)
+  const raw = { ...(reviewer ? { [REVIEWER_KEYS[reviewer].command]: reviewer } : {}), [key]: value }
+  return parsePrReviewSettings(raw, platform).errors.find((error) => error.startsWith(`${key} `)) ?? null
+}
+
 /** What must still be configured before a review can run. */
 export function configProblems(config: PrReviewConfig): string[] {
   const problems: string[] = []
