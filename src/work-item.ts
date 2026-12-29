@@ -507,6 +507,9 @@ function ciGreen(pr: PrFact, git: GitFact | null): Finding {
   }
 }
 
+/** The verdict is about the whole pull request, not only about the changes since an earlier review. */
+export const isWholeReview = ({ scope, basis }: ReviewFact): boolean => scope !== 'delta' && (basis === undefined || basis === 'whole')
+
 /** A clean verdict on a delta counts only when the delta chains back to enough whole-PR rounds. A delta run that does not say so does not. */
 export function restsOnWholeReview({ scope, basis }: ReviewFact): boolean {
   return basis === undefined ? scope !== 'delta' : basis !== 'delta-unanchored'

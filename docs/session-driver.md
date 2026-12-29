@@ -270,7 +270,7 @@ action is due, subject to the guards in §4.2.
 | 29 | `ci-green` wanted and the head has no CI | `blocked` | `unverifiable` | escalate |
 | 30 | `review-clean` wanted, review tool not set up | `blocked` | `unverifiable` | escalate |
 | 31 | No verdict for the head, the last run errored, or a clean delta without the whole-PR rounds before it | `review_due` | `run-review` | nudge |
-| 32 | Verdict has findings | `review_findings`, or `blocked` at `maxReviewRounds` | `fix-review` / `round-cap` | nudge / escalate |
+| 32 | Verdict has findings | `review_findings`, or `blocked` at `maxReviewRounds` (whole and delta reviews) | `fix-review` / `round-cap` | nudge / escalate |
 | 33 | Pull request is a draft | `pr_draft` | `undraft` | nudge |
 | 33b | A `file-exists` or `owner-accepted` criterion unmet, a merge still to come and all other criteria before it met | as 35 or 36 | `continue` / `owner-accept` | as 35 or 36: the file first, then the acceptance. A file that was not looked at gives `unknown` |
 | 33a | As 34, and the forge has not said that the pull request can be merged, or reported a conflict that is not confirmed | `ci_pending` | `wait-ci` | none; stall alarm |
@@ -334,7 +334,10 @@ later, and ends when everything was read again. The keys of alarms and escalatio
 and what the rule itself read (§4.2), so no answer of the forge is news about something else.
 
 Fix rounds are counted from facts: one round per distinct tip whose required gates failed, per
-distinct head whose CI failed, and the review tool's own round number. Defaults: gates 3, CI 2,
+distinct head whose CI failed, and per distinct head whose review has findings, of the whole pull request
+or of a delta. The review tool counts whole reviews only, so the review cap goes by the larger of its round
+number and the driver's own count (`failedReviewHeads`), which starts again when a review of the whole pull
+request is clean at a new head. Defaults: gates 3, CI 2,
 review 3. At the review cap the owner's round rule needs judgement, so the work goes to the list.
 
 A cap that was reached stays with the work. At the same tip nothing else that changes (a conflict,
@@ -891,7 +894,8 @@ shows the work as it is now. The worker checks criteria and paths again.
 
 `uncertain` lifts the hold for messages that may have arrived; the step may then be sent again. `cap`
 lifts the limit on messages for a step and on fix rounds. Neither touches the daily limit. A review cap
-cannot be lifted at the tip it was reached on, because the review tool counts those rounds. Every owner
+cannot be lifted at the tip it was reached on when the review tool's own round number reached it; one that
+comes from the driver's count can. Every owner
 action is a journal entry with the event `owner`; a mode set in Orca's own settings page is not.
 
 ## 10. Safety

@@ -48,6 +48,7 @@ export interface PastWork {
   work: WorkItem
   failedGateTips: string[]
   failedCiHeads: string[]
+  failedReviewHeads?: string[]
   roundCap?: RoundCap
   leftAt: number
 }
@@ -108,6 +109,8 @@ export interface DriverRecord {
   /** Tips whose required gates failed, heads whose CI failed: one fix round each. Newest last, capped. */
   failedGateTips: string[]
   failedCiHeads: string[]
+  /** The same for heads whose review, of the whole pull request or of a delta, has findings. Absent when there is none. */
+  failedReviewHeads?: string[]
   nudges: NudgeRecord[]
   intent: DriverIntent | null
   /** A run of advisory gates alone. Beside `intent`, because it holds no message back. */

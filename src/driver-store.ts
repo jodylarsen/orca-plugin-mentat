@@ -208,7 +208,7 @@ const isMergedPull = shape({
   requiredUnread: optional(oneOf([403, 404])),
   ciFailing: listOf(isText, MAX_FAILING_NAMES)
 })
-/** Not part of the check of a record: one that cannot be used is dropped alone (`withoutBadReads`). */
+/** Not part of the check of a record: one that cannot be used is dropped alone (`withoutBadParts`). */
 const isMergeRead = shape({ pr: isMergedPull, tip: isText, base: isText, repo: nullable(isText), at: isTime })
 const isWork = shape({
   key: isText,
@@ -227,6 +227,7 @@ const isWork = shape({
 const isCommands: Check = value => isObject(value) && Object.keys(value).length <= MAX_LIST && Object.values(value).every(isText)
 const isBinding = shape({ project: isText, worktreePath: isText, branch: isText, tip: isText, policySha256: isText, commands: isCommands })
 const isIntent = shape({ action: isText, rule: isText, factsKey: isText, requestKey: isText, startedAt: isNumber, binding: optional(isBinding) })
+/** For `failedReviewHeads` it is asked apart from the check of a record: a bad list is dropped alone (`withoutBadParts`). */
 const isTextList = listOf(isText, MAX_LIST)
 const isRoundCap = shape({ rule: oneOf(['fix-gates', 'fix-ci', 'fix-review']), tip: isText, reason: isText, at: isNumber })
 const isPastWork = shape({ work: isWork, failedGateTips: isTextList, failedCiHeads: isTextList, roundCap: optional(isRoundCap), leftAt: isNumber })
@@ -311,10 +312,17 @@ function withGoodRead(work: WorkItem): WorkItem {
   return rest
 }
 
-/** The record without the remembered merges that cannot be used. The next pass that reads the forge sees them anew. */
-function withoutBadReads(record: DriverRecord): DriverRecord {
+/** Without a list of reviewed heads that cannot be used: the count starts again. */
+function withGoodHeads<T extends Pick<DriverRecord, 'failedReviewHeads'>>(rounds: T): T {
+  if (rounds.failedReviewHeads === undefined || isTextList(rounds.failedReviewHeads)) return rounds
+  const { failedReviewHeads: _bad, ...rest } = rounds
+  return rest as T
+}
+
+/** The record without the remembered merges and review counts that cannot be used. The next pass that reads the forge sees them anew. */
+function withoutBadParts(record: DriverRecord): DriverRecord {
   const { work, pastWork } = record
-  return { ...record, work: work && withGoodRead(work), ...(pastWork ? { pastWork: pastWork.map(p => ({ ...p, work: withGoodRead(p.work) })) } : {}) }
+  return { ...withGoodHeads(record), work: work && withGoodRead(work), ...(pastWork ? { pastWork: pastWork.map(p => ({ ...withGoodHeads(p), work: withGoodRead(p.work) })) } : {}) }
 }
 
 function readRecordFile(file: string, now: number): RecordRead {
@@ -328,7 +336,7 @@ function readRecordFile(file: string, now: number): RecordRead {
     return setAside(file, now, errorText(err))
   }
   const problem = recordProblem(raw)
-  return problem ? setAside(file, now, problem) : { record: withoutBadReads(raw as DriverRecord) }
+  return problem ? setAside(file, now, problem) : { record: withoutBadParts(raw as DriverRecord) }
 }
 
 function recordPath(paths: DriverPaths, key: string): string {

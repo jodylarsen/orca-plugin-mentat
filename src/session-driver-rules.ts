@@ -83,6 +83,7 @@ export interface Context {
   interrupted: boolean
   failedGateTips: string[]
   failedCiHeads: string[]
+  failedReviewHeads: string[]
   /** The cap an earlier pass ran into and that still holds. */
   roundCap?: RoundCap
 }
@@ -472,7 +473,11 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (review.verdict === 'clean') {
     return nudge('review_due', 'run-review', `The clean review of ${where} covers only a delta that no whole-PR review leads up to.`, runReviewStep(pr, true))
   }
-  if (review.round >= settings.maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${settings.maxReviewRounds} on PR #${pr.number} still has findings.`)
+  const { maxReviewRounds } = settings
+  if (review.round >= maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${maxReviewRounds} on PR #${pr.number} still has findings.`)
+  // The review tool counts whole reviews only.
+  const heads = ctx.failedReviewHeads.length
+  if (heads >= maxReviewRounds) return roundCap(ctx, 'fix-review', `The reviews of ${heads} heads of PR #${pr.number} had findings (limit ${maxReviewRounds}).`)
   return nudge('review_findings', 'fix-review', `The review of ${where} has findings.`, fixReviewStep(pr, review))
 }
 

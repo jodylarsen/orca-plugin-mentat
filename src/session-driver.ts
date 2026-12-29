@@ -16,7 +16,7 @@ import { nudgeText } from './session-driver-nudges'
 import { openMergesOf, shownUnverified, unlistedMerge, withKnownMerge, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
-import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
+import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
 import { STALL_STATES, hasStalled, transitionKind } from './work-states'
 
 export { classifyLastMessage } from './session-driver-messages'
@@ -196,12 +196,14 @@ function advisoryRun({ input, work }: Context, { rule }: Verdict): DriverAction[
 }
 
 /**
- * What the owner can lift. At the tip a review cap was reached on there is nothing to lift: the review
- * tool counts those rounds. The daily limit passes by itself.
+ * What the owner can lift. At the tip a review cap was reached on by the review tool's own count, or while
+ * the verdict is not read, there is nothing to lift. The daily limit passes by itself.
  */
 function liftableHolds({ hold }: Guarded, cap: RoundCap | undefined, { work, input }: Context): DriverHold[] {
   if (!work) return []
-  const capped = hold === 'cap' || (cap !== undefined && !(cap.rule === 'fix-review' && cap.tip === input.facts.git?.tip))
+  const { review, git } = input.facts
+  const isCounted = review !== null && review !== 'none' && review.round < input.settings.maxReviewRounds
+  const capped = hold === 'cap' || (cap !== undefined && (cap.rule !== 'fix-review' || cap.tip !== git?.tip || isCounted))
   return [...(hold === 'uncertain' ? [hold] : []), ...(capped ? ['cap' as const] : [])]
 }
 
@@ -284,6 +286,18 @@ function trackCiRounds(list: readonly string[], work: WorkItem | null, { facts, 
   const { pr } = facts
   const failed = pr && pr !== 'none' && !pr.merged && pr.ci === 'failure' && work?.criteria.some((c) => c.kind === 'ci-green')
   return failed ? addCapped(list, pr.head, Math.max(MAX_ROUND_ENTRIES, settings.maxCiRounds + 1)) : [...list]
+}
+
+/**
+ * One fix round per distinct head whose review has findings, of the whole pull request or of a delta. A
+ * clean review of the whole pull request at a head that is not among them starts the count again.
+ */
+function trackReviewRounds(list: readonly string[], work: WorkItem | null, { facts, settings }: DecideInput): string[] {
+  const { pr, review } = facts
+  if (!pr || pr === 'none' || pr.merged || !review || review === 'none' || review.head !== pr.head) return [...list]
+  if (review.verdict === 'clean' && isWholeReview(review) && !list.includes(pr.head)) return []
+  const failed = review.verdict === 'findings' && work?.criteria.some((c) => c.kind === 'review-clean')
+  return failed ? addCapped(list, pr.head, Math.max(MAX_ROUND_ENTRIES, settings.maxReviewRounds + 1)) : [...list]
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +422,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
     // Work that got past the check starts its rounds again.
     failedGateTips: trackGateRounds(past === 'fix-gates' ? [] : rounds.failedGateTips, work, input),
     failedCiHeads: trackCiRounds(past === 'fix-ci' ? [] : rounds.failedCiHeads, work, input),
+    failedReviewHeads: trackReviewRounds(past === 'fix-review' ? [] : (rounds.failedReviewHeads ?? []), work, input),
     ...(cap && !past ? { roundCap: cap } : {})
   }
 }
@@ -434,7 +449,7 @@ interface Outcome {
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, notedStop, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, notedStop, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -453,6 +468,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     ...(ctx.interruptedAt !== undefined ? { interruptedAt: ctx.interruptedAt } : {}),
     failedGateTips: ctx.failedGateTips,
     failedCiHeads: ctx.failedCiHeads,
+    ...(ctx.failedReviewHeads.length > 0 ? { failedReviewHeads: ctx.failedReviewHeads } : {}),
     // A turn that runs ends the stop.
     ...(notedStop && facts.session.status !== 'working' ? { notedStop } : {}),
     ...(outcome.slotWait ? { slotWait: outcome.slotWait } : {}),
