@@ -11,6 +11,7 @@ import {
   askPolicyInstructions,
   findPriorAnswers,
   formatAskNote,
+  oneLine,
   digestStatus,
   digestWindow,
   readDigestSlot,
@@ -1690,7 +1691,7 @@ export function collectAskNote(
   let handoff = emptyHandoffPlan()
   if (handsOut && sessions) {
     const paused = readPausedState(paths)
-    const prior = new Map(priorAnswers.map((p) => [`${p.project}/${p.id}`, `${p.answeredProject}/${p.answeredId}`]))
+    const prior = new Map(priorAnswers.map((p) => [`${p.project}/${p.id}`, oneLine(`${p.answeredProject}/${p.answeredId}`)]))
     handoff = planAskHandoff({
       statuses,
       briefPath: (project) => path.join(decisionsDir(paths), `${project}.json`),
@@ -1698,8 +1699,11 @@ export function collectAskNote(
       supervisorHandle: sessions.supervisorHandle,
       pausedProjects: new Set(paused.projects),
       pausedAgents: new Set(paused.agents),
-      // The owner's "hold" is a "reported" event under the item's ID.
-      onHold: (project, id) => ledger.some((e) => e.kind === 'reported' && e.project === project && (e.ids || []).map(String).includes(id)),
+      // The owner's "hold" is a "reported" event whose detail recordAnswer starts with "Held: "; a delivered audit is "reported" too.
+      onHold: (project, id) =>
+        ledger.some(
+          (e) => e.kind === 'reported' && e.project === project && /^Held: /.test(String(e.detail ?? '')) && (e.ids || []).map(String).includes(id)
+        ),
       priorAnswer: (project, id) => prior.get(`${project}/${id}`),
       // Batches already pace the hand-outs; without them the one-hour cooldown per project does.
       respectCooldown: !digestEnabled

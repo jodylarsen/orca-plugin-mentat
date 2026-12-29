@@ -364,7 +364,7 @@ function scheduleText(w: DigestWindow): string {
 }
 
 const URGENT_TEXT =
-  'Urgent items (a security exposure, a risk of data loss, a live outage, a deadline today) are handed to the session that asks them at once, at any hour.'
+  'Urgent items (a security exposure, a risk of data loss, a live outage, a deadline today) are handed to the session that asks them at once, at any hour; record each as sent in the ledger under its ID in the same step, so it is not handed out again.'
 
 const URGENT_BY_YOU =
   'Only an urgent item (a security exposure, a risk of data loss, a live outage, a deadline today) do you hand to the session that asks it yourself, at once; record it as sent in the ledger under its ID in the same step, so Mentat does not hand it out again.'
@@ -388,6 +388,17 @@ function digestLine(input: AskNoteInput): string {
     ? `Outside the batch window (${scheduleText(input.window)}): hold every non-urgent question until the ${status.next} batch.`
     : `No batch due (batches go out ${scheduleText(input.window)}; the next is at ${status.next}): hold non-urgent questions.`
   return `Ask digest: ${hold} Record the blocker and write the brief, but hand no question out yet. ${URGENT_TEXT}`
+}
+
+const SHOWN_FIELD_CHARS = 120
+
+/** A ledger or brief field for Mentat's own text: one line, no control characters, bounded. Agents write these fields. */
+export function oneLine(v: unknown): string {
+  return String(v ?? '')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, SHOWN_FIELD_CHARS)
 }
 
 function answeredAt(ms: number): string {
@@ -428,7 +439,7 @@ export function formatAskNote(input: AskNoteInput): string {
   if (input.priorAnswers.length > 0) {
     const lines = input.priorAnswers.map(
       (p) =>
-        `- ${p.project}/${p.id}: ${p.answeredProject}/${p.answeredId} was answered ${answeredAt(p.at)} and also names ${p.sharedRef}: ${p.detail}`
+        `- ${oneLine(p.project)}/${oneLine(p.id)}: ${oneLine(p.answeredProject)}/${oneLine(p.answeredId)} was answered ${answeredAt(p.at)} and also names ${oneLine(p.sharedRef)}: ${oneLine(p.detail).slice(0, PRIOR_DETAIL_CHARS)}`
     )
     parts.push(
       `Possible earlier answers. Each item below names the same PR or ticket as an item the owner already answered; read that answer before asking:\n${limited(lines).join('\n')}`

@@ -968,6 +968,13 @@ describe('Supervisor session picked in the panel', () => {
       await wakeAt(held, heldCalls, at(8, 32))
       assert.equal(of(heldCalls, 'agent', 'launch').length, 0)
       assert.deepEqual(sentIds(held), ['A1'])
+
+      // A delivered audit is a "reported" event too, and holds nothing.
+      const audited = makeTempPaths()
+      writeBriefs(audited)
+      fs.writeFileSync(audited.ledgerPath, `${JSON.stringify({ kind: 'reported', project: 'alpha', ids: ['A2'], detail: 'Audit delivered', at: 1 })}\n`)
+      await wakeAt(audited, [], at(8, 32))
+      assert.deepEqual(sentIds(audited), ['A1', 'A2'])
     })
 
     it('with the digest off hands out at a check and then keeps the one-hour cooldown', async () => {
