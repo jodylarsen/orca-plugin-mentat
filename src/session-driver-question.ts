@@ -76,8 +76,8 @@ const QUOTE_PREFIX_RE = /^\s*(?:>\s?)+/
 const EMPHASISED_LINE_RE = /^(?:\*{1,3}[^*]+\*{1,3}|_{1,3}[^_]+_{1,3})$/
 /** Opens or closes a code block: after at most three spaces a run of backticks or tildes, and no backtick after it. One that closes has only the run. */
 const FENCE_RE = /^ {0,3}(`{3,}|~{3,})([^`]*)$/
-const LINE_BREAK_RE = /\r\n|[\r\n\v\f\u2028\u2029]/
-const HAS_WORD_RE = /[\p{L}\p{N}]/u
+export const LINE_BREAK_RE = /\r\n|[\r\n\v\f\u2028\u2029]/
+export const HAS_WORD_RE = /[\p{L}\p{N}]/u
 const QUESTION_MARK_RE = /[?\uff1f\u061f]/
 /** Before the full stop of an abbreviation, which ends no sentence. */
 const ABBREVIATION_RE = /(?:^|[\s(])(?:e\.g|i\.e|etc|vs|cf|no|approx|incl)$/i
@@ -127,7 +127,7 @@ interface Block {
 }
 
 /** Which lines are code, fences included. Null when that is not certain: the message is cut, or a fence is not closed. */
-function codeLines(lines: readonly string[], isCut: boolean): ReadonlySet<number> | null {
+export function codeLines(lines: readonly string[], isCut: boolean): ReadonlySet<number> | null {
   if (isCut) return null
   const code = new Set<number>()
   let open: string | null = null

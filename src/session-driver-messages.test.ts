@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { LAST_MESSAGE_MAX_CHARS } from './driver-facts'
-import { decide, facts, failure, gates, git, session, settings } from './session-driver-fixtures'
-import { classifyLastMessage, offeredStep } from './session-driver-messages'
+import { decide, facts, failure, gates, git, pr, session, settings } from './session-driver-fixtures'
+import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
 import { QUESTION_WINDOW_CHARS } from './session-driver-question'
 
 const dirty = (lastMessage: string, answerNextStep: boolean) =>
@@ -218,13 +218,45 @@ describe('a question that is not answered on the spot', () => {
   })
 
   it('takes no longer than the length of the message', () => {
-    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ', 'why? a\n\n', '# why?\n\n1. a\n\n']) {
+    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ', 'why? a\n\n', 'BLOCKED:\n', 'BLOCKED: none\n', '* ', '# why?\n\n1. a\n\n']) {
       const started = process.hrtime.bigint()
       classifyLastMessage(part.repeat(200_000))
       offeredStep(`${part.repeat(200_000)}Shall I commit?`)
       const ms = Number(process.hrtime.bigint() - started) / 1e6
       assert.ok(ms < 250, `${JSON.stringify(part)}: ${ms} ms`)
     }
+  })
+})
+
+describe('the line BLOCKED: that every message asks for', () => {
+  const MERGED = facts({ pr: { ...pr(), merged: true, closed: true } })
+  const blocked = (text: string) => {
+    for (const base of [facts({ git: git({ dirty: 1 }) }), MERGED]) {
+      const { state, rule, reason, actions } = decide({ facts: { ...base, session: session({ lastMessage: text.slice(-LAST_MESSAGE_MAX_CHARS) }) } }).decision
+      assert.deepEqual([state, rule, actions.map((a) => a.kind)], ['blocked', 'agent-blocked', ['escalate']])
+      assert.match(reason, /waiting for the owner: which strategy/)
+    }
+  }
+  const LINE = 'waiting for the owner: which strategy is right?'
+  const replies: Record<string, string> = {
+    'with long options after it': `BLOCKED: ${LINE}\n${LONG_OPTIONS}`,
+    'in bold, with long options after it': `I did not do the step.\n\n**BLOCKED:** ${LINE}\n\n${LONG_OPTIONS}`,
+    'with the reason on the next line': `BLOCKED:\n${LINE}`,
+    'in bold, with the reason after an empty line': `**BLOCKED:**\n\n${LINE}\n${LONG_OPTIONS}`,
+    'with line ends of another system': `BLOCKED:\r\n\r\n${LINE}\r\n`,
+    'in a cut message with a fence that is not closed': `${LONG_LOG}\`\`\`\n\nBLOCKED: ${LINE}\n${LONG_OPTIONS}`
+  }
+  for (const [name, text] of Object.entries(replies)) it(`is found ${name}`, () => blocked(text))
+
+  it('is quoted from the line its reason is on, and cut', () => {
+    const reason = blockerReason(`**BLOCKED:**\n${LINE} ${'x'.repeat(300)}`)
+    assert.ok(reason.startsWith(`The agent reports a blocker: "${LINE}`) && reason.length < 220, reason)
+  })
+
+  it('is not found where nothing is blocked', () => {
+    const FENCED = `\`\`\`\nBLOCKED: the reason\n\`\`\`\n${REPORT.slice(0, 900)}`
+    const texts = ['It is not blocked on anything.', 'BLOCKED: none', 'BLOCKED:\nnone', 'BLOCKED:', 'The answer is `BLOCKED: reason` then.', '`BLOCKED:`\nThis is the form.', '```\nBLOCKED:\n```\nThis is the form.', FENCED, `\`BLOCKED: reason\` is the form.\n${REPORT.slice(0, 900)}`]
+    for (const text of texts) for (const onlyBlockedLine of [true, false]) assert.equal(classifyLastMessage(text, { onlyBlockedLine }), 'none', text)
   })
 })
 

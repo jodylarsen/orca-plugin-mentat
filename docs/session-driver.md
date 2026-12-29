@@ -524,13 +524,15 @@ Code is skipped only when it is certain where it is: the message was not cut and
 its lines are read like any text. A fence is a line that, after at most three spaces, begins with three or more
 backticks or tildes and has no backtick after them; whatever else follows ("ts title=...") opens a block, and only
 a bare run closes one. The driver keeps the last 2,000 characters of a message
-(`LAST_MESSAGE_MAX_CHARS`). All of them are read for a question, and the last 600 for the other patterns. When a message was cut and what is
+(`LAST_MESSAGE_MAX_CHARS`). All of them are read for a question and for the line `BLOCKED: ...`, and the last 600 for the other patterns. When a message was cut and what is
 left of it is nothing but items of a list and closing lines, the question over them may have been cut off, so it
 counts as one; with a paragraph of prose in it, it is a report.
 
 Reading the last message is the first line of defence, and it misses some questions (§12, known limits). The second is in
 every message itself: an agent with an open question the step depends on answers `BLOCKED:` and repeats it, which
-puts the question on the owner's list (rule `agent-blocked`).
+puts the question on the owner's list (rule `agent-blocked`). The line is found at the start of any line that is kept, so
+long options may follow it, and its reason may stand on the next line with text. Inside code it counts only in the last
+600 characters and with the reason on the line itself, as further up it is an example.
 
 Sessions stop on an offer of the next step more often than on anything else, and the owner's
 answer is nearly always yes. The driver works out the due step first and then reads the offer

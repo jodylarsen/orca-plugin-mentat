@@ -4,14 +4,14 @@
  * message only ever holds a step back; it proves nothing.
  */
 import type { MessageClass, RuleId } from './driver-types'
-import { QUESTION_WINDOW_CHARS, asksForChoice, asksOwner, endsInQuestion, isItem, plain, withoutInlineCode } from './session-driver-question'
+import { HAS_WORD_RE, LINE_BREAK_RE, QUESTION_WINDOW_CHARS, asksForChoice, asksOwner, codeLines, endsInQuestion, isItem, plain, withoutInlineCode } from './session-driver-question'
 import { isExplicitAgentBlocker } from './session-states'
 import { oneLine } from './work-item'
 
-/** How much of the end of a message is read for a blocker, a wait for the owner and an offer. */
+/** How much of the end of a message is read for a blocker in other words, a wait for the owner and an offer. */
 const MESSAGE_TAIL_CHARS = 600
 /** The line a nudge asks for (or "Blocker: ..."), with any Markdown around it, and an answer that says there is none. */
-const BLOCKED_LINE_RE = /^[\s*_`#-]*BLOCKE[DR][*_`]*:(.*)$/gim
+const BLOCKED_LINE_RE = /^([\s*_`#-]*)(BLOCKE[DR])[*_`]*:(.*)$/i
 const NOTHING_RE = /^[\s*_`]*(?:none|nothing|no|n\/a|no blockers?|nothing (?:is )?blocked)?[\s*_`.!]*$/i
 /** The agent says it waits for the owner. */
 const WAITING_OWNER_RE = new RegExp(
@@ -45,6 +45,37 @@ function messageTail(text: string): string {
   return plain(text.trimEnd().slice(-MESSAGE_TAIL_CHARS))
 }
 
+interface BlockedLine {
+  word: string
+  reason: string
+}
+
+/**
+ * The lines "BLOCKED: ..." and "Blocker: ..." with a reason, anywhere in the part of a message that is kept. A
+ * reply repeats a question with its options, so the line may stand far from the end, and the reason on the next
+ * line. In code the line is taken only at the end of the message and with its reason: there it may be a reply
+ * that was wrapped, elsewhere it is an example.
+ */
+function blockedLines(message: string): BlockedLine[] {
+  const lines = plain(message.trimEnd().slice(-QUESTION_WINDOW_CHARS)).split(LINE_BREAK_RE)
+  const code = codeLines(lines, message.length >= QUESTION_WINDOW_CHARS)
+  const found: BlockedLine[] = []
+  let toEnd = 0
+  let next = ''
+  for (const [i, line] of [...lines.entries()].reverse()) {
+    toEnd += line.length + 1
+    const match = BLOCKED_LINE_RE.exec(line)
+    const isCode = code?.has(i) || match?.[1].includes('`')
+    if (match && !(isCode && toEnd > MESSAGE_TAIL_CHARS)) {
+      const isEmpty = NOTHING_RE.test(match[3]) && !HAS_WORD_RE.test(match[3])
+      const reason = isEmpty && !isCode ? next : match[3]
+      if (!NOTHING_RE.test(reason)) found.unshift({ word: match[2], reason })
+    }
+    if (HAS_WORD_RE.test(line)) next = line
+  }
+  return found
+}
+
 /**
  * What the end of an agent's message asks for. The most restrictive class wins: a blocker, then
  * waiting for the owner, then a question. It only ever holds a step back; it proves nothing.
@@ -53,8 +84,8 @@ function messageTail(text: string): string {
 export function classifyLastMessage(text: string, { onlyBlockedLine = false } = {}): MessageClass {
   const tail = messageTail(text)
   if (!tail) return 'none'
-  const lines = [...tail.matchAll(BLOCKED_LINE_RE)].filter((m) => !NOTHING_RE.test(m[1]))
-  if (onlyBlockedLine ? lines.some(([line]) => /BLOCKED/i.test(line.split(':', 1)[0])) : lines.length > 0 || isExplicitAgentBlocker(tail)) return 'blocker'
+  const lines = blockedLines(text)
+  if (onlyBlockedLine ? lines.some(({ word }) => word.toUpperCase() === 'BLOCKED') : lines.length > 0 || isExplicitAgentBlocker(tail)) return 'blocker'
   if (WAITING_OWNER_RE.test(tail)) return 'waiting-owner'
   return ASKING_RE.test(tail) || asksOwner(text) ? 'question' : 'none'
 }
@@ -179,8 +210,6 @@ export function offeredStep(message: string): OfferedStep | null {
 
 /** The agent's own words for a blocker, as quoted data on one line. */
 export function blockerReason(message: string): string {
-  const tail = messageTail(message)
-  const line = [...tail.matchAll(BLOCKED_LINE_RE)].map((m) => m[1]).find((text) => !NOTHING_RE.test(text))
-  const text = oneLine(line ?? tail.slice(-160), 160)
+  const text = oneLine(blockedLines(message)[0]?.reason ?? messageTail(message).slice(-160), 160)
   return text ? `The agent reports a blocker: ${JSON.stringify(text)}.` : 'The agent reports a blocker.'
 }
