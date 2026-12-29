@@ -5,19 +5,18 @@ import { DEFAULT_DRIVER_SETTINGS, decideSession } from './session-driver'
 import {
   MAX_DATA_CHARS,
   MAX_SUBJECT_CHARS,
-  classifyLastMessage,
   driverNote,
   exitRoutineStep,
   fixCiStep,
   fixGatesStep,
   interruptedStep,
   mergeStep,
-  namesNextStep,
   nudgeText,
   pushStep,
   quoteData,
   type NudgeInput
 } from './session-driver-nudges'
+import { classifyLastMessage, namesNextStep } from './session-driver-messages'
 import { buildCriteria, CRITERION_KINDS } from './work-item'
 import { WORK_STATES } from './work-states'
 
