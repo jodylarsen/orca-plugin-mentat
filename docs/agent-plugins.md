@@ -16,9 +16,12 @@ tool.
    copied. The copy is the owner's alone: folders `0700`, files `0600`, also ones that were there
    with wider modes. Each run writes through a temporary folder of its own
    (`agent-plugin.tmp-<uuid>`), removed when the run ends; one a run left behind is cleared after an
-   hour. On Linux and macOS nothing is copied when the state folder belongs to another user or can
-   be written by group or others (`0755` is fine, `0775` is not): whoever can write there decides
-   what the agent tools load. The card then shows the reason.
+   hour. On Linux and macOS only the owner may write in the state folder, since whoever can write
+   there decides what the agent tools load. A state folder of the user's own that group or others
+   may write to (a umask of `0002` leaves it `0775`) has those two bits taken off (`0775` becomes
+   `0755`) and the copy goes on. Nothing is copied when the folder belongs to another user, is a
+   link, or the mode could not be changed; the card then shows the reason, in the last case with
+   the command to run (`chmod go-w <folder>`).
 2. **The MCP entry.** When `src/pr-review-mcp-cli.ts` exists beside the worker, the copy gets the
    server `mentat`, started as
    `node --use-system-ca <plugin folder>/src/pr-review-mcp-cli.ts --config <state folder>/pr-review.json`.
@@ -32,8 +35,9 @@ tool.
    `<state folder>/agent-plugins.json` says it already has this tree (then no command runs at all)
    or the owner removed it. The copy itself is checked at every start while any tool
    has the plugin, and put back when it was deleted or changed: Claude Code reads it in place.
-5. **Before a refresh, the tool's own record is read** (see "Is the plugin still there?" below): a
-   plugin the owner took out with the tool's own command is not brought back.
+5. **Before any command for a tool that had the plugin, the tool's own record is read** (see "Is
+   the plugin still there?" below): a plugin the owner took out with the tool's own command is not
+   brought back, by a refresh or by the install that follows a failed run.
 
 When the settings cannot be read at start, nothing is installed or refreshed and the error log says
 so: the default of the setting would install, and an owner who switched it off must not get the
@@ -78,13 +82,16 @@ on Linux. Installing again over an existing install is safe in all three.
 
 ## Is the plugin still there?
 
-A refresh is an install for Codex and Antigravity, so before one Mentat reads the tool's own local
-record. It reads a file or looks at a folder; it never runs the tool for this.
+A refresh is an install for Codex and Antigravity, and what follows a failed run is the whole
+install. So before a refresh, and before any start-up command for a tool in whose record the plugin
+was seen (also after a failed refresh, a copy that could not be made or a tree that could not be
+read), Mentat reads the tool's own local record. It reads a file or looks at a folder; it never
+runs the tool for this.
 
 | | Record | The plugin is there when |
 | --- | --- | --- |
 | Claude Code | `<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/installed_plugins.json` | `plugins["mentat@mentat"]` is a list with an entry: `{"version":2,"plugins":{"mentat@mentat":[{"scope":"user","installPath":"…/plugins/cache/mentat/mentat/0.1.0","version":"0.1.0",…}]}}`. After `claude plugin uninstall` it is `"plugins": {}`. `claude plugin disable` leaves the entry and sets `"enabledPlugins": {"mentat@mentat": false}` in `settings.json`. |
-| Codex | `<CODEX_HOME or ~/.codex>/config.toml` | it has the table `[plugins."mentat@mentat"]` (with `enabled = true`). After `codex plugin remove` the table is gone and `[marketplaces.mentat]` stays. With `enabled = false` in the table the plugin is switched off, and `codex plugin add` sets it back to `true`. |
+| Codex | `<CODEX_HOME or ~/.codex>/config.toml` | it has the table `[plugins."mentat@mentat"]` (with `enabled = true`). After `codex plugin remove` the table is gone and `[marketplaces.mentat]` stays. With `enabled = false` in the table the plugin is switched off, and `codex plugin add` sets it back to `true`. The file is read by line, not by a TOML parser: the table, a dotted key and an inline table under `[plugins]` are understood, with quoted keys, a comment after the header and a byte order mark. A file that names `mentat@mentat` in any other form outside a comment line is unreadable, never "not there". |
 | Antigravity | the folder `~/.gemini/config/plugins/mentat` | the folder exists. `agy plugin disable mentat` keeps it, and an install over a disabled plugin leaves it disabled. After `agy plugin uninstall mentat` it is gone. |
 
 What follows from the read:
@@ -103,7 +110,13 @@ What follows from the read:
 - **Unreadable** (no permission, not a file, over 4 MiB, not the expected shape, a relative
   `CLAUDE_CONFIG_DIR` or `CODEX_HOME`): no command runs and the card shows the reason.
 
-The path where the plugin was seen is kept in the tool's record as `toolRecord`.
+Claude Code has no refresh command: it reads the copy in place, and the copy is already current.
+So when no command is due, a record that is unreadable or never showed the plugin holds nothing
+back and gets no note; the new tree hash is stored. A plugin gone from the record it was seen in
+is still recorded as removed by the owner.
+
+The path where the plugin was seen is kept in the tool's record as `toolRecord`, also through a
+run that fails.
 
 ## The state file
 
@@ -118,8 +131,18 @@ regular file, over 64 KiB, unreadable, not JSON, without `agents`, or with a rec
 three tools that cannot be read) may have said what the owner removed. Start-up then runs no
 command, copies nothing and does not write the file, and the card shows the problem. Pressing
 Install or Remove for a tool starts the record again: that tool gets its new record, and the other
-two are recorded as `removed` with `removedByOwner` and a note that their record was lost, so that
-start-up leaves them alone until the owner presses Install for them.
+two are recorded as `removed` with `removedByOwner` and `recordLost`, so that start-up leaves them
+alone until the owner presses Install or Remove for them. The card words such a row "Record lost"
+and offers both buttons; while the state cannot be read, every row offers Remove too.
+
+A state path that is not a regular file (a folder, a link) cannot be written over. On the owner's
+press it is moved aside to `agent-plugins.json.corrupt-<time>`, with what it holds, before any
+command runs. When it cannot be moved, no command runs and the card names the path to remove by
+hand.
+
+One worker process per state folder is supported. There is no lock between processes: two Orca
+instances that share a state folder can each read the state, run their commands and write, and the
+later write wins for the tools it looked at. Within one worker every run goes through one queue.
 
 - `failed` is tried again at every start, with the whole install. The card offers Remove too,
   since part of the plugin (a marketplace, an older copy) may be in the tool.
@@ -130,6 +153,10 @@ start-up leaves them alone until the owner presses Install for them.
   Install.
 - Remove pressed while the tool is not on PATH removes nothing and says so, and still sets
   `removedByOwner`: when the tool is back, start-up leaves it alone.
+- Remove stores `removedByOwner` at once, when it is pressed, before it waits in the queue and
+  before its commands; what the removal did is stored afterwards. A worker that stops with the
+  Remove still queued or half done leaves the record saying that Remove was pressed and has not
+  finished, and the next start leaves the tool alone.
 - A worker that is being deactivated starts no further command and writes nothing more. A run reads
   the stored state again before each tool's commands and before it writes, and never writes over a
   `removedByOwner` that was stored meanwhile, so a run of a worker that is being replaced cannot
