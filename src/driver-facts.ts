@@ -17,10 +17,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { slugProject } from './blocker-document'
 import type { DoubleListing } from './driver-listed-twice'
 import { errorText } from './driver-scrub'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
+import { findProjectName, slugProject } from './project-name'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
 import { deriveSessionState } from './session-states'
 import type { SupervisorFound, SupervisorUnknown } from './driver-supervisor'
@@ -256,18 +256,16 @@ export interface OpenQuestion {
 }
 
 /**
- * What holds a session back. The paused list and the exclusions hold project slugs, so a project
- * is looked up by its name and by its slug. The panel pauses a session by its terminal handle, or
+ * What holds a session back. A project is paused or excluded under any spelling of its name. The panel pauses a session by its terminal handle, or
  * by its node ID (`agent:<host>:<pane>`) when it has none. Either that name or the session's ID is
  * enough: a session is never let go because the hold is also known to be another's.
  */
 export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldFact {
-  const names = [identity.project, slugProject(identity.project)]
   const pauseKeys = [identity.handle, `agent:${identity.host}:${identity.paneKey ?? identity.sessionId}`]
   return {
-    projectPaused: names.some((n) => sources.pausedProjects.has(n)),
+    projectPaused: findProjectName(sources.pausedProjects, identity.project) !== undefined,
     agentPaused: sources.heldSessions?.paused.has(identity.sessionId) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)),
-    projectExcluded: names.some((n) => sources.excluded(n)),
+    projectExcluded: [identity.project, slugProject(identity.project)].some((n) => sources.excluded(n)),
     ownerQuestionOpen: sources.heldSessions?.asked.has(identity.sessionId) === true || (identity.handle !== undefined && sources.openQuestionHandles.has(identity.handle))
   }
 }

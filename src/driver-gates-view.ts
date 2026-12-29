@@ -5,6 +5,7 @@
 import { gateAvailability, type MachineLookup } from './driver-gate-runner'
 import type { PolicyState } from './driver-policy-store'
 import type { DriverGateProjectView, DriverGatesView, DriverGateView, DriverPolicyConfig, DriverRecord, GateDef, GateReceipt } from './driver-types'
+import { slugProject } from './project-name'
 import { gateCommandHash, isDiffGuardsGate, projectViews } from './quality-gates'
 
 type SeenReceipt = { receipt: GateReceipt; tipNow: string | undefined }
@@ -12,7 +13,7 @@ type SeenReceipt = { receipt: GateReceipt; tipNow: string | undefined }
 /** The newest run of each gate, over every session of the project. */
 function newestRun(records: readonly DriverRecord[], project: string, gateId: string): SeenReceipt | undefined {
   return records
-    .filter((r) => (r.work?.project ?? r.project) === project)
+    .filter((r) => slugProject(r.work?.project ?? r.project ?? '') === slugProject(project))
     .flatMap((r) => r.receipts.filter((x) => x.gateId === gateId).map((receipt) => ({ receipt, tipNow: r.lastTip })))
     .reduce<SeenReceipt | undefined>((last, x) => (last && last.receipt.at > x.receipt.at ? last : x), undefined)
 }

@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto'
 import type { CriterionKind, DriverGateProjectView, DriverGatesView, DriverPolicyConfig, GateDef, GateKind, GateReceipt, GatesFact, ProjectPolicy } from './driver-types'
 import { DIFF_GUARDS_VERSION } from './diff-guards'
 import { commandHash } from './pr-lifecycle-test'
+import { clashingNames, findProjectName, isWritableName, writableName } from './project-name'
 
 export const POLICY_SCHEMA = 1
 /** The command name of the gate the driver runs in-process (`diff-guards.ts`). */
@@ -56,7 +57,6 @@ export const GATE_KINDS: readonly GateKind[] = Object.keys(GATE_KIND_SET) as Gat
 const FILE_KEYS = ['schema', 'projects']
 const PROJECT_KEYS = ['base', 'criteria', 'files', 'gatesWaived', 'repo', 'host', 'gates']
 const GATE_KEYS = ['id', 'kind', 'argv', 'cwd', 'timeoutSeconds', 'required']
-const SLUG_RE = /^[a-z0-9._-]{1,80}$/
 const GATE_ID_RE = /^[A-Za-z0-9._-]{1,40}$/
 /** Control, format, private-use and unassigned characters: the owner cannot see them. */
 const INVISIBLE_RE = /[\p{C}\p{Zl}\p{Zp}]/u
@@ -234,7 +234,10 @@ function readProject(slug: string, value: unknown, reportFile: Report): ProjectP
     sound = false
     reportFile(`project ${JSON.stringify(slug)}: ${problem}`)
   }
-  if (!SLUG_RE.test(slug)) report('the slug must be 1 to 80 lower-case letters, digits, ".", "_" or "-"')
+  if (!isWritableName(slug)) {
+    const accepted = writableName(slug)
+    report(`the slug must be 1 to 80 lower-case letters, digits, ".", "_" or "-", with a letter or digit among them${accepted ? `; write ${JSON.stringify(accepted)}` : ''}`)
+  }
   if (!isObject(value)) {
     report('must be an object')
     return { base: '', gates: [] }
@@ -286,12 +289,14 @@ export function parsePolicy(text: string): { config: DriverPolicyConfig; problem
   reportUnknownKeys(root, FILE_KEYS, report)
   if (!isObject(root.projects)) return reject(...problems, 'projects must be an object')
   const projects = Object.fromEntries(Object.entries(root.projects).map(([slug, value]) => [slug, readProject(slug, value, report)]))
+  for (const names of clashingNames(Object.keys(projects))) report(`projects ${names.map((n) => JSON.stringify(n)).join(' and ')}: these names stand for the same project; keep one of them`)
   return problems.length > 0 ? reject(...problems) : { config: { projects }, problems }
 }
 
-/** The rules of one project, or null. Only the file's own entries count, so a slug such as `constructor` finds nothing by accident. */
-export function projectPolicy(config: DriverPolicyConfig, slug: string): ProjectPolicy | null {
-  return Object.hasOwn(config.projects, slug) ? config.projects[slug] : null
+/** The rules of one project under any spelling of its name, or null. Only the file's own entries count, so a name such as `constructor` finds nothing by accident. */
+export function projectPolicy(config: DriverPolicyConfig, project: string): ProjectPolicy | null {
+  const name = findProjectName(Object.keys(config.projects), project)
+  return name === undefined ? null : config.projects[name]
 }
 
 export function policySha256(text: string): string {

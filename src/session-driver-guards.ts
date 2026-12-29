@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import type { DriverRecord, DueStep, DriverSettings, GuardId, NudgeRecord, RuleId, SessionFact, SessionFacts, SessionIdentity, WorkState } from './driver-types'
 import { siblingReason } from './driver-listed-twice'
 import type { NudgeStep } from './session-driver-nudges'
+import { findProjectName } from './project-name'
 import { quoteName } from './work-item'
 import { MERGE_WAIT_LONG_MINUTES } from './work-states'
 
@@ -49,7 +50,7 @@ const findings = (list: readonly Finding[]): Held[] => list.flatMap(([guard, rea
 export const observedBecause = ({ mode, actProjects }: Pick<DriverSettings, 'mode' | 'actProjects'>, project: string): Held[] =>
   findings([
     ['mode', mode !== 'act' && (mode === 'off' ? 'the driver is off' : 'observe mode')],
-    ['project', !actProjects.has(project) && `the driver may not act in project ${quoteName(project, 80)}`]
+    ['project', findProjectName(actProjects, project) === undefined && `the driver may not act in project ${quoteName(project, 80)}`]
   ])
 
 export const isObserved = (settings: Pick<DriverSettings, 'mode' | 'actProjects'>, project: string): boolean => observedBecause(settings, project).length > 0

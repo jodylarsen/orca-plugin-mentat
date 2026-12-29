@@ -5,6 +5,7 @@
  */
 import * as path from 'node:path'
 import type { CriterionKind, DriverMode, DriverSettings, RuleId } from './driver-types'
+import { clashingNames, isWritableName, writableName } from './project-name'
 import type { PluginSettings } from './protocol'
 import { DEFAULT_DRIVER_SETTINGS, NUDGE_RULES } from './session-driver'
 import { nameList, oneLine, parseCriteriaList } from './work-item'
@@ -51,7 +52,6 @@ interface Read<T> {
 }
 
 const MODES: readonly DriverMode[] = ['off', 'observe', 'act']
-const PROJECT_RE = /^[a-z0-9._-]{1,80}$/
 /** Criteria about one piece of work only: a named file, or the owner's word for it. */
 const NOT_A_DEFAULT: readonly CriterionKind[] = ['file-exists', 'owner-accepted']
 
@@ -99,11 +99,25 @@ function readFlag(settings: PluginSettings, key: FlagKey): Read<boolean> {
   return { value: fallback, problems: [`${key}: not on or off; using ${fallback ? 'on' : 'off'}`] }
 }
 
+/** Why an entry is no project name, with the spelling that is one. */
+function notAProject(name: string): string {
+  const accepted = writableName(name)
+  const how = accepted ? `; write "${oneLine(accepted, 80)}"${/\s/.test(name) ? ', or a comma between two names' : ''}` : ''
+  return `driverActProjects: "${oneLine(name, 60)}" is not a project name; it is left out${how}`
+}
+
+/** Entries are separated by commas, tabs or line breaks. A blank is part of a name, so that one is never split into two. */
 function readProjects(text: string): Read<Set<string>> {
-  const names = [...new Set(text.toLowerCase().split(/[\s,]+/).filter(Boolean))]
+  const entries = [...new Set(text.split(/[,\t\r\n]+/).map((entry) => entry.trim()).filter(Boolean))]
+  const names = new Set(entries.map((entry) => entry.toLowerCase()).filter(isWritableName))
+  const clashes = clashingNames(names)
+  const refused = new Set(clashes.flat())
   return {
-    value: new Set(names.filter((n) => PROJECT_RE.test(n))),
-    problems: names.filter((n) => !PROJECT_RE.test(n)).map((n) => `driverActProjects: "${oneLine(n, 60)}" is not a project name; it is left out`)
+    value: new Set([...names].filter((name) => !refused.has(name))),
+    problems: [
+      ...entries.filter((entry) => !isWritableName(entry.toLowerCase())).map(notAProject),
+      ...clashes.map((group) => `driverActProjects: ${group.map((name) => `"${name}"`).join(' and ')} stand for the same project; all of them are left out, so keep one`)
+    ]
   }
 }
 

@@ -35,6 +35,8 @@ export interface ViewInput {
   forges?: readonly ForgeHostReads[]
   /** Why messages wait for a sender, or '' when none does; absent when the pass did not get that far. */
   noSender?: string
+  /** What is wrong with the project names in use; absent when the pass did not get that far. */
+  projectProblems?: readonly string[]
 }
 
 const zeroCounts = (): Record<string, number> => Object.fromEntries(WORK_STATES.map((s) => [s, 0]))
@@ -127,6 +129,12 @@ function senderPart({ noSender, off, previous, settings, now }: ViewInput): Pick
   return text ? { noSender: text } : {}
 }
 
+/** The project names nobody has, kept in the same way. */
+function namesPart({ projectProblems, off, previous, settings, now }: ViewInput): Pick<DriverView, 'projectProblems'> {
+  const problems = projectProblems ?? (!off && previous && observedLately(previous, settings, now) ? previous.projectProblems : undefined) ?? []
+  return problems.length > 0 ? { projectProblems: [...problems] } : {}
+}
+
 /** The part of the view that follows the settings and the rules file at once, without a pass. */
 export function settingsPart(settings: DriverRuntimeSettings): Pick<DriverView, 'mode' | 'intervalSeconds' | 'settingsProblems' | 'actProjects' | 'driveChats' | 'disabledRules'> {
   return { mode: settings.mode, intervalSeconds: settings.intervalSeconds, settingsProblems: [...settings.problems], actProjects: [...settings.actProjects].sort(), driveChats: settings.driveChats === true, disabledRules: [...(settings.disabledRules ?? [])] }
@@ -144,6 +152,7 @@ export function buildDriverView(input: ViewInput): DriverView {
     ...sessionPart(input),
     ...forgePart(input),
     ...senderPart(input),
+    ...namesPart(input),
     gates: policy.view,
     recent: [...recent]
   }

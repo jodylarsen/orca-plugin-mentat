@@ -359,7 +359,7 @@
       {
         "key": "driverActProjects",
         "title": "Session driver: projects it may act in",
-        "description": "Comma-separated project slugs. The driver sends messages and runs quality gates only in these projects, and only in act mode. Empty: it acts nowhere.",
+        "description": "Comma-separated project names; my_service and my-service are the same one. The driver sends messages and runs quality gates only in these projects, and only in act mode. Empty: it acts nowhere.",
         "type": "string",
         "default": "",
         "maxLength": 600

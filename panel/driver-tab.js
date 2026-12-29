@@ -135,6 +135,7 @@ function headerHtml(view, ui, nowMs) {
       ${actConfirmHtml(ui)}
       ${statusHtml(view, nowMs)}
       ${problemsHtml('Problems in the settings', view.settingsProblems)}
+      ${problemsHtml('Problems with the names of projects', view.projectProblems)}
       <div class="ins-actions">${driverButton({ action: 'pass-now', label: passLabel, focus: 'pass-now', title: passTitle, disabled: ui.busy || view.mode === 'off' })}</div>
     </section>`
 }

@@ -6,6 +6,7 @@
 // prose (titles, summaries, context) is secondary and comes from the item's own detail.
 import pathMod from 'node:path'
 import type { CommitLookup } from './git-commits'
+import { slugProject } from './project-name'
 import type {
   DecisionDraft,
   LedgerEvent,
@@ -16,6 +17,8 @@ import type {
 } from './protocol'
 import { opScopeMatchesProject } from './supervisor-state'
 import { indexRow, rowText, type TrackerIndex } from './ticket-index'
+
+export { slugProject } from './project-name'
 
 export type OptionAction = 'proceed' | 'hold' | 'close'
 export const OPTION_ACTIONS: readonly OptionAction[] = ['proceed', 'hold', 'close']
@@ -159,12 +162,6 @@ const STOP_WORDS = new Set([
 
 export function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-export function slugProject(raw: string): string {
-  return String(raw || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, '-')
 }
 
 /** Prose only: never used for scope, option labels or recommendations. */

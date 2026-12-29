@@ -30,6 +30,7 @@ import {
   type World
 } from './driver-pass-facts'
 import { entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
+import { projectNameProblems } from './driver-project-names'
 import type { PolicyState } from './driver-policy-store'
 import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
@@ -314,6 +315,7 @@ interface Work {
   error?: string
   runtimeId?: string
   forges?: ReturnType<typeof noteForges>
+  projectProblems?: string[]
   /** Set when the pass got as far as sending. */
   sending?: { health?: SenderHealth }
 }
@@ -339,8 +341,9 @@ async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: num
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
   const forges = noteForges(run, lastBeat?.forges)
+  const projectProblems = await projectNameProblems({ cli: deps.cli, settings: deps.settings, rules: policy.config, seen: world.entries.map((e) => e.identity.project) })
   const health = noteSender(run, lastBeat?.noSender)
-  return { run, forges, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+  return { run, forges, projectProblems, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
 }
 
 /** The pass's own report: heartbeat and view. Both are written also when the pass ended early. */
@@ -362,7 +365,7 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   } catch (err: unknown) {
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
-  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
+  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
   // The check says nothing of sessions the owner may have paused.
   const rows = outcomes && run && !knowsHolds(run.world) ? [] : outcomes && driverRows(outcomes, { now, stallMinutes: deps.settings.stallMinutes })
   return { view, ...(rows ? { rows } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }

@@ -146,6 +146,8 @@ export interface DriverView {
   /** What is wrong in the driver's settings; the default is used for each. */
   settingsProblems?: string[]
   actProjects: string[]
+  /** Names in the setting or the approved rules that no project of Orca has, or that several have; absent when there are none. */
+  projectProblems?: string[]
   /** The driver may act on chats (`driverDriveChats`). */
   driveChats?: boolean
   /** Kinds of nudge the owner switched off (`driverDisabledRules`). */

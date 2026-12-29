@@ -156,6 +156,8 @@ export class FakeWorld {
   /** What `project list` and `worktree list` give. */
   projects: Array<Record<string, unknown>> = []
   worktrees: Array<Record<string, unknown>> = []
+  /** The names `repo list` gives; null: Orca does not answer. */
+  repos: string[] | null = ['example']
   holdError = ''
   policy: PolicyState = EMPTY_POLICY
   job: GateJobInFlight | null = null
@@ -201,6 +203,7 @@ export class FakeWorld {
       return { worktrees: [{ agents: this.sessions.map((s) => ({ paneKey: paneKey(s), address: s.kind === 'chat' ? `orca_session_id:${s.id}` : s.handle, agentWait: s.waiting ? { source: 'prompt' } : null })) }] }
     }
     if (call === 'project list') return { projects: this.projects }
+    if (call === 'repo list' && this.repos) return { repos: this.repos.map((displayName) => ({ displayName })) }
     if (call === 'worktree list') return { worktrees: this.worktrees }
     if (args[0] === 'status') return this.runtimeId === null ? {} : { runtime: { runtimeId: this.runtimeId } }
     if (call === 'terminal read') {

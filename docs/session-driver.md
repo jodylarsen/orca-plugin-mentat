@@ -829,7 +829,7 @@ nor ends it. The stretch is kept in the heartbeat, so a reload does not repeat w
 |---|---|---|
 | `driverMode` | `observe` | `off`, `observe` or `act` |
 | `driverIntervalSeconds` | 120 | Seconds between passes |
-| `driverActProjects` | empty | Comma-separated project slugs the driver may act in |
+| `driverActProjects` | empty | Comma-separated names of the projects the driver may act in (below) |
 | `driverDefaultCriteria` | `committed,pushed,pr-open,ci-green,pr-merged` | Criteria for work with none set; `gates-pass` is added for a project with approved required gates while `driverRunGates` is on |
 | `driverIdleMinutes` | 10 | Idle time before a nudge |
 | `driverMaxNudgesPerDay` | 8 | Per session |
@@ -843,6 +843,18 @@ nor ends it. The stretch is kept in the heartbeat, so a reload does not repeat w
 `driverSettingsFrom` is the only place that judges them. A value it cannot use (another type, a
 fraction, a number out of range, an unknown name) gives the default and a line in the view; nothing is
 rounded or moved into range without a word.
+
+**Names of projects.** The setting, the rules file, the pauses, the exclusions and Orca may each spell a
+project differently. Names are compared by `slugProject` (`src/project-name.ts`) only: lower case, with one `-` for
+each run of other characters than letters, digits and `-`, so `My_Service`, `my_service` and `my-service` are one project.
+What is stored keeps its spelling. In the setting and the rules file a name has lower-case letters, digits, `.`, `_` and
+`-` only, and one letter or digit at least; the setting ignores case. Anything else, such as `Org/My Service`, is refused
+with the spelling to use (`org-my-service`). A blank does not separate two names in the setting; a comma, a tab or a line break does. Two entries of
+one list that mean the same project are refused, never merged: the setting leaves both out, and the rules file is invalid.
+
+After each pass the names in the setting and in the approved rules are compared with Orca's list of repositories. The
+Driver tab has a line for those that no project has, with the names there are, and one for a name that
+several projects of Orca have in common. Neither stops the driver. When the list cannot be read the line says that.
 
 ## 9. Panel
 
@@ -1108,6 +1120,8 @@ Sessions:
 - A choice that is asked for without a question mark or one of the known phrases ("Pick one:" and a list) is
   not seen as a question, nor is a question whose options are described in plain sentences after it.
 - A session left waiting or blocked holds its worktree until it moves.
+- Projects of Orca whose names differ only in case or in characters such as `_` and `.` are one project for the driver:
+  what is set for one holds for the others. The Driver tab says so (§8).
 - When a session takes over work while that work's gates run, the results are stored with the old
   session and the gates run once more.
 
