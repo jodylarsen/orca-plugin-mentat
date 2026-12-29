@@ -9,6 +9,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { CriterionKind, DriverGateProjectView, DriverGatesView, DriverPolicyConfig, GateDef, GateKind, GateReceipt, GatesFact, ProjectPolicy } from './driver-types'
+import { DIFF_GUARDS_VERSION } from './diff-guards'
 import { commandHash } from './pr-lifecycle-test'
 
 export const POLICY_SCHEMA = 1
@@ -16,6 +17,15 @@ export const POLICY_SCHEMA = 1
 export const DIFF_GUARDS_COMMAND = 'mentat:diff-guards'
 export const DEFAULT_GATE_TIMEOUT_SECONDS = 900
 export const MAX_GATE_TIMEOUT_SECONDS = 4 * 3600
+/**
+ * A record holds at most 500 receipts (`driver-store.ts`) and keeps those of two tips, so 20 gates
+ * leave room for the receipts of twelve versions of every command.
+ */
+export const MAX_GATES_PER_PROJECT = 20
+/** A gate that could not be started says nothing about the commit, so it is run again after this time. */
+export const BROKEN_GATE_RETRY_MS = 30 * 60_000
+export const MAX_POLICY_FILES = 20
+export const MAX_POLICY_PATH_CHARS = 200
 
 // Records, so the type-checker fails when a kind is added to the contract and not here.
 const GATE_KIND_SET: Record<GateKind, true> = {
@@ -44,7 +54,7 @@ const CRITERION_KIND_SET: Record<CriterionKind, true> = {
 export const GATE_KINDS: readonly GateKind[] = Object.keys(GATE_KIND_SET) as GateKind[]
 
 const FILE_KEYS = ['schema', 'projects']
-const PROJECT_KEYS = ['base', 'criteria', 'repo', 'host', 'gates']
+const PROJECT_KEYS = ['base', 'criteria', 'files', 'gatesWaived', 'repo', 'host', 'gates']
 const GATE_KEYS = ['id', 'kind', 'argv', 'cwd', 'timeoutSeconds', 'required']
 const SLUG_RE = /^[a-z0-9._-]{1,80}$/
 const GATE_ID_RE = /^[A-Za-z0-9._-]{1,40}$/
@@ -79,9 +89,9 @@ function readArgv(value: unknown, report: Report): string[] {
   return []
 }
 
-function readCwd(value: unknown, report: Report): string {
-  if (value === undefined) return '.'
-  const safe =
+/** A path that stays below the folder it is relative to, on every system. */
+function isRelativePath(value: unknown): value is string {
+  return (
     typeof value === 'string' &&
     value !== '' &&
     !value.includes('\\') &&
@@ -89,7 +99,12 @@ function readCwd(value: unknown, report: Report): string {
     !/^[A-Za-z]:/.test(value) &&
     !value.split('/').includes('..') &&
     !INVISIBLE_RE.test(value)
-  if (safe) return value
+  )
+}
+
+function readCwd(value: unknown, report: Report): string {
+  if (value === undefined) return '.'
+  if (isRelativePath(value)) return value
   report('cwd must be a folder relative to the worktree, with forward slashes and without ".."')
   return '.'
 }
@@ -131,6 +146,7 @@ function readGates(value: unknown, report: Report): GateDef[] {
     report('gates must be a list')
     return []
   }
+  if (value.length > MAX_GATES_PER_PROJECT) report(`a project may have at most ${MAX_GATES_PER_PROJECT} gates, this one has ${value.length}`)
   const gates = value.map((g: unknown, i) => readGate(g, i, report)).filter((g): g is GateDef => g !== null)
   // Compared without case, because the ID names the log file and some file systems ignore case.
   const seen = new Set<string>()
@@ -151,6 +167,42 @@ function readCriteria(value: unknown, report: Report): CriterionKind[] | undefin
   const isKnown = (c: unknown): c is CriterionKind => typeof c === 'string' && Object.hasOwn(CRITERION_KIND_SET, c)
   for (const c of value as unknown[]) if (!isKnown(c)) report(`unknown criterion ${JSON.stringify(c)}`)
   return (value as unknown[]).filter(isKnown)
+}
+
+/** A path that names a file: no empty or `.` part, so one file has one spelling. */
+const isFilePath = (value: unknown): value is string =>
+  isRelativePath(value) && value.length <= MAX_POLICY_PATH_CHARS && !value.split('/').some((part) => part === '' || part === '.')
+
+function readFiles(value: unknown, report: Report): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length === 0) {
+    report('files must be a list with at least one path')
+    return undefined
+  }
+  if (value.length > MAX_POLICY_FILES) report(`files may list at most ${MAX_POLICY_FILES} paths, this one lists ${value.length}`)
+  for (const file of value as unknown[]) {
+    if (!isFilePath(file)) report(`files: ${JSON.stringify(file)} must be a file relative to the worktree, with forward slashes, without "." or ".." parts, at most ${MAX_POLICY_PATH_CHARS} characters`)
+  }
+  return (value as unknown[]).filter(isFilePath)
+}
+
+function readWaiver(value: unknown, report: Report): boolean | undefined {
+  if (value === undefined || typeof value === 'boolean') return value
+  report('gatesWaived must be true or false')
+  return undefined
+}
+
+/** Rules that are valid one by one and cannot hold together: something nothing waits for, or a wait for what cannot come. */
+function reportContradictions({ criteria, files, gatesWaived, gates }: ProjectPolicy, report: Report): void {
+  const hasRequired = gates.some((g) => g.required)
+  const waitsForGates = criteria?.includes('gates-pass') ?? false
+  const waitsForFiles = criteria?.includes('file-exists') ?? false
+  if (criteria && hasRequired && !waitsForGates && !gatesWaived) {
+    report('it has required gates, but its criteria leave out "gates-pass"; add it, or set "gatesWaived": true to leave it out on purpose')
+  }
+  if (waitsForGates && !hasRequired) report('its criteria name "gates-pass", but it has no required gate')
+  if (waitsForFiles && !files) report('its criteria name "file-exists", but "files" lists no path')
+  if (files && !waitsForFiles) report('it lists files, but its criteria do not name "file-exists"')
 }
 
 function readBase(value: unknown, report: Report): string {
@@ -177,7 +229,11 @@ function readHost(value: unknown, report: Report): string | undefined {
 }
 
 function readProject(slug: string, value: unknown, reportFile: Report): ProjectPolicy {
-  const report: Report = (problem) => reportFile(`project ${JSON.stringify(slug)}: ${problem}`)
+  let sound = true
+  const report: Report = (problem) => {
+    sound = false
+    reportFile(`project ${JSON.stringify(slug)}: ${problem}`)
+  }
   if (!SLUG_RE.test(slug)) report('the slug must be 1 to 80 lower-case letters, digits, ".", "_" or "-"')
   if (!isObject(value)) {
     report('must be an object')
@@ -185,9 +241,22 @@ function readProject(slug: string, value: unknown, reportFile: Report): ProjectP
   }
   reportUnknownKeys(value, PROJECT_KEYS, report)
   const criteria = readCriteria(value.criteria, report)
+  const files = readFiles(value.files, report)
+  const gatesWaived = readWaiver(value.gatesWaived, report)
   const repo = readRepo(value.repo, report)
   const host = readHost(value.host, report)
-  return { base: readBase(value.base, report), ...(criteria ? { criteria } : {}), ...(repo ? { repo } : {}), ...(host ? { host } : {}), gates: readGates(value.gates, report) }
+  const policy: ProjectPolicy = {
+    base: readBase(value.base, report),
+    ...(criteria ? { criteria } : {}),
+    ...(files ? { files } : {}),
+    ...(gatesWaived === undefined ? {} : { gatesWaived }),
+    ...(repo ? { repo } : {}),
+    ...(host ? { host } : {}),
+    gates: readGates(value.gates, report)
+  }
+  // Only once every part was read: a part that was dropped would look like one that is missing.
+  if (sound) reportContradictions(policy, report)
+  return policy
 }
 
 function parseJson(text: string): { value: unknown } | { error: string } {
@@ -232,10 +301,15 @@ export function policySha256(text: string): string {
 // The plan for one tip
 // ---------------------------------------------------------------------------
 
-/** The command's hash with its folder, so moving a gate to another folder voids its receipts. */
-export function gateCommandHash(gate: GateDef): string {
+/**
+ * The command's hash with its folder, so moving a gate to another folder voids its receipts. The
+ * built-in diff guards read a diff, not only the tip, so theirs also covers the merge base and the
+ * version of the guards; for every other gate the merge base is ignored.
+ */
+export function gateCommandHash(gate: GateDef, mergeBase?: string | null, guardsVersion: number = DIFF_GUARDS_VERSION): string {
+  const guarded = isDiffGuardsGate(gate) ? { guards: guardsVersion, mergeBase: mergeBase || null } : {}
   return createHash('sha256')
-    .update(JSON.stringify({ command: commandHash(gate.argv), cwd: gate.cwd }))
+    .update(JSON.stringify({ command: commandHash(gate.argv), cwd: gate.cwd, ...guarded }))
     .digest('hex')
 }
 
@@ -249,15 +323,36 @@ export function missingGateKinds(policy: ProjectPolicy): GateKind[] {
   return missing
 }
 
-/** The newest receipt of a gate for this tip and its current command. On a tie the later entry wins. */
-function newestReceipt(gate: GateDef, tip: string, receipts: readonly GateReceipt[]): GateReceipt | undefined {
-  const hash = gateCommandHash(gate)
-  return receipts
-    .filter((r) => r.gateId === gate.id && r.tip === tip && r.commandHash === hash)
-    .reduce<GateReceipt | undefined>((newest, r) => (newest && newest.at > r.at ? newest : r), undefined)
+/** What a receipt is held against besides the gate and the tip. */
+export interface ReceiptContext {
+  /** The merge base of the tip now. Without one no receipt of the diff guards counts. */
+  mergeBase?: string | null
+  /** The time now, ms since the epoch, for the retry of gates that could not be run. Absent: none is retried. */
+  now?: number
 }
 
-export interface GatePlanInput {
+/** The gate could not be run at all, and its wait before the next attempt is over. */
+const isRetryDue = (r: GateReceipt, now: number | undefined): boolean =>
+  !r.passed && r.exit === null && !r.timedOut && now !== undefined && now - r.at >= BROKEN_GATE_RETRY_MS
+
+/** A receipt that says `passed` and gives a result that is not a pass. It proves nothing either way. */
+const contradictsItself = (r: GateReceipt): boolean => r.passed && (r.exit !== 0 || r.timedOut)
+
+/**
+ * The newest receipt of a gate for this tip and its current command, or undefined when there is none
+ * or it cannot be used; an older one is not taken in its place. On a tie the later entry wins.
+ */
+function newestReceipt(gate: GateDef, tip: string, receipts: readonly GateReceipt[], { mergeBase }: ReceiptContext): GateReceipt | undefined {
+  const isGuards = isDiffGuardsGate(gate)
+  if (isGuards && !mergeBase) return undefined
+  const hash = gateCommandHash(gate, mergeBase)
+  const newest = receipts
+    .filter((r) => r.gateId === gate.id && r.tip === tip && r.commandHash === hash && (!isGuards || r.mergeBase === mergeBase))
+    .reduce<GateReceipt | undefined>((last, r) => (last && last.at > r.at ? last : r), undefined)
+  return newest && !contradictsItself(newest) ? newest : undefined
+}
+
+export interface GatePlanInput extends ReceiptContext {
   policy: ProjectPolicy | null
   approved: boolean
   tip: string
@@ -265,21 +360,30 @@ export interface GatePlanInput {
   running: boolean
 }
 
+/** Whether the gate is to be run on this tip: it has no usable receipt, or it could not be run and has waited. */
+const isDue = (receipt: GateReceipt | undefined, now: number | undefined): boolean => !receipt || isRetryDue(receipt, now)
+
 /**
  * What the gates say about one tip. `configured` means the project has a required gate. While the
  * rules are not approved nothing is due or failing; the caller treats `gates-pass` as unknown.
+ * Pass every receipt and `now`: which gates that could not be run are due again is decided here.
  */
 export function planGates(input: GatePlanInput): GatesFact {
-  const { approved, tip, running } = input
+  const { approved, tip, running, now } = input
   const gates = input.policy?.gates ?? []
   const base: GatesFact = { configured: gates.some((g) => g.required), approved, tip, due: [], failing: [], advisoryFailing: [], running }
   if (!approved) return base
-  const results = gates.map((gate) => ({ gate, receipt: newestReceipt(gate, tip, input.receipts) }))
+  const results = gates.map((gate) => ({ gate, receipt: newestReceipt(gate, tip, input.receipts, input) }))
+  const required = results.filter(({ gate }) => gate.required)
+  const retryDue = required.flatMap(({ gate, receipt }) => (receipt && isRetryDue(receipt, now) ? [gate.id] : []))
+  const noMergeBase = input.mergeBase ? [] : gates.filter((g) => g.required && isDiffGuardsGate(g)).map((g) => g.id)
   return {
     ...base,
-    due: results.filter(({ gate, receipt }) => gate.required && !receipt).map(({ gate }) => gate.id),
-    failing: results.flatMap(({ gate, receipt }) =>
-      gate.required && receipt && !receipt.passed
+    ...(retryDue.length > 0 ? { retryDue } : {}),
+    ...(noMergeBase.length > 0 ? { noMergeBase } : {}),
+    due: required.filter(({ receipt }) => isDue(receipt, now)).map(({ gate }) => gate.id),
+    failing: required.flatMap(({ gate, receipt }) =>
+      receipt && !receipt.passed && !isRetryDue(receipt, now)
         ? [{ id: gate.id, kind: gate.kind, exit: receipt.exit, timedOut: receipt.timedOut, logTail: receipt.logTail }]
         : []
     ),
@@ -288,8 +392,8 @@ export function planGates(input: GatePlanInput): GatesFact {
 }
 
 /** Advisory gates with no receipt for the tip, to run along with the required ones. */
-export function dueAdvisoryGates(policy: ProjectPolicy | null, tip: string, receipts: readonly GateReceipt[]): string[] {
-  return (policy?.gates ?? []).filter((g) => !g.required && !newestReceipt(g, tip, receipts)).map((g) => g.id)
+export function dueAdvisoryGates(policy: ProjectPolicy | null, tip: string, receipts: readonly GateReceipt[], context: ReceiptContext = {}): string[] {
+  return (policy?.gates ?? []).filter((g) => !g.required && isDue(newestReceipt(g, tip, receipts, context), context.now)).map((g) => g.id)
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +419,8 @@ function projectView(project: string, policy: ProjectPolicy): DriverGateProjectV
     ...(policy.repo ? { repo: policy.repo } : {}),
     ...(policy.host ? { host: policy.host } : {}),
     ...(policy.criteria ? { criteria: policy.criteria } : {}),
+    ...(policy.files ? { files: policy.files.map(displayArg) } : {}),
+    ...(policy.gatesWaived ? { gatesWaived: true } : {}),
     gates: policy.gates.map(({ id, kind, argv, cwd, timeoutSeconds, required }) => ({ id, kind, command: argv.map(displayArg).join(' '), cwd: displayText(cwd), timeoutSeconds, required })),
     missingKinds: missingGateKinds(policy)
   }

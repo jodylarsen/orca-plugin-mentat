@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { describe, it } from 'node:test'
-import type { GateDef, GateReceipt, ProjectPolicy } from './driver-types'
+import { DIFF_GUARDS_VERSION } from './diff-guards'
+import { recordProblem } from './driver-store'
+import type { GateDef, GateReceipt, GatesFact, ProjectPolicy, SessionIdentity } from './driver-types'
 import {
+  BROKEN_GATE_RETRY_MS,
   DEFAULT_GATE_TIMEOUT_SECONDS,
   DIFF_GUARDS_COMMAND,
+  MAX_GATES_PER_PROJECT,
   MAX_GATE_TIMEOUT_SECONDS,
   dueAdvisoryGates,
   gateCommandHash,
@@ -15,9 +19,12 @@ import {
   policySha256,
   projectPolicy
 } from './quality-gates'
+import { initialRecord, withReceipts } from './session-driver'
 
 const TIP = 'a'.repeat(40)
 const OTHER_TIP = 'b'.repeat(40)
+const BASE = 'c'.repeat(40)
+const OTHER_BASE = 'd'.repeat(40)
 
 const gate = (over: Partial<GateDef> = {}): GateDef => ({
   id: 'lint',
@@ -148,6 +155,79 @@ describe('parsePolicy', () => {
     })
   }
 
+  describe('rules that can hold', () => {
+    const optional = gate({ required: false })
+    const manyGates = (count: number): GateDef[] => Array.from({ length: count }, (_, i) => gate({ id: `g${i}` }))
+    const files = (...paths: unknown[]): Record<string, unknown> => ({ criteria: ['file-exists'], files: paths })
+    const refused: Array<[string, Record<string, unknown>, RegExp]> = [
+      ['required gates that no criterion waits for', { criteria: ['committed'], gates: [gate()] }, /gates-pass.*gatesWaived/],
+      ['the same with a waiver that says false', { criteria: ['committed'], gates: [gate()], gatesWaived: false }, /gates-pass/],
+      ['gates-pass without a gate', { criteria: ['gates-pass'] }, /no required gate/],
+      ['gates-pass with advisory gates only', { criteria: ['gates-pass'], gates: [optional] }, /no required gate/],
+      ['gates-pass without a required gate, waived', { criteria: ['gates-pass'], gates: [optional], gatesWaived: true }, /no required gate/],
+      ['a waiver that is not a boolean', { gatesWaived: 'yes' }, /gatesWaived/],
+      ['file-exists without files', { criteria: ['file-exists'] }, /file-exists.*files/],
+      ['file-exists with an empty list', files(), /files/],
+      ['files without file-exists', { criteria: ['committed'], files: ['out/report.md'] }, /file-exists/],
+      ['files without criteria', { files: ['out/report.md'] }, /file-exists/],
+      ['files that are not a list', { criteria: ['file-exists'], files: 'out/report.md' }, /files/],
+      ['more than 20 files', files(...Array.from({ length: 21 }, (_, i) => `f${i}`)), /at most 20/],
+      ['more than 20 gates', { gates: manyGates(21) }, /at most 20/]
+    ]
+    for (const [name, project, message] of refused) {
+      it(`reports ${name}`, () => {
+        const { config, problems } = parsePolicy(fileWithProject(project))
+        assert.deepEqual(config, { projects: {} })
+        assert.equal(problems.length, 1, problems.join('; '))
+        assert.match(problems[0], message)
+        assert.match(problems[0], /"example"/)
+      })
+    }
+
+    const badPaths: unknown[] = ['', '/etc/x', '../x', 'a/../b', 'a/..', '..', '.', './a', 'a//b', 'a/', 'a\\b', 'C:/x', 'c:x', 'a\0b', 'a\u202eb', 'x'.repeat(201), 3, null]
+    for (const bad of badPaths) {
+      it(`reports the path ${JSON.stringify(bad).slice(0, 30)}`, () => {
+        const { problems } = parsePolicy(fileWithProject(files('ok.md', bad)))
+        assert.equal(problems.length, 1, problems.join('; '))
+        assert.match(problems[0], /files/)
+      })
+    }
+
+    const accepted: Array<[string, Record<string, unknown>]> = [
+      ['required gates with gates-pass', { criteria: ['committed', 'gates-pass'], gates: [gate()] }],
+      ['required gates left out on purpose', { criteria: ['committed'], gates: [gate()], gatesWaived: true }],
+      ['advisory gates without gates-pass', { criteria: ['committed'], gates: [optional] }],
+      ['required gates without criteria of its own', { gates: [gate()] }],
+      ['files at the limits', files('x'.repeat(200), ...Array.from({ length: 19 }, (_, i) => `docs/f ${i}..md`))],
+      ['20 gates', { gates: manyGates(20) }]
+    ]
+    for (const [name, project] of accepted) {
+      it(`accepts ${name}`, () => {
+        const { config, problems } = parsePolicy(fileWithProject(project))
+        assert.deepEqual(problems, [])
+        assert.deepEqual(config.projects.example, { base: '', gates: [], ...project })
+      })
+    }
+
+    it('names a bad gate, not a missing one, when the only required gate has a problem', () => {
+      const { problems } = parsePolicy(fileWithProject({ criteria: ['gates-pass'], gates: [gate({ id: 'a b' })] }))
+      assert.equal(problems.length, 1, problems.join('; '))
+      assert.match(problems[0], /id must/)
+    })
+
+    it('keeps the receipts of the largest project inside what a record may hold', () => {
+      const gates = manyGates(MAX_GATES_PER_PROJECT)
+      const COMMAND_VERSIONS = 5
+      const receipts = [TIP, OTHER_TIP, BASE].flatMap((tip, t) =>
+        Array.from({ length: COMMAND_VERSIONS }, (_, v) => gates.map((g) => receipt(g, { tip, commandHash: `h${v}`, at: t * 100 + v }))).flat()
+      )
+      const identity: SessionIdentity = { key: 'local:s1', host: 'local', sessionId: 's1', kind: 'terminal', project: 'example', worktreePath: '/work/repo' }
+      const record = withReceipts(initialRecord(identity, 1), receipts)
+      assert.equal(recordProblem(record), null)
+      for (const g of gates) assert.ok(record.receipts.some((r) => r.gateId === g.id && r.tip === BASE), 'the newest tip keeps every gate')
+    })
+  })
+
   it('reads the repository pin, with the host in lower case', () => {
     const { config, problems } = parsePolicy(fileWithProject({ repo: 'Owner/repo.js', host: 'Git.Example.com:3000' }))
     assert.deepEqual(problems, [])
@@ -193,6 +273,16 @@ describe('hashes', () => {
     assert.notEqual(gateCommandHash(gate({ cwd: 'sub' })), base)
     assert.equal(gateCommandHash(gate({ timeoutSeconds: 61 })), base)
   })
+
+  it('covers the merge base and the version of the guards for the diff guards only', () => {
+    const guards = gate({ id: 'guards', kind: 'guard', argv: [DIFF_GUARDS_COMMAND] })
+    const hash = gateCommandHash(guards, BASE)
+    assert.equal(gateCommandHash(guards, BASE), hash)
+    assert.notEqual(gateCommandHash(guards, OTHER_BASE), hash)
+    assert.notEqual(gateCommandHash(guards), hash)
+    assert.notEqual(gateCommandHash(guards, BASE, DIFF_GUARDS_VERSION + 1), hash)
+    assert.equal(gateCommandHash(gate(), BASE), gateCommandHash(gate()))
+  })
 })
 
 describe('missingGateKinds', () => {
@@ -212,7 +302,8 @@ describe('planGates', () => {
   const guards = gate({ id: 'guards', kind: 'guard', argv: [DIFF_GUARDS_COMMAND], required: false })
   const p = policy(lint, test, guards)
   const plan = (receipts: GateReceipt[], over: Partial<Parameters<typeof planGates>[0]> = {}): ReturnType<typeof planGates> =>
-    planGates({ policy: p, approved: true, tip: TIP, receipts, running: false, ...over })
+    planGates({ policy: p, approved: true, tip: TIP, mergeBase: BASE, receipts, running: false, ...over })
+  const ofGuards = (over: Partial<GateReceipt> = {}): GateReceipt => failed(guards, { commandHash: gateCommandHash(guards, BASE), mergeBase: BASE, ...over })
   const empty = { configured: true, approved: true, tip: TIP, due: [], failing: [], advisoryFailing: [], running: false }
 
   it('is not configured without a policy or without a required gate', () => {
@@ -220,7 +311,7 @@ describe('planGates', () => {
     assert.equal(plan([], { policy: policy(guards) }).configured, false)
   })
   it('plans nothing while the rules are not approved', () => {
-    assert.deepEqual(plan([failed(lint), failed(guards)], { approved: false }), { ...empty, approved: false })
+    assert.deepEqual(plan([failed(lint), ofGuards()], { approved: false }), { ...empty, approved: false })
   })
   it('lists required gates with no receipt as due', () => {
     assert.deepEqual(plan([receipt(lint)]), { ...empty, due: ['test'] })
@@ -229,7 +320,7 @@ describe('planGates', () => {
     assert.deepEqual(plan([receipt(lint), receipt(test)]), empty)
   })
   it('reports failing required and advisory gates', () => {
-    const got = plan([failed(lint), receipt(test), failed(guards)])
+    const got = plan([failed(lint), receipt(test), ofGuards()])
     assert.deepEqual(got.failing, [{ id: 'lint', kind: 'lint', exit: 1, timedOut: false, logTail: 'boom' }])
     assert.deepEqual(got.advisoryFailing, ['guards'])
     assert.deepEqual(got.due, [])
@@ -248,11 +339,106 @@ describe('planGates', () => {
     assert.equal(plan([], { running: true }).running, true)
   })
   it('lists advisory gates that have not run on the tip', () => {
-    assert.deepEqual(dueAdvisoryGates(p, TIP, [receipt(lint)]), ['guards'])
-    assert.deepEqual(dueAdvisoryGates(p, TIP, [failed(guards)]), [])
-    assert.deepEqual(dueAdvisoryGates(p, OTHER_TIP, [failed(guards)]), ['guards'])
+    assert.deepEqual(dueAdvisoryGates(p, TIP, [receipt(lint)], { mergeBase: BASE }), ['guards'])
+    assert.deepEqual(dueAdvisoryGates(p, TIP, [ofGuards()], { mergeBase: BASE }), [])
+    assert.deepEqual(dueAdvisoryGates(p, OTHER_TIP, [ofGuards()], { mergeBase: BASE }), ['guards'])
     assert.deepEqual(dueAdvisoryGates(null, TIP, []), [])
   })
+
+  describe('a diff-guard receipt is for one diff', () => {
+    const guarded = policy({ ...guards, required: true })
+    const passing = ofGuards({ exit: 0, passed: true })
+    const due = (receipts: GateReceipt[], mergeBase?: string | null): string[] => plan(receipts, { policy: guarded, mergeBase }).due
+    it('counts for the merge base it was taken from', () => {
+      assert.deepEqual(due([passing], BASE), [])
+    })
+    const unusable: Array<[string, GateReceipt, string | null | undefined]> = [
+      ['another merge base', passing, OTHER_BASE],
+      ['no merge base known', passing, undefined],
+      ['a merge base that could not be read', passing, null],
+      ['an empty merge base', passing, ''],
+      ['a receipt that names no merge base', { ...passing, mergeBase: undefined }, BASE],
+      ['a receipt that names another merge base than its hash', { ...passing, mergeBase: OTHER_BASE }, BASE],
+      ['a receipt from a run without a merge base', ofGuards({ commandHash: gateCommandHash(guards), mergeBase: undefined }), undefined],
+      ['another version of the guards', { ...passing, commandHash: gateCommandHash(guards, BASE, DIFF_GUARDS_VERSION + 1) }, BASE]
+    ]
+    for (const [name, r, mergeBase] of unusable) {
+      it(`is due with ${name}`, () => {
+        assert.deepEqual(due([r], mergeBase), ['guards'])
+        assert.deepEqual(dueAdvisoryGates(p, TIP, [r], { mergeBase }), ['guards'])
+      })
+    }
+    it('says that a run cannot settle the guards without a merge base', () => {
+      const both = policy(lint, { ...guards, required: true })
+      const got = plan([], { policy: both, mergeBase: null })
+      assert.deepEqual([got.due, got.noMergeBase], [['lint', 'guards'], ['guards']])
+      assert.equal(Object.hasOwn(plan([], { policy: both }), 'noMergeBase'), false)
+    })
+    it('is due for the advisory gates of a caller that passes no merge base', () => {
+      assert.deepEqual(dueAdvisoryGates(p, TIP, [passing]), ['guards'])
+    })
+    it('does not tie the receipt of a command to the merge base', () => {
+      assert.deepEqual(plan([receipt(lint), receipt(test)], { mergeBase: OTHER_BASE }).due, [])
+    })
+  })
+
+  describe('a gate that could not be run', () => {
+    const LATER = 10_000_000
+    const broken = failed(lint, { exit: null, logTail: 'command not found: linter', at: LATER })
+    const red = failed(test, { at: LATER })
+    const at = (receipts: GateReceipt[], now?: number): Pick<GatesFact, 'due' | 'retryDue'> & { failing: string[] } => {
+      const { due, retryDue, failing } = plan(receipts, { now })
+      return { due, ...(retryDue ? { retryDue } : {}), failing: failing.map((f) => f.id) }
+    }
+
+    it('is failing until its wait is over, then due for a retry, apart from the gate that failed', () => {
+      assert.deepEqual(at([broken, red], LATER), { due: [], failing: ['lint', 'test'] })
+      assert.deepEqual(at([broken, red], LATER + BROKEN_GATE_RETRY_MS - 1), { due: [], failing: ['lint', 'test'] })
+      assert.deepEqual(at([broken, red], LATER + BROKEN_GATE_RETRY_MS), { due: ['lint'], retryDue: ['lint'], failing: ['test'] })
+    })
+    it('waits again after a retry that could not be run either', () => {
+      const now = LATER + BROKEN_GATE_RETRY_MS
+      assert.deepEqual(at([broken, red, { ...broken, at: now }], now + 1), { due: [], failing: ['lint', 'test'] })
+    })
+    it('is settled by a retry that ran', () => {
+      const now = LATER + BROKEN_GATE_RETRY_MS
+      assert.deepEqual(at([broken, red, receipt(lint, { at: now })], now), { due: [], failing: ['test'] })
+    })
+    it('does not fall back on an older receipt once the wait is over', () => {
+      assert.deepEqual(at([receipt(lint, { at: 1 }), broken, red], LATER + BROKEN_GATE_RETRY_MS).retryDue, ['lint'])
+    })
+    it('is told apart from a gate that never ran, which is only due', () => {
+      const got = at([broken], LATER + BROKEN_GATE_RETRY_MS)
+      assert.deepEqual(got, { due: ['lint', 'test'], retryDue: ['lint'], failing: [] })
+    })
+    it('never retries a gate that ran to an end or to its time limit', () => {
+      const timedOut = failed(lint, { exit: null, timedOut: true, at: LATER })
+      assert.deepEqual(at([timedOut, red], LATER * 10), { due: [], failing: ['lint', 'test'] })
+    })
+    it('is not retried without the time, as before', () => {
+      assert.deepEqual(at([broken, red]), { due: [], failing: ['lint', 'test'] })
+    })
+    it('is retried on the same schedule when it is advisory', () => {
+      const advisory = policy({ ...lint, required: false })
+      assert.deepEqual(dueAdvisoryGates(advisory, TIP, [broken], { now: LATER + 1 }), [])
+      assert.deepEqual(dueAdvisoryGates(advisory, TIP, [broken], { now: LATER + BROKEN_GATE_RETRY_MS }), ['lint'])
+    })
+  })
+
+  const contradictions: Array<[string, Partial<GateReceipt>]> = [
+    ['a non-zero exit', { exit: 1 }],
+    ['no exit', { exit: null }],
+    ['a timeout', { timedOut: true }],
+    ['a non-zero exit and a timeout', { exit: 1, timedOut: true }]
+  ]
+  for (const [name, over] of contradictions) {
+    it(`does not use a receipt that says passed with ${name}`, () => {
+      const got = plan([receipt(lint, over), receipt(test)])
+      assert.deepEqual([got.due, got.failing], [['lint'], []])
+      // Nor does an older pass count when the newest answer cannot be trusted.
+      assert.deepEqual(plan([receipt(lint, { at: 1 }), receipt(lint, { ...over, at: 2 }), receipt(test)]).due, ['lint'])
+    })
+  }
 })
 
 describe('gatesView', () => {
@@ -280,6 +466,13 @@ describe('gatesView', () => {
     assert.deepEqual([view.repo, view.host], ['owner/repo', 'git.example.com'])
     const [plain] = gatesView({ file, text, approvedSha256: '' }).projects
     assert.deepEqual([Object.hasOwn(plain, 'repo'), Object.hasOwn(plain, 'host')], [false, false])
+  })
+  it('shows the files and the waiver of a project that has them', () => {
+    const project = { criteria: ['committed', 'file-exists'], files: ['docs/report.md', 'r\u0435port.md'], gatesWaived: true, gates: [gate()] }
+    const [view] = gatesView({ file, text: fileWithProject(project), approvedSha256: '' }).projects
+    assert.deepEqual([view.files, view.gatesWaived], [['docs/report.md', '"r\\u0435port.md"'], true])
+    const [plain] = gatesView({ file, text, approvedSha256: '' }).projects
+    assert.deepEqual([Object.hasOwn(plain, 'files'), Object.hasOwn(plain, 'gatesWaived')], [false, false])
   })
   it('makes invisible characters in a command visible', () => {
     const view = gatesView({ file, text: fileWithGate({ argv: ['run', 'a\u202eb'] }), approvedSha256: '' })

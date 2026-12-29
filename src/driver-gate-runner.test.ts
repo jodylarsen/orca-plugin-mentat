@@ -4,10 +4,10 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
-import type { GateDef } from './driver-types'
+import { gateAvailability, machineLookup, resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
+import type { DriverPolicyConfig, GateDef, GateReceipt, GatesFact } from './driver-types'
 import { createSemaphore, runTestCommand, type Semaphore, type TestRunOptions, type TestRunResult } from './pr-lifecycle-test'
-import { DIFF_GUARDS_COMMAND, gateCommandHash } from './quality-gates'
+import { BROKEN_GATE_RETRY_MS, DIFF_GUARDS_COMMAND, gateCommandHash, planGates } from './quality-gates'
 
 const TIP = 'a'.repeat(40)
 const BASE = 'c'.repeat(40)
@@ -137,6 +137,18 @@ describe('runGates: commands', () => {
   })
 })
 
+describe('runGates: a gate that could not be started beside one that failed', () => {
+  it('is due again after its wait on the same tip, while the failure stays a failure', async () => {
+    const gates = [gate('lint'), gate('test')]
+    const h = harness(gates, (id) => (id === 'lint' ? { exit: null, spawnError: 'ENOENT', logTail: '' } : { exit: 1 }))
+    const { receipts } = await runGates(h.input)
+    const plan = (now: number): GatesFact => planGates({ policy: { base: 'main', gates }, approved: true, tip: TIP, mergeBase: BASE, receipts, running: false, now })
+    assert.deepEqual(plan(NOW + 1).failing.map((f) => [f.id, f.exit]), [['lint', null], ['test', 1]])
+    const later = plan(NOW + BROKEN_GATE_RETRY_MS)
+    assert.deepEqual([later.retryDue, later.failing.map((f) => f.id)], [['lint'], ['test']])
+  })
+})
+
 describe('runGates: a changed tree voids the run', () => {
   it('does not start on a dirty tree', async () => {
     const h = harness([gate('a')])
@@ -209,6 +221,70 @@ describe('runGates: a changed tree voids the run', () => {
   })
 })
 
+describe('runGates: a run that is called off', () => {
+  const PAUSED = 'the project is paused'
+  /** Gates of which the named one makes the owner pause the project while it runs. */
+  const pausedDuring = (gates: GateDef[], during: string): Harness => {
+    let reason: string | null = null
+    return harness(gates, (id) => void (id === during && (reason = PAUSED)), { mayContinue: () => reason })
+  }
+
+  it('keeps the gate that was running, starts no other and says why', async () => {
+    const h = pausedDuring([gate('lint'), gate('test'), gate('build')], 'lint')
+    const out = await runGates(h.input)
+    assert.deepEqual([out.receipts.map((r) => r.gateId), out.calledOff, out.voided], [['lint'], PAUSED, undefined])
+    assert.deepEqual([h.ran.length, h.slot.inUse], [1, 0])
+  })
+
+  it('does not start the built-in guards either', async () => {
+    const h = pausedDuring([gate('lint'), guards], 'lint')
+    const out = await runGates(h.input)
+    assert.deepEqual([out.receipts.map((r) => r.gateId), out.calledOff], [['lint'], PAUSED])
+    assert.equal(h.gitCalls.some((c) => commandOf(c) === 'diff'), false)
+  })
+
+  it('is asked before the first gate, once the slot is free', async () => {
+    let reason: string | null = null
+    const h = harness([gate('a')], undefined, { mayContinue: () => reason })
+    const release = await h.slot.acquire()
+    const pending = runGates(h.input)
+    reason = 'the driver is off'
+    release()
+    assert.deepEqual(await pending, { receipts: [], calledOff: 'the driver is off' })
+    assert.equal(h.ran.length, 0)
+  })
+
+  it('is asked once more after the last gate', async () => {
+    const out = await runGates(pausedDuring([gate('a')], 'a').input)
+    assert.deepEqual([out.receipts.map((r) => r.gateId), out.calledOff], [['a'], PAUSED])
+  })
+
+  it('reports both when the tree changed too, without a receipt for the gate that ran', async () => {
+    const h = harness([gate('a')], (_id, state) => void (state.head = BASE), { mayContinue: () => (h.ran.length > 0 ? PAUSED : null) })
+    const out = await runGates(h.input)
+    assert.deepEqual([out.receipts, out.calledOff], [[], PAUSED])
+    assert.match(out.voided ?? '', /tip/)
+  })
+
+  it('stops when the answer cannot be had', async () => {
+    const h = harness([gate('a')], undefined, {
+      mayContinue: () => {
+        throw new Error('settings unreadable')
+      }
+    })
+    const out = await runGates(h.input)
+    assert.deepEqual([out.receipts, h.ran.length], [[], 0])
+    assert.match(out.calledOff ?? '', /settings unreadable/)
+  })
+
+  it('runs to the end while the answer is null, asked before each gate and at the end', async () => {
+    let asked = 0
+    const h = harness([gate('a'), guards], undefined, { mayContinue: () => (asked++, null) })
+    const out = await runGates(h.input)
+    assert.deepEqual([out.receipts.length, Object.hasOwn(out, 'calledOff'), asked], [2, false, 3])
+  })
+})
+
 describe('runGates: the built-in diff guards', () => {
   it('passes with no findings, on the diff from the merge base to the tip', async () => {
     const h = harness([guards])
@@ -216,6 +292,12 @@ describe('runGates: the built-in diff guards', () => {
     assert.deepEqual([out.receipts[0].passed, out.receipts[0].exit, h.ran.length], [true, 0, 0])
     const diff = h.gitCalls.find((c) => commandOf(c) === 'diff') ?? []
     for (const flag of ['--unified=0', '--no-color', '-M', '--text', '--no-ext-diff', `${BASE}..${TIP}`]) assert.ok(diff.includes(flag), flag)
+  })
+
+  it('records the merge base on the receipt of the guards only', async () => {
+    const [ofGuards, ofCommand] = (await runGates(harness([guards, gate('a')]).input)).receipts
+    assert.deepEqual([ofGuards.mergeBase, ofGuards.commandHash], [BASE, gateCommandHash(guards, BASE)])
+    assert.deepEqual([Object.hasOwn(ofCommand, 'mergeBase'), ofCommand.commandHash], [false, gateCommandHash(gate('a'))])
   })
 
   it('fails with findings and logs them', async () => {
@@ -310,6 +392,22 @@ describe('runGates: real git and a real command', () => {
     assert.deepEqual(out.receipts.map((x) => [x.gateId, x.passed]), [['guards', false], ['ignored', true]])
     assert.equal(out.receipts[0].logTail, 'suppression a.py:2: y = 2  # noqa')
     assert.match(out.voided ?? '', /untracked/)
+  })
+
+  it('takes a pass of the guards for its own merge base only', async () => {
+    const r = await repo()
+    const first = await r.git('rev-parse', 'HEAD')
+    r.write('a.py', 'fail\ny = 2  # noqa\n')
+    const second = await r.commit()
+    r.write('b.py', 'z = 3\n')
+    const tip = await r.commit()
+    const plan = (receipts: GateReceipt[], mergeBase: string): GatesFact => planGates({ policy: { base: 'main', gates: [guards] }, approved: true, tip, mergeBase, receipts, running: false })
+    const { receipts } = await r.run([guards], second)
+    assert.deepEqual([plan(receipts, second).due, plan(receipts, second).failing], [[], []])
+    assert.deepEqual(plan(receipts, first).due, ['guards'], 'the marker is in this diff and no run has seen it')
+    const again = [...receipts, ...(await r.run([guards], first)).receipts]
+    assert.match(plan(again, first).failing[0].logTail, /a\.py:2/)
+    assert.deepEqual(plan(again, second).failing, [])
   })
 
   for (const flag of ['--skip-worktree', '--assume-unchanged']) {
@@ -584,5 +682,64 @@ describe('resolveCommand', () => {
       assert.equal(r.commandHash, gateCommandHash(gate('a')))
       if (!found) assert.match(r.logTail, /command not found: run/)
     }
+  })
+})
+
+describe('gateAvailability', () => {
+  const config = (...commands: string[]): DriverPolicyConfig => ({
+    projects: { example: { base: 'main', gates: commands.map((c, i) => gate(`g${i}`, { argv: c === DIFF_GUARDS_COMMAND ? [c] : [c, '--all'] })) } }
+  })
+  const machine = (platform: 'win32' | 'linux', files: string[], over: Partial<Parameters<typeof gateAvailability>[1]> = {}): Parameters<typeof gateAvailability>[1] => {
+    const win = platform === 'win32'
+    return {
+      platform,
+      pathApi: win ? path.win32 : path.posix,
+      pathEnv: win ? 'C:\\tools;C:\\cargo' : '/usr/bin:/opt/bin',
+      pathExt: win ? '.COM;.EXE;.CMD' : undefined,
+      isFile: (p) => files.some((f) => (win ? f.toLowerCase() === p.toLowerCase() : f === p)),
+      ...over
+    }
+  }
+  const rows: Array<[string, string, Parameters<typeof gateAvailability>[1], 'ok' | 'unavailable' | 'unknown', RegExp?]> = [
+    ['posix: a command on PATH', 'cargo', machine('linux', ['/opt/bin/cargo']), 'ok'],
+    ['posix: a command that is nowhere on PATH', 'cargo', machine('linux', ['/other/cargo']), 'unavailable', /not found.*cargo/],
+    ['posix: a command only a skipped PATH entry has', 'cargo', machine('linux', ['cargo', './cargo'], { pathEnv: '.:/usr/bin' }), 'unavailable', /not found/],
+    ['posix: no PATH', 'cargo', machine('linux', [], { pathEnv: undefined }), 'unknown', /PATH/],
+    ['posix: an absolute path', '/opt/x', machine('linux', ['/opt/x']), 'ok'],
+    ['posix: an absolute path that is missing', '/opt/x', machine('linux', []), 'unavailable', /not found.*\/opt\/x/],
+    ['posix: a script of the worktree', 'scripts/check.sh', machine('linux', []), 'unknown', /worktree/],
+    ['win32: a program', 'cargo', machine('win32', ['C:\\cargo\\cargo.exe']), 'ok'],
+    ['win32: a missing program', 'cargo', machine('win32', []), 'unavailable', /not found/],
+    ['win32: no PATH', 'cargo', machine('win32', [], { pathEnv: undefined }), 'unavailable', /not found/],
+    ['win32: a batch launcher', 'npm', machine('win32', ['C:\\tools\\npm.cmd']), 'unavailable', /batch launcher/],
+    ['win32: an absolute path without its extension', 'C:\\cargo\\cargo', machine('win32', ['C:\\cargo\\cargo.exe']), 'ok'],
+    ['win32: a drive-relative name', 'C:cargo.exe', machine('win32', ['C:\\cargo\\cargo.exe']), 'unavailable', /not found/],
+    ['win32: a script of the worktree', '.\\check', machine('win32', []), 'unknown', /worktree/],
+    ['the built-in guards', DIFF_GUARDS_COMMAND, machine('linux', []), 'ok']
+  ]
+  for (const [name, command, lookup, status, reason] of rows) {
+    it(`${name}: ${status}`, () => {
+      const [{ project, gates }] = gateAvailability(config(command), lookup)
+      assert.deepEqual([project, gates.length, gates[0].id, gates[0].status], ['example', 1, 'g0', status])
+      if (reason) assert.match(gates[0].reason ?? '', reason)
+      else assert.equal(Object.hasOwn(gates[0], 'reason'), false)
+    })
+  }
+
+  it('reports every project and gate in the order of the rules, and nothing for no rules', () => {
+    const two: DriverPolicyConfig = { projects: { one: { base: '', gates: [gate('a'), gate('b')] }, two: { base: '', gates: [] } } }
+    assert.deepEqual(gateAvailability(two, machine('linux', [])).map((p) => [p.project, p.gates.map((g) => g.id)]), [['one', ['a', 'b']], ['two', []]])
+    assert.deepEqual(gateAvailability({ projects: {} }, machine('linux', [])), [])
+  })
+
+  it('looks on this machine, at files that can be run, without running them', () => {
+    const tools = fs.realpathSync(tempDir())
+    const name = process.platform === 'win32' ? 'tool.exe' : 'tool'
+    const ran = path.join(tools, 'ran')
+    fs.writeFileSync(path.join(tools, name), `#!/bin/sh\ntouch '${ran}'\n`, { mode: 0o755 })
+    fs.mkdirSync(path.join(tools, 'folder'))
+    const status = (command: string): string => gateAvailability(config(command), machineLookup({ PATH: tools }))[0].gates[0].status
+    assert.deepEqual([status('tool'), status('folder'), status('gone')], ['ok', 'unavailable', 'unavailable'])
+    assert.equal(fs.existsSync(ran), false)
   })
 })

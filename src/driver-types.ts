@@ -242,6 +242,17 @@ export interface GatesFact {
   tip: string
   /** IDs of required gates with no receipt for this tip and their current command. */
   due: string[]
+  /**
+   * Those of `due` that could not be run the last time (a missing program) and whose wait is over.
+   * They are to be run again also while `failing` names gates that need a fix round. Absent when
+   * there are none.
+   */
+  retryDue?: string[]
+  /**
+   * Those of `due` that a run cannot settle now: diff guards while the merge base is not known.
+   * Absent when there are none. Starting them would only make receipts that do not count.
+   */
+  noMergeBase?: string[]
   /** Required gates that failed on this tip. */
   failing: GateFailure[]
   /** Advisory (not required) gates that failed on this tip. */
@@ -633,6 +644,10 @@ export interface DriverGateProjectView {
   host?: string
   /** The project's own completion criteria; absent: the default applies. */
   criteria?: CriterionKind[]
+  /** Paths of the project's `file-exists` criteria; absent when it has none. */
+  files?: string[]
+  /** The project's required gates are left out of its criteria on purpose. */
+  gatesWaived?: boolean
   gates: Array<{ id: string; kind: GateKind; command: string; cwd: string; timeoutSeconds: number; required: boolean }>
   /** Gate kinds the project should have and lacks (lint, test, ...). */
   missingKinds: GateKind[]
