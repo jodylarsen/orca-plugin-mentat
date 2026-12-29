@@ -33,7 +33,8 @@ review tools. When Mentat starts, it installs that plugin into Claude Code, Code
 each when its command is on PATH, and keeps it current. This changes those tools' user-level
 configuration; the setting **Install the Mentat plugin into agent tools** switches it off. The
 Review tab's **Agent plugins** card shows each tool's state and has Install, Reinstall and Remove
-per tool; a tool you remove the plugin from stays without it until you install it there again.
+per tool; a tool you remove the plugin from, on the card or with the tool's own command, stays
+without it until you install it there again.
 The tools read the plugin from a copy in Mentat's state folder, which stays in place when Mentat is
 updated. Commands, files and limits are in [docs/agent-plugins.md](docs/agent-plugins.md).
 
