@@ -4,7 +4,7 @@
  * gate or git, gets a PATH without the entries that lead into it. The one place that decides this.
  */
 import * as path from 'node:path'
-import { fileIdentity, leadsInto, realPath, type PathView } from './driver-worktree-paths'
+import { fileIdentity, leadsInto, readLink, realPath, type PathView } from './driver-worktree-paths'
 
 export type Environment = Readonly<Record<string, string | undefined>>
 
@@ -18,6 +18,8 @@ export interface PathLookup {
   pathApi: path.PlatformPath
   /** Resolves links in a PATH entry before it is compared with the worktree. Default: the entry itself. */
   realPath?: (dir: string) => string
+  /** Where a link leads. Default: nothing is a link. */
+  readLink?: (place: string) => string | null
   /** Knows a folder that has two names. Default: no folder is known. */
   identity?: (place: string) => string | null
 }
@@ -37,10 +39,11 @@ export const machinePaths = (env: Environment, platform: NodeJS.Platform): Omit<
   pathEnv: envValue(env, 'PATH', platform),
   pathApi: path,
   realPath,
+  readLink,
   identity: fileIdentity
 })
 
-export const pathView = ({ pathApi, realPath: resolved = (p) => p, identity = () => null }: PathLookup): PathView => ({ pathApi, realPath: resolved, identity })
+export const pathView = ({ pathApi, realPath: resolved = (p) => p, readLink: linkOf = () => null, identity = () => null }: PathLookup): PathView => ({ pathApi, realPath: resolved, readLink: linkOf, identity })
 
 /**
  * The folders of PATH that may supply a command: absolute and outside the worktree. On Windows with a

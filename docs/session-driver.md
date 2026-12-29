@@ -714,11 +714,12 @@ Each gate goes
 through `runTestCommand` (no shell, allow-listed environment without tokens, timeout, process
 tree kill, scrubbed log). Its `PATH` has only the folders that are absolute and outside the worktree, so
 neither the gate's command nor a program it starts by name comes from the worktree (§10). A folder is
-compared as it is written, with its links resolved and, where the file system numbers its files, by identity, so that
+compared as it is written, at every link on its way, with its links resolved and, where the file system numbers its files, by identity, so that
 one that is mounted twice is known (`src/driver-worktree-paths.ts`); on Windows `\\?\` and `\\.\` paths are left out. An
 entry that cannot be read, a missing folder among them, is left out too, because the agent could put it in place
 during the run. The gate gets each folder as the one its links lead to, not as the link. A gate whose program is found in a
-trusted folder but links to a file of the worktree, as after `npm link`, is not run either. When no such
+trusted folder but links to a file of the worktree, as after `npm link`, or through the worktree to a file elsewhere,
+is not run either. More than 40 links, or a loop, is refused. When no such
 folder is left the gate is not run, and its receipt says why. After each gate the driver reads the tip and the tree again: if either
 changed, or a file under a git filter may have changed, the result is discarded and the run is given up. The panel shows why, and the same commit is
 not tried again for 30 minutes; a new commit is tried at once.
@@ -1091,8 +1092,8 @@ and from files in the state folder, and the worker runs as the same user as the 
   the worktree, not the programs it starts by name further down;
   and a tool can add folders of the worktree itself, as `npm run` does with `node_modules/.bin`.
 - The driver's own git calls get their `PATH` by the same rule (`src/driver-trusted-path.ts`): a relative or
-  empty entry, one that cannot be read, or one inside the worktree, would let an agent supply the `git` that is
-  run. With no trusted folder left, or in a worktree that is gone, git is not run, the facts are not read, and the reason says so.
+  empty entry, one that cannot be read, or one that leads into the worktree or through it, would let
+  an agent supply the `git` that is run. With no trusted folder left, or in a worktree that is gone, git is not run, the facts are not read, and the reason says so.
 - `merged-to-base` and `pushed` are judged from the worktree's own git references, which are as of the
   last fetch or push. `pr-open`,
   `ci-green` and `pr-merged` come from the forge and do not depend on them.

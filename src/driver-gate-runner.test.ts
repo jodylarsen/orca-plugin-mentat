@@ -800,6 +800,15 @@ describe('runGates: a program that is a file of the worktree', () => {
       assert.match(r.logTail, /^not run: the program .*tool is a file of the worktree/)
     })
   }
+  it('is not run when the links pass through the worktree and leave it again', { skip }, async () => {
+    const { h, run } = setup(() => ['tool'], (worktree, tools) => {
+      fs.symlinkSync(path.join(tools, 'real'), path.join(worktree, 'hop'))
+      return path.join(worktree, 'hop')
+    })
+    const [r] = (await run()).receipts
+    assert.equal(h.ran.length, 0)
+    assert.match(r.logTail, /^not run: the program .*tool is a file of the worktree/)
+  })
   it('is run when the link leads elsewhere, or the gate names the file of the worktree itself', { skip }, async () => {
     for (const argv of [() => ['tool'], () => ['./cli.js'], (_tools: string, worktree: string) => [inWorktree(worktree)]]) {
       const { h, run } = setup(argv, (_worktree, tools) => path.join(tools, 'real'))
@@ -837,7 +846,7 @@ describe('gateEnvironment', () => {
   for (const [name, { env, platform, worktree }, expected] of rows) {
     it(name, () => {
       const pathApi = platform === 'win32' ? path.win32 : path.posix
-      const got = gateEnvironment(env, { ...machineLookup(env, platform), pathApi, realPath: (p) => p, identity: () => null, cwd: worktree, worktree })
+      const got = gateEnvironment(env, { ...machineLookup(env, platform), pathApi, realPath: (p) => p, readLink: () => null, identity: () => null, cwd: worktree, worktree })
       if (expected) assert.deepEqual(got, { env: expected })
       else assert.match('problem' in got ? got.problem : '', /PATH has no folder/)
     })
@@ -847,7 +856,7 @@ describe('gateEnvironment', () => {
     // /mnt/copy is the same folder as /work/repo, as with a bind mount; no path rule can tell.
     const ids: Record<string, string> = { '/work/repo': '1:7', '/mnt/copy': '1:7', '/mnt': '1:2', '/': '1:1', '/usr/bin': '1:9', '/usr': '1:8' }
     const trusted = (PATH: string, identity: CommandLookup['identity']): unknown => {
-      const got = gateEnvironment({ PATH }, { ...machineLookup({ PATH }, 'linux'), pathApi: path.posix, realPath: (p) => p, identity, cwd: '/work/repo', worktree: '/work/repo' })
+      const got = gateEnvironment({ PATH }, { ...machineLookup({ PATH }, 'linux'), pathApi: path.posix, realPath: (p) => p, readLink: () => null, identity, cwd: '/work/repo', worktree: '/work/repo' })
       return 'env' in got ? got.env.PATH : null
     }
     it('is known by its identity, also from a folder below it', () => {
@@ -881,6 +890,18 @@ describe('gateEnvironment', () => {
       fs.symlinkSync(path.join(worktree, 'dist'), path.join(root, 'later'), 'junction')
       assert.deepEqual(pathWith([path.join(root, 'later'), tools], worktree), [tools])
     })
+    it('whose links pass through the worktree and leave it again is dropped', () => {
+      const { root, worktree, tools } = place()
+      fs.symlinkSync(path.join(root, 'prefix'), path.join(worktree, 'hop'), 'junction')
+      fs.symlinkSync(path.join(worktree, 'hop'), path.join(root, 'link'), 'junction')
+      assert.deepEqual(pathWith([path.join(root, 'link'), tools], worktree), [tools])
+    })
+    it('that is a loop of links is dropped', () => {
+      const { root, worktree, tools } = place()
+      fs.symlinkSync(path.join(root, 'b'), path.join(root, 'a'), 'junction')
+      fs.symlinkSync(path.join(root, 'a'), path.join(root, 'b'), 'junction')
+      assert.deepEqual(pathWith([path.join(root, 'a'), tools], worktree), [tools])
+    })
     it('that is missing is dropped, as it supplies nothing', () => {
       const { root, worktree, tools } = place()
       assert.deepEqual(pathWith([path.join(root, 'gone'), tools], worktree), [tools])
@@ -903,7 +924,7 @@ describe('gateEnvironment', () => {
         return p
       }
       const PATH = '/opt/bin:/usr/bin'
-      const got = gateEnvironment({ PATH }, { ...machineLookup({ PATH }, 'linux'), pathApi: path.posix, realPath: (p) => p, identity, cwd: '/work/repo', worktree: '/work/repo' })
+      const got = gateEnvironment({ PATH }, { ...machineLookup({ PATH }, 'linux'), pathApi: path.posix, realPath: (p) => p, readLink: () => null, identity, cwd: '/work/repo', worktree: '/work/repo' })
       assert.deepEqual(got, { env: { PATH: '/usr/bin' } })
     })
   })

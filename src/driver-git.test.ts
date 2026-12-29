@@ -111,8 +111,8 @@ describe('buildGitEnv', () => {
 })
 
 describe('gitEnvironment', () => {
-  const win = { platform: 'win32' as const, pathApi: path.win32, realPath: (p: string) => p, identity: () => null }
-  const posix = { platform: 'linux' as const, pathApi: path.posix, realPath: (p: string) => p, identity: () => null }
+  const win = { platform: 'win32' as const, pathApi: path.win32, realPath: (p: string) => p, readLink: () => null, identity: () => null }
+  const posix = { platform: 'linux' as const, pathApi: path.posix, realPath: (p: string) => p, readLink: () => null, identity: () => null }
 
   it('keeps the trusted folders of PATH and nothing else, on each platform', () => {
     const linux = gitEnvironment('/work/repo', { PATH: '.::bin:/work/repo/bin:/usr/bin' }, posix)
@@ -199,6 +199,16 @@ describe('createGitRunner', () => {
 
     it('has no entry that leads to a folder of the worktree which is not there now, and no missing one', async () => {
       const { env } = await started([link('later', path.join(worktree, 'dist')), path.join(root, 'gone'), tools])
+      assert.equal(env?.PATH ?? env?.Path, tools)
+    })
+
+    it('has no entry whose links pass through the worktree and leave it again, and none that is a loop', async () => {
+      const out = path.join(root, 'out')
+      fs.mkdirSync(out)
+      fs.symlinkSync(out, path.join(worktree, 'hop'), 'junction')
+      const [there, back] = ['loop-a', 'loop-b'].map((name) => path.join(root, name))
+      const entries = [link('through', path.join(worktree, 'hop')), link('loop-a', back), link('loop-b', there), tools]
+      const { env } = await started(entries)
       assert.equal(env?.PATH ?? env?.Path, tools)
     })
 

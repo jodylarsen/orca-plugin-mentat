@@ -22,7 +22,7 @@ import { scriptsDiffer } from './gate-definitions'
 import { scrubSecrets, windowsBatchProblem, type Semaphore, type runTestCommand } from './pr-lifecycle-test'
 import { gateCommandHash, isDiffGuardsGate } from './quality-gates'
 import { envValue, hasNoTrustedFolder, machinePaths, noTrustedFolder, pathView, trustedEnvironment, trustedPathEntries, type Environment, type PathLookup } from './driver-trusted-path'
-import { fileIdentity, isInside, leadsInto, realPath } from './driver-worktree-paths'
+import { fileIdentity, isInside, leadsInto, readLink, realPath } from './driver-worktree-paths'
 import { quoteName } from './work-item'
 
 export type GitRunner = (
@@ -160,7 +160,7 @@ async function globalIgnoreFile(input: GateRunInput): Promise<string | undefined
   const home = envValue(env, 'HOME', platform) || os.homedir()
   const configHome = envValue(env, 'XDG_CONFIG_HOME', platform) || path.join(home, '.config')
   const file = code === 0 ? stdout.replace(/\r?\n$/, '') : path.join(configHome, 'git', 'ignore') // exit 1: not set
-  return path.isAbsolute(file) && fileExists(file) && !leadsInto(path.resolve(input.worktreePath), file, { pathApi: path, realPath, identity: fileIdentity }) ? file : undefined
+  return path.isAbsolute(file) && fileExists(file) && !leadsInto(path.resolve(input.worktreePath), file, { pathApi: path, readLink, realPath, identity: fileIdentity }) ? file : undefined
 }
 
 /** Untracked files the owner has not agreed to: named by no `.gitignore`, not by the owner's global ignore file, and not agent state. */
@@ -325,7 +325,7 @@ export function programProblem(argv0: string, how: CommandLookup): string | null
   const program = isOwn ? null : programOf(argv0, how)
   if (program === null) return null
   try {
-    return leadsInto(worktree, program, pathView(how)) ? `the program ${argv0} is a file of the worktree: ${program} links to it` : null
+    return leadsInto(worktree, program, pathView(how)) ? `the program ${argv0} is a file of the worktree: ${program} links to it or through it` : null
   } catch (err: unknown) {
     return `where the program ${program} leads cannot be told: ${errorText(err)}`
   }
