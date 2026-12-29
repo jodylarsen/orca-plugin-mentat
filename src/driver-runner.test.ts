@@ -12,7 +12,7 @@ import type { GateDef, GateReceipt, JournalEntry, ProjectPolicy } from './driver
 import { DIFF_GUARDS_COMMAND, gateCommandHash } from './quality-gates'
 import { BASE_SHA, EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, terminalRow, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import type { FetchFn } from './pr-review'
-import { withIntent, withOwnerCriteria, withReceipts } from './session-driver'
+import { withIntent, withOwnerAccepted, withOwnerCriteria, withReceipts } from './session-driver'
 import { buildCriteria } from './work-item'
 
 const dirs: string[] = []
@@ -485,6 +485,28 @@ describe('which sessions are driven', () => {
     })
   }
 
+  it('hands on the acceptance, the fix rounds and the receipts too, whichever session is looked at first', async () => {
+    for (const [first, second] of [['s1', 's2'], ['s2', 's1']]) {
+      const { dir, world, deps, pass } = setup([session(first, { worktree: shared, updatedAt: T0 - 2 * HOUR }), tree()], [session(second, { worktree: shared, updatedAt: T0 - 2 * HOUR }), tree()])
+      const s1 = world.sessions.find((s) => s.id === 's1')!
+      s1.updatedAt = T0 - HOUR
+      await pass({ settings: actSettings({ driverMode: 'observe' }) })
+      const before = recordOf(dir, 's1')
+      const accepted = withOwnerAccepted(withOwnerCriteria(before, buildCriteria(['committed', 'pushed', 'owner-accepted']), T0), T0)
+      const receipt: GateReceipt = { gateId: 'lint', kind: 'lint', tip: TIP, commandHash: 'h', exit: 0, timedOut: false, passed: true, durationMs: 1, logPath: '', logTail: '', at: T0 }
+      writeRecord(deps.paths, { ...withReceipts(accepted, [receipt]), failedCiHeads: ['1', '2', '3'] }, before.rev)
+      await pass()
+      assert.equal(recordOf(dir, 's1').state, 'done')
+      s1.connected = false
+      world.now += 2 * MINUTE
+      const { view } = await pass()
+      const [from, to] = [recordOf(dir, 's1'), recordOf(dir, 's2')]
+      assert.deepEqual([to.state, to.work?.acceptedTip, to.failedCiHeads.length, to.receipts.map((r) => r.gateId)], ['done', TIP, 3, ['lint']])
+      assert.deepEqual([from.work, from.pastWork], [null, undefined])
+      assert.deepEqual(view.sessions.map((s) => s.key), ['local:s2'])
+    }
+  })
+
   it('leaves a session alone that Orca lists twice with different facts, and does not take it for lost', async () => {
     const { dir, world, pass } = setup([session('s1'), DIRTY])
     await pass({ settings: actSettings({ driverMode: 'observe' }) })
@@ -594,6 +616,21 @@ describe('the pull request', () => {
     assert.deepEqual(world.prAsked.slice(0, 1), ['forge.example owner/repo feat-x'])
     assert.equal(recordOf(dir, 's1').state, 'merged')
     assert.equal(res.view.sessions[0].prUrl, world.pr.url)
+  })
+
+  it('is found for a clean branch whose work was merged before the driver saw it', async () => {
+    const { dir, world, pass } = setup([session('s1'), tree({ aheadOfBase: 0, merged: true })], [session('s2', { project: 'other' }), tree({ aheadOfBase: 0, branch: 'main' })])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    await pass()
+    assert.equal(recordOf(dir, 's1').state, 'merged')
+    assert.equal(recordOf(dir, 's2').state, 'unmanaged')
+    assert.ok(world.prAsked.every((asked) => asked.endsWith('feat-x')), 'not asked for the base branch')
+  })
+
+  it('makes no work of a clean branch without a merged pull request', async () => {
+    const { dir, world, pass } = setup([session('s1'), tree({ aheadOfBase: 0 })])
+    await pass()
+    assert.deepEqual([recordOf(dir, 's1').state, world.prAsked.length], ['unmanaged', 1])
   })
 
   it('is not asked for when the origin is not the repository the rules name', async () => {

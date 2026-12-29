@@ -30,7 +30,7 @@ import type { PolicyState } from './driver-policy-store'
 import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
 import type { DriverDecision, DriverRecord, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView } from './driver-view'
-import { decideSession, recordNudge, withIntent } from './session-driver'
+import { decideSession, initialRecord, recordNudge, transferWork, withIntent } from './session-driver'
 import { workKey } from './work-item'
 import { workStateLabel } from './work-states'
 
@@ -81,12 +81,37 @@ function recoverIntent(run: PassRun, record: DriverRecord | null): { record: Dri
   return { record: recordNudge(cleared, { at: intent.startedAt, rule: intent.rule, factsKey: intent.factsKey, result: 'unknown' }), recovered: true }
 }
 
-/** Criteria the owner set for this very work while another session carried it. */
-function inheritedCriteria(target: Target, remote: RemoteFacts, records: ReadonlyMap<string, DriverRecord>) {
-  const { identity } = target
-  if (!remote.git?.branch) return undefined
+/** Whether the record carries the work with this key, or remembers it. */
+const knowsWork = (record: DriverRecord | null, key: string): boolean =>
+  record?.work?.key === key || (record?.pastWork ?? []).some((p) => p.work.key === key)
+
+/**
+ * The record of a session that takes over work another session of the worktree carried, with that
+ * work's history. The record that gets it is written first: a crash in between loses nothing, and
+ * the next pass finds the work with the session that carries it.
+ */
+function takeOverWork(run: PassRun, target: Target, remote: RemoteFacts, mine: DriverRecord | null, records: ReadonlyMap<string, DriverRecord>): DriverRecord | null {
+  const { identity, shadowedBy } = target
+  const { paths } = run.deps
+  // Only the session that carries the worktree's work, with the work it has not had itself.
+  if (shadowedBy !== undefined || target.entry?.hasRole || !target.entry || !remote.git?.branch) return mine
   const key = workKey(identity.host, identity.worktreePath, remote.git.branch)
-  return [...records.values()].find((r) => r.key !== identity.key && r.work?.source === 'owner' && r.work.key === key)?.work?.criteria
+  if (knowsWork(mine, key)) return mine
+  const others = [...records.values()].filter((r) => r.key !== identity.key && knowsWork(r, key)).sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+  // Read again: another session of this pass may have been written since.
+  const from = others.map((r) => readRecord(paths, r.key, run.now).record).find((r) => knowsWork(r, key))
+  const moved = from && transferWork(from, mine ?? initialRecord(identity, run.now), key, run.now)
+  if (!from || !moved) return mine
+  try {
+    const to = writeRecord(paths, moved.to, mine?.rev ?? 0)
+    const left = to.ok && writeRecord(paths, moved.from, from.rev)
+    if (to.ok && left && left.ok) return to.record
+    storeFailed(run, 'another process changed a record')
+    return to.ok ? to.record : mine
+  } catch (err: unknown) {
+    storeFailed(run, errorText(err))
+    return readRecord(paths, identity.key, run.now).record
+  }
 }
 
 /** The record as it reads back from its file, without what every pass changes. */
@@ -130,10 +155,10 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
   const { deps, now, ctx, world } = run
   const read = readRecord(deps.paths, key, now)
   if (read.error) storeFailed(run, read.error)
-  const { record, recovered } = recoverIntent(run, read.record)
+  const before = takeOverWork(run, target, remote, read.record, records)
+  const { record, recovered } = recoverIntent(run, before)
   const job = deps.gateJob()
   const facts = completeFacts({ ctx, world, target, remote, record, gatesRunning: job?.key === key && job.tip === remote.git?.tip, now })
-  const ownerCriteria = target.shadowedBy === undefined ? inheritedCriteria(target, remote, records) : undefined
   const decided = decideSession({
     record,
     identity: target.identity,
@@ -141,10 +166,9 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
     policy: remote.policy,
     settings: deps.settings,
     now,
-    ...(ownerCriteria ? { ownerCriteria } : {}),
     ...(target.shadowedBy !== undefined ? { shadowedBy: target.shadowedBy } : {})
   })
-  const stored = store(run, read.record, decided.record)
+  const stored = store(run, before, decided.record)
   const outcome: Outcome = { target, remote, facts, decision: decided.decision, record: stored ?? decided.record, recovered }
   run.outcomes.set(key, outcome)
   // Without a stored record the next pass finds the same news again: it is told then.

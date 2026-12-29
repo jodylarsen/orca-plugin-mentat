@@ -30,6 +30,7 @@ import type {
   DriverSettings,
   GitFact,
   HoldFact,
+  PrFact,
   ProjectPolicy,
   SessionFact,
   SessionFacts,
@@ -39,7 +40,7 @@ import type {
 import type { AgentState } from './protocol'
 import { planGates, projectPolicy } from './quality-gates'
 import type { CliRunner } from './supervisor-state'
-import { adoptWork, effectiveDefaultCriteria } from './work-item'
+import { adoptWork, baseBranch, effectiveDefaultCriteria } from './work-item'
 
 /** Only sessions of this machine's Orca are driven in this version. */
 export const LOCAL_HOST = 'local'
@@ -294,12 +295,16 @@ function wantedKinds(record: DriverRecord | null, policy: ProjectPolicy | null, 
   return policy?.criteria ?? effectiveDefaultCriteria(policy, settings)
 }
 
+const MERGED_PR: Omit<PrFact, 'head' | 'base'> = { number: 0, url: '', draft: false, merged: true, closed: true, mergeable: 'unknown', ci: 'unknown', ciFailing: [] }
+
 /** Whether the session has work, or would be given some, so that its pull request matters. */
 function mayHaveWork(target: Target, record: DriverRecord | null, git: GitFact, policy: ProjectPolicy | null, ctx: FactContext): boolean {
   if (target.shadowedBy !== undefined || target.entry?.hasRole || ctx.deps.excluded(target.identity.project)) return false
   if (record?.work) return true
   const defaultCriteria = effectiveDefaultCriteria(policy, ctx.settings)
-  return 'work' in adoptWork({ identity: target.identity, git, policy, defaultCriteria, now: 0 })
+  // A clean branch is work only when its tip was merged, which its pull request tells: supposed here, looked up next.
+  const pr: PrFact = { ...MERGED_PR, head: git.tip, base: baseBranch(policy, git) }
+  return 'work' in adoptWork({ identity: target.identity, git, pr, policy, defaultCriteria, now: 0 })
 }
 
 /** Why the forge is not asked: the worktree's origin is not the repository the project's rules name. */
