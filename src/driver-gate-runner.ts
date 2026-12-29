@@ -4,7 +4,9 @@
  * and the caller stores the receipts.
  *
  * A receipt is given only for a gate after which the tip and the tree were still the ones the run
- * started on. Every dependency is injected.
+ * started on. The worker controls the worktree, the index, `.git/info` and the repository's own
+ * configuration, so the tree check does not take git's plain answer for it. What it does not catch
+ * is in section 10 of the design. Every dependency is injected.
  */
 import * as fs from 'node:fs'
 import * as path from 'node:path'
@@ -24,6 +26,15 @@ export const GATE_TAIL_BYTES = 4 * 1024
 export const MAX_RECEIPT_TAIL_CHARS = 4000
 const GIT_TIMEOUT_MS = 60_000
 const MAX_GIT_ERROR_CHARS = 300
+const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD'
+/**
+ * Set for every read that compares files, over the repository's own configuration: no replacement
+ * objects, this folder as the work tree whatever `core.worktree` says, no file monitor, and full
+ * stat data, so a change that keeps size and time is still seen.
+ */
+const TREE_READ: readonly string[] = [
+  '--no-replace-objects', '--no-optional-locks', '--work-tree=.', '-c', 'core.fsmonitor=false', '-c', 'core.trustctime=true', '-c', 'core.checkStat=default'
+]
 
 export interface GateRunDeps {
   runCommand: typeof runTestCommand
@@ -33,6 +44,10 @@ export interface GateRunDeps {
   logDir: string
   /** At most one gate run on the machine at a time: a shared semaphore from `createSemaphore(1)`. */
   slot: Semaphore
+  /** Where the gate's allowed variables and PATH come from. Default `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>
+  /** Default `process.platform`. */
+  platform?: NodeJS.Platform
 }
 
 export interface GateRunInput {
@@ -58,11 +73,30 @@ type GateResult = Pick<GateReceipt, 'exit' | 'timedOut' | 'passed' | 'durationMs
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 const notRun = (logTail: string): GateResult => ({ exit: null, timedOut: false, passed: false, durationMs: 0, logTail })
 
+/** The subcommand in a git argument list, after the global options. */
+const gitCommand = (args: readonly string[]): string => args.find((a, i) => !a.startsWith('-') && args[i - 1] !== '-c') ?? ''
+
 /** Run git and return its output. Throws with git's own words when it did not exit 0. */
 async function readGit(input: GateRunInput, args: readonly string[]): Promise<string> {
   const { code, stdout, stderr } = await input.deps.git(input.worktreePath, args, { timeoutMs: GIT_TIMEOUT_MS })
-  if (code !== 0) throw new Error(`git ${args.find((a) => !a.startsWith('-'))} failed (exit ${code}): ${stderr.trim().slice(0, MAX_GIT_ERROR_CHARS)}`)
+  if (code !== 0) throw new Error(`git ${gitCommand(args)} failed (exit ${code}): ${stderr.trim().slice(0, MAX_GIT_ERROR_CHARS)}`)
   return stdout
+}
+
+/** The first path of a NUL-separated list, on one line. */
+const firstPath = (list: string): string => list.split('\0')[0].replace(/\p{Cc}/gu, ' ')
+
+/** Why the files on disk are not the ones of the tip, as far as git can tell. */
+async function fileProblem(input: GateRunInput): Promise<string | undefined> {
+  // Tags: a lower-case letter is assume-unchanged, S is skip-worktree. Git skips such files in every comparison.
+  const hidden = (await readGit(input, [...TREE_READ, 'ls-files', '-v', '-z'])).split('\0').find((entry) => /^[a-zS] /.test(entry))
+  if (hidden !== undefined) return `the index hides changes to ${firstPath(hidden.slice(2))}`
+  // The option overrides a user's status.showUntrackedFiles, which could hide new files.
+  const status = await readGit(input, [...TREE_READ, 'status', '--porcelain', '--untracked-files=normal'])
+  if (status.trim() !== '') return 'the worktree has uncommitted or untracked files'
+  // Only .gitignore files may hide a file here: .git/info/exclude and core.excludesFile are not in the commit.
+  const others = await readGit(input, [...TREE_READ, 'ls-files', '--others', '--exclude-per-directory=.gitignore', '-z'])
+  return others === '' ? undefined : `the worktree has an untracked file that no .gitignore names: ${firstPath(others)}`
 }
 
 /** Why the worktree is not what the run was planned for, or undefined. A read that fails is a reason too. */
@@ -70,28 +104,122 @@ async function treeProblem(input: GateRunInput): Promise<string | undefined> {
   try {
     const head = (await readGit(input, ['rev-parse', 'HEAD'])).trim()
     if (head !== input.tip) return `the tip moved from ${input.tip.slice(0, 12)} to ${head.slice(0, 12)}`
-    // The option overrides a user's status.showUntrackedFiles, which could hide new files.
-    const status = await readGit(input, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'])
-    return status.trim() === '' ? undefined : 'the worktree has uncommitted or untracked files'
+    return await fileProblem(input)
   } catch (err) {
     return `could not read the worktree: ${errorText(err)}`
   }
 }
 
-/** The gate's folder, or undefined when it is not inside the worktree. */
-function gateFolder(worktreePath: string, cwd: string): string | undefined {
-  const root = path.resolve(worktreePath)
-  const folder = path.resolve(root, cwd)
-  const relative = path.relative(root, folder)
-  return relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ? undefined : folder
+function isInside(root: string, target: string, pathApi: path.PlatformPath): boolean {
+  const relative = pathApi.relative(root, target)
+  return relative !== '..' && !relative.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(relative)
 }
+
+/** The real paths of the worktree and the gate's folder, or why the gate cannot run there. */
+function gateFolder(worktreePath: string, cwd: string): { worktree: string; folder: string } | { problem: string } {
+  const outside = { problem: `the folder ${cwd} is outside the worktree` }
+  if (!isInside(path.resolve(worktreePath), path.resolve(worktreePath, cwd), path)) return outside
+  try {
+    const worktree = fs.realpathSync(worktreePath)
+    const folder = fs.realpathSync(path.resolve(worktreePath, cwd))
+    return isInside(worktree, folder, path) ? { worktree, folder } : outside
+  } catch (err) {
+    return { problem: `the folder ${cwd} cannot be read: ${errorText(err)}` }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Which program a command names
+// ---------------------------------------------------------------------------
+
+export interface CommandLookup {
+  platform: NodeJS.Platform
+  /** The PATH the gate gets; undefined when it has none. */
+  pathEnv: string | undefined
+  /** PATHEXT, used on Windows only. */
+  pathExt: string | undefined
+  /** The gate's folder, absolute. */
+  cwd: string
+  /** The worktree, absolute, with links resolved. */
+  worktree: string
+  /** The file exists and can be run. */
+  isFile: (file: string) => boolean
+  pathApi: path.PlatformPath
+  /** Resolves links in a PATH entry before it is compared with the worktree. Default: the entry itself. */
+  realPath?: (dir: string) => string
+}
+
+/** The file names Windows tries for a command: as written when it has a known extension, then with each extension. */
+function commandNames(name: string, how: CommandLookup): string[] {
+  if (how.platform !== 'win32') return [name]
+  const extensions = (how.pathExt || DEFAULT_PATHEXT).split(';').filter((e) => e.startsWith('.'))
+  const hasExtension = extensions.some((e) => name.toLowerCase().endsWith(e.toLowerCase()))
+  return [...(hasExtension ? [name] : []), ...extensions.map((e) => name + e)]
+}
+
+/** The folders of PATH that may supply a command: absolute (with a drive or share on Windows) and outside the worktree. */
+function trustedPathEntries(how: CommandLookup): { trusted: string[]; allTrusted: boolean } {
+  const { pathApi, platform } = how
+  const entries = (how.pathEnv ?? '').split(pathApi.delimiter).map((e) => (platform === 'win32' ? e.replace(/^"(.*)"$/, '$1') : e))
+  const isAbsolute = (dir: string): boolean => (platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(dir) : pathApi.isAbsolute(dir))
+  const isOutside = (dir: string): boolean => !isInside(how.worktree, dir, pathApi) && !isInside(how.worktree, how.realPath?.(dir) ?? dir, pathApi)
+  const trusted = entries.filter((dir) => isAbsolute(dir) && isOutside(dir))
+  return { trusted, allTrusted: trusted.length === entries.length }
+}
+
+/**
+ * The program to start for a gate's command, or null when there is none. The owner approved a
+ * name, so a file in the worktree must not take its place: a bare name is looked up only in PATH
+ * folders outside the worktree. Windows would otherwise look in the gate's folder first. Elsewhere
+ * the name is returned as it is, unless PATH itself leads into the worktree. A path with a
+ * separator is what the owner approved: used as given when absolute, else from the gate's folder.
+ */
+export function resolveCommand(argv0: string, how: CommandLookup): string | null {
+  const { platform, pathApi, isFile } = how
+  if (pathApi.isAbsolute(argv0)) return argv0
+  const names = commandNames(argv0, how)
+  if (platform === 'win32' && argv0.includes(':')) return null // "C:tool" means a folder that depends on the process
+  if (argv0.includes('/') || (platform === 'win32' && argv0.includes('\\'))) return names.map((n) => pathApi.resolve(how.cwd, n)).find(isFile) ?? null
+  const { trusted, allTrusted } = trustedPathEntries(how)
+  if (platform !== 'win32' && (how.pathEnv === undefined || allTrusted)) return argv0
+  return trusted.flatMap((dir) => names.map((n) => pathApi.join(dir, n))).find(isFile) ?? null
+}
+
+function isRunnableFile(file: string): boolean {
+  try {
+    if (!fs.statSync(file).isFile()) return false
+    fs.accessSync(file, fs.constants.X_OK) // on Windows this only checks that the file exists
+    return true
+  } catch {
+    return false // missing or unreadable: not a candidate
+  }
+}
+
+function realPathOrSelf(dir: string): string {
+  try {
+    return fs.realpathSync(dir)
+  } catch {
+    return dir // a folder that cannot be read supplies no command either
+  }
+}
+
+/** A variable's value; Windows names are matched without regard to case. */
+function envValue(env: Readonly<Record<string, string | undefined>>, name: string, platform: NodeJS.Platform): string | undefined {
+  const key = platform === 'win32' ? Object.keys(env).find((k) => k.toUpperCase() === name) : name
+  return key === undefined ? undefined : env[key]
+}
+
+// ---------------------------------------------------------------------------
+// Gates
+// ---------------------------------------------------------------------------
 
 async function runDiffGuards(input: GateRunInput, logPath: string): Promise<GateResult> {
   if (!input.mergeBase) return notRun('no merge base known')
   const started = input.deps.now()
-  // The last four options override user settings that would change or replace the diff's format.
+  // --text shows a file that attributes mark as binary. The options after it override settings that
+  // would change the diff's format or leave files out.
   const diff = await readGit(input, [
-    'diff', '--unified=0', '--no-color', '-M', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', `${input.mergeBase}..${input.tip}`
+    '--no-replace-objects', 'diff', '--unified=0', '--no-color', '-M', '--text', '--no-ext-diff', '--no-textconv', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', `${input.mergeBase}..${input.tip}`
   ])
   const findings = scanDiff(diff)
   const log = scrubSecrets(formatGuardFindings(findings, Number.POSITIVE_INFINITY)).text
@@ -101,11 +229,24 @@ async function runDiffGuards(input: GateRunInput, logPath: string): Promise<Gate
 }
 
 async function runCommandGate(input: GateRunInput, gate: GateDef, logPath: string): Promise<GateResult> {
-  const cwd = gateFolder(input.worktreePath, gate.cwd)
-  if (cwd === undefined) return notRun(`not run: the folder ${gate.cwd} is outside the worktree`)
-  const result = await input.deps.runCommand({
-    argv: gate.argv,
-    cwd,
+  const { env = process.env, platform = process.platform, runCommand } = input.deps
+  const place = gateFolder(input.worktreePath, gate.cwd)
+  if ('problem' in place) return notRun(`not run: ${place.problem}`)
+  const command = resolveCommand(gate.argv[0], {
+    platform,
+    pathEnv: envValue(env, 'PATH', platform),
+    pathExt: envValue(env, 'PATHEXT', platform),
+    cwd: place.folder,
+    worktree: place.worktree,
+    isFile: isRunnableFile,
+    pathApi: path,
+    realPath: realPathOrSelf
+  })
+  if (command === null) return notRun(`could not start: command not found: ${gate.argv[0]}`)
+  const result = await runCommand({
+    argv: [command, ...gate.argv.slice(1)],
+    cwd: place.folder,
+    env,
     timeoutMs: gate.timeoutSeconds * 1000,
     logPath,
     maxLogBytes: MAX_GATE_LOG_BYTES,
