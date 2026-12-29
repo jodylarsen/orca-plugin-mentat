@@ -428,6 +428,34 @@ credentials, permissions, deleting, closing, restarting and similar) is
 own rules, not in a file any agent on the machine can write. The supervisor is
 told never to write or edit defaults itself, only to propose them in a brief.
 
+## Settings from the command line
+
+Mentat's settings can be read and changed without Orca's settings screen, while
+Mentat runs as a development plugin (Orca refuses these requests for an
+installed one):
+
+```sh
+orca plugin dev request <plugin-key> mentat.getSettings --json
+orca plugin dev request <plugin-key> mentat.setSetting --data '{"key":"prReviewForgeApiUrl","value":"https://forge.example/api/v1"}' --json
+orca plugin dev request <plugin-key> mentat.setSetting --data '{"key":"prReviewTokenFile","value":"~/.config/example/token"}' --json
+```
+
+`mentat.getSettings` lists every setting with its type, default, stored value
+and whether that value is valid, and the `problems` found. Orca may report the
+default as the stored value of a setting nobody changed.
+
+`mentat.setSetting` changes one setting, with the same effect as the settings
+screen. It answers `{ "ok": true, "key", "previous", "value" }`, or
+`{ "ok": false, "error" }` and stores nothing. **Check `ok`:** a refusal is an
+answer, so the command itself still succeeds. A value is never corrected: a
+number must be a number (`30`, not `"30"`) within its range, and an unknown key
+is refused. A `note` in the answer means that the value is stored but Mentat
+goes on with another one, for example when another clock holds the clock lock.
+
+For `prReviewTokenFile` the path of the file is stored, never its content; do
+not put a token in any setting. A password in a URL is redacted in answers and
+in the log.
+
 ## Error log
 
 Every error the panel or the `.mentat` editor shows, and every snapshot warning
