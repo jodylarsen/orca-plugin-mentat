@@ -11,6 +11,7 @@
  * `error`. Not seen there but in Orca's own code: kind `approval`, pending true, a tool `running`, and
  * `shortened: true` on a message Orca cut. Anything else is not understood, and the chat stays held.
  */
+import { createHash } from 'node:crypto'
 import type { ChatProblem, ChatReadCounts } from './driver-chat-types'
 import { LAST_MESSAGE_MAX_CHARS, chatMayBeCut, ownStateOf, reasonOf, statusFrom, type AgentStatus } from './driver-facts'
 import { cleanText } from './driver-scrub'
@@ -121,18 +122,18 @@ export const needsReading = (agent: unknown): boolean => chatMayBeCut(agent) && 
 
 /** What the driver remembers of the chats between passes, by session ID. Never written to disk. */
 export interface ChatMemory {
-  /** `row`: everything of the list row the message and its status were taken for. */
-  known: Map<string, { row: string; message: ChatMessage }>
+  /** `id`: the message of the list row it was read for (`messageIdOf`). */
+  known: Map<string, { id: string; message: ChatMessage }>
   /** When a chat was last asked about without success, so that the others come first. */
   askedAt: Map<string, number>
 }
 
 export const createChatMemory = (): ChatMemory => ({ known: new Map(), askedAt: new Map() })
 
-/** The part of a list row a message is known for: when any of it changes, the conversation is read again. */
-function rowOf(agent: unknown): string {
+/** Which message a list row is about, as a hash: when anything of it changes, the conversation is read again and an earlier reading counts no more. */
+export function messageIdOf(agent: unknown): string {
   const { orcaSessionId, updatedAt, lastAssistantMessage, state, mainAgentState, workingMode } = rec(agent)
-  return JSON.stringify([orcaSessionId, updatedAt, lastAssistantMessage, state, mainAgentState, workingMode])
+  return createHash('sha256').update(JSON.stringify([orcaSessionId, updatedAt, lastAssistantMessage, state, mainAgentState, workingMode])).digest('hex')
 }
 
 function remember<T>(map: Map<string, T>, key: string, value: T): void {
@@ -144,7 +145,7 @@ function remember<T>(map: Map<string, T>, key: string, value: T): void {
 /** One chat read again, past the memory of it, which then has what this read found: a text that is out of date must not come back in the next pass. */
 export async function readChatAgain(cli: CliRunner, agent: unknown, { known }: ChatMemory): Promise<ChatRead> {
   const { read } = await readChat(cli, agent)
-  if ('message' in read) remember(known, sessionIdOf(agent), { row: rowOf(agent), message: read.message })
+  if ('message' in read) remember(known, sessionIdOf(agent), { id: messageIdOf(agent), message: read.message })
   else known.delete(sessionIdOf(agent))
   return read
 }
@@ -166,7 +167,7 @@ export async function readChats(cli: CliRunner, agents: readonly unknown[], memo
   const asked = agents.filter((agent) => {
     const id = sessionIdOf(agent)
     const known = memory.known.get(id)
-    if (known?.row !== rowOf(agent)) return true
+    if (known?.id !== messageIdOf(agent)) return true
     chats.set(id, { message: known.message })
     counts.cached += 1
     return false
@@ -182,7 +183,7 @@ export async function readChats(cli: CliRunner, agents: readonly unknown[], memo
       chats.set(id, read)
       if ('message' in read) {
         counts.read += 1
-        remember(memory.known, id, { row: rowOf(agent), message: read.message })
+        remember(memory.known, id, { id: messageIdOf(agent), message: read.message })
         memory.askedAt.delete(id)
         continue
       }

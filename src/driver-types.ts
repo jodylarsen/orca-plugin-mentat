@@ -673,4 +673,4 @@ export interface JournalEntry {
 }
 
 export type { OpenMerge, DriverSessionView, DriverGateView, DriverGateProjectView, DriverGatesView, DriverView, NoWorkCode, WithoutWorkView } from './driver-view-types'
-export type { DriverHold, DriverIntent, DriverRecord, DueStep, GateBinding, NudgeRecord, PastWork, RoundCap } from './driver-record-types'
+export type { ChatReading, DriverHold, DriverIntent, DriverRecord, DueStep, GateBinding, NudgeRecord, PastWork, RoundCap } from './driver-record-types'

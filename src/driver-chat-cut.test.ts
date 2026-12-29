@@ -332,8 +332,8 @@ describe('a chat that can no longer be read', () => {
         const [sent, notes, states] = [world.sent.length, world.notes.length, fake.journal('state').length]
         const outside = ['alarm', 'escalate'].map((e) => fake.journal(e as 'alarm').length)
         world.conversations.set('s1', new Error('no answer'))
-        // Nothing in memory survives, and Orca gives the row a new time.
-        for (const change of [() => fake.reload(), () => void (row.updatedAt = world.now + MINUTE / 2), () => {}]) {
+        // Nothing in memory survives.
+        for (const change of [() => fake.reload(), () => {}]) {
           change()
           await fake.pass(MINUTE)
           const now = fake.record('s1')
@@ -350,6 +350,80 @@ describe('a chat that can no longer be read', () => {
       })
     }
   }
+
+  /** A chat whose message was read whole in one pass, and that Orca gives no conversation of afterwards. */
+  async function readOnce(message: string) {
+    const row = session('s1', { kind: 'chat', message: listed(message) })
+    const fake = serviceFake(dirs, { driverDriveChats: true }, [row, tree({ dirty: 2 })])
+    fake.world.conversations.set('s1', conversation('s1', message))
+    await fake.pass()
+    fake.world.conversations.set('s1', new Error('no answer'))
+    // So that no pass has the message from memory.
+    fake.reload()
+    const says = (next: string) => Object.assign(row, { message: listed(next), updatedAt: (fake.world.now += MINUTE) })
+    return { ...fake, row, says, rule: () => fake.record('s1').rule }
+  }
+
+  it('has a blocker in the start of a new message told of once, whatever the one before said', async () => {
+    const chat = await readOnce(REPORT)
+    assert.equal(chat.rule(), 'commit', 'control')
+    chat.says(`BLOCKED: no access to the index. ${FILLER}`)
+    for (let i = 0; i < 3; i++) {
+      await chat.pass(MINUTE)
+      assert.equal(chat.rule(), 'agent-blocked')
+      assert.match(chat.record('s1').reason, /no access to the index/)
+      assert.equal(chat.journal('escalate').length, 1)
+    }
+  })
+
+  for (const [name, message, rule] of [['question', ENDS[0][1], 'asked-owner'], ['blocker', ENDS[2][1], 'agent-blocked']]) {
+    it(`leaves a ${name} behind with the message it was in, also when no pass saw the turn between`, async () => {
+      const chat = await readOnce(message)
+      assert.equal(chat.rule(), rule, 'control')
+      chat.says(`Thank you, that is settled. ${REPORT}`)
+      await chat.pass(15 * MINUTE)
+      assert.equal(chat.rule(), 'commit')
+      assert.match(chat.record('s1').held ?? '', /only the start/)
+    })
+
+    it(`does so when only the time of the row is another one: ${name}`, async () => {
+      const chat = await readOnce(message)
+      chat.says(message)
+      await chat.pass(MINUTE)
+      assert.equal(chat.rule(), 'commit')
+    })
+
+    it(`keeps a ${name} over a pause, a prompt and a restart while the message is the same`, async () => {
+      const chat = await readOnce(message)
+      const { reason, next } = chat.record('s1')
+      const told = [chat.world.notes.length, chat.journal('escalate').length]
+      const between: Array<[() => void, () => void, string]> = [
+        [() => chat.world.paused.add('example'), () => chat.world.paused.delete('example'), 'paused'],
+        [() => void (chat.row.state = 'waiting'), () => void (chat.row.state = 'done'), 'permission-wait'],
+        [() => {}, () => {}, rule]
+      ]
+      for (const [start, end, meanwhile] of between) {
+        start()
+        await chat.pass(MINUTE)
+        assert.equal(chat.rule(), meanwhile)
+        end()
+        await chat.pass(MINUTE)
+        const now = chat.record('s1')
+        assert.deepEqual([now.rule, now.reason, now.next], [rule, reason, next], meanwhile)
+      }
+      assert.deepEqual([chat.world.notes.length, chat.journal('escalate').length], told)
+    })
+  }
+
+  it('is judged by its start when the record has no reading, as an older one', async () => {
+    const chat = await readOnce(ENDS[0][1])
+    const file = path.join(driverPaths(chat.dir).sessionsDir, 'local__s1.json')
+    const { chatReading, ...older } = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>
+    assert.deepEqual(Object.keys(chatReading as object).sort(), ['as', 'message', 'work'])
+    fs.writeFileSync(file, JSON.stringify(older))
+    await chat.pass(MINUTE)
+    assert.equal(chat.rule(), 'commit')
+  })
 
   it('leaves the question behind once the agent worked again', async () => {
     const [, question] = ENDS[0]

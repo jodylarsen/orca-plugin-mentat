@@ -590,9 +590,11 @@ newest assistant message is taken for the listed one only when all of this holds
 Then the chat is judged on the end of that message like a terminal, status included, and `messageMayBeCut` is not set.
 In every other case, a failed call included, the message stays cut. What its start says is still read and can hold the
 session, but nothing it says leads to a message: the guard `chat-cut` holds every one (§4.2), an answer to an offer
-included. A question or a blocker that was read whole before stays while the message cannot be read, and one that was
-read as neither does not become one from its start, so a read that fails is no news. That ends with the next turn the driver
-sees, or with other work.
+included. When a message is read whole, the record keeps what it was read as (`chatReading`: a question, a blocker with its
+redacted reason, or neither), the work it was judged for, and a sha256 over the parts of the list row that say which message
+it was, never its text. While that same message cannot be read, as after a restart, this reading stands in for it, so a read
+that fails is no news, also after a pause or a prompt. With any other row, `updatedAt` included, or for other work, it
+counts for nothing and the start is judged: a blocker or a question in the start of a new message is told.
 
 A pass reads at most 40 chats, three at a time, 5 seconds for each call. After three calls that failed it asks no more.
 The chats left over are held, and those that failed or were not proven come last in the next pass. What was read is kept

@@ -3,8 +3,9 @@
  * who is who, what holds a session back, and the facts about one session's worktree, pull request and
  * review. Nothing is written or sent here. A read that fails is unknown, never "none".
  */
-import { createChatMemory, needsReading, pruneChats, readChatAgain, readChats, type ChatMemory, type ChatRead } from './driver-chat-message'
+import { createChatMemory, messageIdOf, needsReading, pruneChats, readChatAgain, readChats, type ChatMemory, type ChatRead } from './driver-chat-message'
 import type { ChatReadCounts } from './driver-chat-types'
+import type { CutMessage } from './session-driver-guards'
 import type { FolderTold } from './driver-folder-health'
 import type { CoordinatorLinks } from './coordinator-links'
 import {
@@ -545,7 +546,7 @@ function statusSince(memory: DriverMemory, key: string, status: AgentState, upda
 /** What holds a session of this one's worktree that Orca lists twice, or undefined. */
 export const heldDoubleOf = ({ doubles, holds, rememberedHolds }: World, { place }: SessionEntry): DoubleHold | undefined => doubleHold(doubles, place, holds, rememberedHolds)
 
-function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing {
+function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing & CutMessage {
   const { identity, agent, terminal, updatedAt } = entry
   const permissionWait = identity.handle ? (world.waits?.get(identity.handle) ?? null) : null
   const chat = world.chats?.get(identity.sessionId)
@@ -559,7 +560,7 @@ function presentSession(entry: SessionEntry, world: World, memory: DriverMemory,
   const ended = paneKey ? memory.turnOutcomes.get(paneKey) : undefined
   const doubleHeld = heldDoubleOf(world, entry)
   const holding = world.busy.filter((b) => b.place === entry.place && b.agent !== agent)
-  return { ...read, quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(holding.length > 0 ? { siblingBusy: true } : {}), ...(holding.some((b) => b.listedTwice) ? { siblingListedTwice: true as const } : {}), ...(doubleHeld ? { doubleHeld } : {}) }
+  return { ...read, ...(chat ? { messageId: messageIdOf(agent) } : {}), quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(holding.length > 0 ? { siblingBusy: true } : {}), ...(holding.some((b) => b.listedTwice) ? { siblingListedTwice: true as const } : {}), ...(doubleHeld ? { doubleHeld } : {}) }
 }
 
 /** Whether the words of this session decide anything in this pass, and the list may have only the first of them. The conversation of a project or session the owner keeps the driver out of is not read. */

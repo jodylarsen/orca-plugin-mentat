@@ -323,6 +323,28 @@ describe('a remembered merge that cannot be used', () => {
   })
 })
 
+describe('the reading of a chat', () => {
+  const read = { message: 'a'.repeat(64), work: 'w', as: 'asked-owner' }
+  const stored = (chatReading: unknown): DriverRecord => {
+    const built = drivenRecord()
+    assert.ok(writeRecord(paths, { ...built, chatReading } as DriverRecord, readRecord(paths, built.key, NOW).record?.rev ?? 0).ok)
+    const { record, error } = readRecord(paths, built.key, NOW)
+    assert.equal(error, undefined)
+    assert.ok(record)
+    return record
+  }
+  it('is kept when it is valid', () => {
+    for (const good of [read, { ...read, as: 'neither' }, { ...read, as: 'agent-blocked', reason: 'The agent reports a blocker.' }]) assert.deepEqual(stored(good).chatReading, good)
+  })
+  it('is dropped alone when it cannot be used', () => {
+    const bad = [null, 'x', [], { ...read, message: 'the text' }, { ...read, message: 7 }, { ...read, work: 7 }, { ...read, as: 'toString' }, { ...read, reason: 'x' }, { ...read, as: 'agent-blocked' }, { ...read, as: 'agent-blocked', reason: 'x'.repeat(20_001) }]
+    for (const over of bad) {
+      const record = stored(over)
+      assert.deepEqual([Object.hasOwn(record, 'chatReading'), record.nudges.length], [false, 1], JSON.stringify(over)?.slice(0, 80))
+    }
+  })
+})
+
 describe('recordProblem on damaged or planted records', () => {
   const built = drivenRecord()
   const work = built.work!
