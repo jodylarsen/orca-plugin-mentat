@@ -124,7 +124,7 @@ export interface DriverRecord {
   failedCiHeads: string[]
   /** The same for heads whose review, of the whole pull request or of a delta, has findings. Absent when there is none. */
   failedReviewHeads?: string[]
-  /** The pull request those heads were in: the next one of the branch starts both counts again. Absent without such heads. */
+  /** The pull request those heads were in: the newest one. Its merge ends both counts, an earlier one's says nothing. Absent without such heads. */
   roundsPr?: number
   nudges: NudgeRecord[]
   intent: DriverIntent | null

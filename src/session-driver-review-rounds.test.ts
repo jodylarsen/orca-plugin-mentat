@@ -28,7 +28,7 @@ describe('the review cap', () => {
     assert.deepEqual([two.decision.state, two.decision.rule], ['review_findings', 'fix-review'])
     const { decision, record } = capped()
     assert.deepEqual([decision.state, decision.rule, decision.actions.map((a) => a.kind)], ['blocked', 'round-cap', ['escalate']])
-    assert.match(decision.reason, /3 heads of PR #7 .*limit 3/)
+    assert.match(decision.reason, /3 heads .*limit 3.* PR #7/)
     assert.deepEqual(record.failedReviewHeads, HEADS.slice(0, 3))
     assert.equal(recordProblem(JSON.parse(JSON.stringify(record))), null)
   })
@@ -79,36 +79,56 @@ describe('the fix rounds of the next pull request of the branch', () => {
   const merged = at(HEADS[2], cleanDelta, { pr: pr({ head: HEADS[2], merged: true, closed: true }) })
   const redAt = (head: string): SessionFacts => at(head, {}, { pr: pr({ head, ci: 'failure' }) })
 
-  for (const [how, between] of [['merged', [at(HEADS[2], cleanDelta), merged]], ['closed', []]] as const) {
-    it(`do not count the reviews of the one that was ${how}`, () => {
-      const { decision, record } = play([at(HEADS[0], whole), at(HEADS[1], delta), ...between, next(HEADS[3], whole)])
-      assert.deepEqual([decision.state, decision.rule, decision.actions.map((a) => a.kind)], ['review_findings', 'fix-review', ['nudge']])
-      assert.deepEqual(record.failedReviewHeads, [HEADS[3]])
-      assert.equal(recordProblem(JSON.parse(JSON.stringify(record))), null)
+  const closed = (head: string): SessionFacts => at(head, whole, { pr: pr({ head, closed: true }) })
+  const silent = (head: string): SessionFacts => facts({ git: git({ tip: head }), pr: null, prSource: 'error', review: null })
+
+  it('start again once the one before was merged', () => {
+    const { decision, record } = play([at(HEADS[0], whole), at(HEADS[1], delta), at(HEADS[2], cleanDelta), merged, next(HEADS[3], whole)])
+    assert.deepEqual([decision.state, decision.rule, decision.actions.map((a) => a.kind)], ['review_findings', 'fix-review', ['nudge']])
+    assert.deepEqual(record.failedReviewHeads, [HEADS[3]])
+    assert.equal(recordProblem(JSON.parse(JSON.stringify(record))), null)
+    const ci = play([redAt(HEADS[0]), redAt(HEADS[1]), merged, next(HEADS[3], {}, 'failure')])
+    assert.deepEqual([ci.decision.rule, ci.record.failedCiHeads], ['fix-ci', [HEADS[3]]])
+  })
+
+  it('start again past a cap when the owner merged the work all the same', () => {
+    const { decision, record } = play([merged, next(HEADS[3], whole)], capped().record)
+    assert.deepEqual([decision.rule, record.roundCap, record.failedReviewHeads], ['fix-review', undefined, [HEADS[3]]])
+  })
+
+  for (const [how, between] of [['closed without a merge', closed(HEADS[1])], ['not read', silent(HEADS[1])]] as const) {
+    it(`go on when the one before was ${how}, and its cap stands`, () => {
+      const review = play([at(HEADS[0], whole), at(HEADS[1], delta), between, next(HEADS[2], whole)])
+      assert.deepEqual([review.decision.rule, review.record.failedReviewHeads, review.record.roundsPr], ['round-cap', HEADS.slice(0, 3), 8])
+      assert.match(review.decision.reason, /The reviews of 3 heads had findings \(limit 3\), the last in PR #8\./)
+      const ci = play([redAt(HEADS[0]), redAt(HEADS[1]), between, next(HEADS[2], {}, 'failure')])
+      assert.deepEqual([ci.decision.rule, ci.record.failedCiHeads], ['round-cap', HEADS.slice(0, 3)])
+      const { decision, record } = play([{ ...between, git: git({ tip: HEADS[2] }) }, next(HEADS[3], whole)], capped().record)
+      assert.deepEqual([decision.rule, record.roundCap?.rule, decision.actions.filter((a) => a.kind === 'nudge')], ['round-cap', 'fix-review', []])
     })
   }
 
-  it('do not count the CI failures of the one before', () => {
-    const { decision, record } = play([redAt(HEADS[0]), redAt(HEADS[1]), next(HEADS[3], {}, 'failure')])
-    assert.deepEqual([decision.rule, record.failedCiHeads], ['fix-ci', [HEADS[3]]])
-    assert.equal(play([redAt(HEADS[0]), redAt(HEADS[1]), redAt(HEADS[3])]).decision.rule, 'round-cap', 'control: within one pull request')
+  it('go on when the merge was one into another branch, or of an earlier pull request', () => {
+    const two = play([at(HEADS[0], whole), at(HEADS[1], delta)]).record
+    for (const over of [{ base: 'parent' }, { number: 6 }]) {
+      const other = at(HEADS[1], delta, { pr: pr({ head: HEADS[1], merged: true, closed: true, ...over }) })
+      assert.equal(play([other, next(HEADS[2], whole)], two).decision.rule, 'round-cap')
+    }
   })
 
-  it('are not held by a cap of the one before, and reach their own', () => {
-    const first = play([at(HEADS[0], whole), at(HEADS[1], delta), at(HEADS[2], delta), next(HEADS[3], whole)])
-    assert.deepEqual([first.decision.rule, first.record.roundCap], ['fix-review', undefined])
-    const { decision } = play([next(HEADS[4], delta), next(HEADS[0], delta)], first.record)
-    assert.match(decision.reason, /3 heads of PR #8 /)
+  it('start again when the owner resets them', () => {
+    const { record } = capped()
+    const reset = applyOwnerAction(record, sessionView(record), { kind: 'reset', hold: 'cap' }, NOW + 9 * HOUR)
+    assert.ok(reset.ok)
+    assert.deepEqual(play([next(HEADS[3], whole)], reset.record).record.failedReviewHeads, [HEADS[3]])
   })
 
-  it('go on while the pull request is not read, on another branch and with another session', () => {
-    const silent = facts({ git: git({ tip: HEADS[1] }), pr: null, prSource: 'error', review: null })
-    const two = play([at(HEADS[0], whole), at(HEADS[1], delta), silent]).record
-    assert.equal(play([at(HEADS[2], delta)], two).decision.rule, 'round-cap')
+  it('go on on another branch and with another session', () => {
+    const two = play([at(HEADS[0], whole), at(HEADS[1], delta), silent(HEADS[1])]).record
     const moved = transferWork(two, initialRecord({ ...identity, key: 'local:s2', sessionId: 's2' }, NOW), two.work!.key, NOW)!.to
-    assert.equal(play([next(HEADS[3], whole)], moved).decision.rule, 'fix-review')
+    assert.equal(play([next(HEADS[3], whole)], moved).decision.rule, 'round-cap')
     const away = decide({ record: two, facts: facts({ git: git({ branch: 'fix-y' }), pr: 'none', review: 'none' }), now: NOW + 5 * HOUR }).record
-    assert.equal(play([next(HEADS[3], whole)], away).decision.rule, 'fix-review')
+    assert.equal(play([next(HEADS[3], whole)], away).decision.rule, 'round-cap')
   })
 })
 

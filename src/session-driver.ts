@@ -16,7 +16,7 @@ import { mergeNews, openMergesOf, shownUnverified, withKnownMerge, withMergesOfO
 import { applyRules, capIsPast, newsAbout, offersDueStep, waitsOnMergeOfOthers, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { trackInterruption, type Interruption } from './session-driver-interruption'
 import { baseKept, resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
-import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
+import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, targetsOtherBase, tipInBase, oneLine, quoteName } from './work-item'
 import { stallKey, stallText, trackWait, type StallClock } from './session-driver-stall'
 import { transitionKind } from './work-states'
 
@@ -287,12 +287,17 @@ function trackReviewRounds(list: readonly string[], work: WorkItem | null, { fac
   return failed ? addCapped(list, pr.head, Math.max(MAX_ROUND_ENTRIES, settings.maxReviewRounds + 1)) : [...list]
 }
 
-/** The rounds as they count for the pull request of this pass. The numbers of a repository only go up, so a higher one is a new pull request. */
-function roundsForPull(rounds: Rounds, { pr }: SessionFacts): Rounds {
+/**
+ * The rounds as they count after what this pass read of the pull request. Those of CI and the review, and
+ * a cap on them, end with a merge into the base: what follows on the branch is new work. A pull request
+ * that was closed, or not read, ends nothing, or opening another one would be a way past the cap. The
+ * numbers of a repository only go up, so a lower one is an earlier pull request and says nothing here.
+ */
+function roundsForPull(rounds: Rounds, { pr }: SessionFacts, work: WorkItem | null): Rounds {
   const { failedReviewHeads: _heads, roundsPr, roundCap, ...rest } = rounds
-  if (!pr || pr === 'none' || (roundsPr !== undefined && pr.number <= roundsPr)) return rounds
-  if (roundsPr === undefined) return { ...rounds, roundsPr: pr.number }
-  return { ...rest, failedCiHeads: [], roundsPr: pr.number, ...(roundCap?.rule === 'fix-gates' ? { roundCap } : {}) }
+  if (!work || !pr || pr === 'none' || (roundsPr !== undefined && pr.number < roundsPr)) return rounds
+  if (!pr.merged || targetsOtherBase(pr, work)) return { ...rounds, roundsPr: pr.number }
+  return { ...rest, failedCiHeads: [], ...(roundCap?.rule === 'fix-gates' ? { roundCap } : {}) }
 }
 
 // ---------------------------------------------------------------------------
@@ -396,7 +401,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
   const interruption = trackInterruption({ ...(changed ? {} : { interruptedAt, interruptedTip }), interruptionOverAt }, input)
   const criteria = found ? evaluateCriteria(found, input.facts, input.settings.runGates) : []
   const work = found && withMergeMarks(found, input.facts, criteria, input.now)
-  const rounds = roundsForPull(changed ? (resolved.rounds ?? NO_ROUNDS) : base, input.facts)
+  const rounds = roundsForPull(changed ? (resolved.rounds ?? NO_ROUNDS) : base, input.facts, work)
   const cap = rounds.roundCap
   const past = cap && capIsPast(cap, input.facts.git?.tip, criteria) ? cap.rule : null
   // Of every branch: the session is asked to close out as a whole.

@@ -377,15 +377,17 @@ Fix rounds are counted from facts: one round per distinct tip whose required gat
 distinct head whose CI failed, and per distinct head whose review has findings, of the whole pull request
 or of a delta. The review tool counts whole reviews only, so the review cap goes by the larger of its round
 number and the driver's own count (`failedReviewHeads`), which starts again when a review of the whole pull
-request is clean at a new head. The rounds of CI and of the review belong to one pull request (`roundsPr`): a new
-one of the same branch, which has a higher number, starts both again and ends their cap. Those of the gates belong
-to the work. Defaults: gates 3, CI 2,
+request is clean at a new head. The rounds of CI and of the review, and a cap on them, end when the
+pull request is merged into the base: what follows on the branch is new work. They go on in the next pull request
+when the one before was closed without a merge, or was not read, so that opening another one is no way past the
+cap. `roundsPr` is the newest pull request they were counted in; the merge of one with a lower number ends
+nothing. Those of the gates belong to the work. Defaults: gates 3, CI 2,
 review 3. At the review cap the owner's round rule needs judgement, so the work goes to the list.
 
 A cap that was reached stays with the work. At the same tip nothing else that changes (a conflict,
 a CI rerun, a draft flag) starts nudges again, and at a new tip none goes out until the check that
 failed is met there. It also ends when the work no longer has that criterion, the owner resets it, or, for CI and
-the review, the branch has a new pull request.
+the review, the pull request is merged.
 
 **Stalls.** Every state in which something is due, or waited for, raises one `stall` alarm when
 neither the state, nor the tip, nor what is waited for has changed for `stallMinutes` (120), and the session
@@ -1245,6 +1247,8 @@ Work and criteria:
   earlier branches; with unacknowledged merges on more than that the oldest branch is lost.
 - With ten unacknowledged merges on one branch the next one is told of by an alarm only (§3). When yet
   another pull request follows before the owner acknowledged one, it gets no mark.
+- A branch whose pull request was closed without a merge, or merged without a pass that read it, and that is used
+  again for other work keeps the fix rounds of CI and of the review, and their cap, until the owner resets them (§4).
 - When the tip moves after a merge that had all its checks and the base still has it, `gates-pass` is
   judged at the new tip and can be listed as unverified although it passed before the merge.
 - A state that changes to `unknown` because git could not be read, and back, starts the stall time again. An

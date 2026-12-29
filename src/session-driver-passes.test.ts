@@ -142,10 +142,13 @@ describe('many passes over changing facts', () => {
     })
   })
 
-  it('stays at a reached cap while the tip is the same', () => {
+  it('stays at a reached cap while the tip is the same and nothing was merged', () => {
     each(({ facts: f, before, decision, record }, where) => {
       const cap = before?.roundCap
       if (!cap || !f.git || f.git.tip !== cap.tip || !record.work || record.work.key !== before.work?.key) return
+      // A merge into the base ends a cap on CI or the review.
+      const isMerged = f.pr !== null && f.pr !== 'none' && f.pr.merged && f.pr.base === record.work.base
+      if (isMerged && cap.rule !== 'fix-gates') return
       const finished = decision.criteria.every((c) => c.status === 'met' || decision.unverified?.includes(c.kind))
       if (!finished) assert.ok(!decision.actions.some((a) => a.kind === 'nudge') && record.roundCap?.tip === cap.tip, where)
     })

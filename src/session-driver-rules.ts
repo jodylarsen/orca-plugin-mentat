@@ -512,7 +512,7 @@ function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   }
   if (pr.ci === 'failure') {
     const rounds = ctx.failedCiHeads.length
-    if (rounds > maxCiRounds) return roundCap(ctx, 'fix-ci', `CI failed on ${rounds} heads of PR #${pr.number} (limit ${maxCiRounds}).`)
+    if (rounds > maxCiRounds) return roundCap(ctx, 'fix-ci', `CI failed on ${rounds} heads (limit ${maxCiRounds}), the last in PR #${pr.number}.`)
     return nudge('ci_failed', 'fix-ci', `CI failed on ${where}.`, fixCiStep(pr))
   }
   if (pr.ci === 'none') return unverifiable(newsAbout('no-ci', ctx.work, ctx.git, pr.number, pr.head), `${where} has no CI, so ci-green cannot be checked.`, 'set up CI or drop the criterion')
@@ -539,7 +539,7 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (review.round >= maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${maxReviewRounds} on PR #${pr.number} still has findings.`)
   // The review tool counts whole reviews only.
   const heads = ctx.failedReviewHeads.length
-  if (heads >= maxReviewRounds) return roundCap(ctx, 'fix-review', `The reviews of ${heads} heads of PR #${pr.number} had findings (limit ${maxReviewRounds}).`)
+  if (heads >= maxReviewRounds) return roundCap(ctx, 'fix-review', `The reviews of ${heads} heads had findings (limit ${maxReviewRounds}), the last in PR #${pr.number}.`)
   return nudge('review_findings', 'fix-review', `The review of ${where} has findings.`, fixReviewStep(pr, review))
 }
 
