@@ -591,8 +591,10 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
   the hash that was shown and stores a copy of those bytes in its state folder. Every pass reads
   that copy, never the file. When the file later differs from the copy, the driver goes on with
   the approved copy, and the panel shows both and says which one is in use. So a worker
-  can neither weaken nor remove a gate by editing the file, and none of its worktree's files
-  decide what runs.
+  can neither weaken nor remove a gate by editing the file. The approval covers the command, not
+  what the command reads in the worktree: `npm test` runs what `package.json` says there, and a
+  worker can change that. The built-in diff guards report such a change (§5.3), and §10 says what
+  gates in the worker's worktree can and cannot show.
 - **What is read.** Only a regular file of at most 256 KiB, also behind a link or on a network share. A pipe,
   a device, a folder or a larger file is not read: the panel names the problem, nothing can be approved, and
   no gate starts until it is put right, while work is still judged by the approved copy. The look at the
