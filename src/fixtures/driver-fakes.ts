@@ -7,6 +7,7 @@ import type { GitRunner } from '../driver-git'
 import { createDriverMemory } from '../driver-pass-facts'
 import type { DriverPassDeps, GateJobInFlight, GateRunRequest, NudgeRequest, NudgeSendResult } from '../driver-pass-run'
 import type { PolicyState } from '../driver-policy-store'
+import { isRepoExcluded } from '../driver-project-names'
 import { driverSettingsFrom, DRIVER_SETTING_DEFAULTS, type DriverRuntimeSettings } from '../driver-settings'
 import { driverPaths, readRecord } from '../driver-store'
 import type { DriverRecord, PrFact, ProjectPolicy } from '../driver-types'
@@ -292,15 +293,16 @@ function gitAnswer(t: FakeTree, command: string): { code: number; stdout: string
   return { code: 1, stdout: '' }
 }
 
-function holdSources(world: FakeWorld): { sources: HoldSources } | { error: string } {
+function holdSources(world: FakeWorld, excluded: HoldSources['excluded']): { sources: HoldSources } | { error: string } {
   if (world.holdError) return { error: world.holdError }
-  return { sources: { pausedProjects: new Set(world.paused), pausedAgents: new Set(), excluded: () => false, openQuestionHandles: new Set(world.questions) } }
+  return { sources: { pausedProjects: new Set(world.paused), pausedAgents: new Set(), excluded, openQuestionHandles: new Set(world.questions) } }
 }
 
 /** The dependencies of a pass over `world`, with its files under `dir`. */
 export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPassDeps> = {}): DriverPassDeps {
   let requests = 0
   const settings = over.settings ?? actSettings()
+  const { excludedProjects } = settings
   return {
     paths: driverPaths(dir),
     settings,
@@ -317,8 +319,8 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     forgeMeter: createForgeMeter(),
     reviewLookup: () => ({ review: null, source: 'unconfigured' }),
     roles: async (lists) => ({ ...world.roles, ...(lists.ambiguous ? { ambiguousSessions: lists.ambiguous } : {}) }),
-    holds: () => holdSources(world),
-    excluded: () => false,
+    holds: (_lists, repoNames) => holdSources(world, (project) => isRepoExcluded(project, { repoNames, excludedProjects })),
+    excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects }),
     memory: createDriverMemory(),
     folderState: () => ({ problem: null, unsafe: false }),
     takeLock: () => (world.lockHeld ? { ok: false, reason: 'the lock is held' } : { ok: true, release: () => {} }),

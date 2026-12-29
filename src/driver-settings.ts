@@ -4,6 +4,7 @@
  * named in `problems`, so the panel can say so. Pure: no file access.
  */
 import * as path from 'node:path'
+import type { RepoNames } from './driver-shared-names'
 import type { CriterionKind, DriverMode, DriverSettings, RuleId } from './driver-types'
 import { clashingNames, isWritableName, writableName } from './project-name'
 import type { PluginSettings } from './protocol'
@@ -35,7 +36,7 @@ export const DRIVER_SETTING_RANGES = {
   driverMaxNudgesPerDay: [1, 50]
 } as const
 
-export interface DriverRuntimeSettings extends DriverSettings {
+export interface DriverRuntimeSettings extends DriverSettings, RepoNames {
   intervalSeconds: number
   /** Absolute path of the project rules file. */
   policyFile: string
@@ -202,6 +203,7 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
     disabledRules: switchedOffRules(disabled.value, nudgeMerge.value),
     intervalSeconds: interval.value,
     policyFile: policy.value,
+    excludedProjects: settings.excludedProjects,
     problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, disabled, nudgeMerge].flatMap((r) => r.problems)
   }
 }

@@ -949,9 +949,20 @@ What is stored keeps its spelling. In the setting and the rules file a name has 
 with the spelling to use (`org-my-service`). A blank does not separate two names in the setting; a comma, a tab or a line break does. Two entries of
 one list that mean the same project are refused, never merged: the setting leaves both out, and the rules file is invalid.
 
-After each pass the names in the setting and in the approved rules are compared with Orca's list of repositories. The
-Driver tab has a line for those that no project has, with the names there are, and one for a name that
-several projects of Orca have in common. Neither stops the driver. When the list cannot be read the line says that.
+**Repositories with the same name.** Two repositories of Orca can have one name for the driver: `app.web` and
+`app-web`, or `café` and `cafè` (both `caf-`, because other letters than a to z are dropped). Which of them a name means
+cannot be told, so for acting it means none and for holding it means all (`src/driver-shared-names.ts`):
+
+- The driver only observes the sessions of every repository of such a group, whatever the setting says: no message, gate run or
+  notification. The rules under that name are applied to none of them, so their work is judged by the default criteria.
+- A pause under the name holds all of them. So does an exclusion, unless it is spelled exactly like one of them and is not the canonical
+  name. When such exclusions leave one repository, that one is driven again, and its rules apply. `app.web` in the exclusions
+  leaves `app-web`; `app-web` excludes both, since it is the canonical name, so rename a repository to keep `app.web`.
+- An entry of the setting or the rules that is spelled exactly like an excluded one of the group is not taken for the one that is left.
+
+Each pass reads Orca's list of repositories with the sessions, and again right before it acts. While the list
+cannot be read nothing is sent and no gate starts. The Driver tab names each such group, an entry that is spelled like an excluded
+repository, and the names in the setting and the approved rules that no project has, with the names there are. A misspelled name stops nothing.
 
 ## 9. Panel
 
@@ -1234,8 +1245,11 @@ Sessions:
 - A question mark in a report (a yes/no question the agent answers itself, a wh-question with its answer in a
   list) can hold a session that asks nothing. It is then listed as waiting for the owner until its next turn.
 - A session left waiting or blocked holds its worktree until it moves.
-- Projects of Orca whose names differ only in case or in characters such as `_` and `.` are one project for the driver:
-  what is set for one holds for the others. The Driver tab says so (§8).
+- Repositories of Orca whose names differ only in case or in characters such as `_`, `.` and `é` are not driven until one is
+  renamed or the others are excluded (§8). Of a group in which one has the canonical name, only that one can be left by exclusions.
+- The rest of Mentat compares exclusions by the canonical name only: a repository that is left of such a group is driven,
+  but its project stays excluded on the map and in the briefings.
+- A second repository that appears while gates run stops them at the next command after a pass has read the list.
 - When a session takes over work while that work's gates run, the results are stored with the old
   session and the gates run once more.
 

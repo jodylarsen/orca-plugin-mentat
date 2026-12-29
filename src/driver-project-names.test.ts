@@ -133,20 +133,12 @@ describe('a name that no project of Orca has', () => {
     assert.match(driverTabHtml(view, {}, { nowMs: T0 }), /my-servce/)
   })
 
-  it('is not claimed when the list could not be read', async () => {
+  it('is not claimed when the list could not be read, and nothing is sent then', async () => {
     const { world, pass } = setup('my_service', tree({ dirty: 1 }), { driverActProjects: 'my_service, gone' })
     world.repos = null
     const { view } = await pass()
-    assert.equal(world.sent.length, 1)
+    assert.equal(world.sent.length, 0)
     assert.equal(view.projectProblems?.length, 1)
     assert.match(view.projectProblems![0], /could not be checked.*"gone"/)
-  })
-
-  it('says when one name stands for two projects of Orca', async () => {
-    const { world, pass } = setup('app.web', tree(), { driverActProjects: 'app-web' })
-    world.repos = ['app.web', 'app-web']
-    const { view } = await pass()
-    assert.equal(view.projectProblems?.length, 1)
-    assert.match(view.projectProblems![0], /"app-web" stands for more than one project in Orca: app-web, app\.web/)
   })
 })

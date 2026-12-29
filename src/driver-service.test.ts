@@ -438,6 +438,16 @@ describe('the gate job', () => {
     assert.equal(s.gateCalls.length, 2)
   })
 
+  it('starts no further gate once another repository has the same name for the driver', async () => {
+    const s = await started()
+    s.world.repos = ['example', 'Example']
+    await s.service.passNow()
+    s.gateCalls[0].finish()
+    await s.timers.settle()
+    assert.equal(s.gateCalls.length, 1)
+    assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), /called off: the driver may no longer act in this project/)
+  })
+
   describe('with a secret in what a gate or git printed', () => {
     const SECRET = 'ghp_' + 'a'.repeat(36)
     /** The secret is in no file of the driver, view, note, message, notification or logged error. */
@@ -993,6 +1003,13 @@ describe('the note for the supervisor', () => {
     s.state.plugin = { ...s.state.plugin, driverMode: 'observe' }
     assert.equal(s.service.note(), '')
     s.state.plugin = { ...s.state.plugin, driverMode: 'act', driverActProjects: '' }
+    assert.equal(s.service.note(), '')
+  })
+
+  it('does not name a project whose name several repositories have, nor its sessions', async () => {
+    const s = setup({}, [session('s1'), tree()])
+    s.world.repos = ['example', 'EXAMPLE']
+    await s.service.passNow()
     assert.equal(s.service.note(), '')
   })
 

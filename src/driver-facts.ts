@@ -645,8 +645,7 @@ export function createProtectedMemory(store: ProtectedStore, limit: number = PRO
 export interface HoldSourceDeps {
   /** `readPausedState`. */
   readPaused: () => { projects: string[]; agents: string[]; error?: string }
-  /** The `excludedProjects` setting. */
-  excludedProjects?: string
+  excluded: HoldSources['excluded']
   /** `getBriefingStatuses`. */
   readBriefingStatuses: () => ProjectBriefingStatus[]
   /** `readOpenDrafts`. Without it, holds are an error as soon as any question was ever handed out: it may still be open. */
@@ -676,7 +675,7 @@ export function collectHoldSources(deps: HoldSourceDeps): { sources: HoldSources
       sources: {
         pausedProjects: new Set(paused.projects),
         pausedAgents: new Set(paused.agents),
-        excluded: (project) => isProjectExcluded(project, deps.excludedProjects),
+        excluded: deps.excluded,
         openQuestionHandles: openQuestionHandles(open),
         openQuestions: openQuestions(open)
       }

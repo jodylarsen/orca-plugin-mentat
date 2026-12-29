@@ -29,7 +29,8 @@ export interface Plan {
 
 /** The settings with the driver switched on for this project, and nothing else changed. */
 function asIfAllowed(settings: DriverRuntimeSettings, project: string): DriverRuntimeSettings {
-  return { ...settings, mode: 'act', actProjects: new Set([...settings.actProjects, project]) }
+  const { repoNames: _names, ...rest } = settings
+  return { ...rest, mode: 'act', actProjects: new Set([...settings.actProjects, project]) }
 }
 
 /** The record as it would be, had the messages gone out. */
@@ -130,7 +131,7 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   if (!read.ok) return read.reason
   if (draft) return draft
   // From here to the act nothing is waited for.
-  const holds = deps.holds()
+  const holds = deps.holds(undefined, deps.memory.repoNames ?? undefined)
   if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`
   const world: World = { ...read.world, holds: holds.sources }
   run.world = world

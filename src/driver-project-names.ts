@@ -1,23 +1,42 @@
 /**
  * Whether the projects named in the setting and in the approved rules are projects Orca has
- * (docs/session-driver.md section 8). A misspelled name stops nothing, so without a word nobody would
- * see that it does nothing.
+ * (docs/session-driver.md section 8), and which repositories have one name in common. A misspelled name
+ * stops nothing, so without a word nobody would see that it does nothing.
  */
 import { readList } from './driver-facts'
 import { cleanText } from './driver-scrub'
+import { entryMeaning, onlyOneLeft, sharingName, splitExclusions, type RepoNames } from './driver-shared-names'
 import type { DriverPolicyConfig, DriverSettings } from './driver-types'
 import { findProjectName, slugProject, writableName } from './project-name'
-import type { CliRunner } from './supervisor-state'
+import { isProjectExcluded, type CliRunner } from './supervisor-state'
 import { oneLine, quoteName } from './work-item'
 
 const MAX_SHOWN = 40
 
 interface ProjectNameInput {
-  cli: CliRunner
-  settings: Pick<DriverSettings, 'actProjects'>
+  settings: Pick<DriverSettings, 'actProjects'> & RepoNames
   rules: DriverPolicyConfig
-  /** The projects of the sessions Orca lists. */
-  seen: readonly string[]
+  repos: RepoNamesRead
+}
+
+export type RepoNamesRead = { ok: true; names: string[] } | { ok: false; reason: string }
+
+/** The names of Orca's repositories in lower case, one for each repository. `seen`: the projects of the sessions, of which one may be missing in the list. */
+export async function readRepoNames(cli: CliRunner, seen: readonly string[]): Promise<RepoNamesRead> {
+  const read = await readList(cli, ['repo', 'list', '--environment', 'local'], 'repos')
+  if (!read.ok) return { ok: false, reason: cleanText(read.reason) }
+  const listed = new Map(read.items.flatMap((repo, i): Array<[unknown, string]> => {
+    const { id, name } = repoOf(repo)
+    return name === undefined ? [] : [[id ?? i, name.toLowerCase()]]
+  }))
+  const names = [...listed.values()]
+  return { ok: true, names: [...names, ...new Set(seen.map((p) => p.toLowerCase()).filter((p) => p !== '' && !names.includes(p)))] }
+}
+
+/** Whether a repository is excluded, under any spelling of its name or, of a group with one left, by its own name. */
+export function isRepoExcluded(project: string, repos: RepoNames): boolean {
+  const { wide, exact } = splitExclusions(repos)
+  return exact.has(project.toLowerCase()) || [project, slugProject(project)].some((name) => isProjectExcluded(name, wide))
 }
 
 /** The names from Orca as the owner can write them, redacted and capped. */
@@ -27,34 +46,44 @@ function namesThere(names: Iterable<string>): string {
   return `${all.slice(0, MAX_SHOWN).join(', ')}${more > 0 ? ` and ${more} more` : ''}`
 }
 
-const quoted = (names: readonly string[]): string => names.map((name) => quoteName(name, 80)).join(', ')
-
-/** One name that means several projects: what is set for one holds for all of them. */
-function sharedNames(written: readonly string[], there: ReadonlySet<string>): string[] {
-  return written.flatMap((name) => {
-    const meant = new Set([...there].filter((p) => slugProject(p) === slugProject(name)).map((p) => p.toLowerCase()))
-    return meant.size > 1 ? [`${quoteName(name, 80)} stands for more than one project in Orca: ${namesThere(meant)}`] : []
-  })
+/** As Orca has them, so that repositories with the very same name are each named. */
+function groupNames(members: readonly string[]): string {
+  const all = members.map((name) => oneLine(cleanText(name), 80)).sort()
+  const more = all.length - MAX_SHOWN
+  return `${all.slice(0, MAX_SHOWN).join(', ')}${more > 0 ? ` and ${more} more` : ''}`
 }
 
-/** One line for each list with a name Orca does not know. `repo list` has the names that sessions carry. */
-export async function projectNameProblems({ cli, settings, rules, seen }: ProjectNameInput): Promise<string[]> {
+const quoted = (names: readonly string[]): string => names.map((name) => quoteName(name, 80)).join(', ')
+
+/** A name that several repositories have: what is set for it holds for none of them. */
+function sharedNames(lists: ReadonlyArray<[where: string, names: string[]]>, repos: RepoNames): string[] {
+  return lists.flatMap(([where, names]) => names.flatMap((name) => {
+    const members = sharingName(repos, name)
+    if (members.length === 0) return []
+    const left = onlyOneLeft(members, repos.excludedProjects)
+    if (left === undefined) {
+      const canonical = slugProject(name)
+      const hint = members.includes(canonical) ? ` (excluding ${quoteName(canonical, 80)} excludes all of them)` : ''
+      return [`these repositories have the same name for the driver: ${groupNames(members)}; none of them is driven until one is renamed or the others are excluded${hint}`]
+    }
+    return entryMeaning([name], left, repos) === undefined ? [`${where}: ${quoteName(name, 80)} is the name of an excluded repository; write "${namesThere([left])}" for the one that is left`] : []
+  }))
+}
+
+/** One line for each list with a name Orca does not know, and for each name several repositories have. */
+export function projectNameProblems({ settings, rules, repos }: ProjectNameInput): string[] {
   const lists: Array<[where: string, names: string[]]> = [['driverActProjects', [...settings.actProjects]], ['project rules', Object.keys(rules.projects)]]
-  const written = lists.flatMap(([, names]) => names)
-  if (written.length === 0) return []
-  const read = await readList(cli, ['repo', 'list', '--environment', 'local'], 'repos')
-  const listed = read.ok ? read.items.flatMap((repo) => nameOf(repo) ?? []) : []
-  const there = new Set([...listed, ...seen].filter(Boolean))
+  const there = repos.ok ? repos.names : []
   const missing = lists.map(([where, names]): [string, string[]] => [where, names.filter((name) => findProjectName(there, name) === undefined)]).filter(([, names]) => names.length > 0)
   // What could not be read is not "no such project".
-  if (!read.ok) return missing.map(([where, names]) => `${where}: whether Orca has a project of this name could not be checked: ${quoted(names)} (${cleanText(read.reason)})`)
+  if (!repos.ok) return missing.map(([where, names]) => `${where}: whether Orca has a project of this name could not be checked: ${quoted(names)} (${repos.reason})`)
   return [
-    ...missing.map(([where, names]) => `${where}: no project of this name in Orca: ${quoted(names)}; ${there.size > 0 ? `the names there are ${namesThere(there)}` : 'Orca lists no project'}`),
-    ...new Set(sharedNames(written, there))
+    ...missing.map(([where, names]) => `${where}: no project of this name in Orca: ${quoted(names)}; ${there.length > 0 ? `the names there are ${namesThere(there)}` : 'Orca lists no project'}`),
+    ...new Set(sharedNames(lists, { ...settings, repoNames: there }))
   ]
 }
 
-function nameOf(repo: unknown): string | undefined {
-  const { displayName } = (typeof repo === 'object' && repo !== null ? repo : {}) as { displayName?: unknown }
-  return typeof displayName === 'string' && displayName !== '' ? displayName : undefined
+function repoOf(repo: unknown): { id?: string; name?: string } {
+  const { id, displayName } = (typeof repo === 'object' && repo !== null ? repo : {}) as { id?: unknown; displayName?: unknown }
+  return { ...(typeof id === 'string' ? { id } : {}), ...(typeof displayName === 'string' && displayName !== '' ? { name: displayName } : {}) }
 }

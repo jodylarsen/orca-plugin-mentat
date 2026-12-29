@@ -21,6 +21,7 @@ import { privateDirState, unsafeDir } from './driver-private-dir'
 import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './driver-runner'
 import { cleanText } from './driver-scrub'
 import type { DriverRuntimeSettings } from './driver-settings'
+import { drivenNames } from './driver-shared-names'
 import { appendJournal, listRecords, readRecord, writeRecord, type DriverPaths } from './driver-store'
 import type { DriverGatesView, DriverMode, DriverRecord, DriverSessionView, DriverView } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, freshForMs, observedLately, settingsPart } from './driver-view'
@@ -106,6 +107,8 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   const { paths } = deps
   const memory = createDriverMemory()
   const deliveries = createDeliveryLedger(paths, deps.now)
+  /** The settings as they are now, with the repositories of the newest look: what `isObserved` is asked with. */
+  const settingsNow = (): DriverRuntimeSettings => ({ ...deps.settings(), repoNames: memory.repoNames })
   let started = false
   let stopped = false
   let running: Promise<DriverPassResult> | null = null
@@ -160,12 +163,12 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
 
   const mayAct = (project: string): string | null => {
     if (stopped) return 'the driver was stopped'
-    return switchedToObserving(deps.settings(), project) ?? keeper.lost() ?? unsafeDir(paths.dir)
+    return switchedToObserving(settingsNow(), project) ?? keeper.lost() ?? unsafeDir(paths.dir)
   }
 
   /** Why the gates of a run that began may not go on: what the owner switched since. The lock is the job's to check. */
   const mayRunGates = ({ identity, policySha256 }: GateRunRequest): string | null => {
-    const settings = deps.settings()
+    const settings = settingsNow()
     const observing = switchedToObserving(settings, identity.project)
     if (observing) return observing
     if (!settings.runGates) return 'gate runs are off now'
@@ -174,7 +177,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     const rules = policyState({ paths, policyFile: settings.policyFile })
     if (rules.approvedSha256 !== policySha256) return 'the approved project rules changed'
     if (rules.refused) return rules.refused
-    const holds = deps.facts.holds()
+    const holds = deps.facts.holds(undefined, memory.repoNames ?? undefined)
     if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`
     const { projectPaused, agentPaused, projectExcluded } = holdFact(identity, holds.sources)
     if (projectPaused || agentPaused) return `the ${projectPaused ? 'project' : 'session'} is paused`
@@ -413,7 +416,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       return last && { ...last, ...settingsPart(deps.settings()), running: started && !stopped && last.running, ...(hung ? { watchdog: hung } : {}) }
     },
     note(): string {
-      const settings = deps.settings()
+      const settings = settingsNow()
       const now = deps.now()
       // What the driver only observes steers nobody: a supervisor that reads of it may act on it.
       if (!last || settings.mode !== 'act' || !observedLately(last, settings, now)) return ''
@@ -450,18 +453,20 @@ const MAX_NOTE_PROJECTS = 10
 /** The most `note` can add to a check: the list (MAX_NOTE_CHARS), and the fixed lines and project names before it. */
 export const MAX_CHECK_NOTE_CHARS = MAX_NOTE_CHARS + 2_000
 
-function projectNames(projects: ReadonlySet<string>): string {
+function projectNames(projects: readonly string[]): string {
   const names = [...projects].sort().slice(0, MAX_NOTE_PROJECTS).map((name) => oneLine(name, 80))
-  const more = projects.size - names.length
+  const more = projects.length - names.length
   return `${names.join(', ')}${more > 0 ? ` and ${more} more, named on the Driver tab` : ''}`
 }
 
 /** So that the supervisor and the driver do not both push a session. */
-function drivesLine({ actProjects, driveChats, disabledRules }: DriverRuntimeSettings, stuck: boolean): string {
-  if (actProjects.size === 0) return ''
+function drivesLine(settings: DriverRuntimeSettings, stuck: boolean): string {
+  const { driveChats, disabledRules } = settings
+  const driven = drivenNames(settings)
+  if (driven.length === 0) return ''
   const chats = driveChats ? '' : ' It sends nothing to chats.'
   const off = disabledRules?.size ? ` It does not send these kinds of next step: ${[...disabledRules].join(', ')}.` : ''
-  return `The driver sends the next step to the sessions of these projects itself, so you need not: ${projectNames(actProjects)}.${chats}${off} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
+  return `The driver sends the next step to the sessions of these projects itself, so you need not: ${projectNames(driven)}.${chats}${off} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
 }
 
 export const NOTE_HEADING = 'Mentat driver: work that needs a decision'

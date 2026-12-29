@@ -201,6 +201,22 @@ describe('holds', () => {
   })
 })
 
+describe('an owner question of the repository that is left of a group', () => {
+  it('is read, though its name is like that of the excluded one', () => {
+    const deps = wiring({ settings: () => pluginSettings({ excludedProjects: 'app.web' }) })
+    const { plansDir } = deps.paths()
+    fs.mkdirSync(path.join(plansDir, 'decisions'), { recursive: true })
+    fs.writeFileSync(path.join(plansDir, 'projects'), 'app-web\n')
+    fs.writeFileSync(path.join(plansDir, 'decisions', 'app-web.json'), JSON.stringify([{ id: 'EX-1', tasks: 'T1', evidence: 'e', question: 'Go on?', options: ['yes', 'no'], recommendation: 'yes', impact: 'i', parallel: 'p', terminal: 'term_s1' }]))
+    const res = readHolds(deps, undefined, ['app.web', 'app-web'])
+    assert.ok('sources' in res)
+    assert.deepEqual([...res.sources.openQuestionHandles], ['term_s1'])
+    assert.deepEqual(['app.web', 'app-web'].map(res.sources.excluded), [true, false])
+    const alone = readHolds(deps, undefined, ['app-web'])
+    assert.ok('sources' in alone && alone.sources.excluded('app-web'), 'any spelling excludes a single repository')
+  })
+})
+
 describe('an owner question that was handed out', () => {
   it('holds its session until it is answered', () => {
     const deps = wiring()

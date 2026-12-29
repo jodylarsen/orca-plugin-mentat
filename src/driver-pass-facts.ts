@@ -26,6 +26,8 @@ import {
 } from './driver-facts'
 import { pinnedHost, remoteMatchesPin, type CachedPrLookup, type PrLookup, type ReviewLookup } from './driver-forge'
 import type { ForgeMeter } from './driver-forge-reads'
+import { readRepoNames, type RepoNamesRead } from './driver-project-names'
+import { entryMeaning, type RepoNames } from './driver-shared-names'
 import type { MergeRead } from './driver-forge-types'
 import { doubleListingProblems, type DoubleListing, type SiblingListing } from './driver-listed-twice'
 import { GitConfigChangedError, collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
@@ -71,6 +73,8 @@ export interface DriverMemory {
   simulatedTimes: number[]
   /** Sessions in whose repository the git filters changed during a read. The look right before an act raises no alarm, so the next pass does. */
   gitConfigChanged: Set<string>
+  /** Orca's repositories (`RepoNames.repoNames`), as last read. Null until then. */
+  repoNames: readonly string[] | null
 }
 
 /** What stands in for a record's nudges in observe mode, where the record itself gets none. */
@@ -81,7 +85,7 @@ export interface SimulatedNudges {
 }
 
 export function createDriverMemory(): DriverMemory {
-  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set() }
+  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set(), repoNames: null }
 }
 
 export interface FactDeps {
@@ -93,10 +97,10 @@ export interface FactDeps {
   reviewLookup: (repo: string, number: number, head: string) => ReviewLookup
   /** Who has a role of its own, among the sessions of one complete listing. */
   roles: (lists: SessionLists) => Promise<RoleSources>
-  /** `lists`: the same listing, from which holds learn whose they are. Without it, what they learned before counts. */
-  holds: (lists?: SessionLists) => HoldsRead
+  /** `lists`: the same listing, from which holds learn whose they are. Without it, what they learned before counts. `repoNames`: see `RepoNames`. */
+  holds: (lists?: SessionLists, repoNames?: readonly string[]) => HoldsRead
   /** The `excludedProjects` setting, which needs no file. */
-  excluded: (project: string) => boolean
+  excluded: (project: string, repoNames?: readonly string[]) => boolean
   readFiles?: typeof readFileFacts
   memory: DriverMemory
 }
@@ -135,6 +139,7 @@ export interface World {
   rememberedHolds?: HoldSources
   /** Why nothing may be sent or run on what was read here. */
   problems: string[]
+  repos: RepoNamesRead
   /** What else is wrong with the lists, for the pass's error. */
   warnings: string[]
 }
@@ -238,14 +243,18 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
     const why = roles.supervisorHandles === null && roles.supervisorProblem ? `: ${cleanText(roles.supervisorProblem)}` : ''
     return { ok: false, reason: `it is not known which are ${unread.join(' and ')}${why}` }
   }
-  const holds = deps.holds(listing)
   const read = (identityOf: typeof sessionIdentity): SessionEntry[] => listing.agents.flatMap((agent) => readEntry(agent, listing.terminals, roles, identityOf) ?? [])
+  const entries = read(sessionIdentity)
+  const repos = await readRepoNames(deps.cli, entries.map((e) => e.identity.project))
+  if (repos.ok) deps.memory.repoNames = repos.names
+  const holds = deps.holds(listing, deps.memory.repoNames ?? undefined)
   const listed = new Set(listing.agents.map((a) => field(a, 'orcaSessionId')).filter((id): id is string => typeof id === 'string'))
   const problems = [
     ...('error' in holds ? [`what holds sessions back could not be read (${cleanText(holds.error)})`] : []),
+    ...(repos.ok ? [] : [`the repositories could not be read, so which one a name means is not known (${repos.reason})`]),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
-  return { ok: true, world: { at: now, entries: read(sessionIdentity), homeless: read(folderSessionIdentity), busy: busyAgents(listing, waits), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}) } : { holds: holds.sources }), problems, warnings: doubleListingProblems(listing.doubles?.length ?? 0) } }
+  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: busyAgents(listing, waits), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}) } : { holds: holds.sources }), problems, warnings: doubleListingProblems(listing.doubles?.length ?? 0) } }
 }
 
 // ---------------------------------------------------------------------------
@@ -316,7 +325,7 @@ export function createGitReader(git: GitRunner): GitReader {
 
 export interface FactContext {
   deps: FactDeps
-  settings: DriverSettings
+  settings: DriverSettings & RepoNames
   rules: DriverPolicyConfig
   /** The owner approved a copy of the rules. */
   rulesApproved: boolean
@@ -366,9 +375,11 @@ function wantedKinds(record: DriverRecord | null, policy: ProjectPolicy | null, 
 
 const MERGED_PR: Omit<PrFact, 'head' | 'base'> = { number: 0, url: '', draft: false, merged: true, closed: true, mergeable: 'unknown', ci: 'unknown', ciFailing: [] }
 
+const excludedNow = ({ excluded, memory }: FactDeps, project: string): boolean => excluded(project, memory.repoNames ?? undefined)
+
 /** Whether the session has work, or would be given some, so that its pull request matters. */
 function mayHaveWork(target: Target, record: DriverRecord | null, git: GitFact, policy: ProjectPolicy | null, ctx: FactContext): boolean {
-  if (target.shadowedBy !== undefined || target.entry?.hasRole || ctx.deps.excluded(target.identity.project)) return false
+  if (target.shadowedBy !== undefined || target.entry?.hasRole || excludedNow(ctx.deps, target.identity.project)) return false
   if (record?.work) return true
   const defaultCriteria = effectiveDefaultCriteria(policy, ctx.settings)
   // A clean branch is work only when its tip was merged, which its pull request tells: supposed here, looked up next.
@@ -406,7 +417,8 @@ function knownMerge(record: DriverRecord, { host, worktreePath }: SessionIdentit
 export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null, fresh = false): Promise<RemoteFacts> {
   const { identity } = target
   if (target.noRepository) return { git: null, mergeBase: null, policy: null, ...NOT_READ }
-  const policy = projectPolicy(ctx.rules, identity.project)
+  // Rules under a name that several repositories have are nobody's.
+  const policy = entryMeaning(Object.keys(ctx.rules.projects), identity.project, ctx.settings) === undefined ? null : projectPolicy(ctx.rules, identity.project)
   const read = await ctx.readGit(identity.worktreePath, policy?.base ?? '')
   if (read && 'configChanged' in read) return { git: null, gitProblem: read.configChanged, gitConfigChanged: true, mergeBase: null, policy, ...NOT_READ }
   if (!read) {
@@ -492,13 +504,13 @@ function goneSession(identity: SessionIdentity, record: DriverRecord | null, now
  * When the pauses and questions could not be read, those the driver remembers count, and what held the
  * session at the last pass still does. Nothing is sent then.
  */
-function carriedHolds(identity: SessionIdentity, record: DriverRecord | null, { rememberedHolds }: World, excluded: FactDeps['excluded']): HoldFact {
+function carriedHolds(identity: SessionIdentity, record: DriverRecord | null, { rememberedHolds }: World, deps: FactDeps): HoldFact {
   const remembered = rememberedHolds && holdFact(identity, rememberedHolds)
   const isPaused = remembered?.projectPaused || remembered?.agentPaused
   return {
     projectPaused: remembered?.projectPaused || (!isPaused && record?.state === 'paused'),
     agentPaused: remembered?.agentPaused ?? false,
-    projectExcluded: excluded(identity.project),
+    projectExcluded: excludedNow(deps, identity.project),
     ownerQuestionOpen: remembered?.ownerQuestionOpen || record?.rule === 'owner-question'
   }
 }
@@ -538,7 +550,7 @@ export function completeFacts(input: FactInput): SessionFacts {
     observedAt: now,
     session: entry ? presentSession(entry, world, ctx.deps.memory, ownerDraft, now) : goneSession(identity, record, now),
     role: roleFact(identity, world.roles),
-    holds: world.holds ? holdFact(identity, world.holds) : carriedHolds(identity, record, world, ctx.deps.excluded),
+    holds: world.holds ? holdFact(identity, world.holds) : carriedHolds(identity, record, world, ctx.deps),
     bootAt: ctx.bootAt,
     ...(ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
     git,

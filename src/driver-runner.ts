@@ -33,6 +33,7 @@ import { entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Ou
 import type { DirState } from './driver-private-dir'
 import { projectNameProblems } from './driver-project-names'
 import type { PolicyState } from './driver-policy-store'
+import type { DriverRuntimeSettings } from './driver-settings'
 import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, driverRows } from './driver-view'
@@ -336,14 +337,17 @@ interface Work {
   sending?: { health?: SenderHealth }
 }
 
-async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, folder: DirState, now: number): Promise<Work> {
+async function passUnderLock(given: DriverPassDeps, policy: PolicyState, folder: DirState, now: number): Promise<Work> {
   // With the approved copy unreadable, no project's rules are known: criteria that came from them would be rebuilt wrongly.
   if (policy.error) return { error: policy.error }
+  // The settings with the repositories as they were last read: the second look reads them again.
+  const withNames = (settings: DriverRuntimeSettings): DriverRuntimeSettings => ({ ...settings, repoNames: given.memory.repoNames })
   // What a pass that broke off left behind is not this one's.
-  deps.forgeMeter.take()
-  deps.onStep?.('reading the sessions')
-  const read = await readWorld(deps, now)
+  given.forgeMeter.take()
+  given.onStep?.('reading the sessions')
+  const read = await readWorld(given, now)
   if (!read.ok) return { error: read.reason }
+  const deps = { ...given, settings: withNames(given.settings), settingsNow: () => withNames(given.settingsNow()) }
   const { world } = read
   const lastBeat = readHeartbeat(deps.paths)
   const before = lastBeat?.runtimeId
@@ -357,7 +361,7 @@ async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, folder: 
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
   const forges = noteForges(run, lastBeat?.forges)
-  const projectProblems = await projectNameProblems({ cli: deps.cli, settings: deps.settings, rules: policy.config, seen: world.entries.map((e) => e.identity.project) })
+  const projectProblems = projectNameProblems({ settings: deps.settings, rules: policy.config, repos: world.repos })
   const health = noteSender(run, lastBeat?.noSender)
   return { run, forges, projectProblems, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
 }

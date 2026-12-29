@@ -7,6 +7,7 @@ import type { DriverRecord, DueStep, DriverSettings, GuardId, NudgeRecord, RuleI
 import type { AgentState } from './protocol'
 import { siblingReason } from './driver-listed-twice'
 import type { NudgeStep } from './session-driver-nudges'
+import { entryMeaning, type ActSettings } from './driver-shared-names'
 import { findProjectName } from './project-name'
 import { quoteName } from './work-item'
 import { MERGE_WAIT_LONG_MINUTES } from './work-states'
@@ -49,18 +50,28 @@ type Finding = [guard: GuardId, reason: string | false]
 
 const findings = (list: readonly Finding[]): Held[] => list.flatMap(([guard, reason]) => (reason === false ? [] : [{ guard, reason }]))
 
+/** Why the setting does not name this project, and no other, as one to act in. A name several repositories have switches none of them on. */
+function notOneToActIn(settings: ActSettings, project: string): string | false {
+  const { actProjects, repoNames } = settings
+  if (findProjectName(actProjects, project) === undefined) return `the driver may not act in project ${quoteName(project, 80)}`
+  if (repoNames === null) return 'whether other repositories have the same name for the driver is not known'
+  return entryMeaning(actProjects, project, settings) === undefined && `other repositories have the same name for the driver as project ${quoteName(project, 80)}`
+}
+
 /**
  * Why the driver only observes the sessions of a project; empty when it acts there. The one definition:
  * of an observed session nothing leaves the driver, that is no message, gate run or notification and
  * nothing in the supervisor's check. It is judged, journalled and listed like any other.
  */
-export const observedBecause = ({ mode, actProjects }: Pick<DriverSettings, 'mode' | 'actProjects'>, project: string): Held[] =>
-  findings([
+export const observedBecause = (settings: ActSettings, project: string): Held[] => {
+  const { mode } = settings
+  return findings([
     ['mode', mode !== 'act' && (mode === 'off' ? 'the driver is off' : 'observe mode')],
-    ['project', findProjectName(actProjects, project) === undefined && `the driver may not act in project ${quoteName(project, 80)}`]
+    ['project', notOneToActIn(settings, project)]
   ])
+}
 
-export const isObserved = (settings: Pick<DriverSettings, 'mode' | 'actProjects'>, project: string): boolean => observedBecause(settings, project).length > 0
+export const isObserved = (settings: ActSettings, project: string): boolean => observedBecause(settings, project).length > 0
 
 /** Since when the session is idle. A turn between two passes can leave the status and its time as they were. */
 export const idleSince = ({ statusSince, lastTurnEndedAt = 0 }: SessionFact): number => Math.max(statusSince, lastTurnEndedAt)

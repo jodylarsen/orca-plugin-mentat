@@ -16,6 +16,8 @@ import { createForgeMeter, type ForgeMeter } from './driver-forge-reads'
 import { nodeGitRunner } from './driver-git'
 import { rememberedHolds, withHeldSessions } from './driver-held-sessions'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
+import { isRepoExcluded } from './driver-project-names'
+import { splitExclusions } from './driver-shared-names'
 import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
 import { driverSettingsFrom, isDriverMode } from './driver-settings'
 import { errorText } from './driver-scrub'
@@ -24,10 +26,9 @@ import type { DriverMode, SessionIdentity } from './driver-types'
 import { findSupervisor } from './driver-supervisor'
 import { runTestCommand } from './pr-lifecycle-test'
 import { configProblems, PR_REVIEW_CONFIG_FILE, readPrReviewConfig, readTokenFile, type FetchFn, type PrReviewConfig } from './pr-review'
-import { slugProject } from './project-name'
 import type { PluginSettings } from './protocol'
 import { parseSupervisorTarget } from './supervisor-target'
-import { getBriefingStatuses, isProjectExcluded, OrcaCliError, readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
+import { getBriefingStatuses, OrcaCliError, readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
 
 /** Where `mentat-pr-review` writes its runs, inside the state folder. */
 const REVIEW_RUNS_DIR = 'pr-review'
@@ -118,13 +119,18 @@ function checkProjectList(paths: SupervisorPaths): void {
   if (fs.existsSync(decisions) && fs.readdirSync(decisions).some((f) => f.endsWith('.json'))) throw new Error('there are owner questions, but the project list is missing')
 }
 
-/** Every hold, bound to the sessions it is for. `lists`: a complete listing, from which holds learn that. */
-export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, lists?: SessionLists): HoldsRead {
+/**
+ * Every hold, bound to the sessions it is for. `lists`: a complete listing, from which holds learn that.
+ * `repoNames`: of a group with one left, that one's questions are read, though its name is like an excluded one's.
+ */
+export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, lists?: SessionLists, repoNames?: readonly string[]): HoldsRead {
   const paths = deps.paths()
-  const { excludedProjects } = deps.settings()
+  const repos = { repoNames, excludedProjects: deps.settings().excludedProjects }
+  const excludedProjects = splitExclusions(repos).wide
+  const excluded = (project: string): boolean => isRepoExcluded(project, repos)
   const read = collectHoldSources({
     readPaused: () => readPausedStrictly(paths),
-    excludedProjects,
+    excluded,
     readBriefingStatuses: () => {
       checkProjectList(paths)
       return getBriefingStatuses(excludedProjects, paths)
@@ -132,7 +138,7 @@ export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, li
     readOpenDrafts: () => readOpenDrafts(paths, excludedProjects)
   })
   const notKnown = (error: string, sources?: HoldSources): HoldsRead => {
-    const remembered = rememberedHolds(paths.stateDir, (project) => isProjectExcluded(project, excludedProjects), sources)
+    const remembered = rememberedHolds(paths.stateDir, excluded, sources)
     return { error, ...(remembered ? { remembered } : {}) }
   }
   if ('error' in read) return notKnown(read.error)
@@ -258,8 +264,8 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       forgeMeter,
       reviewLookup: (repo, number, head) => reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now()),
       roles: supervisor.roles,
-      holds: (lists) => readHolds(deps, lists),
-      excluded: (project) => [project, slugProject(project)].some((p) => isProjectExcluded(p, deps.settings().excludedProjects))
+      holds: (lists, repoNames) => readHolds(deps, lists, repoNames),
+      excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
     sendNudge: (request) => sendDriverNudge({ cli: deps.cli, supervisorHandle: supervisor.sender }, request),
     senderProblem: () => (supervisor.sender() ? null : NO_SENDER),

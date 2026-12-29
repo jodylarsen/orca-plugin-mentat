@@ -31,7 +31,7 @@ import {
 } from './driver-facts'
 import { supervisorIs } from './fixtures/driver-fakes'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
-import { defaultPaths, getBriefingStatuses, type CliRunner } from './supervisor-state'
+import { defaultPaths, getBriefingStatuses, isProjectExcluded, type CliRunner } from './supervisor-state'
 
 const NOW = 1_800_000_000_000
 const TERMINAL = { handle: 'term_1', worktreePath: '/work/repo/x', tabId: 'tab', leafId: 'leaf', connected: true, writable: true, verdict: 'live' }
@@ -449,7 +449,7 @@ describe('collectHoldSources', () => {
   const status = (extra: Partial<ProjectBriefingStatus>) => ({ project: 'alpha', pendingDrafts: [], ...extra }) as unknown as ProjectBriefingStatus
   const deps: HoldSourceDeps = {
     readPaused: () => ({ projects: ['alpha'], agents: ['term_9'] }),
-    excludedProjects: 'Beta Site',
+    excluded: (project) => isProjectExcluded(project, 'Beta Site'),
     readBriefingStatuses: () => [status({ pendingDrafts: [{ terminal: 'term_1' }] as DecisionDraft[] })]
   }
   it('reads pauses, exclusions and open questions', () => {
@@ -487,6 +487,7 @@ describe('an owner question', () => {
       test({
         deps: {
           readPaused: () => ({ projects: [], agents: [] }),
+          excluded: (project) => isProjectExcluded(project, 'beta'),
           readBriefingStatuses: () => getBriefingStatuses('beta', paths),
           readOpenDrafts: () => readOpenDrafts(paths, 'beta')
         },
