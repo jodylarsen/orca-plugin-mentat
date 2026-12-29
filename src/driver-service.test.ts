@@ -251,8 +251,11 @@ describe('turn outcomes', () => {
 })
 
 describe('the gate job', () => {
-  const started = async (list: Array<[FakeSession, FakeTree]> = [[session('s1'), tree()]]) => {
-    const s = setup({ driverRunGates: true }, ...list)
+  const started = async () => {
+    // The gate runner looks at the folder itself.
+    const worktree = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-gates-')))
+    dirs.push(worktree)
+    const s = { ...setup({ driverRunGates: true }, [session('s1', { worktree }), tree()]), worktree }
     fs.writeFileSync(s.policyFile, RULES)
     assert.deepEqual(await s.service.approvePolicy(policySha256(RULES)), { ok: true })
     s.service.start()
@@ -291,11 +294,24 @@ describe('the gate job', () => {
     const s = await started()
     s.gateCalls[0].finish()
     await s.timers.settle()
-    s.world.trees.set('/work/s1', tree({ tip: 'd'.repeat(40) }))
+    s.world.trees.set(s.worktree, tree({ tip: 'd'.repeat(40) }))
     s.gateCalls[1].finish()
     await s.timers.settle()
     assert.deepEqual(recordOf(s.dir, 's1').receipts.map((r) => r.gateId), ['lint'])
     assert.match(readJournalTail(s.deps.paths, 5).find((e) => e.event === 'gate-result' && e.result === 'unknown')?.detail ?? '', /given up: after gate test: the tip moved/)
+  })
+
+  it('waits before it runs gates again that were given up at the same commit', async () => {
+    const s = await started()
+    s.world.trees.set(s.worktree, tree({ untracked: 1 }))
+    s.gateCalls[0].finish()
+    await s.timers.settle()
+    s.world.trees.set(s.worktree, tree())
+    await s.timers.advance(20 * MINUTE)
+    assert.equal(s.gateCalls.length, 1)
+    assert.match(s.service.view()?.error ?? '', /Session s1: the last gate run was given up: after gate lint: the worktree has uncommitted/)
+    await s.timers.advance(20 * MINUTE)
+    assert.equal(s.gateCalls.length, 2)
   })
 
   it('drops the result after stop and starts no further command', async () => {

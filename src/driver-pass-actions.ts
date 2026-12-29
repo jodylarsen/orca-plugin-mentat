@@ -6,7 +6,8 @@
  * again, and only the same decision on fresh facts is carried out. Escalations send nothing.
  */
 import { readOwnerDraft } from './driver-facts'
-import { collectRemoteFacts, completeFacts, createGitReader, readWorld, usableReceipts, type Target } from './driver-pass-facts'
+import { gitFactProblem } from './driver-git'
+import { collectRemoteFacts, completeFacts, createGitReader, readWorld, sessionLabel, usableReceipts, type Target } from './driver-pass-facts'
 import { entryFor, errorText, journal, updateOutcome, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
 import { readRecord } from './driver-store'
 import type { DriverAction, DriverDecision, DriverRecord, SessionFacts } from './driver-types'
@@ -211,6 +212,13 @@ async function startOne(run: PassRun, o: Outcome, planned: GateRun): Promise<boo
   const wanted = new Set([...action.gates, ...dueAdvisoryGates(policy, action.tip, usableReceipts(look.record.receipts, run.deps.now()))])
   const gates = (policy?.gates ?? []).filter((g) => wanted.has(g.id))
   const { key, worktreePath } = look.target.identity
+  // The gate runner runs `git status` itself, which would start a program the worktree's configuration names.
+  const problem = await gitFactProblem(run.deps.git, worktreePath)
+  if (problem) {
+    run.errors.push(`${sessionLabel(look.target.identity)}: the gates were not started: ${problem}`)
+    cancel(run, o, 'run-gates', problem)
+    return false
+  }
   const started = run.deps.startGateRun({ key, worktreePath, tip: action.tip, ...(look.mergeBase ? { mergeBase: look.mergeBase } : {}), gates })
   if (!started) {
     cancel(run, o, 'run-gates', 'another gate run is in progress')
@@ -225,8 +233,12 @@ async function startOne(run: PassRun, o: Outcome, planned: GateRun): Promise<boo
 export async function startGates(run: PassRun): Promise<void> {
   const due = [...run.outcomes.values()].filter((o) => gateRunOf(o.decision) && !o.recovered).sort(longestIdleFirst)
   for (const o of due) {
-    const stopped = run.blocked ?? run.deps.mayAct(o.target.identity.project) ?? (run.deps.gateJob() ? 'another gate run is in progress' : null)
+    const { identity } = o.target
+    const planned = gateRunOf(o.decision)!
+    const givenUp = run.deps.gatesGivenUp(identity.key, planned.tip)
+    if (givenUp) run.errors.push(`${sessionLabel(identity)}: the last gate run was given up: ${givenUp}`)
+    const stopped = run.blocked ?? run.deps.mayAct(identity.project) ?? givenUp ?? (run.deps.gateJob() ? 'another gate run is in progress' : null)
     if (stopped) noteWould(run, o, 'run-gates', stopped)
-    else await startOne(run, o, gateRunOf(o.decision)!)
+    else await startOne(run, o, planned)
   }
 }

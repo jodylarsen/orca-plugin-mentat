@@ -176,6 +176,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       nudgeTimes = [...(nudgeTimes ?? []).filter((t) => at - t < HOUR_MS), at]
     },
     gateJob: gates.current,
+    gatesGivenUp: gates.gaveUp,
     startGateRun: gates.start,
     notify: deps.notify,
     mayAct,

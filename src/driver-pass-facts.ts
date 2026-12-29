@@ -16,7 +16,7 @@ import {
   type HoldSources,
   type RoleSources
 } from './driver-facts'
-import type { PrLookup, ReviewLookup } from './driver-forge'
+import { remoteMatchesPin, type PrLookup, type ReviewLookup } from './driver-forge'
 import { collectGitFact, type GitRunner } from './driver-git'
 import type {
   CriterionKind,
@@ -33,7 +33,7 @@ import type {
   TurnOutcome
 } from './driver-types'
 import type { AgentState } from './protocol'
-import { planGates } from './quality-gates'
+import { planGates, projectPolicy } from './quality-gates'
 import type { CliRunner } from './supervisor-state'
 import { adoptWork, effectiveDefaultCriteria } from './work-item'
 
@@ -254,26 +254,15 @@ function mayHaveWork(target: Target, record: DriverRecord | null, git: GitFact, 
   return 'work' in adoptWork({ identity: target.identity, git, policy, defaultCriteria, now: 0 })
 }
 
-/** The repository a project's rules name (`repo` is `owner/name`). Absent: the worktree's own origin decides. */
-export interface RepositoryPin {
-  repo?: string
-  host?: string
+/** Why the forge is not asked: the worktree's origin is not the repository the project's rules name. */
+function wrongRepository(pin: ProjectPolicy, git: GitFact): string {
+  const named = (host: string | null | undefined, repo: string | null | undefined): string => JSON.stringify([host, repo].filter(Boolean).join('/') || 'no remote')
+  return `the pull request was not looked up: the worktree's origin is ${named(git.remoteHost, git.remoteRepo)}, the project's rules name ${named(pin.host, pin.repo)}`
 }
 
-const plainRepo = (repo: string): string => repo.trim().toLowerCase().replace(/\.git$/, '')
-
-/** Whether the worktree's origin is the repository the rules name. An origin that is not known does not match a pin. */
-export function remoteMatchesPin(pin: RepositoryPin, remoteHost: string | null, remoteRepo: string | null): boolean {
-  const hostOk = !pin.host || pin.host.trim().toLowerCase() === remoteHost?.toLowerCase()
-  const repoOk = !pin.repo || (remoteRepo !== null && plainRepo(pin.repo) === plainRepo(remoteRepo))
-  return hostOk && repoOk
-}
-
-export const WRONG_REPOSITORY = "the worktree's origin is not the project's repository"
-
-async function readPullRequest(ctx: FactContext, git: GitFact, pin: RepositoryPin): Promise<PrLookup & { problem?: string }> {
+async function readPullRequest(ctx: FactContext, git: GitFact, pin: ProjectPolicy | null): Promise<PrLookup & { problem?: string }> {
   // Before anything is asked: an agent can change its worktree's origin, and another repository's CI proves nothing.
-  if (!remoteMatchesPin(pin, git.remoteHost, git.remoteRepo)) return { pr: null, source: 'error', problem: WRONG_REPOSITORY }
+  if (pin && !remoteMatchesPin(pin, git.remoteHost ?? '', git.remoteRepo ?? '')) return { pr: null, source: 'error', problem: wrongRepository(pin, git) }
   if (!git.branch || git.branch === git.base) return { pr: null, source: 'error' }
   if (!git.remoteHost || !git.remoteRepo) return { pr: null, source: 'unconfigured' }
   // Also without an upstream: a branch deleted at the merge must still find its merged pull request.
@@ -287,12 +276,12 @@ async function readPullRequest(ctx: FactContext, git: GitFact, pin: RepositoryPi
 
 export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null): Promise<RemoteFacts> {
   const { identity } = target
-  const policy: (ProjectPolicy & RepositoryPin) | null = Object.hasOwn(ctx.rules.projects, identity.project) ? ctx.rules.projects[identity.project] : null
+  const policy = projectPolicy(ctx.rules, identity.project)
   const read = await ctx.readGit(identity.worktreePath, policy?.base ?? '')
   if (!read) return { git: null, mergeBase: null, policy, ...NOT_READ }
   const { fact: git, mergeBase } = read
   if (!mayHaveWork(target, record, git, policy, ctx)) return { git, mergeBase, policy, ...NOT_READ }
-  const { pr, source: prSource, problem } = await readPullRequest(ctx, git, policy ?? {})
+  const { pr, source: prSource, problem } = await readPullRequest(ctx, git, policy)
   const asked = pr && pr !== 'none' && git.remoteRepo && wantedKinds(record, policy, ctx.settings).includes('review-clean')
   const { review, source: reviewSource } = asked ? ctx.deps.reviewLookup(git.remoteRepo!, pr.number, pr.head) : { review: null, source: 'error' as const }
   return { git, mergeBase, policy, pr, prSource, review, reviewSource, ...(problem ? { problem } : {}) }

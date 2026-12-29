@@ -6,6 +6,7 @@
 import path from 'node:path'
 import { runGates, type GateRunDeps, type GateRunOutcome } from './driver-gate-runner'
 import type { Hold } from './driver-lock-keeper'
+import { GATE_RETRY_MS } from './driver-pass-facts'
 import { changeRecord, errorText, type GateRunRequest } from './driver-pass-run'
 import { appendJournal, recordFileName, type DriverPaths } from './driver-store'
 import type { DriverMode, DriverRecord, GateReceipt, JournalEntry } from './driver-types'
@@ -27,6 +28,8 @@ export interface GateJobDeps {
 export interface GateJob {
   current(): Pick<GateRunRequest, 'key' | 'tip'> | null
   start(request: GateRunRequest): boolean
+  /** Why the gates are not run again yet at this commit: the last run was given up a short time ago. */
+  gaveUp(key: string, tip: string): string | null
   /** The command that runs may finish; no other is started and the result is dropped. */
   stop(): void
   /** Settles when no job is running. For tests. */
@@ -54,6 +57,13 @@ export function createGateJob(deps: GateJobDeps): GateJob {
   let job: Pick<GateRunRequest, 'key' | 'tip'> | null = null
   let ending: Promise<void> = Promise.resolve()
   let stopped = false
+  /** Per session, its last run that was given up. Without the wait it would start again at once, for ever. */
+  const givenUp = new Map<string, { tip: string; reason: string; at: number }>()
+
+  const noteEnd = ({ key, tip }: GateRunRequest, reason: string | undefined): void => {
+    if (reason === undefined) givenUp.delete(key)
+    else givenUp.set(key, { tip, reason, at: deps.now() })
+  }
 
   const runCommand: GateRunDeps['runCommand'] = async (opts) => {
     if (stopped) throw new Error('the driver was stopped')
@@ -78,8 +88,10 @@ export function createGateJob(deps: GateJobDeps): GateJob {
       const logDir = path.join(deps.paths.gateLogsDir, recordFileName(request.key).replace(/\.json$/, ''))
       const { worktreePath, tip, mergeBase, gates } = request
       const outcome = await runGates({ worktreePath, tip, ...(mergeBase ? { mergeBase } : {}), gates, deps: { runCommand, git: deps.git, now: deps.now, logDir, slot } })
+      noteEnd(request, outcome.voided)
       if (!stopped) storeResult(request, outcome)
     } catch (err: unknown) {
+      noteEnd(request, errorText(err))
       deps.onError(`the gate run of ${request.key} broke off: ${errorText(err)}`)
     } finally {
       job = null
@@ -97,6 +109,10 @@ export function createGateJob(deps: GateJobDeps): GateJob {
       job = { key: request.key, tip: request.tip }
       ending = run(request, held.release)
       return true
+    },
+    gaveUp(key, tip): string | null {
+      const last = givenUp.get(key)
+      return last && last.tip === tip && deps.now() - last.at < GATE_RETRY_MS ? last.reason : null
     },
     stop(): void {
       stopped = true

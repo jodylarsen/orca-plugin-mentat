@@ -49,6 +49,8 @@ export interface DriverPassDeps extends FactDeps {
   noteNudge: (at: number) => void
   /** The gate job in flight, if any. */
   gateJob: () => Pick<GateRunRequest, 'key' | 'tip'> | null
+  /** Why the gates of this session are not run again yet at this commit, or null. */
+  gatesGivenUp: (key: string, tip: string) => string | null
   /** Starts a gate job outside the pass; false when one is already in flight. */
   startGateRun: (request: GateRunRequest) => boolean
   notify: (title: string, body: string) => void

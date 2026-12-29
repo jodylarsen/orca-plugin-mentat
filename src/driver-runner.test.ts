@@ -3,7 +3,6 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { remoteMatchesPin } from './driver-pass-facts'
 import type { DriverPassDeps } from './driver-pass-run'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readHeartbeat, readJournalTail, writeRecord } from './driver-store'
@@ -340,21 +339,11 @@ describe('the pull request', () => {
 
   it('is not asked for when the origin is not the repository the rules name', async () => {
     const { dir, world, pass } = setup([session('s1'), tree()])
-    const pinned: ProjectPolicy & { repo: string } = { base: 'main', gates: [], repo: 'owner/other' }
+    const pinned: ProjectPolicy = { base: 'main', gates: [], repo: 'owner/other' }
     world.policy = policyWith({ example: pinned })
     const res = await pass()
     assert.deepEqual([world.prAsked, recordOf(dir, 's1').state], [[], 'unknown'])
-    assert.match(res.view.error ?? '', /Session s1: the worktree's origin is not the project's repository/)
-  })
-
-  it('compares the pin without regard to case and a trailing .git', () => {
-    const pin = { repo: 'Owner/Repo.git', host: 'Forge.example' }
-    assert.equal(remoteMatchesPin(pin, 'forge.example', 'owner/repo'), true)
-    assert.equal(remoteMatchesPin({}, null, null), true)
-    assert.equal(remoteMatchesPin(pin, 'elsewhere.example', 'owner/repo'), false)
-    assert.equal(remoteMatchesPin({ repo: 'owner/repo' }, 'any.example', 'owner/repo.git'), true)
-    assert.equal(remoteMatchesPin({ repo: 'owner/repo' }, 'forge.example', 'owner/repo2'), false)
-    assert.equal(remoteMatchesPin({ repo: 'owner/repo' }, null, null), false)
+    assert.match(res.view.error ?? '', /Session s1: the pull request was not looked up: the worktree's origin is "forge\.example\/owner\/repo", the project's rules name "owner\/other"/)
   })
 
   it('takes no rules from a project with the name of a built-in property', async () => {
@@ -378,6 +367,18 @@ describe('gate runs', () => {
     await pass({ settings: gateSettings })
     assert.deepEqual([recordOf(dir, 's1').state, world.started.length], ['gates_running', 1])
     assert.ok(recordOf(dir, 's1').intent, 'the intent stays while the job runs')
+  })
+
+  it('starts nothing in a worktree whose git configuration came to name a program', async () => {
+    const { dir, world, pass, journal } = setup([session('s1'), tree()])
+    world.policy = WITH_GATES
+    // Clean for the pass and for the second look, changed before the start.
+    let asked = 0
+    world.gitConfig = () => (++asked > 2 ? 'local\0filter.x.clean\0' : '')
+    const res = await pass({ settings: gateSettings })
+    assert.deepEqual([asked, world.started.length, recordOf(dir, 's1').intent ?? null], [3, 0, null])
+    assert.match(journal('run-gates')[0].detail ?? '', /filter program \(filter\.x\.clean\)/)
+    assert.match(res.view.error ?? '', /Session s1: the gates were not started: .*filter\.x\.clean/)
   })
 
   it('takes a run as due again when its job is gone', async () => {

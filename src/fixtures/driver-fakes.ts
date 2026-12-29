@@ -137,6 +137,8 @@ export class FakeWorld {
   lockHeld = false
   stopReason: string | null = null
   sendResult: NudgeSendResult | Error = { result: 'sent', requestId: 'req-1' }
+  /** What `git config --list --show-scope --name-only -z` prints, in every worktree. */
+  gitConfig: () => string = () => ''
   /** Called with each CLI call before it is answered: a test can change the world half way. */
   onCli: (args: readonly string[]) => void = () => {}
 
@@ -175,6 +177,7 @@ export class FakeWorld {
     this.gitCwds.push(cwd)
     const t = this.trees.get(cwd)
     if (!t || t.fails) return { code: 128, stdout: '', stderr: 'fatal: not a git repository' }
+    if (args[0] === 'config' && args.includes('--list')) return { code: 0, stdout: this.gitConfig(), stderr: '' }
     return { stderr: '', ...gitAnswer(t, args.join(' ')) }
   }
 }
@@ -225,6 +228,8 @@ function gitAnswer(t: FakeTree, command: string): { code: number; stdout: string
   if (command.startsWith('rev-list')) return ok(`${t.aheadOfBase}\n`)
   if (command.startsWith('merge-base --is-ancestor')) return { code: t.merged ? 0 : 1, stdout: '' }
   if (command.startsWith('merge-base')) return ok(`${BASE_SHA}\n`)
+  if (command.startsWith('for-each-ref')) return ok(t.upstream ? `origin refs/remotes/${t.upstream}\n` : ' \n')
+  if (command.includes('ls-files')) return ok('')
   if (command.startsWith('log')) return ok(`${Math.floor((T0 - HOUR) / 1000)}\n`)
   return { code: 1, stdout: '' }
 }
@@ -265,6 +270,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     nudgeTimes: () => world.nudgeTimes,
     noteNudge: (at) => void world.nudgeTimes.push(at),
     gateJob: () => world.job,
+    gatesGivenUp: () => null,
     startGateRun: (request) => {
       if (world.job) return false
       world.started.push(request)
