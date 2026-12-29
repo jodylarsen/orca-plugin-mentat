@@ -178,19 +178,88 @@ describe('judgeSettingChange', () => {
   })
 })
 
+describe('what a refusal leaves out', () => {
+  // Each through the real validator: what it says is done instead is not done when nothing is stored.
+  const cases: ReadonlyArray<readonly [string, unknown, string, RegExp]> = [
+    ['driverMode', 'ACT', 'driverMode: "ACT" is not off, observe or act', /using/],
+    ['driverActProjects', 'my service', 'driverActProjects: "my service" is not a project name; write "my-service", or a comma between two names', /left out/],
+    ['driverActProjects', 'a_b,a-b', 'driverActProjects: "a_b" and "a-b" stand for the same project; keep one', /left out/],
+    ['driverDisabledRules', 'x,y', 'driverDisabledRules: "x" is not a kind of nudge; driverDisabledRules: "y" is not a kind of nudge', /left out/],
+    ['driverDefaultCriteria', '', 'driverDefaultCriteria: the list is empty', /using/],
+    ['driverDefaultCriteria', 'committed,pr-open', 'driverDefaultCriteria: "pushed" is missing: pr-open needs it', /using/],
+    ['driverDefaultCriteria', 'owner-accepted', 'driverDefaultCriteria: owner-accepted can only be set for one piece of work', /not driven/],
+    ['driverPolicyFile', 'rules.json', 'driverPolicyFile: the path must be absolute or start with ~/', /using/],
+    ['prReviewCodexCommand', 'a b', 'prReviewCodexCommand must be a bare executable name or an absolute path', /disabled/],
+    ['prReviewGoogleModel', 'a b', 'prReviewGoogleModel contains unsupported characters', /disabled/],
+    ['supervisorPromptDir', 'prompts', 'supervisorPromptDir: "prompts" is not an absolute path or a path starting with ~/', /using/]
+  ]
+  for (const [key, value, expected, consequence] of cases) {
+    it(`${key} = ${JSON.stringify(value)}`, () => {
+      assert.equal(refusal(key, value), expected)
+      const [problem] = settingReport(definitions, context({ [key]: value })).problems
+      assert.match(problem, consequence, 'the report of a stored value keeps it, because there it is true')
+    })
+  }
+
+  it('keeps the list of criteria that can be used', () => {
+    const text = refusal('driverDefaultCriteria', 'committed,perfect')
+    assert.match(text, /unknown criterion "perfect" \(use committed, /)
+    assert.doesNotMatch(text, /not driven/)
+  })
+})
+
 describe('what is shown of a setting', () => {
+  it('does not repeat a secret from a problem that quotes nothing', () => {
+    const value = '~/loop/token=abcdef0123456789abcdef'
+    const unresolvable = { ...context({ supervisorPromptDir: value }), promptDirProblem: (dir: string) => `supervisorPromptDir: ${dir} cannot be checked (ELOOP), so it is not used; using the default folder` }
+    const judged = judgeSettingChange(definitions, 'supervisorPromptDir', value, unresolvable)
+    assert.match(judged.ok ? '' : judged.error, /^supervisorPromptDir: .*seems to hold a secret/)
+    assert.doesNotMatch(JSON.stringify([judged, settingReport(definitions, unresolvable)]), /abcdef0123/)
+  })
+
+  it('redacts a secret that only the problem has', () => {
+    const linked = { ...context({ supervisorPromptDir: '~/link' }), promptDirProblem: () => 'supervisorPromptDir: ~/link leads through a link to /srv/token=abcdef0123456789abcdef, which is not allowed' }
+    const judged = judgeSettingChange(definitions, 'supervisorPromptDir', '~/link', linked)
+    assert.match(judged.ok ? '' : judged.error, /leads through a link/)
+    assert.doesNotMatch(JSON.stringify([judged, settingReport(definitions, linked)]), /abcdef0123/)
+  })
+
+  it('shows a token file only when it is a path', () => {
+    const token = '0123456789abcdef0123456789abcdef01234567'
+    const hidden = '[not shown: not a path]'
+    for (const value of [token, ` ${token}`, { token }, 12345678]) {
+      assert.equal(shownSetting('prReviewTokenFile', value), hidden)
+      assert.equal(loggedSetting('prReviewTokenFile', value), JSON.stringify(hidden))
+      const report = settingReport(definitions, context({ prReviewTokenFile: value }))
+      assert.doesNotMatch(JSON.stringify(report), /12345678/)
+      assert.equal(report.settings.find((s) => s.key === 'prReviewTokenFile')?.valid, false)
+    }
+    for (const value of ['', '~/.config/example/token', '/srv/example/token']) assert.equal(shownSetting('prReviewTokenFile', value), value)
+    assert.equal(shownSetting('prReviewTokenFile', undefined), null)
+    assert.equal(shownSetting('prReviewTokenFile', 'C:\\example\\token', 'win32'), 'C:\\example\\token')
+  })
+
+  it('calls a stored value valid when the worker can use it, although a new one like it is refused', () => {
+    const stored = { driverActProjects: 'alpha\tbeta\ngamma', driverDisabledRules: 'push\ncommit', excludedProjects: 'a'.repeat(301), askDigestStart: ' 08:00 ' }
+    const report = settingReport(definitions, context(stored))
+    assert.deepEqual(report.problems, [])
+    assert.deepEqual(report.settings.filter((s) => !s.valid), [])
+    for (const [key, value] of Object.entries(stored)) refusal(key, value)
+    assert.equal(settingReport(definitions, context({ supervisorTarget: 'project:a\tb', driverActProjects: 7 })).problems.length, 2)
+  })
+
   it('redacts a password in a URL and keeps the rest', () => {
-    const shown = shownSetting('https://user:hunter2hunter2@forge.example/api/v1')
+    const shown = shownSetting('excludedProjects', 'https://user:hunter2hunter2@forge.example/api/v1')
     assert.match(String(shown), /forge\.example/)
     assert.doesNotMatch(String(shown), /hunter2/)
-    assert.equal(shownSetting(true), true)
-    assert.equal(shownSetting(5), 5)
-    assert.equal(shownSetting(undefined), null)
-    assert.equal(shownSetting('~/.config/example/token'), '~/.config/example/token')
+    assert.equal(shownSetting('excludedProjects', true), true)
+    assert.equal(shownSetting('excludedProjects', 5), 5)
+    assert.equal(shownSetting('excludedProjects', undefined), null)
+    assert.equal(shownSetting('excludedProjects', '~/.config/example/token'), '~/.config/example/token')
   })
 
   it('cuts a long value for the log only after it is redacted', () => {
-    const line = loggedSetting(`${'a'.repeat(100)} https://user:${'hunter2'.repeat(20)}@forge.example/`)
+    const line = loggedSetting('excludedProjects', `${'a'.repeat(100)} https://user:${'hunter2'.repeat(20)}@forge.example/`)
     assert.ok(line.length <= 140, String(line.length))
     assert.doesNotMatch(line, /hunter2/)
   })

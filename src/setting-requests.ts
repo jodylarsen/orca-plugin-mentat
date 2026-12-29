@@ -79,7 +79,7 @@ export function createSettingRequests(deps: SettingRequestDeps): SettingRequests
   const noteFor = (key: string, value: SettingValue): { note?: string } => {
     const used = deps.inForce(key)
     if (used === undefined || trimmed(used) === trimmed(value)) return {}
-    return { note: `Stored, but Mentat goes on with ${loggedSetting(used)}; see the plugin's log.` }
+    return { note: `Stored, but Mentat goes on with ${loggedSetting(key, used)}; see the plugin's log.` }
   }
 
   const change = async (input: unknown): Promise<SetSettingAnswer> => {
@@ -90,8 +90,8 @@ export function createSettingRequests(deps: SettingRequestDeps): SettingRequests
     if (!judged.ok) return refuse(judged.error)
     const previous = Object.hasOwn(context.stored, judged.key) ? context.stored[judged.key] : undefined
     await deps.store(judged.key, judged.value)
-    deps.log(`Setting ${judged.key} changed from ${loggedSetting(previous)} to ${loggedSetting(judged.value)}`)
-    return { ok: true, key: judged.key, previous: shownSetting(previous), value: shownSetting(judged.value), ...noteFor(judged.key, judged.value) }
+    deps.log(`Setting ${judged.key} changed from ${loggedSetting(judged.key, previous)} to ${loggedSetting(judged.key, judged.value)}`)
+    return { ok: true, key: judged.key, previous: shownSetting(judged.key, previous), value: shownSetting(judged.key, judged.value), ...noteFor(judged.key, judged.value) }
   }
 
   return {

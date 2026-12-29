@@ -83,7 +83,12 @@ export function parseSettingDefinitions(manifest: unknown): SettingDefinitions {
   return definitions
 }
 
-/** Why `value` does not fit the definition, or null. */
+const TOKEN_FILE_KEY = 'prReviewTokenFile'
+const NOT_SHOWN = '[not shown: not a path]'
+
+const notText = (key: string): string => `${key}: must be text`
+
+/** Why a new `value` does not fit the definition, or null. Never repeats the value. */
 function typeProblem(definition: SettingDefinition, value: unknown): string | null {
   const { key } = definition
   if (definition.type === 'boolean') return typeof value === 'boolean' ? null : `${key}: must be true or false`
@@ -92,7 +97,7 @@ function typeProblem(definition: SettingDefinition, value: unknown): string | nu
     const fits = typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum
     return fits ? null : `${key}: must be a whole number from ${minimum} to ${maximum}`
   }
-  if (typeof value !== 'string') return `${key}: must be text`
+  if (typeof value !== 'string') return notText(key)
   if (value.length > definition.maxLength) return `${key}: is longer than ${definition.maxLength} characters`
   return UNSEEN_RE.test(value) ? `${key}: has a control character or a line break in it` : null
 }
@@ -132,39 +137,54 @@ function ruleProblem(key: string, value: SettingValue, context: SettingContext):
   }
 }
 
-/** Why `value` cannot be used, or null. A validator quotes the value, cut to length, so one that holds a secret is not quoted at all. */
-function settingProblem(definition: SettingDefinition, value: unknown, context: SettingContext): string | null {
-  const wrongType = typeProblem(definition, value)
-  if (wrongType) return wrongType
-  const problem = ruleProblem(definition.key, value as SettingValue, context)
-  if (problem?.includes('"') && typeof value === 'string' && cleanText(value) !== value) {
-    return `${definition.key}: the value cannot be used; it seems to hold a secret, so it is not repeated here`
-  }
-  return problem
+/**
+ * `ruleProblem` as it may be returned and logged. A validator may repeat the value, cut to length, and a
+ * secret that is cut is not recognised any more: a value that holds one is not repeated at all.
+ */
+function safeRuleProblem(key: string, value: SettingValue, context: SettingContext): string | null {
+  const problem = ruleProblem(key, value, context)
+  if (problem === null) return null
+  if (typeof value === 'string' && cleanText(value) !== value) return `${key}: the value cannot be used; it seems to hold a secret, so it is not repeated here`
+  return cleanText(problem)
 }
 
-/** The validators also say what is used instead of a bad value. A refusal changes nothing, so that part is left out. */
-const withoutFallback = (problem: string): string => problem.replace(/; (?:using [^;]*$|it is left out)/g, '')
+/**
+ * Why the worker does not use a stored value as it is, or null. Text is left to the setting's own
+ * validator: a list with line breaks in it, which `mentat.setSetting` would refuse, works.
+ */
+function storedProblem(definition: SettingDefinition, value: unknown, context: SettingContext): string | null {
+  const { key, type } = definition
+  const wrongType = type !== 'string' ? typeProblem(definition, value) : typeof value === 'string' ? null : notText(key)
+  return wrongType ?? safeRuleProblem(key, value as SettingValue, context)
+}
+
+/** What the validators say happens to a bad value that is stored. A refusal stores nothing, so there it would be false. */
+const CONSEQUENCE_RE = /; (?:using [^;]*$|it is left out(?=;|$)|[a-z]+ reviewer disabled$|work without criteria of its own is not driven until this is corrected$)/g
+const withoutConsequence = (problem: string): string => problem.replace(CONSEQUENCE_RE, '').replaceAll('; all of them are left out, so keep one', '; keep one')
 
 /** Whether the setting `key` may be set to `value`. */
 export function judgeSettingChange(definitions: SettingDefinitions, key: unknown, value: unknown, context: SettingContext): SettingJudgement {
   if (typeof key !== 'string') return { ok: false, error: 'The key must be the name of a setting.' }
   const definition = definitions.get(key)
   if (!definition) return { ok: false, error: `There is no setting ${JSON.stringify(cleanText(key).slice(0, MAX_NAMED_KEY_CHARS))}.` }
-  const problem = settingProblem(definition, value, context)
-  return problem ? { ok: false, error: withoutFallback(problem) } : { ok: true, key, value: value as SettingValue }
+  const problem = typeProblem(definition, value) ?? safeRuleProblem(key, value as SettingValue, context)
+  return problem ? { ok: false, error: withoutConsequence(problem) } : { ok: true, key, value: value as SettingValue }
 }
 
-/** A stored value as it may be returned: secrets redacted, null when there is none. */
-export function shownSetting(value: unknown): SettingValue | null {
+/**
+ * The value of the setting `key` as it may be returned: secrets redacted, null when there is none. Nothing
+ * tells a bare token from other text, so what is in the token file's place is shown only when it is a path.
+ */
+export function shownSetting(key: string, value: unknown, platform?: NodeJS.Platform): SettingValue | null {
   if (value === undefined || value === null) return null
+  if (key === TOKEN_FILE_KEY && (typeof value !== 'string' || prReviewSettingProblem(key, value, platform) !== null)) return NOT_SHOWN
   if (typeof value === 'number' || typeof value === 'boolean') return value
   return cleanText(typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value)))
 }
 
 /** The same for one line of the log. */
-export function loggedSetting(value: unknown): string {
-  const text = JSON.stringify(shownSetting(value))
+export function loggedSetting(key: string, value: unknown, platform?: NodeJS.Platform): string {
+  const text = JSON.stringify(shownSetting(key, value, platform))
   return text.length > MAX_LOGGED_CHARS ? `${text.slice(0, MAX_LOGGED_CHARS)}…` : text
 }
 
@@ -174,8 +194,8 @@ export function settingReport(definitions: SettingDefinitions, context: SettingC
     const { key, type, default: fallback } = definition
     const value = Object.hasOwn(context.stored, key) ? context.stored[key] : undefined
     const isStored = value !== undefined && value !== null
-    const problem = isStored ? settingProblem(definition, value, context) : null
-    return { row: { key, type, default: fallback, isStored, stored: shownSetting(value), valid: problem === null }, problem }
+    const problem = isStored ? storedProblem(definition, value, context) : null
+    return { row: { key, type, default: fallback, isStored, stored: shownSetting(key, value, context.platform), valid: problem === null }, problem }
   })
   return { settings: rows.map(({ row }) => row), problems: rows.flatMap(({ problem }) => problem ?? []) }
 }
