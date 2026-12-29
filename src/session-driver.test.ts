@@ -1015,6 +1015,18 @@ describe('fix rounds', () => {
   })
 })
 
+describe('a pull request GitHub blocks for a reason the token may not read', () => {
+  it('waits, and the stall alarm names the reason', () => {
+    const f = facts({ pr: pr({ ci: 'pending', requiredUnread: 'blocked', mergeable: 'unknown' }) })
+    const first = decide({ facts: f })
+    assert.deepEqual([first.decision.state, first.decision.rule, first.decision.actions], ['ci_pending', 'wait-ci', []])
+    assert.match(first.decision.reason, /^GitHub blocks the merge of PR #7 at \w+, and with this token it cannot be told whether a required check or an approval is missing\.$/)
+    const [alarm] = decide({ record: first.record, facts: f, now: NOW + 120 * MIN }).decision.alarms
+    assert.equal(alarm.kind, 'stall')
+    assert.match(alarm.detail, /a required check or an approval is missing/)
+  })
+})
+
 describe('interrupted turns', () => {
   const working = decide({ facts: facts({ session: session({ status: 'working' }) }) }).record
   const after = (over: Partial<SessionFacts>, record = working) => decide({ record, now: NOW + 20 * MIN, facts: facts(over) })

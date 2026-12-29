@@ -864,7 +864,7 @@ Every request of a pass is counted by how it ended (`src/driver-forge-reads.ts`)
 
 | Class | When |
 |---|---|
-| `answered` | The answer could be read. Also a GitHub branch protection or review list the token may not read. A refused list of required checks (HTTP 403 or 404) is a standing answer: the CI state is judged from the checks that reported, the evidence says that the required ones could not be read, and the host has one calm line on the Driver tab, with no journal line and no notification. A request for that list that failed is another thing: a reported check that failed or still runs decides the CI state, and otherwise it was not read (§4) |
+| `answered` | The answer could be read. Also a GitHub branch protection or review list the token may not read. A refused list of required checks (HTTP 403 or 404) is a standing answer: the CI state is judged from the checks that reported (`pending` instead of green while GitHub blocks the merge), the evidence says that the required ones could not be read, and the host has one calm line on the Driver tab, with no journal line and no notification. A request for that list that failed is another thing: a reported check that failed or still runs decides the CI state, and otherwise it was not read (§4) |
 | `unreachable` | Network, TLS, a timeout, a server error (HTTP 5xx) |
 | `refused` | HTTP 401, 403 or 404. Forges answer 404 for a repository the token may not see |
 | `limited` | HTTP 429, or a rate limit GitHub sends as 403 |
@@ -1126,7 +1126,12 @@ Work and criteria:
 - A merge that is first seen while its CI state or its review cannot be read is `unknown` until it can. The
   review verdict is not remembered, so merged work is `unknown` too while the verdict files cannot be read.
 - With a GitHub token that may not read the branch protection (HTTP 403 or 404), a required check that has not
-  reported yet cannot be seen: green checks meet `ci-green` without it. The evidence says so. GitHub also answers
+  reported yet is seen only in that GitHub calls the pull request `blocked`. The CI state is then `pending`, and
+  the reason says that a required check or an approval is missing and that nobody can tell which. So in a
+  repository that requires an approval the work waits in `ci_pending`, although its checks are green, until
+  somebody approves; after `stallMinutes` the stall alarm names that reason. A review that the driver would ask
+  for after CI is not asked for meanwhile. In every other state green checks meet `ci-green`, and the
+  evidence says that the required ones could not be read. GitHub also answers
   404 for a base branch without protection, so the calm line is shown for such a branch too.
 - Only a merge is remembered. Work whose criteria end at an open pull request is `unknown` in an outage, and is
   told of as unverifiable, or lost when its session is gone, once no forge is set up any more.

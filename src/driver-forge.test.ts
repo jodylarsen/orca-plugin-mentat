@@ -191,6 +191,31 @@ describe('findPrFact on GitHub', () => {
       }
     }
   })
+  it('does not call CI settled while GitHub blocks the merge and the required checks cannot be read', async () => {
+    const run = (conclusion: string) => ({ id: 1, name: 'build', status: 'completed', conclusion })
+    const listed = { required_status_checks: { contexts: [] } }
+    const table = [
+      [{ status: 403 }, 'success', 'blocked', 'pending', 'blocked'],
+      [{ status: 403 }, 'success', 'clean', 'success', 403],
+      [{ status: 403 }, 'success', 'unstable', 'success', 403],
+      [{ status: 403 }, 'failure', 'blocked', 'failure', 403],
+      [{ status: 403 }, 'skipped', 'blocked', 'pending', 'blocked'],
+      [{ status: 404 }, 'success', 'blocked', 'pending', 'blocked'],
+      [{ status: 404 }, 'success', 'clean', 'success', 404],
+      [{ status: 404 }, 'failure', 'blocked', 'failure', 404],
+      // The list was read, so what is missing is no check.
+      [listed, 'success', 'blocked', 'success', undefined]
+    ] as const
+    for (const [protection, conclusion, state, ci, requiredUnread] of table) {
+      const f = github({ pulls: [ghPull({ mergeable_state: state })], runs: [run(conclusion)], protection: protection as Answer })
+      const { pr } = await findGh(f)
+      assert.ok(pr && pr !== 'none')
+      assert.deepEqual([pr.ci, pr.requiredUnread, pr.ciSource], [ci, requiredUnread, undefined], JSON.stringify([protection, conclusion, state]))
+      assert.equal(f.urls.length, 6, 'no further request')
+    }
+    const merged = ghPull({ mergeable_state: 'blocked', state: 'closed', merged_at: '2026-01-02T00:00:00Z' })
+    assert.equal(((await findGh(github({ pulls: [merged], protection: { status: 403 } }))).pr as PrFact).ci, 'success', 'nothing blocks a merge that is done')
+  })
   it('gives the same CI state on every pass when the token may never read the required checks', async () => {
     const f = github({ protection: { status: 403 } })
     const look = createPrFactCache(sources(f))

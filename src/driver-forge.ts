@@ -165,13 +165,16 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
   if (!pull) return NONE
   const facts = await collectGithubPrFacts(client, repo, Number(pull.number), { keepPull: true })
   const { unread, requiredStatus, contexts } = facts.ci
-  const requiredUnread = requiredStatus === 403 || requiredStatus === 404 ? requiredStatus : undefined
+  const refusal = requiredStatus === 403 || requiredStatus === 404 ? requiredStatus : undefined
   // With every request answered, an answer about CI was of no use.
   if (unread !== undefined && client.allAnswered()) client.misread()
   const checked = unread !== undefined && contexts.length === 0 ? 'unknown' : githubCi(facts.ci)
   // After a failed request nobody knows what is missing, but a check that failed or runs decides all the same.
   // A refused list of required checks is a standing answer: waiting for it would keep the work unknown for ever.
   const isUnread = unread !== undefined && checked !== 'failure' && checked !== 'pending'
+  // A required check that never reported shows only in that GitHub blocks the merge. A missing approval looks the same.
+  const isBlocked = refusal !== undefined && !facts.closed && facts.mergeableState === 'blocked' && !isUnread && (checked === 'success' || checked === 'none')
+  const requiredUnread = isBlocked ? 'blocked' : refusal
   const pr: PrFact = {
     number: facts.number,
     url: webUrl(pull.html_url),
@@ -181,7 +184,7 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
     merged: facts.merged,
     closed: facts.closed,
     mergeable: githubMergeable(facts),
-    ci: isUnread ? 'unknown' : checked,
+    ci: isUnread ? 'unknown' : isBlocked ? 'pending' : checked,
     ...(isUnread ? { ciSource: 'error' as const } : {}),
     ...(requiredUnread ? { requiredUnread } : {}),
     ciFailing: failingNames(facts.ci.failing)

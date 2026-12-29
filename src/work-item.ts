@@ -527,6 +527,12 @@ function requiredNote({ requiredUnread }: PrFact): string {
   return requiredUnread === 404 ? ' (no required checks could be read: the base has no protection, or the token may not read it)' : ''
 }
 
+/** What a pull request waits for when GitHub blocks it and does not say why; null when that is not so. */
+export function blockedMerge({ ci, requiredUnread }: PrFact, where: string): string | null {
+  if (ci !== 'pending' || requiredUnread !== 'blocked') return null
+  return `GitHub blocks the merge of ${where}, and with this token it cannot be told whether a required check or an approval is missing`
+}
+
 function ciGreen(pr: PrFact, git: GitFact | null): Finding {
   if (!git) return NO_GIT
   const head = `${shortSha(pr.head)}${pr.asOf ? ` when it was last read, ${timeText(pr.asOf.at)}` : ''}`
@@ -536,7 +542,7 @@ function ciGreen(pr: PrFact, git: GitFact | null): Finding {
     case 'success':
       return ['met', `CI succeeded on ${head}${requiredNote(pr)}`]
     case 'pending':
-      return ['unmet', `CI is running on ${head}`]
+      return ['unmet', blockedMerge(pr, head) ?? `CI is running on ${head}`]
     case 'failure':
       return ['unmet', `CI failed on ${head}${pr.ciFailing.length > 0 ? `: ${quotedNames(pr.ciFailing)}` : ''}`]
     case 'none':

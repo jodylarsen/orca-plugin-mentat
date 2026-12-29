@@ -43,7 +43,7 @@ import {
   undraftStep,
   type NudgeStep
 } from './session-driver-nudges'
-import { checkUnread, couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, oneLine, unreadRemote } from './work-item'
+import { blockedMerge, checkUnread, couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, oneLine, unreadRemote } from './work-item'
 
 /** What one rule says, before the guards. */
 export interface Verdict {
@@ -471,7 +471,7 @@ function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (!lacks(ctx, 'ci-green')) return null
   const { maxCiRounds } = ctx.input.settings
   const where = `PR #${pr.number} at ${shortSha(pr.head)}`
-  if (pr.ci === 'pending') return { state: 'ci_pending', rule: 'wait-ci', reason: `CI is running on ${where}.`, wait: 'ci' }
+  if (pr.ci === 'pending') return { state: 'ci_pending', rule: 'wait-ci', reason: `${blockedMerge(pr, where) ?? `CI is running on ${where}`}.`, wait: 'ci' }
   if (pr.ci === 'failure') {
     const rounds = ctx.failedCiHeads.length
     if (rounds > maxCiRounds) return roundCap(ctx, 'fix-ci', `CI failed on ${rounds} heads of PR #${pr.number} (limit ${maxCiRounds}).`)

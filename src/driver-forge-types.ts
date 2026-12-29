@@ -24,7 +24,10 @@ export type ForgeOutcome = 'answered' | ForgeFailure | 'notSetUp'
  * The status with which GitHub did not give the list of required checks. A standing answer and no failure.
  * 403: the token may not read it. 404: the base branch has no protection, or the token may not read it.
  */
-export type RequiredRefusal = 403 | 404
+export type ProtectionRefusal = 403 | 404
+
+/** The same of one pull request. `blocked`: every check that reported is fine, but GitHub blocks the merge, so something required is missing. */
+export type RequiredRefusal = ProtectionRefusal | 'blocked'
 
 /** What became of the reads of one pass at one forge host. */
 export interface ForgeHostReads extends Record<ForgeOutcome, number> {
@@ -32,7 +35,7 @@ export interface ForgeHostReads extends Record<ForgeOutcome, number> {
   /** Why the most frequent failure happened: redacted, cut to one short line. */
   reason?: string
   /** The forge did not say which checks are required; 403 when both were given. */
-  requiredUnread?: RequiredRefusal
+  requiredUnread?: ProtectionRefusal
 }
 
 /** The same with what has to be known from one pass to the next; kept in the heartbeat. */

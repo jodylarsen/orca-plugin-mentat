@@ -5,7 +5,7 @@
  * What is kept of a failure is its class and a short reason. The reason is made from the error of the
  * connection or from the HTTP status, never from a request header or the body of an answer.
  */
-import type { ForgeFailure, ForgeHostReads, ForgeOutcome, RequiredRefusal } from './driver-forge-types'
+import type { ForgeFailure, ForgeHostReads, ForgeOutcome, ProtectionRefusal } from './driver-forge-types'
 import { cleanText } from './driver-scrub'
 import { GithubRateLimitError } from './pr-lifecycle-forge'
 import { ForgeHttpError, type FetchFn, type ForgeClient } from './pr-review'
@@ -21,7 +21,7 @@ const REDACTED = '[redacted]'
 interface Ended {
   outcome: ForgeOutcome
   reason?: string
-  requiredUnread?: RequiredRefusal
+  requiredUnread?: ProtectionRefusal
 }
 
 export interface ForgeMeter {
@@ -36,7 +36,7 @@ export function mainFailure(reads: Readonly<Record<ForgeFailure, number>>): Forg
 }
 
 export function createForgeMeter(): ForgeMeter {
-  let hosts = new Map<string, { counts: Record<ForgeOutcome, number>; reasons: Partial<Record<ForgeOutcome, string>>; requiredUnread?: RequiredRefusal }>()
+  let hosts = new Map<string, { counts: Record<ForgeOutcome, number>; reasons: Partial<Record<ForgeOutcome, string>>; requiredUnread?: ProtectionRefusal }>()
   return {
     note(rawHost, { outcome, reason, requiredUnread }): void {
       const host = oneLine(cleanText(rawHost.toLowerCase()), MAX_HOST_CHARS)
