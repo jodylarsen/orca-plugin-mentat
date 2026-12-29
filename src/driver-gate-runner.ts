@@ -12,8 +12,8 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { formatGuardFindings, scanDiff } from './diff-guards'
-import type { GateDef, GateReceipt } from './driver-types'
-import { scrubSecrets, type Semaphore, type runTestCommand } from './pr-lifecycle-test'
+import type { DriverPolicyConfig, GateDef, GateReceipt } from './driver-types'
+import { scrubSecrets, windowsBatchProblem, type Semaphore, type runTestCommand } from './pr-lifecycle-test'
 import { gateCommandHash, isDiffGuardsGate } from './quality-gates'
 import { quoteName } from './work-item'
 
@@ -206,8 +206,8 @@ export interface CommandLookup {
   pathExt: string | undefined
   /** The gate's folder, absolute. */
   cwd: string
-  /** The worktree, absolute, with links resolved. */
-  worktree: string
+  /** The worktree, absolute, with links resolved; null when the question is not about one worktree. */
+  worktree: string | null
   /** The file exists and can be run. */
   isFile: (file: string) => boolean
   pathApi: path.PlatformPath
@@ -228,9 +228,17 @@ function trustedPathEntries(how: CommandLookup): { trusted: string[]; allTrusted
   const { pathApi, platform } = how
   const entries = (how.pathEnv ?? '').split(pathApi.delimiter).map((e) => (platform === 'win32' ? e.replace(/^"(.*)"$/, '$1') : e))
   const isAbsolute = (dir: string): boolean => (platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(dir) : pathApi.isAbsolute(dir))
-  const isOutside = (dir: string): boolean => !isInside(how.worktree, dir, pathApi) && !isInside(how.worktree, how.realPath?.(dir) ?? dir, pathApi)
+  const { worktree } = how
+  const isOutside = (dir: string): boolean => worktree === null || (!isInside(worktree, dir, pathApi) && !isInside(worktree, how.realPath?.(dir) ?? dir, pathApi))
   const trusted = entries.filter((dir) => isAbsolute(dir) && isOutside(dir))
   return { trusted, allTrusted: trusted.length === entries.length }
+}
+
+const hasFolder = (argv0: string, platform: NodeJS.Platform): boolean => argv0.includes('/') || (platform === 'win32' && argv0.includes('\\'))
+
+/** The first file of these names in the PATH folders that may supply a command. */
+function findOnPath(names: readonly string[], how: CommandLookup): string | null {
+  return trustedPathEntries(how).trusted.flatMap((dir) => names.map((n) => how.pathApi.join(dir, n))).find(how.isFile) ?? null
 }
 
 /**
@@ -245,10 +253,9 @@ export function resolveCommand(argv0: string, how: CommandLookup): string | null
   if (pathApi.isAbsolute(argv0)) return argv0
   const names = commandNames(argv0, how)
   if (platform === 'win32' && argv0.includes(':')) return null // "C:tool" means a folder that depends on the process
-  if (argv0.includes('/') || (platform === 'win32' && argv0.includes('\\'))) return names.map((n) => pathApi.resolve(how.cwd, n)).find(isFile) ?? null
-  const { trusted, allTrusted } = trustedPathEntries(how)
-  if (platform !== 'win32' && (how.pathEnv === undefined || allTrusted)) return argv0
-  return trusted.flatMap((dir) => names.map((n) => pathApi.join(dir, n))).find(isFile) ?? null
+  if (hasFolder(argv0, platform)) return names.map((n) => pathApi.resolve(how.cwd, n)).find(isFile) ?? null
+  if (platform !== 'win32' && (how.pathEnv === undefined || trustedPathEntries(how).allTrusted)) return argv0
+  return findOnPath(names, how)
 }
 
 function isRunnableFile(file: string): boolean {
@@ -275,6 +282,67 @@ function envValue(env: Readonly<Record<string, string | undefined>>, name: strin
   return key === undefined ? undefined : env[key]
 }
 
+/** What a command lookup needs to know of the machine, whatever the gate and the worktree. */
+export type MachineLookup = Omit<CommandLookup, 'cwd' | 'worktree'>
+
+/** The lookup every gate run uses, on this machine. */
+export function machineLookup(env: Readonly<Record<string, string | undefined>> = process.env, platform: NodeJS.Platform = process.platform): MachineLookup {
+  return {
+    platform,
+    pathEnv: envValue(env, 'PATH', platform),
+    pathExt: envValue(env, 'PATHEXT', platform),
+    isFile: isRunnableFile,
+    pathApi: path,
+    realPath: realPathOrSelf
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Whether the gates can run here
+// ---------------------------------------------------------------------------
+
+/**
+ * `unknown`: it cannot be told without a worktree (a script of the repository), or the system
+ * decides (no PATH). Not a problem in itself.
+ */
+export interface GateAvailability {
+  id: string
+  status: 'ok' | 'unavailable' | 'unknown'
+  /** Why it is not `ok`. */
+  reason?: string
+}
+
+/** The names under which the system starts an absolute path. Windows adds an extension that is missing. */
+const absoluteNames = (command: string, platform: NodeJS.Platform): string[] => (platform === 'win32' ? [command, `${command}.com`, `${command}.exe`] : [command])
+
+function commandAvailability(argv0: string, how: CommandLookup): Omit<GateAvailability, 'id'> {
+  const { platform, pathApi, isFile } = how
+  const notFound = { status: 'unavailable', reason: `command not found: ${argv0}` } as const
+  const isAbsolute = pathApi.isAbsolute(argv0)
+  if (!isAbsolute && hasFolder(argv0, platform)) return { status: 'unknown', reason: `${argv0} is looked up in each worktree` }
+  const resolved = resolveCommand(argv0, how)
+  if (resolved === null) return notFound
+  if (!isAbsolute && resolved === argv0 && how.pathEnv === undefined) return { status: 'unknown', reason: `there is no PATH, so the system decides where ${argv0} is looked up` }
+  // A bare name that comes back as it is has not been looked up yet: the system does that at the start.
+  const program = isAbsolute ? absoluteNames(argv0, platform).find(isFile) : resolved === argv0 ? findOnPath([argv0], how) : resolved
+  if (!program) return notFound
+  const batch = windowsBatchProblem(program, platform)
+  return batch ? { status: 'unavailable', reason: batch } : { status: 'ok' }
+}
+
+/**
+ * For every gate of the rules, whether its command would be found on this machine, by the lookup a
+ * run uses. Nothing is run. PATH folders inside a worktree are skipped at a run and cannot be told
+ * apart here.
+ */
+export function gateAvailability(config: DriverPolicyConfig, lookup: MachineLookup): Array<{ project: string; gates: GateAvailability[] }> {
+  const how: CommandLookup = { ...lookup, cwd: '', worktree: null }
+  return Object.entries(config.projects).map(([project, { gates }]) => ({
+    project,
+    gates: gates.map((gate) => ({ id: gate.id, ...(isDiffGuardsGate(gate) ? { status: 'ok' as const } : commandAvailability(gate.argv[0], how)) }))
+  }))
+}
+
 // ---------------------------------------------------------------------------
 // Gates
 // ---------------------------------------------------------------------------
@@ -295,19 +363,10 @@ async function runDiffGuards(input: GateRunInput, logPath: string): Promise<Gate
 }
 
 async function runCommandGate(input: GateRunInput, gate: GateDef, logPath: string): Promise<GateResult> {
-  const { env = process.env, platform = process.platform, runCommand } = input.deps
+  const { env = process.env, platform, runCommand } = input.deps
   const place = gateFolder(input.worktreePath, gate.cwd)
   if ('problem' in place) return notRun(`not run: ${place.problem}`)
-  const command = resolveCommand(gate.argv[0], {
-    platform,
-    pathEnv: envValue(env, 'PATH', platform),
-    pathExt: envValue(env, 'PATHEXT', platform),
-    cwd: place.folder,
-    worktree: place.worktree,
-    isFile: isRunnableFile,
-    pathApi: path,
-    realPath: realPathOrSelf
-  })
+  const command = resolveCommand(gate.argv[0], { ...machineLookup(env, platform), cwd: place.folder, worktree: place.worktree })
   if (command === null) return notRun(`could not start: command not found: ${gate.argv[0]}`)
   const result = await runCommand({
     argv: [command, ...gate.argv.slice(1)],

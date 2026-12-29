@@ -4,8 +4,8 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
-import type { GateDef, GateReceipt, GatesFact } from './driver-types'
+import { gateAvailability, machineLookup, resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
+import type { DriverPolicyConfig, GateDef, GateReceipt, GatesFact } from './driver-types'
 import { createSemaphore, runTestCommand, type Semaphore, type TestRunOptions, type TestRunResult } from './pr-lifecycle-test'
 import { DIFF_GUARDS_COMMAND, gateCommandHash, planGates } from './quality-gates'
 
@@ -670,5 +670,64 @@ describe('resolveCommand', () => {
       assert.equal(r.commandHash, gateCommandHash(gate('a')))
       if (!found) assert.match(r.logTail, /command not found: run/)
     }
+  })
+})
+
+describe('gateAvailability', () => {
+  const config = (...commands: string[]): DriverPolicyConfig => ({
+    projects: { example: { base: 'main', gates: commands.map((c, i) => gate(`g${i}`, { argv: c === DIFF_GUARDS_COMMAND ? [c] : [c, '--all'] })) } }
+  })
+  const machine = (platform: 'win32' | 'linux', files: string[], over: Partial<Parameters<typeof gateAvailability>[1]> = {}): Parameters<typeof gateAvailability>[1] => {
+    const win = platform === 'win32'
+    return {
+      platform,
+      pathApi: win ? path.win32 : path.posix,
+      pathEnv: win ? 'C:\\tools;C:\\cargo' : '/usr/bin:/opt/bin',
+      pathExt: win ? '.COM;.EXE;.CMD' : undefined,
+      isFile: (p) => files.some((f) => (win ? f.toLowerCase() === p.toLowerCase() : f === p)),
+      ...over
+    }
+  }
+  const rows: Array<[string, string, Parameters<typeof gateAvailability>[1], 'ok' | 'unavailable' | 'unknown', RegExp?]> = [
+    ['posix: a command on PATH', 'cargo', machine('linux', ['/opt/bin/cargo']), 'ok'],
+    ['posix: a command that is nowhere on PATH', 'cargo', machine('linux', ['/other/cargo']), 'unavailable', /not found.*cargo/],
+    ['posix: a command only a skipped PATH entry has', 'cargo', machine('linux', ['cargo', './cargo'], { pathEnv: '.:/usr/bin' }), 'unavailable', /not found/],
+    ['posix: no PATH', 'cargo', machine('linux', [], { pathEnv: undefined }), 'unknown', /PATH/],
+    ['posix: an absolute path', '/opt/x', machine('linux', ['/opt/x']), 'ok'],
+    ['posix: an absolute path that is missing', '/opt/x', machine('linux', []), 'unavailable', /not found.*\/opt\/x/],
+    ['posix: a script of the worktree', 'scripts/check.sh', machine('linux', []), 'unknown', /worktree/],
+    ['win32: a program', 'cargo', machine('win32', ['C:\\cargo\\cargo.exe']), 'ok'],
+    ['win32: a missing program', 'cargo', machine('win32', []), 'unavailable', /not found/],
+    ['win32: no PATH', 'cargo', machine('win32', [], { pathEnv: undefined }), 'unavailable', /not found/],
+    ['win32: a batch launcher', 'npm', machine('win32', ['C:\\tools\\npm.cmd']), 'unavailable', /batch launcher/],
+    ['win32: an absolute path without its extension', 'C:\\cargo\\cargo', machine('win32', ['C:\\cargo\\cargo.exe']), 'ok'],
+    ['win32: a drive-relative name', 'C:cargo.exe', machine('win32', ['C:\\cargo\\cargo.exe']), 'unavailable', /not found/],
+    ['win32: a script of the worktree', '.\\check', machine('win32', []), 'unknown', /worktree/],
+    ['the built-in guards', DIFF_GUARDS_COMMAND, machine('linux', []), 'ok']
+  ]
+  for (const [name, command, lookup, status, reason] of rows) {
+    it(`${name}: ${status}`, () => {
+      const [{ project, gates }] = gateAvailability(config(command), lookup)
+      assert.deepEqual([project, gates.length, gates[0].id, gates[0].status], ['example', 1, 'g0', status])
+      if (reason) assert.match(gates[0].reason ?? '', reason)
+      else assert.equal(Object.hasOwn(gates[0], 'reason'), false)
+    })
+  }
+
+  it('reports every project and gate in the order of the rules, and nothing for no rules', () => {
+    const two: DriverPolicyConfig = { projects: { one: { base: '', gates: [gate('a'), gate('b')] }, two: { base: '', gates: [] } } }
+    assert.deepEqual(gateAvailability(two, machine('linux', [])).map((p) => [p.project, p.gates.map((g) => g.id)]), [['one', ['a', 'b']], ['two', []]])
+    assert.deepEqual(gateAvailability({ projects: {} }, machine('linux', [])), [])
+  })
+
+  it('looks on this machine, at files that can be run, without running them', () => {
+    const tools = fs.realpathSync(tempDir())
+    const name = process.platform === 'win32' ? 'tool.exe' : 'tool'
+    const ran = path.join(tools, 'ran')
+    fs.writeFileSync(path.join(tools, name), `#!/bin/sh\ntouch '${ran}'\n`, { mode: 0o755 })
+    fs.mkdirSync(path.join(tools, 'folder'))
+    const status = (command: string): string => gateAvailability(config(command), machineLookup({ PATH: tools }))[0].gates[0].status
+    assert.deepEqual([status('tool'), status('folder'), status('gone')], ['ok', 'unavailable', 'unavailable'])
+    assert.equal(fs.existsSync(ran), false)
   })
 })
