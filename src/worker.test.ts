@@ -139,7 +139,12 @@ describe('supervisor-state', () => {
       lastReviewWake: 5,
       lastReviewCheck: 6,
       compactPending: false,
-      lastReviewAtMs: 1_300_000
+      lastReviewAtMs: 1_300_000,
+      sentCheck: 8,
+      checkSentAtMs: 1_480_000,
+      checkResends: 0,
+      skippedSinceMs: 0,
+      busyWarnedAtMs: 0
     })
   })
 
@@ -2447,6 +2452,100 @@ describe('worker: self-review interval setting', () => {
       await w.deactivate()
     })
   }
+})
+
+describe('worker: wake time limits and warnings', () => {
+  const supervisorWorld = (state: string): FakeWorld => ({
+    terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }],
+    agents: [{ orcaSessionId: 's1', agent: 'claude', state, title: 'Orca backlog supervisor', paneKey: 't1:l1' }]
+  })
+  const minutesAgo = (m: number) => Date.now() - m * 60_000
+  const saveState = (paths: SupervisorPaths, over: Record<string, number>) =>
+    fs.writeFileSync(paths.wakeStatePath, JSON.stringify({ wakes: 1, lastReviewWake: 1, lastReviewCheck: 6, compactPending: false, ...over }))
+  const openCheck = (paths: SupervisorPaths) => {
+    fs.writeFileSync(paths.completedPath, '6\n')
+    fs.writeFileSync(paths.requestedPath, '7\n')
+  }
+  /** Mounts the worker and waits until it has read its settings (without timers a request does not). */
+  const mountReady = async (...args: Parameters<typeof mountWith>) => {
+    const mounted = await mountWith(...args)
+    await mounted.w.request('supervisor.refresh')
+    return mounted
+  }
+  type Host = Awaited<ReturnType<typeof mountWith>>['host']
+  const warnings = (host: Host) =>
+    (host.callsOf('notifications.show') as Array<{ title: string; body: string }>).filter((c) => c.title.includes('supervisor clock needs attention'))
+
+  // [setting, whether a check open for that many minutes goes out again]
+  const timeouts: Array<[unknown, number, string]> = [
+    [undefined, 29, 'skipped'],
+    [undefined, 31, 'check'],
+    [90, 80, 'skipped'],
+    [90, 91, 'check'],
+    [1, 4, 'skipped'],
+    [1, 6, 'check'],
+    ['soon', 29, 'skipped']
+  ]
+  for (const [value, age, want] of timeouts) {
+    it(`checkTimeoutMinutes ${JSON.stringify(value)}: a check open for ${age} minutes is ${want}`, async () => {
+      const paths = makeTempPaths()
+      openCheck(paths)
+      saveState(paths, { sentCheck: 7, checkSentAtMs: minutesAgo(age) })
+      const settings = { supervisorTerminal: 'term_sup', ...(value === undefined ? {} : { checkTimeoutMinutes: value as number }) }
+      const { w } = await mountReady(paths, worldCli(supervisorWorld('idle'), []), settings)
+      const res: any = await w.request('mentat.wake', { mode: 'auto' })
+      assert.equal(res.action, want, res.message)
+      await w.deactivate()
+    })
+  }
+
+  it('notifies once for the re-sends of a check and once more when it gives up', async () => {
+    const paths = makeTempPaths()
+    openCheck(paths)
+    let n = 0
+    const base = worldCli(supervisorWorld('idle'), [])
+    const cli = async (args: string[], options?: { stdin?: string }) =>
+      args[0] === 'orchestration' && args[1] === 'send' ? { messageId: `msg_${'abcdefgh'[n++]}` } : base(args, options)
+    const { host, w } = await mountReady(paths, cli, { supervisorTerminal: 'term_sup' })
+    for (const resends of [0, 1, 2]) {
+      saveState(paths, { sentCheck: 7, checkSentAtMs: minutesAgo(35 + resends), checkResends: resends })
+      const res: any = await w.request('mentat.wake', { mode: 'auto' })
+      assert.equal(res.warning, true)
+    }
+    assert.equal(warnings(host).length, 1)
+    assert.match(warnings(host)[0].body, /re-send 1 of 3/)
+    for (let i = 0; i < 2; i++) {
+      saveState(paths, { sentCheck: 7, checkSentAtMs: minutesAgo(35), checkResends: 3 })
+      await w.request('mentat.wake', { mode: 'auto' })
+    }
+    assert.equal(warnings(host).length, 2)
+    assert.match(warnings(host)[1].body, /does not complete checks/)
+    await w.deactivate()
+  })
+
+  it('notifies for a busy supervisor once per supervisorBusyWarnMinutes, not at every wake', async () => {
+    const paths = makeTempPaths()
+    openCheck(paths)
+    const { host, w } = await mountReady(paths, worldCli(supervisorWorld('waiting'), []), { supervisorTerminal: 'term_sup', supervisorBusyWarnMinutes: 20 })
+    saveState(paths, { skippedSinceMs: minutesAgo(21) })
+    await w.request('mentat.wake', { mode: 'auto' })
+    await w.request('mentat.wake', { mode: 'auto' })
+    assert.equal(warnings(host).length, 1)
+    saveState(paths, { skippedSinceMs: minutesAgo(42), busyWarnedAtMs: minutesAgo(21) })
+    await w.request('mentat.wake', { mode: 'auto' })
+    assert.equal(warnings(host).length, 2, 'the same text is shown again after the interval')
+    await w.deactivate()
+  })
+
+  it('shows the last wakes in the clock status', async () => {
+    const paths = makeTempPaths()
+    openCheck(paths)
+    const { w } = await mountReady(paths, worldCli(supervisorWorld('waiting'), []), { supervisorTerminal: 'term_sup' })
+    const res: any = await w.request('mentat.wake', { mode: 'auto' })
+    assert.equal(res.snapshot.clock.lastWakes.length, 1)
+    assert.equal(res.snapshot.clock.lastWakes[0].supervisor, 'busy')
+    await w.deactivate()
+  })
 })
 
 describe('worker: ask settings reach the supervisor check', () => {

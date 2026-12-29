@@ -14,7 +14,11 @@ terms, with these meanings, in new code, UI text and agent-facing text.
   the clock or **Wake now** runs is counted, including those that send
   nothing. Two kinds are not counted: a wake skipped because another clock
   holds `clock.lock`, and one that arrives while another wake (or a forced
-  self-review) is still running. In
+  self-review) is still running. A wake that keeps finding the supervisor busy
+  warns the owner after `supervisorBusyWarnMinutes` (default 60), and again each
+  time that long passes. Every wake and forced action, including those that send
+  nothing, leaves one line in the *wake log* (`wakes.jsonl` in the state folder,
+  `src/wake-log.ts`): what it did, why, and the counters. In
   code and UI text inside Mentat, plain *wake* is enough. The panel handler is
   `mentat.wake`.
 
@@ -22,7 +26,11 @@ terms, with these meanings, in new code, UI text and agent-facing text.
 : One numbered round of supervisor work, sent by a wake as
   "Scheduled backlog check N". The `requested` counter holds the number of the
   last check sent and `completed` the last one the supervisor finished; a check
-  is open while `requested > completed`. The `{cycle}` placeholder in a
+  is open while `requested > completed`. A check still open
+  `checkTimeoutMinutes` (default 30) after it was sent goes out again with the
+  same number, a *re-send*, to an idle supervisor or a newly launched one. After
+  3 re-sends Mentat stops and warns at every wake, until `completed` moves or a
+  check is forced. The `{cycle}` placeholder in a
   supervisor prompt is the check number (the placeholder keeps its old name so
   existing prompts stay valid).
 
