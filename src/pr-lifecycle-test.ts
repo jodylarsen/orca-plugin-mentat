@@ -4,13 +4,14 @@
 // decide anything: the engine turns the result into a receipt.
 //
 // Constraints (section 16): `node:` built-ins only, no imports of other plugin
-// modules, erasable TypeScript, and no shell. The test runner never receives a
+// modules but its own part `pr-lifecycle-scrub-flags.ts`, erasable TypeScript, and no shell. The test runner never receives a
 // forge or reviewer token: the child's environment is an allowlist.
 
 import { execFile as nodeExecFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { NOTHING_OPEN, REDACTED, scrubCommandLine, type OpenCommand } from './pr-lifecycle-scrub-flags.ts'
 
 // ---------------------------------------------------------------------------
 // Options and result
@@ -140,11 +141,12 @@ export function buildTestEnv(
 //   alphabet, so it can start only at the beginning of a run of those characters
 //   and a run is scanned about once. No rule has two unbounded runs of overlapping
 //   classes, and every run that is followed by something that can fail is bounded.
+// - A flag's value may stand on the next line, so each line is read with what the one before left
+//   open: a few fields, never text.
 // - The name=value rule finds the separator first, then looks back at most
 //   MAX_NAME_CHARS characters for the name, so the name is never matched by a
 //   pattern that can backtrack.
 
-const REDACTED = '[REDACTED]'
 const MIN_KNOWN_SECRET_LENGTH = 8
 const MAX_SCRUB_LINE_CHARS = 16 * 1024
 const MAX_NAME_CHARS = 128
@@ -190,16 +192,6 @@ const SCRUB_RULES: readonly ScrubRule[] = [
   {
     re: /(:\/\/[^\s/:@"<>]{0,128}:)([^\s/@]{1,256})@/g,
     replace: (m, head, password) => (password === REDACTED ? m : `${head}${REDACTED}@`)
-  },
-  // `-p` is a folder, a port or a package almost everywhere, so it counts only for commands that take a password with it.
-  {
-    re: /(?<![A-Za-z0-9_-])((?:sshpass|(?:docker|podman|nerdctl|buildah|skopeo|oras|registry|az)[ \t]+login)(?:[ \t][^|;&]{0,256}?)?[ \t]-p[ \t=]*)(?!-)("[^"]*"|'[^']*'|[^\s"']+)/g,
-    replace: (_m, head) => `${head}${REDACTED}`
-  },
-  // These take it only when it is joined to the flag; after a blank comes the name of the database.
-  {
-    re: /(?<![A-Za-z0-9_-])((?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)(?:[ \t][^|;&]{0,256}?)?[ \t]-p)("[^"]*"|'[^']*'|[^\s"']+)/g,
-    replace: (_m, head) => `${head}${REDACTED}`
   }
 ]
 
@@ -258,54 +250,8 @@ function scrubNameValues(line: string, onRedact: () => void): string {
   return copied === 0 ? line : out + line.slice(copied)
 }
 
-const FLAG_RE = /(?<![A-Za-z0-9_-])--?([A-Za-z][A-Za-z0-9_.-]{0,127})(?![A-Za-z0-9_.-])/g
-/** What the name of a flag ends in when its value is the secret itself: not `--token-file`, `--max-tokens` or `--passes`. */
-const SECRET_FLAG_RE = /(?:token|secret|passw(?:or)?d|passphrase|(?:api|access|private|secret)[-_.]?key|credentials?|(?:^|[-_.])pass)$/i
-/** Between a flag and its value: a blank, a `=`, or the comma of a printed list of quoted arguments. */
-const FLAG_SEPARATOR_RE = /\\*["'][ \t]*,[ \t]*|(?:\\*["'])?(?:=|[ \t]+)/y
-const OPEN_QUOTE_RE = /\\*["']/y
-const QUOTED_TEXT: Readonly<Record<string, RegExp>> = { '"': /(?:[^"\\]|\\.)*/y, "'": /(?:[^'\\]|\\.)*/y }
-/** A sentence about a flag goes on with one of these. */
-const PROSE_AFTER_FLAG = new Set('a an and are as but by can cannot did does expects failed flag for from has if in is it must needs not on option or requires should to was were when which will with without'.split(' '))
-
-/** Where the value that begins at `from` starts and ends, inside its quotes. Without a closing quote it goes to the end of the line. */
-function flagValue(line: string, from: number): { start: number; end: number; quoted: boolean } {
-  const matchAt = (re: RegExp, at: number): string => {
-    re.lastIndex = at
-    return re.exec(line)?.[0] ?? ''
-  }
-  const open = matchAt(OPEN_QUOTE_RE, from)
-  const start = from + open.length
-  if (open === '') return { start, end: start + matchAt(VALUE_RE, start).length, quoted: false }
-  if (open.length === 1) return { start, end: start + matchAt(QUOTED_TEXT[open], start).length, quoted: true }
-  const close = line.indexOf(open, start) // an escaped quote, in text that is quoted itself
-  return { start, end: close < 0 ? line.length : close, quoted: true }
-}
-
-/** Redact the value after a flag such as `--token x`, `--password='a b'` or `'--api-key', 'x'`. */
-function scrubFlagValues(line: string, onRedact: () => void): string {
-  let out = ''
-  let copied = 0
-  FLAG_RE.lastIndex = 0
-  for (let m = FLAG_RE.exec(line); m; m = FLAG_RE.exec(line)) {
-    if (!SECRET_FLAG_RE.test(m[1]) || /^no[-_.]/i.test(m[1])) continue
-    FLAG_SEPARATOR_RE.lastIndex = m.index + m[0].length
-    const separator = FLAG_SEPARATOR_RE.exec(line)?.[0]
-    if (separator === undefined) continue
-    const { start, end, quoted } = flagValue(line, m.index + m[0].length + separator.length)
-    const value = line.slice(start, end)
-    if (value === '' || value === REDACTED) continue
-    // Another flag, or a sentence about this one.
-    if (!quoted && !separator.endsWith('=') && (value.startsWith('-') || PROSE_AFTER_FLAG.has(value.toLowerCase()))) continue
-    out += line.slice(copied, start) + REDACTED
-    copied = end
-    FLAG_RE.lastIndex = end
-    onRedact()
-  }
-  return copied === 0 ? line : out + line.slice(copied)
-}
-
-function scrubLine(line: string, onRedact: () => void): string {
+/** `open` is what the line before left open, and the answer has what this one leaves (`pr-lifecycle-scrub-flags.ts`). */
+function scrubLine(line: string, open: OpenCommand, onRedact: () => void): { text: string; open: OpenCommand } {
   let out = line
   for (const rule of SCRUB_RULES) {
     out = out.replace(rule.re, (...args: unknown[]) => {
@@ -315,7 +261,8 @@ function scrubLine(line: string, onRedact: () => void): string {
       return replaced
     })
   }
-  return scrubNameValues(scrubFlagValues(out, onRedact), onRedact)
+  const command = scrubCommandLine(out, open, onRedact)
+  return { text: scrubNameValues(command.text, onRedact), open: command.open }
 }
 
 const KEY_TAIL = 'PRIVATE KEY-----'
@@ -395,15 +342,22 @@ export function scrubSecrets(text: string, knownSecrets: readonly string[] = [])
 
   const result: string[] = []
   let inPrivateKey = false
+  let open = NOTHING_OPEN
+  const scrub = (segment: string): string => {
+    const scrubbed = scrubLine(segment, open, onRedact)
+    open = scrubbed.open
+    return scrubbed.text
+  }
   for (const line of out.split('\n')) {
     if (line.length > MAX_SCRUB_LINE_CHARS) {
       // Not scanned: only the key markers are followed, so a key that starts or ends here is still tracked.
       inPrivateKey = scrubKeyMarkers(line, inPrivateKey, onRedact, () => '').inKey
+      open = NOTHING_OPEN
       count++
       result.push(`[REDACTED: ${line.length} character line omitted]`)
       continue
     }
-    const scrubbed = scrubKeyMarkers(line, inPrivateKey, onRedact, (segment) => scrubLine(segment, onRedact))
+    const scrubbed = scrubKeyMarkers(line, inPrivateKey, onRedact, scrub)
     inPrivateKey = scrubbed.inKey
     if (scrubbed.text !== null) result.push(scrubbed.text)
   }

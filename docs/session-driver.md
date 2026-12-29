@@ -747,7 +747,10 @@ policy-approved.json                 the approved copy of the project rules
   goes by known shapes and by names such as `token:`; it does not find every secret. Of an `http` or
   `https` address everything between `://` and `@` is redacted, because a token can stand there alone;
   `ssh://git@host` stays as it is. The value after a flag whose name ends as a secret's does (`--token x`,
-  `--password='a b'`) is redacted too; one after `-p` only for `sshpass`, a registry login and the MySQL tools. The names of
+  `--password='a b'`) is redacted too, also when it stands on the next line of a printed list, of JSON or of a continued command
+  (`src/pr-lifecycle-scrub-flags.ts`); one after `-p` only for `sshpass`, a registry login and the MySQL tools. Of
+  `--user name:x`, and of `-u name:x` for curl, what follows the colon is redacted. A flag that ends its line
+  costs the first word of the next one, even when that is no secret. The names of
   branches, worktrees and files are stored as they are.
 - **Delivery ledger.** `deliveries.json` holds the messages of all sessions and is read and written
   under the lock. A message is entered before it is sent, as `unknown`, and settled afterwards; one that

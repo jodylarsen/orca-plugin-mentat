@@ -81,6 +81,76 @@ describe('cleanText: the value after a command-line flag', () => {
   for (const text of unchanged) it(`leaves ${text}`, () => assert.equal(cleanText(text), text))
 })
 
+describe('cleanText: a secret on the line after its flag', () => {
+  const cases: Array<[name: string, text: string, clean: string]> = [
+    ['a printed list of arguments', "spawnargs: [\n  'push',\n  '--token',\n  'abc123',\n  '--all'\n]", "spawnargs: [\n  'push',\n  '--token',\n  '[REDACTED]',\n  '--all'\n]"],
+    ['JSON over several lines', '[\n  "tool",\n  "--api-key",\n  "abc 123",\n  "-q"\n]', '[\n  "tool",\n  "--api-key",\n  "[REDACTED]",\n  "-q"\n]'],
+    ['a continued shell command', 'tool --token \\\n  abc123 \\\n  --all', 'tool --token \\\n  [REDACTED] \\\n  --all'],
+    ['a continued command with a quoted value', "tool --token \\\n  'a b' next", "tool --token \\\n  '[REDACTED]' next"],
+    ['a continued PowerShell command', 'tool --token `\n  abc123', 'tool --token `\n  [REDACTED]'],
+    ['a flag at the end of the line', 'tool --token\nabc123 next', 'tool --token\n[REDACTED] next'],
+    ['a = at the end of the line', 'tool --token=\nabc123', 'tool --token=\n[REDACTED]'],
+    ['Windows line ends', "  '--token',\r\n  'abc123',\r\n", "  '--token',\r\n  '[REDACTED]',\r\n"],
+    ['an empty line between', 'tool --token \\\n\n  abc123', 'tool --token \\\n\n  [REDACTED]'],
+    ['two flags in turn', "'--token',\n'abc123', '--password',\n'def456'", "'--token',\n'[REDACTED]', '--password',\n'[REDACTED]'"],
+    ['curl over several lines', 'curl https://forge.example \\\n  -u me:abc123 \\\n  -s', 'curl https://forge.example \\\n  -u me:[REDACTED] \\\n  -s'],
+    ['the user of a continued curl', 'curl -u \\\n  me:abc123', 'curl -u \\\n  me:[REDACTED]'],
+    ['a list with curl', "[\n  'curl',\n  '-u',\n  'me:abc123',\n]", "[\n  'curl',\n  '-u',\n  'me:[REDACTED]',\n]"],
+    ['a continued login', 'docker login -u me \\\n  -p abc123', 'docker login -u me \\\n  -p [REDACTED]'],
+    ['the password of a continued login', 'docker login -u me -p \\\n  abc123', 'docker login -u me -p \\\n  [REDACTED]']
+  ]
+  for (const [name, text, clean] of cases) {
+    it(`redacts it in ${name}`, () => {
+      assert.equal(cleanText(text), clean)
+      assert.equal(cleanText(clean), clean, 'a second time changes nothing')
+    })
+  }
+
+  const unchanged = [
+    "[\n  '--token'\n]\nabc123", "'--token',\n]", 'tool --token \\\n  --all me', 'pass --token\nto the tool', 'tool --all \\\n  abc123', '--token abc\nabc123'.replace('abc\n', '[REDACTED]\n'),
+    'sort -u \\\n a:b', 'docker login\nmkdir -p dir', "error: missing '--token'\nabc123"
+  ]
+  for (const text of unchanged) it(`leaves ${JSON.stringify(text)}`, () => assert.equal(cleanText(text), text))
+})
+
+describe('cleanText: users with a password, and commands with one', () => {
+  const cases: Array<[text: string, clean: string]> = [
+    ['curl -u me:abc123 https://forge.example', 'curl -u me:[REDACTED] https://forge.example'],
+    ['curl -sSu me:abc123 x', 'curl -sSu me:[REDACTED] x'],
+    ['curl -ume:abc123 x', 'curl -ume:[REDACTED] x'],
+    ['curl -u "me:a b" x', 'curl -u "me:[REDACTED]" x'],
+    ['curl -u me:1234 x', 'curl -u me:[REDACTED] x'],
+    ['curl --proxy-user me:abc123 x', 'curl --proxy-user me:[REDACTED] x'],
+    ['tool --user me:abc123 x', 'tool --user me:[REDACTED] x'],
+    ['tool --user=me:abc123 x', 'tool --user=me:[REDACTED] x'],
+    ["['curl', '-u', 'me:abc123']", "['curl', '-u', 'me:[REDACTED]']"],
+    ['tool --pat abc123', 'tool --pat [REDACTED]'],
+    ['tool --pwd=abc123', 'tool --pwd=[REDACTED]'],
+    ['tool --auth abc123 --db-pwd def456', 'tool --auth [REDACTED] --db-pwd [REDACTED]'],
+    ['docker login -u "a|b" -p abc123', 'docker login -u "a|b" -p [REDACTED]'],
+    ["sshpass -e 'x;y&z' -p abc123 ssh", "sshpass -e 'x;y&z' -p [REDACTED] ssh"],
+    ['mysql -e "a; b" -pabc123', 'mysql -e "a; b" -p[REDACTED]'],
+    [`docker login -u ${'x'.repeat(400)} -p abc123`, `docker login -u ${'x'.repeat(400)} -p [REDACTED]`],
+    ['docker login -p "abc 123', 'docker login -p "[REDACTED]'],
+    ["mysql -p'abc 123", "mysql -p'[REDACTED]"],
+    ["['sshpass', '-p', 'abc123', 'ssh']", "['sshpass', '-p', '[REDACTED]', 'ssh']"],
+    ['docker login -u mysql -p abc123', 'docker login -u mysql -p [REDACTED]'],
+    ['docker login -p abc123 && docker login -p def456', 'docker login -p [REDACTED] && docker login -p [REDACTED]']
+  ]
+  for (const [text, clean] of cases) {
+    it(`redacts it in ${text.slice(0, 80)}`, () => {
+      assert.equal(cleanText(text), clean)
+      assert.equal(cleanText(clean), clean, 'a second time changes nothing')
+    })
+  }
+
+  const unchanged = [
+    'docker run --user 1000:1000 web', 'tool --user me x', 'sort -u a:b', 'curl -u me x', 'curl -fsSL https://forge.example:8443/x', 'curl -A x --user-agent a:b',
+    'docker login; mkdir -p dir', 'docker login -u me | tee -p x', "mysql '-p', 'shop'", 'tool --author me', 'tool --auth-type basic', 'tool --path x', 'tool --no-auth x'
+  ]
+  for (const text of unchanged) it(`leaves ${text}`, () => assert.equal(cleanText(text), text))
+})
+
 describe('a token in a URL, over a whole pass', () => {
   // The second one is longer than what is kept of a reason, so that a cut before the redaction would leave a piece of the token.
   for (const before of ['', 'x '.repeat(58)]) {
