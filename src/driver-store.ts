@@ -12,10 +12,10 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { MAX_CRITERIA, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT, MAX_UNCHECKED_MERGES } from './driver-limits'
-import type { ForgeHealth } from './driver-forge-types'
-import type { DriverRecord, JournalEntry } from './driver-types'
+import type { ForgeHealth, ForgePart } from './driver-forge-types'
+import type { DriverRecord, JournalEntry, WorkItem } from './driver-types'
 import { CRITERION_KINDS } from './work-item'
-import { WORK_STATES } from './work-states'
+import { RULE_IDS, WORK_STATES } from './work-states'
 
 export interface DriverPaths {
   dir: string
@@ -188,14 +188,17 @@ const isReceipt: Check = value => isReceiptShape(value) && isObject(value) && (!
 const isResult = shape({ id: isText, kind: isText, status: isText, evidence: isText })
 const isKindList = listOf(oneOf(CRITERION_KINDS), CRITERION_KINDS.length)
 const isUncheckedMerge = shape({ pr: isNumber, tip: isText, kinds: isKindList, at: isNumber, acknowledged: optional(shape({ kinds: isKindList, at: isNumber })) })
+const FORGE_PARTS: readonly ForgePart[] = ['pr', 'ci', 'review']
+const isForgePart = oneOf(FORGE_PARTS)
+/** Not part of the check of a record: one that cannot be used is dropped alone (`withoutBadReads`). */
 const isLastRead = shape({
   tip: isText,
   base: isText,
   rev: isCount,
-  rule: isText,
-  state: isText,
+  rule: oneOf(RULE_IDS),
+  state: oneOf(WORK_STATES),
   about: isText,
-  read: listOf(oneOf(['pr', 'ci', 'review']), 3),
+  read: listOf(isForgePart, FORGE_PARTS.length),
   finished: optional(oneOf([true])),
   mergedPr: optional(isNumber)
 })
@@ -210,7 +213,6 @@ const isWork = shape({
   acceptedTip: optional(isText),
   rev: optional(isCount),
   exitAskedTip: optional(isText),
-  lastRead: optional(isLastRead),
   uncheckedMerge: optional(isUncheckedMerge),
   uncheckedMerges: optional(listOf(isUncheckedMerge, MAX_UNCHECKED_MERGES))
 })
@@ -243,7 +245,7 @@ const RECORD_CHECKS: Record<string, Check> = {
   lastStatus: optional(isText),
   lastTip: optional(isText),
   lastTree: optional(oneOf(['clean', 'changed', 'unknown'])),
-  lost: optional(shape({ part: oneOf(['pr', 'ci', 'review']), tip: isText, since: isNumber, from: optional(oneOf(WORK_STATES)) })),
+  lost: optional(shape({ part: isForgePart, tip: isText, since: isNumber, from: optional(oneOf(WORK_STATES)) })),
   interruptedAt: optional(isNumber),
   criteria: listOf(isResult, MAX_CRITERIA),
   failedGateTips: isTextList,
@@ -295,6 +297,18 @@ function setAside(file: string, now: number, problem: string): RecordRead {
   }
 }
 
+function withGoodRead(work: WorkItem): WorkItem {
+  if (work.lastRead === undefined || isLastRead(work.lastRead)) return work
+  const { lastRead: _bad, ...rest } = work
+  return rest
+}
+
+/** The record without the remembered decisions that cannot be used. The next pass that reads the forge makes them anew. */
+function withoutBadReads(record: DriverRecord): DriverRecord {
+  const { work, pastWork } = record
+  return { ...record, work: work && withGoodRead(work), ...(pastWork ? { pastWork: pastWork.map(p => ({ ...p, work: withGoodRead(p.work) })) } : {}) }
+}
+
 function readRecordFile(file: string, now: number): RecordRead {
   let raw: unknown
   try {
@@ -306,7 +320,7 @@ function readRecordFile(file: string, now: number): RecordRead {
     return setAside(file, now, errorText(err))
   }
   const problem = recordProblem(raw)
-  return problem ? setAside(file, now, problem) : { record: raw as DriverRecord }
+  return problem ? setAside(file, now, problem) : { record: withoutBadReads(raw as DriverRecord) }
 }
 
 function recordPath(paths: DriverPaths, key: string): string {

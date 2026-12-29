@@ -374,3 +374,14 @@ describe('a blocked session', () => {
     assert.deepEqual(pass(62, facts({ git: git({ tip: OTHER }), session: session({ lastMessage: 'BLOCKED: no access' }) })).act, ['escalate agent-blocked'])
   })
 })
+
+describe('a remembered decision with a state nobody knows', () => {
+  it('does not break a pass that lost a part', () => {
+    const { record } = decide()
+    for (const state of ['exploded', 'constructor', 7]) {
+      const lastRead = { ...record.work!.lastRead!, state: state as unknown as DriverRecord['state'] }
+      const out = decide({ record: { ...record, work: { ...record.work!, lastRead } }, facts: silent(facts()), now: NOW + 2 * MIN })
+      assert.equal(out.decision.state, 'unknown')
+    }
+  })
+})

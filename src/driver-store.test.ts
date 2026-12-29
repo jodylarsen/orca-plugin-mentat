@@ -287,6 +287,36 @@ describe('recordProblem on records the driver builds', () => {
   })
 })
 
+describe('a remembered decision that cannot be used', () => {
+  const read = { tip: 'a', base: 'main', rev: 0, rule: 'merge', state: 'merge_ready', about: 'x', read: ['pr', 'ci'] }
+  const stored = (lastRead: unknown): DriverRecord => {
+    const built = drivenRecord()
+    const work = { ...built.work!, lastRead } as DriverRecord['work'] & object
+    const past = { work: { ...work, key: 'other' }, failedGateTips: [], failedCiHeads: [], leftAt: NOW }
+    const res = writeRecord(paths, { ...built, work, pastWork: [past] }, readRecord(paths, built.key, NOW).record?.rev ?? 0)
+    assert.ok(res.ok)
+    const { record, error } = readRecord(paths, built.key, NOW)
+    assert.equal(error, undefined)
+    assert.ok(record?.work && record.pastWork)
+    return record
+  }
+
+  it('is kept when it is valid', () => {
+    assert.deepEqual([stored(read).work?.lastRead, stored(read).pastWork?.[0].work.lastRead], [read, read])
+  })
+
+  for (const bad of [{ state: 'exploded' }, { state: 'toString' }, { rule: 'exploded' }, { rule: 'constructor' }, { read: ['mergeable'] }, { read: 'pr' }, { finished: 1 }, { mergedPr: {} }, { tip: 7 }]) {
+    it(`is dropped alone: ${JSON.stringify(bad)}`, () => {
+      const record = stored({ ...read, ...bad })
+      assert.deepEqual([record.work?.lastRead, record.pastWork?.[0].work.lastRead, record.nudges.length], [undefined, undefined, 1])
+      assert.equal(record.work?.branch, 'fix-x')
+    })
+  }
+  it('is dropped alone when it is no object', () => {
+    for (const bad of [null, 'x', []]) assert.equal(stored(bad).work?.lastRead, undefined)
+  })
+})
+
 describe('recordProblem on damaged or planted records', () => {
   const built = drivenRecord()
   const work = built.work!
@@ -330,6 +360,10 @@ describe('recordProblem on damaged or planted records', () => {
     ['unknown hold', { holds: ['nonsense'] }],
     ['unknown kind in unverified', { unverified: ['nonsense'] }],
     ['an unchecked merge without kinds', { work: { ...work, uncheckedMerge: { pr: 7, tip: 'a', at: 1 } } }],
+    ['lost part without a time', { lost: { part: 'pr', tip: 'a' } }],
+    ['lost part nobody knows', { lost: { part: 'title', tip: 'a', since: NOW } }],
+    ['lost part of an unknown state', { lost: { part: 'pr', tip: 'a', since: NOW, from: 'exploded' } }],
+    ['tree of an unknown kind', { lastTree: 'odd' }],
     ['too many unchecked merges', { work: { ...work, uncheckedMerges: many(11, { pr: 7, tip: 'a', kinds: ['ci-green'], at: 1 }) } }],
     ['past work without a work item', { pastWork: [{ ...past, work: null }] }],
     ['past work with a broken cap', { pastWork: [{ ...past, roundCap: {} }] }],
@@ -341,6 +375,8 @@ describe('recordProblem on damaged or planted records', () => {
   it('accepts every optional field of the driver', () => {
     const full = {
       ...built,
+      lost: { part: 'pr', tip: 'a', since: NOW, from: 'merged' },
+      lastTree: 'changed',
       work: { ...work, acceptedAt: NOW, acceptedTip: 'a', rev: 3, exitAskedTip: 'a', uncheckedMerge: { pr: 7, tip: 'a', kinds: ['ci-green'], at: NOW, acknowledged: { kinds: ['ci-green'], at: NOW } }, uncheckedMerges: many(10, { pr: 7, tip: 'a', kinds: ['ci-green'], at: NOW }) },
       nudges: [{ ...built.nudges[0], progressKey: 'p', clearedAt: NOW }],
       receipts: [{ ...receipt, exit: 0, timedOut: false, passed: true, mergeBase: 'b' }],
