@@ -138,6 +138,8 @@ export interface DriverRecord {
   escalationOpen?: true // What the last state that was judged put on that list still held then.
   lastProgressAt: number
   lastSeenAt: number
+  /** The session is gone: when its worktree was first seen on another branch. Absent once it is seen back on the branch of the work. */
+  leftBranchAt?: number
   /** The nudge the last decision called for, whether it went out or not. */
   step?: DueStep
   roundCap?: RoundCap // The fix-round cap the work is held at.

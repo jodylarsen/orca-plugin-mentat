@@ -187,9 +187,9 @@ function decideOne(run: PassRun, bench: Bench, target: Target, remote: RemoteFac
 
 const isLost = ({ work, state }: DriverRecord): boolean => work !== null && !FINISHED.has(state)
 
-/** The worktree of a session that is gone went to another branch, so the changes the record was kept for cannot be told any more. On no branch it may be in the middle of a rebase. */
+/** The worktree of a session that is gone has been on another branch for a day, so the changes the record was kept for cannot be told any more. On no branch it may be in the middle of a rebase. */
 const isLeftBehind = (record: DriverRecord, { worktreeOn }: RemoteFacts, now: number): boolean =>
-  Boolean(worktreeOn) && now - record.lastSeenAt >= ARCHIVE_AFTER_MS && openMerges(record).length === 0
+  Boolean(worktreeOn) && now - (record.leftBranchAt ?? now) >= ARCHIVE_AFTER_MS && openMerges(record).length === 0
 
 /** How long after its session was last seen a record is kept. In a worktree that is there, unfinished work can still be lost, and the next session goes on with what the owner said. */
 const keptForMs = (record: DriverRecord, worktreeGone: boolean): number => (!worktreeGone && (isLost(record) || hasOwnersSay(record)) ? LOST_WORK_KEPT_MS : ARCHIVE_AFTER_MS)

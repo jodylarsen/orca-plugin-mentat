@@ -447,10 +447,17 @@ interface Outcome {
 
 const withoutUndefined = <T extends object>(value: T): T => Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T
 
+/** Since when the worktree of a session that is gone is on another branch than its work. A pass that finds it on no branch, or cannot read it, changes nothing. */
+function trackLeftBranch({ leftBranchAt }: DriverRecord, kept: WorkItem | null, { session, git, worktreeOn }: SessionFacts, now: number): number | undefined {
+  if (session.present || git || !kept) return undefined
+  return leftBranchAt ?? (worktreeOn ? now : undefined)
+}
+
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, interruptedTip: _tip, interruptionOverAt: _over, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, roundsPr: _pr, wait: _wait, notedStop, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, interruptedTip: _tip, interruptionOverAt: _over, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, roundsPr: _pr, wait: _wait, leftBranchAt: _leftBranch, notedStop, ...rest } = base
+  const leftBranchAt = trackLeftBranch(base, outcome.kept, facts, now)
   return {
     ...rest,
     ...identityFields(identity),
@@ -465,6 +472,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     ...(decision.held ? { held: decision.held } : {}),
     // A session Orca does not list was not seen: its last status still tells whether a turn was cut off.
     ...(facts.session.present ? { lastStatus: facts.session.status, lastSeenAt: now } : {}),
+    ...(leftBranchAt !== undefined ? { leftBranchAt } : {}),
     ...(tip !== undefined ? { lastTip: tip } : {}),
     ...withoutUndefined(ctx.interruption),
     failedGateTips: ctx.failedGateTips,

@@ -796,11 +796,12 @@ policy-approved.json                 the approved copy of the project rules
   work stays on the escalation list until it is finished, another session of the worktree takes it over or
   the worktree is removed. A worktree that could not be looked at counts as there. When the worktree is on another
   branch, the record keeps its own work and never takes that branch's; what it was kept for can no longer be told, so it
-  goes after 24 hours too. On no branch, as in the middle of a rebase, it is kept as before. The cost: each such record is
+  goes 24 hours after the worktree was first seen there (`leftBranchAt`). Back on the branch of the work, the 14 days
+  go on as if it had not been away. On no branch, as in the middle of a rebase, it is kept as before. The cost: each such record is
   one more worktree read by git (12 to 14 processes, §10) and one more branch asked of the forge in every pass,
   also when nobody means to go on with it; removing the worktree ends that. Finished work that is kept for the next
   session is not read any more after a day. Work the owner shaped whose worktree is on another branch is after
-  a day neither judged nor shown, until a session comes back to its branch. A record whose time is over is archived by the next pass, and that pass hands none of its work on to another session, however long the driver was off. A merge that waits for the
+  that day neither judged nor shown, until a session comes back to its branch. A record whose time is over is archived by the next pass, and that pass hands none of its work on to another session, however long the driver was off. A merge that waits for the
   owner keeps its record as long as it waits (§3).
 - **Clean-up.** Once a day, gate logs older than 14 days and archived records older than 30 days are
   deleted.

@@ -121,6 +121,8 @@ describe('the record of such work', () => {
     const s = await leftBehind(own, (x) => withCriteria(x, 'committed', 'owner-accepted'))
     s.world.trees.set(WORKTREE, MAIN)
     await s.pass(2 * DAY)
+    assert.deepEqual([archived(s), s.listed()], [0, ['s1']])
+    await s.pass(DAY)
     assert.deepEqual([archived(s), s.listed(), s.row('s1')], [0, [], undefined])
     assert.deepEqual(kinds(await nextSession(s, own)), ['committed', 'owner-accepted'])
   })

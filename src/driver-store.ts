@@ -281,6 +281,7 @@ const RECORD_CHECKS: Record<string, Check> = {
   noWorkStops: optional(listOf(isNumber, MAX_NO_WORK_STOPS)),
   lastProgressAt: isNumber,
   lastSeenAt: isNumber,
+  leftBranchAt: optional(isNumber),
   step: optional(shape({ rule: isText, factsKey: isText, progressKey: isText })),
   roundCap: optional(isRoundCap),
   unverified: optional(isKindList),

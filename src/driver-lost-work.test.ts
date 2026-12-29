@@ -117,11 +117,45 @@ describe('lost work whose worktree is on another branch now', () => {
     assert.doesNotMatch(recordOf(dir, 's1').reason, /another branch/)
   })
 
-  it('is archived a day after its session was seen', async () => {
+  it('is archived a day after its worktree was first seen on another branch, not after its session was', async () => {
     const { world, after, archived } = await lost(tree({ dirty: 6 }))
+    assert.deepEqual(await after(3 * DAY), LISTED)
     world.trees.set('/work/s1', tree({ branch: 'feat-b' }))
+    assert.deepEqual([await after(2 * MINUTE), archived()], [LISTED, 0])
+    world.trees.set('/work/s1', tree({ branch: 'feat-c' }))
     assert.deepEqual([await after(23 * HOUR), archived()], [LISTED, 0])
+    assert.deepEqual([await after(HOUR), archived()], [[], 1])
+  })
+
+  it('has its 14 days again when the worktree is back within the day', async () => {
+    const own = tree({ dirty: 6 })
+    const { world, after, archived, dir } = await lost(own)
+    await after(3 * DAY)
+    const visit = async (wait: number) => {
+      world.trees.set('/work/s1', tree({ branch: 'feat-b' }))
+      assert.deepEqual([await after(wait), archived()], [LISTED, 0])
+      assert.equal(recordOf(dir, 's1').leftBranchAt, world.now)
+      world.trees.set('/work/s1', own)
+      assert.deepEqual([await after(20 * HOUR), archived()], [LISTED, 0])
+      assert.equal(recordOf(dir, 's1').leftBranchAt, undefined)
+    }
+    await visit(2 * MINUTE)
+    await visit(6 * HOUR)
+    // 13 days and 22 hours since the session was seen.
+    assert.deepEqual([await after(9 * DAY), archived()], [LISTED, 0])
     assert.deepEqual([await after(2 * HOUR), archived()], [[], 1])
+  })
+
+  it('has the day go on through a pass that finds no branch or no git', async () => {
+    const { world, after, archived } = await lost(tree({ dirty: 6 }))
+    await after(3 * DAY)
+    for (const t of [{ branch: 'feat-b' }, { branch: '' }, { fails: true }]) {
+      world.trees.set('/work/s1', tree(t))
+      await after(12 * HOUR)
+      assert.equal(archived(), 0)
+    }
+    world.trees.set('/work/s1', tree({ branch: 'feat-b' }))
+    assert.deepEqual([await after(2 * MINUTE), archived()], [[], 1])
   })
 
   it('is not archived for a moment without a branch, as in a rebase', async () => {
