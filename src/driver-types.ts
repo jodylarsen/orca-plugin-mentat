@@ -189,6 +189,11 @@ export interface GitFact {
   tracked?: { name: string; ahead: number | null }
   /** The remote this branch is set to track when that is not `origin`, the only one the driver reads. */
   otherRemote?: string
+  /**
+   * The remote git pushes this branch to when a setting names another than `origin`: the branch's own
+   * (`branch.<name>.pushRemote`) or the default one (`remote.pushDefault`). Not set beside `otherRemote`.
+   */
+  pushRemote?: { name: string; from: 'branch' | 'default' }
   /** Why it is not known what `origin` has of the branch: `upstream` and `ahead` were not read. */
   remoteUnread?: string
   /** The base branch the collector resolved (project rules, then the remote's default branch); null when none. */

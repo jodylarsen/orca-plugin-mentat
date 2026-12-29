@@ -527,7 +527,8 @@ function pushRule(ctx: WorkContext): Verdict | null {
   const unread = unreadRemote(ctx.git)
   if (unread !== null) {
     // Without the tip: where the branch goes is told of once, however many commits follow.
-    return unverifiable(`other-remote:${ctx.work.key}:${ctx.git.otherRemote}`, `Pushed cannot be checked: ${unread}.`, 'make the branch track origin or drop the criterion')
+    const { kind, remote } = unread.about
+    return unverifiable(`${kind}:${ctx.work.key}:${remote}`, `Pushed cannot be checked: ${unread.reason}.`, unread.next)
   }
   const lacking = name === null ? `The branch ${quoteName(ctx.git.branch)} is not on origin.` : `The remote branch ${quoteName(name)} no longer exists.`
   return nudge('needs_push', 'push', ahead === null ? lacking : `${ahead} commits are not on ${quoteName(name ?? '')}.`, pushStep(ctx.git.branch))

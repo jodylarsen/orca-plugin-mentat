@@ -402,9 +402,36 @@ function goneBranch(git: GitFact, work: WorkItem): string | null {
   return git.upstream ?? (other?.ahead === null ? other.name : null)
 }
 
+/** A remote the driver does not read, which the branch is set to go to. */
+export interface UnreadRemote {
+  reason: string
+  /** What the owner can do about it. */
+  next: string
+  /** What it is told of as: the setting and the remote, without the tip. */
+  about: { kind: 'other-remote' | 'push-remote'; remote: string }
+}
+
+const PUSH_REMOTE_SETTING = {
+  branch: 'its push remote (branch.<name>.pushRemote)',
+  default: 'the default push remote (remote.pushDefault)'
+} as const
+
 /** Why nobody can say whether the branch is pushed, or may be asked to push it: it goes to a remote the driver does not read. Null: it does not. */
-export function unreadRemote({ branch, otherRemote }: GitFact): string | null {
-  return otherRemote === undefined ? null : `the branch ${quoteName(branch)} tracks the remote ${quoteName(otherRemote)}, and the driver reads only origin`
+export function unreadRemote({ branch, otherRemote, pushRemote }: GitFact): UnreadRemote | null {
+  if (otherRemote !== undefined) {
+    return {
+      reason: `the branch ${quoteName(branch)} tracks the remote ${quoteName(otherRemote)}, and the driver reads only origin`,
+      next: 'make the branch track origin or drop the criterion',
+      about: { kind: 'other-remote', remote: otherRemote }
+    }
+  }
+  if (!pushRemote) return null
+  return {
+    reason: `the branch ${quoteName(branch)} is set to push to ${quoteName(pushRemote.name)}, ${PUSH_REMOTE_SETTING[pushRemote.from]}, and the driver reads only origin`,
+    // Right for both settings: the one of the branch comes before the default.
+    next: 'set the push remote of the branch to origin or drop the criterion',
+    about: { kind: 'push-remote', remote: pushRemote.name }
+  }
 }
 
 /** The work's base on `origin` has the tip, so there is nothing left to push, whatever became of the branch. */
@@ -476,7 +503,7 @@ function pushed(facts: SessionFacts, work: WorkItem): Finding {
   if (ahead === 0) return ['met', `tip ${shortSha(git.tip)} is on ${remote}`]
   if (landedOnOrigin(git, work)) return ['met', `tip ${shortSha(git.tip)} is in ${quoteName(`origin/${work.base}`)}`]
   const unread = unreadRemote(git)
-  if (unread !== null) return ['unknown', unread]
+  if (unread !== null) return ['unknown', unread.reason]
   if (ahead !== null) return ['unmet', `${ahead} commits are not on ${remote}`]
   if (!maybeDeletedAtMerge(facts, work)) return ['unmet', name === null ? `origin has no branch ${quoteName(git.branch)}` : `${remote} no longer exists`]
   const gone = goneBranch(git, work)
