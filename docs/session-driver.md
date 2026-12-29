@@ -55,7 +55,7 @@ Per session, each pass (`SessionFacts`):
 | Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting |
 | Open owner question | Ledger and decisions files | Holds the session |
 | Git | `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree |
-| Pull request and CI | The forge API, for the branch | Only for work already pushed; cached for a short time |
+| Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked and the pull request counts as not read |
 | Review verdict | The review tool's `verdict.json` for the pull request's exact head | |
 | Gates | The driver's own receipts for the exact tip | §5 |
 | Boot time, Orca restart | The operating system; Orca's runtime ID, which changes when the app starts | To recognise a turn cut off by a restart |
@@ -189,7 +189,13 @@ reason and, once per facts key, the journal gets a `would` entry.
    than `renudgeMinutes` (60) ago.
 6. Fewer than `driverMaxNudgesPerDay` (8) nudges went to this session in 24 hours.
 7. Runner caps: at most 3 nudges per pass and 12 per hour over all sessions, oldest idle first.
-8. Just before sending, the session is read again: still idle, still reachable, not paused.
+8. Just before sending, the session, its git facts and its pull request are read again and decided
+   again. The nudge goes only when the same rule gives the same facts key; otherwise it is called off
+   and the journal says why.
+9. Orca did not refuse this same nudge in the last 30 minutes. A refused nudge counts for no cap.
+
+In `observe` mode the journal gets a `would` entry only for a nudge that `act` mode would really send
+then, so an entry means a message.
 
 At a cap in 5 or 6 the state becomes `blocked` with rule `nudge-cap`.
 
@@ -276,10 +282,17 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
 
 The driver runs a project's due gates in the session's worktree when: mode is `act`,
 `driverRunGates` is on, the rules are approved, the session is idle, the tree is clean and the
-tip is the one the plan was made for. One gate run at a time on the machine. Each gate goes
+tip is the one the plan was made for. One gate run at a time on the machine, outside the passes, which go on meanwhile. All due gates run,
+also after a failure. Right before the start the worktree's git configuration is checked once more, and
+nothing starts when it names a program git would run. Each gate goes
 through `runTestCommand` (no shell, allow-listed environment without tokens, timeout, process
 tree kill, scrubbed log). After each gate the driver reads the tip and the tree again: if either
-changed, the result is discarded.
+changed, the result is discarded and the run is given up. The panel shows why, and the same commit is
+not tried again for 30 minutes; a new commit is tried at once.
+
+When the plugin is reloaded or stopped while a gate runs, no further gate starts and the result is
+dropped. The command itself is not ended: it runs to its end on its own, and the gates are due again
+after the restart, so for a short time two may run in one worktree.
 
 A receipt is `{ gateId, kind, tip, commandHash, exit, timedOut, passed, durationMs, logPath,
 logTail, at }`. It counts only for that tip and that command.
@@ -304,21 +317,28 @@ Under `<stateDir>/driver/`:
 ```
 sessions/<host>__<sessionId>.json   one DriverRecord per session, written atomically
 journal.jsonl                        append-only JournalEntry lines, rotated at 5 MB (one old file kept)
-heartbeat.json                       { at, durationMs, sessions, errors }
+heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId }
 driver.lock                          held by the running loop
 gate-logs/<session>/<tip12>-<gate>.log
-archive/                             records of sessions gone for 24 hours
+archive/                             records of sessions gone for 24 hours, or finished and with their worktree gone
+policy-approved.json                 the approved copy of the project rules
 ```
 
-- **Lock.** A lock file created with exclusive create, holding the process ID and refreshed with
+- **Clean-up.** Once a day, gate logs older than 14 days and archived records older than 30 days are
+  deleted.
+- **Lock.** A pass, a gate run and an owner action share it, and it is kept while any of them needs
+  it. A lock file created with exclusive create, holding the process ID and refreshed with
   the heartbeat. A lock whose process is gone or whose heartbeat is older than three intervals is
   stale and is replaced. Node only, so it works on Windows, macOS and Linux.
 - **Writes.** Temporary file then rename, with the rename retried on Windows. A record write
-  checks `rev`. No CLI, git or network call runs between reading and writing a record.
+  checks `rev`. No CLI, git or network call runs between reading and writing a record: a session is
+  decided on and its record written in one synchronous step, so a pass, the end of a gate run and an
+  owner action cannot overwrite each other.
 - **Crash safety.** Before an action the record gets an `intent` with a request key. After a
-  crash the next pass sees it: a nudge is replayed with `--retry-request` (Orca then never sends
-  twice) or, when the request ID was never learned, recorded as `unknown`, which counts as sent
-  for the caps; a gate run with no receipt is void and is due again.
+  crash the next pass sees it: a nudge is recorded as `unknown`, which counts as sent for the caps,
+  and is not repeated; a gate run with no receipt is void and is due again. Orca's `--retry-request`
+  is not used: it takes only the request ID Orca gave out in its answer, which an interrupted send
+  never learned.
 - Everything in a record except the nudge history, the round lists and the owner's criteria can
   be rebuilt from facts.
 
@@ -326,13 +346,19 @@ archive/                             records of sessions gone for 24 hours
 
 Its own timer in the worker (`driverIntervalSeconds`, default 120), one pass at a time, next pass
 scheduled after the last finished. It does not depend on the supervisor clock: `driverMode` is its
-switch. An `agent.status.changed` event brings the next pass forward (debounced).
+switch. It starts after the worker's first snapshot, which finds the supervisor. An
+`agent.status.changed` event brings the next pass forward, to 30 seconds after the last one ended at
+the earliest; a settings change, an owner action and the end of a gate run bring it forward by a few
+seconds.
 
 A pass:
 
-1. Read settings; mode `off` ends it. Take or refresh the lock.
+1. Read the settings and the approved copy of the rules; mode `off` ends it. Take or refresh the lock.
+   A damaged approved copy ends the pass: criteria taken from the rules would be rebuilt wrongly.
 2. List sessions and terminals; stop on a truncated list or a failed read.
-3. Read roles, pauses and open questions; stop if a role source cannot be read.
+3. Read roles, pauses and open questions; stop if a role source cannot be read, and leave every
+   record as it is. If the pauses or questions cannot be read, sessions are judged with what held them
+   at the last pass, and nothing is sent or run.
 4. Group sessions by work item and pick the driven one.
 5. For each: resolve any `intent`; collect facts with bounded concurrency; `decideSession`.
 6. Write the record; journal state changes.
@@ -387,8 +413,13 @@ and from files in the state folder, and the worker runs as the same user as the 
 - It never nudges the supervisor, a question session or a briefing session, and does nothing
   while it cannot tell which sessions those are.
 - Paused and excluded projects are never acted on.
-- Local sessions only in this version; paired hosts are observed, not acted on.
-- Tokens are read from the files the existing settings name and are never logged or stored.
+- Local sessions only. Sessions on paired hosts are not listed and not judged.
+- A nudge is sent as the supervisor session, as every mail from Mentat is. With no supervisor session
+  nothing is sent, and the journal says so.
+- The Forgejo or Gitea address and token file are the ones in the `prReview*` settings. The GitHub
+  token is the environment variable `GH_TOKEN` or `GITHUB_TOKEN` of the Orca process; with neither,
+  GitHub pull requests count as not set up. A token is read when a request needs it and is never
+  logged, stored or shown.
 
 ## 11. Rollout
 

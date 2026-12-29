@@ -64,6 +64,15 @@ Done since 2026-12-19 (pull request numbers on GitHub, `jodylarsen/orca-plugin-m
   `verdict.json` (#18), the GitHub forge adapter (#19), the test runner (#20), `--tdd-red` (#35),
   branch mode (#36) and delta mode (#37). `docs/pr-lifecycle-engine.md` has the status of each.
 
+Built on 2026-12-29 (branch `feat/session-driver`, not yet merged or used on live sessions):
+
+- **Session driver** (`docs/session-driver.md`): Mentat's own loop checks each local worker session
+  against completion criteria, sends an idle one its next step, runs the project's approved quality gates
+  on the exact commit, and lists what it has no step for. It starts in observe mode. It delivers the
+  deterministic part of 5.3 (stall detection), 5.4 (script gates, CI status) and 5.5 (reactions to failed
+  CI and conflicts). Left to do: resume or relaunch a lost session; acceptance commands per task; coverage
+  of changed lines; a baseline for findings that exist already; sessions on paired hosts.
+
 In flight on 2026-12-28:
 
 - **Supervisor home** (branch `feat-supervisor-home`, PR not yet merged): the plugin creates
@@ -309,7 +318,7 @@ projects. Priority: **F** foundation, **1**, **2**, **3**.
 | F | Supervision across all paired machines, not only local | N |
 | 1 | Placement by load, repository presence, credentials and caps | N |
 | 1 | Worktree lifecycle: create, clean up after merge, find orphans | N |
-| 1 | Stall and loop detection from Orca heartbeats, status and outcome (repeated output, no diff for N minutes, stuck on a permission prompt) | N, OH |
+| 1 | Stall and loop detection from Orca heartbeats, status and outcome (repeated output, no diff for N minutes, stuck on a permission prompt). *Session driver: idle, interrupted and lost sessions and permission prompts, from facts; repeated output is open* | N, OH |
 | 1 | Retry policy: change model or tighten the prompt after repeated failure; show Orca's circuit breaker | N |
 | 2 | Isolation per task: worktree or `vm recipe` container by risk; confirm repo setup ran | OH, O |
 | 3 | Best-of-N for hard tasks: parallel cross-vendor attempts, chosen by verdict quorum | ZS, O |
@@ -318,9 +327,9 @@ projects. Priority: **F** foundation, **1**, **2**, **3**.
 
 | Pri | Item | Source |
 |---|---|---|
-| 1 | Verification runner on a detached copy; report tied to the exact commit; tests, lint and build as script gates with no model calls | N, ZS |
+| 1 | Verification runner on a detached copy; report tied to the exact commit; tests, lint and build as script gates with no model calls. *Session driver: gates in the session's own worktree, with receipts per commit; the detached copy, changed-line coverage, baselines and per-task commands are open* | N, ZS |
 | 1 | Review gate: fresh-context reviewers from several model families, enum verdicts, blocking rules, round limit, reviewer hit rates | N, ZS, OH |
-| 1 | CI status for each task's PR, from GitHub and other CI systems | N |
+| 1 | CI status for each task's PR, from GitHub and other CI systems. *Session driver: GitHub, Forgejo and Gitea* | N |
 | 1 | Check that each branch changed only the files it owns | N |
 
 ### 5.5 Integration and delivery
@@ -328,7 +337,7 @@ projects. Priority: **F** foundation, **1**, **2**, **3**.
 | Pri | Item | Source |
 |---|---|---|
 | F | Hard stops in code and in git-side guards: no push to protected branches, no merge to main, no deploys | N |
-| 1 | Reactions: route failed CI, review comments and merge conflicts to the owning worker between Mentat wakes | OI, ZS |
+| 1 | Reactions: route failed CI, review comments and merge conflicts to the owning worker between Mentat wakes. *Session driver: failed CI, review findings and conflicts; single review comments are open* | OI, ZS |
 | 1 | PR stewardship: open, watch comments, dispatch fixes, reply per thread, resolve | N, OI |
 | 2 | Serial merge queue into a feature integration branch: re-test after each merge, stop at the first failure | N |
 | 2 | Automation level per project: worktree, PR, merge to integration branch (never main) | ZS, O |
