@@ -404,6 +404,18 @@ describe('agent plugins: start-up', () => {
     assert.equal(stored(w).codex?.status, 'failed')
   })
 
+  it('installs from a state folder that a umask of 0002 left group-writable, and takes that write off', { skip: process.platform === 'win32' }, async () => {
+    const w = world({ found: ['codex'] })
+    fs.mkdirSync(w.stateDir)
+    fs.chmodSync(w.stateDir, 0o775)
+    const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([out.problem, w.calls.length, stored(w).codex?.status], ['', 2, 'installed'])
+    assert.equal(fs.statSync(w.stateDir).mode & 0o777, 0o755)
+    fs.chmodSync(w.stateDir, 0o777)
+    const pressed = await installAgentPlugin(w.setup, 'codex')
+    assert.deepEqual([pressed.problem, stored(w).codex?.status, fs.statSync(w.stateDir).mode & 0o777], ['', 'installed', 0o755])
+  })
+
   it('takes a missing state file for a first run, with no problem', () => {
     const w = world()
     assert.deepEqual(loadAgentPluginState(w.stateDir, nodeTreeFs, w.home), { state: {}, problem: '' })

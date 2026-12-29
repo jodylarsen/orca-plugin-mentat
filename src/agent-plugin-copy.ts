@@ -53,17 +53,40 @@ export interface TreeFs {
   remove(target: string): void
   /** Gives a file or folder this mode when it has another. Nothing where modes do not exist. */
   protect(target: string, mode: number): void
-  /** Why what is in this folder cannot be trusted: another user owns it or may write to it. '' when it can, when it is missing, and where there are no such rules. */
-  folderProblem(dir: string): string
+  /**
+   * Makes sure only the owner may write in this folder: takes group and other write off a folder of
+   * the user's own. Returns '' when it is safe now, when it is missing, and where there are no such
+   * rules; otherwise the whole refusal (`folderRefusal`).
+   */
+  secureFolder(dir: string): string
   /** Milliseconds since it was last changed; null when it is missing. */
   ageMs(target: string): number | null
 }
 
-/** The rule behind `folderProblem`: the folder is this user's and no one else may write to it. Others may read it. */
-export function folderModeProblem(stat: { mode: number; uid: number }, uid: number | undefined): string {
-  if (uid === undefined) return ''
-  if (stat.uid !== uid) return 'belongs to another user'
-  return stat.mode & 0o022 ? 'can be written by other users' : ''
+export type FolderVerdict = 'ok' | 'repair' | 'other-owner' | 'link'
+/** The write bits of group and others: with either, someone else decides what the agent tools load. */
+const OTHERS_WRITE = 0o022
+
+/**
+ * The rule behind `secureFolder`: the folder is a real folder of this user's and no one else may
+ * write to it; others may read it. `repair`: it is the user's own and others may write, which is
+ * what a umask of 0002 leaves behind every `mkdir`, so the bits are taken off and the work goes on.
+ */
+export function folderVerdict(stat: { mode: number; uid: number; isLink: boolean }, uid: number | undefined): FolderVerdict {
+  if (uid === undefined) return 'ok'
+  if (stat.isLink) return 'link'
+  if (stat.uid !== uid) return 'other-owner'
+  return stat.mode & OTHERS_WRITE ? 'repair' : 'ok'
+}
+
+const shellWord = (word: string): string => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`)
+
+/** What the owner is told when the copy is not made, with the command where one helps. */
+export function folderRefusal(dir: string, why: { verdict: Exclude<FolderVerdict, 'ok'>; error?: string }): string {
+  const end = 'so the plugin is not copied there'
+  if (why.verdict === 'other-owner') return `${dir} belongs to another user, ${end}. Only a folder of your own is used.`
+  if (why.verdict === 'link') return `${dir} is a link, ${end}. Mentat uses a real folder only.`
+  return `${dir} can be written by other users and Mentat could not change that (${why.error ?? 'unknown reason'}), ${end}. Run: chmod go-w ${shellWord(dir)}`
 }
 
 /** How an agent tool starts the review tool's MCP server. */
@@ -169,9 +192,8 @@ function wantedFolders(files: ReadonlyMap<string, Buffer>): Set<string> {
 /** Makes `stableDir` hold exactly `files`. Removes first, so that a file may take the place of a folder. */
 function syncTree(files: ReadonlyMap<string, Buffer>, stableDir: string, tfs: TreeFs): { written: string[]; removed: string[] } {
   // Whoever may write in the state folder can swap the copy for another: then nothing is put there for an agent tool to load.
-  const stateDir = path.dirname(stableDir)
-  const unsafe = tfs.folderProblem(stateDir)
-  if (unsafe) throw new Error(`${stateDir} ${unsafe}, so the plugin is not copied there`)
+  const unsafe = tfs.secureFolder(path.dirname(stableDir))
+  if (unsafe) throw new Error(unsafe)
   const root = tfs.kind(stableDir)
   if (root !== 'missing' && root !== 'dir') throw new Error(`${stableDir} is not a folder, so the plugin is not copied there`)
   const folders = wantedFolders(files)
@@ -262,10 +284,19 @@ export const nodeTreeFs: TreeFs = {
     // Never through a link: its target is not ours to change.
     if (stat && !stat.isSymbolicLink() && (stat.mode & 0o777) !== mode) fs.chmodSync(target, mode)
   },
-  folderProblem: (dir) => {
+  secureFolder: (dir) => {
     if (process.platform === 'win32') return ''
-    const stat = fs.statSync(dir, { throwIfNoEntry: false })
-    return stat ? folderModeProblem(stat, process.getuid?.()) : ''
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false })
+    if (!stat) return ''
+    const verdict = folderVerdict({ mode: stat.mode, uid: stat.uid, isLink: stat.isSymbolicLink() }, process.getuid?.())
+    if (verdict === 'ok') return ''
+    if (verdict !== 'repair') return folderRefusal(dir, { verdict })
+    try {
+      fs.chmodSync(dir, stat.mode & 0o7777 & ~OTHERS_WRITE)
+      return ''
+    } catch (err: unknown) {
+      return folderRefusal(dir, { verdict, error: err instanceof Error ? err.message : String(err) })
+    }
   },
   ageMs: (target) => {
     const stat = fs.lstatSync(target, { throwIfNoEntry: false })

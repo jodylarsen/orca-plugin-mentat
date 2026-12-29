@@ -10,7 +10,8 @@ import { afterEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   MCP_FILES,
-  folderModeProblem,
+  folderRefusal,
+  folderVerdict,
   hashTree,
   mcpServerEntry,
   nodeTreeFs,
@@ -188,26 +189,55 @@ describe('agent plugin copy: the tree', () => {
     assert.deepEqual([mode('.'), mode('mentat/skills'), mode('mentat/plugin.json')], [0o700, 0o700, 0o600])
   })
 
-  it('refuses a state folder others may write to, and takes one they may only read', { skip: process.platform === 'win32' }, () => {
+  it('takes group and other write off its own state folder and goes on, as a umask of 0002 leaves it', { skip: process.platform === 'win32' }, () => {
     const source = sourceTree()
-    for (const [mode, refused] of [[0o775, true], [0o757, true], [0o777, true], [0o755, false], [0o700, false]] as const) {
+    for (const [mode, after] of [[0o775, 0o755], [0o757, 0o755], [0o777, 0o755], [0o770, 0o750], [0o755, 0o755], [0o700, 0o700]] as const) {
       const state = tempDir()
       fs.chmodSync(state, mode)
-      const run = () => prepareStableCopy({ sourceDir: source, stableDir: path.join(state, 'agent-plugin'), mcp: null }, nodeTreeFs)
-      if (refused) {
-        assert.throws(run, /can be written by other users, so the plugin is not copied there/, mode.toString(8))
-        assert.deepEqual(fs.readdirSync(state), [], mode.toString(8))
-      } else assert.doesNotThrow(run, mode.toString(8))
+      const stable = path.join(state, 'agent-plugin')
+      assert.doesNotThrow(() => prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs), mode.toString(8))
+      assert.equal(fs.statSync(state).mode & 0o777, after, mode.toString(8))
+      assert.equal(fs.existsSync(path.join(stable, 'mentat', 'plugin.json')), true, mode.toString(8))
     }
   })
 
-  it('says what is wrong with a folder by its owner and mode', () => {
-    assert.equal(folderModeProblem({ mode: 0o40755, uid: 1000 }, 1000), '')
-    assert.equal(folderModeProblem({ mode: 0o40700, uid: 1000 }, 1000), '')
-    assert.match(folderModeProblem({ mode: 0o40775, uid: 1000 }, 1000), /can be written by other users/)
-    assert.match(folderModeProblem({ mode: 0o40702, uid: 1000 }, 1000), /can be written by other users/)
-    assert.match(folderModeProblem({ mode: 0o40700, uid: 0 }, 1000), /belongs to another user/)
-    assert.equal(folderModeProblem({ mode: 0o40777, uid: 5 }, undefined), '', 'no user numbers on this system: nothing to judge')
+  it('refuses a state folder that is a link, copies nothing and changes nothing', { skip: process.platform === 'win32' }, () => {
+    const source = sourceTree()
+    const real = tempDir()
+    fs.chmodSync(real, 0o775)
+    const link = path.join(tempDir(), 'state')
+    fs.symlinkSync(real, link)
+    assert.throws(() => prepareStableCopy({ sourceDir: source, stableDir: path.join(link, 'agent-plugin'), mcp: null }, nodeTreeFs), /state is a link, so the plugin is not copied there/)
+    assert.deepEqual([fs.readdirSync(real), fs.statSync(real).mode & 0o777], [[], 0o775])
+  })
+
+  it('refuses with the command to run when the state folder cannot be made safe', () => {
+    const source = sourceTree()
+    const state = tempDir()
+    const refusing: TreeFs = { ...nodeTreeFs, secureFolder: (dir) => folderRefusal(dir, { verdict: 'repair', error: 'EPERM: operation not permitted' }) }
+    assert.throws(
+      () => prepareStableCopy({ sourceDir: source, stableDir: path.join(state, 'agent-plugin'), mcp: null }, refusing),
+      (err: Error) => err.message === `${state} can be written by other users and Mentat could not change that (EPERM: operation not permitted), so the plugin is not copied there. Run: chmod go-w ${state}`
+    )
+    assert.deepEqual(fs.readdirSync(state), [])
+  })
+
+  it('judges a folder by its owner, its kind and its mode', () => {
+    const dir = { mode: 0o40755, uid: 1000, isLink: false }
+    assert.equal(folderVerdict(dir, 1000), 'ok')
+    assert.equal(folderVerdict({ ...dir, mode: 0o40700 }, 1000), 'ok')
+    assert.equal(folderVerdict({ ...dir, mode: 0o40775 }, 1000), 'repair')
+    assert.equal(folderVerdict({ ...dir, mode: 0o40702 }, 1000), 'repair')
+    assert.equal(folderVerdict({ ...dir, mode: 0o40777, uid: 0 }, 1000), 'other-owner', 'never repaired: it is not ours')
+    assert.equal(folderVerdict({ ...dir, uid: 0 }, 1000), 'other-owner')
+    assert.equal(folderVerdict({ ...dir, isLink: true }, 1000), 'link')
+    assert.equal(folderVerdict({ ...dir, mode: 0o40777, uid: 5 }, undefined), 'ok', 'no user numbers on this system: nothing to judge')
+  })
+
+  it('words each refusal, and quotes a folder name the shell would split', () => {
+    assert.equal(folderRefusal('/s/state', { verdict: 'other-owner' }), '/s/state belongs to another user, so the plugin is not copied there. Only a folder of your own is used.')
+    assert.equal(folderRefusal('/s/state', { verdict: 'link' }), '/s/state is a link, so the plugin is not copied there. Mentat uses a real folder only.')
+    assert.match(folderRefusal("/s/my state's", { verdict: 'repair', error: 'EROFS' }), /Run: chmod go-w '\/s\/my state'\\''s'$/)
   })
 
   it('writes through a temporary folder of its own for each run, and removes it', () => {
