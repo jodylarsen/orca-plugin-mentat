@@ -9,6 +9,8 @@ import { WORK_STATES, workStateUrgency } from './work-states'
 
 export const MAX_VIEW_SESSIONS = 100
 export const RECENT_ENTRIES = 50
+const MIN_STALE_MS = 10 * 60_000
+const STALE_INTERVALS = 3
 const RULES_CHANGED = 'the rules file differs from the approved copy; the approved copy is in use'
 
 export interface ViewInput {
@@ -20,8 +22,10 @@ export interface ViewInput {
   running: boolean
   errors: readonly string[]
   recent: readonly JournalEntry[]
-  /** Null when the pass ended before it could judge the sessions: the view of the pass before stays. */
+  /** Null when the pass ended before it could judge the sessions: the rows of the last look stay while they are fresh. */
   outcomes: readonly Outcome[] | null
+  /** The driver is off: no session was looked at, and none is listed. */
+  off?: boolean
   previous?: DriverView
 }
 
@@ -42,22 +46,45 @@ function lacksCriteria({ decision, facts, target, remote }: Outcome, settings: D
   return 'none' in adopted && adopted.unfinished
 }
 
-type SessionPart = Pick<DriverView, 'counts' | 'withoutCriteria' | 'sessions' | 'escalations'>
+type SessionPart = Pick<DriverView, 'counts' | 'withoutCriteria' | 'sessions' | 'escalations' | 'sessionTotal' | 'escalationTotal' | 'lastObservedAt'>
+
+/** How long what was seen of the sessions stands for how they are. */
+export const freshForMs = ({ intervalSeconds }: Pick<DriverRuntimeSettings, 'intervalSeconds'>): number => Math.max(STALE_INTERVALS * intervalSeconds * 1000, MIN_STALE_MS)
+
+export function observedLately(view: Pick<DriverView, 'lastObservedAt'>, settings: DriverRuntimeSettings, now: number): boolean {
+  const { lastObservedAt: at } = view
+  return typeof at === 'number' && now - at <= freshForMs(settings)
+}
+
+/** Every row with work and every row that needs a decision. The view shows the first of each. */
+export function driverRows(outcomes: readonly Outcome[], timing: { now: number; stallMinutes: number }): DriverSessionView[] {
+  return outcomes
+    .map((o) => ({ row: rowOf(o), driven: o.record.work !== null }))
+    .filter(({ row, driven }) => driven || needsDecision(row, timing))
+    .map(({ row }) => row)
+}
 
 function sessionPart(input: ViewInput): SessionPart {
-  const { outcomes, previous, settings } = input
+  const { outcomes, previous, settings, now } = input
   if (!outcomes) {
-    const { counts = zeroCounts(), withoutCriteria = 0, sessions = [], escalations = [] } = previous ?? {}
-    return { counts, withoutCriteria, sessions, escalations }
+    const lastObservedAt = previous?.lastObservedAt ?? null
+    if (!previous || !observedLately(previous, settings, now)) return { counts: zeroCounts(), withoutCriteria: 0, sessions: [], escalations: [], sessionTotal: 0, escalationTotal: 0, lastObservedAt }
+    const { counts, withoutCriteria, sessions, escalations, sessionTotal, escalationTotal } = previous
+    return { counts, withoutCriteria, sessions, escalations, sessionTotal, escalationTotal, lastObservedAt }
   }
   const counts = zeroCounts()
   for (const o of outcomes) counts[o.record.state] += 1
   const rows = outcomes.map((o) => ({ row: rowOf(o), driven: o.record.work !== null }))
+  const driven = rows.filter((r) => r.driven).map((r) => r.row)
+  const undecided = rows.map((r) => r.row).filter((row) => needsDecision(row, { now, stallMinutes: settings.stallMinutes }))
   return {
+    lastObservedAt: input.off ? (previous?.lastObservedAt ?? null) : now,
     counts,
     withoutCriteria: outcomes.filter((o) => lacksCriteria(o, settings)).length,
-    sessions: rows.filter((r) => r.driven).map((r) => r.row).sort(byUrgency).slice(0, MAX_VIEW_SESSIONS),
-    escalations: rows.map((r) => r.row).filter((row) => needsDecision(row, { now: input.now, stallMinutes: settings.stallMinutes })).sort(byUrgency).slice(0, MAX_VIEW_SESSIONS)
+    sessions: driven.sort(byUrgency).slice(0, MAX_VIEW_SESSIONS),
+    sessionTotal: driven.length,
+    escalations: undecided.sort(byUrgency).slice(0, MAX_VIEW_SESSIONS),
+    escalationTotal: undecided.length
   }
 }
 

@@ -73,6 +73,8 @@ export interface DriverPassDeps extends FactDeps {
   mayAct: (project: string) => string | null
   requestKey: () => string
   previousView?: DriverView
+  /** Told what the pass does next, in words that follow "it is". */
+  onStep?: (doing: string) => void
   /** Errors to report with this pass, such as a previous one that took too long. */
   carriedErrors?: readonly string[]
 }

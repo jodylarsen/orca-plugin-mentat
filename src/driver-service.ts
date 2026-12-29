@@ -19,7 +19,8 @@ import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './dri
 import type { DriverRuntimeSettings } from './driver-settings'
 import { appendJournal, listRecords, readRecord, writeRecord, type DriverPaths } from './driver-store'
 import type { DriverMode, DriverRecord, DriverSessionView, DriverView } from './driver-types'
-import { RECENT_ENTRIES, settingsPart } from './driver-view'
+import { RECENT_ENTRIES, buildDriverView, freshForMs, observedLately, settingsPart } from './driver-view'
+import { LONG_PASS_MS, createPassWatchdog } from './driver-watchdog'
 import { applyOwnerAction, driverNote, sessionView, type OwnerAction } from './session-driver'
 import { shortSha } from './work-item'
 
@@ -27,9 +28,6 @@ import { shortSha } from './work-item'
 export const POKE_DELAY_MS = 5_000
 /** Sessions change status all the time: an event starts a pass this long after the last one at the earliest. */
 export const EVENT_GAP_MS = 30_000
-export const LONG_PASS_MS = 10 * 60_000
-const MIN_STALE_MS = 10 * 60_000
-const STALE_INTERVALS = 3
 const MAX_OUTCOMES = 2_000
 const SHA256_RE = /^[0-9a-f]{64}$/
 /** What a journal line is about when it is about no session. */
@@ -103,17 +101,31 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   let lastEndedAt = 0
   let lastMs = 0
   let last: DriverView | undefined
+  /** The rows of the last look at the sessions, uncut. */
+  let rows: DriverSessionView[] = []
+  /** Why the last pass sent nothing, or null. */
+  let blocked: string | null = null
   /** Keys of the records the owner changed while a pass was running. */
   const changedMeanwhile = new Set<string>()
 
   const report = (what: unknown): void => deps.logError('driver', what)
   const keeper = createLockKeeper({
     lockPath: paths.lockPath,
-    staleMs: () => Math.max(STALE_INTERVALS * deps.settings().intervalSeconds * 1000, MIN_STALE_MS),
+    staleMs: () => freshForMs(deps.settings()),
     lockDeps: { now: deps.now, pid: deps.pid, ...deps.lockDeps },
     setTimer: deps.setTimer,
     clearTimer: deps.clearTimer,
     onError: report
+  })
+  const watchdog = createPassWatchdog({
+    now: deps.now,
+    setTimer: deps.setTimer,
+    clearTimer: deps.clearTimer,
+    onHung: (text) => {
+      last ??= neverRan()
+      deps.notify('Mentat driver', text)
+      deps.onView(true)
+    }
   })
   const gates = createGateJob({
     paths,
@@ -153,6 +165,13 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     return projectExcluded ? 'the project is excluded' : null
   }
 
+  /** The view before any pass has ended. */
+  const neverRan = (): DriverView => {
+    const settings = deps.settings()
+    const policy = policyState({ paths, policyFile: settings.policyFile })
+    return { ...buildDriverView({ settings, policy, now: deps.now(), durationMs: 0, running: true, errors: [], recent: [], outcomes: null }), lastPassAt: null, lastPassMs: null }
+  }
+
   const passDeps = (settings: DriverRuntimeSettings, carriedErrors: string[]): DriverPassDeps => ({
     ...deps.facts,
     paths,
@@ -175,6 +194,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     mayAct,
     requestKey: deps.requestKey,
     carriedErrors,
+    onStep: watchdog.step,
     ...(last ? { previousView: last } : {})
   })
 
@@ -191,6 +211,8 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     lastEndedAt = deps.now()
     lastMs = lastEndedAt - began
     last = result.view
+    rows = result.rows ?? rows
+    blocked = result.blocked ?? null
     showChangedMeanwhile()
     if (!result.skipped && settings.mode !== 'off') cleanUp()
     return result
@@ -206,7 +228,9 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     cancelTimer()
     wantedAt = Number.POSITIVE_INFINITY
     eventWaits = false
+    watchdog.begin()
     const pass = onePass().finally(() => {
+      watchdog.end()
       running = null
       const event = eventWaits ? deps.now() + EVENT_GAP_MS : Number.POSITIVE_INFINITY
       planPass(Math.min(wantedAt, event, deps.now() + deps.settings().intervalSeconds * 1000))
@@ -245,9 +269,9 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   }
 
   const putInView = (record: DriverRecord): void => {
-    if (!last) return
     const swap = (row: DriverSessionView): DriverSessionView => (row.key === record.key ? sessionView(record, row.prUrl) : row)
-    last = { ...last, sessions: last.sessions.map(swap), escalations: last.escalations.map(swap) }
+    rows = rows.map(swap)
+    if (last) last = { ...last, sessions: last.sessions.map(swap), escalations: last.escalations.map(swap) }
   }
 
   /** A pass may have judged a record as it was before the owner changed it: its view gets the record as it is. */
@@ -339,12 +363,17 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     stop(): void {
       stopped = true
       cancelTimer()
+      watchdog.end()
       keeper.stop()
       gates.stop()
     },
     poke,
     async passNow() {
-      while (running) await running.catch(() => undefined)
+      while (running) {
+        await Promise.race([running.catch(() => undefined), watchdog.hung()])
+        const hung = watchdog.problem()
+        if (hung) return { ok: false, error: hung }
+      }
       if (stopped) return { ok: false, error: 'The driver was stopped.' }
       if (deps.settings().mode === 'off') return { ok: false, error: 'The driver is off.' }
       const { skipped, error } = await runPass()
@@ -352,16 +381,16 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       return why ? { ok: false, error: why } : { ok: true }
     },
     view(): DriverView | undefined {
-      return last && { ...last, ...settingsPart(deps.settings()), running: started && !stopped && last.running }
+      const hung = watchdog.problem()
+      return last && { ...last, ...settingsPart(deps.settings()), running: started && !stopped && last.running, ...(hung ? { watchdog: hung } : {}) }
     },
     note(): string {
       const settings = deps.settings()
       const now = deps.now()
-      const fresh = last?.lastPassAt && now - last.lastPassAt <= Math.max(STALE_INTERVALS * settings.intervalSeconds * 1000, MIN_STALE_MS)
-      if (!last || !fresh || settings.mode === 'off') return ''
-      const rows = new Map([...last.sessions, ...last.escalations].map((row) => [row.key, row]))
-      const list = driverNote([...rows.values()], { now, stallMinutes: settings.stallMinutes })
-      return list && [NOTE_HEADING, NOTE_RULE, list].join('\n')
+      if (!last || settings.mode === 'off' || !observedLately(last, settings, now)) return ''
+      const list = driverNote(rows, { now, stallMinutes: settings.stallMinutes })
+      const drives = blocked || watchdog.problem() ? '' : drivesLine(settings, list !== '')
+      return drives || list ? [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n') : ''
     },
     onAgentStatusEvent(payload: unknown): void {
       const ended = turnOutcomeFromEvent(payload)
@@ -384,6 +413,13 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       journalOwner(`set the driver mode to ${mode}`, ABOUT_DRIVER)
     }
   }
+}
+
+/** So that the supervisor and the driver do not both push a session. */
+function drivesLine({ mode, actProjects, driveChats }: DriverRuntimeSettings, stuck: boolean): string {
+  if (mode !== 'act' || actProjects.size === 0) return ''
+  const chats = driveChats ? '' : ' It sends nothing to chats.'
+  return `The driver sends the next step to the sessions of these projects itself, so you need not: ${[...actProjects].sort().join(', ')}.${chats} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
 }
 
 export const NOTE_HEADING = 'Mentat driver: work that needs a decision'

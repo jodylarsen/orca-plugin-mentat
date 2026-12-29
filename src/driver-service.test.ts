@@ -10,6 +10,7 @@ import { MAX_POLICY_BYTES, readApprovedPolicy } from './driver-policy-store'
 import { EVENT_GAP_MS, NOTE_HEADING, POKE_DELAY_MS, createDriverService, type DriverService, type DriverServiceDeps } from './driver-service'
 import { driverSettingsFrom } from './driver-settings'
 import { appendJournal, driverPaths, readHeartbeat, readJournalTail, writeRecord, type DriverPaths } from './driver-store'
+import { LONG_PASS_MS } from './driver-watchdog'
 import type { PluginSettings } from './protocol'
 import type { TestRunResult } from './pr-lifecycle-test'
 import { policySha256 } from './quality-gates'
@@ -629,9 +630,117 @@ describe("the owner's actions", () => {
   })
 })
 
+describe('when the sessions were last judged', () => {
+  const observed = (s: ReturnType<typeof setup>) => [s.service.view()?.lastObservedAt, s.service.view()?.lastPassAt, s.service.view()?.sessions.length, s.service.view()?.sessionTotal]
+
+  it('keeps the rows of the last look while they are fresh, and not longer', async () => {
+    const s = setup({}, [session('s1', { message: 'BLOCKED: no access' }), tree()])
+    await s.service.passNow()
+    assert.deepEqual(observed(s), [T0, T0, 1, 1])
+    s.world.truncated = true
+    s.world.now += 9 * MINUTE
+    assert.equal((await s.service.passNow()).ok, false)
+    assert.deepEqual(observed(s), [T0, T0 + 9 * MINUTE, 1, 1])
+    assert.notEqual(s.service.note(), '')
+    s.world.now += 2 * MINUTE
+    await s.service.passNow()
+    assert.deepEqual(observed(s), [T0, T0 + 11 * MINUTE, 0, 0])
+    assert.deepEqual([s.service.view()?.counts.blocked, s.service.view()?.escalations, s.service.view()?.escalationTotal, s.service.note()], [0, [], 0, ''])
+  })
+
+  it('never says that the sessions were judged when they were not', async () => {
+    const s = setup({}, [session('s1'), tree()])
+    s.world.truncated = true
+    await s.service.passNow()
+    assert.equal(s.service.view()?.lastObservedAt, null)
+  })
+
+  it('does not take a pass with the driver off for a look at the sessions', async () => {
+    const s = setup({}, [session('s1'), tree()])
+    s.service.start()
+    await s.timers.advance(POKE_DELAY_MS)
+    s.state.plugin = { ...s.state.plugin, driverMode: 'off' }
+    await s.timers.advance(INTERVAL)
+    assert.deepEqual(observed(s), [T0 + POKE_DELAY_MS, T0 + POKE_DELAY_MS + INTERVAL, 0, 0])
+  })
+
+  it('counts every session in the note and the totals, however many the lists show', async () => {
+    const many = Array.from({ length: 105 }, (_, i): [FakeSession, FakeTree] => [session(`s${i}`, { message: 'BLOCKED: no access' }), tree()])
+    const s = setup({ driverMode: 'observe' }, ...many)
+    await s.service.passNow()
+    const view = s.service.view()
+    assert.deepEqual([view?.sessions.length, view?.sessionTotal, view?.escalations.length, view?.escalationTotal], [100, 105, 100, 105])
+    assert.match(s.service.note(), /Sessions: 105 /)
+  })
+})
+
+describe('a pass that does not end', () => {
+  const hung = () => {
+    const s = setup({}, [session('s1'), tree()])
+    let release = (): void => {}
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const { roles } = s.deps.facts
+    const service = createDriverService({ ...s.deps, facts: { ...s.deps.facts, roles: (lists) => gate.then(() => roles(lists)) } })
+    services.push(service)
+    return { ...s, service, release }
+  }
+
+  it('is reported once, with the step it is in, and a pass asked for does not wait for it', async () => {
+    const s = hung()
+    s.service.start()
+    const asked = s.timers.advance(POKE_DELAY_MS).then(() => s.service.passNow())
+    await s.timers.settle()
+    await s.timers.advance(LONG_PASS_MS)
+    const res = await asked
+    assert.equal(res.ok, false)
+    assert.match(res.error ?? '', /10 minutes/)
+    assert.match(s.service.view()?.watchdog ?? '', /10 minutes.*reading the sessions/)
+    assert.deepEqual([s.service.view()?.lastPassAt, s.service.view()?.lastObservedAt], [null, null])
+    await s.timers.advance(2 * LONG_PASS_MS)
+    assert.match(s.service.view()?.watchdog ?? '', /30 minutes/)
+    assert.equal(s.world.notes.length, 1)
+    assert.match((await s.service.passNow()).error ?? '', /30 minutes/)
+    s.release()
+    await s.timers.settle()
+    assert.deepEqual([s.service.view()?.watchdog, s.service.view()?.sessions.length], [undefined, 1])
+  })
+
+  it('leaves no timer behind when the driver stops', async () => {
+    const s = hung()
+    s.service.start()
+    await s.timers.advance(POKE_DELAY_MS)
+    s.service.stop()
+    s.release()
+    await s.timers.settle()
+    assert.equal(s.timers.pending.size, 0)
+  })
+})
+
 describe('the note for the supervisor', () => {
+  it('says which projects the driver itself moves on, so that the supervisor does not', async () => {
+    const s = setup({}, [session('s1'), tree()])
+    await s.service.passNow()
+    const note = s.service.note()
+    assert.ok(note.startsWith(NOTE_HEADING))
+    assert.match(note, /driver sends the next step.*need not: example\..*chats.*None is stuck/)
+    s.state.plugin = { ...s.state.plugin, driverDriveChats: true }
+    assert.doesNotMatch(s.service.note(), /chat/)
+    s.state.plugin = { ...s.state.plugin, driverMode: 'observe' }
+    assert.equal(s.service.note(), '')
+    s.state.plugin = { ...s.state.plugin, driverMode: 'act', driverActProjects: '' }
+    assert.equal(s.service.note(), '')
+  })
+
+  it('does not say so while the driver sends nothing', async () => {
+    const s = setup({}, [session('s1'), tree()])
+    fs.mkdirSync(s.deps.paths.sessionsDir, { recursive: true })
+    fs.writeFileSync(path.join(s.deps.paths.sessionsDir, 'damaged.json'), '{')
+    await s.service.passNow()
+    assert.equal(s.service.note(), '')
+  })
+
   it('lists what code cannot decide, and nothing otherwise', async () => {
-    const s = setup({}, [session('s1', { message: 'BLOCKED: no access' }), tree()], [session('s2'), tree()])
+    const s = setup({ driverMode: 'observe' }, [session('s1', { message: 'BLOCKED: no access' }), tree()], [session('s2'), tree()])
     assert.equal(s.service.note(), '')
     await s.service.passNow()
     const note = s.service.note()

@@ -580,6 +580,9 @@ describe('which sessions are driven', () => {
     world.now += 2 * MINUTE
     const res = await pass()
     assert.deepEqual([world.sent.length, res.view.escalations.length], [0, 0])
+    world.now += 2 * MINUTE
+    await pass()
+    assert.deepEqual([world.sent.length, fs.readdirSync(driverPaths(dir).sessionsDir).length], [0, 1], 'and its record is kept')
     assert.notEqual(recordOf(dir, 's1').state, 'session_lost')
   })
 
@@ -865,6 +868,23 @@ describe('what a pass writes', () => {
     assert.deepEqual([view.escalations.map((s) => s.key), view.withoutCriteria], [['local:s2'], 1])
     assert.ok(view.recent.length > 0 && view.recent[0].at >= view.recent.at(-1)!.at)
     assert.deepEqual([view.intervalSeconds, view.settingsProblems, view.actProjects], [120, [], ['example']])
+  })
+
+  it('lists merged work that lacks a check, and work where nothing moves', async () => {
+    const { world, pass } = setup([session('s1', { state: 'working' }), tree()], [session('s2'), tree()])
+    await pass()
+    world.now += 3 * HOUR
+    assert.deepEqual((await pass()).view.escalations.map((s) => s.key), ['local:s2'])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'failure' })
+    assert.ok((await pass()).view.escalations.every((s) => s.unverified?.includes('ci-green')))
+  })
+
+  it('writes Orca\'s runtime into the heartbeat, and takes a damaged one for no heartbeat', async () => {
+    const { deps, pass } = setup([session('s1'), tree()])
+    await pass()
+    assert.equal(readHeartbeat(deps.paths)?.runtimeId, 'runtime-1')
+    fs.writeFileSync(deps.paths.heartbeatPath, JSON.stringify({ ...readHeartbeat(deps.paths), runtimeId: 7 }))
+    assert.equal(readHeartbeat(deps.paths), null)
   })
 
   it('says when the rules file is not the approved one', async () => {

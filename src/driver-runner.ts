@@ -28,8 +28,8 @@ import {
 import { entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
 import type { PolicyState } from './driver-policy-store'
 import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
-import type { DriverDecision, DriverRecord, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
-import { RECENT_ENTRIES, buildDriverView } from './driver-view'
+import type { DriverDecision, DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
+import { RECENT_ENTRIES, buildDriverView, driverRows } from './driver-view'
 import { decideSession, initialRecord, recordNudge, transferWork, withIntent } from './session-driver'
 import { workKey } from './work-item'
 import { workStateLabel } from './work-states'
@@ -47,6 +47,10 @@ const FINISHED: ReadonlySet<WorkState> = new Set<WorkState>(['merged', 'done', '
 
 export interface DriverPassResult {
   view: DriverView
+  /** Every row with work or in need of a decision, also those the view leaves out. Absent when the sessions were not judged. */
+  rows?: DriverSessionView[]
+  /** Why the pass sent and ran nothing, or null. */
+  blocked?: string | null
   /** Another process holds the lock: nothing was read or written. */
   skipped?: string
   /** Why the pass ended before it judged the sessions. */
@@ -55,16 +59,6 @@ export interface DriverPassResult {
   sent: number
   started: number
   errors: string[]
-}
-
-/** The heartbeat with Orca's runtime ID at the last pass that judged the sessions, to notice a restart. */
-interface StoredHeartbeat extends DriverHeartbeat {
-  runtimeId?: string
-}
-
-function lastRuntimeId(deps: DriverPassDeps): string | undefined {
-  const beat: StoredHeartbeat | null = readHeartbeat(deps.paths)
-  return typeof beat?.runtimeId === 'string' ? beat.runtimeId : undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -280,16 +274,19 @@ interface Work {
 async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: number): Promise<Work> {
   // With the approved copy unreadable, no project's rules are known: criteria that came from them would be rebuilt wrongly.
   if (policy.error) return { error: policy.error }
+  deps.onStep?.('reading the sessions')
   const read = await readWorld(deps, now)
   if (!read.ok) return { error: read.reason }
   const { world } = read
-  const before = lastRuntimeId(deps)
+  const before = readHeartbeat(deps.paths)?.runtimeId
   const runtimeId = (await orcaRuntimeId(deps.cli)) ?? before
   const restarted = before !== undefined && runtimeId !== before
   const ctx = contextOf(deps, policy, now, restarted)
   const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems], blocked: world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0, simulated: { sent: 0, refused: 0, started: 0 } }
+  deps.onStep?.('reading and judging the work of each session')
   await judgeSessions(run)
   notifyNews(run)
+  deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
   return { run, ...(runtimeId !== undefined ? { runtimeId } : {}) }
 }
@@ -301,15 +298,16 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   const durationMs = deps.now() - now
   const recent = tail(deps, errors)
   const outcomes = off ? [] : run ? [...run.outcomes.values()] : null
-  const runtimeId = work.runtimeId ?? lastRuntimeId(deps)
-  const beat: StoredHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+  const runtimeId = work.runtimeId ?? readHeartbeat(deps.paths)?.runtimeId
+  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}) }
   try {
     writeHeartbeat(deps.paths, beat)
   } catch (err: unknown) {
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
-  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, ...(deps.previousView ? { previous: deps.previousView } : {}) })
-  return { view, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
+  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(deps.previousView ? { previous: deps.previousView } : {}) })
+  const rows = outcomes && driverRows(outcomes, { now, stallMinutes: deps.settings.stallMinutes })
+  return { view, ...(rows ? { rows } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
 }
 
 function tail(deps: DriverPassDeps, errors: string[]): JournalEntry[] {
