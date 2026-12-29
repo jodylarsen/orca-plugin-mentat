@@ -70,6 +70,7 @@ import {
   defaultPaths,
   errorMessage,
   executeWake,
+  logSkippedWake,
   listAllTerminals,
   getBriefingStatuses,
   getLatestReviewLog,
@@ -966,9 +967,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     else if (res.action !== 'skipped') clearWakeWarning()
   }
 
+  /** A wake that cannot start sends nothing, and says so in the wake log like any other. */
+  const skipWake = (mode: WakeMode, message: string): WakeResult => {
+    logSkippedWake(paths, mode, message, logError)
+    return { action: 'skipped', message }
+  }
+
   const runSafeWake = async (mode: WakeMode, skipLockCheck = false): Promise<WakeResult> => {
     if (wakeInFlight) {
-      return { action: 'skipped', message: 'A Mentat wake is already in progress.' }
+      return skipWake(mode, 'A Mentat wake is already in progress.')
     }
     wakeInFlight = true
     if (latestSnapshot?.clock) {
@@ -985,7 +992,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         try {
           tempLock = await acquireLock(paths)
         } catch (err: any) {
-          return { action: 'skipped', message: err?.message || 'External clock holds clock.lock; skipping.' }
+          return skipWake(mode, err?.message || 'External clock holds clock.lock; skipping.')
         }
       }
       const targetAtWake = settings.supervisorTarget

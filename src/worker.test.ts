@@ -144,7 +144,8 @@ describe('supervisor-state', () => {
       checkSentAtMs: 1_480_000,
       checkResends: 0,
       skippedSinceMs: 0,
-      busyWarnedAtMs: 0
+      busyWarnedAtMs: 0,
+      lastBusySkipMs: 0
     })
   })
 
@@ -953,6 +954,32 @@ describe('Supervisor session picked in the panel', () => {
       assert.match(check[check.length - 1], /- mailed to term_w: alpha\/A1/)
       assert.match(check[check.length - 1], /alpha\/A3: the brief is incomplete/)
       assert.deepEqual(readAskSessions(paths), ['term_new_sup'])
+    })
+
+    it('has the sent check on disk before the hand-out, and keeps it when the hand-out throws', async () => {
+      const paths = makeTempPaths()
+      writeBriefs(paths)
+      const nowMs = at(8, 32)
+      let during: { sentCheck?: number; checkSentAtMs?: number } = {}
+      const base = targetCli({ worktrees: [MAIN], terminals, agents }, [])
+      const wake = executeWake(settings, 'auto', {
+        paths,
+        nowMs,
+        skipLockCheck: true,
+        cli: async (args: string[], options?: { stdin?: string }) => {
+          if (args[0] === 'orchestration' && args[args.indexOf('--to') + 1] === 'term_w') {
+            during = JSON.parse(fs.readFileSync(paths.wakeStatePath, 'utf8'))
+            throw new Error('terminal closed')
+          }
+          return base(args, options)
+        },
+        logError: (source) => {
+          if (source === 'ask-handoff') throw new Error('hand-out broke')
+        }
+      })
+      await assert.rejects(wake, /hand-out broke/)
+      const after = JSON.parse(fs.readFileSync(paths.wakeStatePath, 'utf8'))
+      for (const state of [during, after]) assert.deepEqual([state.sentCheck, state.checkSentAtMs], [1, nowMs])
     })
 
     it('hands out nothing of a paused project or an item the owner put on hold', async () => {
@@ -2484,7 +2511,8 @@ describe('worker: wake time limits and warnings', () => {
     [90, 91, 'check'],
     [1, 4, 'skipped'],
     [1, 6, 'check'],
-    ['soon', 29, 'skipped']
+    ['soon', 29, 'skipped'],
+    ['soon', 30, 'check']
   ]
   for (const [value, age, want] of timeouts) {
     it(`checkTimeoutMinutes ${JSON.stringify(value)}: a check open for ${age} minutes is ${want}`, async () => {
@@ -2527,13 +2555,60 @@ describe('worker: wake time limits and warnings', () => {
     const paths = makeTempPaths()
     openCheck(paths)
     const { host, w } = await mountReady(paths, worldCli(supervisorWorld('waiting'), []), { supervisorTerminal: 'term_sup', supervisorBusyWarnMinutes: 20 })
-    saveState(paths, { skippedSinceMs: minutesAgo(21) })
+    saveState(paths, { skippedSinceMs: minutesAgo(21), lastBusySkipMs: minutesAgo(5) })
     await w.request('mentat.wake', { mode: 'auto' })
     await w.request('mentat.wake', { mode: 'auto' })
     assert.equal(warnings(host).length, 1)
-    saveState(paths, { skippedSinceMs: minutesAgo(42), busyWarnedAtMs: minutesAgo(21) })
+    saveState(paths, { skippedSinceMs: minutesAgo(42), busyWarnedAtMs: minutesAgo(21), lastBusySkipMs: minutesAgo(5) })
     await w.request('mentat.wake', { mode: 'auto' })
     assert.equal(warnings(host).length, 2, 'the same text is shown again after the interval')
+    await w.deactivate()
+  })
+
+  const loggedWakes = (paths: SupervisorPaths) =>
+    fs.readFileSync(paths.wakeLogPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+
+  it('logs a wake skipped because another clock holds clock.lock, and one skipped because a wake is running', async () => {
+    const paths = makeTempPaths()
+    openCheck(paths)
+    let locked = true
+    let release = () => {}
+    const base = worldCli(supervisorWorld('idle'), [])
+    let hold: Promise<void> | undefined
+    const cli = async (args: string[], options?: { stdin?: string }) => {
+      if (hold && args[0] === 'terminal' && args[1] === 'list') await hold
+      return base(args, options)
+    }
+    const acquireLock = async () => {
+      if (locked) throw new Error('clock.lock is already held')
+      return null
+    }
+    const { w } = await mountReady(paths, cli, { supervisorTerminal: 'term_sup' }, { acquireLock })
+    await w.request('mentat.wake', { mode: 'auto' })
+    assert.deepEqual(
+      loggedWakes(paths).map((e) => [e.mode, e.action, e.message, e.supervisor, e.completed, e.requested]),
+      [['auto', 'skipped', 'clock.lock is already held', 'unknown', 6, 7]]
+    )
+
+    locked = false
+    hold = new Promise((r) => (release = r))
+    const first = w.request('mentat.wake', { mode: 'auto' })
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r))
+    const second = w.request('mentat.wake', { mode: 'self-review' })
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r))
+    release()
+    await Promise.all([first, second])
+    const log = loggedWakes(paths)
+    assert.equal(log.length, 3)
+    assert.deepEqual([log[1].mode, log[1].action], ['self-review', 'skipped'])
+    assert.match(log[1].message, /already in progress/)
+
+    // A log that cannot be written does not fail the skipped wake.
+    locked = true
+    fs.rmSync(paths.wakeLogPath)
+    fs.mkdirSync(paths.wakeLogPath)
+    const res: any = await w.request('mentat.wake', { mode: 'auto' })
+    assert.equal(res.action, 'skipped')
     await w.deactivate()
   })
 

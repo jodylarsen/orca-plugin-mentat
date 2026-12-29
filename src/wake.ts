@@ -36,6 +36,9 @@ export const MIN_BUSY_WARN_MINUTES = 10
 /** Upper limit of both minute settings: one day. */
 export const MAX_WAKE_LIMIT_MINUTES = 1440
 const MINUTE_MS = 60_000
+/** A run of busy wakes survives this many missed wake intervals, and never less than `MIN_BUSY_GAP_MS`. */
+const BUSY_GAP_INTERVALS = 3
+const MIN_BUSY_GAP_MS = 15 * MINUTE_MS
 
 /** `auto` is a wake; the others are forced from the panel and skip the counters. */
 export type WakeMode = 'auto' | 'check' | 'self-review' | 'compact'
@@ -64,6 +67,8 @@ export interface WakeState {
   skippedSinceMs: number
   /** When the owner was last warned about that run (0: not yet). */
   busyWarnedAtMs: number
+  /** When the last wake of that run was skipped (0: none), to tell an unbroken run from a gap without wakes. */
+  lastBusySkipMs: number
 }
 
 export const INITIAL_WAKE_STATE: WakeState = Object.freeze({
@@ -76,7 +81,8 @@ export const INITIAL_WAKE_STATE: WakeState = Object.freeze({
   checkSentAtMs: 0,
   checkResends: 0,
   skippedSinceMs: 0,
-  busyWarnedAtMs: 0
+  busyWarnedAtMs: 0,
+  lastBusySkipMs: 0
 })
 
 export interface WakeFacts {
@@ -93,6 +99,8 @@ export interface WakeFacts {
   openCheckTimeoutMs: number
   /** How long the supervisor may be busy at every wake before the owner is warned, and between warnings. */
   busyWarnMs: number
+  /** Longest time between two busy wakes of one run; after a longer one (sleep, a stopped clock) a new run starts. */
+  busyGapMs: number
   /** The wake's time, in ms since the epoch. */
   nowMs: number
 }
@@ -102,8 +110,11 @@ export type WakeDecision =
   | { action: 'compact' }
   /** `resend`: the open check goes out again; `warning` says so to the owner. */
   | { action: 'check'; cycle: number; launch: boolean; resend?: true; warning?: string }
-  /** `reason` tells `afterWake` which kind of skip to record; `warning`: the owner must see the message. */
-  | { action: 'skipped'; message: string; reason?: 'busy' | 'check-open'; warning?: true }
+  /**
+   * `reason` tells `afterWake` which kind of skip to record, and `newRun` that this busy skip starts a run;
+   * `warning`: the owner must see the message.
+   */
+  | { action: 'skipped'; message: string; reason?: 'busy' | 'check-open'; newRun?: true; warning?: true }
 
 /** The interval as given when it is a whole number from 1 up, otherwise the default. */
 export function selfReviewInterval(every: number): number {
@@ -120,23 +131,27 @@ function minutesToMs(minutes: number | undefined, fallback: number, min: number)
   return valid * MINUTE_MS
 }
 
-/** The two time limits of a wake, from the settings in minutes. */
+/** The time limits of a wake, from the settings. */
 export function wakeLimits(settings: {
+  intervalSeconds: number
   checkTimeoutMinutes?: number
   supervisorBusyWarnMinutes?: number
-}): Pick<WakeFacts, 'openCheckTimeoutMs' | 'busyWarnMs'> {
+}): Pick<WakeFacts, 'openCheckTimeoutMs' | 'busyWarnMs' | 'busyGapMs'> {
+  const intervalMs = Number.isFinite(settings.intervalSeconds) ? settings.intervalSeconds * 1000 : 0
   return {
     openCheckTimeoutMs: minutesToMs(settings.checkTimeoutMinutes, DEFAULT_CHECK_TIMEOUT_MINUTES, MIN_CHECK_TIMEOUT_MINUTES),
-    busyWarnMs: minutesToMs(settings.supervisorBusyWarnMinutes, DEFAULT_BUSY_WARN_MINUTES, MIN_BUSY_WARN_MINUTES)
+    busyWarnMs: minutesToMs(settings.supervisorBusyWarnMinutes, DEFAULT_BUSY_WARN_MINUTES, MIN_BUSY_WARN_MINUTES),
+    busyGapMs: Math.max(BUSY_GAP_INTERVALS * intervalMs, MIN_BUSY_GAP_MS)
   }
 }
 
 /** Always in minutes, so the same warning differs only in its numbers and notifies the owner once. */
 const minutesText = (ms: number): string => `${Math.floor(ms / MINUTE_MS)} minutes`
 
-const busy = (f: WakeFacts): WakeDecision => ({
+const busy = (f: WakeFacts, newRun = false): WakeDecision => ({
   action: 'skipped',
   reason: 'busy',
+  ...(newRun ? { newRun: true } : {}),
   message: `Supervisor is currently ${f.supervisorState || 'busy'}. Nothing sent.`
 })
 
@@ -145,8 +160,10 @@ const isPast = (atMs: number, nowMs: number): boolean => atMs > 0 && atMs <= now
 
 /** A busy supervisor at a wake: skipped, with a warning once per `busyWarnMs` of an unbroken run of such skips. */
 function busyAtWake(f: WakeFacts): WakeDecision {
-  const { skippedSinceMs, busyWarnedAtMs } = f.state
-  if (!isPast(skippedSinceMs, f.nowMs) || f.nowMs - skippedSinceMs < f.busyWarnMs) return busy(f)
+  const { skippedSinceMs, busyWarnedAtMs, lastBusySkipMs } = f.state
+  const unbroken = isPast(skippedSinceMs, f.nowMs) && isPast(lastBusySkipMs, f.nowMs) && f.nowMs - lastBusySkipMs <= f.busyGapMs
+  if (!unbroken) return busy(f, true)
+  if (f.nowMs - skippedSinceMs < f.busyWarnMs) return busy(f)
   if (isPast(busyWarnedAtMs, f.nowMs) && f.nowMs - busyWarnedAtMs < f.busyWarnMs) return busy(f)
   return {
     action: 'skipped',
@@ -249,16 +266,14 @@ export function countWake(state: WakeState): WakeState {
 
 /** `state` with the run of busy skips over; the same object when there was none. */
 export function endBusyRun(state: WakeState): WakeState {
-  return state.skippedSinceMs === 0 && state.busyWarnedAtMs === 0 ? state : { ...state, skippedSinceMs: 0, busyWarnedAtMs: 0 }
+  const { skippedSinceMs, busyWarnedAtMs, lastBusySkipMs } = state
+  if (skippedSinceMs === 0 && busyWarnedAtMs === 0 && lastBusySkipMs === 0) return state
+  return { ...state, skippedSinceMs: 0, busyWarnedAtMs: 0, lastBusySkipMs: 0 }
 }
 
-function afterBusySkip(state: WakeState, warned: boolean, nowMs: number): WakeState {
-  const running = isPast(state.skippedSinceMs, nowMs)
-  return {
-    ...state,
-    skippedSinceMs: running ? state.skippedSinceMs : nowMs,
-    busyWarnedAtMs: warned ? nowMs : running ? state.busyWarnedAtMs : 0
-  }
+function afterBusySkip(state: WakeState, decision: Extract<WakeDecision, { action: 'skipped' }>, nowMs: number): WakeState {
+  if (decision.newRun) return { ...state, skippedSinceMs: nowMs, busyWarnedAtMs: 0, lastBusySkipMs: nowMs }
+  return { ...state, busyWarnedAtMs: decision.warning ? nowMs : state.busyWarnedAtMs, lastBusySkipMs: nowMs }
 }
 
 /** Starts the timer of an open check whose send time is unknown. */
@@ -270,7 +285,7 @@ function afterOpenCheckSkip(state: WakeState, cycle: number, nowMs: number): Wak
 
 /** Wake state after carrying out `decision`; `completed` is the completed check count and `nowMs` the time. */
 export function afterWake(state: WakeState, decision: WakeDecision, completed: number, nowMs: number): WakeState {
-  if (decision.action === 'skipped' && decision.reason === 'busy') return afterBusySkip(state, decision.warning === true, nowMs)
+  if (decision.action === 'skipped' && decision.reason === 'busy') return afterBusySkip(state, decision, nowMs)
   const next = endBusyRun(state)
   switch (decision.action) {
     case 'self-review':
@@ -316,7 +331,8 @@ export function readWakeState(file: string, reviewedCheck: number): { state: Wak
       checkSentAtMs: raw?.checkSentAtMs ?? 0,
       checkResends: raw?.checkResends ?? 0,
       skippedSinceMs: raw?.skippedSinceMs ?? 0,
-      busyWarnedAtMs: raw?.busyWarnedAtMs ?? 0
+      busyWarnedAtMs: raw?.busyWarnedAtMs ?? 0,
+      lastBusySkipMs: raw?.lastBusySkipMs ?? 0
     }
     if (
       isCount(raw?.wakes) &&

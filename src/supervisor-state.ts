@@ -1988,6 +1988,11 @@ interface WakeRecorder {
   decision(decision: WakeDecision, completed: number): void
 }
 
+interface WakeStateRecorder extends WakeRecorder {
+  /** Counts a check that is about to be sent again and saves that; false when it could not be saved. */
+  countResend(decision: WakeDecision, completed: number): boolean
+}
+
 /** A counter for the wake log: null when it cannot be read, never a made-up 0. */
 function countOrNull(filePath: string): number | null {
   try {
@@ -2010,11 +2015,18 @@ function logWake(
   }
 }
 
+/** Log a wake that was skipped before `executeWake` ran: another clock holds the lock, or a wake is still running. */
+export function logSkippedWake(paths: SupervisorPaths, mode: WakeMode, message: string, logError?: WakeOptions['logError']): void {
+  logWake(paths, { at: new Date().toISOString(), mode, action: 'skipped', message, supervisor: 'unknown' }, logError)
+}
+
 /**
  * One Mentat wake (`auto`), or an action the owner forced from the panel.
  * `decideWake` (src/wake.ts) decides what to send; this gathers its facts,
  * sends it and saves the wake state. A wake is counted even when it sends
- * nothing, and the state only records an action once it was sent. Every
+ * nothing, and the state only records an action once it was sent. The one
+ * exception is a re-send, counted and saved before it goes out, so that
+ * nothing that fails later can lift the limit on re-sends. Every
  * call, a failed one too, leaves one line in the wake log.
  */
 export async function executeWake(
@@ -2061,8 +2073,27 @@ async function runWake(
   let next = counted
   const nowMs = opts.nowMs ?? Date.now()
   let recorded = false
-  const recorder: WakeRecorder = {
+  let saved = read.state
+  const save = (): boolean => {
+    if (next === saved) return true
+    try {
+      writeWakeState(paths.wakeStatePath, next)
+      saved = next
+      return true
+    } catch (err: unknown) {
+      opts.logError?.('wake', `Could not save ${WAKE_STATE_FILE}: ${errorMessage(err)}`)
+      return false
+    }
+  }
+  const recorder: WakeStateRecorder = {
     presence: observer.presence,
+    countResend: (decision, completed) => {
+      // Not sent yet, so a /compact that a relaunch would settle is still owed.
+      next = { ...afterWake(counted, decision, completed, opts.nowMs ?? Date.now()), compactPending: counted.compactPending }
+      if (save()) return true
+      next = counted
+      return false
+    },
     // Recorded once the send succeeded, so the /compact grace starts when the self-review went out.
     decision: (decision, completed) => {
       observer.decision(decision, completed)
@@ -2070,6 +2101,8 @@ async function runWake(
       if (mode !== 'auto' && decision.action === 'skipped') return
       recorded = true
       next = afterWake(counted, decision, completed, opts.nowMs ?? Date.now())
+      // Saved at once: the hand-out of questions that follows a check can take long or be cut off.
+      if (decision.action !== 'skipped') save()
     }
   }
   try {
@@ -2086,13 +2119,7 @@ async function runWake(
     }
     return mode === 'auto' ? { ...res, wake: counted.wakes } : res
   } finally {
-    if (next !== read.state) {
-      try {
-        writeWakeState(paths.wakeStatePath, next)
-      } catch (err: unknown) {
-        opts.logError?.('wake', `Could not save ${WAKE_STATE_FILE}: ${errorMessage(err)}`)
-      }
-    }
+    save()
   }
 }
 
@@ -2110,7 +2137,7 @@ async function performWake(
   settings: PluginSettings,
   mode: WakeMode,
   wake: WakeState,
-  recorder: WakeRecorder,
+  recorder: WakeStateRecorder,
   opts: WakeOptions & { paths: SupervisorPaths }
 ): Promise<WakeResult> {
   const paths = opts.paths
@@ -2124,17 +2151,28 @@ async function performWake(
     const facts = { mode, supervisor: presence, supervisorState, completed, requested, state: wake, selfReviewEveryWakes, ...wakeLimits(settings), nowMs }
     return { decision: decideWake(facts), completed }
   }
-  /** Records a skip the rules decided and turns it into the wake's result. */
-  const skip = (decision: Extract<WakeDecision, { action: 'skipped' }>, completed: number, message = decision.message): WakeResult => {
+  /** Records a skip the rules decided and turns it into the wake's result; `reason` names the sessions that caused it. */
+  const skip = (decision: Extract<WakeDecision, { action: 'skipped' }>, completed: number, reason?: string): WakeResult => {
     recorder.decision(decision, completed)
-    if (!decision.warning) return { action: 'skipped', message }
-    return { action: 'skipped', message: decision.message, warning: true, ...(decision.reason === 'busy' ? { warningRepeats: true } : {}) }
+    if (!decision.warning) return { action: 'skipped', message: reason ?? decision.message }
+    const message = reason ? `${decision.message} ${reason}.` : decision.message
+    return { action: 'skipped', message, warning: true, ...(decision.reason === 'busy' ? { warningRepeats: true } : {}) }
   }
   /** The result of a check that was sent, led by the warning when it was sent again. */
   const checkResult = (decision: Extract<WakeDecision, { action: 'check' }>, message: string): WakeResult =>
     decision.warning
       ? { action: 'check', message: `${decision.warning} ${message}`, warning: true, warningText: decision.warning }
       : { action: 'check', message }
+
+  /** Called right before a check goes out: a re-send that cannot be counted is refused, or it would have no limit. */
+  const refuseUncounted = (decision: Extract<WakeDecision, { action: 'check' }>, completed: number): WakeResult | undefined => {
+    if (!decision.resend || recorder.countResend(decision, completed)) return undefined
+    return {
+      action: 'skipped',
+      warning: true,
+      message: `Check ${decision.cycle} is still open, but it was not sent again: the wake state cannot be written (${paths.wakeStatePath}).`
+    }
+  }
 
   const termList = await listAllTerminals(cli)
   const terminals = termList.terminals
@@ -2276,6 +2314,8 @@ async function performWake(
     const launchWorktree = targetWorktree.slice('path:'.length)
     const body = buildCheckBody(decision, launchWorktree, { live: liveAgentSessions(terminals, agents) })
     const args = await launchArgs(cli, readSelection(paths))
+    const refused = refuseUncounted(decision, completed)
+    if (refused) return refused
     const launched = await cli([
       'agent',
       'launch',
@@ -2290,9 +2330,9 @@ async function performWake(
       body
     ])
     const launchedHandle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
+    recorder.decision(decision, completed)
     writeCount(paths.requestedPath, cycle)
     markDigestSent(paths, digestCarried)
-    recorder.decision(decision, completed)
     const handedOut = await runAskHandoff(handoffPlan, {
       cli,
       paths,
@@ -2406,6 +2446,8 @@ async function performWake(
   const supervisorWorktree = typeof term.worktreePath === 'string' && term.worktreePath ? term.worktreePath : undefined
   const body = buildCheckBody(decision, supervisorWorktree, { live: liveAgentSessions(terminals, agents), supervisorHandle: activeHandle })
 
+  const refused = refuseUncounted(decision, completed)
+  if (refused) return found(refused)
   const res = await cli(
     [
       'orchestration',
@@ -2425,9 +2467,9 @@ async function performWake(
     ],
     { stdin: body }
   )
+  recorder.decision(decision, completed)
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)
-  recorder.decision(decision, completed)
   const handedOut = await runAskHandoff(handoffPlan, { cli, paths, supervisorHandle: activeHandle, supervisorWorktree, logError: opts.logError })
   return found(checkResult(decision, `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})${handedOut}`))
 }
