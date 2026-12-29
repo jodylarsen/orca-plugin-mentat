@@ -46,7 +46,7 @@ test('driver tab: every dynamic field is escaped', () => {
     mode: XSS, error: XSS, actProjects: [XSS], settingsProblems: [XSS], sessions: [s, { ...s, prUrl: XSS }], escalations: [s], counts: { blocked: XSS },
     gates: rules({
       file: XSS, sha256: XSS, problems: [XSS],
-      projects: [{ project: XSS, base: XSS, criteria: [XSS], gates: [gate({ id: XSS, kind: XSS, command: XSS, cwd: XSS, timeoutSeconds: XSS })], missingKinds: [XSS] }]
+      projects: [{ project: XSS, base: XSS, repo: XSS, host: XSS, criteria: [XSS], gates: [gate({ id: XSS, kind: XSS, command: XSS, cwd: XSS, timeoutSeconds: XSS })], missingKinds: [XSS] }]
     }),
     recent: [entry, { ...entry, event: XSS, result: XSS }, { ...entry, event: 'alarm' }]
   })
@@ -76,6 +76,14 @@ test('driver tab: Approve is offered only for rules that were read, have no prob
 test('driver tab: the rules show every gate in full and what is missing', () => {
   const html = render(view({ gates: rules({ projects: [{ project: 'example', base: 'main', gates: [gate(), gate({ id: 'guards', required: false })], missingKinds: ['test', 'static-analysis'] }] }) }))
   for (const text of ['cargo clippy -- -D warnings', 'folder .', '1800 seconds', 'required', 'advisory', 'the default', 'no test gate, no static check']) assert.ok(html.includes(text), text)
+})
+
+test('driver tab: the rules say which repository a project is pinned to', () => {
+  const shown = (project) => render(view({ gates: rules({ projects: [{ project: 'example', base: 'main', gates: [gate()], missingKinds: [], ...project }] }) }))
+  assert.ok(shown({}).includes('the worktree&#39;s own remote'))
+  assert.ok(shown({ repo: 'owner/name', host: 'forge.example' }).includes('owner/name on forge.example only'))
+  assert.ok(shown({ repo: 'owner/name' }).includes('owner/name only'))
+  assert.ok(shown({ host: 'forge.example' }).includes('any repository on forge.example'))
 })
 
 test('driver tab: only an https pull request is a link', () => {

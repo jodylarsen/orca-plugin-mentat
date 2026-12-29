@@ -572,6 +572,10 @@ export interface DriverSessionView {
 export interface DriverGateProjectView {
   project: string
   base: string
+  /** The repository the project is pinned to (`owner/name`); absent: the worktree's own remote is asked. */
+  repo?: string
+  /** The forge host the project is pinned to; absent: any configured forge. */
+  host?: string
   /** The project's own completion criteria; absent: the default applies. */
   criteria?: CriterionKind[]
   gates: Array<{ id: string; kind: GateKind; command: string; cwd: string; timeoutSeconds: number; required: boolean }>
