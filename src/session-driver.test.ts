@@ -321,6 +321,19 @@ describe('bases and merges', () => {
     }
   })
 
+  it('does not tell of one again when the forge works out whether it conflicts', () => {
+    const into = (mergeable: 'yes' | 'no' | 'unknown') => facts({ pr: pr({ base: 'parent', mergeable }) })
+    const first = decide({ facts: into('unknown') })
+    assert.deepEqual(first.decision.actions.map((a) => a.kind), ['escalate'])
+    const later = (['no', 'yes', 'no'] as const).reduce((before, mergeable, i) => {
+      const now = decide({ record: before.record, facts: into(mergeable), now: NOW + (i + 1) * MIN })
+      assert.deepEqual([now.decision.rule, now.decision.actions, now.decision.alarms, now.decision.factsKey], ['pr-base-mismatch', [], [], first.decision.factsKey], mergeable)
+      return now
+    }, first)
+    const moved = decide({ record: later.record, facts: facts({ pr: pr({ base: 'release' }) }), now: NOW + 5 * MIN })
+    assert.deepEqual(moved.decision.actions.map((a) => a.kind), ['escalate'], 'another wrong base is news')
+  })
+
   it('says why it waits for the merge check, and lists a wait that lasts', () => {
     const suspected = facts({ pr: pr({ mergeable: 'unknown', conflictSuspected: true }) })
     const first = decide({ facts: suspected })

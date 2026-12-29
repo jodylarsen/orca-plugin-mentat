@@ -59,14 +59,16 @@ export const DEFAULT_DRIVER_SETTINGS: DriverSettings = {
  * A hash of the state and the facts behind it: 16 hex characters. Time, the session's status and its
  * last message are not in it, so a session that ignores a nudge keeps its key and runs into the cap.
  * `asksForGates` false: nothing waits for the project's gates, so what a run of them finds is no news.
+ * `asksForConflict` false: the step is not about a conflict. A forge works that out late and again after
+ * each change of the base, so for work that is blocked by something else it is no news.
  */
-export function computeFactsKey(state: WorkState, facts: SessionFacts, asksForGates = true): string {
+export function computeFactsKey(state: WorkState, facts: SessionFacts, { asksForGates = true, asksForConflict = true } = {}): string {
   const { git, pr, review, gates } = facts
   const basis = [
     state,
     git && [git.tip, git.branch, git.dirty > 0, git.untracked > 0, git.upstream, git.ahead, git.mergedIntoBase, git.base, git.baseRef, ...(git.tracked ? [git.tracked.name, git.tracked.ahead] : []), ...(git.treeUnknown !== undefined ? ['tree unknown'] : [])],
     pr && pr !== 'none'
-      ? [pr.number, pr.head, pr.base, pr.ci, [...pr.ciFailing].sort(), pr.draft, pr.mergeable === 'no', pr.merged, pr.closed]
+      ? [pr.number, pr.head, pr.base, pr.ci, [...pr.ciFailing].sort(), pr.draft, asksForConflict && pr.mergeable === 'no', pr.merged, pr.closed]
       : [pr, facts.prSource],
     review && review !== 'none' ? [review.head, review.verdict, review.round, review.basis] : [review, facts.reviewSource],
     gates && [
@@ -441,7 +443,10 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const ctx = buildContext(input, base, resolved)
   const { verdict: ruled, roundCap, workStep } = applyRules(ctx)
   // The key of the state the rules gave: at a nudge cap it stays the key the nudges were counted for.
-  const factsKey = computeFactsKey(ruled.state, facts, ctx.criteria.some((c) => c.kind === 'gates-pass'))
+  const factsKey = computeFactsKey(ruled.state, facts, {
+    asksForGates: ctx.criteria.some((c) => c.kind === 'gates-pass'),
+    asksForConflict: [ruled.rule, ruled.then].includes('resolve-conflict')
+  })
   const guards = applyGuards(ctx, ruled, factsKey)
   const { verdict, actions: guarded, held, step } = guards
 

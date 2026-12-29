@@ -320,7 +320,9 @@ exit routine is just not asked for.
 
 The **facts key** is a hash of the state and the facts behind it (tip, dirty flags, remote branches
 and their distance, base, pull request number, head, base and CI state, draft and conflict flags, verdict and
-round, and, when the work asks for `gates-pass`, gate failures and due gates). Time and session status
+round, and, when the work asks for `gates-pass`, gate failures and due gates). The conflict flag counts
+only when the due step is to resolve the conflict: a forge works it out late, so for work that is
+blocked by something else, such as a wrong base, it would tell of the same work twice. Time and session status
 are not in it, nor is what an advisory run finds. It keeps alarms and
 journal entries from repeating.
 
@@ -835,7 +837,16 @@ Pushed (§3):
   still counts as not pushed.
 - A branch pushed without `-u` leaves no trace once its remote branch is deleted and pruned. While the
   forge cannot be read, it then looks like one that was never pushed.
-- Pull requests are looked up by the name of the local branch, also when the work was pushed under another.
+- A branch pushed under another name on `origin`, and not tracked, is not seen as pushed. A tracked one is.
+  Either way its pull request is looked up under the name of the local branch.
+
+Base and merges (§3):
+
+- Work whose pull request was closed without a merge, and which reached the base under another pull
+  request or as a squashed commit, shows as `blocked` with `pr-closed`. The driver does not compare
+  content, so it cannot tell that the work is in.
+- Without a rules file a project's base is taken to be the repository's default branch. In a project that
+  merges into another branch, work shows `pr-base-mismatch` until the project's rules entry names the base.
 
 Sessions:
 
@@ -859,6 +870,10 @@ Git filters (§10):
 
 Forges and gates:
 
+- Each pass asks the forge again. With 30 sessions that have work that was 64 requests a pass, about 1,900
+  an hour at the default interval. The cache of 60 seconds only serves the second look before an act.
+- A process that does not trust the certificate of a forge reads nothing from it. The Driver tab then says
+  that the forge does not answer (§7).
 - On a forge that ignores the filter by branch, a branch without a pull request in a repository with
   100 or more closed ones stays "not read", never "none".
 - A gate command that runs when the plugin is reloaded is not ended (§5.2).
