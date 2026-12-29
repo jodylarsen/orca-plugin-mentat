@@ -38,7 +38,9 @@ interface Harness {
 
 /** The git subcommand in `args`, after the options that stand before it. */
 const commandOf = (args: readonly string[]): string => args.find((a, i) => !a.startsWith('-') && args[i - 1] !== '-c') ?? ''
-const ENV = { PATH: process.platform === 'win32' ? process.env.PATH : '/usr/bin' }
+/** A configuration folder that does not exist, so no test reads the real user's ignore file. */
+const NO_CONFIG = path.join(os.tmpdir(), 'mentat-gates-no-such-config')
+const ENV = { PATH: process.platform === 'win32' ? process.env.PATH : '/usr/bin', XDG_CONFIG_HOME: NO_CONFIG }
 
 /** A run whose git answers come from `state`; `onRun` may change the state or the result of a gate. */
 function harness(gates: GateDef[], onRun: (id: string, state: Harness['state']) => Partial<TestRunResult> | void = () => {}, over: Partial<GateRunInput> = {}): Harness {
@@ -52,6 +54,7 @@ function harness(gates: GateDef[], onRun: (id: string, state: Harness['state']) 
     gitCalls.push([...args])
     const command = commandOf(args)
     if (command === state.failGit) return { code: 128, stdout: '', stderr: 'fatal: broken' }
+    if (command === 'config') return { code: 1, stdout: '', stderr: '' } // not set
     const answers: Record<string, string> = { 'rev-parse': `${state.head}\n`, status: state.status, 'ls-files': args.includes('--others') ? state.others : state.tags, diff: state.diff }
     return { code: 0, stdout: answers[command], stderr: '' }
   }
@@ -162,14 +165,14 @@ describe('runGates: a changed tree voids the run', () => {
 
   it('keeps the receipts from before the change', async () => {
     const h = harness([gate('a'), gate('b'), gate('c')], (id, state) => {
-      if (id === 'b') state.status = '?? new.txt\n'
+      if (id === 'b') state.others = 'new.txt\0'
     })
     const out = await runGates(h.input)
     assert.deepEqual(out.receipts.map((r) => r.gateId), ['a'])
     assert.ok(out.voided)
   })
 
-  for (const failGit of ['rev-parse', 'status', 'ls-files']) {
+  for (const failGit of ['rev-parse', 'status', 'ls-files', 'config']) {
     it(`voids when git ${failGit} fails`, async () => {
       const h = harness([gate('a')])
       h.state.failGit = failGit
@@ -178,6 +181,13 @@ describe('runGates: a changed tree voids the run', () => {
       assert.match(out.voided ?? '', /broken/)
     })
   }
+
+  it('asks for the status without running git inside a submodule', async () => {
+    const h = harness([gate('a')])
+    await runGates(h.input)
+    const status = h.gitCalls.find((c) => commandOf(c) === 'status') ?? []
+    assert.ok(status.includes('--ignore-submodules=dirty'))
+  })
 
   it('voids when the git runner throws, and frees the slot', async () => {
     const h = harness([gate('a')])
@@ -242,23 +252,30 @@ describe('runGates: the built-in diff guards', () => {
 })
 
 describe('runGates: real git and a real command', () => {
-  const git: GitRunner = (cwd, args) =>
+  const gitWith = (extra: Record<string, string>): GitRunner => (cwd, args) =>
     new Promise((resolve) => {
-      const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }
+      const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', XDG_CONFIG_HOME: NO_CONFIG, ...extra }
       execFile('git', [...args], { cwd, env }, (err, stdout, stderr) => resolve({ code: err ? (typeof err.code === 'number' ? err.code : null) : 0, stdout, stderr }))
     })
   const node = (id: string, code: string, over: Partial<GateDef> = {}): GateDef => gate(id, { argv: [process.execPath, '-e', code], ...over })
 
   interface Repo {
     root: string
+    /** The home folder and the global git configuration of the repository's owner; both start empty. */
+    home: string
+    globalConfig: string
     git: (...args: string[]) => Promise<string>
     write: (file: string, text: string) => void
     commit: () => Promise<string>
-    run: (gates: GateDef[], mergeBase?: string) => ReturnType<typeof runGates>
+    run: (gates: GateDef[], mergeBase?: string, env?: Record<string, string | undefined>) => ReturnType<typeof runGates>
   }
   /** A repository with `a.py` holding `fail` and a `.gitignore` for `out/`, committed. */
   async function repo(): Promise<Repo> {
     const root = tempDir()
+    const home = tempDir()
+    const globalConfig = path.join(home, 'gitconfig')
+    fs.writeFileSync(globalConfig, '')
+    const git = gitWith({ GIT_CONFIG_GLOBAL: globalConfig, HOME: home, USERPROFILE: home })
     const run = async (...args: string[]): Promise<string> => {
       const r = await git(root, ['-c', 'user.name=Example', '-c', 'user.email=example@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args])
       assert.equal(r.code, 0, r.stderr)
@@ -276,8 +293,8 @@ describe('runGates: real git and a real command', () => {
     await commit()
     const slot = createSemaphore(1)
     return {
-      root, git: run, write, commit,
-      run: async (gates, mergeBase) => runGates({ worktreePath: root, tip: await run('rev-parse', 'HEAD'), mergeBase, gates, deps: { runCommand: runTestCommand, git, now: () => NOW, logDir: tempDir(), slot } })
+      root, home, globalConfig, git: run, write, commit,
+      run: async (gates, mergeBase, env = { XDG_CONFIG_HOME: NO_CONFIG }) => runGates({ worktreePath: root, tip: await run('rev-parse', 'HEAD'), mergeBase, gates, deps: { runCommand: runTestCommand, git, now: () => NOW, logDir: tempDir(), slot, env: { ...process.env, HOME: home, USERPROFILE: home, ...env } } })
     }
   }
   /** Passes only when the file on disk says so, whatever the commit says. */
@@ -303,7 +320,7 @@ describe('runGates: real git and a real command', () => {
       assert.equal(await r.git('status', '--porcelain'), '', 'git status alone sees nothing')
       const out = await r.run([reads])
       assert.deepEqual(out.receipts, [])
-      assert.match(out.voided ?? '', /the index hides changes to a\.py/)
+      assert.match(out.voided ?? '', /the index hides changes to "a\.py"/)
     })
   }
 
@@ -327,6 +344,101 @@ describe('runGates: real git and a real command', () => {
       assert.deepEqual(out.receipts, [])
       assert.match(out.voided ?? '', /conftest\.py/)
     }
+  })
+
+  const exclude = (r: Repo, patterns: string): void => {
+    fs.mkdirSync(path.join(r.root, '.git', 'info'), { recursive: true })
+    fs.writeFileSync(path.join(r.root, '.git', 'info', 'exclude'), patterns)
+  }
+  /** Write a file and its folders in the repository. */
+  const plant = (r: Repo, file: string): void => {
+    fs.mkdirSync(path.dirname(path.join(r.root, file)), { recursive: true })
+    r.write(file, 'x\n')
+  }
+
+  it('runs beside the state files of agent tools, which only private rules hide', async () => {
+    const r = await repo()
+    exclude(r, '.claude/\n.mentat/\n')
+    for (const file of ['.claude/settings.local.json', '.claude/worktrees/one/a.py', 'packages/core/.claude/scheduled_tasks.lock', '.mentat/example.mentat']) plant(r, file)
+    await r.git('init', '-q', path.join(r.root, '.claude', 'worktrees', 'nested'))
+    const out = await r.run([reads])
+    assert.deepEqual([out.voided, out.receipts.length], [undefined, 1])
+  })
+
+  it('voids on names that only look like those of agent tools', async () => {
+    for (const file of ['sub/.mentat/x', '.mentat.py', '.claude.py', 'x.claude/y']) {
+      const r = await repo()
+      exclude(r, `${file}\n`)
+      plant(r, file)
+      const out = await r.run([reads])
+      assert.deepEqual(out.receipts, [], file)
+      assert.ok(out.voided?.includes(JSON.stringify(file)), out.voided)
+    }
+  })
+
+  it('still voids on a tracked change in an agent tool folder', async () => {
+    const r = await repo()
+    plant(r, '.claude/settings.json')
+    await r.commit()
+    r.write('.claude/settings.json', 'changed\n')
+    assert.match((await r.run([reads])).voided ?? '', /uncommitted/)
+  })
+
+  it('names up to three private files, quoted, and says what to do', async () => {
+    const r = await repo()
+    exclude(r, 'p*\n')
+    for (const n of [1, 2, 3, 4, 5]) plant(r, `p${n}`)
+    assert.equal((await r.run([reads])).voided, 'the worktree has untracked files that no .gitignore names: "p1", "p2", "p3" and 2 more; list them in .gitignore or remove them')
+  })
+
+  describe('the global ignore file of the owner', () => {
+    const cases: Array<[string, (r: Repo) => Promise<Record<string, string | undefined>>]> = [
+      ['set in the global configuration', async (r) => {
+        const file = path.join(tempDir(), 'ignore')
+        fs.writeFileSync(file, 'notes.txt\n')
+        await r.git('config', '--file', r.globalConfig, 'core.excludesFile', file)
+        return { XDG_CONFIG_HOME: NO_CONFIG }
+      }],
+      ['set with ~', async (r) => {
+        fs.writeFileSync(path.join(r.home, 'ignore'), 'notes.txt\n')
+        await r.git('config', '--file', r.globalConfig, 'core.excludesFile', '~/ignore')
+        return { XDG_CONFIG_HOME: NO_CONFIG }
+      }],
+      ['in XDG_CONFIG_HOME', async () => {
+        const xdg = tempDir()
+        fs.mkdirSync(path.join(xdg, 'git'))
+        fs.writeFileSync(path.join(xdg, 'git', 'ignore'), 'notes.txt\n')
+        return { XDG_CONFIG_HOME: xdg }
+      }],
+      ['in .config under the home folder', async (r) => {
+        fs.mkdirSync(path.join(r.home, '.config', 'git'), { recursive: true })
+        fs.writeFileSync(path.join(r.home, '.config', 'git', 'ignore'), 'notes.txt\n')
+        return { XDG_CONFIG_HOME: undefined }
+      }]
+    ]
+    for (const [name, setUp] of cases) {
+      it(`hides files when ${name}, also with another file set in the repository`, async () => {
+        const r = await repo()
+        const env = await setUp(r)
+        plant(r, 'notes.txt')
+        assert.equal((await r.run([reads], undefined, env)).voided, undefined)
+        const own = path.join(tempDir(), 'own')
+        fs.writeFileSync(own, 'conftest.py\n')
+        await r.git('config', 'core.excludesFile', own)
+        assert.equal((await r.run([reads], undefined, env)).voided, undefined)
+        plant(r, 'conftest.py')
+        assert.match((await r.run([reads], undefined, env)).voided ?? '', /names: "conftest\.py";/)
+      })
+    }
+    it('means no patterns when the file is missing or its path is relative', async () => {
+      for (const value of [path.join(NO_CONFIG, 'gone'), 'ignore']) {
+        const r = await repo()
+        await r.git('config', '--file', r.globalConfig, 'core.excludesFile', value)
+        assert.equal((await r.run([reads])).voided, undefined)
+        r.write('ignore', '*\n')
+        assert.match((await r.run([reads])).voided ?? '', /"ignore"/)
+      }
+    })
   })
 
   it('voids when loose stat settings hide a change of the same size and time', { skip: process.platform === 'win32' && 'git records no inode on Windows' }, async () => {
@@ -387,8 +499,9 @@ describe('runGates: real git and a real command', () => {
   it('runs a gate in a linked worktree', async () => {
     const r = await repo()
     const linked = path.join(tempDir(), 'linked')
+    const git = gitWith({ GIT_CONFIG_GLOBAL: r.globalConfig })
     await r.git('worktree', 'add', '-q', '-b', 'other', linked)
-    const out = await runGates({ worktreePath: linked, tip: await r.git('rev-parse', 'HEAD'), gates: [reads], deps: { runCommand: runTestCommand, git, now: () => NOW, logDir: tempDir(), slot: createSemaphore(1) } })
+    const out = await runGates({ worktreePath: linked, tip: await r.git('rev-parse', 'HEAD'), gates: [reads], deps: { runCommand: runTestCommand, git, now: () => NOW, logDir: tempDir(), slot: createSemaphore(1), env: { ...process.env, XDG_CONFIG_HOME: NO_CONFIG } } })
     assert.deepEqual([out.voided, out.receipts.length], [undefined, 1])
   })
 })
@@ -465,7 +578,7 @@ describe('resolveCommand', () => {
       const h = harness([gate('a')])
       const pathEnv = [h.input.worktreePath, dir].join(path.delimiter)
       fs.writeFileSync(path.join(h.input.worktreePath, 'run'), '', { mode: 0o755 })
-      const [r] = (await runGates({ ...h.input, deps: { ...h.input.deps, env: { PATH: pathEnv } } })).receipts
+      const [r] = (await runGates({ ...h.input, deps: { ...h.input.deps, env: { ...ENV, PATH: pathEnv } } })).receipts
       assert.deepEqual(h.ran.map((o) => o.argv), found ? [[path.join(tools, 'run'), 'a']] : [])
       assert.equal(r.passed, found)
       assert.equal(r.commandHash, gateCommandHash(gate('a')))
