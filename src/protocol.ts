@@ -1,3 +1,4 @@
+import type { AgentPluginsView } from './agent-plugins'
 import type { DriverMode, DriverView } from './driver-types'
 import type { SupervisorTargetProject } from './supervisor-target'
 export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | 'error' | 'unknown'
@@ -354,6 +355,8 @@ export interface SupervisorSnapshot {
   sessionStateMachine?: StateMachineView
   /** The review process, for the Review tab. */
   review?: ReviewProcessView
+  /** The Mentat plugin in each agent tool, for the Review tab's Agent plugins card. */
+  agentPlugins?: AgentPluginsView
   /** The owner briefing shown at the top of the Briefings tab. */
   ownerBriefing?: OwnerBriefingView
   /** The session driver, for the Driver tab. Absent until the driver has reported. */
@@ -408,6 +411,8 @@ export interface PluginSettings {
   briefingEveryHours?: number
   /** Folder of the supervisor prompt files: absolute, or starting with `~/`; empty is `<home>/prompts/orca-supervisor`. */
   supervisorPromptDir?: string
+  /** Add the Mentat plugin to the agent tools found on this machine when Mentat starts (default true). */
+  agentPluginsAutoInstall?: boolean
   /** The session driver's switch; an unknown value is read as `observe`. */
   driverMode: DriverMode
   /** Seconds between the driver's passes (30-3600). */
