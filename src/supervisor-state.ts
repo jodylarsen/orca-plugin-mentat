@@ -1782,6 +1782,7 @@ export function blockedAgentRefs(agents: any[], terminals: any[], supervisorHand
     .filter((a) => a.handle && a.handle !== supervisorHandle)
 }
 
+/** How many of the newest question sessions are remembered whether or not Orca still lists them. */
 const MAX_ASK_SESSIONS = 50
 /** A launch that timed out may still have started a session, which would ask twice: wait longer than for other calls. */
 const ASK_LAUNCH_TIMEOUT_MS = 60_000
@@ -1797,8 +1798,14 @@ export function readAskSessions(paths: SupervisorPaths): string[] {
   }
 }
 
-function noteAskSession(paths: SupervisorPaths, handle: string): void {
-  const next = [...readAskSessions(paths).filter((h) => h !== handle), handle].slice(-MAX_ASK_SESSIONS)
+/**
+ * Remember a question session. An older one is forgotten only when its terminal is gone: the session
+ * driver tells a question session by this list. `listed`: every terminal Orca has, null when that is
+ * not known, and then none is forgotten.
+ */
+export function noteAskSession(paths: SupervisorPaths, handle: string, listed: ReadonlySet<string> | null): void {
+  const all = [...readAskSessions(paths).filter((h) => h !== handle), handle]
+  const next = all.filter((h, i) => i >= all.length - MAX_ASK_SESSIONS || listed === null || listed.has(h))
   const tmp = `${paths.askSessionsPath}.${process.pid}.tmp`
   fs.mkdirSync(path.dirname(paths.askSessionsPath), { recursive: true })
   fs.writeFileSync(tmp, `${JSON.stringify(next)}\n`, 'utf8')
@@ -1823,6 +1830,8 @@ interface HandoffRun {
   paths: SupervisorPaths
   supervisorHandle?: string
   supervisorWorktree?: string
+  /** Every terminal Orca has; null when the list was cut. */
+  listedTerminals: ReadonlySet<string> | null
   logError?: (source: string, message: string) => void
 }
 
@@ -1882,7 +1891,7 @@ async function runAskHandoff(plan: HandoffPlan, run: HandoffRun): Promise<string
         { timeoutMs: ASK_LAUNCH_TIMEOUT_MS }
       )
       const handle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
-      if (handle) noteAskSession(paths, handle)
+      if (handle) noteAskSession(paths, handle, run.listedTerminals)
     })
   }
   return `; handed out ${handed} owner question(s)${failed ? `, ${failed} failed and wait for the next batch` : ''}`
@@ -2198,6 +2207,7 @@ async function performWake(
 
   const termList = await listAllTerminals(cli)
   const terminals = termList.terminals
+  const listedTerminals = termList.truncated ? null : new Set(terminals.map((t) => String(t.handle)))
   const precheck = await runSupervisorPrecheck(settings, paths, cli, terminals)
   if (!precheck.ok) {
     if (precheck.active.length > 0) {
@@ -2362,6 +2372,7 @@ async function performWake(
       paths,
       supervisorHandle: launchedHandle || undefined,
       supervisorWorktree: launchWorktree,
+      listedTerminals,
       logError: opts.logError
     })
     return {
@@ -2494,6 +2505,6 @@ async function performWake(
   recorder.decision(decision, completed)
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)
-  const handedOut = await runAskHandoff(handoffPlan, { cli, paths, supervisorHandle: activeHandle, supervisorWorktree, logError: opts.logError })
+  const handedOut = await runAskHandoff(handoffPlan, { cli, paths, supervisorHandle: activeHandle, supervisorWorktree, listedTerminals, logError: opts.logError })
   return found(checkResult(decision, `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})${handedOut}`))
 }

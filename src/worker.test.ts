@@ -1045,6 +1045,24 @@ describe('Supervisor session picked in the panel', () => {
       assert.equal(of(calls, 'orchestration', 'send').length, 0)
     })
 
+    for (const truncated of [false, true]) {
+      it(`remembers a question session of long ago while its terminal is ${truncated ? 'not known to be gone' : 'there'}`, async () => {
+        const paths = makeTempPaths()
+        writeBriefs(paths)
+        const old = Array.from({ length: 50 }, (_, i) => `term_old_${i}`)
+        fs.writeFileSync(paths.askSessionsPath, JSON.stringify(old))
+        const listed = [...terminals, { handle: 'term_old_0', tabId: 't8', leafId: 'l', connected: true, writable: true }]
+        const cli = targetCli({ worktrees: [MAIN], terminals: listed, agents }, [])
+        const cutCli = async (args: string[], options?: { stdin?: string }) => {
+          const res = await cli(args, options)
+          return truncated && args[0] === 'terminal' && args[1] === 'list' ? { ...res, truncated: true } : res
+        }
+        await executeWake(settings, 'auto', { paths, nowMs: at(8, 32), cli: cutCli, skipLockCheck: true })
+        const kept = readAskSessions(paths)
+        assert.deepEqual([kept[0], kept.length], ['term_old_0', 51])
+      })
+    }
+
     it('hands nothing out between batches', async () => {
       const paths = makeTempPaths()
       writeBriefs(paths)

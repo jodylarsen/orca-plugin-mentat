@@ -11,7 +11,7 @@ import type { GateDef } from './driver-types'
 import { createSupervisorWatch, type DriverWiringDeps } from './driver-wiring'
 import { FakeWorld, MINUTE, actSettings, passDeps, pluginSettings, policyWith, recordFiles, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import type { PluginSettings } from './protocol'
-import { defaultPaths, type SupervisorPaths } from './supervisor-state'
+import { defaultPaths, noteAskSession, readAskSessions, type SupervisorPaths } from './supervisor-state'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -111,6 +111,38 @@ describe('the supervisor of a picked project', () => {
     const { watch, pass, states } = setup(TARGET, 'term_home', [session('s1'), DIRTY])
     const res = await pass({ senderProblem: () => null })
     assert.deepEqual([res.error, states(res), watch.sender()], [undefined, ['local:s1'], ''])
+  })
+})
+
+describe('the first of 51 question sessions, started while the driver was off', () => {
+  const HANDLES = Array.from({ length: 51 }, (_, i) => (i === 0 ? 'term_ask' : `term_ask_${i}`))
+  /** Each hand-out sees the first session in Orca's list; `cut`: only part of the list came. */
+  const startAll = (paths: SupervisorPaths, cut = false): void => HANDLES.forEach((handle) => noteAskSession(paths, handle, cut ? null : new Set(['term_ask', 'term_sup'])))
+
+  it('is not driven while it is in the worktree of the supervisor, whatever the list holds', async () => {
+    const { paths, world, pass, states } = setup(TARGET, 'term_sup', [there('ask'), DIRTY], [there('sup'), DIRTY])
+    fs.writeFileSync(paths.askSessionsPath, JSON.stringify(HANDLES.slice(1)))
+    world.policy = GATES
+    const res = await pass()
+    assert.deepEqual([res.error, world.sent, world.started, states(res)], [undefined, [], [], []])
+  })
+
+  for (const cut of [false, true]) {
+    it(`is not driven after the owner picks another supervisor either${cut ? ', also when the lists were cut' : ''}`, async () => {
+      const { paths, world, pass } = setup({ supervisorTarget: 'session:term_sup' }, 'term_sup', [there('ask'), DIRTY], [session('sup'), DIRTY], [session('s1'), DIRTY])
+      startAll(paths, cut)
+      world.policy = GATES
+      await pass()
+      assert.deepEqual([world.sent.map((n) => n.identity.sessionId), world.started.map((g) => g.worktreePath)], [['s1'], []])
+    })
+  }
+
+  it('leaves the list once its terminal is gone', () => {
+    const { paths } = setup(TARGET, 'term_sup')
+    startAll(paths)
+    noteAskSession(paths, 'term_new', new Set(['term_ask_30']))
+    const kept = readAskSessions(paths)
+    assert.deepEqual([kept.length, kept.includes('term_ask'), kept.at(-1)], [50, false, 'term_new'])
   })
 })
 
