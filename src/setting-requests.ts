@@ -5,7 +5,7 @@
  */
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { errorText } from './driver-scrub'
+import { cleanText, errorText } from './driver-scrub'
 import {
   judgeSettingChange,
   loggedSetting,
@@ -26,18 +26,29 @@ export type SetSettingAnswer =
       key: string
       previous: SettingValue | null
       value: SettingValue | null
-      /** Set when the value is stored but the worker goes on with another one. */
+      /** Set when the value is stored but not in force, or not known to be. */
       note?: string
     }
   | Refusal
+
+export interface StoredSetting {
+  /** The value as it was stored: a target is trimmed first. */
+  value: SettingValue
+  /** Why the worker could not take it up, or null. */
+  problem: string | null
+}
 
 export interface SettingRequestDeps {
   /** orca-plugin.json, or null when its place is not known. */
   manifest: string | null
   /** Reads the settings afresh; throws when that fails. */
   context: () => Promise<SettingContext>
-  /** Stores the value and waits until the worker has taken it up. */
-  store: (key: string, value: SettingValue) => Promise<void>
+  /** Changes the setting and waits until the worker has taken it up, or failed to. Throws when it was refused or not stored. */
+  store: (key: string, value: SettingValue) => Promise<StoredSetting>
+  /** The settings as Orca has them now; throws when that fails. */
+  readStored: () => Promise<Readonly<Record<string, unknown>>>
+  /** Why the worker itself set a setting back, when it did; null when it knows of no reason. */
+  whySetBack: (key: string) => string | null
   /** What the worker uses for this setting now; undefined for one it does not keep. */
   inForce: (key: string) => unknown
   log: (line: string) => void
@@ -76,22 +87,44 @@ export function createSettingRequests(deps: SettingRequestDeps): SettingRequests
     return { ok: false, error }
   }
 
-  const noteFor = (key: string, value: SettingValue): { note?: string } => {
+  /** What is stored now, with the reason when that cannot be told. */
+  const readBack = async (key: string): Promise<{ value: unknown } | { error: string }> => {
+    try {
+      const stored = await deps.readStored()
+      return { value: Object.hasOwn(stored, key) ? stored[key] : undefined }
+    } catch (err: unknown) {
+      return { error: `the settings could not be read back: ${errorText(err)}` }
+    }
+  }
+
+  const notKept = (key: string, asked: SettingValue, now: unknown): string => {
+    const why = deps.whySetBack(key)
+    return why === null
+      ? `${key} is stored as ${loggedSetting(key, now)} now, not as ${loggedSetting(key, asked)}: the change was not stored, or was undone at once.`
+      : `${key} was not changed: Mentat set it back to ${loggedSetting(key, now)}, because ${cleanText(why)}`
+  }
+
+  const noteFor = (key: string, value: SettingValue, problem: string | null): { note?: string } => {
+    if (problem !== null) return { note: `Stored, but Mentat could not take it up: ${cleanText(problem)}` }
     const used = deps.inForce(key)
     if (used === undefined || trimmed(used) === trimmed(value)) return {}
-    return { note: `Stored, but Mentat goes on with ${loggedSetting(key, used)}; see the plugin's log.` }
+    return { note: `Stored, but not in force: Mentat uses ${loggedSetting(key, used)}.` }
   }
 
   const change = async (input: unknown): Promise<SetSettingAnswer> => {
-    const { key, value } = (typeof input === 'object' && input !== null ? input : {}) as { key?: unknown; value?: unknown }
+    const { key: named, value: asked } = (typeof input === 'object' && input !== null ? input : {}) as { key?: unknown; value?: unknown }
     const definitions = readDefinitions(deps.manifest)
     const context = await deps.context()
-    const judged = judgeSettingChange(definitions, key, value, context)
+    const judged = judgeSettingChange(definitions, named, asked, context)
     if (!judged.ok) return refuse(judged.error)
-    const previous = Object.hasOwn(context.stored, judged.key) ? context.stored[judged.key] : undefined
-    await deps.store(judged.key, judged.value)
-    deps.log(`Setting ${judged.key} changed from ${loggedSetting(judged.key, previous)} to ${loggedSetting(judged.key, judged.value)}`)
-    return { ok: true, key: judged.key, previous: shownSetting(judged.key, previous), value: shownSetting(judged.key, judged.value), ...noteFor(judged.key, judged.value) }
+    const { key } = judged
+    const previous = Object.hasOwn(context.stored, key) ? context.stored[key] : undefined
+    const { value, problem } = await deps.store(key, judged.value)
+    const now = await readBack(key)
+    if ('value' in now && now.value !== value) return refuse(notKept(key, value, now.value))
+    const note = noteFor(key, value, problem ?? ('error' in now ? now.error : null))
+    deps.log(`Setting ${key} is now ${loggedSetting(key, value)}, before: ${loggedSetting(key, previous)}${note.note ? `. ${note.note}` : ''}`)
+    return { ok: true, key, previous: shownSetting(key, previous), value: shownSetting(key, value), ...note }
   }
 
   return {

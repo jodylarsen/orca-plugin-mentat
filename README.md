@@ -444,17 +444,21 @@ orca plugin dev request <plugin-key> mentat.setSetting --data '{"key":"prReviewT
 and whether that value is valid, and the `problems` found. Orca may report the
 default as the stored value of a setting nobody changed.
 
-`mentat.setSetting` changes one setting, with the same effect as the settings
-screen. It answers `{ "ok": true, "key", "previous", "value" }`, or
-`{ "ok": false, "error" }` and stores nothing. **Check `ok`:** a refusal is an
-answer, so the command itself still succeeds. A value is never corrected: a
-number must be a number (`30`, not `"30"`) within its range, and an unknown key
-is refused. A `note` in the answer means that the value is stored but Mentat
-goes on with another one, for example when another clock holds the clock lock.
+`mentat.setSetting` changes one setting. `supervisorTarget` and `driverMode`
+change the way they do in the Mentat panel: a session that is not connected is
+refused, and the mode is written in the driver's journal. It answers
+`{ "ok": true, "key", "previous", "value" }`, or `{ "ok": false, "error" }` when
+the setting did not change. **Check `ok`:** a refusal is an answer, so the
+command itself still succeeds. A value is never corrected: a number must be a
+number (`30`, not `"30"`) within its range, and an unknown key is refused.
+`clockEnabled` also fails when another clock holds the clock lock, because
+Mentat then sets it back to `false`. A `note` in the answer means that the value
+is stored but not in force, and says what Mentat uses instead or why it could
+not take the value up.
 
 For `prReviewTokenFile` the path of the file is stored, never its content; do
-not put a token in any setting. A password in a URL is redacted in answers and
-in the log.
+not put a token in any setting. A stored value there that is no path is not
+shown. A password in a URL is redacted in answers and in the log.
 
 ## Error log
 

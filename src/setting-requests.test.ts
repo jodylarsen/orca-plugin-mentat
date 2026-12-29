@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it, mock } from 'node:test'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { mockHost, mountWorker } from 'orca/testing'
+import { driverPaths } from './driver-store'
 import { ERROR_LOG_FILE } from './error-log'
 import { manifestFile } from './setting-requests'
 import { defaultPaths, type SupervisorPaths } from './supervisor-state'
@@ -147,13 +148,13 @@ describe('mentat.setSetting', () => {
   it('takes the value up once, whether or not the listener hears the own change', async () => {
     const heard = await mount()
     const before = heard.w.logs.length
-    await heard.set('driverMode', 'off')
+    await heard.set('refreshSeconds', 30)
     await flush()
     const viaScreen = await mount()
-    await viaScreen.changeInSettingsScreen('driverMode', 'off')
+    await viaScreen.changeInSettingsScreen('refreshSeconds', 30)
     await flush()
-    // One read to judge the change; then the reads of one take-up and its snapshot, as from the screen.
-    assert.equal(heard.host.callsOf('settings.get').length, viaScreen.host.callsOf('settings.get').length + 1)
+    // One read to judge the change and one to see what is stored after it; the rest is one take-up and its snapshot, as from the screen.
+    assert.equal(heard.host.callsOf('settings.get').length, viaScreen.host.callsOf('settings.get').length + 2)
     assert.ok(heard.w.logs.length > before)
 
     const stored: Record<string, unknown> = {}
@@ -214,80 +215,183 @@ describe('mentat.setSetting', () => {
   })
 })
 
-describe('mentat.setSetting ends where a change in the settings screen does', () => {
+/** A CLI with one connected session, `term_live`. */
+const liveCli = async (): Promise<unknown> => ({ ...((await quietCli()) as object), terminals: [{ handle: 'term_live', tabId: 't1', leafId: 'l1', connected: true, writable: true }, { handle: 'term_gone', connected: false }] })
+
+describe('mentat.setSetting does what the dedicated handler does', () => {
   const clockOf = async (w: any) => ((await w.request('supervisor.refresh')) as any).clock
+  /** Changes a setting through its own panel handler, in the place of `set`. */
+  const dedicated = (w: any) => ({
+    supervisorTarget: (target: string) => w.request('supervisor.setSupervisorTarget', { target }),
+    driverMode: (mode: string) => w.request('driver.setMode', { mode }),
+    clockEnabled: (enabled: boolean) => w.request('supervisor.toggleClock', { enabled })
+  })
 
-  it('supervisorTarget', async () => {
-    const start = { supervisorTerminal: 'term_old', supervisorTarget: '' }
-    const results: any[] = []
-    for (const how of ['set', 'changeInSettingsScreen'] as const) {
-      const m = await mount({ settings: start })
-      await clockOf(m.w)
-      await m[how]('supervisorTarget', 'session:term_new')
-      await flush()
-      const { supervisorTarget, supervisorTerminal } = await clockOf(m.w)
-      results.push({ supervisorTarget, supervisorTerminal, stored: m.host.data().settings, storage: m.host.data().storage['supervisor.target'] })
+  it('supervisorTarget: a session, a project and the default end in the same state', async () => {
+    for (const target of ['session:term_live', ' session:term_live ', 'project:one', '']) {
+      const ends: unknown[] = []
+      for (const how of ['set', 'dedicated'] as const) {
+        const m = await mount({ settings: { supervisorTerminal: 'term_old', supervisorTarget: 'project:two' }, storage: { 'supervisor.target': 'project:two' }, deps: { cli: liveCli } })
+        await clockOf(m.w)
+        if (how === 'set') {
+          const res = await m.set('supervisorTarget', target)
+          assert.deepEqual(res, { ok: true, key: 'supervisorTarget', previous: 'project:two', value: target.trim() })
+        } else await dedicated(m.w).supervisorTarget(target)
+        await flush()
+        const { supervisorTarget, supervisorTerminal } = await clockOf(m.w)
+        assert.equal(supervisorTarget, target.trim())
+        ends.push({ supervisorTarget, supervisorTerminal, stored: m.host.data().settings, storage: m.host.data().storage['supervisor.target'] })
+      }
+      assert.deepEqual(ends[0], ends[1], target)
     }
-    assert.equal(results[0].supervisorTarget, 'session:term_new')
-    assert.deepEqual(results[0], results[1])
   })
 
-  it('says so when an earlier pick in the panel stays in force', async () => {
-    const { w, set } = await mount({ settings: { supervisorTarget: 'project:one' }, storage: { 'supervisor.target': 'project:two' } })
-    const res = await set('supervisorTarget', '')
-    assert.equal(res.ok, true)
-    assert.match(res.note, /project:two/)
-    assert.equal((await clockOf(w)).supervisorTarget, 'project:two')
+  it('supervisorTarget: refuses a session that is not connected and stores nothing', async () => {
+    const m = await mount({ settings: { supervisorTarget: '' }, deps: { cli: liveCli } })
+    for (const handle of ['term_typo', 'term_gone']) {
+      const res = await m.set('supervisorTarget', `session:${handle}`)
+      assert.equal(res.ok, false)
+      assert.match(res.error, new RegExp(`${handle} is not connected`))
+    }
+    assert.deepEqual(m.host.callsOf('settings.set'), [])
+    assert.equal(m.host.data().storage['supervisor.target'], undefined)
+    assert.equal((await clockOf(m.w)).supervisorTarget, '')
   })
 
-  it('driverMode', async () => {
-    const modes: string[] = []
-    for (const how of ['set', 'changeInSettingsScreen'] as const) {
+  it('driverMode: leaves the same line in the driver journal and the same view', async () => {
+    const ends: unknown[] = []
+    for (const how of ['set', 'dedicated'] as const) {
       const m = await mount()
       // The driver has a view only after a pass, and makes one only after a snapshot looked for the supervisor.
       await m.w.request('supervisor.refresh')
       const passed: any = await m.w.request('driver.passNow', {})
       assert.equal(passed.snapshot.driver.mode, 'observe')
-      await m[how]('driverMode', 'off')
+      if (how === 'set') assert.deepEqual(await m.set('driverMode', 'off'), { ok: true, key: 'driverMode', previous: null, value: 'off' })
+      else await dedicated(m.w).driverMode('off')
       await flush()
-      const snap: any = await m.w.request('supervisor.refresh')
-      assert.equal(snap.driver?.mode, 'off', how)
-      modes.push(JSON.stringify([snap.driver.mode, m.host.data().settings]))
+      const { driver }: any = await m.w.request('supervisor.refresh')
+      const { dir } = driverPaths(m.paths.stateDir)
+      const journal = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).map((f) => fs.readFileSync(path.join(dir, f), 'utf8')).join('')
+      const lines = journal.split('\n').filter((line) => line.includes('set the driver mode to off'))
+      assert.equal(lines.length, 1, how)
+      const withoutTime = (entry: object) => ({ ...entry, at: 0 })
+      ends.push({ mode: driver.mode, line: withoutTime(JSON.parse(lines[0])), recent: driver.recent.map(withoutTime), stored: m.host.data().settings })
     }
-    assert.equal(modes[0], modes[1])
+    assert.deepEqual(ends[0], ends[1])
   })
 
-  it('clockEnabled starts and stops the clock before it answers', async () => {
+  it('driverMode: a refused one leaves no line', async () => {
+    const m = await mount({ results: { 'settings.set': () => { throw new Error('settings unavailable') } } })
+    assert.equal((await m.set('driverMode', 'act')).ok, false)
+    const { dir } = driverPaths(m.paths.stateDir)
+    assert.equal(fs.existsSync(dir) && fs.readdirSync(dir).some((f) => f.endsWith('.jsonl')), false)
+  })
+
+  it('clockEnabled: starts and stops the clock before it answers', async () => {
     mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
-    const { w, lock, set, changeInSettingsScreen } = await mount({ settings: { clockEnabled: false }, deps: { disableTimers: false } })
+    const { w, lock, set } = await mount({ settings: { clockEnabled: false }, deps: { disableTimers: false } })
     await flush()
     assert.equal(lock.held, 0)
-    assert.equal((await set('clockEnabled', true)).ok, true)
+    assert.deepEqual(await set('clockEnabled', true), { ok: true, key: 'clockEnabled', previous: false, value: true })
     assert.equal(lock.held, 1)
     assert.equal((await clockOf(w)).builtInClockRunning, true)
     await set('clockEnabled', false)
     assert.equal(lock.held, 0)
-    await changeInSettingsScreen('clockEnabled', true)
-    await flush()
+    await dedicated(w).clockEnabled(true)
     assert.equal(lock.held, 1)
     assert.equal((await clockOf(w)).builtInClockRunning, true)
     await w.deactivate()
   })
 
-  it('says so when the clock could not start because another one holds the lock', async () => {
-    const { host, set } = await mount({
-      settings: { clockEnabled: false },
-      deps: {
-        disableTimers: false,
-        acquireLock: async () => {
-          throw new Error('held elsewhere')
-        }
-      }
-    })
+  const heldElsewhere = { disableTimers: false, acquireLock: async () => { throw new Error('held elsewhere') } }
+
+  it('clockEnabled: is refused when another clock holds the lock, because Mentat sets it back', async () => {
+    const ends: unknown[] = []
+    for (const how of ['set', 'dedicated'] as const) {
+      const m = await mount({ settings: { clockEnabled: false }, deps: heldElsewhere })
+      await flush()
+      if (how === 'set') {
+        const res = await m.set('clockEnabled', true)
+        assert.equal(res.ok, false)
+        assert.match(res.error, /set it back to false/)
+        assert.match(res.error, /held elsewhere/)
+        assert.deepEqual(m.w.logs.filter((l) => l.startsWith('Setting clockEnabled')), [], 'no line says that it was set')
+        assert.match(m.errors(), /set it back to false/)
+      } else await dedicated(m.w).clockEnabled(true)
+      await flush()
+      ends.push([m.host.data().settings.clockEnabled, (await clockOf(m.w)).builtInClockRunning])
+      await m.w.deactivate()
+    }
+    assert.deepEqual(ends, [[false, false], [false, false]])
+  })
+})
+
+describe('the note of mentat.setSetting', () => {
+  /** A host whose settings live in `stored`, and whose reads and writes can be made to fail. */
+  const faultyHost = (stored: Record<string, unknown>, fault: { get?: () => void; set?: (key: string, value: unknown) => void }) => ({
+    'settings.get': () => {
+      fault.get?.()
+      return { settings: { ...stored } }
+    },
+    'settings.set': ({ key, value }: { key: string; value: unknown }) => {
+      fault.set?.(key, value)
+      stored[key] = value
+      return { ok: true }
+    }
+  })
+
+  it('names what Mentat uses instead of a value that is stored', async () => {
+    const { host, set } = await mount({ settings: { supervisorTarget: 'session:term_live' }, deps: { cli: liveCli } })
+    const res = await set('supervisorTerminal', 'term_other')
+    assert.equal(res.ok, true)
+    assert.equal(res.note, 'Stored, but not in force: Mentat uses "term_live".')
+    assert.equal(host.data().settings.supervisorTerminal, 'term_other')
+  })
+
+  it('is there when the clock is refused and could not be set back', async () => {
+    const stored: Record<string, unknown> = { clockEnabled: false }
+    const results = faultyHost(stored, { set: (_key, value) => { if (value === false) throw new Error('settings unavailable') } })
+    const { set } = await mount({ results, deps: { disableTimers: false, acquireLock: async () => { throw new Error('held elsewhere') } } })
+    await flush()
     const res = await set('clockEnabled', true)
     assert.equal(res.ok, true)
-    assert.match(res.note, /false/)
-    await flush()
-    assert.equal(host.data().settings.clockEnabled, false)
+    assert.match(res.note, /^Stored, but not in force: Mentat uses false/)
+    assert.equal(stored.clockEnabled, true)
+  })
+
+  it('says that the settings could not be read back', async () => {
+    const stored: Record<string, unknown> = {}
+    let broken = false
+    const results = faultyHost(stored, {
+      get: () => { if (broken) throw new Error('settings unavailable') },
+      set: () => { broken = true }
+    })
+    const { set } = await mount({ results })
+    for (const [key, value] of [['refreshSeconds', 30], ['prReviewSlots', 2], ['driverMode', 'off'], ['supervisorTarget', '']] as const) {
+      broken = false
+      const res = await set(key, value)
+      assert.equal(res.ok, true, key)
+      assert.match(res.note, /^Stored, but Mentat could not take it up: .*settings unavailable/, key)
+      assert.equal(stored[key], value)
+    }
+  })
+
+  it('says that the PR review configuration could not be written, for its own settings only', async () => {
+    const { paths, set } = await mount()
+    fs.mkdirSync(path.join(paths.stateDir, 'pr-review.json'), { recursive: true })
+    const res = await set('prReviewSlots', 2)
+    assert.equal(res.ok, true)
+    assert.match(res.note, /^Stored, but Mentat could not take it up: PR review config write failed/)
+    assert.equal((await set('refreshSeconds', 30)).note, undefined)
+  })
+
+  it('is an error when somebody else changed the setting meanwhile', async () => {
+    const stored: Record<string, unknown> = {}
+    const results = faultyHost(stored, {})
+    const { w, set } = await mount({ results: { ...results, 'settings.set': ({ key }: { key: string }) => { stored[key] = 99; return { ok: true } } } })
+    const res = await set('refreshSeconds', 30)
+    assert.equal(res.ok, false)
+    assert.match(res.error, /refreshSeconds.*99/)
+    assert.deepEqual(w.logs.filter((l) => l.startsWith('Setting refreshSeconds')), [])
   })
 })
