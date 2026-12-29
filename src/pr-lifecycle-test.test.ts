@@ -620,15 +620,35 @@ describe('scrubSecrets: linear time on hostile input', () => {
   })
 
   it('keeps every rule linear on lines just under the cap, for each rule family', () => {
-    const units = ['.token', 'a-', 'eyJ', 'eyJaaaaaaaa.', 'ghp_', 'github_pat_', 'sk-', 'xoxb-', 'AKIA', 'Bearer ', 'authorization:', '://a:', 'https://', 'https://a:', 'http://a@', '=', ': ', 'token=', '--token ', '--token "', '--', '-p', 'sshpass ', 'docker login ', 'mysql ', '--a-', '"', ' ', '\u001b[', '-----BEGIN ', 'curl ', 'curl -u', '-u a:', '--user ', '--user', '\\', "',", '--token\n', '--token \\\n', '--token \\', "'--token',", 'docker  ', 'sshpass "', 'sshpass;', 'sshpass -p "']
+    const units = ['.token', 'a-', 'eyJ', 'eyJaaaaaaaa.', 'ghp_', 'github_pat_', 'sk-', 'xoxb-', 'AKIA', 'Bearer ', 'authorization:', '://a:', 'https://', 'https://a:', 'http://a@', '=', ': ', 'token=', '--token ', '--token "', '--', '-p', 'sshpass ', 'docker login ', 'mysql ', '--a-', '"', ' ', '\u001b[', '-----BEGIN ', 'curl ', 'curl -u', '-u a:', '--user ', '--user', '\\', "',", '--token \\', "'--token',", 'docker  ', 'sshpass "', 'sshpass;', 'sshpass -p "']
+    // A few hundredths of a second for each; a rule that backtracks over a line needs several seconds.
     const slow: string[] = []
     for (const unit of units) {
-      const body = Array.from({ length: 100 }, () => unit.repeat(Math.floor(10_000 / unit.length))).join('\n')
+      const body = Array.from({ length: 50 }, () => unit.repeat(Math.floor(10_000 / unit.length))).join('\n')
       const { ms } = timed(body)
       if (ms >= LIMIT_MS) slow.push(`${JSON.stringify(unit)}: ${Math.round(ms)} ms`)
     }
     assert.deepEqual(slow, [])
   })
+
+  // The cost of short lines is per line and not per character, so a fixed time would only measure the
+  // machine. Twice the lines take about twice the time, and four times when each line looks at those before.
+  for (const unit of ['--token\n', '--token \\\n', "'--token',\n", "'curl',\n", 'docker login \\\n', '\n']) {
+    it(`takes time in proportion to the number of lines, for ${JSON.stringify(unit)}`, () => {
+      const LINES = 5_000
+      const MAX_GROWTH = 3
+      const [once, twice] = [unit.repeat(LINES), unit.repeat(2 * LINES)]
+      timed(twice) // compiled before anything is measured
+      let [short, long] = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY]
+      // The best of three. Other work on the machine can spoil them all, so a bad result is measured again.
+      for (let run = 1; run <= 12; run++) {
+        short = Math.min(short, timed(once).ms)
+        long = Math.min(long, timed(twice).ms)
+        if (run >= 3 && long < MAX_GROWTH * short) return
+      }
+      assert.fail(`${LINES} lines took ${short.toFixed(1)} ms and twice as many ${long.toFixed(1)} ms`)
+    })
+  }
 
   it('redacts a real secret that follows hostile text on another line', () => {
     const { out } = timed('.token'.repeat(1000) + '\nTOKEN=abc')

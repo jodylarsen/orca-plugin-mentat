@@ -131,6 +131,9 @@ function scrubOpenValue(line: string, open: OpenCommand, onRedact: () => void): 
   return result()
 }
 
+/** Where the text of a line ends, without its trailing blanks. */
+const endOf = (line: string): number => line.trimEnd().length
+
 interface Scrubbed {
   text: string
   value: OpenCommand['value']
@@ -138,10 +141,12 @@ interface Scrubbed {
 
 /** Redact the value after a flag such as `--token x`, `--password='a b'` or `'--api-key', 'x'`. */
 function scrubFlagValues(line: string, onRedact: () => void): Scrubbed {
-  const { redact, text } = redactor(line, onRedact)
-  const lineEnd = line.trimEnd().length
   FLAG_RE.lastIndex = 0
-  for (let m = FLAG_RE.exec(line); m; m = FLAG_RE.exec(line)) {
+  const first = FLAG_RE.exec(line)
+  if (!first) return { text: line, value: null }
+  const { redact, text } = redactor(line, onRedact)
+  const lineEnd = endOf(line)
+  for (let m: RegExpExecArray | null = first; m; m = FLAG_RE.exec(line)) {
     if (!SECRET_FLAG_RE.test(m[1]) || /^no[-_.]/i.test(m[1])) continue
     const flagEnd = m.index + m[0].length
     const open = leftOpen(line, flagEnd, lineEnd)
@@ -168,7 +173,7 @@ const PASSWORD_RE =
 
 function scrubPasswordFlags(line: string, before: PasswordStyle | null, onRedact: () => void): Scrubbed & { password: PasswordStyle | null } {
   const { redact, text } = redactor(line, onRedact)
-  const lineEnd = line.trimEnd().length
+  const lineEnd = endOf(line)
   let style = before
   let quote = ''
   PASSWORD_RE.lastIndex = 0
@@ -198,12 +203,15 @@ function scrubPasswordFlags(line: string, before: PasswordStyle | null, onRedact
   return { text: text(), value: null, password: style }
 }
 
+/** A part of every command in PASSWORD_RE. */
+const TAKES_PASSWORD_RE = /sshpass|login|mysql|mariadb/
+
 /** `--user x:y` of any command, and the short forms of curl, alone (`-u x:y`), joined (`-ux:y`) or in a group (`-sSu x:y`). */
 const USER_RE = /(?<![A-Za-z0-9_-])(?:(curl)(?:\.exe)?(?![A-Za-z0-9_-])|(--(?:proxy-)?user)(?![A-Za-z0-9_.-])|-[A-Za-z]{0,8}?[uU])/g
 
 function scrubUsers(line: string, before: boolean, onRedact: () => void): Scrubbed & { curl: boolean } {
   const { redact, text } = redactor(line, onRedact)
-  const lineEnd = line.trimEnd().length
+  const lineEnd = endOf(line)
   let curl = before
   USER_RE.lastIndex = 0
   for (let m = USER_RE.exec(line); m; m = USER_RE.exec(line)) {
@@ -220,18 +228,39 @@ function scrubUsers(line: string, before: boolean, onRedact: () => void): Scrubb
   return { text: text(), value: null, curl }
 }
 
-/** Whether the command goes on in the next line: a continuation, or the comma of a printed list. */
-function goesOn(line: string): boolean {
-  const end = line.trimEnd().length
-  return end > 0 && (line[end - 1] === ',' || isContinuation(line, end - 1))
-}
+/** A part of everything USER_RE needs to find a password: curl itself, or the long flag of any command. */
+const TAKES_USER_RE = /curl|-user/
 
-/** Redact what the flags on one line give away. `open` is what the line before left, and the answer has what this one leaves. */
+/**
+ * Redact what the flags on one line give away. `open` is what the line before left, and the answer has
+ * what this one leaves. Most lines have no flag and none of the commands, so each scan runs only when
+ * the line, or what is open, has something for it.
+ */
 export function scrubCommandLine(line: string, open: OpenCommand, onRedact: () => void): { text: string; open: OpenCommand } {
-  if (line.trim() === '') return { text: line, open }
-  const passwords = scrubPasswordFlags(scrubOpenValue(line, open, onRedact), open.password, onRedact)
-  const users = scrubUsers(passwords.text, open.curl, onRedact)
-  const flags = scrubFlagValues(users.text, onRedact)
-  const rest = goesOn(line) ? { password: passwords.password, curl: users.curl } : { password: null, curl: false }
-  return { text: flags.text, open: { value: passwords.value ?? users.value ?? flags.value, ...rest } }
+  const end = endOf(line)
+  if (end === 0) return { text: line, open }
+  // The command goes on in the next line: a continuation, or the comma of a printed list.
+  const goesOn = line[end - 1] === ',' || isContinuation(line, end - 1)
+  let text = open.value === null ? line : scrubOpenValue(line, open, onRedact)
+  const hasFlag = text.includes('-')
+  if (!hasFlag && !goesOn) return { text, open: NOTHING_OPEN }
+
+  let { password, curl } = open
+  let value: OpenCommand['value'] = null
+  if (password !== null || TAKES_PASSWORD_RE.test(text)) {
+    const scrubbed = scrubPasswordFlags(text, password, onRedact)
+    ;({ text, password, value } = scrubbed)
+  }
+  if (curl || TAKES_USER_RE.test(text)) {
+    const scrubbed = scrubUsers(text, curl, onRedact)
+    ;({ text, curl } = scrubbed)
+    value ??= scrubbed.value
+  }
+  if (hasFlag) {
+    const scrubbed = scrubFlagValues(text, onRedact)
+    text = scrubbed.text
+    value ??= scrubbed.value
+  }
+  if (!goesOn) [password, curl] = [null, false]
+  return { text, open: value === null && password === null && !curl ? NOTHING_OPEN : { value, password, curl } }
 }

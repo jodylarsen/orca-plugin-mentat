@@ -250,17 +250,28 @@ function scrubNameValues(line: string, onRedact: () => void): string {
   return copied === 0 ? line : out + line.slice(copied)
 }
 
-/** `open` is what the line before left open, and the answer has what this one leaves (`pr-lifecycle-scrub-flags.ts`). */
-function scrubLine(line: string, open: OpenCommand, onRedact: () => void): { text: string; open: OpenCommand } {
-  let out = line
-  for (const rule of SCRUB_RULES) {
-    out = out.replace(rule.re, (...args: unknown[]) => {
+interface Replacer {
+  re: RegExp
+  replace: (...args: unknown[]) => string
+}
+
+/** The rules with their counting, made once for a text and not for each of its lines. */
+function replacersFor(onRedact: () => void): readonly Replacer[] {
+  return SCRUB_RULES.map((rule) => ({
+    re: rule.re,
+    replace: (...args) => {
       const groups = args.slice(0, -2) as string[] // the last two are the offset and the whole input
       const replaced = rule.replace(groups[0], ...groups.slice(1))
       if (replaced !== groups[0]) onRedact()
       return replaced
-    })
-  }
+    }
+  }))
+}
+
+/** `open` is what the line before left open, and the answer has what this one leaves (`pr-lifecycle-scrub-flags.ts`). */
+function scrubLine(line: string, replacers: readonly Replacer[], open: OpenCommand, onRedact: () => void): { text: string; open: OpenCommand } {
+  let out = line
+  for (const { re, replace } of replacers) out = out.replace(re, replace)
   const command = scrubCommandLine(out, open, onRedact)
   return { text: scrubNameValues(command.text, onRedact), open: command.open }
 }
@@ -285,6 +296,7 @@ function scrubKeyMarkers(
   onRedact: () => void,
   scrub: (segment: string) => string
 ): { text: string | null; inKey: boolean } {
+  if (!inKey && !line.includes(KEY_BEGIN)) return { text: scrub(line), inKey }
   let tailAt = -2 // the first KEY_TAIL at or after the last search start; -1 for none; -2 for unknown
   const findMarker = (open: string, from: number): { start: number; end: number } | null => {
     for (let start = line.indexOf(open, from); start >= 0; start = line.indexOf(open, start + open.length)) {
@@ -343,8 +355,9 @@ export function scrubSecrets(text: string, knownSecrets: readonly string[] = [])
   const result: string[] = []
   let inPrivateKey = false
   let open = NOTHING_OPEN
+  const replacers = replacersFor(onRedact)
   const scrub = (segment: string): string => {
-    const scrubbed = scrubLine(segment, open, onRedact)
+    const scrubbed = scrubLine(segment, replacers, open, onRedact)
     open = scrubbed.open
     return scrubbed.text
   }
