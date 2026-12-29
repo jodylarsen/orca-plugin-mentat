@@ -225,7 +225,7 @@ function renderTabs(snap) {
   const s = snap.summary
   const tabs = [
     { id: 'supervisor', label: 'Mentat', count: null },
-    { id: 'driver', label: 'Driver', count: snap.driver ? snap.driver.escalations.length : null, warn: Boolean(snap.driver?.escalations.length) },
+    { id: 'driver', label: 'Driver', count: snap.driver ? (snap.driver.escalationTotal ?? snap.driver.escalations.length) : null, warn: Boolean(snap.driver?.escalations.length) },
     { id: 'mindmap', label: 'Agents', count: s.totalAgents },
     { id: 'tickets', label: 'Tickets', count: (snap.tickets || []).length },
     { id: 'briefings', label: 'Briefings', count: s.pendingDecisions + s.activeBlockers, warn: s.activeBlockers > 0 },

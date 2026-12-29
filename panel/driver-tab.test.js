@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { WORK_STATES, workStateLabel, workStateMachineView, workStateUrgency } from '../src/work-states'
-import { CRITERION_KINDS } from '../src/work-item'
-import { CRITERION_LABELS, driverTabHtml, EDITABLE_CRITERIA, heartbeat, journalText, pathMachine, STATE_ORDER } from './driver-tab.js'
+import { CRITERION_KINDS, criteriaProblems } from '../src/work-item'
+import { CRITERION_LABELS, driverTabHtml, EDITABLE_CRITERIA, filePathProblem, heartbeat, judged, journalText, pathMachine, STATE_ORDER } from './driver-tab.js'
 import { esc } from './mindmap.js'
 import { buildDiagramModel } from './state-diagram.js'
 
@@ -33,24 +33,30 @@ test('driver tab: state order and criteria match their definitions in src', () =
   const ranks = STATE_ORDER.map(workStateUrgency)
   assert.deepEqual(ranks, [...ranks].sort((a, b) => a - b))
   assert.deepEqual(Object.keys(CRITERION_LABELS).sort(), [...CRITERION_KINDS].sort())
-  assert.equal(EDITABLE_CRITERIA.includes('file-exists'), false)
+  assert.deepEqual(EDITABLE_CRITERIA, Object.keys(CRITERION_LABELS))
 })
 
 test('driver tab: every dynamic field is escaped', () => {
   const s = session({
     key: XSS, label: XSS, project: XSS, host: XSS, worktreePath: XSS, branch: XSS, agent: XSS, state: XSS, reason: XSS, next: XSS, held: XSS, prUrl: `https://x/${XSS}`,
+    workKey: XSS, workRev: XSS, tip: XSS, files: [XSS], unverified: [XSS], holds: [XSS, 'uncertain', 'cap'],
     criteria: [{ id: XSS, kind: XSS, status: XSS, evidence: XSS }, { id: 'C2', kind: 'owner-accepted', status: 'unmet', evidence: XSS }]
   })
   const entry = { at: T0, key: XSS, label: XSS, from: XSS, to: XSS, rule: 'push', event: 'state', result: 'done', mode: 'act', detail: XSS }
+  const run = { tip: XSS, at: XSS, passed: false, durationMs: XSS, note: XSS }
+  const project = { project: XSS, base: XSS, repo: XSS, host: XSS, criteria: [XSS], gates: [gate({ id: XSS, kind: XSS, command: XSS, cwd: XSS, timeoutSeconds: XSS, available: XSS, last: run })], missingKinds: [XSS] }
   const v = view({
-    mode: XSS, error: XSS, actProjects: [XSS], settingsProblems: [XSS], sessions: [s, { ...s, prUrl: XSS }], escalations: [s], counts: { blocked: XSS },
-    gates: rules({
-      file: XSS, sha256: XSS, problems: [XSS],
-      projects: [{ project: XSS, base: XSS, repo: XSS, host: XSS, criteria: [XSS], gates: [gate({ id: XSS, kind: XSS, command: XSS, cwd: XSS, timeoutSeconds: XSS })], missingKinds: [XSS] }]
-    }),
-    recent: [entry, { ...entry, event: XSS, result: XSS }, { ...entry, event: 'alarm' }]
+    mode: XSS, error: XSS, watchdog: XSS, driveChats: XSS, actProjects: [XSS], settingsProblems: [XSS], sessions: [s, { ...s, prUrl: XSS }], escalations: [s, { ...s, key: `${XSS}2` }], counts: { blocked: XSS },
+    sessionTotal: XSS, escalationTotal: XSS, lastObservedAt: XSS,
+    gates: rules({ file: XSS, sha256: XSS, problems: [XSS], projects: [project], active: [project] }),
+    recent: [entry, { ...entry, event: XSS, result: XSS }, { ...entry, event: 'alarm' }, { ...entry, event: 'owner' }]
   })
-  const uis = [{}, { error: XSS, editor: { key: XSS, kinds: [] }, confirm: { kind: 'act', projects: [XSS] } }]
+  const editor = { key: XSS, workKey: XSS, workRev: XSS, kinds: ['file-exists'], files: [XSS], draft: XSS, problem: XSS, pathsUnknown: true }
+  const uis = [
+    {},
+    { error: XSS, rowError: { key: XSS, text: XSS }, editor, confirm: { kind: 'act', projects: [XSS] } },
+    { confirm: { kind: 'clear-hold', key: XSS, workKey: XSS, workRev: XSS, hold: 'uncertain' } }
+  ]
   for (const ui of uis) {
     for (const gates of [v.gates, { ...v.gates, found: false }, { ...v.gates, approved: true }]) {
       const html = render({ ...v, gates }, ui)
@@ -58,6 +64,7 @@ test('driver tab: every dynamic field is escaped', () => {
       // Every quote of the payload was escaped, so none could close an attribute.
       assert.equal(html.includes('">&lt;img'), false)
       assert.ok(html.includes(esc(XSS)))
+      for (const m of html.matchAll(/<button\b[^>]*>/g)) assert.match(m[0], /type="button"/)
     }
   }
 })
@@ -138,12 +145,110 @@ test('driver tab: criteria carry a word with the mark, Accept shows only while a
   assert.doesNotMatch(render(view({ sessions: [session({ criteria: [criteria[0]] })] })), /data-driver-action="accept"/)
 })
 
-test('driver tab: the criteria editor ticks what is chosen and warns about a file criterion', () => {
-  const s = session({ criteria: [{ id: 'C1', kind: 'file-exists', status: 'met', evidence: 'e' }] })
-  const html = render(view({ sessions: [s, session({ key: 'other' })] }), { editor: { key: s.key, kinds: ['pushed'] } })
+test('driver tab: the criteria editor offers file-exists with the paths to deliver', () => {
+  const s = session({ criteria: [{ id: 'C1', kind: 'file-exists', status: 'met', evidence: 'e' }], files: ['docs/report.md', 'notes.txt'] })
+  const editor = { key: s.key, kinds: ['pushed', 'file-exists'], files: ['docs/report.md'], draft: 'half typed', problem: 'the path is wrong' }
+  const html = render(view({ sessions: [s, session({ key: 'other' })] }), { editor })
   assert.equal(html.match(/type="checkbox"/g).length, EDITABLE_CRITERIA.length)
-  assert.deepEqual([...html.matchAll(/data-driver-criterion="([\w-]+)"[^>]* checked/g)].map((m) => m[1]), ['pushed'])
-  assert.match(html, /Saving here removes that criterion/)
+  assert.deepEqual([...html.matchAll(/data-driver-criterion="([\w-]+)"[^>]* checked/g)].map((m) => m[1]).sort(), ['file-exists', 'pushed'])
+  assert.ok(html.includes('value="half typed"'))
+  assert.ok(html.includes('data-driver-action="add-file"'))
+  assert.ok(html.includes('data-driver-action="remove-file" data-driver-focus="remove-file-0" data-index="0"'))
+  assert.ok(html.includes('the path is wrong'))
+  assert.match(html, /Files to deliver:<\/span> docs\/report\.md, notes\.txt/)
+  assert.doesNotMatch(render(view({ sessions: [s] }), { editor: { key: s.key, kinds: ['pushed'], files: [], draft: '' } }), /data-driver-file-draft/)
+  assert.doesNotMatch(render(view({ sessions: [session()] })), /Files to deliver/)
+})
+
+test('driver tab: a file path is refused exactly when the worker would refuse it', () => {
+  const paths = ['a.txt', 'docs/a b.md', './a', 'a..b', '', '  ', '/a', 'C:/a', 'c:a', 'a\\b', 'a\0b', '..', '../a', 'a/../b', 'a/..']
+  for (const path of paths) {
+    const worker = criteriaProblems([{ id: 'C1', kind: 'file-exists', path }])
+    assert.equal(filePathProblem(path) !== '', worker.length > 0, JSON.stringify(path))
+  }
+})
+
+test('driver tab: capped lists say how many there are', () => {
+  const html = render(view({ sessions: [session()], sessionTotal: 105, escalations: [session({ state: 'blocked' })], escalationTotal: 7 }))
+  assert.match(html, /Showing 1 of 105/)
+  assert.match(html, /Showing 1 of 7/)
+  assert.match(html, /<span class="pill c-waiting">7<\/span>/)
+  assert.doesNotMatch(render(view({ sessions: [session()], sessionTotal: 1 })), /Showing/)
+  assert.doesNotMatch(render(view({ sessions: [session()] })), /Showing/)
+})
+
+test('driver tab: when sessions were last judged is shown apart from the last attempt', () => {
+  const at = (lastObservedAt, over = {}) => judged(view({ lastPassAt: T0, intervalSeconds: 60, lastObservedAt, ...over }), T0)
+  assert.equal(judged(view(), T0), null)
+  assert.deepEqual(at(T0 - 60_000), { text: '1 min ago', warning: '' })
+  assert.equal(at(T0 - 120_000).warning, '')
+  assert.match(at(T0 - 121_000).warning, /older than the last attempt/)
+  assert.deepEqual(at(null).text, 'never')
+  assert.match(at(null).warning, /No pass has judged/)
+  assert.equal(at(null, { mode: 'off' }).warning, '')
+  assert.match(render(view({ lastObservedAt: T0 })), /Sessions judged/)
+  assert.doesNotMatch(render(view()), /Sessions judged/)
+})
+
+test('driver tab: a stuck pass and the chat setting are shown, and nothing when the view has neither', () => {
+  assert.match(render(view({ watchdog: 'a pass is stuck reading the forge' })), /a pass is stuck reading the forge/)
+  assert.match(render(view({ driveChats: false })), /driverDriveChats is off/)
+  assert.match(render(view({ driveChats: true })), /driverDriveChats is on/)
+  assert.doesNotMatch(render(view()), /driverDriveChats/)
+})
+
+test('driver tab: criteria a merge did not verify are marked as such', () => {
+  const criteria = [{ id: 'C1', kind: 'gates-pass', status: 'met', evidence: 'PR #1 is merged' }, { id: 'C2', kind: 'pr-merged', status: 'met', evidence: 'merged' }]
+  const html = render(view({ sessions: [session({ state: 'merged', criteria, unverified: ['gates-pass'] })] }))
+  assert.match(html, /not verified<\/span> the quality gates pass/)
+  assert.match(html, /<\/span> met<\/span> the pull request is merged/)
+  assert.match(html, /Merged without being verified: the quality gates pass/)
+  assert.doesNotMatch(render(view({ sessions: [session({ criteria })] })), /verified/)
+})
+
+test('driver tab: the rules in force are shown beside the ones awaiting approval', () => {
+  const active = [{ project: 'example', base: 'main', gates: [gate({ command: 'old command' })], missingKinds: [] }]
+  const html = render(view({ gates: rules({ active }) }))
+  assert.ok(html.indexOf('Rules in force') < html.indexOf('old command'))
+  assert.ok(html.indexOf('old command') < html.indexOf('awaiting approval'))
+  assert.ok(html.indexOf('awaiting approval') < html.indexOf('cargo clippy'))
+  assert.match(render(view({ gates: rules({ found: false, projects: [], active }) })), /old command/)
+  assert.doesNotMatch(render(view()), /Rules in force|awaiting approval/)
+})
+
+test('driver tab: each gate says whether it can run here and how its last run went', () => {
+  const shown = (over) => render(view({ gates: rules({ projects: [{ project: 'example', base: 'main', gates: [gate(over)], missingKinds: [] }] }) }))
+  assert.match(shown({}), /On this machine:<\/span> not checked/)
+  assert.doesNotMatch(shown({}), /Last run/)
+  assert.match(shown({ available: '' }), /On this machine:<\/span> can run/)
+  assert.match(shown({ available: 'cargo was not found' }), /cannot run: cargo was not found/)
+  const last = { tip: '1a2b3c4d5e6f', at: T0, passed: true, durationMs: 12_300 }
+  assert.match(shown({ last }), /Last run:<\/span> passed on 1a2b3c4 · .+ · took 12\.3 s/)
+  assert.match(shown({ last: { ...last, passed: false, note: 'the command changed' } }), /Last run:<\/span> failed .+ · the command changed/)
+})
+
+test('driver tab: holds are shown with a button that carries the work shown', () => {
+  const s = session({ workKey: 'w#fix', workRev: 3, tip: 'abc', holds: ['uncertain', 'cap'], criteria: [{ id: 'C1', kind: 'owner-accepted', status: 'unmet', evidence: 'e' }] })
+  const html = render(view({ sessions: [s] }))
+  for (const text of ['delivery of a message is uncertain', 'a cap was reached']) assert.ok(html.includes(text), text)
+  assert.equal(html.match(/data-driver-action="clear-hold"/g).length, 2)
+  assert.match(html, /data-driver-action="clear-hold"[^>]* data-work-key="w#fix" data-work-rev="3" data-hold="uncertain"/)
+  assert.match(html, /data-driver-action="accept"[^>]* data-work-key="w#fix" data-work-rev="3" data-tip="abc"/)
+  assert.match(html, /data-driver-action="edit-criteria"[^>]* data-work-key="w#fix" data-work-rev="3"/)
+  assert.doesNotMatch(render(view({ sessions: [session()] })), /clear-hold|data-work-key|data-tip/)
+  // A hold on work that only the escalation list shows can still be cleared, once.
+  assert.equal(render(view({ escalations: [s] })).match(/data-driver-action="clear-hold"/g).length, 2)
+  assert.equal(render(view({ sessions: [s], escalations: [s] })).match(/data-driver-action="clear-hold"/g).length, 2)
+  const asked = render(view({ sessions: [s] }), { confirm: { kind: 'clear-hold', key: s.key, hold: 'cap' } })
+  assert.match(asked, /aria-label="Confirm"/)
+  const names = [...asked.matchAll(/data-driver-focus="([^"]*)"/g)].map((m) => m[1])
+  assert.equal(new Set(names).size, names.length)
+})
+
+test('driver tab: a refusal is shown next to its row', () => {
+  const rowError = { key: 'local:s1', text: 'The work changed.' }
+  const html = render(view({ sessions: [session(), session({ key: 'other' })] }), { rowError })
+  assert.equal(html.match(/The work changed\./g).length, 1)
 })
 
 test('driver tab: journal lines tell sent, would, held and alarm apart', () => {
@@ -153,6 +258,7 @@ test('driver tab: journal lines tell sent, would, held and alarm apart', () => {
   assert.equal(journalText({ ...e, result: 'would', detail: 'idle for 3 of 10 minutes' }, machine), 'held a message back (needs a push): idle for 3 of 10 minutes')
   assert.equal(journalText({ ...e, event: 'state', from: 'needs_commit' }, machine), 'needs a commit → needs a push')
   assert.equal(journalText({ ...e, event: 'alarm', detail: 'no commit for 90 minutes' }, machine), 'alarm: no commit for 90 minutes')
+  assert.equal(journalText({ ...e, event: 'owner', detail: 'you accepted the work' }, machine), 'recorded your action (needs a push): you accepted the work')
 })
 
 test('driver tab: the diagram shows the path by label with boxes that do not touch', () => {

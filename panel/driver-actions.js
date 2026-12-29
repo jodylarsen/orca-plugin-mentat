@@ -1,7 +1,7 @@
 // The Driver tab's buttons: what each sends to the worker, and the tab's own state. The HTML is built
 // in driver-tab.js; app.js creates one controller.
 import { createConfirmGate } from './confirm.js'
-import { canApproveRules, EDITABLE_CRITERIA } from './driver-tab.js'
+import { canApproveRules, EDITABLE_CRITERIA, filePathProblem } from './driver-tab.js'
 import { reportError } from './report-error.js'
 
 /** Long enough to read the question and the commands; after it, Confirm has to be pressed twice. */
@@ -9,6 +9,18 @@ const CONFIRM_READ_MS = 120_000
 const PASS_TIMEOUT_MS = 120_000
 const FILE_CHANGED = 'The project rules file changed. Nothing was approved: read the rules again.'
 const PROJECTS_CHANGED = 'The projects the driver may act in changed. The mode was not switched: press Act again.'
+const HOLD_CHANGED = 'That work changed. The hold was not cleared: look at the row again.'
+
+/** The work a button was drawn for, from its `data-*` values; what it does not carry is left out. */
+function boundWork({ key, workKey, workRev }) {
+  return {
+    key,
+    ...(workKey === undefined ? {} : { workKey }),
+    ...(workRev === undefined ? {} : { workRev: Number(workRev) })
+  }
+}
+
+const sameWork = (row, bound) => Boolean(row) && row.workKey === bound.workKey && row.workRev === bound.workRev
 
 /**
  * `deps`: `api` (the Orca panel API), `getSnapshot`/`setSnapshot`, `render(force)` (app.js's
@@ -18,7 +30,7 @@ const PROJECTS_CHANGED = 'The projects the driver may act in changed. The mode w
 export function createDriverController(deps) {
   const { api, getSnapshot, setSnapshot, render, reload, showToast, root, getActiveElement, hasFocus, now } = deps
   /** See DriverTabUi in driver-tab.d.ts. */
-  const ui = { busy: '', error: '', editor: null, confirm: null, statesOpen: false }
+  const ui = { busy: '', error: '', rowError: null, editor: null, confirm: null, statesOpen: false }
   const gate = createConfirmGate({ ttlMs: CONFIRM_READ_MS, ...(now ? { now } : {}) })
 
   const view = () => getSnapshot()?.driver
@@ -55,6 +67,7 @@ export function createDriverController(deps) {
     if (ui.busy) return false
     ui.busy = what.busy
     ui.error = ''
+    ui.rowError = null
     render(true)
     try {
       const res = await api.plugin.request(what.method, what.data, what.options)
@@ -71,6 +84,20 @@ export function createDriverController(deps) {
       ui.busy = ''
       render(true)
     }
+  }
+
+  /**
+   * An owner action on one session's work. A refusal is shown at its row on a fresh view, and an
+   * editor opened on work that has changed since is closed.
+   */
+  async function ownerRequest(key, what) {
+    if (ui.busy) return false
+    if (await send(what)) return true
+    ui.rowError = { key, text: ui.error }
+    await reload()
+    if (ui.editor?.key === key && !sameWork(session(key), ui.editor)) ui.editor = null
+    render(true)
+    return false
   }
 
   const sendMode = (mode) =>
@@ -145,33 +172,100 @@ export function createDriverController(deps) {
       return
     }
     if (asked.kind === 'act') await confirmAct(asked)
+    else if (asked.kind === 'clear-hold') await confirmClearHold(asked)
     else await confirmApprove(asked)
   }
 
   function cancelConfirm() {
-    const back = ui.confirm?.kind === 'approve' ? 'approve-rules' : 'mode-act'
+    const asked = ui.confirm
+    const backs = { approve: 'approve-rules', act: 'mode-act', 'clear-hold': `clear-${asked?.hold}:${asked?.key}` }
     closeConfirm()
     render(true)
-    focusOn(back)
+    focusOn(backs[asked?.kind])
   }
 
-  function editCriteria(key) {
-    const s = session(key)
+  /** The row the owner looked at still has this hold on the same work. */
+  function holdStands(asked) {
+    const rows = [...(view()?.sessions || []), ...(view()?.escalations || [])]
+    const row = rows.find((s) => s.key === asked.key)
+    return sameWork(row, asked) && Boolean(row.holds?.includes(asked.hold))
+  }
+
+  function askClearHold(data) {
+    if (ui.busy) return
+    const asked = { kind: 'clear-hold', ...boundWork(data), hold: data.hold }
+    if (holdStands(asked)) ask(asked)
+    else refuse('panel:driver-clear-hold', HOLD_CHANGED)
+  }
+
+  async function confirmClearHold(asked) {
+    if (!holdStands(asked)) {
+      refuse('panel:driver-clear-hold', HOLD_CHANGED)
+      return
+    }
+    closeConfirm()
+    const { kind: _kind, ...request } = asked
+    await ownerRequest(asked.key, {
+      busy: 'clear-hold',
+      source: 'panel:driver-clear-hold',
+      method: 'driver.clearHold',
+      data: request,
+      done: 'Hold cleared',
+      failed: 'The hold was not cleared'
+    })
+  }
+
+  /** The editor keeps the work it was opened on: saving names that, so a changed work is refused. */
+  function editCriteria(data) {
+    const s = session(data.key)
     if (!s || ui.busy) return
-    if (ui.editor?.key === key) {
+    if (ui.editor?.key === data.key) {
       cancelCriteria()
       return
     }
-    ui.editor = { key, kinds: EDITABLE_CRITERIA.filter((kind) => s.criteria.some((c) => c.kind === kind)) }
+    const kinds = EDITABLE_CRITERIA.filter((kind) => s.criteria.some((c) => c.kind === kind))
+    const pathsUnknown = s.files === undefined && kinds.includes('file-exists')
+    ui.editor = { ...boundWork(data), kinds, files: [...(s.files || [])], draft: '', problem: '', pathsUnknown }
+    ui.rowError = null
     render(true)
     focusOn(`criterion-${EDITABLE_CRITERIA[0]}`)
   }
 
-  /** A tick is kept in the state, so a re-render does not lose it. */
+  const edit = (change) => {
+    ui.editor = { ...ui.editor, ...change }
+  }
+
+  /** A tick is kept in the state, so a re-render does not lose it; the list of files comes and goes with its tick. */
   function tick(kind, checked) {
     if (!ui.editor || !EDITABLE_CRITERIA.includes(kind)) return
-    const kinds = EDITABLE_CRITERIA.filter((k) => (k === kind ? checked : ui.editor.kinds.includes(k)))
-    ui.editor = { ...ui.editor, kinds }
+    edit({ kinds: EDITABLE_CRITERIA.filter((k) => (k === kind ? checked : ui.editor.kinds.includes(k))), problem: '' })
+    if (kind === 'file-exists') render(true)
+  }
+
+  function typePath(text) {
+    if (ui.editor) edit({ draft: text })
+  }
+
+  /** The files with the typed path added; `problem` says why it was not. */
+  function withDraft() {
+    const { files, draft } = ui.editor
+    const path = draft.trim()
+    const problem = filePathProblem(path) || (files.includes(path) ? 'That file is already listed.' : '')
+    return problem ? { problem } : { files: [...files, path], draft: '', problem: '' }
+  }
+
+  function addFile() {
+    if (!ui.editor || ui.busy) return
+    edit(withDraft())
+    render(true)
+    focusOn('file-draft')
+  }
+
+  function removeFile(index) {
+    if (!ui.editor || ui.busy) return
+    edit({ files: ui.editor.files.filter((_, i) => i !== Number(index)), problem: '' })
+    render(true)
+    focusOn('file-draft')
   }
 
   function cancelCriteria() {
@@ -181,6 +275,26 @@ export function createDriverController(deps) {
     focusOn(`edit:${key}`)
   }
 
+  function showProblem(problem) {
+    edit({ problem })
+    render(true)
+  }
+
+  /** The files to send, with a path still in the box taken in; null when the editor cannot be saved yet. */
+  function filesToSave() {
+    if (ui.editor.draft.trim()) {
+      const added = withDraft()
+      if (added.problem) {
+        showProblem(added.problem)
+        return null
+      }
+      edit(added)
+    }
+    if (ui.editor.files.length > 0) return [...ui.editor.files]
+    showProblem('Add at least one file path, or untick the file criterion.')
+    return null
+  }
+
   async function saveCriteria() {
     if (!ui.editor || ui.busy) return
     const { key, kinds } = ui.editor
@@ -188,16 +302,30 @@ export function createDriverController(deps) {
       showToast('Tick at least one criterion.', true)
       return
     }
-    const ok = await send({
+    const files = kinds.includes('file-exists') ? filesToSave() : undefined
+    if (files === null) return
+    const { workKey, workRev } = ui.editor
+    const ok = await ownerRequest(key, {
       busy: 'criteria',
       source: 'panel:driver-criteria',
       method: 'driver.setCriteria',
-      data: { key, criteria: [...kinds] },
+      data: { key, ...(workKey === undefined ? {} : { workKey }), ...(workRev === undefined ? {} : { workRev }), criteria: [...kinds], ...(files ? { files } : {}) },
       done: 'Completion criteria saved',
       failed: 'Could not save the criteria'
     })
-    // After a failure the editor stays open with what was ticked.
+    // After a failure the editor stays open with what was entered, unless the work changed.
     if (ok) cancelCriteria()
+  }
+
+  async function accept(data) {
+    await ownerRequest(data.key, {
+      busy: 'accept',
+      source: 'panel:driver-accept',
+      method: 'driver.accept',
+      data: { ...boundWork(data), ...(data.tip === undefined ? {} : { tip: data.tip }) },
+      done: 'Work accepted',
+      failed: 'Could not record that you accept the work'
+    })
   }
 
   async function handle(action, data = {}) {
@@ -205,21 +333,25 @@ export function createDriverController(deps) {
     else if (action === 'approve-rules') askApprove(data.sha256)
     else if (action === 'confirm') await confirm()
     else if (action === 'cancel-confirm') cancelConfirm()
-    else if (action === 'edit-criteria') editCriteria(data.key)
+    else if (action === 'edit-criteria') editCriteria(data)
+    else if (action === 'add-file') addFile()
+    else if (action === 'remove-file') removeFile(data.index)
     else if (action === 'save-criteria') await saveCriteria()
     else if (action === 'cancel-criteria') cancelCriteria()
+    else if (action === 'clear-hold') askClearHold(data)
     else if (action === 'accept') {
-      await send({ busy: 'accept', source: 'panel:driver-accept', method: 'driver.accept', data: { key: data.key }, done: 'Work accepted', failed: 'Could not record that you accept the work' })
+      await accept(data)
     } else if (action === 'pass-now') {
       await send({ busy: 'pass', source: 'panel:driver-pass', method: 'driver.passNow', data: {}, options: { timeoutMs: PASS_TIMEOUT_MS }, done: 'Pass finished', failed: 'The pass did not finish' })
       focusOn('pass-now')
     }
   }
 
-  /** After each new snapshot: an editor for work that is gone is closed, and so is a question about rules that cannot be approved now. */
+  /** After each new snapshot: an editor for work that is gone is closed, and so is a question about something that no longer stands. */
   function onSnapshot() {
     if (ui.editor && !session(ui.editor.key)) ui.editor = null
     if (ui.confirm?.kind === 'approve' && !canApproveRules(view()?.gates)) closeConfirm()
+    if (ui.confirm?.kind === 'clear-hold' && !holdStands(ui.confirm)) closeConfirm()
   }
 
   function init(doc) {
@@ -231,6 +363,15 @@ export function createDriverController(deps) {
       const kind = ev.target.dataset?.driverCriterion
       if (kind) tick(kind, Boolean(ev.target.checked))
     })
+    doc.addEventListener('input', (ev) => {
+      if (ev.target.dataset?.driverFileDraft !== undefined) typePath(ev.target.value)
+    })
+    doc.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' || ev.repeat || ev.target.dataset?.driverFileDraft === undefined) return
+      ev.preventDefault()
+      typePath(ev.target.value)
+      addFile()
+    })
     // `toggle` does not bubble, so it is caught on the way down.
     doc.addEventListener(
       'toggle',
@@ -241,5 +382,5 @@ export function createDriverController(deps) {
     )
   }
 
-  return { ui, init, handle, tick, onSnapshot, captureFocus, restoreFocus: focusOn }
+  return { ui, init, handle, tick, typePath, onSnapshot, captureFocus, restoreFocus: focusOn }
 }
