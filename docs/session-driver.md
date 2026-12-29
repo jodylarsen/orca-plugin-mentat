@@ -429,9 +429,11 @@ reason and, once per facts key, the journal gets a `would` entry.
     second look (§7).
 
 13. The worktree is known to be clean, for a message that asks for a merge or the exit routine, or for a
-    cut-off turn to go on with one of them (`tree-not-clean`). This holds whatever the criteria say: without
-    `committed` among them the work is ready to merge, or merged, with files nobody committed, and an exit
-    routine may remove the worktree. The state stays what the facts say.
+    cut-off turn to go on with one of them (`tree-not-clean`). This holds whatever the criteria say. Criteria
+    the owner set before a missing `committed` was refused can lack it: the work is then ready to merge, or
+    merged, with files nobody committed, and an exit routine may remove the worktree. The state stays what
+    the facts say, and the next step in the panel and in the supervisor's check says that the tree has to be
+    settled first.
 
 **Merges are off by default.** The kind `merge` has a setting of its own, `driverNudgeMerge`, off until
 the owner turns it on, whatever `driverDisabledRules` says. The default criteria check commits, CI and

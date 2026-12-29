@@ -8,7 +8,7 @@ import { createPrFactCache } from './driver-forge'
 import type { DriverPassDeps } from './driver-pass-run'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readHeartbeat, readJournalTail, readRecord, writeRecord } from './driver-store'
-import type { GateDef, GateReceipt, JournalEntry, ProjectPolicy } from './driver-types'
+import type { GateDef, GateReceipt, JournalEntry, PrFact, ProjectPolicy } from './driver-types'
 import { DIFF_GUARDS_COMMAND, gateCommandHash } from './quality-gates'
 import { BASE_SHA, EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, supervisorIs, terminalRow, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import type { FetchFn } from './pr-review'
@@ -738,6 +738,37 @@ describe('the pull request', () => {
       }
       await pass({ prLookup })
       assert.equal(world.sent.length, 0)
+    })
+  }
+
+  // What the owner set before a missing `committed` was refused: only the guard on the tree keeps these messages back.
+  const NO_COMMIT = buildCriteria(['pushed', 'pr-open', 'ci-green', 'pr-merged'])
+  const LAST_LOOK: Array<[string, Partial<FakeSession>, Partial<PrFact>]> = [
+    ['the merge', {}, {}],
+    ['the answer to an offer to merge', { message: 'Shall I merge it?' }, {}],
+    ['the message to a cut-off turn', { state: 'error' }, {}],
+    ['the exit routine', {}, { merged: true, closed: true }]
+  ]
+  for (const [name, over, pull] of LAST_LOOK) {
+    it(`is asked for only when the tree is still clean at the second look: ${name}`, async () => {
+      for (const isOwners of [false, true]) {
+        for (const isDirtied of [false, true]) {
+          const { dir, world, deps, pass, journal } = setup([session('s1', { ...over, updatedAt: T0 }), tree()])
+          world.pr = pullRequest({ ci: 'success', ...pull })
+          await pass()
+          assert.equal(world.sent.length, 0, 'it has not been idle for long')
+          const record = recordOf(dir, 's1')
+          if (isOwners) writeRecord(deps.paths, withOwnerCriteria(record, NO_COMMIT, T0), record.rev)
+          world.now += 2 * HOUR
+          let lists = 0
+          world.onCli = (args) => {
+            if (isDirtied && args[0] === 'agent' && ++lists === 2) for (const [place, t] of world.trees) world.trees.set(place, { ...t, dirty: 1 })
+          }
+          await pass()
+          assert.equal(world.sent.length, isDirtied ? 0 : 1)
+          if (isDirtied) assert.match(journal('nudge').at(-1)?.detail ?? '', isOwners ? /called off: the worktree is not clean/ : /called off: the work is now/)
+        }
+      }
     })
   }
 

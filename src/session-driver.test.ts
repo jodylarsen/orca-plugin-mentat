@@ -666,6 +666,22 @@ describe('guards', () => {
     assert.deepEqual(older.guards, ['idle-time'])
   })
 
+  it('says in the next step that the tree is not clean first, also in the check of the supervisor', () => {
+    const noCommit = withKinds(['pr-merged'])
+    const unclean = /worktree is not clean.*first, then (merge PR #7|run the exit routine)/
+    for (const over of [{}, { pr: MERGED.pr }]) {
+      for (const by of [settings(), settings({ disabledRules: DEFAULT_DRIVER_SETTINGS.disabledRules }), settings({ maxNudgesPerFacts: 0 })]) {
+        const { decision, record } = decide({ facts: facts({ git: git({ dirty: 1 }), ...over }), settings: by, ...noCommit })
+        assert.match(decision.next ?? '', unclean)
+        const later = { now: NOW + 48 * 60 * MIN, stallMinutes: 120 }
+        const note = driverNote([sessionView(record)], later)
+        assert.match(note, unclean)
+        for (const line of note.split('\n').filter((l) => /merge PR|exit routine/.test(l))) assert.match(line, unclean)
+      }
+    }
+    assert.equal(decide(noCommit).decision.next, 'merge PR #7')
+  })
+
   it('still sends every other message over a tree that is not clean', () => {
     const { decision } = decide({ facts: facts({ git: git({ dirty: 1 }), pr: pr({ ci: 'failure' }) }), ...withKinds(['ci-green', 'pr-merged']) })
     assert.deepEqual([decision.rule, decision.actions[0]?.kind], ['fix-ci', 'nudge'])

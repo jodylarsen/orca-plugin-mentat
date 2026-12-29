@@ -90,6 +90,9 @@ export function treeGuard({ git }: SessionFacts, rules: ReadonlyArray<RuleId | u
   return findings([['tree-not-clean', isKnown ? git.dirty + git.untracked > 0 && 'the worktree is not clean, and work in it could be lost' : 'it is not known whether the worktree is clean']])
 }
 
+/** The step with what has to come first, for everybody who reads of it: the panel, the supervisor's check, a cap. */
+export const afterTree = (tree: readonly Held[], step: string): string => (tree.length > 0 ? `${tree[0].reason}: settle that first, then ${step}` : step)
+
 /** Why a due run of gates waits, once nothing about the session holds it: one slot serves the whole machine. */
 export function slotReason({ gates }: SessionFacts): string | null {
   return gates?.slotHeldBy === undefined ? null : `waiting for the gate slot, held by ${quoteName(gates.slotHeldBy, 80)}`

@@ -11,7 +11,7 @@ import type { UnreadStretch } from './driver-forge-types'
 import type { DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { siblingNote } from './driver-listed-twice'
 import { MAX_UNCHECKED_MERGES } from './driver-limits'
-import { MERGE_NOT_ASKED, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
+import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { openMergesOf, shownUnverified, unlistedMerge, withKnownMerge, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
@@ -146,10 +146,12 @@ function switchedOff({ rule, then }: Verdict, { disabledRules }: DriverSettings)
 }
 
 /** The action the verdict asks for, or why it does not go out; at a nudge cap the state becomes `blocked`. */
-function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded {
-  const { due } = verdict
-  if (!due) return { verdict, actions: [] }
-  const held = [...heldGuards(ctx.input, due), ...treeGuard(ctx.input.facts, [verdict.rule, verdict.then])]
+function applyGuards(ctx: Context, ruled: Verdict, factsKey: string): Guarded {
+  const { due } = ruled
+  if (!due) return { verdict: ruled, actions: [] }
+  const tree = treeGuard(ctx.input.facts, [ruled.rule, ruled.then])
+  const verdict: Verdict = ruled.next && tree.length > 0 ? { ...ruled, next: afterTree(tree, ruled.next) } : ruled
+  const held = [...heldGuards(ctx.input, due), ...tree]
   if (due.kind === 'run-gates') {
     const slot = slotReason(ctx.input.facts)
     const all: Held[] = slot ? [...held, { guard: 'gate-slot', reason: slot }] : held
@@ -161,7 +163,7 @@ function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded 
   // Before the caps: a nudge that is not wanted does not block the work.
   if (off.length > 0) return { verdict, actions: [], ...heldBy([...off, ...held]), step }
   const budget = budgetOf(ctx, verdict, step)
-  if (budget.capped) return atNudgeCap(verdict, budget.capped, step, due.step.short)
+  if (budget.capped) return atNudgeCap(verdict, budget.capped, step, afterTree(tree, due.step.short))
   // An uncertain message is the reason to tell: the other holds pass by themselves.
   const own = budget.held ? [budget.held] : []
   const why = budget.uncertain ? [...own, ...held] : [...held, ...own]
