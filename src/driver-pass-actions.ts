@@ -5,12 +5,12 @@
  * Every action has the same order: the intent goes to disk, everything is read again and decided
  * again, and only the same decision on fresh facts is carried out. Escalations send nothing.
  */
-import { readOwnerDraft } from './driver-facts'
+import { listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
 import { gitFactProblem } from './driver-git'
-import { collectRemoteFacts, completeFacts, createGitReader, readWorld, sessionLabel, usableReceipts, type Target } from './driver-pass-facts'
+import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, readWorld, sessionLabel, usableReceipts, type FactContext, type Target, type World } from './driver-pass-facts'
 import { entryFor, errorText, journal, updateOutcome, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
 import { readRecord } from './driver-store'
-import type { DriverAction, DriverDecision, DriverRecord, SessionFacts } from './driver-types'
+import type { DriverAction, DriverDecision, DriverRecord, SessionFacts, SessionIdentity } from './driver-types'
 import { dueAdvisoryGates } from './quality-gates'
 import { decideSession, recordNudge, withIntent } from './session-driver'
 import { workStateLabel } from './work-states'
@@ -18,8 +18,6 @@ import { workStateLabel } from './work-states'
 export const MAX_NUDGES_PER_PASS = 3
 export const MAX_NUDGES_PER_HOUR = 12
 export const HOUR_MS = 60 * 60_000
-/** Lists read this recently serve all sends of a pass. */
-const REREAD_FRESH_MS = 15_000
 /** Orca refused a message: the same one is not tried again for this long. */
 const REFUSED_WAIT_MS = 30 * 60_000
 const MAX_WOULD_SEEN = 5_000
@@ -76,44 +74,74 @@ interface SecondLook {
   mergeBase: string | null
 }
 
-/** Fresh lists for the sends of this pass; read once when they come close together. Text: why they cannot be used. */
-async function rereadWorld(run: PassRun): Promise<string | null> {
-  if (run.world.at !== run.now && run.deps.now() - run.world.at < REREAD_FRESH_MS) return run.world.problems[0] ?? null
-  const read = await readWorld(run.deps, run.deps.now())
-  if (!read.ok) return read.reason
-  run.world = read.world
-  return read.world.problems[0] ?? null
-}
-
-async function draftProblem(run: PassRun, o: Outcome): Promise<string | null> {
-  const { identity } = o.target
-  if (identity.kind !== 'terminal') return null
-  const draft = await readOwnerDraft(run.deps.cli, identity.handle ?? '')
+async function draftProblem(run: PassRun, { kind, handle = '' }: SessionIdentity): Promise<string | null> {
+  if (kind !== 'terminal') return null
+  const draft = await readOwnerDraft(run.deps.cli, handle)
   if (draft === false) return null
   return draft ? 'the owner has unsent text in the session' : 'could not tell whether the owner has unsent text in the session'
 }
 
-/** Read the session again and decide again, or say why the action is off. */
+/** Why this is no longer the session that was judged, or null. */
+function movedProblem(judged: SessionIdentity, now: SessionIdentity | undefined): string | null {
+  if (!now) return 'Orca no longer lists the session'
+  if (now.kind !== judged.kind || now.handle !== judged.handle) return 'the session has another terminal now'
+  if (now.project !== judged.project || now.worktreePath !== judged.worktreePath) return 'the session is in another project or worktree now'
+  return null
+}
+
+/** The session as Orca lists it now; read before git and the forge are asked, so that they are asked about the right place. */
+async function relist(run: PassRun, judged: SessionIdentity): Promise<string | null> {
+  const listing = await listSessions(run.deps.cli)
+  if (!listing.ok) return listing.reason
+  const found = listing.agents.map((a) => sessionIdentity(a, terminalOf(a, listing.terminals), LOCAL_HOST)).find((i) => i?.key === judged.key)
+  return movedProblem(judged, found ?? undefined)
+}
+
+/** The rules as they are approved now, in the pass's context; text when they cannot be used. */
+function contextNow(run: PassRun): { ctx: FactContext; policySha256: string } | string {
+  const policy = run.deps.readPolicy()
+  if (policy.error) return policy.error
+  const ctx = { ...run.ctx, settings: run.deps.settingsNow(), rules: policy.config, rulesApproved: policy.approvedSha256 !== '', readGit: createGitReader(run.deps.git) }
+  return { ctx, policySha256: policy.approvedSha256 }
+}
+
+/**
+ * Read everything about the session again and decide again, or say why the action is off. Nothing read
+ * earlier in the pass is used. The slow reads (git, the forge) come first; then who the session is and
+ * what it does, with the owner's draft; last, in one step with the decision, what can be read at once.
+ */
 async function lookAgain(run: PassRun, o: Outcome): Promise<SecondLook | string> {
-  const stale = await rereadWorld(run)
-  if (stale) return stale
-  const { key } = o.target.identity
-  const entry = run.world.entries.find((e) => e.identity.key === key)
-  if (!entry) return 'Orca no longer lists the session'
-  const target: Target = { identity: entry.identity, entry }
-  const ctx = { ...run.ctx, readGit: createGitReader(run.deps.git) }
-  const remote = await collectRemoteFacts(ctx, target, o.record)
-  const draft = await draftProblem(run, o)
+  const { deps } = run
+  const judged = o.target.identity
+  const moved = await relist(run, judged)
+  if (moved) return moved
+  const context = contextNow(run)
+  if (typeof context === 'string') return context
+  const remote = await collectRemoteFacts(context.ctx, o.target, o.record, true)
+  const [read, draft] = await Promise.all([readWorld(deps, deps.now()), draftProblem(run, judged)])
+  if (!read.ok) return read.reason
   if (draft) return draft
-  const now = run.deps.now()
-  const { record: stored, error } = readRecord(run.deps.paths, key, now)
+  // From here to the act nothing is waited for.
+  const holds = deps.holds()
+  if ('error' in holds) return `what holds sessions back could not be read (${holds.error})`
+  const world: World = { ...read.world, holds: holds.sources }
+  run.world = world
+  if (world.problems[0]) return world.problems[0]
+  const entry = world.entries.find((e) => e.identity.key === judged.key)
+  const movedNow = movedProblem(judged, entry?.identity)
+  if (movedNow || !entry) return movedNow ?? 'Orca no longer lists the session'
+  const settings = deps.settingsNow()
+  if (deps.readPolicy().approvedSha256 !== context.policySha256) return 'the approved project rules changed'
+  const now = deps.now()
+  const { record: stored, error } = readRecord(deps.paths, judged.key, now)
   if (!stored) return error ?? 'the record is gone'
   // The intent is this action's own; the guard on it is for actions of an earlier pass.
   const record = withIntent(stored, null)
-  const job = run.deps.gateJob()
-  const facts = completeFacts({ ctx, world: run.world, target, remote, record, gatesRunning: job?.key === key && job.tip === remote.git?.tip, now })
-  const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings: run.deps.settings, now })
-  return run.deps.mayAct(target.identity.project) ?? { target, facts, decision, record, mergeBase: remote.mergeBase }
+  const target: Target = { identity: entry.identity, entry }
+  const job = deps.gateJob()
+  const facts = completeFacts({ ctx: { ...context.ctx, settings }, world, target, remote, record, gatesRunning: job?.key === judged.key && job.tip === remote.git?.tip, now })
+  const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings, now })
+  return deps.mayAct(target.identity.project) ?? { target, facts, decision, record, mergeBase: remote.mergeBase }
 }
 
 const changedReason = (d: DriverDecision): string => d.held ?? `the work is now ${workStateLabel(d.state)}`
@@ -189,7 +217,8 @@ const longestIdleFirst = (a: Outcome, b: Outcome): number => a.facts.session.sta
 export async function sendNudges(run: PassRun): Promise<void> {
   const due = [...run.outcomes.values()].filter((o) => nudgeOf(o.decision) && !o.recovered).sort(longestIdleFirst)
   for (const o of due) {
-    const stopped = sendingStopped(run, o)
+    // The draft is looked for first: while there is one, the longer look is not worth its reads.
+    const stopped = sendingStopped(run, o) ?? (await draftProblem(run, o.target.identity))
     if (stopped) noteWould(run, o, 'nudge', stopped)
     else await sendOne(run, o, nudgeOf(o.decision)!)
   }

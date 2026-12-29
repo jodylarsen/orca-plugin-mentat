@@ -107,6 +107,11 @@ describe('a message to a session', () => {
     for (const [err, want] of cases) assert.equal((await sendTo(TERMINAL, fail(err))).res.result, want, String(err))
   })
 
+  it('is never sent to the supervisor itself', async () => {
+    const { calls, res } = await sendTo(TERMINAL, undefined, 'term_s1')
+    assert.deepEqual([calls.length, res.result], [0, 'failed'])
+  })
+
   it('is not sent without a sender or an address', async () => {
     for (const supervisor of ['', null]) {
       const { calls, res } = await sendTo(TERMINAL, undefined, supervisor)

@@ -18,7 +18,7 @@ import {
   type RoleSources,
   type SessionLists
 } from './driver-facts'
-import { remoteMatchesPin, type PrLookup, type ReviewLookup } from './driver-forge'
+import { remoteMatchesPin, type CachedPrLookup, type PrLookup, type ReviewLookup } from './driver-forge'
 import { collectGitFact, type GitRunner } from './driver-git'
 import type {
   CriterionKind,
@@ -61,7 +61,7 @@ export function createDriverMemory(): DriverMemory {
 export interface FactDeps {
   cli: CliRunner
   git: GitRunner
-  prLookup: (remoteHost: string, repo: string, branch: string, tip?: string) => Promise<PrLookup>
+  prLookup: CachedPrLookup
   reviewLookup: (repo: string, number: number, head: string) => ReviewLookup
   /** Who has a role of its own, among the sessions of one complete listing. */
   roles: (lists: SessionLists) => Promise<RoleSources>
@@ -276,28 +276,29 @@ function wrongRepository(pin: ProjectPolicy, git: GitFact): string {
   return `the pull request was not looked up: the worktree's origin is ${named(git.remoteHost, git.remoteRepo)}, the project's rules name ${named(pin.host, pin.repo)}`
 }
 
-async function readPullRequest(ctx: FactContext, git: GitFact, pin: ProjectPolicy | null): Promise<PrLookup & { problem?: string }> {
+async function readPullRequest(ctx: FactContext, git: GitFact, pin: ProjectPolicy | null, fresh: boolean): Promise<PrLookup & { problem?: string }> {
   // Before anything is asked: an agent can change its worktree's origin, and another repository's CI proves nothing.
   if (pin && !remoteMatchesPin(pin, git.remoteHost ?? '', git.remoteRepo ?? '')) return { pr: null, source: 'error', problem: wrongRepository(pin, git) }
   if (!git.branch || git.branch === git.base) return { pr: null, source: 'error' }
   if (!git.remoteHost || !git.remoteRepo) return { pr: null, source: 'unconfigured' }
   // Also without an upstream: a branch deleted at the merge must still find its merged pull request.
   try {
-    return await ctx.deps.prLookup(git.remoteHost, git.remoteRepo, git.branch, git.tip)
+    return await ctx.deps.prLookup(git.remoteHost, git.remoteRepo, git.branch, git.tip, ...(fresh ? [{ fresh }] : []))
   } catch {
     // Not known. The text is left out: it could quote the forge.
     return { pr: null, source: 'error' }
   }
 }
 
-export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null): Promise<RemoteFacts> {
+/** `fresh`: the forge is asked now, past the memory of its answers, as before an action. */
+export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null, fresh = false): Promise<RemoteFacts> {
   const { identity } = target
   const policy = projectPolicy(ctx.rules, identity.project)
   const read = await ctx.readGit(identity.worktreePath, policy?.base ?? '')
   if (!read) return { git: null, mergeBase: null, policy, ...NOT_READ }
   const { fact: git, mergeBase } = read
   if (!mayHaveWork(target, record, git, policy, ctx)) return { git, mergeBase, policy, ...NOT_READ }
-  const { pr, source: prSource, problem } = await readPullRequest(ctx, git, policy)
+  const { pr, source: prSource, problem } = await readPullRequest(ctx, git, policy, fresh)
   const asked = pr && pr !== 'none' && git.remoteRepo && wantedKinds(record, policy, ctx.settings).includes('review-clean')
   const { review, source: reviewSource } = asked ? ctx.deps.reviewLookup(git.remoteRepo!, pr.number, pr.head) : { review: null, source: 'error' as const }
   return { git, mergeBase, policy, pr, prSource, review, reviewSource, ...(problem ? { problem } : {}) }

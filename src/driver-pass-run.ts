@@ -34,7 +34,10 @@ export interface GateRunRequest {
 
 export interface DriverPassDeps extends FactDeps {
   paths: DriverPaths
+  /** The settings the pass began with: every session is judged by the same ones. */
   settings: DriverRuntimeSettings
+  /** The settings as they are now, for the look right before an action. */
+  settingsNow: () => DriverRuntimeSettings
   now: () => number
   /** Seconds since this machine booted. */
   uptime: () => number
@@ -77,6 +80,8 @@ export interface PassRun {
   readonly deps: DriverPassDeps
   readonly ctx: FactContext
   readonly rules: DriverPolicyConfig
+  /** The rules the sessions were judged by; empty when none are approved. */
+  readonly policySha256: string
   readonly now: number
   /** The latest lists read; replaced by the re-read before an action. */
   world: World

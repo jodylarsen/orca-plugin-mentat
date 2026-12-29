@@ -136,11 +136,17 @@ export class FakeWorld {
   waitsFail = false
   roles: RoleSources = { supervisorHandles: ['term_sup'], askSessions: [], briefingHandles: [], protectedSessions: new Map() }
   paused = new Set<string>()
+  /** Terminals with an open owner question. */
+  questions = new Set<string>()
   holdError = ''
   policy: PolicyState = EMPTY_POLICY
   job: Pick<GateRunRequest, 'key' | 'tip'> | null = null
   lockHeld = false
   stopReason: string | null = null
+  /** The settings from now on, when they changed during a pass. */
+  settingsNow: DriverRuntimeSettings | null = null
+  /** Called when a message goes out: a test can change the world before the next one. */
+  onSend: (request: NudgeRequest) => void = () => {}
   sendResult: NudgeSendResult | Error = { result: 'sent', requestId: 'req-1' }
   /** What `git config --list --show-scope --name-only -z` prints, in every worktree. */
   gitConfig: () => string = () => ''
@@ -241,15 +247,17 @@ function gitAnswer(t: FakeTree, command: string): { code: number; stdout: string
 
 function holdSources(world: FakeWorld): { sources: HoldSources } | { error: string } {
   if (world.holdError) return { error: world.holdError }
-  return { sources: { pausedProjects: new Set(world.paused), pausedAgents: new Set(), excluded: () => false, openQuestionHandles: new Set() } }
+  return { sources: { pausedProjects: new Set(world.paused), pausedAgents: new Set(), excluded: () => false, openQuestionHandles: new Set(world.questions) } }
 }
 
 /** The dependencies of a pass over `world`, with its files under `dir`. */
 export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPassDeps> = {}): DriverPassDeps {
   let requests = 0
+  const settings = over.settings ?? actSettings()
   return {
     paths: driverPaths(dir),
-    settings: actSettings(),
+    settings,
+    settingsNow: () => world.settingsNow ?? settings,
     now: () => world.now,
     uptime: () => 30 * 24 * 3600,
     pid: 4242,
@@ -269,6 +277,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     worktreeExists: (p) => world.trees.has(p),
     sendNudge: async (request) => {
       world.sent.push(request)
+      world.onSend(request)
       if (world.sendResult instanceof Error) throw world.sendResult
       return world.sendResult
     },

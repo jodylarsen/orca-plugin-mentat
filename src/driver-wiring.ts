@@ -12,7 +12,7 @@ import path from 'node:path'
 import { slugProject } from './blocker-document'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
 import { collectHoldSources, collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type RoleSources, type SessionLists } from './driver-facts'
-import { createPrFactCache, reviewFactFor, type PrLookup } from './driver-forge'
+import { createPrFactCache, reviewFactFor, type CachedPrLookup } from './driver-forge'
 import { nodeGitRunner } from './driver-git'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
@@ -117,14 +117,12 @@ function reviewConfig(stateDir: string): PrReviewConfig | null {
   }
 }
 
-type PrLookupFn = (remoteHost: string, repo: string, branch: string, tip?: string) => Promise<PrLookup>
-
 /** The pull request reader. Its cache starts anew when the forge address or the token file changes. */
-export function createForgeLookup(deps: DriverWiringDeps): PrLookupFn {
+export function createForgeLookup(deps: DriverWiringDeps): CachedPrLookup {
   const env = deps.env ?? process.env
   const fetchFn: FetchFn = deps.fetchFn ?? ((url, init) => fetch(url, init))
   const githubToken = (): string | null => env.GH_TOKEN || env.GITHUB_TOKEN || null
-  let cached: { id: string; lookup: PrLookupFn } | null = null
+  let cached: { id: string; lookup: CachedPrLookup } | null = null
   return (...args) => {
     const { forgeApiUrl = '', tokenFile = '' } = reviewConfig(deps.paths().stateDir) ?? {}
     const id = JSON.stringify([forgeApiUrl, tokenFile])
@@ -173,6 +171,8 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
   // Without --from, Orca takes the terminal Orca itself was started from as the sender.
   const from = deps.supervisorHandle()
   if (!from) return { result: 'failed', detail: 'there is no supervisor session to send the message as' }
+  // Never to the supervisor itself, whatever was read about the session before.
+  if (to === from) return { result: 'failed', detail: 'the session is the supervisor' }
   const args = ['orchestration', 'send', '--environment', 'local', '--from', from, '--to', to, '--type', 'question', '--subject', request.subject, '--body-file', '-']
   try {
     const requestId = requestIdOf(await deps.cli(args, { stdin: request.body }))

@@ -4,11 +4,13 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { collectRoleSources, createProtectedMemory, readTextIfPresent } from './driver-facts'
+import { createPrFactCache } from './driver-forge'
 import type { DriverPassDeps } from './driver-pass-run'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readHeartbeat, readJournalTail, writeRecord } from './driver-store'
 import type { GateDef, JournalEntry, ProjectPolicy } from './driver-types'
-import { EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { BASE_SHA, EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import type { FetchFn } from './pr-review'
 import { withIntent, withOwnerCriteria } from './session-driver'
 import { buildCriteria } from './work-item'
 
@@ -29,7 +31,7 @@ function setup(...list: Array<[FakeSession, FakeTree]>) {
   const world = new FakeWorld()
   world.add(...list)
   const deps = passDeps(world, dir)
-  const pass = (over: Partial<DriverPassDeps> = {}): Promise<DriverPassResult> => runDriverPass({ ...deps, ...over })
+  const pass = (over: Partial<DriverPassDeps> = {}): Promise<DriverPassResult> => runDriverPass({ ...deps, ...(over.settings ? { settingsNow: () => world.settingsNow ?? over.settings! } : {}), ...over })
   const journal = (event?: JournalEntry['event']): JournalEntry[] => readJournalTail(driverPaths(dir), 500).reverse().filter((e) => !event || e.event === event)
   return { dir, world, deps, pass, journal }
 }
@@ -112,6 +114,53 @@ describe('what a pass sends', () => {
       assert.equal(journal('nudge')[0].result, 'would')
     })
   }
+
+  // The first message takes a second, as it does: what was read for it is young when the second is due.
+  const betweenTwo: Array<[string, (w: FakeWorld) => void, RegExp]> = [
+    ['became the supervisor', (w) => void (w.roles = { ...w.roles, supervisorHandles: ['term_s2'] }), /alone|other work|not driven/i],
+    ['became a question session', (w) => void (w.roles = { ...w.roles, askSessions: ['term_s2'] }), /alone|not driven/i],
+    ['became a briefing session', (w) => void (w.roles = { ...w.roles, briefingHandles: ['term_s2'] }), /alone|not driven/i],
+    ['started working', (w) => void (w.sessions[1].state = 'working'), /not idle|now working/],
+    ['is in a project that was paused', (w) => void w.paused.add('example'), /paused/],
+    ['has an open owner question', (w) => void w.questions.add('term_s2'), /needs the owner/],
+    ['waits on a prompt', (w) => void (w.sessions[1].waiting = true), /prompt|owner/],
+    ['has a draft of the owner', (w) => void (w.sessions[1].draft = 'wait'), /unsent text/],
+    ['must be idle for longer', (w) => void (w.settingsNow = actSettings({ driverIdleMinutes: 600 })), /idle for/],
+    ['is in another project now', (w) => void (w.sessions[1].project = 'other'), /project/],
+    ['has another terminal now', (w) => void (w.sessions[1].handle = 'term_new'), /terminal|unsent/]
+  ]
+  for (const [name, change, why] of betweenTwo) {
+    it(`does not send to the second session when it ${name} while the first message goes out`, async () => {
+      const { world, pass, journal } = setup([session('s1', { updatedAt: T0 - 2 * HOUR }), DIRTY], [session('s2'), DIRTY])
+      world.onSend = () => {
+        world.now += 1_000
+        change(world)
+      }
+      await pass()
+      assert.deepEqual(world.sent.map((s) => s.identity.sessionId), ['s1'])
+      assert.match(journal('nudge').at(-1)?.detail ?? '', why)
+    })
+  }
+
+  it('calls every message off when the project is paused while the first draft is looked for', async () => {
+    const { world, pass } = setup([session('s1'), DIRTY], [session('s2'), DIRTY])
+    world.onCli = (args) => {
+      world.now += 500
+      if (args[1] === 'read') world.paused.add('example')
+    }
+    await pass()
+    assert.equal(world.sent.length, 0)
+  })
+
+  it('uses rules the owner approved during the pass', async () => {
+    const { world, pass } = setup([session('s1'), DIRTY])
+    let lists = 0
+    world.onCli = (args) => {
+      if (args[0] === 'agent' && ++lists === 2) world.policy = policyWith({ example: { base: 'main', criteria: ['pushed'], gates: [] } })
+    }
+    await pass()
+    assert.equal(world.sent.length, 0)
+  })
 
   it('sends at most 3 messages a pass, longest idle first, and 12 an hour', async () => {
     const list = Array.from({ length: 16 }, (_, i): [FakeSession, FakeTree] => [session(`s${i}`, { updatedAt: T0 - HOUR - i * MINUTE }), DIRTY])
@@ -381,6 +430,48 @@ describe('which sessions are driven', () => {
 })
 
 describe('the pull request', () => {
+  const API = 'https://forge.example/api/v1'
+  const forge = (state: { ci: string; closed: boolean; head: string }): FetchFn => async (url) => {
+    const pull = { number: 7, html_url: 'https://forge.example/owner/repo/pulls/7', state: state.closed ? 'closed' : 'open', merged: false, draft: false, mergeable: true, updated_at: '2026-01-01T00:00:00Z', head: { label: 'feat-x', ref: 'feat-x', sha: state.head, repo_id: 1 }, base: { ref: 'main', sha: BASE_SHA, repo_id: 1 } }
+    const body = (): unknown => {
+      if (url.includes('/status')) return { state: state.ci, statuses: [{ context: 'build', status: state.ci }] }
+      if (/\/pulls\/\d+/.test(url)) return pull
+      if (url.includes('/pulls')) return url.includes('state=closed') === state.closed ? [pull] : []
+      return []
+    }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => body(), text: async () => JSON.stringify(body()) } as unknown as Awaited<ReturnType<FetchFn>>
+  }
+  const readyToMerge = () => {
+    const s = setup([session('s1'), tree()])
+    const state = { ci: 'success', closed: false, head: TIP }
+    const prLookup = createPrFactCache({ fetchFn: forge(state), githubToken: () => null, gitea: { apiUrl: API, token: () => 'x' }, now: () => s.world.now })
+    return { ...s, state, prLookup }
+  }
+
+  it('is merged on a fresh look', async () => {
+    const { world, pass, prLookup } = readyToMerge()
+    await pass({ prLookup })
+    assert.deepEqual(world.sent.map((s) => /merge/i.test(s.subject + s.body)), [true])
+  })
+
+  for (const [name, change] of [
+    ['CI turned red', { ci: 'failure' }],
+    ['it was closed', { closed: true }],
+    ['it got another head', { head: 'e'.repeat(40) }]
+  ] as const) {
+    it(`is read again before the message, past the cache: none goes out when ${name}`, async () => {
+      const { world, pass, prLookup, state } = readyToMerge()
+      let lists = 0
+      world.onCli = (args) => {
+        world.now += 100
+        // Right before the lists of the second look: whatever is read after them must be new too.
+        if (args[0] === 'agent' && ++lists === 2) Object.assign(state, change)
+      }
+      await pass({ prLookup })
+      assert.equal(world.sent.length, 0)
+    })
+  }
+
   it('is looked up when the branch was deleted at the merge', async () => {
     const { dir, world, pass } = setup([session('s1'), tree({ ahead: null })])
     world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })

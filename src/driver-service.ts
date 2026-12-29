@@ -163,6 +163,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     ...deps.facts,
     paths,
     settings,
+    settingsNow: deps.settings,
     memory,
     now: deps.now,
     uptime: deps.uptime,
