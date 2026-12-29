@@ -104,13 +104,19 @@ tracks a branch of `origin` under another name, that one (`tracked`). `remoteBra
 `src/work-item.ts` is the only place that says which of them counts:
 
 - the branch of the same name, when it has the tip;
-- else the tracked one, when it is not the work's base and either has the tip or is the only one there;
+- else the tracked one, when it is not the work's base and already has the tip;
 - else the branch of the same name, and the evidence says how many commits it lacks, or that there is none.
+
+A tracked branch of another name counts for that one thing. `git switch -c fix origin/release-2.0` makes
+`fix` track the release branch, and a child in a stack tracks its parent, so such a branch is never what
+missing commits are counted against, and never where a push is asked to go. When it is gone while the
+forge cannot be read, it may have been deleted at a merge, so nothing is asked for.
 
 That a branch tracks the base says nothing. Only when the base on `origin` itself has the tip is there
 nothing left to push, and the criterion is met with that evidence. An upstream on another remote, or a
 local branch named like a remote one, proves nothing. A reference that is there and cannot be compared
-fails the whole git read, so the criterion is unknown. The push message names the branch to push to.
+fails the whole git read, so the criterion is unknown. The push message always names the work's own
+branch as the target, in full, and says that the target has that same name whatever the branch tracks.
 
 **The base is compared, never assumed.** The collector says which ref its comparisons used
 (`baseRef`). Whether the tip is in the base, and how far ahead of it the branch is, counts only when
@@ -838,6 +844,7 @@ Pushed (§3):
 - A branch pushed without `-u` leaves no trace once its remote branch is deleted and pruned. While the
   forge cannot be read, it then looks like one that was never pushed.
 - A branch pushed under another name on `origin`, and not tracked, is not seen as pushed. A tracked one is.
+  After the next commit the push that is asked for goes to the branch's own name, not to the other one.
   Either way its pull request is looked up under the name of the local branch.
 
 Base and merges (§3):

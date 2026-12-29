@@ -325,23 +325,33 @@ export function couldNotRun(failure: GateFailure): boolean {
   return failure.exit === null && !failure.timedOut
 }
 
-/** A branch of `origin` and the commits on the tip it lacks. `ahead` null with a name: it no longer exists. */
+/** A branch of `origin` and the commits on the tip it lacks. `ahead` null: there is none, or with a name that it no longer exists. */
 export interface RemoteBranch {
   name: string | null
   ahead: number | null
 }
 
+/** The branch of `origin` under another name that this one tracks; null when that is the base of the work, which a branch made from it tracks before anything is pushed. */
+function trackedElsewhere({ tracked }: GitFact, { base }: WorkItem): RemoteBranch | null {
+  return tracked && base && tracked.name !== `origin/${base}` ? tracked : null
+}
+
 /**
  * The branch of `origin` that counts for "pushed", the one reading of `upstream`, `ahead` and
- * `tracked`: the branch of the same name, or the one the branch tracks under another name when that
- * has the tip or is the only one there. The base of the work never counts: a branch made from it
- * tracks it before anything is pushed.
+ * `tracked`: the branch of the same name. One of another name that the branch tracks takes its place
+ * only when it has the tip already. When it lacks commits it is never named: it can be a release
+ * branch or the parent of a stack, and nobody may be sent to push there.
  */
 export function remoteBranch(git: GitFact, work: WorkItem): RemoteBranch {
   const own: RemoteBranch = { name: git.upstream, ahead: git.ahead }
-  const { tracked } = git
-  if (!tracked || !work.base || tracked.name === `origin/${work.base}` || own.ahead === 0) return own
-  return tracked.ahead === 0 || own.name === null ? tracked : own
+  const other = trackedElsewhere(git, work)
+  return own.ahead !== 0 && other?.ahead === 0 ? other : own
+}
+
+/** The remote branch that is known to have been there and is gone, or null. */
+function goneBranch(git: GitFact, work: WorkItem): string | null {
+  const other = trackedElsewhere(git, work)
+  return git.upstream ?? (other?.ahead === null ? other.name : null)
 }
 
 /** The work's base on `origin` has the tip, so there is nothing left to push, whatever became of the branch. */
@@ -357,10 +367,9 @@ function landedOnOrigin(git: GitFact, work: WorkItem): boolean {
 export function maybeDeletedAtMerge(facts: SessionFacts, work: WorkItem): boolean {
   const { git, pr, prSource } = facts
   if (!git) return false
-  const remote = remoteBranch(git, work)
-  if (remote.ahead !== null) return false
+  if (remoteBranch(git, work).ahead !== null) return false
   if (mergeCoverage(facts, work)?.state === 'unknown') return true
-  return remote.name !== null && pr === null && prSource !== 'unconfigured'
+  return goneBranch(git, work) !== null && pr === null && prSource !== 'unconfigured'
 }
 
 const FORGE_SILENT: Record<ForgeFailure, string> = {
@@ -390,10 +399,10 @@ function pushed(facts: SessionFacts, work: WorkItem): Finding {
   if (ahead === 0) return ['met', `tip ${shortSha(git.tip)} is on ${remote}`]
   if (landedOnOrigin(git, work)) return ['met', `tip ${shortSha(git.tip)} is in ${quoteName(`origin/${work.base}`)}`]
   if (ahead !== null) return ['unmet', `${ahead} commits are not on ${remote}`]
-  const gone = maybeDeletedAtMerge(facts, work)
-  if (name === null) return gone ? ['unknown', 'the remote branch may have been deleted at the merge'] : ['unmet', `origin has no branch ${quoteName(git.branch)}`]
-  if (!gone) return ['unmet', `${remote} no longer exists`]
-  return ['unknown', facts.pr === null ? `${remote} is gone and ${forgeSilence(facts)}` : `${remote} is gone and may have been deleted at the merge`]
+  if (!maybeDeletedAtMerge(facts, work)) return ['unmet', name === null ? `origin has no branch ${quoteName(git.branch)}` : `${remote} no longer exists`]
+  const gone = goneBranch(git, work)
+  if (gone === null) return ['unknown', 'the remote branch may have been deleted at the merge']
+  return ['unknown', `${quoteName(gone)} is gone and ${facts.pr === null ? forgeSilence(facts) : 'may have been deleted at the merge'}`]
 }
 
 function gateFinding(gates: GatesFact, runGates: boolean): Finding {

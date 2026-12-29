@@ -64,7 +64,17 @@ function judge(git: GitFact | null, over: Partial<SessionFacts> = {}) {
   const { decision } = decide({ facts: all, ...withKinds(['committed', 'pushed', 'pr-open']) })
   // Without git there is no work item to decide on, so the criterion is asked for directly.
   const [pushed] = evaluateCriteria(workOn('main', git ?? gitFact()), all)
-  return { status: pushed.status, evidence: pushed.evidence, state: decision.state, rule: decision.rule }
+  const nudge = decision.actions.find((a) => a.kind === 'nudge')
+  return { status: pushed.status, evidence: pushed.evidence, state: decision.state, rule: decision.rule, reason: decision.reason, body: nudge?.kind === 'nudge' ? nudge.body : '' }
+}
+
+/** The push message names the work's own branch as the target, and no other branch anywhere. */
+function assertPushTarget(got: ReturnType<typeof judge>, own: string, other: string): void {
+  assert.deepEqual([got.status, got.state, got.rule], ['unmet', 'needs_push', 'push'])
+  const [step] = got.body.match(/^Do this now: .*$/m) ?? ['']
+  assert.equal(step, `Do this now: push your commits to the branch "${own}" on origin. The target is the branch with that same name, whatever your branch is set to track, so name it in the push.`)
+  assert.ok(!got.body.includes(other), got.body)
+  assert.match(got.evidence, new RegExp(`^origin has no branch "${own}"$`))
 }
 
 const missing = (n: number, ref: string): RegExp => new RegExp(`^${n} commits are not on "${ref}"$`)
@@ -135,11 +145,36 @@ describe('pushed, on a real repository', { skip: hasGit ? false : 'git is not in
     assert.deepEqual([judge(fact).status, judge(fact).state], ['met', 'needs_pr'])
     assert.match(judge(fact).evidence, /is on "origin\/review\/y"$/)
     tree.commit('two')
-    assert.match(judge(await readFact(tree)).evidence, missing(1, 'origin/review/y'))
+    assertPushTarget(judge(await readFact(tree)), 'fix-y', 'review/y')
     // The branch of its own name is the one compared as soon as there is one.
     tree.git('push', '-q', 'origin', 'HEAD~2:refs/heads/fix-y')
     assert.match(judge(await readFact(tree)).evidence, missing(2, 'origin/fix-y'))
   })
+
+  for (const [name, parent] of [['a release branch', 'release-2.0'], ['the parent of a stack', 'stack/parent']]) {
+    it(`names the branch itself as the target of the push when it was made from ${name}`, async () => {
+      const { repo, tree } = makeRepos()
+      repo.git('checkout', '-q', '--no-track', '-b', parent)
+      repo.commit('parent')
+      repo.git('push', '-q', 'origin', parent)
+      tree.git('switch', '-q', '-c', 'fix', `origin/${parent}`)
+      assert.equal(tree.git('rev-parse', '--abbrev-ref', '@{upstream}'), `origin/${parent}`, 'control: it tracks that branch')
+      tree.commit('one')
+      tree.commit('two')
+      const fact = await readFact(tree)
+      assert.deepEqual([fact?.upstream, fact?.ahead, fact?.tracked], [null, null, { name: `origin/${parent}`, ahead: 2 }])
+      assertPushTarget(judge(fact), 'fix', parent)
+      // The tracked branch is gone: nobody is asked to make it again.
+      repo.git('push', '-q', 'origin', '--delete', parent)
+      const deleted = await readFact(tree)
+      assert.deepEqual(deleted?.tracked, { name: `origin/${parent}`, ahead: null })
+      assertPushTarget(judge(deleted), 'fix', parent)
+      // It counts for one thing: that it has the tip.
+      tree.git('push', '-q', 'origin', `HEAD:refs/heads/${parent}`)
+      const held = judge(await readFact(tree))
+      assert.deepEqual([held.status, held.state], ['met', 'needs_pr'])
+    })
+  }
 
   it('is unknown when the references cannot be read', async () => {
     const { tree } = makeRepos()
@@ -210,7 +245,14 @@ describe('pushed, for the base of the work', () => {
     const gone = gitFact({ upstream: null, ahead: null, tracked: { name: 'origin/review/x', ahead: null } })
     const states = (over: Partial<SessionFacts>) => decide({ facts: facts({ git: gone, ...over }) }).decision.state
     assert.deepEqual([states({ pr: null, prSource: 'error' }), states({ pr: pr() })], ['unknown', 'needs_push'])
+    assertPushTarget(judge(gone), 'fix-x', 'review/x')
     const base = gitFact({ upstream: null, ahead: null, tracked: { name: 'origin/main', ahead: 2 } })
     assert.equal(decide({ facts: facts({ git: base }) }).decision.state, 'needs_push')
+  })
+
+  it('names a long branch in full', () => {
+    const branch = `feature/${'long-name-'.repeat(9)}end`
+    const { body } = judge(gitFact({ branch, upstream: null, ahead: null }))
+    assert.ok(body.includes(`Do this now: push your commits to the branch "${branch}" on origin.`), body)
   })
 })

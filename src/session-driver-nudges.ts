@@ -35,6 +35,8 @@ const MAX_FACT_CHARS = 1_000
 const MAX_LISTED = 5
 /** A name in the few words of a step, which also go into the subject. */
 const MAX_SHORT_NAME = 40
+/** The branch to push to: cut short it would be the name of another one. */
+const MAX_BRANCH_NAME = 250
 export const NOTE_LIST_LIMIT = 20
 /** The block about stuck work in the supervisor's check, the line about sessions left out included. */
 export const MAX_NOTE_CHARS = 4_000
@@ -84,9 +86,15 @@ export function fixGatesStep(failing: readonly GateFailure[]): NudgeStep {
   }
 }
 
-/** Names the target: a branch made from the base tracks the base, and a bare `git push` may go there. */
+/**
+ * `branch`: the work's own branch, which is the only target there is. A branch tracks what it was made
+ * from (the base, a release branch, the parent of a stack), and a bare `git push` may go there.
+ */
 export function pushStep(branch: string): NudgeStep {
-  return { short: 'push the branch', instruction: `push your commits to the branch ${quoteName(branch)} on origin` }
+  return {
+    short: 'push the branch',
+    instruction: `push your commits to the branch ${quoteName(branch, MAX_BRANCH_NAME)} on origin. The target is the branch with that same name, whatever your branch is set to track, so name it in the push`
+  }
 }
 
 /** `merged`: an earlier pull request of this branch that is merged and lacks its newer commits. */
