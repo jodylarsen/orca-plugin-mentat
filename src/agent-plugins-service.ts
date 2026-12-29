@@ -44,8 +44,13 @@ function pluginPath(relative: string): string | null {
   }
 }
 
-/** The real files, PATH and processes; null when the plugin's own folder is unknown, and then nothing is installed. */
-export function realAgentPluginDeps(): AgentPluginDeps | null {
+/**
+ * The real files, PATH and processes; null when the plugin's own folder is unknown, and then
+ * nothing is installed. Null too inside Node's test runner, which marks its processes with
+ * `NODE_TEST_CONTEXT`: a test must never reach the user's real agent tools, whatever it mounts.
+ */
+export function realAgentPluginDeps(env: NodeJS.ProcessEnv = process.env): AgentPluginDeps | null {
+  if (env.NODE_TEST_CONTEXT) return null
   const sourceDir = pluginPath('../agent-plugin/')
   return sourceDir ? { io: nodeAgentPluginIo(), sourceDir, mcpCliPath: pluginPath('./pr-review-mcp-cli.ts') } : null
 }

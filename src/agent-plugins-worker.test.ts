@@ -11,7 +11,7 @@ import { afterEach, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import { nodeTreeFs } from './agent-plugin-copy'
 import { AGENT_PLUGIN_STATE_FILE, readAgentPluginState, stableCopyDir, type RunResult } from './agent-plugins'
-import type { AgentPluginDeps } from './agent-plugins-service'
+import { realAgentPluginDeps, type AgentPluginDeps } from './agent-plugins-service'
 import { ERROR_LOG_FILE } from './error-log'
 import { defaultPaths, type SupervisorPaths } from './supervisor-state'
 import activate, { deactivate } from './worker'
@@ -64,7 +64,7 @@ function fakeDeps(paths: SupervisorPaths, found: string[] = ['claude', 'codex', 
   return { deps, calls, answer }
 }
 
-async function mount(paths: SupervisorPaths, agentPlugins: AgentPluginDeps | false | undefined, settings: Record<string, unknown> = {}) {
+async function mount(paths: SupervisorPaths, agentPlugins: AgentPluginDeps | false | undefined, settings: Record<string, unknown> = {}, disableTimers = true) {
   const host = mockHost({ settings: { supervisorTerminal: '', clockEnabled: false, ...settings } as any })
   const w = await mountWorker(
     {
@@ -75,7 +75,7 @@ async function mount(paths: SupervisorPaths, agentPlugins: AgentPluginDeps | fal
           probeLock: async () => false,
           acquireLock: async () => null as any,
           releaseLock: () => {},
-          disableTimers: true,
+          disableTimers,
           supervisorHome: false,
           ...(agentPlugins === undefined ? {} : { agentPlugins })
         }),
@@ -163,6 +163,26 @@ describe('worker: agent plugins at start-up', () => {
     await assert.rejects(w.request('agentPlugins.install', { agent: 'claude' } as any), /not available in this Mentat/)
     assert.equal(fs.existsSync(path.join(paths.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
     await w.deactivate()
+  })
+
+  it('has no installer with timers on either: injected dependencies never reach the real agent tools', async () => {
+    const paths = freshPaths()
+    const { w } = await mount(paths, undefined, {}, false)
+    const snap: any = await w.request('supervisor.snapshot')
+    assert.equal(snap.agentPlugins.available, false)
+    await new Promise((r) => setTimeout(r, 100))
+    assert.equal(fs.existsSync(path.join(paths.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
+    assert.equal(fs.existsSync(stableCopyDir(paths.stateDir)), false)
+    await w.deactivate()
+  })
+
+  it('gives no real installer inside a test run, and one outside it', () => {
+    assert.equal(realAgentPluginDeps(), null)
+    assert.equal(realAgentPluginDeps({ NODE_TEST_CONTEXT: 'child-v8' }), null)
+    const real = realAgentPluginDeps({})
+    assert.ok(real, 'outside a test run the worker finds its own plugin tree')
+    assert.equal(fs.existsSync(path.join(real.sourceDir, 'mentat', 'plugin.json')), true)
+    assert.equal(path.basename(real.mcpCliPath ?? ''), 'pr-review-mcp-cli.ts')
   })
 
   it('is off with agentPlugins: false', async () => {

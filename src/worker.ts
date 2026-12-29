@@ -199,12 +199,16 @@ export interface WorkerDeps {
    */
   supervisorHome?: SupervisorHomeIo | false
   /**
-   * What the agent-plugin installer runs with. Left out, the real agent tools are used, and only
-   * when timers are on (so no test starts one by accident); given, it runs at startup whatever the
-   * timers; `false` turns the installer off.
+   * What the agent-plugin installer runs with. Given, it runs at startup whatever the timers;
+   * `false` turns the installer off. Left out, there is no installer, unless Orca itself activated
+   * the worker (`NO_DEPS`): the real agent tools change the user's own configuration, so no set of
+   * injected dependencies, whatever its timers, may reach them.
    */
   agentPlugins?: AgentPluginDeps | false
 }
+
+/** What `activate` gets when Orca calls it: nothing injected. Only then do the real agent tools run. */
+const NO_DEPS: WorkerDeps = Object.freeze({})
 
 /** Absolute path of the PR review CLI next to this file, or null when Orca loads the worker from a non-file URL. */
 export function prReviewCliPath(): string | null {
@@ -272,7 +276,7 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): P
   })
 }
 
-export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): void {
+export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS): void {
   deactivate()
 
   /** The folders before the `supervisorPromptDir` setting is applied; its home is where `~/` points. */
@@ -348,7 +352,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   // The Mentat plugin in the agent tools on this machine. Its commands are slow, so they run in the
   // service's own queue, never under a lock, and never throw: a failure is recorded and shown.
   const agentPlugins = createAgentPluginsService({
-    deps: deps.agentPlugins === false ? null : (deps.agentPlugins ?? (deps.disableTimers ? null : realAgentPluginDeps())),
+    deps: deps.agentPlugins === false ? null : (deps.agentPlugins ?? (deps === NO_DEPS ? realAgentPluginDeps() : null)),
     stateDir: basePaths.stateDir,
     autoInstall: () => settings.agentPluginsAutoInstall !== false,
     log: (line) => orca.log(line),
