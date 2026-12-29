@@ -64,6 +64,7 @@ import {
 } from './supervisor-home'
 import { PR_REVIEW_SETTING_KEYS, parsePrReviewSettings, writePrReviewConfig, type PrReviewConfig } from './pr-review'
 import { reviewProcessView, writeReviewProcessFile } from './pr-review-process'
+import { createAgentPluginsService, realAgentPluginDeps, type AgentPluginDeps } from './agent-plugins-service'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { MindMapNode, PluginSettings, SupervisorSnapshot } from './protocol'
 import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } from './session-states'
@@ -145,6 +146,7 @@ const DEFAULT_SETTINGS: PluginSettings = {
   promptMaxChars: DEFAULT_PROMPT_MAX_CHARS,
   briefingEveryHours: 0,
   supervisorPromptDir: '',
+  agentPluginsAutoInstall: true,
   ...DRIVER_SETTING_DEFAULTS
 }
 
@@ -198,9 +200,19 @@ export interface WorkerDeps {
    * off); given, they run at startup whatever the timers; `false` turns the supervisor home off.
    */
   supervisorHome?: SupervisorHomeIo | false
+  /**
+   * What the agent-plugin installer runs with. Given, it runs at startup whatever the timers;
+   * `false` turns the installer off. Left out, there is no installer, unless Orca itself activated
+   * the worker (`NO_DEPS`): the real agent tools change the user's own configuration, so no set of
+   * injected dependencies, whatever its timers, may reach them.
+   */
+  agentPlugins?: AgentPluginDeps | false
   /** The orca-plugin.json that `mentat.setSetting` judges by; left out, the one next to `src/`. */
   settingsManifest?: string | null
 }
+
+/** What `activate` gets when Orca calls it: nothing injected. Only then do the real agent tools run. */
+const NO_DEPS: WorkerDeps = Object.freeze({})
 
 /** Absolute path of the PR review CLI next to this file, or null when Orca loads the worker from a non-file URL. */
 export function prReviewCliPath(): string | null {
@@ -275,7 +287,7 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): P
   })
 }
 
-export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): void {
+export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS): void {
   deactivate()
 
   /** The folders before the `supervisorPromptDir` setting is applied; its home is where `~/` points. */
@@ -347,6 +359,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   }
 
   let settings: PluginSettings = { ...DEFAULT_SETTINGS }
+
+  // The Mentat plugin in the agent tools on this machine. Its commands are slow, so they run in the
+  // service's own queue, never under a lock, and never throw: a failure is recorded and shown.
+  const agentPlugins = createAgentPluginsService({
+    deps: deps.agentPlugins === false ? null : (deps.agentPlugins ?? (deps === NO_DEPS ? realAgentPluginDeps() : null)),
+    stateDir: basePaths.stateDir,
+    autoInstall: () => settings.agentPluginsAutoInstall !== false,
+    log: (line) => orca.log(line),
+    logError
+  })
   let latestSnapshot: SupervisorSnapshot | null = null
   /** The handles, node and session IDs of the last snapshot's listing; null when a list was missing. */
   let listedNow: ReadonlySet<string> | null = null
@@ -388,6 +410,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   const cleanup = () => {
     disposed = true
+    agentPlugins.stop()
     if (refreshTimer) {
       clearTimeout(refreshTimer)
       refreshTimer = null
@@ -470,6 +493,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         promptMaxChars: promptMaxChars(raw.promptMaxChars),
         briefingEveryHours: briefingEveryHours(raw.briefingEveryHours),
         supervisorPromptDir: typeof raw.supervisorPromptDir === 'string' ? raw.supervisorPromptDir : '',
+        agentPluginsAutoInstall: raw.agentPluginsAutoInstall !== false,
         // As stored: driverSettingsFrom judges every value and names what is wrong.
         ...storedDriverSettings(raw)
       }
@@ -727,6 +751,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       snapshotErrors.push(`Review process unavailable: ${errorMessage(err)}`)
     }
 
+    let agentPluginsShown: SupervisorSnapshot['agentPlugins']
+    try {
+      agentPluginsShown = agentPlugins.view()
+    } catch (err: unknown) {
+      snapshotErrors.push(`Agent plugins unavailable: ${errorMessage(err)}`)
+    }
+
     // Take in what the briefing agent wrote (a briefing, an answer, a task for the supervisor) before showing it.
     let ownerBriefing: SupervisorSnapshot['ownerBriefing']
     try {
@@ -963,6 +994,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       workStateMachine: workStateMachineView(),
       ownerBriefing,
       review,
+      agentPlugins: agentPluginsShown,
       summary: {
         totalAgents: agentNodes.length,
         working,
@@ -1729,6 +1761,30 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return (await buildSnapshot(true)) as any
   })
 
+  // The Agent plugins card. An agent tool is named by its id from the fixed list, never by a path or a command.
+  orca.panels.handle('agentPlugins.install', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    await agentPlugins.install(inputRecord(input, 'agentPlugins.install').agent)
+    return (await buildSnapshot(true)) as any
+  })
+
+  orca.panels.handle('agentPlugins.remove', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    await agentPlugins.remove(inputRecord(input, 'agentPlugins.remove').agent)
+    return (await buildSnapshot(true)) as any
+  })
+
+  orca.panels.handle('agentPlugins.setAutoInstall', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { enabled } = inputRecord(input, 'agentPlugins.setAutoInstall')
+    if (typeof enabled !== 'boolean') throw new Error('agentPlugins.setAutoInstall needs enabled: true or false')
+    await orca.settings.set('agentPluginsAutoInstall', enabled)
+    settings = { ...settings, agentPluginsAutoInstall: enabled }
+    // Switched on, the plugin goes in now and not only at the next start; switched off, the rows say what is there.
+    if (agentPlugins.available) await agentPlugins.settingChanged()
+    return (await buildSnapshot(true)) as any
+  })
+
   orca.panels.handle('briefing.setEveryHours', async (input: unknown) => {
     lastPanelPing = Date.now()
     const { hours } = inputRecord(input, 'briefing.setEveryHours')
@@ -2489,6 +2545,23 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   if (homeIo && (deps.supervisorHome !== undefined || !deps.disableTimers)) {
     const settingsLoaded = deps.disableTimers ? loadSettings() : settingsReady
     void settingsLoaded.then(() => setUpSupervisorHome()).catch(logFailure('Supervisor home setup failed'))
+  }
+
+  // The same for the agent plugins: once, after the settings say whether to install.
+  if (agentPlugins.available && (deps.agentPlugins !== undefined || !deps.disableTimers)) {
+    const settingsLoaded = deps.disableTimers ? loadSettings() : settingsReady
+    void settingsLoaded
+      .then((read) => {
+        // Unread settings would mean the default, which installs: an owner who switched it off must not get the plugin for that.
+        if (read === false) return logError('agent-plugins', 'The settings could not be read, so the agent plugin is not installed or refreshed at this start.')
+        // Disposed while the settings loaded: this worker installs nothing any more.
+        if (disposed) return
+        return agentPlugins.start()
+      })
+      .then(() => {
+        if (!disposed && !deps.disableTimers) void buildSnapshot(true).catch(logFailure('Agent plugin snapshot failed'))
+      })
+      .catch(logFailure('Agent plugin start-up failed'))
   }
 
   if (!deps.disableTimers) {

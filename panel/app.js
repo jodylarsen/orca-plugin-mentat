@@ -21,6 +21,8 @@ import { createOwnerBriefingController } from './owner-briefing-actions.js'
 import { proposalActionKey } from './prompt-proposals.js'
 import { createReviewProcessController } from './review-process-actions.js'
 import { reviewProcessHtml } from './review-process.js'
+import { createAgentPluginsController } from './agent-plugins-actions.js'
+import { agentPluginsHtml } from './agent-plugins.js'
 import { createDetailController } from './session-detail.js'
 import { renderBriefingsView, renderCoverageView, renderSupervisorView, renderTicketsView } from './views.js'
 
@@ -92,6 +94,18 @@ const reviewProcess = createReviewProcessController({
   showToast
 })
 reviewProcess.init(document)
+
+// The Review tab's Agent plugins card: which request runs and which Remove waits for its second press.
+const agentPlugins = createAgentPluginsController({
+  api,
+  getSnapshot: () => snapshot,
+  setSnapshot: (snap) => {
+    snapshot = snap
+  },
+  render: (force) => renderAll(force),
+  showToast
+})
+agentPlugins.init(document)
 
 // The Driver tab: its state (open criteria editor, confirmation waiting) and its own listeners.
 const driver = createDriverController({
@@ -307,7 +321,7 @@ function renderAll(force = false) {
     else if (activeTab === 'driver') main.innerHTML = driverTabHtml(snapshot.driver, driver.ui, { machine: snapshot.workStateMachine })
     else if (activeTab === 'tickets') renderTicketsView(main, snapshot)
     else if (activeTab === 'briefings') renderBriefingsView(main, snapshot, ownerBriefing.ui)
-    else if (activeTab === 'review') main.innerHTML = reviewProcessHtml(snapshot.review, reviewProcess.ui)
+    else if (activeTab === 'review') main.innerHTML = reviewProcessHtml(snapshot.review, reviewProcess.ui) + agentPluginsHtml(snapshot.agentPlugins, agentPlugins.ui)
     else if (activeTab === 'coverage') renderCoverageView(main, snapshot)
 
     if (activeWakeMode) {

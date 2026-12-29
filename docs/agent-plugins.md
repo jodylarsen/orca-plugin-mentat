@@ -1,0 +1,204 @@
+# Agent plugins
+
+Mentat ships a plugin for coding agents in `agent-plugin/`: skills for working unattended and, when
+this Mentat has the review tool's MCP server, the review tools. When Mentat starts, it installs
+that plugin into each agent tool it finds on this machine and keeps it current. The Review tab's
+**Agent plugins** card shows what is installed and lets the owner install, reinstall or remove per
+tool.
+
+## What happens at start
+
+1. **The stable copy.** Orca keeps an installed plugin in a folder whose name changes with every
+   version, so the agent tools are not pointed at it. Mentat copies `agent-plugin/` to
+   `<state folder>/agent-plugin/`. The copy is made by content: a file is written only when it
+   differs (to a temporary file outside the tree, then renamed into place), and what is gone from
+   the source is removed. A link in the copy is removed, not followed; a link in the source is not
+   copied. The copy is the owner's alone: folders `0700`, files `0600`, also ones that were there
+   with wider modes. Each run writes through a temporary folder of its own
+   (`agent-plugin.tmp-<uuid>`), removed when the run ends; one a run left behind is cleared after an
+   hour. On Linux and macOS only the owner may write in the state folder, since whoever can write
+   there decides what the agent tools load. A state folder of the user's own that group or others
+   may write to (a umask of `0002` leaves it `0775`) has those two bits taken off (`0775` becomes
+   `0755`) and the copy goes on. Nothing is copied when the folder belongs to another user, is a
+   link, or the mode could not be changed; the card then shows the reason, in the last case with
+   the command to run (`chmod go-w <folder>`).
+2. **The MCP entry.** When `src/pr-review-mcp-cli.ts` exists beside the worker, the copy gets the
+   server `mentat`, started as
+   `node --use-system-ca <plugin folder>/src/pr-review-mcp-cli.ts --config <state folder>/pr-review.json`.
+   It is written to `mentat/.mcp.json` (read by Claude Code and by Codex, which needs no manifest
+   key for it) and to `mentat/mcp_config.json` (read by Antigravity, which ignores `.mcp.json`).
+   Without the entry file the plugin is installed with its skills only, and the card says so. The
+   source tree never ships an MCP file: the entry names a path on this machine.
+3. **The tree hash.** sha256 over the sorted relative paths and contents of everything the copy
+   holds. The entry file's path changes when Mentat is updated, so the hash changes with it.
+4. **Each agent tool found on PATH** gets the plugin unless its record in
+   `<state folder>/agent-plugins.json` says it already has this tree (then no command runs at all)
+   or the owner removed it. The copy itself is checked at every start while any tool
+   has the plugin, and put back when it was deleted or changed: Claude Code reads it in place.
+5. **Before any command for a tool that had the plugin, the tool's own record is read** (see "Is
+   the plugin still there?" below): a plugin the owner took out with the tool's own command is not
+   brought back, by a refresh or by the install that follows a failed run.
+
+When the settings cannot be read at start, nothing is installed or refreshed and the error log says
+so: the default of the setting would install, and an owner who switched it off must not get the
+plugin for that.
+
+With the setting **Install the Mentat plugin into agent tools** (`agentPluginsAutoInstall`,
+default on) switched off, nothing is copied, installed or refreshed at start. The card's buttons
+still work, and an install whose tree is older than this Mentat's is shown as out of date.
+Switching the setting on in the card installs at once; switching it on in Orca's settings takes
+effect at the next start.
+
+## Commands
+
+Every command is an argument array with no shell, a 60 second limit, at most 64 KiB kept of each
+output stream, no terminal, and `NO_COLOR=1`. It runs with the worker's own environment, so the
+plugin goes into the configuration the tool would use for the owner (on a machine with several
+agent accounts, the one that is selected when Mentat starts).
+
+The one thing changed in that environment is PATH. The commands run in the state folder, so the
+tools are looked up on, and run with, only the PATH folders that are absolute and exist
+(`trustedEnvironment` in `src/driver-trusted-path.ts`): an empty or relative entry is dropped, and
+on Windows `NoDefaultCurrentDirectoryInExePath` is set so that the current folder supplies no
+program. When PATH is set and no folder is left, no tool is found and nothing is run. Folders in
+the user's home stay: an account wrapper there (`claude`, `codex`) is found as before.
+
+| | Claude Code (`claude`) | Codex (`codex`) | Antigravity (`agy`) |
+| --- | --- | --- | --- |
+| Install | `plugin marketplace add <copy> --json`, then `plugin install mentat@mentat --scope user --json` | `plugin marketplace add <copy>`, then `plugin add mentat@mentat --json` | `plugin install <copy>/mentat` |
+| Refresh after the tree changed | none: it reads the plugin from the copy in place | `plugin add mentat@mentat --json` (replaces its cached copy) | `plugin install <copy>/mentat` (replaces its copy) |
+| Remove | `plugin uninstall mentat@mentat --scope user --json`, then `plugin marketplace remove mentat --json` | `plugin remove mentat@mentat --json`, then `plugin marketplace remove mentat --json` | `plugin uninstall mentat` |
+| Where it lands | `enabledPlugins` and `extraKnownMarketplaces` in the user `settings.json`, and `plugins/` in the Claude configuration folder | `[marketplaces.mentat]` and `[plugins."mentat@mentat"]` in `config.toml`, and `plugins/cache/mentat/` | `~/.gemini/config/plugins/mentat` and `~/.gemini/config/import_manifest.json` |
+
+A good answer is exit 0 and, where the tool answers in JSON, `outcome: "ok"` (Claude Code) or
+`pluginId: "mentat@mentat"` (Codex `plugin add`). Anything else is a failure, recorded with the
+command and the start of its output, with secrets and the home folder taken out. A removal that
+only says there was nothing to remove counts as done. `codex plugin list` is never called: it
+reaches for remote marketplaces and can hang.
+
+These were found out by running each tool in a throwaway configuration folder (Claude Code
+2.1.358 with `CLAUDE_CONFIG_DIR`, Codex 0.180.0 with `CODEX_HOME`, Antigravity 1.6.5 with `HOME`),
+on Linux. Installing again over an existing install is safe in all three.
+
+## Is the plugin still there?
+
+A refresh is an install for Codex and Antigravity, and what follows a failed run is the whole
+install. So before a refresh, and before any start-up command for a tool in whose record the plugin
+was seen (also after a failed refresh, a copy that could not be made or a tree that could not be
+read), Mentat reads the tool's own local record. It reads a file or looks at a folder; it never
+runs the tool for this.
+
+| | Record | The plugin is there when |
+| --- | --- | --- |
+| Claude Code | `<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/installed_plugins.json` | `plugins["mentat@mentat"]` is a list with an entry: `{"version":2,"plugins":{"mentat@mentat":[{"scope":"user","installPath":"…/plugins/cache/mentat/mentat/0.1.0","version":"0.1.0",…}]}}`. After `claude plugin uninstall` it is `"plugins": {}`. `claude plugin disable` leaves the entry and sets `"enabledPlugins": {"mentat@mentat": false}` in `settings.json`. |
+| Codex | `<CODEX_HOME or ~/.codex>/config.toml` | it has the table `[plugins."mentat@mentat"]` (with `enabled = true`). After `codex plugin remove` the table is gone and `[marketplaces.mentat]` stays. With `enabled = false` in the table the plugin is switched off, and `codex plugin add` sets it back to `true`. The file is read by line, not by a TOML parser: the table, a dotted key and an inline table under `[plugins]` are understood, with quoted keys, a comment after the header and a byte order mark. A file that names `mentat@mentat` in any other form outside a comment line is unreadable, never "not there". |
+| Antigravity | the folder `~/.gemini/config/plugins/mentat` | the folder exists. `agy plugin disable mentat` keeps it, and an install over a disabled plugin leaves it disabled. After `agy plugin uninstall mentat` it is gone. |
+
+What follows from the read:
+
+- **There:** the refresh runs.
+- **Not there, in the record where Mentat saw it after the install:** the owner removed it. The
+  tool's record becomes `removed` with `removedByOwner`, no command runs, and it stays out until
+  the owner presses Install.
+- **Not there, in a record Mentat never saw it in:** no command runs, the record stays `installed`
+  and out of date, and the card says that Mentat cannot tell. This is the case of an account
+  wrapper that gives the tool another configuration folder than the worker's environment names:
+  the folder Mentat can read then says nothing. Reinstall on the card brings such a tool up to
+  date; it is not refreshed at start.
+- **Switched off in Codex:** no command runs, since the refresh would switch it on again; the card
+  says so. Reinstall does both.
+- **Unreadable** (no permission, not a file, over 4 MiB, not the expected shape, a relative
+  `CLAUDE_CONFIG_DIR` or `CODEX_HOME`): no command runs and the card shows the reason.
+
+Claude Code has no refresh command: it reads the copy in place, and the copy is already current.
+So when no command is due, a record that is unreadable or never showed the plugin holds nothing
+back and gets no note; the new tree hash is stored. A plugin gone from the record it was seen in
+is still recorded as removed by the owner.
+
+The path where the plugin was seen is kept in the tool's record as `toolRecord`, also through a
+run that fails.
+
+## The state file
+
+`<state folder>/agent-plugins.json`, written atomically and readable by the owner only. For each
+agent tool: `found`, `executable`, `status` (`installed`, `failed`, `not-found`, `removed`, `off`),
+`treeHash`, `pluginVersion`, `hasTools`, `detail` (the last problem), `at` and `toolRecord`;
+`removedByOwner` is set by the card's Remove, or when the plugin was removed in the tool itself,
+and cleared by the card's Install.
+
+A missing file is a first run. A file that is there and is not the state Mentat wrote (not a
+regular file, over 64 KiB, unreadable, not JSON, without `agents`, or with a record for one of the
+three tools that cannot be read) may have said what the owner removed. Start-up then runs no
+command, copies nothing and does not write the file, and the card shows the problem. Pressing
+Install or Remove for a tool starts the record again: that tool gets its new record, and the other
+two are recorded as `removed` with `removedByOwner` and `recordLost`, so that start-up leaves them
+alone until the owner presses Install or Remove for them. The card words such a row "Record lost"
+and offers both buttons; while the state cannot be read, every row offers Remove too.
+
+A state path that is not a regular file (a folder, a link) cannot be written over. On the owner's
+press it is moved aside to `agent-plugins.json.corrupt-<time>`, with what it holds, before any
+command runs. When it cannot be moved, no command runs and the card names the path to remove by
+hand.
+
+One worker process per state folder is supported. There is no lock between processes: two Orca
+instances that share a state folder can each read the state, run their commands and write, and the
+later write wins for the tools it looked at. Within one worker every run goes through one queue.
+
+- `failed` is tried again at every start, with the whole install. The card offers Remove too,
+  since part of the plugin (a marketplace, an older copy) may be in the tool.
+- A tool that is gone from PATH keeps what is known of its plugin, with `found: false`; only a
+  tool nothing is known of is `not-found`. When it is back, an install with the same tree needs no
+  command.
+- `removed`, and a removal that failed, are left alone at every start until the owner presses
+  Install.
+- Remove pressed while the tool is not on PATH removes nothing and says so, and still sets
+  `removedByOwner`: when the tool is back, start-up leaves it alone.
+- Remove stores `removedByOwner` at once, when it is pressed, before it waits in the queue and
+  before its commands; what the removal did is stored afterwards. A worker that stops with the
+  Remove still queued or half done leaves the record saying that Remove was pressed and has not
+  finished, and the next start leaves the tool alone.
+- A worker that is being deactivated starts no further command and writes nothing more. A run reads
+  the stored state again before each tool's commands and before it writes, and never writes over a
+  `removedByOwner` that was stored meanwhile, so a run of a worker that is being replaced cannot
+  undo a Remove.
+- `off`: found, never installed, and the setting is off.
+
+## The card
+
+One row per agent tool: its state in words, the installed plugin version, whether it has the
+review tools, the last problem, and **Install** (or **Reinstall**) and **Remove**. Remove asks for
+a second press. Install on a tool that was not found looks for it on PATH again. The handlers
+`agentPlugins.install` and `agentPlugins.remove` take `{ agent }`, one of `claude`, `codex`,
+`antigravity`; `agentPlugins.setAutoInstall` takes `{ enabled }`. None takes a path or a command.
+
+## Limits
+
+- Not run on Windows or macOS yet. On Windows a `.cmd` or `.bat` launcher is started through
+  `cmd.exe /d /v:off /s /c` with every part quoted, and refused when a part holds `"` or `%`.
+- At the time limit the whole process tree is ended, not only the tool: on Linux and macOS the
+  tool runs as the leader of its own process group, which gets SIGKILL; on Windows
+  `taskkill /PID <pid> /T /F` (not run there yet). A helper that left the group by itself (a
+  daemon) is not reached.
+- A tool that ends and leaves a helper holding its output is waited for two more seconds, then
+  taken by its exit code.
+- The real agent tools run only in a worker that Orca activated itself. A worker given injected
+  dependencies (every test) has no installer unless the test injects a fake one, and inside Node's
+  test runner the real one cannot be built at all.
+- A plugin the owner removes with the agent tool's own command is noticed only when a refresh is
+  due, and only in the record Mentat saw it in (see above). Until then the card still says
+  installed. Claude Code's `plugin disable` and Antigravity's are not looked at: a refresh changes
+  neither.
+- The owner and mode check of the state folder and the modes of the copy do not exist on Windows.
+- Mentat does not uninstall its plugin from the agent tools when Mentat itself is removed from
+  Orca: remove it in the card first, or with the commands above.
+- The MCP entry starts `node` from PATH.
+
+## Code
+
+- `src/agent-plugin-copy.ts`: the copy, the hash, the MCP entry.
+- `src/agent-plugins.ts`: the fixed list of agent tools, the command plan, the state, the runner
+  with injectable I/O, the view.
+- `src/agent-plugin-records.ts`: each tool's own record of the plugin: where it is, the parsers.
+- `src/agent-plugins-node.ts`: the real PATH lookup and process runner.
+- `src/agent-plugins-service.ts`: the worker's side: one queue, the log, the snapshot's view.
+- `panel/agent-plugins.js` and `panel/agent-plugins-actions.js`: the card and its controller.

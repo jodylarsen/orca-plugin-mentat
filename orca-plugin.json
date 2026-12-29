@@ -222,6 +222,13 @@
         "maxLength": 500
       },
       {
+        "key": "agentPluginsAutoInstall",
+        "title": "Install the Mentat plugin into agent tools",
+        "description": "On: when Mentat starts, it adds its plugin (skills for unattended work, and the review tools) to the user-level configuration of Claude Code, Codex and Antigravity, for each of them found on this machine, and keeps it current. This changes those tools' own configuration: Claude Code gets a marketplace and a user-scope plugin, Codex a marketplace and a plugin in its config.toml, Antigravity a plugin in its plugins folder. Off: nothing is installed or refreshed at start; the Agent plugins card on the Review tab still installs and removes per tool. A tool you removed the plugin from in that card stays without it until you install it there again.",
+        "type": "boolean",
+        "default": true
+      },
+      {
         "key": "prReviewForgeApiUrl",
         "title": "PR review: forge API URL",
         "description": "Forgejo/Gitea API base for `mentat-pr-review`, e.g. https://forge.example/api/v1. https only (http for localhost). Empty disables the tool.",

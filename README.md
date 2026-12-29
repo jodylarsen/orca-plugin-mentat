@@ -60,6 +60,18 @@ Each run has a folder `~/.local/state/orca-supervisor/pr-review/mcp-runs/<run_id
 
 Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Gitea API URL, the path to a token file, and the command (and optional model) of each reviewer CLI you want (Codex, Claude Code, and an agy-compatible Google CLI). Empty reviewer commands are disabled. Concurrency slots, CI wait, no-CI grace, poll interval, reviewer timeout and diff cap have defaults. Mentat mirrors these settings into `~/.local/state/orca-supervisor/pr-review.json` (mode 0600, no secrets) and writes the shim each time its settings load. The token is read inside the review process only. The shim needs Node 22.18+ on `PATH` (or set `MENTAT_NODE`) and runs it with `--use-system-ca`, so a forge behind an internal CA in the OS trust store works.
 
+## Agent plugins
+
+Mentat has a plugin for coding agents (`agent-plugin/`): skills for working unattended and the
+review tools. When Mentat starts, it installs that plugin into Claude Code, Codex and Antigravity,
+each when its command is on PATH, and keeps it current. This changes those tools' user-level
+configuration; the setting **Install the Mentat plugin into agent tools** switches it off. The
+Review tab's **Agent plugins** card shows each tool's state and has Install, Reinstall and Remove
+per tool; a tool you remove the plugin from, on the card or with the tool's own command, stays
+without it until you install it there again.
+The tools read the plugin from a copy in Mentat's state folder, which stays in place when Mentat is
+updated. Commands, files and limits are in [docs/agent-plugins.md](docs/agent-plugins.md).
+
 ## Features
 - **Expandable Vertical Mind-Map**:
   - Hierarchy: `User -> Orca Backlog Supervisor -> Projects -> Coordinators / Agents -> Supervised Workers`

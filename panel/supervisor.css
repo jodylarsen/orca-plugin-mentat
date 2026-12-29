@@ -362,3 +362,12 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 .review-text { width: 100%; box-sizing: border-box; resize: vertical; background: var(--pan2); border: 1px solid var(--riga2); border-radius: 3px; color: var(--testo); font: inherit; font-size: 11px; padding: 4px 5px; }
 .review-stage { display: flex; flex-direction: column; gap: 3px; font-size: 11px; }
 .review-process .c-error { color: var(--rosso); }
+
+/* The Review tab's Agent plugins card */
+.agent-plugins { max-width: 760px; font-size: 11px; }
+.agent-plugins .c-error { color: var(--rosso); }
+.agent-plugin-row { display: flex; flex-direction: column; gap: 3px; padding-top: 8px; border-top: 1px solid var(--riga2); }
+.agent-plugin-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.agent-plugin-auto { padding-top: 8px; border-top: 1px solid var(--riga2); }
+.agent-plugin-buttons { margin-left: auto; display: flex; gap: 6px; }
+.agent-plugin-path { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
