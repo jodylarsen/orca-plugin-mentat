@@ -15,7 +15,7 @@ Mentat saves these choices in `~/.local/state/orca-supervisor/mentat-launch.json
 Owner agents can run their own CI check and review loop from any worktree shell:
 
 ```sh
-~/.local/state/orca-supervisor/bin/mentat-pr-review OWNER/REPO PR_NUMBER [--context FILE] [--ci-only] [--out DIR]
+~/.local/state/orca-supervisor/bin/mentat-pr-review OWNER/REPO PR_NUMBER [--context FILE] [--ci-only] [--out DIR] [--result-file FILE]
 ```
 
 1. It waits for CI on the PR's live head. If CI fails, errors or times out, it prints the failing statuses and job log tails and exits **2**. Action runs are matched to the head by `commit_sha` (Forgejo) or `head_sha` (Gitea).
@@ -23,6 +23,40 @@ Owner agents can run their own CI check and review loop from any worktree shell:
 3. It writes each answer to `~/.local/state/orca-supervisor/pr-review/<owner>__<repo>-<n>-<head12>/<reviewer>.md` and exits **0** only when every reviewer's answer starts with "No findings." (a leading heading line is allowed), **1** on findings, and **3** when a reviewer failed, used or attempted a tool (including tool calls written out as text), gave no actual review, or returned an empty or unparseable answer. A reviewer whose answer is not a review is retried once before it counts as an error (timeouts and reviewers that cannot start are not retried). An error is never counted as clean or as findings.
 
 The **Review** tab of the panel holds the review process: which reviewers take part and how many a review needs, the adversarial stances put in front of their prompt, how many whole-PR rounds there are before reviews become delta reviews, and which severities block at each stage. The tool applies it at every run, refuses a whole-PR review past the round cap (it names the `--delta-from` to use; `--whole-after-cap` overrides), and after the verdict prints a `NEXT:` line that says what to do now. See [docs/review-process.md](docs/review-process.md).
+
+### Reviewing work before a pull request exists (`--work`)
+
+```sh
+~/.local/state/orca-supervisor/bin/mentat-pr-review --work --repo-dir DIR [--base REF] [--context FILE] [--result-file FILE]
+```
+
+Work mode reviews committed work on a local branch, on any repository (also one whose forge the tool cannot read), with no forge call and no CI wait. It uses the forge token for one thing only, when a token file is configured: to keep the token out of what is sent to reviewers and out of what is stored. A token file that is configured and cannot be read, or a `prReviewTokenFile` setting that is no usable path, stops the run with exit **4**. In every mode that knows the token, it is also taken out of each reviewer's answer before the answer is written to `<reviewer>.md` or printed; the answer is classified on the text as the reviewer gave it.
+
+- `DIR` is a folder of the worktree. The head is its `HEAD` commit. The base is `--base REF` (a branch, tag or commit id), else the default branch of `origin` (`origin/HEAD`, else `origin/main`, else `origin/master`). With none of them the run stops with exit **4** and asks for `--base`.
+- What is reviewed is the diff from the merge base of base and head to the head. An empty diff stops with exit **4**. Uncommitted changes are not reviewed: one printed line says so when the tree has any.
+- The repository is treated as hostile, since the agent under review wrote it: no git call runs a filter, hook, text conversion, external diff, file system monitor or pager of the repository, and `--base` may only be spelled like a ref.
+- The secret scan and the size cap are those of a pull-request review, the configured forge token included. In the prompt, the author context and the diff each lie between delimiter lines that carry a token drawn for the run.
+- The review process applies by itself. Whole rounds are counted for the repository and branch, and an earlier review counts only when the commits say it reviewed this work: its head is this head or an ancestor of it, and it was measured from this very merge base. So a review measured against another branch (`--base feature-a`), or against the commit before, is no round of a later review against the default base, and neither is a review of other commits under a reused branch name or a detached head. The same holds once the base has moved and was merged or rebased into the branch: the merge base is then another, the next review is a whole one, and the count starts again at 1 (a merge can undo a change of the base, and only the whole diff shows that). A delta review counts only when the review it started from counts, back to a whole one. Past the round cap the tool reviews only the changes since the head reviewed last that counts (the diff since that head plus the full text of the changed source files); with none, it reviews the whole diff. One printed line says how many earlier reviews under the branch name did not count. The caller passes no flag for this, and the `NEXT:` line never asks for one. The `NEXT:` line of a clean review names the base the head was measured against.
+- Answers and `verdict.json` (kind `work`) go to `~/.local/state/orca-supervisor/pr-review/work/<repository>--<branch>-<id>-<head12>[-delta-<sha12>]/`. The repository is named `OWNER/REPO` from the URL of `origin`, else `local/<folder name>`. A detached head is reviewed under the branch name `HEAD`.
+
+`--result-file FILE` (every mode but `--ci-only`) writes one JSON object at the end of every run, also one that stopped early: `{ exitCode, verdict, outDir, round, next, detail, head, base, baseRef, fromHead, scope, answers }`. `verdict` is `clean`, `findings`, `error`, `ci-failed` or `cannot-run`, and `detail` gives the reason for the last three. `head` is the commit that was reviewed and `base` the commit it was measured from (the merge base in work mode, the base commit of a pull request, whose `head` is the one the forge named); `scope` is `whole` or `delta`, and `fromHead` the earlier reviewed head of a delta review. All five are `null` when the run did not reach the reviewers. `answers` holds each reviewer's answer of this run (`{ reviewer, verdict, text, withheld }`); an answer that holds the forge token or what looks like a secret has no text and a reason in `withheld`, and its verdict is unchanged. A file left at `FILE` by an earlier run is removed before the run starts, so a run that is killed leaves no result; when it cannot be removed the run stops with exit **4**. While the run goes on, `FILE.alive` is rewritten every few seconds.
+
+For a pull request, `--auto-delta --repo-dir DIR` makes the tool pick the same way instead of stopping at the round cap: a delta review from the head reviewed last when `DIR` holds both commits and one leads to the other, else the whole pull request, with a line that says why.
+
+### For agents: the `mentat` MCP server
+
+Agents get the review from inside their session through an MCP server over stdio, with no dependency:
+
+```sh
+node --use-system-ca src/pr-review-mcp-cli.ts --config ~/.local/state/orca-supervisor/pr-review.json
+```
+
+It offers two tools, described for agents in the `review-work` skill (`agent-plugin/mentat/skills/review-work/SKILL.md`):
+
+- `review_work` takes `repo_dir` (absolute path of the worktree), and optionally `base`, `pr` (`{ "repo": "OWNER/REPO", "number": N }`, which runs the pull-request flow with `--auto-delta`) and `context` (up to 4000 characters). It starts the review tool as a process of its own and returns at once with `{ run_id, status: "started" }`. `repo_dir` must lie in a git work tree. With `pr`, `repo` must be the repository that `origin` of `repo_dir` names (letter case aside); a folder whose `origin` names none is refused.
+- `review_result` takes `run_id` and `wait_seconds` (0 to 50). It returns `{ status: "running" }`, or `{ status: "done", verdict, round, next, head, base, base_ref, from_head, scope, answers, detail }`. `head`, `base`, `base_ref`, `from_head` and `scope` are those of the result file: the agent compares `head` with `git rev-parse HEAD` before it calls anything reviewed. `answers` holds each reviewer's text of that run (cut at 20,000 characters, with a line that says so), taken from the run's own result, so a later run on the same head does not change it. An answer that holds what looks like a secret is withheld and named in `detail`; the verdict stays as classified.
+
+Each run has a folder `~/.local/state/orca-supervisor/pr-review/mcp-runs/<run_id>/` (owner only) with the context, the review's output log and its result file. The review goes on when the agent session restarts its MCP servers, and `review_result` works from the folder alone. A run whose process is gone without a result is reported as `cannot-run`. A work tree under review cannot be reviewed a second time while the first run is going, whichever of its folders is named; one server starts at most 4 reviews at once; and run folders are removed after 7 days. A line of input longer than 1 MiB is dropped and answered with a JSON-RPC error, and the server reads on. The server speaks the MCP revisions with an `initialize` handshake (2024-11-05 to 2025-11-25) and the 2026-07-28 revision without one.
 
 Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Gitea API URL, the path to a token file, and the command (and optional model) of each reviewer CLI you want (Codex, Claude Code, and an agy-compatible Google CLI). Empty reviewer commands are disabled. Concurrency slots, CI wait, no-CI grace, poll interval, reviewer timeout and diff cap have defaults. Mentat mirrors these settings into `~/.local/state/orca-supervisor/pr-review.json` (mode 0600, no secrets) and writes the shim each time its settings load. The token is read inside the review process only. The shim needs Node 22.18+ on `PATH` (or set `MENTAT_NODE`) and runs it with `--use-system-ca`, so a forge behind an internal CA in the OS trust store works.
 

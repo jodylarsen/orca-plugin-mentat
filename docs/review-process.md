@@ -57,6 +57,48 @@ merge must not rest on parsing them: the session that asked reads the findings a
 the `NEXT` line. A design review (`--branch`) gets the stances and the reviewer rules but
 has its own round count and no `NEXT` line.
 
+## Work reviews and reviews the tool picks itself
+
+A work review (`--work`) reviews committed work on a local branch before a pull request
+exists. The same process applies, with two differences.
+
+- **Rounds are counted for the repository and branch**, not for a pull request, and
+  **only for runs that the commits say reviewed this work** (`workHistory`). A branch name
+  says little: it is reused, a detached head has none (all detached work is filed under
+  `HEAD`), and the caller names the base of every run. So an earlier run counts only when
+  its head is this head or an ancestor of it, and the merge base it recorded equals this
+  run's merge base. An older merge base does not count, although its range reaches further
+  back: when the base moved and was merged into the branch with the branch's side kept
+  (`git merge -s ours`, or a conflict resolved that way), a change of the base is undone
+  in the merge, and the diff between two reviewed heads of the branch does not show it.
+  **So after the base moves and is merged or rebased in, the next review is a whole one and
+  the count starts again at 1.** A delta run counts only when, besides, the run it started
+  from counts, back to a whole review. The whole round is the number of heads whose whole review counts, plus this one.
+  A review measured against the branch below a stacked branch, or against the commit before,
+  is therefore no round of a later review against the default base, and no start of a delta.
+  One printed line says how many earlier runs under the branch name did not count. The
+  repository is named `OWNER/REPO` from the URL of `origin`, else `local/<folder name>`.
+  These runs lie in their own folder (`work/`) and have their own kind of verdict (`work`),
+  so they are no round of any pull request and the session driver does not read them.
+- **The tool picks the kind of review** (`chooseReviewScope`). Up to the cap it reviews the
+  whole diff from the merge base to the head. Past the cap it reviews only the changes since
+  the head reviewed last among the runs that count. With none (the history was rewritten,
+  the base moved, another base was named, another line of work) it reviews the whole diff, under the rules of
+  the round it is then on. It never stops and asks for a flag.
+- **A clean result names what it covers.** The `NEXT` line of a clean work review names
+  the base ref and the merge base, and the result (`--result-file`, `review_result`) carries
+  `head`, `base`, `baseRef`, `fromHead` and `scope`, so that a clean review against one base
+  is not taken for a review against another.
+
+The `NEXT` line is worded for that (`flow: 'work'` of `nextStep`): it says what to fix and
+what to file, and then to commit and start the review again. It never names `--delta-from`.
+
+`--auto-delta --repo-dir DIR` gives a pull-request review the same choice (`flow: 'pr-auto'`):
+past the cap, a delta review from the head reviewed last when `DIR` holds both commits and
+one leads to the other, else the whole pull request. The MCP tool `review_work` uses it for
+its `pr` argument, because an agent calling a tool cannot add a flag. Without `--auto-delta`
+the pull-request flow is as described above.
+
 ## The session driver
 
 The driver lets a clean delta review stand for a whole one only after enough whole-PR

@@ -611,7 +611,7 @@ export function reviewFactFor(runsDir: string | null, repo: string, number: numb
       continue
     }
     const v = read.verdict
-    if (v.kind !== 'branch' && v.repo.toLowerCase() === repo.toLowerCase() && v.number === number) all.push({ runDir, verdict: v })
+    if ((v.kind === 'whole' || v.kind === 'delta') && v.repo.toLowerCase() === repo.toLowerCase() && v.number === number) all.push({ runDir, verdict: v })
   }
   const onHead = all.filter((f) => f.verdict.head === head)
   if (onHead.some((f) => finishedMs(f) > now + MAX_CLOCK_SKEW_MS)) return { review: null, source: 'error' }

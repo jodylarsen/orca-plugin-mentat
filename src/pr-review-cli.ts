@@ -4,31 +4,34 @@
  * Node (22.18+ / 23.6+, which strips types natively) with --use-system-ca, so
  * forges behind an internal CA in the OS trust store work, and passes --config.
  */
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { applyReviewProcess, readReviewProcessFile } from './pr-review-process.ts'
+import { HEARTBEAT_SUFFIX, clearResultFile, resultFileArg, resultOf, startHeartbeat, writeResultFile, type FinishedRun } from './pr-review-result.ts'
 import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
 
-async function main(argv: string[]): Promise<number> {
-  if (argv.includes('--help') || argv.includes('-h')) {
-    process.stdout.write(USAGE + '\n')
-    return EXIT.clean
+/** How a run ended, for the exit code and the result file. */
+type Outcome = FinishedRun
+
+async function run(argv: string[]): Promise<Outcome> {
+  const stop = (text: string, usage = false): Outcome => {
+    process.stderr.write(usage ? `${text}\n\n${USAGE}\n` : `cannot review: ${text}\n`)
+    return { exitCode: EXIT.cannotRun, detail: text }
   }
   let args: ReturnType<typeof parseRunArgs>
   try {
     args = parseRunArgs(argv)
   } catch (err: any) {
-    process.stderr.write(`${err?.message || err}\n\n${USAGE}\n`)
-    return EXIT.cannotRun
+    return stop(String(err?.message || err), true)
   }
   const configPath = args.configPath ?? path.join(os.homedir(), '.local/state/orca-supervisor', PR_REVIEW_CONFIG_FILE)
   let loaded: ReturnType<typeof readPrReviewConfig>
   try {
     loaded = readPrReviewConfig(configPath)
   } catch (err: any) {
-    process.stderr.write(`cannot review: ${err?.message || err}\n`)
-    return EXIT.cannotRun
+    return stop(String(err?.message || err))
   }
   for (const e of loaded.errors) process.stderr.write(`setting: ${e}\n`)
   const stateDir = path.dirname(configPath)
@@ -36,11 +39,10 @@ async function main(argv: string[]): Promise<number> {
   if (stored.errors.length) {
     // A rule the owner set may be the part that cannot be read: reviewing under the defaults could be looser than what they chose.
     for (const e of stored.errors) process.stderr.write(`review process: ${e}\n`)
-    process.stderr.write('cannot review: the stored review process has the problems above. Open the Review tab in Mentat, check it and save it.\n')
-    return EXIT.cannotRun
+    return stop('the stored review process has problems (the lines above name them). Open the Review tab in Mentat, check it and save it.')
   }
   const config = applyReviewProcess(loaded.config, stored.process)
-  const result = await runPrReview(args, {
+  return runPrReview(args, {
     config,
     readToken: () => readTokenFile(config.tokenFile),
     fetch: (url, init) => fetch(url, init),
@@ -49,7 +51,42 @@ async function main(argv: string[]): Promise<number> {
     print: (line) => process.stdout.write(line + '\n'),
     stateDir
   })
-  return result.exitCode
+}
+
+/** Run, and leave the result file (`--result-file`) however the run ends. A result that cannot be written turns a review into exit 4: its reader would never learn of it. */
+async function main(argv: string[]): Promise<number> {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    process.stdout.write(USAGE + '\n')
+    return EXIT.clean
+  }
+  const resultFile = resultFileArg(argv)
+  if (resultFile) {
+    // Before anything else: whoever reads the file while this run goes on, or after it was killed, must not find an earlier run's result.
+    try {
+      clearResultFile(resultFile)
+    } catch (err) {
+      process.stderr.write(`cannot remove the earlier --result-file ${resultFile}, so this run could not be told from that one: ${describeError(err)}\n`)
+      return EXIT.cannotRun
+    }
+  }
+  const stopHeartbeat = resultFile ? startHeartbeat(resultFile) : () => {}
+  let outcome: Outcome
+  try {
+    outcome = await run(argv)
+  } catch (err) {
+    process.stderr.write(`cannot review: ${describeError(err)}\n`)
+    outcome = { exitCode: EXIT.cannotRun, detail: describeError(err) }
+  }
+  stopHeartbeat()
+  if (!resultFile) return outcome.exitCode
+  try {
+    writeResultFile(resultFile, resultOf(outcome))
+    fs.rmSync(resultFile + HEARTBEAT_SUFFIX, { force: true })
+    return outcome.exitCode
+  } catch (err) {
+    process.stderr.write(`cannot write --result-file ${resultFile}: ${describeError(err)}\n`)
+    return EXIT.cannotRun
+  }
 }
 
 main(process.argv.slice(2)).then(

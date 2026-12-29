@@ -426,7 +426,7 @@ function reviewedRuns(runsDir: string, repo: string, number: number): ReviewedRu
     const read = readVerdictFile(path.join(runsDir, entry, VERDICT_FILE))
     if (!read.ok) continue
     const v = read.verdict
-    if (v.kind === 'branch' || v.repo !== repo || v.number !== number || v.verdict === 'error') continue
+    if ((v.kind !== 'whole' && v.kind !== 'delta') || v.repo !== repo || v.number !== number || v.verdict === 'error') continue
     runs.push({ head: v.head, whole: v.kind === 'whole', finishedAt: Date.parse(v.finishedAt) })
   }
   return runs
@@ -459,9 +459,9 @@ function severityWords(list: readonly Severity[], joiner: 'and' | 'or'): string 
   return `${names.slice(0, -1).join(', ')} ${joiner} ${names[names.length - 1]}`
 }
 
-function followUpWords(blocking: readonly Severity[]): string {
+function followUpWords(blocking: readonly Severity[], linked = ' linked from the pull request'): string {
   const rest = SEVERITIES.filter((s) => !blocking.includes(s))
-  return rest.length ? ` File each ${severityWords(rest, 'or')} finding as a follow-up issue linked from the pull request; it then counts as resolved.` : ''
+  return rest.length ? ` File each ${severityWords(rest, 'or')} finding as a follow-up issue${linked}; it then counts as resolved.` : ''
 }
 
 /** Why a whole-PR review of this round is refused, or null. `lastHead` is where the delta review it asks for starts. */
@@ -475,12 +475,56 @@ export function wholeRoundRefusal(process: ReviewProcess, round: number, lastHea
   )
 }
 
+/**
+ * Who picks between a whole and a delta review, and of what. `pr` (the default): a pull request,
+ * and the caller passes `--delta-from`. `pr-auto`: a pull request, and the tool picks
+ * (`--auto-delta`). `work`: committed work with no pull request (`--work`), where the tool always picks.
+ */
+export type ReviewFlow = 'pr' | 'pr-auto' | 'work'
+
 export interface NextStepInput {
   kind: 'whole' | 'delta'
   verdict: ReviewVerdict
   /** The whole-PR round of this run (`wholeRound`). Not read for a delta run. */
   round: number
   head: string
+  flow?: ReviewFlow
+  /** Work mode: what the head was measured against, named in the line of a clean review. */
+  base?: { ref: string; sha: string }
+}
+
+const ERROR_STEP = 'A reviewer gave no review, so this run is neither clean nor a round. Run the same review again; if it errors again, report the reviewer error and do not merge on this result.'
+
+/**
+ * The next step when the tool picks the kind of review itself. It never names `--delta-from`:
+ * the session only starts the review again, and the tool reviews what the process asks for.
+ */
+function toolChosenStep(process: ReviewProcess, input: NextStepInput, flow: 'pr-auto' | 'work'): string {
+  const { kind, verdict, round, head } = input
+  const short = head.slice(0, 12)
+  const cap = process.wholeRoundCap
+  const work = flow === 'work'
+  const linked = work ? '' : ' linked from the pull request'
+  const again = `${work ? 'commit' : 'commit and push'}, and start the review again`
+  const deltaNext = `${again}: the tool then reviews only the changes since head ${short}, by itself`
+  if (verdict === 'clean') {
+    // A work review is measured against a base the caller may have named: the line says which, so a clean result is not taken for more than it covers.
+    const against = work && input.base ? `, measured against ${input.base.ref} (merge base ${input.base.sha.slice(0, 12)})` : ''
+    return kind === 'delta'
+      ? `The review is clean for head ${short} only${against}. Say in the merge note that the merge rests on a delta review.`
+      : `The review is clean for head ${short} only${against}. A new commit needs a new review.`
+  }
+  if (kind === 'delta') {
+    return (
+      `Only ${severityWords(process.blocking.delta, 'and')} findings in the changed lines block. Fix each of those, ${deltaNext}.` +
+      ` File every other finding, also a ${severityWords(process.blocking.delta, 'or')} one on unchanged code, as a follow-up issue${linked}; it then counts as resolved.`
+    )
+  }
+  if (round >= cap) {
+    const which = round === cap ? `This was the last whole round (${round} of ${cap}).` : `This whole review was past the round cap (round ${round}, cap ${cap}), because no delta could be built; the rules of the last round apply.`
+    return `${which} Fix every ${severityWords(process.blocking.atCap, 'or')} finding.` + followUpWords(process.blocking.atCap, linked) + ` Then ${deltaNext}.`
+  }
+  return `Fix every ${severityWords(process.blocking.beforeCap, 'or')} finding (this was round ${round} of ${cap}).` + followUpWords(process.blocking.beforeCap, linked) + ` Then ${again} on the new head.`
 }
 
 /**
@@ -489,9 +533,10 @@ export interface NextStepInput {
  */
 export function nextStep(process: ReviewProcess, input: NextStepInput): string {
   const { kind, verdict, round, head } = input
+  if (verdict === 'error') return ERROR_STEP
+  if (input.flow === 'pr-auto' || input.flow === 'work') return toolChosenStep(process, input, input.flow)
   const short = head.slice(0, 12)
   const delta = `--delta-from ${short} --repo-dir DIR`
-  if (verdict === 'error') return 'A reviewer gave no review, so this run is neither clean nor a round. Run the same review again; if it errors again, report the reviewer error and do not merge on this result.'
   if (verdict === 'clean') {
     return kind === 'delta'
       ? `The review is clean for head ${short} only. Say in the merge note that the merge rests on a delta review.`
@@ -509,4 +554,131 @@ export function nextStep(process: ReviewProcess, input: NextStepInput): string {
     return `${which} Fix every ${severityWords(process.blocking.atCap, 'or')} finding.` + followUpWords(process.blocking.atCap) + ` Then push and review only the changes with ${delta}.`
   }
   return `Fix every ${severityWords(process.blocking.beforeCap, 'or')} finding (this was round ${round} of ${cap}).` + followUpWords(process.blocking.beforeCap) + ' Then push and review the new head.'
+}
+
+// ---------------------------------------------------------------------------
+// Work reviews (`--work`): rounds of a branch with no pull request
+// ---------------------------------------------------------------------------
+
+/**
+ * The folder under `<stateDir>/pr-review` that holds the run folders of work reviews. A pull
+ * request's run folders are entries of `pr-review` itself, named `<owner>__<repo>-<number>-...`,
+ * and their readers list that folder only: a run in here is never one of them, whatever it is called.
+ */
+export const WORK_RUNS_FOLDER = 'work'
+
+const HEAD_CHARS = 12
+const slug = (text: string, max: number) => text.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '_').slice(0, max) || '_'
+/** What tells one (repository key, branch) from every other, whatever their names reduce to. */
+const workId = (repo: string, branch: string) => sha256Hex(`${repo}\0${branch}`).slice(0, HEAD_CHARS)
+
+/** The name of a work review's run folder: readable, and unique per repository key, branch, head and kind of review. */
+export function workRunDirName(repo: string, branch: string, head: string, fromHead: string | null): string {
+  return `${slug(repo, 80)}--${slug(branch, 60)}-${workId(repo, branch)}-${head.slice(0, HEAD_CHARS)}${fromHead ? `-delta-${fromHead.slice(0, HEAD_CHARS)}` : ''}`
+}
+
+export interface WorkRun {
+  head: string
+  /** The merge base the run's range started at. */
+  base: string
+  /** Null for a whole review; for a delta review, the head it started from. */
+  fromHead: string | null
+  /** False for a run in which a reviewer gave no review. */
+  reviewed: boolean
+  finishedAt: number
+}
+
+/** The runs on record for this (repository key, branch) that reached the reviewers, whatever commits they were of. */
+export function workRuns(runsDir: string, repo: string, branch: string): WorkRun[] {
+  const dir = path.join(runsDir, WORK_RUNS_FOLDER)
+  const mark = `-${workId(repo, branch)}-`
+  let entries: string[]
+  try {
+    entries = fs.readdirSync(dir)
+  } catch {
+    return []
+  }
+  const runs: WorkRun[] = []
+  for (const entry of entries) {
+    if (!entry.includes(mark)) continue
+    const read = readVerdictFile(path.join(dir, entry, VERDICT_FILE))
+    if (!read.ok) continue
+    const v = read.verdict
+    if (v.kind !== 'work' || v.repo !== repo || v.branch !== branch || v.providers.length === 0) continue
+    runs.push({ head: v.head, base: v.base, fromHead: v.fromHead, reviewed: v.verdict !== 'error', finishedAt: Date.parse(v.finishedAt) })
+  }
+  return runs
+}
+
+export interface WorkHistory {
+  /** The whole round a review of the head is: the heads whose whole review counts, and this one. */
+  wholeRound: number
+  /** The `round` of the verdict: the heads of this line of work that reached the reviewers, and this one. */
+  round: number
+  /** The head a delta review may start from: the one reviewed last whose review counts, other than this head. */
+  lastHead: string | null
+  /** Runs on record under this branch name that count for nothing here: another line of work, or another merge base. */
+  ignored: number
+}
+
+/**
+ * What the earlier runs of a branch count for in a review of `head` whose range starts at the
+ * merge base `base`. A branch name says little: it is reused, a detached head has none, and the
+ * caller names the base of each run. So a run counts only when the commits say that it reviewed
+ * this work: its head is this head or an ancestor of it, and the merge base it recorded is this
+ * very merge base. An older merge base is not enough, although its range reaches further back:
+ * the base has moved since, and when it was merged into the branch with the branch's side kept, a
+ * change of the base is undone in a merge commit that no diff between two reviewed heads of the
+ * branch shows as such. So after the base moves, the next review is a whole one and the count
+ * starts again. A delta run counts only when, besides, the run it started from counts, back to a
+ * whole review. `isAncestor(a, b)` says whether commit `a` is an
+ * ancestor of `b`; it must say no when it cannot tell.
+ */
+export async function workHistory(runs: readonly WorkRun[], head: string, base: string, isAncestor: (earlier: string, later: string) => Promise<boolean>): Promise<WorkHistory> {
+  const asked = new Map<string, Promise<boolean>>()
+  const leadsTo = (earlier: string, later: string): Promise<boolean> => {
+    if (earlier === later) return Promise.resolve(true)
+    const key = `${earlier} ${later}`
+    let answer = asked.get(key)
+    if (!answer) asked.set(key, (answer = isAncestor(earlier, later).catch(() => false)))
+    return answer
+  }
+  const within: boolean[] = []
+  for (const run of runs) within.push(run.base === base && (await leadsTo(run.head, head)))
+  const counted = new Map<number, boolean>()
+  const counts = (i: number, behind: ReadonlySet<number>): boolean => {
+    const known = counted.get(i)
+    if (known !== undefined) return known
+    const run = runs[i]
+    let ok = run.reviewed && within[i]
+    if (ok && run.fromHead !== null) {
+      const next = new Set(behind).add(i)
+      ok = runs.some((r, j) => !next.has(j) && r.head === run.fromHead && counts(j, next))
+    }
+    if (behind.size === 0) counted.set(i, ok)
+    return ok
+  }
+  const good = runs.filter((_, i) => counts(i, new Set()))
+  const last = good.filter((r) => r.head !== head).reduce<WorkRun | null>((best, r) => (!best || r.finishedAt > best.finishedAt ? r : best), null)
+  return {
+    wholeRound: new Set([head, ...good.filter((r) => r.fromHead === null).map((r) => r.head)]).size,
+    round: new Set([head, ...runs.filter((_, i) => within[i]).map((r) => r.head)]).size,
+    lastHead: last?.head ?? null,
+    ignored: within.filter((w) => !w).length
+  }
+}
+
+export type ReviewScope = { kind: 'whole'; note: string | null } | { kind: 'delta'; fromHead: string }
+
+/**
+ * Which review the tool runs when it picks by itself. Up to the cap, the whole diff. Past it, only
+ * the changes since the head reviewed last, when that head is an ancestor of this one; else the
+ * whole diff again, with a line that says why. `isAncestor` is asked only past the cap.
+ */
+export async function chooseReviewScope(process: ReviewProcess | undefined, round: number, lastHead: string | null, isAncestor: (earlier: string) => Promise<boolean>): Promise<ReviewScope> {
+  if (!process || round <= process.wholeRoundCap) return { kind: 'whole', note: null }
+  const past = `whole rounds stop at round ${process.wholeRoundCap}, and this would be round ${round}`
+  if (lastHead === null) return { kind: 'whole', note: `${past}, but no reviewed head is on record to start a delta review from: reviewing the whole diff` }
+  if (await isAncestor(lastHead)) return { kind: 'delta', fromHead: lastHead }
+  return { kind: 'whole', note: `${past}, but the head reviewed last (${lastHead.slice(0, HEAD_CHARS)}) is not an ancestor of this one (the history was rewritten): reviewing the whole diff` }
 }
