@@ -114,6 +114,8 @@ export interface PassRun {
   /** Why this pass sends and runs nothing, or null. */
   blocked: string | null
   readonly outcomes: Map<string, Outcome>
+  /** The records the sessions were judged with. */
+  readonly judgedWith: Map<string, DriverRecord | null>
   changed: boolean
   /** Messages that went out, or may have. */
   sent: number

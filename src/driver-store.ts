@@ -45,7 +45,7 @@ export interface DriverHeartbeat {
   noSender?: SenderHealth
   /** The driver may act and could do nothing, for a reason that is about no session. */
   standstill?: Stretch
-  /** What the owner was told about the driver's own folder. Read it with `storedFolder`. */
+  /** When the driver last closed its own folder, for the tab. Read it with `shownClosing`. */
   folder?: FolderHealth
 }
 

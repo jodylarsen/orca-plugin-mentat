@@ -821,14 +821,17 @@ policy-approved.json                 the approved copy of the project rules
   closed at the next line.
   When others could write in the driver's folder and the driver closed it, what they left there stays: the journal gets one line
   (event `folder`), one notification goes out, and the heartbeat (`folder`) and the Driver tab say so with the time for
-  seven days. A folder that keeps being opened gets a line each time and a notification once a day at most. The gates are
+  seven days. A folder that keeps being opened gets a line each time and a notification once a day at most. What
+  the owner was told is kept in the process's own memory and never taken from the heartbeat, because whoever could write in the
+  folder could plant it there. The heartbeat only brings the line back after a restart, and a time still to come is dropped. The gates are
   not held and the approved copy is not changed: the owner has to look at the rules.
   Whoever can write in the driver's folder can replace the approved rules and their hash. So while the folder
   belongs to another user, or stays writable by the group or by others because its mode cannot be changed (as on
   a file system without modes), a pass only observes: no message goes out and no gate command runs, and a run
   that began is called off before its next gate. Nothing about a session is raised either: no notification, and
   the supervisor's check gets no block. What was kept back is told by the first pass after it. One notification goes out about
-  the folder, in both modes, because it is about the driver; the next needs a folder that was safe in between
+  the folder, in both modes, because it is about the driver; the next needs a folder that was safe in between, or a restart
+  of the plugin. The folder is looked at again right before sessions are told of, and news found by then is taken back
   (`src/driver-folder-health.ts`). The reason is on the Driver tab, in the heartbeat's errors and in the journal. A folder that others can only read is
   told of in the same places, and the driver acts (`src/driver-private-dir.ts`). Windows has no such modes: there the driver checks only that the folder can
   be made, not who may write in it; that follows from the permissions of the folder above, by default the

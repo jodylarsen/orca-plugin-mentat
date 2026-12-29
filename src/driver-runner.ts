@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
-import { folderLine, storedFolder, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
+import { shownClosing, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
 import { bootTimeMs, orcaRuntimeId } from './driver-facts'
 import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
@@ -42,6 +42,7 @@ import { mergeReadAt, openMerges } from './session-driver-merge'
 import { initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
 import { hasOwnersSay } from './session-driver-work'
 import { isForgeRead, workKey } from './work-item'
+import { withoutNews } from './driver-withheld-news'
 import { workStateLabel } from './work-states'
 
 export type { DriverPassDeps, GateRunRequest, NudgeRequest, NudgeSendResult } from './driver-pass-run'
@@ -65,8 +66,6 @@ export interface DriverPassResult {
   look?: LastLook
   /** Why the pass sent and ran nothing, or null. */
   blocked?: string | null
-  /** Others may write in the driver's folder: the supervisor's check gets nothing. */
-  unsafeFolder?: boolean
   /** Another process holds the lock: nothing was read or written. */
   skipped?: string
   /** Why the pass ended before it judged the sessions. */
@@ -177,6 +176,7 @@ function decideOne(run: PassRun, bench: Bench, target: Target, remote: RemoteFac
   const stored = store(run, before, judged.record)
   const outcome: Outcome = { target, remote, recovered, ...judged, record: stored ?? judged.record }
   run.outcomes.set(key, outcome)
+  run.judgedWith.set(key, record)
   // Without a stored record the next pass finds the same news again: it is told then.
   if (stored) journal(run, decisionEntries(run, outcome, read.record))
 }
@@ -349,9 +349,12 @@ function noteStandstill(deps: DriverPassDeps, { run, error, folder }: Work, stor
   return standstill
 }
 
-/** What the pass found of the driver's own folder. Told before the sessions are read, because that can fail. While the heartbeat cannot be written the answer is kept in memory. */
-function noteFolder(deps: DriverPassDeps, state: FolderState, now: number): FolderNote {
-  const { health, notify, journal: lines } = trackFolder(deps.memory.folder ?? readHeartbeat(deps.paths)?.folder, state, { dir: deps.paths.dir, now })
+/** What the pass found of the driver's own folder. Told before the sessions are read, because that can fail. */
+function noteFolder(deps: DriverPassDeps): FolderNote {
+  const state = deps.folderState()
+  const now = deps.now()
+  const { told, health, notify, journal: lines } = trackFolder(deps.memory.folder, readHeartbeat(deps.paths)?.folder, state, { dir: deps.paths.dir, now })
+  deps.memory.folder = told
   const errors = state.problem ? [state.problem] : []
   try {
     if (lines.length > 0) appendJournal(deps.paths, lines.map((text): JournalEntry => ({ at: state.closedAt ?? now, key: 'driver-folder', label: 'Driver folder', to: 'unmanaged', rule: 'role', event: 'folder', result: 'done', mode: deps.settings.mode, detail: text })))
@@ -359,7 +362,34 @@ function noteFolder(deps: DriverPassDeps, state: FolderState, now: number): Fold
     errors.push(`the journal: ${errorText(err)}`)
   }
   for (const text of notify) tell({ deps, errors }, text)
-  return { unsafe: state.unsafe, errors, isNews: lines.length > 0, ...(health ? { health } : {}) }
+  return { unsafe: state.unsafe, problem: state.problem, errors, isNews: lines.length > 0, ...(health ? { health } : {}) }
+}
+
+/** A session's news as if it had not been found: the first pass over a safe folder finds and tells it. */
+function takeBackNews(run: PassRun, key: string, outcome: Outcome): void {
+  const { paths } = run.deps
+  try {
+    // An owner action can have changed the record since it was judged.
+    const record = readRecord(paths, key, run.now).record ?? outcome.record
+    const kept = withoutNews(run.judgedWith.get(key) ?? null, { record, decision: outcome.decision }, null)
+    const written = writeRecord(paths, kept.record, record.rev)
+    run.outcomes.set(key, { ...outcome, decision: kept.decision, record: written.ok ? written.record : kept.record })
+    if (!written.ok) storeFailed(run, 'another process changed a record')
+  } catch (err: unknown) {
+    storeFailed(run, errorText(err))
+  }
+}
+
+/** The folder looked at again right before sessions are told of: it can have been opened, and records been changed, since the pass began. */
+function lookAgain(run: PassRun, first: FolderNote): FolderNote {
+  if (first.unsafe) return first
+  const note = noteFolder(run.deps)
+  run.errors.push(...note.errors.filter((e) => !first.errors.includes(e)))
+  if (note.unsafe) {
+    run.blocked = note.problem
+    for (const [key, outcome] of run.outcomes) if (hasNews(outcome)) takeBackNews(run, key, outcome)
+  }
+  return { ...note, isNews: first.isNews || note.isNews }
 }
 
 function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, restarted: boolean): FactContext {
@@ -376,6 +406,7 @@ function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, resta
 
 interface FolderNote {
   unsafe: boolean
+  problem: string | null
   health?: FolderHealth
   errors: string[]
   /** The journal has a new line. */
@@ -395,7 +426,7 @@ interface Work {
   sending?: { health?: SenderHealth }
 }
 
-async function passUnderLock(given: DriverPassDeps, policy: PolicyState, folder: FolderState, now: number): Promise<Work> {
+async function passUnderLock(given: DriverPassDeps, policy: PolicyState, first: FolderNote, now: number): Promise<Work> {
   // With the approved copy unreadable, no project's rules are known: criteria that came from them would be rebuilt wrongly.
   if (policy.error) return { error: policy.error }
   // The settings with the repositories as they were last read: the second look reads them again.
@@ -412,17 +443,18 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, folder:
   const runtimeId = (await orcaRuntimeId(deps.cli)) ?? before
   const restarted = before !== undefined && runtimeId !== before
   const ctx = contextOf(deps, policy, now, restarted)
-  const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems, ...world.warnings], blocked: (folder.unsafe ? folder.problem : null) ?? world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0, waitingForSender: 0, simulated: { sent: 0, refused: 0, started: 0 } }
+  const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems, ...world.warnings], blocked: (first.unsafe ? first.problem : null) ?? world.problems[0] ?? null, outcomes: new Map(), judgedWith: new Map(), changed: false, sent: 0, refused: 0, started: 0, waitingForSender: 0, simulated: { sent: 0, refused: 0, started: 0 } }
   deps.onStep?.('reading and judging the work of each session')
-  const bench: Bench = { ctx, world, unsafeFolder: folder.unsafe }
+  const bench: Bench = { ctx, world, unsafeFolder: first.unsafe }
   await judgeSessions(run, bench)
+  const folder = lookAgain(run, first)
   notifyNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
   const forges = noteForges(run, lastBeat?.forges)
   const projectProblems = projectNameProblems({ settings: deps.settings, rules: policy.config, repos: world.repos })
   const health = noteSender(run, lastBeat?.noSender)
-  return { run, bench, forges, projectProblems, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+  return { run, bench: { ...bench, unsafeFolder: folder.unsafe }, folder, forges, projectProblems, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
 }
 
 /** The pass's own report: heartbeat and view. Both are written also when the pass ended early. */
@@ -436,7 +468,7 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   const runtimeId = work.runtimeId ?? lastBeat?.runtimeId
   const forges = work.forges?.health ?? forgesNotAsked(lastBeat?.forges)
   const noSender = work.sending || off ? work.sending?.health : storedSender(lastBeat?.noSender)
-  const folder = work.folder ? work.folder.health : storedFolder(deps.memory.folder ?? lastBeat?.folder)
+  const folder = work.folder ? work.folder.health : shownClosing(deps.memory.folder, lastBeat?.folder, { dir: deps.paths.dir, now: deps.now() })
   const standstill = noteStandstill(deps, work, lastBeat?.standstill, errors)
   const leftOut = run ? sessionsWithNews(run, { observed: true }).length : 0
   const notNotified = run && (leftOut > 0 || deps.settings.mode === 'observe') ? { notNotified: leftOut } : {}
@@ -444,16 +476,14 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   try {
     writeHeartbeat(deps.paths, beat)
     deps.memory.standstill = undefined
-    deps.memory.folder = undefined
   } catch (err: unknown) {
     deps.memory.standstill = standstill ?? { passes: 0 }
-    deps.memory.folder = folder ?? {}
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
-  const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, folder: folderLine(deps.paths.dir, folder), ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
+  const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, folder: folder?.text ?? '', ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
   const look = run && work.bench && { ...work.bench, settings: run.deps.settings, outcomes: [...run.outcomes.values()] }
   const rows = look ? checkRows(look, now) : off ? [] : undefined
-  return { view, ...(rows ? { rows } : {}), ...(look ? { look } : {}), blocked: run?.blocked ?? null, unsafeFolder: work.folder?.unsafe ?? false, ...(error ? { error } : {}), changed: (run?.changed ?? false) || (work.folder?.isNews ?? false), sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
+  return { view, ...(rows ? { rows } : {}), ...(look ? { look } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: (run?.changed ?? false) || (work.folder?.isNews ?? false), sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
 }
 
 function tail(deps: DriverPassDeps, errors: string[]): JournalEntry[] {
@@ -481,17 +511,16 @@ export async function runDriverPass(given: DriverPassDeps): Promise<DriverPassRe
   if (!lock.ok) return skippedResult(given, policy, now, lock.reason)
   try {
     // While others may write there the pass only observes: the approved rules in it could be anybody's.
-    const folder = given.folderState()
-    const note = noteFolder(given, folder, now)
+    const note = noteFolder(given)
     const { errors } = note
     const deps: DriverPassDeps = errors.length > 0 ? { ...given, carriedErrors: [...(given.carriedErrors ?? []), ...errors] } : given
     let work: Work
     try {
-      work = await passUnderLock(deps, policy, folder, now)
+      work = await passUnderLock(deps, policy, note, now)
     } catch (err: unknown) {
       work = { error: errorText(err) }
     }
-    return finish(deps, policy, now, { ...work, folder: note })
+    return finish(deps, policy, now, { folder: note, ...work })
   } finally {
     lock.release()
   }

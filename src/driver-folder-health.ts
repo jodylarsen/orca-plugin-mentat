@@ -1,7 +1,10 @@
 /**
  * What the owner is told about the driver's own folder (docs/session-driver.md section 6). It is about the
- * driver and no session, so it goes out in both modes. Pure: the runner does the telling and keeps the
- * answer in the heartbeat, so that a reload repeats nothing.
+ * driver and no session, so it goes out in both modes. Pure: the runner does the telling.
+ *
+ * What the owner was told is kept in the memory of this process alone: whoever could write in the folder
+ * could also write into the heartbeat there that everything was told. So after a restart a folder that is
+ * still open is told of once more. The heartbeat only keeps the line about the last closing on the tab.
  */
 import type { DirState } from './driver-private-dir'
 
@@ -16,33 +19,29 @@ export interface FolderState extends DirState {
   closedAt?: number
 }
 
-/** Kept in the heartbeat. */
+/** Kept in the heartbeat while the closing is shown. */
 export interface FolderHealth {
+  /** When the driver last closed it. */
+  closedAt: number
+  /** The line about it, for a reader of the file; never read back. */
+  text: string
+}
+
+/** What this process told the owner. */
+export interface FolderTold {
   /** Others may write in the folder, and the owner was notified of it. */
   unsafe?: true
   /** When the driver last closed it. */
   closedAt?: number
-  /** When the owner was last notified of a closing. */
+  /** Which closing the owner was last notified of. */
   toldAt?: number
-  /** The line about the closing, for a reader of the file; never read back. */
-  text?: string
 }
 
 export interface FolderNews {
+  told: FolderTold
   health?: FolderHealth
   notify: string[]
   journal: string[]
-}
-
-const isTime = (value: unknown): value is number => typeof value === 'number' && !Number.isNaN(new Date(value).getTime())
-
-/** What a stored heartbeat tells. Losing it costs a repeated notification, nothing else. */
-export function storedFolder(value: unknown): FolderHealth | undefined {
-  if (typeof value !== 'object' || value === null) return undefined
-  const { unsafe, closedAt, toldAt } = value as Record<string, unknown>
-  const closed = isTime(closedAt) ? { closedAt, toldAt: isTime(toldAt) ? toldAt : closedAt } : {}
-  const health: FolderHealth = { ...(unsafe === true ? { unsafe } : {}), ...closed }
-  return Object.keys(health).length > 0 ? health : undefined
 }
 
 export function closedText(dir: string, at: number): string {
@@ -50,30 +49,29 @@ export function closedText(dir: string, at: number): string {
   return `the driver's folder ${dir} could be changed by other users of this machine. The driver closed it on ${date} at ${time.slice(0, 5)} UTC. Check that the approved project rules are the ones you approved.`
 }
 
-/** The line for the Driver tab, or ''. */
-export const folderLine = (dir: string, health: FolderHealth | undefined): string => (health?.closedAt === undefined ? '' : closedText(dir, health.closedAt))
-
-/** The last closing after this pass, while it is shown. */
-function closing(before: FolderHealth | undefined, closedAt: number | undefined, now: number): { health: FolderHealth; isNews: boolean } {
-  if (closedAt !== undefined) {
-    const isNews = before?.toldAt === undefined || closedAt - before.toldAt >= TOLD_AGAIN_MS
-    return { health: { closedAt, toldAt: isNews ? closedAt : before.toldAt }, isNews }
-  }
-  const isShown = before?.closedAt !== undefined && now - before.closedAt < CLOSED_SHOWN_MS
-  return { health: isShown ? { closedAt: before.closedAt, toldAt: before.toldAt } : {}, isNews: false }
+/** The last closing, from memory or else from the stored heartbeat, while it is shown. One that is still to come was not written by the driver. */
+export function shownClosing({ closedAt }: FolderTold, stored: unknown, { dir, now }: { dir: string; now: number }): FolderHealth | undefined {
+  const at: unknown = closedAt ?? (typeof stored === 'object' && stored !== null ? (stored as Record<string, unknown>).closedAt : undefined)
+  const isShown = typeof at === 'number' && at <= now && now - at < CLOSED_SHOWN_MS
+  return isShown ? { closedAt: at, text: closedText(dir, at) } : undefined
 }
 
-export function trackFolder(stored: unknown, { problem, unsafe, closedAt }: FolderState, { dir, now }: { dir: string; now: number }): FolderNews {
-  const before = storedFolder(stored)
-  const closed = closing(before, closedAt, now)
-  const text = folderLine(dir, closed.health)
-  const health: FolderHealth = { ...(unsafe ? { unsafe: true } : {}), ...closed.health, ...(text ? { text } : {}) }
+export function trackFolder(before: FolderTold, stored: unknown, { problem, unsafe, closedAt }: FolderState, place: { dir: string; now: number }): FolderNews {
+  // A time still to come is of a clock that was set back since.
+  const toldAt = before.toldAt !== undefined && before.toldAt <= place.now ? before.toldAt : undefined
+  const isNews = closedAt !== undefined && (toldAt === undefined || closedAt - toldAt >= TOLD_AGAIN_MS)
+  const last = isNews ? closedAt : toldAt
+  const shownAt = closedAt ?? before.closedAt
+  const told: FolderTold = { ...(unsafe ? { unsafe: true } : {}), ...(shownAt !== undefined ? { closedAt: shownAt } : {}), ...(last !== undefined ? { toldAt: last } : {}) }
+  const health = shownClosing(told, stored, place)
+  const text = closedAt === undefined ? [] : [closedText(place.dir, closedAt)]
   return {
-    ...(Object.keys(health).length > 0 ? { health } : {}),
+    told,
+    ...(health ? { health } : {}),
     notify: [
-      ...(closed.isNews ? [text] : []),
-      ...(unsafe && !before?.unsafe ? [`${problem}. Until only you can write there, the driver sends and runs nothing and tells you nothing about a session.`] : [])
+      ...(isNews ? text : []),
+      ...(unsafe && !before.unsafe ? [`${problem}. Until only you can write there, the driver sends and runs nothing and tells you nothing about a session.`] : [])
     ],
-    journal: closedAt === undefined ? [] : [text]
+    journal: text
   }
 }

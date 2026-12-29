@@ -325,6 +325,12 @@ describe('turn outcomes', () => {
   })
 })
 
+/** What somebody else could write into the heartbeat about the folder. */
+function plant({ heartbeatPath }: DriverPaths, folder: Record<string, unknown>): void {
+  const beat: unknown = JSON.parse(fs.readFileSync(heartbeatPath, 'utf8'))
+  fs.writeFileSync(heartbeatPath, JSON.stringify({ ...(beat as object), folder }))
+}
+
 describe('the gate job', () => {
   const started = async (rules = RULES, prepare: (world: FakeWorld, paths: DriverPaths) => void = () => {}) => {
     // The gate runner looks at the folder itself.
@@ -398,6 +404,41 @@ describe('the gate job', () => {
       s.world.now += MINUTE
       await s.service.passNow()
       assert.deepEqual([s.world.notes.length, lines(s).length], [1, 1])
+    })
+
+    for (const [name, planted] of [['far in the future', { closedAt: T0 + 1000 * HOUR, toldAt: T0 + 1000 * HOUR }], ['a moment ago', { closedAt: T0, toldAt: T0 }]] as const) {
+      it(`tells of it although the heartbeat in that folder says that it was told, ${name}`, async () => {
+        const s = setup({}, [session('s1'), tree()])
+        await s.service.passNow()
+        plant(s.deps.paths, planted)
+        fs.chmodSync(s.deps.paths.dir, 0o777)
+        for (let pass = 0; pass < 3; pass++) {
+          s.world.now += MINUTE
+          await s.service.passNow()
+        }
+        assert.deepEqual([s.world.notes.length, lines(s).length], [1, 1])
+        assert.equal(readHeartbeat(s.deps.paths)?.folder?.closedAt, T0 + MINUTE)
+      })
+    }
+
+    it('shows no closing that is still to come', async () => {
+      const s = setup({}, [session('s1'), tree()])
+      await s.service.passNow()
+      plant(s.deps.paths, { closedAt: T0 + HOUR })
+      await s.service.passNow()
+      assert.deepEqual([s.service.view()?.folder, readHeartbeat(s.deps.paths)?.folder], [undefined, undefined])
+    })
+
+    it('notifies once a day at most of one that keeps being opened, whatever becomes of the heartbeat', async () => {
+      const s = setup({}, [session('s1'), tree()])
+      await s.service.passNow()
+      for (let pass = 0; pass < 3; pass++) {
+        s.world.now += MINUTE
+        fs.rmSync(s.deps.paths.heartbeatPath)
+        fs.chmodSync(s.deps.paths.dir, 0o777)
+        await s.service.passNow()
+      }
+      assert.deepEqual([s.world.notes.length, lines(s).length], [1, 3])
     })
 
     it('says nothing of one that others could only read', async () => {
@@ -518,6 +559,68 @@ describe('the gate job', () => {
       fs.mkdirSync(path.join(s.deps.paths.heartbeatPath, 'in-the-way'), { recursive: true })
       for (let pass = 0; pass < 4; pass++) await s.service.passNow()
       assert.equal(s.world.notes.length, 1, s.world.notes.join('\n'))
+    })
+
+    it('is told of although the heartbeat in that folder says that it was, and once however often that is deleted', async (t) => {
+      const s = await opened(t, 0o777)
+      await s.service.passNow()
+      s.free()
+      await s.service.passNow()
+      const { dir, heartbeatPath } = s.deps.paths
+      const before = s.world.notes.length
+      plant(s.deps.paths, { unsafe: true })
+      fs.chmodSync(dir, 0o777)
+      stuck(t, dir)
+      for (let pass = 0; pass < 3; pass++) {
+        await s.service.passNow()
+        fs.rmSync(heartbeatPath)
+      }
+      const told = s.world.notes.slice(before)
+      assert.equal(told.length, 1, told.join('\n'))
+      assert.match(told[0], /can be changed by other users/)
+    })
+
+    it('is told of once more after a restart, because only the process itself is believed', async (t) => {
+      const s = await opened(t, 0o777)
+      await s.service.passNow()
+      const again = createDriverService(s.deps)
+      services.push(again)
+      for (let pass = 0; pass < 3; pass++) await again.passNow()
+      assert.equal(s.world.notes.length, 2)
+    })
+
+    it('gives the check no row of such a pass later, after one that could not read the sessions', async (t) => {
+      const s = await opened(t, 0o777)
+      s.world.sessions[1].message = 'BLOCKED: no access'
+      await s.service.passNow()
+      s.free()
+      s.world.truncated = true
+      await s.service.passNow()
+      assert.equal(s.service.note(), '')
+      s.world.truncated = false
+      await s.service.passNow()
+      assert.match(s.service.note(), /no access/)
+    })
+
+    it('raises nothing about a session when the folder is opened in the middle of a pass, and tells it later', async (t) => {
+      const s = setup({}, [session('s1', { message: 'BLOCKED: no access' }), tree()])
+      const { prLookup } = s.deps.facts
+      let undo = (): void => {}
+      s.deps.facts.prLookup = (...args) => {
+        fs.chmodSync(s.deps.paths.dir, 0o777)
+        undo = stuck(t, s.deps.paths.dir).free
+        return prLookup(...args)
+      }
+      await s.service.passNow()
+      assert.equal(s.world.notes.length, 1, s.world.notes.join('\n'))
+      assert.match(s.world.notes[0], /the driver's folder .* can be changed/)
+      assert.match(readHeartbeat(s.deps.paths)?.errors.join('\n') ?? '', /can be changed by other users/)
+      undo()
+      assert.equal(s.service.note(), '', 'the rows are of that pass')
+      s.deps.facts.prLookup = prLookup
+      await s.service.passNow()
+      assert.equal(s.world.notes.filter((n) => /no access/.test(n)).length, 1, s.world.notes.join('\n'))
+      assert.match(s.service.note(), /no access/)
     })
 
     it('gives the check nothing from the moment others may write there', async (t) => {

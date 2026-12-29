@@ -129,8 +129,6 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   let rows: DriverSessionView[] = []
   /** Why the last pass sent nothing, or null. */
   let blocked: string | null = null
-  /** Others could write in the driver's folder at the last pass. */
-  let wasUnsafe = false
   /** Keys of the records the owner changed while a pass was running. */
   const changedMeanwhile = new Set<string>()
 
@@ -272,7 +270,6 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     rows = result.rows ?? rows
     look = result.look ?? (settings.mode === 'off' ? null : look)
     blocked = result.blocked ?? null
-    if (!result.skipped) wasUnsafe = result.unsafeFolder ?? false
     showChangedMeanwhile()
     if (!result.skipped && settings.mode !== 'off') cleanUp()
     return result
@@ -450,8 +447,8 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       const now = deps.now()
       // What the driver only observes steers nobody: a supervisor that reads of it may act on it.
       if (!last || settings.mode !== 'act' || !observedLately(last, settings, now)) return ''
-      // The rows come from records that anybody may have written.
-      if (wasUnsafe || unsafeFolder()) return ''
+      // The rows come from records that anybody may have written, then or now.
+      if (look?.unsafeFolder || unsafeFolder()) return ''
       const list = driverNote(rows.filter((r) => !isObserved(settings, r.project)), { now, stallMinutes: settings.stallMinutes })
       const drives = blocked || watchdog.problem() ? '' : drivesLine(settings, list !== '')
       return drives || list ? [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n') : ''
