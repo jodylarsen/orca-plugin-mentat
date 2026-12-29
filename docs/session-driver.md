@@ -695,12 +695,17 @@ policy-approved.json                 the approved copy of the project rules
   bound only adds sessions to a hold: one held too many can be resumed, one held too few gets a message
   the owner had stopped. The first pass after the hold is lifted or the question is answered drops the
   entry, and all its sessions are free again. While a project is excluded its questions are not read, and
-  what is remembered of them is kept. When the file cannot be read or written, nothing is sent or run. The
-  mind map shows a session as paused by the same rule, and its button lifts the pause that holds it, for
-  everybody under that pause. A button sends what it said, Pause or Resume, so an old page never does the
-  opposite. A session held by two pauses needs two Resumes. The map also lists the pauses that hold no
-  session it has a node for ("terminal gone" when Orca no longer lists them), so that every stored pause
-  can be lifted.
+  what is remembered of them is kept. When the file cannot be read or written, or the pauses and questions
+  themselves cannot be read, nothing is sent or run. The file also names the paused projects, so that a
+  pass that cannot read the holds still knows who is held: everybody it names or binds counts as held
+  then, whatever the state before was. When the file cannot be read either, or is not there, any session
+  may be a paused one: that pass raises nothing about a session, except that a repository's git settings
+  changed, and gives the supervisor's check no sessions. The first pass that knows the holds again raises
+  what is still so (`src/driver-withheld-news.ts`). The mind map shows a session as paused by the same
+  rule, and its button lifts the pause that holds it, for everybody under that pause. A button sends what
+  it said, Pause or Resume, so an old page never does the opposite. A session held by two pauses needs two
+  Resumes. The map also lists the pauses that hold no session it has a node for ("terminal gone" when Orca
+  no longer lists them), so that every stored pause can be lifted.
 - **Lock.** A pass, a gate run and an owner action share it, and it is kept while any of them needs
   it. A lock file created with exclusive create, holding the process ID and refreshed with
   the heartbeat. A lock whose process is gone or whose heartbeat is older than three intervals is
@@ -1088,6 +1093,9 @@ Sessions:
   session has next, until the hold is lifted. The mind map shows all of them as paused.
 - A session that got another ID and another handle between two looks at Orca's lists, by a pass or by the
   mind map, is not known as the same one. It is held only when its pane is what the hold was stored under.
+- What was paused since the last pass that could read the pauses is not remembered when they become
+  unreadable, except a session paused in the panel. Until they can be read again such a session is told of
+  like any other. Nothing is sent or run meanwhile.
 - Two Orca processes that store this memory at the very same moment can lose a binding. The hold still goes
   by handle, and whoever is under it then is bound again; one that had moved on by then is not.
 - A choice that is asked for without a question mark or one of the known phrases ("Pick one:" and a list) is

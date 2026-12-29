@@ -11,11 +11,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { slugProject } from './blocker-document'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
-import { collectHoldSources, collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type RoleSources, type SessionLists } from './driver-facts'
+import { collectHoldSources, collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
 import { createPrFactCache, reviewFactFor, type CachedPrLookup } from './driver-forge'
 import { createForgeMeter, type ForgeMeter } from './driver-forge-reads'
 import { nodeGitRunner } from './driver-git'
-import { withHeldSessions } from './driver-held-sessions'
+import { rememberedHolds, withHeldSessions } from './driver-held-sessions'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
 import { driverSettingsFrom, isDriverMode } from './driver-settings'
@@ -118,8 +118,8 @@ function checkProjectList(paths: SupervisorPaths): void {
   if (fs.existsSync(decisions) && fs.readdirSync(decisions).some((f) => f.endsWith('.json'))) throw new Error('there are owner questions, but the project list is missing')
 }
 
-/** Every hold, bound to the session it was made for. `lists`: a complete listing, from which new holds learn that. */
-export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, lists?: SessionLists): { sources: HoldSources } | { error: string } {
+/** Every hold, bound to the sessions it is for. `lists`: a complete listing, from which holds learn that. */
+export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, lists?: SessionLists): HoldsRead {
   const paths = deps.paths()
   const { excludedProjects } = deps.settings()
   const read = collectHoldSources({
@@ -131,12 +131,16 @@ export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, li
     },
     readOpenDrafts: () => readOpenDrafts(paths, excludedProjects)
   })
-  if ('error' in read) return read
+  const notKnown = (error: string, sources?: HoldSources): HoldsRead => {
+    const remembered = rememberedHolds(paths.stateDir, (project) => isProjectExcluded(project, excludedProjects), sources)
+    return { error, ...(remembered ? { remembered } : {}) }
+  }
+  if ('error' in read) return notKnown(read.error)
   try {
     return { sources: withHeldSessions(paths.stateDir, read.sources, lists) }
   } catch (err: unknown) {
     // Whose the holds are is not known, so nothing may be sent.
-    return { error: `the memory of held sessions: ${shortText(err)}` }
+    return notKnown(`the memory of held sessions: ${shortText(err)}`, read.sources)
   }
 }
 

@@ -12,9 +12,10 @@
  * Being bound only ever adds sessions. One held too many is seen as paused and can be resumed; one
  * held too few gets a message the owner had stopped.
  */
+import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { questionProject, readTextIfPresent, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
+import { questionHandle, questionProject, readTextIfPresent, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
 import { cleanText } from './driver-scrub'
 import { driverPaths, writeJsonAtomic } from './driver-store'
 
@@ -28,7 +29,7 @@ export interface HeldEntry {
   label?: string
 }
 
-/** By `pauseHoldKey`, or the key of an open owner question. */
+/** By `pauseHoldKey`, the key of an open owner question, or that of a paused project, which has no sessions of its own here. */
 export type HeldSessions = ReadonlyMap<string, HeldEntry>
 
 type Json = Readonly<Record<string, unknown>>
@@ -39,17 +40,21 @@ const LOCAL_HOST = 'local'
 const MAX_LABEL_CHARS = 120
 /** The first session of a hold, and the last seen of the others. One that is dropped is held only while it is under a held handle. */
 export const MAX_SESSIONS_PER_HOLD = 32
+const PAUSE_PREFIX = 'pause:'
 const QUESTION_PREFIX = 'question:'
+const PROJECT_PREFIX = 'project:'
+const PROJECT_ENTRY: HeldEntry = { sessions: [] }
 
 export const heldSessionsFile = (stateDir: string): string => path.join(driverPaths(stateDir).dir, 'held-sessions.json')
 
 /** `name`: the pause as it is stored. */
-export const pauseHoldKey = (name: string): string => `pause:${name}`
+export const pauseHoldKey = (name: string): string => PAUSE_PREFIX + name
 
 const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value)
 const text = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined)
 
-function parseEntry(value: unknown): HeldEntry {
+function parseEntry(key: string, value: unknown): HeldEntry {
+  if (key.startsWith(PROJECT_PREFIX)) return PROJECT_ENTRY
   const { sessions, handles, label } = isObject(value) ? value : {}
   if (!Array.isArray(sessions) || sessions.length === 0 || !sessions.every(text)) throw new Error('a remembered hold names no session')
   if (handles !== undefined && !(isObject(handles) && Object.values(handles).every(text))) throw new Error('a remembered hold has a handle that is none')
@@ -62,7 +67,7 @@ export function readHeldSessions(stateDir: string): HeldSessions {
   if (stored === null) return new Map()
   const raw: unknown = JSON.parse(stored)
   if (!isObject(raw) || raw.schema !== SCHEMA || !isObject(raw.holds)) throw new Error('the file held-sessions.json does not hold a list of holds')
-  return new Map(Object.entries(raw.holds).map(([key, value]) => [key, parseEntry(value)]))
+  return new Map(Object.entries(raw.holds).map(([key, value]) => [key, parseEntry(key, value)]))
 }
 
 function writeHeldSessions(stateDir: string, held: HeldSessions): void {
@@ -134,7 +139,7 @@ const isUnreadQuestion = (key: string, excluded: HoldSources['excluded']): boole
 }
 
 /** What is remembered, brought in line with the holds that are stored now. */
-function remember(stateDir: string, stored: readonly StoredHold[], lists: SessionLists, excluded: HoldSources['excluded']): HeldSessions {
+function remember(stateDir: string, stored: readonly StoredHold[], lists: SessionLists, { excluded, pausedProjects }: HoldSources): HeldSessions {
   const known = readHeldSessions(stateDir)
   const seen = seenIn(lists)
   const bound = (key: string, name: string): Array<[string, HeldEntry]> => {
@@ -143,9 +148,11 @@ function remember(stateDir: string, stored: readonly StoredHold[], lists: Sessio
   }
   // An unread question goes on through the handles of its sessions.
   const unread = [...known.keys()].filter((key) => isUnreadQuestion(key, excluded))
-  const next = new Map([...unread.flatMap((key) => bound(key, '')), ...stored.flatMap(([key, name]) => bound(key, name))])
+  const projects = [...pausedProjects].map((slug): [string, HeldEntry] => [PROJECT_PREFIX + slug, known.get(PROJECT_PREFIX + slug) ?? PROJECT_ENTRY])
+  const next = new Map([...projects, ...unread.flatMap((key) => bound(key, '')), ...stored.flatMap(([key, name]) => bound(key, name))])
   const isSame = next.size === known.size && [...next].every(([key, entry]) => known.get(key) === entry)
-  if (!isSame) writeHeldSessions(stateDir, next)
+  // Also when nothing is held: a file that is not there means that nobody knows.
+  if (!isSame || !fs.existsSync(heldSessionsFile(stateDir))) writeHeldSessions(stateDir, next)
   return next
 }
 
@@ -156,7 +163,7 @@ function remember(stateDir: string, stored: readonly StoredHold[], lists: Sessio
  */
 export function withHeldSessions(stateDir: string, sources: HoldSources, lists?: SessionLists): HoldSources {
   const [pauses, questions] = [storedPauses(sources), storedQuestions(sources)]
-  const held = lists ? remember(stateDir, [...pauses, ...questions], lists, sources.excluded) : readHeldSessions(stateDir)
+  const held = lists ? remember(stateDir, [...pauses, ...questions], lists, sources) : readHeldSessions(stateDir)
   const sessionsOf = (holds: readonly StoredHold[]): Set<string> => new Set(holds.flatMap(([key]) => held.get(key)?.sessions ?? []))
   const withHandles = (names: ReadonlySet<string>, holds: readonly StoredHold[]): Set<string> => new Set([...names, ...holds.flatMap(([key]) => laterHandles(held.get(key)))])
   return {
@@ -164,6 +171,32 @@ export function withHeldSessions(stateDir: string, sources: HoldSources, lists?:
     pausedAgents: withHandles(sources.pausedAgents, pauses),
     openQuestionHandles: withHandles(sources.openQuestionHandles, questions),
     heldSessions: { paused: sessionsOf(pauses), asked: sessionsOf(questions) }
+  }
+}
+
+/**
+ * Who is held as far as the driver remembers, for a pass that cannot read the holds or bind them: the
+ * paused projects, and everybody under a name, a handle or an ID it has. `read`: the holds, when only
+ * the memory failed to be written. Null when it cannot be read or there is none: then it is not known.
+ */
+export function rememberedHolds(stateDir: string, excluded: HoldSources['excluded'], read?: HoldSources): HoldSources | null {
+  try {
+    if (!fs.existsSync(heldSessionsFile(stateDir))) return null
+    const held = [...readHeldSessions(stateDir)]
+    const under = (prefix: string): Array<[string, HeldEntry]> => held.flatMap(([key, entry]) => (key.startsWith(prefix) && !isUnreadQuestion(key, excluded) ? [[key.slice(prefix.length), entry]] : []))
+    const [projects, pauses, questions] = [PROJECT_PREFIX, PAUSE_PREFIX, QUESTION_PREFIX].map(under)
+    const sessionsOf = (holds: ReadonlyArray<[string, HeldEntry]>): Set<string> => new Set(holds.flatMap(([, entry]) => entry.sessions))
+    const handlesOf = (holds: ReadonlyArray<[string, HeldEntry]>): string[] => holds.flatMap(([, entry]) => laterHandles(entry))
+    return {
+      excluded,
+      pausedProjects: new Set([...(read?.pausedProjects ?? []), ...projects.map(([slug]) => slug)]),
+      pausedAgents: new Set([...(read?.pausedAgents ?? []), ...pauses.map(([name]) => name), ...handlesOf(pauses)]),
+      openQuestionHandles: new Set([...(read?.openQuestionHandles ?? []), ...questions.flatMap(([key]) => questionHandle(key) ?? []), ...handlesOf(questions)]),
+      heldSessions: { paused: sessionsOf(pauses), asked: sessionsOf(questions) }
+    }
+  } catch {
+    // The caller already reports why the holds are not known; this only says that nothing else is known of them.
+    return null
   }
 }
 

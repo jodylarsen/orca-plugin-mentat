@@ -1,0 +1,128 @@
+/** Who counts as held in a pass that cannot read the pauses and questions (docs/session-driver.md section 6). */
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { heldSessionsFile } from './driver-held-sessions'
+import { runDriverPass } from './driver-runner'
+import { readHolds, type DriverWiringDeps } from './driver-wiring'
+import { FakeWorld, MINUTE, passDeps, pluginSettings, pullRequest, recordOf, session, tree } from './fixtures/driver-fakes'
+import { driverNote } from './session-driver'
+import { defaultPaths, togglePausedItem, type SupervisorPaths } from './supervisor-state'
+
+const dirs: string[] = []
+afterEach(() => {
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+})
+
+/** One session, `s1`, whose pull request was closed: the owner is told of it and the check lists it, unless it is held. */
+function setup() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-held-unread-'))
+  dirs.push(home)
+  const paths: SupervisorPaths = { ...defaultPaths(home), stateDir: home, pausedPath: path.join(home, 'paused.json'), ledgerPath: path.join(home, 'ledger.jsonl'), plansDir: path.join(home, 'plans') }
+  const world = new FakeWorld()
+  const work = tree()
+  world.add([session('s1', { handle: 'term_1' }), work])
+  world.pr = pullRequest({ closed: true })
+  const wiring = { settings: () => pluginSettings(), paths: () => paths } as DriverWiringDeps
+  /** What one pass made of `s1`: its state, the notifications of the pass, and whether the check has it. */
+  const pass = async (id = 's1'): Promise<[string, number, boolean]> => {
+    const told = world.notes.length
+    const res = await runDriverPass(passDeps(world, home, { holds: (lists) => readHolds(wiring, lists) }))
+    const note = driverNote(res.rows ?? [], { now: world.now, stallMinutes: 120 })
+    world.now += 2 * MINUTE
+    return [recordOf(home, id).state, world.notes.length - told, note !== '']
+  }
+  const pause = (kind: 'agent' | 'project') => togglePausedItem(kind, kind === 'agent' ? 'term_1' : 'example', paths)
+  const damage = (...files: string[]) => files.forEach((f) => fs.writeFileSync(f, '{'))
+  return { home, paths, world, work, pass, pause, damage, memory: heldSessionsFile(home) }
+}
+
+const CASES = [
+  ['git was not read', (w: ReturnType<typeof tree>) => void (w.fails = true), 'unknown'],
+  ['the session was on the base branch', (w: ReturnType<typeof tree>) => void Object.assign(w, { branch: 'main', aheadOfBase: 0 }), 'unmanaged']
+] as const
+
+describe('a pass that cannot read the holds', () => {
+  for (const [before, change] of CASES) {
+    for (const kind of ['agent', 'project'] as const) {
+      it(`leaves a session with a paused ${kind} alone when ${before} in the pass before`, async () => {
+        const { paths, work, pass, pause, damage } = setup()
+        const asItWas = { ...work }
+        pause(kind)
+        change(work)
+        const [state] = await pass()
+        assert.notEqual(state, 'blocked')
+        Object.assign(work, { fails: undefined, ...asItWas })
+        damage(paths.pausedPath)
+        for (let i = 0; i < 2; i++) assert.deepEqual(await pass(), ['paused', 0, false])
+      })
+    }
+
+    it(`tells of a session that nothing holds, also when ${before} in the pass before`, async () => {
+      const { paths, work, pass, damage } = setup()
+      const asItWas = { ...work }
+      change(work)
+      await pass()
+      Object.assign(work, { fails: undefined, ...asItWas })
+      damage(paths.pausedPath)
+      assert.deepEqual(await pass(), ['blocked', 1, true])
+    })
+  }
+
+  it('counts whoever is under a held handle now as held', async () => {
+    const { paths, world, pass, pause, damage } = setup()
+    pause('agent')
+    await pass()
+    Object.assign(world.sessions[0], { id: 's9' })
+    damage(paths.pausedPath)
+    assert.deepEqual(await pass('s9'), ['paused', 0, false])
+  })
+
+  it('goes by an open question it remembers', async () => {
+    const { home, paths, work, pass, damage } = setup()
+    fs.mkdirSync(path.join(paths.plansDir, 'decisions'), { recursive: true })
+    fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'example\n')
+    fs.writeFileSync(path.join(paths.plansDir, 'decisions', 'example.json'), JSON.stringify([{ id: 'EX-1', tasks: 'T1', evidence: 'e', question: 'Go on?', options: ['yes', 'no'], recommendation: 'yes', impact: 'i', parallel: 'p', terminal: 'term_1' }]))
+    work.fails = true
+    await pass()
+    work.fails = undefined
+    damage(paths.pausedPath)
+    await pass()
+    assert.equal(recordOf(home, 's1').rule, 'owner-question')
+  })
+})
+
+describe('a pass that can read neither the holds nor the memory of them', () => {
+  for (const [what, prepare] of [
+    ['both are damaged', (s: ReturnType<typeof setup>) => s.damage(s.paths.pausedPath, s.memory)],
+    ['only the memory is damaged', (s: ReturnType<typeof setup>) => s.damage(s.memory)],
+    ['nothing was ever stored in it', (s: ReturnType<typeof setup>) => { fs.rmSync(s.memory); s.damage(s.paths.pausedPath) }]
+  ] as const) {
+    it(`raises nothing about any session, and tells it once the holds can be read: ${what}`, async () => {
+      const s = setup()
+      s.work.fails = true
+      s.pause('agent')
+      await s.pass()
+      s.work.fails = undefined
+      prepare(s)
+      for (let i = 0; i < 2; i++) assert.deepEqual((await s.pass()).slice(1), [0, false])
+      assert.equal(s.world.sent.length, 0)
+      for (const file of [s.paths.pausedPath, s.memory]) fs.rmSync(file, { force: true })
+      assert.deepEqual(await s.pass(), ['blocked', 1, true])
+      assert.deepEqual(await s.pass(), ['blocked', 0, true])
+    })
+  }
+
+  it('still tells the owner that the git settings of a repository changed', async () => {
+    const s = setup()
+    await s.pass()
+    s.damage(s.paths.pausedPath, s.memory)
+    let reads = 0
+    s.world.gitConfig = () => (reads++ % 2 === 0 ? '' : 'filter.x.clean\nrun\0')
+    const [, told] = await s.pass()
+    assert.equal(told, 1)
+    assert.match(s.world.notes.at(-1) ?? '', /filter/)
+  })
+})

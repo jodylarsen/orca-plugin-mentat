@@ -20,6 +20,7 @@ import {
   statusSinceFor,
   terminalOf,
   type HoldSources,
+  type HoldsRead,
   type RoleSources,
   type SessionLists
 } from './driver-facts'
@@ -92,7 +93,7 @@ export interface FactDeps {
   /** Who has a role of its own, among the sessions of one complete listing. */
   roles: (lists: SessionLists) => Promise<RoleSources>
   /** `lists`: the same listing, from which holds learn whose they are. Without it, what they learned before counts. */
-  holds: (lists?: SessionLists) => { sources: HoldSources } | { error: string }
+  holds: (lists?: SessionLists) => HoldsRead
   /** The `excludedProjects` setting, which needs no file. */
   excluded: (project: string) => boolean
   readFiles?: typeof readFileFacts
@@ -127,7 +128,10 @@ export interface World {
   listed: ReadonlySet<string>
   waits: Map<string, boolean> | null
   roles: RoleSources
+  /** Null when they could not be read. */
   holds: HoldSources | null
+  /** Then: who is held as far as the driver remembers. Absent when that is not known either. */
+  rememberedHolds?: HoldSources
   /** Why nothing may be sent or run on what was read here. */
   problems: string[]
 }
@@ -219,7 +223,7 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
     ...('error' in holds ? [`what holds sessions back could not be read (${cleanText(holds.error)})`] : []),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
-  return { ok: true, world: { at: now, entries: read(sessionIdentity), homeless: read(folderSessionIdentity), busy: busyAgents(listing.agents, listing.terminals, waits), listed, waits, roles, holds: 'error' in holds ? null : holds.sources, problems } }
+  return { ok: true, world: { at: now, entries: read(sessionIdentity), homeless: read(folderSessionIdentity), busy: busyAgents(listing.agents, listing.terminals, waits), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}) } : { holds: holds.sources }), problems } }
 }
 
 // ---------------------------------------------------------------------------
@@ -458,15 +462,23 @@ function goneSession(identity: SessionIdentity, record: DriverRecord | null, now
   }
 }
 
-/** When the pauses and questions could not be read, what held the session at the last pass still does. Nothing is sent then. */
-function carriedHolds(identity: SessionIdentity, record: DriverRecord | null, excluded: FactDeps['excluded']): HoldFact {
+/**
+ * When the pauses and questions could not be read, those the driver remembers count, and what held the
+ * session at the last pass still does. Nothing is sent then.
+ */
+function carriedHolds(identity: SessionIdentity, record: DriverRecord | null, { rememberedHolds }: World, excluded: FactDeps['excluded']): HoldFact {
+  const remembered = rememberedHolds && holdFact(identity, rememberedHolds)
+  const isPaused = remembered?.projectPaused || remembered?.agentPaused
   return {
-    projectPaused: record?.state === 'paused',
-    agentPaused: false,
+    projectPaused: remembered?.projectPaused || (!isPaused && record?.state === 'paused'),
+    agentPaused: remembered?.agentPaused ?? false,
     projectExcluded: excluded(identity.project),
-    ownerQuestionOpen: record?.rule === 'owner-question'
+    ownerQuestionOpen: remembered?.ownerQuestionOpen || record?.rule === 'owner-question'
   }
 }
+
+/** Whether a pass can tell who is held. When it cannot, any session may be a paused one. */
+export const knowsHolds = ({ holds, rememberedHolds }: World): boolean => holds !== null || rememberedHolds !== undefined
 
 /** The gate plan of the tip, with the advisory gates a run can settle now. */
 function gatesFact({ ctx, target: { identity }, remote: { git, policy, mergeBase }, record, gateJob, now }: FactInput): GatesFact | null {
@@ -500,7 +512,7 @@ export function completeFacts(input: FactInput): SessionFacts {
     observedAt: now,
     session: entry ? presentSession(entry, world, ctx.deps.memory, ownerDraft, now) : goneSession(identity, record, now),
     role: roleFact(identity, world.roles),
-    holds: world.holds ? holdFact(identity, world.holds) : carriedHolds(identity, record, ctx.deps.excluded),
+    holds: world.holds ? holdFact(identity, world.holds) : carriedHolds(identity, record, world, ctx.deps.excluded),
     bootAt: ctx.bootAt,
     ...(ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
     git,

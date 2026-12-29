@@ -20,6 +20,7 @@ import {
   drivenByWorktree,
   eachLimited,
   goneIdentity,
+  knowsHolds,
   readWorld,
   sessionLabel,
   shadowOf,
@@ -37,6 +38,7 @@ import { isObserved } from './session-driver-guards'
 import { openMerges } from './session-driver-merge'
 import { decideSession, initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
 import { workKey } from './work-item'
+import { withoutNews } from './driver-withheld-news'
 import { workStateLabel } from './work-states'
 
 export type { DriverPassDeps, GateRunRequest, NudgeRequest, NudgeSendResult } from './driver-pass-run'
@@ -159,7 +161,7 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
   const before = takeOverWork(run, target, remote, read.record, records)
   const { record, recovered } = recoverIntent(run, before)
   const facts = completeFacts({ ctx, world, target, remote, record, gateJob: deps.gateJob(), now })
-  const decided = decideSession({
+  const judged = decideSession({
     record,
     identity: target.identity,
     facts,
@@ -168,6 +170,7 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
     now,
     ...(target.shadowedBy !== undefined ? { shadowedBy: target.shadowedBy } : {})
   })
+  const decided = knowsHolds(world) ? judged : withoutNews(record, judged)
   const stored = store(run, before, decided.record)
   const outcome: Outcome = { target, remote, facts, decision: decided.decision, record: stored ?? decided.record, recovered }
   run.outcomes.set(key, outcome)
@@ -360,7 +363,8 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
   const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
-  const rows = outcomes && driverRows(outcomes, { now, stallMinutes: deps.settings.stallMinutes })
+  // The check says nothing of sessions the owner may have paused.
+  const rows = outcomes && run && !knowsHolds(run.world) ? [] : outcomes && driverRows(outcomes, { now, stallMinutes: deps.settings.stallMinutes })
   return { view, ...(rows ? { rows } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
 }
 

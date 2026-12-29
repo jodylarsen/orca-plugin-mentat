@@ -245,6 +245,9 @@ export interface HoldSources {
   openQuestions?: readonly OpenQuestion[]
 }
 
+/** `remembered`: what the driver knows of the holds when they cannot be read. Absent: that is not known either. */
+export type HoldsRead = { sources: HoldSources } | { error: string; remembered?: HoldSources }
+
 export interface OpenQuestion {
   /** Names the question, whatever session has its handle now. */
   key: string
@@ -283,16 +286,19 @@ export function openQuestionHandles(open: readonly OpenDrafts[]): Set<string> {
 const openQuestions = (open: readonly OpenDrafts[]): OpenQuestion[] =>
   open.flatMap(({ project, drafts }) => drafts.flatMap(({ id, terminal }) => (str(terminal) ? [{ key: JSON.stringify([project, String(id), terminal]), handle: String(terminal) }] : [])))
 
-/** The project in the key of an `OpenQuestion`; undefined for any other text. */
-export function questionProject(key: string): string | undefined {
+/** A part of the key of an `OpenQuestion`; undefined for any other text. */
+function questionPart(key: string, index: number): string | undefined {
   try {
     const parts: unknown = JSON.parse(key)
-    return Array.isArray(parts) ? str(parts[0]) : undefined
+    return Array.isArray(parts) ? str(parts[index]) : undefined
   } catch {
-    // Not a key made above: it names no project.
+    // Not a key made above: it names nothing.
     return undefined
   }
 }
+
+export const questionProject = (key: string): string | undefined => questionPart(key, 0)
+export const questionHandle = (key: string): string | undefined => questionPart(key, 2)
 
 /**
  * Every decision draft the owner has not answered. One that was handed to a session (`sent`) is
