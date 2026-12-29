@@ -38,7 +38,8 @@ delta review a finding blocks only when it is in the changed lines.
    and why the guards already there do not catch it (`SEVERITY_RULES`). That text is fixed
    and not the owner's, because which severities block is decided from those words. A
    reviewer has no tools, so a finding that rests on code it was not given keeps its
-   severity and is marked "unverified"; it is never lowered or dropped for doubt. The
+   severity and is marked "unverified"; it is never lowered or dropped for doubt, and that
+   unseen code might be wrong is no finding by itself. The
    section ends by asking for a severity in square brackets at the start of each finding.
    The rest of the prompt is unchanged.
 3. **The verdict.** Unchanged: `clean` only when every reviewer answers "No findings.",
@@ -75,6 +76,11 @@ that cannot be read may be a rule the owner set, and the defaults could be loose
 shows a default for each bad part and names the problems; saving the form repairs the file.
 Text with control or invisible characters is refused, since the owner could not see in the
 panel what the reviewers would be told.
+
+A stored process keeps the stances it was saved with. When a later version of Mentat changes
+the default stances or adds one, a stored file does not get them: the Review tab's Restore
+defaults shows them, and resets the other settings too, so copy a new stance over by hand to
+keep the rest. The severity definitions are not stored and always apply.
 
 The file has the same protection as the review tool's settings: any program running as the
 owner can write it. A session that weakens it is not stopped by the tool; the panel shows

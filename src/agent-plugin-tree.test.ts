@@ -99,7 +99,12 @@ describe('agent plugin tree: rules for unattended work', () => {
     const notice = read(join(PLUGIN, 'NOTICE.md'))
     assert.match(notice, /affaan-m\/ECC/)
     assert.match(notice, /Copyright \(c\) 2026 Affaan Mustafa/)
+    // ECC is made of agents, hooks, commands and rules beside its skills: none of those folders is here.
+    const top = readdirSync(PLUGIN).filter((name) => !name.startsWith('.')).sort()
+    assert.deepEqual(top.filter((name) => ['agents', 'hooks', 'commands', 'rules', 'contexts', 'scripts'].includes(name)), [])
     assert.deepEqual(filesUnder(PLUGIN).filter((path) => /hooks?\.json$/.test(path)).map(shown), [])
+    // Every skill is one the notice accounts for, by name in backticks.
+    assert.deepEqual(skillNames().filter((name) => !notice.includes(`\`${name}\``)), [])
   })
 })
 

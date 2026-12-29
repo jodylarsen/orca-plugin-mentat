@@ -109,7 +109,7 @@ const DEFAULT_LENSES: readonly ReviewLens[] = [
     id: 'other-path',
     title: 'The other path',
     instructions:
-      'Look for the place this change should also have touched: the other platform, mode, caller, schema, serializer, mock or error branch that handles the same thing. Report a pair that now disagrees, and a later step that undoes an earlier one. When the sibling is not in what you were given, name it and say that you could not check it.',
+      'Look for the place this change should also have touched: the other platform, mode, caller, schema, serializer, mock or error branch that handles the same thing. Report a pair that what you were given shows to disagree, and a later step that undoes an earlier one. That a sibling you were not given might be wrong is not a finding: at most name it in one line after your findings, as something to check.',
     enabled: true
   }
 ]
@@ -121,13 +121,13 @@ const DEFAULT_LENSES: readonly ReviewLens[] = [
  * dropped: doubt must not hide a possible Critical.
  */
 export const SEVERITY_RULES: readonly string[] = [
-  'Grade each finding by what happens to the person or program that relies on this code:',
+  'Grade each finding by what happens to the person or program that relies on what is under review:',
   '- Critical: data is lost or corrupted, there is a security impact, or the main use of the change does not work.',
   '- High: a wrong result, a crash or a hang on a common path, with no reasonable way around it.',
   '- Medium: wrong behaviour in an edge case, or a way around it exists.',
-  '- Low: cosmetic, documentation, or a minor inconvenience.',
-  'A Critical or High finding must give the failure scenario (the input or state, the steps, and the outcome) and say why the guards already there (types, validation, a caller\'s check, a framework default) do not catch it. If you cannot name what triggers a defect, you are matching a pattern, not reviewing: say so in the finding.',
-  'You have no tools and see only what is in this prompt. When a finding depends on code you were not given, keep the severity it would have if you are right, mark it "unverified" and name what you could not check. Do not lower or drop a possible Critical or High because you are unsure.',
+  '- Low: cosmetic, wording, or a minor inconvenience.',
+  'A Critical or High finding must give the failure scenario and say why what is already there does not prevent it. For code that is the input or state, the steps and the outcome, and why the guards (types, validation, a caller\'s check, a framework default) do not catch it. For a document that is the statements that cannot both hold, or the case it leaves undecided, and what goes wrong for whoever builds from it. If you cannot name what triggers a defect, you are matching a pattern, not reviewing: say so in the finding.',
+  'You have no tools and see only what is in this prompt. When something you were given points to a defect, but whether it is one depends on text you were not given, keep the severity it would have if you are right, mark it "unverified" and name what you could not check. Do not lower or drop a possible Critical or High because you are unsure. That text you were not given could be wrong is not a finding by itself.',
   'Do not report style, naming or a preference as a defect. A review with no findings is a valid review: do not invent one.'
 ]
 

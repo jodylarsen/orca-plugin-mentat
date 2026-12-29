@@ -5,7 +5,7 @@ description: "Investigate a question against high-trust primary sources and capt
 
 Before starting, state the question and the completion criteria: the path of the findings file, and that every claim in it cites its source.
 
-Spin up a **background agent** to do the research, so you keep working while it reads. Start it with a fresh context window. If your tool has no background agents, do the research yourself. Starting the agent finishes nothing: you own collecting its result. Before you end your turn or report on the work, wait for it, read the file it wrote, and check that the file meets the completion criteria. Never end with "waiting for the research agent".
+Spin up a **background agent** to do the research, so you keep working while it reads. Start it with a fresh context window. If your tool has no background agents, do the research yourself. Starting the agent finishes nothing: you own collecting its result. Before you end your turn or report on the work, wait for it, read the file it wrote, and check that the file meets the completion criteria. If it failed, stopped or wrote no file, do the research yourself. Never end with "waiting for the research agent".
 
 Its job:
 
