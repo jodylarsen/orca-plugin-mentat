@@ -299,12 +299,24 @@ async function readCi(client: ForgeClient, base: string, sha: string, required: 
   return rollUpCi(contexts, required)
 }
 
-/** The checks of the head and what the base branch requires. A failed request leaves its error in `ci.unread`. */
-async function readChecks(client: ForgeClient, base: string, sha: string, protectionPath: string): Promise<{ ci: CiFacts; approvals: number | null }> {
+async function readRequired(client: ForgeClient, protectionPath: string): Promise<{ required: RequiredContexts; problem?: unknown }> {
   try {
     const { status, value } = await tolerant(() => client.json(protectionPath))
-    const required = parseProtection(status, value)
-    return { ci: await readCi(client, base, sha, required), approvals: required.approvals }
+    return { required: parseProtection(status, value) }
+  } catch (problem: unknown) {
+    return { required: { status: 0, contexts: null, approvals: null }, problem }
+  }
+}
+
+/**
+ * The checks of the head and what the base branch requires. A failed request leaves its error in
+ * `ci.unread`. The checks are read also when the list of required ones could not be: one that failed decides alone.
+ */
+async function readChecks(client: ForgeClient, base: string, sha: string, protectionPath: string): Promise<{ ci: CiFacts; approvals: number | null }> {
+  const { required, problem } = await readRequired(client, protectionPath)
+  try {
+    const ci = await readCi(client, base, sha, required)
+    return { ci: problem === undefined ? ci : { ...ci, unread: problem }, approvals: required.approvals }
   } catch (unread: unknown) {
     return { ci: { state: 'unknown', required: null, requiredStatus: 0, contexts: [], missing: [], failing: [], pending: [], unread }, approvals: null }
   }

@@ -230,7 +230,7 @@ export interface PrFact {
    * answered and there are no checks. `unknown`: the answer was incomplete or could not be read.
    */
   ci: CiState
-  ciSource?: FactSource // `error`: a request about CI failed, or its answer could not be understood. Absent: it was answered.
+  ciSource?: FactSource // `error`: a request about CI failed, its answer could not be understood, or the required checks may not be read. Absent: it was answered.
   /** Names of failed CI checks, capped. */
   ciFailing: string[]
   asOf?: { part: ForgePart; at: number } // Not read in this pass: the merge (`pr`) or its CI state (`ci`) is from the last read, at this time.

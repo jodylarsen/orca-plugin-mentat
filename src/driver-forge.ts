@@ -164,9 +164,12 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
   if (pull === 'error') return FAILED
   if (!pull) return NONE
   const facts = await collectGithubPrFacts(client, repo, Number(pull.number), { keepPull: true })
-  const { unread, requiredStatus } = facts.ci
+  const { unread, requiredStatus, contexts } = facts.ci
   // With every request answered, an answer about CI was of no use.
   if (unread !== undefined && client.allAnswered()) client.misread()
+  const checked = unread !== undefined && contexts.length === 0 ? 'unknown' : githubCi(facts.ci)
+  // Without the list of required checks nobody knows whether one has not reported. A check that failed or runs decides all the same.
+  const isUnread = (unread !== undefined || requiredStatus === 403) && checked !== 'failure' && checked !== 'pending'
   const pr: PrFact = {
     number: facts.number,
     url: webUrl(pull.html_url),
@@ -176,9 +179,8 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
     merged: facts.merged,
     closed: facts.closed,
     mergeable: githubMergeable(facts),
-    ci: unread === undefined ? githubCi(facts.ci) : 'unknown',
-    // Without the list of required checks every reported check counts, and one that has not reported is not missed.
-    ...(unread !== undefined || requiredStatus === 403 ? { ciSource: 'error' as const } : {}),
+    ci: isUnread ? 'unknown' : checked,
+    ...(isUnread ? { ciSource: 'error' as const } : {}),
     ciFailing: failingNames(facts.ci.failing)
   }
   return { pr, source: 'ok' }
@@ -433,7 +435,7 @@ export interface PrLookupOptions {
 
 export type CachedPrLookup = (remoteHost: string, repo: string, branch: string, tip?: string, options?: PrLookupOptions) => Promise<PrLookup>
 
-const lacksCi = ({ pr }: PrLookup): boolean => pr !== null && pr !== 'none' && pr.ciSource === 'error' && pr.ci === 'unknown'
+const lacksCi = ({ pr }: PrLookup): boolean => pr !== null && pr !== 'none' && pr.ciSource === 'error'
 
 /**
  * `findPrFact` with a memory, kept in the returned function. Answers are kept for `ttlMs`, errors
