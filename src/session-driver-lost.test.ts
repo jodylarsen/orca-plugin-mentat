@@ -359,3 +359,18 @@ describe('what a pass that lost a part does not tell', () => {
     assert.equal(clean(2, facts({ pr: noCi(merged) })).decision.unverified, undefined, 'nothing was missing when it was read')
   })
 })
+
+describe('a blocked session', () => {
+  it('is escalated once for a tip, whatever words it uses, and shows the last ones', () => {
+    const pass = player()
+    const says = (words: string) => facts({ session: session({ lastMessage: `BLOCKED: ${words}` }) })
+    assert.deepEqual(pass(0, says('no access')).act, ['escalate agent-blocked'])
+    for (let i = 1; i <= 25; i++) {
+      const out = pass(2 * i, says(`reason number ${i}`))
+      assert.deepEqual([out.act, out.reason.includes(`reason number ${i}`)], [[], true])
+    }
+    const { record } = pass(60, facts({ session: session({ status: 'blocked' }) }))
+    assert.equal(record.escalated.length, 1)
+    assert.deepEqual(pass(62, facts({ git: git({ tip: OTHER }), session: session({ lastMessage: 'BLOCKED: no access' }) })).act, ['escalate agent-blocked'])
+  })
+})

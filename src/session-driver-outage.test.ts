@@ -108,11 +108,11 @@ describe('one forge outage', () => {
     }
   }
 
-  it('tells of other work, and of another blocker, at the same tip', () => {
+  it('tells of other work at the same tip, and not of other words about a blocker', () => {
     const row = ROWS['agent-blocked, by message']
     const pass = player(row, row.facts)
     pass()
-    assert.equal(pass({ ...row.facts, session: session({ lastMessage: 'BLOCKED: the disk is full' }) }).escalations, 1)
+    assert.equal(pass({ ...row.facts, session: session({ lastMessage: 'BLOCKED: the disk is full' }) }).escalations, 0)
     const lost = player({ facts: row.facts }, facts({ git: ahead }))
     lost()
     assert.equal(lost(ROWS['session-lost, commits not pushed'].facts).escalations, 1)

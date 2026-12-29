@@ -232,14 +232,18 @@ function offersDueStep(message: string, due: RuleId | null, { pr }: SessionFacts
   return offer.prs.every((n) => pr !== null && pr !== 'none' && pr.number === n)
 }
 
+/** Told of once for a tip, whatever its words: the session chooses them, and can choose others after every turn. */
+function agentBlocked({ work, git }: WorkContext, message: string): Verdict {
+  return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(message), escalate: true, newsKey: newsAbout('agent-blocked', work, git) }
+}
+
 /** Rule 14, and the answer a nudge asks for ("BLOCKED: ..."), which does not make Orca report the status as blocked. */
 function lastMessageRules(ctx: WorkContext, due: RuleId | null): Verdict | null {
   const { settings, facts } = ctx.input
   const { lastMessage, quotable = lastMessage } = facts.session
   const kind = classifyLastMessage(lastMessage)
   if (kind === 'blocker') {
-    const reason = blockerReason(quotable)
-    return { state: 'blocked', rule: 'agent-blocked', reason, escalate: true, newsKey: newsAbout('agent-blocked', ctx.work, ctx.git, reason) }
+    return agentBlocked(ctx, quotable)
   }
   if (kind === 'none') return null
   // A step whose message is switched off gets no answer, so the question stays with the owner.
@@ -294,8 +298,7 @@ function sessionRules(ctx: WorkContext, due: RuleId | null): Verdict | null {
     return { state: 'needs_owner', rule: 'owner-question', reason: 'An owner question from this session is open.', next: 'answer the open question' }
   }
   if (session.status === 'blocked') {
-    // Not by its message: such a session can come back to this status with other words after every turn.
-    return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(session.quotable ?? session.lastMessage), escalate: true, newsKey: newsAbout('agent-blocked', ctx.work, ctx.git) }
+    return agentBlocked(ctx, session.quotable ?? session.lastMessage)
   }
   if (session.status === 'working') return { state: 'working', rule: 'working', reason: 'The agent is in a turn.' }
   return lastMessageRules(ctx, due)

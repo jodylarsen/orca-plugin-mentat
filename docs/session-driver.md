@@ -397,7 +397,8 @@ journal entries from repeating.
 **What an alarm or an escalation is about.** A verdict that escalates, and the `stuck` alarm, are
 remembered by a key of their own (`newsAbout` in `src/session-driver-rules.ts`): the work item, the tip and
 only what that rule read, such as the gates that could not be run, the number and base of a pull request with a
-wrong base, or the words after `BLOCKED:`. A forge that stops answering, and one that answers again, is
+wrong base. A session that reports a blocker is told of once for a tip, whatever words it uses; the list shows
+the last ones. A forge that stops answering, and one that answers again, is
 therefore no news about a session. A new tip or other work is news once. A branch that tracks another
 remote is told of once whatever is committed later; a cap has the key of its step or of its tip, and a
 stall that of its start.
