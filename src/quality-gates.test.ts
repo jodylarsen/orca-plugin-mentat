@@ -280,9 +280,36 @@ describe('hashes', () => {
     assert.equal(gateCommandHash(guards, BASE), hash)
     assert.notEqual(gateCommandHash(guards, OTHER_BASE), hash)
     assert.notEqual(gateCommandHash(guards), hash)
-    assert.notEqual(gateCommandHash(guards, BASE, DIFF_GUARDS_VERSION + 1), hash)
+    assert.notEqual(gateCommandHash(guards, BASE, { guardsVersion: DIFF_GUARDS_VERSION + 1 }), hash)
     assert.equal(gateCommandHash(gate(), BASE), gateCommandHash(gate()))
   })
+})
+
+describe('the gates of the project in a result of the diff guards', () => {
+  const guards = gate({ id: 'guards', kind: 'guard', argv: [DIFF_GUARDS_COMMAND] })
+  const unit = gate({ id: 'unit', argv: ['npm', 'test'] })
+  const hash = (...projectGates: GateDef[]): string => gateCommandHash(guards, BASE, { projectGates })
+
+  it('are covered by their name, command and folder, whatever their order', () => {
+    const now = hash(gate(), unit, guards)
+    assert.equal(hash(guards, unit, gate()), now)
+    assert.equal(hash(gate({ timeoutSeconds: 61, required: false }), unit), now)
+    for (const other of [[gate()], [gate(), { ...unit, id: 'other' }], [gate(), { ...unit, argv: ['npm', 'run', 'x'] }], [gate(), { ...unit, cwd: 'web' }]]) assert.notEqual(hash(...other), now)
+    assert.equal(gateCommandHash(unit, BASE, { projectGates: [gate()] }), gateCommandHash(unit), 'of no other gate')
+  })
+
+  for (const required of [true, false]) {
+    it(`make ${required ? 'required' : 'advisory'} guards due again when they change`, () => {
+      const own = { ...guards, required }
+      const receipt: GateReceipt = { gateId: 'guards', kind: 'guard', tip: TIP, commandHash: gateCommandHash(own, BASE, { projectGates: [own, unit] }), mergeBase: BASE, exit: 0, timedOut: false, passed: true, durationMs: 1, logPath: '', logTail: '', at: 1 }
+      const due = (...gates: GateDef[]): string[] =>
+        required
+          ? planGates({ policy: policy(...gates), approved: true, tip: TIP, mergeBase: BASE, receipts: [receipt], running: false }).due
+          : dueAdvisoryGates(policy(...gates), TIP, [receipt], { mergeBase: BASE })
+      assert.deepEqual(due(own, { ...unit, required: false }).filter((id) => id === 'guards'), [])
+      assert.deepEqual(due(own, { ...unit, required: false, argv: ['npm', 'run', 'x'] }).filter((id) => id === 'guards'), ['guards'])
+    })
+  }
 })
 
 describe('missingGateKinds', () => {
@@ -303,7 +330,7 @@ describe('planGates', () => {
   const p = policy(lint, test, guards)
   const plan = (receipts: GateReceipt[], over: Partial<Parameters<typeof planGates>[0]> = {}): ReturnType<typeof planGates> =>
     planGates({ policy: p, approved: true, tip: TIP, mergeBase: BASE, receipts, running: false, ...over })
-  const ofGuards = (over: Partial<GateReceipt> = {}): GateReceipt => failed(guards, { commandHash: gateCommandHash(guards, BASE), mergeBase: BASE, ...over })
+  const ofGuards = (over: Partial<GateReceipt> = {}): GateReceipt => failed(guards, { commandHash: gateCommandHash(guards, BASE, { projectGates: p.gates }), mergeBase: BASE, ...over })
   const empty = { configured: true, approved: true, tip: TIP, due: [], failing: [], advisoryFailing: [], running: false }
 
   it('is not configured without a policy or without a required gate', () => {
@@ -347,7 +374,7 @@ describe('planGates', () => {
 
   describe('a diff-guard receipt is for one diff', () => {
     const guarded = policy({ ...guards, required: true })
-    const passing = ofGuards({ exit: 0, passed: true })
+    const passing = ofGuards({ exit: 0, passed: true, commandHash: gateCommandHash(guards, BASE, { projectGates: guarded.gates }) })
     const due = (receipts: GateReceipt[], mergeBase?: string | null): string[] => plan(receipts, { policy: guarded, mergeBase }).due
     it('counts for the merge base it was taken from', () => {
       assert.deepEqual(due([passing], BASE), [])
@@ -360,7 +387,7 @@ describe('planGates', () => {
       ['a receipt that names no merge base', { ...passing, mergeBase: undefined }, BASE],
       ['a receipt that names another merge base than its hash', { ...passing, mergeBase: OTHER_BASE }, BASE],
       ['a receipt from a run without a merge base', ofGuards({ commandHash: gateCommandHash(guards), mergeBase: undefined }), undefined],
-      ['another version of the guards', { ...passing, commandHash: gateCommandHash(guards, BASE, DIFF_GUARDS_VERSION + 1) }, BASE]
+      ['another version of the guards', { ...passing, commandHash: gateCommandHash(guards, BASE, { guardsVersion: DIFF_GUARDS_VERSION + 1 }) }, BASE]
     ]
     for (const [name, r, mergeBase] of unusable) {
       it(`is due with ${name}`, () => {

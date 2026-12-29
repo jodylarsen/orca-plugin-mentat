@@ -109,7 +109,7 @@ describe('a pass with advisory gates', () => {
   }
 
   const ADVISORY: ProjectPolicy = { base: 'main', gates: [LINT, GUARDS] }
-  const receipt = (gate: GateDef, passed: boolean): GateReceipt => ({ gateId: gate.id, kind: gate.kind, tip: TIP, commandHash: gateCommandHash(gate, BASE_SHA), mergeBase: BASE_SHA, exit: passed ? 0 : 1, timedOut: false, passed, durationMs: 1, logPath: '', logTail: '', at: T0 })
+  const receipt = (gate: GateDef, passed: boolean): GateReceipt => ({ gateId: gate.id, kind: gate.kind, tip: TIP, commandHash: gateCommandHash(gate, BASE_SHA, { projectGates: ADVISORY.gates }), mergeBase: BASE_SHA, exit: passed ? 0 : 1, timedOut: false, passed, durationMs: 1, logPath: '', logTail: '', at: T0 })
 
   it('starts one job for a project that has only advisory gates, bound like any other', async () => {
     const { dir, world, pass, journal } = setup(ADVISORY, [session('s1'), tree()])

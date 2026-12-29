@@ -13,6 +13,26 @@ const MAKE_PROGRAMS: ReadonlySet<string> = new Set(['make', 'gmake'])
 const MAKE_FILE = /(?:^|\/)(?:GNUmakefile|[Mm]akefile|[^/]+\.mk)$/
 const PACKAGE_FILE = /(?:^|\/)package\.json$/
 
+/**
+ * The files that tell a common tool what to check, whichever gate starts it: the guards report a change
+ * to one also when no gate names it. Left out are files that change with every dependency
+ * (`Cargo.toml`, `go.mod`, `pyproject.toml`, `package.json` but for its scripts).
+ */
+export const TOOL_CONFIG_FILES: ReadonlyArray<{ tools: string; file: RegExp }> = [
+  { tools: 'forge workflows', file: /^\.(?:github|forgejo|gitea)\/workflows\// },
+  { tools: 'JavaScript linters and compilers', file: /(?:^|\/)(?:\.eslintrc[^/]*|eslint\.config\.[^/]+|biome\.json[^/]*|tsconfig[^/]*\.json)$/ },
+  {
+    tools: 'JavaScript test runners',
+    file: /(?:^|\/)(?:(?:jest|vitest|playwright|cypress|ava)(?:\.[\w-]+)?\.config(?:\.[\w-]+)?\.(?:[cm]?[jt]s|json)|vitest\.workspace\.(?:[cm]?[jt]s|json)|karma\.conf\.[cm]?[jt]s|\.mocharc\.(?:[cm]?js|jsonc?|ya?ml))$/
+  },
+  { tools: 'Cargo and Rust tools', file: /(?:^|\/)(?:\.cargo\/config(?:\.toml)?|\.config\/nextest\.toml|rust-toolchain(?:\.toml)?|\.?clippy\.toml|\.?rustfmt\.toml|deny\.toml)$/ },
+  { tools: 'Go tools', file: /(?:^|\/)\.golangci\.(?:ya?ml|toml|json)$/ },
+  { tools: 'Python tools', file: /(?:^|\/)(?:\.?pytest\.ini|tox\.ini|\.?ruff\.toml)$/ },
+  { tools: 'other checks', file: /(?:^|\/)(?:\.gitleaks\.toml|typos\.toml|\.pre-commit-config\.yaml|\.ansible-lint|\.shellcheckrc|\.gitattributes)$/ }
+]
+
+export const isToolConfig = (file: string): boolean => TOOL_CONFIG_FILES.some((row) => row.file.test(file))
+
 /** The arguments, also the parts of a joined one (`--config=x`, a command line behind `sh -c`). */
 const wordsOf = ({ argv }: GateDef): string[] => argv.flatMap((arg) => [arg, ...arg.split(/[\s=;&|"'()]+/)]).filter(Boolean)
 

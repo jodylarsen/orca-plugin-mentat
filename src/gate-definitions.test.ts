@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { packageFilesToCompare, scanDiff } from './diff-guards'
 import type { GateDef } from './driver-types'
-import { gatesDefinedBy, scriptsDiffer } from './gate-definitions'
+import { TOOL_CONFIG_FILES, gatesDefinedBy, scriptsDiffer } from './gate-definitions'
 
 const gate = (argv: string[], over: Partial<GateDef> = {}): GateDef => ({ id: 'check', kind: 'custom', argv, cwd: '.', timeoutSeconds: 60, required: true, ...over })
 const changed = (file: string): string => `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+new\n`
@@ -45,6 +45,35 @@ describe('the files that say what a gate does', () => {
     for (const bad of ['{', 'null', '[]']) assert.equal(scriptsDiffer(a, bad), true, bad)
     assert.equal(scriptsDiffer('{', '{'), true)
   })
+})
+
+describe('the configuration files of the tools a gate runs', () => {
+  /** For each row of the table, names that count and names that do not. */
+  const samples: Record<string, { counts: string[]; not: string[] }> = {
+    'forge workflows': { counts: ['.github/workflows/ci.yml', '.forgejo/workflows/ci.yml', '.gitea/workflows/ci.yml'], not: ['docs/.github/workflows/ci.yml', '.github/CODEOWNERS'] },
+    'JavaScript linters and compilers': { counts: ['.eslintrc.json', 'web/eslint.config.mjs', 'biome.jsonc', 'web/tsconfig.build.json'], not: ['package.json', 'src/eslint.ts'] },
+    'JavaScript test runners': {
+      counts: ['jest.config.js', 'web/jest.config.mjs', 'jest.config.json', 'jest.e2e.config.ts', 'jest.config.unit.cjs', 'vitest.config.ts', 'web/vitest.workspace.mts', 'playwright.config.ts', 'cypress.config.js', 'ava.config.js', 'karma.conf.js', '.mocharc.json', 'web/.mocharc.cjs', '.mocharc.yml'],
+      not: ['docs/jest.config.md', 'src/jest.ts', 'myjest.config.js', 'vite.config.ts', 'playwright.config.ts.snap']
+    },
+    'Cargo and Rust tools': {
+      counts: ['.cargo/config.toml', 'crates/core/.cargo/config', 'rust-toolchain', 'rust-toolchain.toml', '.config/nextest.toml', 'clippy.toml', '.clippy.toml', 'rustfmt.toml', '.rustfmt.toml', 'deny.toml'],
+      not: ['Cargo.toml', 'Cargo.lock', 'cargo/config.toml', 'src/config.toml']
+    },
+    'Go tools': { counts: ['.golangci.yml', '.golangci.yaml', 'svc/.golangci.toml', '.golangci.json'], not: ['go.mod', 'go.sum', 'golangci.yml'] },
+    'Python tools': { counts: ['pytest.ini', '.pytest.ini', 'svc/tox.ini', 'ruff.toml', '.ruff.toml'], not: ['pyproject.toml', 'setup.cfg', 'my-tox.ini'] },
+    'other checks': { counts: ['.gitleaks.toml', 'typos.toml', '.pre-commit-config.yaml', '.ansible-lint', '.shellcheckrc', '.gitattributes', 'web/.gitattributes'], not: ['.gitignore'] }
+  }
+  it('are tested row by row', () => assert.deepEqual(Object.keys(samples).sort(), TOOL_CONFIG_FILES.map((row) => row.tools).sort()))
+  for (const [tools, { counts, not }] of Object.entries(samples)) {
+    it(`gives one finding for each of ${tools}, and none for a file that only looks like one`, () => {
+      for (const file of counts) {
+        assert.deepEqual(scan(changed(file), []), [['gate-config', file, 'file changed']])
+        assert.deepEqual(TOOL_CONFIG_FILES.filter((row) => row.file.test(file)).map((row) => row.tools), [tools], file)
+      }
+      for (const file of not) assert.deepEqual(scan(changed(file), []), [], file)
+    })
+  }
 })
 
 describe('the finding of the diff guards', () => {

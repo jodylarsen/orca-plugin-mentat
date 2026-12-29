@@ -296,7 +296,7 @@ describe('runGates: the built-in diff guards', () => {
 
   it('records the merge base on the receipt of the guards only', async () => {
     const [ofGuards, ofCommand] = (await runGates(harness([guards, gate('a')]).input)).receipts
-    assert.deepEqual([ofGuards.mergeBase, ofGuards.commandHash], [BASE, gateCommandHash(guards, BASE)])
+    assert.deepEqual([ofGuards.mergeBase, ofGuards.commandHash], [BASE, gateCommandHash(guards, BASE, { projectGates: [guards, gate('a')] })])
     assert.deepEqual([Object.hasOwn(ofCommand, 'mergeBase'), ofCommand.commandHash], [false, gateCommandHash(gate('a'))])
   })
 
@@ -407,6 +407,9 @@ describe('runGates: real git and a real command', () => {
     r.write('package.json', '{ "version": "2", "scripts": { "test": "true" } }\n')
     r.write('check.sh', 'true\n')
     await r.commit()
+    const { receipts } = await r.run([guards], mergeBase, undefined, projectGates)
+    const plan = (gates: GateDef[]): GatesFact => planGates({ policy: { base: 'main', gates }, approved: true, tip: receipts[0].tip, mergeBase, receipts, running: false })
+    assert.deepEqual([plan(projectGates).due, plan(projectGates.slice(0, 2)).due], [['check', 'unit'], ['guards', 'check']], 'the result counts for these gates only')
     assert.equal(await tail(), 'gate-config check.sh: file changed; it says what the gate check does\ngate-config package.json: file changed; it says what the gate unit does')
   })
 

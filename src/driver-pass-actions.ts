@@ -244,7 +244,7 @@ function gatePlan({ identity }: Target, action: GateRun, remote: RemoteFacts, re
   const wanted = new Set([...action.gates, ...dueAdvisoryGates(policy, action.tip, record.receipts, { mergeBase, now })])
   // Without a merge base a diff guard settles nothing.
   const gates = (policy?.gates ?? []).filter((g) => wanted.has(g.id) && (mergeBase || !isDiffGuardsGate(g)))
-  const commands = Object.fromEntries(gates.map((g) => [g.id, gateCommandHash(g, mergeBase)]))
+  const commands = Object.fromEntries(gates.map((g) => [g.id, gateCommandHash(g, mergeBase, { projectGates: policy?.gates })]))
   return { gates, advisory: action.advisory === true, binding: { project: identity.project, worktreePath: canonicalPath(identity.worktreePath), branch: git?.branch ?? '', tip: action.tip, policySha256, commands } }
 }
 
@@ -274,7 +274,7 @@ function gateRequest(run: PassRun, look: SecondLook | string, planned: GatePlan,
   const changed = bindingProblem(planned.binding, binding)
   if (changed) return changed
   const { mergeBase, policy } = look.remote
-  const currentHashes = new Set((policy?.gates ?? []).map((g) => gateCommandHash(g, mergeBase)))
+  const currentHashes = new Set((policy?.gates ?? []).map((g) => gateCommandHash(g, mergeBase, { projectGates: policy?.gates })))
   return { key: identity.key, requestKey, identity, policySha256: look.policySha256, worktreePath: binding.worktreePath, tip: action.tip, ...(mergeBase ? { mergeBase } : {}), gates, projectGates: policy?.gates ?? [], ...(action.advisory ? { advisory: true } : {}), currentHashes }
 }
 

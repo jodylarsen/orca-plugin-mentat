@@ -572,8 +572,8 @@ after the restart, so for a short time two may run in one worktree.
 
 A receipt is `{ gateId, kind, tip, commandHash, mergeBase?, exit, timedOut, passed, durationMs,
 logPath, logTail, at }`. It counts only for that tip and that command. The hash covers the folder too,
-and for the diff guards the merge base and the version of the guards, so the same tip against another
-base is checked again. Without a merge base a diff guard is not started.
+and for the diff guards the merge base, the version of the guards and the gates of the project (their
+names, commands and folders), so the same tip is checked again against another base or for other gates. Without a merge base a diff guard is not started.
 
 A gate that **could not be run** (command or folder not found) has not failed. Its receipt holds for 30
 minutes; then the gate is due again on the same tip.
@@ -582,7 +582,10 @@ minutes; then the gate is due again on the same tip.
 
 `mentat:diff-guards` is a gate the driver runs in-process on `git diff <merge-base>..<tip>`. It
 reports, with file and line: deleted test files; added skip or ignore markers; added lint or
-type-check suppressions; and changes to CI workflow and linter configuration files. It exits
+type-check suppressions; and changes to the configuration of CI, linters and test runners, among them
+`.cargo/config.toml`, `.golangci.yml`, `jest.config.*`, `vitest.config.*`, `playwright.config.*`, `pytest.ini` and
+`tox.ini` (the table is `TOOL_CONFIG_FILES` in `src/gate-definitions.ts`). Files that change with every
+dependency (`Cargo.toml`, `go.mod`, `pyproject.toml`) are not among them. It exits
 non-zero when it finds any. It is advisory unless the owner marks it required.
 
 The diff is taken without renames: a renamed file is a deletion and an addition. So a renamed test file is
@@ -1064,8 +1067,8 @@ Forges and gates:
   tried again after 30 minutes.
 - A rules file on a network share that stops answering can still hold up the worker for as long as the
   system's own time limit.
-- The diff guards follow what a gate's command names, not what that file calls in turn. When the owner
-  approves other gates, a guard's receipt for the present tip is not made again.
+- The diff guards follow what a gate's command names, not what that file calls in turn. Nor do they
+  see test settings kept in `vite.config.*`, `pyproject.toml`, `setup.cfg` or outside the `scripts` of a `package.json`.
 - A gate's raw output is in its log file until the command ends and the log is redacted. When that
   rewriting fails the raw log stays there, readable by the owner only; no receipt or message quotes it.
 

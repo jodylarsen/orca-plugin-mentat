@@ -3,13 +3,13 @@
  *
  * `scanDiff` reads a branch's diff and reports changes that can make a check pass without fixing
  * anything: a deleted test, a new skip marker, a new lint or type-check suppression, a change to
- * CI or linter configuration, a change to a file that says what an approved gate does. It finds candidates for a person to judge; it proves nothing.
+ * CI, linter or test runner configuration, a change to a file that says what an approved gate does. It finds candidates for a person to judge; it proves nothing.
  *
  * Pure. Only added lines count for markers, since removing a suppression is an improvement.
  */
 import { cleanText } from './driver-scrub'
 import type { GateDef } from './driver-types'
-import { gatesDefinedBy, isPackageFile, runsPackageScripts } from './gate-definitions'
+import { gatesDefinedBy, isPackageFile, isToolConfig, runsPackageScripts } from './gate-definitions'
 
 /**
  * Bump on every change to what the guards find: the rules here, how the diff is read, or the git
@@ -70,15 +70,6 @@ const TEST_FOLDER = /(?:^|\/)(?:tests|test|__tests__|e2e)\//
 /** Files that hold code or settings, where a change git cannot show as text is worth a look. */
 const SOURCE_FILES =
   /\.(?:[cm]?[jt]sx?|vue|svelte|astro|pyi?|rs|go|bats|(?:ba|z|k)?sh|ps1|c|cc|cpp|cxx|h|hpp|cs|java|kts?|scala|swift|rb|php|lua|sql|css|scss|html?|graphql|json[c5]?|ya?ml|toml|tf)$/i
-
-const GATE_CONFIG_FILE = new RegExp(
-  [
-    '^\\.(?:github|forgejo|gitea)/workflows/',
-    '(?:^|/)(?:\\.eslintrc[^/]*|eslint\\.config\\.[^/]+|biome\\.json[^/]*|tsconfig[^/]*\\.json)$',
-    '(?:^|/)(?:\\.?clippy|rustfmt|deny|\\.?ruff|\\.gitleaks|typos)\\.toml$',
-    '(?:^|/)(?:\\.pre-commit-config\\.yaml|\\.ansible-lint|\\.shellcheckrc|\\.gitattributes)$'
-  ].join('|')
-)
 
 // ---------------------------------------------------------------------------
 // Reading the diff
@@ -212,7 +203,7 @@ function gateConfig(file: FileChange, unreadable: string, { gates, changedScript
   const paths = [...new Set([file.newPath, file.oldPath])]
   const scriptsChanged = changedScripts.has(file.newPath)
   const source = paths.map((p) => ({ p, ids: gatesDefinedBy(p, gates, scriptsChanged) })).find(({ ids }) => ids.length > 0)
-  const config = source?.p ?? paths.find((p) => GATE_CONFIG_FILE.test(p))
+  const config = source?.p ?? paths.find(isToolConfig)
   if (config === undefined) return []
   const used = source ? `; it says what the ${source.ids.length === 1 ? 'gate' : 'gates'} ${source.ids.join(', ')} ${source.ids.length === 1 ? 'does' : 'do'}` : ''
   return [{ kind: 'gate-config', file: config, line: null, text: `${unreadable || `file ${file.change}`}${used}` }]

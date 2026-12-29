@@ -419,11 +419,13 @@ async function changedScripts(input: GateRunInput, diff: string, gates: readonly
   return changed
 }
 
+const projectGatesOf = (input: GateRunInput): readonly GateDef[] => input.projectGates ?? input.gates
+
 async function runDiffGuards(run: GateRunInput, logPath: string): Promise<GateResult> {
   if (!run.mergeBase) return notRun('no merge base known')
   const input = await withoutFilters(run)
   const started = input.deps.now()
-  const gates = input.projectGates ?? input.gates
+  const gates = projectGatesOf(input)
   // --text shows a file that attributes mark as binary. The options after it override settings that
   // would change the diff's format or leave files out. A rename is shown as a deletion and an addition, so
   // that a file cannot take or lose the name that gives it its meaning without being seen.
@@ -474,7 +476,7 @@ async function runGate(input: GateRunInput, gate: GateDef): Promise<GateReceipt>
     gateId: gate.id,
     kind: gate.kind,
     tip: input.tip,
-    commandHash: gateCommandHash(gate, input.mergeBase),
+    commandHash: gateCommandHash(gate, input.mergeBase, { projectGates: projectGatesOf(input) }),
     ...(isDiffGuardsGate(gate) && input.mergeBase ? { mergeBase: input.mergeBase } : {}),
     ...result,
     logPath,

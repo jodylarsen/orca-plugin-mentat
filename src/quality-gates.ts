@@ -301,13 +301,24 @@ export function policySha256(text: string): string {
 // The plan for one tip
 // ---------------------------------------------------------------------------
 
+/** What a result of the built-in diff guards rests on besides the merge base. */
+export interface GuardsContext {
+  /** Every approved gate of the project: the guards report a change to what these run. */
+  projectGates?: readonly GateDef[]
+  guardsVersion?: number
+}
+
+/** What the guards know the project's gates by, in one order. The guards themselves run no file. */
+const gatesInOneSpelling = (gates: readonly GateDef[]): unknown[] =>
+  gates.filter((g) => !isDiffGuardsGate(g)).map(({ id, argv, cwd }) => [id, argv, cwd]).sort(([a], [b]) => (String(a) < String(b) ? -1 : 1))
+
 /**
  * The command's hash with its folder, so moving a gate to another folder voids its receipts. The
- * built-in diff guards read a diff, not only the tip, so theirs also covers the merge base and the
- * version of the guards; for every other gate the merge base is ignored.
+ * built-in diff guards read a diff, not only the tip, so theirs also covers the merge base, the
+ * version of the guards and the project's gates; every other gate ignores these.
  */
-export function gateCommandHash(gate: GateDef, mergeBase?: string | null, guardsVersion: number = DIFF_GUARDS_VERSION): string {
-  const guarded = isDiffGuardsGate(gate) ? { guards: guardsVersion, mergeBase: mergeBase || null } : {}
+export function gateCommandHash(gate: GateDef, mergeBase?: string | null, { projectGates = [], guardsVersion = DIFF_GUARDS_VERSION }: GuardsContext = {}): string {
+  const guarded = isDiffGuardsGate(gate) ? { guards: guardsVersion, mergeBase: mergeBase || null, gates: gatesInOneSpelling(projectGates) } : {}
   return createHash('sha256')
     .update(JSON.stringify({ command: commandHash(gate.argv), cwd: gate.cwd, ...guarded }))
     .digest('hex')
@@ -342,10 +353,10 @@ const contradictsItself = (r: GateReceipt): boolean => r.passed && (r.exit !== 0
  * The newest receipt of a gate for this tip and its current command, or undefined when there is none
  * or it cannot be used; an older one is not taken in its place. On a tie the later entry wins.
  */
-function newestReceipt(gate: GateDef, tip: string, receipts: readonly GateReceipt[], { mergeBase }: ReceiptContext): GateReceipt | undefined {
+function newestReceipt(gate: GateDef, projectGates: readonly GateDef[], tip: string, receipts: readonly GateReceipt[], { mergeBase }: ReceiptContext): GateReceipt | undefined {
   const isGuards = isDiffGuardsGate(gate)
   if (isGuards && !mergeBase) return undefined
-  const hash = gateCommandHash(gate, mergeBase)
+  const hash = gateCommandHash(gate, mergeBase, { projectGates })
   const newest = receipts
     .filter((r) => r.gateId === gate.id && r.tip === tip && r.commandHash === hash && (!isGuards || r.mergeBase === mergeBase))
     .reduce<GateReceipt | undefined>((last, r) => (last && last.at > r.at ? last : r), undefined)
@@ -373,7 +384,7 @@ export function planGates(input: GatePlanInput): GatesFact {
   const gates = input.policy?.gates ?? []
   const base: GatesFact = { configured: gates.some((g) => g.required), approved, tip, due: [], failing: [], advisoryFailing: [], running }
   if (!approved) return base
-  const results = gates.map((gate) => ({ gate, receipt: newestReceipt(gate, tip, input.receipts, input) }))
+  const results = gates.map((gate) => ({ gate, receipt: newestReceipt(gate, gates, tip, input.receipts, input) }))
   const required = results.filter(({ gate }) => gate.required)
   const retryDue = required.flatMap(({ gate, receipt }) => (receipt && isRetryDue(receipt, now) ? [gate.id] : []))
   const noMergeBase = input.mergeBase ? [] : gates.filter((g) => g.required && isDiffGuardsGate(g)).map((g) => g.id)
@@ -393,7 +404,8 @@ export function planGates(input: GatePlanInput): GatesFact {
 
 /** Gates that `gates-pass` does not need and that have no receipt for the tip: the advisory ones, and the required ones of a project that waived them. */
 export function dueAdvisoryGates(policy: ProjectPolicy | null, tip: string, receipts: readonly GateReceipt[], context: ReceiptContext = {}): string[] {
-  return (policy?.gates ?? []).filter((g) => (!g.required || policy?.gatesWaived === true) && isDue(newestReceipt(g, tip, receipts, context), context.now)).map((g) => g.id)
+  const gates = policy?.gates ?? []
+  return gates.filter((g) => (!g.required || policy?.gatesWaived === true) && isDue(newestReceipt(g, gates, tip, receipts, context), context.now)).map((g) => g.id)
 }
 
 /** `dueAdvisoryGates` that a run can settle now: a diff guard needs a merge base. */
