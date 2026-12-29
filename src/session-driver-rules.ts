@@ -28,7 +28,7 @@ import type {
 } from './driver-types'
 import { DOUBLE_HOLD_TEXT, type DoubleHold, type SiblingListing } from './driver-listed-twice'
 import type { ForgePart, PinFact } from './driver-forge-types'
-import { isBlockedByText, isPaused, type Due } from './session-driver-guards'
+import { isBlockedByText, isPaused, type CutMessage, type Due } from './session-driver-guards'
 import type { BesideSupervisor } from './driver-supervisor'
 import type { WorktreeMerge } from './session-driver-merge'
 import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
@@ -351,6 +351,25 @@ function lastMessageRules(ctx: WorkContext, pipeline: Verdict | null, isFinished
   return { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
 }
 
+/** Rules that are asked before the last message is: a record with one of them does not tell how the message was read. */
+const BEFORE_MESSAGE: ReadonlySet<RuleId> = new Set<RuleId>(['role', 'no-work', 'paused', 'permission-wait', 'owner-question', 'working', 'session-lost'])
+
+/**
+ * What the last message of a chat was read as before this pass, which has only its start: a question or a
+ * blocker stays, and null means that it was neither. What is not read says nothing new and takes nothing back.
+ * Undefined when no earlier pass can tell, as after a turn: then the start is all there is, and it can hold the
+ * session. The guard `chat-cut` keeps every action back all the same.
+ */
+function readBefore({ input: { record }, work, git }: WorkContext): Verdict | null | undefined {
+  if (!record || record.work?.key !== work.key || BEFORE_MESSAGE.has(record.rule)) return undefined
+  const { state, rule, reason, next } = record
+  // Git was not read then, so no message was looked at. What the forge did not say is another thing.
+  if (rule === 'facts-unknown' && !record.unread) return undefined
+  const kept: Verdict = { state, rule, reason, ...(next !== null ? { next } : {}) }
+  if (rule === 'agent-blocked') return { ...kept, escalate: true, newsKey: newsAbout('agent-blocked', work, git) }
+  return rule === 'asked-owner' ? kept : null
+}
+
 /** Nothing is left to do for any criterion. */
 const isFinished = (ctx: Context): boolean => ctx.criteria.length > 0 && openCriteria(ctx).length === 0
 
@@ -383,19 +402,23 @@ function lostRule(ctx: WorkContext): Verdict | null {
 
 /** Rules 9 to 12 and 14: what keeps every nudge back, whatever the work needs. `pipeline` is what the work itself needs. */
 function sessionRules(ctx: WorkContext, pipeline: Verdict | null, { isFinished = false } = {}): Verdict | null {
-  const { session, holds } = ctx.input.facts
+  const { holds } = ctx.input.facts
+  const session: SessionFact & CutMessage = ctx.input.facts.session
+  const before = session.messageMayBeCut ? readBefore(ctx) : undefined
   if (session.permissionWait === true || session.status === 'waiting') {
     return { state: 'needs_owner', rule: 'permission-wait', reason: 'The session waits on a prompt only a person may answer.', next: 'answer the prompt in the session' }
   }
   if (holds.ownerQuestionOpen) {
     return { state: 'needs_owner', rule: 'owner-question', reason: 'An owner question from this session is open.', next: 'answer the open question' }
   }
+  // Its reason is quoted from the end of the message, which this pass does not have.
+  if (session.status === 'blocked' && before?.rule === 'agent-blocked') return before
   // Over finished work the words of the last message are judged below, by the line "BLOCKED: ..." alone.
-  if (session.status === 'blocked' && !(isFinished && isBlockedByText(session))) {
+  if (session.status === 'blocked' && !((isFinished || before !== undefined) && isBlockedByText(session))) {
     return agentBlocked(ctx, session.quotable ?? session.lastMessage)
   }
   if (session.status === 'working') return { state: 'working', rule: 'working', reason: 'The agent is in a turn.' }
-  return lastMessageRules(ctx, pipeline, isFinished)
+  return before !== undefined ? before : lastMessageRules(ctx, pipeline, isFinished)
 }
 
 /**

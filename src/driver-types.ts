@@ -646,7 +646,7 @@ export interface StopNote {
   heldByRule?: RuleId
   /** Idle time still to pass before the driver acts, in seconds. */
   idleLeftSeconds: number
-  /** How the session's last message was read. `offer`: a question about a step code knows. `not-read`: Orca gave none. */
+  /** How the session's last message was read. `offer`: a question about a step code knows. `not-read`: Orca gave none, or only the start of a chat's. */
   message: MessageClass | 'offer' | 'not-read'
   /** The session has no work item, and why. There is no step then, and nothing that could keep one back. */
   noWork?: NoWorkCode

@@ -498,10 +498,13 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
   }
 }
 
+const baseNote = (note: string): string => ` Mind that ${note}.`
+
 /** The judgement with a reason that says so when the base the project's rules name is not there and the work goes on with the one it has. */
 function withBaseNote(judged: Judged, { work, input: { policy, facts } }: Context): Judged {
   const note = baseKept(work, policy, facts.git)
-  return note ? { ...judged, verdict: { ...judged.verdict, reason: `${judged.verdict.reason} Mind that ${note}.` } } : judged
+  // A verdict that is kept from an earlier pass has the note already.
+  return note && !judged.verdict.reason.endsWith(baseNote(note)) ? { ...judged, verdict: { ...judged.verdict, reason: `${judged.verdict.reason}${baseNote(note)}` } } : judged
 }
 
 /** The whole rule set for one session: the next record and the decision. The input is not changed. */

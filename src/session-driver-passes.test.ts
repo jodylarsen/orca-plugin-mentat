@@ -5,10 +5,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { recordProblem } from './driver-store'
-import type { CriterionKind, DriverDecision, DriverRecord, NudgeRecord, SessionFacts } from './driver-types'
+import type { CriterionKind, DriverDecision, DriverRecord, NudgeRecord, ProjectPolicy, SessionFact, SessionFacts } from './driver-types'
 import { NUDGE_RULES, decideSession, needsDecision, recordNudge, sessionView, withOwnerReset } from './session-driver'
 import { openMerges } from './session-driver-merge'
-import { MIN, NOW, POLICY, broken, facts, failure, gates, git, holds, identity, pr, review, role, session, settings, sha } from './session-driver-fixtures'
+import { MIN, NOW, POLICY, broken, decide, facts, failure, gates, git, holds, identity, pr, review, role, session, settings, sha } from './session-driver-fixtures'
 import { buildCriteria } from './work-item'
 
 const SEEDS = 400
@@ -185,5 +185,30 @@ describe('many passes over changing facts', () => {
       const same = (before?.nudges ?? []).filter((n) => n.clearedAt === undefined && n.result !== 'failed' && n.progressKey === decision.progressKey)
       assert.ok(same.length < 2 && same.every((n) => n.result === 'sent' && now - n.at > 60 * MIN), where)
     })
+  })
+})
+
+describe('a chat whose whole message is no longer known', () => {
+  const cut = (over = {}) => session({ kind: 'chat', lastMessage: 'The change is in.', ...over, messageMayBeCut: true } as Partial<SessionFact>)
+  const policy: ProjectPolicy = { ...POLICY, base: 'release' }
+
+  it('keeps its question and says once that the base was not found', () => {
+    const lost = git({ baseRef: null, mergedIntoBase: null })
+    const asked = session({ kind: 'chat', lastMessage: 'Which of the two names do you prefer?' })
+    let { record } = decide({ facts: facts({ session: asked }), policy: { ...POLICY, base: 'main' } })
+    for (const seen of [asked, cut(), cut()]) {
+      record = decide({ record, facts: facts({ session: seen, git: lost }), policy }).record
+      assert.equal(record.rule, 'asked-owner')
+      assert.equal(record.reason.split('Mind that').length, 2, record.reason)
+    }
+  })
+
+  it('does not carry a question over to other work', () => {
+    const { record } = decide({ facts: facts({ session: session({ kind: 'chat', lastMessage: 'Which of the two names do you prefer?' }) }) })
+    assert.equal(record.rule, 'asked-owner')
+    assert.equal(decide({ record, facts: facts({ session: cut() }) }).record.rule, 'asked-owner')
+    const other = decide({ record, facts: facts({ session: cut(), git: git({ branch: 'fix-y' }) }) }).record
+    assert.notEqual(other.work?.key, record.work?.key)
+    assert.notEqual(other.rule, 'asked-owner')
   })
 })

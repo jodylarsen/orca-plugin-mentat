@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { MAX_CRITERIA, MAX_FAILING_NAMES, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT, MAX_UNCHECKED_MERGES } from './driver-limits'
+import type { ChatReadCounts } from './driver-chat-types'
 import type { FolderHealth } from './driver-folder-health'
 import type { ForgeHealth } from './driver-forge-types'
 import type { SenderHealth, Stretch } from './driver-sender'
@@ -47,6 +48,8 @@ export interface DriverHeartbeat {
   standstill?: Stretch
   /** When the driver last closed its own folder, for the tab. Read it with `shownClosing`. */
   folder?: FolderHealth
+  /** How that pass learned the messages of the chats Orca lists only in part. No text of a conversation. */
+  chats?: ChatReadCounts
 }
 
 export const JOURNAL_MAX_BYTES = 5 * 1024 * 1024

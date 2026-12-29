@@ -7,14 +7,14 @@
 import { holdFact, holdReason, listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
 import { doubleHold } from './driver-double-holds'
 import { canonicalPath } from './driver-place'
-import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, mergesOfOthers, pinProblemOf, readWorld, rulesFor, shadowOf, type FactContext, type FactDeps, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
+import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, mergesOfOthers, pinProblemOf, readChatAgain, readWorld, rulesFor, shadowOf, type FactContext, type FactDeps, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
 import { errorText, type DriverPassDeps, type GateRunRequest, type Outcome, type PassRun } from './driver-pass-run'
 import { cleanText } from './driver-scrub'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { listRecords, readRecord } from './driver-store'
-import type { DriverDecision, DriverRecord, NudgeRecord, SessionFacts, SessionIdentity } from './driver-types'
+import type { DriverDecision, DriverRecord, NudgeRecord, SessionFact, SessionFacts, SessionIdentity } from './driver-types'
 import { decideSession, withIntent } from './session-driver'
-import { isObserved } from './session-driver-guards'
+import { isObserved, type CutMessage } from './session-driver-guards'
 import { workStateLabel } from './work-states'
 
 const MAX_SIMULATED = 200
@@ -101,6 +101,9 @@ async function relist(run: PassRun, judged: SessionIdentity): Promise<string | n
   return movedProblem(judged, found ?? undefined)
 }
 
+/** A chat said something else since. When its message is not known whole now, the guard on that says so. */
+const isOtherMessage = (judged: SessionFact, now: SessionFact & CutMessage): boolean => now.kind === 'chat' && now.messageMayBeCut !== true && now.lastMessage !== judged.lastMessage
+
 /** The session that carries the work of this worktree now instead of this one, or undefined. */
 function shadowNow(run: PassRun, entry: SessionEntry, now: number): string | undefined {
   const group = run.world.entries.filter((e) => e.place === entry.place)
@@ -132,10 +135,13 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   const [read, draft] = await Promise.all([readWorld(deps, deps.now()), draftProblem(run, judged)])
   if (!read.ok) return read.reason
   if (draft) return draft
+  // After the list, so that both show the same message: one written meanwhile is not the listed one.
+  const listedNow = read.world.entries.find((e) => e.identity.key === judged.key)
+  const chats = listedNow && (await readChatAgain(deps, listedNow))
   // From here to the act nothing is waited for.
   const holds = deps.holds(undefined, deps.memory.repoNames ?? undefined)
   if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`
-  const world: World = { ...read.world, holds: holds.sources }
+  const world: World = { ...read.world, holds: holds.sources, ...(chats ? { chats } : {}) }
   run.world = world
   if (world.problems[0]) return world.problems[0]
   const entry = world.entries.find((e) => e.identity.key === judged.key)
@@ -158,6 +164,8 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   const facts = completeFacts({ ctx: { ...context.ctx, settings }, world, target, remote, record, gateJob: deps.gateJob(), now })
   const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings, now, worktreeMerges: mergesOfOthers(target.identity, all.records), ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
   if (shadowedBy !== undefined) return `the work is carried by another session now: ${shadowedBy}`
+  // The same step may come out for other words, and they were not what the plan was made on.
+  if (isOtherMessage(o.facts.session, facts.session)) return "the chat's last message changed since it was judged"
   return (real ? deps.mayAct(target.identity.project) : null) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }
 }
 

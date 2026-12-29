@@ -18,12 +18,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { isPausedWithCoordinator, type CoordinatorLinks, type Coordinators } from './coordinator-links'
+import type { ChatRead } from './driver-chat-message'
 import type { DoubleListing } from './driver-listed-twice'
 import type { CutMessage, OwnStatus } from './session-driver-guards'
 import { errorText } from './driver-scrub'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
 import { findProjectName, slugProject } from './project-name'
-import type { DecisionDraft } from './protocol'
+import type { AgentState, DecisionDraft } from './protocol'
 import { deriveSessionState } from './session-states'
 import type { BesideSupervisor, SupervisorFound, SupervisorUnknown } from './driver-supervisor'
 import {
@@ -41,7 +42,7 @@ export const LAST_MESSAGE_MAX_CHARS = 2_000
 /**
  * From this length on a chat's listed message may be only its start. `orca agent list` was seen to cut the
  * message of a chat at 200 characters, 199 when a space was last, without a mark; that of a terminal is whole.
- * An observation and no documented limit, so a little less counts too.
+ * An observation and no documented limit, so a little less counts too. Only `driver-chat-message.ts` proves one whole.
  */
 const CHAT_MESSAGE_CUT_CHARS = 195
 const REASON_MAX_CHARS = 200
@@ -157,6 +158,8 @@ export interface SessionSignals {
   permissionWait: boolean | null
   ownerDraft: boolean | null
   lastTurnOutcome?: TurnOutcome
+  /** What was read of a chat's conversation, when the list may have only the start of its message. */
+  chat?: ChatRead
 }
 
 /** Statuses that hold for the whole session even when the main agent itself is idle or working. */
@@ -182,23 +185,45 @@ function isReachable(agent: Json, terminal: unknown | undefined): boolean {
   return t.connected === true && t.writable === true && t.verdict !== 'exited'
 }
 
+/** Orca's own status of a session, whatever its last message says. */
+export const ownStateOf = (agent: unknown): AgentState => deriveSessionState(effectiveRawState(rec(agent)))
+
+export type AgentStatus = Pick<SessionFact, 'status'> & OwnStatus
+
+/** The status with this last message, which can turn Orca's own into another one. */
+export function statusFrom(agent: unknown, message: string): AgentStatus {
+  const status = deriveSessionState(effectiveRawState(rec(agent)), message)
+  const ownStatus = ownStateOf(agent)
+  return { status, ...(status === 'blocked' && ownStatus !== 'blocked' ? { ownStatus } : {}) }
+}
+
+/** Whether Orca lists perhaps only the start of this session's last message. */
+export function chatMayBeCut(agent: unknown): boolean {
+  const a = rec(agent)
+  return isChat(a) && (str(a.lastAssistantMessage) ?? '').length >= CHAT_MESSAGE_CUT_CHARS
+}
+
+/** The last message: as listed, or as read whole from the conversation of a chat. */
+function messageOf(a: Json, chat: ChatRead | undefined): Pick<SessionFact, 'status' | 'lastMessage'> & OwnStatus & CutMessage {
+  const listed = str(a.lastAssistantMessage) ?? ''
+  const isCut = chatMayBeCut(a)
+  if (isCut && chat && 'message' in chat) {
+    const { tail: lastMessage, ...status } = chat.message
+    return { ...status, lastMessage }
+  }
+  return { ...statusFrom(a, listed), lastMessage: listed.slice(-LAST_MESSAGE_MAX_CHARS), ...(isCut ? { messageMayBeCut: true as const, ...(chat && 'problem' in chat ? { messageProblem: chat.problem } : {}) } : {}) }
+}
+
 /** What a session is doing. The end of a long last message is kept, as that is where an agent asks. */
 export function sessionFact(agent: unknown, terminal: unknown | undefined, signals: SessionSignals): SessionFact & OwnStatus & CutMessage {
   const a = rec(agent)
-  const message = str(a.lastAssistantMessage) ?? ''
-  const raw = effectiveRawState(a)
-  const status = deriveSessionState(raw, message)
-  const ownStatus = deriveSessionState(raw)
   return {
     present: true,
     kind: isChat(a) ? 'chat' : 'terminal',
     rawState: (str(a.state) ?? '').toLowerCase(),
-    status,
-    ...(status === 'blocked' && ownStatus !== 'blocked' ? { ownStatus } : {}),
+    ...messageOf(a, signals.chat),
     statusSince: signals.statusSince,
     reachable: isReachable(a, terminal),
-    lastMessage: message.slice(-LAST_MESSAGE_MAX_CHARS),
-    ...(isChat(a) && message.length >= CHAT_MESSAGE_CUT_CHARS ? { messageMayBeCut: true as const } : {}),
     permissionWait: signals.permissionWait,
     ownerDraft: signals.ownerDraft,
     ...(signals.lastTurnOutcome ? { lastTurnOutcome: signals.lastTurnOutcome } : {})
