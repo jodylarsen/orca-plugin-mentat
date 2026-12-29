@@ -61,16 +61,16 @@ function makeRepo(opts: { origin?: boolean; folder?: string } = {}): Repo {
 
 const answer = (text: string): ProcessOutcome => ({ code: 0, stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: text }), stderr: '', timedOut: false })
 
-function setup(opts: { cap?: number; reply?: (prompt: string) => ProcessOutcome; maxDiffKb?: number; token?: string | (() => string) } = {}) {
+function setup(opts: { cap?: number; reply?: (prompt: string) => ProcessOutcome; maxDiffKb?: number; token?: string | (() => string); tokenFileSetting?: string } = {}) {
   const printed: string[] = []
   const prompts: string[] = []
   const stateDir = tempDir()
-  const parsed = prReview.parsePrReviewSettings({ prReviewClaudeCommand: 'claude', ...(opts.maxDiffKb ? { prReviewMaxDiffKb: opts.maxDiffKb } : {}) })
+  const parsed = prReview.parsePrReviewSettings({ prReviewClaudeCommand: 'claude', ...(opts.maxDiffKb ? { prReviewMaxDiffKb: opts.maxDiffKb } : {}), ...(opts.tokenFileSetting === undefined ? {} : { prReviewTokenFile: opts.tokenFileSetting }) })
   const config = { ...applyReviewProcess(parsed.config, { ...defaultReviewProcess(), wholeRoundCap: opts.cap ?? 3 }), ...(opts.token === undefined ? {} : { tokenFile: path.join(stateDir, 'forge-token') }) }
   let t = 1_700_000_000_000
   const deps: RunDeps = {
     config,
-    readToken: () => (opts.token === undefined ? assert.fail('work mode reads no token when none is configured') : typeof opts.token === 'string' ? opts.token : opts.token()),
+    readToken: () => (opts.token === undefined ? assert.fail('work mode reads no token when none is configured, or when the setting is no path') : typeof opts.token === 'string' ? opts.token : opts.token()),
     fetch: async () => assert.fail('work mode calls no forge'),
     now: () => (t += 1000),
     sleep: async () => {},
@@ -470,6 +470,52 @@ describe('work mode: one review', () => {
       assert.deepEqual(r.answers, [{ reviewer: 'claude', verdict: 'findings', text: '', withheld: 'it contains the forge token' }])
       assert.equal(JSON.stringify(resultOf(r)).includes(TOKEN), false)
       assert.equal(resultOf(r).verdict, 'findings')
+    })
+
+    it('keeps it out of the answer file and of what is printed, and classifies the answer as it was given', async () => {
+      const repo = makeRepo()
+      repo.put('src/a.ts', 'export const a = 2\n')
+      repo.commitAll('change')
+      const s = setup({ token: TOKEN, reply: () => answer(`No findings.\nMy environment holds ${TOKEN}, twice: ${TOKEN}.`) })
+      const r = await s.review(repo)
+      assert.equal(r.exitCode, EXIT.clean, s.out())
+      const file = fs.readFileSync(path.join(r.outDir!, 'claude.md'), 'utf8')
+      assert.equal(file, 'No findings.\nMy environment holds [redacted], twice: [redacted].')
+      assert.ok(s.out().includes('My environment holds [redacted], twice: [redacted].'), s.out())
+      assert.equal(s.out().includes(TOKEN), false, 'what is printed is kept as output.log under the MCP server')
+      assert.equal(leaks(s, r), false)
+
+      // A reviewer that could not start, with the token in the reason: retried, then reported, and neither line holds it.
+      repo.put('src/a.ts', 'export const a = 3\n')
+      repo.commitAll('again')
+      const e = setup({ token: TOKEN, reply: () => ({ code: 1, stdout: `{"type":"result","subtype":"error","is_error":true,"result":"denied for ${TOKEN}"}`, stderr: `auth ${TOKEN}`, timedOut: false }) })
+      const failed = await e.review(repo)
+      assert.equal(failed.exitCode, EXIT.reviewerError, e.out())
+      assert.equal(e.out().includes(TOKEN), false, e.out())
+      assert.equal(fs.readFileSync(path.join(failed.outDir!, 'claude.md'), 'utf8').includes(TOKEN), false)
+      const spawn = setup({ token: TOKEN, reply: () => ({ code: null, stdout: '', stderr: '', timedOut: false, spawnError: `spawn /opt/${TOKEN}/claude ENOENT` }) })
+      const notStarted = await spawn.review(repo)
+      assert.equal(notStarted.exitCode, EXIT.reviewerError, spawn.out())
+      assert.ok(spawn.out().includes('ERROR: could not start claude: spawn /opt/[redacted]/claude ENOENT'), spawn.out())
+      assert.equal(spawn.out().includes(TOKEN), false)
+      assert.equal(fs.readFileSync(path.join(notStarted.outDir!, 'claude.md'), 'utf8'), '(review error: could not start claude: spawn /opt/[redacted]/claude ENOENT)\n')
+    })
+
+    it('stops the run when the token file setting holds something that is no path', async () => {
+      const repo = makeRepo()
+      repo.put('src/a.ts', 'export const a = 2\n')
+      repo.commitAll('change')
+      for (const setting of ['relative/token', `/${'x'.repeat(500)}`]) {
+        const s = setup({ tokenFileSetting: setting })
+        const r = await s.review(repo)
+        assert.equal(r.exitCode, EXIT.cannotRun, s.out())
+        assert.match(r.detail ?? '', /prReviewTokenFile is set but is not a usable path/)
+        assert.deepEqual(s.prompts, [], setting.slice(0, 20))
+        assert.deepEqual(s.verdicts(), [])
+      }
+      // Not set at all, or set to nothing: no token is configured, and the review goes on.
+      const none = setup({ tokenFileSetting: '' })
+      assert.equal((await none.review(repo)).exitCode, EXIT.clean, none.out())
     })
 
     it('stops the run when the token file is configured and cannot be read', async () => {

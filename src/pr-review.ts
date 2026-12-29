@@ -36,6 +36,8 @@ export interface ReviewerSpec {
 export interface PrReviewConfig {
   forgeApiUrl: string
   tokenFile: string
+  /** True when `prReviewTokenFile` is set to something that is no usable path: `tokenFile` is then empty, but a token is meant to be configured. */
+  tokenFileInvalid?: boolean
   reviewers: ReviewerSpec[]
   slots: number
   ciWaitMinutes: number
@@ -161,9 +163,11 @@ export function parsePrReviewSettings(raw: Record<string, unknown>, platform: No
     }
     reviewers.push({ name, command, model })
   }
+  const tokenFile = parsePathSetting('prReviewTokenFile', str(raw, 'prReviewTokenFile'), errors, platform)
   const config: PrReviewConfig = {
     forgeApiUrl: parseForgeUrl(str(raw, 'prReviewForgeApiUrl'), errors),
-    tokenFile: parsePathSetting('prReviewTokenFile', str(raw, 'prReviewTokenFile'), errors, platform),
+    tokenFile,
+    ...(!tokenFile && str(raw, 'prReviewTokenFile') ? { tokenFileInvalid: true } : {}),
     reviewers,
     slots: 0,
     ciWaitMinutes: 0,

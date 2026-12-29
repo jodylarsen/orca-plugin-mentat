@@ -30,7 +30,7 @@ The **Review** tab of the panel holds the review process: which reviewers take p
 ~/.local/state/orca-supervisor/bin/mentat-pr-review --work --repo-dir DIR [--base REF] [--context FILE] [--result-file FILE]
 ```
 
-Work mode reviews committed work on a local branch, on any repository (also one whose forge the tool cannot read), with no forge call and no CI wait. It uses the forge token for one thing only, when a token file is configured: to keep the token out of what is sent to reviewers and out of what is stored. A token file that is configured and cannot be read stops the run with exit **4**.
+Work mode reviews committed work on a local branch, on any repository (also one whose forge the tool cannot read), with no forge call and no CI wait. It uses the forge token for one thing only, when a token file is configured: to keep the token out of what is sent to reviewers and out of what is stored. A token file that is configured and cannot be read, or a `prReviewTokenFile` setting that is no usable path, stops the run with exit **4**. In every mode that knows the token, it is also taken out of each reviewer's answer before the answer is written to `<reviewer>.md` or printed; the answer is classified on the text as the reviewer gave it.
 
 - `DIR` is a folder of the worktree. The head is its `HEAD` commit. The base is `--base REF` (a branch, tag or commit id), else the default branch of `origin` (`origin/HEAD`, else `origin/main`, else `origin/master`). With none of them the run stops with exit **4** and asks for `--base`.
 - What is reviewed is the diff from the merge base of base and head to the head. An empty diff stops with exit **4**. Uncommitted changes are not reviewed: one printed line says so when the tree has any.

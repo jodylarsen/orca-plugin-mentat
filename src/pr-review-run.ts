@@ -301,10 +301,10 @@ async function attemptReview(spec: ReviewerSpec, prompt: string, deps: RunDeps, 
  * review is incomplete: it is retried once, and if it is still not a review it
  * is reported as an error, never as clean or findings.
  */
-async function runOneReviewer(spec: ReviewerSpec, prompt: string, deps: RunDeps, workRoot: string): Promise<ReviewerResult> {
+async function runOneReviewer(spec: ReviewerSpec, prompt: string, deps: RunDeps, workRoot: string, secrets: readonly string[]): Promise<ReviewerResult> {
   const first = await attemptReview(spec, prompt, deps, workRoot)
   if (first.result.verdict !== 'error' || !first.retryable) return first.result
-  deps.print(`${first.result.detail}; retrying once`)
+  deps.print(`${withoutSecrets(first.result.detail ?? '', secrets)}; retrying once`)
   return (await attemptReview(spec, prompt, deps, workRoot)).result
 }
 
@@ -333,9 +333,12 @@ function readContext(file: string | undefined, forbidden?: string): string {
 
 /**
  * Run every configured reviewer on `prompt` under a review slot, then write each answer into
- * `outDir` and print it. Shared by whole-PR and branch runs.
+ * `outDir` and print it. Shared by every mode. What is written and printed has `secrets` (the
+ * forge token, where the mode knows one) taken out: a reviewer can repeat it from its own
+ * surroundings, and a caller may keep the output. The results returned are as the reviewers
+ * gave them, so each answer is classified on its own text.
  */
-async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outDir: string): Promise<ReviewerResult[]> {
+async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outDir: string, secrets: readonly string[] = []): Promise<ReviewerResult[]> {
   const { config, print } = deps
   const shortfall = reviewerShortfall(config)
   if (shortfall) throw new CannotRun(`${shortfall}; see the Review tab in Mentat`)
@@ -345,7 +348,7 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
   let results: ReviewerResult[]
   try {
-    results = await Promise.all(config.reviewers.map((spec) => runOneReviewer(spec, stanced, deps, workRoot)))
+    results = await Promise.all(config.reviewers.map((spec) => runOneReviewer(spec, stanced, deps, workRoot, secrets)))
   } finally {
     release()
     fs.rmSync(workRoot, { recursive: true, force: true })
@@ -353,9 +356,11 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
 
   for (const r of results) {
     const file = path.join(outDir, `${r.name}.md`)
-    fs.writeFileSync(file, r.verdict === 'error' ? `(review error: ${r.detail})\n${r.text}` : r.text, { mode: 0o600 })
-    const label = r.verdict === 'clean' ? 'NO FINDINGS' : r.verdict === 'findings' ? 'FINDINGS' : `ERROR: ${r.detail}`
-    print(`\n===== ${r.name}: ${label} (${file})\n${r.text}`)
+    const text = withoutSecrets(r.text, secrets)
+    const detail = withoutSecrets(r.detail ?? '', secrets)
+    fs.writeFileSync(file, r.verdict === 'error' ? `(review error: ${detail})\n${text}` : text, { mode: 0o600 })
+    const label = r.verdict === 'clean' ? 'NO FINDINGS' : r.verdict === 'findings' ? 'FINDINGS' : `ERROR: ${detail}`
+    print(`\n===== ${r.name}: ${label} (${file})\n${text}`)
   }
   return results
 }
@@ -544,7 +549,7 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)
   }
 
-  const results = await runReviewers(prompt, deps, runsDir, outDir)
+  const results = await runReviewers(prompt, deps, runsDir, outDir, [token])
   const verdict = overallVerdict(results)
   const round = reviewRound(runsDir, args.repo, args.number, head)
   saveVerdict(deps, outDir, identity(ci), {
@@ -572,6 +577,8 @@ function withoutSecret(text: string, secret: string): string {
   return secret.length >= 8 ? text.split(secret).join('[redacted]') : text
 }
 
+const withoutSecrets = (text: string, secrets: readonly string[]): string => secrets.reduce(withoutSecret, text)
+
 const exitCodeOf = (verdict: ReviewVerdict): number => (verdict === 'clean' ? EXIT.clean : verdict === 'findings' ? EXIT.findings : EXIT.reviewerError)
 
 /** The `detail` of a run in which a reviewer gave no review: who failed and how, as verdict.json records it (redacted, cut). */
@@ -583,10 +590,13 @@ function errorDetail(results: readonly ReviewerResult[], redact: readonly string
 
 /**
  * The forge token as a secret to scan for and to redact, in a mode that calls no forge. With no
- * token file configured there is none. One that is configured and cannot be read stops the run:
+ * token file configured there is none. One that is configured and cannot be read, or whose
+ * setting is no usable path, stops the run:
  * going on would send work to reviewers without the check the owner's settings ask for.
  */
 function knownSecretsOf(deps: RunDeps): string[] {
+  // Set, but to something that is no path: a token is meant to be configured, and it cannot be checked for.
+  if (deps.config.tokenFileInvalid) throw new CannotRun('prReviewTokenFile is set but is not a usable path (it must be an absolute or ~/ path), so the work cannot be checked for the forge token before it is sent to reviewers: correct the setting, or clear it')
   if (!deps.config.tokenFile) return []
   try {
     const token = deps.readToken()
@@ -601,7 +611,7 @@ async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const secrets = knownSecretsOf(deps)
   const r = await runWorkReview(
     { repoDir: args.repoDir ?? '', base: args.base, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
-    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir) }
+    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir, secrets) }
   )
   const reviewed: ReviewedRange = { head: r.head, base: r.base, baseRef: r.baseRef, fromHead: r.fromHead, scope: r.fromHead ? 'delta' : 'whole' }
   return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...errorDetail(r.results, secrets), reviewed, answers: answersOf(r.results, secrets) }

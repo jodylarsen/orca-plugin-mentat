@@ -321,6 +321,17 @@ describe('pull request flow: what a run reports for the result file', () => {
     assert.equal(s.out().includes(TOKEN), false, 'what is printed is kept in the log of a run started over MCP')
   })
 
+  it('keeps the token out of the answer file and of what is printed, and classifies the answer as it was given', async () => {
+    const s = prSetup({ reply: () => ({ code: 0, stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: `No findings.\nI saw ${TOKEN} in my environment.` }), stderr: '', timedOut: false }) })
+    s.state.head = '1'.repeat(40)
+    const r = await runPrReview({ repo: 'o/r', number: 7, ciOnly: false }, s.deps)
+    assert.equal(r.exitCode, EXIT.clean, s.out())
+    assert.equal(fs.readFileSync(path.join(r.outDir!, 'claude.md'), 'utf8'), 'No findings.\nI saw [redacted] in my environment.')
+    assert.ok(s.out().includes('I saw [redacted] in my environment.'))
+    assert.equal(s.out().includes(TOKEN), false)
+    assert.deepEqual(r.answers, [{ reviewer: 'claude', verdict: 'clean', text: '', withheld: 'it contains the forge token' }])
+  })
+
   it('reports why a run could not start, and who failed when a reviewer gave no review', async () => {
     const s = prSetup()
     s.state.head = 'not a sha'
