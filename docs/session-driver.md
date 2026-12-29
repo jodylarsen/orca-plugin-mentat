@@ -165,6 +165,12 @@ tracks a remote the driver does not read (`otherRemote`). The work is then `bloc
 `unverifiable` and on the list, told of once, and no push is asked for: the branch may not be meant for
 `origin`. When `origin` does have the tip, that is proof whatever the branch tracks.
 
+The same holds when the branch does not track another remote but git is set to push it to one (`pushRemote`):
+by `branch.<name>.pushRemote`, else by `remote.pushDefault`, an empty value being none. The reason names the
+remote and the setting. Such a setting is no progress: the messages already sent about the push still count, and
+the time of a stall goes on while the state stays the same. A branch that tracks another remote stays with that
+reason, also when its push remote is `origin`.
+
 A reference that is there and cannot be compared
 fails the whole git read, so the criterion is unknown. The push message always names the work's own
 branch as the target, in full, and says that the target has that same name whatever the branch tracks.
@@ -1323,8 +1329,9 @@ Pushed (§3):
   After the next commit the push that is asked for goes to the branch's own name, not to the other one.
   Either way its pull request is looked up under the name of the local branch.
 - A branch that tracks another remote than `origin` is judged by `origin` alone: pushed when `origin` has
-  the tip, else not known, wherever else it was pushed. Only the remote it tracks is looked at, not
-  `branch.<name>.pushRemote` or `remote.pushDefault`.
+  the tip, else not known, wherever else it was pushed. So is a branch that is set to push to another remote
+  (`branch.<name>.pushRemote`, `remote.pushDefault`). A push URL of `origin` itself (`remote.origin.pushurl`,
+  `url.<base>.pushInsteadOf`) is not looked at.
 
 Base and merges (§3):
 

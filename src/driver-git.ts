@@ -467,9 +467,28 @@ function checkSameCommit(tip: string, { oid }: StatusV2): void {
  * or is given as a URL, so the setting itself is read. A URL can hold a password, which is redacted.
  */
 function otherRemote(config: string, branch: string): string | null {
-  const prefix = `branch.${branch}.remote\n`
-  const remote = config.split('\0').filter((entry) => entry.startsWith(prefix)).at(-1)?.slice(prefix.length) ?? ''
-  return branch === '' || ['', '.', 'origin'].includes(remote) ? null : cleanText(remote.replace(/\/\/[^/]*@/, '//'))
+  const remote = lastValue(config, `branch.${branch}.remote`)
+  return branch === '' || ['', '.', 'origin'].includes(remote) ? null : shownRemote(remote)
+}
+
+/** The value of a setting in the output of `CONFIG_LIST`, where the last entry of a key wins; empty when it is not set. */
+function lastValue(config: string, key: string): string {
+  const prefix = `${key}\n`
+  return config.split('\0').filter((entry) => entry.startsWith(prefix)).at(-1)?.slice(prefix.length) ?? ''
+}
+
+const shownRemote = (remote: string): string => cleanText(remote.replace(/\/\/[^/]*@/, '//'))
+
+/**
+ * The remote git pushes `branch` to by a setting of its own, from the output of `CONFIG_LIST`, which has
+ * variable names in lower case; null for `origin` and for none. The branch's setting comes before the
+ * repository's. An empty one is none, so what is set for the repository then counts.
+ */
+function otherPushRemote(config: string, branch: string): GitFact['pushRemote'] | null {
+  if (branch === '') return null
+  const own = lastValue(config, `branch.${branch}.pushremote`)
+  const remote = own || lastValue(config, 'remote.pushdefault')
+  return remote === '' || remote === 'origin' ? null : { name: shownRemote(remote), from: own ? 'branch' : 'default' }
 }
 
 type RemoteBranches = Pick<GitFact, 'upstream' | 'ahead' | 'tracked'>
@@ -532,6 +551,7 @@ async function readFact(git: Git, cwd: string, baseHint: string, { status, uncer
   if (!/^\d+$/.test(commitSeconds)) throw new GitReadError('git log gave no commit time')
   const remote = remoteUrl ? parseRemoteUrl(remoteUrl) : null
   const other = otherRemote(config, status.branch)
+  const pushRemote = other === null ? otherPushRemote(config, status.branch) : null
   const fact: GitFact = {
     tip,
     branch: status.branch,
@@ -540,6 +560,7 @@ async function readFact(git: Git, cwd: string, baseHint: string, { status, uncer
     ...(uncertain !== null ? { treeUnknown: uncertain } : {}),
     ...remotes,
     ...(other !== null ? { otherRemote: other } : {}),
+    ...(pushRemote ? { pushRemote } : {}),
     base: base?.name ?? null,
     baseRef: base?.ref ? shortRef(base.ref) : null,
     aheadOfBase: compared.aheadOfBase,
