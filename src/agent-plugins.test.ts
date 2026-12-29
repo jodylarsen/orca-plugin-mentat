@@ -929,6 +929,29 @@ describe("agent plugins: the plugin in the tool's own record", () => {
     assert.deepEqual([stored(w).codex?.status, stored(w).codex?.toolRecord], ['installed', undefined])
   })
 
+  // Claude Code has no refresh command: it reads the copy in place, and the copy is already current.
+  for (const [name, record] of [
+    ['cannot be read', { state: 'unreadable', reason: 'EACCES: permission denied' }],
+    ['never showed the plugin', { state: 'absent' }]
+  ] as const) {
+    it(`takes Claude Code for up to date, with no note, when its record ${name}`, async () => {
+      const w = world({ found: ['claude'] })
+      if (record.state === 'absent') w.records.claude = { ...record, path: recordPath(w.home, 'claude') }
+      await syncAgentPlugins(w.setup, { autoInstall: true })
+      const first = stored(w).claude
+      put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+      w.calls.length = 0
+      w.records.claude = { ...record, path: recordPath(w.home, 'claude') }
+      const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+      const now = stored(w).claude
+      assert.deepEqual(w.calls, [])
+      assert.deepEqual([now?.status, now?.detail, now?.removedByOwner], ['installed', '', undefined])
+      assert.equal(now?.treeHash, out.tree?.treeHash)
+      assert.notEqual(now?.treeHash, first?.treeHash)
+      assert.equal(agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents[0].stale, false)
+    })
+  }
+
   it('does not ask the record when no refresh is due', async () => {
     const w = world()
     await syncAgentPlugins(w.setup, { autoInstall: true })

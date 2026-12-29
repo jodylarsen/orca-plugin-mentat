@@ -468,12 +468,16 @@ function seenIn(setup: AgentPluginSetup, id: AgentPluginAgentId): { toolRecord?:
  * plugin was seen in says the owner removed it: a tool whose account wrapper keeps its
  * configuration elsewhere has no plugin in the folder Mentat can see, and that says nothing.
  */
-function heldBack(setup: AgentPluginSetup, agent: AgentDef, prev: AgentPluginRecord, executable: string, at: string): AgentPluginRecord | null {
+function heldBack(setup: AgentPluginSetup, agent: AgentDef, prev: AgentPluginRecord, executable: string, at: string, commandsDue: boolean): AgentPluginRecord | null {
   const seen = toolRecordOf(setup, agent.id)
   if (seen.state === 'present') return null
+  const removedWhereSeen = seen.state === 'absent' && Boolean(prev.toolRecord) && prev.toolRecord === seen.path
+  // No command is due (Claude Code reads the copy in place, and the copy is current): there is
+  // nothing to hold back, so nothing to warn of. Only a plain removal is still recorded.
+  if (!commandsDue && !removedWhereSeen) return null
   const where = seen.path ? ` (${seen.path})` : ''
   const say = (detail: string): string => scrubDetail(detail, setup.io.home)
-  if (seen.state === 'absent' && prev.toolRecord && prev.toolRecord === seen.path) {
+  if (removedWhereSeen) {
     const detail = say(`The plugin is no longer in ${agent.label}'s own record${where}: it was removed there. Mentat leaves it out until you press Install.`)
     return { found: true, executable, status: 'removed', treeHash: '', pluginVersion: '', hasTools: false, detail, at, removedByOwner: true }
   }
@@ -539,7 +543,7 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
       // A tool that had the plugin is asked first, whatever is due and whatever went wrong since:
       // a refresh, the install after a failed run, and a copy that cannot be made.
       const prev = before[agent.id]
-      const held = prev && (decision.refresh || prev.toolRecord) ? heldBack(setup, agent, prev, decision.executable, at) : null
+      const held = prev && (decision.refresh || prev.toolRecord) ? heldBack(setup, agent, prev, decision.executable, at, decision.steps.length > 0) : null
       if (held) results.set(agent.id, held)
       else if (copied.problem) results.set(agent.id, failed(decision.record, copied.problem))
       else {
