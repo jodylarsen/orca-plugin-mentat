@@ -16,3 +16,5 @@ export const MAX_FILE_PATH = 200
 export const MAX_PAST_WORK = 10
 /** Stops of a session without a work item that its record keeps: one day of them. */
 export const MAX_NO_WORK_STOPS = 200
+/** Merges without all their checks that one work item keeps. */
+export const MAX_UNCHECKED_MERGES = 10

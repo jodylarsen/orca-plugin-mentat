@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { MAX_CRITERIA, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT } from './driver-limits'
+import { MAX_CRITERIA, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT, MAX_UNCHECKED_MERGES } from './driver-limits'
 import type { DriverRecord, JournalEntry } from './driver-types'
 import { CRITERION_KINDS } from './work-item'
 import { WORK_STATES } from './work-states'
@@ -194,7 +194,8 @@ const isWork = shape({
   acceptedTip: optional(isText),
   rev: optional(isCount),
   exitAskedTip: optional(isText),
-  uncheckedMerge: optional(isUncheckedMerge)
+  uncheckedMerge: optional(isUncheckedMerge),
+  uncheckedMerges: optional(listOf(isUncheckedMerge, MAX_UNCHECKED_MERGES))
 })
 const isCommands: Check = value => isObject(value) && Object.keys(value).length <= MAX_LIST && Object.values(value).every(isText)
 const isBinding = shape({ project: isText, worktreePath: isText, branch: isText, tip: isText, policySha256: isText, commands: isCommands })

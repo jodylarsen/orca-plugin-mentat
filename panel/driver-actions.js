@@ -180,7 +180,7 @@ export function createDriverController(deps) {
 
   function cancelConfirm() {
     const asked = ui.confirm
-    const backs = { approve: 'approve-rules', act: 'mode-act', 'clear-hold': `clear-${asked?.hold}:${asked?.key}`, 'acknowledge-merge': `merge:${asked?.key}:${asked?.workKey}` }
+    const backs = { approve: 'approve-rules', act: 'mode-act', 'clear-hold': `clear-${asked?.hold}:${asked?.key}`, 'acknowledge-merge': `merge:${asked?.key}:${asked?.workKey}:${asked?.pr}` }
     closeConfirm()
     render(true)
     focusOn(backs[asked?.kind])
@@ -218,12 +218,12 @@ export function createDriverController(deps) {
     })
   }
 
-  /** The merge the owner looked at still waits, at the same commit. */
-  const mergeStands = (asked) => Boolean(rowOf(asked.key)?.openMerges?.some((m) => sameWork(m, asked) && m.tip === asked.tip))
+  /** The merge the owner looked at still waits: the same pull request, at the same commit. */
+  const mergeStands = (asked) => Boolean(rowOf(asked.key)?.openMerges?.some((m) => sameWork(m, asked) && m.pr === asked.pr && m.tip === asked.tip))
 
   function askMerge(data) {
     if (ui.busy) return
-    const asked = { kind: 'acknowledge-merge', ...boundWork(data), tip: data.tip }
+    const asked = { kind: 'acknowledge-merge', ...boundWork(data), tip: data.tip, pr: Number(data.pr) }
     if (mergeStands(asked)) ask(asked)
     else refuse('panel:driver-acknowledge', MERGE_CHANGED)
   }

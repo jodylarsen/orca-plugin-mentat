@@ -110,11 +110,19 @@ on the head that was merged. Those that are not are listed as `unverified`, thei
 pull request was merged without them, one alarm (`merged-unverified`) goes out, and the session is on
 the escalation list.
 
-Such a merge is marked on the work item (`uncheckedMerge`) and waits for the owner: the session is not
-asked for the exit routine, and its record is not archived, until the checks are seen met or the owner
-presses **Acknowledge the merge**. That says only that the owner knows; it meets no criterion. It
-counts for one pull request and the checks that were missing then: another merge, or another missing
-check, is open again. The mark stays when the session goes on to another branch.
+Such a merge is marked on the work item (`uncheckedMerges`, one mark for each pull request) and waits
+for the owner: the session is not asked for the exit routine, and its record is not archived, until the
+checks are seen met or the owner presses **Acknowledge the merge**. That says only that the owner knows;
+it meets no criterion. It counts for one pull request and the checks that were missing then: another
+merge, or another missing check, is open again. The mark stays when the session goes on to another branch.
+
+A mark speaks of its own pull request only. A check leaves it when it is seen met for that pull request
+(CI and the review on the head that was merged, gates on the tip the mark was made at), or when the owner
+takes the criterion out. A later merge of the same branch, with or without its checks, changes nothing
+about an earlier one. A work item keeps ten marks (`MAX_UNCHECKED_MERGES`). Past that the oldest
+acknowledged one goes; when all ten wait for the owner they stay, and the new merge is told of by an
+alarm that says it is not on the list. It gets its mark at the next pass that finds room and still sees
+that merge.
 
 Whether a merge carried the work has three answers. *Covered*: as above. *Not covered*: the base was
 compared and lacks the tip, so the branch has commits that need a new pull request. *Unknown*: the
@@ -600,7 +608,7 @@ Handlers:
 | `driver.setCriteria` | `key, workKey, workRev, criteria`, and `files` with `file-exists` |
 | `driver.accept` | `key, workKey, workRev, tip` |
 | `driver.clearHold` | `key, workKey, workRev, hold`: `uncertain` or `cap` |
-| `driver.acknowledgeMerge` | `key, workKey, workRev, tip`: the merge that was shown |
+| `driver.acknowledgeMerge` | `key, workKey, workRev, tip, pr`: the merge that was shown. Without `pr` the tip has to tell which one it is |
 
 The last four carry the work the owner was looking at. When its key, its revision or, for an
 acceptance or an acknowledgement, its tip is no longer the current one, the request is refused with the reason, and the view

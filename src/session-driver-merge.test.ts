@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { recordProblem } from './driver-store'
 import type { DriverRecord, SessionFacts } from './driver-types'
 import { applyOwnerAction, driverNote, needsDecision, sessionView, transferWork } from './session-driver'
@@ -16,7 +17,7 @@ const merges = (record: DriverRecord) => sessionView(record).openMerges ?? []
 const listed = (record: DriverRecord): boolean => needsDecision(sessionView(record), TIMING)
 const acknowledge = (record: DriverRecord, over: Record<string, unknown> = {}) => {
   const [m] = merges(record)
-  return applyOwnerAction(record, { workKey: m?.workKey, workRev: m?.workRev, tip: m?.tip, ...over }, { kind: 'acknowledge' }, NOW)
+  return applyOwnerAction(record, { workKey: m?.workKey, workRev: m?.workRev, tip: m?.tip, pr: m?.pr, ...over }, { kind: 'acknowledge' }, NOW)
 }
 const acknowledged = (record: DriverRecord): DriverRecord => {
   const res = acknowledge(record)
@@ -49,7 +50,7 @@ describe('work merged without its checks', () => {
   it('needs no acknowledgement once the checks are seen to be met', () => {
     const { record } = decide({ facts: UNCHECKED })
     const next = decide({ record, facts: MERGED })
-    assert.deepEqual([next.decision.rule, merges(next.record), next.record.work?.uncheckedMerge], ['exit-routine', [], undefined])
+    assert.deepEqual([next.decision.rule, merges(next.record), next.record.work?.uncheckedMerges], ['exit-routine', [], undefined])
   })
 
   it('stays on the list when the session closes and when its worktree is removed', () => {
@@ -106,6 +107,106 @@ describe('work merged without its checks', () => {
     const { record } = decide({ facts: UNCHECKED })
     const off = decide({ record, facts: UNCHECKED, policy: { base: '', gates: [], criteria: ['pr-merged'] } })
     assert.deepEqual(merges(off.record)[0]?.unverified, ['gates-pass', 'ci-green'])
+  })
+})
+
+/** A follow-up commit on the branch, delivered by pull request 9. */
+const NEXT = sha('d')
+const later = (over: Partial<SessionFacts> = {}, ci: 'success' | 'failure' = 'success'): SessionFacts => ({
+  ...MERGED, git: git({ tip: NEXT }), gates: gates({ tip: NEXT }), review: review({ head: NEXT }), pr: pr({ number: 9, head: NEXT, merged: true, closed: true, ci }), ...over
+})
+const listOf = (record: DriverRecord) => merges(record).map((m) => [m.pr, m.tip, m.unverified])
+
+describe('a second merge on the same branch', () => {
+  const first = decide({ facts: UNCHECKED }).record
+  const followUp = decide({ record: first, facts: facts({ git: git({ tip: NEXT, ahead: 1 }), gates: gates({ tip: NEXT }), pr: UNCHECKED.pr }), now: NOW + MIN }).record
+  const SEVEN = [7, TIP, ['gates-pass', 'ci-green']]
+
+  it('says nothing about the first when all its own checks are met', () => {
+    const { decision, record } = decide({ record: followUp, facts: later(), now: NOW + 2 * MIN })
+    assert.deepEqual(listOf(record), [SEVEN])
+    assert.deepEqual([decision.rule, decision.actions, listed(record)], ['merged-unverified', [], true])
+    assert.match(decision.reason, /PR #7 of "fix-x" was merged without gates-pass, ci-green/)
+    assert.equal(decision.unverified, undefined, 'this merge has its checks')
+    const after = decide({ record: acknowledged(record), facts: later(), now: NOW + 3 * MIN })
+    assert.deepEqual([after.decision.rule, listed(after.record)], ['exit-routine', false])
+  })
+
+  it('has a mark of its own when it lacks other checks', () => {
+    const { decision, record } = decide({ record: followUp, facts: later({}, 'failure'), now: NOW + 2 * MIN })
+    assert.deepEqual(listOf(record), [SEVEN, [9, NEXT, ['ci-green']]])
+    assert.deepEqual(decision.alarms.map((a) => a.detail), ['PR #9 was merged without ci-green'])
+    assert.equal(recordProblem(JSON.parse(JSON.stringify(record))), null)
+    const met = decide({ record, facts: later(), now: NOW + 3 * MIN })
+    assert.deepEqual(listOf(met.record), [SEVEN], 'only its own checks were seen met')
+  })
+
+  it('is acknowledged by itself', () => {
+    const { record } = decide({ record: followUp, facts: later({}, 'failure'), now: NOW + 2 * MIN })
+    for (const [mine, other] of [[0, 1], [1, 0]]) {
+      const all = merges(record)
+      const res = applyOwnerAction(record, all[mine], { kind: 'acknowledge' }, NOW)
+      assert.ok(res.ok)
+      const next = decide({ record: res.record, facts: later({}, 'failure'), now: NOW + 3 * MIN })
+      assert.deepEqual([merges(next.record).map((m) => m.pr), next.decision.rule], [[all[other].pr], 'merged-unverified'])
+    }
+  })
+
+  it('is told apart by its pull request when both were at one commit', () => {
+    const { record } = decide({ record: first, facts: { ...UNCHECKED, pr: pr({ number: 9, merged: true, closed: true, ci: 'failure' }) } })
+    const [seven, nine] = merges(record)
+    assert.deepEqual([seven.pr, nine.pr, seven.tip === nine.tip], [7, 9, true])
+    const { pr: _pr, ...unnamed } = nine
+    assert.equal(applyOwnerAction(record, unnamed, { kind: 'acknowledge' }, NOW).ok, false)
+    const res = applyOwnerAction(record, nine, { kind: 'acknowledge' }, NOW)
+    assert.ok(res.ok)
+    assert.deepEqual(merges(res.record).map((m) => m.pr), [7])
+  })
+
+  it('leaves the marks alone when the tip moves on to the base after the merge', () => {
+    const pulled = { ...MERGED, git: git({ tip: NEXT, mergedIntoBase: true, aheadOfBase: 0 }), gates: gates({ tip: NEXT }), pr: pr({ merged: true, closed: true }) }
+    const { record } = decide({ record: first, facts: pulled, now: NOW + MIN })
+    assert.deepEqual(listOf(record), [[7, TIP, ['gates-pass']]], 'CI of its head was seen green; the gates passed on another commit')
+    const done = acknowledged(first)
+    assert.deepEqual(listOf(decide({ record: done, facts: { ...pulled, gates: gates({ tip: NEXT, due: ['lint'] }) }, now: NOW + MIN }).record), [])
+  })
+
+  it('goes when the owner takes the criterion away', () => {
+    const { record } = decide({ record: followUp, facts: later({}, 'failure'), now: NOW + 2 * MIN })
+    const res = applyOwnerAction(record, { workKey: record.work!.key, workRev: record.work!.rev }, { kind: 'criteria', criteria: withKinds(['committed', 'gates-pass', 'pr-merged']).ownerCriteria! }, NOW)
+    assert.ok(res.ok)
+    assert.deepEqual(listOf(decide({ record: res.record, facts: later({}, 'failure'), now: NOW + 3 * MIN }).record), [[7, TIP, ['gates-pass']]])
+  })
+
+  it('reads the single mark the previous version stored', () => {
+    const { uncheckedMerges, ...work } = first.work!
+    const old = { ...first, work: { ...work, uncheckedMerge: uncheckedMerges![0] } }
+    assert.deepEqual([recordProblem(old), listOf(old)], [null, [SEVEN]])
+    assert.deepEqual(listOf(decide({ record: old, facts: later(), now: NOW + MIN }).record), [SEVEN])
+    assert.deepEqual(listOf(acknowledged(old)), [])
+  })
+})
+
+describe('more merges than a work item keeps', () => {
+  const merged = (n: number): SessionFacts => {
+    const tip = n.toString(16).padStart(40, '0')
+    return later({ git: git({ tip }), gates: gates({ tip }), pr: pr({ number: n, head: tip, merged: true, closed: true, ci: 'failure' }) })
+  }
+  let record: DriverRecord | null = null
+  for (let n = 1; n <= MAX_UNCHECKED_MERGES; n += 1) record = decide({ record, facts: merged(n), now: NOW + n * MIN }).record
+  const full = record!
+  const extra = MAX_UNCHECKED_MERGES + 1
+
+  it('keeps the oldest that wait for the owner, says which one is not on the list, and adds it when there is room', () => {
+    const { decision, record: over } = decide({ record: full, facts: merged(extra), now: NOW + 60 * MIN })
+    assert.deepEqual(merges(over).map((m) => m.pr), Array.from({ length: MAX_UNCHECKED_MERGES }, (_, i) => i + 1))
+    assert.equal(recordProblem(JSON.parse(JSON.stringify(over))), null)
+    assert.deepEqual(decision.alarms.map((a) => a.kind), ['merged-unverified'])
+    assert.match(decision.alarms[0].detail, new RegExp(`PR #${extra} was merged without ci-green.*not on the list`))
+    assert.deepEqual([decision.rule, decision.unverified], ['merged-unverified', ['ci-green']])
+    assert.deepEqual(decide({ record: over, facts: merged(extra), now: NOW + 61 * MIN }).decision.alarms, [], 'told once')
+    const room = decide({ record: acknowledged(over), facts: merged(extra), now: NOW + 62 * MIN })
+    assert.deepEqual(merges(room.record).map((m) => m.pr), Array.from({ length: MAX_UNCHECKED_MERGES }, (_, i) => i + 2))
   })
 })
 

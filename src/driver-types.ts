@@ -86,14 +86,17 @@ export interface WorkItem {
   rev?: number
   /** The tip the exit routine was asked for. It is asked once for a work item and tip. */
   exitAskedTip?: string
-  /** The work was merged before its checks were met. */
+  /** Merges of this work that went ahead before its checks were met, one for each pull request, oldest first, capped. */
+  uncheckedMerges?: UncheckedMerge[]
+  /** The one such merge the previous version stored. Only read: it moves to `uncheckedMerges` at the next pass. */
   uncheckedMerge?: UncheckedMerge
   createdAt: number
 }
 
 /**
- * A merge that went ahead without some of the work's checks. It stays until the checks are seen to be
- * met; until the owner acknowledged it, its session is not asked to close out and is listed.
+ * A merge that went ahead without some of the work's checks. It belongs to one pull request, and only
+ * that pull request's own checks, seen met, end it; until the owner acknowledged it, its session is not
+ * asked to close out and is listed.
  */
 export interface UncheckedMerge {
   /** Number of the pull request. */

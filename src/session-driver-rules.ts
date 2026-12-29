@@ -13,6 +13,7 @@ import type {
   GateFailure,
   GatesFact,
   GitFact,
+  OpenMerge,
   PrFact,
   RoundCap,
   ProjectPolicy,
@@ -69,8 +70,8 @@ export interface Context {
   criteria: CriterionResult[]
   /** The checks the merge went ahead without. Nothing is due for them any more; they are reported. */
   unverified: CriterionKind[]
-  /** Of the checks the merge went ahead without, those the owner has not acknowledged. */
-  unacknowledged: CriterionKind[]
+  /** The merges without all their checks that the owner has not acknowledged. */
+  unacknowledged: OpenMerge[]
   interrupted: boolean
   failedGateTips: string[]
   failedCiHeads: string[]
@@ -138,12 +139,18 @@ const MAX_PROBLEM_CHARS = 400
 
 const gitUnknown = ({ gitProblem }: SessionFacts): Verdict => factsUnknown(gitProblem ? `Git was not read: ${oneLine(gitProblem, MAX_PROBLEM_CHARS)}.` : 'Git could not be read in the worktree.')
 
+/** The merges that wait for the owner: the oldest, and how many more. */
+function mergesText([first, ...more]: readonly OpenMerge[]): string {
+  const rest = more.length > 0 ? ` (and ${more.length} more such ${more.length === 1 ? 'merge' : 'merges'})` : ''
+  return `PR #${first.pr} of ${quoteName(first.branch)} was merged without ${first.unverified.join(', ')}${rest}`
+}
+
 /** The session and its worktree are gone: what was finished then stays as it was, and there is nothing left to read. */
 function goneForGood({ input: { record, facts }, unacknowledged }: Context): Verdict | null {
   if (!facts.worktreeGone || facts.session.present) return null
   if (record?.state === 'unmanaged') return { state: 'unmanaged', rule: 'no-work', reason: 'The session and its worktree are gone.' }
   if (record?.state !== 'merged' && record?.state !== 'done') return null
-  const missing = unacknowledged.length > 0 ? `, and its work was merged without ${unacknowledged.join(', ')}` : ''
+  const missing = unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''
   return { state: 'done', rule: 'done', reason: `The session and its worktree are gone${missing}.` }
 }
 
@@ -172,7 +179,7 @@ function finishedRules(ctx: WorkContext): Verdict | null {
   const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
   if (merged && ctx.input.facts.session.present) {
     if (ctx.unacknowledged.length > 0) {
-      const reason = `The work was merged without ${ctx.unacknowledged.join(', ')}, and the owner has not acknowledged that.`
+      const reason = `${mergesText(ctx.unacknowledged)}, and the owner has not acknowledged that.`
       return { state: 'merged', rule: 'merged-unverified', reason, next: 'acknowledge the merge in the Driver tab' }
     }
     return nudge('merged', 'exit-routine', `The work is merged${ctx.unverified.length > 0 ? ` without ${ctx.unverified.join(', ')}` : ''} and its session is still open.`, exitRoutineStep())

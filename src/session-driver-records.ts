@@ -6,7 +6,7 @@
 import type { Criterion, DriverHold, DriverIntent, DriverRecord, GateReceipt, NudgeRecord, WorkItem } from './driver-types'
 import { MAX_LOG_CHARS, MAX_RECEIPTS, MAX_TEXT } from './driver-limits'
 import { objectsIn } from './session-driver-guards'
-import { openChecks, withMergeAcknowledged, workByKey } from './session-driver-merge'
+import { openMergesOf, shownMerge, withMergeAcknowledged, workByKey } from './session-driver-merge'
 import { criteriaProblems } from './work-item'
 
 /** Nudges kept in a record; well above any daily cap. */
@@ -117,25 +117,27 @@ export function withOwnerReset(record: DriverRecord, now: number, hold?: DriverH
   return { ...uncapped, failedGateTips: [], failedCiHeads: [] }
 }
 
-/** The work the owner was looking at: `workKey`, `workRev` and `tip` of the panel row. */
+/** The work the owner was looking at: `workKey`, `workRev` and `tip` of the panel row, and for a merge its pull request. */
 export interface ShownWork {
   workKey?: string
   workRev?: number
   tip?: string
+  pr?: number
 }
 
 export type OwnerAction = { kind: 'criteria'; criteria: readonly Criterion[] } | { kind: 'accept' } | { kind: 'reset'; hold?: DriverHold } | { kind: 'acknowledge' }
 
 const ANOTHER_COMMIT = 'The work has another commit than the one shown. Look at it again.'
+const ANOTHER_MERGE = 'The merge that waits is of another commit or pull request than the one shown. Look at it again.'
 const CHANGED = 'The criteria or the acceptance of this work changed since they were shown. Look at them again.'
 
 /** The merge may be of a branch the session has left since. */
 function acknowledgeProblem(record: DriverRecord, shown: ShownWork): string | null {
   const work = workByKey(record, shown.workKey)
   if (!work) return 'The session is on other work than the one shown. Look at it again.'
-  if (openChecks(work).length === 0) return 'That merge was acknowledged already, or its checks are met now.'
+  if (openMergesOf(work).length === 0) return 'That merge was acknowledged already, or its checks are met now.'
   if (shown.workRev !== (work.rev ?? 0)) return CHANGED
-  return shown.tip !== undefined && shown.tip === work.uncheckedMerge?.tip ? null : ANOTHER_COMMIT
+  return shownMerge(work, shown) ? null : ANOTHER_MERGE
 }
 
 /** Why the action does not apply to the work as it is now, or null. */
@@ -163,7 +165,11 @@ export function applyOwnerAction(
 ): { ok: true; record: DriverRecord } | { ok: false; reason: string } {
   const reason = ownerActionProblem(record, shown, action)
   if (reason !== null) return { ok: false, reason }
-  if (action.kind === 'acknowledge') return { ok: true, record: withMergeAcknowledged(record, shown.workKey ?? '', now) }
+  if (action.kind === 'acknowledge') {
+    const work = workByKey(record, shown.workKey)
+    const merge = work && shownMerge(work, shown)
+    return merge ? { ok: true, record: withMergeAcknowledged(record, merge, now) } : { ok: false, reason: ANOTHER_MERGE }
+  }
   if (action.kind === 'criteria') return { ok: true, record: withOwnerCriteria(record, action.criteria, now) }
   return { ok: true, record: action.kind === 'accept' ? withOwnerAccepted(record, now, shown.tip) : withOwnerReset(record, now, action.hold) }
 }

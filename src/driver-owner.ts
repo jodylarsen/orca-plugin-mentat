@@ -5,7 +5,7 @@
  */
 import type { CriterionKind, CriterionResult, DriverHold, DriverMode, DriverRecord, JournalEntry } from './driver-types'
 import type { OwnerAction, ShownWork } from './session-driver'
-import { openMerges } from './session-driver-merge'
+import { shownMerge, workByKey } from './session-driver-merge'
 import { criteriaFor, oneLine, parseCriteriaList, shortSha } from './work-item'
 
 /** The longest journal line about an owner action. */
@@ -18,10 +18,10 @@ const fieldsOf = (request: unknown): Record<string, unknown> => (typeof request 
 
 /** Reads which session and work a request is about. */
 export function readShown(request: unknown): Shown | { error: string } {
-  const { key, workKey, workRev, tip } = fieldsOf(request)
+  const { key, workKey, workRev, tip, pr } = fieldsOf(request)
   if (typeof key !== 'string') return { error: 'That session is not known to the driver.' }
   if (typeof workKey !== 'string' || typeof workRev !== 'number' || !Number.isInteger(workRev)) return { error: 'The request does not say which work it is about. Look at the session again.' }
-  return { key, workKey, workRev, ...(typeof tip === 'string' ? { tip } : {}) }
+  return { key, workKey, workRev, ...(typeof tip === 'string' ? { tip } : {}), ...(typeof pr === 'number' ? { pr } : {}) }
 }
 
 const isTextList = (value: unknown): value is string[] => Array.isArray(value) && value.every((v) => typeof v === 'string')
@@ -60,8 +60,9 @@ const HOLD_TEXT: Record<DriverHold, string> = {
   cap: 'reset the limits on messages and fix rounds'
 }
 
-function mergeText(record: DriverRecord, { workKey }: ShownWork): string {
-  const merge = openMerges(record).find((m) => m.workKey === workKey)
+function mergeText(record: DriverRecord, shown: ShownWork): string {
+  const work = workByKey(record, shown.workKey)
+  const merge = work && shownMerge(work, shown)
   return merge ? oneLine(`acknowledged that PR #${merge.pr} of ${merge.branch} was merged without ${merge.unverified.join(', ')}`, MAX_DETAIL_CHARS) : 'acknowledged a merge'
 }
 

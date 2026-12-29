@@ -159,7 +159,7 @@ describe('many passes over changing facts', () => {
   it('asks no session to close out while the owner has not acknowledged a merge without its checks', () => {
     let open = 0
     each(({ decision, record }, where) => {
-      const mark = record.work?.uncheckedMerge
+      const [mark] = record.work?.uncheckedMerges ?? []
       if (!mark) return
       open += 1
       assert.notEqual(decision.rule, 'exit-routine', where)

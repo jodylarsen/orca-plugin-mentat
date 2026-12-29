@@ -277,16 +277,26 @@ test('driver tab: holds are shown with a button that carries the work shown', ()
 
 test('driver tab: a merge without its checks has a button for the work it was of', () => {
   const s = session({ workKey: 'w#main', workRev: 9, tip: 'fff', openMerges: [{ workKey: 'w#fix', workRev: 3, tip: 'abc', branch: 'fix', pr: 7, unverified: ['gates-pass'] }] })
-  const button = /data-driver-action="acknowledge-merge"[^>]* data-key="local:s1" data-work-key="w#fix" data-work-rev="3" data-tip="abc"/
+  const button = /data-driver-action="acknowledge-merge"[^>]* data-key="local:s1" data-work-key="w#fix" data-work-rev="3" data-tip="abc" data-pr="7"/
   for (const over of [{ sessions: [s] }, { escalations: [s] }, { sessions: [s], escalations: [s] }]) {
     const html = render(view(over))
     assert.match(html, button)
     assert.equal(html.match(/data-driver-action="acknowledge-merge"/g).length, 1)
     assert.match(html, /PR #7 of fix was merged before this was verified: the quality gates pass/)
   }
-  const asked = render(view({ sessions: [s] }), { confirm: { kind: 'acknowledge-merge', key: s.key, workKey: 'w#fix', workRev: 3, tip: 'abc' } })
+  const asked = render(view({ sessions: [s] }), { confirm: { kind: 'acknowledge-merge', key: s.key, workKey: 'w#fix', workRev: 3, tip: 'abc', pr: 7 } })
   assert.match(asked, /aria-label="Confirm"/)
   assert.doesNotMatch(render(view({ sessions: [session()] })), /acknowledge-merge/)
+})
+
+test('driver tab: each of two merges of one branch has its own button and question', () => {
+  const merge = { workKey: 'w#fix', workRev: 3, tip: 'abc', branch: 'fix', pr: 7, unverified: ['gates-pass'] }
+  const s = session({ openMerges: [merge, { ...merge, pr: 9, unverified: ['ci-green'] }] })
+  const html = render(view({ sessions: [s] }), { confirm: { kind: 'acknowledge-merge', key: s.key, workKey: 'w#fix', workRev: 3, tip: 'abc', pr: 9 } })
+  assert.equal(html.match(/data-driver-action="acknowledge-merge"/g).length, 2)
+  assert.deepEqual([html.match(/aria-label="Confirm"/g).length, /PR #9 of fix was merged before this was verified: [^<]*Acknowledge it\?/.test(html)], [1, true])
+  const names = [...html.matchAll(/data-driver-focus="([^"]*)"/g)].map((m) => m[1])
+  assert.equal(new Set(names).size, names.length)
 })
 
 test('driver tab: a refusal is shown next to its row', () => {

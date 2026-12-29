@@ -7,10 +7,11 @@
  * state. A fact that was not read is never taken as met, as "none" or as passed.
  */
 import { createHash } from 'node:crypto'
-import type { CriterionKind, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import type { DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { heldGuards, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
-import { openChecks, withMergeMark } from './session-driver-merge'
+import { openMergesOf, shownUnverified, unlistedMerge, withMergeMarks } from './session-driver-merge'
 import { applyRules, capIsPast, type Context, type DecideInput, type Verdict } from './session-driver-rules'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, mergeCoverage, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
@@ -298,16 +299,16 @@ interface News {
 }
 
 /** Every alarm the state calls for; the caller drops those already raised. */
-function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, work: WorkItem | null, { facts, settings, now }: DecideInput): News[] {
+function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, criteria }: Context, { facts, settings, now }: DecideInput): News[] {
   const news: News[] = []
   const minutes = (since: number): number => Math.floor((now - since) / MINUTE_MS)
   const tell = (kind: string, detail: string, about = factsKey): void => void news.push({ alarm: { kind, detail }, key: `${kind}:${verdict.state}:${about}` })
   if (verdict.alarm) tell(verdict.alarm, verdict.reason, verdict.newsKey)
-  const open = openChecks(work)
-  if (work?.uncheckedMerge && open.length > 0) {
-    const { pr, tip } = work.uncheckedMerge
-    news.push({ alarm: { kind: 'merged-unverified', detail: `PR #${pr} was merged without ${open.join(', ')}` }, key: `merged-unverified:${pr}:${tip}` })
-  }
+  const tellMerge = (pr: number, tip: string, kinds: readonly string[], more = ''): void =>
+    void news.push({ alarm: { kind: 'merged-unverified', detail: `PR #${pr} was merged without ${kinds.join(', ')}${more}` }, key: `merged-unverified:${pr}:${tip}` })
+  if (work) for (const { pr, tip, unverified } of openMergesOf(work)) tellMerge(pr, tip, unverified)
+  const unlisted = work && unlistedMerge(work, facts, criteria)
+  if (unlisted) tellMerge(unlisted.pr, unlisted.tip, unlisted.kinds, `; it is not on the list, because ${MAX_UNCHECKED_MERGES} merges of this branch wait there: acknowledge one of them`)
   if (verdict.state === 'working') {
     const since = Math.max(facts.session.statusSince, timing.lastProgressAt)
     if (now - since > settings.stuckMinutes * MINUTE_MS) tell('stuck', `working for ${minutes(since)} minutes with no new commit`)
@@ -350,7 +351,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
   const { work: found, changed } = resolved
   const interruptedAt = trackInterruption(changed ? undefined : base.interruptedAt, input)
   const criteria = found ? evaluateCriteria(found, input.facts, input.settings.runGates) : []
-  const work = found && withMergeMark(found, input.facts, criteria, input.now)
+  const work = found && withMergeMarks(found, input.facts, criteria, input.now)
   const rounds: Rounds = changed ? (resolved.rounds ?? { failedGateTips: [], failedCiHeads: [] }) : base
   const cap = rounds.roundCap
   const past = cap && capIsPast(cap, input.facts.git?.tip, criteria) ? cap.rule : null
@@ -360,7 +361,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
     noWork: resolved.none,
     criteria,
     unverified: work ? mergedWithout(work, input.facts, criteria) : [],
-    unacknowledged: openChecks(work),
+    unacknowledged: work ? openMergesOf(work) : [],
     interrupted: interruptedAt !== undefined,
     interruptedAt,
     // Work that got past the check starts its rounds again.
@@ -368,13 +369,6 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
     failedCiHeads: trackCiRounds(past === 'fix-ci' ? [] : rounds.failedCiHeads, work, input),
     ...(cap && !past ? { roundCap: cap } : {})
   }
-}
-
-/** The checks the merge lacks, also when this pass could not read the facts. Later commits have checks of their own. */
-function shownUnverified({ work, input: { facts } }: Context): CriterionKind[] {
-  const mark = work?.uncheckedMerge
-  if (!work || !mark) return []
-  return !facts.git || !facts.pr || mergeCoverage(facts, work)?.state === 'covered' ? [...mark.kinds] : []
 }
 
 interface Outcome {
@@ -455,7 +449,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const excused = slotWait !== undefined || facts.gates?.advisoryRunning === true
   const excusedUntil = excused ? now : base.excusedUntil
   const quietSince = quietSinceOf({ stateSince, lastProgressAt, excusedUntil })
-  const news = dueAlarms(verdict, factsKey, { quietSince, lastProgressAt, ...(slotWait ? { slotWait } : {}), from }, ctx.work, input).filter((n) => !base.alarmsRaised.includes(n.key))
+  const news = dueAlarms(verdict, factsKey, { quietSince, lastProgressAt, ...(slotWait ? { slotWait } : {}), from }, ctx, input).filter((n) => !base.alarmsRaised.includes(n.key))
 
   const escalatedBefore = resolved.changed || resolved.newCriteria ? [] : base.escalated
   const about = escalationKey(verdict, factsKey, quietSince, input)
@@ -464,7 +458,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const summary = oneLine(`${ctx.work ? `${quoteName(ctx.work.branch)}: ` : ''}${verdict.reason}`, 1_000)
   const actions: DriverAction[] = escalate ? [{ kind: 'escalate', rule: verdict.rule, summary }] : guarded.length > 0 ? guarded : advisoryRun(ctx, verdict)
 
-  const unverified = shownUnverified(ctx)
+  const unverified = ctx.work ? shownUnverified(ctx.work, facts, ctx.criteria) : []
   const decision: DriverDecision = {
     state: verdict.state,
     rule: verdict.rule,

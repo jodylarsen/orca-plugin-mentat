@@ -61,11 +61,11 @@ const holdsHtml = (s, ui) => (s.holds ?? []).map((hold) => holdHtml(s, hold, ui)
 /** One merge without all its checks. The button names the work of that merge, which may be of a branch the session has left. */
 function mergeHtml(s, m, ui) {
   const bound = { key: s.key, workKey: m.workKey, workRev: m.workRev, tip: m.tip }
-  const asked = ui.confirm?.kind === 'acknowledge-merge' && ui.confirm.key === s.key && ui.confirm.workKey === m.workKey
+  const asked = ui.confirm?.kind === 'acknowledge-merge' && ui.confirm.key === s.key && ui.confirm.workKey === m.workKey && ui.confirm.pr === m.pr
   const missing = m.unverified.map(criterionLabel).join(', ')
   const button = driverButton({
-    action: 'acknowledge-merge', label: 'Acknowledge the merge', focus: `merge:${s.key}:${m.workKey}`, aria: `Acknowledge the merge of PR #${m.pr} of ${s.label || s.key}`,
-    disabled: ui.busy, data: boundData(bound, true)
+    action: 'acknowledge-merge', label: 'Acknowledge the merge', focus: `merge:${s.key}:${m.workKey}:${m.pr}`, aria: `Acknowledge the merge of PR #${m.pr} of ${s.label || s.key}`,
+    disabled: ui.busy, data: { ...boundData(bound, true), pr: m.pr }
   })
   const question = `PR #${m.pr} of ${m.branch} was merged before this was verified: ${missing}. Acknowledge it? It then leaves this list, and its session may be asked to close out.`
   return `

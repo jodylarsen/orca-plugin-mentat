@@ -244,7 +244,7 @@ test('driver actions: the Driver tab is remembered across panel loads', () => {
 })
 
 const merge = { workKey: 'w#old', workRev: 2, tip: 'def', branch: 'old', pr: 7, unverified: ['ci-green'] }
-const mergePress = { key: 'k1', workKey: 'w#old', workRev: '2', tip: 'def' }
+const mergePress = { key: 'k1', workKey: 'w#old', workRev: '2', tip: 'def', pr: '7' }
 
 test('driver actions: a merge is acknowledged after a confirmation, for the work of that merge', async () => {
   const h = harness()
@@ -254,7 +254,7 @@ test('driver actions: a merge is acknowledged after a confirmation, for the work
   assert.deepEqual(h.sent, [], 'a double-click does not confirm')
   h.now += CONFIRM_GAP_MS
   await h.press('confirm')
-  assert.deepEqual(h.sent, [['driver.acknowledgeMerge', { key: 'k1', workKey: 'w#old', workRev: 2, tip: 'def' }]])
+  assert.deepEqual(h.sent, [['driver.acknowledgeMerge', { key: 'k1', workKey: 'w#old', workRev: 2, tip: 'def', pr: 7 }]])
   assert.equal(h.controller.ui.confirm, null)
 })
 
