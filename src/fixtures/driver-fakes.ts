@@ -35,6 +35,7 @@ export interface FakeTree {
 
 export interface FakeSession {
   id: string
+  kind: 'terminal' | 'chat'
   worktree: string
   project: string
   state: string
@@ -67,6 +68,7 @@ export const tree = (over: Partial<FakeTree> = {}): FakeTree => ({
 
 export const session = (id: string, over: Partial<FakeSession> = {}): FakeSession => ({
   id,
+  kind: 'terminal',
   worktree: `/work/${id}`,
   project: 'example',
   state: 'done',
@@ -136,6 +138,7 @@ export class FakeWorld {
   truncated = false
   /** More rows of `agent list`, as Orca gives them: a second row of a session, a session without an ID. */
   extraAgents: Array<Record<string, unknown>> = []
+  extraTerminals: Array<Record<string, unknown>> = []
   waitsFail = false
   roles: RoleSources = { supervisorHandles: ['term_sup'], askSessions: [], briefingHandles: [], protectedSessions: new Map() }
   paused = new Set<string>()
@@ -174,10 +177,10 @@ export class FakeWorld {
     this.onCli(args)
     const call = args.slice(0, 2).join(' ')
     if (call === 'agent list') return { agents: [...this.sessions.map((s) => agentRow(s)), ...this.extraAgents], truncated: this.truncated }
-    if (call === 'terminal list') return { terminals: this.sessions.map(terminalRow) }
+    if (call === 'terminal list') return { terminals: [...this.sessions.filter((s) => s.kind === 'terminal').map(terminalRow), ...this.extraTerminals] }
     if (call === 'worktree ps') {
       if (this.waitsFail) throw new Error('no answer')
-      return { worktrees: [{ agents: this.sessions.map((s) => ({ paneKey: paneKey(s), address: s.handle, agentWait: s.waiting ? { source: 'prompt' } : null })) }] }
+      return { worktrees: [{ agents: this.sessions.map((s) => ({ paneKey: paneKey(s), address: s.kind === 'chat' ? `orca_session_id:${s.id}` : s.handle, agentWait: s.waiting ? { source: 'prompt' } : null })) }] }
     }
     if (args[0] === 'status') return this.runtimeId === null ? {} : { runtime: { runtimeId: this.runtimeId } }
     if (call === 'terminal read') {
@@ -201,7 +204,7 @@ const paneKey = (s: FakeSession): string => `tab-${s.id}:leaf-${s.id}`
 export function agentRow(s: FakeSession): Record<string, unknown> {
   return {
     orcaSessionId: s.id,
-    kind: 'terminal',
+    kind: s.kind,
     agent: 'claude',
     state: s.state,
     mainAgentState: s.state,
@@ -212,11 +215,11 @@ export function agentRow(s: FakeSession): Record<string, unknown> {
     title: s.title,
     lastAssistantMessage: s.message,
     updatedAt: s.updatedAt,
-    terminalHandle: s.handle
+    ...(s.kind === 'terminal' ? { terminalHandle: s.handle } : {})
   }
 }
 
-function terminalRow(s: FakeSession): Record<string, unknown> {
+export function terminalRow(s: FakeSession): Record<string, unknown> {
   return { handle: s.handle, tabId: `tab-${s.id}`, leafId: `leaf-${s.id}`, worktreePath: s.worktree, connected: s.connected, writable: s.connected }
 }
 

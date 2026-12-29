@@ -21,7 +21,8 @@ export const DRIVER_SETTING_DEFAULTS: Readonly<Pick<PluginSettings, DriverSettin
   driverMaxNudgesPerDay: 8,
   driverRunGates: false,
   driverPolicyFile: '',
-  driverAnswerNextStep: true
+  driverAnswerNextStep: true,
+  driverDriveChats: false
 }
 
 /** Smallest and largest value of the number settings, as in orca-plugin.json. */
@@ -132,6 +133,7 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
     maxNudgesPerDay: perDay.value,
     runGates: settings.driverRunGates,
     answerNextStep: settings.driverAnswerNextStep,
+    driveChats: settings.driverDriveChats === true,
     intervalSeconds: interval.value,
     policyFile: policy.value,
     problems: [mode, interval, projects, criteria, idle, perDay, policy].flatMap((r) => r.problems)

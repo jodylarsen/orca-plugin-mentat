@@ -68,8 +68,8 @@ function sessionPart(input: ViewInput): SessionPart {
 }
 
 /** The part of the view that follows the settings and the rules file at once, without a pass. */
-export function settingsPart(settings: DriverRuntimeSettings): Pick<DriverView, 'mode' | 'intervalSeconds' | 'settingsProblems' | 'actProjects'> {
-  return { mode: settings.mode, intervalSeconds: settings.intervalSeconds, settingsProblems: [...settings.problems], actProjects: [...settings.actProjects].sort() }
+export function settingsPart(settings: DriverRuntimeSettings): Pick<DriverView, 'mode' | 'intervalSeconds' | 'settingsProblems' | 'actProjects' | 'driveChats'> {
+  return { mode: settings.mode, intervalSeconds: settings.intervalSeconds, settingsProblems: [...settings.problems], actProjects: [...settings.actProjects].sort(), driveChats: settings.driveChats === true }
 }
 
 export function buildDriverView(input: ViewInput): DriverView {

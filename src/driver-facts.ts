@@ -116,6 +116,11 @@ export function sessionIdentity(agent: unknown, terminal: unknown | undefined, h
   }
 }
 
+/** The worktree an agent row is in, also when it has no session ID yet. */
+export function agentWorktree(agent: unknown, terminal: unknown | undefined): string | undefined {
+  return str(rec(terminal).worktreePath) ?? splitWorktreeId(str(rec(agent).worktreeId)).path
+}
+
 // ---------------------------------------------------------------------------
 // Session fact
 // ---------------------------------------------------------------------------

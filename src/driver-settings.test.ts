@@ -40,16 +40,17 @@ describe('driver settings', () => {
     assert.deepEqual([...res.actProjects], [])
     assert.deepEqual(res.defaultCriteria, DEFAULT_KINDS)
     assert.equal(res.answerNextStep, true)
+    assert.equal(res.driveChats, false)
     for (const key of ['renudgeMinutes', 'maxNudgesPerFacts', 'maxGateRounds', 'maxCiRounds', 'maxReviewRounds', 'stuckMinutes', 'stallMinutes'] as const) {
       assert.equal(res[key], DEFAULT_DRIVER_SETTINGS[key], key)
     }
   })
 
   it('carries every setting the owner changed', () => {
-    const res = from({ driverMode: 'act', driverIntervalSeconds: 60, driverIdleMinutes: 5, driverMaxNudgesPerDay: 3, driverRunGates: true, driverAnswerNextStep: false })
+    const res = from({ driverMode: 'act', driverIntervalSeconds: 60, driverIdleMinutes: 5, driverMaxNudgesPerDay: 3, driverRunGates: true, driverAnswerNextStep: false, driverDriveChats: true })
     assert.deepEqual(
-      [res.mode, res.intervalSeconds, res.idleMinutes, res.maxNudgesPerDay, res.runGates, res.answerNextStep, res.problems],
-      ['act', 60, 5, 3, true, false, []]
+      [res.mode, res.intervalSeconds, res.idleMinutes, res.maxNudgesPerDay, res.runGates, res.answerNextStep, res.driveChats, res.problems],
+      ['act', 60, 5, 3, true, false, true, []]
     )
   })
 

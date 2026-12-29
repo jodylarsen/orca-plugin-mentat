@@ -244,6 +244,18 @@ describe('turn outcomes', () => {
     assert.notEqual(recordOf(s.dir, 's1').state, 'interrupted')
   })
 
+  it('takes a later turn that ended well, between two passes, as the end of an interruption', async () => {
+    const s = setup({}, [session('s1'), tree()])
+    s.service.onAgentStatusEvent({ paneKey: pane, state: 'done', mainAgent: { state: 'done', outcome: 'failure' } })
+    await s.service.passNow()
+    assert.equal(recordOf(s.dir, 's1').state, 'interrupted')
+    s.world.now += MINUTE
+    s.service.onAgentStatusEvent({ paneKey: pane, state: 'working', mainAgent: { state: 'working' } })
+    s.service.onAgentStatusEvent({ paneKey: pane, state: 'done', mainAgent: { state: 'done', outcome: 'success' } })
+    await s.service.passNow()
+    assert.notEqual(recordOf(s.dir, 's1').state, 'interrupted')
+  })
+
   it('ignores an event it cannot read', () => {
     const s = setup()
     for (const payload of [null, undefined, 'x', { state: 'working' }]) assert.doesNotThrow(() => s.service.onAgentStatusEvent(payload))

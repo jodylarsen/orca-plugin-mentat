@@ -48,6 +48,8 @@ export function heldReason(input: GuardInput, due: Due): string | null {
   }
   if (session.ownerDraft === true) return 'the owner has unsent text in the session'
   if (record?.intent) return 'an earlier action is not confirmed yet'
+  // Whether the owner is typing in a chat cannot be read, and what is not known holds.
+  if (session.kind === 'chat' && !settings.driveChats) return 'chats are not driven (driverDriveChats is off)'
   if (due.kind === 'run-gates' && git && git.dirty + git.untracked > 0) return 'the worktree is not clean'
   return null
 }

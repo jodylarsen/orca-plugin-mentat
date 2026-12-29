@@ -41,7 +41,8 @@ export const DEFAULT_DRIVER_SETTINGS: DriverSettings = {
   stuckMinutes: 90,
   stallMinutes: 120,
   runGates: false,
-  answerNextStep: true
+  answerNextStep: true,
+  driveChats: false
 }
 
 // ---------------------------------------------------------------------------

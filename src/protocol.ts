@@ -416,6 +416,8 @@ export interface PluginSettings {
   driverPolicyFile: string
   /** Send the next-step nudge to a session that asked about that same step. */
   driverAnswerNextStep: boolean
+  /** Act on chats too; unsent text of the owner in a chat cannot be seen. */
+  driverDriveChats: boolean
 }
 
 export type BriefingRunStatus = 'running' | 'completed' | 'failed' | 'timed-out'

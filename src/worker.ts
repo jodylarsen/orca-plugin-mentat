@@ -458,7 +458,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         driverMaxNudgesPerDay: clampInt(raw.driverMaxNudgesPerDay, DEFAULT_SETTINGS.driverMaxNudgesPerDay, ...DRIVER_SETTING_RANGES.driverMaxNudgesPerDay),
         driverRunGates: typeof raw.driverRunGates === 'boolean' ? raw.driverRunGates : DEFAULT_SETTINGS.driverRunGates,
         driverPolicyFile: typeof raw.driverPolicyFile === 'string' ? raw.driverPolicyFile : DEFAULT_SETTINGS.driverPolicyFile,
-        driverAnswerNextStep: typeof raw.driverAnswerNextStep === 'boolean' ? raw.driverAnswerNextStep : DEFAULT_SETTINGS.driverAnswerNextStep
+        driverAnswerNextStep: typeof raw.driverAnswerNextStep === 'boolean' ? raw.driverAnswerNextStep : DEFAULT_SETTINGS.driverAnswerNextStep,
+        driverDriveChats: typeof raw.driverDriveChats === 'boolean' ? raw.driverDriveChats : DEFAULT_SETTINGS.driverDriveChats
       }
       applyPromptDirSetting(raw.supervisorPromptDir)
       syncPrReviewConfig(raw)

@@ -488,6 +488,8 @@ export interface DriverSettings {
   runGates: boolean
   /** Send the next-step nudge to a session that stopped on a question about that same step. */
   answerNextStep: boolean
+  /** Act on chats too. The owner's unsent text in a chat cannot be read, so without this they are only observed. */
+  driveChats?: boolean
 }
 
 export type DriverAction =
@@ -743,6 +745,8 @@ export interface DriverView {
   /** What is wrong in the driver's settings; the default is used for each. */
   settingsProblems?: string[]
   actProjects: string[]
+  /** The driver may act on chats (`driverDriveChats`). */
+  driveChats?: boolean
   /** Sessions per state, every state present. */
   counts: Record<string, number>
   /** Sessions with unfinished-looking work and no completion criteria. */

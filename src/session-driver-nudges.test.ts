@@ -472,7 +472,7 @@ describe('any combination of facts', () => {
     for (let seed = 1; seed <= 6000; seed++) {
       const next = random(seed)
       const pick: Pick = (...values) => values[Math.floor(next() * values.length)]
-      const settings = { ...act, mode: pick<'act' | 'observe' | 'off'>('act', 'act', 'observe', 'off'), actProjects: pick(act.actProjects, act.actProjects, new Set<string>()), runGates: pick(true, false) }
+      const settings = { ...act, mode: pick<'act' | 'observe' | 'off'>('act', 'act', 'observe', 'off'), actProjects: pick(act.actProjects, act.actProjects, new Set<string>()), runGates: pick(true, false), driveChats: seed % 2 === 0 }
       const kinds = CRITERION_KINDS.filter(() => next() < 0.5)
       const ownerCriteria = pick(undefined, kinds.length > 0 ? buildCriteria(kinds, ['a.md']) : undefined)
       let record = null
@@ -486,7 +486,7 @@ describe('any combination of facts', () => {
         assert.ok(WORK_STATES.includes(decision.state) && Object.hasOwn(RULES, decision.rule) && decision.actions.length <= 1, where)
         const isNudge = decision.actions[0]?.kind === 'nudge'
         nudges += isNudge ? 1 : 0
-        const forbidden = settings.mode !== 'act' || settings.actProjects.size === 0 || Object.values(facts.role).some(Boolean) || facts.session.status === 'working'
+        const forbidden = settings.mode !== 'act' || settings.actProjects.size === 0 || Object.values(facts.role).some(Boolean) || facts.session.status === 'working' || (facts.session.kind === 'chat' && !settings.driveChats)
         assert.ok(!(forbidden && isNudge), where)
       }
     }

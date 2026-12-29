@@ -358,7 +358,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       const { state, paneKey } = (typeof payload === 'object' && payload !== null ? payload : {}) as Record<string, unknown>
       if (ended) {
         memory.turnOutcomes.delete(ended.paneKey)
-        memory.turnOutcomes.set(ended.paneKey, ended.outcome)
+        memory.turnOutcomes.set(ended.paneKey, { outcome: ended.outcome, at: deps.now() })
         if (memory.turnOutcomes.size > MAX_OUTCOMES) memory.turnOutcomes.delete([...memory.turnOutcomes.keys()][0])
       } else if (state === 'working' && typeof paneKey === 'string') {
         memory.turnOutcomes.delete(paneKey)

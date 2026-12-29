@@ -411,6 +411,13 @@
         "description": "When a session stops to ask about, or offers, the step its work needs next, the driver tells it to go ahead with that step. A question about anything else is left for you.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "driverDriveChats",
+        "title": "Session driver: act on chats",
+        "description": "Off: chats are only observed. The driver shows the state of their work, sends them nothing and runs no gates for them, because it cannot see whether you have unsent text in a chat. On: chats are treated like terminals, and a message can arrive while you are typing there.",
+        "type": "boolean",
+        "default": false
       }
     ]
   },

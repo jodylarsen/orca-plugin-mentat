@@ -432,10 +432,14 @@ describe('guards', () => {
     assert.equal(decide({ facts: dirty({ ownerDraft: null }) }).decision.actions.length, 1)
   })
 
-  it('holds a terminal session whose prompt was not looked at, and not a chat', () => {
+  it('holds a terminal session whose prompt was not looked at, and not a chat the owner lets it drive', () => {
     const terminal = decide({ facts: dirty({ permissionWait: null }) }).decision
     assert.deepEqual([terminal.state, terminal.actions, terminal.held], ['needs_commit', [], 'could not tell whether the session waits on a prompt'])
-    assert.equal(decide({ facts: dirty({ permissionWait: null, kind: 'chat' }) }).decision.actions.length, 1)
+    const chat = dirty({ permissionWait: null, kind: 'chat' })
+    assert.equal(decide({ facts: chat, settings: settings({ driveChats: true }) }).decision.actions.length, 1)
+    const held = decide({ facts: chat }).decision
+    assert.deepEqual([held.state, held.actions], ['needs_commit', []])
+    assert.match(held.held ?? '', /chats are not driven/)
   })
 
   it('asks for the commit first when the gates are due on a tree with changes', () => {

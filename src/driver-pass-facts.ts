@@ -6,6 +6,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  agentWorktree,
   holdFact,
   listSessions,
   readFileFacts,
@@ -50,7 +51,7 @@ export interface DriverMemory {
   /** Per session key: its status and since when. */
   statusSince: Map<string, { status: AgentState; since: number }>
   /** Per pane key: how the last turn ended. */
-  turnOutcomes: Map<string, TurnOutcome>
+  turnOutcomes: Map<string, { outcome: TurnOutcome; at: number }>
   /** Actions already journalled as `would`. */
   wouldSeen: Set<string>
 }
@@ -79,6 +80,8 @@ export interface FactDeps {
 
 export interface SessionEntry {
   identity: SessionIdentity
+  /** The worktree with links resolved: what sessions of one worktree have in common. */
+  place: string
   agent: unknown
   terminal: unknown
   updatedAt: number
@@ -91,6 +94,8 @@ export interface World {
   /** When the reads began: they are at least this fresh. */
   at: number
   entries: SessionEntry[]
+  /** The rows of `agent list` whose agent is in a turn, waits for input or cannot be told, by worktree. */
+  busy: ReadonlyArray<{ place: string; agent: unknown }>
   /** Session IDs Orca lists, also of sessions without a usable identity. */
   listed: ReadonlySet<string>
   waits: Map<string, boolean> | null
@@ -114,12 +119,32 @@ function readEntry(agent: unknown, terminals: readonly unknown[], roles: RoleSou
   const role = roleFact(identity, roles)
   return {
     identity,
+    place: canonicalPath(identity.worktreePath),
     agent,
     terminal,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : 0,
     reachable: sessionFact(agent, terminal, { statusSince: 0, permissionWait: null, ownerDraft: null }).reachable,
     hasRole: role.supervisor || role.question || role.briefing
   }
+}
+
+/** Statuses in which an agent neither works nor waits for anybody. */
+const AT_REST: ReadonlySet<AgentState> = new Set<AgentState>(['done', 'idle', 'error'])
+
+/** Whether an agent holds its worktree: in a turn, waiting for input, or not to be told. One whose terminal is gone does not. */
+function isBusy(agent: unknown, terminal: unknown, waits: ReadonlyMap<string, boolean> | null): boolean {
+  const { status, reachable } = sessionFact(agent, terminal, { statusSince: 0, permissionWait: null, ownerDraft: null })
+  const handle = field(terminal, 'handle') ?? field(agent, 'terminalHandle')
+  return reachable && (!AT_REST.has(status) || (typeof handle === 'string' && waits?.get(handle) === true))
+}
+
+function busyAgents(agents: readonly unknown[], terminals: readonly unknown[], waits: ReadonlyMap<string, boolean> | null): World['busy'] {
+  return agents.flatMap((agent) => {
+    const host = field(agent, 'hostId') ?? LOCAL_HOST
+    const terminal = terminalOf(agent, terminals)
+    const worktree = agentWorktree(agent, terminal)
+    return host === LOCAL_HOST && worktree && isBusy(agent, terminal, waits) ? [{ place: canonicalPath(worktree), agent }] : []
+  })
 }
 
 function unreadRoles(roles: RoleSources): string[] {
@@ -161,7 +186,7 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
     ...('error' in holds ? [`what holds sessions back could not be read (${holds.error})`] : []),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
-  return { ok: true, world: { at: now, entries, listed, waits, roles, holds: 'error' in holds ? null : holds.sources, problems } }
+  return { ok: true, world: { at: now, entries, busy: busyAgents(listing.agents, listing.terminals, waits), listed, waits, roles, holds: 'error' in holds ? null : holds.sources, problems } }
 }
 
 // ---------------------------------------------------------------------------
@@ -180,11 +205,17 @@ export function sessionLabel(identity: Pick<SessionIdentity, 'label' | 'agent' |
   return identity.label || identity.agent || identity.sessionId
 }
 
-/** Per worktree, its driven session. */
+/** Per worktree (`SessionEntry.place`), its driven session. */
 export function drivenByWorktree(entries: readonly SessionEntry[], records: ReadonlyMap<string, DriverRecord>): Map<string, SessionIdentity> {
-  const paths = [...new Set(entries.map((e) => e.identity.worktreePath))]
-  const picked = paths.map((p) => [p, pickDriven(entries.filter((e) => e.identity.worktreePath === p), records)?.identity] as const)
+  const places = [...new Set(entries.map((e) => e.place))]
+  const picked = places.map((p) => [p, pickDriven(entries.filter((e) => e.place === p), records)?.identity] as const)
   return new Map(picked.filter((entry): entry is readonly [string, SessionIdentity] => entry[1] !== undefined))
+}
+
+/** The label of the session that carries the work of this one's worktree instead of it, or undefined. */
+export function shadowOf(entry: SessionEntry, driven: ReadonlyMap<string, SessionIdentity>): string | undefined {
+  const other = driven.get(entry.place)
+  return other && other.key !== entry.identity.key && !entry.hasRole ? sessionLabel(other) : undefined
 }
 
 /** Who a session was, from its record, once Orca no longer lists it. */
@@ -323,8 +354,9 @@ function presentSession(entry: SessionEntry, world: World, memory: DriverMemory,
   const { paneKey } = identity
   // The outcome is of the turn before the one that runs now.
   if (paneKey && read.status === 'working') memory.turnOutcomes.delete(paneKey)
-  const lastTurnOutcome = paneKey ? memory.turnOutcomes.get(paneKey) : undefined
-  return { ...read, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(lastTurnOutcome ? { lastTurnOutcome } : {}) }
+  const ended = paneKey ? memory.turnOutcomes.get(paneKey) : undefined
+  const siblingBusy = world.busy.some((b) => b.place === entry.place && b.agent !== agent)
+  return { ...read, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(siblingBusy ? { siblingBusy } : {}) }
 }
 
 function goneSession(identity: SessionIdentity, record: DriverRecord | null, now: number): SessionFact {

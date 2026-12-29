@@ -10,6 +10,7 @@ import { bootTimeMs, orcaRuntimeId } from './driver-facts'
 import { noteHeld, sendNudges, startGates } from './driver-pass-actions'
 import {
   LOCAL_HOST,
+  canonicalPath,
   collectRemoteFacts,
   completeFacts,
   createGitReader,
@@ -18,6 +19,7 @@ import {
   goneIdentity,
   readWorld,
   sessionLabel,
+  shadowOf,
   type FactContext,
   type RemoteFacts,
   type Target,
@@ -26,7 +28,7 @@ import {
 import { entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
 import type { PolicyState } from './driver-policy-store'
 import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
-import type { DriverDecision, DriverRecord, DriverView, JournalEntry, WorkState } from './driver-types'
+import type { DriverDecision, DriverRecord, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView } from './driver-view'
 import { decideSession, recordNudge, withIntent } from './session-driver'
 import { workKey } from './work-item'
@@ -154,7 +156,7 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
 // ---------------------------------------------------------------------------
 
 /** Sessions Orca no longer lists whose work is still looked at. The others are archived in time. */
-function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, { key: string }>, labels: ReadonlyMap<string, string>): Target[] {
+function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, SessionIdentity>): Target[] {
   const { deps, now, world } = run
   return records
     .filter((r) => r.host === LOCAL_HOST && !world.listed.has(r.sessionId))
@@ -172,17 +174,15 @@ function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: Rea
       }
       // Without a work item nothing is lost, and a session that is gone is given no new one.
       if (!record.work) return []
-      const other = driven.get(identity.worktreePath)
-      return [{ identity, entry: null, ...(other ? { shadowedBy: labels.get(other.key) ?? other.key } : {}) }]
+      const other = driven.get(canonicalPath(identity.worktreePath))
+      return [{ identity, entry: null, ...(other ? { shadowedBy: sessionLabel(other) } : {}) }]
     })
 }
 
-function liveTargets(world: World, driven: ReadonlyMap<string, { key: string }>, labels: ReadonlyMap<string, string>): Target[] {
+function liveTargets(world: World, driven: ReadonlyMap<string, SessionIdentity>): Target[] {
   return world.entries.map((entry) => {
-    const { identity } = entry
-    const other = driven.get(identity.worktreePath)
-    const shadowed = other && other.key !== identity.key && !entry.hasRole
-    return { identity, entry, ...(shadowed ? { shadowedBy: labels.get(other.key) ?? other.key } : {}) }
+    const shadowedBy = shadowOf(entry, driven)
+    return { identity: entry.identity, entry, ...(shadowedBy !== undefined ? { shadowedBy } : {}) }
   })
 }
 
@@ -192,8 +192,7 @@ async function judgeSessions(run: PassRun): Promise<void> {
   for (const error of listed.errors) storeFailed(run, error)
   const records = new Map(listed.records.map((r) => [r.key, r]))
   const driven = drivenByWorktree(world.entries, records)
-  const labels = new Map(world.entries.map((e) => [e.identity.key, sessionLabel(e.identity)]))
-  const targets = [...liveTargets(world, driven, labels), ...goneTargets(run, listed.records, driven, labels)]
+  const targets = [...liveTargets(world, driven), ...goneTargets(run, listed.records, driven)]
   await eachLimited(targets, CONCURRENCY, async (target) => {
     try {
       const remote = await collectRemoteFacts(run.ctx, target, records.get(target.identity.key) ?? null)

@@ -7,10 +7,10 @@ import { collectRoleSources, createProtectedMemory, readTextIfPresent } from './
 import { createPrFactCache } from './driver-forge'
 import type { DriverPassDeps } from './driver-pass-run'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
-import { driverPaths, readHeartbeat, readJournalTail, writeRecord } from './driver-store'
+import { driverPaths, readHeartbeat, readJournalTail, readRecord, writeRecord } from './driver-store'
 import type { GateDef, GateReceipt, JournalEntry, ProjectPolicy } from './driver-types'
 import { DIFF_GUARDS_COMMAND, gateCommandHash } from './quality-gates'
-import { BASE_SHA, EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { BASE_SHA, EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, terminalRow, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import type { FetchFn } from './pr-review'
 import { withIntent, withOwnerCriteria, withReceipts } from './session-driver'
 import { buildCriteria } from './work-item'
@@ -316,8 +316,8 @@ describe('restarts', () => {
 })
 
 describe('which sessions are driven', () => {
+  const shared = '/work/shared'
   it('drives one session of a worktree and keeps to it', async () => {
-    const shared = '/work/shared'
     const { dir, world, pass } = setup([session('s1', { worktree: shared, updatedAt: T0 - HOUR }), DIRTY], [session('s2', { worktree: shared, updatedAt: T0 - 2 * HOUR }), DIRTY])
     const res = await pass()
     assert.deepEqual([recordOf(dir, 's1').work?.branch, recordOf(dir, 's2').state], ['feat-x', 'unmanaged'])
@@ -329,8 +329,91 @@ describe('which sessions are driven', () => {
     assert.ok(recordOf(dir, 's1').work, 'newer activity in the other session does not move the work')
   })
 
+  const busy: Array<[string, (w: FakeWorld) => void]> = [
+    ['is in a turn', (w) => void (w.sessions[1].state = 'working')],
+    ['waits for input', (w) => void (w.sessions[1].state = 'waiting')],
+    ['is parked on a prompt', (w) => void (w.sessions[1].waiting = true)],
+    ['has a role and is in a turn', (w) => void Object.assign(w.sessions[1], { state: 'working', handle: 'term_sup' })],
+    ['is a chat in a turn', (w) => void Object.assign(w.sessions[1], { state: 'working', kind: 'chat' })],
+    [
+      'has made no report yet',
+      (w) => {
+        const fresh = session('new', { worktree: shared })
+        w.extraAgents.push({ ...agentRow(fresh), orcaSessionId: undefined, state: undefined, mainAgentState: undefined })
+        w.extraTerminals.push(terminalRow(fresh))
+      }
+    ]
+  ]
+  for (const [name, change] of busy) {
+    it(`sends nothing while another session of the worktree ${name}`, async () => {
+      const { dir, world, pass, journal } = setup([session('s1', { worktree: shared }), DIRTY], [session('s2', { worktree: shared, updatedAt: T0 - 2 * HOUR }), DIRTY])
+      change(world)
+      await pass()
+      assert.deepEqual([world.sent.length, recordOf(dir, 's1').state], [0, 'needs_commit'])
+      assert.match(journal('nudge')[0].detail ?? '', /another session in this worktree/)
+    })
+
+    it(`calls the message off when another session of the worktree ${name} in between`, async () => {
+      const { world, pass } = setup([session('s1', { worktree: shared }), DIRTY], [session('s2', { worktree: shared, updatedAt: T0 - 2 * HOUR }), DIRTY])
+      let lists = 0
+      world.onCli = (args) => {
+        if (args[0] === 'agent' && ++lists === 2) change(world)
+      }
+      await pass()
+      assert.equal(world.sent.length, 0)
+    })
+  }
+
+  it('is not held by a session of the worktree whose terminal is gone', async () => {
+    const { world, pass } = setup([session('s1', { worktree: shared }), DIRTY], [session('s2', { worktree: shared, state: 'working', connected: false }), DIRTY])
+    await pass()
+    assert.deepEqual(world.sent.map((s) => s.identity.sessionId), ['s1'])
+  })
+
+  it('decides again right before the message which session carries the work', async () => {
+    const { world, deps, pass, journal } = setup([session('s1', { worktree: shared }), DIRTY], [session('s2', { worktree: shared, connected: false }), DIRTY])
+    // s2 has the work; it cannot be reached until the second look.
+    await pass({ settings: actSettings({ driverMode: 'observe' }) })
+    const mine = readRecord(deps.paths, 'local:s1', T0).record!
+    let lists = 0
+    world.onCli = (args) => {
+      if (args[0] !== 'agent' || ++lists !== 2) return
+      world.sessions[1].connected = true
+      world.sessions[1].updatedAt = T0 - 30 * MINUTE
+      const theirs = readRecord(deps.paths, 'local:s2', T0).record!
+      writeRecord(deps.paths, { ...theirs, work: mine.work }, theirs.rev)
+      const now = readRecord(deps.paths, 'local:s1', T0).record!
+      writeRecord(deps.paths, { ...now, work: null }, now.rev)
+    }
+    await pass()
+    assert.equal(world.sent.length, 0)
+    assert.match(journal('nudge').at(-1)?.detail ?? '', /called off: .*Session s2/)
+  })
+
+  it('observes chats and sends to them only when the owner said so', async () => {
+    const { dir, world, pass, journal } = setup([session('s1', { kind: 'chat' }), DIRTY])
+    for (const driverMode of ['act'] as const) {
+      await pass({ settings: actSettings({ driverMode }) })
+      assert.deepEqual([world.sent.length, recordOf(dir, 's1').state], [0, 'needs_commit'])
+      const line = journal('nudge').at(-1)
+      assert.equal(line?.result, 'would')
+      assert.match(line?.detail ?? '', driverMode === 'act' ? /chats are not driven/ : /./)
+      world.now += 2 * MINUTE
+    }
+    await pass({ settings: actSettings({ driverDriveChats: true }) })
+    assert.equal(world.sent.length, 1)
+  })
+
+  it('runs no gates for a chat either while chats are not driven', async () => {
+    const { world, pass } = setup([session('s1', { kind: 'chat' }), tree()])
+    world.policy = WITH_GATES
+    await pass({ settings: gateSettings })
+    assert.equal(world.started.length, 0)
+    await pass({ settings: actSettings({ driverRunGates: true, driverDriveChats: true }) })
+    assert.equal(world.started.length, 1)
+  })
+
   it("hands the owner's criteria on when another session takes the work over", async () => {
-    const shared = '/work/shared'
     const { dir, world, deps, pass } = setup([session('s1', { worktree: shared }), DIRTY], [session('s2', { worktree: shared, updatedAt: T0 - 2 * HOUR }), DIRTY])
     await pass()
     const record = recordOf(dir, 's1')
@@ -385,9 +468,9 @@ describe('which sessions are driven', () => {
   it('forgets the times of sessions and panes that are gone, and keeps an event that came during the listing', async () => {
     const { world, deps, pass } = setup([session('s1'), DIRTY], [session('s2'), DIRTY])
     await pass()
-    deps.memory.turnOutcomes.set('tab-s2:leaf-s2', 'success')
+    deps.memory.turnOutcomes.set('tab-s2:leaf-s2', { outcome: 'success', at: T0 })
     world.sessions = world.sessions.slice(0, 1)
-    world.onCli = (args) => void (args[0] === 'terminal' && deps.memory.turnOutcomes.set('tab-new:leaf-new', 'success'))
+    world.onCli = (args) => void (args[0] === 'terminal' && deps.memory.turnOutcomes.set('tab-new:leaf-new', { outcome: 'success', at: T0 }))
     world.now += 2 * MINUTE
     await pass()
     assert.deepEqual([[...deps.memory.statusSince.keys()], [...deps.memory.turnOutcomes.keys()]], [['local:s1'], ['tab-new:leaf-new']])

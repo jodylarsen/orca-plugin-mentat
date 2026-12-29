@@ -8,7 +8,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
 import { gitFactProblem } from './driver-git'
-import { LOCAL_HOST, collectRemoteFacts, completeFacts, canonicalPath, createGitReader, readWorld, sessionLabel, type RemoteFacts, type FactContext, type Target, type World } from './driver-pass-facts'
+import { LOCAL_HOST, collectRemoteFacts, completeFacts, canonicalPath, createGitReader, drivenByWorktree, readWorld, sessionLabel, shadowOf, type FactContext, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
 import { entryFor, errorText, journal, updateOutcome, type GateRunRequest, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
 import { readRecord } from './driver-store'
 import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, SessionFacts, SessionIdentity } from './driver-types'
@@ -99,6 +99,13 @@ async function relist(run: PassRun, judged: SessionIdentity): Promise<string | n
   return movedProblem(judged, found ?? undefined)
 }
 
+/** The session that carries the work of this worktree now instead of this one, or undefined. */
+function shadowNow(run: PassRun, entry: SessionEntry, now: number): string | undefined {
+  const group = run.world.entries.filter((e) => e.place === entry.place)
+  const records = group.flatMap(({ identity }) => readRecord(run.deps.paths, identity.key, now).record ?? [])
+  return shadowOf(entry, drivenByWorktree(group, new Map(records.map((r) => [r.key, r]))))
+}
+
 /** The rules as they are approved now, in the pass's context; text when they cannot be used. */
 function contextNow(run: PassRun): { ctx: FactContext; policySha256: string } | string {
   const policy = run.deps.readPolicy()
@@ -139,10 +146,12 @@ async function lookAgain(run: PassRun, o: Outcome): Promise<SecondLook | string>
   if (!stored) return error ?? 'the record is gone'
   // The intent is this action's own; the guard on it is for actions of an earlier pass.
   const record = withIntent(stored, null)
-  const target: Target = { identity: entry.identity, entry }
+  const shadowedBy = shadowNow(run, entry, now)
+  const target: Target = { identity: entry.identity, entry, ...(shadowedBy !== undefined ? { shadowedBy } : {}) }
   const job = deps.gateJob()
   const facts = completeFacts({ ctx: { ...context.ctx, settings }, world, target, remote, record, gatesRunning: job?.key === judged.key && job.tip === remote.git?.tip, now })
-  const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings, now })
+  const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings, now, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
+  if (shadowedBy !== undefined) return `the work is carried by another session now: ${shadowedBy}`
   return deps.mayAct(target.identity.project) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }
 }
 
