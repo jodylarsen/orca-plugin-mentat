@@ -176,6 +176,8 @@ export interface AgentPluginRecord {
   removedByOwner?: boolean
   /** The tool's own record in which the plugin was seen after an install. Only its absence there says the owner removed it. */
   toolRecord?: string
+  /** Written when the stored state was lost and the owner started it again for another tool: nothing is known of the plugin here. */
+  recordLost?: boolean
 }
 
 export type AgentPluginState = Partial<Record<AgentPluginAgentId, AgentPluginRecord>>
@@ -203,7 +205,8 @@ function recordFrom(raw: unknown): AgentPluginRecord | null {
     detail: text(r.detail, MAX_DETAIL_CHARS),
     at: text(r.at, 40),
     ...(r.removedByOwner === true ? { removedByOwner: true } : {}),
-    ...(text(r.toolRecord, 1024) ? { toolRecord: text(r.toolRecord, 1024) } : {})
+    ...(text(r.toolRecord, 1024) ? { toolRecord: text(r.toolRecord, 1024) } : {}),
+    ...(r.recordLost === true ? { recordLost: true } : {})
   }
 }
 
@@ -274,9 +277,10 @@ function heldState(setup: AgentPluginSetup, owner: AgentPluginAgentId): AgentPlu
       treeHash: '',
       pluginVersion: '',
       hasTools: false,
-      detail: `Mentat's record of this plugin was lost, so it does not know whether the plugin is in ${agent.label} or whether you removed it, and leaves it as it is. Press Install to have it here.`,
+      detail: `Mentat's record of this plugin was lost, so it does not know whether the plugin is in ${agent.label} or whether you removed it, and leaves it as it is. Press Install to have it here, or Remove to take it out.`,
       at: stamp(setup.io),
-      removedByOwner: true
+      removedByOwner: true,
+      recordLost: true
     }
   }
   return held
@@ -710,6 +714,8 @@ export interface AgentPluginAgentView {
   stale: boolean
   /** The owner removed it, so start-up leaves it alone. */
   removedByOwner: boolean
+  /** Its record was lost with the stored state: nothing is known of the plugin in this tool, and both buttons are offered. */
+  recordLost: boolean
   detail: string
   at: string
 }
@@ -724,13 +730,15 @@ export interface AgentPluginsView {
   hasTools: boolean
   /** A problem with the tree, the copy or the state, for the owner. */
   problem: string
+  /** The stored state cannot be read: every tool is unknown, and Install or Remove starts the record again. */
+  stateUnreadable: boolean
   /** False when the installer is switched off in this worker: the buttons then do nothing. */
   available: boolean
   agents: AgentPluginAgentView[]
 }
 
 /** The card's contents, from the stored state. Pure. */
-export function agentPluginsView(input: { state: AgentPluginState; tree: CurrentTree | null; problem: string; autoInstall: boolean; stateDir: string; available: boolean }): AgentPluginsView {
+export function agentPluginsView(input: { state: AgentPluginState; tree: CurrentTree | null; problem: string; stateUnreadable?: boolean; autoInstall: boolean; stateDir: string; available: boolean }): AgentPluginsView {
   const { state, tree } = input
   return {
     autoInstall: input.autoInstall,
@@ -738,6 +746,7 @@ export function agentPluginsView(input: { state: AgentPluginState; tree: Current
     pluginVersion: tree?.version ?? '',
     hasTools: tree?.hasTools ?? false,
     problem: input.problem,
+    stateUnreadable: input.stateUnreadable === true,
     available: input.available,
     agents: AGENT_PLUGIN_AGENTS.map((agent) => {
       const record = state[agent.id]
@@ -751,6 +760,7 @@ export function agentPluginsView(input: { state: AgentPluginState; tree: Current
         hasTools: record?.hasTools ?? false,
         stale: Boolean(record && tree && record.status === 'installed' && record.treeHash !== tree.treeHash),
         removedByOwner: record?.removedByOwner === true,
+        recordLost: record?.recordLost === true,
         detail: record?.detail ?? '',
         at: record?.at ?? ''
       }

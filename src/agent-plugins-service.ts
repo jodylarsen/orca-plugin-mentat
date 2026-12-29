@@ -157,7 +157,7 @@ export function createAgentPluginsService(options: {
       }
       // Read at every view: the problem goes away when the file can be read again.
       const stored = loadAgentPluginState(stateDir, setup?.io.fs ?? nodeTreeFs, setup?.io.home)
-      return agentPluginsView({ state: stored.state, tree, problem: stored.problem ? stateProblem || stored.problem : problem, autoInstall: options.autoInstall(), stateDir, available: Boolean(setup) })
+      return agentPluginsView({ state: stored.state, tree, problem: stored.problem ? stateProblem || stored.problem : problem, stateUnreadable: Boolean(stored.problem), autoInstall: options.autoInstall(), stateDir, available: Boolean(setup) })
     }
   }
 }

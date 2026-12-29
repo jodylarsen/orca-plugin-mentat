@@ -139,10 +139,12 @@ describe('worker: agent plugins at start-up', () => {
     assert.equal(fs.existsSync(stableCopyDir(paths.stateDir)), false)
     const snap: any = await w.request('supervisor.snapshot')
     assert.match(snap.agentPlugins.problem, /record of the agent plugins .* cannot be read, so it does not know what you removed/)
+    assert.equal(snap.agentPlugins.stateUnreadable, true)
     assert.deepEqual(snap.agentPlugins.agents.map((a: any) => a.status), ['unknown', 'unknown', 'unknown'])
     // The owner's press starts the record again; the problem goes.
     const after: any = await w.request('agentPlugins.install', { agent: 'codex' })
     assert.equal(after.agentPlugins.problem, '')
+    assert.deepEqual([after.agentPlugins.stateUnreadable, after.agentPlugins.agents.map((a: any) => a.recordLost)], [false, [true, false, true]])
     assert.deepEqual(after.agentPlugins.agents.map((a: any) => [a.status, a.removedByOwner]), [['removed', true], ['installed', false], ['removed', true]])
     await w.deactivate()
   })

@@ -156,3 +156,31 @@ test('agent plugins: every text that came from an agent tool or the machine is e
   assert.equal(html.includes('onerror="'), false)
   assert.equal(html.split('&lt;img').length - 1, 11, 'the texts are there, escaped')
 })
+
+test('agent plugins: with the stored state lost, a tool nothing is known of offers Remove as the problem text says', () => {
+  const unknown = (id, label) => agent({ id, label, status: 'unknown', found: false, executable: '', pluginVersion: '', hasTools: false, at: '' })
+  const agents = [unknown('claude', 'Claude Code'), unknown('codex', 'Codex'), unknown('antigravity', 'Antigravity')]
+  const lost = agentPluginsHtml(view({ agents, stateUnreadable: true, problem: 'Press Install or Remove for an agent tool to start the record again.' }), {})
+  for (const id of ['claude', 'codex', 'antigravity']) {
+    assert.match(row(lost, id), /data-agent-plugins-action="remove"[^>]*>Remove</, id)
+    assert.doesNotMatch(row(lost, id), /disabled/, id)
+    assert.match(row(lost, id), /Not checked yet/, id)
+  }
+  // Without that problem, a tool nothing is known of has nothing to remove.
+  const first = agentPluginsHtml(view({ agents, stateUnreadable: false }), {})
+  assert.match(row(first, 'codex'), /data-agent-plugins-action="remove" data-agent="codex" disabled>Remove</)
+})
+
+test('agent plugins: a tool whose record was lost says so, not that the owner removed it, and offers both buttons', () => {
+  const lostRecord = agent({ id: 'codex', label: 'Codex', status: 'removed', removedByOwner: true, recordLost: true, pluginVersion: '', hasTools: false, detail: "Mentat's record of this plugin was lost." })
+  assert.equal(agentStateText(lostRecord), 'Record lost')
+  const html = agentPluginsHtml(view({ agents: [agent(), lostRecord, agent({ id: 'antigravity', label: 'Antigravity', status: 'removed', removedByOwner: true })] }), {})
+  assert.match(row(html, 'codex'), /Record lost/)
+  assert.doesNotMatch(row(html, 'codex'), /Removed by you/)
+  assert.match(row(html, 'codex'), /data-agent-plugins-action="install" data-agent="codex">Install</)
+  assert.match(row(html, 'codex'), /data-agent-plugins-action="remove" data-agent="codex">Remove</)
+  assert.match(row(html, 'codex'), /Mentat leaves this tool as it is until you press Install or Remove\./)
+  // A tool the owner did remove is worded as before and has no Remove.
+  assert.match(row(html, 'antigravity'), /Removed by you/)
+  assert.match(row(html, 'antigravity'), /data-agent-plugins-action="remove" data-agent="antigravity" disabled>Remove</)
+})

@@ -471,7 +471,13 @@ describe('agent plugins: start-up', () => {
     assert.equal(w.calls.length, 2)
     const state = stored(w)
     assert.equal(state.codex?.status, 'installed')
+    assert.equal(state.codex?.recordLost, undefined)
+    const shown = agentPluginsView({ state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
+    assert.deepEqual(shown.agents.map((a) => a.recordLost), [true, false, true])
+    assert.equal(shown.stateUnreadable, false)
+    assert.equal(agentPluginsView({ state: {}, tree: null, problem: 'x', stateUnreadable: true, autoInstall: true, stateDir: w.stateDir, available: true }).stateUnreadable, true)
     for (const id of ['claude', 'antigravity'] as const) {
+      assert.equal(state[id]?.recordLost, true, id)
       assert.deepEqual([state[id]?.status, state[id]?.removedByOwner, state[id]?.found], ['removed', true, true], id)
       assert.match(state[id]?.detail ?? '', /record of this plugin was lost/)
     }
@@ -480,6 +486,9 @@ describe('agent plugins: start-up', () => {
     const next = await syncAgentPlugins(w.setup, { autoInstall: true })
     assert.equal(next.stateProblem, '')
     assert.deepEqual(w.calls, ['codex plugin add mentat@mentat --json'], 'only the tool the owner installed into is refreshed')
+    // Remove for a tool whose record was lost runs the removal and makes it an ordinary Remove.
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual([w.calls.at(-1), stored(w).antigravity?.status, stored(w).antigravity?.recordLost], ['agy plugin uninstall mentat', 'removed', undefined])
   })
 
   for (const press of ['Install', 'Remove'] as const) {

@@ -5,6 +5,7 @@ import { esc } from './mindmap.js'
 
 /** An agent tool's state in the owner's words. An unknown state reads as not checked. */
 export function agentStateText(agent) {
+  if (agent.recordLost) return 'Record lost'
   if (agent.status === 'installed') return agent.stale ? 'Installed, out of date' : 'Installed'
   if (agent.status === 'failed') return agent.removedByOwner ? 'Removal failed' : 'Install failed'
   if (agent.status === 'not-found') return 'Not found on this machine'
@@ -15,14 +16,16 @@ export function agentStateText(agent) {
 
 const STATE_CLASS = { installed: 'c-done', failed: 'c-error' }
 
-function agentRow(agent, ui, off) {
+function agentRow(agent, ui, off, stateUnreadable) {
   const id = esc(agent.id)
   const installed = agent.status === 'installed'
   const busyInstall = ui.busy === `install:${agent.id}`
   const busyRemove = ui.busy === `remove:${agent.id}`
   const armed = ui.confirmRemove === agent.id
   // Remove is for what is, or may still be, in the agent tool: an install, or anything that failed half way.
-  const canRemove = installed || agent.status === 'failed'
+  // Also for what Mentat no longer knows: a lost record, and every tool while the stored state cannot be read.
+  const notKnown = agent.recordLost === true || (stateUnreadable && agent.status === 'unknown')
+  const canRemove = installed || agent.status === 'failed' || notKnown
   const facts = installed
     ? [agent.pluginVersion ? `version ${esc(agent.pluginVersion)}` : '', agent.hasTools ? 'with the review tools' : 'skills only, without the review tools'].filter(Boolean)
     : []
@@ -30,7 +33,8 @@ function agentRow(agent, ui, off) {
   if (installed && agent.stale) hints.push('This Mentat has a newer plugin. Press Reinstall to bring it up to date.')
   if (!agent.found && ['installed', 'failed', 'removed'].includes(agent.status)) hints.push('Its command is not on PATH now, so nothing can be changed here.')
   if (agent.status === 'not-found') hints.push('Mentat looks for it on PATH when it starts, and when you press Install.')
-  if (agent.status === 'removed') hints.push('Mentat leaves it out at every start until you press Install.')
+  if (agent.recordLost) hints.push('Mentat leaves this tool as it is until you press Install or Remove.')
+  else if (agent.status === 'removed') hints.push('Mentat leaves it out at every start until you press Install.')
   const spinner = '<span class="mm-spinner" aria-hidden="true"></span> '
   const installLabel = busyInstall ? `${spinner}Installing` : installed ? 'Reinstall' : 'Install'
   const removeLabel = busyRemove ? `${spinner}Removing` : armed ? 'Press again to remove' : 'Remove'
@@ -66,7 +70,7 @@ export function agentPluginsHtml(view, ui = {}) {
       ${view.available ? '' : '<div class="ins-k c-error">The installer is not available in this Mentat, so nothing here can be changed.</div>'}
       ${view.problem ? `<div class="ins-k c-error">${esc(view.problem)}</div>` : ''}
       ${view.hasTools ? '' : '<div class="ins-k">This Mentat has no review tool server for agents, so the plugin is installed with its skills only.</div>'}
-      ${view.agents.map((agent) => agentRow(agent, ui, off)).join('')}
+      ${view.agents.map((agent) => agentRow(agent, ui, off, view.stateUnreadable === true)).join('')}
       <label class="review-row agent-plugin-auto"><input type="checkbox" data-agent-plugins-field="auto"${view.autoInstall ? ' checked' : ''}${off ? ' disabled' : ''}> Install and keep current when Mentat starts</label>
       <div class="ins-k">The agent tools read the plugin from <span class="agent-plugin-path">${esc(view.stableDir)}</span>, a copy that stays in place when Mentat is updated.</div>
     </div>`
