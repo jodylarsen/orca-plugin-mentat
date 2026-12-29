@@ -18,9 +18,17 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { slugProject } from './blocker-document'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
-import type { ProjectBriefingStatus } from './protocol'
+import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
 import { deriveSessionState } from './session-states'
-import { TERMINAL_LIST_LIMIT, isProjectExcluded, type CliRunner } from './supervisor-state'
+import {
+  TERMINAL_LIST_LIMIT,
+  isProjectExcluded,
+  ledgerWarning,
+  readDecisionDrafts,
+  readLedgerDetailed,
+  type CliRunner,
+  type SupervisorPaths
+} from './supervisor-state'
 
 /** An agent's last message is kept to this length. */
 export const LAST_MESSAGE_MAX_CHARS = 2_000
@@ -219,12 +227,34 @@ export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldF
   }
 }
 
+/** A project's owner questions without an answer. `error`: they could not be read, and `drafts` says nothing. */
+export interface OpenDrafts {
+  project: string
+  drafts: readonly DecisionDraft[]
+  error?: string
+}
+
+/** The terminals of the sessions that raised these questions. The caller must check for an `error` first. */
+export function openQuestionHandles(open: readonly OpenDrafts[]): Set<string> {
+  return new Set(open.flatMap((p) => p.drafts.flatMap((d) => str(d.terminal) ?? [])))
+}
+
 /**
- * Terminals whose owner question is still pending. A status that carries an `error` lists no
- * drafts because it could not read them: the caller must check for that.
+ * Every decision draft the owner has not answered. One that was handed to a session (`sent`) is
+ * still open: that only says who asks. `getBriefingStatuses` leaves those out of `pendingDrafts`.
  */
-export function openQuestionHandles(statuses: readonly ProjectBriefingStatus[]): Set<string> {
-  return new Set(statuses.flatMap((s) => s.pendingDrafts.flatMap((d) => str(d.terminal) ?? [])))
+export function readOpenDrafts(paths: SupervisorPaths, excludedProjects?: string): OpenDrafts[] {
+  const projects = (readTextIfPresent(path.join(paths.plansDir, 'projects')) ?? '').split(/\s+/).filter((p) => /^[a-z0-9-]+$/.test(p))
+  const ledger = readLedgerDetailed(paths)
+  const ledgerError = ledgerWarning(ledger)
+  return projects
+    .filter((project) => !isProjectExcluded(project, excludedProjects))
+    .map((project) => {
+      const { drafts, error: draftError } = readDecisionDrafts(paths, project)
+      const answered = new Set(ledger.events.filter((e) => e.project === project && e.kind === 'answer').flatMap((e) => (e.ids ?? []).map(String)))
+      const error = [draftError, ledgerError].filter(Boolean).join('; ')
+      return { project, drafts: drafts.filter((d) => !answered.has(String(d.id))), ...(error ? { error } : {}) }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +550,18 @@ export interface HoldSourceDeps {
   excludedProjects?: string
   /** `getBriefingStatuses`. */
   readBriefingStatuses: () => ProjectBriefingStatus[]
+  /** `readOpenDrafts`. Without it, holds are an error as soon as any question was ever handed out: it may still be open. */
+  readOpenDrafts?: () => OpenDrafts[]
+}
+
+/** The open questions as far as the briefing statuses show them, which is up to the first hand-out. */
+function pendingAsOpen(statuses: readonly ProjectBriefingStatus[]): OpenDrafts[] {
+  return statuses.map(({ project, pendingDrafts, cooldownUntil }) => ({
+    project,
+    drafts: pendingDrafts,
+    // Set by the first question handed out, and never cleared.
+    ...(cooldownUntil > 0 ? { error: 'questions were handed out, and whether they are answered was not read' } : {})
+  }))
 }
 
 /** Everything that can hold a session back, or why it could not all be read: the pass then drives nothing. */
@@ -528,14 +570,15 @@ export function collectHoldSources(deps: HoldSourceDeps): { sources: HoldSources
     const paused = deps.readPaused()
     if (paused.error) return { error: reasonOf('paused list', paused.error) }
     const statuses = deps.readBriefingStatuses()
-    const unread = statuses.find((s) => s.error)
+    const open = deps.readOpenDrafts ? deps.readOpenDrafts() : pendingAsOpen(statuses)
+    const unread = [...statuses, ...open].find((s) => s.error)
     if (unread) return { error: reasonOf(`owner questions of ${unread.project}`, unread.error) }
     return {
       sources: {
         pausedProjects: new Set(paused.projects),
         pausedAgents: new Set(paused.agents),
         excluded: (project) => isProjectExcluded(project, deps.excludedProjects),
-        openQuestionHandles: openQuestionHandles(statuses)
+        openQuestionHandles: openQuestionHandles(open)
       }
     }
   } catch (err: unknown) {

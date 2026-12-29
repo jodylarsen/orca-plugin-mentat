@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, it } from 'node:test'
 import {
   LAST_MESSAGE_MAX_CHARS,
@@ -11,6 +14,7 @@ import {
   openQuestionHandles,
   orcaRuntimeId,
   readFileFacts,
+  readOpenDrafts,
   readOwnerDraft,
   readPermissionWaits,
   roleFact,
@@ -25,7 +29,7 @@ import {
   type RoleSourceDeps
 } from './driver-facts'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
-import type { CliRunner } from './supervisor-state'
+import { defaultPaths, getBriefingStatuses, type CliRunner } from './supervisor-state'
 
 const NOW = 1_800_000_000_000
 const TERMINAL = { handle: 'term_1', worktreePath: '/work/repo/x', tabId: 'tab', leafId: 'leaf', connected: true, writable: true, verdict: 'live' }
@@ -177,12 +181,12 @@ describe('statusSinceFor', () => {
   })
 })
 
-it('openQuestionHandles collects the terminals of pending drafts', () => {
-  const statuses = [
-    { pendingDrafts: [{ terminal: 'a' }, {}] as DecisionDraft[] },
-    { pendingDrafts: [{ terminal: 'b' }] as DecisionDraft[] }
-  ] as ProjectBriefingStatus[]
-  assert.deepEqual([...openQuestionHandles(statuses)], ['a', 'b'])
+it('openQuestionHandles collects the terminals of open drafts', () => {
+  const open = [
+    { project: 'alpha', drafts: [{ terminal: 'a' }, {}] as DecisionDraft[] },
+    { project: 'beta', drafts: [{ terminal: 'b' }] as DecisionDraft[] }
+  ]
+  assert.deepEqual([...openQuestionHandles(open)], ['a', 'b'])
 })
 
 it('bootTimeMs', () => assert.equal(bootTimeMs(10_000, 4), 6_000))
@@ -406,6 +410,69 @@ describe('collectHoldSources', () => {
       const got = collectHoldSources({ ...deps, ...change })
       assert.ok('error' in got && got.error.length > 0 && !got.error.includes('\n'))
     }
+  })
+})
+
+describe('an owner question', () => {
+  const draft = (id: string, terminal: string) => ({ id, tasks: 'T1', evidence: 'e', question: 'Go on?', options: ['yes', 'no'], recommendation: 'yes', impact: 'i', parallel: 'p', terminal })
+  const inPlans = (test: (world: { deps: HoldSourceDeps; decisions: (project: string, text: string) => void; ledger: (kind: string, ids: string[], project?: string) => void }) => void) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'driver-facts-'))
+    try {
+      const root = defaultPaths(home)
+      const paths = { ...root, stateDir: path.join(home, 'state'), plansDir: path.join(home, 'plans'), ledgerPath: path.join(home, 'state', 'ledger.jsonl') }
+      for (const dir of [paths.stateDir, path.join(paths.plansDir, 'decisions')]) fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'alpha\nbeta\n')
+      test({
+        deps: {
+          readPaused: () => ({ projects: [], agents: [] }),
+          readBriefingStatuses: () => getBriefingStatuses('beta', paths),
+          readOpenDrafts: () => readOpenDrafts(paths, 'beta')
+        },
+        decisions: (project, text) => fs.writeFileSync(path.join(paths.plansDir, 'decisions', `${project}.json`), text),
+        ledger: (kind, ids, project = 'alpha') => fs.appendFileSync(paths.ledgerPath, `${JSON.stringify({ kind, project, ids, detail: 'd', at: NOW })}\n`)
+      })
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true })
+    }
+  }
+  const open = (deps: HoldSourceDeps): boolean => {
+    const got = collectHoldSources(deps)
+    assert.ok('sources' in got, 'error' in got ? got.error : '')
+    return holdFact(ident(), got.sources).ownerQuestionOpen
+  }
+
+  it('holds its session as a draft and while it is handed out, until it is answered', () => {
+    inPlans(({ deps, decisions, ledger }) => {
+      assert.equal(open(deps), false)
+      decisions('alpha', JSON.stringify([draft('D1', 'term_1')]))
+      assert.equal(open(deps), true, 'draft')
+      ledger('sent', ['D1'])
+      assert.equal(open(deps), true, 'sent')
+      ledger('reported', ['D1'])
+      assert.equal(open(deps), true, 'kept on hold by the owner')
+      ledger('answer', ['D1'], 'other')
+      assert.equal(open(deps), true, 'an answer in another project')
+      ledger('answer', ['D1'])
+      assert.equal(open(deps), false, 'answered')
+    })
+  })
+  it('is an error when a decisions file or the ledger cannot be read, except of an excluded project', () => {
+    inPlans(({ deps, decisions }) => {
+      const only = { ...deps, readBriefingStatuses: () => [] }
+      decisions('beta', '{')
+      assert.ok('sources' in collectHoldSources(only))
+      decisions('alpha', '{')
+      assert.ok('error' in collectHoldSources(only))
+    })
+  })
+  it('is an error once a question was handed out and nothing reads the ones that are still open', () => {
+    inPlans(({ deps, decisions, ledger }) => {
+      const { readOpenDrafts: _reader, ...old } = deps
+      decisions('alpha', JSON.stringify([draft('D1', 'term_1')]))
+      assert.equal(open(old), true)
+      ledger('sent', ['D1'])
+      assert.ok('error' in collectHoldSources(old))
+    })
   })
 })
 
