@@ -354,6 +354,11 @@ function goneBranch(git: GitFact, work: WorkItem): string | null {
   return git.upstream ?? (other?.ahead === null ? other.name : null)
 }
 
+/** Why nobody can say whether the branch is pushed, or may be asked to push it: it goes to a remote the driver does not read. Null: it does not. */
+export function unreadRemote({ branch, otherRemote }: GitFact): string | null {
+  return otherRemote === undefined ? null : `the branch ${quoteName(branch)} tracks the remote ${quoteName(otherRemote)}, and the driver reads only origin`
+}
+
 /** The work's base on `origin` has the tip, so there is nothing left to push, whatever became of the branch. */
 function landedOnOrigin(git: GitFact, work: WorkItem): boolean {
   // A local base has a `baseRef` without `origin/`, or a `base` that is named like it.
@@ -398,6 +403,8 @@ function pushed(facts: SessionFacts, work: WorkItem): Finding {
   const remote = quoteName(name ?? '')
   if (ahead === 0) return ['met', `tip ${shortSha(git.tip)} is on ${remote}`]
   if (landedOnOrigin(git, work)) return ['met', `tip ${shortSha(git.tip)} is in ${quoteName(`origin/${work.base}`)}`]
+  const unread = unreadRemote(git)
+  if (unread !== null) return ['unknown', unread]
   if (ahead !== null) return ['unmet', `${ahead} commits are not on ${remote}`]
   if (!maybeDeletedAtMerge(facts, work)) return ['unmet', name === null ? `origin has no branch ${quoteName(git.branch)}` : `${remote} no longer exists`]
   const gone = goneBranch(git, work)

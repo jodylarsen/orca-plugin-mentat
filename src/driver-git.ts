@@ -13,6 +13,7 @@ import { execFile, type ChildProcess, type ExecFileException, type ExecFileOptio
 import os from 'node:os'
 import path from 'node:path'
 import { CONFIG_LIST, FILTER_QUESTION, filtersOff, uncertainChange, withGitOptions } from './driver-git-filters'
+import { cleanText } from './driver-scrub'
 import type { GitFact } from './driver-types'
 import { buildTestEnv } from './pr-lifecycle-test'
 
@@ -283,12 +284,12 @@ async function optional(git: Git, ...args: string[]): Promise<string | null> {
   throw new GitReadError(`git ${args[0]} failed`)
 }
 
-/** The runner with every filter program switched off, and the names of those; or why that cannot be done. */
-async function withoutFilters(git: GitRunner, worktreePath: string): Promise<{ git: GitRunner; names: ReadonlySet<string> } | { problem: string }> {
+/** The runner with every filter program switched off, the names of those, and the configuration they were found in; or why that cannot be done. */
+async function withoutFilters(git: GitRunner, worktreePath: string): Promise<{ git: GitRunner; names: ReadonlySet<string>; config: string } | { problem: string }> {
   const res = await git(worktreePath, CONFIG_LIST)
   if (res.code !== 0) return { problem: 'the git configuration could not be read' }
   const off = filtersOff(res.stdout)
-  return 'problem' in off ? off : { git: withGitOptions(git, off.options), names: off.names }
+  return 'problem' in off ? off : { git: withGitOptions(git, off.options), names: off.names, config: res.stdout }
 }
 
 /**
@@ -379,6 +380,17 @@ function checkSameCommit(tip: string, { oid }: StatusV2): void {
   if (oid !== tip) throw new GitReadError('HEAD moved during the read')
 }
 
+/**
+ * The remote `branch` is set to track, from the output of `CONFIG_LIST`; null for `origin`, for a
+ * branch of this repository and for none. `status` names no upstream when the remote has no fetch rule
+ * or is given as a URL, so the setting itself is read. A URL can hold a password, which is redacted.
+ */
+function otherRemote(config: string, branch: string): string | null {
+  const prefix = `branch.${branch}.remote\n`
+  const remote = config.split('\0').filter((entry) => entry.startsWith(prefix)).at(-1)?.slice(prefix.length) ?? ''
+  return branch === '' || ['', '.', 'origin'].includes(remote) ? null : cleanText(remote.replace(/\/\/[^/]*@/, '//'))
+}
+
 type RemoteBranches = Pick<GitFact, 'upstream' | 'ahead' | 'tracked'>
 
 /** What HEAD is set to track, by its remote and full ref, whether or not that still exists; null when it is nothing. */
@@ -420,8 +432,9 @@ async function readRemoteBranches(git: Git, status: StatusV2, tip: string): Prom
   }
 }
 
-/** What `readFact` needs besides git: the filters that are switched off, and who asks which files are under them. */
+/** What `readFact` needs besides git: the configuration, the filters of it that are switched off, and who asks which files are under them. */
 interface FilterQuestion {
+  config: string
   names: ReadonlySet<string>
   ask: (input: string) => Promise<string>
 }
@@ -444,6 +457,7 @@ async function readFact(git: Git, cwd: string, baseHint: string, filters: Filter
   ])
   if (!/^\d+$/.test(commitSeconds)) throw new GitReadError('git log gave no commit time')
   const remote = remoteUrl ? parseRemoteUrl(remoteUrl) : null
+  const other = otherRemote(filters.config, status.branch)
   const fact: GitFact = {
     tip,
     branch: status.branch,
@@ -451,6 +465,7 @@ async function readFact(git: Git, cwd: string, baseHint: string, filters: Filter
     untracked: status.untracked,
     ...(treeUnknown !== null ? { treeUnknown } : {}),
     ...remotes,
+    ...(other !== null ? { otherRemote: other } : {}),
     base: base?.name ?? null,
     baseRef: base?.ref ? shortRef(base.ref) : null,
     aheadOfBase: compared.aheadOfBase,
@@ -475,7 +490,7 @@ export async function collectGitFact(git: GitRunner, worktreePath: string, baseH
   const run: Git = (...args) => off.git(worktreePath, args)
   const ask = async (input: string): Promise<string> => requiredOutput(await off.git(worktreePath, FILTER_QUESTION, { input }), 'check-attr')
   try {
-    return await readFact(run, worktreePath, baseHint, { names: off.names, ask })
+    return await readFact(run, worktreePath, baseHint, { config: off.config, names: off.names, ask })
   } catch (err: unknown) {
     if (err instanceof GitReadError) return null
     throw err

@@ -66,7 +66,7 @@ export function computeFactsKey(state: WorkState, facts: SessionFacts, { asksFor
   const { git, pr, review, gates } = facts
   const basis = [
     state,
-    git && [git.tip, git.branch, git.dirty > 0, git.untracked > 0, git.upstream, git.ahead, git.mergedIntoBase, git.base, git.baseRef, ...(git.tracked ? [git.tracked.name, git.tracked.ahead] : []), ...(git.treeUnknown !== undefined ? ['tree unknown'] : [])],
+    git && [git.tip, git.branch, git.dirty > 0, git.untracked > 0, git.upstream, git.ahead, git.mergedIntoBase, git.base, git.baseRef, ...(git.tracked ? [git.tracked.name, git.tracked.ahead] : []), ...(git.otherRemote !== undefined ? ['remote', git.otherRemote] : []), ...(git.treeUnknown !== undefined ? ['tree unknown'] : [])],
     pr && pr !== 'none'
       ? [pr.number, pr.head, pr.base, pr.ci, [...pr.ciFailing].sort(), pr.draft, asksForConflict && pr.mergeable === 'no', pr.merged, pr.closed]
       : [pr, facts.prSource],

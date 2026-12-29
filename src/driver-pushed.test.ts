@@ -199,14 +199,51 @@ describe('pushed, on a real repository', { skip: hasGit ? false : 'git is not in
     const { tree } = makeRepos()
     tree.commit('work')
     for (const ref of ['refs/remotes/other/fix-y', 'refs/heads/origin/fix-y', 'refs/tags/origin/fix-y']) tree.git('update-ref', ref, 'HEAD')
-    for (const [remote, branch] of [['other', 'fix-y'], ['.', 'origin/fix-y']]) {
+    for (const [remote, branch, state] of [['other', 'fix-y', 'blocked'], ['.', 'origin/fix-y', 'needs_push']]) {
       tree.git('config', 'remote.other.fetch', '+refs/heads/*:refs/remotes/other/*')
       tree.git('config', 'branch.fix-y.remote', remote)
       tree.git('config', 'branch.fix-y.merge', `refs/heads/${branch}`)
       const fact = await readFact(tree)
       assert.deepEqual([fact?.upstream, fact?.ahead, fact?.tracked], [null, null, undefined], remote)
-      assert.equal(judge(fact).state, 'needs_push')
+      assert.equal(judge(fact).state, state)
     }
+  })
+
+  it('is unknown for a branch that tracks another remote than origin, and asks for no push', async () => {
+    const { repo, tree } = makeRepos()
+    const fork = path.join(path.dirname(repo.dir), 'fork.git')
+    fs.mkdirSync(fork)
+    checkout(fork).git('init', '-q', '--bare')
+    tree.git('remote', 'add', 'fork', fork)
+    tree.commit('one')
+    tree.git('push', '-q', '-u', 'fork', 'fix-y')
+    const isUnread = async (name: string): Promise<void> => {
+      const fact = await readFact(tree)
+      assert.equal(fact?.otherRemote, name)
+      const got = judge(fact)
+      assert.deepEqual([got.status, got.state, got.rule, got.body], ['unknown', 'blocked', 'unverifiable', ''])
+      for (const text of [got.evidence, got.reason]) assert.ok(text.includes(`tracks the remote "${name}"`) && text.includes('the driver reads only origin'), text)
+    }
+    await isUnread('fork')
+    tree.commit('two')
+    await isUnread('fork')
+    // Without a fetch rule git names no upstream, but the remote is still the one the branch is set to.
+    tree.git('config', '--unset-all', 'remote.fork.fetch')
+    await isUnread('fork')
+    // A URL can stand in place of a name, with a password in it.
+    tree.git('config', 'branch.fix-y.remote', 'https://user:MARKERSECRET@forge.example/fork/repo.git')
+    const byUrl = await readFact(tree)
+    assert.ok(byUrl?.otherRemote)
+    assert.doesNotMatch(JSON.stringify([byUrl, judge(byUrl)]), /MARKERSECRET/)
+    tree.git('config', 'branch.fix-y.remote', 'fork')
+    // What origin holds is proof whatever the branch tracks.
+    tree.git('push', '-q', 'origin', 'fix-y')
+    assert.deepEqual([judge(await readFact(tree)).status, judge(await readFact(tree)).state], ['met', 'needs_pr'])
+    tree.commit('three')
+    await isUnread('fork')
+    tree.git('config', 'branch.fix-y.remote', 'origin')
+    const back = await readFact(tree)
+    assert.deepEqual([back?.otherRemote, judge(back).state], [undefined, 'needs_push'])
   })
 
   it('is met once the base on origin has the tip, although the branch itself was never pushed or is deleted', async () => {
@@ -248,6 +285,14 @@ describe('pushed, for the base of the work', () => {
     assertPushTarget(judge(gone), 'fix-x', 'review/x')
     const base = gitFact({ upstream: null, ahead: null, tracked: { name: 'origin/main', ahead: 2 } })
     assert.equal(decide({ facts: facts({ git: base }) }).decision.state, 'needs_push')
+  })
+
+  it('tells of another remote once, not again at each commit', () => {
+    const at = (tip: string) => facts({ git: gitFact({ tip, upstream: null, ahead: null, otherRemote: 'fork' }), gates: gates({ tip }) })
+    const first = decide({ facts: at('a'.repeat(40)) })
+    assert.deepEqual([first.decision.alarms.map((a) => a.kind), first.decision.actions.map((a) => a.kind)], [['criterion-unverifiable'], ['escalate']])
+    const next = decide({ record: first.record, facts: at('b'.repeat(40)) })
+    assert.deepEqual([next.decision.state, next.decision.alarms, next.decision.actions], ['blocked', [], []])
   })
 
   it('names a long branch in full', () => {

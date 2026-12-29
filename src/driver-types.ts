@@ -177,9 +177,8 @@ export interface GitFact {
   /** Untracked files that no ignore rule covers. */
   untracked: number
   /**
-   * Why it is not known whether the tree is clean: a file under a git filter looks changed, and the
-   * driver runs no filter program. The tree is then neither clean nor dirty, whatever the counts say;
-   * they are what git reports without the filter.
+   * Why it is not known whether the tree is clean: a file under a git filter looks changed, and the driver
+   * runs no filter program. The tree is then neither clean nor dirty, whatever the counts say.
    */
   treeUnknown?: string
   /**
@@ -192,12 +191,13 @@ export interface GitFact {
   ahead: number | null
   /** The branch of `origin` under another name that this one is set to track, which may be the base. `ahead` as above. */
   tracked?: { name: string; ahead: number | null }
+  /** The remote this branch is set to track when that is not `origin`, the only one the driver reads. */
+  otherRemote?: string
   /** The base branch the collector resolved (project rules, then the remote's default branch); null when none. */
   base: string | null
   /**
-   * The exact ref the base comparisons used, for example `origin/main`; null when the base could
-   * not be resolved. A base the project rules name is never replaced by another branch: when it
-   * does not resolve, `base` still names it and the comparisons are null.
+   * The exact ref the base comparisons used, e.g. `origin/main`; null when the base could not be resolved. A
+   * base the rules name is never replaced: when it does not resolve, `base` still names it, comparisons are null.
    */
   baseRef?: string | null
   /** Commits on HEAD that the base branch lacks; null when the base could not be resolved. */

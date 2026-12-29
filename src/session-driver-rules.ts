@@ -41,7 +41,7 @@ import {
   undraftStep,
   type NudgeStep
 } from './session-driver-nudges'
-import { couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, oneLine } from './work-item'
+import { couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, oneLine, unreadRemote } from './work-item'
 
 /** What one rule says, before the guards. */
 export interface Verdict {
@@ -339,6 +339,11 @@ function pushRule(ctx: WorkContext): Verdict | null {
   if (maybeDeletedAtMerge(ctx.input.facts, ctx.work)) {
     const { pr } = ctx.input.facts
     return pr && pr !== 'none' ? coverageUnknown(pr) : factsUnknown('The remote branch is gone and the forge could not be read.')
+  }
+  const unread = unreadRemote(ctx.git)
+  if (unread !== null) {
+    const news = { newsKey: `other-remote:${ctx.work.key}:${ctx.git.otherRemote}` }
+    return { ...unverifiable(`Pushed cannot be checked: ${unread}.`, 'make the branch track origin or drop the criterion'), ...news }
   }
   const lacking = name === null ? `The branch ${quoteName(ctx.git.branch)} is not on origin.` : `The remote branch ${quoteName(name)} no longer exists.`
   return nudge('needs_push', 'push', ahead === null ? lacking : `${ahead} commits are not on ${quoteName(name ?? '')}.`, pushStep(ctx.git.branch))

@@ -113,8 +113,16 @@ missing commits are counted against, and never where a push is asked to go. When
 forge cannot be read, it may have been deleted at a merge, so nothing is asked for.
 
 That a branch tracks the base says nothing. Only when the base on `origin` itself has the tip is there
-nothing left to push, and the criterion is met with that evidence. An upstream on another remote, or a
-local branch named like a remote one, proves nothing. A reference that is there and cannot be compared
+nothing left to push, and the criterion is met with that evidence. A local branch named like a remote
+one proves nothing.
+
+The driver reads only `origin`. When the branch is set to track another remote (`branch.<name>.remote`, a
+name or a URL) and `origin` does not have the tip, `pushed` is unknown with the reason that the branch
+tracks a remote the driver does not read (`otherRemote`). The work is then `blocked` with rule
+`unverifiable` and on the list, told of once, and no push is asked for: the branch may not be meant for
+`origin`. When `origin` does have the tip, that is proof whatever the branch tracks.
+
+A reference that is there and cannot be compared
 fails the whole git read, so the criterion is unknown. The push message always names the work's own
 branch as the target, in full, and says that the target has that same name whatever the branch tracks.
 
@@ -222,6 +230,7 @@ action is due, subject to the guards in §4.2.
 | 18a | A required gate could not be run on this tip (command not found, folder missing), and none failed | `blocked` | `unverifiable` | escalate; the run is tried again after 30 minutes, before a fix round for another gate, and is no fix round |
 | 18 | A required gate failed on this tip | `gates_failed`, or `blocked` past `maxGateRounds` | `fix-gates` / `round-cap` | nudge with the failures / escalate |
 | 19 | A required gate has no receipt for this tip | `gates_due` | `run-gates` | run the gates; a diff guard without a merge base is not started and waits with that reason |
+| 19a | As 20, and the branch tracks another remote than `origin` | `blocked` | `unverifiable` | escalate |
 | 20 | `pushed` wanted, and no branch of `origin` that counts for the work (§3) has the tip | `needs_push` | `push` | nudge |
 | 21 | A pull-request criterion wanted, forge not set up | `blocked` | `unverifiable` | escalate |
 | 22 | Forge read failed | `unknown` | `facts-unknown` | none |
@@ -244,7 +253,7 @@ action is due, subject to the guards in §4.2.
 | 36 | Only `owner-accepted` unmet | `needs_owner` | `owner-accept` | none |
 | 37 | Nothing above | `blocked` | `no-rule` | escalate |
 
-Rules 16 to 19 apply only when the criteria include `gates-pass`; 20 only with `pushed`; 21 to 34
+Rules 16 to 19 apply only when the criteria include `gates-pass`; 20 only with `pushed` (19a too); 21 to 34
 only with a pull-request criterion (`pr-open`, `ci-green`, `review-clean`, `pr-merged`) or
 `merged-to-base`. A criterion the work does not have is skipped.
 
@@ -846,6 +855,9 @@ Pushed (§3):
 - A branch pushed under another name on `origin`, and not tracked, is not seen as pushed. A tracked one is.
   After the next commit the push that is asked for goes to the branch's own name, not to the other one.
   Either way its pull request is looked up under the name of the local branch.
+- A branch that tracks another remote than `origin` is judged by `origin` alone: pushed when `origin` has
+  the tip, else not known, wherever else it was pushed. Only the remote it tracks is looked at, not
+  `branch.<name>.pushRemote` or `remote.pushDefault`.
 
 Base and merges (§3):
 
