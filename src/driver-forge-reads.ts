@@ -5,7 +5,7 @@
  * What is kept of a failure is its class and a short reason. The reason is made from the error of the
  * connection or from the HTTP status, never from a request header or the body of an answer.
  */
-import type { ForgeFailure, ForgeHostReads, ForgeOutcome } from './driver-forge-types'
+import type { ForgeFailure, ForgeHostReads, ForgeOutcome, RequiredRefusal } from './driver-forge-types'
 import { cleanText } from './driver-scrub'
 import { GithubRateLimitError } from './pr-lifecycle-forge'
 import { ForgeHttpError, type FetchFn, type ForgeClient } from './pr-review'
@@ -21,6 +21,7 @@ const REDACTED = '[redacted]'
 interface Ended {
   outcome: ForgeOutcome
   reason?: string
+  requiredUnread?: RequiredRefusal
 }
 
 export interface ForgeMeter {
@@ -35,19 +36,20 @@ export function mainFailure(reads: Readonly<Record<ForgeFailure, number>>): Forg
 }
 
 export function createForgeMeter(): ForgeMeter {
-  let hosts = new Map<string, { counts: Record<ForgeOutcome, number>; reasons: Partial<Record<ForgeOutcome, string>> }>()
+  let hosts = new Map<string, { counts: Record<ForgeOutcome, number>; reasons: Partial<Record<ForgeOutcome, string>>; requiredUnread?: RequiredRefusal }>()
   return {
-    note(rawHost, { outcome, reason }): void {
+    note(rawHost, { outcome, reason, requiredUnread }): void {
       const host = oneLine(cleanText(rawHost.toLowerCase()), MAX_HOST_CHARS)
       const known = hosts.get(host)
       if (!known && hosts.size >= MAX_FORGE_HOSTS) return
       const { counts, reasons } = known ?? { counts: { answered: 0, unreachable: 0, refused: 0, limited: 0, notUnderstood: 0, notSetUp: 0 }, reasons: {} }
-      hosts.set(host, { counts: { ...counts, [outcome]: counts[outcome] + 1 }, reasons: reason ? { [outcome]: reason, ...reasons } : reasons })
+      const refusal = requiredUnread === 403 ? requiredUnread : (known?.requiredUnread ?? requiredUnread)
+      hosts.set(host, { counts: { ...counts, [outcome]: counts[outcome] + 1 }, reasons: reason ? { [outcome]: reason, ...reasons } : reasons, ...(refusal ? { requiredUnread: refusal } : {}) })
     },
     take(): ForgeHostReads[] {
-      const taken = [...hosts].map(([host, { counts, reasons }]): ForgeHostReads => {
+      const taken = [...hosts].map(([host, { counts, reasons, requiredUnread }]): ForgeHostReads => {
         const reason = reasons[mainFailure(counts) ?? 'notSetUp']
-        return { host, ...counts, ...(reason ? { reason } : {}) }
+        return { host, ...counts, ...(reason ? { reason } : {}), ...(requiredUnread ? { requiredUnread } : {}) }
       })
       hosts = new Map()
       return taken
@@ -71,6 +73,8 @@ function connectionReason(err: unknown, token: string): string {
   return oneLine(cleanText(open), MAX_REASON_CHARS) || 'the connection failed'
 }
 
+const asksForRequired = (apiPath: string): boolean => apiPath.split('?')[0].endsWith('/protection')
+
 /** Requests whose refusal the reader takes as an answer: a token often may not read them, and no fact of the driver needs them. */
 const isOptional = (apiPath: string): boolean => /\/(protection|reviews)$/.test(apiPath.split('?')[0])
 
@@ -78,7 +82,7 @@ function httpEnd({ status }: ForgeHttpError, apiPath: string): Ended {
   const reason = `HTTP ${status}`
   if (status === 429) return { outcome: 'limited', reason }
   if (status === 401 || status === 403 || status === 404) {
-    if (status !== 401 && isOptional(apiPath)) return { outcome: 'answered' }
+    if (status !== 401 && isOptional(apiPath)) return { outcome: 'answered', ...(asksForRequired(apiPath) ? { requiredUnread: status } : {}) }
     // Both kinds of forge answer 404 for a repository the token may not see.
     return { outcome: 'refused', reason: status === 404 ? `${reason}, it is gone or the token may not see it` : reason }
   }

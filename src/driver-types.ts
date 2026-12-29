@@ -9,7 +9,7 @@
  * Only types live here, so every driver module can import this file without a cycle.
  */
 import type { AgentState } from './protocol'
-import type { FactSource, ForgeFailure, ForgePart, MergeRead, UnreadStretch } from './driver-forge-types'
+import type { FactSource, ForgeFailure, ForgePart, MergeRead, RequiredRefusal, UnreadStretch } from './driver-forge-types'
 import type { NoWorkCode } from './driver-view-types'
 
 /** `off`: no passes. `observe`: passes read and journal what they would do. `act`: passes also do it. */
@@ -230,7 +230,8 @@ export interface PrFact {
    * answered and there are no checks. `unknown`: the answer was incomplete or could not be read.
    */
   ci: CiState
-  ciSource?: FactSource // `error`: a request about CI failed, its answer could not be understood, or the required checks may not be read. Absent: it was answered.
+  ciSource?: FactSource // `error`: a request about CI failed, or its answer could not be understood. Absent: it was answered.
+  requiredUnread?: RequiredRefusal // The forge does not say which checks are required. `ci` is then judged from the checks that reported.
   /** Names of failed CI checks, capped. */
   ciFailing: string[]
   asOf?: { part: ForgePart; at: number } // Not read in this pass: the merge (`pr`) or its CI state (`ci`) is from the last read, at this time.

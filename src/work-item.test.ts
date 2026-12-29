@@ -418,6 +418,21 @@ describe('evaluateCriteria', () => {
   })
 })
 
+describe('ci-green without the list of required checks', () => {
+  const found = (over: Partial<PrFact>): string[] => {
+    const [r] = evaluateCriteria(work(buildCriteria(['ci-green'])), facts({ pr: pr(over) }))
+    return [r.status, r.evidence]
+  }
+  it('is judged from the checks that reported, and says so', () => {
+    const head = shortSha(pr().head)
+    assert.deepEqual(found({ ci: 'success', requiredUnread: 403 }), ['met', `CI succeeded on ${head} (the required checks could not be read with this token)`])
+    assert.deepEqual(found({ ci: 'none', requiredUnread: 403 }), ['unknown', `${head} has no CI (the required checks could not be read with this token)`])
+    assert.deepEqual(found({ ci: 'success', requiredUnread: 404 }), ['met', `CI succeeded on ${head} (no required checks could be read: the base has no protection, or the token may not read it)`])
+    assert.deepEqual(found({ ci: 'failure', ciFailing: ['build'], requiredUnread: 403 })[0], 'unmet')
+    assert.deepEqual(found({ ci: 'success' }), ['met', `CI succeeded on ${head}`])
+  })
+})
+
 describe('oneLine', () => {
   it('removes line breaks, control and invisible characters and caps the length', () => {
     assert.equal(oneLine('a\r\nb\u2028c\u0085d\u001b[31m\u202ee'), 'a b c d [31m e')

@@ -473,6 +473,12 @@ function prOpen(pr: PrFact): Finding {
   return pr.closed ? ['unmet', `PR #${pr.number} was closed without a merge`] : ['met', `PR #${pr.number} is open`]
 }
 
+/** A forge that does not say which checks are required cannot tell of one that has not reported. */
+function requiredNote({ requiredUnread }: PrFact): string {
+  if (requiredUnread === 403) return ' (the required checks could not be read with this token)'
+  return requiredUnread === 404 ? ' (no required checks could be read: the base has no protection, or the token may not read it)' : ''
+}
+
 function ciGreen(pr: PrFact, git: GitFact | null): Finding {
   if (!git) return NO_GIT
   const head = `${shortSha(pr.head)}${pr.asOf ? ` when it was last read, ${timeText(pr.asOf.at)}` : ''}`
@@ -480,13 +486,13 @@ function ciGreen(pr: PrFact, git: GitFact | null): Finding {
   if (!pr.merged && pr.head !== git.tip) return ['unmet', `PR head ${head} is not the local tip ${shortSha(git.tip)}`]
   switch (pr.ci) {
     case 'success':
-      return ['met', `CI succeeded on ${head}`]
+      return ['met', `CI succeeded on ${head}${requiredNote(pr)}`]
     case 'pending':
       return ['unmet', `CI is running on ${head}`]
     case 'failure':
       return ['unmet', `CI failed on ${head}${pr.ciFailing.length > 0 ? `: ${quotedNames(pr.ciFailing)}` : ''}`]
     case 'none':
-      return ['unknown', `${head} has no CI`]
+      return ['unknown', `${head} has no CI${requiredNote(pr)}`]
     default:
       return ['unknown', `the CI state of ${shortSha(pr.head)} was not read`]
   }

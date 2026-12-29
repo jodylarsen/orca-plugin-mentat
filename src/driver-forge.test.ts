@@ -146,9 +146,9 @@ describe('findPrFact on GitHub', () => {
       for (const [runs, state, failing] of table) {
         const { pr } = await findGh(github({ runs, protection }))
         assert.ok(pr && pr !== 'none')
-        // Refused, nobody knows whether a required check has not reported; one that failed or runs decides all the same. A 404 or an empty list is an answer.
-        const isOpen = (protection as { status?: number }).status === 403 && (state === 'success' || state === 'none')
-        assert.deepEqual([pr.ci, pr.ciSource, pr.ciFailing], isOpen ? ['unknown', 'error', []] : [state, undefined, failing], JSON.stringify([protection, runs]))
+        // A list the token may not read is a standing answer: the checks that reported decide, and the fact says so.
+        const refused = (protection as { status?: number }).status
+        assert.deepEqual([pr.ci, pr.ciSource, pr.ciFailing, pr.requiredUnread], [state, undefined, failing, refused], JSON.stringify([protection, runs]))
       }
     }
   })
@@ -178,18 +178,30 @@ describe('findPrFact on GitHub', () => {
   it('says what the checks say when only the request for the required ones fails, and asks again', async () => {
     const run = (status: string, conclusion: string | null) => ({ id: 1, name: 'build', status, conclusion })
     const cases = [[run('completed', 'failure'), 'failure', undefined], [run('in_progress', null), 'pending', undefined], [run('completed', 'success'), 'unknown', 'error']] as const
-    for (const protection of [{ status: 403 }, { status: 500 }]) {
+    for (const protection of [{ status: 500 }, { status: 429 }, new Error('reset')]) {
       for (const [check, ci, ciSource] of cases) {
         const f = github({ runs: [check], protection })
         const look = createPrFactCache(sources(f))
         const { pr } = await look('github.com', 'owner/repo', 'fix-x')
         assert.ok(pr && pr !== 'none')
-        assert.deepEqual([pr.ci, pr.ciSource, pr.ciFailing], [ci, ciSource, ci === 'failure' ? ['build'] : []], `${protection.status} ${ci}`)
+        assert.deepEqual([pr.ci, pr.ciSource, pr.ciFailing], [ci, ciSource, ci === 'failure' ? ['build'] : []], `${JSON.stringify(protection)} ${ci}`)
         const asked = f.urls.length
         await look('github.com', 'owner/repo', 'fix-x')
         assert.equal(f.urls.length > asked, ciSource === 'error', 'a CI state that was not read is not kept')
       }
     }
+  })
+  it('gives the same CI state on every pass when the token may never read the required checks', async () => {
+    const f = github({ protection: { status: 403 } })
+    const look = createPrFactCache(sources(f))
+    for (let pass = 0; pass < 4; pass++) {
+      const { pr } = await look('github.com', 'owner/repo', 'fix-x', undefined, { fresh: true })
+      assert.ok(pr && pr !== 'none')
+      assert.deepEqual([pr.ci, pr.ciSource, pr.requiredUnread], ['success', undefined, 403])
+    }
+    const asked = f.urls.length
+    await look('github.com', 'owner/repo', 'fix-x')
+    assert.equal(f.urls.length, asked, 'it is kept like any answer')
   })
   it('never says a pull request does not exist, or is the branch\'s last one, from a full page that lacks it', async () => {
     const other = ghPull({ head: { sha: OTHER, ref: 'other', repo: { full_name: 'owner/repo' } } })

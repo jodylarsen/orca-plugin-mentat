@@ -205,6 +205,7 @@ const isMergedPull = shape({
   conflictSuspected: optional(isFlag),
   ci: oneOf(['success', 'pending', 'failure', 'none', 'unknown']),
   ciSource: optional(oneOf(['ok', 'error'])),
+  requiredUnread: optional(oneOf([403, 404])),
   ciFailing: listOf(isText, MAX_FAILING_NAMES)
 })
 /** Not part of the check of a record: one that cannot be used is dropped alone (`withoutBadReads`). */

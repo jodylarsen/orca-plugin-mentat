@@ -20,11 +20,19 @@ export type ForgeFailure = 'unreachable' | 'refused' | 'limited' | 'notUnderstoo
 /** `notSetUp`: no request went out, because the host has no forge or no token. */
 export type ForgeOutcome = 'answered' | ForgeFailure | 'notSetUp'
 
+/**
+ * The status with which GitHub did not give the list of required checks. A standing answer and no failure.
+ * 403: the token may not read it. 404: the base branch has no protection, or the token may not read it.
+ */
+export type RequiredRefusal = 403 | 404
+
 /** What became of the reads of one pass at one forge host. */
 export interface ForgeHostReads extends Record<ForgeOutcome, number> {
   host: string
   /** Why the most frequent failure happened: redacted, cut to one short line. */
   reason?: string
+  /** The forge did not say which checks are required; 403 when both were given. */
+  requiredUnread?: RequiredRefusal
 }
 
 /** The same with what has to be known from one pass to the next; kept in the heartbeat. */
@@ -43,7 +51,7 @@ export interface ForgeHealth extends ForgeHostReads {
 export interface ForgeHostView extends ForgeHostReads {
   /** What is wrong, in the owner's words. */
   problem?: string
-  /** Something to know that is no fault: no forge is set up for this host. */
+  /** Something to know that is no fault: no forge is set up for this host, or it does not say which checks are required. */
   note?: string
 }
 

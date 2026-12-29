@@ -300,6 +300,16 @@ describe('work the driver has read as merged', () => {
   })
 })
 
+describe('a remembered merge read without the list of required checks', () => {
+  it('still says so while its CI state cannot be read', () => {
+    const merged = pr({ merged: true, closed: true, requiredUnread: 403 })
+    const first = decide({ facts: facts({ pr: merged }) })
+    const { requiredUnread: _read, ...bare } = merged
+    const again = decide({ record: first.record, facts: facts({ pr: { ...bare, ci: 'unknown', ciSource: 'error' } }), now: NOW + 2 * MIN })
+    for (const { decision } of [first, again]) assert.match(decision.criteria.find((c) => c.kind === 'ci-green')?.evidence ?? '', /CI succeeded .*could not be read with this token/)
+  })
+})
+
 describe('work that is finished in git, with no pull-request criterion', () => {
   it('is not touched by an outage', () => {
     const own = withKinds(['committed', 'merged-to-base'])

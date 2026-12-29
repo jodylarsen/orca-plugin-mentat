@@ -81,20 +81,36 @@ describe('how a request to a forge ended', () => {
     assert.equal(lookup.failure, 'limited')
   })
 
-  it('does not count what a GitHub token may not read and the driver does not need', async () => {
+  it('takes required checks a GitHub token may not read for a note, never for an outage', async () => {
     const sha = 'a'.repeat(40)
     const pull = { number: 7, state: 'open', html_url: '', title: '', draft: false, mergeable: true, updated_at: '2026-01-01T00:00:00Z', head: { sha, ref: 'feat-x', repo: { full_name: 'owner/repo' } }, base: { sha, ref: 'main' } }
     const meter = createForgeMeter()
+    let refusal = 403
     const fetchFn: FetchFn = async (url) => {
       const { pathname } = new URL(url)
-      if (/\/(protection|reviews)$/.test(pathname)) return reply(403, { message: 'Resource not accessible' })
+      if (/\/(protection|reviews)$/.test(pathname)) return reply(refusal, { message: 'Resource not accessible' })
       if (pathname.endsWith('/check-runs')) return reply(200, { check_runs: [] })
       if (pathname.endsWith('/status')) return reply(200, { statuses: [] })
       return reply(200, pathname.endsWith('/pulls') ? [pull] : pull)
     }
-    assert.equal((await findPrFact({ fetchFn, githubToken: () => TOKEN, now: () => 0, meter }, 'github.com', 'owner/repo', 'feat-x')).source, 'ok')
-    const [found] = meter.take()
-    assert.equal(forgeProblem(found), null)
+    for (const [status, note] of [[403, /^The token for github\.com may not read which checks are required \(HTTP 403\)\./], [404, /^github\.com did not say which checks are required \(HTTP 404\): the base branch has no protection, or the token may not read it\./]] as const) {
+      refusal = status
+      let forges: unknown = []
+      for (let pass = 0; pass < 5; pass++) {
+        const look = () => findPrFact({ fetchFn, githubToken: () => TOKEN, now: () => 0, meter }, 'github.com', 'owner/repo', 'feat-x')
+        assert.deepEqual([(await look()).source, (await look()).source], ['ok', 'ok'])
+        const taken = meter.take()
+        assert.equal(forgeProblem(taken[0]), null)
+        const [shown] = forgeViews(taken)
+        assert.equal(shown.problem, undefined)
+        assert.match(shown.note ?? '', note)
+        assert.match(shown.note ?? '', /CI is judged from the checks that reported\.$/)
+        const tracked = trackForges(forges, taken)
+        assert.deepEqual([tracked.notify, tracked.journal], [[], []])
+        assert.deepEqual(storedForges(JSON.parse(JSON.stringify(tracked.forges))), tracked.forges)
+        forges = tracked.forges
+      }
+    }
   })
 
   it('redacts the token before the reason is cut', async () => {

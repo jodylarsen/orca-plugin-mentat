@@ -57,8 +57,9 @@ export function withKnownMerge(facts: SessionFacts, work: WorkItem): SessionFact
     return mergeCoverage(seen, work)?.state === 'not-covered' ? facts : seen
   }
   if (pr.ciSource !== 'error' || known.pr.ciSource === 'error' || !isSamePull(known.pr, pr)) return facts
-  const { ciSource: _unread, ...read } = pr
-  return { ...facts, pr: { ...read, ci: known.pr.ci, ciFailing: known.pr.ciFailing, asOf: { part: 'ci', at: known.at } } }
+  const { ciSource: _unread, requiredUnread: _refusal, ...read } = pr
+  const { ci, ciFailing, requiredUnread } = known.pr
+  return { ...facts, pr: { ...read, ci, ciFailing, ...(requiredUnread ? { requiredUnread } : {}), asOf: { part: 'ci', at: known.at } } }
 }
 
 /** The merge this pass sees, and the checks it lacks. */

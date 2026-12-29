@@ -165,11 +165,13 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
   if (!pull) return NONE
   const facts = await collectGithubPrFacts(client, repo, Number(pull.number), { keepPull: true })
   const { unread, requiredStatus, contexts } = facts.ci
+  const requiredUnread = requiredStatus === 403 || requiredStatus === 404 ? requiredStatus : undefined
   // With every request answered, an answer about CI was of no use.
   if (unread !== undefined && client.allAnswered()) client.misread()
   const checked = unread !== undefined && contexts.length === 0 ? 'unknown' : githubCi(facts.ci)
-  // Without the list of required checks nobody knows whether one has not reported. A check that failed or runs decides all the same.
-  const isUnread = (unread !== undefined || requiredStatus === 403) && checked !== 'failure' && checked !== 'pending'
+  // After a failed request nobody knows what is missing, but a check that failed or runs decides all the same.
+  // A refused list of required checks is a standing answer: waiting for it would keep the work unknown for ever.
+  const isUnread = unread !== undefined && checked !== 'failure' && checked !== 'pending'
   const pr: PrFact = {
     number: facts.number,
     url: webUrl(pull.html_url),
@@ -181,6 +183,7 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
     mergeable: githubMergeable(facts),
     ci: isUnread ? 'unknown' : checked,
     ...(isUnread ? { ciSource: 'error' as const } : {}),
+    ...(requiredUnread ? { requiredUnread } : {}),
     ciFailing: failingNames(facts.ci.failing)
   }
   return { pr, source: 'ok' }

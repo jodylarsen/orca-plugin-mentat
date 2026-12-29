@@ -303,13 +303,13 @@ describe('a remembered merge that cannot be used', () => {
   }
 
   it('is kept when it is valid', () => {
-    for (const good of [read, { ...read, repo: null }, { ...read, pr: { ...pull, ci: 'unknown', ciSource: 'error', ciFailing: ['build'] } }]) {
+    for (const good of [read, { ...read, repo: null }, { ...read, pr: { ...pull, ci: 'unknown', ciSource: 'error', ciFailing: ['build'] } }, { ...read, pr: { ...pull, requiredUnread: 403 } }]) {
       const record = stored(good)
       assert.deepEqual([record.work?.mergeRead, record.pastWork?.[0].work.mergeRead], [good, good])
     }
   })
 
-  const badPulls = [{ merged: false }, { merged: 1 }, { number: '7' }, { number: -1 }, { head: 7 }, { base: undefined }, { closed: 'yes' }, { mergeable: 'maybe' }, { ci: 'constructor' }, { ciSource: 'toString' }, { ciFailing: 'x' }, { ciFailing: [7] }, { ciFailing: Array(11).fill('x') }]
+  const badPulls = [{ merged: false }, { merged: 1 }, { number: '7' }, { number: -1 }, { head: 7 }, { base: undefined }, { closed: 'yes' }, { mergeable: 'maybe' }, { ci: 'constructor' }, { ciSource: 'toString' }, { requiredUnread: 'x' }, { requiredUnread: 500 }, { ciFailing: 'x' }, { ciFailing: [7] }, { ciFailing: Array(11).fill('x') }]
   const bad = [...badPulls.map((over) => ({ pr: { ...pull, ...over } })), { pr: null }, { pr: [] }, { tip: 7 }, { base: null }, { repo: 7 }, { at: 'now' }, { at: -1 }, { at: 1e300 }]
   for (const over of bad) {
     it(`is dropped alone: ${JSON.stringify(over).slice(0, 80)} ${bad.indexOf(over)}`, () => {

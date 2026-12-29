@@ -744,7 +744,7 @@ Every request of a pass is counted by how it ended (`src/driver-forge-reads.ts`)
 
 | Class | When |
 |---|---|
-| `answered` | The answer could be read. Also a GitHub branch protection or review list the token may not read. Without the list of required checks (HTTP 403, or a failed request) a reported check that failed or still runs decides the CI state; otherwise it was not read (§4), because a required check that has not reported would be missed. A 404 means that nothing is required |
+| `answered` | The answer could be read. Also a GitHub branch protection or review list the token may not read. A refused list of required checks (HTTP 403 or 404) is a standing answer: the CI state is judged from the checks that reported, the evidence says that the required ones could not be read, and the host has one calm line on the Driver tab, with no journal line and no notification. A request for that list that failed is another thing: a reported check that failed or still runs decides the CI state, and otherwise it was not read (§4) |
 | `unreachable` | Network, TLS, a timeout, a server error (HTTP 5xx) |
 | `refused` | HTTP 401, 403 or 404. Forges answer 404 for a repository the token may not see |
 | `limited` | HTTP 429, or a rate limit GitHub sends as 403 |
@@ -992,8 +992,9 @@ Work and criteria:
   work with `merged-to-base` and no pull-request criterion is even listed as ready to merge.
 - A merge that is first seen while its CI state or its review cannot be read is `unknown` until it can. The
   review verdict is not remembered, so merged work is `unknown` too while the verdict files cannot be read.
-- A GitHub token that may never read the branch protection (HTTP 403) never lets green checks meet `ci-green`:
-  the work stays `unknown`, also after its merge, and is put on the list once for each tip.
+- With a GitHub token that may not read the branch protection (HTTP 403 or 404), a required check that has not
+  reported yet cannot be seen: green checks meet `ci-green` without it. The evidence says so. GitHub also answers
+  404 for a base branch without protection, so the calm line is shown for such a branch too.
 - Only a merge is remembered. Work whose criteria end at an open pull request is `unknown` in an outage, and is
   told of as unverifiable, or lost when its session is gone, once no forge is set up any more.
 - A conflict that was read and then turns into "not known" at the same tip no longer holds anything back, so a

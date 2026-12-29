@@ -32,6 +32,16 @@ export function forgeProblem(reads: ForgeHostReads): string | null {
   return `The forge at ${reads.host} ${WHAT[main]} (${reads[main]} of ${requestsOf(reads)} requests)${reads.reason ? `: ${reads.reason}` : ''}.${also} ${rest}`
 }
 
+/** What is worth knowing about a forge and is no fault of it, or null. */
+function forgeNote({ host, notSetUp, requiredUnread }: ForgeHostReads, why: string): string | null {
+  if (notSetUp > 0) return `No forge is set up for ${host}${why}; pull requests there are not read.`
+  if (!requiredUnread) return null
+  const what = requiredUnread === 403
+    ? `The token for ${host} may not read which checks are required (HTTP 403).`
+    : `${host} did not say which checks are required (HTTP 404): the base branch has no protection, or the token may not read it.`
+  return `${what} CI is judged from the checks that reported.`
+}
+
 /** What the tab shows: the hosts the last pass had to do with. */
 export function forgeViews(reads: readonly ForgeHostReads[]): ForgeHostView[] {
   return reads
@@ -40,8 +50,8 @@ export function forgeViews(reads: readonly ForgeHostReads[]): ForgeHostView[] {
       const { host, answered, unreachable, refused, limited, notUnderstood, notSetUp, reason } = r
       const problem = forgeProblem(r)
       const why = reason && !problem ? ` (${reason})` : ''
-      const note = notSetUp > 0 ? { note: `No forge is set up for ${host}${why}; pull requests there are not read.` } : {}
-      return { host, answered, unreachable, refused, limited, notUnderstood, notSetUp, ...(reason ? { reason } : {}), ...(problem ? { problem } : {}), ...note }
+      const note = forgeNote(r, why)
+      return { host, answered, unreachable, refused, limited, notUnderstood, notSetUp, ...(reason ? { reason } : {}), ...(problem ? { problem } : {}), ...(note ? { note } : {}) }
     })
 }
 
