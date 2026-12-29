@@ -8,7 +8,7 @@ import type { DriverRuntimeSettings } from './driver-settings'
 import { NO_WORK_TEXT, noWorkCode, recentStops } from './driver-stops'
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, WithoutWorkView } from './driver-types'
 import { needsDecision, sessionView } from './session-driver'
-import { effectiveDefaultCriteria, adoptWork } from './work-item'
+import { effectiveDefaultCriteria, adoptWork, baseNotFound } from './work-item'
 import { WORK_STATES, workStateUrgency } from './work-states'
 
 export const MAX_VIEW_SESSIONS = 100
@@ -63,7 +63,8 @@ function withoutWork(outcomes: readonly Outcome[], settings: DriverRuntimeSettin
       const { identity, shadowedBy } = target
       const stops = recentStops(record.noWorkStops, now)
       const code = stops.length > 0 && noWorkCode({ identity, ...(shadowedBy !== undefined ? { shadowedBy } : {}), decision, facts, record, policy: remote.policy, settings })
-      return code ? [{ key: record.key, label: sessionLabel(identity), project: identity.project, code, reason: NO_WORK_TEXT[code], stops: stops.length, lastAt: Math.max(...stops) }] : []
+      const missing = code === 'distance-unknown' ? baseNotFound(remote.policy, facts.git) : undefined
+      return code ? [{ key: record.key, label: sessionLabel(identity), project: identity.project, code, reason: missing ?? NO_WORK_TEXT[code], stops: stops.length, lastAt: Math.max(...stops) }] : []
     })
     .sort((a, b) => b.stops - a.stops || b.lastAt - a.lastAt)
 }

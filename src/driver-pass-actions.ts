@@ -15,6 +15,7 @@ import { dueAdvisoryGates, gateCommandHash, isDiffGuardsGate } from './quality-g
 import { currentStop, hasOpenWork, noWorkCode, noWorkNote, stopNote, stopText, withStop } from './driver-stops'
 import { recordNudge, withAdvisoryRun, withIntent } from './session-driver'
 import { isTimeWait, waitsForMerge } from './session-driver-guards'
+import { baseNotFound } from './work-item'
 
 export const MAX_NUDGES_PER_PASS = 3
 /** Attempts Orca refused in one pass. They are no messages, so they do not use up the limit on those. */
@@ -347,7 +348,8 @@ function noteStop(run: PassRun, { o, decision }: Plan): void {
   if (!updateOutcome(run, o, (r) => ({ ...r, notedStop: stop, ...counted(r) })) || !isNew) return
   const read = code ? noWorkNote(code, o.facts, stop) : stopNote(decision, o.facts, stop, run.deps.settings, run.now)
   const note = nudgeOf(decision) && run.deps.senderProblem() ? { ...read, guards: [...read.guards, 'no-sender' as const] } : read
-  journal(run, [entryFor(run, { target: o.target, decision }, { event: 'stop', result: 'done', stop: note, detail: stopText(note) })])
+  const missing = code === 'distance-unknown' ? baseNotFound(o.remote.policy, o.facts.git) : undefined
+  journal(run, [entryFor(run, { target: o.target, decision }, { event: 'stop', result: 'done', stop: note, detail: `${stopText(note)}${missing ? `; ${missing}` : ''}` })])
 }
 
 /** Do what the pass decided, or note what would have been done where the driver may not act. */

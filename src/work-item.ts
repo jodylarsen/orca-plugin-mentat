@@ -182,7 +182,16 @@ export function workKey(host: string, worktreePath: string, branch: string): str
 
 /** The base branch for work: the project's rules, then the repository's; empty when neither names one. */
 export function baseBranch(policy: ProjectPolicy | null, git: GitFact): string {
+  const { base, baseRef } = git
+  // Found on origin under this very name, which may itself begin with `origin/`.
+  if (base && baseRef === `origin/${base}` && [undefined, '', base, baseRef].includes(policy?.base)) return base
   return (policy?.base || git.base || '').replace(/^origin\//, '')
+}
+
+/** Says that git has no branch for the named base, for a reason that would else not lead there; undefined when it has one, or none is named. */
+export function baseNotFound(policy: ProjectPolicy | null, git: GitFact | null): string | undefined {
+  const base = git?.baseRef === null ? baseBranch(policy, git) : ''
+  return base ? `the base branch ${quoteName(base)} was not found, neither on origin nor as a local branch` : undefined
 }
 
 /** A new work item for the session's current branch. The caller has checked the criteria. */
@@ -238,7 +247,7 @@ export function adoptWork(input: {
   if (git.branch === base) return none(git.mainCheckout ? 'main-checkout' : 'base-branch', `the worktree is on the base branch ${quoteName(base)}`)
   if (!dirty && !ahead && !mergedAtTip(input.pr, git, base)) {
     if (git.treeUnknown !== undefined) return none('tree-unknown', `it is not known whether the worktree has changes: ${git.treeUnknown}`)
-    return distance === null ? none('distance-unknown', 'the distance to the base branch is not known') : none('no-change', 'the branch has no change of its own')
+    return distance === null ? none('distance-unknown', baseNotFound(policy, git) ?? 'the distance to the base branch is not known') : none('no-change', 'the branch has no change of its own')
   }
   const found = defaultWorkCriteria(policy, input.defaultCriteria)
   if ('none' in found) return none('no-criteria', found.none)

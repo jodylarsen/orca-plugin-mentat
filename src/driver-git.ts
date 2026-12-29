@@ -382,15 +382,18 @@ const DEFAULT_BRANCH_NAMES: readonly string[] = ['main', 'master']
 
 /**
  * The named base (the remote's branch first, then a local one). One that is not here has no ref and
- * is never replaced: a comparison with another branch would be reported as one with it. With no base
- * named, the remote's default branch, else main or master there.
+ * is never replaced: a comparison with another branch would be reported as one with it. `origin/x` is
+ * the branch `x` of origin, unless origin has one that is really called `origin/x`. With no base named,
+ * the remote's default branch, else main or master there.
  */
 async function resolveBase(git: Git, hint: string): Promise<ResolvedBase | null> {
   const exists = async (ref: string): Promise<boolean> => (await optional(git, 'show-ref', '--verify', '--quiet', ref)) !== null
   const remote = (name: string): BaseRef => ({ name, ref: `${REMOTE_REF_PREFIX}${name}` })
   if (hint) {
-    for (const ref of [remote(hint).ref, `${LOCAL_REF_PREFIX}${hint}`]) if (await exists(ref)) return { name: hint, ref }
-    return { name: hint, ref: null }
+    const name = hint.replace(/^origin\/(?=.)/, '')
+    // Not a local branch called `origin/x`: in short form it could not be told from the one on origin.
+    for (const base of [remote(hint), remote(name), { name, ref: `${LOCAL_REF_PREFIX}${name}` }]) if (await exists(base.ref)) return base
+    return { name, ref: null }
   }
   const target = await optional(git, 'symbolic-ref', '--quiet', `${REMOTE_REF_PREFIX}HEAD`)
   const defaults = target?.startsWith(REMOTE_REF_PREFIX) ? [target.slice(REMOTE_REF_PREFIX.length)] : []

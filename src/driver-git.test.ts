@@ -405,6 +405,22 @@ describe('collectGitFact on a real repository', { skip: hasGit ? false : 'git is
     assert.deepEqual([found?.fact.baseRef, found?.fact.aheadOfBase, found?.fact.mergedIntoBase], ['origin/release', 1, false], 'once it is there')
   })
 
+  it('takes `origin/release` for the branch `release` of origin', async () => {
+    const { dir, git } = makeRepo()
+    const found = async (hint: string) => {
+      const fact = (await collectGitFact(nodeGitRunner, dir, hint))?.fact
+      return [fact?.base, fact?.baseRef, fact?.aheadOfBase]
+    }
+    for (const hint of ['release', 'origin/release']) assert.deepEqual(await found(hint), ['release', null, null], `${hint} is not there`)
+    git('branch', 'origin/release', 'fix-x')
+    assert.deepEqual(await found('origin/release'), ['release', null, null], 'a local branch called like it is not on origin')
+    git('update-ref', 'refs/remotes/origin/release', 'main')
+    for (const hint of ['release', 'origin/release']) assert.deepEqual(await found(hint), ['release', 'origin/release', 1], hint)
+    git('update-ref', 'refs/remotes/origin/origin/release', 'fix-x')
+    assert.deepEqual(await found('origin/release'), ['origin/release', 'origin/origin/release', 0], 'origin has a branch that is really called so')
+    assert.deepEqual(await found('release'), ['release', 'origin/release', 1])
+  })
+
   it('names the exact ref it compared with: the remote branch, a local one without a remote, or the default', async () => {
     const { dir, git } = makeRepo()
     const refs = async (hint: string) => {
