@@ -1,0 +1,183 @@
+/**
+ * Work mode, part 2: one review of committed work on a local branch, with no pull request, no
+ * forge call, no token and no CI wait (`mentat-pr-review --work --repo-dir DIR [--base REF]`).
+ *
+ * What is reviewed is `merge-base(base, HEAD)..HEAD`. Under a review process the tool picks the
+ * kind of review by itself: the whole diff up to the round cap, and past it only the changes since
+ * the head reviewed last (the delta input of pr-review-delta.ts). Both inputs are built by
+ * `buildDelta`, so the hardened git options, the binary placeholders and the coverage check are
+ * the delta mode's own. Uncommitted changes are not reviewed.
+ *
+ * Rules of the pr-review files: erasable TypeScript, `.ts` relative imports, `node:` imports otherwise.
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import {
+  clearVerdictFile,
+  overallErrorKind,
+  overallVerdict,
+  providerVerdicts,
+  scanErrorKind,
+  scanForSecrets,
+  VERDICT_FILE,
+  VERDICT_SCHEMA,
+  writeVerdictFile,
+  type PrReviewConfig,
+  type ProviderVerdict,
+  type ReviewerResult,
+  type ReviewVerdict,
+  type VerdictErrorKind,
+  type WorkVerdictFile
+} from './pr-review.ts'
+import { DeltaError, buildDelta, buildDeltaPrompt, drawFence, type DeltaBuild } from './pr-review-delta.ts'
+import { runGit, toplevel } from './pr-review-git.ts'
+import { buildWorkPrompt } from './pr-review-prompt.ts'
+import {
+  WORK_RUNS_FOLDER,
+  chooseReviewScope,
+  lastReviewedWorkHead,
+  nextStep,
+  reviewerShortfall,
+  workReviewRound,
+  workRunDirName,
+  workWholeRound
+} from './pr-review-process.ts'
+import { WorkError, isAncestor, mergeBaseOf, readTreeState, readWorkHead, repositoryKey, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
+
+export { WorkError }
+
+export interface WorkRunArgs {
+  repoDir: string
+  /** The ref the work is measured against. Unset: the default branch of `origin`. */
+  base?: string
+  readContext: () => string
+  outDir?: string
+}
+
+export interface WorkRunDeps {
+  config: PrReviewConfig
+  now: () => number
+  print: (line: string) => void
+  stateDir: string
+  /** Replaces how git is spawned (tests). */
+  git?: GitRunner
+  /** Draws the fence of a delta review's input (tests). */
+  fence?: (texts: readonly string[]) => string
+  /** Runs the reviewers on the prompt and writes their answers into `outDir`. */
+  review: (prompt: string, runsDir: string, outDir: string) => Promise<ReviewerResult[]>
+}
+
+export interface WorkRunResult {
+  verdict: ReviewVerdict
+  outDir: string
+  results: ReviewerResult[]
+  round: number
+  next?: string
+}
+
+/** Room in the prompt above the diff cap for what is not the diff: the opening, the branch line and the author context. */
+const PROMPT_OVERHEAD_BYTES = 2 * 4000 + 2000
+/** Sends every changed file as its diff only: a whole review has no full-text part. */
+const NO_FULL_TEXT: readonly string[] = ['*']
+
+const messageOf = (err: unknown): string => (err as { message?: string } | null)?.message || String(err)
+
+const TREE_NOTES: Record<'dirty' | 'maybe-dirty' | 'unknown', string> = {
+  dirty: 'note: the work tree has uncommitted changes or untracked files. They are not reviewed: only committed work is.',
+  'maybe-dirty': 'note: the work tree may have uncommitted changes or untracked files (a git filter is configured, and the tool runs none). They are not reviewed: only committed work is.',
+  unknown: 'note: the work tree could not be checked for uncommitted changes. Only committed work is reviewed.'
+}
+
+/** Run one work review. Throws an `Error` whose message says why the review could not run. */
+export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promise<WorkRunResult> {
+  const { config, print } = deps
+  const run = deps.git ?? runGit
+  const startedAt = new Date(deps.now()).toISOString()
+  const warn = (what: string, err: unknown) => print(`warning: ${what}: ${messageOf(err)}`)
+  const clearOld = (dir: string) => {
+    const err = clearVerdictFile(dir)
+    if (err) warn(`could not remove the previous ${VERDICT_FILE}`, err)
+  }
+  if (args.outDir) clearOld(args.outDir)
+  const shortfall = reviewerShortfall(config)
+  if (shortfall) throw new WorkError(`${shortfall}: set a reviewer command in Mentat's settings (prReviewCodexCommand, prReviewClaudeCommand or prReviewGoogleCommand) and see the Review tab`)
+  const context = args.readContext()
+
+  let isDir = false
+  try {
+    isDir = fs.statSync(args.repoDir).isDirectory()
+  } catch {
+    // reported below
+  }
+  if (!isDir) throw new WorkError(`--repo-dir ${args.repoDir} is not a folder`)
+  const root = await toplevel(args.repoDir)
+  const { head, branch } = await readWorkHead(run, root)
+  const baseRef = await resolveWorkBase(run, root, args.base)
+  const base = await mergeBaseOf(run, root, baseRef, head)
+  const repo = await repositoryKey(run, root)
+  print(`${repo} branch ${branch} head ${head} base ${baseRef.ref} (merge base ${base})`)
+  const tree = await readTreeState(run, root)
+  if (tree !== 'clean') print(TREE_NOTES[tree])
+  if (base === head) throw new WorkError(`HEAD has no commit that ${baseRef.ref} lacks, so there is nothing to review: commit the work first, or name another base with --base REF`)
+
+  const runsDir = path.join(deps.stateDir, 'pr-review')
+  const scope = await chooseReviewScope(config.process, workWholeRound(runsDir, repo, branch, head), lastReviewedWorkHead(runsDir, repo, branch, head), (earlier) => isAncestor(run, root, earlier, head))
+  const fromHead = scope.kind === 'delta' ? scope.fromHead : null
+  if (scope.kind === 'whole' && scope.note) print(`note: ${scope.note}.`)
+  if (fromHead) print(`delta review: only the changes since ${fromHead}, the head reviewed last (whole rounds stop at round ${config.process?.wholeRoundCap}).`)
+  const outDir = args.outDir ?? path.join(runsDir, WORK_RUNS_FOLDER, workRunDirName(repo, branch, head, fromHead))
+  if (!args.outDir) clearOld(outDir)
+
+  const identity = { schema: VERDICT_SCHEMA as typeof VERDICT_SCHEMA, kind: 'work' as const, repo, branch, head, base, baseRef: baseRef.ref, fromHead, startedAt }
+  const save = (rest: { diffHash: string | null; round: number | null; verdict: ReviewVerdict; errorKind: VerdictErrorKind | null; providers: ProviderVerdict[] }) => {
+    try {
+      const verdict: WorkVerdictFile = { ...identity, ...rest, finishedAt: new Date(deps.now()).toISOString() }
+      writeVerdictFile(outDir, verdict)
+    } catch (err) {
+      warn(`could not write ${VERDICT_FILE}`, err)
+    }
+  }
+  const stop = (errorKind: VerdictErrorKind, diffHash: string | null, message: string): never => {
+    save({ diffHash, round: null, verdict: 'error', errorKind, providers: [] })
+    throw new WorkError(message)
+  }
+
+  const capBytes = config.maxDiffKb * 1024
+  let built: DeltaBuild
+  try {
+    built = await buildDelta({ repoDir: root, fromHead: fromHead ?? base, head, maxInputBytes: capBytes, git: run, ...(fromHead ? {} : { fullTextExclude: NO_FULL_TEXT }) })
+  } catch (err) {
+    const kind = err instanceof DeltaError && err.kind === 'too-large' ? 'too-large' : 'git'
+    return stop(kind, null, `could not build the ${fromHead ? 'delta' : 'diff'} to review: ${messageOf(err)}`)
+  }
+  if (!built.coverage.ok) return stop('coverage', built.diffHash, `the review input does not cover every change, so it is not sent to reviewers: ${built.coverage.problems.slice(0, 5).join('; ')}`)
+
+  // A whole review sends the diff alone; a delta review the diff and the full text of the changed source files.
+  const input = fromHead ? built.input : built.diff
+  let prompt: string
+  if (fromHead) {
+    const fence = (deps.fence ?? drawFence)([built.input, context, branch, repo])
+    prompt = buildDeltaPrompt({ repo, number: 0, title: '', base, head, fromHead, ciNote: '', context, input: built.renderInput(fence), fence, work: { branch } })
+  } else {
+    prompt = buildWorkPrompt({ repo, branch, base, baseRef: baseRef.ref, head, context, diff: built.diff })
+  }
+  // As the pull-request flow scans: the input under the size cap, the whole prompt, and what git printed before a NUL or a name was escaped.
+  const reasons = [
+    ...new Set([
+      ...scanForSecrets(input, capBytes),
+      ...scanForSecrets(prompt, capBytes + PROMPT_OVERHEAD_BYTES),
+      ...(built.rawInput.trim() ? scanForSecrets(built.rawInput, Number.MAX_SAFE_INTEGER) : []),
+      ...(built.rawPaths.length ? scanForSecrets(built.rawPaths.join('\n'), Number.MAX_SAFE_INTEGER) : [])
+    ])
+  ]
+  if (reasons.length) return stop(scanErrorKind(reasons), built.diffHash, `not sending this work to reviewers: ${reasons.join('; ')}.`)
+
+  const results = await deps.review(prompt, runsDir, outDir)
+  const verdict = overallVerdict(results)
+  const round = workReviewRound(runsDir, repo, branch, head)
+  save({ diffHash: built.diffHash, round, verdict, errorKind: overallErrorKind(results), providers: providerVerdicts(results) })
+  print(`\nVERDICT ${verdict.toUpperCase()} ${repo} branch ${branch} ${head}`)
+  const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: workWholeRound(runsDir, repo, branch, head), head, flow: 'work' }) : undefined
+  if (next) print(`NEXT: ${next}`)
+  return { verdict, outDir, results, round, ...(next ? { next } : {}) }
+}
