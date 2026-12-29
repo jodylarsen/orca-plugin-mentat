@@ -1,0 +1,256 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { describe, it } from 'node:test'
+import type { GateDef, GateReceipt, ProjectPolicy } from './driver-types'
+import {
+  DEFAULT_GATE_TIMEOUT_SECONDS,
+  DIFF_GUARDS_COMMAND,
+  MAX_GATE_TIMEOUT_SECONDS,
+  dueAdvisoryGates,
+  gateCommandHash,
+  gatesView,
+  missingGateKinds,
+  parsePolicy,
+  planGates,
+  policySha256
+} from './quality-gates'
+
+const TIP = 'a'.repeat(40)
+const OTHER_TIP = 'b'.repeat(40)
+
+const gate = (over: Partial<GateDef> = {}): GateDef => ({
+  id: 'lint',
+  kind: 'lint',
+  argv: ['linter', '--strict'],
+  cwd: '.',
+  timeoutSeconds: 60,
+  required: true,
+  ...over
+})
+const policy = (...gates: GateDef[]): ProjectPolicy => ({ base: 'main', gates })
+const receipt = (g: GateDef, over: Partial<GateReceipt> = {}): GateReceipt => ({
+  gateId: g.id,
+  kind: g.kind,
+  tip: TIP,
+  commandHash: gateCommandHash(g),
+  exit: 0,
+  timedOut: false,
+  passed: true,
+  durationMs: 5,
+  logPath: '/logs/x.log',
+  logTail: '',
+  at: 100,
+  ...over
+})
+const failed = (g: GateDef, over: Partial<GateReceipt> = {}): GateReceipt => receipt(g, { exit: 1, passed: false, logTail: 'boom', ...over })
+
+/** A rules file with one project, `example`, holding one gate with `over` applied. */
+const fileWithGate = (over: Record<string, unknown>): string =>
+  JSON.stringify({ schema: 1, projects: { example: { gates: [{ id: 'lint', kind: 'lint', argv: ['linter'], ...over }] } } })
+const fileWithProject = (project: unknown, slug = 'example'): string => JSON.stringify({ schema: 1, projects: { [slug]: project } })
+
+describe('parsePolicy', () => {
+  it('reads a valid file', () => {
+    const example: ProjectPolicy = {
+      base: 'main',
+      criteria: ['committed', 'gates-pass'],
+      gates: [gate({ cwd: 'crates/core' }), gate({ id: 'guards', kind: 'guard', argv: [DIFF_GUARDS_COMMAND], required: false })]
+    }
+    assert.deepEqual(parsePolicy(fileWithProject(example)), { config: { projects: { example } }, problems: [] })
+  })
+
+  it('fills in the defaults', () => {
+    assert.deepEqual(parsePolicy(fileWithGate({})).config.projects.example, {
+      base: '',
+      gates: [{ id: 'lint', kind: 'lint', argv: ['linter'], cwd: '.', timeoutSeconds: DEFAULT_GATE_TIMEOUT_SECONDS, required: true }]
+    })
+  })
+
+  it('accepts the longest timeout', () => {
+    assert.deepEqual(parsePolicy(fileWithGate({ timeoutSeconds: MAX_GATE_TIMEOUT_SECONDS })).problems, [])
+  })
+
+  const gateProblems: Array<[string, Record<string, unknown>, RegExp]> = [
+    ['an unknown key', { shell: true }, /unknown key "shell"/],
+    ['a bad ID', { id: 'a b' }, /id/],
+    ['an ID over 40 characters', { id: 'x'.repeat(41) }, /id/],
+    ['a missing ID', { id: undefined }, /id/],
+    ['an unknown kind', { kind: 'magic' }, /kind/],
+    ['an argv that is a string', { argv: 'linter --all' }, /argv/],
+    ['an empty argv', { argv: [] }, /argv/],
+    ['an empty command', { argv: [''] }, /argv/],
+    ['an argv entry that is not a string', { argv: ['linter', 3] }, /argv/],
+    ['an argv entry with NUL', { argv: ['linter', 'a\0b'] }, /argv/],
+    ['an absolute cwd', { cwd: '/tmp' }, /cwd/],
+    ['a drive cwd', { cwd: 'C:/tmp' }, /cwd/],
+    ['a cwd that climbs', { cwd: 'a/../../b' }, /cwd/],
+    ['a cwd with a backslash', { cwd: 'a\\b' }, /cwd/],
+    ['a cwd that is not a string', { cwd: 1 }, /cwd/],
+    ['a timeout of 0', { timeoutSeconds: 0 }, /timeoutSeconds/],
+    ['a timeout over the maximum', { timeoutSeconds: MAX_GATE_TIMEOUT_SECONDS + 1 }, /timeoutSeconds/],
+    ['a timeout that is a string', { timeoutSeconds: '60' }, /timeoutSeconds/],
+    ['a required flag that is not a boolean', { required: 'no' }, /required/],
+    ['the built-in guard with another kind', { argv: [DIFF_GUARDS_COMMAND] }, /guard/],
+    ['the built-in guard with arguments', { kind: 'guard', argv: [DIFF_GUARDS_COMMAND, '-x'] }, /argument/]
+  ]
+  for (const [name, over, message] of gateProblems) {
+    it(`reports ${name} and yields an empty config`, () => {
+      const { config, problems } = parsePolicy(fileWithGate(over))
+      assert.deepEqual(config, { projects: {} })
+      assert.equal(problems.length, 1, problems.join('; '))
+      assert.match(problems[0], /example/)
+      assert.match(problems[0], message)
+      if (!('id' in over)) assert.match(problems[0], /"lint"/)
+    })
+  }
+
+  const fileProblems: Array<[string, string, RegExp]> = [
+    ['text that is not JSON', '{', /JSON/],
+    ['an empty file', '', /JSON/],
+    ['a file that is a list', '[]', /object/],
+    ['a file that is null', 'null', /object/],
+    ['another schema', '{"schema":2,"projects":{}}', /schema/],
+    ['no schema', '{"projects":{}}', /schema/],
+    ['no projects', '{"schema":1}', /projects/],
+    ['an unknown top-level key', '{"schema":1,"projects":{},"extra":1}', /unknown key "extra"/],
+    ['an upper-case slug', fileWithProject({ gates: [] }, 'Example'), /"Example"/],
+    ['a slug over 80 characters', fileWithProject({ gates: [] }, 'x'.repeat(81)), /slug/],
+    ['a project that is not an object', fileWithProject(3), /example/],
+    ['an unknown project key', fileWithProject({ gates: [], gate: [] }), /unknown key "gate"/],
+    ['a base that is not a string', fileWithProject({ base: 1 }), /base/],
+    ['a base git would read as an option', fileWithProject({ base: '--all' }), /base/],
+    ['an unknown criterion', fileWithProject({ criteria: ['committed', 'vibes'] }), /vibes/],
+    ['criteria that are not a list', fileWithProject({ criteria: 'committed' }), /criteria/],
+    ['an empty criteria list', fileWithProject({ criteria: [] }), /criteria/],
+    ['gates that are not a list', fileWithProject({ gates: {} }), /gates/],
+    ['a gate that is not an object', fileWithProject({ gates: ['lint'] }), /gate 1/],
+    ['duplicate IDs', fileWithProject({ gates: [gate(), gate()] }), /"lint".*more than once/],
+    ['IDs that differ only in case', fileWithProject({ gates: [gate(), gate({ id: 'LINT' })] }), /more than once/]
+  ]
+  for (const [name, text, message] of fileProblems) {
+    it(`reports ${name} and yields an empty config`, () => {
+      const { config, problems } = parsePolicy(text)
+      assert.deepEqual(config, { projects: {} })
+      assert.equal(problems.length, 1, problems.join('; '))
+      assert.match(problems[0], message)
+    })
+  }
+
+  it('drops the valid projects too and names every problem', () => {
+    const text = JSON.stringify({ schema: 1, projects: { good: { gates: [gate()] }, bad: { gates: [gate({ cwd: '..', timeoutSeconds: -1 })] } } })
+    const { config, problems } = parsePolicy(text)
+    assert.deepEqual(config, { projects: {} })
+    assert.equal(problems.length, 2)
+  })
+})
+
+describe('hashes', () => {
+  it('hashes the exact text', () => {
+    assert.equal(policySha256('{}'), createHash('sha256').update('{}').digest('hex'))
+    assert.notEqual(policySha256('{}'), policySha256('{}\n'))
+  })
+
+  it('changes with the command and the folder, not with the timeout', () => {
+    const base = gateCommandHash(gate())
+    assert.notEqual(gateCommandHash(gate({ argv: ['linter --strict'] })), base)
+    assert.notEqual(gateCommandHash(gate({ cwd: 'sub' })), base)
+    assert.equal(gateCommandHash(gate({ timeoutSeconds: 61 })), base)
+  })
+})
+
+describe('missingGateKinds', () => {
+  it('names all three for a project without gates', () => {
+    assert.deepEqual(missingGateKinds(policy()), ['lint', 'test', 'static-analysis'])
+  })
+  for (const kind of ['typecheck', 'static-analysis'] as const) {
+    it(`accepts ${kind} as the static check`, () => {
+      assert.deepEqual(missingGateKinds(policy(gate(), gate({ id: 't', kind: 'test' }), gate({ id: 's', kind }))), [])
+    })
+  }
+})
+
+describe('planGates', () => {
+  const lint = gate()
+  const test = gate({ id: 'test', kind: 'test', argv: ['tester'] })
+  const guards = gate({ id: 'guards', kind: 'guard', argv: [DIFF_GUARDS_COMMAND], required: false })
+  const p = policy(lint, test, guards)
+  const plan = (receipts: GateReceipt[], over: Partial<Parameters<typeof planGates>[0]> = {}): ReturnType<typeof planGates> =>
+    planGates({ policy: p, approved: true, tip: TIP, receipts, running: false, ...over })
+  const empty = { configured: true, approved: true, tip: TIP, due: [], failing: [], advisoryFailing: [], running: false }
+
+  it('is not configured without a policy or without a required gate', () => {
+    assert.deepEqual(plan([], { policy: null }), { ...empty, configured: false })
+    assert.equal(plan([], { policy: policy(guards) }).configured, false)
+  })
+  it('plans nothing while the rules are not approved', () => {
+    assert.deepEqual(plan([failed(lint), failed(guards)], { approved: false }), { ...empty, approved: false })
+  })
+  it('lists required gates with no receipt as due', () => {
+    assert.deepEqual(plan([receipt(lint)]), { ...empty, due: ['test'] })
+  })
+  it('has nothing left when every required gate passed', () => {
+    assert.deepEqual(plan([receipt(lint), receipt(test)]), empty)
+  })
+  it('reports failing required and advisory gates', () => {
+    const got = plan([failed(lint), receipt(test), failed(guards)])
+    assert.deepEqual(got.failing, [{ id: 'lint', kind: 'lint', exit: 1, timedOut: false, logTail: 'boom' }])
+    assert.deepEqual(got.advisoryFailing, ['guards'])
+    assert.deepEqual(got.due, [])
+  })
+  it('ignores a receipt for another tip or an old command', () => {
+    const old = gate({ argv: ['linter'] })
+    assert.deepEqual(plan([receipt(lint, { tip: OTHER_TIP }), receipt(old), receipt(test)]).due, ['lint'])
+  })
+  it('uses the newest receipt, whatever the order', () => {
+    const older = failed(lint, { at: 1 })
+    const newer = receipt(lint, { at: 2 })
+    assert.deepEqual(plan([newer, older, receipt(test)]).failing, [])
+    assert.equal(plan([receipt(lint, { at: 1 }), failed(lint, { at: 2 }), receipt(test)]).failing.length, 1)
+  })
+  it('passes running through', () => {
+    assert.equal(plan([], { running: true }).running, true)
+  })
+  it('lists advisory gates that have not run on the tip', () => {
+    assert.deepEqual(dueAdvisoryGates(p, TIP, [receipt(lint)]), ['guards'])
+    assert.deepEqual(dueAdvisoryGates(p, TIP, [failed(guards)]), [])
+    assert.deepEqual(dueAdvisoryGates(p, OTHER_TIP, [failed(guards)]), ['guards'])
+    assert.deepEqual(dueAdvisoryGates(null, TIP, []), [])
+  })
+})
+
+describe('gatesView', () => {
+  const file = '/config/driver-projects.json'
+  const text = fileWithGate({ argv: ['linter', 'a b', 'say "hi"', "it's", '', '--x'] })
+
+  it('reports a missing file as not found, without a problem', () => {
+    assert.deepEqual(gatesView({ file, text: null, approvedSha256: '' }), { file, found: false, sha256: '', approved: false, problems: [], projects: [] })
+  })
+  it('shows every gate with its command quoted for reading', () => {
+    const view = gatesView({ file, text, approvedSha256: '' })
+    assert.equal(view.approved, false)
+    assert.equal(view.sha256, policySha256(text))
+    assert.deepEqual(view.projects, [
+      {
+        project: 'example',
+        base: '',
+        gates: [{ id: 'lint', kind: 'lint', command: 'linter "a b" "say \\"hi\\"" "it\'s" "" --x', cwd: '.', timeoutSeconds: DEFAULT_GATE_TIMEOUT_SECONDS, required: true }],
+        missingKinds: ['test', 'static-analysis']
+      }
+    ])
+  })
+  it('makes invisible characters in a command visible', () => {
+    const view = gatesView({ file, text: fileWithGate({ argv: ['run', 'a\u202eb'] }), approvedSha256: '' })
+    assert.equal(view.projects[0].gates[0].command, 'run "a\\u202eb"')
+  })
+  it('is approved only for exactly the approved bytes', () => {
+    const approvedSha256 = policySha256(text)
+    assert.equal(gatesView({ file, text, approvedSha256 }).approved, true)
+    assert.equal(gatesView({ file, text: `${text}\n`, approvedSha256 }).approved, false)
+  })
+  it('is never approved with a problem in the file', () => {
+    const view = gatesView({ file, text: '{', approvedSha256: policySha256('{') })
+    assert.equal(view.approved, false)
+    assert.equal(view.found, true)
+    assert.equal(view.problems.length, 1)
+  })
+})

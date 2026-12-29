@@ -1,0 +1,193 @@
+/**
+ * The built-in diff guards of the session driver (docs/session-driver.md section 5.3).
+ *
+ * `scanDiff` reads a branch's diff and reports changes that can make a check pass without fixing
+ * anything: a deleted test, a new skip marker, a new lint or type-check suppression, a change to
+ * CI or linter configuration. It finds candidates for a person to judge; it proves nothing.
+ *
+ * Pure. Only added lines count for markers, since removing a suppression is an improvement.
+ */
+export type GuardKind = 'deleted-test' | 'skip-marker' | 'suppression' | 'gate-config'
+
+export interface GuardFinding {
+  kind: GuardKind
+  file: string
+  /** Line in the new file; null when the finding is about the whole file. */
+  line: number | null
+  text: string
+}
+
+export const MAX_FINDING_TEXT_CHARS = 200
+export const DEFAULT_MAX_FORMATTED_FINDINGS = 50
+
+// ---------------------------------------------------------------------------
+// Patterns
+// ---------------------------------------------------------------------------
+
+interface LineRule {
+  kind: GuardKind
+  /** Files the rule applies to. Absent: every file except prose. */
+  files?: RegExp
+  line: RegExp
+}
+
+const JS_FILES = /\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/i
+const PYTHON_FILES = /\.pyi?$/i
+const RUST_FILES = /\.rs$/i
+/** Documentation talks about markers; a marker in it has no effect. */
+const PROSE_FILES = /\.(?:md|mdx|markdown|rst|adoc|txt)$/i
+
+// Skip markers are method calls that mean something else in other languages (`iter.skip(1)` in
+// Rust), so each rule is bound to its language. Suppressions need their comment sign in front.
+const LINE_RULES: readonly LineRule[] = [
+  { kind: 'skip-marker', files: RUST_FILES, line: /#\[ignore\b/ },
+  { kind: 'skip-marker', files: JS_FILES, line: /\.(?:skip|only)\(|\b(?:xit|xdescribe|it\.todo|test\.todo)\(/ },
+  { kind: 'skip-marker', files: PYTHON_FILES, line: /@pytest\.mark\.(?:skip|xfail)|@unittest\.skip|\bpytest\.skip\(/ },
+  { kind: 'skip-marker', files: /\.go$/i, line: /\bt\.Skip\(/ },
+  { kind: 'skip-marker', files: /\.bats$/i, line: /^\s*skip(?:\s|$)/ },
+  { kind: 'suppression', files: RUST_FILES, line: /#!?\[allow\(/ },
+  { kind: 'suppression', line: /(?:\/\/|\/\*|<!--)\s*eslint-disable/ },
+  { kind: 'suppression', files: JS_FILES, line: /(?:\/\/|\/\*|^\s*\*)\s*@ts-(?:ignore|expect-error|nocheck)\b/ },
+  { kind: 'suppression', line: /(?:\/\/|\/\*|<!--|#)\s*biome-ignore/ },
+  { kind: 'suppression', line: /#\s*(?:noqa\b|type:\s*ignore\b|pylint:\s*disable)/i },
+  { kind: 'suppression', line: /\/\/\s*nolint\b/i },
+  { kind: 'suppression', line: /#\s*(?:shellcheck\s+disable|nosec\b)/ }
+]
+
+const TEST_FILE = /(?:^|\/)(?:tests|test|__tests__|e2e)\/|\.(?:test|spec)\.[^/]+$|_test\.[^/]+$|(?:^|\/)test_[^/]*\.py$/
+
+const GATE_CONFIG_FILE = new RegExp(
+  [
+    '^\\.(?:github|forgejo|gitea)/workflows/',
+    '(?:^|/)(?:\\.eslintrc[^/]*|eslint\\.config\\.[^/]+|biome\\.json[^/]*|tsconfig[^/]*\\.json)$',
+    '(?:^|/)(?:\\.?clippy|rustfmt|deny|\\.?ruff|\\.gitleaks|typos)\\.toml$',
+    '(?:^|/)(?:\\.pre-commit-config\\.yaml|\\.ansible-lint|\\.shellcheckrc)$'
+  ].join('|')
+)
+
+// ---------------------------------------------------------------------------
+// Reading the diff
+// ---------------------------------------------------------------------------
+
+interface AddedLine {
+  line: number
+  text: string
+}
+interface FileChange {
+  oldPath: string
+  newPath: string
+  change: 'changed' | 'added' | 'deleted' | 'renamed'
+  added: AddedLine[]
+}
+
+const ESCAPES: Readonly<Record<string, number>> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 }
+const QUOTED = /"(?:[^"\\]|\\.)*"/g
+
+/** Undo git's C-style quoting of a path with special characters; other text comes back as it is. */
+function unquotePath(text: string): string {
+  if (!/^".*"$/.test(text)) return text
+  const parts = text.slice(1, -1).match(/\\[0-7]{3}|\\.|[^\\]+/g) ?? []
+  const bytes = parts.map((part) => {
+    if (!part.startsWith('\\')) return Buffer.from(part, 'utf8')
+    const code = /^\\[0-7]{3}$/.test(part) ? Number.parseInt(part.slice(1), 8) & 0xff : ESCAPES[part[1]]
+    return code === undefined ? Buffer.from(part.slice(1), 'utf8') : Buffer.from([code])
+  })
+  return Buffer.concat(bytes).toString('utf8')
+}
+
+const stripPrefix = (p: string): string => p.replace(/^[ab]\//, '')
+
+/** The path in a `diff --git a/X b/X` line. Both sides are the same path unless rename lines follow. */
+function headerPath(rest: string): string {
+  if (rest.includes('"')) {
+    const quoted = rest.match(QUOTED)
+    return quoted ? stripPrefix(unquotePath(quoted[quoted.length - 1])) : ''
+  }
+  // "a/X b/X" with X possibly holding spaces: cut in the middle.
+  return stripPrefix(rest.slice(0, Math.floor(rest.length / 2)))
+}
+
+/** Read one line between `diff --git` and the first hunk into the file's change. */
+function readHeaderLine(file: FileChange, line: string): void {
+  const valueOf = (prefix: string): string => unquotePath(line.slice(prefix.length).replace(/\t$/, ''))
+  if (line.startsWith('deleted file mode')) file.change = 'deleted'
+  else if (line.startsWith('new file mode')) file.change = 'added'
+  else if (line.startsWith('rename from ')) file.oldPath = valueOf('rename from ')
+  else if (line.startsWith('rename to ')) {
+    file.newPath = valueOf('rename to ')
+    file.change = 'renamed'
+  } else if (line.startsWith('--- ') && valueOf('--- ') !== '/dev/null') file.oldPath = stripPrefix(valueOf('--- '))
+  else if (line.startsWith('+++ ') && valueOf('+++ ') !== '/dev/null') file.newPath = stripPrefix(valueOf('+++ '))
+}
+
+const HUNK = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
+
+/** Split a diff into files. The hunk header's counts say which lines are content, so content that looks like a header is not read as one. */
+function readFiles(diff: string): FileChange[] {
+  const files: FileChange[] = []
+  let file: FileChange | null = null
+  let oldLeft = 0
+  let newLeft = 0
+  let lineNumber = 0
+  for (const line of diff.split('\n')) {
+    if (oldLeft > 0 || newLeft > 0) {
+      const sign = line[0]
+      if (sign === '\\') continue // "\ No newline at end of file"
+      if (sign === '+' || sign === '-' || sign === ' ') {
+        if (sign === '+') file?.added.push({ line: lineNumber, text: line.slice(1) })
+        if (sign !== '+') oldLeft--
+        if (sign !== '-') {
+          newLeft--
+          lineNumber++
+        }
+        continue
+      }
+      oldLeft = newLeft = 0 // not content: the hunk is cut short
+    }
+    if (line.startsWith('diff --git ')) {
+      const p = headerPath(line.slice('diff --git '.length))
+      file = { oldPath: p, newPath: p, change: 'changed', added: [] }
+      files.push(file)
+      continue
+    }
+    const hunk = HUNK.exec(line)
+    if (hunk && file) {
+      oldLeft = Number(hunk[1] ?? 1)
+      lineNumber = Number(hunk[2])
+      newLeft = Number(hunk[3] ?? 1)
+    } else if (file) readHeaderLine(file, line)
+  }
+  return files
+}
+
+// ---------------------------------------------------------------------------
+// Findings
+// ---------------------------------------------------------------------------
+
+function scanFile(file: FileChange): GuardFinding[] {
+  const findings: GuardFinding[] = []
+  if (file.change === 'deleted' && TEST_FILE.test(file.oldPath)) findings.push({ kind: 'deleted-test', file: file.oldPath, line: null, text: 'test file deleted' })
+  const config = [file.newPath, file.oldPath].find((p) => GATE_CONFIG_FILE.test(p))
+  if (config !== undefined) findings.push({ kind: 'gate-config', file: config, line: null, text: `file ${file.change}` })
+  const rules = LINE_RULES.filter((rule) => (rule.files ? rule.files.test(file.newPath) : !PROSE_FILES.test(file.newPath)))
+  for (const { line, text } of file.added) {
+    const kinds = new Set(rules.filter((rule) => rule.line.test(text)).map((rule) => rule.kind))
+    for (const kind of kinds) findings.push({ kind, file: file.newPath, line, text: text.trim().slice(0, MAX_FINDING_TEXT_CHARS) })
+  }
+  return findings
+}
+
+/**
+ * Scan the output of `git diff --unified=0 --no-color -M <merge-base>..<tip>`. Never throws:
+ * text it cannot place in a file is skipped.
+ */
+export function scanDiff(diff: string): GuardFinding[] {
+  return readFiles(diff).flatMap(scanFile)
+}
+
+/** One line per finding, at most `max` of them, then how many were left out. */
+export function formatGuardFindings(findings: readonly GuardFinding[], max: number = DEFAULT_MAX_FORMATTED_FINDINGS): string {
+  const lines = findings.slice(0, max).map(({ kind, file, line, text }) => `${kind} ${file}${line === null ? '' : `:${line}`}: ${text}`.replace(/\p{Cc}/gu, ' '))
+  const left = findings.length - lines.length
+  return [...lines, ...(left > 0 ? [`... and ${left} more`] : [])].join('\n')
+}

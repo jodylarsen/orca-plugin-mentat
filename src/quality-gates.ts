@@ -1,0 +1,306 @@
+/**
+ * Quality gates of the session driver: the project rules file and the gate plan for one tip
+ * (docs/session-driver.md section 5).
+ *
+ * Pure: text and receipts in, a plan or a view out. `driver-gate-runner.ts` runs the gates.
+ * Everything here fails closed. A rules file with any problem yields no rules at all, a gate
+ * without a receipt for the exact tip and command is due, and nothing is planned while the owner
+ * has not approved the file.
+ */
+import { createHash } from 'node:crypto'
+import type { CriterionKind, DriverGateProjectView, DriverGatesView, DriverPolicyConfig, GateDef, GateKind, GateReceipt, GatesFact, ProjectPolicy } from './driver-types'
+import { commandHash } from './pr-lifecycle-test'
+
+export const POLICY_SCHEMA = 1
+/** The command name of the gate the driver runs in-process (`diff-guards.ts`). */
+export const DIFF_GUARDS_COMMAND = 'mentat:diff-guards'
+export const DEFAULT_GATE_TIMEOUT_SECONDS = 900
+export const MAX_GATE_TIMEOUT_SECONDS = 4 * 3600
+
+// Records, so the type-checker fails when a kind is added to the contract and not here.
+const GATE_KIND_SET: Record<GateKind, true> = {
+  format: true,
+  lint: true,
+  typecheck: true,
+  'static-analysis': true,
+  security: true,
+  test: true,
+  build: true,
+  guard: true,
+  custom: true
+}
+const CRITERION_KIND_SET: Record<CriterionKind, true> = {
+  committed: true,
+  pushed: true,
+  'gates-pass': true,
+  'pr-open': true,
+  'ci-green': true,
+  'review-clean': true,
+  'pr-merged': true,
+  'merged-to-base': true,
+  'file-exists': true,
+  'owner-accepted': true
+}
+export const GATE_KINDS: readonly GateKind[] = Object.keys(GATE_KIND_SET) as GateKind[]
+
+const FILE_KEYS = ['schema', 'projects']
+const PROJECT_KEYS = ['base', 'criteria', 'gates']
+const GATE_KEYS = ['id', 'kind', 'argv', 'cwd', 'timeoutSeconds', 'required']
+const SLUG_RE = /^[a-z0-9._-]{1,80}$/
+const GATE_ID_RE = /^[A-Za-z0-9._-]{1,40}$/
+/** Control, format, private-use and unassigned characters: the owner cannot see them. */
+const INVISIBLE_RE = /[\p{C}\p{Zl}\p{Zp}]/u
+const INVISIBLE_ALL_RE = /[\p{C}\p{Zl}\p{Zp}]/gu
+
+// ---------------------------------------------------------------------------
+// The rules file
+// ---------------------------------------------------------------------------
+
+type JsonObject = Record<string, unknown>
+type Report = (problem: string) => void
+
+const isObject = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+function reportUnknownKeys(value: JsonObject, known: readonly string[], report: Report): void {
+  for (const key of Object.keys(value)) if (!known.includes(key)) report(`unknown key ${JSON.stringify(key)}`)
+}
+
+/** True for the gate the driver runs in-process: its whole command is the reserved name. */
+export function isDiffGuardsGate(gate: Pick<GateDef, 'argv'>): boolean {
+  return gate.argv.length === 1 && gate.argv[0] === DIFF_GUARDS_COMMAND
+}
+
+function readArgv(value: unknown, report: Report): string[] {
+  const valid = Array.isArray(value) && value.length > 0 && value.every((a) => typeof a === 'string' && !a.includes('\0')) && value[0] !== ''
+  if (valid) return [...(value as string[])]
+  report('argv must be a list of strings without NUL, starting with the command')
+  return []
+}
+
+function readCwd(value: unknown, report: Report): string {
+  if (value === undefined) return '.'
+  const safe =
+    typeof value === 'string' &&
+    value !== '' &&
+    !value.includes('\\') &&
+    !value.startsWith('/') &&
+    !/^[A-Za-z]:/.test(value) &&
+    !value.split('/').includes('..') &&
+    !INVISIBLE_RE.test(value)
+  if (safe) return value
+  report('cwd must be a folder relative to the worktree, with forward slashes and without ".."')
+  return '.'
+}
+
+function readTimeout(value: unknown, report: Report): number {
+  if (value === undefined) return DEFAULT_GATE_TIMEOUT_SECONDS
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_GATE_TIMEOUT_SECONDS) return value
+  report(`timeoutSeconds must be a whole number from 1 to ${MAX_GATE_TIMEOUT_SECONDS}`)
+  return DEFAULT_GATE_TIMEOUT_SECONDS
+}
+
+function readGate(value: unknown, index: number, reportProject: Report): GateDef | null {
+  if (!isObject(value)) {
+    reportProject(`gate ${index + 1}: must be an object`)
+    return null
+  }
+  const { id, kind, required } = value
+  const name = typeof id === 'string' ? `gate ${JSON.stringify(id)}` : `gate ${index + 1}`
+  const report: Report = (problem) => reportProject(`${name}: ${problem}`)
+  reportUnknownKeys(value, GATE_KEYS, report)
+  const idOk = typeof id === 'string' && GATE_ID_RE.test(id)
+  if (!idOk) report('id must be 1 to 40 letters, digits, "-", "_" or "."')
+  const kindOk = typeof kind === 'string' && Object.hasOwn(GATE_KIND_SET, kind)
+  if (!kindOk) report(`kind must be one of ${GATE_KINDS.join(', ')}`)
+  if (required !== undefined && typeof required !== 'boolean') report('required must be true or false')
+  const argv = readArgv(value.argv, report)
+  const cwd = readCwd(value.cwd, report)
+  const timeoutSeconds = readTimeout(value.timeoutSeconds, report)
+  if (argv[0] === DIFF_GUARDS_COMMAND) {
+    if (argv.length > 1) report(`${DIFF_GUARDS_COMMAND} takes no arguments`)
+    if (kindOk && kind !== 'guard') report(`${DIFF_GUARDS_COMMAND} must have kind "guard"`)
+  }
+  return idOk && kindOk ? { id, kind: kind as GateKind, argv, cwd, timeoutSeconds, required: required !== false } : null
+}
+
+function readGates(value: unknown, report: Report): GateDef[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    report('gates must be a list')
+    return []
+  }
+  const gates = value.map((g: unknown, i) => readGate(g, i, report)).filter((g): g is GateDef => g !== null)
+  // Compared without case, because the ID names the log file and some file systems ignore case.
+  const seen = new Set<string>()
+  for (const { id } of gates) {
+    if (seen.has(id.toLowerCase())) report(`gate ${JSON.stringify(id)}: the id is used more than once (case is ignored)`)
+    seen.add(id.toLowerCase())
+  }
+  return gates
+}
+
+/** An empty list is a problem: work with no criteria would count as finished at once. */
+function readCriteria(value: unknown, report: Report): CriterionKind[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length === 0) {
+    report('criteria must be a list with at least one criterion')
+    return undefined
+  }
+  const isKnown = (c: unknown): c is CriterionKind => typeof c === 'string' && Object.hasOwn(CRITERION_KIND_SET, c)
+  for (const c of value as unknown[]) if (!isKnown(c)) report(`unknown criterion ${JSON.stringify(c)}`)
+  return (value as unknown[]).filter(isKnown)
+}
+
+function readBase(value: unknown, report: Report): string {
+  if (value === undefined) return ''
+  if (typeof value === 'string' && !value.startsWith('-') && !/\s/.test(value) && !INVISIBLE_RE.test(value)) return value
+  report('base must be a branch name')
+  return ''
+}
+
+function readProject(slug: string, value: unknown, reportFile: Report): ProjectPolicy {
+  const report: Report = (problem) => reportFile(`project ${JSON.stringify(slug)}: ${problem}`)
+  if (!SLUG_RE.test(slug)) report('the slug must be 1 to 80 lower-case letters, digits, ".", "_" or "-"')
+  if (!isObject(value)) {
+    report('must be an object')
+    return { base: '', gates: [] }
+  }
+  reportUnknownKeys(value, PROJECT_KEYS, report)
+  const criteria = readCriteria(value.criteria, report)
+  return { base: readBase(value.base, report), ...(criteria ? { criteria } : {}), gates: readGates(value.gates, report) }
+}
+
+function parseJson(text: string): { value: unknown } | { error: string } {
+  try {
+    return { value: JSON.parse(text) as unknown }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/**
+ * Read the project rules file. Never throws. Every departure from the schema is a problem that
+ * names the project and gate, and a file with any problem yields an empty config, so a half-valid
+ * file never runs anything.
+ */
+export function parsePolicy(text: string): { config: DriverPolicyConfig; problems: string[] } {
+  const reject = (...problems: string[]): { config: DriverPolicyConfig; problems: string[] } => ({ config: { projects: {} }, problems })
+  const parsed = parseJson(text)
+  if ('error' in parsed) return reject(`not valid JSON: ${parsed.error}`)
+  const root = parsed.value
+  if (!isObject(root)) return reject('the file must hold a JSON object')
+  if (root.schema !== POLICY_SCHEMA) return reject(`schema must be ${POLICY_SCHEMA}`)
+
+  const problems: string[] = []
+  const report: Report = (problem) => void problems.push(problem)
+  reportUnknownKeys(root, FILE_KEYS, report)
+  if (!isObject(root.projects)) return reject(...problems, 'projects must be an object')
+  const projects = Object.fromEntries(Object.entries(root.projects).map(([slug, value]) => [slug, readProject(slug, value, report)]))
+  return problems.length > 0 ? reject(...problems) : { config: { projects }, problems }
+}
+
+export function policySha256(text: string): string {
+  return createHash('sha256').update(text).digest('hex')
+}
+
+// ---------------------------------------------------------------------------
+// The plan for one tip
+// ---------------------------------------------------------------------------
+
+/** The command's hash with its folder, so moving a gate to another folder voids its receipts. */
+export function gateCommandHash(gate: GateDef): string {
+  return createHash('sha256')
+    .update(JSON.stringify({ command: commandHash(gate.argv), cwd: gate.cwd }))
+    .digest('hex')
+}
+
+/** Which of lint, test and a static check (typecheck or static-analysis) the project lacks. */
+export function missingGateKinds(policy: ProjectPolicy): GateKind[] {
+  const has = (...kinds: GateKind[]): boolean => policy.gates.some((g) => kinds.includes(g.kind))
+  const missing: GateKind[] = []
+  if (!has('lint')) missing.push('lint')
+  if (!has('test')) missing.push('test')
+  if (!has('typecheck', 'static-analysis')) missing.push('static-analysis')
+  return missing
+}
+
+/** The newest receipt of a gate for this tip and its current command. On a tie the later entry wins. */
+function newestReceipt(gate: GateDef, tip: string, receipts: readonly GateReceipt[]): GateReceipt | undefined {
+  const hash = gateCommandHash(gate)
+  return receipts
+    .filter((r) => r.gateId === gate.id && r.tip === tip && r.commandHash === hash)
+    .reduce<GateReceipt | undefined>((newest, r) => (newest && newest.at > r.at ? newest : r), undefined)
+}
+
+export interface GatePlanInput {
+  policy: ProjectPolicy | null
+  approved: boolean
+  tip: string
+  receipts: readonly GateReceipt[]
+  running: boolean
+}
+
+/**
+ * What the gates say about one tip. `configured` means the project has a required gate. While the
+ * rules are not approved nothing is due or failing; the caller treats `gates-pass` as unknown.
+ */
+export function planGates(input: GatePlanInput): GatesFact {
+  const { approved, tip, running } = input
+  const gates = input.policy?.gates ?? []
+  const base: GatesFact = { configured: gates.some((g) => g.required), approved, tip, due: [], failing: [], advisoryFailing: [], running }
+  if (!approved) return base
+  const results = gates.map((gate) => ({ gate, receipt: newestReceipt(gate, tip, input.receipts) }))
+  return {
+    ...base,
+    due: results.filter(({ gate, receipt }) => gate.required && !receipt).map(({ gate }) => gate.id),
+    failing: results.flatMap(({ gate, receipt }) =>
+      gate.required && receipt && !receipt.passed
+        ? [{ id: gate.id, kind: gate.kind, exit: receipt.exit, timedOut: receipt.timedOut, logTail: receipt.logTail }]
+        : []
+    ),
+    advisoryFailing: results.filter(({ gate, receipt }) => !gate.required && receipt && !receipt.passed).map(({ gate }) => gate.id)
+  }
+}
+
+/** Advisory gates with no receipt for the tip, to run along with the required ones. */
+export function dueAdvisoryGates(policy: ProjectPolicy | null, tip: string, receipts: readonly GateReceipt[]): string[] {
+  return (policy?.gates ?? []).filter((g) => !g.required && !newestReceipt(g, tip, receipts)).map((g) => g.id)
+}
+
+// ---------------------------------------------------------------------------
+// The panel's view
+// ---------------------------------------------------------------------------
+
+const escapeInvisible = (text: string): string =>
+  text.replace(INVISIBLE_ALL_RE, (c) => c.split('').map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''))
+
+/** One argument as the owner reads it before approving: quoted when it is not one plain word. */
+function displayArg(arg: string): string {
+  return arg === '' || /[\s"'`]/.test(arg) || INVISIBLE_RE.test(arg) ? escapeInvisible(JSON.stringify(arg)) : arg
+}
+
+function projectView(project: string, policy: ProjectPolicy): DriverGateProjectView {
+  return {
+    project,
+    base: policy.base,
+    ...(policy.criteria ? { criteria: policy.criteria } : {}),
+    gates: policy.gates.map(({ id, kind, argv, cwd, timeoutSeconds, required }) => ({ id, kind, command: argv.map(displayArg).join(' '), cwd, timeoutSeconds, required })),
+    missingKinds: missingGateKinds(policy)
+  }
+}
+
+/** The rules file for the panel. `text` is null when the file does not exist, which is not a problem. */
+export function gatesView(input: { file: string; text: string | null; approvedSha256: string }): DriverGatesView {
+  const { file, text, approvedSha256 } = input
+  if (text === null) return { file, found: false, sha256: '', approved: false, problems: [], projects: [] }
+  const { config, problems } = parsePolicy(text)
+  const sha256 = policySha256(text)
+  return {
+    file,
+    found: true,
+    sha256,
+    approved: problems.length === 0 && sha256 === approvedSha256,
+    problems,
+    projects: Object.entries(config.projects).map(([slug, policy]) => projectView(slug, policy))
+  }
+}
