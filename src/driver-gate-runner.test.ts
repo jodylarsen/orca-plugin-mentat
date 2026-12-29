@@ -4,7 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { runGates, type GateRunInput, type GitRunner } from './driver-gate-runner'
+import { resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
 import type { GateDef } from './driver-types'
 import { createSemaphore, runTestCommand, type Semaphore, type TestRunOptions, type TestRunResult } from './pr-lifecycle-test'
 import { DIFF_GUARDS_COMMAND, gateCommandHash } from './quality-gates'
@@ -32,23 +32,28 @@ interface Harness {
   input: GateRunInput
   ran: TestRunOptions[]
   gitCalls: string[][]
-  state: { head: string; status: string; diff: string; failGit: string }
+  state: { head: string; status: string; tags: string; others: string; diff: string; failGit: string }
   slot: Semaphore
 }
 
+/** The git subcommand in `args`, after the options that stand before it. */
+const commandOf = (args: readonly string[]): string => args.find((a, i) => !a.startsWith('-') && args[i - 1] !== '-c') ?? ''
+const ENV = { PATH: process.platform === 'win32' ? process.env.PATH : '/usr/bin' }
+
 /** A run whose git answers come from `state`; `onRun` may change the state or the result of a gate. */
 function harness(gates: GateDef[], onRun: (id: string, state: Harness['state']) => Partial<TestRunResult> | void = () => {}, over: Partial<GateRunInput> = {}): Harness {
-  const root = tempDir()
-  const state = { head: TIP, status: '', diff: '', failGit: '' }
+  const root = fs.realpathSync(tempDir())
+  fs.mkdirSync(path.join(root, 'repo', 'sub', 'dir'), { recursive: true })
+  const state = { head: TIP, status: '', tags: 'H a.py\0', others: '', diff: '', failGit: '' }
   const ran: TestRunOptions[] = []
   const gitCalls: string[][] = []
   const slot = createSemaphore(1)
   const git: GitRunner = async (_cwd, args) => {
     gitCalls.push([...args])
-    const command = args.find((a) => !a.startsWith('-')) ?? ''
+    const command = commandOf(args)
     if (command === state.failGit) return { code: 128, stdout: '', stderr: 'fatal: broken' }
-    const stdout = command === 'rev-parse' ? `${state.head}\n` : command === 'status' ? state.status : state.diff
-    return { code: 0, stdout, stderr: '' }
+    const answers: Record<string, string> = { 'rev-parse': `${state.head}\n`, status: state.status, 'ls-files': args.includes('--others') ? state.others : state.tags, diff: state.diff }
+    return { code: 0, stdout: answers[command], stderr: '' }
   }
   const runCommand = async (opts: TestRunOptions): Promise<TestRunResult> => {
     assert.equal(slot.inUse, 1, 'the slot is held while a gate runs')
@@ -61,7 +66,7 @@ function harness(gates: GateDef[], onRun: (id: string, state: Harness['state']) 
     tip: TIP,
     gates,
     mergeBase: BASE,
-    deps: { runCommand, git, now: () => NOW, logDir: path.join(root, 'logs', 's1'), slot },
+    deps: { runCommand, git, now: () => NOW, logDir: path.join(root, 'logs', 's1'), slot, env: ENV, platform: 'linux' },
     ...over
   }
   return { input, ran, gitCalls, state, slot }
@@ -78,7 +83,7 @@ describe('runGates: commands', () => {
     assert.deepEqual(out.receipts[0], {
       gateId: 'lint', kind: 'lint', tip: TIP, commandHash: gateCommandHash(lint), exit: 2, timedOut: false, passed: false, durationMs: 7, logPath, logTail: 'bad', at: NOW
     })
-    assert.deepEqual(h.ran[0], { argv: lint.argv, cwd: path.join(h.input.worktreePath, 'sub', 'dir'), timeoutMs: 5000, logPath, maxLogBytes: 2 * 1024 * 1024, tailBytes: 4096 })
+    assert.deepEqual(h.ran[0], { argv: lint.argv, cwd: path.join(h.input.worktreePath, 'sub', 'dir'), env: ENV, timeoutMs: 5000, logPath, maxLogBytes: 2 * 1024 * 1024, tailBytes: 4096 })
     assert.equal(fs.existsSync(h.input.deps.logDir), true)
   })
 
@@ -164,7 +169,7 @@ describe('runGates: a changed tree voids the run', () => {
     assert.ok(out.voided)
   })
 
-  for (const failGit of ['rev-parse', 'status']) {
+  for (const failGit of ['rev-parse', 'status', 'ls-files']) {
     it(`voids when git ${failGit} fails`, async () => {
       const h = harness([gate('a')])
       h.state.failGit = failGit
@@ -199,8 +204,8 @@ describe('runGates: the built-in diff guards', () => {
     const h = harness([guards])
     const out = await runGates(h.input)
     assert.deepEqual([out.receipts[0].passed, out.receipts[0].exit, h.ran.length], [true, 0, 0])
-    const diff = h.gitCalls.find((c) => c[0] === 'diff') ?? []
-    for (const flag of ['--unified=0', '--no-color', '-M', '--no-ext-diff', `${BASE}..${TIP}`]) assert.ok(diff.includes(flag), flag)
+    const diff = h.gitCalls.find((c) => commandOf(c) === 'diff') ?? []
+    for (const flag of ['--unified=0', '--no-color', '-M', '--text', '--no-ext-diff', `${BASE}..${TIP}`]) assert.ok(diff.includes(flag), flag)
   })
 
   it('fails with findings and logs them', async () => {
@@ -242,34 +247,229 @@ describe('runGates: real git and a real command', () => {
       const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }
       execFile('git', [...args], { cwd, env }, (err, stdout, stderr) => resolve({ code: err ? (typeof err.code === 'number' ? err.code : null) : 0, stdout, stderr }))
     })
+  const node = (id: string, code: string, over: Partial<GateDef> = {}): GateDef => gate(id, { argv: [process.execPath, '-e', code], ...over })
 
-  it('finds a marker despite diff settings, ignores ignored output and voids on an untracked file', async () => {
-    const worktreePath = tempDir()
+  interface Repo {
+    root: string
+    git: (...args: string[]) => Promise<string>
+    write: (file: string, text: string) => void
+    commit: () => Promise<string>
+    run: (gates: GateDef[], mergeBase?: string) => ReturnType<typeof runGates>
+  }
+  /** A repository with `a.py` holding `fail` and a `.gitignore` for `out/`, committed. */
+  async function repo(): Promise<Repo> {
+    const root = tempDir()
     const run = async (...args: string[]): Promise<string> => {
-      const r = await git(worktreePath, ['-c', 'user.name=Example', '-c', 'user.email=example@localhost', '-c', 'commit.gpgsign=false', ...args])
+      const r = await git(root, ['-c', 'user.name=Example', '-c', 'user.email=example@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args])
       assert.equal(r.code, 0, r.stderr)
       return r.stdout.trim()
     }
-    const write = (file: string, text: string): void => fs.writeFileSync(path.join(worktreePath, file), text)
+    const write = (file: string, text: string): void => fs.writeFileSync(path.join(root, file), text)
+    const commit = async (): Promise<string> => {
+      await run('add', '.')
+      await run('commit', '-qm', 'change')
+      return run('rev-parse', 'HEAD')
+    }
     await run('init', '-q')
-    for (const [key, value] of [['diff.noprefix', 'true'], ['diff.external', 'false'], ['status.showUntrackedFiles', 'no']]) await run('config', key, value)
     write('.gitignore', 'out/\n')
-    write('a.py', 'x = 1\n')
-    await run('add', '.')
-    await run('commit', '-qm', 'one')
-    const mergeBase = await run('rev-parse', 'HEAD')
-    write('a.py', 'x = 1\ny = 2  # noqa\n')
-    await run('commit', '-qam', 'two')
-    const tip = await run('rev-parse', 'HEAD')
-    const node = (id: string, code: string): GateDef => gate(id, { argv: [process.execPath, '-e', code] })
-    const gates = [
-      guards,
-      node('ignored', "fs.mkdirSync('out'); fs.writeFileSync('out/x', '')"),
-      node('untracked', "fs.writeFileSync('new.txt', '')")
-    ]
-    const out = await runGates({ worktreePath, tip, mergeBase, gates, deps: { runCommand: runTestCommand, git, now: () => NOW, logDir: tempDir(), slot: createSemaphore(1) } })
-    assert.deepEqual(out.receipts.map((r) => [r.gateId, r.passed]), [['guards', false], ['ignored', true]])
+    write('a.py', 'fail\n')
+    await commit()
+    const slot = createSemaphore(1)
+    return {
+      root, git: run, write, commit,
+      run: async (gates, mergeBase) => runGates({ worktreePath: root, tip: await run('rev-parse', 'HEAD'), mergeBase, gates, deps: { runCommand: runTestCommand, git, now: () => NOW, logDir: tempDir(), slot } })
+    }
+  }
+  /** Passes only when the file on disk says so, whatever the commit says. */
+  const reads = node('reads', "process.exit(fs.readFileSync('a.py', 'utf8') === 'pass\\n' ? 0 : 1)")
+
+  it('finds a marker despite diff settings, ignores ignored output and voids on an untracked file', async () => {
+    const r = await repo()
+    for (const [key, value] of [['diff.noprefix', 'true'], ['diff.external', 'false'], ['diff.relative', 'true'], ['status.showUntrackedFiles', 'no']]) await r.git('config', key, value)
+    const mergeBase = await r.git('rev-parse', 'HEAD')
+    r.write('a.py', 'fail\ny = 2  # noqa\n')
+    await r.commit()
+    const out = await r.run([guards, node('ignored', "fs.mkdirSync('out'); fs.writeFileSync('out/x', '')"), node('untracked', "fs.writeFileSync('new.txt', '')")], mergeBase)
+    assert.deepEqual(out.receipts.map((x) => [x.gateId, x.passed]), [['guards', false], ['ignored', true]])
     assert.equal(out.receipts[0].logTail, 'suppression a.py:2: y = 2  # noqa')
     assert.match(out.voided ?? '', /untracked/)
+  })
+
+  for (const flag of ['--skip-worktree', '--assume-unchanged']) {
+    it(`voids when ${flag} hides a changed file`, async () => {
+      const r = await repo()
+      await r.git('update-index', flag, 'a.py')
+      r.write('a.py', 'pass\n')
+      assert.equal(await r.git('status', '--porcelain'), '', 'git status alone sees nothing')
+      const out = await r.run([reads])
+      assert.deepEqual(out.receipts, [])
+      assert.match(out.voided ?? '', /the index hides changes to a\.py/)
+    })
+  }
+
+  it('voids when a gate hides its own change', async () => {
+    const r = await repo()
+    const out = await r.run([node('hides', "child_process.execFileSync('git', ['update-index', '--skip-worktree', 'a.py']); fs.writeFileSync('a.py', 'pass\\n')"), reads])
+    assert.deepEqual(out.receipts, [])
+    assert.match(out.voided ?? '', /after gate hides: the index hides/)
+  })
+
+  it('voids on a file that only .git/info/exclude or core.excludesFile hides', async () => {
+    for (const how of ['info', 'config']) {
+      const r = await repo()
+      const excludes = how === 'info' ? path.join(r.root, '.git', 'info', 'exclude') : path.join(tempDir(), 'excludes')
+      fs.mkdirSync(path.dirname(excludes), { recursive: true })
+      fs.writeFileSync(excludes, 'conftest.py\n')
+      if (how === 'config') await r.git('config', 'core.excludesFile', excludes)
+      r.write('conftest.py', '')
+      assert.equal(await r.git('status', '--porcelain'), '', 'git status alone sees nothing')
+      const out = await r.run([reads])
+      assert.deepEqual(out.receipts, [])
+      assert.match(out.voided ?? '', /conftest\.py/)
+    }
+  })
+
+  it('voids when loose stat settings hide a change of the same size and time', { skip: process.platform === 'win32' && 'git records no inode on Windows' }, async () => {
+    const r = await repo()
+    const file = path.join(r.root, 'a.py')
+    const old = new Date(1_600_000_000_000)
+    fs.utimesSync(file, old, old)
+    for (const [key, value] of [['core.trustctime', 'false'], ['core.checkStat', 'minimal']]) await r.git('config', key, value)
+    await r.git('update-index', '--really-refresh')
+    // A new file in its place, so the inode differs: git compares change times in whole seconds only.
+    r.write('new.py', 'pass\n')
+    fs.renameSync(path.join(r.root, 'new.py'), file)
+    fs.utimesSync(file, old, old)
+    assert.equal(await r.git('status', '--porcelain'), '', 'git status alone sees nothing')
+    const out = await r.run([reads])
+    assert.deepEqual(out.receipts, [])
+    assert.match(out.voided ?? '', /uncommitted/)
+  })
+
+  it('voids when core.worktree points git at another folder', async () => {
+    const r = await repo()
+    const clean = tempDir()
+    for (const f of ['a.py', '.gitignore']) fs.copyFileSync(path.join(r.root, f), path.join(clean, f))
+    await r.git('config', 'core.worktree', clean)
+    r.write('a.py', 'pass\n')
+    assert.equal(await r.git('status', '--porcelain'), '', 'git status alone sees nothing')
+    const out = await r.run([reads])
+    assert.deepEqual(out.receipts, [])
+    assert.ok(out.voided)
+  })
+
+  it('voids when a replacement object stands in for the tip', async () => {
+    const r = await repo()
+    const tip = await r.git('rev-parse', 'HEAD')
+    r.write('a.py', 'pass\n')
+    const other = await r.commit()
+    await r.git('update-ref', 'HEAD', tip)
+    await r.git('replace', tip, other)
+    assert.equal(await r.git('status', '--porcelain'), '', 'git status alone sees nothing')
+    const out = await r.run([reads])
+    assert.deepEqual(out.receipts, [])
+    assert.match(out.voided ?? '', /uncommitted/)
+  })
+
+  it('finds a marker in a file whose attributes hide its diff', async () => {
+    const r = await repo()
+    const mergeBase = await r.git('rev-parse', 'HEAD')
+    fs.mkdirSync(path.join(r.root, '.git', 'info'), { recursive: true })
+    fs.writeFileSync(path.join(r.root, '.git', 'info', 'attributes'), '*.py -diff\n')
+    r.write('a.py', 'fail\ny = 2  # noqa\n')
+    await r.commit()
+    assert.match(await r.git('diff', `${mergeBase}..HEAD`), /Binary files/, 'plain git diff hides the line')
+    const [receipt] = (await r.run([guards], mergeBase)).receipts
+    assert.equal(receipt.passed, false)
+    assert.equal(receipt.logTail, 'suppression a.py:2: y = 2  # noqa')
+  })
+
+  it('runs a gate in a linked worktree', async () => {
+    const r = await repo()
+    const linked = path.join(tempDir(), 'linked')
+    await r.git('worktree', 'add', '-q', '-b', 'other', linked)
+    const out = await runGates({ worktreePath: linked, tip: await r.git('rev-parse', 'HEAD'), gates: [reads], deps: { runCommand: runTestCommand, git, now: () => NOW, logDir: tempDir(), slot: createSemaphore(1) } })
+    assert.deepEqual([out.voided, out.receipts.length], [undefined, 1])
+  })
+})
+
+describe('runGates: the gate folder', () => {
+  it('refuses a symlink that leads out of the worktree', async () => {
+    const h = harness([gate('a', { cwd: 'link' })])
+    fs.symlinkSync(tempDir(), path.join(h.input.worktreePath, 'link'), 'junction')
+    const [r] = (await runGates(h.input)).receipts
+    assert.deepEqual([h.ran.length, r.passed], [0, false])
+    assert.match(r.logTail, /outside the worktree/)
+  })
+  it('runs in the real folder behind a symlink inside the worktree', async () => {
+    const h = harness([gate('a', { cwd: 'link' })])
+    fs.symlinkSync(path.join(h.input.worktreePath, 'sub'), path.join(h.input.worktreePath, 'link'), 'junction')
+    await runGates(h.input)
+    assert.equal(h.ran[0].cwd, path.join(h.input.worktreePath, 'sub'))
+  })
+  it('does not run in a folder that is missing', async () => {
+    const h = harness([gate('a', { cwd: 'gone' })])
+    const [r] = (await runGates(h.input)).receipts
+    assert.deepEqual([h.ran.length, r.passed], [0, false])
+    assert.match(r.logTail, /not run: .*gone/)
+  })
+})
+
+describe('resolveCommand', () => {
+  const lookup = (platform: 'win32' | 'linux', files: string[], over: Partial<CommandLookup> = {}): CommandLookup => {
+    const win = platform === 'win32'
+    return {
+      platform,
+      pathApi: win ? path.win32 : path.posix,
+      pathEnv: win ? 'C:\\tools;C:\\cargo' : '/usr/bin:/opt/bin',
+      pathExt: win ? '.COM;.EXE;.CMD' : undefined,
+      cwd: win ? 'C:\\work\\repo\\sub' : '/work/repo/sub',
+      worktree: win ? 'C:\\work\\repo' : '/work/repo',
+      isFile: (p) => files.some((f) => (win ? f.toLowerCase() === p.toLowerCase() : f === p)),
+      ...over
+    }
+  }
+  const PLANTED = 'C:\\work\\repo\\sub\\cargo.exe'
+  const REAL = 'C:\\cargo\\cargo.exe'
+  const rows: Array<[string, string, CommandLookup, string | null]> = [
+    ['win32: a planted file in the folder loses to PATH', 'cargo', lookup('win32', [PLANTED, REAL]), 'C:\\cargo\\cargo.EXE'],
+    ['win32: a planted file alone is not found', 'cargo', lookup('win32', [PLANTED]), null],
+    ['win32: a name with its extension', 'cargo.exe', lookup('win32', [PLANTED, REAL]), REAL],
+    ['win32: a PATH entry inside the worktree is skipped, whatever its case', 'cargo', lookup('win32', [PLANTED, REAL], { pathEnv: 'c:\\WORK\\repo\\sub;C:\\cargo' }), 'C:\\cargo\\cargo.EXE'],
+    ['win32: relative, empty and drive-less PATH entries are skipped', 'cargo', lookup('win32', [PLANTED, '\\work\\repo\\sub\\cargo.exe'], { pathEnv: '.;;sub;\\work\\repo\\sub;C:sub' }), null],
+    ['win32: a quoted PATH entry', 'cargo', lookup('win32', [REAL], { pathEnv: '"C:\\cargo"' }), 'C:\\cargo\\cargo.EXE'],
+    ['win32: the first PATH entry wins', 'x', lookup('win32', ['C:\\tools\\x.cmd', 'C:\\cargo\\x.exe']), 'C:\\tools\\x.CMD'],
+    ['win32: without PATH', 'cargo', lookup('win32', [PLANTED], { pathEnv: undefined }), null],
+    ['win32: the default extensions', 'cargo', lookup('win32', [REAL], { pathExt: undefined }), 'C:\\cargo\\cargo.EXE'],
+    ['win32: a drive-relative name', 'C:cargo.exe', lookup('win32', [PLANTED]), null],
+    ['win32: an absolute path as given', 'D:/x/y.exe', lookup('win32', []), 'D:/x/y.exe'],
+    ['win32: a relative path from the gate folder', 'scripts/check.exe', lookup('win32', ['C:\\work\\repo\\sub\\scripts\\check.exe']), 'C:\\work\\repo\\sub\\scripts\\check.exe'],
+    ['win32: a relative path without its extension', '.\\check', lookup('win32', ['C:\\work\\repo\\sub\\check.exe']), 'C:\\work\\repo\\sub\\check.EXE'],
+    ['posix: a bare name stays as it is', 'cargo', lookup('linux', []), 'cargo'],
+    ['posix: a bare name without PATH stays as it is', 'cargo', lookup('linux', [], { pathEnv: undefined }), 'cargo'],
+    ['posix: a relative PATH entry is skipped', 'cargo', lookup('linux', ['/work/repo/sub/cargo', '/usr/bin/cargo'], { pathEnv: '.:/usr/bin' }), '/usr/bin/cargo'],
+    ['posix: an empty PATH entry is skipped', 'cargo', lookup('linux', ['/work/repo/sub/cargo'], { pathEnv: '/usr/bin:' }), null],
+    ['posix: a PATH entry inside the worktree is skipped', 'cargo', lookup('linux', ['/work/repo/bin/cargo', '/opt/bin/cargo'], { pathEnv: '/work/repo/bin:/opt/bin' }), '/opt/bin/cargo'],
+    ['posix: a PATH entry that leads into the worktree is skipped', 'cargo', lookup('linux', ['/alias/bin/cargo'], { pathEnv: '/alias/bin', realPath: (p) => p.replace('/alias', '/work/repo') }), null],
+    ['posix: a folder that only starts like the worktree is searched', 'cargo', lookup('linux', ['/work/repo-tools/cargo'], { pathEnv: '/work/repo-tools:.' }), '/work/repo-tools/cargo'],
+    ['posix: a relative path from the gate folder', 'scripts/check.sh', lookup('linux', ['/work/repo/sub/scripts/check.sh']), '/work/repo/sub/scripts/check.sh'],
+    ['posix: a relative path that does not exist', 'scripts/check.sh', lookup('linux', []), null],
+    ['posix: an absolute path as given', '/opt/x', lookup('linux', []), '/opt/x']
+  ]
+  for (const [name, argv0, how, expected] of rows) it(name, () => assert.equal(resolveCommand(argv0, how), expected))
+
+  it('runs the resolved command, and reports one that is not found without running it', async () => {
+    const tools = fs.realpathSync(tempDir())
+    fs.writeFileSync(path.join(tools, 'run'), '', { mode: 0o755 })
+    for (const [found, dir] of [[true, tools], [false, '']] as const) {
+      const h = harness([gate('a')])
+      const pathEnv = [h.input.worktreePath, dir].join(path.delimiter)
+      fs.writeFileSync(path.join(h.input.worktreePath, 'run'), '', { mode: 0o755 })
+      const [r] = (await runGates({ ...h.input, deps: { ...h.input.deps, env: { PATH: pathEnv } } })).receipts
+      assert.deepEqual(h.ran.map((o) => o.argv), found ? [[path.join(tools, 'run'), 'a']] : [])
+      assert.equal(r.passed, found)
+      assert.equal(r.commandHash, gateCommandHash(gate('a')))
+      if (!found) assert.match(r.logTail, /command not found: run/)
+    }
   })
 })

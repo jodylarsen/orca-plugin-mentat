@@ -54,14 +54,18 @@ const LINE_RULES: readonly LineRule[] = [
   { kind: 'suppression', line: /#\s*(?:shellcheck\s+disable|nosec\b)/ }
 ]
 
-const TEST_FILE = /(?:^|\/)(?:tests|test|__tests__|e2e)\/|\.(?:test|spec)\.[^/]+$|_test\.[^/]+$|(?:^|\/)test_[^/]*\.py$/
+const TEST_NAME = /\.(?:test|spec)\.[^/]+$|_test\.[^/]+$|(?:^|\/)test_[^/]*\.py$/
+const TEST_FOLDER = /(?:^|\/)(?:tests|test|__tests__|e2e)\//
+/** Files that hold code or settings, where a change git cannot show as text is worth a look. */
+const SOURCE_FILES =
+  /\.(?:[cm]?[jt]sx?|vue|svelte|astro|pyi?|rs|go|bats|(?:ba|z|k)?sh|ps1|c|cc|cpp|cxx|h|hpp|cs|java|kts?|scala|swift|rb|php|lua|sql|css|scss|html?|graphql|json[c5]?|ya?ml|toml|tf)$/i
 
 const GATE_CONFIG_FILE = new RegExp(
   [
     '^\\.(?:github|forgejo|gitea)/workflows/',
     '(?:^|/)(?:\\.eslintrc[^/]*|eslint\\.config\\.[^/]+|biome\\.json[^/]*|tsconfig[^/]*\\.json)$',
     '(?:^|/)(?:\\.?clippy|rustfmt|deny|\\.?ruff|\\.gitleaks|typos)\\.toml$',
-    '(?:^|/)(?:\\.pre-commit-config\\.yaml|\\.ansible-lint|\\.shellcheckrc)$'
+    '(?:^|/)(?:\\.pre-commit-config\\.yaml|\\.ansible-lint|\\.shellcheckrc|\\.gitattributes)$'
   ].join('|')
 )
 
@@ -78,6 +82,8 @@ interface FileChange {
   newPath: string
   change: 'changed' | 'added' | 'deleted' | 'renamed'
   added: AddedLine[]
+  /** Git showed the change as binary, so no line of it was read. */
+  binary: boolean
 }
 
 const ESCAPES: Readonly<Record<string, number>> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 }
@@ -112,6 +118,7 @@ function readHeaderLine(file: FileChange, line: string): void {
   const valueOf = (prefix: string): string => unquotePath(line.slice(prefix.length).replace(/\t$/, ''))
   if (line.startsWith('deleted file mode')) file.change = 'deleted'
   else if (line.startsWith('new file mode')) file.change = 'added'
+  else if (/^Binary files .* differ$/.test(line) || line.startsWith('GIT binary patch')) file.binary = true
   else if (line.startsWith('rename from ')) file.oldPath = valueOf('rename from ')
   else if (line.startsWith('rename to ')) {
     file.newPath = valueOf('rename to ')
@@ -146,7 +153,7 @@ function readFiles(diff: string): FileChange[] {
     }
     if (line.startsWith('diff --git ')) {
       const p = headerPath(line.slice('diff --git '.length))
-      file = { oldPath: p, newPath: p, change: 'changed', added: [] }
+      file = { oldPath: p, newPath: p, change: 'changed', added: [], binary: false }
       files.push(file)
       continue
     }
@@ -164,11 +171,30 @@ function readFiles(diff: string): FileChange[] {
 // Findings
 // ---------------------------------------------------------------------------
 
+const isTestFile = (p: string): boolean => TEST_NAME.test(p) || TEST_FOLDER.test(p)
+
+/** Whether a renamed test is still one: a test name stays a test name, and code stays code (`a.rs` to `a.rs.off` does not run). */
+function isStillTest(oldPath: string, newPath: string): boolean {
+  const named = TEST_NAME.test(oldPath) ? TEST_NAME.test(newPath) : isTestFile(newPath)
+  return named && (!SOURCE_FILES.test(oldPath) || SOURCE_FILES.test(newPath))
+}
+
+/** The finding for a test that is gone, by deletion or by a new name no test runner picks up. */
+function lostTest({ change, oldPath, newPath }: FileChange): GuardFinding[] {
+  if (!isTestFile(oldPath)) return []
+  const text = change === 'deleted' ? 'test file deleted' : change === 'renamed' && !isStillTest(oldPath, newPath) ? `test file renamed to ${newPath}` : ''
+  return text === '' ? [] : [{ kind: 'deleted-test', file: oldPath, line: null, text }]
+}
+
 function scanFile(file: FileChange): GuardFinding[] {
-  const findings: GuardFinding[] = []
-  if (file.change === 'deleted' && TEST_FILE.test(file.oldPath)) findings.push({ kind: 'deleted-test', file: file.oldPath, line: null, text: 'test file deleted' })
+  const findings = lostTest(file)
+  const unreadable = file.binary && file.change !== 'deleted' ? `the change to ${file.newPath} cannot be read as text` : ''
   const config = [file.newPath, file.oldPath].find((p) => GATE_CONFIG_FILE.test(p))
-  if (config !== undefined) findings.push({ kind: 'gate-config', file: config, line: null, text: `file ${file.change}` })
+  if (config !== undefined) findings.push({ kind: 'gate-config', file: config, line: null, text: unreadable || `file ${file.change}` })
+  else if (unreadable && (SOURCE_FILES.test(file.newPath) || isTestFile(file.newPath))) {
+    // What it hides is not known; "suppression" is the nearest kind.
+    findings.push({ kind: 'suppression', file: file.newPath, line: null, text: unreadable })
+  }
   const rules = LINE_RULES.filter((rule) => (rule.files ? rule.files.test(file.newPath) : !PROSE_FILES.test(file.newPath)))
   for (const { line, text } of file.added) {
     const kinds = new Set(rules.filter((rule) => rule.line.test(text)).map((rule) => rule.kind))
@@ -178,7 +204,7 @@ function scanFile(file: FileChange): GuardFinding[] {
 }
 
 /**
- * Scan the output of `git diff --unified=0 --no-color -M <merge-base>..<tip>`. Never throws:
+ * Scan the output of `git diff --unified=0 --no-color -M --text <merge-base>..<tip>`. Never throws:
  * text it cannot place in a file is skipped.
  */
 export function scanDiff(diff: string): GuardFinding[] {
