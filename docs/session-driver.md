@@ -505,8 +505,12 @@ is the cheap mistake. The only exception is a wh-question that is answered on th
   ("LGTM?") are questions whatever follows.
 - It has no word that addresses the owner, proposes something or asks for a choice (`you`, `should`, `which`,
   `or`, "why not"; the lists are constants there), and is written in the Latin script.
-- A statement follows it in the same paragraph, or it is a heading or a bold line with content under it. "Let me
-  know.", "I recommend the first.", text in brackets, an item of a list and a sentence with "or" are no
+- It does not ask what is to be done: no "how to ...", "what to ...", and no `we` that acts ("what do we do with",
+  "how do we want", "for us").
+- Nothing after it, up to the next heading, recommends something or asks for an answer ("I recommend", "I'd go with",
+  "let me know", "up to you"; "let me know if you have questions" is only polite).
+- A statement follows it in the same paragraph, or it is a heading or a bold line with content under it and no
+  numbered, lettered or named options ("1.", "a)", "Option A"; plain bullets are an answer). "Let me know.", "I recommend the first.", text in brackets, an item of a list and a sentence with "or" are no
   statement.
 
 "Why did it fail? The path was wrong. Fixed." and "## What changed?" over a list are therefore `none`, and "What
@@ -1243,7 +1247,7 @@ Sessions:
   - a question more than 2,000 characters before the end of the message, and an offer without a question mark
     more than 600;
   - a wh-question that sounds rhetorical but was meant for the owner, with a statement right after it and none of
-    the words that address the owner;
+    the words that address the owner or ask what to do ("Where do the logs go? I guessed /var/log.");
   - a question inside a complete fenced code block, such as a whole summary that was wrapped in one;
   - a choice without a question mark, unless a line asks for it in the ways of §4.3 and ends in a colon, with a
     list after it;

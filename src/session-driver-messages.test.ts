@@ -140,6 +140,26 @@ describe('a question that is not answered on the spot', () => {
     'a proposal that begins like a wh-question': 'Why not drop the table? Nothing reads it.',
     'another proposal': 'How about a new name? The old one is taken.',
     'a wh-word later on': 'The build is red, but why? The log is empty.',
+    // A wh-question that asks for a decision.
+    'a decision under a bold line, with options and a recommendation': '**How to handle the duplicates?**\n1. Skip them\n2. Merge them\n\nI recommend 2. Let me know.',
+    'what we do': 'What do we do with the old rows? I have left them in place.',
+    'how we want it': 'How do we want to handle duplicates? Skipping them is simplest.',
+    'how to': 'How to handle the duplicates? Skipping them is simplest.',
+    'what to': 'What to do with the old rows? They are still there.',
+    'where to': '## Where to put the log?\n- the state folder',
+    'who to': 'Who to ask about the token? It is not in the vault.',
+    'what we need': 'What we need to know first: when can we drop the table? It is empty.',
+    'what is best for us': 'What is best for us? The table is empty.',
+    'a recommendation under a heading': '## What happens to duplicates?\n- skipped\n- merged\n\nMy recommendation: the first.',
+    'a recommendation in a later paragraph': 'What happens to duplicates? They are kept today.\n\nThe tests pass.\n\nI\u2019d go with skipping them.',
+    'a recommendation on the same line': 'What happens to duplicates? They are kept today. I lean to skipping them.',
+    'a closing request in a later paragraph': 'What happens to duplicates? They are kept today.\n\nLet me know.',
+    'a call for the owner at the end': '## What happens to duplicates?\n\nThey are kept today. Up to you, though.',
+    'a recommendation after a heading for each option': '## What happens to duplicates?\n\n### Option A\nSkip them.\n\n### Option B\nMerge them.',
+    'numbered options under a heading': '## What happens to duplicates?\n1. Skip them\n2. Merge them',
+    'lettered options under a heading': '**What happens to duplicates?**\na) Skip them\nb) Merge them',
+    'capital letters under a heading': '## What happens to duplicates?\nA. Skip them\nB. Merge them',
+    'named options in bullets under a heading': '## What happens to duplicates?\n- **Option A**: skip them\n- **Option B**: merge them',
     'a question as the last option': 'I see two ways.\n- Copy it\n- Or change it in place?'
   }
   for (const [name, text] of Object.entries(questions)) it(`stays with the owner: ${name}`, () => staysWithOwner(text))
@@ -149,7 +169,13 @@ describe('a question that is not answered on the spot', () => {
   const reports: Record<string, string> = {
     'on the same line': 'Why did it fail? The path was wrong. Fixed.',
     'on the next line': 'Why did it fail?\nThe path was wrong.\nFixed.',
-    'with an answer that uses no word for the owner': 'How do we know it works? The tests cover it.',
+    'with an answer that uses no word for the owner': 'How fast is it? It takes 3 ms.',
+    'with a word for all of us in it': 'What did we miss? The path was wrong.',
+    'with a recommendation in another section': '## What changed?\n- a.ts\n\n## Next\n\nI recommend a review of the log format.',
+    'with a recommendation before it': 'I suggest nothing more here. Why did it fail? The path was wrong.',
+    'with a closing courtesy': 'Why did it fail? The path was wrong.\n\nLet me know if you have any questions.',
+    'with a section after it that has a number': '## 1. What changed?\n- a.ts\n\n## 2. Tests\n- all pass',
+    'with numbers in another section': '## What changed?\n- a.ts\n\n## Steps\n1. Build\n2. Test',
     'after two questions': 'Why now? Why here? The path was wrong.',
     'with a label': 'Question: why did it fail? The path was wrong.',
     'with a bold label': '**Question:** Why did it fail? The path was wrong.',
@@ -192,7 +218,7 @@ describe('a question that is not answered on the spot', () => {
   })
 
   it('takes no longer than the length of the message', () => {
-    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ']) {
+    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ', 'why? a\n\n', '# why?\n\n1. a\n\n']) {
       const started = process.hrtime.bigint()
       classifyLastMessage(part.repeat(200_000))
       offeredStep(`${part.repeat(200_000)}Shall I commit?`)

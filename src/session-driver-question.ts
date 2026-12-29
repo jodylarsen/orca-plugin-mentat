@@ -17,7 +17,19 @@ const ADDRESSES_OWNER_RE = new RegExp(
     'which|or|prefer|preferences?|choose|pick|select|decide',
     'ok|okay|proceed|go ahead|confirm|approve|approval|permission|allowed|agreed?|objections?|thoughts|opinions?|feedback',
     'sounds? (?:good|right|ok)|makes? sense|good to go',
-    '(?:what|how) about|what if|why not'
+    '(?:what|how) about|what if|why not',
+    "(?:do|should|shall|can|could|would|will|must|may|might) we|we(?:'d)? (?:want|need|like)|for us"
+  ].join('|')})\\b`,
+  'i'
+)
+/** "How to handle the duplicates?": what to do is not decided. */
+const ASKS_WHAT_TO_DO_RE = /^(?:why|what|how|where|when|who) to\b/i
+/** After a question, up to the next heading: the owner is asked to agree or to answer. "Let me know if you have questions." is only polite. */
+const ASKS_TO_AGREE_RE = new RegExp(
+  `\\b(?:${[
+    "i(?:'d| would)? (?:recommend|suggest|lean)|my (?:recommendation|suggestion)|i(?:'d| would) go with",
+    'let me know(?! if you have (?:any |more |further |other )?(?:questions|concerns)\\b)',
+    'your call|up to you|which do you prefer|tell me which'
   ].join('|')})\\b`,
   'i'
 )
@@ -53,6 +65,7 @@ const ALTERNATIVES_RE = /\bor\b/i
 const BULLET_RE = /^(?:[-*+\u2022\u2023\u25e6\u2013]\s|\|)/
 /** "1.", "(b)", "Option C". */
 const ORDERED_ITEM_RE = /^(?:\(?(?:\d{1,3}|[a-z])[.):](?=\s|[*_`]|$)|(?:option|choice|alternative|variant|approach|plan) (?:[a-z]|\d{1,3})\b)/i
+const NAMED_OPTION_RE = /^(?:option|choice|alternative|variant|approach|plan) (?:[a-z]|\d{1,3})\b/i
 const ITEM_NUMBER_RE = /^\(?(?:\d{1,3}|[a-z])[.):]\s/i
 /** "Question:" before what is asked. */
 const LABEL_RE = /^[\p{L}\p{N} ]{1,30}:(?=[\s*_`])/u
@@ -203,19 +216,50 @@ function isStatement({ text, asks }: Sentence): boolean {
 /** A question that a statement right after it can answer. */
 function canBeAnswered(question: string): boolean {
   const asked = [BULLET_RE, ITEM_NUMBER_RE, LABEL_RE].reduce((text, prefix) => undecorated(text.replace(prefix, '')), question)
-  return WH_QUESTION_RE.test(asked) && !ADDRESSES_OWNER_RE.test(asked) && !OFFERS_ACT_RE.test(asked) && !OTHER_SCRIPT_RE.test(asked)
+  return WH_QUESTION_RE.test(asked) && !ASKS_WHAT_TO_DO_RE.test(asked) && !ADDRESSES_OWNER_RE.test(asked) && !OFFERS_ACT_RE.test(asked) && !OTHER_SCRIPT_RE.test(asked)
 }
 
-/** There is text under the heading that is more than a closing line. */
-const hasContent = (after: readonly Block[]): boolean => after.some(({ kind, text }) => kind === 'code' || (kind !== 'heading' && !isClosing(text)))
+/** What stands after a paragraph. */
+interface After {
+  /** Something that is more than a closing line. */
+  hasContent: boolean
+  /** Up to the next heading: numbered, lettered or named options. */
+  hasOptions: boolean
+  /** Up to the next heading: a recommendation, or a request to answer. */
+  asksToAgree: boolean
+}
 
 /** Whether a paragraph has a question that is not answered in place. `isPart`: its first sentence is cut, and may have said more. */
-function hasOpenQuestion({ kind, text }: Block, after: readonly Block[], isPart: boolean): boolean {
-  let isAnswered = kind === 'heading' && hasContent(after)
+function hasOpenQuestion({ kind, text }: Block, after: After, isPart: boolean): boolean {
+  let isAnswered = kind === 'heading' && after.hasContent && !after.hasOptions
+  let { asksToAgree } = after
   // From the end, so that every question knows the first sentence after it that is none.
   for (const [i, sentence] of [...sentencesOf(text).entries()].reverse()) {
     if (!sentence.asks) isAnswered = isStatement(sentence)
-    else if (!isAnswered || (isPart && i === 0) || !canBeAnswered(sentence.text)) return true
+    else if (!isAnswered || asksToAgree || (isPart && i === 0) || !canBeAnswered(sentence.text)) return true
+    asksToAgree ||= ASKS_TO_AGREE_RE.test(sentence.text)
+  }
+  return false
+}
+
+/** What stands after the block before this one. A heading ends a section, unless it names an option. */
+function withBlock({ kind, text }: Block, after: After): After {
+  const words = undecorated(text.replace(BULLET_RE, ''))
+  const isOption = NAMED_OPTION_RE.test(words) || (kind !== 'heading' && ORDERED_ITEM_RE.test(words))
+  const section = kind === 'heading' && !isOption ? { hasOptions: false, asksToAgree: false } : after
+  return {
+    hasContent: after.hasContent || kind === 'code' || (kind !== 'heading' && !isClosing(text)),
+    hasOptions: section.hasOptions || isOption,
+    asksToAgree: section.asksToAgree || (kind !== 'heading' && ASKS_TO_AGREE_RE.test(text))
+  }
+}
+
+/** Whether a paragraph has a question that is still open. `isCut`: the first one is only the rest of one. */
+function hasOpenQuestions(blocks: readonly Block[], isCut: boolean): boolean {
+  let after: After = { hasContent: false, hasOptions: false, asksToAgree: false }
+  for (const [i, block] of [...blocks.entries()].reverse()) {
+    if (hasOpenQuestion(block, after, isCut && i === 0)) return true
+    after = withBlock(block, after)
   }
   return false
 }
@@ -248,5 +292,5 @@ export function asksOwner(message: string): boolean {
   const text = lines.map((line, i) => (isCut && i === 0 ? line : withoutInlineCode(line)))
   const blocks = blocksOf(text, codeLines(lines, isCut))
   if (isCut && isOnlyOptions(lines)) return true
-  return endsOnChoice(blocks) || blocks.some((block, i) => hasOpenQuestion(block, block.kind === 'heading' ? blocks.slice(i + 1) : [], isCut && i === 0))
+  return endsOnChoice(blocks) || hasOpenQuestions(blocks, isCut)
 }
