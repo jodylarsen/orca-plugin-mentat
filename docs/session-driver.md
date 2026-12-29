@@ -597,7 +597,7 @@ that fails is no news, also after a pause or a prompt. With any other row, `upda
 counts for nothing and the start is judged: a blocker or a question in the start of a new message is told.
 
 The driver reads in every mode but `off`, whatever `driverDriveChats` says, because the state it shows has to be right.
-Excluding or pausing the project stops it. A pass reads at most 40 chats, three at a time, 5 seconds for each call. After three calls that failed it asks no more.
+Excluding or pausing the project stops it, and a pass that cannot tell who is paused reads no conversation. A pass reads at most 40 chats, three at a time, 5 seconds for each call. After three calls that failed it asks no more.
 The chats left over are held, and those that failed or were not proven come last in the next pass. What was read is kept
 in the process's memory while the list row stays the same (session ID, `updatedAt`, listed message, states), so a quiet chat
 is read once. Kept is the end of the one message, in which the redaction found nothing, and never on disk;

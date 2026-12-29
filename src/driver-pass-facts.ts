@@ -563,9 +563,13 @@ function presentSession(entry: SessionEntry, world: World, memory: DriverMemory,
   return { ...read, ...(chat ? { messageId: messageIdOf(agent) } : {}), quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(holding.length > 0 ? { siblingBusy: true } : {}), ...(holding.some((b) => b.listedTwice) ? { siblingListedTwice: true as const } : {}), ...(doubleHeld ? { doubleHeld } : {}) }
 }
 
-/** Whether the words of this session decide anything in this pass, and the list may have only the first of them. The conversation of a project or session the owner keeps the driver out of is not read. */
+/**
+ * Whether the words of this session decide anything in this pass, and the list may have only the first of them. The conversation
+ * of a project or session the owner keeps the driver out of is not read, and none is while nobody knows whom that is.
+ */
 function isChatToRead({ identity, entry, shadowedBy, noRepository }: Target, world: World, deps: FactDeps): boolean {
   if (!entry || !needsReading(entry.agent) || entry.hasRole || shadowedBy !== undefined || noRepository || excludedNow(deps, identity.project)) return false
+  if (!knowsHolds(world)) return false
   const holds = world.holds ?? world.rememberedHolds
   const held = holds && holdFact(identity, holds)
   return !held?.projectPaused && !held?.agentPaused

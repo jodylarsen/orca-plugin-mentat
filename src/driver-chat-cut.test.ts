@@ -215,6 +215,7 @@ describe('which conversations are read', () => {
     assert.equal(await asked(() => {}), 1, 'control')
     assert.equal(await asked((w) => w.paused.add('example')), 0, 'paused')
     assert.equal(await asked((w) => (w.settingsNow = actSettings({ excludedProjects: 'example' }))), 0, 'excluded')
+    assert.equal(await asked((w) => (w.holdError = 'no answer')), 0, 'nobody knows who is paused')
     assert.equal(await asked((w) => (w.roles = { ...w.roles, protectedSessions: new Map([['s1', 'briefing']]) })), 0, 'a role of its own')
     assert.equal(await asked((w) => (w.sessions[0].state = 'working')), 0, 'in a turn')
     assert.equal(await asked((w) => w.add([session('s2', { worktree: '/work/s1', updatedAt: T0 - MINUTE }), tree()])), 0, 'another session carries the work')
