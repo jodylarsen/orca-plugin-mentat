@@ -125,6 +125,14 @@ terms, with these meanings, in new code, UI text and agent-facing text.
 : The stored result of one gate for one commit and one command. A new commit or a
   changed command needs a new receipt.
 
+**Advisory gate**
+: A gate the work does not wait for (`"required": false`). Its result is shown and
+  nobody is asked to fix it.
+
+**Acknowledged merge**
+: The owner has said that work merged without one of its checks is known. It is
+  not a passed check.
+
 **Facts key**
 : A hash of a work state and the facts behind it. While it stays the same, nothing
   has moved, and the driver sends at most two nudges for it.

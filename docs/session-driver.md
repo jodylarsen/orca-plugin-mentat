@@ -105,10 +105,16 @@ parent) meets no criterion: the work is `blocked` with rule `pr-base-mismatch`, 
 **A merge is delivery, not verification.** When the forge says the pull request is merged into the
 work's base and its head is the local tip (or the tip is in the base), `pushed`, `pr-open` and
 `pr-merged` are met: the remote branch is usually deleted at the merge. Nothing is asked for any more
-for `gates-pass`, `ci-green` and `review-clean` either, and the work goes to the exit routine. But
-they are met only by evidence of their own, on the head that was merged. Those that are not are
-listed as `unverified`, their evidence says the pull request was merged without them, one alarm
-(`merged-unverified`) goes out, and the session is on the escalation list.
+for `gates-pass`, `ci-green` and `review-clean` either. But they are met only by evidence of their own,
+on the head that was merged. Those that are not are listed as `unverified`, their evidence says the
+pull request was merged without them, one alarm (`merged-unverified`) goes out, and the session is on
+the escalation list.
+
+Such a merge is marked on the work item (`uncheckedMerge`) and waits for the owner: the session is not
+asked for the exit routine, and its record is not archived, until the checks are seen met or the owner
+presses **Acknowledge the merge**. That says only that the owner knows; it meets no criterion. It
+counts for one pull request and the checks that were missing then: another merge, or another missing
+check, is open again. The mark stays when the session goes on to another branch.
 
 Whether a merge carried the work has three answers. *Covered*: as above. *Not covered*: the base was
 compared and lacks the tip, so the branch has commits that need a new pull request. *Unknown*: the
@@ -168,6 +174,7 @@ action is due, subject to the guards in §4.2.
 | 3 | Git facts not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused | `paused` | `paused` | none |
+| 5a | As 6, but merged without a check, and the owner has not acknowledged that | `merged` | `merged-unverified` | none; on the list |
 | 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 hold it |
 | 7 | Every criterion met or merged without it | `done` | `done` | none |
 | 8 | Session not listed or not reachable | `session_lost` | `session-lost` | escalate |
@@ -221,6 +228,9 @@ failed is met there. It also ends when the work no longer has that criterion, or
 neither the state nor the tip has changed for `stallMinutes` (120), and the session goes on the
 escalation list. An `unknown` that lasts is only listed. `hasStalled` in `src/work-states.ts` is the
 one comparison and `needsDecision` the one definition of the list, for alarm, panel and check.
+Time in which required gates only wait for the machine's one gate slot (§5.2), or in which the
+session's own advisory gates run, is not counted. A wait for the slot that lasts 120 minutes
+(`GATE_SLOT_WAIT_ALARM_MINUTES`) raises one alarm of its own, `gate-slot`.
 
 ### 4.1 Interrupted turns
 
@@ -257,6 +267,11 @@ reason and, once per facts key, the journal gets a `would` entry.
    made until a message is delivered or the work moves.
 10. No earlier message about this step has an unknown delivery. Such a message may have arrived, so
    the step is not sent again until its progress key changes or the owner resets the work.
+11. The owner has not switched this kind of nudge off (`driverDisabledRules`). The state, the step,
+    the stall and every alarm and escalation stay as they are; `held` says "this kind of nudge is
+    switched off". It is asked before the caps, so such work does not become `blocked` by a cap. A
+    resume nudge names the step after it, so that step's switch holds it too. Only rules that send a
+    nudge have a switch.
 
 In `observe` mode the journal gets a `would` entry only for a nudge that `act` mode would really send
 then, so an entry means a message.
@@ -347,7 +362,9 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
 - A project has at most 20 gates. A file with a problem cannot be approved. An approved copy that
   breaks a check added later cannot be used until the file is fixed and approved again; the pass then
   judges nothing, and the view names the problem.
-- `required` defaults to true. A failing advisory gate is reported and does not block.
+- `required` defaults to true. A gate with `"required": false` is **advisory**: a failure is reported,
+  blocks nothing and is not sent to the session. Advisory gates run on their own (§5.2), so a project
+  can start with nothing else.
 - **Approval.** Gates run code, so the driver uses only the exact bytes the owner approved: the
   panel shows every command, the owner presses Approve, and Mentat checks that the file still has
   the hash that was shown and stores a copy of those bytes in its state folder. Every pass reads
@@ -370,6 +387,16 @@ The driver runs a project's due gates in the session's worktree when: mode is `a
 tip is the one the plan was made for. One gate run at a time on the machine, outside the passes, which go on meanwhile. All due gates run,
 also after a failure. Right before the start the worktree's git configuration is checked once more, and
 nothing starts when it names a program git would run.
+
+**Advisory gates** are due when the tip has no receipt for them and no other action goes out for the
+session. They run under the same conditions, with the required gates when those are due, else in a run
+of their own; so do the required gates of a project with `gatesWaived`. Such a run changes no state,
+holds no nudge back and has its own place in the record (`advisoryRun`, beside `intent`). None is
+started for merged work, or while the session is held by a question, a prompt or a blocker.
+
+**One slot.** Every gate run on the machine shares one slot. Work whose required gates wait for it
+stays `gates_due` with `held: waiting for the gate slot, held by "<session>"`. Required runs are
+started before advisory ones, but a run that has begun is not interrupted.
 
 **A run is bound to what was decided.** The intent records the project, the worktree with links
 resolved, the branch, the tip, the sha256 of the approved rules and the hash of each command. The
@@ -405,6 +432,16 @@ reports, with file and line: deleted test files; added skip or ignore markers; a
 type-check suppressions; and changes to CI workflow and linter configuration files. It exits
 non-zero when it finds any. It is advisory unless the owner marks it required.
 
+It also reports a change to **what an approved gate runs**, because the owner approved the command and
+not the file behind it (`src/gate-definitions.ts`). It looks at every gate of the project, also those
+that are not due, and names the file and the gate:
+
+- a file the gate's `argv` names by its path in the repository, from the gate's folder, also behind an
+  interpreter, an option (`--config=x`) or in a command line (`sh -c "..."`);
+- a `package.json` whose `scripts` differ between the merge base and the tip, when a gate runs `npm`,
+  `pnpm`, `yarn` or `bun`. One that cannot be read or is no JSON counts as changed;
+- a `Makefile`, `GNUmakefile` or `*.mk`, when a gate runs `make`.
+
 ### 5.4 Not in this version
 
 Per-task acceptance commands, coverage of changed lines, mutation testing and a baseline for
@@ -433,7 +470,8 @@ policy-approved.json                 the approved copy of the project rules
   owner only (mode `0600`, new folders `0700`); a journal that was open to others is closed at the next
   line. Windows has no such modes and relies on the folder's own permissions. Secrets are redacted where
   text comes in, with the scrubber gate logs go through: a session's title and last message, a pull
-  request's URL, base and check names, and the text of errors (`src/driver-scrub.ts`). The redaction
+  request's URL, base and check names, a gate's output, git's own errors, the names of files a gate
+  left behind, and the text of errors (`src/driver-scrub.ts`). The redaction
   goes by known shapes and by names such as `token:`; it does not find every secret. The names of
   branches, worktrees and files are stored as they are.
 - **Delivery ledger.** `deliveries.json` holds the messages of all sessions and is read and written
@@ -501,6 +539,15 @@ the action is called off and the journal says why.
 project been switched on. One marked `held` was due and something kept it back, which the line names.
 A wait for time to pass is not written down in `observe` mode.
 
+**`stop` lines.** Each time a session with a work item stops while a criterion is unmet, one line is
+written before anything is sent, in both modes (`src/driver-stops.ts`). It has the step that was due and
+its progress key, every guard that kept it back by its name (`idle-time`, `chat`, `dirty`, ...), or the
+rule that came before the step (a question, a prompt, a blocker), the idle time still to pass, and how
+the last message was read: `none`, `question`, `offer`, `waiting-owner`, `blocker` or `not-read`. It
+quotes no message. A restart, or a stop that only gets another name, writes no second line. The owner's
+draft and the caps per hour and per pass are looked at only right before sending, so they are not in
+it: the `would` or `nudge` line has them. A session without a work item gets the line of §3.
+
 **The last look and the last attempt.** The view has `lastObservedAt`, when sessions were last judged,
 apart from `lastPassAt`, the last attempt. A pass that fails before it judges, or that finds the lock
 taken, keeps the rows of the last look for three intervals, at least 10 minutes. After that they are no
@@ -525,6 +572,7 @@ that reason meanwhile.
 | `driverPolicyFile` | empty | Project rules file; empty is `<home>/.mentat/driver-projects.json` |
 | `driverAnswerNextStep` | true | Send the next-step nudge to a session that asked about or offered that same step |
 | `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10) |
+| `driverDisabledRules` | empty | Comma-separated kinds of nudge that are not sent: `interrupted`, `continue`, `commit`, `fix-gates`, `push`, `open-pr`, `resolve-conflict`, `fix-ci`, `run-review`, `fix-review`, `undraft`, `merge`, `exit-routine` (§4.2) |
 
 `driverSettingsFrom` is the only place that judges them. A value it cannot use (another type, a
 fraction, a number out of range, an unknown name) gives the default and a line in the view; nothing is
@@ -532,7 +580,9 @@ rounded or moved into range without a word.
 
 ## 9. Panel
 
-A **Driver** tab: mode switch; heartbeat; counts per state; the escalation list; the driven
+A **Driver** tab: mode switch; heartbeat; the kinds of nudge that are switched off; counts per state;
+the sessions without a work item that stopped in the last day (§3); the escalation list, with
+**Acknowledge the merge** for a merge without its checks; the driven
 sessions with state, reason, next step, criteria marks and why an action is held; the state
 diagram (from `workStateMachineView()`); the project rules with every gate command and an
 Approve button bound to the hash shown; the last journal entries. For each gate the view says whether
@@ -550,9 +600,10 @@ Handlers:
 | `driver.setCriteria` | `key, workKey, workRev, criteria`, and `files` with `file-exists` |
 | `driver.accept` | `key, workKey, workRev, tip` |
 | `driver.clearHold` | `key, workKey, workRev, hold`: `uncertain` or `cap` |
+| `driver.acknowledgeMerge` | `key, workKey, workRev, tip`: the merge that was shown |
 
-The last three carry the work the owner was looking at. When its key, its revision or, for an
-acceptance, its tip is no longer the current one, the request is refused with the reason, and the view
+The last four carry the work the owner was looking at. When its key, its revision or, for an
+acceptance or an acknowledgement, its tip is no longer the current one, the request is refused with the reason, and the view
 shows the work as it is now. The worker checks criteria and paths again.
 
 `uncertain` lifts the hold for messages that may have arrived; the step may then be sent again. `cap`
@@ -612,10 +663,32 @@ and from files in the state folder, and the worker runs as the same user as the 
 
 ## 11. Rollout
 
-1. `observe`: compare the journal's `would` entries with what the owner types for a few days.
-2. `act` in one project with `driverRunGates` off: nudges only.
-3. Approve the project rules and turn `driverRunGates` on for that project.
-4. Add projects.
+Each stage names every setting it needs beyond the one before. At every stage pull requests, CI and
+reviews are read only when the forge is set up (`prReview*` settings, or `GH_TOKEN`; §10).
+
+1. **Observe.** `driverMode` = `observe` (the default), `driverRunGates` off. Nothing is sent or run.
+   Count from the journal: `stop` lines per rule, guard and reason for no work item, and `would` lines
+   without `held`, which are the messages `act` mode would have sent. Compare them with what the owner
+   types. A `would` line needs a live supervisor session, as a message does; without one it is `held`.
+   Leave `driverRunGates` off here: no gate runs in this mode, so work that needs one would wait for ever.
+   Keep `gates-pass` out of any project's `criteria` until stage 4 for the same reason: with gate runs off it
+   is `blocked` as `unverifiable`. Acknowledge the merges the list shows from before the driver.
+2. **Nudges in one project.** `driverMode` = `act`, `driverActProjects` = that project, a live supervisor
+   session to send as. Start with the kinds of nudge that proved right in stage 1 and switch the others
+   off with `driverDisabledRules`, for example `merge,exit-routine`; take one out of the list at a time.
+   Chats are only observed until `driverDriveChats` is on; look at how many `stop` lines name the guard
+   `chat` before deciding.
+3. **Advisory gates in that project.** Write the project rules with every gate `"required": false` and
+   no `gates-pass`, approve them in the panel, and set `driverRunGates` = on. The gates run on each tip and
+   are shown, and no work waits for them. Watch how long they take, whether they fail on work that is
+   fine, and for `gate-slot` alarms.
+4. **Required gates.** Remove `"required": false` from the gates that proved right and approve the file
+   again. `gates-pass` is then added to the work of a project without `criteria` of its own; a project with
+   `criteria` has to name it. From here on a failed gate is sent to the session. This and stage 3 need `act`
+   mode and the project in `driverActProjects`.
+5. **More projects.** Add each to `driverActProjects`. `driverRunGates`, `driverDisabledRules` and
+   `driverDriveChats` hold for all of them; per project the owner chooses by its gates in the rules file. A
+   project without rules gets nudges only.
 
 Measure the driver by owner messages that add no requirement ("continue", "merge it", "clean
 up") per day, not by merges.
@@ -645,8 +718,9 @@ up") per day, not by merges.
 
 Work and criteria:
 
-- Work that was merged without one of its checks stays on the list until its session closes or takes
-  other work, or the owner sets its criteria without that check. There is no button to dismiss it.
+- Work that was merged without one of its checks stays on the list, also after its session has closed,
+  until the owner acknowledges the merge. The first pass lists the old ones too. A session remembers ten
+  earlier branches; with more unacknowledged merges than that the oldest is lost.
 - When the tip moves after a merge and the base still has it, `gates-pass` is judged at the new tip and
   can be listed as unverified although it passed before the merge.
 - A state that changes to `unknown` and back starts the stall time again.
@@ -668,9 +742,18 @@ Forges and gates:
 - On a forge that ignores the filter by branch, a branch without a pull request in a repository with
   100 or more closed ones stays "not read", never "none".
 - A gate command that runs when the plugin is reloaded is not ended (§5.2).
+- One long advisory run can keep another session's required gates waiting, because a run that has begun
+  keeps the slot. A session that changes its worktree while its advisory gates run voids that run; it is
+  tried again after 30 minutes.
+- The diff guards follow what a gate's command names, not what that file calls in turn. When the owner
+  approves other gates, a guard's receipt for the present tip is not made again.
+- A gate's raw output is in its log file until the command ends and the log is redacted. When that
+  rewriting fails the raw log stays there, readable by the owner only; no receipt or message quotes it.
 
 Observe mode:
 
+- The first pass writes a `stop` line for every session that is already stopped, however long ago (`since`
+  says when), so counts per day go by `since`.
 - The messages it would have sent are counted in memory. After a reload some `would` lines can repeat.
 - It gets no gate results, so after the first gate run its lines can differ from what `act` mode does.
 
