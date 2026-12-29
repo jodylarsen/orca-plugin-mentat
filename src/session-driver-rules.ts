@@ -45,7 +45,7 @@ import {
   undraftStep,
   type NudgeStep
 } from './session-driver-nudges'
-import { blockedMerge, checkUnread, couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, oneLine, unreadRemote } from './work-item'
+import { blockedMerge, checkUnread, couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
 
 /** What one rule says, before the guards. */
 export interface Verdict {
@@ -503,7 +503,7 @@ function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
     return nudge('ci_failed', 'fix-ci', `CI failed on ${where}.`, fixCiStep(pr))
   }
   if (pr.ci === 'none') return unverifiable(newsAbout('no-ci', ctx.work, ctx.git, pr.number, pr.head), `${where} has no CI, so ci-green cannot be checked.`, 'set up CI or drop the criterion')
-  return factsUnknown(`The CI state of ${where} could not be read.`, checkUnread('ci-green', ctx.input.facts) ? 'ci' : undefined)
+  return factsUnknown(`${undecidedMerge(pr, where) ?? `The CI state of ${where} could not be read`}.`, checkUnread('ci-green', ctx.input.facts) ? 'ci' : undefined)
 }
 
 /** Rules 30 to 32. */

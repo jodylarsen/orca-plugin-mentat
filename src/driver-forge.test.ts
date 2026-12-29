@@ -216,6 +216,35 @@ describe('findPrFact on GitHub', () => {
     const merged = ghPull({ mergeable_state: 'blocked', state: 'closed', merged_at: '2026-01-02T00:00:00Z' })
     assert.equal(((await findGh(github({ pulls: [merged], protection: { status: 403 } }))).pr as PrFact).ci, 'success', 'nothing blocks a merge that is done')
   })
+  it('does not know the CI state while GitHub has not worked out whether it blocks the merge', async () => {
+    const run = (conclusion: string) => ({ id: 1, name: 'build', status: 'completed', conclusion })
+    for (const status of [403, 404] as const) {
+      const table = [
+        ['success', 'unknown', 'unknown', 'undecided'],
+        ['success', undefined, 'unknown', 'undecided'],
+        ['success', 'blocked', 'pending', 'blocked'],
+        ['success', 'clean', 'success', status],
+        ['failure', 'unknown', 'failure', status]
+      ] as const
+      for (const [conclusion, state, ci, requiredUnread] of table) {
+        const { pr } = await findGh(github({ pulls: [ghPull({ mergeable_state: state })], runs: [run(conclusion)], protection: { status } }))
+        assert.ok(pr && pr !== 'none')
+        assert.deepEqual([pr.ci, pr.requiredUnread, pr.ciSource], [ci, requiredUnread, undefined], JSON.stringify([status, conclusion, state]))
+      }
+    }
+    const read = github({ pulls: [ghPull({ mergeable_state: 'unknown' })], runs: [run('success')] })
+    assert.equal(((await findGh(read)).pr as PrFact).ci, 'success', 'the list was read, so nothing hides')
+    const merged = ghPull({ mergeable_state: 'unknown', state: 'closed', merged_at: '2026-01-02T00:00:00Z' })
+    assert.equal(((await findGh(github({ pulls: [merged], protection: { status: 403 } }))).pr as PrFact).ci, 'success', 'GitHub works nothing out for a merge that is done')
+  })
+  it('asks again for a CI state that GitHub had not worked out', async () => {
+    const f = github({ pulls: [ghPull({ mergeable_state: 'unknown' })], protection: { status: 403 } })
+    const look = createPrFactCache(sources(f))
+    await look('github.com', 'owner/repo', 'fix-x')
+    const asked = f.urls.length
+    await look('github.com', 'owner/repo', 'fix-x')
+    assert.ok(f.urls.length > asked)
+  })
   it('gives the same CI state on every pass when the token may never read the required checks', async () => {
     const f = github({ protection: { status: 403 } })
     const look = createPrFactCache(sources(f))

@@ -31,8 +31,11 @@ export type ForgeOutcome = 'answered' | ForgeFailure | 'notSetUp'
  */
 export type ProtectionRefusal = 403 | 404
 
-/** The same of one pull request. `blocked`: every check that reported is fine, but GitHub blocks the merge, so something required is missing. */
-export type RequiredRefusal = ProtectionRefusal | 'blocked'
+/**
+ * The same of one pull request. `blocked`: every check that reported is fine, but GitHub blocks the merge, so
+ * something required is missing. `undecided`: they are fine, but GitHub has not worked out whether it blocks.
+ */
+export type RequiredRefusal = ProtectionRefusal | 'blocked' | 'undecided'
 
 /** What became of the reads of one pass at one forge host. */
 export interface ForgeHostReads extends Record<ForgeOutcome, number> {

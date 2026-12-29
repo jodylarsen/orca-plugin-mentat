@@ -452,6 +452,7 @@ describe('ci-green without the list of required checks', () => {
     assert.deepEqual(found({ ci: 'none', requiredUnread: 403 }), ['unknown', `${head} has no CI (the required checks could not be read with this token)`])
     assert.deepEqual(found({ ci: 'success', requiredUnread: 404 }), ['met', `CI succeeded on ${head} (no required checks could be read: the base has no protection, or the token may not read it)`])
     assert.deepEqual(found({ ci: 'failure', ciFailing: ['build'], requiredUnread: 403 })[0], 'unmet')
+    assert.deepEqual(found({ ci: 'unknown', requiredUnread: 'undecided' }), ['unknown', `GitHub has not worked out yet whether it blocks the merge of ${head}, and with this token it cannot be told whether a required check is missing`])
     assert.deepEqual(found({ ci: 'pending', requiredUnread: 403 }), ['unmet', `CI is running on ${head}`])
     assert.deepEqual(found({ ci: 'pending', requiredUnread: 'blocked' }), ['unmet', `GitHub blocks the merge of ${head}, and with this token it cannot be told whether a required check or an approval is missing`])
     assert.deepEqual(found({ ci: 'success' }), ['met', `CI succeeded on ${head}`])

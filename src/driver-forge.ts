@@ -174,7 +174,9 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
   const isUnread = unread !== undefined && checked !== 'failure' && checked !== 'pending'
   // A required check that never reported shows only in that GitHub blocks the merge. A missing approval looks the same.
   const isBlocked = refusal !== undefined && !facts.closed && facts.mergeableState === 'blocked' && !isUnread && (checked === 'success' || checked === 'none')
-  const requiredUnread = isBlocked ? 'blocked' : refusal
+  // GitHub works its state out after a push or a new base commit; until then nobody knows whether it blocks.
+  const isUndecided = refusal !== undefined && !facts.closed && !isUnread && checked === 'success' && (facts.mergeableState ?? 'unknown') === 'unknown'
+  const requiredUnread = isBlocked ? 'blocked' : isUndecided ? 'undecided' : refusal
   const pr: PrFact = {
     number: facts.number,
     url: webUrl(pull.html_url),
@@ -184,7 +186,7 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
     merged: facts.merged,
     closed: facts.closed,
     mergeable: githubMergeable(facts),
-    ci: isUnread ? 'unknown' : isBlocked ? 'pending' : checked,
+    ci: isUnread || isUndecided ? 'unknown' : isBlocked ? 'pending' : checked,
     ...(isUnread ? { ciSource: 'error' as const } : {}),
     ...(requiredUnread ? { requiredUnread } : {}),
     ciFailing: failingNames(facts.ci.failing)
@@ -444,7 +446,7 @@ export interface PrLookupOptions {
 
 export type CachedPrLookup = (remoteHost: string, repo: string, branch: string, tip?: string, options?: PrLookupOptions) => Promise<PrLookup>
 
-const lacksCi = ({ pr }: PrLookup): boolean => pr !== null && pr !== 'none' && pr.ciSource === 'error'
+const lacksCi = ({ pr }: PrLookup): boolean => pr !== null && pr !== 'none' && (pr.ciSource === 'error' || pr.requiredUnread === 'undecided')
 
 /**
  * `findPrFact` with a memory, kept in the returned function. Answers are kept for `ttlMs`, errors

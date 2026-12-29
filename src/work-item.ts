@@ -427,7 +427,7 @@ export function maybeDeletedAtMerge(facts: SessionFacts, work: WorkItem): boolea
 
 /** A check the forge or the review tool was asked for and gave no answer about. Nobody can say then that it is missing. */
 export function checkUnread(kind: CriterionKind, { pr, review, reviewSource }: SessionFacts): boolean {
-  if (kind === 'ci-green') return pr !== null && pr !== 'none' && pr.ciSource === 'error'
+  if (kind === 'ci-green') return pr !== null && pr !== 'none' && (pr.ciSource === 'error' || pr.requiredUnread === 'undecided')
   return kind === 'review-clean' && review === null && reviewSource === 'error'
 }
 
@@ -533,6 +533,12 @@ export function blockedMerge({ ci, requiredUnread }: PrFact, where: string): str
   return `GitHub blocks the merge of ${where}, and with this token it cannot be told whether a required check or an approval is missing`
 }
 
+/** Why the CI state is not known although the checks that reported are fine; null when that is not so. */
+export function undecidedMerge({ ci, requiredUnread }: PrFact, where: string): string | null {
+  if (ci !== 'unknown' || requiredUnread !== 'undecided') return null
+  return `GitHub has not worked out yet whether it blocks the merge of ${where}, and with this token it cannot be told whether a required check is missing`
+}
+
 function ciGreen(pr: PrFact, git: GitFact | null): Finding {
   if (!git) return NO_GIT
   const head = `${shortSha(pr.head)}${pr.asOf ? ` when it was last read, ${timeText(pr.asOf.at)}` : ''}`
@@ -548,7 +554,7 @@ function ciGreen(pr: PrFact, git: GitFact | null): Finding {
     case 'none':
       return ['unknown', `${head} has no CI${requiredNote(pr)}`]
     default:
-      return ['unknown', `the CI state of ${shortSha(pr.head)} was not read`]
+      return ['unknown', undecidedMerge(pr, head) ?? `the CI state of ${shortSha(pr.head)} was not read`]
   }
 }
 
