@@ -106,6 +106,20 @@ describe('pushed, on a real repository', { skip: hasGit ? false : 'git is not in
     assert.deepEqual([judge(fact).status, judge(fact).state], ['met', 'needs_pr'])
   })
 
+  it('is read with this many git processes', async () => {
+    const { tree } = makeRepos()
+    tree.commit('work')
+    const count = async (): Promise<number> => {
+      let calls = 0
+      assert.ok(await readFact(tree, (cwd, args, opts) => (calls++, nodeGitRunner(cwd, args, opts))))
+      return calls
+    }
+    tree.git('branch', '--unset-upstream')
+    assert.equal(await count(), 12, 'never pushed')
+    tree.git('push', '-q', '-u', 'origin', 'fix-y')
+    assert.equal(await count(), 14, 'pushed, and tracked')
+  })
+
   it('is met when origin has the tip and more', async () => {
     const { tree } = makeRepos()
     tree.commit('one')

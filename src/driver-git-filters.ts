@@ -55,6 +55,11 @@ export function filtersOff(configList: string): FiltersOff | { problem: string }
   return { names, options }
 }
 
+/** Whether both listings define the same filters. One with a filter that cannot be switched off is never the same. */
+export function isSameFilters(before: FiltersOff, after: FiltersOff | { problem: string }): boolean {
+  return 'names' in after && after.names.size === before.names.size && [...after.names].every((name) => before.names.has(name))
+}
+
 /** The same runner with `options` before every command. */
 export function withGitOptions(git: GitRunner, options: readonly string[]): GitRunner {
   return options.length === 0 ? git : (cwd, args, opts) => git(cwd, [...options, ...args], opts)

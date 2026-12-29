@@ -148,6 +148,37 @@ describe('createGitRunner', () => {
     assert.ok((await Promise.all(calls)).every((r) => r.code === 0 && r.stdout === 'out'))
     assert.deepEqual([GIT_MAX_CONCURRENT, peak], [4, 4])
   })
+  it('reads the configuration, the status and the configuration again in one place, with nothing let in between', async () => {
+    const waiting: Array<{ name: string; end: (code: number) => void }> = []
+    const exec: GitExec = (_file, args, _options, done) => {
+      const name = args.includes('--list') ? 'list' : args.includes('status') ? 'status' : args.includes('other') ? 'other' : 'rest'
+      waiting.push({ name, end: (code) => done(code === 0 ? null : Object.assign(new Error('no'), { code }), '', '') })
+    }
+    const settle = () => new Promise((resolve) => setImmediate(resolve))
+    const end = async (name: string, code = 0): Promise<string[]> => {
+      waiting.splice(waiting.findIndex((w) => w.name === name), 1)[0].end(code)
+      await settle()
+      return waiting.map((w) => w.name).sort()
+    }
+    const run = createGitRunner(1000, exec)
+    const fact = collectGitFact(run, '/work/repo', 'main')
+    // Three take the other places, and five more wait for one.
+    const others = Array.from({ length: 8 }, () => run('/work/other', ['other']))
+    await settle()
+    const seen = [waiting.map((w) => w.name).sort()]
+    for (const name of ['list', 'status', 'list']) if (waiting.some((w) => w.name === name)) seen.push(await end(name))
+    // Every place is given back before anything is asserted, or the tests after this one would wait for ever.
+    while (waiting.length > 0) await end(waiting[0].name, waiting[0].name === 'other' ? 0 : 1)
+    assert.deepEqual(seen, [
+      ['list', 'other', 'other', 'other'],
+      ['other', 'other', 'other', 'status'],
+      ['list', 'other', 'other', 'other'],
+      ['other', 'other', 'other', 'other']
+    ])
+    assert.equal(await fact, null)
+    assert.equal((await Promise.all(others)).length, 8)
+  })
+
   it('gives the place back when git fails or cannot be started', async () => {
     const failed: GitExec = (_file, _args, _options, done) => done(Object.assign(new Error('no'), { code: 'ENOENT' }), '', '')
     const throws: GitExec = () => {

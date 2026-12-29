@@ -9,10 +9,11 @@
  * overridden, and so is every filter (src/driver-git-filters.ts). Without its filter git cannot tell
  * whether a file changed: the tree is then unknown, neither clean nor dirty.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile, type ChildProcess, type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
-import { CONFIG_LIST, FILTER_QUESTION, filtersOff, uncertainChange, withGitOptions } from './driver-git-filters'
+import { CONFIG_LIST, FILTER_QUESTION, filtersOff, isSameFilters, uncertainChange, withGitOptions } from './driver-git-filters'
 import { cleanText } from './driver-scrub'
 import type { GitFact } from './driver-types'
 import { buildTestEnv } from './pr-lifecycle-test'
@@ -106,8 +107,12 @@ export const GIT_MAX_CONCURRENT = 4
 let gitRunning = 0
 const gitQueue: Array<() => void> = []
 
-/** Runs `task` when a place is free, first come first served. `task` must not wait for another place. */
+/** The place the calls of `inOneGitSlot` run in, for as long as it is held. */
+const heldSlot = new AsyncLocalStorage<{ held: boolean }>()
+
+/** Runs `task` when a place is free, first come first served; at once inside a place that is held. */
 async function withGitSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (heldSlot.getStore()?.held) return task()
   if (gitRunning < GIT_MAX_CONCURRENT) gitRunning += 1
   else await new Promise<void>((resolve) => gitQueue.push(resolve))
   try {
@@ -118,6 +123,20 @@ async function withGitSlot<T>(task: () => Promise<T>): Promise<T> {
     if (next) next()
     else gitRunning -= 1
   }
+}
+
+/** Runs `task` in one place, so that its git calls follow each other and none of them waits in line. It makes one call at a time. */
+async function inOneGitSlot<T>(task: () => Promise<T>): Promise<T> {
+  return withGitSlot(() => {
+    const slot = { held: true }
+    return heldSlot.run(slot, async () => {
+      try {
+        return await task()
+      } finally {
+        slot.held = false
+      }
+    })
+  })
 }
 
 /**
@@ -265,6 +284,13 @@ export function parseRemoteUrl(url: string): { host: string; repo: string } | nu
 /** A required git read did not succeed. Caught in `collectGitFact`, which then has no fact. */
 class GitReadError extends Error {}
 
+/** A filter came or went while the tree was read, so one that was not switched off may have run and the answer is not used. */
+export class GitConfigChangedError extends Error {
+  constructor() {
+    super("the repository's git configuration changed while it was read")
+  }
+}
+
 type Git = (...args: string[]) => Promise<GitResult>
 
 function requiredOutput(res: GitResult, command: string): string {
@@ -284,12 +310,41 @@ async function optional(git: Git, ...args: string[]): Promise<string | null> {
   throw new GitReadError(`git ${args[0]} failed`)
 }
 
-/** The runner with every filter program switched off, the names of those, and the configuration they were found in; or why that cannot be done. */
-async function withoutFilters(git: GitRunner, worktreePath: string): Promise<{ git: GitRunner; names: ReadonlySet<string>; config: string } | { problem: string }> {
-  const res = await git(worktreePath, CONFIG_LIST)
-  if (res.code !== 0) return { problem: 'the git configuration could not be read' }
-  const off = filtersOff(res.stdout)
-  return 'problem' in off ? off : { git: withGitOptions(git, off.options), names: off.names, config: res.stdout }
+/** One git command in the worktree, with this text on its standard input: its output. Throws when it fails. */
+export type GitOutput = (args: readonly string[], input?: string) => Promise<string>
+
+export interface TreeStatus {
+  /** What `status` printed. */
+  output: string
+  status: StatusV2
+  /** Why it is not known whether the files that look changed are; null when it is known. */
+  uncertain: string | null
+  /** Options that switch every filter off, for the calls that follow. */
+  options: readonly string[]
+  /** The configuration, as `CONFIG_LIST` prints it. */
+  config: string
+}
+
+/**
+ * Runs the `status` command with every filter switched off. The filters are found by listing the
+ * configuration, so one that comes in between is not switched off and git may run its program. To keep
+ * that time short all calls run back to back in one place; to notice it the configuration is listed
+ * again right after, and other filters than before throw a `GitConfigChangedError`.
+ */
+export function readTreeStatus(read: GitOutput, status: readonly string[], question: readonly string[] = FILTER_QUESTION): Promise<TreeStatus> {
+  return inOneGitSlot(async () => {
+    const config = await read(CONFIG_LIST)
+    const off = filtersOff(config)
+    if ('problem' in off) throw new GitReadError(off.problem)
+    // Looked at also when the status failed: the program of a new filter can be what broke or held it.
+    const tried = await read([...off.options, ...status]).then((output) => ({ output }), (failure: unknown) => ({ failure }))
+    if (!isSameFilters(off, filtersOff(await read(CONFIG_LIST)))) throw new GitConfigChangedError()
+    if ('failure' in tried) throw tried.failure
+    const { output } = tried
+    const parsed = parseStatusV2(output)
+    const uncertain = await uncertainChange(parsed.worktreeChanges, off.names, (paths) => read([...off.options, ...question], paths))
+    return { output, status: parsed, uncertain, options: off.options, config }
+  })
 }
 
 /**
@@ -298,7 +353,9 @@ async function withoutFilters(git: GitRunner, worktreePath: string): Promise<{ g
  * configuration only, so it is safe on any repository.
  */
 export async function gitFactProblem(git: GitRunner, worktreePath: string): Promise<string | null> {
-  const off = await withoutFilters(git, worktreePath)
+  const res = await git(worktreePath, CONFIG_LIST)
+  if (res.code !== 0) return 'the git configuration could not be read'
+  const off = filtersOff(res.stdout)
   return 'problem' in off ? off.problem : null
 }
 
@@ -432,38 +489,31 @@ async function readRemoteBranches(git: Git, status: StatusV2, tip: string): Prom
   }
 }
 
-/** What `readFact` needs besides git: the configuration, the filters of it that are switched off, and who asks which files are under them. */
-interface FilterQuestion {
-  config: string
-  names: ReadonlySet<string>
-  ask: (input: string) => Promise<string>
-}
+const FACT_STATUS: readonly string[] = ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=normal']
 
-async function readFact(git: Git, cwd: string, baseHint: string, filters: FilterQuestion): Promise<{ fact: GitFact; mergeBase: string | null }> {
-  const [layout, tip, statusText, remoteUrl, base] = await Promise.all([
+/** The fact, from the tree that was read just before. `git` has the filters of that read switched off. */
+async function readFact(git: Git, cwd: string, baseHint: string, { status, uncertain, config }: TreeStatus): Promise<{ fact: GitFact; mergeBase: string | null }> {
+  const [layout, tip, remoteUrl, base] = await Promise.all([
     readLayout(git, cwd),
     required(git, 'rev-parse', '--verify', 'HEAD'),
-    required(git, '--no-optional-locks', 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=normal'),
     optional(git, 'config', '--get', 'remote.origin.url'),
     resolveBase(git, baseHint)
   ])
-  const status = parseStatusV2(statusText)
   checkSameCommit(tip, status)
-  const [compared, remotes, commitSeconds, treeUnknown] = await Promise.all([
+  const [compared, remotes, commitSeconds] = await Promise.all([
     base?.ref ? compareWithBase(git, tip, base.ref) : NO_COMPARISON,
     readRemoteBranches(git, status, tip),
-    required(git, 'log', '-1', '--no-show-signature', '--format=%ct', tip),
-    uncertainChange(status.worktreeChanges, filters.names, filters.ask)
+    required(git, 'log', '-1', '--no-show-signature', '--format=%ct', tip)
   ])
   if (!/^\d+$/.test(commitSeconds)) throw new GitReadError('git log gave no commit time')
   const remote = remoteUrl ? parseRemoteUrl(remoteUrl) : null
-  const other = otherRemote(filters.config, status.branch)
+  const other = otherRemote(config, status.branch)
   const fact: GitFact = {
     tip,
     branch: status.branch,
     dirty: status.dirty,
     untracked: status.untracked,
-    ...(treeUnknown !== null ? { treeUnknown } : {}),
+    ...(uncertain !== null ? { treeUnknown: uncertain } : {}),
     ...remotes,
     ...(other !== null ? { otherRemote: other } : {}),
     base: base?.name ?? null,
@@ -483,14 +533,14 @@ async function readFact(git: Git, cwd: string, baseHint: string, filters: Filter
  * missing, is not the top of a work tree, has no commit, has a filter that cannot be switched off (see
  * `gitFactProblem`), or a required read failed. The branches of `origin` are as of the last fetch or
  * push: this reads no network. Changes inside a submodule are not counted, only a changed submodule commit is.
+ * Throws a `GitConfigChangedError` when a filter came or went while the tree was read.
  */
 export async function collectGitFact(git: GitRunner, worktreePath: string, baseHint: string): Promise<{ fact: GitFact; mergeBase: string | null } | null> {
-  const off = await withoutFilters(git, worktreePath)
-  if ('problem' in off) return null
-  const run: Git = (...args) => off.git(worktreePath, args)
-  const ask = async (input: string): Promise<string> => requiredOutput(await off.git(worktreePath, FILTER_QUESTION, { input }), 'check-attr')
+  const read: GitOutput = async (args, input) => requiredOutput(await git(worktreePath, args, input === undefined ? undefined : { input }), args[subcommandIndex(args)] ?? '')
   try {
-    return await readFact(run, worktreePath, baseHint, { config: off.config, names: off.names, ask })
+    const tree = await readTreeStatus(read, FACT_STATUS)
+    const off = withGitOptions(git, tree.options)
+    return await readFact((...args) => off(worktreePath, args), worktreePath, baseHint, tree)
   } catch (err: unknown) {
     if (err instanceof GitReadError) return null
     throw err

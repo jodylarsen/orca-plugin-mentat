@@ -425,8 +425,8 @@ describe('the gate job', () => {
     it('keeps a key of the git configuration out of the line about a run that was given up', async () => {
       const s = await started(RULES, (world) => {
         let reads = 0
-        // The pass and the second look read the repository; what comes after is the look of the run itself.
-        world.gitConfig = () => (++reads > 2 ? `${cutAt(80, 'filter.x=')}.clean\ncat\0` : '')
+        // The pass and the second look read the repository, each with two listings; what comes after is the look of the run itself.
+        world.gitConfig = () => (++reads > 4 ? `${cutAt(80, 'filter.x=')}.clean\ncat\0` : '')
       })
       assert.equal(s.gateCalls.length, 0)
       assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), /given up: could not read the worktree: the git configuration defines a filter program/)

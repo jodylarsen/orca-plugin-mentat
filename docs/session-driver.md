@@ -54,7 +54,7 @@ Per session, each pass (`SessionFacts`):
 | Role | Supervisor handle (resolved and configured), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
 | Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting |
 | Open owner question | Ledger and decisions files | Holds the session |
-| Git | `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `show-ref`, `for-each-ref`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
+| Git | `git config --list` before and after `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `show-ref`, `for-each-ref`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
 | Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked and the pull request counts as not read. How each request ended is counted (§7) |
 | Review verdict | The review tool's `verdict.json` for the pull request's exact head | |
 | Gates | The driver's own receipts for the exact tip | §5 |
@@ -458,7 +458,8 @@ The driver runs a project's due gates in the session's worktree when: mode is `a
 `driverRunGates` is on, the rules are approved, the session is idle, the tree is clean and the
 tip is the one the plan was made for. One gate run at a time on the machine, outside the passes, which go on meanwhile. All due gates run,
 also after a failure. Each look the run takes at the tree reads the git configuration anew, because a
-gate can change it, and switches off every filter it defines (§10).
+gate can change it, and switches off every filter it defines. When the filters change during the look
+itself, the run is given up with that reason (§10).
 
 **Advisory gates** are due when the tip has no receipt for them and no other action goes out for the
 session. They run under the same conditions, with the required gates when those are due, else in a run
@@ -748,8 +749,27 @@ and from files in the state folder, and the worker runs as the same user as the 
 - Known gap: a tracked file swapped in the same second as `git add`, with the same size and its
   modification time restored, passes `git status` and so passes the tree check. Closing it means
   hashing every tracked file before and after each gate, which this version does not do.
-- Known gap: a filter that is added between the reading of the configuration and the `git status`
-  right after it is not switched off for that one call.
+- Known gap: filters are switched off by the names found in one listing of the configuration, so a
+  filter that is added between that listing and the end of the `git status` right after it is not
+  switched off for that call. The window is kept short and watched, not closed:
+  - The listing, the `status`, a second listing and the `check-attr` run back to back in one of the
+    four git places, for the fact reader and for the gate runner's tree check. None of them waits in line
+    behind other worktrees; what is left is the time of the calls themselves.
+  - The second listing is made also when the `status` failed or ran into its time limit. When it defines
+    other filter names than the first, or cannot be read, nothing of that read is used. For other names the git fact is unknown, with the reason that the repository's git
+    configuration changed while it was read, and one alarm (`git-config-changed`) is raised for the
+    session, not one per pass and not again later. When it is the look right before an act that finds it, the act is
+    called off and the next pass raises the alarm. A gate run is given up with the same reason in its journal line.
+  - **Not prevented:** the program of such a filter can run once before the driver notices. **Not
+    detected:** a filter that is added and removed again between the two listings.
+  - What that program gets: it runs as the same user as the agents, and git's environment is an
+    allow-list without variables that look like tokens (`buildGitEnv`). So the driver adds no privilege that an agent
+    without a sandbox does not already have in that worktree. An agent that its own tool confines, and that can still write
+    the repository's configuration, could get a program run outside its sandbox this way.
+  - The cost is one more `git config --list` for each read of a worktree. A pass then starts 12 git processes
+    for a session whose branch was never pushed and 14 for one that is pushed and tracked, with one or
+    two more when commits are missing or a changed file may be under a filter. Sessions in one worktree
+    share the read, and the look before an act reads once more.
 
 - The driver never sends keys to a terminal, never answers a permission prompt, never interrupts
   a turn, never launches or closes a session, never merges, approves, pushes or edits a file in a

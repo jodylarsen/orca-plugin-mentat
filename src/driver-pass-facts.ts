@@ -25,7 +25,7 @@ import {
 } from './driver-facts'
 import { remoteMatchesPin, type CachedPrLookup, type PrLookup, type ReviewLookup } from './driver-forge'
 import type { ForgeMeter } from './driver-forge-reads'
-import { collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
+import { GitConfigChangedError, collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
 import type {
   CriterionKind,
   DriverPolicyConfig,
@@ -65,6 +65,8 @@ export interface DriverMemory {
   simulated: Map<string, SimulatedNudges>
   /** When those messages, of all sessions, would have gone out: the last day. */
   simulatedTimes: number[]
+  /** Sessions in whose repository the git filters changed during a read. The look right before an act raises no alarm, so the next pass does. */
+  gitConfigChanged: Set<string>
 }
 
 /** What stands in for a record's nudges in observe mode, where the record itself gets none. */
@@ -75,7 +77,7 @@ export interface SimulatedNudges {
 }
 
 export function createDriverMemory(): DriverMemory {
-  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [] }
+  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set() }
 }
 
 export interface FactDeps {
@@ -263,17 +265,18 @@ export function goneIdentity(record: DriverRecord): SessionIdentity {
 // ---------------------------------------------------------------------------
 
 type GitRead = { fact: GitFact; mergeBase: string | null } | null
-export type GitReader = (worktreePath: string, baseHint: string) => Promise<GitRead>
+/** `configChanged`: the read is not used, because the git filters changed meanwhile; the reason. */
+export type GitReader = (worktreePath: string, baseHint: string) => Promise<GitRead | { configChanged: string }>
 
 /** One git read per worktree, shared by the sessions in it. */
 export function createGitReader(git: GitRunner): GitReader {
-  const reads = new Map<string, Promise<GitRead>>()
+  const reads = new Map<string, ReturnType<GitReader>>()
   return (worktreePath, baseHint) => {
     const key = JSON.stringify([worktreePath, baseHint])
     const known = reads.get(key)
     if (known) return known
     // A read that breaks is no fact, like one that fails.
-    const started = collectGitFact(git, worktreePath, baseHint).catch(() => null)
+    const started = collectGitFact(git, worktreePath, baseHint).catch((err: unknown) => (err instanceof GitConfigChangedError ? { configChanged: err.message } : null))
     reads.set(key, started)
     return started
   }
@@ -307,6 +310,7 @@ export interface RemoteFacts {
   git: GitFact | null
   /** Why `git` is null. */
   gitProblem?: string
+  gitConfigChanged?: true
   mergeBase: string | null
   policy: ProjectPolicy | null
   pr: SessionFacts['pr']
@@ -364,6 +368,7 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   if (target.noRepository) return { git: null, mergeBase: null, policy: null, ...NOT_READ }
   const policy = projectPolicy(ctx.rules, identity.project)
   const read = await ctx.readGit(identity.worktreePath, policy?.base ?? '')
+  if (read && 'configChanged' in read) return { git: null, gitProblem: read.configChanged, gitConfigChanged: true, mergeBase: null, policy, ...NOT_READ }
   if (!read) {
     const gitProblem = await gitFactProblem(ctx.deps.git, identity.worktreePath).catch(() => null)
     return { git: null, ...(gitProblem ? { gitProblem: cleanText(gitProblem) } : {}), mergeBase: null, policy, ...NOT_READ }
@@ -472,6 +477,8 @@ export function completeFacts(input: FactInput): SessionFacts {
   const { ctx, world, target, remote, record, ownerDraft = null, now } = input
   const { identity, entry } = target
   const { git, pr, prSource, prFailure, review, reviewSource } = remote
+  const { gitConfigChanged } = ctx.deps.memory
+  if (remote.gitConfigChanged) gitConfigChanged.add(identity.key)
   const files = (record?.work?.criteria ?? []).flatMap((c) => (c.kind === 'file-exists' && c.path ? [c.path] : []))
   return {
     observedAt: now,
@@ -482,6 +489,7 @@ export function completeFacts(input: FactInput): SessionFacts {
     ...(ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
     git,
     ...(remote.gitProblem ? { gitProblem: remote.gitProblem } : {}),
+    ...(gitConfigChanged.has(identity.key) ? { gitConfigChanged: true } : {}),
     pr,
     prSource,
     ...(prFailure ? { prFailure } : {}),

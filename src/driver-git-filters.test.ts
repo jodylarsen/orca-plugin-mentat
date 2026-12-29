@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
-import { collectGitFact, createGitRunner, gitFactProblem, type GitRunner } from './driver-git'
+import { GitConfigChangedError, collectGitFact, createGitRunner, gitFactProblem, type GitRunner } from './driver-git'
 import { MAX_ASKED_PATHS, filtersOff, uncertainChange } from './driver-git-filters'
 import { runGates, type GateRunOutcome } from './driver-gate-runner'
 import type { GitFact } from './driver-types'
@@ -88,7 +88,7 @@ interface Repo {
   write: (file: string, text: string, at?: Date) => void
   ran: () => boolean
   fact: () => Promise<GitFact>
-  gates: () => Promise<GateRunOutcome>
+  gates: (runner?: GitRunner) => Promise<GateRunOutcome>
   gateRan: () => boolean
   git: GitRunner
 }
@@ -128,11 +128,11 @@ function repo(scope: Scope = 'global', name = 'x'): Repo {
     dir, plain, write, git,
     ran: () => fs.existsSync(marker),
     fact: async () => (await collectGitFact(git, dir, 'main'))?.fact ?? assert.fail('no fact'),
-    gates: () => runGates({
+    gates: (runner = git) => runGates({
       worktreePath: dir,
       tip: plain('rev-parse', 'HEAD').trim(),
       gates: [{ id: 'g', kind: 'custom', argv: [process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(gateMark)}, '')`], cwd: '.', timeoutSeconds: 60, required: true }],
-      deps: { runCommand: runTestCommand, git, now: () => 1, logDir: path.join(base, 'logs'), slot: createSemaphore(1) }
+      deps: { runCommand: runTestCommand, git: runner, now: () => 1, logDir: path.join(base, 'logs'), slot: createSemaphore(1) }
     }),
     gateRan: () => fs.existsSync(gateMark)
   }
@@ -246,6 +246,64 @@ describe('a file under a filter program', { skip: hasGit ? false : 'git is not i
     assert.deepEqual([(await r.gates()).voided, r.gateRan(), fs.existsSync(inside)], [undefined, true, false])
     r.plain('status')
     assert.ok(fs.existsSync(inside), 'control: plain git does run it')
+  })
+})
+
+describe('a configuration that changes while the tree is read', { skip: hasGit ? false : 'git is not installed' }, () => {
+  /** `r` with `change` done right after the first time the configuration was listed. */
+  const changing = (r: Repo, change: () => void): { git: GitRunner; commands: string[] } => {
+    const commands: string[] = []
+    const git: GitRunner = async (cwd, args, opts) => {
+      const res = await r.git(cwd, args, opts)
+      commands.push(args.find((a, i) => !a.startsWith('-') && args[i - 1] !== '-c') ?? '')
+      if (commands.length === 1) change()
+      return res
+    }
+    return { git, commands }
+  }
+  const CHANGED = /git configuration changed while it was read/
+  const addFilter = (r: Repo) => (): void => {
+    r.plain('config', 'filter.new.clean', PLANTED)
+    r.write('.gitattributes', '*.bin filter=new\n')
+    r.write('big.bin', 'large\n', LATER)
+  }
+
+  it('gives no fact when a filter was added, and says so; its program did run, once', async () => {
+    const r = repo()
+    await assert.rejects(collectGitFact(changing(r, addFilter(r)).git, r.dir, 'main'), (err: unknown) => err instanceof GitConfigChangedError && CHANGED.test(err.message))
+    assert.ok(r.ran(), 'the window is detected, not closed')
+    fs.rmSync(path.join(r.dir, '.git', 'marker'))
+    assert.match((await r.fact()).treeUnknown ?? '', /filter "new"/, 'the next read knows the filter')
+    assert.equal(r.ran(), false)
+  })
+
+  it('gives no fact when a filter was removed or has a name that cannot be switched off', async () => {
+    for (const change of [(r: Repo) => r.plain('config', '--global', '--remove-section', 'filter.x'), (r: Repo) => r.plain('config', 'filter.a=b.clean', 'cat')]) {
+      const r = repo()
+      await assert.rejects(collectGitFact(changing(r, () => void change(r)).git, r.dir, 'main'), GitConfigChangedError)
+    }
+  })
+
+  it('says so too when the status failed: a new filter program can be what broke it', async () => {
+    const r = repo()
+    const { git } = changing(r, () => void r.plain('config', 'filter.new.clean', 'cat'))
+    const failing: GitRunner = async (cwd, args, opts) => (args.includes('status') ? { code: null, stdout: '', stderr: 'timed out' } : git(cwd, args, opts))
+    await assert.rejects(collectGitFact(failing, r.dir, 'main'), GitConfigChangedError)
+    assert.equal(await collectGitFact(failing, r.dir, 'main'), null, 'unchanged: a read that failed')
+  })
+
+  it('gives the fact as before when no filter came or went', async () => {
+    const r = repo()
+    const { git, commands } = changing(r, () => (r.plain('config', 'filter.x.clean', 'cat'), void r.plain('config', 'core.other', '1')))
+    assert.deepEqual((await collectGitFact(git, r.dir, 'main'))?.fact, await r.fact())
+    assert.deepEqual(commands.slice(0, 3), ['config', 'status', 'config'])
+  })
+
+  it('ends a gate run with that reason, before any gate', async () => {
+    const r = repo()
+    const out = await r.gates(changing(r, addFilter(r)).git)
+    assert.match(out.voided ?? '', CHANGED)
+    assert.deepEqual([out.receipts, r.gateRan()], [[], false])
   })
 })
 

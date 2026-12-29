@@ -28,6 +28,7 @@ const MINUTE_MS = 60_000
 const MAX_ROUND_ENTRIES = 10
 const MAX_ESCALATED = 20
 const MAX_ALARMS_RAISED = 50
+const GIT_CONFIG_CHANGED = 'the git filters in the configuration of the repository changed while the driver read it, so a filter program may have run once'
 /** Gates that waited this long for the slot of the machine are told of, once. */
 export const GATE_SLOT_WAIT_ALARM_MINUTES = 120
 
@@ -306,10 +307,12 @@ interface News {
 }
 
 /** Every alarm the state calls for; the caller drops those already raised. */
-function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, criteria }: Context, { facts, settings, now }: DecideInput): News[] {
+function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, criteria }: Context, { facts, settings, now, shadowedBy }: DecideInput): News[] {
   const news: News[] = []
   const minutes = (since: number): number => Math.floor((now - since) / MINUTE_MS)
   const tell = (kind: string, detail: string, about = factsKey): void => void news.push({ alarm: { kind, detail }, key: `${kind}:${verdict.state}:${about}` })
+  // One key for ever: a configuration that keeps changing is told of once for the session.
+  if (facts.gitConfigChanged && verdict.rule !== 'role' && shadowedBy === undefined) news.push({ alarm: { kind: 'git-config-changed', detail: GIT_CONFIG_CHANGED }, key: 'git-config-changed' })
   if (verdict.alarm) tell(verdict.alarm, verdict.reason, verdict.newsKey)
   const tellMerge = (pr: number, tip: string, kinds: readonly string[], more = ''): void =>
     void news.push({ alarm: { kind: 'merged-unverified', detail: `PR #${pr} was merged without ${kinds.join(', ')}${more}` }, key: `merged-unverified:${pr}:${tip}` })

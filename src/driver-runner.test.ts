@@ -801,7 +801,7 @@ describe('gate runs', () => {
     world.policy = WITH_GATES
     // Readable for the pass, no longer for the second look.
     let asked = 0
-    world.gitConfig = () => (++asked > 1 ? 'filter.x=y.clean\ncat\0' : '')
+    world.gitConfig = () => (++asked > 2 ? 'filter.x=y.clean\ncat\0' : '')
     const res = await pass({ settings: gateSettings })
     assert.deepEqual([res.started, world.started.length, recordOf(dir, 's1').intent ?? null], [0, 0, null])
     assert.match(journal('run-gates')[0].detail ?? '', /called off: the work is now unknown/)
@@ -941,6 +941,51 @@ describe('secrets in what the driver reads', () => {
     for (const text of [...files.map((f) => fs.readFileSync(f, 'utf8')), JSON.stringify([res.view, res.rows, res.errors]), JSON.stringify(world.sent), world.notes.join()]) {
       assert.doesNotMatch(text, /ghp_a/)
     }
+  })
+
+  describe('when the git filters change while git is read', () => {
+    const NEW_FILTER = 'filter.new.clean\nx\0'
+    const alarmsIn = (list: JournalEntry[]) => list.filter((e) => e.detail?.startsWith('git-config-changed'))
+
+    it('takes no fact from it and raises one alarm, however many passes it lasts', async () => {
+      const { dir, world, pass, journal } = setup([session('s1'), DIRTY])
+      let asked = 0
+      // Each second listing has a filter the first one had not.
+      world.gitConfig = () => (++asked % 2 === 0 ? NEW_FILTER : '')
+      for (let i = 0; i < 3; i++) {
+        const res = await pass()
+        assert.deepEqual([res.sent, recordOf(dir, 's1').state], [0, 'unknown'])
+        assert.match(recordOf(dir, 's1').reason, /Git was not read: the repository's git configuration changed while it was read/)
+        world.now += 2 * MINUTE
+      }
+      assert.equal(alarmsIn(journal('alarm')).length, 1)
+      assert.equal(world.notes.length, 1)
+      assert.match(world.notes[0], /filter program may have run once/)
+      world.gitConfig = () => NEW_FILTER
+      assert.equal((await pass()).sent, 1, 'unchanged between the listings: read as ever')
+    })
+
+    it('calls an action off when the second look finds it, and tells at the next pass, once', async () => {
+      const { world, pass, journal } = setup([session('s1'), DIRTY])
+      let asked = 0
+      world.gitConfig = () => (++asked === 4 ? NEW_FILTER : '')
+      assert.equal((await pass()).sent, 0)
+      assert.match(journal('nudge')[0].detail ?? '', /called off/)
+      for (let i = 0; i < 2; i++) {
+        world.now += 2 * MINUTE
+        await pass()
+      }
+      assert.equal(alarmsIn(journal('alarm')).length, 1)
+      assert.equal(world.sent.length, 1)
+    })
+
+    it('says nothing about a session with a role', async () => {
+      const { world, pass } = setup([session('sup'), DIRTY])
+      let asked = 0
+      world.gitConfig = () => (++asked % 2 === 0 ? NEW_FILTER : '')
+      await pass()
+      assert.deepEqual(world.notes, [])
+    })
   })
 
   it('says why git was not read', async () => {

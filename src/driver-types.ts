@@ -181,11 +181,7 @@ export interface GitFact {
    * runs no filter program. The tree is then neither clean nor dirty, whatever the counts say.
    */
   treeUnknown?: string
-  /**
-   * The branch of `origin` with the name of this one, e.g. `origin/fix-x`, whether or not git tracks
-   * it: a push without `-u` updates it too. Null when there is none. Read it, `ahead` and `tracked`
-   * through `remoteBranch` in src/work-item.ts, which knows the base of the work.
-   */
+  /** The branch of `origin` with the name of this one, tracked or not: a push without `-u` updates it too. Null when there is none. Read it, `ahead` and `tracked` through `remoteBranch` in src/work-item.ts. */
   upstream: string | null
   /** Commits on HEAD that `upstream` lacks; null without one, or when git tracks it and it no longer exists. */
   ahead: number | null
@@ -315,6 +311,8 @@ export interface SessionFacts {
   git: GitFact | null
   /** Why `git` is null, when the reader knows: the repository's configuration names a program, for example. */
   gitProblem?: string
+  /** Git filters came or went while the driver read the tree, now or in an earlier look: a program may have run. */
+  gitConfigChanged?: true
   /** Orca names no repository for the session, so there is nothing for git to read. */
   noRepository?: true
   /** `'none'`: the forge was asked and has no pull request for the branch. */
@@ -589,7 +587,7 @@ export type DriverAction =
   | { kind: 'escalate'; rule: RuleId; summary: string }
 
 export interface DriverAlarm {
-  /** `stuck`, `stall`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `gate-slot`, `reopened`. */
+  /** `stuck`, `stall`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `gate-slot`, `git-config-changed`, `reopened`. */
   kind: string
   detail: string
 }
