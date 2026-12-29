@@ -14,6 +14,7 @@ import {
   readPermissionWaits,
   roleFact,
   sessionFact,
+  LAST_MESSAGE_MAX_CHARS,
   sessionIdentity,
   statusSinceFor,
   terminalOf,
@@ -22,7 +23,7 @@ import {
   type SessionLists
 } from './driver-facts'
 import { remoteMatchesPin, type CachedPrLookup, type PrLookup, type ReviewLookup } from './driver-forge'
-import { collectGitFact, type GitRunner } from './driver-git'
+import { collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
 import type {
   CriterionKind,
   DriverPolicyConfig,
@@ -38,6 +39,7 @@ import type {
   SessionIdentity,
   TurnOutcome
 } from './driver-types'
+import { cleanPr, cleanText } from './driver-scrub'
 import type { AgentState } from './protocol'
 import { planGates, projectPolicy } from './quality-gates'
 import type { CliRunner } from './supervisor-state'
@@ -126,8 +128,9 @@ function readEntry(agent: unknown, terminals: readonly unknown[], roles: RoleSou
   const host = field(agent, 'hostId')
   if (host !== undefined && host !== null && host !== LOCAL_HOST) return null
   const terminal = terminalOf(agent, terminals)
-  const identity = sessionIdentity(agent, terminal, LOCAL_HOST)
-  if (!identity) return null
+  const read = sessionIdentity(agent, terminal, LOCAL_HOST)
+  if (!read) return null
+  const identity = read.label ? { ...read, label: cleanText(read.label) } : read
   const updatedAt = field(agent, 'updatedAt')
   const role = roleFact(identity, roles)
   return {
@@ -189,7 +192,7 @@ function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { 
 export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true; world: World } | { ok: false; reason: string }> {
   const known = { sessions: new Set(deps.memory.statusSince.keys()), panes: new Set(deps.memory.turnOutcomes.keys()) }
   const listing = await listSessions(deps.cli)
-  if (!listing.ok) return listing
+  if (!listing.ok) return { ok: false, reason: cleanText(listing.reason) }
   pruneMemory(deps.memory, listing.agents, known)
   const [roles, waits] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals)])
   const unread = unreadRoles(roles)
@@ -198,7 +201,7 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
   const entries = listing.agents.flatMap((agent) => readEntry(agent, listing.terminals, roles) ?? [])
   const listed = new Set(listing.agents.map((a) => field(a, 'orcaSessionId')).filter((id): id is string => typeof id === 'string'))
   const problems = [
-    ...('error' in holds ? [`what holds sessions back could not be read (${holds.error})`] : []),
+    ...('error' in holds ? [`what holds sessions back could not be read (${cleanText(holds.error)})`] : []),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
   return { ok: true, world: { at: now, entries, busy: busyAgents(listing.agents, listing.terminals, waits), listed, waits, roles, holds: 'error' in holds ? null : holds.sources, problems } }
@@ -291,6 +294,8 @@ export interface Target {
 /** The facts that need git, the forge or the review tool; what the record decides is added by `completeFacts`. */
 export interface RemoteFacts {
   git: GitFact | null
+  /** Why `git` is null. */
+  gitProblem?: string
   mergeBase: string | null
   policy: ProjectPolicy | null
   pr: SessionFacts['pr']
@@ -346,10 +351,14 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   const { identity } = target
   const policy = projectPolicy(ctx.rules, identity.project)
   const read = await ctx.readGit(identity.worktreePath, policy?.base ?? '')
-  if (!read) return { git: null, mergeBase: null, policy, ...NOT_READ }
+  if (!read) {
+    const gitProblem = await gitFactProblem(ctx.deps.git, identity.worktreePath).catch(() => null)
+    return { git: null, ...(gitProblem ? { gitProblem: cleanText(gitProblem) } : {}), mergeBase: null, policy, ...NOT_READ }
+  }
   const { fact: git, mergeBase } = read
   if (!mayHaveWork(target, record, git, policy, ctx)) return { git, mergeBase, policy, ...NOT_READ }
-  const { pr, source: prSource, problem } = await readPullRequest(ctx, git, policy, fresh)
+  const { pr: found, source: prSource, problem } = await readPullRequest(ctx, git, policy, fresh)
+  const pr = found && found !== 'none' ? cleanPr(found) : found
   const asked = pr && pr !== 'none' && git.remoteRepo && wantedKinds(record, policy, ctx.settings).includes('review-clean')
   const { review, source: reviewSource } = asked ? ctx.deps.reviewLookup(git.remoteRepo!, pr.number, pr.head) : { review: null, source: 'error' as const }
   return { git, mergeBase, policy, pr, prSource, review, reviewSource, ...(problem ? { problem } : {}) }
@@ -371,11 +380,14 @@ function presentSession(entry: SessionEntry, world: World, memory: DriverMemory,
   const permissionWait = identity.handle ? (world.waits?.get(identity.handle) ?? null) : null
   const read = sessionFact(agent, terminal, { statusSince: now, permissionWait, ownerDraft })
   const { paneKey } = identity
+  const message = field(agent, 'lastAssistantMessage')
+  // Redacted whole and then cut: half a secret would no longer be recognised.
+  const quotable = typeof message === 'string' ? cleanText(message).slice(-LAST_MESSAGE_MAX_CHARS) : ''
   // The outcome is of the turn before the one that runs now.
   if (paneKey && read.status === 'working') memory.turnOutcomes.delete(paneKey)
   const ended = paneKey ? memory.turnOutcomes.get(paneKey) : undefined
   const siblingBusy = world.busy.some((b) => b.place === entry.place && b.agent !== agent)
-  return { ...read, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(siblingBusy ? { siblingBusy } : {}) }
+  return { ...read, quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(siblingBusy ? { siblingBusy } : {}) }
 }
 
 function goneSession(identity: SessionIdentity, record: DriverRecord | null, now: number): SessionFact {
@@ -428,6 +440,7 @@ export function completeFacts(input: {
     bootAt: ctx.bootAt,
     ...(ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
     git,
+    ...(remote.gitProblem ? { gitProblem: remote.gitProblem } : {}),
     pr,
     prSource,
     review,

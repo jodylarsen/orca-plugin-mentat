@@ -17,6 +17,7 @@ import { nodeGitRunner } from './driver-git'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
 import { driverSettingsFrom, isDriverMode } from './driver-settings'
+import { errorText } from './driver-scrub'
 import { driverPaths, writeJsonAtomic } from './driver-store'
 import type { DriverMode, SessionIdentity } from './driver-types'
 import { runTestCommand } from './pr-lifecycle-test'
@@ -155,7 +156,7 @@ function addressOf({ kind, handle, sessionId }: SessionIdentity): string | null 
 /** An answer from Orca that still leaves open whether the message was delivered. */
 const OPEN_ANSWER_RE = /time[d_ -]*out|unknown|pending|in[_ -]progress|unreachable|unavailable|disconnected|connection|interrupted/i
 
-const shortText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, MAX_DETAIL_CHARS)
+const shortText = (err: unknown): string => errorText(err).replace(/\s+/g, ' ').slice(0, MAX_DETAIL_CHARS)
 
 const requestIdOf = (reply: unknown): string | undefined => {
   const { requestId, messageId } = (reply ?? {}) as { requestId?: unknown; messageId?: unknown }

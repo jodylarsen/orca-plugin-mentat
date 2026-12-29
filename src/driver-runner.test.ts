@@ -838,6 +838,38 @@ describe('gate runs', () => {
   })
 })
 
+describe('secrets in what the driver reads', () => {
+  const SECRET = 'ghp_' + 'a'.repeat(36)
+
+  it('reach no record, journal line, heartbeat, view, message or notification', async () => {
+    const { dir, world, pass } = setup(
+      [session('s1', { message: `BLOCKED: the push with ${SECRET} was refused` }), tree()],
+      [session('s2', { title: `Use ${SECRET}` }), tree()],
+      [session('s3'), DIRTY]
+    )
+    world.pr = pullRequest({ ci: 'failure', ciFailing: [`build ${SECRET}`], url: `https://forge.example/pulls/7?token=${SECRET}` })
+    world.onSend = () => {
+      throw new Error(`refused for ${SECRET}`)
+    }
+    const res = await pass()
+    assert.ok(world.sent.length > 0 && world.notes.length > 0)
+    assert.equal(recordOf(dir, 's1').state, 'blocked')
+    assert.match(recordOf(dir, 's1').reason, /the push with \[REDACTED/)
+    const files = fs.readdirSync(driverPaths(dir).dir, { recursive: true, encoding: 'utf8' }).map((f) => path.join(driverPaths(dir).dir, f)).filter((f) => fs.statSync(f).isFile())
+    assert.ok(files.length >= 5)
+    for (const text of [...files.map((f) => fs.readFileSync(f, 'utf8')), JSON.stringify([res.view, res.rows, res.errors]), JSON.stringify(world.sent), world.notes.join()]) {
+      assert.doesNotMatch(text, /ghp_a/)
+    }
+  })
+
+  it('says why git was not read', async () => {
+    const { dir, world, pass } = setup([session('s1'), DIRTY])
+    world.gitConfig = () => 'local\0filter.x.clean\0'
+    await pass()
+    assert.match(recordOf(dir, 's1').reason, /Git was not read: .*filter program \(filter\.x\.clean\)/)
+  })
+})
+
 describe('what a pass writes', () => {
   it('leaves the records alone when nothing changed', async () => {
     const { dir, world, pass, journal } = setup([session('s1', { updatedAt: T0 - MINUTE }), DIRTY], [session('s2'), tree({ aheadOfBase: 0 })])

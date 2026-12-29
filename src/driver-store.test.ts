@@ -74,6 +74,27 @@ function putRecordText(key: string, text: string): void {
   fs.writeFileSync(recordPath(key), text)
 }
 
+describe('who can read the files', () => {
+  it('is the owner only, also when a journal of an earlier version was open to others', { skip: process.platform === 'win32' }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-modes-'))
+    try {
+      const own = driverPaths(dir)
+      const mode = (file: string): number => fs.statSync(file).mode & 0o777
+      writeHeartbeat(own, { at: 1, durationMs: 1, sessions: 0, errors: [], pid: 1 })
+      assert.deepEqual([mode(own.dir), mode(own.heartbeatPath)], [0o700, 0o600])
+      fs.writeFileSync(own.journalPath, '', { mode: 0o644 })
+      fs.chmodSync(own.journalPath, 0o644)
+      appendJournal(own, [{ at: 1, key: 'k', to: 'done', rule: 'done', event: 'state', result: 'done', mode: 'act' }])
+      assert.equal(mode(own.journalPath), 0o600)
+      fs.rmSync(own.journalPath)
+      appendJournal(own, [{ at: 1, key: 'k', to: 'done', rule: 'done', event: 'state', result: 'done', mode: 'act' }])
+      assert.equal(mode(own.journalPath), 0o600)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('driverPaths', () => {
   it('puts everything under <stateDir>/driver', () => {
     const dir = path.join(root, 'driver')

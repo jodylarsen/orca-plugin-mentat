@@ -21,6 +21,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { cleanText } from './driver-scrub'
 import type { CiState, FactSource, PrFact, ReviewFact } from './driver-types'
 import { GITHUB_API_URL, collectGithubPrFacts, githubClient, type CiFacts, type CiRollup, type PrFacts } from './pr-lifecycle-forge'
 import {
@@ -77,7 +78,7 @@ function text(v: unknown): string {
 }
 
 function failingNames(names: readonly string[]): string[] {
-  return names.slice(0, MAX_FAILING_NAMES).map((n) => n.replace(/[\s\p{Cc}]+/gu, ' ').trim().slice(0, MAX_NAME_CHARS))
+  return names.slice(0, MAX_FAILING_NAMES).map((n) => cleanText(n).replace(/[\s\p{Cc}]+/gu, ' ').trim().slice(0, MAX_NAME_CHARS))
 }
 
 function webUrl(v: unknown): string {

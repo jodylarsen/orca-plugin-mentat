@@ -72,6 +72,10 @@ export function driverPaths(stateDir: string): DriverPaths {
   }
 }
 
+/** What sessions and forges say is private to the owner. Windows has no such modes and ignores them. */
+const FILE_MODE = 0o600
+const DIR_MODE = 0o700
+
 function errorCode(err: unknown): string {
   return typeof err === 'object' && err !== null && 'code' in err ? String(err.code) : ''
 }
@@ -93,13 +97,13 @@ function renameWithRetry(from: string, to: string): void {
   }
 }
 
-/** Temp file in the same folder, then rename with the Windows retry. Creates the folder. Removes the temp file on failure. */
+/** Temp file in the same folder, readable by the owner only, then rename with the Windows retry. Creates the folder. Removes the temp file on failure. */
 export function writeJsonAtomic(file: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE })
   tmpCounter += 1
   const tmp = `${file}.tmp.${process.pid}.${tmpCounter}`
   try {
-    fs.writeFileSync(tmp, `${JSON.stringify(value)}\n`, 'utf8')
+    fs.writeFileSync(tmp, `${JSON.stringify(value)}\n`, { encoding: 'utf8', mode: FILE_MODE })
     renameWithRetry(tmp, file)
   } catch (err: unknown) {
     fs.rmSync(tmp, { force: true })
@@ -343,7 +347,7 @@ export function writeRecord(
 
 /** Moves the record file to `archive/` (name plus `.<now>`). Missing file: no error. */
 export function archiveRecord(paths: DriverPaths, key: string, now: number): void {
-  fs.mkdirSync(paths.archiveDir, { recursive: true })
+  fs.mkdirSync(paths.archiveDir, { recursive: true, mode: DIR_MODE })
   try {
     renameWithRetry(recordPath(paths, key), path.join(paths.archiveDir, `${recordFileName(key)}.${now}`))
   } catch (err: unknown) {
@@ -355,20 +359,29 @@ function journalLine(entry: JournalEntry): string {
   return `${JSON.stringify(entry).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')}\n`
 }
 
-/** The size of the journal and whether its last line was cut off (a crash during an append). */
-function journalEnd(file: string): { size: number; cutOff: boolean } {
+/** A journal written before the driver kept its files to the owner. */
+function makePrivate(file: string): void {
+  try {
+    fs.chmodSync(file, FILE_MODE)
+  } catch {
+    // A file system without modes: the line is written all the same.
+  }
+}
+
+/** The size of the journal, whether its last line was cut off (a crash during an append), and whether others may read it. */
+function journalEnd(file: string): { size: number; cutOff: boolean; open: boolean } {
   let fd: number
   try {
     fd = fs.openSync(file, 'r')
   } catch (err: unknown) {
-    if (errorCode(err) === 'ENOENT') return { size: 0, cutOff: false }
+    if (errorCode(err) === 'ENOENT') return { size: 0, cutOff: false, open: false }
     throw err
   }
   try {
-    const { size } = fs.fstatSync(fd)
+    const { size, mode } = fs.fstatSync(fd)
     const last = Buffer.alloc(1)
     const cutOff = size > 0 && fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a
-    return { size, cutOff }
+    return { size, cutOff, open: process.platform !== 'win32' && (mode & 0o077) !== 0 }
   } finally {
     fs.closeSync(fd)
   }
@@ -381,9 +394,10 @@ function journalEnd(file: string): { size: number; cutOff: boolean } {
  */
 export function appendJournal(paths: DriverPaths, entries: readonly JournalEntry[], maxBytes: number = JOURNAL_MAX_BYTES): void {
   if (entries.length === 0) return
-  fs.mkdirSync(paths.dir, { recursive: true })
+  fs.mkdirSync(paths.dir, { recursive: true, mode: DIR_MODE })
   const lines = entries.map(journalLine).join('')
   const end = journalEnd(paths.journalPath)
+  if (end.open) makePrivate(paths.journalPath)
   const rotate = end.size > maxBytes
   let rotated = false
   try {
@@ -392,7 +406,7 @@ export function appendJournal(paths: DriverPaths, entries: readonly JournalEntry
       rotated = true
     }
   } finally {
-    fs.appendFileSync(paths.journalPath, end.cutOff && !rotated ? `\n${lines}` : lines, 'utf8')
+    fs.appendFileSync(paths.journalPath, end.cutOff && !rotated ? `\n${lines}` : lines, { encoding: 'utf8', mode: FILE_MODE })
   }
 }
 

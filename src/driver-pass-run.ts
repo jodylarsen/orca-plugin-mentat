@@ -9,6 +9,7 @@ import { sessionLabel } from './driver-pass-facts'
 import type { DeliveryLedger } from './driver-deliveries'
 import type { PolicyState } from './driver-policy-store'
 import type { DriverRuntimeSettings } from './driver-settings'
+import { errorText } from './driver-scrub'
 import { appendJournal, readRecord, writeRecord, type DriverPaths } from './driver-store'
 
 export interface NudgeRequest {
@@ -113,7 +114,7 @@ export interface PassRun {
   readonly simulated: { sent: number; refused: number; started: number }
 }
 
-export const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+export { errorText }
 
 /** Decisions rest on a record store that works: when it does not, nothing is sent or run. */
 export function storeFailed(run: PassRun, why: string): void {

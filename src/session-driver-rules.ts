@@ -40,7 +40,7 @@ import {
   undraftStep,
   type NudgeStep
 } from './session-driver-nudges'
-import { couldNotRun, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, shortSha, targetsOtherBase, tipInBase } from './work-item'
+import { couldNotRun, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, shortSha, targetsOtherBase, tipInBase, oneLine } from './work-item'
 
 /** What one rule says, before the guards. */
 export interface Verdict {
@@ -132,6 +132,10 @@ const capped = (cap: RoundCap): Verdict => ({
 })
 const roundCap = (ctx: WorkContext, rule: RoundCap['rule'], reason: string): Verdict => capped({ rule, tip: ctx.git.tip, reason, at: ctx.input.now })
 
+const MAX_PROBLEM_CHARS = 400
+
+const gitUnknown = ({ gitProblem }: SessionFacts): Verdict => factsUnknown(gitProblem ? `Git was not read: ${oneLine(gitProblem, MAX_PROBLEM_CHARS)}.` : 'Git could not be read in the worktree.')
+
 /** Rules 1 to 5: sessions the driver leaves alone, and facts without which there is no work item. */
 function leaveAloneRules(ctx: Context): Verdict | null {
   const { role, holds, git } = ctx.input.facts
@@ -143,7 +147,7 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   if (holds.projectExcluded) return leave('role', 'The project is excluded.')
   const { shadowedBy } = ctx.input
   if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(shadowedBy, 80)}.`)
-  if (!git) return factsUnknown('Git could not be read in the worktree.')
+  if (!git) return gitUnknown(ctx.input.facts)
   if (!ctx.work) return leave('no-work', `There is no work item: ${ctx.noWork}.`)
   if (holds.projectPaused) return { state: 'paused', rule: 'paused', reason: 'The project is paused.' }
   if (holds.agentPaused) return { state: 'paused', rule: 'paused', reason: 'The agent is paused.' }
@@ -171,9 +175,9 @@ function offersDueStep(message: string, due: RuleId | null, { pr }: SessionFacts
 /** Rule 14, and the answer a nudge asks for ("BLOCKED: ..."), which does not make Orca report the status as blocked. */
 function lastMessageRules(ctx: WorkContext, due: RuleId | null): Verdict | null {
   const { settings, facts } = ctx.input
-  const { lastMessage } = facts.session
+  const { lastMessage, quotable = lastMessage } = facts.session
   const kind = classifyLastMessage(lastMessage)
-  if (kind === 'blocker') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(lastMessage), escalate: true }
+  if (kind === 'blocker') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(quotable), escalate: true }
   if (kind === 'none') return null
   if (kind === 'question' && settings.answerNextStep && offersDueStep(lastMessage, due, facts)) return null
   return { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
@@ -196,7 +200,7 @@ function sessionRules(ctx: WorkContext, due: RuleId | null): Verdict | null {
   if (holds.ownerQuestionOpen) {
     return { state: 'needs_owner', rule: 'owner-question', reason: 'An owner question from this session is open.', next: 'answer the open question' }
   }
-  if (session.status === 'blocked') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(session.lastMessage), escalate: true }
+  if (session.status === 'blocked') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(session.quotable ?? session.lastMessage), escalate: true }
   if (session.status === 'working') return { state: 'working', rule: 'working', reason: 'The agent is in a turn.' }
   return lastMessageRules(ctx, due)
 }
@@ -454,7 +458,7 @@ export function applyRules(ctx: Context): Judged {
   const keep = ctx.roundCap ? { roundCap: ctx.roundCap } : {}
   if (alone) return { verdict: alone, ...keep }
   const { git } = ctx.input.facts
-  if (!git || !ctx.work) return { verdict: factsUnknown('Git could not be read in the worktree.'), ...keep }
+  if (!git || !ctx.work) return { verdict: gitUnknown(ctx.input.facts), ...keep }
   const withWork: WorkContext = { ...ctx, git, work: ctx.work }
   const finished = finishedRules(withWork)
   if (finished) {
