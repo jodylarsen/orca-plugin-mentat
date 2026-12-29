@@ -70,6 +70,7 @@ import {
   defaultPaths,
   errorMessage,
   executeWake,
+  logSkippedWake,
   listAllTerminals,
   getBriefingStatuses,
   getLatestReviewLog,
@@ -91,7 +92,16 @@ import {
   type SupervisorPaths,
   type WakeResult
 } from './supervisor-state'
-import { DEFAULT_SELF_REVIEW_EVERY_WAKES, MAX_SELF_REVIEW_EVERY_WAKES, type WakeMode } from './wake'
+import {
+  DEFAULT_BUSY_WARN_MINUTES,
+  DEFAULT_CHECK_TIMEOUT_MINUTES,
+  DEFAULT_SELF_REVIEW_EVERY_WAKES,
+  MAX_SELF_REVIEW_EVERY_WAKES,
+  MAX_WAKE_LIMIT_MINUTES,
+  MIN_BUSY_WARN_MINUTES,
+  MIN_CHECK_TIMEOUT_MINUTES,
+  type WakeMode
+} from './wake'
 import {
   approveCurrentPrompt,
   approvePromptProposal,
@@ -110,6 +120,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   clockEnabled: false,
   intervalSeconds: 600,
   selfReviewEveryWakes: DEFAULT_SELF_REVIEW_EVERY_WAKES,
+  checkTimeoutMinutes: DEFAULT_CHECK_TIMEOUT_MINUTES,
+  supervisorBusyWarnMinutes: DEFAULT_BUSY_WARN_MINUTES,
   includePairedHosts: true,
   refreshSeconds: 15,
   excludedProjects: '',
@@ -130,6 +142,7 @@ const HOST_RE = /^[\w:.-]{1,80}$/
 const VALID_MAIL_TYPES = new Set(['dispatch', 'handoff', 'question'])
 const ANSWER_ACTIONS = new Set(['proceed', 'hold', 'close', 'custom'])
 const NOTIFIED_STORAGE_KEY = 'supervisor.notifiedBlockers'
+const WAKE_WARNING_TITLE = 'Mentat: supervisor clock needs attention'
 const WAKE_WARNING_STORAGE_KEY = 'supervisor.tickWarning'
 const ISSUED_STORAGE_KEY = 'supervisor.issuedOptions'
 const NO_LEDGER_DETAIL = 'Blocked (no ledger detail)'
@@ -406,6 +419,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         clockEnabled: typeof raw.clockEnabled === 'boolean' ? raw.clockEnabled : DEFAULT_SETTINGS.clockEnabled,
         intervalSeconds: clampInt(raw.intervalSeconds, DEFAULT_SETTINGS.intervalSeconds, 60, 3600),
         selfReviewEveryWakes: clampInt(raw.selfReviewEveryWakes, DEFAULT_SELF_REVIEW_EVERY_WAKES, 1, MAX_SELF_REVIEW_EVERY_WAKES),
+        checkTimeoutMinutes: clampInt(raw.checkTimeoutMinutes, DEFAULT_CHECK_TIMEOUT_MINUTES, MIN_CHECK_TIMEOUT_MINUTES, MAX_WAKE_LIMIT_MINUTES),
+        supervisorBusyWarnMinutes: clampInt(raw.supervisorBusyWarnMinutes, DEFAULT_BUSY_WARN_MINUTES, MIN_BUSY_WARN_MINUTES, MAX_WAKE_LIMIT_MINUTES),
         includePairedHosts:
           typeof raw.includePairedHosts === 'boolean' ? raw.includePairedHosts : DEFAULT_SETTINGS.includePairedHosts,
         refreshSeconds: clampInt(raw.refreshSeconds, DEFAULT_SETTINGS.refreshSeconds, 5, 120),
@@ -551,7 +566,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (lastWarningKey === key) return
     lastWarningKey = key
     void orca.storage.set(WAKE_WARNING_STORAGE_KEY, key).catch(logFailure('Could not store wake warning'))
-    await showNotification('Mentat: supervisor clock needs attention', message)
+    await showNotification(WAKE_WARNING_TITLE, message)
   }
 
   const clearWakeWarning = () => {
@@ -946,13 +961,21 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       lastWakeAt = Date.now()
       lastWakeMessage = res.message
     }
-    if (res.warning) await notifyWakeWarning(res.message)
+    // A busy warning comes at most once per supervisorBusyWarnMinutes, so each one is shown and none hides another kind.
+    if (res.warning && res.warningRepeats) await showNotification(WAKE_WARNING_TITLE, res.message)
+    else if (res.warning) await notifyWakeWarning(res.warningText ?? res.message)
     else if (res.action !== 'skipped') clearWakeWarning()
+  }
+
+  /** A wake that cannot start sends nothing, and says so in the wake log like any other. */
+  const skipWake = (mode: WakeMode, message: string): WakeResult => {
+    logSkippedWake(paths, mode, message, logError)
+    return { action: 'skipped', message }
   }
 
   const runSafeWake = async (mode: WakeMode, skipLockCheck = false): Promise<WakeResult> => {
     if (wakeInFlight) {
-      return { action: 'skipped', message: 'A Mentat wake is already in progress.' }
+      return skipWake(mode, 'A Mentat wake is already in progress.')
     }
     wakeInFlight = true
     if (latestSnapshot?.clock) {
@@ -969,7 +992,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         try {
           tempLock = await acquireLock(paths)
         } catch (err: any) {
-          return { action: 'skipped', message: err?.message || 'External clock holds clock.lock; skipping.' }
+          return skipWake(mode, err?.message || 'External clock holds clock.lock; skipping.')
         }
       }
       const targetAtWake = settings.supervisorTarget

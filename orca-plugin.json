@@ -99,6 +99,24 @@
         "maximum": 10000
       },
       {
+        "key": "checkTimeoutMinutes",
+        "title": "Check timeout (minutes)",
+        "description": "Minutes an open check may stay open before Mentat sends it again. After 3 re-sends Mentat stops and warns instead.",
+        "type": "integer",
+        "default": 30,
+        "minimum": 5,
+        "maximum": 1440
+      },
+      {
+        "key": "supervisorBusyWarnMinutes",
+        "title": "Busy supervisor warning (minutes)",
+        "description": "Minutes the supervisor may be busy at every wake before Mentat warns you, and between further warnings.",
+        "type": "integer",
+        "default": 60,
+        "minimum": 10,
+        "maximum": 1440
+      },
+      {
         "key": "includePairedHosts",
         "title": "Include paired Orca hosts",
         "description": "Collect agents, workspaces, and orchestration data from paired hosts (e.g. remote servers).",

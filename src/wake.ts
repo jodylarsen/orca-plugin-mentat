@@ -13,6 +13,11 @@
  * one, then the next check. The completed-check condition keeps checks
  * going at any interval: a self-review and its `/compact` are always
  * followed by a check.
+ *
+ * A wake never waits in silence for ever. A check still open after
+ * `openCheckTimeoutMs` is sent again, at most `MAX_CHECK_RESENDS` times, and
+ * then every wake warns until `completed` moves or the owner forces a check.
+ * A supervisor that is busy at every wake for `busyWarnMs` is reported too.
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -22,6 +27,18 @@ export const MAX_SELF_REVIEW_EVERY_WAKES = 10_000
 export const WAKE_STATE_FILE = 'wake-state.json'
 /** How long after a self-review goes out its `/compact` waits, so it cannot reach the terminal first. */
 export const COMPACT_GRACE_MS = 30_000
+/** How often an open check is sent again before the owner is told the supervisor does not complete checks. */
+export const MAX_CHECK_RESENDS = 3
+export const DEFAULT_CHECK_TIMEOUT_MINUTES = 30
+export const MIN_CHECK_TIMEOUT_MINUTES = 5
+export const DEFAULT_BUSY_WARN_MINUTES = 60
+export const MIN_BUSY_WARN_MINUTES = 10
+/** Upper limit of both minute settings: one day. */
+export const MAX_WAKE_LIMIT_MINUTES = 1440
+const MINUTE_MS = 60_000
+/** A run of busy wakes survives this many missed wake intervals, and never less than `MIN_BUSY_GAP_MS`. */
+const BUSY_GAP_INTERVALS = 3
+const MIN_BUSY_GAP_MS = 15 * MINUTE_MS
 
 /** `auto` is a wake; the others are forced from the panel and skip the counters. */
 export type WakeMode = 'auto' | 'check' | 'self-review' | 'compact'
@@ -40,9 +57,33 @@ export interface WakeState {
   compactPending: boolean
   /** When the last self-review was sent, in ms since the epoch (0: none yet). */
   lastReviewAtMs: number
+  /** The check `checkSentAtMs` and `checkResends` are about (0: none recorded). */
+  sentCheck: number
+  /** When that check was last sent or sent again, in ms since the epoch (0: unknown). */
+  checkSentAtMs: number
+  /** How many times that check was sent again. */
+  checkResends: number
+  /** Start of the current unbroken run of wakes skipped because the supervisor was busy (0: none). */
+  skippedSinceMs: number
+  /** When the owner was last warned about that run (0: not yet). */
+  busyWarnedAtMs: number
+  /** When the last wake of that run was skipped (0: none), to tell an unbroken run from a gap without wakes. */
+  lastBusySkipMs: number
 }
 
-export const INITIAL_WAKE_STATE: WakeState = Object.freeze({ wakes: 0, lastReviewWake: 0, lastReviewCheck: 0, compactPending: false, lastReviewAtMs: 0 })
+export const INITIAL_WAKE_STATE: WakeState = Object.freeze({
+  wakes: 0,
+  lastReviewWake: 0,
+  lastReviewCheck: 0,
+  compactPending: false,
+  lastReviewAtMs: 0,
+  sentCheck: 0,
+  checkSentAtMs: 0,
+  checkResends: 0,
+  skippedSinceMs: 0,
+  busyWarnedAtMs: 0,
+  lastBusySkipMs: 0
+})
 
 export interface WakeFacts {
   mode: WakeMode
@@ -54,6 +95,12 @@ export interface WakeFacts {
   /** Wake state with this wake already counted (`countWake`) when `mode` is `auto`. */
   state: WakeState
   selfReviewEveryWakes: number
+  /** How long a check may stay open before it is sent again. */
+  openCheckTimeoutMs: number
+  /** How long the supervisor may be busy at every wake before the owner is warned, and between warnings. */
+  busyWarnMs: number
+  /** Longest time between two busy wakes of one run; after a longer one (sleep, a stopped clock) a new run starts. */
+  busyGapMs: number
   /** The wake's time, in ms since the epoch. */
   nowMs: number
 }
@@ -61,8 +108,13 @@ export interface WakeFacts {
 export type WakeDecision =
   | { action: 'self-review' }
   | { action: 'compact' }
-  | { action: 'check'; cycle: number; launch: boolean }
-  | { action: 'skipped'; message: string }
+  /** `resend`: the open check goes out again; `warning` says so to the owner. */
+  | { action: 'check'; cycle: number; launch: boolean; resend?: true; warning?: string }
+  /**
+   * `reason` tells `afterWake` which kind of skip to record, and `newRun` that this busy skip starts a run;
+   * `warning`: the owner must see the message.
+   */
+  | { action: 'skipped'; message: string; reason?: 'busy' | 'check-open'; newRun?: true; warning?: true }
 
 /** The interval as given when it is a whole number from 1 up, otherwise the default. */
 export function selfReviewInterval(every: number): number {
@@ -73,14 +125,98 @@ export function wakesUntilSelfReview(state: WakeState, every: number): number {
   return Math.max(0, selfReviewInterval(every) - (state.wakes - state.lastReviewWake))
 }
 
-const busy = (f: WakeFacts): WakeDecision => ({
+/** `minutes` in ms when it is a whole number, held to the range; otherwise the default. */
+function minutesToMs(minutes: number | undefined, fallback: number, min: number): number {
+  const valid = Number.isInteger(minutes) ? Math.min(MAX_WAKE_LIMIT_MINUTES, Math.max(min, minutes as number)) : fallback
+  return valid * MINUTE_MS
+}
+
+/** The time limits of a wake, from the settings. */
+export function wakeLimits(settings: {
+  intervalSeconds: number
+  checkTimeoutMinutes?: number
+  supervisorBusyWarnMinutes?: number
+}): Pick<WakeFacts, 'openCheckTimeoutMs' | 'busyWarnMs' | 'busyGapMs'> {
+  const intervalMs = Number.isFinite(settings.intervalSeconds) ? settings.intervalSeconds * 1000 : 0
+  return {
+    openCheckTimeoutMs: minutesToMs(settings.checkTimeoutMinutes, DEFAULT_CHECK_TIMEOUT_MINUTES, MIN_CHECK_TIMEOUT_MINUTES),
+    busyWarnMs: minutesToMs(settings.supervisorBusyWarnMinutes, DEFAULT_BUSY_WARN_MINUTES, MIN_BUSY_WARN_MINUTES),
+    busyGapMs: Math.max(BUSY_GAP_INTERVALS * intervalMs, MIN_BUSY_GAP_MS)
+  }
+}
+
+/** Always in minutes, so the same warning differs only in its numbers and notifies the owner once. */
+const minutesText = (ms: number): string => `${Math.floor(ms / MINUTE_MS)} minutes`
+
+const busy = (f: WakeFacts, newRun = false): WakeDecision => ({
   action: 'skipped',
+  reason: 'busy',
+  ...(newRun ? { newRun: true } : {}),
   message: `Supervisor is currently ${f.supervisorState || 'busy'}. Nothing sent.`
 })
-const checkOpen = (f: WakeFacts): WakeDecision => ({
-  action: 'skipped',
-  message: `Check ${f.requested} is already requested (completed=${f.completed}).`
-})
+
+/** A recorded time that can be measured from: known, and not in the future after a clock change. */
+const isPast = (atMs: number, nowMs: number): boolean => atMs > 0 && atMs <= nowMs
+
+/** A busy supervisor at a wake: skipped, with a warning once per `busyWarnMs` of an unbroken run of such skips. */
+function busyAtWake(f: WakeFacts): WakeDecision {
+  const { skippedSinceMs, busyWarnedAtMs, lastBusySkipMs } = f.state
+  const unbroken = isPast(skippedSinceMs, f.nowMs) && isPast(lastBusySkipMs, f.nowMs) && f.nowMs - lastBusySkipMs <= f.busyGapMs
+  if (!unbroken) return busy(f, true)
+  if (f.nowMs - skippedSinceMs < f.busyWarnMs) return busy(f)
+  if (isPast(busyWarnedAtMs, f.nowMs) && f.nowMs - busyWarnedAtMs < f.busyWarnMs) return busy(f)
+  return {
+    action: 'skipped',
+    reason: 'busy',
+    warning: true,
+    message:
+      `Supervisor has been ${f.supervisorState || 'busy'} at every wake for ${minutesText(f.nowMs - skippedSinceMs)}, ` +
+      'so no check was sent. Look at its session: it may be waiting for an answer or stuck.'
+  }
+}
+
+/** An open check at a wake: wait for it, send it again once it is too old, or warn when that did not help. */
+function openCheckAtWake(f: WakeFacts, launch: boolean): WakeDecision {
+  const waiting: WakeDecision = {
+    action: 'skipped',
+    reason: 'check-open',
+    message: `Check ${f.requested} is already requested (completed=${f.completed}).`
+  }
+  const cycle = f.completed + 1
+  const { sentCheck, checkSentAtMs, checkResends } = f.state
+  // The send time is unknown (state of an older version, or another check): `afterWake` starts the timer now.
+  if (sentCheck !== cycle || !isPast(checkSentAtMs, f.nowMs)) return waiting
+  const openMs = f.nowMs - checkSentAtMs
+  if (openMs < f.openCheckTimeoutMs) return waiting
+  if (checkResends >= MAX_CHECK_RESENDS) {
+    return {
+      action: 'skipped',
+      reason: 'check-open',
+      warning: true,
+      message:
+        `The supervisor does not complete checks: check ${cycle} was sent again ${checkResends} times and is still not recorded as completed. ` +
+        `Look at its session and have it finish check ${cycle}; Mentat does not send it again until then, unless a check is forced.`
+    }
+  }
+  return {
+    action: 'check',
+    cycle,
+    launch,
+    resend: true,
+    warning:
+      `Check ${cycle} was not recorded as completed ${minutesText(openMs)} after it was sent; ` +
+      `sending it again (re-send ${checkResends + 1} of ${MAX_CHECK_RESENDS}).`
+  }
+}
+
+/** The line put before the text of a check that is sent again; `state` is the wake state before that send. */
+export function resendNote(state: WakeState, cycle: number, nowMs: number): string {
+  return (
+    `Check ${cycle} was sent ${minutesText(nowMs - state.checkSentAtMs)} ago and is not recorded as completed. ` +
+    `Finish it now and write ${cycle} to the completed file as your prompt says. (Re-send ${state.checkResends + 1} of ${MAX_CHECK_RESENDS}.)`
+  )
+}
+
 const nextCheck = (f: WakeFacts, launch: boolean): WakeDecision => ({ action: 'check', cycle: f.completed + 1, launch })
 
 /**
@@ -107,8 +243,8 @@ export function decideWake(f: WakeFacts): WakeDecision {
     return nextCheck(f, f.supervisor === 'offline')
   }
   // A wake. Self-review and /compact need a running supervisor, so an offline one only gets a check.
-  if (f.supervisor === 'offline') return f.requested > f.completed ? checkOpen(f) : nextCheck(f, true)
-  if (f.supervisor === 'busy') return busy(f)
+  if (f.supervisor === 'offline') return f.requested > f.completed ? openCheckAtWake(f, true) : nextCheck(f, true)
+  if (f.supervisor === 'busy') return busyAtWake(f)
   if (f.state.compactPending) {
     const sinceMs = f.nowMs - f.state.lastReviewAtMs
     if (sinceMs >= 0 && sinceMs < COMPACT_GRACE_MS) {
@@ -120,7 +256,7 @@ export function decideWake(f: WakeFacts): WakeDecision {
     return { action: 'compact' }
   }
   if (selfReviewDue(f)) return { action: 'self-review' }
-  if (f.requested > f.completed) return checkOpen(f)
+  if (f.requested > f.completed) return openCheckAtWake(f, false)
   return nextCheck(f, false)
 }
 
@@ -128,18 +264,45 @@ export function countWake(state: WakeState): WakeState {
   return { ...state, wakes: state.wakes + 1 }
 }
 
+/** `state` with the run of busy skips over; the same object when there was none. */
+export function endBusyRun(state: WakeState): WakeState {
+  const { skippedSinceMs, busyWarnedAtMs, lastBusySkipMs } = state
+  if (skippedSinceMs === 0 && busyWarnedAtMs === 0 && lastBusySkipMs === 0) return state
+  return { ...state, skippedSinceMs: 0, busyWarnedAtMs: 0, lastBusySkipMs: 0 }
+}
+
+function afterBusySkip(state: WakeState, decision: Extract<WakeDecision, { action: 'skipped' }>, nowMs: number): WakeState {
+  if (decision.newRun) return { ...state, skippedSinceMs: nowMs, busyWarnedAtMs: 0, lastBusySkipMs: nowMs }
+  return { ...state, busyWarnedAtMs: decision.warning ? nowMs : state.busyWarnedAtMs, lastBusySkipMs: nowMs }
+}
+
+/** Starts the timer of an open check whose send time is unknown. */
+function afterOpenCheckSkip(state: WakeState, cycle: number, nowMs: number): WakeState {
+  const sameCheck = state.sentCheck === cycle
+  if (sameCheck && isPast(state.checkSentAtMs, nowMs)) return state
+  return { ...state, sentCheck: cycle, checkSentAtMs: nowMs, checkResends: sameCheck ? state.checkResends : 0 }
+}
+
 /** Wake state after carrying out `decision`; `completed` is the completed check count and `nowMs` the time. */
 export function afterWake(state: WakeState, decision: WakeDecision, completed: number, nowMs: number): WakeState {
+  if (decision.action === 'skipped' && decision.reason === 'busy') return afterBusySkip(state, decision, nowMs)
+  const next = endBusyRun(state)
   switch (decision.action) {
     case 'self-review':
-      return { ...state, lastReviewWake: state.wakes, lastReviewCheck: completed, compactPending: true, lastReviewAtMs: nowMs }
+      return { ...next, lastReviewWake: next.wakes, lastReviewCheck: completed, compactPending: true, lastReviewAtMs: nowMs }
     case 'compact':
-      return { ...state, compactPending: false }
+      return { ...next, compactPending: false }
     case 'check':
-      // A newly launched supervisor starts with an empty context, so it owes no /compact.
-      return decision.launch ? { ...state, compactPending: false } : state
+      return {
+        ...next,
+        // A newly launched supervisor starts with an empty context, so it owes no /compact.
+        compactPending: decision.launch ? false : next.compactPending,
+        sentCheck: decision.cycle,
+        checkSentAtMs: nowMs,
+        checkResends: decision.resend ? next.checkResends + 1 : 0
+      }
     default:
-      return state
+      return decision.reason === 'check-open' ? afterOpenCheckSkip(next, completed + 1, nowMs) : next
   }
 }
 
@@ -161,10 +324,25 @@ export function readWakeState(file: string, reviewedCheck: number): { state: Wak
   }
   try {
     const raw = JSON.parse(text)
-    const reviewAt = raw?.lastReviewAtMs ?? 0
-    if (isCount(raw?.wakes) && isCount(raw?.lastReviewWake) && isCount(raw?.lastReviewCheck) && typeof raw?.compactPending === 'boolean' && isCount(reviewAt)) {
+    // Fields a newer version added: a file without them reads as "nothing recorded".
+    const added = {
+      lastReviewAtMs: raw?.lastReviewAtMs ?? 0,
+      sentCheck: raw?.sentCheck ?? 0,
+      checkSentAtMs: raw?.checkSentAtMs ?? 0,
+      checkResends: raw?.checkResends ?? 0,
+      skippedSinceMs: raw?.skippedSinceMs ?? 0,
+      busyWarnedAtMs: raw?.busyWarnedAtMs ?? 0,
+      lastBusySkipMs: raw?.lastBusySkipMs ?? 0
+    }
+    if (
+      isCount(raw?.wakes) &&
+      isCount(raw?.lastReviewWake) &&
+      isCount(raw?.lastReviewCheck) &&
+      typeof raw?.compactPending === 'boolean' &&
+      Object.values(added).every(isCount)
+    ) {
       return {
-        state: { wakes: raw.wakes, lastReviewWake: raw.lastReviewWake, lastReviewCheck: raw.lastReviewCheck, compactPending: raw.compactPending, lastReviewAtMs: reviewAt }
+        state: { wakes: raw.wakes, lastReviewWake: raw.lastReviewWake, lastReviewCheck: raw.lastReviewCheck, compactPending: raw.compactPending, ...added }
       }
     }
   } catch {

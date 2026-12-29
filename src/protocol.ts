@@ -207,6 +207,27 @@ export interface PromptDiffLine {
   text: string
 }
 
+/** One line of the wake log (`wakes.jsonl`): what one wake or forced action did. */
+export interface WakeLogEntry {
+  /** ISO time of the wake. */
+  at: string
+  /** `auto` is a wake; the others were forced. */
+  mode: 'auto' | 'check' | 'self-review' | 'compact'
+  /** What was sent, `skipped` for nothing, or `error` when the wake failed. */
+  action: 'check' | 'self-review' | 'compact' | 'skipped' | 'error'
+  message: string
+  warning?: true
+  /** The check sent. */
+  cycle?: number
+  /** True when that check was an open one sent again. */
+  resend?: true
+  /** `unknown`: the wake ended before it looked at the supervisor. */
+  supervisor: 'idle' | 'busy' | 'offline' | 'unknown'
+  /** The check counters after the wake; null when a counter could not be read. */
+  completed: number | null
+  requested: number | null
+}
+
 export interface ClockStatus {
   completed: number
   requested: number
@@ -220,6 +241,8 @@ export interface ClockStatus {
   compactPending: boolean
   /** True when no check has completed since the last self-review, so the next one waits for one. */
   selfReviewWaitsForCheck: boolean
+  /** The last wakes from the wake log, oldest first. */
+  lastWakes?: WakeLogEntry[]
   intervalSeconds: number
   builtInClockRunning: boolean
   externalLockActive: boolean
@@ -343,6 +366,10 @@ export interface PluginSettings {
   intervalSeconds: number
   /** Wakes between supervisor self-reviews (1-10000, default 50). */
   selfReviewEveryWakes?: number
+  /** Minutes a check may stay open before it is sent again (5-1440, default 30). */
+  checkTimeoutMinutes?: number
+  /** Minutes the supervisor may be busy at every wake before the owner is warned (10-1440, default 60). */
+  supervisorBusyWarnMinutes?: number
   includePairedHosts: boolean
   refreshSeconds: number
   excludedProjects: string
