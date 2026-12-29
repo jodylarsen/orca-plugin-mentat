@@ -17,7 +17,7 @@ import { nodeGitRunner } from './driver-git'
 import { rememberedHolds, withHeldSessions } from './driver-held-sessions'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
-import { driverSettingsFrom, isDriverMode, type DriverRuntimeSettings } from './driver-settings'
+import { driverSettingsFrom, isDriverMode } from './driver-settings'
 import { errorText } from './driver-scrub'
 import { driverPaths, writeJsonAtomic } from './driver-store'
 import type { DriverMode, SessionIdentity } from './driver-types'
@@ -240,16 +240,6 @@ export function isFolderGone(folder: string, stat: (folder: string) => unknown =
   }
 }
 
-/** The settings as they are now. Remembers the default criteria in use, so that a list that cannot be used replaces nothing. */
-function settingsReader(deps: DriverWiringDeps): () => DriverRuntimeSettings {
-  let criteria: DriverRuntimeSettings['defaultCriteria'] | undefined
-  return () => {
-    const read = driverSettingsFrom(deps.settings(), deps.paths().home, undefined, criteria)
-    criteria = read.defaultCriteria
-    return read
-  }
-}
-
 /** The driver on this machine's Orca, git, forges and clock. It does nothing until `start`. */
 export function setupDriver(deps: DriverWiringDeps): DriverService {
   const { stateDir } = deps.paths()
@@ -257,7 +247,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
   const supervisor = createSupervisorWatch(deps)
   return createDriverService({
     paths: driverPaths(stateDir),
-    settings: settingsReader(deps),
+    settings: () => driverSettingsFrom(deps.settings(), deps.paths().home),
     now: Date.now,
     uptime: os.uptime,
     pid: process.pid,

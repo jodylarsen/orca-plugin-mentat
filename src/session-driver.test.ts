@@ -521,6 +521,14 @@ describe('work item', () => {
     assert.deepEqual([dropped.record.work, dropped.decision.rule], [null, 'no-work'])
   })
 
+  it('keeps the work of a session that is gone while no default criteria can be used', () => {
+    const { record } = decide()
+    const none = settings({ defaultCriteria: [] })
+    const later = decide({ record, settings: none, policy: null, facts: facts({ git: git({ dirty: 1 }), session: session({ present: false, reachable: false }) }) })
+    assert.deepEqual([later.record.work?.criteria, later.decision.state], [record.work?.criteria, 'session_lost'])
+    assert.equal(decide({ record, settings: none, policy: null }).record.work, null, 'a live session is not driven')
+  })
+
   it('leaves a session alone while another one in the worktree carries the work', () => {
     const messy = facts({ git: git({ dirty: 1 }) })
     const before = { ...decide({ facts: MERGED }).record, failedCiHeads: [OTHER] }

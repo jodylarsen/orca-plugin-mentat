@@ -104,9 +104,9 @@ describe('driver settings', () => {
     }
   })
 
-  it('reads the default criteria, or falls back to the default list as a whole', () => {
+  it('reads the default criteria, or uses the default list when the owner wrote none', () => {
     assert.deepEqual(from({ driverDefaultCriteria: 'committed, merged-to-base' }).defaultCriteria, ['committed', 'merged-to-base'])
-    for (const text of ['', ' , ', 'committed,nonsense', 'committed,file-exists', 'owner-accepted', 'committed,pr-merged', 'pushed,ci-green']) {
+    for (const text of ['', ' , ']) {
       const res = from({ driverDefaultCriteria: text })
       assert.deepEqual(res.defaultCriteria, DEFAULT_KINDS, text)
       assert.equal(res.problems.length, 1, text)
@@ -114,12 +114,20 @@ describe('driver settings', () => {
     }
   })
 
-  it('refuses default criteria that cannot work, by the name of what is missing, and keeps the list before', () => {
-    const before = driverSettingsFrom(settings({ driverDefaultCriteria: 'committed, merged-to-base' }), HOME, path.posix)
-    const res = driverSettingsFrom(settings({ driverDefaultCriteria: 'committed, pr-open' }), HOME, path.posix, before.defaultCriteria)
-    assert.deepEqual(res.defaultCriteria, ['committed', 'merged-to-base'])
+  it("keeps the owner's default criteria that lack one others need, adds it, and says so", () => {
+    const res = from({ driverDefaultCriteria: 'committed,pr-open,review-clean' })
+    assert.deepEqual(res.defaultCriteria, ['committed', 'pushed', 'pr-open', 'review-clean'])
     assert.equal(res.problems.length, 1)
-    assert.match(res.problems[0], /"pushed" is missing.*pr-open.*using committed, merged-to-base/)
+    assert.match(res.problems[0], /^driverDefaultCriteria: "pushed" is missing: pr-open, review-clean need it; using committed, pushed, pr-open, review-clean$/)
+  })
+
+  it('uses no list in place of one it cannot read, because any other could ask for less', () => {
+    for (const text of ['committed,nonsense', 'committed,file-exists', 'owner-accepted', 'committed,pr-open,review-claen']) {
+      const res = from({ driverDefaultCriteria: text })
+      assert.deepEqual(res.defaultCriteria, [], text)
+      assert.equal(res.problems.length, 1, text)
+      assert.match(res.problems[0], /^driverDefaultCriteria: .*not driven until/)
+    }
   })
 
   it('resolves the project rules file', () => {

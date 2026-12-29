@@ -116,9 +116,11 @@ Where criteria come from, first match:
 | the others | nothing; `gates-pass` looks at the tree itself |
 
 A list that leaves one out has a problem that names it. The owner's panel refuses the list and the
-criteria before stay; the setting keeps the list it had since the plugin was loaded, else its default;
-a rules file cannot be approved (§5.1). Rules approved before this was checked are judged as if the
-missing criteria were in the list. Criteria the owner set for one piece of work before this was
+criteria before stay; a rules file cannot be approved (§5.1). The setting, and rules approved before this was checked, are
+judged as if the missing criteria were in the list, and the problem is shown until they are corrected.
+What the owner wrote is never replaced by a list that asks for less: a setting with a name that cannot
+be checked (unknown, or one that only one piece of work can have) gives no list, so work without
+criteria of its own is not driven until the setting is corrected. Its rounds and marks are kept. Criteria the owner set for one piece of work before this was
 checked stay as set.
 
 Criteria from 2 and 3 follow the rules file and the settings at every pass: a criterion the owner
@@ -898,7 +900,7 @@ nor ends it. The stretch is kept in the heartbeat, so a reload does not repeat w
 | `driverNudgeMerge` | false | Ask a session to merge once every criterion before the merge is met, and say yes to its offer to. Off, because the default criteria do not check a review (§4.2) |
 
 `driverSettingsFrom` is the only place that judges them. A value it cannot use (another type, a
-fraction, a number out of range, an unknown name) gives the default and a line in the view (`driverDefaultCriteria`: the list in use before, §3); nothing is
+fraction, a number out of range, an unknown name) gives the default and a line in the view (`driverDefaultCriteria` never gives a list that asks for less than the owner's, §3); nothing is
 rounded or moved into range without a word.
 
 **Names of projects.** The setting, the rules file, the pauses, the exclusions and Orca may each spell a

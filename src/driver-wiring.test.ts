@@ -304,18 +304,18 @@ describe('the driver as wired', () => {
     assert.equal(driver.view()?.noSender, undefined)
   })
 
-  it('keeps the default criteria it had when the setting is changed to a list that cannot work', async () => {
+  it('judges by the default criteria the owner wrote, also after a reload, when the list lacks one that others need', async () => {
     const world = new FakeWorld()
     world.add([session('s1', { worktree: realWorktree() }), tree()])
-    let list = 'committed, merged-to-base'
-    const driver = setupDriver(wiring({ cli: world.cli, settings: () => pluginSettings({ driverDefaultCriteria: list }) }))
-    await driver.passNow()
-    list = 'committed, pr-merged'
-    for (let i = 0; i < 2; i++) await driver.passNow()
-    driver.stop()
-    const view = driver.view()
-    assert.deepEqual(view?.sessions[0]?.criteria.map((c) => c.kind), ['committed', 'merged-to-base'])
-    assert.match(view?.settingsProblems?.join() ?? '', /"pushed" is missing/)
+    const deps = wiring({ cli: world.cli, settings: () => pluginSettings({ driverDefaultCriteria: 'committed,pr-open,review-clean' }) })
+    for (let load = 0; load < 2; load++) {
+      const driver = setupDriver(deps)
+      await driver.passNow()
+      driver.stop()
+      const view = driver.view()
+      assert.deepEqual(view?.sessions[0]?.criteria.map((c) => c.kind), ['committed', 'pushed', 'pr-open', 'review-clean'])
+      assert.match(view?.settingsProblems?.join() ?? '', /"pushed" is missing/)
+    }
   })
 
   it('judges the sessions of a pass with real git facts', async () => {

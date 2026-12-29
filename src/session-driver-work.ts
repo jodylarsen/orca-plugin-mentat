@@ -41,12 +41,13 @@ function refreshed(changed: WorkItem): Resolution {
 }
 
 /** The base and the criteria of default work follow the project rules and the settings at every pass; the owner's own stay as set. */
-function refreshDefaults(current: WorkItem, git: GitFact, { policy, settings }: DecideInput): Resolution {
+function refreshDefaults(current: WorkItem, git: GitFact, { policy, settings, facts }: DecideInput): Resolution {
   const same: Resolution = { work: current, kept: current, none: '', changed: false }
   const base = (current.source === 'default' || !current.base ? baseBranch(policy, git) : '') || current.base
   if (current.source !== 'default') return base === current.base ? same : refreshed({ ...current, base })
   const found = defaultWorkCriteria(policy, effectiveDefaultCriteria(policy, settings))
-  if ('none' in found) return { work: null, kept: null, none: found.none, changed: true }
+  // Lost work stays on the list under the terms it had: nothing is sent to a session that is gone.
+  if ('none' in found) return facts.session.present ? { work: null, kept: null, none: found.none, changed: true } : same
   return base === current.base && termsOf(found.criteria) === termsOf(current.criteria) ? same : refreshed({ ...current, base, criteria: found.criteria })
 }
 

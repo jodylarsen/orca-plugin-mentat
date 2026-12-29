@@ -143,7 +143,7 @@ export function prerequisiteProblems(kinds: readonly CriterionKind[]): string[] 
 }
 
 /** The list with what others in it need: `committed` first, `pushed` after it. */
-function withPrerequisites(kinds: readonly CriterionKind[]): readonly CriterionKind[] {
+export function withPrerequisites(kinds: readonly CriterionKind[]): readonly CriterionKind[] {
   const all = isMissing(kinds, 'committed') ? (['committed', ...kinds] as const) : kinds
   if (!isMissing(kinds, 'pushed')) return all
   const at = all.indexOf('committed') + 1
