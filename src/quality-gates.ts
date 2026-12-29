@@ -274,7 +274,8 @@ function parseJson(text: string): { value: unknown } | { error: string } {
  */
 export function parsePolicy(text: string): { config: DriverPolicyConfig; problems: string[] } {
   const reject = (...problems: string[]): { config: DriverPolicyConfig; problems: string[] } => ({ config: { projects: {} }, problems })
-  const parsed = parseJson(text)
+  // One byte order mark, as some Windows tools write, is no part of the rules. The hash covers it.
+  const parsed = parseJson(text.replace(/^\uFEFF/, ''))
   if ('error' in parsed) return reject(`not valid JSON: ${parsed.error}`)
   const root = parsed.value
   if (!isObject(root)) return reject('the file must hold a JSON object')

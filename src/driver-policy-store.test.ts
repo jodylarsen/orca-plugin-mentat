@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -72,6 +73,19 @@ describe('approvePolicy', () => {
       assert.equal(fs.existsSync(s.copy), false)
     })
   }
+
+  it('takes a byte order mark for no part of the rules, and binds to the bytes with it', () => {
+    const bytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(RULES)])
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    const s = setup(null)
+    fs.writeFileSync(s.policyFile, bytes)
+    assert.deepEqual([policyState(s).view.problems, policyState(s).view.sha256], [[], sha256])
+    assert.equal(approve(s, policySha256(RULES)).ok, false, 'not the hash of the text without it')
+    assert.equal(approve(s, sha256).ok, true)
+    assert.deepEqual([policyState(s).approvedSha256, policyState(s).changed, policyState(s).config.projects.example.gates[0].id], [sha256, false, 'lint'])
+    fs.writeFileSync(s.policyFile, `\ufeff\ufeff${RULES}`)
+    assert.match(policyState(s).view.problems.join(), /not valid JSON/)
+  })
 
   it('refuses bytes that are not UTF-8', () => {
     const s = setup(null)
