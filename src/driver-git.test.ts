@@ -267,7 +267,8 @@ describe('collectGitFact on a hostile repository', { skip: hasGit ? false : 'git
     }
     track('origin', 'fix-x')
     assert.deepEqual(await upstream(), ['origin/fix-x', 1])
-    const noRefs: GitRunner = (cwd, args, opts) => (args[0] === 'for-each-ref' ? Promise.resolve({ code: null, stdout: '', stderr: '' }) : nodeGitRunner(cwd, args, opts))
+    // The subcommand is not always first: on a machine whose configuration defines a filter (git-lfs installed for all users), options that switch it off come before it.
+    const noRefs: GitRunner = (cwd, args, opts) => (args.includes('for-each-ref') ? Promise.resolve({ code: null, stdout: '', stderr: '' }) : nodeGitRunner(cwd, args, opts))
     assert.equal(await collectGitFact(noRefs, dir, 'main'), null, 'an upstream that could not be checked')
     track('.', 'origin/local')
     assert.deepEqual(await upstream(), [null, null], 'a local branch named like a remote one')
