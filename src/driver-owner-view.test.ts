@@ -141,3 +141,34 @@ it('an acknowledged merge that is open again is notified once', async () => {
   assert.deepEqual([fake.listed(), fake.world.notes.length], [['s1'], told + 1])
   assert.match(fake.world.notes.at(-1) ?? '', /PR #7 was merged without ci-green/)
 })
+
+describe('the view and the check after an owner action, by what the last pass knew', () => {
+  it('a row keeps the note that an excluded repository has its name too', async () => {
+    const fake = serviceFake(dirs, { driverActProjects: 'app-web', excludedProjects: 'app.web' }, [session('s1', { project: 'app-web' }), tree({ dirty: 1 })], [session('s2', { project: 'app-web' }), tree({ dirty: 1 })])
+    fake.world.repos = ['app.web', 'app-web']
+    const notes = () => ['s1', 's2'].map((id) => fake.row(id)?.nameNote)
+    const line = 'Driven under a name that another repository has too: app.web, which is excluded.'
+    await fake.pass()
+    assert.deepEqual(notes(), [line, line], 'after the pass')
+    assert.deepEqual(await fake.service().setCriteria({ ...shown(fake), criteria: KEPT }), { ok: true })
+    assert.deepEqual(notes(), [line, line], 'after the action')
+    assert.deepEqual(fake.row('s1')?.criteria.map((c) => c.kind), KEPT)
+  })
+
+  it('the check names no session while it is not known who is paused', async () => {
+    const fake = setup()
+    fake.world.pr = RED
+    await fake.pass()
+    assert.match(fake.service().note(), /s1/)
+    fake.world.holdError = 'damaged'
+    await fake.pass(MINUTE)
+    assert.doesNotMatch(fake.service().note(), /s1/, 'after the pass')
+    assert.ok(fake.row('s1'), 'the tab still shows it')
+    assert.deepEqual(await fake.service().setCriteria({ ...shown(fake), criteria: [...KEPT, 'ci-green'] }), { ok: true })
+    assert.doesNotMatch(fake.service().note(), /s1/, 'after the action')
+    // Known again, it is named: what kept it out was the holds.
+    fake.world.holdError = ''
+    await fake.pass(MINUTE)
+    assert.match(fake.service().note(), /s1/)
+  })
+})
