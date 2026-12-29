@@ -163,6 +163,9 @@ export function sessionFact(agent: unknown, terminal: unknown | undefined, signa
 // Roles and holds
 // ---------------------------------------------------------------------------
 
+/** A role the driver never touches. */
+export type ProtectedRole = 'supervisor' | 'question' | 'briefing'
+
 /** Where roles are read from. `null`: could not be read. */
 export interface RoleSources {
   supervisorHandles: readonly string[] | null
@@ -171,17 +174,25 @@ export interface RoleSources {
   briefingHandles: readonly string[] | null
   /** Treat "no supervisor is known at all" as not known, rather than as there being none. */
   requireSupervisor?: boolean
+  /**
+   * Roles by Orca session ID, which stays when the handle changes: what the sources say now and
+   * what they said before. Null: not known, so no session may be driven. Absent: no memory is
+   * wired, and only the handles protect a session.
+   */
+  protectedSessions?: ReadonlyMap<string, ProtectedRole> | null
 }
 
 export function roleFact(identity: SessionIdentity, sources: RoleSources): RoleFact {
-  const { supervisorHandles, supervisorSessionIds = [], askSessions, briefingHandles, requireSupervisor = false } = sources
+  const { supervisorHandles, supervisorSessionIds = [], askSessions, briefingHandles, requireSupervisor = false, protectedSessions } = sources
   const holdsHandle = (handles: readonly string[] | null): boolean => identity.handle !== undefined && (handles ?? []).includes(identity.handle)
+  const remembered = protectedSessions?.get(identity.sessionId)
   const noSupervisorKnown = (supervisorHandles ?? []).length === 0 && supervisorSessionIds.length === 0
+  const unread = [supervisorHandles, askSessions, briefingHandles, protectedSessions].includes(null)
   return {
-    supervisor: holdsHandle(supervisorHandles) || supervisorSessionIds.includes(identity.sessionId),
-    question: holdsHandle(askSessions),
-    briefing: holdsHandle(briefingHandles),
-    unknown: supervisorHandles === null || askSessions === null || briefingHandles === null || (requireSupervisor && noSupervisorKnown)
+    supervisor: holdsHandle(supervisorHandles) || supervisorSessionIds.includes(identity.sessionId) || remembered === 'supervisor',
+    question: holdsHandle(askSessions) || remembered === 'question',
+    briefing: holdsHandle(briefingHandles) || remembered === 'briefing',
+    unknown: unread || (requireSupervisor && noSupervisorKnown)
   }
 }
 
@@ -352,6 +363,8 @@ export interface RoleSourceDeps {
   readAskSessions: () => string | null
   /** The briefing runner's record as stored (`briefing.ledger`); nothing when none was stored yet. */
   readBriefingRecord: () => Promise<unknown>
+  /** What keeps a role when a handle changes or a record forgets a session. Pass the session lists along with it. */
+  protectedMemory?: ProtectedMemory
 }
 
 /** The strings of a list, or null when it is not a list of non-empty strings only. */
@@ -381,15 +394,123 @@ async function orNull<T>(read: () => T | Promise<T>): Promise<T | null> {
   }
 }
 
-/** Where every role is read from. A source that cannot be read, or holds something else than handles, is null. */
-export async function collectRoleSources(deps: RoleSourceDeps): Promise<RoleSources> {
+/** What `listSessions` read, as far as roles need it. */
+export interface SessionLists {
+  agents: readonly unknown[]
+  terminals: readonly unknown[]
+}
+
+/** The sessions the handles in `sources` belong to now, with their role. */
+function rolesByListing({ agents, terminals }: SessionLists, sources: RoleSources): Map<string, ProtectedRole> {
+  const byRole: Array<[ProtectedRole, readonly string[] | null]> = [
+    ['supervisor', sources.supervisorHandles],
+    ['question', sources.askSessions],
+    ['briefing', sources.briefingHandles]
+  ]
+  const entries = agents.map(rec).flatMap((agent): Array<[string, ProtectedRole]> => {
+    const sessionId = str(agent.orcaSessionId)
+    const handles = [str(rec(terminalOf(agent, terminals)).handle), str(agent.terminalHandle)]
+    const role = byRole.find(([, known]) => handles.some((h) => h !== undefined && known?.includes(h)))?.[0]
+    return sessionId && role ? [[sessionId, role]] : []
+  })
+  return new Map(entries)
+}
+
+/** Adds the roles seen now to the memory and gives both. Throws when the memory cannot be read or written. */
+function rememberRoles(memory: ProtectedMemory, lists: SessionLists, now: ReadonlyMap<string, ProtectedRole>): Map<string, ProtectedRole> {
+  memory.noteListed(new Set(lists.agents.flatMap((a) => str(rec(a).orcaSessionId) ?? [])))
+  const known = memory.readProtected()
+  for (const [sessionId, role] of now) if (!known.has(sessionId)) memory.rememberProtected(sessionId, role)
+  return new Map([...now, ...known])
+}
+
+/**
+ * Where every role is read from. A source that cannot be read, or holds something else than handles,
+ * is null. With `lists` the supervisor's session ID is given too, and with a memory every session
+ * once seen with a role. A memory without the lists could miss a new session, so it counts as unread.
+ */
+export async function collectRoleSources(deps: RoleSourceDeps, lists?: SessionLists): Promise<RoleSources> {
   const [resolved, askSessions, briefingHandles] = await Promise.all([
     orNull(deps.supervisorHandle),
     orNull(() => parseAskSessions(deps.readAskSessions())),
     orNull(async () => parseBriefingHandles(await deps.readBriefingRecord()))
   ])
   const supervisorHandles = resolved === null ? null : [...new Set([resolved, deps.supervisorTerminal ?? ''].filter(Boolean))]
-  return { supervisorHandles, askSessions, briefingHandles }
+  const sources: RoleSources = { supervisorHandles, askSessions, briefingHandles }
+  const seen = lists ? rolesByListing(lists, sources) : null
+  const { protectedMemory: memory } = deps
+  return {
+    ...sources,
+    ...(seen ? { supervisorSessionIds: [...seen].filter(([, role]) => role === 'supervisor').map(([id]) => id) } : {}),
+    ...(memory ? { protectedSessions: seen && lists ? await orNull(() => rememberRoles(memory, lists, seen)) : null } : {})
+  }
+}
+
+/** Remembers which sessions were seen with a role. Every method throws when the store fails. */
+export interface ProtectedMemory {
+  readProtected: () => ReadonlyMap<string, ProtectedRole>
+  rememberProtected: (sessionId: string, role: ProtectedRole) => void
+  /** Told which sessions Orca lists, from a complete list only: the others are forgotten after a while. */
+  noteListed: (sessionIds: ReadonlySet<string>) => void
+}
+
+export interface ProtectedStore {
+  /** The stored text; null when nothing was stored yet: `() => readTextIfPresent(file)`. */
+  read: () => string | null
+  /** Must replace the text whole (temporary file, then rename). */
+  write: (text: string) => void
+  now: () => number
+}
+
+/** A session Orca no longer lists keeps its role this long: a resumed session comes back with its ID. */
+const PROTECTED_KEEP_MS = 30 * 24 * 60 * 60_000
+/** How far behind the stored "last listed" time may be, so that not every pass writes. */
+const PROTECTED_REFRESH_MS = 60 * 60_000
+const PROTECTED_LIMIT = 2_000
+const PROTECTED_SCHEMA = 1
+const PROTECTED_ROLES: ReadonlySet<unknown> = new Set<ProtectedRole>(['supervisor', 'question', 'briefing'])
+
+type ProtectedEntries = ReadonlyArray<readonly [string, { role: ProtectedRole; seenAt: number }]>
+
+function parseProtected(text: string | null): ProtectedEntries {
+  if (text === null) return []
+  const raw = rec(JSON.parse(text))
+  const { sessions } = raw
+  if (raw.schema !== PROTECTED_SCHEMA || sessions === null || typeof sessions !== 'object' || Array.isArray(sessions)) throw new Error('not a list of protected sessions')
+  return Object.entries(sessions).map(([id, value]) => {
+    const { role, seenAt } = rec(value)
+    if (!PROTECTED_ROLES.has(role) || typeof seenAt !== 'number') throw new Error('a protected session has no role or time')
+    return [id, { role: role as ProtectedRole, seenAt }] as const
+  })
+}
+
+/**
+ * The memory over one stored text, read each time so that it outlives a reload and another window's
+ * writes are seen. At `limit` sessions the longest unlisted make room; when all are still listed,
+ * remembering throws, and the roles are then unknown rather than forgotten.
+ */
+export function createProtectedMemory(store: ProtectedStore, limit: number = PROTECTED_LIMIT): ProtectedMemory {
+  const load = (): ProtectedEntries => parseProtected(store.read())
+  const save = (entries: ProtectedEntries): void => store.write(`${JSON.stringify({ schema: PROTECTED_SCHEMA, sessions: Object.fromEntries(entries) })}\n`)
+  return {
+    readProtected: () => new Map(load().map(([id, { role }]) => [id, role])),
+    rememberProtected: (sessionId, role) => {
+      const now = store.now()
+      const others = load().filter(([id]) => id !== sessionId)
+      const excess = Math.max(0, others.length + 1 - limit)
+      const unlisted = others.filter(([, e]) => now - e.seenAt > 2 * PROTECTED_REFRESH_MS).sort(([, a], [, b]) => a.seenAt - b.seenAt)
+      if (unlisted.length < excess) throw new Error(`more than ${limit} sessions have a role`)
+      const dropped = new Set(unlisted.slice(0, excess).map(([id]) => id))
+      save([...others.filter(([id]) => !dropped.has(id)), [sessionId, { role, seenAt: now }]])
+    },
+    noteListed: (sessionIds) => {
+      const now = store.now()
+      const entries = load()
+      const isStale = ([id, e]: ProtectedEntries[number]): boolean => (sessionIds.has(id) ? now - e.seenAt > PROTECTED_REFRESH_MS : now - e.seenAt > PROTECTED_KEEP_MS)
+      if (!entries.some(isStale)) return
+      save(entries.flatMap((entry) => (!isStale(entry) ? [entry] : sessionIds.has(entry[0]) ? [[entry[0], { ...entry[1], seenAt: now }] as const] : [])))
+    }
+  }
 }
 
 export interface HoldSourceDeps {

@@ -5,6 +5,7 @@ import {
   bootTimeMs,
   collectHoldSources,
   collectRoleSources,
+  createProtectedMemory,
   holdFact,
   listSessions,
   openQuestionHandles,
@@ -20,6 +21,7 @@ import {
   turnOutcomeFromEvent,
   type FileReader,
   type HoldSourceDeps,
+  type ProtectedMemory,
   type RoleSourceDeps
 } from './driver-facts'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
@@ -278,6 +280,102 @@ describe('collectRoleSources', () => {
     for (const raw of ['x', [], { sessions: [] }, { sessions: { b1: 'h' } }, { sessions: { b1: [1] } }]) {
       assert.equal((await collectRoleSources({ ...deps, readBriefingRecord: async () => raw })).briefingHandles, null, JSON.stringify(raw))
     }
+  })
+})
+
+describe('sessions once seen with a role', () => {
+  const DAY = 24 * 60 * 60_000
+  /** The memory over a text kept here, as a file would keep it across a reload of the plugin. */
+  function memoryFile(text: string | null = null) {
+    const file = { text, now: NOW }
+    const open = (): ProtectedMemory =>
+      createProtectedMemory({ read: () => file.text, write: (next) => void (file.text = next), now: () => file.now })
+    return { file, open }
+  }
+  const listed = (id: string, handle: string) => ({
+    agents: [{ ...AGENT, orcaSessionId: id, paneKey: `tab-${id}:leaf` }],
+    terminals: [{ ...TERMINAL, handle, tabId: `tab-${id}` }]
+  })
+  const joined = (...lists: Array<ReturnType<typeof listed>>) => ({ agents: lists.flatMap((l) => l.agents), terminals: lists.flatMap((l) => l.terminals) })
+  const who = (list: ReturnType<typeof listed>, at = 0) => sessionIdentity(list.agents[at], terminalOf(list.agents[at], list.terminals), 'local')!
+  const base = (memory: ProtectedMemory): RoleSourceDeps => ({
+    supervisorHandle: () => 'term_other', readAskSessions: () => null, readBriefingRecord: async () => undefined, protectedMemory: memory
+  })
+
+  const roles: Array<['supervisor' | 'question' | 'briefing', Partial<RoleSourceDeps>]> = [
+    ['supervisor', { supervisorHandle: () => 'term_a' }],
+    ['question', { readAskSessions: () => '["term_a"]' }],
+    ['briefing', { readBriefingRecord: async () => ({ sessions: { b1: ['term_a'] } }) }]
+  ]
+  for (const [role, source] of roles) {
+    it(`keeps the ${role} role when a reconnect gives a new handle, also after a reload`, async () => {
+      const { open } = memoryFile()
+      const before = listed('s1', 'term_a')
+      assert.equal(roleFact(who(before), await collectRoleSources({ ...base(open()), ...source }, before))[role], true)
+      const after = listed('s1', 'term_new')
+      const got = await collectRoleSources({ ...base(open()), ...source }, after)
+      assert.deepEqual(roleFact(who(after), got), { supervisor: false, question: false, briefing: false, unknown: false, [role]: true })
+      const other = listed('s2', 'term_b')
+      assert.equal(roleFact(who(other), got)[role], false, 'another session has no role')
+    })
+  }
+  it('keeps the first of 51 question sessions that are all still open', async () => {
+    const { open } = memoryFile()
+    const all = joined(...Array.from({ length: 51 }, (_, i) => listed(`q${i}`, `term_q${i}`)))
+    const registry = (from: number, to: number) => () => JSON.stringify(Array.from({ length: to - from }, (_, i) => `term_q${from + i}`))
+    await collectRoleSources({ ...base(open()), readAskSessions: registry(0, 50) }, all)
+    const got = await collectRoleSources({ ...base(open()), readAskSessions: registry(1, 51) }, all)
+    assert.ok(all.agents.every((_, i) => roleFact(who(all, i), got).question))
+  })
+  it('keeps a briefing session whose terminal left the ledger while Orca still lists it', async () => {
+    const { open } = memoryFile()
+    const list = listed('s1', 'term_a')
+    await collectRoleSources({ ...base(open()), readBriefingRecord: async () => ({ sessions: { b1: ['term_a'] } }) }, list)
+    const got = await collectRoleSources({ ...base(open()), readBriefingRecord: async () => ({ sessions: {} }) }, list)
+    assert.equal(roleFact(who(list), got).briefing, true)
+  })
+  it('gives the session ID of the supervisor', async () => {
+    const list = listed('s1', 'term_a')
+    const got = await collectRoleSources({ ...base(memoryFile().open()), supervisorHandle: () => 'term_a' }, list)
+    assert.deepEqual(got.supervisorSessionIds, ['s1'])
+    const byAgent = { agents: [{ ...list.agents[0], terminalHandle: 'term_a' }], terminals: [] }
+    assert.deepEqual((await collectRoleSources({ ...base(memoryFile().open()), supervisorHandle: () => 'term_a' }, byAgent)).supervisorSessionIds, ['s1'])
+  })
+  it('makes every role unknown when the memory cannot be read or written, or the sessions were not passed', async () => {
+    const list = listed('s1', 'term_a')
+    const unknown = async (memory: ProtectedMemory, sessions?: typeof list) =>
+      roleFact(who(list), await collectRoleSources({ ...base(memory), readAskSessions: () => '["term_a"]' }, sessions)).unknown
+    const fails = () => {
+      throw new Error('disk')
+    }
+    assert.equal(await unknown(memoryFile().open(), list), false)
+    assert.equal(await unknown(memoryFile().open()), true)
+    assert.equal(await unknown(createProtectedMemory({ read: fails, write: () => {}, now: () => NOW }), list), true)
+    assert.equal(await unknown(createProtectedMemory({ read: () => null, write: fails, now: () => NOW }), list), true)
+    for (const text of ['', '{', '[]', '{"schema":2,"sessions":{}}', '{"schema":1,"sessions":{"s1":{"role":"boss","seenAt":1}}}', '{"schema":1,"sessions":{"s1":{"role":"question"}}}']) {
+      assert.equal(await unknown(memoryFile(text).open(), list), true, text)
+    }
+  })
+  it('forgets a session only long after Orca stopped listing it', () => {
+    const { file, open } = memoryFile()
+    open().rememberProtected('gone', 'question')
+    open().rememberProtected('open', 'question')
+    for (let day = 1; day <= 31; day++) {
+      file.now = NOW + day * DAY
+      open().noteListed(new Set(['open']))
+    }
+    assert.deepEqual([...open().readProtected()], [['open', 'question']])
+  })
+  it('has a size limit that drops only sessions no longer listed, and refuses when all are', () => {
+    const { file, open } = memoryFile()
+    const small = () => createProtectedMemory({ read: () => file.text, write: (next) => void (file.text = next), now: () => file.now }, 2)
+    small().rememberProtected('a', 'question')
+    small().rememberProtected('b', 'briefing')
+    assert.throws(() => small().rememberProtected('c', 'question'))
+    file.now = NOW + DAY
+    small().noteListed(new Set(['a']))
+    small().rememberProtected('c', 'question')
+    assert.deepEqual([...open().readProtected().keys()].sort(), ['a', 'c'])
   })
 })
 
