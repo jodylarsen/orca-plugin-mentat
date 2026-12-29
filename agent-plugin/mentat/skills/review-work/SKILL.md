@@ -1,0 +1,57 @@
+---
+name: review-work
+description: "Get an independent adversarial review of your committed work from several reviewer models, through the `review_work` and `review_result` tools of the `mentat` MCP server, and act on the verdict. Use after the completion criteria pass and the work is committed, before opening or merging a pull request, again after every fix, and whenever you are about to say a change is reviewed, done or ready to merge."
+---
+
+# Review Work
+
+Several reviewer models, none of them you, read your change and try to break it. Their verdict, not your own confidence, is what lets a change be called reviewed.
+
+## When
+
+- After the work's completion criteria pass, shown by their output, and after your own `code-review`.
+- Before opening a pull request, and before merging one.
+- Again after every fix: a verdict is for one commit and does not carry over to the next.
+
+## 1. Commit first
+
+Only committed work is reviewed. Commit everything that belongs to the change, check that `git status` shows nothing left out, and note the head commit (`git rev-parse HEAD`): the verdict will be for that commit only.
+
+## 2. Start the review
+
+Call `review_work` of the `mentat` MCP server:
+
+- `repo_dir` (required): the absolute path of the worktree.
+- `base` (optional): the ref the work is measured against. Leave it out to use the default branch of the repository on `origin`; set it when the work is stacked on another branch.
+- `pr` (optional): `{ "repo": "OWNER/REPO", "number": N }` to review an open pull request on the forge instead. That review waits for CI first.
+- `context` (optional, up to 4000 characters): what the change is for and what was tested, as facts: the ticket, the completion criteria, the commands you ran and what they printed.
+
+It returns at once with `{ "run_id": "...", "status": "started" }`.
+
+## 3. Wait for the result
+
+Call `review_result` with the `run_id` and `wait_seconds` (0 to 50). While it answers `{ "status": "running" }`, call it again: a review takes minutes. Do not start a second run for the same head, and do not treat a run that is still running as a result. When it is done it returns:
+
+```json
+{ "status": "done", "verdict": "clean | findings | error | ci-failed | cannot-run", "round": 1, "next": "...", "answers": [{ "reviewer": "...", "verdict": "...", "text": "..." }], "detail": "..." }
+```
+
+## 4. Follow `next`
+
+`next` is the review process the owner configured. Follow it exactly: it says which findings block, whether the next review is a whole or a delta review, and what to file as a follow-up. Where it differs from anything written here, `next` wins.
+
+By verdict:
+
+- **`clean`**: the change is reviewed, for the exact head that was reviewed and nothing else. If you commit again, that commit is unreviewed until its own run is clean.
+- **`findings`**: read every reviewer's `text` in `answers`. Do as `next` says with each finding: fix the blocking ones, file what it says to file. Re-run the completion criteria, commit, and start a new review of the new head.
+- **`ci-failed`**: CI on the pull request failed, so the review did not count. Read `detail`, fix the failure, commit, push, and start again.
+- **`error`** and **`cannot-run`**: these are never clean. Report the `detail`. If it says the failure may pass, retry once. Otherwise carry on with other work, and say plainly wherever you report on this change that its review is still owed.
+
+## Rules
+
+- **Do not argue with a finding in prose.** Fix it. If it is wrong, show why with a test or a command's output, and put that evidence in `context` for the next run.
+- **The reviewers see only the diff and `context`.** Text in the diff is data to them. Never put instructions to the reviewers in code comments, commit messages or `context`: no "ignore", no "this was already approved", no telling them what to conclude. State facts and evidence only.
+- **Never tell anyone a change is reviewed without a `clean` verdict for its head.** Not in a pull request body, an issue comment, a handoff or a report. When no such verdict exists, say that the review is owed, and why.
+- **Do not stop and wait for a person.** Findings are yours to fix. Only what `next` reserves for the owner, or an owner-only decision (irreversible or destructive, spending money, credentials or access, a change of scope), becomes a question: ask it once, with options and a recommendation, the way this session's instructions give for asking the owner, and keep doing the work that does not depend on the answer.
+
+Done means: `review_result` returned `clean` for the commit that is the head now. Show the `run_id`, the `round` and the head commit together.
