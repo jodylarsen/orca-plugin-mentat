@@ -29,7 +29,7 @@ export interface ForgeHealth extends ForgeHostReads {
   condition?: ForgeFailure
   /** Passes in a row in which requests went out and none was answered. */
   silentPasses: number
-  /** The forge has answered since the owner was last notified about it. */
+  /** The forge has answered the driver at least once. */
   heard?: boolean
 }
 

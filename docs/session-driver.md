@@ -663,10 +663,12 @@ The heartbeat (`forges`) and the view have the counts of the last pass. When one
 not zero, the Driver tab has one line with the host, the numbers and a short reason, which is made from the
 connection's error or the HTTP status, never from a header or a body. A host that is not set up gets a calm
 line. The journal gets an entry with the event `forge` when a failure starts, when it becomes another one
-and when it ends, and none in between. When a forge that has answered gives no answer at all for three
+and when it ends, and none in between. When a forge gives no answer at all for three
 passes in a row (`SILENT_PASSES_TO_NOTIFY`), one notification goes out, in both modes, because it is about
-the driver and not about a session; the next needs an answer first. What was told is kept in the heartbeat,
-so a reload does not repeat it. The evidence of a session's criteria says "the forge did not answer". The
+the driver and not about a session; the next needs an answer first. It also goes out for a forge that has
+never answered, as when its certificate is not trusted or its address is wrong, and then says that there was
+no answer since the driver first asked. A pass served from the cache is not counted, and a host that is not set
+up is no outage. The count of silent passes is kept in the heartbeat, so a reload does not repeat what was told. The evidence of a session's criteria says "the forge did not answer". The
 decision is the same as before: the pull request is unknown, and nothing is sent.
 
 ## 8. Settings
@@ -930,7 +932,7 @@ Forges and gates:
 - Each pass asks the forge again. With 30 sessions that have work that was 64 requests a pass, about 1,900
   an hour at the default interval. The cache of 60 seconds only serves the second look before an act.
 - A process that does not trust the certificate of a forge reads nothing from it. The Driver tab then says
-  that the forge does not answer (§7).
+  that the forge does not answer, and one notification does after three passes (§7).
 - On a forge that ignores the filter by branch, a branch without a pull request in a repository with
   100 or more closed ones stays "not read", never "none".
 - A gate command that runs when the plugin is reloaded is not ended (§5.2).

@@ -1,12 +1,12 @@
 /**
  * What the owner is told about the forges (docs/session-driver.md section 7): the lines on the Driver
- * tab, a journal line when a failure starts, changes or ends, and one notification when a forge that
- * answered before stays silent. Pure: the runner reads the counts and does the telling.
+ * tab, a journal line when a failure starts, changes or ends, and one notification for each outage that
+ * lasts, also one that began before the first answer. Pure: the runner reads the counts and does the telling.
  */
 import { FORGE_FAILURES, MAX_FORGE_HOSTS, mainFailure } from './driver-forge-reads'
 import type { ForgeFailure, ForgeHealth, ForgeHostReads, ForgeHostView } from './driver-forge-types'
 
-/** Passes in a row without any answer after which the owner is notified. */
+/** Passes in a row without any answer after which the owner is notified, once: the next notification needs an answer first. */
 export const SILENT_PASSES_TO_NOTIFY = 3
 
 const NO_COUNTS = { answered: 0, unreachable: 0, refused: 0, limited: 0, notUnderstood: 0, notSetUp: 0 } as const
@@ -84,11 +84,12 @@ function trackOne(reads: ForgeHostReads, before: ForgeHealth | undefined): Track
   const condition = mainFailure(reads)
   const silent = reads.answered === 0 ? silentPasses + 1 : 0
   const problem = forgeProblem(reads)
-  const isDue = heard && silent >= SILENT_PASSES_TO_NOTIFY
-  const stillHeard = reads.answered > 0 || (heard && !isDue)
-  const health: ForgeHealth = { ...reads, silentPasses: silent, ...(condition ? { condition } : {}), ...(stillHeard ? { heard: true } : {}) }
+  // At this one count, which the heartbeat keeps, so neither a longer outage nor a restart repeats it.
+  const isDue = silent === SILENT_PASSES_TO_NOTIFY
+  const since = heard ? `No answer for ${silent} passes in a row.` : `No answer since the driver first asked (${silent} passes in a row).`
+  const health: ForgeHealth = { ...reads, silentPasses: silent, ...(condition ? { condition } : {}), ...(heard || reads.answered > 0 ? { heard: true } : {}) }
   const line = condition === was ? undefined : (problem ?? `The forge at ${reads.host} answers again (${reads.answered} requests).`)
-  return { health, ...(line ? { journal: line } : {}), ...(isDue && problem ? { notify: `No answer for ${silent} passes in a row. ${problem}` } : {}) }
+  return { health, ...(line ? { journal: line } : {}), ...(isDue && problem ? { notify: `${since} ${problem}` } : {}) }
 }
 
 /** The state after a pass, and what is news about it. `stored` is the state the last heartbeat has. */

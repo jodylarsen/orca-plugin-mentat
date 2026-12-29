@@ -123,6 +123,51 @@ describe('what is told of a forge', () => {
     assert.deepEqual(storedForges({}), [])
   })
 
+  describe('a notification about an outage', () => {
+    const silent = reads({ unreachable: 2, reason: 'self-signed certificate' })
+    const answers = reads({ answered: 2 })
+    /** The numbers of the passes that notified, and the texts. The state goes through JSON each time, as when the worker restarts. */
+    const play = (passes: readonly ForgeHostReads[]) => {
+      let stored: unknown
+      const texts: string[] = []
+      const at = passes.flatMap((read, i) => {
+        const { forges, notify } = trackForges(stored, [read])
+        stored = JSON.parse(JSON.stringify(forges))
+        texts.push(...notify.map((n) => n.text))
+        return notify.map(() => i + 1)
+      })
+      return { at, texts }
+    }
+    const times = (n: number, read: ForgeHostReads): ForgeHostReads[] => Array.from({ length: n }, () => read)
+
+    it('goes out once, at the third pass, about a forge that has never answered', () => {
+      const { at, texts } = play(times(5, silent))
+      assert.deepEqual(at, [3])
+      assert.match(texts[0], /^No answer since the driver first asked \(3 passes in a row\)\. The forge at forge\.example could not be reached .*self-signed certificate/)
+    })
+
+    it('says something else about a forge that answered before', () => {
+      const { at, texts } = play([answers, ...times(5, silent)])
+      assert.deepEqual(at, [4])
+      assert.match(texts[0], /^No answer for 3 passes in a row\. The forge at/)
+    })
+
+    it('goes out again only after an answer and three more silent passes', () => {
+      const { at, texts } = play([...times(4, silent), answers, ...times(6, silent), answers, ...times(3, silent)])
+      assert.deepEqual(at, [3, 8, 15])
+      assert.deepEqual(texts.map((t) => /^No answer (since|for)/.exec(t)?.[1]), ['since', 'for', 'for'])
+    })
+
+    it('counts no pass that was served from the cache or could not judge', () => {
+      const cached = reads()
+      assert.deepEqual(play([silent, cached, silent, cached, cached, silent, cached, silent]).at, [6])
+    })
+
+    it('never goes out about a host without a forge', () => {
+      assert.deepEqual(play(times(6, reads({ notSetUp: 3 }))).at, [])
+    })
+  })
+
   it('stays as it was after a pass that asked for nothing', () => {
     const { forges } = trackForges([], [reads({ refused: 2 })])
     const idle = trackForges(forges, [])
@@ -194,28 +239,31 @@ describe('a pass with a forge that does not answer', () => {
   })
 
   for (const mode of ['act', 'observe'] as const) {
-    it(`notifies once in ${mode} mode when a forge that answered is silent for three passes, and again only after an answer`, async () => {
+    it(`notifies once in ${mode} mode when a forge is silent for three passes, from the first one on too, and again only after an answer`, async () => {
       const { world, forge, pass } = setup(mode)
       const silent = () => Promise.reject(tlsError())
       const answers = async () => reply(200, [])
       const about = () => world.notes.filter((n) => n.includes(HOST)).length
-      for (let i = 0; i < 4; i++) await pass()
-      assert.equal(about(), 0, 'it never answered before')
+      for (let i = 0; i < 2; i++) await pass()
+      assert.equal(about(), 0)
+      for (let i = 0; i < 3; i++) await pass()
+      assert.equal(about(), 1, 'it never answered before')
+      assert.match(world.notes.find((n) => n.includes(HOST)) ?? '', /since the driver first asked/)
       forge.answer = answers
       await pass()
       forge.answer = silent
       await pass()
       await pass()
-      assert.equal(about(), 0)
+      assert.equal(about(), 1)
       await pass()
-      assert.equal(about(), 1)
+      assert.equal(about(), 2)
       for (let i = 0; i < 4; i++) await pass()
-      assert.equal(about(), 1)
+      assert.equal(about(), 2)
       forge.answer = answers
       await pass()
       forge.answer = silent
       for (let i = 0; i < 3; i++) await pass()
-      assert.equal(about(), 2)
+      assert.equal(about(), 3)
     })
   }
 
