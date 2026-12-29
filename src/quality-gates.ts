@@ -22,6 +22,8 @@ export const MAX_GATE_TIMEOUT_SECONDS = 4 * 3600
  * leave room for the receipts of twelve versions of every command.
  */
 export const MAX_GATES_PER_PROJECT = 20
+/** A gate that could not be started says nothing about the commit, so it is run again after this time. */
+export const BROKEN_GATE_RETRY_MS = 30 * 60_000
 export const MAX_POLICY_FILES = 20
 export const MAX_POLICY_PATH_CHARS = 200
 
@@ -325,7 +327,13 @@ export function missingGateKinds(policy: ProjectPolicy): GateKind[] {
 export interface ReceiptContext {
   /** The merge base of the tip now. Without one no receipt of the diff guards counts. */
   mergeBase?: string | null
+  /** The time now, ms since the epoch, for the retry of gates that could not be run. Absent: none is retried. */
+  now?: number
 }
+
+/** The gate could not be run at all, and its wait before the next attempt is over. */
+const isRetryDue = (r: GateReceipt, now: number | undefined): boolean =>
+  !r.passed && r.exit === null && !r.timedOut && now !== undefined && now - r.at >= BROKEN_GATE_RETRY_MS
 
 /** A receipt that says `passed` and gives a result that is not a pass. It proves nothing either way. */
 const contradictsItself = (r: GateReceipt): boolean => r.passed && (r.exit !== 0 || r.timedOut)
@@ -352,23 +360,30 @@ export interface GatePlanInput extends ReceiptContext {
   running: boolean
 }
 
+/** Whether the gate is to be run on this tip: it has no usable receipt, or it could not be run and has waited. */
+const isDue = (receipt: GateReceipt | undefined, now: number | undefined): boolean => !receipt || isRetryDue(receipt, now)
+
 /**
  * What the gates say about one tip. `configured` means the project has a required gate. While the
  * rules are not approved nothing is due or failing; the caller treats `gates-pass` as unknown.
+ * Pass every receipt and `now`: which gates that could not be run are due again is decided here.
  */
 export function planGates(input: GatePlanInput): GatesFact {
-  const { approved, tip, running } = input
+  const { approved, tip, running, now } = input
   const gates = input.policy?.gates ?? []
   const base: GatesFact = { configured: gates.some((g) => g.required), approved, tip, due: [], failing: [], advisoryFailing: [], running }
   if (!approved) return base
   const results = gates.map((gate) => ({ gate, receipt: newestReceipt(gate, tip, input.receipts, input) }))
+  const required = results.filter(({ gate }) => gate.required)
+  const retryDue = required.flatMap(({ gate, receipt }) => (receipt && isRetryDue(receipt, now) ? [gate.id] : []))
   const noMergeBase = input.mergeBase ? [] : gates.filter((g) => g.required && isDiffGuardsGate(g)).map((g) => g.id)
   return {
     ...base,
+    ...(retryDue.length > 0 ? { retryDue } : {}),
     ...(noMergeBase.length > 0 ? { noMergeBase } : {}),
-    due: results.filter(({ gate, receipt }) => gate.required && !receipt).map(({ gate }) => gate.id),
-    failing: results.flatMap(({ gate, receipt }) =>
-      gate.required && receipt && !receipt.passed
+    due: required.filter(({ receipt }) => isDue(receipt, now)).map(({ gate }) => gate.id),
+    failing: required.flatMap(({ gate, receipt }) =>
+      receipt && !receipt.passed && !isRetryDue(receipt, now)
         ? [{ id: gate.id, kind: gate.kind, exit: receipt.exit, timedOut: receipt.timedOut, logTail: receipt.logTail }]
         : []
     ),
@@ -378,7 +393,7 @@ export function planGates(input: GatePlanInput): GatesFact {
 
 /** Advisory gates with no receipt for the tip, to run along with the required ones. */
 export function dueAdvisoryGates(policy: ProjectPolicy | null, tip: string, receipts: readonly GateReceipt[], context: ReceiptContext = {}): string[] {
-  return (policy?.gates ?? []).filter((g) => !g.required && !newestReceipt(g, tip, receipts, context)).map((g) => g.id)
+  return (policy?.gates ?? []).filter((g) => !g.required && isDue(newestReceipt(g, tip, receipts, context), context.now)).map((g) => g.id)
 }
 
 // ---------------------------------------------------------------------------

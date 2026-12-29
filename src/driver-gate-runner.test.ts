@@ -7,7 +7,7 @@ import { afterEach, describe, it } from 'node:test'
 import { gateAvailability, machineLookup, resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
 import type { DriverPolicyConfig, GateDef, GateReceipt, GatesFact } from './driver-types'
 import { createSemaphore, runTestCommand, type Semaphore, type TestRunOptions, type TestRunResult } from './pr-lifecycle-test'
-import { DIFF_GUARDS_COMMAND, gateCommandHash, planGates } from './quality-gates'
+import { BROKEN_GATE_RETRY_MS, DIFF_GUARDS_COMMAND, gateCommandHash, planGates } from './quality-gates'
 
 const TIP = 'a'.repeat(40)
 const BASE = 'c'.repeat(40)
@@ -134,6 +134,18 @@ describe('runGates: commands', () => {
     release()
     assert.equal((await pending).receipts.length, 1)
     assert.equal(h.slot.inUse, 0)
+  })
+})
+
+describe('runGates: a gate that could not be started beside one that failed', () => {
+  it('is due again after its wait on the same tip, while the failure stays a failure', async () => {
+    const gates = [gate('lint'), gate('test')]
+    const h = harness(gates, (id) => (id === 'lint' ? { exit: null, spawnError: 'ENOENT', logTail: '' } : { exit: 1 }))
+    const { receipts } = await runGates(h.input)
+    const plan = (now: number): GatesFact => planGates({ policy: { base: 'main', gates }, approved: true, tip: TIP, mergeBase: BASE, receipts, running: false, now })
+    assert.deepEqual(plan(NOW + 1).failing.map((f) => [f.id, f.exit]), [['lint', null], ['test', 1]])
+    const later = plan(NOW + BROKEN_GATE_RETRY_MS)
+    assert.deepEqual([later.retryDue, later.failing.map((f) => f.id)], [['lint'], ['test']])
   })
 })
 

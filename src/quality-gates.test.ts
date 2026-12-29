@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto'
 import { describe, it } from 'node:test'
 import { DIFF_GUARDS_VERSION } from './diff-guards'
 import { recordProblem } from './driver-store'
-import type { GateDef, GateReceipt, ProjectPolicy, SessionIdentity } from './driver-types'
+import type { GateDef, GateReceipt, GatesFact, ProjectPolicy, SessionIdentity } from './driver-types'
 import {
+  BROKEN_GATE_RETRY_MS,
   DEFAULT_GATE_TIMEOUT_SECONDS,
   DIFF_GUARDS_COMMAND,
   MAX_GATES_PER_PROJECT,
@@ -378,6 +379,49 @@ describe('planGates', () => {
     })
     it('does not tie the receipt of a command to the merge base', () => {
       assert.deepEqual(plan([receipt(lint), receipt(test)], { mergeBase: OTHER_BASE }).due, [])
+    })
+  })
+
+  describe('a gate that could not be run', () => {
+    const LATER = 10_000_000
+    const broken = failed(lint, { exit: null, logTail: 'command not found: linter', at: LATER })
+    const red = failed(test, { at: LATER })
+    const at = (receipts: GateReceipt[], now?: number): Pick<GatesFact, 'due' | 'retryDue'> & { failing: string[] } => {
+      const { due, retryDue, failing } = plan(receipts, { now })
+      return { due, ...(retryDue ? { retryDue } : {}), failing: failing.map((f) => f.id) }
+    }
+
+    it('is failing until its wait is over, then due for a retry, apart from the gate that failed', () => {
+      assert.deepEqual(at([broken, red], LATER), { due: [], failing: ['lint', 'test'] })
+      assert.deepEqual(at([broken, red], LATER + BROKEN_GATE_RETRY_MS - 1), { due: [], failing: ['lint', 'test'] })
+      assert.deepEqual(at([broken, red], LATER + BROKEN_GATE_RETRY_MS), { due: ['lint'], retryDue: ['lint'], failing: ['test'] })
+    })
+    it('waits again after a retry that could not be run either', () => {
+      const now = LATER + BROKEN_GATE_RETRY_MS
+      assert.deepEqual(at([broken, red, { ...broken, at: now }], now + 1), { due: [], failing: ['lint', 'test'] })
+    })
+    it('is settled by a retry that ran', () => {
+      const now = LATER + BROKEN_GATE_RETRY_MS
+      assert.deepEqual(at([broken, red, receipt(lint, { at: now })], now), { due: [], failing: ['test'] })
+    })
+    it('does not fall back on an older receipt once the wait is over', () => {
+      assert.deepEqual(at([receipt(lint, { at: 1 }), broken, red], LATER + BROKEN_GATE_RETRY_MS).retryDue, ['lint'])
+    })
+    it('is told apart from a gate that never ran, which is only due', () => {
+      const got = at([broken], LATER + BROKEN_GATE_RETRY_MS)
+      assert.deepEqual(got, { due: ['lint', 'test'], retryDue: ['lint'], failing: [] })
+    })
+    it('never retries a gate that ran to an end or to its time limit', () => {
+      const timedOut = failed(lint, { exit: null, timedOut: true, at: LATER })
+      assert.deepEqual(at([timedOut, red], LATER * 10), { due: [], failing: ['lint', 'test'] })
+    })
+    it('is not retried without the time, as before', () => {
+      assert.deepEqual(at([broken, red]), { due: [], failing: ['lint', 'test'] })
+    })
+    it('is retried on the same schedule when it is advisory', () => {
+      const advisory = policy({ ...lint, required: false })
+      assert.deepEqual(dueAdvisoryGates(advisory, TIP, [broken], { now: LATER + 1 }), [])
+      assert.deepEqual(dueAdvisoryGates(advisory, TIP, [broken], { now: LATER + BROKEN_GATE_RETRY_MS }), ['lint'])
     })
   })
 
