@@ -182,6 +182,8 @@ export interface DriverView {
   forges?: ForgeHostView[]
   /** Messages of the last pass wait because there is no supervisor session to send them as: the line that says so. */
   noSender?: string
+  /** The driver closed its own folder, which others could write in, in the last days: the line that says so. */
+  folder?: string
   gates: DriverGatesView
   /** Newest first, capped. */
   recent: JournalEntry[]

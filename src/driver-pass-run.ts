@@ -5,7 +5,7 @@
  */
 import type { DriverPolicyConfig, DriverDecision, DriverRecord, DriverView, GateDef, JournalEntry, NudgeRecord, OpenMerge, SessionFacts, SessionIdentity } from './driver-types'
 import type { FactContext, FactDeps, RemoteFacts, Target, World } from './driver-pass-facts'
-import type { DirState } from './driver-private-dir'
+import type { FolderState } from './driver-folder-health'
 import { sessionLabel } from './driver-pass-facts'
 import type { DeliveryLedger } from './driver-deliveries'
 import type { PolicyState } from './driver-policy-store'
@@ -59,8 +59,8 @@ export interface DriverPassDeps extends FactDeps {
   /** Seconds since this machine booted. */
   uptime: () => number
   pid: number
-  /** Whether the driver's folder is its owner's alone. */
-  folderState: () => DirState
+  /** Whether the driver's folder is its owner's alone. A closing is in one answer only. */
+  folderState: () => FolderState
   /** The driver lock, one loop per machine. */
   takeLock: () => { ok: true; release: () => void } | { ok: false; reason: string }
   readPolicy: () => PolicyState

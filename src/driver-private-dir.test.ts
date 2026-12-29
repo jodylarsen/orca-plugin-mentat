@@ -34,6 +34,14 @@ describe('ensurePrivateDir', () => {
     })
   }
 
+  it('says that it closed a folder others could write to, and only then', () => {
+    const closed = (given: ReturnType<typeof folder>): boolean => ensurePrivateDir('/state/driver', given.calls).closed === true
+    assert.deepEqual([0o777, 0o770, 0o755, 0o700].map((mode) => closed(folder(mode))), [true, true, false, false])
+    assert.equal(closed(folder(0o777, { chmods: 'fail' })), false)
+    const twice = folder(0o777)
+    assert.deepEqual([closed(twice), closed(twice)], [true, false])
+  })
+
   it('does not change the mode of another user\'s folder', () => {
     const given = folder(0o755, { owner: 0 })
     ensurePrivateDir('/state/driver', given.calls)

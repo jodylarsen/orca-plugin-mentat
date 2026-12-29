@@ -38,6 +38,8 @@ export interface ViewInput {
   forges?: readonly ForgeHostReads[]
   /** Why messages wait for a sender, or '' when none does; absent when the pass did not get that far. */
   noSender?: string
+  /** That the driver closed its folder, or '' when it did not of late; absent when the pass was skipped. */
+  folder?: string
   /** What is wrong with the project names in use; absent when the pass did not get that far. */
   projectProblems?: readonly string[]
 }
@@ -149,6 +151,12 @@ function senderPart({ noSender, off, previous, settings, now }: ViewInput): Pick
   return text ? { noSender: text } : {}
 }
 
+/** The line about the driver's folder. It is about no session, so it also stays while the driver is off. */
+function folderPart({ folder, previous }: ViewInput): Pick<DriverView, 'folder'> {
+  const text = folder ?? previous?.folder
+  return text ? { folder: text } : {}
+}
+
 /** The project names nobody has, kept in the same way. */
 function namesPart({ projectProblems, off, previous, settings, now }: ViewInput): Pick<DriverView, 'projectProblems'> {
   const problems = projectProblems ?? (!off && previous && observedLately(previous, settings, now) ? previous.projectProblems : undefined) ?? []
@@ -172,6 +180,7 @@ export function buildDriverView(input: ViewInput): DriverView {
     ...sessionPart(input),
     ...forgePart(input),
     ...senderPart(input),
+    ...folderPart(input),
     ...namesPart(input),
     gates: policy.view,
     recent: [...recent]

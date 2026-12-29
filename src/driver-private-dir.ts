@@ -15,6 +15,8 @@ export interface DirState {
   problem: string | null
   /** Somebody else may change what is in it: no message and no gate run rests on it. */
   unsafe: boolean
+  /** Others could change what is in it until this call closed it: what they left there stays. */
+  closed?: true
 }
 
 export interface DirCalls {
@@ -55,7 +57,7 @@ export function ensurePrivateDir(dir: string, calls: DirCalls = realCalls()): Di
     why = errorText(err)
   }
   const { mode } = calls.stat(dir)
-  if ((mode & OTHERS) === 0) return PRIVATE
+  if ((mode & OTHERS) === 0) return (found.mode & OTHERS_WRITE) !== 0 ? { ...PRIVATE, closed: true } : PRIVATE
   const unsafe = (mode & OTHERS_WRITE) !== 0
   return { problem: `the driver's folder ${dir} can be ${unsafe ? 'changed' : 'read'} by other users of this machine and could not be closed (${why})`, unsafe }
 }
@@ -67,10 +69,4 @@ export function privateDirState(dir: string): DirState {
   } catch (err: unknown) {
     return { problem: `the driver's folder ${dir} could not be checked: ${errorText(err)}`, unsafe: true }
   }
-}
-
-/** Why nothing may rest on what is in the folder, or null. */
-export function unsafeDir(dir: string): string | null {
-  const { problem, unsafe } = privateDirState(dir)
-  return unsafe ? problem : null
 }

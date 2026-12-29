@@ -803,6 +803,10 @@ policy-approved.json                 the approved copy of the project rules
   owner only (mode `0600`, folders `0700`), the lock file and the gate logs too. The driver's folder and
   the gate-log folders are closed when they are found open to others, and a journal that was open is
   closed at the next line.
+  When others could write in the driver's folder and the driver closed it, what they left there stays: the journal gets one line
+  (event `folder`), one notification goes out, and the heartbeat (`folder`) and the Driver tab say so with the time for
+  seven days. A folder that keeps being opened gets a line each time and a notification once a day at most. The gates are
+  not held and the approved copy is not changed: the owner has to look at the rules.
   Whoever can write in the driver's folder can replace the approved rules and their hash. So while the folder
   belongs to another user, or stays writable by the group or by others because its mode cannot be changed (as on
   a file system without modes), a pass only observes: no message goes out and no gate command runs, and a run

@@ -37,6 +37,8 @@ export interface LockDeps {
   isAlive: (pid: number) => boolean
   /** A random token per acquisition. Default: `crypto.randomUUID()`. */
   token: () => string
+  /** Told when others could write in the lock's folder and it was closed. Default: nobody is. */
+  folderClosed: () => void
 }
 
 export interface DriverLock {
@@ -213,7 +215,8 @@ function tryAcquire(file: string, staleMs: number, deps: LockDeps): LockResult {
   const owner: LockOwner = { pid: deps.pid, startedAt: at, refreshedAt: at, token: deps.token() }
   const text = JSON.stringify(owner)
   const taken = (): LockResult => ({ ok: true, lock: holdLock(file, owner, deps.now) })
-  ensurePrivateDir(path.dirname(file)) // each pass asks itself whether the folder is private, and acts on the answer
+  // Each pass asks itself whether the folder is private and acts on the answer; that it was open is seen only here.
+  if (ensurePrivateDir(path.dirname(file)).closed) deps.folderClosed()
   if (createExclusive(file, text)) return taken()
   let found: LockFile
   try {
@@ -236,7 +239,7 @@ function tryAcquire(file: string, staleMs: number, deps: LockDeps): LockResult {
  * process) counts as live. A file system failure refuses the lock and says why.
  */
 export function acquireDriverLock(lockPath: string, staleMs: number, deps: Partial<LockDeps> = {}): LockResult {
-  const all: LockDeps = { now: Date.now, pid: process.pid, isAlive: processExists, token: randomUUID, ...deps }
+  const all: LockDeps = { now: Date.now, pid: process.pid, isAlive: processExists, token: randomUUID, folderClosed: () => {}, ...deps }
   try {
     return tryAcquire(lockPath, staleMs, all)
   } catch (err: unknown) {

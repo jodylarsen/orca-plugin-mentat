@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
-import { storedFolder, trackFolder, type FolderHealth } from './driver-folder-health'
+import { folderLine, storedFolder, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
 import { bootTimeMs, orcaRuntimeId } from './driver-facts'
 import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
@@ -30,12 +30,11 @@ import {
   type World
 } from './driver-pass-facts'
 import { entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
-import type { DirState } from './driver-private-dir'
 import { canonicalPath } from './driver-place'
 import { projectNameProblems } from './driver-project-names'
 import type { PolicyState } from './driver-policy-store'
 import type { DriverRuntimeSettings } from './driver-settings'
-import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
+import { appendJournal, archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, checkRows } from './driver-view'
 import { isObserved } from './session-driver-guards'
@@ -341,11 +340,16 @@ function noteStandstill(deps: DriverPassDeps, { run, error, folder }: Work, stor
 }
 
 /** What the pass found of the driver's own folder. Told before the sessions are read, because that can fail. While the heartbeat cannot be written the answer is kept in memory. */
-function noteFolder(deps: DriverPassDeps, state: DirState): { health?: FolderHealth; errors: string[] } {
-  const { health, notify } = trackFolder(deps.memory.folder ?? readHeartbeat(deps.paths)?.folder, state)
+function noteFolder(deps: DriverPassDeps, state: FolderState, now: number): FolderNote {
+  const { health, notify, journal: lines } = trackFolder(deps.memory.folder ?? readHeartbeat(deps.paths)?.folder, state, { dir: deps.paths.dir, now })
   const errors = state.problem ? [state.problem] : []
+  try {
+    if (lines.length > 0) appendJournal(deps.paths, lines.map((text): JournalEntry => ({ at: state.closedAt ?? now, key: 'driver-folder', label: 'Driver folder', to: 'unmanaged', rule: 'role', event: 'folder', result: 'done', mode: deps.settings.mode, detail: text })))
+  } catch (err: unknown) {
+    errors.push(`the journal: ${errorText(err)}`)
+  }
   for (const text of notify) tell({ deps, errors }, text)
-  return { errors, ...(health ? { health } : {}) }
+  return { unsafe: state.unsafe, errors, isNews: lines.length > 0, ...(health ? { health } : {}) }
 }
 
 function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, restarted: boolean): FactContext {
@@ -360,11 +364,19 @@ function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, resta
   }
 }
 
+interface FolderNote {
+  unsafe: boolean
+  health?: FolderHealth
+  errors: string[]
+  /** The journal has a new line. */
+  isNews: boolean
+}
+
 interface Work {
   run?: PassRun
   bench?: Bench
   /** What the owner was told of the driver's folder; absent when the pass did not look at it. */
-  folder?: { health?: FolderHealth; unsafe: boolean }
+  folder?: FolderNote
   error?: string
   runtimeId?: string
   forges?: ReturnType<typeof noteForges>
@@ -373,7 +385,7 @@ interface Work {
   sending?: { health?: SenderHealth }
 }
 
-async function passUnderLock(given: DriverPassDeps, policy: PolicyState, folder: DirState, now: number): Promise<Work> {
+async function passUnderLock(given: DriverPassDeps, policy: PolicyState, folder: FolderState, now: number): Promise<Work> {
   // With the approved copy unreadable, no project's rules are known: criteria that came from them would be rebuilt wrongly.
   if (policy.error) return { error: policy.error }
   // The settings with the repositories as they were last read: the second look reads them again.
@@ -414,7 +426,7 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   const runtimeId = work.runtimeId ?? lastBeat?.runtimeId
   const forges = work.forges?.health ?? forgesNotAsked(lastBeat?.forges)
   const noSender = work.sending || off ? work.sending?.health : storedSender(lastBeat?.noSender)
-  const folder = work.folder ? work.folder.health : storedFolder(lastBeat?.folder)
+  const folder = work.folder ? work.folder.health : storedFolder(deps.memory.folder ?? lastBeat?.folder)
   const standstill = noteStandstill(deps, work, lastBeat?.standstill, errors)
   const leftOut = run ? sessionsWithNews(run, { observed: true }).length : 0
   const notNotified = run && (leftOut > 0 || deps.settings.mode === 'observe') ? { notNotified: leftOut } : {}
@@ -428,10 +440,10 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
     deps.memory.folder = folder ?? {}
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
-  const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
+  const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, folder: folderLine(deps.paths.dir, folder), ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
   const look = run && work.bench && { ...work.bench, settings: run.deps.settings, outcomes: [...run.outcomes.values()] }
   const rows = look ? checkRows(look, now) : off ? [] : undefined
-  return { view, ...(rows ? { rows } : {}), ...(look ? { look } : {}), blocked: run?.blocked ?? null, unsafeFolder: work.folder?.unsafe ?? false, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
+  return { view, ...(rows ? { rows } : {}), ...(look ? { look } : {}), blocked: run?.blocked ?? null, unsafeFolder: work.folder?.unsafe ?? false, ...(error ? { error } : {}), changed: (run?.changed ?? false) || (work.folder?.isNews ?? false), sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
 }
 
 function tail(deps: DriverPassDeps, errors: string[]): JournalEntry[] {
@@ -460,7 +472,8 @@ export async function runDriverPass(given: DriverPassDeps): Promise<DriverPassRe
   try {
     // While others may write there the pass only observes: the approved rules in it could be anybody's.
     const folder = given.folderState()
-    const { errors, health } = noteFolder(given, folder)
+    const note = noteFolder(given, folder, now)
+    const { errors } = note
     const deps: DriverPassDeps = errors.length > 0 ? { ...given, carriedErrors: [...(given.carriedErrors ?? []), ...errors] } : given
     let work: Work
     try {
@@ -468,7 +481,7 @@ export async function runDriverPass(given: DriverPassDeps): Promise<DriverPassRe
     } catch (err: unknown) {
       work = { error: errorText(err) }
     }
-    return finish(deps, policy, now, { ...work, folder: { unsafe: folder.unsafe, ...(health ? { health } : {}) } })
+    return finish(deps, policy, now, { ...work, folder: note })
   } finally {
     lock.release()
   }

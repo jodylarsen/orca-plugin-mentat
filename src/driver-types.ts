@@ -652,8 +652,8 @@ export interface JournalEntry {
   from?: WorkState
   to: WorkState
   rule: RuleId
-  /** `state`: a state change. `stop`: a session stopped with work left, or without a work item. `owner`: something the owner did in the panel. `forge`: a forge stopped or began to answer. Otherwise the action kind or `alarm`. */
-  event: 'state' | 'forge' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result' | 'owner' | 'stop'
+  /** `state`: a state change. `stop`: a session stopped with work left, or without a work item. `owner`: something the owner did in the panel. `forge`: a forge stopped or began to answer. `folder`: the driver closed its folder to others. Otherwise the action kind or `alarm`. */
+  event: 'state' | 'forge' | 'folder' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result' | 'owner' | 'stop'
   /** `would`: observe mode, or an action a guard held back. */
   result: 'done' | 'would' | 'failed' | 'unknown'
   mode: DriverMode

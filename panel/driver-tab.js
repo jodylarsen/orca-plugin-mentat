@@ -116,6 +116,7 @@ function statusHtml(view, nowMs) {
     ${warningHtml(seen?.warning)}
     ${warningHtml(view.watchdog)}
     ${warningHtml(view.noSender)}
+    ${warningHtml(view.folder)}
     ${forgesHtml(view.forges)}`
 }
 
@@ -219,6 +220,7 @@ export function journalText(entry, machine) {
   const detail = entry.detail ? `: ${entry.detail}` : ''
   if (entry.event === 'alarm') return `alarm${detail || ` while ${to}`}`
   if (entry.event === 'forge') return entry.detail || 'a forge changed'
+  if (entry.event === 'folder') return entry.detail || 'the driver closed its folder'
   if (entry.event === 'stop') return `stopped (${to})${detail}`
   if (entry.event === 'state') return `${entry.from ? `${workStateText(machine, entry.from)} → ${to}` : `now ${to}`}${detail}`
   const texts = own(EVENT_TEXT, entry.event, null)

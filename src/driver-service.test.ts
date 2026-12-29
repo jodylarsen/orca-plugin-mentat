@@ -366,6 +366,49 @@ describe('the gate job', () => {
     assert.deepEqual([dir, gateLogsDir, ...fs.readdirSync(gateLogsDir).map((f) => path.join(gateLogsDir, f))].map((p) => fs.statSync(p).mode & 0o777), [0o700, 0o700, 0o700])
   })
 
+  describe('with a folder that others could write to and the driver closed', { skip: process.platform === 'win32' && 'Windows has no such modes' }, () => {
+    const lines = (s: ReturnType<typeof setup>) => readJournalTail(s.deps.paths, 50).filter((e) => e.event === 'folder')
+    const TEXT = /the driver's folder .* could be changed by other users of this machine\. The driver closed it on \d{4}-\d\d-\d\d at \d\d:\d\d UTC\. .*approved project rules/
+
+    it('tells of it once, and keeps the line with its time', async () => {
+      const s = setup({ driverMode: 'observe' }, [session('s1'), tree()])
+      fs.mkdirSync(s.deps.paths.dir)
+      fs.chmodSync(s.deps.paths.dir, 0o777)
+      for (let pass = 0; pass < 2; pass++) {
+        await s.service.passNow()
+        s.world.now += MINUTE
+        assert.deepEqual([s.world.notes.length, lines(s).length], [1, 1], `pass ${pass + 1}`)
+        for (const text of [s.world.notes[0], lines(s)[0].detail ?? '', s.service.view()?.folder ?? '']) assert.match(text, TEXT)
+        assert.deepEqual([lines(s)[0].at, readHeartbeat(s.deps.paths)?.folder?.closedAt], [T0, T0])
+        assert.deepEqual(readHeartbeat(s.deps.paths)?.errors, [])
+      }
+      const again = createDriverService(s.deps) // after a reload
+      services.push(again)
+      await again.passNow()
+      assert.match(again.view()?.folder ?? '', TEXT)
+      assert.deepEqual([s.world.notes.length, lines(s).length], [1, 1])
+    })
+
+    it('tells of one closed outside a pass with the next pass', async () => {
+      const s = setup({}, [session('s1'), tree()])
+      await s.service.passNow()
+      fs.chmodSync(s.deps.paths.dir, 0o777)
+      s.service.note()
+      assert.equal(fs.statSync(s.deps.paths.dir).mode & 0o777, 0o700)
+      s.world.now += MINUTE
+      await s.service.passNow()
+      assert.deepEqual([s.world.notes.length, lines(s).length], [1, 1])
+    })
+
+    it('says nothing of one that others could only read', async () => {
+      const s = setup({}, [session('s1'), tree()])
+      fs.mkdirSync(s.deps.paths.dir)
+      fs.chmodSync(s.deps.paths.dir, 0o755)
+      await s.service.passNow()
+      assert.deepEqual([s.world.notes, lines(s), s.service.view()?.folder], [[], [], undefined])
+    })
+  })
+
   describe('with a folder that cannot be closed to others', { skip: process.platform === 'win32' && 'Windows has no such modes' }, () => {
     /** The mode of the driver's folder stays as it is, as on a file system without modes. */
     const stuck = (t: TestContext, dir: string): { free: () => void } => {

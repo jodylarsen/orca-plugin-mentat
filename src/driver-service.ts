@@ -8,6 +8,7 @@
 import { turnOutcomeFromEvent } from './driver-facts'
 import { cleanUpDriverFiles, type CleanupFs } from './driver-cleanup'
 import { createDeliveryLedger } from './driver-deliveries'
+import type { FolderState } from './driver-folder-health'
 import { createGateJob, type GateJobDeps } from './driver-gate-job'
 import { machineLookup, type MachineLookup } from './driver-gate-runner'
 import { detailedGatesView } from './driver-gates-view'
@@ -17,7 +18,7 @@ import { createDriverMemory, type FactDeps } from './driver-pass-facts'
 import { actionText, knownResults, ownerEntry, readCriteria, readHold, readShown, type Shown } from './driver-owner'
 import { errorText, type GateRunRequest } from './driver-pass-run'
 import { approvePolicy, policyState, type PolicyState } from './driver-policy-store'
-import { privateDirState, unsafeDir } from './driver-private-dir'
+import { privateDirState, type DirState } from './driver-private-dir'
 import { gatePlaceProblem } from './driver-pass-look'
 import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './driver-runner'
 import type { DriverRuntimeSettings } from './driver-settings'
@@ -133,11 +134,31 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   /** Keys of the records the owner changed while a pass was running. */
   const changedMeanwhile = new Set<string>()
 
+  /** When the driver closed its folder, until a pass tells the owner. */
+  let folderClosedAt: number | undefined
+  const folderClosed = (): void => void (folderClosedAt = deps.now())
+  const lookAtFolder = (): DirState => {
+    const state = privateDirState(paths.dir)
+    if (state.closed) folderClosed()
+    return state
+  }
+  /** Why nothing may rest on what is in the driver's folder, or null. */
+  const unsafeFolder = (): string | null => {
+    const { problem, unsafe } = lookAtFolder()
+    return unsafe ? problem : null
+  }
+  const folderState = (): FolderState => {
+    const { problem, unsafe } = lookAtFolder()
+    const closedAt = folderClosedAt
+    folderClosedAt = undefined
+    return { problem, unsafe, ...(closedAt !== undefined ? { closedAt } : {}) }
+  }
+
   const report = (what: unknown): void => deps.logError('driver', what)
   const keeper = createLockKeeper({
     lockPath: paths.lockPath,
     staleMs: () => freshForMs(deps.settings()),
-    lockDeps: { now: deps.now, pid: deps.pid, ...deps.lockDeps },
+    lockDeps: { now: deps.now, pid: deps.pid, folderClosed, ...deps.lockDeps },
     setTimer: deps.setTimer,
     clearTimer: deps.clearTimer,
     onError: report
@@ -169,7 +190,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
 
   const mayAct = (project: string): string | null => {
     if (stopped) return 'the driver was stopped'
-    return switchedToObserving(settingsNow(), project) ?? keeper.lost() ?? unsafeDir(paths.dir)
+    return switchedToObserving(settingsNow(), project) ?? keeper.lost() ?? unsafeFolder()
   }
 
   const rulesNow = (): PolicyState => policyState({ paths, policyFile: deps.settings().policyFile })
@@ -183,7 +204,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     const observing = switchedToObserving(settings, identity.project)
     if (observing) return observing
     if (!settings.runGates) return 'gate runs are off now'
-    const open = unsafeDir(paths.dir)
+    const open = unsafeFolder()
     if (open) return open
     const rules = rulesNow()
     if (rules.approvedSha256 !== policySha256) return 'the approved project rules changed'
@@ -217,7 +238,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     now: deps.now,
     uptime: deps.uptime,
     pid: deps.pid,
-    folderState: () => privateDirState(paths.dir),
+    folderState,
     takeLock: () => keeper.hold(),
     readPolicy: () => policyState({ paths, policyFile: settings.policyFile }),
     worktreeExists: deps.worktreeExists,
@@ -430,7 +451,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       // What the driver only observes steers nobody: a supervisor that reads of it may act on it.
       if (!last || settings.mode !== 'act' || !observedLately(last, settings, now)) return ''
       // The rows come from records that anybody may have written.
-      if (wasUnsafe || unsafeDir(paths.dir)) return ''
+      if (wasUnsafe || unsafeFolder()) return ''
       const list = driverNote(rows.filter((r) => !isObserved(settings, r.project)), { now, stallMinutes: settings.stallMinutes })
       const drives = blocked || watchdog.problem() ? '' : drivesLine(settings, list !== '')
       return drives || list ? [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n') : ''
