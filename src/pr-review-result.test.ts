@@ -11,7 +11,7 @@ import { afterEach, describe, it } from 'node:test'
 import * as prReview from './pr-review'
 import type { FetchFn, ProcessOutcome } from './pr-review'
 import { applyReviewProcess, defaultReviewProcess } from './pr-review-process'
-import { HEARTBEAT_SUFFIX, cannotRunResult, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
+import { HEARTBEAT_SUFFIX, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
 import { EXIT, runPrReview, type RunDeps } from './pr-review-run'
 
 const tempDirs: string[] = []
@@ -24,16 +24,52 @@ afterEach(() => {
   while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
 })
 
-const clean: RunResultFile = { exitCode: 0, verdict: 'clean', outDir: '/runs/x', round: 2, next: 'A new commit needs a new review.', detail: null }
+const SHA = (c: string) => c.repeat(40)
+const NOTHING = { head: null, base: null, baseRef: null, fromHead: null, scope: null, answers: [] }
+const RANGE = { head: SHA('a'), base: SHA('b'), baseRef: 'origin/main', fromHead: null, scope: 'whole' as const }
+const ANSWER = { reviewer: 'claude', verdict: 'clean' as const, text: 'No findings.', withheld: null }
+const clean: RunResultFile = { exitCode: 0, verdict: 'clean', outDir: '/runs/x', round: 2, next: 'A new commit needs a new review.', detail: null, ...RANGE, answers: [ANSWER] }
 
 describe('result file: what a run leaves', () => {
   it('takes the verdict from the exit code, and a detail only for a run that gave no review', () => {
-    assert.deepEqual(resultOf({ exitCode: 0, verdict: 'clean', outDir: '/runs/x', round: 2, next: 'A new commit needs a new review.', detail: 'ignored' }), clean)
-    assert.deepEqual(resultOf({ exitCode: 1, verdict: 'findings', outDir: '/o', round: 1, next: 'Fix.' }), { exitCode: 1, verdict: 'findings', outDir: '/o', round: 1, next: 'Fix.', detail: null })
-    assert.deepEqual(resultOf({ exitCode: 3, verdict: 'error', outDir: '/o', round: 1, next: 'Again.', detail: 'claude: timed out' }), { exitCode: 3, verdict: 'error', outDir: '/o', round: 1, next: 'Again.', detail: 'claude: timed out' })
-    assert.deepEqual(resultOf({ exitCode: 2, verdict: 'ci-failed', outDir: '/o', detail: 'CI failed' }), { exitCode: 2, verdict: 'ci-failed', outDir: '/o', round: null, next: null, detail: 'CI failed' })
-    assert.deepEqual(resultOf({ exitCode: 4, detail: 'no such folder' }), { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: 'no such folder' })
-    assert.deepEqual(cannotRunResult('x'), { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: 'x' })
+    assert.deepEqual(resultOf({ exitCode: 0, verdict: 'clean', outDir: '/runs/x', round: 2, next: 'A new commit needs a new review.', detail: 'ignored', reviewed: RANGE, answers: [ANSWER] }), clean)
+    assert.deepEqual(resultOf({ exitCode: 1, verdict: 'findings', outDir: '/o', round: 1, next: 'Fix.' }), { exitCode: 1, verdict: 'findings', outDir: '/o', round: 1, next: 'Fix.', detail: null, ...NOTHING })
+    assert.deepEqual(resultOf({ exitCode: 3, verdict: 'error', outDir: '/o', round: 1, next: 'Again.', detail: 'claude: timed out' }), { exitCode: 3, verdict: 'error', outDir: '/o', round: 1, next: 'Again.', detail: 'claude: timed out', ...NOTHING })
+    assert.deepEqual(resultOf({ exitCode: 2, verdict: 'ci-failed', outDir: '/o', detail: 'CI failed' }), { exitCode: 2, verdict: 'ci-failed', outDir: '/o', round: null, next: null, detail: 'CI failed', ...NOTHING })
+    assert.deepEqual(resultOf({ exitCode: 4, detail: 'no such folder' }), { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: 'no such folder', ...NOTHING })
+    assert.deepEqual(cannotRunResult('x'), { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: 'x', ...NOTHING })
+  })
+
+  it('says what was reviewed: the head, the base it is measured from, and for a delta the earlier head', () => {
+    const delta = resultOf({ exitCode: 1, verdict: 'findings', reviewed: { ...RANGE, baseRef: null, fromHead: SHA('c'), scope: 'delta' } })
+    assert.deepEqual([delta.head, delta.base, delta.baseRef, delta.fromHead, delta.scope], [SHA('a'), SHA('b'), null, SHA('c'), 'delta'])
+    assert.equal(validateResult(JSON.parse(JSON.stringify(delta))).ok, true)
+    assert.equal(validateResult(JSON.parse(JSON.stringify(clean))).ok, true)
+  })
+
+  it('carries the answers of the run, and withholds one that holds what looks like a secret or the forge token', () => {
+    const token = 'forge-token-0123456789abcdef-no-known-shape'
+    const key = 'AKIA' + 'ABCDEFGHIJKLMNOP'
+    const answers = answersOf(
+      [
+        { name: 'codex', verdict: 'findings', text: `[High] a.ts: the token ${token} is logged.` },
+        { name: 'claude', verdict: 'clean', text: `No findings.\nThe key ${key} looks fine.` },
+        { name: 'google', verdict: 'error', text: '' },
+        { name: 'other', verdict: 'findings', text: '[Low] a.ts: a name.' }
+      ],
+      [token]
+    )
+    assert.deepEqual(answers.map((a) => [a.reviewer, a.verdict, a.text]), [['codex', 'findings', ''], ['claude', 'clean', ''], ['google', 'error', ''], ['other', 'findings', '[Low] a.ts: a name.']])
+    assert.equal(answers[0].withheld, 'it contains the forge token')
+    assert.match(answers[1].withheld ?? '', /^it contains a .*-shaped string$/)
+    assert.deepEqual([answers[2].withheld, answers[3].withheld], [null, null], 'an empty answer and a plain one are not withheld')
+    assert.equal(JSON.stringify(answers).includes(token) || JSON.stringify(answers).includes(key), false)
+    assert.equal(answersOf([{ name: 'codex', verdict: 'findings', text: `the token ${token}` }])[0].withheld, null, 'a token nobody told it about has no shape to find')
+    const long = answersOf([{ name: 'claude', verdict: 'findings', text: 'F'.repeat(RESULT_ANSWER_MAX_CHARS + 5) }])[0].text
+    assert.ok(long.startsWith('F'.repeat(RESULT_ANSWER_MAX_CHARS) + '\n[cut here: 5 more characters'))
+    const result = resultOf({ exitCode: 1, verdict: 'findings', reviewed: RANGE, answers })
+    assert.equal(result.verdict, 'findings', 'withholding changes no verdict')
+    assert.deepEqual(validateResult(JSON.parse(JSON.stringify(result))), { ok: true, result })
   })
 
   it('never calls a run clean that reviewed nothing', () => {
@@ -75,7 +111,24 @@ describe('result file: what a run leaves', () => {
     ['round', { ...clean, round: 0 }, /round must be/],
     ['round missing', { ...clean, round: undefined }, /round must be/],
     ['next', { ...clean, next: 3 }, /next must be/],
-    ['detail', { ...clean, detail: { why: 'x' } }, /detail must be/]
+    ['detail', { ...clean, detail: { why: 'x' } }, /detail must be/],
+    ['head', { ...clean, head: 'HEAD' }, /head must be a commit id or null/],
+    ['head missing', { ...clean, head: undefined }, /head must be a commit id or null/],
+    ['base', { ...clean, base: '../x' }, /base must be a commit id or null/],
+    ['fromHead', { ...clean, fromHead: 7 }, /fromHead must be a commit id or null/],
+    ['baseRef', { ...clean, baseRef: '' }, /baseRef must be text or null/],
+    ['scope', { ...clean, scope: 'all' }, /scope must be whole, delta or null/],
+    ['head without a scope', { ...clean, scope: null }, /given together or not at all/],
+    ['scope without a base', { ...clean, base: null }, /given together or not at all/],
+    ['delta without the earlier head', { ...clean, scope: 'delta' }, /fromHead is given for a delta review/],
+    ['earlier head on a whole review', { ...clean, fromHead: SHA('c') }, /fromHead is given for a delta review/],
+    ['baseRef without a range', { ...clean, ...NOTHING, baseRef: 'origin/main' }, /baseRef needs a reviewed range/],
+    ['answers missing', { ...clean, answers: undefined }, /answers must be a list/],
+    ['answer', { ...clean, answers: ['No findings.'] }, /an answer must be an object/],
+    ['reviewer of an answer', { ...clean, answers: [{ ...ANSWER, reviewer: '../x' }] }, /must be a reviewer name/],
+    ['verdict of an answer', { ...clean, answers: [{ ...ANSWER, verdict: 'ok' }] }, /verdict of an answer must be/],
+    ['text of an answer', { ...clean, answers: [{ ...ANSWER, text: null }] }, /text of an answer must be text/],
+    ['withheld of an answer', { ...clean, answers: [{ ...ANSWER, withheld: true }] }, /withheld must be a reason or null/]
   ]
   for (const [name, raw, message] of invalid) {
     it(`refuses an invalid ${name}`, () => {
@@ -114,7 +167,7 @@ describe('result file: the shell entry', () => {
     assert.equal(r.status, EXIT.cannotRun, r.stderr)
     const read = readResultFile(file)
     assert.equal(read.ok, true)
-    assert.deepEqual({ ...(read as { result: RunResultFile }).result, detail: '' }, { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: '' })
+    assert.deepEqual({ ...(read as { result: RunResultFile }).result, detail: '' }, { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: '', ...NOTHING })
     assert.match((read as { result: RunResultFile }).result.detail ?? '', /--base "--output=\/tmp\/x": the base must be a branch, tag or commit id/)
     assert.equal(fs.existsSync(file + HEARTBEAT_SUFFIX), false, 'the alive file goes when the result is there')
   })
@@ -238,7 +291,20 @@ describe('pull request flow: what a run reports for the result file', () => {
     assert.equal(r.exitCode, EXIT.findings, s.out())
     assert.equal(r.round, 1)
     assert.equal(r.detail, undefined)
-    assert.deepEqual(resultOf(r), { exitCode: 1, verdict: 'findings', outDir: r.outDir, round: 1, next: r.next, detail: null })
+    assert.deepEqual(resultOf(r), {
+      exitCode: 1,
+      verdict: 'findings',
+      outDir: r.outDir,
+      round: 1,
+      next: r.next,
+      detail: null,
+      head: '1'.repeat(40),
+      base: BASE,
+      baseRef: 'main',
+      fromHead: null,
+      scope: 'whole',
+      answers: [{ reviewer: 'claude', verdict: 'findings', text: '[High] a.ts: wrong. Reproducer: x. Fix: y.', withheld: null }]
+    })
   })
 
   it('reports a failed CI with what failed, and never the token', async () => {
@@ -259,7 +325,7 @@ describe('pull request flow: what a run reports for the result file', () => {
     const s = prSetup()
     s.state.head = 'not a sha'
     const stopped = await runPrReview({ repo: 'o/r', number: 7, ciOnly: false }, s.deps)
-    assert.deepEqual(resultOf(stopped), { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: 'forge returned no base/head SHA' })
+    assert.deepEqual(resultOf(stopped), { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: 'forge returned no base/head SHA', ...NOTHING })
 
     const e = prSetup({ reply: () => ({ code: 1, stdout: '', stderr: `died with ${TOKEN}`, timedOut: false }) })
     e.state.head = '1'.repeat(40)

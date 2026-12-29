@@ -77,6 +77,11 @@ export interface WorkRunResult {
   results: ReviewerResult[]
   round: number
   next?: string
+  /** What the reviewers were shown: the head, the merge base it is measured from, the ref that base came from, and the earlier head of a delta review. */
+  head: string
+  base: string
+  baseRef: string
+  fromHead: string | null
 }
 
 /** Room in the prompt above the diff cap for what is not the diff: the opening, the branch line and the author context. */
@@ -185,7 +190,7 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   const round = history.round
   save({ diffHash: built.diffHash, round, verdict, errorKind: overallErrorKind(results), providers: providerVerdicts(results, secrets) })
   print(`\nVERDICT ${verdict.toUpperCase()} ${repo} branch ${branch} ${head}`)
-  const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: history.wholeRound, head, flow: 'work' }) : undefined
+  const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: history.wholeRound, head, flow: 'work', base: { ref: baseRef.ref, sha: base } }) : undefined
   if (next) print(`NEXT: ${next}`)
-  return { verdict, outDir, results, round, ...(next ? { next } : {}) }
+  return { verdict, outDir, results, round, ...(next ? { next } : {}), head, base, baseRef: baseRef.ref, fromHead }
 }

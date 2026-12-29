@@ -489,6 +489,8 @@ export interface NextStepInput {
   round: number
   head: string
   flow?: ReviewFlow
+  /** Work mode: what the head was measured against, named in the line of a clean review. */
+  base?: { ref: string; sha: string }
 }
 
 const ERROR_STEP = 'A reviewer gave no review, so this run is neither clean nor a round. Run the same review again; if it errors again, report the reviewer error and do not merge on this result.'
@@ -506,9 +508,11 @@ function toolChosenStep(process: ReviewProcess, input: NextStepInput, flow: 'pr-
   const again = `${work ? 'commit' : 'commit and push'}, and start the review again`
   const deltaNext = `${again}: the tool then reviews only the changes since head ${short}, by itself`
   if (verdict === 'clean') {
+    // A work review is measured against a base the caller may have named: the line says which, so a clean result is not taken for more than it covers.
+    const against = work && input.base ? `, measured against ${input.base.ref} (merge base ${input.base.sha.slice(0, 12)})` : ''
     return kind === 'delta'
-      ? `The review is clean for head ${short} only. Say in the merge note that the merge rests on a delta review.`
-      : `The review is clean for head ${short} only. A new commit needs a new review.`
+      ? `The review is clean for head ${short} only${against}. Say in the merge note that the merge rests on a delta review.`
+      : `The review is clean for head ${short} only${against}. A new commit needs a new review.`
   }
   if (kind === 'delta') {
     return (

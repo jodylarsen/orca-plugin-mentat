@@ -7,22 +7,25 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { VERDICT_SCHEMA, writeVerdictFile, type WorkVerdictFile } from './pr-review'
 import {
   HANDSHAKE_VERSIONS,
   MAX_ACTIVE_RUNS,
   MAX_ANSWER_CHARS,
+  MAX_LINE_BYTES,
   MCP_RUNS_FOLDER,
   RPC,
   RUN_KEEP_MS,
   STALE_MS,
   SUPPORTED_VERSIONS,
   TOOLS,
+  createLineReader,
   createMcpServer,
+  inspectRepo,
   randomRunId,
   type McpIo
 } from './pr-review-mcp'
-import { HEARTBEAT_SUFFIX, cannotRunResult, writeResultFile, type RunResultFile } from './pr-review-result'
+import { execFileSync } from 'node:child_process'
+import { HEARTBEAT_SUFFIX, cannotRunResult, resultOf, writeResultFile, type RunResultFile } from './pr-review-result'
 
 const tempDirs: string[] = []
 function tempDir(): string {
@@ -48,6 +51,8 @@ interface Fake {
   /** Called at every sleep, after the clock has moved. */
   onSleep: { fn: () => void }
   runDir: (id: string) => string
+  /** What `inspectRepo` answers: the top folder of the work tree a folder lies in (itself when not listed), and the repository of origin. */
+  repo: { tops: Map<string, string | null>; origin: string | null }
   finish: (id: string, result: RunResultFile) => void
 }
 
@@ -59,6 +64,7 @@ function fake(stateDir: string = tempDir()): Fake {
   const slept: number[] = []
   const onSleep = { fn: () => {} }
   let nextPid = 4000
+  const repo: Fake['repo'] = { tops: new Map(), origin: null }
   const runs = path.join(stateDir, 'pr-review', MCP_RUNS_FOLDER)
   const io: McpIo = {
     stateDir,
@@ -77,10 +83,14 @@ function fake(stateDir: string = tempDir()): Fake {
       return pid
     },
     isProcessAlive: (pid) => alive.has(pid),
+    inspectRepo: async (dir) => {
+      const top = repo.tops.has(dir) ? repo.tops.get(dir)! : dir
+      return top === null ? null : { top, origin: repo.origin }
+    },
     log: (line) => logged.push(line)
   }
   const runDir = (id: string) => path.join(runs, id)
-  return { io, stateDir, runs, started, alive, logged, slept, clock, onSleep, runDir, finish: (id, result) => writeResultFile(path.join(runDir(id), 'result.json'), result) }
+  return { io, stateDir, runs, started, alive, logged, slept, clock, onSleep, runDir, repo, finish: (id, result) => writeResultFile(path.join(runDir(id), 'result.json'), result) }
 }
 
 type Server = ReturnType<typeof createMcpServer>
@@ -113,7 +123,16 @@ async function startWork(f: Fake, server: Server, more: Record<string, unknown> 
   return r.value.run_id
 }
 
-const clean: RunResultFile = { exitCode: 0, verdict: 'clean', outDir: null, round: 1, next: 'A new commit needs a new review.', detail: null }
+const HEAD = 'a'.repeat(40)
+const BASE = 'b'.repeat(40)
+const RANGE = { head: HEAD, base: BASE, baseRef: 'origin/main', fromHead: null, scope: 'whole' as const }
+const NO_RANGE = { head: null, base: null, base_ref: null, from_head: null, scope: null }
+const clean: RunResultFile = resultOf({ exitCode: 0, verdict: 'clean', round: 1, next: 'A new commit needs a new review.', reviewed: RANGE })
+/** The result of a run in which these reviewers answered; the first one found something. */
+const found = (answers: Record<string, string>, more: Partial<RunResultFile> = {}): RunResultFile => ({
+  ...resultOf({ exitCode: 1, verdict: 'findings', outDir: '/shared/run/folder', round: 2, reviewed: RANGE, answers: Object.entries(answers).map(([reviewer, text], i) => ({ reviewer, verdict: i === 0 ? 'findings' : 'clean', text, withheld: null })) }),
+  ...more
+})
 
 describe('mentat MCP server: JSON-RPC', () => {
   it('answers initialize with the client\'s protocol version when it has it, else with its newest', async () => {
@@ -215,6 +234,38 @@ describe('mentat MCP server: JSON-RPC', () => {
     }
   })
 
+  it('cuts its input into lines, and drops a line over the limit without holding it', () => {
+    const lines: string[] = []
+    let tooLong = 0
+    const reader = createLineReader(16, (l) => lines.push(l), () => tooLong++)
+    const push = (text: string) => reader.push(Buffer.from(text, 'utf8'))
+    push('{"a":1}\n{"b"')
+    push(':2}\r\n\n')
+    assert.deepEqual(lines, ['{"a":1}', '{"b":2}', ''])
+    // A line that never ends: fed in pieces, reported once, and nothing of it is kept or handed on.
+    for (let i = 0; i < 1000; i++) push('x'.repeat(10))
+    assert.equal(tooLong, 1)
+    push('tail of it\n{"c":3}\n')
+    assert.deepEqual(lines.slice(3), ['{"c":3}'], 'the server reads on after it')
+    // Exactly the limit passes, one byte more does not; bytes are counted, not characters.
+    push('y'.repeat(16) + '\n' + 'z'.repeat(17) + '\n' + 'ä'.repeat(8) + '\n' + 'ä'.repeat(9) + '\n')
+    assert.deepEqual(lines.slice(4), ['y'.repeat(16), 'ä'.repeat(8)])
+    assert.equal(tooLong, 3)
+    // A character split over two chunks is put together again, and a last line without an end is read at the end of input.
+    const bytes = Buffer.from('é!', 'utf8')
+    reader.push(bytes.subarray(0, 1))
+    reader.push(bytes.subarray(1))
+    reader.end()
+    assert.equal(lines[lines.length - 1], 'é!')
+  })
+
+  it('answers a dropped line with -32600 and names the limit', () => {
+    const answer = JSON.parse(createMcpServer(fake().io).tooLongLine())
+    assert.deepEqual([answer.jsonrpc, answer.id, answer.error.code], ['2.0', null, RPC.invalidRequest])
+    assert.ok(answer.error.message.includes(String(MAX_LINE_BYTES)))
+    assert.equal(MAX_LINE_BYTES, 1024 * 1024)
+  })
+
   it('reports a failure of its own as -32603, with the cause on standard error only', async () => {
     const f = fake()
     f.io.newRunId = () => 'not-an-id'
@@ -308,8 +359,90 @@ describe('mentat MCP server: review_work', () => {
     const f = fake()
     const server = createMcpServer(f.io)
     const dir = tempDir()
+    f.repo.origin = 'owner/repo'
     const id = await startWork(f, server, { pr: { repo: 'owner/repo', number: 7 } }, dir)
     assert.deepEqual(f.started[0].args, ['owner/repo', '7', '--auto-delta', '--repo-dir', dir, '--config', f.io.configPath, '--result-file', path.join(f.runDir(id), 'result.json')])
+  })
+
+  it('reviews a pull request only of the repository that origin of the folder names', async () => {
+    const f = fake()
+    const server = createMcpServer(f.io)
+    const dir = tempDir()
+    f.repo.origin = 'Owner/Repo'
+    const other = await tool(server, 'review_work', { repo_dir: dir, pr: { repo: 'owner/other', number: 7 } })
+    assert.equal(other.isError, true)
+    assert.match(other.value, /pr\.repo must be the repository of repo_dir, which is Owner\/Repo by its origin/)
+    f.repo.origin = null
+    const local = await tool(server, 'review_work', { repo_dir: dir, pr: { repo: 'local/' + path.basename(dir), number: 7 } })
+    assert.equal(local.isError, true)
+    assert.match(local.value, /pr needs a repo_dir whose origin names the repository as OWNER\/REPO/)
+    assert.deepEqual(f.started, [], 'neither started a review')
+    assert.deepEqual(fs.existsSync(f.runs) ? fs.readdirSync(f.runs) : [], [])
+    // The forge does not tell names apart by case.
+    f.repo.origin = 'Owner/Repo'
+    await startWork(f, server, { pr: { repo: 'owner/repo', number: 7 } }, dir)
+    assert.equal((f.started as Fake['started'])[0].args[0], 'owner/repo')
+    // Without pr the origin does not matter.
+    f.repo.origin = null
+    await startWork(f, server)
+  })
+
+  it('reads the repository of a real folder with no program of the repository run', { skip: process.platform === 'win32' }, async () => {
+    const dir = tempDir()
+    const marker = path.join(tempDir(), 'ran')
+    const script = path.join(tempDir(), 'run.sh')
+    fs.writeFileSync(script, `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 })
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, env, encoding: 'utf8' })
+    git('init', '-q', '-b', 'main')
+    git('remote', 'add', 'origin', 'https://forge.example/Some-Owner/some.repo.git')
+    git('config', 'core.fsmonitor', script)
+    git('config', 'core.pager', script)
+    git('config', 'include.path', path.join(tempDir(), 'missing'))
+    fs.mkdirSync(path.join(dir, 'src', 'deep'), { recursive: true })
+    assert.deepEqual(await inspectRepo(path.join(dir, 'src', 'deep')), { top: dir, origin: 'Some-Owner/some.repo' })
+    assert.deepEqual(await inspectRepo(dir), { top: dir, origin: 'Some-Owner/some.repo' })
+    assert.equal(await inspectRepo(tempDir()), null, 'a folder in no work tree')
+    assert.equal(fs.existsSync(marker), false)
+  })
+
+  it('refuses a second review of a work tree while one is running, whichever folder of it is named', async () => {
+    const f = fake()
+    const server = createMcpServer(f.io)
+    const dir = tempDir()
+    const sub = path.join(dir, 'src')
+    const deep = path.join(sub, 'deep')
+    fs.mkdirSync(deep, { recursive: true })
+    for (const d of [sub, deep]) f.repo.tops.set(d, dir)
+    const id = await startWork(f, server, {}, sub)
+    for (const d of [dir, sub, deep]) {
+      const again = await tool(server, 'review_work', { repo_dir: d })
+      assert.equal(again.isError, true, d)
+      assert.match(again.value, new RegExp(`a review of this work tree is already running \\(run_id ${id}\\)`))
+    }
+    assert.equal(f.started.length, 1)
+    assert.equal(f.started[0].args[2], sub, 'the review is started in the folder that was named')
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.runDir(id), 'run.json'), 'utf8')).repoDir, dir, 'the record names the work tree')
+    // Another work tree is not held.
+    await startWork(f, server)
+  })
+
+  it('starts nothing when it cannot tell which work tree the folder is in', async () => {
+    const f = fake()
+    const server = createMcpServer(f.io)
+    const dir = tempDir()
+    f.repo.tops.set(dir, null)
+    const none = await tool(server, 'review_work', { repo_dir: dir })
+    assert.equal(none.isError, true)
+    assert.match(none.value, /is not inside a git work tree, or git could not say which one/)
+    f.io.inspectRepo = async () => {
+      throw new Error('git broke')
+    }
+    const broke = await tool(createMcpServer(f.io), 'review_work', { repo_dir: dir })
+    assert.equal(broke.isError, true)
+    assert.match(broke.value, /is not inside a git work tree, or git could not say which one/)
+    assert.deepEqual(f.started, [])
+    assert.ok(f.logged.some((l) => l.includes('git broke')))
   })
 
   it('refuses a second review of a folder while one is running, also under another name of it and from another server', async () => {
@@ -323,6 +456,7 @@ describe('mentat MCP server: review_work', () => {
     if (process.platform !== 'win32') {
       const link = path.join(tempDir(), 'link')
       fs.symlinkSync(dir, link)
+      f.repo.tops.set(link, link)
       assert.equal((await tool(server, 'review_work', { repo_dir: link })).isError, true)
     }
     const other = createMcpServer({ ...f.io })
@@ -428,54 +562,84 @@ describe('mentat MCP server: review_result', () => {
       if (f.clock.now - START >= 3000 && !fs.existsSync(path.join(f.runDir(id), 'result.json'))) f.finish(id, clean)
     }
     const r = await tool(server, 'review_result', { run_id: id, wait_seconds: 50 })
-    assert.deepEqual(r.value, { status: 'done', verdict: 'clean', round: 1, next: 'A new commit needs a new review.', answers: [], detail: null })
+    assert.deepEqual(r.value, { status: 'done', verdict: 'clean', round: 1, next: 'A new commit needs a new review.', head: HEAD, base: BASE, base_ref: 'origin/main', from_head: null, scope: 'whole', answers: [], detail: null })
     assert.equal(f.clock.now - START, 3000)
   })
 
-  function reviewedRun(f: Fake, answers: Record<string, string>, verdict: 'clean' | 'findings' = 'findings'): string {
-    const outDir = path.join(f.stateDir, 'pr-review', 'work', 'owner_repo--feat_x-0123456789ab-aaaaaaaaaaaa')
-    fs.mkdirSync(outDir, { recursive: true })
-    const names = Object.keys(answers)
-    for (const name of names) fs.writeFileSync(path.join(outDir, `${name}.md`), answers[name])
-    const v: WorkVerdictFile = {
-      schema: VERDICT_SCHEMA,
-      kind: 'work',
-      repo: 'owner/repo',
-      branch: 'feat/x',
-      head: 'a'.repeat(40),
-      base: 'b'.repeat(40),
-      baseRef: 'origin/main',
-      fromHead: null,
-      diffHash: 'c'.repeat(64),
-      round: 2,
-      verdict,
-      errorKind: null,
-      providers: names.map((name, i) => ({ name, verdict: i === 0 ? verdict : 'clean', errorKind: null })),
-      startedAt: new Date(START).toISOString(),
-      finishedAt: new Date(START + 1000).toISOString()
-    }
-    writeVerdictFile(outDir, v)
-    return outDir
-  }
-
-  it('returns the verdict, the round, the next step and every reviewer\'s answer', async () => {
+  it('returns the verdict, the round, the next step, what was reviewed and every reviewer\'s answer', async () => {
     const f = fake()
     const server = createMcpServer(f.io)
     const id = await startWork(f, server)
-    const outDir = reviewedRun(f, { codex: '[High] src/a.ts: wrong.', claude: 'No findings.' })
-    f.finish(id, { exitCode: 1, verdict: 'findings', outDir, round: 2, next: 'Fix every Critical or High finding.', detail: null })
+    f.finish(id, found({ codex: '[High] src/a.ts: wrong.', claude: 'No findings.' }, { next: 'Fix every Critical or High finding.' }))
     f.alive.clear()
     assert.deepEqual((await tool(server, 'review_result', { run_id: id })).value, {
       status: 'done',
       verdict: 'findings',
       round: 2,
       next: 'Fix every Critical or High finding.',
+      head: HEAD,
+      base: BASE,
+      base_ref: 'origin/main',
+      from_head: null,
+      scope: 'whole',
       answers: [
         { reviewer: 'codex', verdict: 'findings', text: '[High] src/a.ts: wrong.' },
         { reviewer: 'claude', verdict: 'clean', text: 'No findings.' }
       ],
       detail: null
     })
+  })
+
+  it('says for a delta review which earlier head the changes are counted from', async () => {
+    const f = fake()
+    const server = createMcpServer(f.io)
+    const id = await startWork(f, server)
+    f.finish(id, resultOf({ exitCode: 0, verdict: 'clean', round: 4, reviewed: { ...RANGE, baseRef: null, fromHead: 'c'.repeat(40), scope: 'delta' } }))
+    const r = (await tool(server, 'review_result', { run_id: id })).value
+    assert.deepEqual([r.head, r.base, r.base_ref, r.from_head, r.scope], [HEAD, BASE, null, 'c'.repeat(40), 'delta'])
+  })
+
+  it('returns the answers of the run that was asked for, whatever a later run on the same head wrote', async () => {
+    const f = fake()
+    const server = createMcpServer(f.io)
+    // Both runs reviewed the same head, so the tool wrote both into one folder: the second run's answer replaced the first one's there.
+    const shared = path.join(f.stateDir, 'pr-review', 'work', 'owner_repo--feat_x-0123456789ab-aaaaaaaaaaaa')
+    fs.mkdirSync(shared, { recursive: true })
+    const first = await startWork(f, server)
+    fs.writeFileSync(path.join(shared, 'claude.md'), 'No findings.')
+    f.finish(first, resultOf({ exitCode: 0, verdict: 'clean', outDir: shared, round: 1, reviewed: RANGE, answers: [{ reviewer: 'claude', verdict: 'clean', text: 'No findings.', withheld: null }] }))
+    const before = (await tool(server, 'review_result', { run_id: first })).value
+    const second = await startWork(f, server)
+    fs.writeFileSync(path.join(shared, 'claude.md'), '[High] src/a.ts: wrong.')
+    f.finish(second, found({ claude: '[High] src/a.ts: wrong.' }, { outDir: shared }))
+    assert.deepEqual((await tool(server, 'review_result', { run_id: first })).value, before)
+    assert.deepEqual(before.answers, [{ reviewer: 'claude', verdict: 'clean', text: 'No findings.' }])
+    assert.deepEqual((await tool(server, 'review_result', { run_id: second })).value.answers, [{ reviewer: 'claude', verdict: 'findings', text: '[High] src/a.ts: wrong.' }])
+  })
+
+  it('withholds an answer that holds what looks like a secret, says so, and leaves the verdict as it was', async () => {
+    const f = fake()
+    const server = createMcpServer(f.io)
+    const id = await startWork(f, server)
+    const key = 'AKIA' + 'ABCDEFGHIJKLMNOP'
+    // The review tool did not catch this one (it reads as an older result would): the server scans what it is about to return.
+    f.finish(id, found({ codex: `[High] src/a.ts: the key ${key} is used.`, claude: 'No findings.' }))
+    const r = (await tool(server, 'review_result', { run_id: id })).value
+    assert.equal(r.verdict, 'findings')
+    assert.deepEqual(r.answers, [
+      { reviewer: 'codex', verdict: 'findings', text: '(withheld: see detail)' },
+      { reviewer: 'claude', verdict: 'clean', text: 'No findings.' }
+    ])
+    assert.match(r.detail, /^The answer of codex is withheld: it contains a .*-shaped string\. Its verdict \(findings\) stands as it was classified/)
+    assert.equal(JSON.stringify(r).includes(key), false)
+
+    // What the tool withheld itself (it knows the forge token) stays withheld, and a clean answer that is withheld makes nothing cleaner or worse.
+    const other = await startWork(f, server)
+    f.finish(other, resultOf({ exitCode: 0, verdict: 'clean', round: 1, reviewed: RANGE, answers: [{ reviewer: 'claude', verdict: 'clean', text: '', withheld: 'it contains the forge token' }] }))
+    const o = (await tool(server, 'review_result', { run_id: other })).value
+    assert.equal(o.verdict, 'clean')
+    assert.deepEqual(o.answers, [{ reviewer: 'claude', verdict: 'clean', text: '(withheld: see detail)' }])
+    assert.match(o.detail, /The answer of claude is withheld: it contains the forge token\. Its verdict \(clean\)/)
   })
 
   it('works from the run folder alone, for a server that did not start the run', async () => {
@@ -494,24 +658,23 @@ describe('mentat MCP server: review_result', () => {
     const f = fake()
     const server = createMcpServer(f.io)
     const id = await startWork(f, server)
-    const outDir = reviewedRun(f, { claude: 'F'.repeat(MAX_ANSWER_CHARS + 123) })
-    f.finish(id, { exitCode: 1, verdict: 'findings', outDir, round: 2, next: null, detail: null })
+    f.finish(id, found({ claude: 'F'.repeat(MAX_ANSWER_CHARS + 123) }))
     const [answer] = (await tool(server, 'review_result', { run_id: id })).value.answers
     assert.ok(answer.text.startsWith('F'.repeat(MAX_ANSWER_CHARS) + '\n[cut here by review_result: 123 more characters are not shown. The whole answer is in '))
-    assert.ok(answer.text.endsWith(`${path.join(outDir, 'claude.md')}]`))
+    assert.ok(answer.text.endsWith(`${path.join(f.runDir(id), 'result.json')}]`))
   })
 
-  it('reads answers only from the review tool\'s own folder', async () => {
+  it('reads no file that the result names', async () => {
     const f = fake()
     const server = createMcpServer(f.io)
     const id = await startWork(f, server)
-    const inside = reviewedRun(f, { claude: 'secret notes' })
-    const elsewhere = path.join(tempDir(), 'run')
-    fs.cpSync(inside, elsewhere, { recursive: true })
-    for (const outDir of [elsewhere, path.join(f.stateDir, 'pr-review'), f.stateDir, path.join(inside, '..', '..', '..', '..', path.basename(path.dirname(elsewhere)), 'run')]) {
-      f.finish(id, { exitCode: 1, verdict: 'findings', outDir, round: 2, next: null, detail: null })
-      assert.deepEqual((await tool(server, 'review_result', { run_id: id })).value.answers, [], outDir)
-    }
+    const elsewhere = tempDir()
+    fs.writeFileSync(path.join(elsewhere, 'claude.md'), 'secret notes')
+    fs.writeFileSync(path.join(elsewhere, 'verdict.json'), '{}')
+    f.finish(id, found({ claude: 'own answer' }, { outDir: elsewhere }))
+    const r = (await tool(server, 'review_result', { run_id: id })).value
+    assert.deepEqual(r.answers, [{ reviewer: 'claude', verdict: 'findings', text: 'own answer' }])
+    assert.equal(JSON.stringify(r).includes('secret notes'), false)
   })
 
   it('passes on the reason of a run that gave no review', async () => {
@@ -519,8 +682,8 @@ describe('mentat MCP server: review_result', () => {
     const server = createMcpServer(f.io)
     const id = await startWork(f, server)
     f.finish(id, cannotRunResult('HEAD has no commit that origin/main lacks'))
-    assert.deepEqual((await tool(server, 'review_result', { run_id: id })).value, { status: 'done', verdict: 'cannot-run', round: null, next: null, answers: [], detail: 'HEAD has no commit that origin/main lacks' })
-    f.finish(id, { exitCode: 2, verdict: 'ci-failed', outDir: null, round: null, next: null, detail: 'CI failed: ci/test' })
+    assert.deepEqual((await tool(server, 'review_result', { run_id: id })).value, { status: 'done', verdict: 'cannot-run', round: null, next: null, ...NO_RANGE, answers: [], detail: 'HEAD has no commit that origin/main lacks' })
+    f.finish(id, resultOf({ exitCode: 2, verdict: 'ci-failed', detail: 'CI failed: ci/test' }))
     assert.equal((await tool(server, 'review_result', { run_id: id })).value.verdict, 'ci-failed')
   })
 
@@ -532,7 +695,7 @@ describe('mentat MCP server: review_result', () => {
     f.alive.clear()
     const r = await tool(server, 'review_result', { run_id: id, wait_seconds: 50 })
     assert.equal(r.isError, false)
-    assert.deepEqual({ ...r.value, detail: '' }, { status: 'done', verdict: 'cannot-run', round: null, next: null, answers: [], detail: '' })
+    assert.deepEqual({ ...r.value, detail: '' }, { status: 'done', verdict: 'cannot-run', round: null, next: null, ...NO_RANGE, answers: [], detail: '' })
     assert.match(r.value.detail, /^the review process ended without a result \(it was stopped or it broke\), so nothing was reviewed\. Start the review again\. The end of its output: starting\nfatal: out of memory$/)
     assert.deepEqual(f.slept, [], 'it does not wait for a process that is gone')
   })
@@ -615,8 +778,10 @@ describe('mentat MCP server: the skill that tells agents how to use it', () => {
 
     const wait = skill.slice(skill.indexOf('## 3. Wait for the result'), skill.indexOf('## 4. Follow'))
     const snake = [...new Set([...skill.matchAll(/`([a-z]+(?:_[a-z]+)+)`/g)].map((m) => m[1]))].filter((n) => !byName.has(n))
-    assert.deepEqual(snake.sort(), ['repo_dir', 'run_id', 'wait_seconds'])
-    const all = new Set([...byName.values()].flat())
+    // Every such name in the skill is an argument of a tool or a field of the result it shows.
+    assert.deepEqual(snake.sort(), ['base_ref', 'from_head', 'repo_dir', 'run_id', 'wait_seconds'])
+    const example = JSON.parse(/```json\n([^]*?)\n```/.exec(skill)![1])
+    const all = new Set([...[...byName.values()].flat(), ...Object.keys(example)])
     for (const name of snake) assert.ok(all.has(name), name)
     assert.ok(wait.includes('`run_id`') && wait.includes('`wait_seconds` (0 to 50)'))
     assert.deepEqual(byName.get('review_result'), ['run_id', 'wait_seconds'])
@@ -633,6 +798,8 @@ describe('mentat MCP server: the skill that tells agents how to use it', () => {
     const done = (await tool(server, 'review_result', { run_id: id })).value
     assert.deepEqual(Object.keys(done), Object.keys(example))
     assert.deepEqual(Object.keys(example.answers[0]), ['reviewer', 'verdict', 'text'])
+    assert.match(skill, /compare `head` with `git rev-parse HEAD`/)
+    assert.match(skill, /For a `pr` run,? `head` is the head the forge had/)
     assert.deepEqual(example.verdict.split(' | '), ['clean', 'findings', 'error', 'ci-failed', 'cannot-run'])
   })
 })

@@ -9,18 +9,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { applyReviewProcess, readReviewProcessFile } from './pr-review-process.ts'
-import { HEARTBEAT_SUFFIX, clearResultFile, resultFileArg, resultOf, startHeartbeat, writeResultFile } from './pr-review-result.ts'
+import { HEARTBEAT_SUFFIX, clearResultFile, resultFileArg, resultOf, startHeartbeat, writeResultFile, type FinishedRun } from './pr-review-result.ts'
 import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
 
 /** How a run ended, for the exit code and the result file. */
-interface Outcome {
-  exitCode: number
-  verdict?: string
-  outDir?: string
-  round?: number
-  next?: string
-  detail?: string
-}
+type Outcome = FinishedRun
 
 async function run(argv: string[]): Promise<Outcome> {
   const stop = (text: string, usage = false): Outcome => {

@@ -9,8 +9,10 @@
  *
  * A run lives in `<stateDir>/pr-review/mcp-runs/<run_id>/` (owner only): `run.json` (what was
  * started), `context.txt`, `output.log` (everything the review printed), `result.json` (written
- * by the review tool, `--result-file`) and `result.json.alive` (rewritten by it while it runs).
- * `review_result` works from that folder alone, so a run outlives the server that started it.
+ * by the review tool, `--result-file`, with the reviewers' answers of this run in it) and
+ * `result.json.alive` (rewritten by it while it runs). `review_result` works from that folder
+ * alone, so a run outlives the server that started it, and what it returns is this run's own:
+ * the folder the tool keeps its verdict in is shared by every run on the same head.
  *
  * Rules of the pr-review files: erasable TypeScript, `.ts` relative imports, `node:` imports otherwise.
  */
@@ -19,8 +21,10 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { VERDICT_FILE, readVerdictFile, renameWithRetry, repoPath, workBaseProblem } from './pr-review.ts'
-import { HEARTBEAT_MS, lastHeartbeat, readResultFile, type ResultVerdict } from './pr-review-result.ts'
+import { renameWithRetry, repoPath, workBaseProblem } from './pr-review.ts'
+import { runGit, toplevel } from './pr-review-git.ts'
+import { HEARTBEAT_MS, lastHeartbeat, readResultFile, secretReason, type ResultAnswer, type ResultVerdict, type ReviewScopeKind } from './pr-review-result.ts'
+import { originKey } from './pr-review-work-git.ts'
 
 export const MCP_SERVER_NAME = 'mentat'
 export const MCP_SERVER_VERSION = '1.0.0'
@@ -47,7 +51,8 @@ const POLL_MS = 1000
 const MAX_PATH_CHARS = 4096
 const MAX_PR_NUMBER = 1_000_000_000
 const LOG_TAIL_CHARS = 1500
-const REVIEWER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/
+/** Bytes of one line of input. A longer one is dropped and answered with an error; the server reads on. */
+export const MAX_LINE_BYTES = 1024 * 1024
 
 const RUN_FILE = 'run.json'
 const CONTEXT_FILE = 'context.txt'
@@ -66,6 +71,12 @@ export interface McpIo {
   /** Start the review tool with these arguments, detached, its output appended to `logFile`. Returns its process id; throws when it cannot start. */
   startReview: (args: string[], logFile: string) => number
   isProcessAlive: (pid: number) => boolean
+  /**
+   * The top folder of the work tree `dir` lies in, and `OWNER/REPO` of its `origin` (null when the
+   * URL has no such shape). Null when `dir` is in no work tree or git cannot say. Reads with the
+   * hardened git only: the folder is written by the agent that calls.
+   */
+  inspectRepo: (dir: string) => Promise<{ top: string; origin: string | null } | null>
   /** A diagnostic line. Never standard output: that carries protocol messages only. */
   log: (line: string) => void
 }
@@ -88,7 +99,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     description:
       'Start an independent adversarial review of committed work by several reviewer models. Only commits are reviewed: commit first. ' +
       'Returns at once with { run_id, status: "started" }; call review_result with the run_id until it is done (a review takes minutes). ' +
-      'A second review of a folder is refused while one is running. A run is kept for 7 days.',
+      'A second review of a work tree is refused while one is running, whichever of its folders is named. A run is kept for 7 days.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -96,7 +107,7 @@ export const TOOLS: readonly ToolDefinition[] = [
         base: { type: 'string', description: 'The ref the work is measured against: a branch, tag or commit id. Left out: the default branch of the repository on origin. Set it when the work is stacked on another branch.' },
         pr: {
           type: 'object',
-          description: 'Review an open pull request on the forge instead. That review waits for CI first.',
+          description: 'Review an open pull request on the forge instead. That review waits for CI first, and reviews the head the forge has, which is the head of repo_dir only after a push. repo must be the repository that origin of repo_dir names.',
           properties: { repo: { type: 'string', description: 'OWNER/REPO' }, number: { type: 'integer', minimum: 1 } },
           required: ['repo', 'number'],
           additionalProperties: false
@@ -111,9 +122,10 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'review_result',
     title: 'Result of a review',
     description:
-      'The state of a review started with review_work: { status: "running" }, or { status: "done", verdict, round, next, answers, detail }. ' +
-      'verdict is clean, findings, error, ci-failed or cannot-run; only clean means reviewed, and only for the head that was reviewed. ' +
-      'next is the step the owner\'s review process asks for: follow it. answers holds each reviewer\'s text. detail gives the reason for error, ci-failed and cannot-run.',
+      'The state of a review started with review_work: { status: "running" }, or { status: "done", verdict, round, next, head, base, base_ref, from_head, scope, answers, detail }. ' +
+      'verdict is clean, findings, error, ci-failed or cannot-run; only clean means reviewed, and only for the commit in head, measured from the commit in base: compare head with git rev-parse HEAD before calling anything reviewed. ' +
+      'For a pull request, head is the head the forge had. scope is whole or delta; from_head is the earlier reviewed head of a delta review, else null. ' +
+      'next is the step the owner\'s review process asks for: follow it. answers holds each reviewer\'s text. detail gives the reason for error, ci-failed and cannot-run, and names an answer that was withheld.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -205,7 +217,7 @@ export function checkReviewResult(args: Record<string, unknown>): { runId: strin
 
 interface RunRecord {
   runId: string
-  /** The folder under review, links resolved: what "the same repo_dir" is told by. */
+  /** The top folder of the work tree under review, links resolved: what "the same work tree" is told by, whichever folder of it was named. */
   repoDir: string
   pid: number
   startedAt: number
@@ -301,11 +313,25 @@ function runningFor(io: McpIo, repoDir: string): string | null {
 }
 
 /** Start the review of one checked request. `started` holds the run ids this server has started. */
-function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequest): { run_id: string; status: 'started' } {
+async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequest): Promise<{ run_id: string; status: 'started' }> {
   removeOldRuns(io)
-  const repoDir = realPath(request.repoDir)
+  let seen: Awaited<ReturnType<McpIo['inspectRepo']>> = null
+  try {
+    seen = await io.inspectRepo(request.repoDir)
+  } catch (err) {
+    io.log(`could not read the work tree of ${request.repoDir}: ${(err as Error)?.message || err}`)
+  }
+  // Without the top folder two folders of one work tree cannot be told to be the same: start nothing.
+  if (!seen) throw new Refused(`repo_dir ${JSON.stringify(request.repoDir)} is not inside a git work tree, or git could not say which one, so there is nothing to review there`)
+  if (request.pr) {
+    // The pull request reviewed must be of the repository the agent works in: its own folder says which that is.
+    if (!seen.origin) throw new Refused('pr needs a repo_dir whose origin names the repository as OWNER/REPO, and this one has no such origin. Review the committed work without pr.')
+    if (seen.origin.toLowerCase() !== request.pr.repo.toLowerCase()) throw new Refused(`pr.repo must be the repository of repo_dir, which is ${seen.origin} by its origin. A pull request of another repository is not reviewed from here.`)
+  }
+  // From here to the written run record nothing is awaited, so two calls on one server cannot both pass the check.
+  const repoDir = realPath(seen.top)
   const busy = runningFor(io, repoDir)
-  if (busy) throw new Refused(`a review of this folder is already running (run_id ${busy}). Call review_result with that run_id; start no second one.`)
+  if (busy) throw new Refused(`a review of this work tree is already running (run_id ${busy}). Call review_result with that run_id; start no second one.`)
   const root = runsRoot(io.stateDir)
   for (const id of [...started]) {
     const dir = path.join(root, id)
@@ -348,30 +374,38 @@ export interface ReviewAnswer {
 
 export type ReviewResultAnswer =
   | { status: 'running' }
-  | { status: 'done'; verdict: ResultVerdict; round: number | null; next: string | null; answers: ReviewAnswer[]; detail: string | null }
+  | {
+      status: 'done'
+      verdict: ResultVerdict
+      round: number | null
+      next: string | null
+      /** The commit that was reviewed; null when nothing was. For a pull request, the head the forge had. */
+      head: string | null
+      /** The commit the review is measured from: the merge base in work mode, the base commit of a pull request. */
+      base: string | null
+      base_ref: string | null
+      /** The earlier reviewed head of a delta review; null for a whole review. */
+      from_head: string | null
+      scope: ReviewScopeKind | null
+      answers: ReviewAnswer[]
+      detail: string | null
+    }
 
-/** One reviewer's answer file, cut to `MAX_ANSWER_CHARS` with a line that says so. */
-function answerText(file: string): string {
-  let text: string
-  try {
-    text = fs.readFileSync(file, 'utf8')
-  } catch (err: any) {
-    return `(the answer file could not be read: ${err?.code || 'error'})`
+/**
+ * One reviewer's answer of this run as the agent gets it: cut to `MAX_ANSWER_CHARS` with a line
+ * that says so, and withheld when it holds what looks like a secret. The review tool withheld it
+ * already when it matched (it also knows the forge token); the rules are applied again here, to
+ * what is about to leave. The note, if any, goes into `detail`.
+ */
+function answerForAgent(answer: ResultAnswer, resultFile: string): { answer: ReviewAnswer; note: string | null } {
+  const reason = answer.withheld ?? secretReason(answer.text)
+  if (reason) {
+    const note = `The answer of ${answer.reviewer} is withheld: ${reason}. Its verdict (${answer.verdict}) stands as it was classified; the owner can read the answer in the run folder.`
+    return { answer: { reviewer: answer.reviewer, verdict: answer.verdict, text: '(withheld: see detail)' }, note }
   }
-  if (text.length <= MAX_ANSWER_CHARS) return text
-  return `${text.slice(0, MAX_ANSWER_CHARS)}\n[cut here by review_result: ${text.length - MAX_ANSWER_CHARS} more characters are not shown. The whole answer is in ${file}]`
-}
-
-/** The reviewers' answers of a finished run, from its verdict.json and answer files. Only a folder inside the review tool's own is read. */
-function answersIn(io: McpIo, outDir: string | null): ReviewAnswer[] {
-  if (!outDir) return []
-  const within = path.relative(path.join(realPath(io.stateDir), 'pr-review'), realPath(outDir))
-  if (!within || within.startsWith('..') || path.isAbsolute(within)) return []
-  const read = readVerdictFile(path.join(outDir, VERDICT_FILE))
-  if (!read.ok) return []
-  return read.verdict.providers
-    .filter((p) => REVIEWER_NAME_RE.test(p.name))
-    .map((p) => ({ reviewer: p.name, verdict: p.verdict, text: answerText(path.join(outDir, `${p.name}.md`)) }))
+  const { text } = answer
+  const cut = text.length <= MAX_ANSWER_CHARS ? text : `${text.slice(0, MAX_ANSWER_CHARS)}\n[cut here by review_result: ${text.length - MAX_ANSWER_CHARS} more characters are not shown. The whole answer is in ${resultFile}]`
+  return { answer: { reviewer: answer.reviewer, verdict: answer.verdict, text: cut }, note: null }
 }
 
 function logTail(runDir: string): string {
@@ -383,14 +417,18 @@ function logTail(runDir: string): string {
   }
 }
 
-const cannotRun = (detail: string): ReviewResultAnswer => ({ status: 'done', verdict: 'cannot-run', round: null, next: null, answers: [], detail })
+const cannotRun = (detail: string): ReviewResultAnswer => ({ status: 'done', verdict: 'cannot-run', round: null, next: null, head: null, base: null, base_ref: null, from_head: null, scope: null, answers: [], detail })
 
 /** The state of one run, read from its folder. Null while the review still works on it. */
 function finished(io: McpIo, runDir: string, wentSilent: boolean): ReviewResultAnswer | null {
-  const result = readResultFile(path.join(runDir, RESULT_FILE))
+  const resultFile = path.join(runDir, RESULT_FILE)
+  const result = readResultFile(resultFile)
   if (result.ok) {
     const r = result.result
-    return { status: 'done', verdict: r.verdict, round: r.round, next: r.next, answers: answersIn(io, r.outDir), detail: r.detail }
+    // The answers are those the run itself left in its result, never those of the folder it shares with later runs on the same head.
+    const shown = r.answers.map((a) => answerForAgent(a, resultFile))
+    const detail = [r.detail, ...shown.map((a) => a.note)].filter((t): t is string => !!t).join(' ') || null
+    return { status: 'done', verdict: r.verdict, round: r.round, next: r.next, head: r.head, base: r.base, base_ref: r.baseRef, from_head: r.fromHead, scope: r.scope, answers: shown.map((a) => a.answer), detail }
   }
   if (!result.missing) return cannotRun(`the review ended, but its result cannot be used: ${result.error}.`)
   const run = readRun(runDir)
@@ -449,6 +487,53 @@ const toolText = (value: unknown, isError = false) => ({ content: [{ type: 'text
 export interface McpServer {
   /** Handle one line of input. The line to write back, or null for a notification and for a response. */
   handleLine: (line: string) => Promise<string | null>
+  /** The line to write back for a line of input that was dropped because it was longer than `MAX_LINE_BYTES`. */
+  tooLongLine: () => string
+}
+
+/**
+ * Cuts a stream of bytes into lines without ever holding more than `maxBytes` of one: a line
+ * that grows past the limit is dropped up to its end, `onTooLong` is called once for it, and the
+ * lines after it are read as usual. Returns what to call with each chunk, and at the end of input.
+ */
+export function createLineReader(maxBytes: number, onLine: (line: string) => void, onTooLong: () => void): { push: (chunk: Uint8Array) => void; end: () => void } {
+  let parts: Uint8Array[] = []
+  let held = 0
+  let dropping = false
+  const emit = () => {
+    const line = Buffer.concat(parts, held).toString('utf8').replace(/\r$/, '')
+    parts = []
+    held = 0
+    onLine(line)
+  }
+  const push = (chunk: Uint8Array) => {
+    let from = 0
+    while (from < chunk.length) {
+      const nl = chunk.indexOf(0x0a, from)
+      const end = nl < 0 ? chunk.length : nl
+      if (!dropping) {
+        if (held + (end - from) > maxBytes) {
+          dropping = true
+          parts = []
+          held = 0
+          onTooLong()
+        } else if (end > from) {
+          parts.push(chunk.subarray(from, end))
+          held += end - from
+        }
+      }
+      if (nl < 0) return
+      if (dropping) dropping = false
+      else emit()
+      from = nl + 1
+    }
+  }
+  return {
+    push,
+    end: () => {
+      if (!dropping && held > 0) emit()
+    }
+  }
 }
 
 export function createMcpServer(io: McpIo): McpServer {
@@ -466,7 +551,7 @@ export function createMcpServer(io: McpIo): McpServer {
     const args = params.arguments ?? {}
     if (!isRecord(args)) throw new RpcError(RPC.invalidParams, 'the arguments of a tool call must be an object')
     try {
-      if (name === 'review_work') return toolText(startRun(io, started, checkReviewWork(args)))
+      if (name === 'review_work') return toolText(await startRun(io, started, checkReviewWork(args)))
       const { runId, waitSeconds } = checkReviewResult(args)
       return toolText(await reviewResult(io, runId, waitSeconds))
     } catch (err) {
@@ -528,12 +613,23 @@ export function createMcpServer(io: McpIo): McpServer {
     }
   }
 
-  return { handleLine }
+  return { handleLine, tooLongLine: () => errorLine(null, RPC.invalidRequest, `Invalid request: a message line may be at most ${MAX_LINE_BYTES} bytes; a longer one was dropped`) }
 }
 
 // ---------------------------------------------------------------------------
 // The real process side
 // ---------------------------------------------------------------------------
+
+/** `McpIo.inspectRepo` on the real repository: the hardened git of pr-review-git.ts, and the configuration file read as text. */
+export async function inspectRepo(dir: string): Promise<{ top: string; origin: string | null } | null> {
+  let top: string
+  try {
+    top = await toplevel(dir)
+  } catch {
+    return null
+  }
+  return { top, origin: await originKey(runGit, top) }
+}
 
 /** 128 random bits in lowercase hex. */
 export const randomRunId = (): string => randomBytes(16).toString('hex')

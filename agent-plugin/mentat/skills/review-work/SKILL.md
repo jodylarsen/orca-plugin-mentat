@@ -23,7 +23,7 @@ Call `review_work` of the `mentat` MCP server:
 
 - `repo_dir` (required): the absolute path of the worktree.
 - `base` (optional): the ref the work is measured against. Leave it out to use the default branch of the repository on `origin`; set it when the work is stacked on another branch.
-- `pr` (optional): `{ "repo": "OWNER/REPO", "number": N }` to review an open pull request on the forge instead. That review waits for CI first.
+- `pr` (optional): `{ "repo": "OWNER/REPO", "number": N }` to review an open pull request on the forge instead. That review waits for CI first. `repo` must be the repository that `origin` of `repo_dir` names. What is reviewed is the head the forge has, so push first.
 - `context` (optional, up to 4000 characters): what the change is for and what was tested, as facts: the ticket, the completion criteria, the commands you ran and what they printed.
 
 It returns at once with `{ "run_id": "...", "status": "started" }`.
@@ -33,8 +33,14 @@ It returns at once with `{ "run_id": "...", "status": "started" }`.
 Call `review_result` with the `run_id` and `wait_seconds` (0 to 50). While it answers `{ "status": "running" }`, call it again: a review takes minutes. Do not start a second run for the same head, and do not treat a run that is still running as a result. When it is done it returns:
 
 ```json
-{ "status": "done", "verdict": "clean | findings | error | ci-failed | cannot-run", "round": 1, "next": "...", "answers": [{ "reviewer": "...", "verdict": "...", "text": "..." }], "detail": "..." }
+{ "status": "done", "verdict": "clean | findings | error | ci-failed | cannot-run", "round": 1, "next": "...", "head": "<commit>", "base": "<commit>", "base_ref": "origin/main", "from_head": null, "scope": "whole | delta", "answers": [{ "reviewer": "...", "verdict": "...", "text": "..." }], "detail": "..." }
 ```
+
+`head` is the commit that was reviewed, and `base` the commit it was measured from (`base_ref` is the name that base came from). `scope` is `whole` or `delta`; for a delta review `from_head` is the earlier reviewed head, and only the changes since it were read. All five are `null` when nothing was reviewed.
+
+Before you call anything reviewed, compare `head` with `git rev-parse HEAD` in the worktree: the verdict is for `head` and for no other commit. If they differ, the commit you have now is unreviewed. For a `pr` run `head` is the head the forge had, which is your commit only if you pushed it. Check `base` and `base_ref` too: a clean result measured against another branch than the one the work will merge into does not cover what lies between the two.
+
+A reviewer's `text` reads `(withheld: see detail)` when its answer held something that looks like a secret. Its verdict still counts as given; `detail` says which reviewer and why. Tell the owner, and do not go looking for the text.
 
 ## 4. Follow `next`
 
@@ -56,4 +62,4 @@ By verdict:
 - **Never tell anyone a change is reviewed without a `clean` verdict for its head.** Not in a pull request body, an issue comment, a handoff or a report. When no such verdict exists, say that the review is owed, and why.
 - **Do not stop and wait for a person.** Findings are yours to fix. Only what `next` reserves for the owner, or an owner-only decision (irreversible or destructive, spending money, credentials or access, a change of scope), becomes a question: ask it once, with options and a recommendation, the way this session's instructions give for asking the owner, and keep doing the work that does not depend on the answer.
 
-Done means: `review_result` returned `clean` for the commit that is the head now. Show the `run_id`, the `round` and the head commit together.
+Done means: `review_result` returned `clean` with a `head` that equals `git rev-parse HEAD` now, measured from the base the work will merge into. Show the `run_id`, the `round`, `head` and `base` together.

@@ -69,6 +69,7 @@ export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
 import { chooseReviewScope, lastReviewedHead, nextStep, reviewerShortfall, wholeRound, wholeRoundRefusal, withStance } from './pr-review-process.ts'
 import { runGit } from './pr-review-git.ts'
 import { runWorkReview } from './pr-review-work.ts'
+import { answersOf, type ResultAnswer, type ReviewedRange } from './pr-review-result.ts'
 import { isAncestor } from './pr-review-work-git.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
@@ -132,6 +133,10 @@ export interface RunResult {
   round?: number
   /** Why the run ended as it did, for a run that gave no review: could not run, CI failed, or a reviewer errored. Never holds the token. */
   detail?: string
+  /** What the reviewers were shown, when the run reached them. */
+  reviewed?: ReviewedRange
+  /** The reviewers' answers for the result file: each withheld when it holds what looks like a secret, or the token. */
+  answers?: ResultAnswer[]
 }
 
 const CONTEXT_MAX_CHARS = 4000
@@ -555,7 +560,9 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round: wholeRound(runsDir, args.repo, args.number, head), head, ...(args.autoDelta ? { flow: 'pr-auto' as const } : {}) })
     : undefined
   if (next) print(`NEXT: ${next}`)
-  return { exitCode: exitCodeOf(verdict), verdict, outDir, results, round, ...(next ? { next } : {}), ...errorDetail(results, [token]) }
+  const baseRef = typeof pull?.base?.ref === 'string' && pull.base.ref ? withoutSecret(pull.base.ref, token).slice(0, 255) : null
+  const reviewed: ReviewedRange = { head, base, baseRef, fromHead: delta ? delta.fromHead : null, scope: delta ? 'delta' : 'whole' }
+  return { exitCode: exitCodeOf(verdict), verdict, outDir, results, round, ...(next ? { next } : {}), ...errorDetail(results, [token]), reviewed, answers: answersOf(results, [token]) }
 }
 
 const CI_DETAIL_CHARS = 3000
@@ -596,7 +603,8 @@ async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     { repoDir: args.repoDir ?? '', base: args.base, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
     { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir) }
   )
-  return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...errorDetail(r.results, secrets) }
+  const reviewed: ReviewedRange = { head: r.head, base: r.base, baseRef: r.baseRef, fromHead: r.fromHead, scope: r.fromHead ? 'delta' : 'whole' }
+  return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...errorDetail(r.results, secrets), reviewed, answers: answersOf(r.results, secrets) }
 }
 
 /** Branch (design review) mode: no PR, no forge call, no token. See pr-review-branch.ts. */
@@ -605,7 +613,7 @@ async function runBranch(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     { repo: args.repo, branch: args.branch!, artifacts: args.artifacts ?? [], repoDir: args.repoDir, since: args.since, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
     { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, fence: deps.fence, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir) }
   )
-  return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, ...errorDetail(r.results) }
+  return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, ...errorDetail(r.results), answers: answersOf(r.results) }
 }
 
 /** An error message plus its cause's code and message, so "fetch failed" says why (DNS, TLS, refused). */

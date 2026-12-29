@@ -157,22 +157,23 @@ export function localKey(folder: string): string {
 }
 
 /**
- * The key a work review's rounds are counted under: `OWNER/REPO` from the URL of `origin` when it
- * has that shape, else `local/<folder name>`. The configuration file is read as text, so nothing
- * in it is followed or run.
+ * `OWNER/REPO` from the URL of `origin`, when it has that shape, else null. The configuration
+ * file is read as text, so nothing in it is followed or run.
  */
-export async function repositoryKey(run: GitRunner, root: string): Promise<string> {
+export async function originKey(run: GitRunner, root: string): Promise<string | null> {
   try {
     const r = await run(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
     const file = path.join(r.stdout.trim(), 'config')
-    if (r.code === 0 && r.stdout.trim() && fs.statSync(file).size <= MAX_CONFIG_BYTES) {
-      const key = ownerRepoOf(originUrlIn(fs.readFileSync(file, 'utf8')) ?? '')
-      if (key) return key
-    }
+    if (r.code === 0 && r.stdout.trim() && fs.statSync(file).size <= MAX_CONFIG_BYTES) return ownerRepoOf(originUrlIn(fs.readFileSync(file, 'utf8')) ?? '')
   } catch {
-    // No readable configuration: the folder's name stands for the repository.
+    // No readable configuration.
   }
-  return localKey(root)
+  return null
+}
+
+/** The key a work review's rounds are counted under: `originKey`, else `local/<folder name>`. */
+export async function repositoryKey(run: GitRunner, root: string): Promise<string> {
+  return (await originKey(run, root)) ?? localKey(root)
 }
 
 // ---------------------------------------------------------------------------

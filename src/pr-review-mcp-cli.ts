@@ -10,10 +10,9 @@
  */
 import os from 'node:os'
 import path from 'node:path'
-import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
-import { createMcpServer, isProcessAlive, randomRunId, startDetachedReview } from './pr-review-mcp.ts'
+import { MAX_LINE_BYTES, createLineReader, createMcpServer, inspectRepo, isProcessAlive, randomRunId, startDetachedReview } from './pr-review-mcp.ts'
 
 function configPathOf(argv: readonly string[]): string {
   const at = argv.indexOf('--config')
@@ -35,20 +34,33 @@ const server = createMcpServer({
   newRunId: randomRunId,
   startReview: (args, logFile) => startDetachedReview(cliPath, args, logFile),
   isProcessAlive,
+  inspectRepo,
   log
 })
 
 // A client that goes away closes the pipe: writing to it must not end the process with an error.
 process.stdout.on('error', () => process.exit(0))
 
-const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
-input.on('line', (line) => {
-  if (!line.trim()) return
-  server.handleLine(line).then(
-    (answer) => {
-      if (answer !== null) process.stdout.write(answer + '\n')
-    },
-    (err) => log(`a message could not be handled: ${err?.stack || err}`)
-  )
+// Lines are cut here, not by readline: a line without an end would grow in memory without limit.
+const reader = createLineReader(
+  MAX_LINE_BYTES,
+  (line) => {
+    if (!line.trim()) return
+    server.handleLine(line).then(
+      (answer) => {
+        if (answer !== null) process.stdout.write(answer + '\n')
+      },
+      (err) => log(`a message could not be handled: ${err?.stack || err}`)
+    )
+  },
+  () => {
+    log(`a line of input longer than ${MAX_LINE_BYTES} bytes was dropped`)
+    process.stdout.write(server.tooLongLine() + '\n')
+  }
+)
+process.stdin.on('data', (chunk: Buffer) => reader.push(chunk))
+process.stdin.on('end', () => {
+  reader.end()
+  process.exit(0)
 })
-input.on('close', () => process.exit(0))
+process.stdin.on('error', () => process.exit(0))

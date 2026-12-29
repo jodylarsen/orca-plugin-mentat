@@ -23,7 +23,7 @@ const missing = wanted.filter((a) => !process.argv.includes(a))
 let prompt = ''
 process.stdin.on('data', (chunk) => (prompt += chunk))
 process.stdin.on('end', () => {
-  const marked = /^\\+.*BUG_MARKER/m.test(prompt)
+  const marked = /^\\+.*BUG_MARKER/m.test(prompt) && !prompt.includes('EVIDENCE_MARKER')
   const result = missing.length
     ? ''
     : marked
@@ -50,6 +50,8 @@ function tempDir(): string {
 interface Client {
   request: (method: string, params?: unknown) => Promise<any>
   notify: (method: string) => void
+  /** Write these bytes to the server's input as they are. */
+  raw: (text: string) => void
   lines: string[]
   stderr: () => string
   close: () => Promise<number | null>
@@ -74,6 +76,7 @@ function startServer(configPath: string): Client {
     lines,
     stderr: () => stderr,
     notify: (method) => void child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method }) + '\n'),
+    raw: (text) => void child.stdin.write(text),
     request: (method, params) =>
       new Promise((resolve, reject) => {
         const id = nextId++
@@ -150,7 +153,9 @@ describe('mentat MCP server: end to end with real processes', { skip: process.pl
     assert.equal(first.verdict, 'clean', JSON.stringify(first))
     assert.equal(first.round, 1)
     assert.equal(first.detail, null)
-    assert.equal(first.next, `The review is clean for head ${head1.slice(0, 12)} only. A new commit needs a new review.`)
+    const base = git('rev-parse', 'origin/main')
+    assert.equal(first.next, `The review is clean for head ${head1.slice(0, 12)} only, measured against origin/main (merge base ${base.slice(0, 12)}). A new commit needs a new review.`)
+    assert.deepEqual([first.head, first.base, first.base_ref, first.from_head, first.scope], [head1, base, 'origin/main', null, 'whole'], 'the result names the commit it is for')
     assert.deepEqual(first.answers, [{ reviewer: 'claude', verdict: 'clean', text: 'No findings.\nReviewed head as asked.' }])
 
     const head2 = commit('src/a.ts', 'export const a = 2\nexport const b = 0 // BUG_MARKER\n', 'add b')
@@ -161,12 +166,37 @@ describe('mentat MCP server: end to end with real processes', { skip: process.pl
     assert.equal(second.answers.length, 1)
     assert.equal(second.answers[0].verdict, 'findings')
     assert.match(second.answers[0].text, /^\[High\] src\/a\.ts: the line with BUG_MARKER is a defect\./)
+    assert.equal(second.head, head2)
+
+    // The same head again, with evidence in the context, as the skill says: the new run has its own answer, and the earlier run keeps its own.
+    const third = await review(client, repoDir, 'The marked line is no defect: EVIDENCE_MARKER, the test of b passes.')
+    assert.equal(third.verdict, 'clean', JSON.stringify(third))
+    assert.equal(third.head, head2)
+    assert.equal(third.round, 2, 'a head reviewed again is the same round')
+    const earlier = await callTool(client, 'review_result', { run_id: second.runId })
+    assert.equal(earlier.verdict, 'findings')
+    assert.match(earlier.answers[0].text, /BUG_MARKER is a defect/, 'the earlier run still returns what its own reviewer said')
+    assert.deepEqual(third.answers, [{ reviewer: 'claude', verdict: 'clean', text: 'No findings.\nReviewed head as asked.' }])
+
+    // A pull request is reviewed only from a folder whose origin names its repository.
+    const foreign = await client.request('tools/call', { name: 'review_work', arguments: { repo_dir: repoDir, pr: { repo: 'someone/else', number: 1 } } })
+    assert.equal(foreign.result.isError, true)
+    assert.match(foreign.result.content[0].text, /pr needs a repo_dir whose origin names the repository/)
+
+    // A line of input without an end is dropped at 1 MiB, answered with an error, and the server reads on.
+    const answered = client.lines.length
+    client.raw('{"jsonrpc":"2.0","id":999999,"method":"ping","params":{"pad":"' + 'x'.repeat(1024 * 1024 + 10) + '"}}\n')
+    assert.deepEqual((await client.request('ping', {})).result, {})
+    const dropped = client.lines.slice(answered).map((l) => JSON.parse(l)).find((m) => m.error)
+    assert.deepEqual([dropped?.id, dropped?.error.code], [null, -32600], client.lines.slice(answered).join('\n'))
+    assert.equal(client.lines.slice(answered).some((l) => JSON.parse(l).id === 999999), false, 'the long line was not handled')
 
     // What the runs left on disk: a verdict of kind work for each head, and a run folder that holds the review's own output.
     const workDir = path.join(stateDir, 'pr-review', 'work')
     const verdicts = fs.readdirSync(workDir).map((f) => readVerdictFile(path.join(workDir, f, 'verdict.json')))
     const heads = verdicts.map((v) => (v.ok && v.verdict.kind === 'work' ? `${v.verdict.head} ${v.verdict.verdict} ${v.verdict.branch} ${v.verdict.baseRef}` : 'invalid')).sort()
-    assert.deepEqual(heads, [`${head1} clean feat/x origin/main`, `${head2} findings feat/x origin/main`].sort())
+    // One folder per head: the newest run on the second head, the clean one, is what it holds now.
+    assert.deepEqual(heads, [`${head1} clean feat/x origin/main`, `${head2} clean feat/x origin/main`].sort())
     const runDir = path.join(stateDir, 'pr-review', 'mcp-runs', second.runId)
     assert.deepEqual(fs.readdirSync(runDir).sort(), ['context.txt', 'output.log', 'result.json', 'run.json'])
     assert.match(fs.readFileSync(path.join(runDir, 'output.log'), 'utf8'), /VERDICT FINDINGS local\/repo branch feat\/x /)
@@ -207,6 +237,11 @@ describe('mentat MCP server: end to end with real processes', { skip: process.pl
     const busy = await second.request('tools/call', { name: 'review_work', arguments: { repo_dir: repoDir, base: 'main' } })
     assert.equal(busy.result.isError, true, 'the review of the first server still holds the folder')
     assert.match(busy.result.content[0].text, new RegExp(`already running \\(run_id ${started.run_id}\\)`))
+    // A folder inside the work tree is the same work tree.
+    fs.mkdirSync(path.join(repoDir, 'sub', 'deep'), { recursive: true })
+    const inside = await second.request('tools/call', { name: 'review_work', arguments: { repo_dir: path.join(repoDir, 'sub', 'deep'), base: 'main' } })
+    assert.equal(inside.result.isError, true, JSON.stringify(inside.result))
+    assert.match(inside.result.content[0].text, new RegExp(`a review of this work tree is already running \\(run_id ${started.run_id}\\)`))
     let result: any = { status: 'running' }
     for (let i = 0; i < 30 && result.status === 'running'; i++) result = await callTool(second, 'review_result', { run_id: started.run_id, wait_seconds: 5 })
     assert.equal(result.verdict, 'clean', JSON.stringify(result))
