@@ -106,6 +106,19 @@ describe('a pause made in the panel', () => {
     assert.equal(world.sent.length, 1)
   })
 
+  it('holds and shows a session the map saw under the later handle of a paused one', async () => {
+    const { world, pass, paused, click } = await setup([session('s1', { handle: 'term_1', pane: PANE }), DIRTY], [session('n1', { handle: 'term_n' }), tree()])
+    await click('s1')
+    world.sessions[0].handle = 'term_2'
+    await paused()
+    world.sessions[0].id = 's9'
+    assert.deepEqual(await paused(), [['n1', false], ['s9', true]])
+    await pass()
+    assert.deepEqual(world.sent.map((n) => n.identity.sessionId), ['n1'])
+    await click('s9')
+    assert.deepEqual(await paused(), [['n1', false], ['s9', false]])
+  })
+
   it('never does the opposite of what the button said when the map was old', async () => {
     const { paths, w } = await setup([session('s1', { handle: 'term_1' }), DIRTY])
     const press = (paused: boolean) => w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1', paused })

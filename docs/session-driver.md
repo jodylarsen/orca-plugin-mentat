@@ -686,18 +686,21 @@ policy-approved.json                 the approved copy of the project rules
   session without one, and an open owner question names the terminal that raised it. Such a hold is for
   every session under that handle or node, whoever is there now, and also for every session bound to it,
   under any handle that session has now. `held-sessions.json` has the session IDs behind each stored hold
-  (`src/driver-held-sessions.ts`): while a hold is stored, every session that a pass sees under its name
-  is bound to it, and for a pause also every one the panel shows there. So a terminal stays held when
-  `/clear` gives its agent another ID and it then gets another handle. At most 32 are kept for each hold,
-  the last seen under its name (`MAX_SESSIONS_PER_HOLD`). Being bound only adds sessions to a hold: one
-  held too many can be resumed, one held too few gets a message the owner had stopped. The first pass
-  after the hold is lifted or the question is answered drops the entry, and all its sessions are free
-  again. While a project is excluded its questions are not read, and what is remembered of them is kept.
-  When the file cannot be read or written, nothing is sent or run. The mind map shows a session as paused
-  by the same rule, and its button lifts the pause that holds it, for everybody under that pause. A button
-  sends what it said, Pause or Resume, so an old page never does the opposite. A session held by two
-  pauses needs two Resumes. The map also lists the pauses that hold no session it has a node for
-  ("terminal gone" when Orca no longer lists them), so that every stored pause can be lifted.
+  and the last known handle of each (`src/driver-held-sessions.ts`): while a hold is stored, every session
+  that a pass sees under its name is bound to it, and for a pause also every one the panel shows there.
+  The hold is also for the handle that each bound session has now, or had when it was last listed, and
+  whoever is seen there is bound as well. So a terminal stays held through `/clear`, which gives its agent
+  another ID, and through a reconnect, which gives it another handle, in any order. At most 32 sessions
+  are bound to a hold (`MAX_SESSIONS_PER_HOLD`): the first always, and the last seen of the others. Being
+  bound only adds sessions to a hold: one held too many can be resumed, one held too few gets a message
+  the owner had stopped. The first pass after the hold is lifted or the question is answered drops the
+  entry, and all its sessions are free again. While a project is excluded its questions are not read, and
+  what is remembered of them is kept. When the file cannot be read or written, nothing is sent or run. The
+  mind map shows a session as paused by the same rule, and its button lifts the pause that holds it, for
+  everybody under that pause. A button sends what it said, Pause or Resume, so an old page never does the
+  opposite. A session held by two pauses needs two Resumes. The map also lists the pauses that hold no
+  session it has a node for ("terminal gone" when Orca no longer lists them), so that every stored pause
+  can be lifted.
 - **Lock.** A pass, a gate run and an owner action share it, and it is kept while any of them needs
   it. A lock file created with exclusive create, holding the process ID and refreshed with
   the heartbeat. A lock whose process is gone or whose heartbeat is older than three intervals is
@@ -1077,14 +1080,14 @@ Sessions:
 - A hold that was stored while no pass ran and nobody used the panel, and whose session got another handle
   before the next pass, goes by its old handle: whose it was cannot be learned any more. The same goes for
   a question asked while its project was excluded.
-- A hold binds at most 32 sessions. When more pass through its handle, those seen there longest ago are
-  dropped, the one it was made for among them; a dropped session is held again only while it is under that
-  handle. IDs of sessions that are gone are not dropped earlier: Orca does not list an agent that was put
-  to sleep in the middle of a turn, so one missing for days can come back.
-- Whoever was once seen under a held handle stays held until the hold is lifted, also after moving on.
-- Sessions are bound only through the handle the hold is stored under, not through a later handle of a
-  bound session. When a held terminal gets another handle first and its agent then runs `/clear`, the new
-  session is not held.
+- A hold binds at most 32 sessions: the first, and the last seen of the others. A dropped session is held
+  again only while it is under a handle of the hold. IDs of sessions that are gone are not dropped earlier:
+  Orca does not list an agent that was put to sleep in the middle of a turn, so one missing for days can
+  come back.
+- A hold can spread: whoever was once seen under a handle of it stays held, and so does the handle that
+  session has next, until the hold is lifted. The mind map shows all of them as paused.
+- A session that got another ID and another handle between two looks at Orca's lists, by a pass or by the
+  mind map, is not known as the same one. It is held only when its pane is what the hold was stored under.
 - Two Orca processes that store this memory at the very same moment can lose a binding. The hold still goes
   by handle, and whoever is under it then is bound again; one that had moved on by then is not.
 - A choice that is asked for without a question mark or one of the known phrases ("Pick one:" and a list) is

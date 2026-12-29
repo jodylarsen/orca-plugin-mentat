@@ -118,6 +118,31 @@ describe('a paused session', () => {
     assert.deepEqual([world.sent.map((n) => n.identity.sessionId), world.started.length], [['s9'], 1])
   })
 
+  it('stays paused when its terminal gets another handle and then a new session ID', async () => {
+    const { home, world, pass, pause } = setup([session('s1', { handle: 'term_1' }), DIRTY], [session('g1', { handle: 'term_g' }), tree()], [session('n1', { handle: 'term_n' }), DIRTY])
+    world.policy = policyWith({ example: { base: 'main', gates: [LINT] } })
+    for (const handle of ['term_1', 'term_g']) pause(handle)
+    await pass()
+    const [s1, g1] = world.sessions
+    Object.assign(s1, { handle: 'term_2', pane: 'tab-s1:leaf-s1' })
+    Object.assign(g1, { handle: 'term_h', pane: 'tab-g1:leaf-g1' })
+    await pass()
+    Object.assign(s1, { id: 's9' })
+    Object.assign(g1, { id: 'g9' })
+    await pass()
+    // And once more round: the new session gets another handle and is cleared too.
+    Object.assign(s1, { handle: 'term_3' })
+    await pass()
+    Object.assign(s1, { id: 's10' })
+    await pass()
+    assert.deepEqual([[...new Set(world.sent.map((n) => n.identity.sessionId))], world.started], [['n1'], []], 'only the neighbour is driven')
+    assert.equal(recordOf(home, 's10').state, 'paused')
+    for (const handle of ['term_1', 'term_g']) pause(handle)
+    world.sent.length = 0
+    await pass()
+    assert.deepEqual([world.sent.map((n) => n.identity.sessionId).filter((id) => id !== 'n1'), world.started.length], [['s10'], 1])
+  })
+
   it('is one of the newest of many that pass through its terminal, and one Resume frees them all', async () => {
     const { home, world, pass, pause } = setup()
     pause('term_1')
@@ -128,18 +153,18 @@ describe('a paused session', () => {
       await pass()
     }
     const stored = JSON.parse(fs.readFileSync(path.join(driverPaths(home).dir, 'held-sessions.json'), 'utf8'))
-    const newest = passing.slice(-MAX_SESSIONS_PER_HOLD).map((s) => s.id)
-    assert.deepEqual(stored.holds['pause:term_1'].sessions, newest)
+    const newest = ['s0', ...passing.slice(1 - MAX_SESSIONS_PER_HOLD).map((s) => s.id)]
+    assert.deepEqual(stored.holds['pause:term_1'].sessions, newest, 'the session it was made for stays in the list')
 
     // The newest are held under handles of their own, and so is whoever is in the terminal now, one of the dropped included.
     world.sessions = passing.filter((s) => newest.includes(s.id)).map((s) => ({ ...s, handle: `term_${s.id}` }))
     assert.equal((await pass()).sent, 0)
-    world.sessions = [passing[0]]
+    world.sessions = [passing[1]]
     assert.equal((await pass()).sent, 0)
     pause('term_1')
-    world.sessions = [passing[0], { ...passing[39], handle: 'term_s39' }]
+    world.sessions = [passing[1], { ...passing[39], handle: 'term_s39' }]
     await pass()
-    assert.deepEqual(world.sent.map((n) => n.identity.sessionId).sort(), ['s0', 's39'])
+    assert.deepEqual(world.sent.map((n) => n.identity.sessionId).sort(), ['s1', 's39'])
   })
 
   it('binds nobody through a handle that is not held itself', async () => {
@@ -256,12 +281,30 @@ describe('a session with an open owner question', () => {
     assert.deepEqual([s.world.sent.map((n) => n.identity.sessionId), s.world.started.length], [['s9'], 1])
   })
 
+  it('is held when its terminal gets another handle and then a new session ID', async () => {
+    const s = setup([session('s1', { handle: 'term_1' }), DIRTY], [session('g1', { handle: 'term_g' }), tree()])
+    s.world.policy = policyWith({ example: { base: 'main', gates: [LINT] } })
+    decisions(s, 'term_1', 'term_g')
+    await s.pass()
+    s.world.sessions.forEach((x, i) => Object.assign(x, { pane: `tab-${x.id}:leaf-${x.id}`, handle: `term_new${i}` }))
+    await s.pass()
+    s.world.sessions.forEach((x, i) => Object.assign(x, { id: `c${i}` }))
+    for (let i = 0; i < 2; i++) await s.pass()
+    assert.deepEqual([s.world.sent, s.world.started], [[], []])
+    answer(s, 'EX-1')
+    answer(s, 'EX-2')
+    await s.pass()
+    assert.deepEqual([s.world.sent.map((n) => n.identity.sessionId), s.world.started.length], [['c0'], 1])
+  })
+
   it('is held under another handle also after its project was excluded for a while', async () => {
     const s = setup([session('s1', { handle: 'term_1' }), DIRTY])
     decisions(s, 'term_1')
     await s.pass()
     s.owner.excludedProjects = 'example'
     s.world.sessions[0].handle = 'term_2'
+    assert.equal((await s.pass()).sent, 0)
+    Object.assign(s.world.sessions[0], { id: 's9', pane: 'tab-s1:leaf-s1' })
     assert.equal((await s.pass()).sent, 0)
     s.owner.excludedProjects = ''
     assert.equal((await s.pass()).sent, 0)
