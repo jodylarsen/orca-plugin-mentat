@@ -206,8 +206,15 @@ function reportContradictions({ criteria, files, gatesWaived, gates }: ProjectPo
   if (files && !waitsForFiles) report('it lists files, but its criteria do not name "file-exists"')
 }
 
+/** What follows the remote's or the worktree's current branch: a pull request against it would be one against a branch called `HEAD`. */
+const NO_BRANCH: readonly unknown[] = ['HEAD', 'origin/HEAD']
+
 function readBase(value: unknown, report: Report): string {
   if (value === undefined) return ''
+  if (NO_BRANCH.includes(value)) {
+    report('base must be the name of a branch, not HEAD; name the branch, or leave the base out for the default branch')
+    return ''
+  }
   if (typeof value === 'string' && !value.startsWith('-') && !/\s/.test(value) && !INVISIBLE_RE.test(value)) return value
   report('base must be a branch name')
   return ''

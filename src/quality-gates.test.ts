@@ -211,6 +211,14 @@ describe('parsePolicy', () => {
       })
     }
 
+    for (const base of ['HEAD', 'origin/HEAD']) {
+      it(`refuses ${base} as a base, which names no branch, and says what to write`, () => {
+        const { config, problems } = parsePolicy(fileWithProject({ base }))
+        assert.deepEqual([config.projects, problems.length], [{}, 1])
+        assert.match(problems[0], /example.*base must be the name of a branch, not HEAD; name the branch, or leave the base out for the default branch/)
+      })
+    }
+
     it('names a bad gate, not a missing one, when the only required gate has a problem', () => {
       const { problems } = parsePolicy(fileWithProject({ criteria: ['gates-pass'], gates: [gate({ id: 'a b' })] }))
       assert.equal(problems.length, 1, problems.join('; '))
