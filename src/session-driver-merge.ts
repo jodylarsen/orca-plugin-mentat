@@ -188,8 +188,13 @@ export const openMergesIn = (record: DriverRecord, isHere: (worktreePath: string
   return openMerges(record).filter((m) => keys.has(m.workKey))
 }
 
+/** A merge that waits for the owner, as the sessions of its worktree see it. `session`: the label of the one that made it, on whose row it is acknowledged; absent for a session's own. */
+export interface WorktreeMerge extends OpenMerge {
+  session?: string
+}
+
 /** A session's own open merges and those of others. One that just moved with its work counts once. */
-export const withMergesOfOthers = (own: readonly OpenMerge[], others: readonly OpenMerge[] = []): OpenMerge[] => [
+export const withMergesOfOthers = (own: readonly OpenMerge[], others: readonly WorktreeMerge[] = []): WorktreeMerge[] => [
   ...own,
   ...others.filter((o) => !own.some((m) => m.workKey === o.workKey && m.pr === o.pr))
 ]

@@ -148,7 +148,7 @@ export interface DriverRecord {
   unverified?: CriterionKind[]
   /** The gates of this tip are due and wait for the one gate slot of the machine. */
   slotWait?: { since: number; tip: string }
-  /** Until when time passed that does not count towards a stall: a wait for the gate slot, or a run of the work's own gates. */
+  /** Until when time passed that does not count towards a stall: a wait for the gate slot, a run of the work's own gates, or a merge of another session that waits for the owner. */
   excusedUntil?: number
   /** The stop of the session that is in the journal already: its status and since when. */
   notedStop?: { status: AgentState; at: number }

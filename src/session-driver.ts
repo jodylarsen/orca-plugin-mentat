@@ -13,7 +13,7 @@ import { siblingNote } from './driver-listed-twice'
 import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { mergeNews, openMergesOf, shownUnverified, withKnownMerge, withMergesOfOthers, withMergeMarks, withMergeRead } from './session-driver-merge'
-import { applyRules, capIsPast, newsAbout, offersDueStep, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
+import { applyRules, capIsPast, newsAbout, offersDueStep, waitsOnMergeOfOthers, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { trackInterruption, type Interruption } from './session-driver-interruption'
 import { baseKept, resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
@@ -524,8 +524,9 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
   const waited = resolved.changed ? undefined : base.slotWait
   const slotWait = isHeld ? waited : trackSlotWait(guards, waited, input)
   // Only while another session is seen in the slot: a run that could start and does not is a standstill.
-  // A run of the required gates has a state of its own, which is no stall.
-  const excused = guards.slotWait === true || facts.gates?.advisoryRunning === true
+  // A run of the required gates has a state of its own, which is no stall. A merge of another session is told of there.
+  const waitsForOthers = verdict.rule === 'merged-unverified' && waitsOnMergeOfOthers(ctx)
+  const excused = guards.slotWait === true || facts.gates?.advisoryRunning === true || waitsForOthers
   const excusedUntil = excused ? now : base.excusedUntil
   const quietSince = isHeld && unread ? unread.since : quietSinceOf({ stateSince, lastProgressAt, excusedUntil })
   const wait = trackWait(verdict, base.wait, now)

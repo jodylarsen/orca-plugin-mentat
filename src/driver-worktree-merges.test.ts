@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import { afterEach, describe, it } from 'node:test'
-import { MINUTE, pullRequest, session, tree } from './fixtures/driver-fakes'
+import { HOUR, MINUTE, pullRequest, session, tree } from './fixtures/driver-fakes'
 import { acknowledge, serviceFake } from './fixtures/driver-service-fake'
 
 const dirs: string[] = []
@@ -42,6 +42,23 @@ describe('a merge another session of the worktree made', () => {
     assert.deepEqual(await acknowledge(s, 's1'), { ok: true })
     await s.pass(2 * MINUTE)
     assert.deepEqual([s.world.sent.map((m) => [m.identity.sessionId, /exit routine/.test(m.body)]), s.listed()], [[['s2', true]], []])
+  })
+
+  it('is told of once, for its own session, however long it waits; the row of the other says whose merge it is', async () => {
+    const s = await takenOver()
+    const [note] = s.world.notes
+    for (let i = 0; i < 8; i++) await s.pass(HOUR)
+    assert.deepEqual([s.world.notes.filter((n) => n.startsWith('Session s2')), s.journal('alarm').filter((e) => e.key === 'local:s2'), s.journal('escalate').filter((e) => e.key === 'local:s2')], [[], [], []])
+    assert.deepEqual([s.world.notes, s.listed()], [[note], ['s1']])
+    assert.doesNotMatch(s.service().note(), /^> session: "Session s2"/m)
+    assert.match(s.row('s2')?.reason ?? '', /PR #7 of "feat-a".*The merge is of session "Session s1"/)
+    assert.match(s.row('s2')?.next ?? '', /acknowledge the merge at session "Session s1"/)
+    assert.deepEqual(await acknowledge(s, 's1'), { ok: true })
+    assert.doesNotMatch(s.row('s2')?.reason ?? '', /s1/)
+    await s.pass(2 * MINUTE)
+    assert.deepEqual([s.world.sent.map((m) => m.identity.sessionId), s.world.notes], [['s2'], [note]], 'the wait is over: the exit routine, and no stall for the time before it')
+    for (let i = 0; i < 3; i++) await s.pass(HOUR)
+    assert.ok(s.world.notes.some((n) => n.startsWith('Session s2')), 'its own step can stall')
   })
 
   it('is asked about again right before the exit routine goes out', async () => {

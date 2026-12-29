@@ -28,6 +28,7 @@ import type {
 import { DOUBLE_HOLD_TEXT, type DoubleHold, type SiblingListing } from './driver-listed-twice'
 import type { ForgePart, PinFact } from './driver-forge-types'
 import { isBlockedByText, isPaused, type Due } from './session-driver-guards'
+import type { WorktreeMerge } from './session-driver-merge'
 import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
 import {
   commitStep,
@@ -85,7 +86,7 @@ export interface Context {
   /** The merges without all their checks that the owner has not acknowledged, of this work and of the branches the session left. */
   unacknowledged: OpenMerge[]
   /** Those, and the ones other sessions made in this worktree. While there is one, nobody is asked to close out. */
-  mergesInWorktree: OpenMerge[]
+  mergesInWorktree: WorktreeMerge[]
   interrupted: boolean
   failedGateTips: string[]
   failedCiHeads: string[]
@@ -109,7 +110,7 @@ export interface DecideInput {
   now: number
   ownerCriteria?: readonly Criterion[]
   /** Merges other sessions made in the same worktree that wait for the owner: closing out may remove what the owner wants to look at. */
-  worktreeMerges?: readonly OpenMerge[]
+  worktreeMerges?: readonly WorktreeMerge[]
   /** Label of the session in the same worktree that carries the work. This one is then not driven. */
   shadowedBy?: string
 }
@@ -170,6 +171,19 @@ const treeUnknown = (reason: string): Verdict => factsUnknown(`It is not known w
 function mergesText([first, ...more]: readonly OpenMerge[]): string {
   const rest = more.length > 0 ? ` (and ${more.length} more such ${more.length === 1 ? 'merge' : 'merges'})` : ''
   return `PR #${first.pr} of ${quoteName(first.branch)} was merged without ${first.unverified.join(', ')}${rest}`
+}
+
+/** Merges only other sessions made: this one waits for the owner's word on them, which is given on their rows. */
+export const waitsOnMergeOfOthers = ({ unacknowledged, mergesInWorktree }: Pick<Context, 'unacknowledged' | 'mergesInWorktree'>): boolean => unacknowledged.length === 0 && mergesInWorktree.length > 0
+
+/** Rule 5a. */
+function unacknowledgedMerge(ctx: Context): Verdict {
+  const reason = `${mergesText(ctx.mergesInWorktree)}, and the owner has not acknowledged that.`
+  if (!waitsOnMergeOfOthers(ctx)) return { state: 'merged', rule: 'merged-unverified', reason, next: 'acknowledge the merge in the Driver tab' }
+  // One is enough: when its merges are acknowledged, the next one is named.
+  const [{ session = '' }] = ctx.mergesInWorktree
+  const by = quoteName(session, 80)
+  return { state: 'merged', rule: 'merged-unverified', reason: `${reason} The merge is of session ${by}, and this session closes out after it.`, next: `acknowledge the merge at session ${by} in the Driver tab` }
 }
 
 /** States in which a session shows something of its own over finished work. */
@@ -263,8 +277,7 @@ function finishedRules(ctx: WorkContext): Verdict | null {
   if (!isFinished(ctx)) return null
   const { present } = ctx.input.facts.session
   if (present && ctx.mergesInWorktree.length > 0) {
-    const reason = `${mergesText(ctx.mergesInWorktree)}, and the owner has not acknowledged that.`
-    return { state: 'merged', rule: 'merged-unverified', reason, next: 'acknowledge the merge in the Driver tab' }
+    return unacknowledgedMerge(ctx)
   }
   if (present && MERGE_KINDS.some((kind) => wants(ctx, kind))) {
     // The exit routine may remove the worktree.

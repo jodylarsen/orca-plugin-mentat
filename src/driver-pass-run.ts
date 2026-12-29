@@ -3,7 +3,7 @@
  * dependencies, its running state, and the only two ways it writes: a journal line, and a change to
  * one record made in a single synchronous step, so that no other write can come in between.
  */
-import type { DriverPolicyConfig, DriverDecision, DriverRecord, DriverView, GateDef, JournalEntry, NudgeRecord, OpenMerge, SessionFacts, SessionIdentity } from './driver-types'
+import type { DriverPolicyConfig, DriverDecision, DriverRecord, DriverView, GateDef, JournalEntry, NudgeRecord, SessionFacts, SessionIdentity } from './driver-types'
 import type { FactContext, FactDeps, RemoteFacts, Target, World } from './driver-pass-facts'
 import type { FolderState } from './driver-folder-health'
 import { sessionLabel } from './driver-pass-facts'
@@ -11,6 +11,7 @@ import type { DeliveryLedger } from './driver-deliveries'
 import type { PolicyState } from './driver-policy-store'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { errorText } from './driver-scrub'
+import type { WorktreeMerge } from './session-driver-merge'
 import { appendJournal, readRecord, writeRecord, type DriverPaths } from './driver-store'
 
 export interface NudgeRequest {
@@ -97,7 +98,7 @@ export interface Outcome {
   /** An earlier message to this session may or may not have left: none is sent in this pass. */
   recovered: boolean
   /** Merges other sessions made in this worktree that wait for the owner. */
-  worktreeMerges: OpenMerge[]
+  worktreeMerges: WorktreeMerge[]
 }
 
 export interface PassRun {

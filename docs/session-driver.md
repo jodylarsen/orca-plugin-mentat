@@ -189,7 +189,9 @@ also after an acknowledgement; none when a check goes away. The mark stays when 
 and it holds the exit routine there too: a session is asked to close out only when no merge of any of its
 branches waits for the owner. The same holds for a merge another session made in the same worktree, whether
 that session is there or gone (`mergesOfOthers`): an exit routine may remove the worktree the owner wants to
-look into. The merge stays with the session that made it, so it is on the list once.
+look into. The merge stays with the session that made it, so it is on the list once. The row of a session
+that only waits for such a merge names the session whose row has the button; its own wait is no stall, and
+after the acknowledgement its stall time starts.
 
 A mark speaks of its own pull request only. A check leaves it when it is seen met for that pull request
 (CI and the review on the head that was merged, gates on the tip the mark was made at), or when the owner
