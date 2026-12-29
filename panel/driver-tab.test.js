@@ -1,0 +1,162 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { WORK_STATES, workStateLabel, workStateMachineView, workStateUrgency } from '../src/work-states'
+import { CRITERION_KINDS } from '../src/work-item'
+import { CRITERION_LABELS, driverTabHtml, EDITABLE_CRITERIA, heartbeat, journalText, pathMachine, STATE_ORDER } from './driver-tab.js'
+import { esc } from './mindmap.js'
+import { buildDiagramModel } from './state-diagram.js'
+
+const XSS = '"><img src=x onerror=1>'
+const T0 = Date.UTC(2031, 0, 2, 3, 4, 5)
+const SHA = 'a'.repeat(64)
+const machine = workStateMachineView()
+
+const session = (over = {}) => ({
+  key: 'local:s1', label: 'fix parser', project: 'example', host: 'local', worktreePath: '/work/repo', branch: 'fix-x',
+  state: 'needs_push', since: T0, rule: 'push', reason: 'The branch has no remote branch.', next: 'push the branch',
+  criteria: [{ id: 'C1', kind: 'committed', status: 'met', evidence: 'the tree is clean' }], nudges: 0, ...over
+})
+const gate = (over = {}) => ({ id: 'lint', kind: 'lint', command: 'cargo clippy -- -D warnings', cwd: '.', timeoutSeconds: 1800, required: true, ...over })
+const rules = (over = {}) => ({
+  file: '/work/driver-projects.json', found: true, sha256: SHA, approved: false, problems: [],
+  projects: [{ project: 'example', base: 'main', gates: [gate()], missingKinds: ['test', 'static-analysis'] }], ...over
+})
+const view = (over = {}) => ({
+  mode: 'observe', running: true, lastPassAt: T0 - 120_000, lastPassMs: 1400, actProjects: [], counts: {}, withoutCriteria: 0,
+  sessions: [], escalations: [], gates: rules(), recent: [], ...over
+})
+const render = (v, ui = {}) => driverTabHtml(v, ui, { machine, nowMs: T0 })
+const approveButton = /data-driver-action="approve-rules"/
+
+test('driver tab: state order and criteria match their definitions in src', () => {
+  assert.deepEqual([...STATE_ORDER].sort(), [...WORK_STATES].sort())
+  const ranks = STATE_ORDER.map(workStateUrgency)
+  assert.deepEqual(ranks, [...ranks].sort((a, b) => a - b))
+  assert.deepEqual(Object.keys(CRITERION_LABELS).sort(), [...CRITERION_KINDS].sort())
+  assert.equal(EDITABLE_CRITERIA.includes('file-exists'), false)
+})
+
+test('driver tab: every dynamic field is escaped', () => {
+  const s = session({
+    key: XSS, label: XSS, project: XSS, host: XSS, worktreePath: XSS, branch: XSS, agent: XSS, state: XSS, reason: XSS, next: XSS, held: XSS, prUrl: `https://x/${XSS}`,
+    criteria: [{ id: XSS, kind: XSS, status: XSS, evidence: XSS }, { id: 'C2', kind: 'owner-accepted', status: 'unmet', evidence: XSS }]
+  })
+  const entry = { at: T0, key: XSS, label: XSS, from: XSS, to: XSS, rule: 'push', event: 'state', result: 'done', mode: 'act', detail: XSS }
+  const v = view({
+    mode: XSS, error: XSS, actProjects: [XSS], settingsProblems: [XSS], sessions: [s, { ...s, prUrl: XSS }], escalations: [s], counts: { blocked: XSS },
+    gates: rules({
+      file: XSS, sha256: XSS, problems: [XSS],
+      projects: [{ project: XSS, base: XSS, criteria: [XSS], gates: [gate({ id: XSS, kind: XSS, command: XSS, cwd: XSS, timeoutSeconds: XSS })], missingKinds: [XSS] }]
+    }),
+    recent: [entry, { ...entry, event: XSS, result: XSS }, { ...entry, event: 'alarm' }]
+  })
+  const uis = [{}, { error: XSS, editor: { key: XSS, kinds: [] }, confirm: { kind: 'act', projects: [XSS] } }]
+  for (const ui of uis) {
+    for (const gates of [v.gates, { ...v.gates, found: false }, { ...v.gates, approved: true }]) {
+      const html = render({ ...v, gates }, ui)
+      assert.equal(html.includes('<img'), false)
+      // Every quote of the payload was escaped, so none could close an attribute.
+      assert.equal(html.includes('">&lt;img'), false)
+      assert.ok(html.includes(esc(XSS)))
+    }
+  }
+})
+
+test('driver tab: Approve is offered only for rules that were read, have no problem and are not approved', () => {
+  const shown = render(view())
+  assert.match(shown, approveButton)
+  assert.ok(shown.includes(`data-sha256="${SHA}"`))
+  assert.ok(shown.includes(`>${SHA.slice(0, 12)}</code>`))
+  for (const over of [{ problems: ['x'] }, { found: false }, { sha256: '' }, { approved: true }]) {
+    assert.doesNotMatch(render(view({ gates: rules(over) })), approveButton, JSON.stringify(over))
+  }
+  assert.match(render(view({ gates: rules({ approved: true }) })), /Approved<\/span> <code title="a{64}">a{12}<\/code>/)
+})
+
+test('driver tab: the rules show every gate in full and what is missing', () => {
+  const html = render(view({ gates: rules({ projects: [{ project: 'example', base: 'main', gates: [gate(), gate({ id: 'guards', required: false })], missingKinds: ['test', 'static-analysis'] }] }) }))
+  for (const text of ['cargo clippy -- -D warnings', 'folder .', '1800 seconds', 'required', 'advisory', 'the default', 'no test gate, no static check']) assert.ok(html.includes(text), text)
+})
+
+test('driver tab: only an https pull request is a link', () => {
+  assert.match(render(view({ sessions: [session({ prUrl: 'https://forge.example/owner/repo/pulls/1' })] })), /data-open-url="https:\/\/forge\.example/)
+  for (const prUrl of ['javascript:alert(1)', 'http://forge.example/1', 'https://', ' https://forge.example']) {
+    const html = render(view({ sessions: [session({ prUrl })] }))
+    assert.equal(html.includes('data-open-url'), false, prUrl)
+    assert.equal(html.includes('href='), false)
+  }
+})
+
+test('driver tab: every state is shown by its label, most urgent first', () => {
+  const counts = Object.fromEntries(WORK_STATES.map((s) => [s, 1]))
+  const html = render(view({ counts, sessions: WORK_STATES.map((state) => session({ key: state, state })) }))
+  const chips = html.match(/<div class="driver-chips">(.*?)<\/div>/s)[1]
+  assert.deepEqual([...chips.matchAll(/">([^<]+) <b>/g)].map((m) => m[1]), STATE_ORDER.map(workStateLabel))
+  for (const raw of WORK_STATES.filter((s) => s.includes('_'))) assert.equal(html.replace(/data-[\w-]+="[^"]*"/g, '').includes(raw), false, raw)
+})
+
+test('driver tab: an empty view says so in each part, and no view is one sentence', () => {
+  const html = render(view({ lastPassAt: null, lastPassMs: null, gates: rules({ found: false, sha256: '', projects: [] }) }))
+  for (const text of ['has not run yet', 'none: it acts nowhere', 'No sessions counted yet.', 'Nothing needs a decision.', 'No session is driven now.', 'There is no project rules file yet.', 'Nothing recorded yet.']) {
+    assert.ok(html.includes(text), text)
+  }
+  assert.match(render(view({ gates: rules({ projects: [] }) })), /The file lists no projects\./)
+  assert.match(driverTabHtml(undefined), /The driver has not reported yet\./)
+})
+
+test('driver tab: heartbeat warns about a late pass, an error and a loop that is not running', () => {
+  assert.deepEqual(heartbeat(view(), T0), { text: 'last pass 2 min ago, took 1.4 s', warning: '' })
+  assert.match(heartbeat(view({ lastPassAt: T0 - 361_000 }), T0).warning, /older/)
+  assert.equal(heartbeat(view({ lastPassAt: T0 - 361_000, intervalSeconds: 600 }), T0).warning, '')
+  assert.match(heartbeat(view({ error: 'boom' }), T0).warning, /boom/)
+  assert.match(heartbeat(view({ running: false }), T0).warning, /not running/)
+  assert.equal(heartbeat(view({ mode: 'off', running: false, lastPassAt: T0 - 9e6 }), T0).warning, '')
+})
+
+test('driver tab: the mode in use is marked, and every button has a type', () => {
+  const html = render(view({ sessions: [session()] }), { editor: { key: 'local:s1', kinds: ['committed'] }, confirm: { kind: 'act', projects: ['example'] } })
+  assert.match(html, /data-driver-focus="mode-observe" data-mode="observe"[^>]*aria-pressed="true"/)
+  assert.equal(html.match(/aria-pressed="true"/g).length, 1)
+  for (const m of html.matchAll(/<button\b[^>]*>/g)) assert.match(m[0], /type="button"/)
+  const names = [...html.matchAll(/data-driver-focus="([^"]*)"/g)].map((m) => m[1])
+  assert.equal(new Set(names).size, names.length, 'focus names are unique')
+})
+
+test('driver tab: criteria carry a word with the mark, Accept shows only while acceptance is missing', () => {
+  const criteria = ['met', 'unmet', 'unknown'].map((status, i) => ({ id: `C${i}`, kind: 'owner-accepted', status, evidence: 'e' }))
+  const html = render(view({ sessions: [session({ criteria })] }))
+  for (const text of ['</span> met</span>', '</span> not met</span>', '</span> not known</span>']) assert.ok(html.includes(text), text)
+  assert.match(html, /data-driver-action="accept"/)
+  assert.doesNotMatch(render(view({ sessions: [session({ criteria: [criteria[0]] })] })), /data-driver-action="accept"/)
+})
+
+test('driver tab: the criteria editor ticks what is chosen and warns about a file criterion', () => {
+  const s = session({ criteria: [{ id: 'C1', kind: 'file-exists', status: 'met', evidence: 'e' }] })
+  const html = render(view({ sessions: [s, session({ key: 'other' })] }), { editor: { key: s.key, kinds: ['pushed'] } })
+  assert.equal(html.match(/type="checkbox"/g).length, EDITABLE_CRITERIA.length)
+  assert.deepEqual([...html.matchAll(/data-driver-criterion="([\w-]+)"[^>]* checked/g)].map((m) => m[1]), ['pushed'])
+  assert.match(html, /Saving here removes that criterion/)
+})
+
+test('driver tab: journal lines tell sent, would, held and alarm apart', () => {
+  const e = { at: T0, key: 'k', to: 'needs_push', rule: 'push', event: 'nudge', result: 'done', mode: 'act' }
+  assert.equal(journalText(e, machine), 'sent a message (needs a push)')
+  assert.equal(journalText({ ...e, result: 'would', mode: 'observe' }, machine), 'would send a message (needs a push)')
+  assert.equal(journalText({ ...e, result: 'would', detail: 'idle for 3 of 10 minutes' }, machine), 'held a message back (needs a push): idle for 3 of 10 minutes')
+  assert.equal(journalText({ ...e, event: 'state', from: 'needs_commit' }, machine), 'needs a commit → needs a push')
+  assert.equal(journalText({ ...e, event: 'alarm', detail: 'no commit for 90 minutes' }, machine), 'alarm: no commit for 90 minutes')
+})
+
+test('driver tab: the diagram shows the path by label with boxes that do not touch', () => {
+  const model = buildDiagramModel(pathMachine(machine), { boxWidth: 124 })
+  assert.ok(model.nodes.some((n) => n.id === 'needs a pull request'))
+  assert.equal(model.nodes.some((n) => n.id === 'paused'), false)
+  assert.equal(model.edges.length, machine.transitions.filter((t) => t.from !== machine.anyState).length)
+  for (const a of model.nodes) {
+    assert.ok(a.x >= 0 && a.y >= 0 && a.x + a.w <= model.width && a.y + a.h <= model.height, a.id)
+    for (const b of model.nodes) {
+      if (a !== b) assert.ok(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y, `${a.id} and ${b.id}`)
+    }
+  }
+  assert.match(render(view()), /From any state, work can also become: working \(turn starts\)/)
+})

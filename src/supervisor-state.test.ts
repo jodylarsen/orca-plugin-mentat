@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { ASK_POLICY_MARKER } from './ask-policy'
 import { DEFAULT_SELF_REVIEW_INSTRUCTIONS } from './default-supervisor'
 import { readSelection } from './launch'
@@ -34,7 +35,8 @@ const SETTINGS: PluginSettings = {
   intervalSeconds: 600,
   includePairedHosts: false,
   refreshSeconds: 15,
-  excludedProjects: ''
+  excludedProjects: '',
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 const RUNTIME = {

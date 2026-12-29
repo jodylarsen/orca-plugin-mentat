@@ -1,0 +1,139 @@
+/**
+ * The session driver's settings (docs/session-driver.md, section 8): the defaults, and what a pass
+ * uses once the texts in them are read. A value that cannot be used is replaced by its default and
+ * named in `problems`, so the panel can say so. Pure: no file access.
+ */
+import * as path from 'node:path'
+import type { CriterionKind, DriverMode, DriverSettings } from './driver-types'
+import type { PluginSettings } from './protocol'
+import { DEFAULT_DRIVER_SETTINGS } from './session-driver'
+import { nameList, oneLine, parseCriteriaList } from './work-item'
+
+type DriverSettingKey = Extract<keyof PluginSettings, `driver${string}`>
+
+/** The defaults in orca-plugin.json. */
+export const DRIVER_SETTING_DEFAULTS: Readonly<Pick<PluginSettings, DriverSettingKey>> = {
+  driverMode: 'observe',
+  driverIntervalSeconds: 120,
+  driverActProjects: '',
+  driverDefaultCriteria: 'committed,pushed,pr-open,ci-green,pr-merged',
+  driverIdleMinutes: 10,
+  driverMaxNudgesPerDay: 8,
+  driverRunGates: false,
+  driverPolicyFile: '',
+  driverAnswerNextStep: true
+}
+
+/** Smallest and largest value of the number settings, as in orca-plugin.json. */
+export const DRIVER_SETTING_RANGES = {
+  driverIntervalSeconds: [30, 3600],
+  driverIdleMinutes: [2, 1440],
+  driverMaxNudgesPerDay: [1, 50]
+} as const
+
+export interface DriverRuntimeSettings extends DriverSettings {
+  intervalSeconds: number
+  /** Absolute path of the project rules file. */
+  policyFile: string
+  /** What was wrong in the settings, for the panel; the value used instead is the default. */
+  problems: string[]
+}
+
+/** The part of `node:path` used here; `path.win32` fits it, so tests can try Windows rules anywhere. */
+export type DriverPathApi = Pick<typeof path, 'isAbsolute' | 'join' | 'resolve' | 'normalize'>
+
+interface Read<T> {
+  value: T
+  problems: string[]
+}
+
+const MODES: readonly DriverMode[] = ['off', 'observe', 'act']
+const PROJECT_RE = /^[a-z0-9._-]{1,80}$/
+/** Criteria about one piece of work only: a named file, or the owner's word for it. */
+const NOT_A_DEFAULT: readonly CriterionKind[] = ['file-exists', 'owner-accepted']
+
+export function isDriverMode(value: unknown): value is DriverMode {
+  return (MODES as readonly unknown[]).includes(value)
+}
+
+function readMode(value: unknown): Read<DriverMode> {
+  if (isDriverMode(value)) return { value, problems: [] }
+  const fallback = DRIVER_SETTING_DEFAULTS.driverMode
+  return { value: fallback, problems: [`driverMode: "${oneLine(String(value), 40)}" is not off, observe or act; using ${fallback}`] }
+}
+
+function readNumber(settings: PluginSettings, key: keyof typeof DRIVER_SETTING_RANGES): Read<number> {
+  const value: unknown = settings[key]
+  const [min, max] = DRIVER_SETTING_RANGES[key]
+  if (typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max) return { value, problems: [] }
+  const fallback = DRIVER_SETTING_DEFAULTS[key]
+  return { value: fallback, problems: [`${key}: not a whole number from ${min} to ${max}; using ${fallback}`] }
+}
+
+function readProjects(text: string): Read<Set<string>> {
+  const names = [...new Set(text.toLowerCase().split(/[\s,]+/).filter(Boolean))]
+  return {
+    value: new Set(names.filter((n) => PROJECT_RE.test(n))),
+    problems: names.filter((n) => !PROJECT_RE.test(n)).map((n) => `driverActProjects: "${oneLine(n, 60)}" is not a project name; it is left out`)
+  }
+}
+
+function readCriteria(text: string): Read<readonly CriterionKind[]> {
+  const { kinds, problems } = parseCriteriaList(text)
+  const misplaced = kinds.filter((k) => NOT_A_DEFAULT.includes(k))
+  const why = [
+    ...problems,
+    ...(misplaced.length > 0 ? [`${nameList(misplaced)} can only be set for one piece of work`] : []),
+    ...(kinds.length === 0 && problems.length === 0 ? ['the list is empty'] : [])
+  ]
+  if (why.length === 0) return { value: kinds, problems: [] }
+  // The setting's own default, not DEFAULT_DRIVER_SETTINGS: that one names `gates-pass`, which would
+  // block the work of every project that has no gates.
+  const fallback = parseCriteriaList(DRIVER_SETTING_DEFAULTS.driverDefaultCriteria).kinds
+  return { value: fallback, problems: [`driverDefaultCriteria: ${why.join('; ')}; using ${fallback.join(', ')}`] }
+}
+
+/** Absolute without help from the current drive: under Windows rules `/srv` is not. */
+function isAbsoluteOnItsOwn(text: string, windows: boolean, pathApi: DriverPathApi): boolean {
+  return pathApi.isAbsolute(text) && (!windows || /^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(text))
+}
+
+function readPolicyFile(raw: string, home: string, pathApi: DriverPathApi): Read<string> {
+  const fallback = pathApi.join(home, '.mentat', 'driver-projects.json')
+  const refused = (why: string): Read<string> => ({ value: fallback, problems: [`driverPolicyFile: ${why}; using the default file`] })
+  if (/[\0\r\n]/.test(raw)) return refused('the path has a line break or a NUL character in it')
+  const text = raw.trim()
+  if (!text) return { value: fallback, problems: [] }
+  const windows = pathApi.normalize('a/b') !== 'a/b'
+  if (text.startsWith('~/') || (windows && text.startsWith('~\\'))) {
+    const file = pathApi.join(home, text.slice(2))
+    // What every path inside home starts with: the home folder and its separator.
+    const inside = pathApi.join(home, 'x').slice(0, -1)
+    return file.startsWith(inside) && file.length > inside.length ? { value: file, problems: [] } : refused('a path that starts with ~/ must name a file under the home folder')
+  }
+  return isAbsoluteOnItsOwn(text, windows, pathApi) ? { value: text, problems: [] } : refused('the path must be absolute or start with ~/')
+}
+
+/** What a pass uses. Fields without a setting come from `DEFAULT_DRIVER_SETTINGS`. */
+export function driverSettingsFrom(settings: PluginSettings, home: string, pathApi: DriverPathApi = path): DriverRuntimeSettings {
+  const mode = readMode(settings.driverMode)
+  const interval = readNumber(settings, 'driverIntervalSeconds')
+  const idle = readNumber(settings, 'driverIdleMinutes')
+  const perDay = readNumber(settings, 'driverMaxNudgesPerDay')
+  const projects = readProjects(settings.driverActProjects)
+  const criteria = readCriteria(settings.driverDefaultCriteria)
+  const policy = readPolicyFile(settings.driverPolicyFile, home, pathApi)
+  return {
+    ...DEFAULT_DRIVER_SETTINGS,
+    mode: mode.value,
+    actProjects: projects.value,
+    defaultCriteria: criteria.value,
+    idleMinutes: idle.value,
+    maxNudgesPerDay: perDay.value,
+    runGates: settings.driverRunGates,
+    answerNextStep: settings.driverAnswerNextStep,
+    intervalSeconds: interval.value,
+    policyFile: policy.value,
+    problems: [mode, interval, projects, criteria, idle, perDay, policy].flatMap((r) => r.problems)
+  }
+}

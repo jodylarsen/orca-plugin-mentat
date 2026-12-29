@@ -338,6 +338,79 @@
         "default": 300,
         "minimum": 10,
         "maximum": 2000
+      },
+      {
+        "key": "driverMode",
+        "title": "Session driver: mode",
+        "description": "off, observe or act. off: the driver does not run. observe: it reads every session's work and records what it would do, and sends nothing. act: it also sends messages to idle sessions, only in the projects listed in \"projects it may act in\" (driverActProjects). Any other value is read as observe.",
+        "type": "string",
+        "default": "observe",
+        "maxLength": 20
+      },
+      {
+        "key": "driverIntervalSeconds",
+        "title": "Session driver: seconds between passes",
+        "description": "How often the driver looks at every session.",
+        "type": "integer",
+        "default": 120,
+        "minimum": 30,
+        "maximum": 3600
+      },
+      {
+        "key": "driverActProjects",
+        "title": "Session driver: projects it may act in",
+        "description": "Comma-separated project slugs. The driver sends messages and runs quality gates only in these projects, and only in act mode. Empty: it acts nowhere.",
+        "type": "string",
+        "default": "",
+        "maxLength": 600
+      },
+      {
+        "key": "driverDefaultCriteria",
+        "title": "Session driver: what finished means",
+        "description": "Comma-separated completion criteria for work that has none of its own: committed, pushed, gates-pass, pr-open, ci-green, review-clean, pr-merged, merged-to-base. While the driver runs quality gates, gates-pass is added for a project that has required gates in the approved rules.",
+        "type": "string",
+        "default": "committed,pushed,pr-open,ci-green,pr-merged",
+        "maxLength": 300
+      },
+      {
+        "key": "driverIdleMinutes",
+        "title": "Session driver: idle minutes before a message",
+        "description": "How long a session must have been idle before the driver sends it a message.",
+        "type": "integer",
+        "default": 10,
+        "minimum": 2,
+        "maximum": 1440
+      },
+      {
+        "key": "driverMaxNudgesPerDay",
+        "title": "Session driver: messages per session per day",
+        "description": "Most messages the driver sends to one session in 24 hours. After that the work is listed for you to decide.",
+        "type": "integer",
+        "default": 8,
+        "minimum": 1,
+        "maximum": 50
+      },
+      {
+        "key": "driverRunGates",
+        "title": "Session driver: run quality gates",
+        "description": "In act mode, run the commands in the project rules you approved (format, lint, tests and so on) in the worktree of an idle session with no uncommitted changes. Off: the driver runs no command.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "driverPolicyFile",
+        "title": "Session driver: project rules file",
+        "description": "JSON file that says, per project, what finished means and which quality gates to run. An absolute path, or one starting with ~/ for your home folder. Empty uses <home>/.mentat/driver-projects.json. No command in it runs until you approve the file on the Driver tab.",
+        "type": "string",
+        "default": "",
+        "maxLength": 500
+      },
+      {
+        "key": "driverAnswerNextStep",
+        "title": "Session driver: answer questions about the next step",
+        "description": "When a session stops to ask about, or offers, the step its work needs next, the driver tells it to go ahead with that step. A question about anything else is left for you.",
+        "type": "boolean",
+        "default": true
       }
     ]
   },

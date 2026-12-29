@@ -20,6 +20,7 @@ import { ensureOwnerBriefingPrompt, writeBuiltinBriefingCopy } from './briefing-
 import { createBriefingRunner } from './briefing-runner'
 import { gitCommitExists, loadAgentMessages, loadSourceMessages, sourceFileExists } from './brief-sources'
 import { containingWorkspace, ensureGitExcluded, findProject, mentatLocation, type MentatLocation } from './mentat-location'
+import { DRIVER_SETTING_DEFAULTS, DRIVER_SETTING_RANGES, isDriverMode } from './driver-settings'
 import { createErrorLogger } from './error-log'
 import {
   buildAllowedHosts,
@@ -134,7 +135,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   askPolicyForCustomPrompts: true,
   promptMaxChars: DEFAULT_PROMPT_MAX_CHARS,
   briefingEveryHours: 0,
-  supervisorPromptDir: ''
+  supervisorPromptDir: '',
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 const HANDLE_RE = /^[\w:.-]{1,120}$/
@@ -441,7 +443,17 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
             : DEFAULT_SETTINGS.askPolicyForCustomPrompts,
         promptMaxChars: promptMaxChars(raw.promptMaxChars),
         briefingEveryHours: briefingEveryHours(raw.briefingEveryHours),
-        supervisorPromptDir: typeof raw.supervisorPromptDir === 'string' ? raw.supervisorPromptDir : ''
+        supervisorPromptDir: typeof raw.supervisorPromptDir === 'string' ? raw.supervisorPromptDir : '',
+        // The texts are read where they are used (driverSettingsFrom), which names what is wrong in them.
+        driverMode: isDriverMode(raw.driverMode) ? raw.driverMode : DEFAULT_SETTINGS.driverMode,
+        driverIntervalSeconds: clampInt(raw.driverIntervalSeconds, DEFAULT_SETTINGS.driverIntervalSeconds, ...DRIVER_SETTING_RANGES.driverIntervalSeconds),
+        driverActProjects: typeof raw.driverActProjects === 'string' ? raw.driverActProjects : DEFAULT_SETTINGS.driverActProjects,
+        driverDefaultCriteria: typeof raw.driverDefaultCriteria === 'string' ? raw.driverDefaultCriteria : DEFAULT_SETTINGS.driverDefaultCriteria,
+        driverIdleMinutes: clampInt(raw.driverIdleMinutes, DEFAULT_SETTINGS.driverIdleMinutes, ...DRIVER_SETTING_RANGES.driverIdleMinutes),
+        driverMaxNudgesPerDay: clampInt(raw.driverMaxNudgesPerDay, DEFAULT_SETTINGS.driverMaxNudgesPerDay, ...DRIVER_SETTING_RANGES.driverMaxNudgesPerDay),
+        driverRunGates: typeof raw.driverRunGates === 'boolean' ? raw.driverRunGates : DEFAULT_SETTINGS.driverRunGates,
+        driverPolicyFile: typeof raw.driverPolicyFile === 'string' ? raw.driverPolicyFile : DEFAULT_SETTINGS.driverPolicyFile,
+        driverAnswerNextStep: typeof raw.driverAnswerNextStep === 'boolean' ? raw.driverAnswerNextStep : DEFAULT_SETTINGS.driverAnswerNextStep
       }
       applyPromptDirSetting(raw.supervisorPromptDir)
       syncPrReviewConfig(raw)

@@ -10,6 +10,8 @@ const SESSION_KINDS = ['agent', 'supervisor']
 const BOX_W = 66
 const BOX_H = 32
 const PAD = 4
+// Room between two neighbours on the ring when the caller asks for wider boxes.
+const WIDE_BOX_GAP = 10
 const MIN_WIDTH = 288
 const RING_STATES = 8
 const WIDTH_PER_EXTRA_STATE = 30
@@ -100,14 +102,17 @@ function placeLabel(text, line, frame, taken) {
 /**
  * Positions for the states (on a ring, in the order the machine lists them) and for every allowed
  * transition. `current` and `previous` are state ids; either may be missing or unknown to the machine.
+ * `boxWidth`: for a machine with longer state names; the ring grows so that neighbours do not touch.
  */
-export function buildDiagramModel(machine, { current, previous } = {}) {
+export function buildDiagramModel(machine, { current, previous, boxWidth = BOX_W } = {}) {
   const states = machine?.states || []
   const count = states.length
   const ids = states.map((s) => s.id)
   const currentKnown = ids.includes(current)
-  const width = MIN_WIDTH + Math.max(0, count - RING_STATES) * WIDTH_PER_EXTRA_STATE
-  const radiusX = width / 2 - BOX_W / 2 - PAD
+  const ringWidth =
+    boxWidth > BOX_W && count > 4 ? Math.ceil((2 * (boxWidth + WIDE_BOX_GAP)) / Math.sin((2 * Math.PI) / count) + boxWidth + 2 * PAD) : 0
+  const width = Math.max(MIN_WIDTH + Math.max(0, count - RING_STATES) * WIDTH_PER_EXTRA_STATE, ringWidth)
+  const radiusX = width / 2 - boxWidth / 2 - PAD
   const radiusY = Math.max(60, count * RADIUS_Y_PER_STATE)
   const height = Math.round(radiusY * 2 + BOX_H + PAD * 2)
   const centreX = width / 2
@@ -121,9 +126,9 @@ export function buildDiagramModel(machine, { current, previous } = {}) {
       id: s.id,
       label: s.label,
       meaning: s.meaning,
-      x: round(centreX + radiusX * Math.cos(angle) - BOX_W / 2),
+      x: round(centreX + radiusX * Math.cos(angle) - boxWidth / 2),
       y: round(centreY + radiusY * Math.sin(angle) - BOX_H / 2),
-      w: BOX_W,
+      w: boxWidth,
       h: BOX_H,
       current: isCurrent,
       previous: isPrevious
@@ -174,8 +179,11 @@ export function buildDiagramModel(machine, { current, previous } = {}) {
 
 const EDGE_ORDER = { other: 0, last: 1, next: 2 }
 
-/** The drawing. `esc` escapes text for HTML; ids inside the SVG start with `idPrefix`. */
-export function renderStateDiagramSvg(model, { esc, idPrefix = 'sd' }) {
+/**
+ * The drawing. `esc` escapes text for HTML; ids inside the SVG start with `idPrefix`. `label` names the
+ * drawing for a machine shown without a current state.
+ */
+export function renderStateDiagramSvg(model, { esc, idPrefix = 'sd', label = '' }) {
   const marker = (kind) =>
     `<marker id="${esc(idPrefix)}-head-${kind}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path class="sd-head ${kind}" d="M 0 0.5 L 8 4 L 0 7.5 z" /></marker>`
 
@@ -194,7 +202,7 @@ export function renderStateDiagramSvg(model, { esc, idPrefix = 'sd' }) {
     .map((n) => {
       const tag = n.current ? 'current' : n.previous ? 'previous' : n.label !== n.id ? `list: ${n.label}` : ''
       const cx = round(n.x + n.w / 2)
-      return `<g class="sd-state c-${esc(n.id)}${n.current ? ' is-current' : ''}${n.previous ? ' is-previous' : ''}" data-state="${esc(n.id)}"${n.current ? ' aria-current="true"' : ''}>
+      return `<g class="sd-state c-${esc(n.id).replace(/\s+/g, '-')}${n.current ? ' is-current' : ''}${n.previous ? ' is-previous' : ''}" data-state="${esc(n.id)}"${n.current ? ' aria-current="true"' : ''}>
         <title>${esc(n.id)}${n.current ? ' (current state)' : ''}: ${esc(n.meaning)}</title>
         <rect class="sd-box" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="4" />
         ${n.current ? `<rect class="sd-box-inner" x="${n.x + 2.5}" y="${n.y + 2.5}" width="${n.w - 5}" height="${n.h - 5}" rx="2.5" />` : ''}
@@ -205,7 +213,9 @@ export function renderStateDiagramSvg(model, { esc, idPrefix = 'sd' }) {
     })
     .join('')
 
-  const summary = model.currentKnown
+  const summary = label
+    ? label
+    : model.currentKnown
     ? `${model.title} state machine. Current state: ${model.current}.`
     : `${model.title} state machine. The current state is not one of its states.`
 

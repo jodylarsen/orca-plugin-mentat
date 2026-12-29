@@ -4,6 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import {
   isPromptVersionFile,
   listPromptProposals,
@@ -38,7 +39,8 @@ const SETTINGS: PluginSettings = {
   intervalSeconds: 600,
   includePairedHosts: false,
   refreshSeconds: 15,
-  excludedProjects: ''
+  excludedProjects: '',
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 const RUNTIME = {
