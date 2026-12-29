@@ -151,6 +151,9 @@ export class FakeWorld {
   paused = new Set<string>()
   /** Terminals with an open owner question. */
   questions = new Set<string>()
+  /** What `project list` and `worktree list` give. */
+  projects: Array<Record<string, unknown>> = []
+  worktrees: Array<Record<string, unknown>> = []
   holdError = ''
   policy: PolicyState = EMPTY_POLICY
   job: GateJobInFlight | null = null
@@ -195,6 +198,8 @@ export class FakeWorld {
       if (this.waitsFail) throw new Error('no answer')
       return { worktrees: [{ agents: this.sessions.map((s) => ({ paneKey: paneKey(s), address: s.kind === 'chat' ? `orca_session_id:${s.id}` : s.handle, agentWait: s.waiting ? { source: 'prompt' } : null })) }] }
     }
+    if (call === 'project list') return { projects: this.projects }
+    if (call === 'worktree list') return { worktrees: this.worktrees }
     if (args[0] === 'status') return this.runtimeId === null ? {} : { runtime: { runtimeId: this.runtimeId } }
     if (call === 'terminal read') {
       const s = this.sessions.find((x) => x.handle === args[args.indexOf('--terminal') + 1])

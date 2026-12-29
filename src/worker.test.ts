@@ -3326,6 +3326,37 @@ describe('worker: excluded projects', () => {
     await w.deactivate()
   })
 
+  it('shows and lifts a pause on the session it was made for, whatever terminal that has now', async () => {
+    const paths = makeTempPaths()
+    const live: FakeWorld = { ...world }
+    const show = (...list: Array<[id: string, handle: string]>): void => {
+      live.agents = list.map(([id, handle]) => ({ orcaSessionId: id, agent: 'claude', state: 'done', worktreeId: `r1::/work/${id}`, paneKey: `tab-${id}:leaf`, title: `Session ${id}`, terminalHandle: handle }))
+      live.terminals = list.map(([id, handle]) => ({ handle, tabId: `tab-${id}`, leafId: 'leaf', connected: true, writable: true }))
+    }
+    const { w } = await mountWith(paths, worldCli(live, []))
+    const seen = async () => {
+      const snap: any = await w.request('supervisor.refresh')
+      return {
+        sessions: Object.values(snap.nodes as Record<string, any>).filter((n) => n.kind === 'agent').map((n) => [n.sessionId, Boolean(n.paused), n.pauseKey ?? n.terminalHandle]),
+        unseen: snap.unseenPauses
+      }
+    }
+    show(['s1', 'term_1'])
+    await seen()
+    await w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1' })
+    assert.deepEqual(await seen(), { sessions: [['s1', true, 'term_1']], unseen: undefined })
+
+    show(['s1', 'term_2'], ['s2', 'term_1'])
+    assert.deepEqual(await seen(), { sessions: [['s1', true, 'term_1'], ['s2', false, 'agent:local:tab-s2:leaf']], unseen: undefined })
+
+    show(['s2', 'term_1'])
+    assert.deepEqual((await seen()).unseen, [{ id: 'term_1', label: 'Session s1', gone: true }])
+    await w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1' })
+    assert.deepEqual(await seen(), { sessions: [['s2', false, 'term_1']], unseen: undefined })
+    assert.deepEqual(readPausedState(paths).agents, [])
+    await w.deactivate()
+  })
+
   it('never marks an excluded project paused, and leaves the paused list alone', async () => {
     const paths = makeTempPaths()
     fs.writeFileSync(paths.pausedPath, JSON.stringify({ projects: ['alpha', 'beta-site'], agents: [] }), 'utf8')

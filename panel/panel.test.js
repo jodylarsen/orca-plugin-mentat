@@ -25,7 +25,7 @@ import {
   proposalActionKey,
   proposalViewHtml
 } from './prompt-proposals.js'
-import { buildVisibleTree, resolveVisibleRelationships } from './mindmap.js'
+import { buildVisibleTree, resolveVisibleRelationships, unseenPausesHtml } from './mindmap.js'
 import { selfReviewHtml, supervisorTargetSelectHtml } from './views.js'
 
 test('confirm gate: first press arms, second press within ttl confirms', () => {
@@ -692,4 +692,13 @@ test('supervisor session picker: a pick that is no longer offered stays shown, m
   assert.match(gone, /<option value="session:term_9"[^>]* selected>term_9 \(not connected\)<\/option>/)
   const none = supervisorTargetSelectHtml({ supervisorTarget: '', supervisorTargets: [] })
   assert.match(none, /<option value=""[^>]* selected>Supervisor home \(default\)<\/option>/)
+})
+
+test('paused sessions the tree does not show can be seen and resumed', () => {
+  assert.equal(unseenPausesHtml(undefined), '')
+  const html = unseenPausesHtml([{ id: 'term_1', label: '<b>Fix the parser</b>', gone: true }, { id: 'term_2"', label: 'Other', gone: false }])
+  assert.match(html, /&lt;b&gt;Fix the parser&lt;\/b&gt;<\/span>\s*<span class="mm-badge">terminal gone/)
+  assert.match(html, /data-pause-kind="agent" data-pause-id="term_1"/)
+  assert.match(html, /not shown in the tree/)
+  assert.doesNotMatch(html, /<b>|term_2""/)
 })

@@ -234,6 +234,8 @@ export interface HoldSources {
   pausedAgents: ReadonlySet<string>
   excluded: (project: string) => boolean
   openQuestionHandles: ReadonlySet<string>
+  /** Orca session IDs that holds were made for; `withHeldSessions` then leaves only the other holds in the sets above. */
+  heldSessions?: { paused: ReadonlySet<string> }
 }
 
 /**
@@ -246,7 +248,7 @@ export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldF
   const pauseKeys = [identity.handle, `agent:${identity.host}:${identity.paneKey ?? identity.sessionId}`]
   return {
     projectPaused: names.some((n) => sources.pausedProjects.has(n)),
-    agentPaused: pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)),
+    agentPaused: sources.heldSessions?.paused.has(identity.sessionId) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)),
     projectExcluded: names.some((n) => sources.excluded(n)),
     ownerQuestionOpen: identity.handle !== undefined && sources.openQuestionHandles.has(identity.handle)
   }

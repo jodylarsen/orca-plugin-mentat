@@ -119,6 +119,8 @@ export interface CollectedOrcaData {
   coverage: CoverageRow[]
   unmappedAgents: UnmappedAgent[]
   ignoredFolderAgents: number
+  /** The handles, node IDs and session IDs of every listed session, shown in the tree or not; null when a list is missing or incomplete. */
+  listedSessions: ReadonlySet<string> | null
   terminalConnected: boolean
   terminalWritable: boolean
   supervisorHandle: string
@@ -189,6 +191,7 @@ export async function collectOrcaMindMap(
   const allAgents: any[] = []
   const allTerminals: any[] = []
   const rawMessages: any[] = []
+  let sessionsComplete = true
   // `${host}:${repoId}` of every repo hidden from that host's Orca sidebar (`orca repo hide`).
   const hiddenRepoKeys = new Set<string>()
 
@@ -203,6 +206,7 @@ export async function collectOrcaMindMap(
         tryCall(['orchestration', 'inbox', '--environment', host, '--limit', '80', '--full'], `${host} inbox`)
       ])
       if (!Array.isArray(projRes?.projects) || projRes.truncated) projectCopiesComplete = false
+      if ([agentRes?.agents, termRes?.terminals].some((l) => !Array.isArray(l)) || agentRes.truncated || termRes.truncated) sessionsComplete = false
       for (const p of safeArray(projRes?.projects)) allProjects.push({ ...p, _host: host })
       for (const r of safeArray(repoRes?.repos)) {
         if (r?.id && isRepoHidden(r)) hiddenRepoKeys.add(`${host}:${r.id}`)
@@ -850,6 +854,9 @@ export async function collectOrcaMindMap(
     coverage,
     unmappedAgents,
     ignoredFolderAgents,
+    listedSessions: sessionsComplete
+      ? new Set([...allTerminals.map((t) => t.handle), ...allAgents.flatMap((a) => [a.terminalHandle, a.orcaSessionId, `agent:${a._host}:${a.paneKey || a.orcaSessionId}`])].filter(Boolean).map(String))
+      : null,
     terminalConnected,
     terminalWritable,
     supervisorHandle,

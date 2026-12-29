@@ -63,6 +63,7 @@ import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
 import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } from './session-states'
+import { noteAgentPause, pauseOf, readHeldSessions, unseenPauses, type HeldSessions } from './driver-held-sessions'
 import { registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
@@ -815,6 +816,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (pausedState.error) snapshotErrors.push(pausedState.error)
     const pausedProjectSet = new Set(pausedState.projects)
     const pausedAgentSet = new Set(pausedState.agents)
+    let heldSessions: HeldSessions = new Map()
+    try {
+      heldSessions = readHeldSessions(paths.stateDir)
+    } catch (err: unknown) {
+      snapshotErrors.push(`Whose the pauses are is not known, so they are shown by terminal: ${errorMessage(err)}`)
+    }
+    const shownPauses = new Set<string>()
 
     const markDescendantsPaused = (nodeId: string, visited = new Set<string>()) => {
       if (visited.has(nodeId)) return
@@ -835,12 +843,18 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
           markDescendantsPaused(node.id)
         }
       } else if (node.kind === 'agent') {
-        const pauseKey = node.terminalHandle || node.id
-        if (pausedAgentSet.has(pauseKey) || pausedAgentSet.has(node.id)) {
+        // The pause follows the session, as in the driver, also when its terminal handle has changed.
+        const { key, newKey } = pauseOf(node, pausedAgentSet, heldSessions)
+        const pauseKey = key ?? newKey
+        if (pauseKey !== (node.terminalHandle || node.id)) node.pauseKey = pauseKey
+        if (key !== null) {
+          shownPauses.add(key)
           markDescendantsPaused(node.id)
         }
       }
     }
+
+    const unseen = unseenPauses(pausedState.agents, shownPauses, heldSessions, collected.listedSessions)
 
     const eligibleBriefingProjects = briefings.filter(
       (b) => !pausedProjectSet.has(b.project) && b.eligible && (b.pendingDrafts.length > 0 || b.unreportedAudits.length > 0)
@@ -883,6 +897,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       messages: collected.messages,
       clock,
       paused: pausedState,
+      ...(unseen.length > 0 ? { unseenPauses: unseen } : {}),
       briefings,
       hourlySummary: {
         lastHour: {
@@ -1469,6 +1484,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (!kind || !id) throw new Error('Valid kind (project|agent) and id are required')
     if (kind === 'project') await refuseExcludedProject(slugProject(id))
     const res = togglePausedItem(kind, id, paths)
+    if (kind === 'agent') {
+      const shown = Object.values(latestSnapshot?.nodes ?? {}).find((n) => n.kind === 'agent' && n.host === 'local' && (n.pauseKey ?? n.terminalHandle ?? n.id) === id)
+      try {
+        noteAgentPause(paths.stateDir, id, res.paused, shown)
+      } catch (err: unknown) {
+        logError('driver', `Whose pause this is could not be stored: ${errorMessage(err)}`)
+      }
+    }
     const snap = await buildSnapshot(true)
     return { ...res, snapshot: snap } as any
   })

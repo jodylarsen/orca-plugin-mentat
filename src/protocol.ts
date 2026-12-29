@@ -25,6 +25,8 @@ export interface MindMapNode {
   updatedAt?: number
   badge?: string
   paused?: boolean
+  /** Session nodes only. What the session's pause is stored under, or would be, when that is not its present terminal handle. */
+  pauseKey?: string
   /**
    * Project nodes only. The project is listed in the `excludedProjects` setting: it is shown so the
    * owner can see it exists, but it is not supervised, has no agent nodes and offers no actions.
@@ -332,6 +334,8 @@ export interface SupervisorSnapshot {
     projects: string[]
     agents: string[]
   }
+  /** Stored pauses of sessions no node shows: the owner lifts them by `id`. `gone`: Orca no longer lists the session. Absent when there are none. */
+  unseenPauses?: Array<{ id: string; label: string; gone: boolean }>
   briefings: ProjectBriefingStatus[]
   hourlySummary: HourlySummary
   coverage: CoverageRow[]

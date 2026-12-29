@@ -91,7 +91,8 @@ export interface FactDeps {
   reviewLookup: (repo: string, number: number, head: string) => ReviewLookup
   /** Who has a role of its own, among the sessions of one complete listing. */
   roles: (lists: SessionLists) => Promise<RoleSources>
-  holds: () => { sources: HoldSources } | { error: string }
+  /** `lists`: the same listing, from which holds learn whose they are. Without it, what they learned before counts. */
+  holds: (lists?: SessionLists) => { sources: HoldSources } | { error: string }
   /** The `excludedProjects` setting, which needs no file. */
   excluded: (project: string) => boolean
   readFiles?: typeof readFileFacts
@@ -208,7 +209,7 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
   const [roles, waits] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals)])
   const unread = unreadRoles(roles)
   if (unread.length > 0) return { ok: false, reason: `it is not known which are ${unread.join(' and ')}` }
-  const holds = deps.holds()
+  const holds = deps.holds(listing)
   const read = (identityOf: typeof sessionIdentity): SessionEntry[] => listing.agents.flatMap((agent) => readEntry(agent, listing.terminals, roles, identityOf) ?? [])
   const listed = new Set(listing.agents.map((a) => field(a, 'orcaSessionId')).filter((id): id is string => typeof id === 'string'))
   const problems = [

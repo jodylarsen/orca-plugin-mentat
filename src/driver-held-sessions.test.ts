@@ -1,0 +1,118 @@
+/** A hold follows the session it was made for, not the terminal handle it was stored under (docs/session-driver.md sections 2 and 6). */
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { runDriverPass, type DriverPassResult } from './driver-runner'
+import { driverPaths, readJournalTail } from './driver-store'
+import type { JournalEntry } from './driver-types'
+import { readHolds, type DriverWiringDeps } from './driver-wiring'
+import { FakeWorld, MINUTE, passDeps, pluginSettings, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { defaultPaths, togglePausedItem, type SupervisorPaths } from './supervisor-state'
+
+const dirs: string[] = []
+afterEach(() => {
+  while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+const DIRTY = tree({ dirty: 1 })
+
+/** Passes with the owner's real files; every pass has a memory of its own, as after a restart of the worker. */
+function setup(...list: Array<[FakeSession, FakeTree]>) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-held-'))
+  dirs.push(home)
+  const paths: SupervisorPaths = { ...defaultPaths(home), stateDir: home, pausedPath: path.join(home, 'paused.json'), ledgerPath: path.join(home, 'ledger.jsonl'), plansDir: path.join(home, 'plans') }
+  const world = new FakeWorld()
+  world.add(...list)
+  const wiring = { settings: () => pluginSettings(), paths: () => paths } as DriverWiringDeps
+  const pass = async (): Promise<DriverPassResult> => {
+    const res = await runDriverPass(passDeps(world, home, { holds: (lists) => readHolds(wiring, lists) }))
+    world.now += 2 * MINUTE
+    return res
+  }
+  const pause = (key: string, kind: 'agent' | 'project' = 'agent') => togglePausedItem(kind, key, paths)
+  const stops = (): JournalEntry[] => readJournalTail(driverPaths(home), 500).filter((e) => e.event === 'stop')
+  return { home, paths, world, wiring, pass, pause, stops }
+}
+
+describe('a paused session', () => {
+  it('stays paused under another terminal handle until the owner lifts the pause', async () => {
+    const { home, world, pass, pause, stops } = setup([session('s1', { handle: 'term_1' }), DIRTY])
+    pause('term_1')
+    assert.equal((await pass()).sent, 0)
+    world.sessions[0].handle = 'term_2'
+    for (let i = 0; i < 3; i++) assert.equal((await pass()).sent, 0)
+    assert.deepEqual([recordOf(home, 's1').state, recordOf(home, 's1').rule], ['paused', 'paused'])
+    assert.deepEqual(stops().map((e) => [e.key, e.stop?.heldByRule]), [['local:s1', 'paused']])
+    assert.match(stops()[0].detail ?? '', /kept back by the rule paused/)
+    pause('term_1')
+    assert.equal((await pass()).sent, 1)
+    assert.equal(world.sent[0].identity.handle, 'term_2')
+  })
+
+  it('does not hand its pause to another session that gets its handle', async () => {
+    const { world, pass, pause } = setup([session('s1', { handle: 'term_1' }), DIRTY])
+    pause('term_1')
+    await pass()
+    world.sessions[0].handle = 'term_2'
+    world.add([session('s2', { handle: 'term_1' }), DIRTY])
+    await pass()
+    assert.deepEqual(world.sent.map((n) => n.identity.sessionId), ['s2'])
+  })
+
+  it('stays paused when it was away for some passes', async () => {
+    const { world, pass, pause } = setup([session('s1', { handle: 'term_1' }), DIRTY])
+    pause('term_1')
+    await pass()
+    const [s1] = world.sessions.splice(0)
+    await pass()
+    world.sessions.push({ ...s1, handle: 'term_2' })
+    assert.equal((await pass()).sent, 0)
+  })
+
+  it('that is a chat stays paused in another pane', async () => {
+    const { wiring, pause } = setup()
+    const row = (paneKey: string) => ({ agents: [{ orcaSessionId: 'c1', kind: 'chat', paneKey }], terminals: [] })
+    pause('agent:local:tab:leaf')
+    readHolds(wiring, row('tab:leaf'))
+    const res = readHolds(wiring, row('other:pane'))
+    assert.ok('sources' in res && res.sources.heldSessions?.paused.has('c1'))
+  })
+
+  it('is held by its handle while Orca gives no session ID, and both sessions of one terminal are', async () => {
+    const { wiring, pause } = setup()
+    const lists = (...ids: Array<string | undefined>) => ({ agents: ids.map((orcaSessionId) => ({ orcaSessionId, terminalHandle: 'term_1' })), terminals: [] })
+    const read = (l: ReturnType<typeof lists>) => {
+      const res = readHolds(wiring, l)
+      assert.ok('sources' in res)
+      return [[...res.sources.pausedAgents], [...(res.sources.heldSessions?.paused ?? [])]]
+    }
+    pause('term_1')
+    assert.deepEqual(read(lists(undefined)), [['term_1'], []])
+    assert.deepEqual(read(lists('s1', undefined)), [['term_1'], []], 'whose pause it is cannot be told yet')
+    assert.deepEqual(read(lists('s1', 's2')), [[], ['s1', 's2']])
+    assert.deepEqual(read(lists('s3')), [[], ['s1', 's2']])
+  })
+
+  it('in a paused project does not depend on a handle', async () => {
+    const { world, pass, pause } = setup([session('s1', { handle: 'term_1' }), DIRTY])
+    pause('example', 'project')
+    await pass()
+    world.sessions[0].handle = 'term_2'
+    assert.equal((await pass()).sent, 0)
+    pause('example', 'project')
+    assert.equal((await pass()).sent, 1)
+  })
+
+  it('counts as held when the memory of holds is damaged', async () => {
+    const { home, pass, pause } = setup([session('s1', { handle: 'term_1' }), DIRTY])
+    pause('term_1')
+    await pass()
+    pause('term_1')
+    fs.writeFileSync(path.join(driverPaths(home).dir, 'held-sessions.json'), '{"schema":1,"holds":{"pause:term_1":{"sessions":"s1"}}}')
+    const res = await pass()
+    assert.equal(res.sent, 0)
+    assert.match(res.errors.join(), /what holds sessions back could not be read/)
+  })
+})

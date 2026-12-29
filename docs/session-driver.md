@@ -52,7 +52,7 @@ Per session, each pass (`SessionFacts`):
 | Session status, last message, kind, reachability | `orca agent list`, `orca terminal list --limit 2000` | A truncated list ends the pass with no action. A session Orca reports as working is working, also when its main agent has ended its turn (background agents may still run); the one exception is a session in Orca's monitoring mode, where the main agent's state decides |
 | Permission wait | `orca worktree ps --agent-wait` | `null` when not looked at |
 | Role | Supervisor handle (resolved and configured), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
-| Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting |
+| Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting. A pause follows the session it was made for, not its terminal handle (§6) |
 | Open owner question | Ledger and decisions files | Holds the session |
 | Git | `git config --list` before and after `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `show-ref`, `for-each-ref`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
 | Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked and the pull request counts as not read. How each request ended is counted (§7) |
@@ -586,6 +586,7 @@ driver.lock                          held by the running loop
 gate-logs/<session>/<tip12>-<gate>.log
 deliveries.json                      when each message of the last 24 hours went out, or may have
 protected-sessions.json              the IDs of sessions that had a role of their own
+held-sessions.json                   the IDs of the sessions that stored holds were made for
 archive/                             records of sessions gone for 24 hours, or finished and with their worktree gone
 policy-approved.json                 the approved copy of the project rules
 ```
@@ -608,6 +609,15 @@ policy-approved.json                 the approved copy of the project rules
 - **Protected sessions.** A session seen in the role of supervisor, question or briefing session is
   remembered by its ID, because its handle changes when it reconnects. It is forgotten 30 days after
   Orca last listed it.
+- **Held sessions.** A pause is stored under a terminal handle, or under a node of the mind map for a
+  session without one. `held-sessions.json` has the session ID behind each stored hold: bound when the
+  owner pauses in the panel, else by the first pass that lists the handle, and dropped by the first pass
+  after the hold is lifted (`src/driver-held-sessions.ts`). A bound hold follows that session under any
+  handle, and another session that gets the handle is not held by it. When two sessions have the handle at
+  that moment, both are held. When none is listed under it, or one has no session ID yet, the hold goes by
+  handle as it is stored. When the file cannot be read or written, nothing is sent or run. The mind map
+  shows and lifts a pause by the same rule, and lists the pauses of sessions it has no node for
+  ("terminal gone" when Orca no longer lists them), so that every stored pause can be lifted.
 - **Lock.** A pass, a gate run and an owner action share it, and it is kept while any of them needs
   it. A lock file created with exclusive create, holding the process ID and refreshed with
   the heartbeat. A lock whose process is gone or whose heartbeat is older than three intervals is
@@ -673,7 +683,8 @@ rule that came before the step (a question, a prompt, a blocker), the idle time 
 the last message was read: `none`, `question`, `offer`, `waiting-owner`, `blocker` or `not-read`. It
 quotes no message. A restart, or a stop that only gets another name, writes no second line. The owner's
 draft and the caps per hour and per pass are looked at only right before sending, so they are not in
-it: the `would` or `nudge` line has them. A session without a work item gets the line of §3.
+it: the `would` or `nudge` line has them. A stop of paused work names the rule `paused` and no step, because
+the step is not looked for; lifting the pause writes no second line for the same stop. A session without a work item gets the line of §3.
 
 **The last look and the last attempt.** The view has `lastObservedAt`, when sessions were last judged,
 apart from `lastPassAt`, the last attempt. A pass that fails before it judges, or that finds the lock
@@ -966,6 +977,10 @@ Sessions:
 - A session is protected only once its role was seen while its handle was registered. A former
   supervisor stays protected until 30 days after Orca stops listing it.
 - The hold for an open owner question goes by handle, so a session that reconnects loses it.
+- A hold that was stored while no pass ran and nobody used the panel, and whose session got another handle
+  before the next pass, goes by its old handle: whose it was cannot be learned any more.
+- A hold is for one Orca session. A new session started by hand in a paused terminal is not held, and the
+  mind map shows it as not paused.
 - A session left waiting or blocked holds its worktree until it moves.
 - When a session takes over work while that work's gates run, the results are stored with the old
   session and the gates run once more.

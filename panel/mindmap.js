@@ -309,7 +309,7 @@ function pauseButtonHtml(n, snapshot) {
   const targetId =
     n.kind === 'project'
       ? (n.label || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-')
-      : n.terminalHandle || n.id
+      : n.pauseKey || n.terminalHandle || n.id
   const inheritedReason = isInheritedPause(n, snapshot)
   const isPaused = Boolean(n.paused) || Boolean(inheritedReason)
   const disabledAttr = inheritedReason ? 'disabled' : ''
@@ -318,6 +318,18 @@ function pauseButtonHtml(n, snapshot) {
     : '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.5" height="8" fill="currentColor"/><rect x="6" y="1" width="2.5" height="8" fill="currentColor"/></svg>'
   const title = inheritedReason || (isPaused ? 'Resume supervision' : 'Pause supervision')
   return `<button type="button" class="mm-pause-btn ${isPaused ? 'is-paused' : ''}" data-pause-kind="${esc(n.kind)}" data-pause-id="${esc(targetId)}" title="${esc(title)}" ${disabledAttr}>${iconSvg}</button>`
+}
+
+// Pauses of sessions the tree has no node for: without this list nobody could see or lift them.
+export function unseenPausesHtml(pauses = []) {
+  if (!pauses.length) return ''
+  const row = (p) => `
+      <div class="ins-actions">
+        <span>${esc(p.label)}</span>
+        <span class="mm-badge">${p.gone ? 'terminal gone' : 'not shown in the tree'}</span>
+        <button type="button" class="mm-btn" data-pause-kind="agent" data-pause-id="${esc(p.id)}" aria-label="Resume supervision of ${esc(p.label)}">Resume</button>
+      </div>`
+  return `<section class="card" aria-label="Other paused sessions"><div class="card-title"><span>Other paused sessions</span></div>${pauses.map(row).join('')}</section>`
 }
 
 export function renderMindMap(container, fullSnapshot, state) {
@@ -339,6 +351,7 @@ export function renderMindMap(container, fullSnapshot, state) {
   const allExpanded = expandableIds.length > 0 && expandableIds.every((id) => state.expanded.has(id))
 
   const toolbarHtml = `
+    ${unseenPausesHtml(fullSnapshot.unseenPauses)}
     <div class="mm-toolbar">
       <button type="button" class="mm-btn ${allExpanded ? 'active' : ''}" data-action="toggle-expand-all">${allExpanded ? 'Contract all' : 'Expand all'}</button>
       <button type="button" class="mm-btn ${state.showActive !== false ? 'active' : ''}" data-action="toggle-show-active" aria-pressed="${state.showActive !== false}" title="On: only projects and sessions that need attention or are working, without excluded projects and projects hidden in Orca's sidebar. Off: everything.">Show Active</button>

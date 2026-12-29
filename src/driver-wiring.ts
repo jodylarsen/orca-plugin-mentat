@@ -15,6 +15,7 @@ import { collectHoldSources, collectRoleSources, createProtectedMemory, readOpen
 import { createPrFactCache, reviewFactFor, type CachedPrLookup } from './driver-forge'
 import { createForgeMeter, type ForgeMeter } from './driver-forge-reads'
 import { nodeGitRunner } from './driver-git'
+import { withHeldSessions } from './driver-held-sessions'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
 import { driverSettingsFrom, isDriverMode } from './driver-settings'
@@ -91,10 +92,11 @@ function checkProjectList(paths: SupervisorPaths): void {
   if (fs.existsSync(decisions) && fs.readdirSync(decisions).some((f) => f.endsWith('.json'))) throw new Error('there are owner questions, but the project list is missing')
 }
 
-export function readHolds(deps: DriverWiringDeps): { sources: HoldSources } | { error: string } {
+/** Every hold, bound to the session it was made for. `lists`: a complete listing, from which new holds learn that. */
+export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, lists?: SessionLists): { sources: HoldSources } | { error: string } {
   const paths = deps.paths()
   const { excludedProjects } = deps.settings()
-  return collectHoldSources({
+  const read = collectHoldSources({
     readPaused: () => readPausedStrictly(paths),
     excludedProjects,
     readBriefingStatuses: () => {
@@ -103,6 +105,13 @@ export function readHolds(deps: DriverWiringDeps): { sources: HoldSources } | { 
     },
     readOpenDrafts: () => readOpenDrafts(paths, excludedProjects)
   })
+  if ('error' in read) return read
+  try {
+    return { sources: withHeldSessions(paths.stateDir, read.sources, lists) }
+  } catch (err: unknown) {
+    // Whose the holds are is not known, so nothing may be sent.
+    return { error: `the memory of held sessions: ${shortText(err)}` }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +217,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       forgeMeter,
       reviewLookup: (repo, number, head) => reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now()),
       roles: (lists) => readRoles(deps, lists),
-      holds: () => readHolds(deps),
+      holds: (lists) => readHolds(deps, lists),
       excluded: (project) => [project, slugProject(project)].some((p) => isProjectExcluded(p, deps.settings().excludedProjects))
     },
     sendNudge: (request) => sendDriverNudge(deps, request),

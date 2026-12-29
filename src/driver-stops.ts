@@ -14,8 +14,8 @@ const MINUTE_MS = 60_000
 export const STOP_WINDOW_MS = 24 * 60 * MINUTE_MS
 /** Statuses between turns. Orca may go from one to another without a new turn. */
 const AT_REST: ReadonlySet<AgentState> = new Set<AgentState>(['done', 'idle', 'error'])
-/** Work in these states is not driven now, or has nothing left to do. */
-const NOTHING_DUE: ReadonlySet<string> = new Set(['unmanaged', 'paused', 'working', 'done', 'merged'])
+/** Work in these states is not looked at, is under way, or has nothing left to do. */
+const NOTHING_DUE: ReadonlySet<string> = new Set(['unmanaged', 'working', 'done', 'merged'])
 
 export type NotedStop = NonNullable<DriverRecord['notedStop']>
 
@@ -104,7 +104,7 @@ export function stopNote(decision: DriverDecision, { session }: SessionFacts, st
     since: stop.at,
     ...(workStep ? { step: workStep.rule, progressKey: decision.progressKey ?? workStep.progressKey } : {}),
     guards: [...guards],
-    ...(isHidden(decision) ? { heldByRule: decision.rule } : {}),
+    ...(isHidden(decision) || decision.state === 'paused' ? { heldByRule: decision.rule } : {}),
     idleLeftSeconds: Math.max(0, Math.ceil(idleLeft / 1000)),
     message: readMessage(session)
   }
@@ -115,7 +115,8 @@ export function stopText({ step, guards, heldByRule, idleLeftSeconds, message, n
   const said = message === 'not-read' ? 'its last message was not read' : message === 'none' ? '' : `its last message was read as: ${message}`
   if (noWork) return [`no work item: ${NO_WORK_TEXT[noWork]}`, said || 'its last message asks nothing'].join('; ')
   const parts = [
-    `due: ${step ?? 'nothing code can ask for'}`,
+    // The step of paused work is not looked for.
+    ...(heldByRule === 'paused' ? [] : [`due: ${step ?? 'nothing code can ask for'}`]),
     ...(guards.length > 0 ? [`kept back by ${guards.join(', ')}`] : heldByRule ? [`kept back by the rule ${heldByRule}`] : step ? ['nothing keeps it back'] : []),
     ...(idleLeftSeconds > 0 ? [`${Math.ceil(idleLeftSeconds / 60)} minutes of idle time to go`] : []),
     ...(said ? [said] : [])
