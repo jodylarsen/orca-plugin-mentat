@@ -81,14 +81,14 @@ const DEFAULT_LENSES: readonly ReviewLens[] = [
     id: 'claims',
     title: 'Claims against evidence',
     instructions:
-      'Treat every statement by the author as unverified. Check each one against the diff. Report a test that would also pass without the change, a check that cannot fail, and a claim the diff does not support.',
+      'Treat every statement by the author as unverified. Check each one against the diff. Report a test that would also pass without the change, a check that cannot fail, an assertion or threshold that was loosened or a test that was removed or skipped to make the checks pass, a new code path that no test runs, and a claim the diff does not support.',
     enabled: true
   },
   {
     id: 'attacker',
     title: 'Attacker',
     instructions:
-      'Read the change as someone who controls its inputs: file names, paths, text from other programs and from models, configuration, the network. Report injection, a path that leaves its folder, a secret that is printed or stored, a missing permission check, and anything that fails open.',
+      'Read the change as someone who controls its inputs: file names, paths, text from other programs and from models, configuration, the network. Report injection, a path that leaves its folder, a secret that is printed or stored, a missing permission check, a check that is made and then acted on after the thing checked can have changed, a request sent to an address the input chose, untrusted data turned back into objects or code, and anything that fails open.',
     enabled: true
   },
   {
@@ -97,7 +97,38 @@ const DEFAULT_LENSES: readonly ReviewLens[] = [
     instructions:
       'Look at what the change removes or alters: a guard, a default, an error path, a caller that relied on the old behaviour. Report what worked before and does not now.',
     enabled: true
+  },
+  {
+    id: 'silent-failure',
+    title: 'Silent failure',
+    instructions:
+      'Assume something this change calls has failed. Follow each error to where a person or a caller would see it. Report an error that is swallowed, turned into an empty or default value, logged and then ignored, or reported as success; a wait with no limit; and a half-done change that is not undone. Name the failure and what the caller sees in its place.',
+    enabled: true
+  },
+  {
+    id: 'other-path',
+    title: 'The other path',
+    instructions:
+      'Look for the place this change should also have touched: the other platform, mode, caller, schema, serializer, mock or error branch that handles the same thing. Report a pair that what you were given shows to disagree, and a later step that undoes an earlier one. That a sibling you were not given might be wrong is not a finding: at most name it in one line after your findings, as something to check.',
+    enabled: true
   }
+]
+
+/**
+ * What each severity means and what a blocking finding must show. Fixed text, not the owner's:
+ * which severities block is decided from these words, so every reviewer must use them alike.
+ * The reviewers have no tools, so a finding they cannot prove is reported as unverified, never
+ * dropped: doubt must not hide a possible Critical.
+ */
+export const SEVERITY_RULES: readonly string[] = [
+  'Grade each finding by what happens to the person or program that relies on what is under review:',
+  '- Critical: data is lost or corrupted, there is a security impact, or the main use of the change does not work.',
+  '- High: a wrong result, a crash or a hang on a common path, with no reasonable way around it.',
+  '- Medium: wrong behaviour in an edge case, or a way around it exists.',
+  '- Low: cosmetic, wording, or a minor inconvenience.',
+  'A Critical or High finding must give the failure scenario and say why what is already there does not prevent it. For code that is the input or state, the steps and the outcome, and why the guards (types, validation, a caller\'s check, a framework default) do not catch it. For a document that is the statements that cannot both hold, or the case it leaves undecided, and what goes wrong for whoever builds from it. If you cannot name what triggers a defect, you are matching a pattern, not reviewing: say so in the finding.',
+  'You have no tools and see only what is in this prompt. When something you were given points to a defect, but whether it is one depends on text you were not given, keep the severity it would have if you are right, mark it "unverified" and name what you could not check. Do not lower or drop a possible Critical or High because you are unsure. That text you were not given could be wrong is not a finding by itself.',
+  'Do not report style, naming or a preference as a defect. A review with no findings is a valid review: do not invent one.'
 ]
 
 export function defaultReviewProcess(): ReviewProcess {
@@ -359,6 +390,7 @@ export function stanceSection(process: ReviewProcess): string {
     for (const l of lenses) lines.push(`- ${l.title}: ${l.instructions}`)
   }
   if (process.extraInstructions) lines.push(process.extraInstructions)
+  lines.push(...SEVERITY_RULES)
   lines.push('Start each finding with its severity in square brackets: [Critical], [High], [Medium] or [Low].', '')
   return lines.join('\n')
 }

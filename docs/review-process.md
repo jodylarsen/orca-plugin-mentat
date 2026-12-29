@@ -12,7 +12,7 @@ No agent needs the rules in its own instructions: the tool states the next step.
 |---|---|---|
 | Reviewers | Which of Codex, Claude and Google take part. A reviewer also needs a command in the plugin settings (`prReview*Command`). | all on |
 | Reviewers needed | A review with fewer reviewers configured and on does not run (exit 4). | 1 |
-| Stances | Up to 8 named instructions. Each one that is on is put in front of the reviewers' prompt. | Break it; Claims against evidence; Attacker; What it broke |
+| Stances | Up to 8 named instructions. Each one that is on is put in front of the reviewers' prompt. | Break it; Claims against evidence; Attacker; What it broke; Silent failure; The other path |
 | Extra instructions | Free text for every reviewer, after the stances. | empty |
 | Whole-PR rounds | Rounds that review the whole pull request. Every later head gets a delta review. | 3 |
 | What blocks | Severities that must be fixed, for three stages: rounds before the last, the last whole-PR round, delta reviews. | all; Critical and High; Critical and High |
@@ -33,8 +33,15 @@ delta review a finding blocks only when it is in the changed lines.
    pull request all the same, for a pull request whose history was rewritten so that no
    delta can be built.
 2. **The prompt.** The stance section comes first, before the paragraph that declares
-   everything after it data. It asks for a severity in square brackets at the start of each
-   finding. The rest of the prompt is unchanged.
+   everything after it data. After the stances and the extra instructions it states what
+   each severity means and what a Critical or High finding must show: the failure scenario,
+   and why the guards already there do not catch it (`SEVERITY_RULES`). That text is fixed
+   and not the owner's, because which severities block is decided from those words. A
+   reviewer has no tools, so a finding that rests on code it was not given keeps its
+   severity and is marked "unverified"; it is never lowered or dropped for doubt, and that
+   unseen code might be wrong is no finding by itself. The
+   section ends by asking for a severity in square brackets at the start of each finding.
+   The rest of the prompt is unchanged.
 3. **The verdict.** Unchanged: `clean` only when every reviewer answers "No findings.",
    `findings` when any reports one, `error` when a reviewer gave no review. An error is
    never clean and is not a round.
@@ -69,6 +76,11 @@ that cannot be read may be a rule the owner set, and the defaults could be loose
 shows a default for each bad part and names the problems; saving the form repairs the file.
 Text with control or invisible characters is refused, since the owner could not see in the
 panel what the reviewers would be told.
+
+A stored process keeps the stances it was saved with. When a later version of Mentat changes
+the default stances or adds one, a stored file does not get them: the Review tab's Restore
+defaults shows them, and resets the other settings too, so copy a new stance over by hand to
+keep the rest. The severity definitions are not stored and always apply.
 
 The file has the same protection as the review tool's settings: any program running as the
 owner can write it. A session that weakens it is not stopped by the tool; the panel shows

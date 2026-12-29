@@ -18,6 +18,7 @@ import {
   parseReviewProcess,
   readReviewProcessFile,
   reviewerShortfall,
+  SEVERITY_RULES,
   stanceSection,
   wholeRound,
   wholeRoundRefusal,
@@ -267,6 +268,28 @@ describe('review process: reviewers and stance', () => {
     assert.ok(section.includes('[Critical], [High], [Medium] or [Low]'))
     const prompt = withStance('PROMPT-BODY', applyReviewProcess(threeReviewers(), p))
     assert.ok(prompt.startsWith(section) && prompt.endsWith('\nPROMPT-BODY'))
+  })
+
+  it('defines each severity and what a blocking finding must show, after the owner\'s text and before the format line', () => {
+    const section = stanceSection({ ...defaultReviewProcess(), extraInstructions: 'EXTRA-TEXT' })
+    for (const line of SEVERITY_RULES) assert.ok(section.includes(line), line)
+    for (const name of ['Critical', 'High', 'Medium', 'Low']) assert.match(section, new RegExp(`^- ${name}: `, 'm'))
+    assert.match(section, /failure scenario/)
+    assert.match(section, /For a document that is the statements that cannot both hold/)
+    assert.match(section, /That text you were not given could be wrong is not a finding by itself/)
+    assert.match(section, /Do not lower or drop a possible Critical or High because you are unsure/)
+    assert.ok(section.indexOf('EXTRA-TEXT') < section.indexOf(SEVERITY_RULES[0]))
+    assert.ok(section.indexOf(SEVERITY_RULES[SEVERITY_RULES.length - 1]) < section.indexOf('[Critical], [High], [Medium] or [Low]'))
+  })
+
+  it('has default stances for a hidden failure and for the sibling a change missed, each within the limits', () => {
+    const d = defaultReviewProcess()
+    const ids = d.lenses.map((l) => l.id)
+    assert.deepEqual(ids, ['break-it', 'claims', 'attacker', 'regression', 'silent-failure', 'other-path'])
+    assert.ok(d.lenses.length <= MAX_LENSES)
+    assert.deepEqual(parseReviewProcess(JSON.parse(JSON.stringify(d))).errors, [])
+    assert.match(d.lenses[4].instructions, /swallowed/)
+    assert.match(d.lenses[5].instructions, /sibling you were not given might be wrong is not a finding/)
   })
 
   it('adds nothing when no lens is on and there is no extra text, or when there is no process', () => {
