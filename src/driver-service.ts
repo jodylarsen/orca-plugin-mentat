@@ -12,15 +12,16 @@ import { createGateJob, type GateJobDeps } from './driver-gate-job'
 import type { LockDeps } from './driver-lock'
 import { createLockKeeper } from './driver-lock-keeper'
 import { createDriverMemory, type FactDeps } from './driver-pass-facts'
-import { changeRecord, errorText, type GateRunRequest } from './driver-pass-run'
+import { actionText, knownResults, ownerEntry, readCriteria, readHold, readShown, type Shown } from './driver-owner'
+import { errorText, type GateRunRequest } from './driver-pass-run'
 import { approvePolicy, policyState } from './driver-policy-store'
 import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './driver-runner'
 import type { DriverRuntimeSettings } from './driver-settings'
-import { appendJournal, listRecords, type DriverPaths } from './driver-store'
-import type { CriterionKind, CriterionResult, DriverRecord, DriverSessionView, DriverView } from './driver-types'
-import { settingsPart } from './driver-view'
-import { driverNote, sessionView, withOwnerAccepted, withOwnerCriteria } from './session-driver'
-import { buildCriteria, criteriaProblems, parseCriteriaList, shortSha } from './work-item'
+import { appendJournal, listRecords, readRecord, writeRecord, type DriverPaths } from './driver-store'
+import type { DriverMode, DriverRecord, DriverSessionView, DriverView } from './driver-types'
+import { RECENT_ENTRIES, settingsPart } from './driver-view'
+import { applyOwnerAction, driverNote, sessionView, type OwnerAction } from './session-driver'
+import { shortSha } from './work-item'
 
 /** Also the time in which several reasons for an early pass become one pass. */
 export const POKE_DELAY_MS = 5_000
@@ -31,6 +32,8 @@ const MIN_STALE_MS = 10 * 60_000
 const STALE_INTERVALS = 3
 const MAX_OUTCOMES = 2_000
 const SHA256_RE = /^[0-9a-f]{64}$/
+/** What a journal line is about when it is about no session. */
+const ABOUT_DRIVER = { key: 'driver', label: 'Session driver', state: 'unmanaged', rule: 'role' } as const
 const BUSY = 'The driver is busy in another Orca window. Try again in a moment.'
 
 export type OwnerResult = { ok: true } | { ok: false; error: string }
@@ -72,32 +75,18 @@ export interface DriverService {
   note(): string
   onAgentStatusEvent(payload: unknown): void
   approvePolicy(sha256: unknown): Promise<OwnerResult>
-  setCriteria(key: unknown, criteria: unknown): Promise<OwnerResult>
-  accept(key: unknown): Promise<OwnerResult>
+  /**
+   * The owner's actions on one session's work. A request carries the `key`, `workKey` and `workRev` of
+   * the row the owner was looking at (and the `tip` for an acceptance): on other work it is refused.
+   */
+  setCriteria(request: unknown): Promise<OwnerResult>
+  accept(request: unknown): Promise<OwnerResult>
+  clearHold(request: unknown): Promise<OwnerResult>
+  /** The owner switched the mode in the panel: a journal line. */
+  modeChanged(mode: DriverMode): void
 }
 
 const refuse = (error: string): OwnerResult => ({ ok: false, error })
-
-/** The criteria kinds the panel sent, or what is wrong with them. */
-function readKinds(raw: unknown): { kinds: CriterionKind[] } | { error: string } {
-  if (!Array.isArray(raw) || !raw.every((k): k is string => typeof k === 'string')) return { error: 'The criteria must be a list of names.' }
-  const { kinds, problems } = parseCriteriaList(raw.join(','))
-  if (problems.length > 0) return { error: problems.join('; ') }
-  if (kinds.includes('file-exists')) return { error: 'file-exists needs a path, which cannot be set here.' }
-  const wrong = criteriaProblems(buildCriteria(kinds))
-  return wrong.length > 0 ? { error: wrong.join('; ') } : { kinds }
-}
-
-/** What is known about each criterion until the next pass looks: what the last one found, or nothing. */
-function knownResults(record: DriverRecord): CriterionResult[] {
-  return (record.work?.criteria ?? []).map(({ id, kind }) => {
-    if (kind === 'owner-accepted' && record.work?.acceptedAt) return { id, kind, status: 'met', evidence: 'you accepted the work' }
-    const known = record.criteria.find((c) => c.kind === kind)
-    return known ? { ...known, id } : { id, kind, status: 'unknown', evidence: 'checked at the next pass' }
-  })
-}
-
-const asksAcceptance = (record: DriverRecord): boolean => record.work?.criteria.some((c) => c.kind === 'owner-accepted') ?? false
 
 export function createDriverService(deps: DriverServiceDeps): DriverService {
   const { paths } = deps
@@ -114,6 +103,8 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   let lastEndedAt = 0
   let lastMs = 0
   let last: DriverView | undefined
+  /** Keys of the records the owner changed while a pass was running. */
+  const changedMeanwhile = new Set<string>()
 
   const report = (what: unknown): void => deps.logError('driver', what)
   const keeper = createLockKeeper({
@@ -200,6 +191,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     lastEndedAt = deps.now()
     lastMs = lastEndedAt - began
     last = result.view
+    showChangedMeanwhile()
     if (!result.skipped && settings.mode !== 'off') cleanUp()
     return result
   }
@@ -246,52 +238,86 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     planPass(deps.now() + POKE_DELAY_MS)
   }
 
-  /** Show a changed record at once; the next pass checks it. */
+  /** Show a record as it is now, without waiting for a pass. */
   const showRecord = (record: DriverRecord): void => {
+    if (running) changedMeanwhile.add(record.key)
+    putInView(record)
+  }
+
+  const putInView = (record: DriverRecord): void => {
     if (!last) return
     const swap = (row: DriverSessionView): DriverSessionView => (row.key === record.key ? sessionView(record, row.prUrl) : row)
     last = { ...last, sessions: last.sessions.map(swap), escalations: last.escalations.map(swap) }
   }
 
-  /** The owner's change of one record, found by its key among the records there are: no path is made from panel input. */
-  const ownerChange = (key: unknown, problem: (r: DriverRecord) => string | null, change: (r: DriverRecord) => DriverRecord): OwnerResult => {
+  /** A pass may have judged a record as it was before the owner changed it: its view gets the record as it is. */
+  const showChangedMeanwhile = (): void => {
+    const keys = [...changedMeanwhile]
+    changedMeanwhile.clear()
+    for (const key of keys) {
+      const { record } = readRecord(paths, key, deps.now())
+      if (record) putInView(record)
+    }
+  }
+
+  /** The change is made already: a journal that cannot be written is reported, not taken for a failed action. */
+  const journalOwner = (detail: string, about: Parameters<typeof ownerEntry>[3]): void => {
+    const entry = ownerEntry(deps.now(), deps.settings().mode, detail, about)
+    try {
+      appendJournal(paths, [entry])
+    } catch (err: unknown) {
+      report(`an owner action is missing from the journal: ${errorText(err)}`)
+      return
+    }
+    if (last) last = { ...last, recent: [entry, ...last.recent].slice(0, RECENT_ENTRIES) }
+  }
+
+  /** Read, check against the work the owner was shown, change and write, in one step and under the lock. */
+  const changeShownWork = (shown: Shown, action: OwnerAction): OwnerResult => {
     const now = deps.now()
-    const found = typeof key === 'string' ? listRecords(paths, now).records.find((r) => r.key === key) : undefined
-    if (!found) return refuse('That session is not known to the driver.')
-    const wrong = found.work ? problem(found) : 'That session has no work the driver could check.'
-    if (wrong) return refuse(wrong)
+    // Found by its key among the records there are: no path is made from panel input.
+    const before = listRecords(paths, now).records.find((r) => r.key === shown.key)
+    if (!before) return refuse('That session is not known to the driver.')
+    const res = applyOwnerAction(before, shown, action, now)
+    if (!res.ok) {
+      showRecord(before)
+      deps.onView(false)
+      return refuse(res.reason)
+    }
+    const written = writeRecord(paths, { ...res.record, criteria: knownResults(before, res.record) }, before.rev)
+    if (!written.ok) return refuse('The change could not be stored: another process changed the record.')
+    showRecord(written.record)
+    journalOwner(actionText(action, shown), written.record)
+    poke()
+    return { ok: true }
+  }
+
+  const ownerAction = (request: unknown, action: OwnerAction | { error: string }): Promise<OwnerResult> =>
+    guarded(() => {
+      const shown = readShown(request)
+      if ('error' in shown) return refuse(shown.error)
+      if ('error' in action) return refuse(action.error)
+      return underLock(() => changeShownWork(shown, action))
+    })
+
+  const underLock = (action: () => OwnerResult): OwnerResult => {
     const held = keeper.hold()
     if (!held.ok) return refuse(BUSY)
     try {
-      const res = changeRecord(paths, found.key, now, (record) => {
-        const next = change(record)
-        return { ...next, criteria: knownResults(next) }
-      })
-      if ('error' in res) return refuse(`The change could not be stored: ${res.error}`)
-      showRecord(res.record)
-      poke()
-      return { ok: true }
+      return action()
     } finally {
       held.release()
     }
   }
 
   const approve = (sha256: string): OwnerResult => {
-    const held = keeper.hold()
-    if (!held.ok) return refuse(BUSY)
-    try {
-      const now = deps.now()
-      const { policyFile } = deps.settings()
-      const res = approvePolicy({ paths, policyFile, shownSha256: sha256, now })
-      if (!res.ok) return res
-      if (last) last = { ...last, gates: policyState({ paths, policyFile }).view }
-      const mode = deps.settings().mode
-      appendJournal(paths, [{ at: now, key: 'project-rules', label: 'Project rules', to: 'unmanaged', rule: 'role', event: 'alarm', result: 'done', mode, detail: `rules-approved: the owner approved the project rules (${shortSha(sha256)})` }])
-      poke()
-      return { ok: true }
-    } finally {
-      held.release()
-    }
+    const { policyFile } = deps.settings()
+    const res = approvePolicy({ paths, policyFile, shownSha256: sha256, now: deps.now() })
+    if (!res.ok) return res
+    if (last) last = { ...last, gates: policyState({ paths, policyFile }).view }
+    journalOwner(`approved the project rules (${shortSha(sha256)})`, { ...ABOUT_DRIVER, key: 'project-rules', label: 'Project rules' })
+    poke()
+    return { ok: true }
   }
 
   /** The owner's action, with a failure as an answer. */
@@ -350,15 +376,13 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       if (running) eventWaits = true
       else planPass(Math.max(deps.now() + POKE_DELAY_MS, lastEndedAt + EVENT_GAP_MS))
     },
-    approvePolicy: (sha256) => guarded(() => (typeof sha256 === 'string' && SHA256_RE.test(sha256) ? approve(sha256) : refuse('An approval needs the sha256 of the rules that were shown.'))),
-    setCriteria: (key, criteria) =>
-      guarded(() => {
-        const read = readKinds(criteria)
-        if ('error' in read) return refuse(read.error)
-        return ownerChange(key, () => null, (r) => withOwnerCriteria(r, buildCriteria(read.kinds), deps.now()))
-      }),
-    accept: (key) =>
-      guarded(() => ownerChange(key, (r) => (asksAcceptance(r) ? null : 'This work does not ask for your acceptance.'), (r) => withOwnerAccepted(r, deps.now())))
+    approvePolicy: (sha256) => guarded(() => (typeof sha256 === 'string' && SHA256_RE.test(sha256) ? underLock(() => approve(sha256)) : refuse('An approval needs the sha256 of the rules that were shown.'))),
+    setCriteria: (request) => ownerAction(request, readCriteria(request)),
+    accept: (request) => ownerAction(request, { kind: 'accept' }),
+    clearHold: (request) => ownerAction(request, readHold(request)),
+    modeChanged(mode): void {
+      journalOwner(`set the driver mode to ${mode}`, ABOUT_DRIVER)
+    }
   }
 }
 

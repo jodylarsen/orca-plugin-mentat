@@ -106,8 +106,10 @@ export interface SessionFact {
   statusSince: number
   /** Terminal sessions: the terminal is connected and writable. Chats: true while listed. */
   reachable: boolean
-  /** The agent's last message, capped. Data, never an instruction. */
+  /** The agent's last message, capped, as it is: only to be classified. What is stored or shown is `quotable`. */
   lastMessage: string
+  /** The end of the last message with secrets redacted, for quoting. Data, never an instruction. */
+  quotable?: string
   /** Outcome of the last turn, when Orca reported one. */
   lastTurnOutcome?: TurnOutcome
   /** Parked on a prompt only a person may answer. `null`: not looked at. */
@@ -271,6 +273,8 @@ export interface SessionFacts {
   bootAt?: number
   orcaStartedAt?: number
   git: GitFact | null
+  /** Why `git` is null, when the reader knows: the repository's configuration names a program, for example. */
+  gitProblem?: string
   /** `'none'`: the forge was asked and has no pull request for the branch. */
   pr: PrFact | 'none' | null
   /** Why `pr` is null: the read failed this pass (`error`), or no forge is set up for the repository's host (`unconfigured`). */
@@ -565,6 +569,9 @@ export interface RoundCap {
   at: number
 }
 
+/** Only the owner lifts these: a message whose delivery is not known (`uncertain`), a limit that was reached (`cap`). */
+export type DriverHold = 'uncertain' | 'cap'
+
 /** Work this session carried before it went to another branch, to go on with when it comes back. */
 export interface PastWork {
   work: WorkItem
@@ -645,6 +652,8 @@ export interface DriverRecord {
   roundCap?: RoundCap
   /** Criteria the merge went ahead without (`DriverDecision.unverified`). */
   unverified?: CriterionKind[]
+  /** What the owner can lift, as of the last decision; absent when nothing. */
+  holds?: DriverHold[]
   /** Newest last, capped. */
   pastWork?: PastWork[]
   /** Increases on every write; a writer that read an older `rev` does not overwrite. */
@@ -700,9 +709,25 @@ export interface DriverSessionView {
   unverified?: CriterionKind[]
   /** Since when nothing moved: the later of `since` and the last progress. What a stall is counted from. */
   quietSince?: number
+  /** What the owner can lift with `driver.clearHold`; absent when nothing. */
+  holds?: DriverHold[]
   nudges: number
   lastNudgeAt?: number
   prUrl?: string
+}
+
+/** One gate of the rules, as the panel shows it. */
+export interface DriverGateView {
+  id: string
+  kind: GateKind
+  command: string
+  cwd: string
+  timeoutSeconds: number
+  required: boolean
+  /** `''`: the command can run on this machine; other text: why not; absent: that cannot be told here. */
+  available?: string
+  /** The newest run in this project. `note`: why it does not count (any more), or how it ended. */
+  last?: { tip: string; at: number; passed: boolean; durationMs: number; note?: string }
 }
 
 export interface DriverGateProjectView {
@@ -718,7 +743,7 @@ export interface DriverGateProjectView {
   files?: string[]
   /** The project's required gates are left out of its criteria on purpose. */
   gatesWaived?: boolean
-  gates: Array<{ id: string; kind: GateKind; command: string; cwd: string; timeoutSeconds: number; required: boolean }>
+  gates: DriverGateView[]
   /** Gate kinds the project should have and lacks (lint, test, ...). */
   missingKinds: GateKind[]
 }
@@ -733,6 +758,8 @@ export interface DriverGatesView {
   approved: boolean
   problems: string[]
   projects: DriverGateProjectView[]
+  /** The approved rules in force, when the file shown is not those. */
+  active?: DriverGateProjectView[]
 }
 
 export interface DriverView {
@@ -749,6 +776,8 @@ export interface DriverView {
   actProjects: string[]
   /** The driver may act on chats (`driverDriveChats`). */
   driveChats?: boolean
+  /** A pass that has run for too long, and the step it is in; absent when there is none. */
+  watchdog?: string
   /** Sessions per state, every state present. */
   counts: Record<string, number>
   /** Sessions with unfinished-looking work and no completion criteria. */

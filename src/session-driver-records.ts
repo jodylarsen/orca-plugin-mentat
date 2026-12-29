@@ -3,7 +3,7 @@
  * the runner writes after an action, and what the owner does in the panel. Pure: every function
  * returns a new record.
  */
-import type { Criterion, DriverIntent, DriverRecord, GateReceipt, NudgeRecord, WorkItem } from './driver-types'
+import type { Criterion, DriverHold, DriverIntent, DriverRecord, GateReceipt, NudgeRecord, WorkItem } from './driver-types'
 import { MAX_LOG_CHARS, MAX_RECEIPTS, MAX_TEXT } from './driver-limits'
 import { objectsIn } from './session-driver-guards'
 import { criteriaProblems } from './work-item'
@@ -95,12 +95,19 @@ export function withOwnerAccepted(record: DriverRecord, now: number, tip: string
 
 /**
  * The owner lifts the limits of this work: fix rounds, nudge caps, refused messages and messages
- * whose delivery is not known. The daily cap still counts every message that went out.
+ * whose delivery is not known. The daily cap still counts every message that went out. With `hold`
+ * only that one is lifted: `uncertain` clears the messages that may have arrived and no limit, `cap`
+ * the limits and no such message.
  */
-export function withOwnerReset(record: DriverRecord, now: number): DriverRecord {
-  const { roundCap: _roundCap, ...rest } = record
-  const nudges = objectsIn(record.nudges).map((n) => (n.clearedAt === undefined ? { ...n, clearedAt: now } : n))
-  return { ...rest, nudges, failedGateTips: [], failedCiHeads: [], escalated: [], lastProgressAt: now }
+export function withOwnerReset(record: DriverRecord, now: number, hold?: DriverHold): DriverRecord {
+  const { holds, ...held } = record
+  const lifted = (n: NudgeRecord): boolean => n.clearedAt === undefined && (hold === undefined || (hold === 'uncertain') === (n.result === 'unknown'))
+  const left = hold === undefined ? [] : (holds ?? []).filter((h) => h !== hold)
+  const nudges = objectsIn(record.nudges).map((n) => (lifted(n) ? { ...n, clearedAt: now } : n))
+  const next: DriverRecord = { ...held, nudges, escalated: [], lastProgressAt: now, ...(left.length > 0 ? { holds: left } : {}) }
+  if (hold === 'uncertain') return next
+  const { roundCap: _roundCap, ...uncapped } = next
+  return { ...uncapped, failedGateTips: [], failedCiHeads: [] }
 }
 
 /** The work the owner was looking at: `workKey`, `workRev` and `tip` of the panel row. */
@@ -110,10 +117,10 @@ export interface ShownWork {
   tip?: string
 }
 
-export type OwnerAction = { kind: 'criteria'; criteria: readonly Criterion[] } | { kind: 'accept' } | { kind: 'reset' }
+export type OwnerAction = { kind: 'criteria'; criteria: readonly Criterion[] } | { kind: 'accept' } | { kind: 'reset'; hold?: DriverHold }
 
 /** Why the action does not apply to the work as it is now, or null. */
-function ownerActionProblem({ work, lastTip }: DriverRecord, shown: ShownWork, action: OwnerAction): string | null {
+function ownerActionProblem({ work, lastTip, holds }: DriverRecord, shown: ShownWork, action: OwnerAction): string | null {
   if (!work) return 'This session has no work item now.'
   if (shown.workKey !== work.key) return 'The session is on other work than the one shown. Look at it again.'
   if (shown.workRev !== (work.rev ?? 0)) return 'The criteria or the acceptance of this work changed since they were shown. Look at them again.'
@@ -121,7 +128,7 @@ function ownerActionProblem({ work, lastTip }: DriverRecord, shown: ShownWork, a
     const problems = criteriaProblems(action.criteria)
     return problems.length > 0 ? problems.join('; ') : null
   }
-  if (action.kind === 'reset') return null
+  if (action.kind === 'reset') return action.hold === undefined || holds?.includes(action.hold) ? null : 'The work is no longer held for that. Look at it again.'
   if (!objectsIn(work.criteria).some((c) => c.kind === 'owner-accepted')) return 'This work does not ask for your acceptance.'
   return shown.tip !== undefined && shown.tip === lastTip ? null : 'The work has another commit than the one shown. Look at it again.'
 }
@@ -136,5 +143,5 @@ export function applyOwnerAction(
   const reason = ownerActionProblem(record, shown, action)
   if (reason !== null) return { ok: false, reason }
   if (action.kind === 'criteria') return { ok: true, record: withOwnerCriteria(record, action.criteria, now) }
-  return { ok: true, record: action.kind === 'accept' ? withOwnerAccepted(record, now, shown.tip) : withOwnerReset(record, now) }
+  return { ok: true, record: action.kind === 'accept' ? withOwnerAccepted(record, now, shown.tip) : withOwnerReset(record, now, action.hold) }
 }

@@ -13,7 +13,7 @@ import { appendJournal, driverPaths, readHeartbeat, readJournalTail, writeRecord
 import type { PluginSettings } from './protocol'
 import type { TestRunResult } from './pr-lifecycle-test'
 import { policySha256 } from './quality-gates'
-import { FakeWorld, HOUR, MINUTE, T0, passDeps, pluginSettings, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, MINUTE, T0, passDeps, pluginSettings, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 
 const DIRTY = tree({ dirty: 1 })
 const INTERVAL = 120_000
@@ -191,7 +191,7 @@ describe('the timer', () => {
     s.service.poke('late')
     assert.equal(s.timers.pending.size, 0)
     assert.equal((await s.service.passNow()).ok, false)
-    assert.equal((await s.service.accept('local:s1')).ok, false)
+    assert.equal((await s.service.accept({ key: 'local:s1' })).ok, false)
     assert.equal(fs.existsSync(s.deps.paths.lockPath), false)
   })
 
@@ -460,49 +460,154 @@ describe("the owner's actions", () => {
     return s
   }
 
+  /** What the panel sends: the work of the row the owner looks at. */
+  const shown = (s: { service: DriverService }, key = 'local:s1') => {
+    const row = s.service.view()?.sessions.find((r) => r.key === key)
+    return { key, workKey: row?.workKey, workRev: row?.workRev }
+  }
+  const accepting = (s: { service: DriverService }) => ({ ...shown(s), tip: s.service.view()?.sessions[0].tip })
+  const owner = (s: { deps: DriverServiceDeps }) => readJournalTail(s.deps.paths, 50).filter((e) => e.event === 'owner').reverse()
+
   it('sets the criteria of one piece of work and shows them at once', async () => {
     const s = await known()
-    assert.deepEqual(await s.service.setCriteria('local:s1', ['committed', 'owner-accepted']), { ok: true })
+    assert.deepEqual(await s.service.setCriteria({ ...shown(s), criteria: ['committed', 'owner-accepted'] }), { ok: true })
     const row = s.service.view()?.sessions[0]
     assert.deepEqual([row?.criteriaSource, row?.criteria.map((c) => [c.id, c.kind, c.status])], ['owner', [['C1', 'committed', 'unmet'], ['C2', 'owner-accepted', 'unknown']]])
-    assert.deepEqual(await s.service.accept('local:s1'), { ok: true })
+    assert.deepEqual(await s.service.accept(accepting(s)), { ok: true })
+    assert.equal(s.service.view()?.sessions[0].criteria[1].status, 'met')
     assert.equal(recordOf(s.dir, 's1').work?.acceptedAt, T0)
     s.world.trees.set('/work/s1', tree())
     await s.service.passNow()
     assert.equal(recordOf(s.dir, 's1').state, 'done')
   })
 
-  const refusedCriteria: Array<[string, unknown, unknown, RegExp]> = [
-    ['an unknown session', 'local:nobody', ['committed'], /not known/],
-    ['a key with path characters', 'local:../../s1', ['committed'], /not known/],
-    ['a key that is no text', { key: 1 }, ['committed'], /not known/],
-    ['a session without work', 'local:s2', ['committed'], /no work/],
-    ['an unknown criterion', 'local:s1', ['perfect'], /unknown criterion/],
-    ['a file criterion', 'local:s1', ['file-exists'], /needs a path/],
-    ['no criteria', 'local:s1', [], /no completion criteria/],
-    ['criteria that are no list', 'local:s1', 'committed', /list of names/]
+  it('journals what the owner did, and shows it at once', async () => {
+    const s = await known()
+    fs.writeFileSync(s.policyFile, RULES)
+    await s.service.setCriteria({ ...shown(s), criteria: ['file-exists', 'owner-accepted'], files: ['docs/a.md'] })
+    await s.service.accept(accepting(s))
+    await s.service.approvePolicy(policySha256(RULES))
+    s.service.modeChanged('off')
+    const details = owner(s).map((e) => `${e.key} ${e.result} ${e.detail}`)
+    assert.equal(details.length, 4)
+    assert.match(details[0], /^local:s1 done .*file-exists, owner-accepted; files: docs\/a\.md/)
+    assert.match(details[1], /^local:s1 done .*accepted.*aaaaaaaaaaaa/)
+    assert.match(details[2], /approved/)
+    assert.match(details[3], /mode.*off/)
+    assert.deepEqual(s.service.view()?.recent.filter((e) => e.event === 'owner').length, 4)
+  })
+
+  it('takes several files, each with its own result', async () => {
+    const s = await known()
+    await s.service.setCriteria({ ...shown(s), criteria: ['file-exists'], files: ['a.md', 'b.md'] })
+    const { workRev, files, criteria } = s.service.view()!.sessions[0]
+    assert.deepEqual([workRev, files, criteria.length], [1, ['a.md', 'b.md'], 2])
+    const record = recordOf(s.dir, 's1')
+    writeRecord(s.deps.paths, { ...record, criteria: [{ id: 'C1', kind: 'file-exists', status: 'met', evidence: 'a.md' }, { id: 'C2', kind: 'file-exists', status: 'unmet', evidence: 'b.md' }] }, record.rev)
+    await s.service.setCriteria({ ...shown(s), criteria: ['file-exists'], files: ['b.md', 'c.md', 'a.md'] })
+    assert.deepEqual(s.service.view()?.sessions[0].criteria.map((c) => c.status), ['unmet', 'unknown', 'met'])
+  })
+
+  const refusedCriteria: Array<[string, Record<string, unknown>, RegExp]> = [
+    ['an unknown session', { key: 'local:nobody' }, /not known/],
+    ['a key with path characters', { key: 'local:../../s1' }, /not known/],
+    ['a key that is no text', { key: { key: 1 } }, /not known/],
+    ['a session without work', { key: 'local:s2' }, /no work item/],
+    ['a request without the work', { workKey: undefined }, /which work/],
+    ['a request without the revision', { workRev: undefined }, /which work/],
+    ['a revision that is text', { workRev: '0' }, /which work/],
+    ['other work', { workKey: 'local:/work/s1#other' }, /other work/],
+    ['another revision', { workRev: 4 }, /changed since/],
+    ['an unknown criterion', { criteria: ['perfect'] }, /unknown criterion/],
+    ['a file criterion without a file', { criteria: ['file-exists'] }, /needs a path/],
+    ['files that are no list of texts', { criteria: ['file-exists'], files: [1] }, /list of paths/],
+    ['a path out of the worktree', { criteria: ['file-exists'], files: ['../x'] }, /relative to the worktree/],
+    ['an absolute path', { criteria: ['file-exists'], files: ['/etc/x'] }, /relative to the worktree/],
+    ['a file without its criterion', { criteria: ['committed'], files: ['a.md'] }, /file-exists/],
+    ['no criteria', { criteria: [] }, /no completion criteria/],
+    ['criteria that are no list', { criteria: 'committed' }, /list of names/]
   ]
-  for (const [name, key, criteria, why] of refusedCriteria) {
+  for (const [name, change, why] of refusedCriteria) {
     it(`refuses ${name}`, async () => {
       const s = await known()
       const before = JSON.stringify(recordOf(s.dir, 's1'))
-      const res = await s.service.setCriteria(key, criteria)
+      const res = await s.service.setCriteria({ ...shown(s), criteria: ['committed'], ...change })
       assert.ok(!res.ok)
       assert.match(res.error, why)
       assert.equal(JSON.stringify(recordOf(s.dir, 's1')), before)
+      assert.deepEqual(owner(s), [])
     })
   }
 
-  it('accepts only work that asks for it', async () => {
+  it('refuses a request that is no object', async () => {
     const s = await known()
-    assert.match(JSON.stringify(await s.service.accept('local:s1')), /does not ask for your acceptance/)
+    for (const request of [null, undefined, 'local:s1', []]) assert.equal((await s.service.setCriteria(request)).ok, false)
+  })
+
+  it('accepts only work that asks for it, at the commit that was shown', async () => {
+    const s = await known()
+    assert.match(JSON.stringify(await s.service.accept(accepting(s))), /does not ask for your acceptance/)
+    await s.service.setCriteria({ ...shown(s), criteria: ['owner-accepted'] })
+    const seen = accepting(s)
+    for (const tip of [undefined, 'd'.repeat(40)]) assert.match(JSON.stringify(await s.service.accept({ ...seen, tip })), /another commit/)
+    s.world.trees.set('/work/s1', tree({ tip: 'd'.repeat(40) }))
+    await s.service.passNow()
+    assert.match(JSON.stringify(await s.service.accept(seen)), /another commit/)
+    assert.equal(recordOf(s.dir, 's1').work?.acceptedAt, undefined)
+  })
+
+  it('shows the work as it is now after a refusal, also when another window changed it', async () => {
+    const s = await known()
+    const seen = shown(s)
+    const other = createDriverService(s.deps)
+    services.push(other)
+    await other.passNow()
+    assert.deepEqual(await other.setCriteria({ ...seen, criteria: ['owner-accepted'] }), { ok: true })
+    assert.equal(s.service.view()?.sessions[0].workRev, 0)
+    const views = s.views.length
+    assert.match(JSON.stringify(await s.service.setCriteria({ ...seen, criteria: ['committed'] })), /changed since/)
+    assert.deepEqual([s.service.view()?.sessions[0].workRev, s.views.length], [1, views + 1])
+  })
+
+  it('clears the hold of an uncertain message and of a cap, one at a time', async () => {
+    const s = setup({}, [session('s1'), DIRTY])
+    s.world.sendResult = new Error('timed out')
+    await s.service.passNow()
+    s.world.sendResult = { result: 'sent' }
+    s.world.now += 70 * MINUTE
+    await s.service.passNow()
+    assert.deepEqual([s.world.sent.length, s.service.view()?.sessions[0].holds, s.service.view()?.escalations[0]?.holds], [1, ['uncertain'], ['uncertain']])
+    for (const [hold, why] of [['cap', /no longer held/], ['both', /hold must be/], [undefined, /hold must be/]] as const) {
+      assert.match(JSON.stringify(await s.service.clearHold({ ...shown(s), hold })), why)
+    }
+    assert.deepEqual(await s.service.clearHold({ ...shown(s), hold: 'uncertain' }), { ok: true })
+    assert.equal(s.service.view()?.sessions[0].holds, undefined)
+    assert.match(owner(s)[0].detail ?? '', /uncertain/)
+    for (let i = 0; i < 3; i++) {
+      await s.service.passNow()
+      s.world.now += 70 * MINUTE
+    }
+    assert.deepEqual([s.world.sent.length, s.service.view()?.sessions[0].holds], [3, ['cap']])
+    assert.deepEqual(await s.service.clearHold({ ...shown(s), hold: 'cap' }), { ok: true })
+    await s.service.passNow()
+    assert.equal(s.world.sent.length, 4)
+  })
+
+  it('takes merged work off the list when the owner drops the check it was merged without', async () => {
+    const s = setup({}, [session('s1'), tree()])
+    s.world.pr = pullRequest({ merged: true, closed: true, ci: 'failure' })
+    await s.service.passNow()
+    assert.deepEqual(s.service.view()?.escalations.map((r) => r.unverified), [['ci-green']])
+    await s.service.setCriteria({ ...shown(s), criteria: ['committed', 'pr-merged'] })
+    await s.service.passNow()
+    assert.deepEqual(s.service.view()?.escalations, [])
   })
 
   it('says that the driver is busy while another process holds the lock', async () => {
     const s = await known()
     fs.writeFileSync(s.policyFile, RULES)
     const lock = otherProcess(s.deps.paths, T0)
-    for (const res of [await s.service.setCriteria('local:s1', ['committed']), await s.service.approvePolicy(policySha256(RULES))]) {
+    for (const res of [await s.service.setCriteria({ ...shown(s), criteria: ['committed'] }), await s.service.approvePolicy(policySha256(RULES))]) {
       assert.match(JSON.stringify(res), /busy in another Orca window/)
     }
     const pass = await s.service.passNow()

@@ -102,8 +102,8 @@ export interface NudgeBudget {
   /** Nudges already sent for this step. */
   sent: number
   max: number
-  /** A cap is reached: the reason. */
-  capped?: { rule: 'nudge-cap' | 'send-refused'; reason: string }
+  /** A cap is reached: the reason. `daily`: only time lifts it, not the owner's reset. */
+  capped?: { rule: 'nudge-cap' | 'send-refused'; reason: string; daily?: boolean }
   /** Not yet, or not again: the reason. */
   held?: string
   /** An earlier message about this step may or may not have arrived. */
@@ -147,5 +147,5 @@ export function nudgeBudget({ settings, now, record }: GuardInput, step: BudgetS
     return { sent, max, held: `last nudge ${Math.max(0, Math.floor(sinceLast / MINUTE_MS))} of ${settings.renudgeMinutes} minutes ago` }
   }
   if (sent >= max) return { sent, max, capped: { rule: 'nudge-cap', reason: `${sent} nudges for the same step brought no change` } }
-  return dayReached ? { sent, max, capped: { rule: 'nudge-cap', reason: dayText } } : { sent, max }
+  return dayReached ? { sent, max, capped: { rule: 'nudge-cap', reason: dayText, daily: true } } : { sent, max }
 }

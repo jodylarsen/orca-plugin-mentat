@@ -243,12 +243,12 @@ export function nudgeText(input: NudgeInput): { subject: string; body: string } 
 
 /**
  * Whether the session is on the escalation list: code has no further step for it, its work was merged
- * without a check it needed, or it is in a state that has lasted too long. The one definition, for
- * the panel, the supervisor's check and the decision.
+ * without a check it needed, a message to it may or may not have arrived, or it is in a state that has
+ * lasted too long. The one definition, for the panel, the supervisor's check and the decision.
  */
 export function needsDecision(row: DriverSessionView, timing: { now: number; stallMinutes: number }): boolean {
   if (row.state === 'blocked' || row.state === 'session_lost') return true
-  if ((row.unverified?.length ?? 0) > 0) return true
+  if ((row.unverified?.length ?? 0) > 0 || row.holds?.includes('uncertain')) return true
   return STALL_STATES.has(row.state) && hasStalled(Math.max(row.since, row.quietSince ?? row.since), timing)
 }
 
@@ -324,6 +324,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     ...(work ? shownWork(work, record.lastTip) : {}),
     ...(record.unverified?.length ? { unverified: [...record.unverified] } : {}),
     quietSince: Math.max(record.stateSince, record.lastProgressAt),
+    ...(work && record.holds?.length ? { holds: [...record.holds] } : {}),
     nudges: counted.length,
     ...(lastNudgeAt !== undefined ? { lastNudgeAt } : {}),
     ...(prUrl ? { prUrl } : {})

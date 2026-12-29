@@ -229,6 +229,7 @@ const RECORD_CHECKS: Record<string, Check> = {
   step: optional(shape({ rule: isText, factsKey: isText, progressKey: isText })),
   roundCap: optional(isRoundCap),
   unverified: optional(listOf(oneOf(CRITERION_KINDS), CRITERION_KINDS.length)),
+  holds: optional(listOf(oneOf(['uncertain', 'cap']), 2)),
   pastWork: optional(listOf(isPastWork, MAX_PAST_WORK)),
   rev: isCount
 }

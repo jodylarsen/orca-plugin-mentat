@@ -7,7 +7,7 @@
  * state. A fact that was not read is never taken as met, as "none" or as passed.
  */
 import { createHash } from 'node:crypto'
-import type { CriterionKind, DriverAction, DriverAlarm, DriverDecision, DriverRecord, DriverSettings, DueStep, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import type { CriterionKind, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { heldReason, nudgeBudget, objectsIn, progressKey, type BudgetStep, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { applyRules, capIsPast, type Context, type DecideInput, type Verdict } from './session-driver-rules'
@@ -86,6 +86,8 @@ interface Guarded {
   held?: string
   /** The nudge that is due, whether it goes out or not. */
   step?: DueStep
+  /** What about its messages the owner can lift. */
+  hold?: DriverHold
 }
 
 /** The budget of the due step. For a cut-off turn the step after it is in the same message, so its limits hold too. */
@@ -105,11 +107,12 @@ function dueStep({ input, work }: Context, rule: RuleId, factsKey: string): DueS
 }
 
 /** At a nudge cap the work is blocked. Finished work is not: only its exit routine is not asked for. */
-function atNudgeCap(verdict: Verdict, { rule, reason }: NonNullable<NudgeBudget['capped']>, step: DueStep, short: string): Guarded {
+function atNudgeCap(verdict: Verdict, { rule, reason, daily }: NonNullable<NudgeBudget['capped']>, step: DueStep, short: string): Guarded {
+  const hold = daily ? {} : { hold: 'cap' as const }
   const newsKey = `${rule}:${step.progressKey}`
-  if (verdict.rule === 'exit-routine') return { verdict: { ...verdict, alarm: rule, newsKey }, actions: [], held: reason, step }
+  if (verdict.rule === 'exit-routine') return { verdict: { ...verdict, alarm: rule, newsKey }, actions: [], held: reason, step, ...hold }
   const text = `${reason}. Still due: ${short}.`
-  return { verdict: { state: 'blocked', rule, reason: text, next: verdict.next, alarm: rule, escalate: true, newsKey }, actions: [], step }
+  return { verdict: { state: 'blocked', rule, reason: text, next: verdict.next, alarm: rule, escalate: true, newsKey }, actions: [], step, ...hold }
 }
 
 /** The action the verdict asks for, or why it does not go out; at a nudge cap the state becomes `blocked`. */
@@ -125,7 +128,7 @@ function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded 
   if (budget.capped) return atNudgeCap(verdict, budget.capped, step, due.step.short)
   // An uncertain message is the reason to tell: the other holds pass by themselves.
   const why = budget.uncertain ? budget.held : (held ?? budget.held)
-  if (why) return { verdict, actions: [], held: why, step }
+  if (why) return { verdict, actions: [], held: why, step, ...(budget.uncertain ? { hold: 'uncertain' as const } : {}) }
   const text = nudgeText({
     branch: ctx.work?.branch ?? '',
     worktreePath: ctx.input.identity.worktreePath,
@@ -137,6 +140,16 @@ function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded 
     max: budget.max
   })
   return { verdict, actions: [{ kind: 'nudge', rule: verdict.rule, ...text }], step }
+}
+
+/**
+ * What the owner can lift. At the tip a review cap was reached on there is nothing to lift: the review
+ * tool counts those rounds. The daily limit passes by itself.
+ */
+function liftableHolds({ hold }: Guarded, cap: RoundCap | undefined, { work, input }: Context): DriverHold[] {
+  if (!work) return []
+  const capped = hold === 'cap' || (cap !== undefined && !(cap.rule === 'fix-review' && cap.tip === input.facts.git?.tip))
+  return [...(hold === 'uncertain' ? [hold] : []), ...(capped ? ['cap' as const] : [])]
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +316,7 @@ interface Outcome {
   tip?: string
   step?: DueStep
   roundCap?: RoundCap
+  holds: DriverHold[]
   alarmKeys: string[]
   escalated: string[]
 }
@@ -310,7 +324,7 @@ interface Outcome {
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, pastWork: _pastWork, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -332,6 +346,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     ...(outcome.step ? { step: outcome.step } : {}),
     ...(outcome.roundCap ? { roundCap: outcome.roundCap } : {}),
     ...(decision.unverified ? { unverified: decision.unverified } : {}),
+    ...(outcome.holds.length > 0 ? { holds: outcome.holds } : {}),
     ...(outcome.pastWork.length > 0 ? { pastWork: outcome.pastWork } : {}),
     alarmsRaised: outcome.alarmKeys.reduce((list, key) => addCapped(list, key, MAX_ALARMS_RAISED), [...base.alarmsRaised]),
     escalated: outcome.escalated,
@@ -348,7 +363,8 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const { verdict: ruled, roundCap } = applyRules(ctx)
   // The key of the state the rules gave: at a nudge cap it stays the key the nudges were counted for.
   const factsKey = computeFactsKey(ruled.state, facts)
-  const { verdict, actions: guarded, held, step } = applyGuards(ctx, ruled, factsKey)
+  const guards = applyGuards(ctx, ruled, factsKey)
+  const { verdict, actions: guarded, held, step } = guards
 
   const stateChanged = input.record !== null && base.state !== verdict.state
   const tip = facts.git?.tip ?? base.lastTip
@@ -390,6 +406,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
     tip,
     step,
     roundCap,
+    holds: liftableHolds(guards, roundCap, ctx),
     alarmKeys: news.map((n) => n.key),
     escalated: escalate ? addCapped(escalatedBefore, about, MAX_ESCALATED) : [...escalatedBefore]
   })

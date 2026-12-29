@@ -7,7 +7,7 @@ import { afterEach, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
 import type { NudgeRequest } from './driver-pass-run'
-import { driverPaths } from './driver-store'
+import { driverPaths, readJournalTail } from './driver-store'
 import type { SessionIdentity } from './driver-types'
 import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, reviewRunsDir, sendDriverNudge, setupDriver, type DriverWiringDeps } from './driver-wiring'
 import { FakeWorld, pluginSettings, session, tree } from './fixtures/driver-fakes'
@@ -375,6 +375,24 @@ describe('the worker', () => {
     await w.request('supervisor.refresh')
     await assert.rejects(w.request('driver.setCriteria', { key: 'local:none', criteria: ['committed'] }))
     await assert.rejects(w.request('driver.accept', { key: 7 }))
+    await assert.rejects(w.request('driver.clearHold', { key: 'local:none', hold: 'cap' }))
+    await w.deactivate()
+  })
+
+  it('takes the requests as the panel sends them, and shows the work as it is now after a refusal', async () => {
+    const { paths, w } = await mount()
+    await w.request('supervisor.refresh')
+    const row = ((await w.request('driver.passNow', {})) as any).snapshot.driver.sessions[0]
+    const work = { key: row.key, workKey: row.workKey, workRev: row.workRev }
+    const { snapshot } = (await w.request('driver.setCriteria', { ...work, criteria: ['file-exists', 'owner-accepted'], files: ['new.txt'] })) as any
+    const [after] = snapshot.driver.sessions
+    assert.deepEqual([after.workRev, after.files], [1, ['new.txt']])
+    await assert.rejects(w.request('driver.accept', { ...work, tip: row.tip }), /changed since/)
+    await assert.rejects(w.request('driver.clearHold', { ...work, workRev: 1, hold: 'cap' }), /no longer held/)
+    await w.request('driver.accept', { ...work, workRev: 1, tip: row.tip })
+    await w.request('driver.setMode', { mode: 'off' })
+    const owner = readJournalTail(driverPaths(paths.stateDir), 20).filter((e) => e.event === 'owner')
+    assert.equal(owner.length, 3)
     await w.deactivate()
   })
 })

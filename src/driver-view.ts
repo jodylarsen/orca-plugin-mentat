@@ -3,13 +3,12 @@ import type { Outcome } from './driver-pass-run'
 import type { PolicyState } from './driver-policy-store'
 import type { DriverRuntimeSettings } from './driver-settings'
 import type { DriverSessionView, DriverView, JournalEntry } from './driver-types'
-import { sessionView } from './session-driver'
+import { needsDecision, sessionView } from './session-driver'
 import { effectiveDefaultCriteria, adoptWork } from './work-item'
 import { WORK_STATES, workStateUrgency } from './work-states'
 
 export const MAX_VIEW_SESSIONS = 100
 export const RECENT_ENTRIES = 50
-const MINUTE_MS = 60_000
 const RULES_CHANGED = 'the rules file differs from the approved copy; the approved copy is in use'
 
 export interface ViewInput {
@@ -43,11 +42,6 @@ function lacksCriteria({ decision, facts, target, remote }: Outcome, settings: D
   return 'none' in adopted && adopted.unfinished
 }
 
-function needsDecision(row: DriverSessionView, { settings, now }: ViewInput): boolean {
-  if (row.state === 'unknown') return now - row.since > settings.stallMinutes * MINUTE_MS
-  return row.state === 'blocked' || row.state === 'session_lost'
-}
-
 type SessionPart = Pick<DriverView, 'counts' | 'withoutCriteria' | 'sessions' | 'escalations'>
 
 function sessionPart(input: ViewInput): SessionPart {
@@ -63,7 +57,7 @@ function sessionPart(input: ViewInput): SessionPart {
     counts,
     withoutCriteria: outcomes.filter((o) => lacksCriteria(o, settings)).length,
     sessions: rows.filter((r) => r.driven).map((r) => r.row).sort(byUrgency).slice(0, MAX_VIEW_SESSIONS),
-    escalations: rows.map((r) => r.row).filter((row) => needsDecision(row, input)).sort(byUrgency).slice(0, MAX_VIEW_SESSIONS)
+    escalations: rows.map((r) => r.row).filter((row) => needsDecision(row, { now: input.now, stallMinutes: settings.stallMinutes })).sort(byUrgency).slice(0, MAX_VIEW_SESSIONS)
   }
 }
 

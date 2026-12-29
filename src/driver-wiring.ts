@@ -247,7 +247,7 @@ function orThrow(result: OwnerResult | { ok: boolean; error?: string }): void {
   if (!result.ok) throw new Error(('error' in result && result.error) || 'The driver refused the request.')
 }
 
-/** Registers `driver.setMode`, `passNow`, `approvePolicy`, `setCriteria` and `accept`. */
+/** Registers `driver.setMode`, `passNow`, `approvePolicy`, `setCriteria`, `accept` and `clearHold`. */
 export function registerDriverHandlers(deps: DriverHandlerDeps): void {
   const { driver } = deps
   const add = (name: string, act: (fields: Record<string, unknown>) => Promise<void>): void =>
@@ -264,10 +264,12 @@ export function registerDriverHandlers(deps: DriverHandlerDeps): void {
   add('setMode', async ({ mode }) => {
     if (!isDriverMode(mode)) throw new Error('The driver mode must be off, observe or act.')
     await deps.saveMode(mode)
+    driver.modeChanged(mode)
     driver.poke('the mode changed')
   })
   add('passNow', async () => orThrow(await driver.passNow()))
   add('approvePolicy', async ({ sha256 }) => orThrow(await driver.approvePolicy(sha256)))
-  add('setCriteria', async ({ key, criteria }) => orThrow(await driver.setCriteria(key, criteria)))
-  add('accept', async ({ key }) => orThrow(await driver.accept(key)))
+  add('setCriteria', async (request) => orThrow(await driver.setCriteria(request)))
+  add('accept', async (request) => orThrow(await driver.accept(request)))
+  add('clearHold', async (request) => orThrow(await driver.clearHold(request)))
 }

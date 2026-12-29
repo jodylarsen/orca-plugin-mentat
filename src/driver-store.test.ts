@@ -306,6 +306,7 @@ describe('recordProblem on damaged or planted records', () => {
     ['step without a key', { step: { rule: 'commit', factsKey: 'k' } }],
     ['round cap of another rule', { roundCap: { ...cap, rule: 'push' } }],
     ['round cap without a tip', { roundCap: { ...cap, tip: undefined } }],
+    ['unknown hold', { holds: ['nonsense'] }],
     ['unknown kind in unverified', { unverified: ['nonsense'] }],
     ['past work without a work item', { pastWork: [{ ...past, work: null }] }],
     ['past work with a broken cap', { pastWork: [{ ...past, roundCap: {} }] }],
@@ -323,6 +324,7 @@ describe('recordProblem on damaged or planted records', () => {
       step: { rule: 'commit', factsKey: 'k', progressKey: 'p' },
       roundCap: cap,
       unverified: ['ci-green'],
+      holds: ['uncertain', 'cap'],
       pastWork: many(10, past)
     }
     assert.equal(recordProblem(full), null)
