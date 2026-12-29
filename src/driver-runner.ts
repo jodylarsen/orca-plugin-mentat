@@ -30,6 +30,7 @@ import {
   type World
 } from './driver-pass-facts'
 import { entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
+import type { DirState } from './driver-private-dir'
 import { projectNameProblems } from './driver-project-names'
 import type { PolicyState } from './driver-policy-store'
 import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
@@ -335,7 +336,7 @@ interface Work {
   sending?: { health?: SenderHealth }
 }
 
-async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: number): Promise<Work> {
+async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, folder: DirState, now: number): Promise<Work> {
   // With the approved copy unreadable, no project's rules are known: criteria that came from them would be rebuilt wrongly.
   if (policy.error) return { error: policy.error }
   // What a pass that broke off left behind is not this one's.
@@ -349,7 +350,7 @@ async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: num
   const runtimeId = (await orcaRuntimeId(deps.cli)) ?? before
   const restarted = before !== undefined && runtimeId !== before
   const ctx = contextOf(deps, policy, now, restarted)
-  const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems, ...world.warnings], blocked: world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0, waitingForSender: 0, simulated: { sent: 0, refused: 0, started: 0 } }
+  const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems, ...world.warnings], blocked: (folder.unsafe ? folder.problem : null) ?? world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0, waitingForSender: 0, simulated: { sent: 0, refused: 0, started: 0 } }
   deps.onStep?.('reading and judging the work of each session')
   await judgeSessions(run)
   notifyNews(run)
@@ -403,16 +404,19 @@ function skippedResult(deps: DriverPassDeps, policy: PolicyState, now: number, r
 }
 
 /** One pass. Never throws: what went wrong is in the result, the view and the heartbeat. */
-export async function runDriverPass(deps: DriverPassDeps): Promise<DriverPassResult> {
-  const now = deps.now()
-  const policy = deps.readPolicy()
-  if (deps.settings.mode === 'off') return finish(deps, policy, now, {}, true)
-  const lock = deps.takeLock()
-  if (!lock.ok) return skippedResult(deps, policy, now, lock.reason)
+export async function runDriverPass(given: DriverPassDeps): Promise<DriverPassResult> {
+  const now = given.now()
+  const policy = given.readPolicy()
+  if (given.settings.mode === 'off') return finish(given, policy, now, {}, true)
+  const lock = given.takeLock()
+  if (!lock.ok) return skippedResult(given, policy, now, lock.reason)
   try {
+    // While others may write there the pass only observes: the approved rules in it could be anybody's.
+    const folder = given.folderState()
+    const deps: DriverPassDeps = folder.problem ? { ...given, carriedErrors: [...(given.carriedErrors ?? []), folder.problem] } : given
     let work: Work
     try {
-      work = await passUnderLock(deps, policy, now)
+      work = await passUnderLock(deps, policy, folder, now)
     } catch (err: unknown) {
       work = { error: errorText(err) }
     }

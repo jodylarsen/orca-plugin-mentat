@@ -320,6 +320,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     holds: () => holdSources(world),
     excluded: () => false,
     memory: createDriverMemory(),
+    folderState: () => ({ problem: null, unsafe: false }),
     takeLock: () => (world.lockHeld ? { ok: false, reason: 'the lock is held' } : { ok: true, release: () => {} }),
     readPolicy: () => world.policy,
     worktreeExists: (p) => world.trees.has(p),

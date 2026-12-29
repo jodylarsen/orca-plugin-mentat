@@ -742,7 +742,14 @@ policy-approved.json                 the approved copy of the project rules
 - **Private to the owner.** These files quote sessions and forges, so they are written readable by the
   owner only (mode `0600`, folders `0700`), the lock file and the gate logs too. The driver's folder and
   the gate-log folders are closed when they are found open to others, and a journal that was open is
-  closed at the next line. Windows has no such modes and relies on the folder's own permissions. Secrets are redacted where
+  closed at the next line.
+  Whoever can write in the driver's folder can replace the approved rules and their hash. So while the folder
+  belongs to another user, or stays writable by the group or by others because its mode cannot be changed (as on
+  a file system without modes), a pass only observes: no message goes out and no gate command runs, and a run
+  that began is called off before its next gate. The reason is on the Driver tab, in the heartbeat's errors and in the journal. A folder that others can only read is
+  told of in the same places, and the driver acts (`src/driver-private-dir.ts`). Windows has no such modes: there the driver checks only that the folder can
+  be made, not who may write in it; that follows from the permissions of the folder above, by default the
+  user's own profile. Secrets are redacted where
   text comes in, with the scrubber gate logs go through: a session's title and last message, a pull
   request's URL, base and check names, a gate's output, the lines the diff guards quote, git's own
   errors and configuration keys, the names of files a gate left behind, and the text of errors
@@ -1231,6 +1238,9 @@ Forges and gates:
 - One long advisory run can keep another session's required gates waiting, because a run that has begun
   keeps the slot. A session that changes its worktree while its advisory gates run voids that run; it is
   tried again after 30 minutes.
+- Whether the driver's folder is private is asked of that folder alone, by its owner and its mode. Not checked are the
+  folders above it, access lists, and what somebody wrote there before an open folder was closed; after such a
+  finding the owner should look at the approved rules once more.
 - A rules file on a network share that stops answering can still hold up the worker for as long as the
   system's own time limit.
 - The diff guards follow what a gate's command names, not what that file calls in turn. Nor do they

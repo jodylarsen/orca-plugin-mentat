@@ -213,7 +213,7 @@ function tryAcquire(file: string, staleMs: number, deps: LockDeps): LockResult {
   const owner: LockOwner = { pid: deps.pid, startedAt: at, refreshedAt: at, token: deps.token() }
   const text = JSON.stringify(owner)
   const taken = (): LockResult => ({ ok: true, lock: holdLock(file, owner, deps.now) })
-  ensurePrivateDir(path.dirname(file))
+  ensurePrivateDir(path.dirname(file)) // each pass asks itself whether the folder is private, and acts on the answer
   if (createExclusive(file, text)) return taken()
   let found: LockFile
   try {

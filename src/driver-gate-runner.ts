@@ -523,7 +523,8 @@ function withLastWord(input: GateRunInput, outcome: GateRunOutcome): GateRunOutc
 
 async function runInSlot(input: GateRunInput): Promise<GateRunOutcome> {
   try {
-    ensurePrivateDir(input.deps.logDir)
+    const { problem, unsafe } = ensurePrivateDir(input.deps.logDir)
+    if (unsafe) return { receipts: [], voided: `the log folder is not private: ${problem}` }
   } catch (err) {
     return { receipts: [], voided: `could not make the log folder: ${errorText(err)}` }
   }

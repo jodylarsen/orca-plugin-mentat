@@ -17,6 +17,7 @@ import { createDriverMemory, type FactDeps } from './driver-pass-facts'
 import { actionText, knownResults, ownerEntry, readCriteria, readHold, readShown, type Shown } from './driver-owner'
 import { errorText, type GateRunRequest } from './driver-pass-run'
 import { approvePolicy, policyState } from './driver-policy-store'
+import { privateDirState, unsafeDir } from './driver-private-dir'
 import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './driver-runner'
 import { cleanText } from './driver-scrub'
 import type { DriverRuntimeSettings } from './driver-settings'
@@ -159,7 +160,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
 
   const mayAct = (project: string): string | null => {
     if (stopped) return 'the driver was stopped'
-    return switchedToObserving(deps.settings(), project) ?? keeper.lost()
+    return switchedToObserving(deps.settings(), project) ?? keeper.lost() ?? unsafeDir(paths.dir)
   }
 
   /** Why the gates of a run that began may not go on: what the owner switched since. The lock is the job's to check. */
@@ -168,6 +169,8 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     const observing = switchedToObserving(settings, identity.project)
     if (observing) return observing
     if (!settings.runGates) return 'gate runs are off now'
+    const open = unsafeDir(paths.dir)
+    if (open) return open
     const rules = policyState({ paths, policyFile: settings.policyFile })
     if (rules.approvedSha256 !== policySha256) return 'the approved project rules changed'
     if (rules.refused) return rules.refused
@@ -205,6 +208,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     now: deps.now,
     uptime: deps.uptime,
     pid: deps.pid,
+    folderState: () => privateDirState(paths.dir),
     takeLock: () => keeper.hold(),
     readPolicy: () => policyState({ paths, policyFile: settings.policyFile }),
     worktreeExists: deps.worktreeExists,

@@ -110,7 +110,8 @@ export function createGateJob(deps: GateJobDeps): GateJob {
 
   const run = async (request: GateRunRequest, held: Held): Promise<void> => {
     try {
-      ensurePrivateDir(deps.paths.gateLogsDir)
+      const logs = ensurePrivateDir(deps.paths.gateLogsDir)
+      if (logs.unsafe) throw new Error(logs.problem ?? 'the folder of the gate logs is not private')
       const logDir = path.join(deps.paths.gateLogsDir, recordFileName(request.key).replace(/\.json$/, ''))
       const { worktreePath, tip, mergeBase, gates, projectGates } = request
       const outcome = await runGates({ worktreePath, tip, ...(mergeBase ? { mergeBase } : {}), gates, projectGates, mayContinue: () => stopReason(request, held), deps: { runCommand, git: deps.git, now: deps.now, logDir, slot } })

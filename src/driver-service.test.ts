@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
+import nodeFs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { afterEach, describe, it } from 'node:test'
+import { afterEach, describe, it, type TestContext } from 'node:test'
 import { ARCHIVE_DAYS, GATE_LOG_DAYS, cleanUpDriverFiles } from './driver-cleanup'
 import { acquireDriverLock } from './driver-lock'
 import { createLockKeeper, LOCK_REFRESH_MS } from './driver-lock-keeper'
@@ -359,6 +360,60 @@ describe('the gate job', () => {
     })
     const { dir, gateLogsDir } = s.deps.paths
     assert.deepEqual([dir, gateLogsDir, ...fs.readdirSync(gateLogsDir).map((f) => path.join(gateLogsDir, f))].map((p) => fs.statSync(p).mode & 0o777), [0o700, 0o700, 0o700])
+  })
+
+  describe('with a folder that cannot be closed to others', { skip: process.platform === 'win32' && 'Windows has no such modes' }, () => {
+    /** The mode of the driver's folder stays as it is, as on a file system without modes. */
+    const stuck = (t: TestContext, dir: string): { free: () => void } => {
+      const chmod = nodeFs.chmodSync
+      const mocked = t.mock.method(nodeFs, 'chmodSync', (p: fs.PathLike, mode: fs.Mode) => {
+        if (p !== dir) chmod(p, mode)
+      })
+      return { free: () => mocked.mock.restore() }
+    }
+    const opened = async (t: TestContext, mode: number) => {
+      const s = setup({ driverRunGates: true }, [session('s1', { worktree: fs.realpathSync(os.tmpdir()) }), tree()], [session('s2'), DIRTY])
+      fs.writeFileSync(s.policyFile, RULES)
+      assert.deepEqual(await s.service.approvePolicy(policySha256(RULES)), { ok: true })
+      fs.chmodSync(s.deps.paths.dir, mode)
+      return { ...s, ...stuck(t, s.deps.paths.dir) }
+    }
+
+    it('sends nothing and runs no gate while others may write there, says why, and acts again once it is closed', async (t) => {
+      const s = await opened(t, 0o777)
+      await s.service.passNow()
+      await s.timers.settle()
+      assert.deepEqual([s.world.sent.length, s.gateCalls.length], [0, 0])
+      const why = /the driver's folder .* can be changed by other users of this machine/
+      assert.match(readHeartbeat(s.deps.paths)?.errors.join('\n') ?? '', why)
+      assert.match(s.service.view()?.error ?? '', why)
+      const held = readJournalTail(s.deps.paths, 50).filter((e) => e.held)
+      assert.deepEqual([...new Set(held.map((e) => e.event))].sort(), ['nudge', 'run-gates'])
+      for (const { detail } of held) assert.match(detail ?? '', why)
+      s.free()
+      await s.service.passNow()
+      await s.timers.settle()
+      assert.deepEqual([s.world.sent.length, s.gateCalls.length], [1, 1])
+      assert.deepEqual(readHeartbeat(s.deps.paths)?.errors, [])
+    })
+
+    it('only tells of a folder that others may read', async (t) => {
+      const s = await opened(t, 0o755)
+      await s.service.passNow()
+      await s.timers.settle()
+      assert.deepEqual([s.world.sent.length, s.gateCalls.length], [1, 1])
+      assert.match(readHeartbeat(s.deps.paths)?.errors.join('\n') ?? '', /can be read by other users of this machine/)
+    })
+
+    it('starts no further gate of a run that began before', async (t) => {
+      const s = await started()
+      fs.chmodSync(s.deps.paths.dir, 0o777)
+      stuck(t, s.deps.paths.dir)
+      s.gateCalls[0].finish()
+      await s.timers.settle()
+      assert.equal(s.gateCalls.length, 1)
+      assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), /called off: the driver's folder/)
+    })
   })
 
   it('starts no gate, and no further one, while the rules file is something else than a file', async () => {
