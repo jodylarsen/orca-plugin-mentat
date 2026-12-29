@@ -411,7 +411,10 @@ function answerForAgent(answer: ResultAnswer, resultFile: string): { answer: Rev
 function logTail(runDir: string): string {
   try {
     const text = fs.readFileSync(path.join(runDir, LOG_FILE), 'utf8').trim()
-    return text ? ` The end of its output: ${text.slice(-LOG_TAIL_CHARS)}` : ''
+    if (!text) return ''
+    // The output holds what the reviewers answered: the same rules as for an answer, on the whole of it, before any of it leaves.
+    const reason = secretReason(text)
+    return reason ? ` The end of its output is withheld: ${reason}.` : ` The end of its output: ${text.slice(-LOG_TAIL_CHARS)}`
   } catch {
     return ''
   }

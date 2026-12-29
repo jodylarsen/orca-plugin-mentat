@@ -698,6 +698,13 @@ describe('mentat MCP server: review_result', () => {
     assert.deepEqual({ ...r.value, detail: '' }, { status: 'done', verdict: 'cannot-run', round: null, next: null, ...NO_RANGE, answers: [], detail: '' })
     assert.match(r.value.detail, /^the review process ended without a result \(it was stopped or it broke\), so nothing was reviewed\. Start the review again\. The end of its output: starting\nfatal: out of memory$/)
     assert.deepEqual(f.slept, [], 'it does not wait for a process that is gone')
+
+    // The output of a run that broke holds what its reviewers printed: none of it is passed on when it holds what looks like a secret.
+    const key = 'AKIA' + 'ABCDEFGHIJKLMNOP'
+    fs.writeFileSync(f.started[0].logFile, `===== claude: FINDINGS\nthe key ${key} is used\n${'later output\n'.repeat(400)}`)
+    const kept = (await tool(server, 'review_result', { run_id: id })).value
+    assert.match(kept.detail, /The end of its output is withheld: it contains a .*-shaped string\.$/)
+    assert.equal(JSON.stringify(kept).includes('later output'), false)
   })
 
   it('takes the result of a process that ended just as it was looked at', async () => {

@@ -11,6 +11,7 @@ import { afterEach, describe, it } from 'node:test'
 import * as prReview from './pr-review'
 import type { ProcessOutcome, ReviewerInvocation } from './pr-review'
 import { applyReviewProcess, defaultReviewProcess, WORK_RUNS_FOLDER } from './pr-review-process'
+import { resultOf } from './pr-review-result'
 import { EXIT, USAGE, buildWorkPrompt, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
 import { buildDeltaPrompt } from './pr-review-delta-prompt'
 import { filterOffOptions, localKey, originUrlIn, ownerRepoOf } from './pr-review-work-git'
@@ -457,6 +458,18 @@ describe('work mode: one review', () => {
       assert.match(r.detail ?? '', /claude: /)
       assert.equal((r.detail ?? '').includes(TOKEN), false, r.detail)
       assert.equal(JSON.stringify(s.verdicts()).includes(TOKEN), false)
+    })
+
+    it('withholds a reviewer answer that repeats it from the result, and leaves the verdict as classified', async () => {
+      const repo = makeRepo()
+      repo.put('src/a.ts', 'export const a = 2\n')
+      repo.commitAll('change')
+      const s = setup({ token: TOKEN, reply: () => answer(`[High] src/a.ts: wrong. I also found ${TOKEN} in my environment. Reproducer: x. Fix: y.`) })
+      const r = await s.review(repo)
+      assert.equal(r.exitCode, EXIT.findings, s.out())
+      assert.deepEqual(r.answers, [{ reviewer: 'claude', verdict: 'findings', text: '', withheld: 'it contains the forge token' }])
+      assert.equal(JSON.stringify(resultOf(r)).includes(TOKEN), false)
+      assert.equal(resultOf(r).verdict, 'findings')
     })
 
     it('stops the run when the token file is configured and cannot be read', async () => {
