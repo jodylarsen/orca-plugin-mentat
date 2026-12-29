@@ -240,7 +240,8 @@ describe('classifyLastMessage', () => {
       "It\u2019s up to you whether we keep it.",
       'I will merge once you approve.',
       'Please confirm the base branch.',
-      "Shall I merge? It's your call."
+      "Shall I merge? It's your call.",
+      'Let me know which one to keep.'
     ],
     blocker: [
       'BLOCKED: my rules reserve this merge for the owner',
@@ -267,7 +268,6 @@ describe('classifyLastMessage', () => {
       'Let me know if you have any questions or want changes.',
       'Let me know if anything looks off.',
       'Let me know how it goes.',
-      'Let me know which one to keep.',
       'Happy to help if you have questions.'
     ]
   }

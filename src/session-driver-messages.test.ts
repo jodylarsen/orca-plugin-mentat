@@ -46,9 +46,9 @@ describe('a question that is not answered on the spot', () => {
     'options, then a closing line': 'Which one?\n1. Copy\n2. In place\n\nLet me know.',
     'options, then a recommendation': 'Which one?\n1. Copy\n2. In place\n\nI recommend the first.',
     'a closing line': 'Which name is right? Let me know.',
-    'a closing line of its own': 'Which name is right?\n\nPlease let me know which one to keep.',
+    'a closing line of its own': 'Which name is right?\n\nPlease tell me the one to keep.',
     'your call': 'Which name is right?\n\nYour call.',
-    'the agent waits': 'Which name is right?\nI will wait for your answer.',
+    'the agent waits': 'Which name is right?\nI will wait for a word from you.',
     'the agent waits for a word': "Which name is right? I'll continue once you have picked one.",
     'a line in brackets': 'Which name is right?\n(The old one is used in two places.)',
     'two lines in brackets': 'Which name is right?\n(The old one is used in two places.\nThe new one in none.)',
@@ -120,7 +120,7 @@ describe('a question that is not answered on the spot', () => {
     'here are the options': 'Here are the two options:\n- old\n- new',
     'choices': 'Choices:\n- old\n- new',
     'which one, with a colon': 'I do not know which one is right:\n- old\n- new',
-    'which option, with a colon': 'Tell me which option to take:\n- old\n- new',
+    'which option, with a colon': `Tell me which option to take:\n${LONG_OPTIONS}`,
     'a heading that asks the owner': '## Which name do you prefer?\n- old\n- new',
     'a heading with nothing after it': 'The change is in.\n\n## Two names?',
     'a heading with only a closing line after it': '## Two names?\n\nLet me know.',
@@ -257,6 +257,50 @@ describe('the line BLOCKED: that every message asks for', () => {
     const FENCED = `\`\`\`\nBLOCKED: the reason\n\`\`\`\n${REPORT.slice(0, 900)}`
     const texts = ['It is not blocked on anything.', 'BLOCKED: none', 'BLOCKED:\nnone', 'BLOCKED:', 'The answer is `BLOCKED: reason` then.', '`BLOCKED:`\nThis is the form.', '```\nBLOCKED:\n```\nThis is the form.', FENCED, `\`BLOCKED: reason\` is the form.\n${REPORT.slice(0, 900)}`]
     for (const text of texts) for (const onlyBlockedLine of [true, false]) assert.equal(classifyLastMessage(text, { onlyBlockedLine }), 'none', text)
+  })
+})
+
+describe('a wait for the owner without a question mark', () => {
+  const waits = [
+    "I'll hold off until you confirm.",
+    'I\u2019ll stop here until you have decided.',
+    'Nothing is merged until you say so.',
+    'Waiting for the go-ahead before I push.',
+    "I'll wait for your OK.",
+    'I wait for the final approval.',
+    'Holding off on the merge until the schema is settled.',
+    "I'm holding off for now until the review is in.",
+    'Tell me which database to use before I run the migration.',
+    'Let me know which option you prefer.',
+    'Let me know whether the old table can go.',
+    'Tell me what you want to keep.',
+    'Let me know how you see it.',
+    'I need a decision on the schema.',
+    'I need your input on the name.',
+    'I still need an answer on the schema.'
+  ]
+  for (const text of waits) {
+    it(`holds: ${JSON.stringify(text)}`, () => {
+      assert.equal(classifyLastMessage(`The change is in. ${text}`), 'waiting-owner')
+      assert.deepEqual([dirty(text, true).rule, dirty(text, true).actions], ['asked-owner', []])
+    })
+  }
+
+  const others = [
+    'Let me know if you have questions.',
+    "I'll wait for CI.",
+    'Waiting for the build.',
+    "PR #12 is open; I'll wait for the checks.",
+    'Once you merge, the job runs nightly.',
+    'The job waits until the lock is free.',
+    'I need a new index for this, so I added one.',
+    'Let me know how it goes.'
+  ]
+  for (const text of others) it(`holds nothing: ${JSON.stringify(text)}`, () => assert.equal(classifyLastMessage(text), 'none'))
+
+  it('leaves an offer an offer', () => {
+    assert.equal(dirty("Let me know whether you'd like me to commit.", true).actions[0]?.kind, 'nudge')
+    assert.equal(dirty('Let me know whether you want me to commit.', true).actions[0]?.kind, 'nudge')
   })
 })
 

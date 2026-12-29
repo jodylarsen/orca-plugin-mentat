@@ -22,7 +22,13 @@ const WAITING_OWNER_RE = new RegExp(
     "(?:\\bis|'s) your call\\b",
     "(?:\\bis|'s) up to you\\b",
     '\\bonce you (?:approve|confirm|decide)\\b',
-    '\\bplease (?:confirm|approve|decide|advise)\\b'
+    '\\bplease (?:confirm|approve|decide|advise)\\b',
+    "\\buntil you(?:'ve| have)? (?:confirm|decide|answer|repl(?:y|ied)|approve|sa(?:y|id)|tell|told|cho(?:ose|sen)|pick)",
+    '\\bwait(?:ing)? (?:for|on) (?:the|your) (?:final |explicit )?(?:go[- ]ahead|approval|confirmation|answer|decision|input|reply|ok|okay|call)\\b',
+    '\\bhold(?:ing)? off\\b[^.?!\\n]{0,80}\\buntil\\b',
+    // "Let me know whether you want me to push" is an offer.
+    "\\b(?:tell me|let me know) (?:which|what you|how you|whether(?! you(?:(?:'d| would) like| want) me to))\\b",
+    '\\bi(?: still| just| now)? need (?:an?|your) (?:decision|answer|approval|confirmation|input)\\b'
   ].join('|'),
   'i'
 )
