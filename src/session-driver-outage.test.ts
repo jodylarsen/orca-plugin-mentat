@@ -53,6 +53,7 @@ const ROWS: Record<string, Row> = {
   },
   'unverifiable, gate broken': { facts: facts({ gates: gates({ failing: [broken] }) }), alarms: ['gate-broken'] },
   'unverifiable, other remote': { facts: facts({ git: git({ upstream: null, ahead: null, otherRemote: 'fork' }) }), alarms: ['criterion-unverifiable'], onceForAllTips: true },
+  'unverifiable, push remote': { facts: facts({ git: git({ upstream: null, ahead: null, pushRemote: { name: 'fork', from: 'branch' } }) }), alarms: ['criterion-unverifiable'], onceForAllTips: true },
   'unverifiable, base not compared': {
     facts: facts({ git: git({ baseRef: null, mergedIntoBase: null }) }),
     input: withKinds(['merged-to-base']),

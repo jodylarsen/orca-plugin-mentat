@@ -7,8 +7,9 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { collectGitFact, nodeGitRunner, type GitRunner } from './driver-git'
 import type { GitFact, SessionFacts, WorkItem } from './driver-types'
-import { decide, facts, gates, git as gitFact, identity, pr, withKinds } from './session-driver-fixtures'
-import { buildCriteria, evaluateCriteria, newWorkItem } from './work-item'
+import { computeFactsKey } from './session-driver'
+import { decide, facts, gates, git as gitFact, identity, MIN, NOW, OTHER, pr, settings, TIP, withKinds } from './session-driver-fixtures'
+import { buildCriteria, evaluateCriteria, newWorkItem, quoteName } from './work-item'
 
 const hasGit = spawnSync('git', ['--version']).status === 0
 
@@ -75,6 +76,17 @@ function assertPushTarget(got: ReturnType<typeof judge>, own: string, other: str
   assert.equal(step, `Do this now: push your commits to the branch "${own}" on origin. The target is the branch with that same name, whatever your branch is set to track, so name it in the push.`)
   assert.ok(!got.body.includes(other), got.body)
   assert.match(got.evidence, new RegExp(`^origin has no branch "${own}"$`))
+}
+
+const PUSH_SETTING = { branch: 'its push remote (branch.<name>.pushRemote)', default: 'the default push remote (remote.pushDefault)' } as const
+
+/** Nobody is asked to push, and the reason names the remote and the setting it comes from. */
+function assertNotAsked(got: ReturnType<typeof judge>, remote: string, from: keyof typeof PUSH_SETTING): void {
+  assert.deepEqual([got.status, got.state, got.rule, got.body], ['unknown', 'blocked', 'unverifiable', ''])
+  for (const text of [got.evidence, got.reason]) {
+    assert.ok(text.includes(`is set to push to ${quoteName(remote)}, ${PUSH_SETTING[from]}, and the driver reads only origin`), text)
+    assert.ok(!text.includes('tracks'), text)
+  }
 }
 
 const missing = (n: number, ref: string): RegExp => new RegExp(`^${n} commits are not on "${ref}"$`)
@@ -260,6 +272,105 @@ describe('pushed, on a real repository', { skip: hasGit ? false : 'git is not in
     assert.deepEqual([back?.otherRemote, judge(back).state], [undefined, 'needs_push'])
   })
 
+  it('is unknown for a branch that is set to push to another remote than origin, and asks for no push', async () => {
+    const { tree } = makeRepos()
+    const set = (key: string, value: string): void => void tree.git('config', key, value)
+    // What git itself says of the branch is the control: the driver must read the settings as git does.
+    const gitPushesTo = (): string => tree.git('for-each-ref', '--format=%(push:remotename)', `refs/heads/${tree.git('branch', '--show-current')}`)
+    const goesTo = async (name: string, from: 'branch' | 'default'): Promise<void> => {
+      assert.equal(gitPushesTo(), name, 'control: git pushes there')
+      const fact = await readFact(tree)
+      assert.deepEqual([fact?.pushRemote, fact?.otherRemote], [{ name, from }, undefined])
+      assertNotAsked(judge(fact), name, from)
+    }
+    const goesToOrigin = async (): Promise<void> => {
+      const fact = await readFact(tree)
+      assert.deepEqual([fact?.pushRemote, fact?.otherRemote, judge(fact).state], [undefined, undefined, 'needs_push'])
+    }
+    tree.commit('one')
+    await goesToOrigin()
+
+    set('branch.fix-y.pushRemote', 'fork')
+    await goesTo('fork', 'branch')
+    tree.commit('two')
+    await goesTo('fork', 'branch')
+    set('remote.pushDefault', 'mirror')
+    await goesTo('fork', 'branch')
+    set('branch.fix-y.pushRemote', 'origin')
+    assert.equal(gitPushesTo(), 'origin', 'control: the setting of the branch wins')
+    await goesToOrigin()
+    tree.git('config', '--unset', 'branch.fix-y.pushRemote')
+    await goesTo('mirror', 'default')
+    tree.git('config', '--add', 'remote.pushDefault', 'fork')
+    await goesTo('fork', 'default')
+    // What origin holds is proof wherever the branch is set to go.
+    tree.git('push', '-q', 'origin', 'fix-y')
+    assert.deepEqual([judge(await readFact(tree)).status, judge(await readFact(tree)).state], ['met', 'needs_pr'])
+    tree.commit('three')
+    await goesTo('fork', 'default')
+
+    tree.git('config', '--unset-all', 'remote.pushDefault')
+    await goesToOrigin()
+    set('remote.pushDefault', '')
+    await goesToOrigin()
+    set('branch.fix-y.pushRemote', '')
+    await goesToOrigin()
+    // Git itself then knows no place to push to. The driver asks for no push while a default is set.
+    set('remote.pushDefault', 'mirror')
+    assertNotAsked(judge(await readFact(tree)), 'mirror', 'default')
+  })
+
+  it('takes the push remote of no other branch, whatever the names have in common', async () => {
+    const { tree } = makeRepos()
+    tree.commit('work')
+    const names = ['fix', 'fix.v2', 'Fix.v2', 'fix.pushremote', 'x.fix.v2', 'fix.v2.pushremote']
+    for (const name of names) tree.git('config', `branch.${name}.pushRemote`, `fork-of-${name}`)
+    // Refs of names that differ only in case are one file on some systems, so each branch is there alone.
+    for (const name of names) {
+      tree.git('checkout', '-q', '--no-track', '-b', name)
+      assert.deepEqual((await readFact(tree))?.pushRemote, { name: `fork-of-${name}`, from: 'branch' })
+      tree.git('config', '--unset', `branch.${name}.pushRemote`)
+      const without = await readFact(tree)
+      assert.deepEqual([without?.pushRemote, judge(without).state], [undefined, 'needs_push'], name)
+      tree.git('config', `branch.${name}.pushRemote`, `fork-of-${name}`)
+      tree.git('checkout', '-q', 'fix-y')
+      tree.git('update-ref', '-d', `refs/heads/${name}`)
+    }
+  })
+
+  it('names a push remote that is no plain name, without a password in it', async () => {
+    const { tree } = makeRepos()
+    tree.commit('work')
+    for (const [key, from] of [['branch.fix-y.pushRemote', 'branch'], ['remote.pushDefault', 'default']] as const) {
+      for (const [value, name] of [
+        ['.', '.'],
+        ['https://user:MARKERSECRET@forge.example/fork/repo.git', 'https://forge.example/fork/repo.git'],
+        ['a "b"\nc', 'a "b"\nc']
+      ]) {
+        tree.git('config', key, value)
+        const fact = await readFact(tree)
+        assert.deepEqual(fact?.pushRemote, { name, from })
+        assertNotAsked(judge(fact), name, from)
+        assert.doesNotMatch(JSON.stringify([fact, judge(fact)]), /MARKERSECRET/)
+      }
+      tree.git('config', '--unset', key)
+    }
+  })
+
+  it('leaves a branch that tracks another remote as it is, whatever its push remote says', async () => {
+    const { tree } = makeRepos()
+    tree.commit('work')
+    tree.git('config', 'branch.fix-y.remote', 'fork')
+    const alone = await readFact(tree)
+    assert.equal(alone?.otherRemote, 'fork')
+    for (const key of ['branch.fix-y.pushRemote', 'remote.pushDefault']) {
+      for (const value of ['origin', 'fork', 'mirror', '']) {
+        tree.git('config', key, value)
+        assert.deepEqual(await readFact(tree), alone, `${key} ${value}`)
+      }
+    }
+  })
+
   it('is met once the base on origin has the tip, although the branch itself was never pushed or is deleted', async () => {
     const { tree } = makeRepos()
     tree.commit('work')
@@ -322,5 +433,82 @@ describe('pushed, for the base of the work', () => {
     const branch = `feature/${'long-name-'.repeat(9)}end`
     const { body } = judge(gitFact({ branch, upstream: null, ahead: null }))
     assert.ok(body.includes(`Do this now: push your commits to the branch "${branch}" on origin.`), body)
+  })
+})
+
+describe('a push remote other than origin', () => {
+  type PushRemote = NonNullable<GitFact['pushRemote']>
+  const FORK: PushRemote = { name: 'fork', from: 'branch' }
+  const at = (pushRemote?: PushRemote, over: Partial<GitFact> = {}): SessionFacts => {
+    const git = gitFact({ upstream: null, ahead: null, ...(pushRemote ? { pushRemote } : {}), ...over })
+    return facts({ git, pr: 'none', gates: gates({ tip: git.tip }) })
+  }
+  const kinds = ({ decision }: ReturnType<typeof decide>) => [decision.alarms.map((a) => a.kind), decision.actions.map((a) => a.kind)]
+
+  it('blocks the work with a step that is right for either setting, also when origin has some of the commits', () => {
+    for (const from of ['branch', 'default'] as const) {
+      for (const over of [{}, { upstream: 'origin/fix-x', ahead: 2 }]) {
+        const { decision } = decide({ facts: at({ name: 'fork', from }, over) })
+        assert.deepEqual([decision.state, decision.rule], ['blocked', 'unverifiable'])
+        assert.equal(decision.next, 'set the push remote of the branch to origin or drop the criterion')
+      }
+    }
+  })
+
+  it('sends nothing to a session, observed or not', () => {
+    assert.deepEqual(kinds(decide({ facts: at() })), [[], ['nudge']], 'control: without one a push is asked for')
+    for (const over of [{}, { mode: 'observe' as const }, { actProjects: new Set<string>() }]) {
+      const { decision } = decide({ facts: at(FORK), settings: settings(over) })
+      assert.equal(decision.state, 'blocked')
+      assert.ok(decision.actions.every((a) => a.kind === 'escalate'), JSON.stringify(decision.actions))
+    }
+  })
+
+  it('is told of once: again for another remote, and not for a commit or for where it is set', () => {
+    const first = decide({ facts: at(FORK) })
+    assert.deepEqual(kinds(first), [['criterion-unverifiable'], ['escalate']])
+    const next = decide({ record: first.record, facts: at(FORK, { tip: OTHER }) })
+    assert.deepEqual(kinds(next), [[], []])
+    const moved = decide({ record: next.record, facts: at({ ...FORK, from: 'default' }, { tip: OTHER }) })
+    assert.deepEqual(kinds(moved), [[], []])
+    assert.deepEqual(kinds(decide({ record: moved.record, facts: at({ ...FORK, name: 'mirror' }, { tip: OTHER }) })), [['criterion-unverifiable'], ['escalate']])
+  })
+
+  it('keeps the key under which a tracked remote was told of', () => {
+    const { record } = decide({ facts: at(undefined, { otherRemote: 'fork' }) })
+    assert.deepEqual(record.escalated, [`other-remote:${record.work?.key}:fork`])
+  })
+
+  it('is another fact for a decision, and no progress', () => {
+    const key = (f: SessionFacts): string => computeFactsKey('blocked', f)
+    const keys = [at(), at(FORK), at({ ...FORK, name: 'mirror' }), at({ ...FORK, from: 'default' }), at(undefined, { otherRemote: 'fork' })].map(key)
+    assert.equal(new Set(keys).size, keys.length)
+    // The clock a stall is counted from goes on.
+    const first = decide({ facts: at(FORK) })
+    const later = decide({ record: first.record, facts: at({ ...FORK, name: 'mirror' }), now: NOW + 10 * MIN })
+    assert.deepEqual([later.record.stateSince, later.record.lastProgressAt], [NOW, NOW])
+    // The messages that were sent about the push still count once the setting is gone again.
+    const asked = decide({ facts: at() })
+    const { step } = asked.record
+    assert.ok(step)
+    const nudges = [3, 2].map((h) => ({ at: NOW - h * 60 * MIN, ...step, result: 'sent' as const }))
+    const max = settings({ maxNudgesPerFacts: 2 })
+    const capped = decide({ record: { ...asked.record, nudges }, facts: at(), settings: max })
+    assert.equal(capped.decision.rule, 'nudge-cap', 'control')
+    const blocked = decide({ record: capped.record, facts: at(FORK), settings: max, now: NOW + MIN })
+    assert.equal(blocked.decision.rule, 'unverifiable')
+    assert.equal(blocked.record.lastProgressAt, NOW, 'the state stays blocked')
+    assert.equal(decide({ record: blocked.record, facts: at(), settings: max, now: NOW + 2 * MIN }).decision.rule, 'nudge-cap')
+  })
+
+  it('changes nothing for work that origin has', () => {
+    const states = (over: Partial<GitFact>) => [undefined, FORK].map((pushRemote) => {
+      const { decision } = decide({ facts: facts({ git: gitFact({ ...over, ...(pushRemote ? { pushRemote } : {}) }) }) })
+      return [decision.state, decision.rule, decision.actions]
+    })
+    for (const over of [{ tip: TIP }, { upstream: null, ahead: null, mergedIntoBase: true, baseRef: 'origin/main' }]) {
+      const [without, withFork] = states(over)
+      assert.deepEqual(withFork, without)
+    }
   })
 })
