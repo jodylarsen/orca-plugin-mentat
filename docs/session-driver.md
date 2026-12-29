@@ -278,7 +278,7 @@ action is due, subject to the guards in §4.2.
 | 3b | The session is gone, and its worktree is on another branch than its work, or on none | `session_lost` with a reason that says so; `done` when the work was finished, or its last tip was merged since; `unknown` when only the forge can tell and it did not answer; `paused` as in 5 | `session-lost` / `done` / `facts-unknown` / `paused` | escalate, once for the tip |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused; comes before 3, not before 3a or 4 | `paused` | `paused` | none; never in the supervisor's check (§4.5) |
-| 5a | Every criterion met or merged without it (§3), session still open, and this work, work on an earlier branch of the session or work of another session in the same worktree was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list |
+| 5a | Every criterion met or merged without it (§3), session still open, and this work, work on an earlier branch of the session or work of another session in the same worktree was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list, unless only another session's merge is waited for (§3) |
 | 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 or guard 13 (§4.2) hold it |
 | 7 | Every criterion met or merged without it. For a session that is listed and can be reached, rules 9 to 12 come before it; a question in the last message (14) does not | `done` | `done` | none |
 | 8 | Session not listed or not reachable, and a criterion is known to be unmet, or what is not known can never be read (no forge set up, no CI) | `session_lost` | `session-lost` | escalate |
@@ -1083,13 +1083,14 @@ Handlers:
 | `driver.acknowledgeMerge` | `key, workKey, workRev, tip, pr, unverified`: the merge that was shown and the checks it lacked. Without `pr` the tip has to tell which one it is; without `unverified` the revision has to be the current one |
 
 The last four carry the work the owner was looking at. When its key, its revision or, for an
-acceptance or an acknowledgement, its tip is no longer the current one, the request is refused with the reason (§3 for an acknowledgement). The
+acceptance or an acknowledgement, its tip is no longer the current one, the request is refused with the reason. An
+acknowledgement that names the checks it was shown stands at an older revision too (§3). The
 worker checks criteria and paths again.
 
 Right after an action, also a refused one, the session is judged again on its record as it is now and
-on the facts of the last pass (`judgeAgain` in `src/driver-judge.ts`), with the sessions of its worktree
+on the facts of the last pass (`judgeAgain` in `src/driver-judge.ts`, by the same `decideSession`), with the sessions of its worktree
 that a merge held; the lists, the counts and the supervisor's check follow. No git and no forge is read
-for it, and the judgement is only shown: the next pass decides, stores and tells. It works on a copy of what
+for it, and the judgement is only shown, never stored: the next pass decides, stores and tells. It works on a copy of what
 the driver keeps in memory (`copyOfMemory`), so a turn that ended since the last pass is not forgotten.
 
 `uncertain` lifts the hold for messages that may have arrived; the step may then be sent again. `cap`
