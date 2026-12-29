@@ -453,8 +453,10 @@ default as the stored value of a setting nobody changed.
 change the way they do in the Mentat panel: a session that is not connected is
 refused, and the mode is written in the driver's journal. It answers
 `{ "ok": true, "key", "previous", "value" }`, or `{ "ok": false, "error" }` when
-the setting did not change. **Check `ok`:** a refusal is an answer, so the
-command itself still succeeds. A value is never corrected: a number must be a
+the setting does not have the value asked for. That is not always "nothing
+changed": somebody else may have changed it meanwhile, or a store may have
+failed halfway, so read it again with `mentat.getSettings`. **Check `ok`:** a
+refusal is an answer, so the command itself still succeeds. A value is never corrected: a number must be a
 number (`30`, not `"30"`) within its range, and an unknown key is refused.
 `clockEnabled` also fails when another clock holds the clock lock, because
 Mentat then sets it back to `false`. A `note` in the answer means that the value
