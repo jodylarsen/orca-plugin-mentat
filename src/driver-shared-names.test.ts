@@ -138,6 +138,26 @@ describe('two repositories with one name for the driver', () => {
     assert.equal(view.projectProblems, undefined)
   })
 
+  it('forgets the names it read before when the list cannot be read any more', async () => {
+    const { dir, world, pass, acts } = setup(['app-web'], { driverActProjects: 'app-web' }, { 'app-web': RULES })
+    world.paused.add('app-web')
+    await pass()
+    const before = recordOf(dir, 'app-web/gate').work
+    assert.deepEqual([world.notes, before?.criteria.map((c) => c.kind)], [[], RULES.criteria])
+    world.paused.clear()
+    world.add([session('app.web/new', { project: 'app.web', updatedAt: T0 - HOUR }), tree()])
+    world.repos = null
+    world.pr = pullRequest({ closed: true })
+    world.now += HOUR
+    const { view } = await pass()
+    assert.deepEqual([...acts(), world.notes], [[], [], []])
+    const other = recordOf(dir, 'app.web/new')
+    assert.deepEqual([other.state, other.work], ['unknown', null])
+    assert.match(other.reason, /repositories could not be read/)
+    assert.deepEqual(recordOf(dir, 'app-web/gate').work, before, 'an outage does not rewrite what the work is judged by')
+    assert.match(view.error ?? '', /the repositories could not be read/)
+  })
+
   it('drives nothing while Orca does not list its repositories', async () => {
     const { world, pass, acts } = setup(['app-web'], { driverActProjects: 'app-web' }, { 'app-web': RULES })
     world.repos = null

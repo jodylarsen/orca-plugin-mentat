@@ -100,7 +100,8 @@ const refuse = (error: string): OwnerResult => ({ ok: false, error })
 function switchedToObserving(settings: DriverRuntimeSettings, project: string): string | null {
   const [first] = observedBecause(settings, project)
   if (!first) return null
-  return first.guard === 'mode' ? `the mode is now ${settings.mode}` : 'the driver may no longer act in this project'
+  if (first.guard === 'mode') return `the mode is now ${settings.mode}`
+  return settings.repoNames === null ? first.reason : 'the driver may no longer act in this project'
 }
 
 export function createDriverService(deps: DriverServiceDeps): DriverService {

@@ -1027,6 +1027,20 @@ describe('the note for the supervisor', () => {
     assert.equal(s.service.note(), '')
   })
 
+  it('names nothing while the repositories cannot be read, also after they could', async () => {
+    const s = setup({}, [session('s1'), tree()])
+    s.world.pr = pullRequest({ closed: true })
+    await s.service.passNow()
+    const told = s.world.notes.length
+    assert.match(s.service.note(), /example/)
+    s.world.add([session('s2', { project: 'Example.' }), tree()])
+    s.world.repos = null
+    s.world.now += HOUR
+    await s.service.passNow()
+    assert.deepEqual([s.service.note(), s.world.notes.length - told], ['', 0])
+    assert.match(s.service.view()?.error ?? '', /the repositories could not be read/)
+  })
+
   it('does not say so while the driver sends nothing', async () => {
     const s = setup({}, [session('s1'), tree()])
     fs.mkdirSync(s.deps.paths.sessionsDir, { recursive: true })

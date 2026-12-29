@@ -990,7 +990,8 @@ cannot be told, so for acting it means none and for holding it means all (`src/d
 - An entry of the setting or the rules that is spelled exactly like an excluded one of the group is not taken for the one that is left.
 
 Each pass reads Orca's list of repositories with the sessions, and again right before it acts. While the list
-cannot be read nothing is sent and no gate starts. The Driver tab names each such group, an entry that is spelled like an excluded
+cannot be read, the names of an earlier look do not count: the driver only observes, nothing is sent or notified, no gate starts, and the work of a
+project that has rules is `unknown`, without a change to its criteria. The Driver tab names each such group, an entry that is spelled like an excluded
 repository, and the names in the setting and the approved rules that no project has, with the names there are. A misspelled name stops nothing.
 
 ## 9. Panel

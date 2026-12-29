@@ -74,7 +74,7 @@ export interface DriverMemory {
   simulatedTimes: number[]
   /** Sessions in whose repository the git filters changed during a read. The look right before an act raises no alarm, so the next pass does. */
   gitConfigChanged: Set<string>
-  /** Orca's repositories (`RepoNames.repoNames`), as last read. Null until then. */
+  /** Orca's repositories (`RepoNames.repoNames`), as last read. Null until then, and after a read that failed. */
   repoNames: readonly string[] | null
 }
 
@@ -252,7 +252,8 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
   const read = (identityOf: typeof sessionIdentity): SessionEntry[] => listing.agents.flatMap((agent) => readEntry(agent, listing.terminals, roles, identityOf) ?? [])
   const entries = read(sessionIdentity)
   const repos = await readRepoNames(deps.cli, entries.map((e) => e.identity.project))
-  if (repos.ok) deps.memory.repoNames = repos.names
+  // An earlier list says nothing of a repository added since: unread names are not known.
+  deps.memory.repoNames = repos.ok ? repos.names : null
   // The supervisor's workers are not paused with it: its own pause is the clock's, not a session's.
   const supervisor = new Set(roles.supervisorHandles)
   const coordinators = links && new Map([...links].filter(([, handle]) => !supervisor.has(handle)))
@@ -422,25 +423,33 @@ function knownMerge(record: DriverRecord, { host, worktreePath }: SessionIdentit
   return work ? mergeReadAt(work, git) : null
 }
 
+/** The rules of a repository. Those under a name that several have are nobody's. */
+const rulesFor = (rules: DriverPolicyConfig, project: string, repos: RepoNames): ProjectPolicy | null =>
+  entryMeaning(Object.keys(rules.projects), project, repos) === undefined ? null : projectPolicy(rules, project)
+
 /**
- * The facts of a worktree whose origin is not the repository the project's rules name. Of these rules
- * nothing counts there, the base included. A session with work, or that would get some, is not driven
- * and says why; any other has nothing to do with the rules.
+ * The facts of a session of which it is not known whether the project's rules are for it: of these rules
+ * nothing counts, the base included. A session with work, or that would get some, is not driven and says
+ * why; its work stays as it was. Any other has nothing to do with the rules. `git`: read without them.
  */
+function withoutRules(ctx: FactContext, target: Target, record: DriverRecord | null, git: GitFact | null, why: string): RemoteFacts {
+  if (git && !mayHaveWork(target, record, git, null, ctx)) return { git, mergeBase: null, policy: null, ...NOT_READ }
+  return { git: null, pinProblem: cleanText(why), mergeBase: null, policy: null, ...NOT_READ }
+}
+
+/** The same for a worktree whose origin is not the repository the project's rules name. */
 async function elsewhere(ctx: FactContext, target: Target, record: DriverRecord | null, pin: ProjectPolicy, judged: GitFact): Promise<RemoteFacts> {
   const again = pin.base ? await ctx.readGit(target.identity.worktreePath, '') : { fact: judged }
-  const git = again && 'fact' in again ? again.fact : null
-  if (git && !mayHaveWork(target, record, git, null, ctx)) return { git, mergeBase: null, policy: null, ...NOT_READ }
-  const problem = cleanText(wrongRepository(pin, judged))
-  return { git: null, pinProblem: problem, mergeBase: null, policy: null, ...NOT_READ, prSource: 'not-asked', problem }
+  const facts = withoutRules(ctx, target, record, again && 'fact' in again ? again.fact : null, wrongRepository(pin, judged))
+  return facts.pinProblem === undefined ? facts : { ...facts, prSource: 'not-asked', problem: facts.pinProblem }
 }
 
 /** `fresh`: the forge is asked now, past the memory of its answers, as before an action. */
 export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null, fresh = false): Promise<RemoteFacts> {
   const { identity } = target
   if (target.noRepository) return { git: null, mergeBase: null, policy: null, ...NOT_READ }
-  // Rules under a name that several repositories have are nobody's.
-  const policy = entryMeaning(Object.keys(ctx.rules.projects), identity.project, ctx.settings) === undefined ? null : projectPolicy(ctx.rules, identity.project)
+  const isNameKnown = ctx.settings.repoNames !== null || projectPolicy(ctx.rules, identity.project) === null
+  const policy = isNameKnown ? rulesFor(ctx.rules, identity.project, ctx.settings) : null
   const read = await ctx.readGit(identity.worktreePath, policy?.base ?? '')
   if (read && 'configChanged' in read) return { git: null, gitProblem: read.configChanged, gitConfigChanged: true, mergeBase: null, policy, ...NOT_READ }
   if (!read) {
@@ -450,6 +459,7 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   const { fact: git, mergeBase } = read
   // What somebody does in its worktree later is not the work of a session that is gone.
   if (!target.entry && record?.work && git.branch !== record.work.branch) return { git: null, worktreeOn: git.branch, mergeBase: null, policy, ...NOT_READ }
+  if (!isNameKnown) return withoutRules(ctx, target, record, git, 'the repositories could not be read, so whether the rules under this name are for this one is not known')
   // Before the rules are used or a forge is asked: an agent can change its worktree's origin, and another repository's CI proves nothing.
   if (policy && !remoteMatchesPin(policy, git.remoteHost ?? '', git.remoteRepo ?? '')) return elsewhere(ctx, target, record, policy, git)
   if (!mayHaveWork(target, record, git, policy, ctx)) return { git, mergeBase, policy, ...NOT_READ }
