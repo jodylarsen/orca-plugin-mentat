@@ -17,7 +17,7 @@ import type {
 } from './driver-types'
 import { countedNudges, objectsIn } from './session-driver-guards'
 import { oneLine, quoteName, shortSha } from './work-item'
-import { WORK_STATES, workStateLabel, workStateUrgency } from './work-states'
+import { STALL_STATES, WORK_STATES, hasStalled, workStateLabel, workStateUrgency } from './work-states'
 
 export const MAX_SUBJECT_CHARS = 200
 /** All quoted data in one nudge, quote marks included. */
@@ -33,7 +33,6 @@ const MAX_LISTED = 5
 /** A name in the few words of a step, which also go into the subject. */
 const MAX_SHORT_NAME = 40
 export const NOTE_LIST_LIMIT = 20
-const MINUTE_MS = 60_000
 
 const LINE_BREAK_RE = /\r\n|[\r\n\v\f\u0085\u2028\u2029]/
 
@@ -245,28 +244,37 @@ export function nudgeText(input: NudgeInput): { subject: string; body: string } 
 // The block in the supervisor's check
 // ---------------------------------------------------------------------------
 
-/** States code has no further step for. */
-export const ESCALATION_STATES: ReadonlySet<WorkState> = new Set<WorkState>(['blocked', 'session_lost', 'unknown'])
+/**
+ * Whether the session is on the escalation list: code has no further step for it, its work was merged
+ * without a check it needed, or it is in a state that has lasted too long. The one definition, for
+ * the panel, the supervisor's check and the decision.
+ */
+export function needsDecision(row: DriverSessionView, timing: { now: number; stallMinutes: number }): boolean {
+  if (row.state === 'blocked' || row.state === 'session_lost') return true
+  if ((row.unverified?.length ?? 0) > 0) return true
+  return STALL_STATES.has(row.state) && hasStalled(Math.max(row.since, row.quietSince ?? row.since), timing)
+}
 
 function noteEntry(view: DriverSessionView, index: number): string {
   const quoted = [
     `session: ${oneLine(view.label)} (${oneLine(view.key)})`,
     `work: ${oneLine(view.branch) || 'no branch'} in ${oneLine(view.worktreePath, 400) || 'an unknown worktree'}`,
     `why: ${oneLine(view.reason, MAX_FACT_CHARS)}`,
-    ...(view.next ? [`next: ${oneLine(view.next)}`] : [])
+    ...(view.next ? [`next: ${oneLine(view.next)}`] : []),
+    ...(view.held ? [`held: ${oneLine(view.held, MAX_FACT_CHARS)}`] : []),
+    ...(view.unverified?.length ? [`merged without: ${view.unverified.join(', ')}`] : [])
   ]
   return [`${index + 1}. ${workStateLabel(view.state)} (${view.rule})`, ...quoted.map((line) => `> ${line}`)].join('\n')
 }
 
 /**
  * What the supervisor's check says about driven work: the count per state and the sessions code has
- * no step for. Empty when there are none. A view does not say how long `unknown` may last, so with
- * `lasting` a younger one is left out, and without it every one is listed.
+ * no step for. Empty when there are none. Without `lasting` the time is not known: then every
+ * `unknown` is listed and no stall is.
  */
 export function driverNote(views: readonly DriverSessionView[], lasting?: { now: number; stallMinutes: number }): string {
   const listed = views
-    .filter((v) => ESCALATION_STATES.has(v.state))
-    .filter((v) => v.state !== 'unknown' || !lasting || lasting.now - v.since >= lasting.stallMinutes * MINUTE_MS)
+    .filter((v) => (lasting ? needsDecision(v, lasting) : v.state === 'unknown' || needsDecision(v, { now: -Infinity, stallMinutes: 0 })))
     .sort((a, b) => workStateUrgency(a.state) - workStateUrgency(b.state) || a.since - b.since)
   if (listed.length === 0) return ''
   const counts = [...WORK_STATES]
@@ -305,6 +313,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     ...(record.held ? { held: record.held } : {}),
     criteria: objectsIn(record.criteria),
     ...(work ? { criteriaSource: work.source } : {}),
+    quietSince: Math.max(record.stateSince, record.lastProgressAt),
     nudges: counted.length,
     ...(lastNudgeAt !== undefined ? { lastNudgeAt } : {}),
     ...(prUrl ? { prUrl } : {})

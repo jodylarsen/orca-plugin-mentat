@@ -7,16 +7,16 @@
  * state. A fact that was not read is never taken as met, as "none" or as passed.
  */
 import { createHash } from 'node:crypto'
-import type { DriverAction, DriverAlarm, DriverDecision, DriverRecord, DriverSettings, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
-import { heldReason, nudgeBudget, objectsIn } from './session-driver-guards'
+import type { DriverAction, DriverAlarm, DriverDecision, DriverRecord, DriverSettings, DueStep, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import { heldReason, nudgeBudget, objectsIn, progressKey, type BudgetStep, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
-import { applyRules, type Context, type DecideInput, type Verdict } from './session-driver-rules'
+import { applyRules, capIsPast, type Context, type DecideInput, type Verdict } from './session-driver-rules'
 import { adoptWork, buildCriteria, couldNotRun, criteriaProblems, effectiveDefaultCriteria, evaluateCriteria, newWorkItem, oneLine, quoteName, workKey } from './work-item'
-import { transitionKind } from './work-states'
+import { STALL_STATES, hasStalled, transitionKind } from './work-states'
 
 export { classifyLastMessage } from './session-driver-messages'
-export { driverNote, sessionView } from './session-driver-nudges'
-export { recordNudge, withIntent, withOwnerAccepted, withOwnerCriteria, withReceipts } from './session-driver-records'
+export { driverNote, needsDecision, sessionView } from './session-driver-nudges'
+export { recordNudge, withIntent, withOwnerAccepted, withOwnerCriteria, withOwnerReset, withReceipts } from './session-driver-records'
 export type { DecideInput } from './session-driver-rules'
 
 const MINUTE_MS = 60_000
@@ -80,6 +80,32 @@ interface Guarded {
   verdict: Verdict
   actions: DriverAction[]
   held?: string
+  /** The nudge that is due, whether it goes out or not. */
+  step?: DueStep
+}
+
+/** The budget of the due step. For a cut-off turn the step after it is in the same message, so its limits hold too. */
+function budgetOf(ctx: Context, verdict: Verdict, step: DueStep): NudgeBudget {
+  const { work, input } = ctx
+  const tip = input.facts.git?.tip
+  const stepOf = (key: DueStep): BudgetStep => ({ ...key, exitAsked: key.rule === 'exit-routine' && tip !== undefined && work?.exitAskedTip === tip })
+  const own = nudgeBudget(input, stepOf(step))
+  if (!verdict.then) return own
+  const after = nudgeBudget(input, stepOf(dueStep(ctx, verdict.then, step.factsKey)))
+  if (after.capped || (after.uncertain && !own.capped)) return after
+  return own
+}
+
+function dueStep({ input, work }: Context, rule: RuleId, factsKey: string): DueStep {
+  return { rule, factsKey, progressKey: progressKey(rule, input.facts, work?.key ?? '') }
+}
+
+/** At a nudge cap the work is blocked. Finished work is not: only its exit routine is not asked for. */
+function atNudgeCap(verdict: Verdict, { rule, reason }: NonNullable<NudgeBudget['capped']>, step: DueStep, short: string): Guarded {
+  const newsKey = `${rule}:${step.progressKey}`
+  if (verdict.rule === 'exit-routine') return { verdict: { ...verdict, alarm: rule, newsKey }, actions: [], held: reason, step }
+  const text = `${reason}. Still due: ${short}.`
+  return { verdict: { state: 'blocked', rule, reason: text, next: verdict.next, alarm: rule, escalate: true, newsKey }, actions: [], step }
 }
 
 /** The action the verdict asks for, or why it does not go out; at a nudge cap the state becomes `blocked`. */
@@ -90,13 +116,12 @@ function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded 
   if (due.kind === 'run-gates') {
     return held ? { verdict, actions: [], held } : { verdict, actions: [{ kind: 'run-gates', rule: verdict.rule, gates: due.gates, tip: due.tip }] }
   }
-  const budget = nudgeBudget(ctx.input, verdict.rule, factsKey)
-  if (budget.capped) {
-    const reason = `${budget.capped}. Still due: ${due.step.short}.`
-    return { verdict: { state: 'blocked', rule: 'nudge-cap', reason, next: verdict.next, alarm: 'nudge-cap', escalate: 'now' }, actions: [] }
-  }
-  const why = held ?? budget.held
-  if (why) return { verdict, actions: [], held: why }
+  const step = dueStep(ctx, verdict.rule, factsKey)
+  const budget = budgetOf(ctx, verdict, step)
+  if (budget.capped) return atNudgeCap(verdict, budget.capped, step, due.step.short)
+  // An uncertain message is the reason to tell: the other holds pass by themselves.
+  const why = budget.uncertain ? budget.held : (held ?? budget.held)
+  if (why) return { verdict, actions: [], held: why, step }
   const text = nudgeText({
     branch: ctx.work?.branch ?? '',
     worktreePath: ctx.input.identity.worktreePath,
@@ -107,7 +132,7 @@ function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded 
     count: budget.sent + 1,
     max: budget.max
   })
-  return { verdict, actions: [{ kind: 'nudge', rule: verdict.rule, ...text }] }
+  return { verdict, actions: [{ kind: 'nudge', rule: verdict.rule, ...text }], step }
 }
 
 // ---------------------------------------------------------------------------
@@ -207,16 +232,22 @@ function resolveWork(input: DecideInput): ResolvedWork {
   return { work: adopted.work, kept: adopted.work, none: '', changed }
 }
 
-/** When the last turn was cut off (design 4.1), or undefined. Cleared once the session works again. */
+/**
+ * When the last turn was cut off (design 4.1), or undefined. It is over once there is evidence of a
+ * newer turn: the session works, or a turn ended well after it. A turn the owner cancelled is a
+ * decision of the owner, so it is no interruption and ends an earlier one.
+ */
 function trackInterruption(before: number | undefined, input: DecideInput): number | undefined {
   const { record, facts, now } = input
   const { session, bootAt, orcaStartedAt } = facts
+  const { lastTurnOutcome: outcome, lastTurnEndedAt } = session
   if (!session.present) return before
-  if (session.status === 'working') return undefined
-  if (before !== undefined || session.lastTurnOutcome === 'cancellation') return before
-  const failed = session.lastTurnOutcome === 'failure' || session.lastTurnOutcome === 'interruption' || session.status === 'error'
+  if (session.status === 'working' || outcome === 'cancellation') return undefined
+  const endedWellAfter = (at: number): boolean => outcome === 'success' && lastTurnEndedAt !== undefined && lastTurnEndedAt > at
+  if (before !== undefined && !endedWellAfter(before)) return before
+  const failed = outcome === 'failure' || outcome === 'interruption' || session.status === 'error'
   const restartedAt = Math.max(bootAt ?? 0, orcaStartedAt ?? 0)
-  const cutOff = record?.lastStatus === 'working' && restartedAt > record.lastSeenAt
+  const cutOff = record?.lastStatus === 'working' && restartedAt > record.lastSeenAt && !endedWellAfter(record.lastSeenAt)
   return failed || cutOff ? now : undefined
 }
 
@@ -242,38 +273,42 @@ function trackCiRounds(list: readonly string[], work: WorkItem | null, { facts, 
 // Alarms and escalation
 // ---------------------------------------------------------------------------
 
-const STALL_STATES: ReadonlySet<WorkState> = new Set<WorkState>(['ci_pending', 'merge_ready', 'merged', 'needs_owner'])
-
 interface Timing {
-  stateSince: number
+  /** Since when nothing moved: neither the state nor the tip. */
+  quietSince: number
   lastProgressAt: number
   /** The state before this pass, when it is about the same work. */
   from?: WorkState
 }
 
-/** Every alarm the state calls for; the caller drops those already raised. */
-function dueAlarms(verdict: Verdict, timing: Timing, { facts, settings, now }: DecideInput): DriverAlarm[] {
-  const alarms: DriverAlarm[] = []
-  const minutes = (since: number): number => Math.floor((now - since) / MINUTE_MS)
-  if (verdict.alarm) alarms.push({ kind: verdict.alarm, detail: verdict.reason })
-  if (verdict.state === 'working') {
-    const since = Math.max(facts.session.statusSince, timing.lastProgressAt)
-    if (now - since > settings.stuckMinutes * MINUTE_MS) alarms.push({ kind: 'stuck', detail: `working for ${minutes(since)} minutes with no new commit` })
-  }
-  // A new commit starts the time again: CI on a new head is not a stall.
-  const quietSince = Math.max(timing.stateSince, timing.lastProgressAt)
-  if (STALL_STATES.has(verdict.state) && now - quietSince > settings.stallMinutes * MINUTE_MS) {
-    alarms.push({ kind: 'stall', detail: `no change for ${minutes(quietSince)} minutes: ${verdict.reason}` })
-  }
-  if (transitionKind(timing.from, verdict.state) === 'reopen') {
-    alarms.push({ kind: 'reopened', detail: `the work was finished and has a step to do again: ${verdict.reason}` })
-  }
-  return alarms
+/** Something to tell once: `key` says what it is about. */
+interface News {
+  alarm: DriverAlarm
+  key: string
 }
 
-function escalationDue(verdict: Verdict, stateSince: number, { settings, now }: DecideInput): boolean {
-  if (verdict.escalate === 'now') return true
-  return verdict.escalate === 'lasting' && now - stateSince >= settings.stallMinutes * MINUTE_MS
+/** Every alarm the state calls for; the caller drops those already raised. */
+function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { facts, settings, now }: DecideInput): News[] {
+  const news: News[] = []
+  const minutes = (since: number): number => Math.floor((now - since) / MINUTE_MS)
+  const tell = (kind: string, detail: string, about = factsKey): void => void news.push({ alarm: { kind, detail }, key: `${kind}:${verdict.state}:${about}` })
+  if (verdict.alarm) tell(verdict.alarm, verdict.reason, verdict.newsKey)
+  if (verdict.state === 'working') {
+    const since = Math.max(facts.session.statusSince, timing.lastProgressAt)
+    if (now - since > settings.stuckMinutes * MINUTE_MS) tell('stuck', `working for ${minutes(since)} minutes with no new commit`)
+  }
+  // A new commit starts the time again: CI on a new head is not a stall. An unknown state is only listed.
+  if (verdict.state !== 'unknown' && STALL_STATES.has(verdict.state) && hasStalled(timing.quietSince, { now, stallMinutes: settings.stallMinutes })) {
+    tell('stall', `no change for ${minutes(timing.quietSince)} minutes: ${verdict.reason}`, String(timing.quietSince))
+  }
+  if (transitionKind(timing.from, verdict.state) === 'reopen') tell('reopened', `the work was finished and has a step to do again: ${verdict.reason}`)
+  return news
+}
+
+/** What an escalation is about, or null when none is due. A stall is one episode, whatever other facts change meanwhile. */
+function escalationKey(verdict: Verdict, factsKey: string, quietSince: number, { settings, now }: DecideInput): string | null {
+  if (verdict.escalate) return verdict.newsKey ?? factsKey
+  return STALL_STATES.has(verdict.state) && hasStalled(quietSince, { now, stallMinutes: settings.stallMinutes }) ? `stall:${verdict.state}:${quietSince}` : null
 }
 
 // ---------------------------------------------------------------------------
@@ -283,15 +318,20 @@ function escalationDue(verdict: Verdict, stateSince: number, { settings, now }: 
 function buildContext(input: DecideInput, base: DriverRecord, resolved: ResolvedWork): Context & { interruptedAt?: number } {
   const { work, changed } = resolved
   const interruptedAt = trackInterruption(changed ? undefined : base.interruptedAt, input)
+  const criteria = work ? evaluateCriteria(work, input.facts, input.settings.runGates) : []
+  const cap = changed ? undefined : base.roundCap
+  const past = cap && capIsPast(cap, input.facts.git?.tip, criteria) ? cap.rule : null
   return {
     input,
     work,
     noWork: resolved.none,
-    criteria: work ? evaluateCriteria(work, input.facts, input.settings.runGates) : [],
+    criteria,
     interrupted: interruptedAt !== undefined,
     interruptedAt,
-    failedGateTips: trackGateRounds(changed ? [] : base.failedGateTips, work, input),
-    failedCiHeads: trackCiRounds(changed ? [] : base.failedCiHeads, work, input)
+    // Work that got past the check starts its rounds again.
+    failedGateTips: trackGateRounds(changed || past === 'fix-gates' ? [] : base.failedGateTips, work, input),
+    failedCiHeads: trackCiRounds(changed || past === 'fix-ci' ? [] : base.failedCiHeads, work, input),
+    ...(cap && !past ? { roundCap: cap } : {})
   }
 }
 
@@ -302,6 +342,8 @@ interface Outcome {
   stateSince: number
   lastProgressAt: number
   tip?: string
+  step?: DueStep
+  roundCap?: RoundCap
   alarmKeys: string[]
   escalated: string[]
 }
@@ -309,7 +351,7 @@ interface Outcome {
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -328,6 +370,8 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     ...(ctx.interruptedAt !== undefined ? { interruptedAt: ctx.interruptedAt } : {}),
     failedGateTips: ctx.failedGateTips,
     failedCiHeads: ctx.failedCiHeads,
+    ...(outcome.step ? { step: outcome.step } : {}),
+    ...(outcome.roundCap ? { roundCap: outcome.roundCap } : {}),
     alarmsRaised: outcome.alarmKeys.reduce((list, key) => addCapped(list, key, MAX_ALARMS_RAISED), [...base.alarmsRaised]),
     escalated: outcome.escalated,
     lastProgressAt: outcome.lastProgressAt
@@ -340,10 +384,10 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const base = input.record ?? initialRecord(identity, now)
   const resolved = resolveWork(input)
   const ctx = buildContext(input, base, resolved)
-  const ruled = applyRules(ctx)
+  const { verdict: ruled, roundCap } = applyRules(ctx)
   // The key of the state the rules gave: at a nudge cap it stays the key the nudges were counted for.
   const factsKey = computeFactsKey(ruled.state, facts)
-  const { verdict, actions: guarded, held } = applyGuards(ctx, ruled, factsKey)
+  const { verdict, actions: guarded, held, step } = applyGuards(ctx, ruled, factsKey)
 
   const stateChanged = input.record !== null && base.state !== verdict.state
   const tip = facts.git?.tip ?? base.lastTip
@@ -352,11 +396,13 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const lastProgressAt = stateChanged || tipChanged ? now : base.lastProgressAt
 
   const from = input.record && !resolved.changed ? base.state : undefined
-  const alarmKey = (a: DriverAlarm): string => `${a.kind}:${verdict.state}:${factsKey}`
-  const alarms = dueAlarms(verdict, { stateSince, lastProgressAt, from }, input).filter((a) => !base.alarmsRaised.includes(alarmKey(a)))
+  const quietSince = Math.max(stateSince, lastProgressAt)
+  const news = dueAlarms(verdict, factsKey, { quietSince, lastProgressAt, from }, input).filter((n) => !base.alarmsRaised.includes(n.key))
 
   const escalatedBefore = resolved.changed || resolved.newCriteria ? [] : base.escalated
-  const escalate = escalationDue(verdict, stateSince, input) && !escalatedBefore.includes(factsKey)
+  const about = escalationKey(verdict, factsKey, quietSince, input)
+  // A stall must not take the place of the step that is due.
+  const escalate = about !== null && !escalatedBefore.includes(about) && (verdict.escalate || guarded.length === 0)
   const summary = oneLine(`${ctx.work ? `${quoteName(ctx.work.branch)}: ` : ''}${verdict.reason}`, 1_000)
   const actions: DriverAction[] = escalate ? [{ kind: 'escalate', rule: verdict.rule, summary }] : guarded
 
@@ -368,8 +414,9 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
     next: verdict.next ?? null,
     actions,
     ...(held ? { held } : {}),
-    alarms,
-    factsKey
+    alarms: news.map((n) => n.alarm),
+    factsKey,
+    ...(step ? { progressKey: step.progressKey } : {})
   }
   const record = nextRecord(input, base, {
     ctx,
@@ -378,8 +425,10 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
     stateSince,
     lastProgressAt,
     tip,
-    alarmKeys: alarms.map(alarmKey),
-    escalated: escalate ? addCapped(escalatedBefore, factsKey, MAX_ESCALATED) : [...escalatedBefore]
+    step,
+    roundCap,
+    alarmKeys: news.map((n) => n.key),
+    escalated: escalate ? addCapped(escalatedBefore, about, MAX_ESCALATED) : [...escalatedBefore]
   })
   return { record, decision }
 }

@@ -1,9 +1,9 @@
 /**
  * How the session driver reads the end of an agent's last message (docs/session-driver.md, section
- * 4.3): its class, the agent's words for a blocker, and the step it offers. Fixed patterns only. A
+ * 4.3): its class, the agent's words for a blocker, and the one step it offers. Fixed patterns only. A
  * message only ever holds a step back; it proves nothing.
  */
-import type { MessageClass } from './driver-types'
+import type { MessageClass, RuleId } from './driver-types'
 import { isExplicitAgentBlocker } from './session-states'
 import { oneLine } from './work-item'
 
@@ -65,44 +65,77 @@ const STEP_WINDOW_CHARS = 80
 const CHOICE_RE = /\bor\b(?! not\b| wait\b(?! (?:for|on) you))|\bvs\b|\bversus\b/i
 /** Words that make the question about something other than the plain step. */
 const NOT_THE_PLAIN_STEP_RE = /\b(?:force|bypass|skip|without|hold|revert|reset|yourself|directly|despite|anyway|instead|deploy|production)\b/i
-/** The steps the driver itself asks for. Look-aheads keep out other uses: "merge the two helpers", "commit to the API". */
-const STEP_RE = new RegExp(
-  [
-    'commit(?! to\\b)',
-    'push(?! back\\b)',
-    '(?:open|create|raise|file) (?:(?:a|the|another|new|draft) ){0,3}(?:pull request|pr)',
-    'merge(?! (?:the |these |those )?(?:two|three|both|functions?|modules?|configs?|files?|class|classes|logic|tables?|helpers?)\\b)',
-    'rebase',
-    '(?:re-?)?run (?:[\\w-]+ ){0,2}(?:review|tests|gates|checks)',
-    'fix (?:the )?(?:[\\w-]+ )?(?:ci|checks?|tests?|lint|findings?)',
-    'mark\\b[^.?!]{0,40}\\bready',
-    'clean-? ?up',
-    'close(?! (?:the |this |that |your )?(?:ticket|issue|pr|pull request|work package|milestone)\\b)',
-    'remove (?:the |this )?worktree'
-  ]
-    .map((p) => `\\b${p}\\b`)
-    .join('|'),
-  'i'
-)
-/** "Go on", with nothing after it that names other work: "continue with the migration" is a question about the migration. */
-const GO_ON_RE =
-  /\b(?:proceed|continue|go ahead|carry on|move on)\b(?: (?:now|as planned|(?:with|to|on) (?:this|that|it|the next step)))*[\s,.?!*_`"')\]]*$/i
 
-function isNextStepSentence(sentence: string): boolean {
+/**
+ * The words for each step the driver may ask for, and the rules that ask for it: "fix the tests" can
+ * mean the gates or CI. Checked in this order, and what one matched is not read again: "merge main
+ * into my branch" is no merge of the work. Look-aheads keep out other uses ("commit to the API").
+ */
+const STEPS: ReadonlyArray<readonly [words: RegExp, rules: readonly RuleId[]]> = (
+  [
+    ['merge (?:[^\\s,]+ ){1,4}into (?:my|this|our|the (?:feature|working)) (?:[\\w-]+ )?branch', ['resolve-conflict']],
+    ['rebase|resolve (?:[\\w-]+ ){0,2}conflicts?', ['resolve-conflict']],
+    ['commit(?! to\\b)', ['commit']],
+    ['push(?! back\\b)', ['push']],
+    ['(?:open|create|raise|file) (?:(?:a|the|another|new|draft) ){0,3}(?:pull request|pr)', ['open-pr']],
+    ['merge(?! (?:the |these |those )?(?:two|three|both|functions?|modules?|configs?|files?|class|classes|logic|tables?|helpers?)\\b)', ['merge']],
+    ['(?:re-?)?run (?:[\\w-]+ ){0,2}review', ['run-review']],
+    ['(?:re-?)?run (?:[\\w-]+ ){0,2}(?:tests|gates|checks)', ['run-gates']],
+    ['fix (?:the )?(?:[\\w-]+ )?ci', ['fix-ci']],
+    ['fix (?:the )?(?:[\\w-]+ )?(?:checks?|tests?|lint(?: (?:findings?|errors?))?|gates?)', ['fix-gates', 'fix-ci']],
+    ['fix (?:the )?(?:[\\w-]+ )?findings?', ['fix-review']],
+    ['mark\\b[^.?!]{0,40}\\bready', ['undraft']],
+    ['clean-? ?up', ['exit-routine']],
+    ['close(?! (?:the |this |that |your )?(?:ticket|issue|pr|pull request|work package|milestone)\\b)', ['exit-routine']],
+    ['remove (?:the |this )?worktree', ['exit-routine']]
+  ] as Array<[string, RuleId[]]>
+).map(([words, rules]) => [new RegExp(`\\b(?:${words})\\b`, 'i'), rules] as const)
+/** "Go ahead and merge": the first part names no step of its own. */
+const GO_ON_RE = /^\s*(?:proceed|continue|go ahead|carry on|move on)\s*$/i
+const PR_NUMBER_RE = /\b(?:pr|pull request) ?#?(\d{1,9})\b/gi
+
+/** The one step an agent offers or asks about. */
+export interface OfferedStep {
+  /** The rules that ask for this step. */
+  rules: readonly RuleId[]
+  /** Numbers of the pull requests the offer names. */
+  prs: number[]
+}
+
+/** The steps one part of a sentence names, as entries of `STEPS`. */
+function stepsIn(part: string): number[] {
+  let rest = part
+  return STEPS.flatMap(([words], i) => {
+    if (!words.test(rest)) return []
+    rest = rest.replace(words, ' ')
+    return [i]
+  })
+}
+
+/** The steps a question or offer names; null when it asks for anything besides them. */
+function stepsOffered(sentence: string): number[] | null {
   const asking = ASKING_RE.exec(sentence)
-  if (!asking || CHOICE_RE.test(sentence) || NOT_THE_PLAIN_STEP_RE.test(sentence)) return false
+  if (!asking || CHOICE_RE.test(sentence) || NOT_THE_PLAIN_STEP_RE.test(sentence)) return null
   const after = sentence.slice(asking.index + asking[0].length)
-  return STEP_RE.test(after.slice(0, STEP_WINDOW_CHARS)) || (after.length <= STEP_WINDOW_CHARS && GO_ON_RE.test(after))
+  if (stepsIn(after.slice(0, STEP_WINDOW_CHARS)).length === 0) return null
+  const parts = after.split(/\b(?:and|then|also|plus)\b/i).filter((part) => /\w/.test(part) && !GO_ON_RE.test(part))
+  const steps = parts.map(stepsIn)
+  return steps.every((found) => found.length > 0) ? steps.flat() : null
 }
 
 /**
- * Whether all the message asks for or offers is a step the driver itself would ask for (setting
- * `driverAnswerNextStep`). One question about anything else keeps the whole message with the owner.
+ * The one step the message asks about or offers (setting `driverAnswerNextStep`). Null when it names
+ * none, several, or anything else besides: such a message stays with the owner.
  */
-export function namesNextStep(message: string): boolean {
+export function offeredStep(message: string): OfferedStep | null {
   const sentences = messageTail(message).split(/(?<=[.!?][*_`"')\]]*)\s+|\n+/)
   const asking = sentences.filter((s) => ASKING_RE.test(s) || ENDS_IN_QUESTION_RE.test(s))
-  return asking.length > 0 && asking.every(isNextStepSentence)
+  const offers = asking.map(stepsOffered)
+  if (offers.some((steps) => steps === null)) return null
+  const rules = [...new Set(offers.flatMap((steps) => steps ?? []).map((i) => STEPS[i][1].join()))]
+  if (rules.length !== 1) return null
+  const prs = asking.flatMap((s) => [...s.matchAll(PR_NUMBER_RE)].map((m) => Number(m[1])))
+  return { rules: rules[0].split(',') as RuleId[], prs: [...new Set(prs)] }
 }
 
 /** The agent's own words for a blocker, as quoted data on one line. */

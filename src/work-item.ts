@@ -300,7 +300,9 @@ function gatesPass(facts: SessionFacts, runGates: boolean): Finding {
   if (!gates.configured) return ['unknown', 'the project has no gates']
   if (!gates.approved) return ['unknown', 'the gate definitions are not approved']
   if (gates.tip !== git.tip) return ['unknown', `the gate plan is for ${shortSha(gates.tip)}, not the tip`]
-  return gateFinding(gates, runGates)
+  const found = gateFinding(gates, runGates)
+  // What is not committed was in no gate run.
+  return found[0] === 'met' && git.dirty + git.untracked > 0 ? ['unmet', 'the worktree has changes no gate has seen'] : found
 }
 
 /** The finding every pull-request criterion shares when there is no pull request to look at. */

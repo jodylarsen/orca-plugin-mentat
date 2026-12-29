@@ -11,8 +11,10 @@ import type {
   DriverRecord,
   DriverSettings,
   GateFailure,
+  GatesFact,
   GitFact,
   PrFact,
+  RoundCap,
   ProjectPolicy,
   RuleId,
   SessionFacts,
@@ -21,7 +23,7 @@ import type {
   WorkState
 } from './driver-types'
 import type { Due } from './session-driver-guards'
-import { blockerReason, classifyLastMessage, namesNextStep } from './session-driver-messages'
+import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
 import {
   commitStep,
   continueStep,
@@ -49,8 +51,14 @@ export interface Verdict {
   due?: Due
   /** Alarm kind that goes with the rule. */
   alarm?: string
-  /** `lasting`: only once the state has lasted `stallMinutes`. */
-  escalate?: 'now' | 'lasting'
+  /** Code has no further step: on the list at once. Other states get there when they stall. */
+  escalate?: true
+  /** An interrupted turn: the rule of the step that follows it. That step's nudge cap holds here too. */
+  then?: RuleId
+  /** The fix-round cap this verdict rests on. */
+  cap?: RoundCap
+  /** What the news is about, when it is less than all the facts: no alarm and no escalation repeats for one key. */
+  newsKey?: string
 }
 
 export interface Context {
@@ -62,6 +70,8 @@ export interface Context {
   interrupted: boolean
   failedGateTips: string[]
   failedCiHeads: string[]
+  /** The cap an earlier pass ran into and that still holds. */
+  roundCap?: RoundCap
 }
 
 /** The context once git was read and the session has a work item. */
@@ -97,23 +107,26 @@ const nudge = (state: WorkState, rule: RuleId, reason: string, step: NudgeStep):
   next: step.short,
   due: { kind: 'nudge', step }
 })
-const factsUnknown = (reason: string): Verdict => ({ state: 'unknown', rule: 'facts-unknown', reason, escalate: 'lasting' })
+const factsUnknown = (reason: string): Verdict => ({ state: 'unknown', rule: 'facts-unknown', reason })
 const unverifiable = (reason: string, next: string, alarm = 'criterion-unverifiable'): Verdict => ({
   state: 'blocked',
   rule: 'unverifiable',
   reason,
   next,
   alarm,
-  escalate: 'now'
+  escalate: true
 })
-const roundCap = (reason: string): Verdict => ({
+const capped = (cap: RoundCap): Verdict => ({
   state: 'blocked',
   rule: 'round-cap',
-  reason,
+  reason: cap.reason,
   next: 'decide how to go on',
   alarm: 'round-cap',
-  escalate: 'now'
+  escalate: true,
+  cap,
+  newsKey: `round-cap:${cap.rule}:${cap.tip}`
 })
+const roundCap = (ctx: WorkContext, rule: RoundCap['rule'], reason: string): Verdict => capped({ rule, tip: ctx.git.tip, reason, at: ctx.input.now })
 
 /** Rules 1 to 5: sessions the driver leaves alone, and facts without which there is no work item. */
 function leaveAloneRules(ctx: Context): Verdict | null {
@@ -133,7 +146,7 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   return null
 }
 
-/** Rules 6 and 7. */
+/** Rules 6 and 7, before the holds. */
 function finishedRules(ctx: WorkContext): Verdict | null {
   if (!allMet(ctx.criteria)) return null
   const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
@@ -143,38 +156,52 @@ function finishedRules(ctx: WorkContext): Verdict | null {
   return { state: 'done', rule: 'done', reason: 'Every completion criterion is met.' }
 }
 
-function lastMessageRules(ctx: WorkContext): Verdict | null {
+/** The agent's question is an offer of the very step that is due, for the pull request that is there. */
+function offersDueStep(message: string, due: RuleId | null, { pr }: SessionFacts): boolean {
+  const offer = offeredStep(message)
+  if (!offer || !due || !offer.rules.includes(due)) return false
+  return offer.prs.every((n) => pr !== null && pr !== 'none' && pr.number === n)
+}
+
+/** Rule 14, and the answer a nudge asks for ("BLOCKED: ..."), which does not make Orca report the status as blocked. */
+function lastMessageRules(ctx: WorkContext, due: RuleId | null): Verdict | null {
   const { settings, facts } = ctx.input
   const { lastMessage } = facts.session
   const kind = classifyLastMessage(lastMessage)
-  // The answer a nudge asks for ("BLOCKED: ...") does not make Orca or Mentat report the status as blocked.
-  if (kind === 'blocker') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(lastMessage), escalate: 'now' }
+  if (kind === 'blocker') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(lastMessage), escalate: true }
   if (kind === 'none') return null
-  if (kind === 'question' && settings.answerNextStep && namesNextStep(lastMessage)) return null
+  if (kind === 'question' && settings.answerNextStep && offersDueStep(lastMessage, due, facts)) return null
   return { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
 }
 
-/** Rules 8 to 14: what the session itself is doing. */
-function sessionRules(ctx: WorkContext): Verdict | null {
+/** Rule 8. */
+function lostRule(ctx: WorkContext): Verdict | null {
+  const { session } = ctx.input.facts
+  if (session.present && session.reachable) return null
+  const reason = session.present ? 'The session cannot be reached and its work is unfinished.' : 'Orca no longer lists the session and its work is unfinished.'
+  return { state: 'session_lost', rule: 'session-lost', reason, next: 'resume or replace the session', escalate: true }
+}
+
+/** Rules 9 to 12 and 14: what keeps every nudge back, whatever the work needs. `due` is the rule of the step that is due. */
+function sessionRules(ctx: WorkContext, due: RuleId | null): Verdict | null {
   const { session, holds } = ctx.input.facts
-  if (!session.present || !session.reachable) {
-    const reason = session.present ? 'The session cannot be reached and its work is unfinished.' : 'Orca no longer lists the session and its work is unfinished.'
-    return { state: 'session_lost', rule: 'session-lost', reason, next: 'resume or replace the session', escalate: 'now' }
-  }
   if (session.permissionWait === true || session.status === 'waiting') {
     return { state: 'needs_owner', rule: 'permission-wait', reason: 'The session waits on a prompt only a person may answer.', next: 'answer the prompt in the session' }
   }
   if (holds.ownerQuestionOpen) {
     return { state: 'needs_owner', rule: 'owner-question', reason: 'An owner question from this session is open.', next: 'answer the open question' }
   }
-  if (session.status === 'blocked') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(session.lastMessage), escalate: 'now' }
+  if (session.status === 'blocked') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(session.lastMessage), escalate: true }
   if (session.status === 'working') return { state: 'working', rule: 'working', reason: 'The agent is in a turn.' }
-  if (ctx.interrupted) {
-    const after = pipelineRules(ctx)
-    const step = after.due?.kind === 'nudge' ? after.due.step : null
-    return nudge('interrupted', 'interrupted', "The agent's last turn was cut off.", interruptedStep(step))
-  }
-  return lastMessageRules(ctx)
+  return lastMessageRules(ctx, due)
+}
+
+/** Rule 13. Work code has no step for stays escalated: a cut-off turn is no reason to push on past a cap. */
+function interruptedRule(ctx: WorkContext, pipeline: Verdict): Verdict | null {
+  if (!ctx.interrupted || pipeline.escalate) return null
+  const { due } = pipeline
+  const step = due?.kind === 'nudge' ? due.step : null
+  return { ...nudge('interrupted', 'interrupted', "The agent's last turn was cut off.", interruptedStep(step)), ...(step ? { then: pipeline.rule } : {}) }
 }
 
 /** Rule 18a: the worker cannot fix a gate that did not start, so it is no fix round. */
@@ -185,32 +212,61 @@ function brokenGates(broken: readonly GateFailure[], tip: string): Verdict {
   return unverifiable(reason, 'fix the gate command or the machine', 'gate-broken')
 }
 
-/** Rules 16 to 19. A receipt that is there counts, also when gate runs are off now. */
-function gateRules(ctx: WorkContext): Verdict | null {
-  if (!lacks(ctx, 'gates-pass')) return null
-  const { facts, settings } = ctx.input
-  const { gates } = facts
+/** Rule 15. */
+const commitVerdict = ({ dirty, untracked }: GitFact): Verdict =>
+  nudge('needs_commit', 'commit', `The worktree has ${dirty} modified and ${untracked} untracked files.`, commitStep())
+
+/** Why the gates of this work cannot be judged at all, or not now. */
+function gatePlanProblem(ctx: WorkContext, gates: GatesFact | null): Verdict | null {
   if (gates && !gates.configured) return unverifiable('The project has no quality gates, so gates-pass cannot be checked.', 'define gates or drop the criterion', 'no-gates')
   if (gates && !gates.approved) return unverifiable('The gate definitions are not the ones the owner approved.', 'approve the project rules', 'gates-unapproved')
-  if (!settings.runGates) return unverifiable('Gate runs are turned off, so gates-pass cannot be checked.', 'turn gate runs on or drop the criterion')
-  if (!gates) return factsUnknown('The gate plan could not be read.')
-  if (gates.running) return { state: 'gates_running', rule: 'gates-running', reason: 'A gate run for this work is in progress.' }
-  if (gates.tip !== ctx.git.tip) return factsUnknown('The gate plan is for another commit than the tip.')
-  const broken = gates.failing.filter(couldNotRun)
-  if (broken.length > 0) return brokenGates(broken, gates.tip)
-  if (gates.failing.length > 0) {
-    const rounds = ctx.failedGateTips.length
-    const names = quotedNames(gates.failing.map((f) => f.id))
-    if (rounds > settings.maxGateRounds) return roundCap(`Required gates failed on ${rounds} commits (limit ${settings.maxGateRounds}), last: ${names}.`)
-    return nudge('gates_failed', 'fix-gates', `Required gates failed on ${shortSha(gates.tip)}: ${names}.`, fixGatesStep(gates.failing))
+  const waiting = !gates || gates.due.length + gates.failing.length > 0
+  if (!ctx.input.settings.runGates && waiting) return unverifiable('Gate runs are turned off, so gates-pass cannot be checked.', 'turn gate runs on or drop the criterion')
+  return gates ? null : factsUnknown('The gate plan could not be read.')
+}
+
+/** Rule 19: start the gates that a run can settle. A diff guard without a merge base is not one of them. */
+function runGatesRule(gates: GatesFact, ids: readonly string[]): Verdict {
+  const state = { state: 'gates_due', rule: 'run-gates' } as const
+  if (ids.length === 0) {
+    const names = quotedNames(gates.noMergeBase ?? [])
+    return { ...state, reason: `Gate ${names} waits: the merge base with the base branch is not known.`, next: 'make the base branch readable in the worktree' }
   }
   return {
-    state: 'gates_due',
-    rule: 'run-gates',
+    ...state,
     reason: `Required gates have not run on ${shortSha(gates.tip)}.`,
-    next: `run the gates: ${quotedNames(gates.due)}`,
-    due: { kind: 'run-gates', gates: [...gates.due], tip: gates.tip }
+    next: `run the gates: ${quotedNames(ids)}`,
+    due: { kind: 'run-gates', gates: [...ids], tip: gates.tip }
   }
+}
+
+/** Rules 16 to 19. A receipt that is there counts, also when gate runs are off now. Gates need a clean tree. */
+function gateRules(ctx: WorkContext): Verdict | null {
+  if (!lacks(ctx, 'gates-pass')) return null
+  const { gates } = ctx.input.facts
+  const problem = gatePlanProblem(ctx, gates)
+  if (problem || !gates) return problem
+  if (gates.running) return { state: 'gates_running', rule: 'gates-running', reason: 'A gate run for this work is in progress.' }
+  if (gates.tip !== ctx.git.tip) return factsUnknown('The gate plan is for another commit than the tip.')
+  const dirty = ctx.git.dirty + ctx.git.untracked > 0
+  const runnable = (ids: readonly string[] = []): string[] => ids.filter((id) => !gates.noMergeBase?.includes(id))
+  const failed = gates.failing.filter((f) => !couldNotRun(f))
+  // A gate that could not be run gets its next try before the worker is asked to fix the others.
+  const retry = runnable(gates.retryDue)
+  if (failed.length > 0 && retry.length > 0 && !dirty) return runGatesRule(gates, retry)
+  if (failed.length > 0) return failedGates(ctx, failed)
+  const broken = gates.failing.filter(couldNotRun)
+  if (broken.length > 0 && retry.length === 0) return brokenGates(broken, gates.tip)
+  return dirty ? commitVerdict(ctx.git) : runGatesRule(gates, runnable(gates.due))
+}
+
+/** Rule 18. */
+function failedGates(ctx: WorkContext, failed: readonly GateFailure[]): Verdict {
+  const { maxGateRounds } = ctx.input.settings
+  const rounds = ctx.failedGateTips.length
+  const names = quotedNames(failed.map((f) => f.id))
+  if (rounds > maxGateRounds) return roundCap(ctx, 'fix-gates', `Required gates failed on ${rounds} commits (limit ${maxGateRounds}), last: ${names}.`)
+  return nudge('gates_failed', 'fix-gates', `Required gates failed on ${shortSha(ctx.git.tip)}: ${names}.`, fixGatesStep(failed))
 }
 
 /** Rule 20. */
@@ -230,7 +286,7 @@ function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (pr.ci === 'pending') return { state: 'ci_pending', rule: 'wait-ci', reason: `CI is running on ${where}.` }
   if (pr.ci === 'failure') {
     const rounds = ctx.failedCiHeads.length
-    if (rounds > maxCiRounds) return roundCap(`CI failed on ${rounds} heads of PR #${pr.number} (limit ${maxCiRounds}).`)
+    if (rounds > maxCiRounds) return roundCap(ctx, 'fix-ci', `CI failed on ${rounds} heads of PR #${pr.number} (limit ${maxCiRounds}).`)
     return nudge('ci_failed', 'fix-ci', `CI failed on ${where}.`, fixCiStep(pr))
   }
   if (pr.ci === 'none') return unverifiable(`${where} has no CI, so ci-green cannot be checked.`, 'set up CI or drop the criterion')
@@ -251,7 +307,7 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   // Merged work cannot be reviewed or fixed on this pull request any more; findings fall through to rule 37.
   if (pr.merged) return noVerdict ? unverifiable(`${where} was merged without a readable review verdict.`, 'check the merged change') : null
   if (noVerdict) return nudge('review_due', 'run-review', `${where} has no finished review.`, runReviewStep(pr))
-  if (review.round >= settings.maxReviewRounds) return roundCap(`Review round ${review.round} of ${settings.maxReviewRounds} on PR #${pr.number} still has findings.`)
+  if (review.round >= settings.maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${settings.maxReviewRounds} on PR #${pr.number} still has findings.`)
   return nudge('review_findings', 'fix-review', `The review of ${where} has findings.`, fixReviewStep(pr, review))
 }
 
@@ -269,7 +325,7 @@ function pullRequestRules(ctx: WorkContext): Verdict | null {
   }
   if (pr.merged) return reviewRules(ctx, pr)
   if (pr.closed) {
-    return { state: 'blocked', rule: 'pr-closed', reason: `PR #${pr.number} was closed without a merge.`, next: 'decide whether the work goes on', escalate: 'now' }
+    return { state: 'blocked', rule: 'pr-closed', reason: `PR #${pr.number} was closed without a merge.`, next: 'decide whether the work goes on', escalate: true }
   }
   if (pr.head !== ctx.git.tip) {
     return { state: 'ci_pending', rule: 'wait-ci', reason: `PR #${pr.number} is at ${shortSha(pr.head)}, not at the local tip ${shortSha(ctx.git.tip)}.` }
@@ -308,23 +364,59 @@ function remainingRules(ctx: WorkContext): Verdict {
     return { state: 'needs_owner', rule: 'owner-accept', reason: 'Only the acceptance by the owner is missing.', next: 'accept the work in Mentat' }
   }
   const names = open.map((c) => `${c.id} ${c.kind}`)
-  return { state: 'blocked', rule: 'no-rule', reason: `No rule covers what is left: ${nameList(names) || 'no criteria'}.`, escalate: 'now' }
+  return { state: 'blocked', rule: 'no-rule', reason: `No rule covers what is left: ${nameList(names) || 'no criteria'}.`, escalate: true }
+}
+
+/** The criterion a capped step works towards. */
+const CAPPED_KIND: Record<RoundCap['rule'], CriterionKind> = { 'fix-gates': 'gates-pass', 'fix-ci': 'ci-green', 'fix-review': 'review-clean' }
+
+/** Whether the work got past the check it was capped at: a new tip meets it, or it is no longer asked for. */
+export function capIsPast(cap: RoundCap, tip: string | undefined, criteria: readonly CriterionResult[]): boolean {
+  const results = criteria.filter((c) => c.kind === CAPPED_KIND[cap.rule])
+  if (criteria.length === 0) return false
+  return results.length === 0 || (tip !== undefined && tip !== cap.tip && results.every((c) => c.status === 'met'))
+}
+
+/**
+ * The pipeline with a cap that was reached: at the same tip the work stays blocked whatever else
+ * changes, and at a new one no message goes out until the check that failed is met.
+ */
+function cappedPipeline(ctx: WorkContext): Verdict {
+  const verdict = pipelineRules(ctx)
+  const { roundCap: cap } = ctx
+  if (!cap || verdict.escalate) return verdict
+  return ctx.git.tip === cap.tip || verdict.due?.kind === 'nudge' ? capped(cap) : verdict
 }
 
 /** Rules 15 to 37: the next step the work itself needs. */
 function pipelineRules(ctx: WorkContext): Verdict {
-  if (lacks(ctx, 'committed')) {
-    const { dirty, untracked } = ctx.git
-    return nudge('needs_commit', 'commit', `The worktree has ${dirty} modified and ${untracked} untracked files.`, commitStep())
-  }
+  if (lacks(ctx, 'committed')) return commitVerdict(ctx.git)
   return gateRules(ctx) ?? pushRule(ctx) ?? pullRequestRules(ctx) ?? mergeRule(ctx) ?? remainingRules(ctx)
 }
 
-export function applyRules(ctx: Context): Verdict {
+/** The verdict, and the fix-round cap to remember, also while something else hides it. */
+export interface Judged {
+  verdict: Verdict
+  roundCap?: RoundCap
+}
+
+export function applyRules(ctx: Context): Judged {
   const alone = leaveAloneRules(ctx)
-  if (alone) return alone
+  const keep = ctx.roundCap ? { roundCap: ctx.roundCap } : {}
+  if (alone) return { verdict: alone, ...keep }
   const { git } = ctx.input.facts
-  if (!git || !ctx.work) return factsUnknown('Git could not be read in the worktree.')
+  if (!git || !ctx.work) return { verdict: factsUnknown('Git could not be read in the worktree.'), ...keep }
   const withWork: WorkContext = { ...ctx, git, work: ctx.work }
-  return finishedRules(withWork) ?? sessionRules(withWork) ?? pipelineRules(withWork)
+  const finished = finishedRules(withWork)
+  if (finished) {
+    const held = finished.due ? sessionRules(withWork, finished.rule) : null
+    // Finished work stays finished while its session works on the exit routine.
+    return { verdict: held && held.rule !== 'working' ? held : finished }
+  }
+  // The step the work needs comes first: a question may be answered only when it is about that step.
+  const pipeline = cappedPipeline(withWork)
+  const cap = pipeline.cap ?? ctx.roundCap
+  const due = pipeline.due ? pipeline.rule : null
+  const verdict = lostRule(withWork) ?? sessionRules(withWork, due) ?? interruptedRule(withWork, pipeline) ?? pipeline
+  return { verdict, ...(cap ? { roundCap: cap } : {}) }
 }
