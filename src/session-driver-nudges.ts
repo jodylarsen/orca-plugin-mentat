@@ -152,11 +152,14 @@ export function undraftStep(pr: PrFact): NudgeStep {
 
 const RESERVED_MERGE = 'If your rules reserve this merge for the owner, answer BLOCKED: with that reason'
 
+/** With the target branch pulled into it, the branch of a squash or rebase merge has commits again that no merge carried. */
+const KEEP_BASE_OUT = 'After the merge, do not pull or merge the target branch into this branch. '
+
 const NO_REVIEW = 'The driver has not checked a review of this work, because its criteria do not ask for one. '
 
 /** `pr` null: work that lands without a pull request. `reviewed`: a clean review is among the criteria that are met. */
 export function mergeStep(pr: PrFact | null, base: string, reviewed: boolean): NudgeStep {
-  const rest = `${reviewed ? '' : NO_REVIEW}${RESERVED_MERGE}`
+  const rest = `${KEEP_BASE_OUT}${reviewed ? '' : NO_REVIEW}${RESERVED_MERGE}`
   const target = base ? quoteName(base, MAX_SHORT_NAME) : 'the base branch'
   if (!pr) {
     return {
@@ -166,7 +169,7 @@ export function mergeStep(pr: PrFact | null, base: string, reviewed: boolean): N
   }
   return {
     short: `merge PR #${pr.number}`,
-    instruction: `every criterion before the merge is met for PR #${pr.number} at ${shortSha(pr.head)}; merge it under your standing merge rules, then pull the target branch. ${rest}`
+    instruction: `every criterion before the merge is met for PR #${pr.number} at ${shortSha(pr.head)}; merge it under your standing merge rules. ${rest}`
   }
 }
 

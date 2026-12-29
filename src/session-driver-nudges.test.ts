@@ -107,6 +107,14 @@ describe('nudge text', () => {
     assert.match(mergeStep(null, 'main', true).instruction, /main/)
   })
 
+  // After a squash merge a pull of the base into the branch makes merged work look unmerged.
+  it('never asks for a pull after the merge, and says to keep the target branch out of this one', () => {
+    for (const { instruction } of [mergeStep(pr, 'main', true), mergeStep(pr, 'main', false), mergeStep(null, 'main', true)]) {
+      assert.match(instruction, /After the merge, do not pull or merge the target branch into this branch\./)
+      assert.doesNotMatch(instruction.replace('do not pull', ''), /\bpull\b(?! request)/)
+    }
+  })
+
   it('continues an interrupted turn, with the pipeline step when there is one', () => {
     assert.match(interruptedStep(null).instruction, /cut off \(restart, error or limit\)\. Continue from where you stopped$/)
     assert.match(interruptedStep(pushStep('fix-x')).instruction, /After that: push/)

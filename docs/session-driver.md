@@ -472,6 +472,10 @@ of 2"), and two standing lines: do not ask the owner for a step your standing ru
 allow; if you cannot do the step, answer with one line starting `BLOCKED:` and the reason.
 Mentat writes no owner-facing question text.
 
+The merge message says not to pull or merge the target branch into the work's branch afterwards. After a
+squash or rebase merge that would give the branch commits no pull request carried, and merged work would
+look unmerged.
+
 ### 4.5 The supervisor's part
 
 The driver mails the supervisor nothing. Work in `blocked` and `session_lost`, work in any state that
@@ -1048,6 +1052,8 @@ Base and merges (§3):
 - Work whose pull request was closed without a merge, and which reached the base under another pull
   request or as a squashed commit, shows as `blocked` with `pr-closed`. The driver does not compare
   content, so it cannot tell that the work is in.
+- When an agent pulls the base into its branch after a squash or rebase merge all the same, the work looks
+  unmerged, and a push and a new pull request are asked for.
 - Without a rules file a project's base is taken to be the repository's default branch. In a project that
   merges into another branch, work shows `pr-base-mismatch` until the project's rules entry names the base.
 
