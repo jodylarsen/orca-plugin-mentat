@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
-import { buildGitArgs, buildGitEnv, collectGitFact, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitRunner } from './driver-git'
+import { GIT_MAX_OUTPUT_BYTES, buildGitArgs, buildGitEnv, collectGitFact, createGitRunner, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitRunner } from './driver-git'
 
 const OID = 'a'.repeat(40)
 const header = (...extra: string[]): string => [`# branch.oid ${OID}`, '# branch.head fix-x', ...extra].join('\n')
@@ -61,6 +61,12 @@ describe('parseRemoteUrl', () => {
 
 const hasGit = spawnSync('git', ['--version']).status === 0
 const tmpDirs: string[] = []
+
+// No test may read the configuration of the person who runs it. Each test file is its own process.
+const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'driver-git-home-'))
+Object.assign(process.env, { HOME: emptyHome, USERPROFILE: emptyHome, XDG_CONFIG_HOME: emptyHome })
+delete process.env.GIT_CONFIG_GLOBAL
+after(() => fs.rmSync(emptyHome, { recursive: true, force: true }))
 
 /** A repository with one commit on `main` and a branch `fix-x` one commit ahead of it. */
 function makeRepo(): { dir: string; git: (...args: string[]) => string; commit: (file: string) => void } {
@@ -173,6 +179,59 @@ describe('collectGitFact on a hostile repository', { skip: hasGit ? false : 'git
     assert.match((await run(dir, ['config', '--list', '--show-scope'])).stdout, /global\s+filter\.x\.clean/)
     assert.equal(await gitFactProblem(run, dir), null)
     assert.ok(await collectGitFact(run, dir, 'main'))
+  })
+
+  describe('a local filter with a global one of the same name', () => {
+    const LFS = { clean: 'git-lfs clean -- %f', smudge: 'git-lfs smudge -- %f', process: 'git-lfs filter-process', required: 'true' }
+    type Filter = Partial<typeof LFS>
+    const problem = async (local: Filter, owner: Filter | null, earlier?: Filter): Promise<string | null> => {
+      const { dir, git } = makeRepo()
+      const globalConfig = path.join(path.dirname(dir), 'global')
+      const section = (f: Filter): string => `[filter "lfs"]\n${Object.entries(f).map(([k, v]) => `\t${k} = ${v}\n`).join('')}`
+      fs.writeFileSync(globalConfig, [earlier, owner].flatMap((f) => (f ? [section(f)] : [])).join(''))
+      for (const [key, value] of Object.entries(local)) git('config', `filter.lfs.${key}`, value)
+      const run = runnerWithGlobal(globalConfig)
+      const reason = await gitFactProblem(run, dir)
+      assert.equal((await collectGitFact(run, dir, 'main')) === null, reason !== null, 'a fact exactly when there is no problem')
+      return reason
+    }
+    it('is accepted when everything it sets is identical', async () => {
+      assert.equal(await problem(LFS, LFS), null)
+      assert.equal(await problem({ clean: LFS.clean }, LFS), null, 'part of the owner\'s filter')
+    })
+    it('is refused when any key differs or the global one lacks it', async () => {
+      assert.match((await problem({ ...LFS, clean: 'evil' }, LFS)) ?? '', /\(filter\.lfs\.clean\)/)
+      assert.match((await problem({ ...LFS, required: 'false' }, LFS)) ?? '', /\(filter\.lfs\.required\)/)
+      const { process: _process, ...noProcess } = LFS
+      assert.match((await problem(LFS, noProcess)) ?? '', /\(filter\.lfs\.process\)/)
+      assert.match((await problem(LFS, null)) ?? '', /\(filter\.lfs\./)
+    })
+    it('is compared with the value in force, not an overridden one', async () => {
+      assert.match((await problem({ clean: 'old' }, LFS, { clean: 'old' })) ?? '', /\(filter\.lfs\.clean\)/)
+    })
+    it('is refused when a second value hides behind an identical one', async () => {
+      const { dir, git } = makeRepo()
+      const globalConfig = path.join(path.dirname(dir), 'global')
+      fs.writeFileSync(globalConfig, `[filter "lfs"]\n\tclean = ${LFS.clean}\n`)
+      git('config', '--add', 'filter.lfs.clean', 'evil')
+      git('config', '--add', 'filter.lfs.clean', LFS.clean)
+      assert.match((await gitFactProblem(runnerWithGlobal(globalConfig), dir)) ?? '', /filter\.lfs\.clean/)
+    })
+    it('never quotes a value in the reason', async () => {
+      assert.ok(!((await problem({ clean: 'MARKERSECRET' }, LFS)) ?? 'MARKERSECRET').includes('MARKERSECRET'))
+    })
+  })
+
+  it('gives no output and no exit code when git writes more than the limit', async () => {
+    const { dir, commit } = makeRepo()
+    assert.equal(GIT_MAX_OUTPUT_BYTES, 64 * 1024 * 1024)
+    commit('long.txt')
+    fs.writeFileSync(path.join(dir, 'long.txt'), 'x\n'.repeat(5000))
+    const whole = await nodeGitRunner(dir, ['diff'])
+    assert.ok(whole.code === 0 && whole.stdout.length > 10_000)
+    const cut = await createGitRunner(1000)(dir, ['diff'])
+    assert.deepEqual([cut.code, cut.stdout], [null, ''])
+    assert.match(cut.stderr, /more than 1000 bytes/)
   })
 
   it('says so when the configuration cannot be read', async () => {

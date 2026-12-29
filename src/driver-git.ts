@@ -7,7 +7,8 @@
  *
  * The worktree and its repository's own configuration belong to the agent, so nothing they name is
  * run. Settings that name a program are overridden, and a repository that defines a filter program,
- * which `git status` would run and no setting turns off, is not read at all.
+ * which `git status` would run and no setting turns off, is not read at all, unless it is an exact
+ * copy of the owner's own.
  */
 import { execFile } from 'node:child_process'
 import os from 'node:os'
@@ -25,7 +26,9 @@ export interface GitResult {
 export type GitRunner = (cwd: string, args: readonly string[], opts?: { timeoutMs?: number }) => Promise<GitResult>
 
 const GIT_TIMEOUT_MS = 15_000
-const GIT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+/** Room for a full file list or the text diff of a large branch. */
+export const GIT_MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+const OUTPUT_LIMIT_ERROR = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
 
 /**
  * The environment git runs in. `source` is cut down to the allowlist gates use, which has no `GIT_`
@@ -84,18 +87,22 @@ export function buildGitArgs(cwd: string, args: readonly string[]): string[] {
  * A command that reads tracked files of the worktree (`status`, `diff` against it) can still run a
  * filter program: ask `gitFactProblem` first.
  */
-export const nodeGitRunner: GitRunner = (cwd, args, opts = {}) =>
-  new Promise((resolve) => {
+export const nodeGitRunner: GitRunner = createGitRunner()
+
+/** `nodeGitRunner` with an output limit of its own. Output over the limit is dropped whole, never cut. */
+export function createGitRunner(maxOutputBytes: number = GIT_MAX_OUTPUT_BYTES): GitRunner {
+  return (cwd, args, opts = {}) => new Promise((resolve) => {
     const options = {
       env: buildGitEnv(),
       timeout: opts.timeoutMs ?? GIT_TIMEOUT_MS,
-      maxBuffer: GIT_MAX_OUTPUT_BYTES,
+      maxBuffer: maxOutputBytes,
       encoding: 'utf8' as const,
       windowsHide: true
     }
     try {
       execFile('git', buildGitArgs(cwd, args), options, (err, stdout, stderr) => {
         if (!err) resolve({ code: 0, stdout, stderr })
+        else if ((err as NodeJS.ErrnoException).code === OUTPUT_LIMIT_ERROR) resolve({ code: null, stdout: '', stderr: `git wrote more than ${maxOutputBytes} bytes` })
         else if (typeof err.code === 'number') resolve({ code: err.code, stdout, stderr })
         else resolve({ code: null, stdout, stderr: stderr || err.message })
       })
@@ -104,6 +111,7 @@ export const nodeGitRunner: GitRunner = (cwd, args, opts = {}) =>
       resolve({ code: null, stdout: '', stderr: err instanceof Error ? err.message : String(err) })
     }
   })
+}
 
 export interface StatusV2 {
   /** Empty when HEAD is detached. */
@@ -199,23 +207,52 @@ async function optional(git: Git, ...args: string[]): Promise<string | null> {
 
 /** Scopes the owner controls. Every other scope, or one git does not name, counts as the repository's. */
 const OWNER_SCOPES: ReadonlySet<string> = new Set(['system', 'global'])
-/** Programs git runs over file contents, and the ones git-lfs runs inside its own filter. */
-const FILTER_KEY_RE = /^(?:filter|lfs\.extension)\.[^]*\.(?:clean|smudge|process)$/i
+/** What defines a filter program: git's own keys, and the programs git-lfs runs inside its filter. */
+const FILTER_KEY_RE = /^filter\.[^]*\.(?:clean|smudge|process|required)$/i
+const LFS_EXTENSION_KEY_RE = /^lfs\.extension\.[^]*\.(?:clean|smudge)$/i
 const MAX_KEY_CHARS = 80
+
+interface ConfigEntry {
+  owner: boolean
+  key: string
+  /** Undefined for a key written without a value, which is not the same as an empty one. */
+  value: string | undefined
+}
+
+/** Reads `config --list --show-scope -z`: scope, then the key and its value on separate lines, each ended by a NUL. */
+function parseConfigList(text: string): ConfigEntry[] {
+  const fields = text.split('\0')
+  return fields.flatMap((field, i) => {
+    if (i % 2 === 0) return []
+    const at = field.indexOf('\n')
+    const [key, value] = at < 0 ? [field, undefined] : [field.slice(0, at), field.slice(at + 1)]
+    return [{ owner: OWNER_SCOPES.has(fields[i - 1]), key, value }]
+  })
+}
+
+/**
+ * The first key by which the repository names a program the owner's configuration does not. A copy
+ * of the owner's own filter, as `git lfs install --local` writes, runs what the owner trusts
+ * already: each value must equal the owner's value in force, which git lists last.
+ */
+function foreignFilterKey(entries: readonly ConfigEntry[]): string | undefined {
+  const trusted = new Map(entries.filter((e) => e.owner).map((e) => [e.key, e.value]))
+  const isCopy = (e: ConfigEntry): boolean => trusted.has(e.key) && trusted.get(e.key) === e.value
+  return entries.find((e) => !e.owner && (LFS_EXTENSION_KEY_RE.test(e.key) || (FILTER_KEY_RE.test(e.key) && !isCopy(e))))?.key
+}
 
 /**
  * Why the driver does not read this repository, as one line; null when it may. It reads
- * configuration only, by name and scope, so it is safe on any repository. Filters from the owner's
- * own global or system configuration, such as git-lfs, are no problem.
+ * configuration only, so it is safe on any repository, and never quotes a value. Filters from the
+ * owner's own global or system configuration, such as git-lfs, and exact copies are no problem.
  */
 export async function gitFactProblem(git: GitRunner, worktreePath: string): Promise<string | null> {
-  const res = await git(worktreePath, ['config', '--list', '--show-scope', '--name-only', '-z'])
+  const res = await git(worktreePath, ['config', '--list', '--show-scope', '-z'])
   if (res.code !== 0) return "the repository's git configuration could not be read"
-  const fields = res.stdout.split('\0')
-  const at = fields.findIndex((key, i) => i % 2 === 1 && FILTER_KEY_RE.test(key) && !OWNER_SCOPES.has(fields[i - 1]))
-  if (at < 0) return null
-  const key = fields[at].replace(/[\p{C}\p{Z}]+/gu, ' ').slice(0, MAX_KEY_CHARS)
-  return `the repository's own git configuration defines a filter program (${key}); the driver does not run it`
+  const foreign = foreignFilterKey(parseConfigList(res.stdout))
+  if (foreign === undefined) return null
+  const key = foreign.replace(/[\p{C}\p{Z}]+/gu, ' ').slice(0, MAX_KEY_CHARS)
+  return `the repository's own git configuration defines a filter program (${key}) that is not the owner's; the driver does not run it`
 }
 
 /** The worktree's own git folders. Fails unless `cwd` is the top of a work tree. */
