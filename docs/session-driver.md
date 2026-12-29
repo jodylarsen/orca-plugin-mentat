@@ -674,7 +674,7 @@ Every request of a pass is counted by how it ended (`src/driver-forge-reads.ts`)
 
 | Class | When |
 |---|---|
-| `answered` | The answer could be read. Also a GitHub branch protection or review list the token may not read: no fact needs them |
+| `answered` | The answer could be read. Also a GitHub branch protection or review list the token may not read. Without the list of required checks (HTTP 403) every reported check counts, and the CI state is a part that was not read (§4) |
 | `unreachable` | Network, TLS, a timeout, a server error (HTTP 5xx) |
 | `refused` | HTTP 401, 403 or 404. Forges answer 404 for a repository the token may not see |
 | `limited` | HTTP 429, or a rate limit GitHub sends as 403 |
@@ -690,8 +690,9 @@ passes in a row (`SILENT_PASSES_TO_NOTIFY`), one notification goes out, in both 
 the driver and not about a session; the next needs an answer first. It also goes out for a forge that has
 never answered, as when its certificate is not trusted or its address is wrong, and then says that there was
 no answer since the driver first asked. A pass served from the cache is not counted, and a host that is not set
-up is no outage. The count of silent passes and whether the owner was told are kept in the heartbeat, so a reload does not repeat what was told. The evidence of a session's criteria says "the forge did not answer". The
-decision is the same as before: the pull request is unknown, and nothing is sent.
+up is no outage. The count of silent passes and whether the owner was told are kept in the heartbeat, so a reload does not repeat what was told. The evidence of a session's criteria says "the forge did not answer". A failed
+request for the CI state takes nothing from the pull request that was read before it: only the CI state is unknown.
+The decision is the same as before: what was not read is unknown, and nothing is sent.
 
 ## 8. Settings
 

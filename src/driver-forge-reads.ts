@@ -101,12 +101,12 @@ function endOf(err: unknown, broken: { err: unknown } | null, apiPath: string, t
 export interface ForgeReader extends ForgeClient {
   /** The last answer was JSON, but not in the form the driver expects. */
   misread(): void
+  /** Every request so far was answered. */
+  allAnswered(): boolean
 }
 
 export interface LookupReads {
   client: ForgeReader
-  /** Every request so far was answered. */
-  allAnswered(): boolean
   /** Hands the counts to the meter and says why the lookup failed, if a request did. */
   end(): ForgeFailure | undefined
 }
@@ -142,9 +142,9 @@ export function meteredReads(meter: ForgeMeter, host: string, token: string, fet
       misread(): void {
         const at = ends.map((e) => e.outcome).lastIndexOf('answered')
         ends = ends.map((e, i) => (i === at ? { outcome: 'notUnderstood', reason: 'the answer does not have the expected form' } : e))
-      }
+      },
+      allAnswered: () => ends.every((e) => e.outcome === 'answered')
     },
-    allAnswered: () => ends.every((e) => e.outcome === 'answered'),
     end(): ForgeFailure | undefined {
       for (const ended of ends) meter.note(host, ended)
       return FORGE_FAILURES.find((f) => ends.some((e) => e.outcome === f))

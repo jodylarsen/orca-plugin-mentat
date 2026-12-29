@@ -4,6 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
 import { MAX_KEPT_ANSWERS, createConflictMemory, createPrFactCache, findPrFact, remoteMatchesPin, reviewFactFor, type ForgeSources } from './driver-forge'
+import { createForgeMeter } from './driver-forge-reads'
+import type { PrFact } from './driver-types'
 import { writeVerdictFile, type FetchFn, type ProviderVerdict } from './pr-review'
 
 const TOKEN = 'MARKERTOKEN0123456789'
@@ -144,9 +146,33 @@ describe('findPrFact on GitHub', () => {
         const { pr } = await findGh(github({ runs, protection }))
         assert.ok(pr && pr !== 'none')
         assert.deepEqual([pr.ci, pr.ciFailing], [state, failing], JSON.stringify([protection, runs]))
+        // Refused, the list of required checks is a part that was not read; a 404 or an empty list is an answer.
+        assert.equal(pr.ciSource, (protection as { status?: number }).status === 403 ? 'error' : undefined)
       }
     }
-    assert.deepEqual(await findGh(github({ protection: { status: 500 } })), { pr: null, source: 'error', failure: 'unreachable' })
+  })
+  it('keeps the pull request when a request about its CI fails or its answer is of no use', async () => {
+    const broken = async (part: string, answer: Answer) => {
+      const f = github({})
+      const meter = createForgeMeter()
+      const fetchFn = fake((u) => (u.pathname.endsWith(part) ? answer : { status: 599 })).fetchFn
+      const lookup = await findGh({ ...f, fetchFn: (url, init) => (new URL(url).pathname.endsWith(part) ? fetchFn : f.fetchFn)(url, init) }, { meter })
+      return { lookup, reads: meter.take()[0] }
+    }
+    const kept = { pr: { number: 7, url: 'https://github.com/owner/repo/pull/7', head: HEAD, base: 'main', draft: false, merged: false, closed: false, mergeable: 'yes', ci: 'unknown', ciSource: 'error', ciFailing: [] }, source: 'ok' }
+    for (const part of ['/check-runs', '/status', '/protection']) {
+      for (const [answer, outcome] of [[{ status: 500 }, 'unreachable'], [new Error('reset'), 'unreachable'], [{ status: 429 }, 'limited']] as const) {
+        const { lookup, reads } = await broken(part, answer)
+        assert.deepEqual([lookup, reads[outcome]], [kept, 1], `${part} ${outcome}`)
+      }
+    }
+    for (const part of ['/check-runs', '/status']) {
+      const { lookup, reads } = await broken(part, { message: 'odd' })
+      assert.deepEqual([lookup, reads.notUnderstood], [kept, 1], part)
+    }
+    // No fact of the driver needs the approvals.
+    const { lookup } = await broken('/reviews', { status: 500 })
+    assert.deepEqual([lookup.source, (lookup.pr as PrFact).ci, (lookup.pr as PrFact).ciSource], ['ok', 'success', undefined])
   })
   it('never says a pull request does not exist, or is the branch\'s last one, from a full page that lacks it', async () => {
     const other = ghPull({ head: { sha: OTHER, ref: 'other', repo: { full_name: 'owner/repo' } } })
@@ -157,14 +183,6 @@ describe('findPrFact on GitHub', () => {
     assert.deepEqual(await find([old, ...Array(99).fill(other)], HEAD), failed)
     assert.equal((await find([old, ...Array(98).fill(other)], HEAD)).source, 'ok')
     assert.equal((await find([ghPull(), ...Array(99).fill(other)], HEAD)).source, 'ok')
-  })
-  it('does not take a CI answer of another shape for an empty one', async () => {
-    const f = github({})
-    const odd: FetchFn = async (url, init) => {
-      const res = await f.fetchFn(url, init)
-      return url.includes('/check-runs') ? { ...res, json: async () => ({ message: 'odd' }) } : res
-    }
-    assert.deepEqual(await findGh({ ...f, fetchFn: odd }), { pr: null, source: 'error', failure: 'notUnderstood' })
   })
   it('takes the merged pull request whose head is the tip when a branch name was reused', async () => {
     const merged = (number: number, sha: string, day: string) =>
@@ -300,9 +318,26 @@ describe('findPrFact on Forgejo or Gitea', () => {
     }
     assert.deepEqual(await ci({ ...of('success'), total_count: 40 }), ['unknown', []])
   })
-  it('is an error when a list or the CI read fails', async () => {
+  it('tells an answer about CI it could not read from a state that is not known', async () => {
+    const source = async (status: Answer) => {
+      const { pr } = await findGt(gitea({ open: [[gtPull('fix-x')]], status }))
+      return pr && pr !== 'none' ? [pr.ci, pr.ciSource] : pr
+    }
+    assert.deepEqual(await source({ message: 'odd' }), ['unknown', 'error'])
+    assert.deepEqual(await source({ total_count: 1, statuses: [{ context: 'c', status: 'warning' }] }), ['unknown', undefined])
+  })
+  it('keeps the pull request when the request for its CI state fails', async () => {
+    for (const [status, outcome] of [[{ status: 404 }, 'refused'], [{ status: 500 }, 'unreachable'], [new Error('reset'), 'unreachable']] as const) {
+      const meter = createForgeMeter()
+      const { pr, source } = await findGt(gitea({ open: [[gtPull('fix-x')]], status }), { meter })
+      assert.ok(pr && pr !== 'none')
+      assert.deepEqual([source, pr.number, pr.mergeable, pr.ci, pr.ciSource, pr.ciFailing], ['ok', 3, 'yes', 'unknown', 'error', []])
+      const [reads] = meter.take()
+      assert.deepEqual([reads.answered, reads[outcome]], [1, 1])
+    }
+  })
+  it('is an error when a list cannot be read', async () => {
     assert.deepEqual(await findGt(fake(() => ({ status: 500 }))), { pr: null, source: 'error', failure: 'unreachable' })
-    assert.deepEqual(await findGt(gitea({ open: [[gtPull('fix-x')]], status: { status: 404 } })), { pr: null, source: 'error', failure: 'refused' })
   })
   it('is unconfigured for another host, no token, and an API URL that is not https', async () => {
     const f = gitea({})
@@ -339,6 +374,15 @@ describe('createPrFactCache', () => {
     now = 1000
     await find('forge.example', 'owner/repo', 'fix-x')
     assert.ok(f.urls.length > later)
+  })
+  it('keeps no answer whose CI state was not read', async () => {
+    let status: Answer = { status: 500 }
+    const f = fake((u) => (u.pathname.endsWith('/status') ? status : [gtPull('fix-x')]))
+    const find = createPrFactCache(sources(f))
+    const ci = async () => ((await find('forge.example', 'owner/repo', 'fix-x')).pr as PrFact).ci
+    assert.equal(await ci(), 'unknown')
+    status = { total_count: 1, statuses: [{ context: 'ci', status: 'success' }] }
+    assert.equal(await ci(), 'success')
   })
   it('keeps answers for different tips apart', async () => {
     const f = gitea({ open: [[gtPull('fix-x')]] })

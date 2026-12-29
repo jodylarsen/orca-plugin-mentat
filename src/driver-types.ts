@@ -231,6 +231,7 @@ export interface PrFact {
    * answered and there are no checks. `unknown`: the answer was incomplete or could not be read.
    */
   ci: CiState
+  ciSource?: FactSource // `error`: a request about CI failed, or its answer could not be understood. Absent: it was answered.
   /** Names of failed CI checks, capped. */
   ciFailing: string[]
 }

@@ -2,7 +2,7 @@
  * Pull request, CI and review facts of the session driver (docs/session-driver.md §2). It only
  * reads: GET requests to the forge, and the review tool's verdict files.
  *
- * Every failure ends as `source: 'error'` with its class and no text, so neither a token nor a forge's
+ * Every failure ends as `source: 'error'` with its class and no text, or as `ciSource: 'error'` on the pull request when only its CI state failed, so neither a token nor a forge's
  * answer can leave through an error message. How many requests ended how is counted (`driver-forge-reads.ts`). "None" is said only when the forge was asked and answered.
  *
  * Forgejo and Gitea, checked against the Forgejo OpenAPI document (https://codeberg.org/swagger.v1.json)
@@ -14,6 +14,7 @@
  * - An entry the server could not load is `null` in the list.
  * - `mergeable` is false for a conflict, for a draft, and for the moment a conflict check runs, so
  *   one false alone is not a conflict (see `createPrFactCache`).
+ * - Whether a pull request can be merged comes with the pull request itself: `unknown` is always an answer.
  * - `GET /repos/{owner}/{repo}/commits/{ref}/status` gives `statuses[]` with `context` and `status`:
  *   pending, success, error, failure, warning or skipped.
  *
@@ -162,7 +163,10 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
   const pull = open ?? closedAnswer(matches, tip, body.length < GITHUB_PER_PAGE)
   if (pull === 'error') return FAILED
   if (!pull) return NONE
-  const facts = await collectGithubPrFacts(client, repo, Number(pull.number))
+  const facts = await collectGithubPrFacts(client, repo, Number(pull.number), { keepPull: true })
+  const { unread, requiredStatus } = facts.ci
+  // With every request answered, an answer about CI was of no use.
+  if (unread !== undefined && client.allAnswered()) client.misread()
   const pr: PrFact = {
     number: facts.number,
     url: webUrl(pull.html_url),
@@ -172,7 +176,9 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
     merged: facts.merged,
     closed: facts.closed,
     mergeable: githubMergeable(facts),
-    ci: githubCi(facts.ci),
+    ci: unread === undefined ? githubCi(facts.ci) : 'unknown',
+    // Without the list of required checks every reported check counts, and one that has not reported is not missed.
+    ...(unread !== undefined || requiredStatus === 403 ? { ciSource: 'error' as const } : {}),
     ciFailing: failingNames(facts.ci.failing)
   }
   return { pr, source: 'ok' }
@@ -224,6 +230,15 @@ async function searchGitea(client: ForgeClient, repo: string, branch: string, { 
   return { pulls, readable, cutOff: true }
 }
 
+interface GiteaCi {
+  ci: CiState
+  failing: string[]
+  source?: FactSource
+}
+
+/** A failed request for the CI state takes nothing from the pull request that was read before it. */
+const CI_UNREAD: GiteaCi = { ci: 'unknown', failing: [], source: 'error' }
+
 const FAILED_STATUSES: ReadonlySet<string> = new Set(['failure', 'error'])
 const PASSED_STATUSES: ReadonlySet<string> = new Set(['success', 'skipped'])
 
@@ -233,12 +248,12 @@ const PASSED_STATUSES: ReadonlySet<string> = new Set(['success', 'skipped'])
  * does not know, or a list shorter than the forge's count is not success: it is unknown. So is an
  * answer without a list, unless it counts zero statuses: an empty list is written as null there.
  */
-async function giteaCi(client: ForgeReader, repo: string, sha: string): Promise<{ ci: CiState; failing: string[] }> {
+async function giteaCi(client: ForgeReader, repo: string, sha: string): Promise<GiteaCi> {
   const body = rec(await client.json(`${repoPath(repo)}/commits/${encodeURIComponent(sha)}/status`))
   const isEmpty = body.statuses === null && body.total_count === 0
   if (!Array.isArray(body.statuses) && !isEmpty) {
     client.misread()
-    return { ci: 'unknown', failing: [] }
+    return CI_UNREAD
   }
   const statuses = (Array.isArray(body.statuses) ? body.statuses : []).map(rec)
   const states = statuses.map((s) => text(s.status))
@@ -268,7 +283,7 @@ async function findOnGitea(client: ForgeReader, repo: string, branch: string, ti
   const head = text(rec(pull.head).sha)
   const base = text(rec(pull.base).ref)
   if (!SHA_RE.test(head) || !base || !Number.isSafeInteger(pull.number)) throw new Error('the pull request has no usable head, base or number')
-  const { ci, failing } = await giteaCi(client, repo, head)
+  const { ci, failing, source: ciSource } = await giteaCi(client, repo, head).catch(() => CI_UNREAD)
   // A draft is always reported as not mergeable, which says nothing about a conflict.
   const maybeConflict = pull.mergeable === false && pull.draft !== true && pull.state !== 'closed'
   const pr: PrFact = {
@@ -282,6 +297,7 @@ async function findOnGitea(client: ForgeReader, repo: string, branch: string, ti
     mergeable: pull.mergeable === true ? 'yes' : 'unknown',
     ...(maybeConflict ? { conflictSuspected: true } : {}),
     ci,
+    ...(ciSource ? { ciSource } : {}),
     ciFailing: failingNames(failing)
   }
   return { pr, source: 'ok' }
@@ -339,14 +355,14 @@ type LookupArgs = [remoteHost: string, repo: string, branch: string, tip?: strin
 
 const failedWith = (failure: ForgeFailure | undefined): PrLookup => (failure ? { ...FAILED, failure } : FAILED)
 
-async function runSearch({ client, allAnswered, end }: LookupReads, search: Search, args: [repo: string, branch: string, tip?: string]): Promise<PrLookup> {
+async function runSearch({ client, end }: LookupReads, search: Search, args: [repo: string, branch: string, tip?: string]): Promise<PrLookup> {
   try {
     const found = await search(client, ...args)
     const failure = end()
     return found.source === 'error' ? failedWith(failure) : found
   } catch {
     // The text stays here: it could quote the forge or a token. With every request answered, an answer was of no use.
-    if (allAnswered()) client.misread()
+    if (client.allAnswered()) client.misread()
     return failedWith(end())
   }
 }
@@ -417,9 +433,11 @@ export interface PrLookupOptions {
 
 export type CachedPrLookup = (remoteHost: string, repo: string, branch: string, tip?: string, options?: PrLookupOptions) => Promise<PrLookup>
 
+const lacksCi = ({ pr }: PrLookup): boolean => pr !== null && pr !== 'none' && pr.ciSource === 'error' && pr.ci === 'unknown'
+
 /**
  * `findPrFact` with a memory, kept in the returned function. Answers are kept for `ttlMs`, errors
- * never, and reads in progress are shared, except with a `fresh` one. It also confirms Forgejo and
+ * and pull requests whose CI state was not read never, and reads in progress are shared, except with a `fresh` one. It also confirms Forgejo and
  * Gitea conflicts: `mergeable` is `no` once two looks at the same head, a minute or more apart,
  * found it not mergeable.
  */
@@ -440,7 +458,7 @@ export function createPrFactCache(sources: ForgeSources, ttlMs: number = DEFAULT
       const value = confirmed(lookup, args)
       if (running.get(key) !== answer) return value
       running.delete(key)
-      if (value.source === 'ok') kept.set(key, { at: sources.now(), value })
+      if (value.source === 'ok' && !lacksCi(value)) kept.set(key, { at: sources.now(), value })
       dropOldest(kept, MAX_KEPT_ANSWERS)
       return value
     })
