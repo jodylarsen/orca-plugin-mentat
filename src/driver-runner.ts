@@ -8,7 +8,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
-import { storedSender, trackSender, type SenderHealth } from './driver-sender'
+import { storedSender, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
 import { bootTimeMs, orcaRuntimeId } from './driver-facts'
 import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
@@ -282,7 +282,7 @@ const hasNews = ({ decision: { alarms, actions } }: Outcome): boolean => alarms.
 const sessionsWithNews = (run: PassRun, { observed }: { observed: boolean }): Outcome[] =>
   [...run.outcomes.values()].filter((o) => hasNews(o) && isObserved(run.deps.settings, o.target.identity.project) === observed)
 
-function tell(run: PassRun, body: string): void {
+function tell(run: Pick<PassRun, 'deps' | 'errors'>, body: string): void {
   try {
     run.deps.notify(NOTIFICATION_TITLE, body)
   } catch (err: unknown) {
@@ -322,6 +322,17 @@ function noteSender(run: PassRun, stored: unknown): SenderHealth | undefined {
   const { health, notify } = trackSender(stored, { problem: run.deps.senderProblem(), held: run.waitingForSender })
   if (notify) tell(run, notify)
   return health
+}
+
+/** A pass that may act and could do nothing, for a reason that is about no session. While the heartbeat cannot be written the stretch is kept in memory. */
+function noteStandstill(deps: DriverPassDeps, { run, error }: Work, stored: unknown, errors: string[]): Stretch | undefined {
+  const { mode, actProjects } = deps.settings
+  if (mode !== 'act' || actProjects.size === 0) return undefined
+  const hasActed = run !== undefined && run.sent + run.started > 0
+  const problem = hasActed ? null : (error ?? run?.blocked ?? null)
+  const { standstill, notify } = trackStandstill(deps.memory.standstill ?? stored, problem)
+  if (notify) tell({ deps, errors }, notify)
+  return standstill
 }
 
 function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, restarted: boolean): FactContext {
@@ -387,12 +398,15 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   const runtimeId = work.runtimeId ?? lastBeat?.runtimeId
   const forges = work.forges?.health ?? forgesNotAsked(lastBeat?.forges)
   const noSender = work.sending || off ? work.sending?.health : storedSender(lastBeat?.noSender)
+  const standstill = noteStandstill(deps, work, lastBeat?.standstill, errors)
   const leftOut = run ? sessionsWithNews(run, { observed: true }).length : 0
   const notNotified = run && (leftOut > 0 || deps.settings.mode === 'observe') ? { notNotified: leftOut } : {}
-  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified, ...(forges.length > 0 ? { forges } : {}), ...(noSender ? { noSender } : {}) }
+  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified, ...(forges.length > 0 ? { forges } : {}), ...(noSender ? { noSender } : {}), ...(standstill ? { standstill } : {}) }
   try {
     writeHeartbeat(deps.paths, beat)
+    deps.memory.standstill = undefined
   } catch (err: unknown) {
+    deps.memory.standstill = standstill ?? { passes: 0 }
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
   const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })

@@ -50,6 +50,7 @@ import type {
   TurnOutcome
 } from './driver-types'
 import { cleanPr, cleanText } from './driver-scrub'
+import type { Stretch } from './driver-sender'
 import type { AgentState } from './protocol'
 import { planGates, projectPolicy, runnableAdvisoryGates } from './quality-gates'
 import type { CliRunner } from './supervisor-state'
@@ -77,6 +78,8 @@ export interface DriverMemory {
   gitConfigChanged: Set<string>
   /** Orca's repositories (`RepoNames.repoNames`), as last read. Null until then, and after a read that failed. */
   repoNames: readonly string[] | null
+  /** How long the driver could do nothing, only while the heartbeat cannot be written: then it goes before what the heartbeat says. */
+  standstill?: Stretch | undefined
 }
 
 /** What stands in for a record's nudges in observe mode, where the record itself gets none. */

@@ -770,7 +770,7 @@ Under `<stateDir>/driver/`:
 ```
 sessions/<host>__<sessionId>.json   one DriverRecord per session, written atomically
 journal.jsonl                        append-only JournalEntry lines, rotated at 5 MB (one old file kept)
-heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId, notNotified, forges, noSender }
+heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId, notNotified, forges, noSender, standstill }
 driver.lock                          held by the running loop
 gate-logs/<session>/<tip12>-<gate>.log
 deliveries.json                      when each message of the last 24 hours went out, or may have
@@ -973,6 +973,15 @@ before it: only the CI state is unknown.
 (`src/driver-sender.ts`). After three passes in a row in which messages waited, one notification goes out; the
 next needs a sender first. A pass with nothing to send, and one that broke off, neither lengthens the stretch
 nor ends it. The stretch is kept in the heartbeat, so a reload does not repeat what was told.
+
+**A driver that can do nothing.** A pass in `act` mode, with a project to act in, may send and start nothing
+for a reason that is about no session: the sessions, the holds, the repositories or the approved rules could not be read, it is
+not known which session is the supervisor, the driver's folder is not private, or its records cannot be
+written. The reason is on the Driver tab at once. After three such passes in a row one notification goes out
+that names it, redacted and cut to one line (`trackStandstill` in `src/driver-sender.ts`). Another reason
+goes on with the same stretch and is not told again; a pass that could act, or one that only observes, ends
+it. The stretch is kept in the heartbeat (`standstill`), and in memory while that cannot be written. A pass
+that another process's lock kept from running is not counted.
 
 ## 8. Settings
 

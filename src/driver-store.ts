@@ -13,7 +13,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { MAX_CRITERIA, MAX_FAILING_NAMES, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT, MAX_UNCHECKED_MERGES } from './driver-limits'
 import type { ForgeHealth } from './driver-forge-types'
-import type { SenderHealth } from './driver-sender'
+import type { SenderHealth, Stretch } from './driver-sender'
 import type { DriverRecord, JournalEntry, WorkItem } from './driver-types'
 import { CRITERION_KINDS } from './work-item'
 import { WORK_STATES } from './work-states'
@@ -42,6 +42,8 @@ export interface DriverHeartbeat {
   forges?: ForgeHealth[]
   /** Messages wait because there is no session to send them as. Read it with `storedSender`. */
   noSender?: SenderHealth
+  /** The driver may act and could do nothing, for a reason that is about no session. */
+  standstill?: Stretch
 }
 
 export const JOURNAL_MAX_BYTES = 5 * 1024 * 1024
