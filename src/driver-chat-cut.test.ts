@@ -220,6 +220,18 @@ describe('which conversations are read', () => {
     assert.equal(await asked((w) => w.add([session('s2', { worktree: '/work/s1', updatedAt: T0 - MINUTE }), tree()])), 0, 'another session carries the work')
   })
 
+  it('in observe mode and with chats not driven too, as the settings say', async () => {
+    for (const settings of [actSettings({ driverMode: 'observe' }), actSettings({ driverMode: 'act' }), CHATS_ON]) assert.ok((await asked(() => {}, settings)) > 0, settings.mode)
+    assert.equal(await asked(() => {}, actSettings({ driverMode: 'off' })), 0)
+    const manifest = JSON.parse(fs.readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8')) as object
+    const settingsOf = (value: unknown): Array<{ key?: unknown; description?: unknown }> => (value && typeof value === 'object' ? [value, ...Object.values(value).flatMap(settingsOf)] : [])
+    for (const key of ['driverMode', 'driverDriveChats']) {
+      const found = settingsOf(manifest).find((s) => s.key === key)
+      assert.match(String(found?.description), /In every mode but off the driver reads the newest entries of the conversation/, key)
+      assert.match(String(found?.description), /exclud\w+ or paus\w+ the project stops/i, key)
+    }
+  })
+
   it('counts them in the heartbeat and says on the tab why chats are held', async () => {
     const { dir, world, pass } = setup(listed(message))
     world.add([session('s2', { kind: 'chat', message: listed(message) }), tree()])

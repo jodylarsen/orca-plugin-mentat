@@ -596,10 +596,12 @@ it was, never its text. While that same message cannot be read, as after a resta
 that fails is no news, also after a pause or a prompt. With any other row, `updatedAt` included, or for other work, it
 counts for nothing and the start is judged: a blocker or a question in the start of a new message is told.
 
-A pass reads at most 40 chats, three at a time, 5 seconds for each call. After three calls that failed it asks no more.
+The driver reads in every mode but `off`, whatever `driverDriveChats` says, because the state it shows has to be right.
+Excluding or pausing the project stops it. A pass reads at most 40 chats, three at a time, 5 seconds for each call. After three calls that failed it asks no more.
 The chats left over are held, and those that failed or were not proven come last in the next pass. What was read is kept
 in the process's memory while the list row stays the same (session ID, `updatedAt`, listed message, states), so a quiet chat
-is read once. Kept is the end of the one message, in which the redaction found nothing, and never on disk. Chats the driver does
+is read once. Kept is the end of the one message, in which the redaction found nothing, and never on disk;
+the record has at most the words of a blocker (rule `agent-blocked`), as for a terminal. Chats the driver does
 not judge by their words are not read: those with a role, paused, excluded, in no repository, in a turn, or listed twice.
 
 Reading the last message is the first line of defence, and it misses some questions (§12, known limits). The second is in
@@ -1067,7 +1069,7 @@ driver's folder: the owner is told of that at once and by itself (§6), and the 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `driverMode` | `observe` | `off`, `observe` or `act` |
+| `driverMode` | `observe` | `off`, `observe` or `act`. In every mode but `off` the long last messages of chats are read (§4.3) |
 | `driverIntervalSeconds` | 120 | Seconds between passes |
 | `driverActProjects` | empty | Comma-separated names of the projects the driver may act in (below) |
 | `driverDefaultCriteria` | `committed,pushed,pr-open,ci-green,pr-merged` | Criteria for work with none set; `gates-pass` is added for a project with approved required gates while `driverRunGates` is on |
@@ -1231,6 +1233,8 @@ and from files in the state folder, and the worker runs as the same user as the 
   worktree.
 - It never nudges the supervisor, a question session or a briefing session, and does nothing
   while it cannot tell which sessions those are.
+- In every mode but `off` the driver reads the newest entries of a chat with a long last message, and keeps only the end of
+  that message, in memory (§4.3). Excluding or pausing the project stops it.
 - A chat's unsent text cannot be read. What is not read is unknown, and unknown never leads to a
   message, so chats are judged and never sent to unless `driverDriveChats` is on. With it on, a chat
   whose whole last message is not proven to be known still gets none (§4.3), and a message can arrive while the owner is
