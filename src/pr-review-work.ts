@@ -35,12 +35,11 @@ import { buildWorkPrompt } from './pr-review-prompt.ts'
 import {
   WORK_RUNS_FOLDER,
   chooseReviewScope,
-  lastReviewedWorkHead,
   nextStep,
   reviewerShortfall,
-  workReviewRound,
+  workHistory,
   workRunDirName,
-  workWholeRound
+  workRuns
 } from './pr-review-process.ts'
 import { WorkError, isAncestor, mergeBaseOf, readTreeState, readWorkHead, repositoryKey, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
 
@@ -121,7 +120,10 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   if (base === head) throw new WorkError(`HEAD has no commit that ${baseRef.ref} lacks, so there is nothing to review: commit the work first, or name another base with --base REF`)
 
   const runsDir = path.join(deps.stateDir, 'pr-review')
-  const scope = await chooseReviewScope(config.process, workWholeRound(runsDir, repo, branch, head), lastReviewedWorkHead(runsDir, repo, branch, head), (earlier) => isAncestor(run, root, earlier, head))
+  // Which earlier runs count is told by the commits, never by the branch name alone (pr-review-process.ts, `workHistory`).
+  const history = await workHistory(workRuns(runsDir, repo, branch), head, base, (earlier, later) => isAncestor(run, root, earlier, later))
+  if (history.ignored) print(`note: ${history.ignored} earlier review${history.ignored === 1 ? '' : 's'} under this branch name ${history.ignored === 1 ? 'does' : 'do'} not count here: the reviewed head does not lead to this one (another line of work, or the history was rewritten), or the review started above this base.`)
+  const scope = await chooseReviewScope(config.process, history.wholeRound, history.lastHead, async () => true)
   const fromHead = scope.kind === 'delta' ? scope.fromHead : null
   if (scope.kind === 'whole' && scope.note) print(`note: ${scope.note}.`)
   if (fromHead) print(`delta review: only the changes since ${fromHead}, the head reviewed last (whole rounds stop at round ${config.process?.wholeRoundCap}).`)
@@ -174,10 +176,10 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
 
   const results = await deps.review(prompt, runsDir, outDir)
   const verdict = overallVerdict(results)
-  const round = workReviewRound(runsDir, repo, branch, head)
+  const round = history.round
   save({ diffHash: built.diffHash, round, verdict, errorKind: overallErrorKind(results), providers: providerVerdicts(results) })
   print(`\nVERDICT ${verdict.toUpperCase()} ${repo} branch ${branch} ${head}`)
-  const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: workWholeRound(runsDir, repo, branch, head), head, flow: 'work' }) : undefined
+  const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: history.wholeRound, head, flow: 'work' }) : undefined
   if (next) print(`NEXT: ${next}`)
   return { verdict, outDir, results, round, ...(next ? { next } : {}) }
 }

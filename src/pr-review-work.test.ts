@@ -459,7 +459,7 @@ describe('work mode: rounds under the review process', () => {
     assert.ok(s.verdicts().some((v) => v.head === h1 && v.fromHead === null))
   })
 
-  it('reviews the whole diff past the cap when the history was rewritten, and says so', async () => {
+  it('starts the rounds again when the history was rewritten, and says that the earlier review does not count', async () => {
     const repo = makeRepo()
     const s = setup({ cap: 1 })
     repo.put('src/a.ts', 'export const a = 2\n')
@@ -470,9 +470,70 @@ describe('work mode: rounds under the review process', () => {
     repo.git('commit', '-q', '--amend', '-m', 'one, rewritten')
     const r = await s.review(repo)
     assert.equal(r.exitCode, EXIT.clean, s.out())
-    assert.equal(s.printed.filter((l) => /^note: whole rounds stop at round 1, and this would be round 2, but the head reviewed last \([0-9a-f]{12}\) is not an ancestor of this one \(the history was rewritten\): reviewing the whole diff\.$/.test(l)).length, 1, s.out())
+    assert.equal(s.printed.filter((l) => /^note: 1 earlier review under this branch name does not count here: /.test(l)).length, 1, s.out())
     assert.ok(s.prompts[1].includes('-export const a = 1\n+export const a = 3'))
     assert.equal(s.verdicts().every((v) => v.fromHead === null), true)
+    assert.equal(r.round, 1)
+  })
+
+  it('reviews the whole diff against the default base after reviews of a stacked branch against the branch below it', async () => {
+    const repo = makeRepo()
+    // feat/x is stacked on feature-a, which is two commits above origin/main.
+    repo.git('checkout', '-q', '-b', 'feature-a', 'main')
+    repo.put('src/below.ts', 'export const below = 1\n')
+    repo.commitAll('below')
+    repo.git('checkout', '-q', '-B', 'feat/x')
+    repo.put('src/a.ts', 'export const a = 2\n')
+    repo.commitAll('one')
+    const s = setup({ cap: 1 })
+    const first = await s.review(repo, { base: 'feature-a' })
+    assert.equal(first.exitCode, EXIT.clean, s.out())
+    assert.equal(s.prompts[0].includes('src/below.ts'), false, 'against feature-a, its own change is not shown')
+    repo.put('src/b.ts', 'export const b = 1\n')
+    repo.commitAll('two')
+    const second = await s.review(repo)
+    assert.equal(second.exitCode, EXIT.clean, s.out())
+    assert.equal(s.printed.some((l) => l.startsWith('delta review')), false, s.out())
+    assert.ok(s.prompts[1].includes('src/below.ts') && s.prompts[1].includes('src/a.ts') && s.prompts[1].includes('src/b.ts'), 'the reviewers see the whole range from origin/main')
+    assert.equal(second.round, 1)
+    assert.match(second.next ?? '', /clean/)
+  })
+
+  it('counts no round for reviews that were each measured against the commit before', async () => {
+    const repo = makeRepo()
+    const s = setup({ cap: 3, reply: () => answer('[High] src/a.ts: still wrong. Reproducer: x. Fix: y.') })
+    let before = repo.git('rev-parse', 'HEAD')
+    for (const n of [2, 3, 4, 5]) {
+      repo.put('src/a.ts', `export const a = ${n}\n`)
+      const head = repo.commitAll(`change ${n}`)
+      // The first of them is measured against the real base and counts; the three after it show one commit each.
+      const r = await s.review(repo, { base: before })
+      assert.equal(r.exitCode, EXIT.findings, s.out())
+      before = head
+    }
+    repo.put('src/b.ts', 'export const b = 1\n')
+    repo.commitAll('last')
+    const r = await s.review(repo)
+    assert.equal(s.prompts[4].includes('This is a delta review'), false, s.out())
+    assert.match(r.next ?? '', /this was round 2 of 3/)
+    assert.ok(s.prompts[4].includes('-export const a = 1\n+export const a = 5') && s.prompts[4].includes('src/b.ts'), 'the whole range from the base')
+  })
+
+  it('counts nothing for detached heads that have nothing to do with each other', async () => {
+    const repo = makeRepo()
+    const s = setup({ cap: 3, reply: () => answer('[High] src/a.ts: still wrong. Reproducer: x. Fix: y.') })
+    for (const n of [1, 2, 3, 4]) {
+      repo.git('checkout', '-q', '--detach', 'main')
+      repo.put(`src/work${n}.ts`, `export const w = ${n}\n`)
+      repo.commitAll(`unrelated ${n}`)
+      const r = await s.review(repo)
+      assert.equal(r.exitCode, EXIT.findings, s.out())
+      assert.match(r.next ?? '', /this was round 1 of 3/, `review ${n}`)
+      assert.equal(r.round, 1)
+    }
+    assert.equal(s.verdicts().every((v) => v.branch === 'HEAD' && v.fromHead === null), true)
+    assert.equal(s.prompts.every((p) => !p.includes('This is a delta review')), true)
+    assert.ok(s.prompts[3].includes('src/work4.ts') && !s.prompts[3].includes('src/work3.ts'))
   })
 
   it('counts a branch by itself, and an errored run as no round', async () => {

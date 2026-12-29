@@ -14,12 +14,11 @@ import {
   chooseReviewScope,
   defaultReviewProcess,
   lastReviewedHead,
-  lastReviewedWorkHead,
   nextStep,
   wholeRound,
-  workReviewRound,
+  workHistory,
   workRunDirName,
-  workWholeRound
+  workRuns
 } from './pr-review-process'
 
 const dirs: string[] = []
@@ -151,30 +150,89 @@ describe('work review: rounds', () => {
     assert.equal(workRunDirName('local/..', '../..', HEAD, null).includes('/'), false)
   })
 
-  it('counts whole rounds like a pull request: distinct reviewed heads, no delta, no error, no other branch', () => {
+  /** A straight line of commits: each is an ancestor of those after it. A commit not in the line is related to none. */
+  const line = (...commits: string[]) => async (earlier: string, later: string) => commits.includes(earlier) && commits.includes(later) && commits.indexOf(earlier) < commits.indexOf(later)
+  const history = (runs: string, head: string, base: string, order: (a: string, b: string) => Promise<boolean>) => workHistory(workRuns(runs, REPO, BRANCH), head, base, order)
+  const found = (head: string, minute: number): Partial<WorkVerdictFile> => ({ head, startedAt: at(minute), finishedAt: at(minute + 1), verdict: 'findings', providers: [{ name: 'claude', verdict: 'findings', errorKind: null }] })
+
+  it('counts whole rounds like a pull request: distinct reviewed heads, no delta, no error, no other branch', async () => {
     const runs = tempDir()
-    assert.equal(workWholeRound(runs, REPO, BRANCH, HEAD), 1)
-    assert.equal(lastReviewedWorkHead(runs, REPO, BRANCH, HEAD), null)
+    const order = line(BASE, sha('1'), sha('2'), sha('3'), sha('4'), sha('5'), HEAD)
+    assert.deepEqual(await history(runs, HEAD, BASE, order), { wholeRound: 1, round: 1, lastHead: null, ignored: 0 })
     put(runs, work({ head: sha('1'), finishedAt: at(1) }))
-    put(runs, work({ head: sha('2'), startedAt: at(2), finishedAt: at(3), verdict: 'findings', providers: [{ name: 'claude', verdict: 'findings', errorKind: null }] }))
-    assert.equal(workWholeRound(runs, REPO, BRANCH, HEAD), 3)
+    put(runs, work(found(sha('2'), 2)))
+    assert.equal((await history(runs, HEAD, BASE, order)).wholeRound, 3)
     put(runs, work({ head: sha('3'), fromHead: sha('2'), startedAt: at(4), finishedAt: at(5) }))
     put(runs, work({ head: sha('4'), startedAt: at(6), finishedAt: at(7), verdict: 'error', errorKind: 'timeout', providers: [{ name: 'claude', verdict: 'error', errorKind: 'timeout' }] }))
     put(runs, { ...work({ head: sha('5'), startedAt: at(8), finishedAt: at(9) }), ...{ verdict: 'error', errorKind: 'secrets', providers: [], round: null } } as WorkVerdictFile)
     put(runs, work({ branch: 'other', head: sha('6'), startedAt: at(10), finishedAt: at(11) }))
     put(runs, work({ repo: 'owner/other', head: sha('7'), startedAt: at(10), finishedAt: at(11) }))
-    assert.equal(workWholeRound(runs, REPO, BRANCH, HEAD), 3, 'a delta, an errored run, a run that stopped early, another branch and another repository are no whole round')
-    assert.equal(workWholeRound(runs, REPO, BRANCH, sha('2')), 2, 'a head already reviewed is the same round again')
-    assert.equal(lastReviewedWorkHead(runs, REPO, BRANCH, HEAD), sha('3'), 'the delta finished last')
-    assert.equal(lastReviewedWorkHead(runs, REPO, BRANCH, sha('3')), sha('2'))
-    assert.equal(workReviewRound(runs, REPO, BRANCH, HEAD), 5, 'every head that reached the reviewers, and this one')
-    assert.equal(workReviewRound(runs, REPO, BRANCH, sha('4')), 4)
+    const now = await history(runs, HEAD, BASE, order)
+    assert.equal(now.wholeRound, 3, 'a delta, an errored run, a run that stopped early, another branch and another repository are no whole round')
+    assert.equal((await history(runs, sha('2'), BASE, order)).wholeRound, 2, 'a head already reviewed is the same round again')
+    assert.equal(now.lastHead, sha('3'), 'the delta finished last')
+    assert.equal((await history(runs, sha('3'), BASE, order)).lastHead, sha('2'))
+    assert.equal(now.round, 5, 'every head that reached the reviewers, and this one')
+    assert.equal((await history(runs, sha('4'), BASE, order)).round, 4)
+    assert.equal(now.ignored, 0)
   })
 
-  it('reads a run by what its verdict says, not by the folder it lies in', () => {
+  it('counts no run whose head does not lead to this head: a reused branch name, a rewritten history', async () => {
+    const runs = tempDir()
+    put(runs, work({ head: sha('1'), finishedAt: at(1) }))
+    put(runs, work(found(sha('2'), 2)))
+    put(runs, work({ head: sha('3'), fromHead: sha('2'), startedAt: at(4), finishedAt: at(5) }))
+    // The same names, but the commits now on the branch have nothing to do with those reviewed.
+    assert.deepEqual(await history(runs, HEAD, BASE, line(BASE, sha('8'), HEAD)), { wholeRound: 1, round: 1, lastHead: null, ignored: 3 })
+    // Only the first reviewed head is still below this one.
+    assert.deepEqual(await history(runs, HEAD, BASE, line(BASE, sha('1'), HEAD)), { wholeRound: 2, round: 2, lastHead: sha('1'), ignored: 2 })
+    // A question git cannot answer is a no.
+    assert.deepEqual(await history(runs, HEAD, BASE, async () => { throw new Error('git broke') }), { wholeRound: 1, round: 1, lastHead: null, ignored: 3 })
+  })
+
+  it('counts no run whose range started above the base of this one', async () => {
+    const runs = tempDir()
+    const M = sha('b')
+    // The work is stacked: commits e and f belong to another branch below it. Runs 1 and 2 were measured against f, and each against the commit before it.
+    const order = line(sha('0'), M, sha('e'), sha('f'), sha('1'), sha('2'), sha('3'), HEAD)
+    put(runs, work({ head: sha('1'), base: sha('f'), finishedAt: at(1) }))
+    put(runs, work({ ...found(sha('2'), 2), base: sha('1') }))
+    put(runs, work({ ...found(sha('3'), 4), base: sha('2') }))
+    assert.deepEqual(await history(runs, HEAD, M, order), { wholeRound: 1, round: 1, lastHead: null, ignored: 3 }, 'nobody was shown e and f, so nothing counts against the base M')
+    assert.deepEqual(await history(runs, HEAD, sha('f'), order), { wholeRound: 2, round: 2, lastHead: sha('1'), ignored: 2 }, 'against f, only the run whose range started at f')
+    // A range that started further back covers this one.
+    put(runs, work({ ...found(sha('2'), 6), base: sha('0') }))
+    const wider = await history(runs, HEAD, M, order)
+    assert.deepEqual([wider.wholeRound, wider.lastHead], [2, sha('2')])
+  })
+
+  it('counts a delta run only when what it started from counts, back to a whole review', async () => {
+    const runs = tempDir()
+    const M = sha('b')
+    const order = line(M, sha('f'), sha('1'), sha('2'), sha('3'), HEAD)
+    // Whole review of 1 against f (too narrow for M), then deltas 1..2 and 2..3 that recorded the base M.
+    put(runs, work({ head: sha('1'), base: sha('f'), finishedAt: at(1) }))
+    put(runs, work({ head: sha('2'), fromHead: sha('1'), startedAt: at(2), finishedAt: at(3) }))
+    put(runs, work({ head: sha('3'), fromHead: sha('2'), startedAt: at(4), finishedAt: at(5) }))
+    const narrow = await history(runs, HEAD, M, order)
+    assert.deepEqual([narrow.wholeRound, narrow.lastHead], [1, null], 'the chain ends at a review that did not cover the range')
+    // With a whole review of 1 against M, the same deltas count.
+    put(runs, work({ head: sha('1'), base: M, startedAt: at(6), finishedAt: at(7) }))
+    const covered = await history(runs, HEAD, M, order)
+    assert.deepEqual([covered.wholeRound, covered.lastHead], [2, sha('1')], 'the whole review finished last')
+    put(runs, work({ head: sha('3'), fromHead: sha('2'), startedAt: at(8), finishedAt: at(9) }))
+    assert.equal((await history(runs, HEAD, M, order)).lastHead, sha('3'))
+    // A delta that started from a head nobody reviewed, or from itself, counts for nothing.
+    const loose = tempDir()
+    put(loose, work({ head: sha('2'), fromHead: sha('1'), finishedAt: at(1) }))
+    put(loose, work({ head: sha('3'), fromHead: sha('3'), startedAt: at(2), finishedAt: at(3) }))
+    assert.deepEqual([(await history(loose, HEAD, M, order)).wholeRound, (await history(loose, HEAD, M, order)).lastHead], [1, null])
+  })
+
+  it('reads a run by what its verdict says, not by the folder it lies in', async () => {
     const runs = tempDir()
     writeVerdictFile(path.join(runs, WORK_RUNS_FOLDER, workRunDirName(REPO, BRANCH, sha('1'), null)), work({ branch: 'other', head: sha('1') }))
-    assert.equal(workWholeRound(runs, REPO, BRANCH, HEAD), 1)
+    assert.deepEqual(workRuns(runs, REPO, BRANCH), [])
   })
 
   it('picks the whole diff up to the cap, then the changes since the head reviewed last', async () => {
@@ -302,7 +360,6 @@ describe('a work verdict beside the verdicts of a pull request', () => {
   it('and a pull request verdict is no round of the branch', () => {
     const runs = tempDir()
     writeVerdictFile(path.join(runs, WORK_RUNS_FOLDER, workRunDirName(REPO, 'feat/x', sha('1'), null)), pr(sha('1'), 0))
-    assert.equal(workWholeRound(runs, REPO, 'feat/x', HEAD), 1)
-    assert.equal(lastReviewedWorkHead(runs, REPO, 'feat/x', HEAD), null)
+    assert.deepEqual(workRuns(runs, REPO, 'feat/x'), [])
   })
 })

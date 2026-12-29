@@ -573,15 +573,19 @@ export function workRunDirName(repo: string, branch: string, head: string, fromH
   return `${slug(repo, 80)}--${slug(branch, 60)}-${workId(repo, branch)}-${head.slice(0, HEAD_CHARS)}${fromHead ? `-delta-${fromHead.slice(0, HEAD_CHARS)}` : ''}`
 }
 
-interface WorkRun {
+export interface WorkRun {
   head: string
-  whole: boolean
+  /** The merge base the run's range started at. */
+  base: string
+  /** Null for a whole review; for a delta review, the head it started from. */
+  fromHead: string | null
+  /** False for a run in which a reviewer gave no review. */
   reviewed: boolean
   finishedAt: number
 }
 
-/** The runs of this branch that reached the reviewers. `reviewed` is false for one in which a reviewer gave no review. */
-function workRuns(runsDir: string, repo: string, branch: string): WorkRun[] {
+/** The runs on record for this (repository key, branch) that reached the reviewers, whatever commits they were of. */
+export function workRuns(runsDir: string, repo: string, branch: string): WorkRun[] {
   const dir = path.join(runsDir, WORK_RUNS_FOLDER)
   const mark = `-${workId(repo, branch)}-`
   let entries: string[]
@@ -597,27 +601,63 @@ function workRuns(runsDir: string, repo: string, branch: string): WorkRun[] {
     if (!read.ok) continue
     const v = read.verdict
     if (v.kind !== 'work' || v.repo !== repo || v.branch !== branch || v.providers.length === 0) continue
-    runs.push({ head: v.head, whole: v.fromHead === null, reviewed: v.verdict !== 'error', finishedAt: Date.parse(v.finishedAt) })
+    runs.push({ head: v.head, base: v.base, fromHead: v.fromHead, reviewed: v.verdict !== 'error', finishedAt: Date.parse(v.finishedAt) })
   }
   return runs
 }
 
-/** The whole round a review of `head` is on this branch, counted as `wholeRound` counts a pull request's. */
-export function workWholeRound(runsDir: string, repo: string, branch: string, head: string): number {
-  const heads = new Set([head])
-  for (const run of workRuns(runsDir, repo, branch)) if (run.whole && run.reviewed) heads.add(run.head)
-  return heads.size
+export interface WorkHistory {
+  /** The whole round a review of the head is: the heads whose whole review counts, and this one. */
+  wholeRound: number
+  /** The `round` of the verdict: the heads of this line of work that reached the reviewers, and this one. */
+  round: number
+  /** The head a delta review may start from: the one reviewed last whose review counts, other than this head. */
+  lastHead: string | null
+  /** Runs on record under this branch name that count for nothing here: another line of work, or a narrower range. */
+  ignored: number
 }
 
-/** The head of this branch that was reviewed last, other than `head`, as `lastReviewedHead` finds a pull request's. */
-export function lastReviewedWorkHead(runsDir: string, repo: string, branch: string, head: string): string | null {
-  const others = workRuns(runsDir, repo, branch).filter((r) => r.reviewed && r.head !== head)
-  return others.reduce<WorkRun | null>((best, r) => (!best || r.finishedAt > best.finishedAt ? r : best), null)?.head ?? null
-}
-
-/** The `round` of a work verdict: the distinct heads of this branch that reached the reviewers, plus `head` (as `reviewRound`). */
-export function workReviewRound(runsDir: string, repo: string, branch: string, head: string): number {
-  return new Set([head, ...workRuns(runsDir, repo, branch).map((r) => r.head)]).size
+/**
+ * What the earlier runs of a branch count for in a review of `head` whose range starts at the
+ * merge base `base`. A branch name says little: it is reused, a detached head has none, and the
+ * caller names the base of each run. So a run counts only when the commits say that it reviewed
+ * this work: its head is this head or an ancestor of it, and its base is this base or an ancestor
+ * of it (its range reaches back at least as far). A delta run counts only when, besides, the run
+ * it started from counts, back to a whole review. `isAncestor(a, b)` says whether commit `a` is an
+ * ancestor of `b`; it must say no when it cannot tell.
+ */
+export async function workHistory(runs: readonly WorkRun[], head: string, base: string, isAncestor: (earlier: string, later: string) => Promise<boolean>): Promise<WorkHistory> {
+  const asked = new Map<string, Promise<boolean>>()
+  const leadsTo = (earlier: string, later: string): Promise<boolean> => {
+    if (earlier === later) return Promise.resolve(true)
+    const key = `${earlier} ${later}`
+    let answer = asked.get(key)
+    if (!answer) asked.set(key, (answer = isAncestor(earlier, later).catch(() => false)))
+    return answer
+  }
+  const within: boolean[] = []
+  for (const run of runs) within.push((await leadsTo(run.head, head)) && (await leadsTo(run.base, base)))
+  const counted = new Map<number, boolean>()
+  const counts = (i: number, behind: ReadonlySet<number>): boolean => {
+    const known = counted.get(i)
+    if (known !== undefined) return known
+    const run = runs[i]
+    let ok = run.reviewed && within[i]
+    if (ok && run.fromHead !== null) {
+      const next = new Set(behind).add(i)
+      ok = runs.some((r, j) => !next.has(j) && r.head === run.fromHead && counts(j, next))
+    }
+    if (behind.size === 0) counted.set(i, ok)
+    return ok
+  }
+  const good = runs.filter((_, i) => counts(i, new Set()))
+  const last = good.filter((r) => r.head !== head).reduce<WorkRun | null>((best, r) => (!best || r.finishedAt > best.finishedAt ? r : best), null)
+  return {
+    wholeRound: new Set([head, ...good.filter((r) => r.fromHead === null).map((r) => r.head)]).size,
+    round: new Set([head, ...runs.filter((_, i) => within[i]).map((r) => r.head)]).size,
+    lastHead: last?.head ?? null,
+    ignored: within.filter((w) => !w).length
+  }
 }
 
 export type ReviewScope = { kind: 'whole'; note: string | null } | { kind: 'delta'; fromHead: string }
