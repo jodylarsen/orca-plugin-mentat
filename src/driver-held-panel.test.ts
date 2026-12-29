@@ -145,6 +145,20 @@ describe('a pause made in the panel', () => {
     assert.deepEqual(readPausedState(paths).agents, ['term_1'])
   })
 
+  it('is refused while the stored pauses cannot be read, and changes nothing', async () => {
+    for (const text of ['{broken', '[]', '{"agents":"term_9"}']) {
+      const { paths, w } = await setup([session('s1', { handle: 'term_1' }), DIRTY])
+      fs.writeFileSync(paths.pausedPath, text)
+      for (const input of [{ kind: 'agent', id: 'term_1', paused: true }, { kind: 'agent', id: 'term_1', paused: false }, { kind: 'project', id: 'example', paused: true }]) {
+        await assert.rejects(w.request('supervisor.togglePause', input), /pauses.*could not be read/i)
+      }
+      assert.equal(fs.readFileSync(paths.pausedPath, 'utf8'), text)
+      const snap = (await w.request('supervisor.refresh')) as SupervisorSnapshot
+      assert.match(snap.paused.error ?? '', /paused\.json/)
+      await w.deactivate()
+    }
+  })
+
   it('of a project is remembered at once, and so is its end', async () => {
     const { paths, w } = await setup([session('s1', { handle: 'term_1' }), DIRTY])
     const remembered = () => readHeldSessions(paths.stateDir).has('project:example')

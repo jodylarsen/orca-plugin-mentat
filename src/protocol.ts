@@ -333,6 +333,8 @@ export interface SupervisorSnapshot {
   paused: {
     projects: string[]
     agents: string[]
+    /** The stored pauses could not be read: what is paused is not known. */
+    error?: string
   }
   /** Stored pauses of sessions no node shows: the owner lifts them by `id`. `gone`: Orca no longer lists the session. Absent when there are none. */
   unseenPauses?: Array<{ id: string; label: string; gone: boolean }>

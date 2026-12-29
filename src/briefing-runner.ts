@@ -189,6 +189,7 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
     const excluded = Array.from(mergeExcludedProjects(settings.excludedProjects))
     if (excluded.length) lines.push(`Excluded projects (leave them out): ${excluded.join(', ')}.`)
     const paused = readPausedState(currentPaths())
+    if (paused.error) lines.push(`Mentat could not read which projects are paused (${paused.error}): say so, and disturb no project.`)
     if (paused.projects.length) lines.push(`Paused projects (report them as paused; do not disturb): ${paused.projects.join(', ')}.`)
     return lines.join('\n')
   }

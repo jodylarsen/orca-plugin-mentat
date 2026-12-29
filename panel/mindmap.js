@@ -294,7 +294,7 @@ function hiddenInOrcaBadgeHtml(n) {
     : ''
 }
 
-function pauseButtonHtml(n, snapshot) {
+export function pauseButtonHtml(n, snapshot) {
   // An excluded project is not supervised, so there is nothing to pause or resume.
   if (n.excluded) return ''
   if (n.kind === 'supervisor') {
@@ -312,12 +312,20 @@ function pauseButtonHtml(n, snapshot) {
       : n.pauseKey || n.terminalHandle || n.id
   const inheritedReason = isInheritedPause(n, snapshot)
   const isPaused = Boolean(n.paused) || Boolean(inheritedReason)
-  const disabledAttr = inheritedReason ? 'disabled' : ''
+  // While the stored pauses cannot be read the worker refuses a click, and "Pause" would say that it is not paused.
+  const unknownReason = snapshot?.paused?.error ? 'Whether this is paused is not known: the stored pauses could not be read' : ''
+  const disabledAttr = inheritedReason || unknownReason ? 'disabled' : ''
   const iconSvg = isPaused
     ? '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><polygon points="2,1 9,5 2,9" fill="currentColor"/></svg>'
     : '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.5" height="8" fill="currentColor"/><rect x="6" y="1" width="2.5" height="8" fill="currentColor"/></svg>'
-  const title = inheritedReason || (isPaused ? 'Resume supervision' : 'Pause supervision')
+  const title = unknownReason || inheritedReason || (isPaused ? 'Resume supervision' : 'Pause supervision')
   return `<button type="button" class="mm-pause-btn ${isPaused ? 'is-paused' : ''}" data-pause-kind="${esc(n.kind)}" data-pause-id="${esc(targetId)}" data-pause-to="${isPaused ? 'resumed' : 'paused'}" title="${esc(title)}" ${disabledAttr}>${iconSvg}</button>`
+}
+
+// Without this the tree would show nothing as paused, which is not what is known.
+export function pausesUnreadHtml(paused) {
+  if (!paused?.error) return ''
+  return `<section class="card" role="alert"><div class="card-title"><span>Pauses not known</span></div><p>The stored pauses could not be read, so the tree does not show what is paused, and nothing can be paused or resumed until the file is repaired: ${esc(paused.error)}</p></section>`
 }
 
 // Pauses of sessions the tree has no node for: without this list nobody could see or lift them.
@@ -351,6 +359,7 @@ export function renderMindMap(container, fullSnapshot, state) {
   const allExpanded = expandableIds.length > 0 && expandableIds.every((id) => state.expanded.has(id))
 
   const toolbarHtml = `
+    ${pausesUnreadHtml(fullSnapshot.paused)}
     ${unseenPausesHtml(fullSnapshot.unseenPauses)}
     <div class="mm-toolbar">
       <button type="button" class="mm-btn ${allExpanded ? 'active' : ''}" data-action="toggle-expand-all">${allExpanded ? 'Contract all' : 'Expand all'}</button>

@@ -262,24 +262,28 @@ export function mergeExcludedProjects(excludedProjectsRaw?: string): Set<string>
   return excluded
 }
 
+/** The stored pauses. `error`: they could not be read, and the lists say nothing. */
 export function readPausedState(paths: SupervisorPaths = defaultPaths()): {
   projects: string[]
   agents: string[]
   error?: string
 } {
   try {
-    if (!fs.existsSync(paths.pausedPath)) return { projects: [], agents: [] }
-    const raw = JSON.parse(fs.readFileSync(paths.pausedPath, 'utf8'))
-    return {
-      projects: Array.isArray(raw?.projects) ? raw.projects.map(String) : [],
-      agents: Array.isArray(raw?.agents) ? raw.agents.map(String) : []
-    }
+    const raw: unknown = JSON.parse(fs.readFileSync(paths.pausedPath, 'utf8'))
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('the file does not hold lists of projects and agents')
+    const { projects = [], agents = [] } = raw as { projects?: unknown; agents?: unknown }
+    if (!Array.isArray(projects) || !Array.isArray(agents)) throw new Error('the file does not hold lists of projects and agents')
+    return { projects: projects.map(String), agents: agents.map(String) }
   } catch (err: any) {
+    if (err?.code === 'ENOENT') return { projects: [], agents: [] }
     return { projects: [], agents: [], error: `Corrupt paused.json: ${err?.message || err}` }
   }
 }
 
-/** Turns the pause of `id` over, or to `wanted` when that is given: what a button said it would do, however old the page was. */
+/**
+ * Turns the pause of `id` over, or to `wanted` when that is given: what a button said it would do, however
+ * old the page was. Throws, and writes nothing, while the stored pauses cannot be read: they would be lost.
+ */
 export function togglePausedItem(
   kind: 'project' | 'agent',
   id: string,
@@ -287,6 +291,7 @@ export function togglePausedItem(
   wanted?: boolean
 ): { projects: string[]; agents: string[]; paused: boolean } {
   const cur = readPausedState(paths)
+  if (cur.error) throw new Error(`The stored pauses could not be read, so nothing was paused or resumed. Repair the file ${paths.pausedPath}, or delete it to start without pauses. ${cur.error}`)
   const key = kind === 'project' ? 'projects' : 'agents'
   const set = new Set(cur[key])
   const paused = wanted ?? !set.has(id)

@@ -25,7 +25,7 @@ import {
   proposalActionKey,
   proposalViewHtml
 } from './prompt-proposals.js'
-import { buildVisibleTree, resolveVisibleRelationships, unseenPausesHtml } from './mindmap.js'
+import { buildVisibleTree, pauseButtonHtml, pausesUnreadHtml, resolveVisibleRelationships, unseenPausesHtml } from './mindmap.js'
 import { selfReviewHtml, supervisorTargetSelectHtml } from './views.js'
 
 test('confirm gate: first press arms, second press within ttl confirms', () => {
@@ -692,6 +692,18 @@ test('supervisor session picker: a pick that is no longer offered stays shown, m
   assert.match(gone, /<option value="session:term_9"[^>]* selected>term_9 \(not connected\)<\/option>/)
   const none = supervisorTargetSelectHtml({ supervisorTarget: '', supervisorTargets: [] })
   assert.match(none, /<option value=""[^>]* selected>Supervisor home \(default\)<\/option>/)
+})
+
+test('pauses that could not be read are not shown as nothing paused', () => {
+  const node = { id: 'agent:1', kind: 'agent', label: 'A', terminalHandle: 'term_1' }
+  const unread = { paused: { projects: [], agents: [], error: 'Corrupt paused.json: <x>' }, nodes: { 'agent:1': node } }
+  const html = pauseButtonHtml(node, unread)
+  assert.match(html, / disabled/)
+  assert.match(html, /title="[^"]*not known/)
+  assert.doesNotMatch(html, /Pause supervision/)
+  assert.match(pausesUnreadHtml(unread.paused), /role="alert"[\s\S]*Corrupt paused\.json: &lt;x&gt;/)
+  assert.equal(pausesUnreadHtml({ projects: [], agents: [] }), '')
+  assert.doesNotMatch(pauseButtonHtml(node, { paused: { projects: [], agents: [] }, nodes: unread.nodes }), / disabled/)
 })
 
 test('paused sessions the tree does not show can be seen and resumed', () => {

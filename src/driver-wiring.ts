@@ -96,19 +96,6 @@ export function createSupervisorWatch(deps: DriverWiringDeps): { roles: (lists: 
   }
 }
 
-const isListOrAbsent = (value: unknown): boolean => value === undefined || Array.isArray(value)
-
-/** `readPausedState` takes valid JSON of another shape as nothing paused; for the driver that is a list it cannot read. */
-function readPausedStrictly(paths: SupervisorPaths): { projects: string[]; agents: string[]; error?: string } {
-  const text = readTextIfPresent(paths.pausedPath)
-  if (text === null) return { projects: [], agents: [] }
-  const raw: unknown = JSON.parse(text)
-  const { projects, agents } = (raw ?? {}) as { projects?: unknown; agents?: unknown }
-  const isObject = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
-  if (!isObject || !isListOrAbsent(projects) || !isListOrAbsent(agents)) throw new Error('the file does not hold lists of projects and agents')
-  return readPausedState(paths)
-}
-
 /** The list of projects names the files with owner questions: without it, questions that exist would go unseen. */
 function checkProjectList(paths: SupervisorPaths): void {
   const text = readTextIfPresent(path.join(paths.plansDir, 'projects'))
@@ -127,7 +114,7 @@ function readStoredHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, rep
   const excludedProjects = splitExclusions(repos).wide
   const excluded = (project: string): boolean => isRepoExcluded(project, repos)
   return collectHoldSources({
-    readPaused: () => readPausedStrictly(paths),
+    readPaused: () => readPausedState(paths),
     excluded,
     readBriefingStatuses: () => {
       checkProjectList(paths)
