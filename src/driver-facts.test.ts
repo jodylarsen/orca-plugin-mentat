@@ -1,15 +1,21 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, it } from 'node:test'
 import {
   LAST_MESSAGE_MAX_CHARS,
   bootTimeMs,
   collectHoldSources,
   collectRoleSources,
+  createProtectedMemory,
   holdFact,
   listSessions,
   openQuestionHandles,
   orcaRuntimeId,
+  pruneSessionTimes,
   readFileFacts,
+  readOpenDrafts,
   readOwnerDraft,
   readPermissionWaits,
   roleFact,
@@ -20,10 +26,11 @@ import {
   turnOutcomeFromEvent,
   type FileReader,
   type HoldSourceDeps,
+  type ProtectedMemory,
   type RoleSourceDeps
 } from './driver-facts'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
-import type { CliRunner } from './supervisor-state'
+import { defaultPaths, getBriefingStatuses, type CliRunner } from './supervisor-state'
 
 const NOW = 1_800_000_000_000
 const TERMINAL = { handle: 'term_1', worktreePath: '/work/repo/x', tabId: 'tab', leafId: 'leaf', connected: true, writable: true, verdict: 'live' }
@@ -175,12 +182,20 @@ describe('statusSinceFor', () => {
   })
 })
 
-it('openQuestionHandles collects the terminals of pending drafts', () => {
-  const statuses = [
-    { pendingDrafts: [{ terminal: 'a' }, {}] as DecisionDraft[] },
-    { pendingDrafts: [{ terminal: 'b' }] as DecisionDraft[] }
-  ] as ProjectBriefingStatus[]
-  assert.deepEqual([...openQuestionHandles(statuses)], ['a', 'b'])
+it('pruneSessionTimes drops sessions that are gone, then the oldest above the limit', () => {
+  const times = new Map(['a', 'b', 'gone', 'c', 'd'].map((id, i) => [`local:${id}`, i]))
+  pruneSessionTimes(times, new Set(['local:a', 'local:b', 'local:c', 'local:d']))
+  assert.deepEqual([...times.keys()], ['local:a', 'local:b', 'local:c', 'local:d'])
+  pruneSessionTimes(times, new Set(times.keys()), 2)
+  assert.deepEqual([...times.keys()], ['local:c', 'local:d'])
+})
+
+it('openQuestionHandles collects the terminals of open drafts', () => {
+  const open = [
+    { project: 'alpha', drafts: [{ terminal: 'a' }, {}] as DecisionDraft[] },
+    { project: 'beta', drafts: [{ terminal: 'b' }] as DecisionDraft[] }
+  ]
+  assert.deepEqual([...openQuestionHandles(open)], ['a', 'b'])
 })
 
 it('bootTimeMs', () => assert.equal(bootTimeMs(10_000, 4), 6_000))
@@ -216,6 +231,42 @@ describe('listSessions', () => {
   }
 })
 
+describe('a session listed twice', () => {
+  const listing = async (...agents: unknown[]) => {
+    const got = await listSessions(fakeCli({ 'agent list': { agents }, 'terminal list': { terminals: [TERMINAL] } }))
+    assert.ok(got.ok)
+    return got
+  }
+  it('is one session when the rows are the same, whatever the order of their fields', async () => {
+    const reordered = Object.fromEntries(Object.entries(AGENT).reverse())
+    const got = await listing(AGENT, CHAT, reordered)
+    assert.deepEqual([got.agents, got.ambiguous], [[AGENT, CHAT], undefined])
+  })
+  it('is unknown when the rows disagree, in either order, and is never driven', async () => {
+    const working = { ...AGENT, state: 'working', lastAssistantMessage: 'On it.' }
+    for (const rows of [[AGENT, working], [working, AGENT], [AGENT, { ...AGENT, lastAssistantMessage: 'Shall I merge?' }]]) {
+      const got = await listing(...rows, CHAT)
+      assert.equal(got.agents.length, 2, 'still listed')
+      const identity = sessionIdentity(got.agents[0], terminalOf(got.agents[0], got.terminals), 'local')!
+      const fact = sessionFact(got.agents[0], TERMINAL, SIGNALS)
+      assert.deepEqual([identity.key, fact.status, fact.lastMessage], ['local:s1', 'unknown', ''])
+      assert.deepEqual([...got.ambiguous!], ['s1'])
+      const roles = await collectRoleSources({ supervisorHandle: () => 'sup', readAskSessions: () => null, readBriefingRecord: async () => null }, got)
+      assert.equal(roleFact(identity, roles).unknown, true)
+      assert.equal(roleFact(chatIdent(), roles).unknown, false)
+    }
+  })
+  it('has no worktree when the rows disagree about it', async () => {
+    const got = await listing(AGENT, { ...AGENT, worktreeId: 'repo-id::/work/repo/y', paneKey: 'tab:other' })
+    assert.equal(sessionIdentity(got.agents[0], terminalOf(got.agents[0], got.terminals), 'local'), null)
+  })
+  it('does not mix sessions without an ID, or of another host', async () => {
+    const noId = { ...AGENT, orcaSessionId: undefined }
+    const got = await listing(noId, { ...noId, state: 'working' }, AGENT, { ...AGENT, hostId: 'elsewhere', state: 'working' })
+    assert.deepEqual([got.agents.length, got.ambiguous], [4, undefined])
+  })
+})
+
 describe('readPermissionWaits', () => {
   const ps = (agents: unknown[]) => fakeCli({ 'worktree ps': { worktrees: [{ agents }] } })
   it('gives a verdict only where Orca looked', async () => {
@@ -229,6 +280,12 @@ describe('readPermissionWaits', () => {
   })
   it('joins by pane when the caller has the terminals', async () => {
     assert.deepEqual([...(await readPermissionWaits(ps([{ paneKey: 'tab:leaf', agentWait: null }]), [TERMINAL]))!], [['term_1', false]])
+  })
+  it('is null when the list is truncated or shorter than its count', async () => {
+    const worktrees = [{ agents: [{ address: 'term_a', agentWait: null }] }]
+    assert.equal(await readPermissionWaits(fakeCli({ 'worktree ps': { worktrees, truncated: true } })), null)
+    assert.equal(await readPermissionWaits(fakeCli({ 'worktree ps': { worktrees, truncated: false, totalCount: 2 } })), null)
+    assert.equal((await readPermissionWaits(fakeCli({ 'worktree ps': { worktrees, truncated: false, totalCount: 1 } })))?.size, 1)
   })
   it('is null when the call fails or has no list', async () => {
     assert.equal(await readPermissionWaits(fakeCli({ 'worktree ps': new Error('down') })), null)
@@ -281,6 +338,102 @@ describe('collectRoleSources', () => {
   })
 })
 
+describe('sessions once seen with a role', () => {
+  const DAY = 24 * 60 * 60_000
+  /** The memory over a text kept here, as a file would keep it across a reload of the plugin. */
+  function memoryFile(text: string | null = null) {
+    const file = { text, now: NOW }
+    const open = (): ProtectedMemory =>
+      createProtectedMemory({ read: () => file.text, write: (next) => void (file.text = next), now: () => file.now })
+    return { file, open }
+  }
+  const listed = (id: string, handle: string) => ({
+    agents: [{ ...AGENT, orcaSessionId: id, paneKey: `tab-${id}:leaf` }],
+    terminals: [{ ...TERMINAL, handle, tabId: `tab-${id}` }]
+  })
+  const joined = (...lists: Array<ReturnType<typeof listed>>) => ({ agents: lists.flatMap((l) => l.agents), terminals: lists.flatMap((l) => l.terminals) })
+  const who = (list: ReturnType<typeof listed>, at = 0) => sessionIdentity(list.agents[at], terminalOf(list.agents[at], list.terminals), 'local')!
+  const base = (memory: ProtectedMemory): RoleSourceDeps => ({
+    supervisorHandle: () => 'term_other', readAskSessions: () => null, readBriefingRecord: async () => undefined, protectedMemory: memory
+  })
+
+  const roles: Array<['supervisor' | 'question' | 'briefing', Partial<RoleSourceDeps>]> = [
+    ['supervisor', { supervisorHandle: () => 'term_a' }],
+    ['question', { readAskSessions: () => '["term_a"]' }],
+    ['briefing', { readBriefingRecord: async () => ({ sessions: { b1: ['term_a'] } }) }]
+  ]
+  for (const [role, source] of roles) {
+    it(`keeps the ${role} role when a reconnect gives a new handle, also after a reload`, async () => {
+      const { open } = memoryFile()
+      const before = listed('s1', 'term_a')
+      assert.equal(roleFact(who(before), await collectRoleSources({ ...base(open()), ...source }, before))[role], true)
+      const after = listed('s1', 'term_new')
+      const got = await collectRoleSources({ ...base(open()), ...source }, after)
+      assert.deepEqual(roleFact(who(after), got), { supervisor: false, question: false, briefing: false, unknown: false, [role]: true })
+      const other = listed('s2', 'term_b')
+      assert.equal(roleFact(who(other), got)[role], false, 'another session has no role')
+    })
+  }
+  it('keeps the first of 51 question sessions that are all still open', async () => {
+    const { open } = memoryFile()
+    const all = joined(...Array.from({ length: 51 }, (_, i) => listed(`q${i}`, `term_q${i}`)))
+    const registry = (from: number, to: number) => () => JSON.stringify(Array.from({ length: to - from }, (_, i) => `term_q${from + i}`))
+    await collectRoleSources({ ...base(open()), readAskSessions: registry(0, 50) }, all)
+    const got = await collectRoleSources({ ...base(open()), readAskSessions: registry(1, 51) }, all)
+    assert.ok(all.agents.every((_, i) => roleFact(who(all, i), got).question))
+  })
+  it('keeps a briefing session whose terminal left the ledger while Orca still lists it', async () => {
+    const { open } = memoryFile()
+    const list = listed('s1', 'term_a')
+    await collectRoleSources({ ...base(open()), readBriefingRecord: async () => ({ sessions: { b1: ['term_a'] } }) }, list)
+    const got = await collectRoleSources({ ...base(open()), readBriefingRecord: async () => ({ sessions: {} }) }, list)
+    assert.equal(roleFact(who(list), got).briefing, true)
+  })
+  it('gives the session ID of the supervisor', async () => {
+    const list = listed('s1', 'term_a')
+    const got = await collectRoleSources({ ...base(memoryFile().open()), supervisorHandle: () => 'term_a' }, list)
+    assert.deepEqual(got.supervisorSessionIds, ['s1'])
+    const byAgent = { agents: [{ ...list.agents[0], terminalHandle: 'term_a' }], terminals: [] }
+    assert.deepEqual((await collectRoleSources({ ...base(memoryFile().open()), supervisorHandle: () => 'term_a' }, byAgent)).supervisorSessionIds, ['s1'])
+  })
+  it('makes every role unknown when the memory cannot be read or written, or the sessions were not passed', async () => {
+    const list = listed('s1', 'term_a')
+    const unknown = async (memory: ProtectedMemory, sessions?: typeof list) =>
+      roleFact(who(list), await collectRoleSources({ ...base(memory), readAskSessions: () => '["term_a"]' }, sessions)).unknown
+    const fails = () => {
+      throw new Error('disk')
+    }
+    assert.equal(await unknown(memoryFile().open(), list), false)
+    assert.equal(await unknown(memoryFile().open()), true)
+    assert.equal(await unknown(createProtectedMemory({ read: fails, write: () => {}, now: () => NOW }), list), true)
+    assert.equal(await unknown(createProtectedMemory({ read: () => null, write: fails, now: () => NOW }), list), true)
+    for (const text of ['', '{', '[]', '{"schema":2,"sessions":{}}', '{"schema":1,"sessions":{"s1":{"role":"boss","seenAt":1}}}', '{"schema":1,"sessions":{"s1":{"role":"question"}}}']) {
+      assert.equal(await unknown(memoryFile(text).open(), list), true, text)
+    }
+  })
+  it('forgets a session only long after Orca stopped listing it', () => {
+    const { file, open } = memoryFile()
+    open().rememberProtected('gone', 'question')
+    open().rememberProtected('open', 'question')
+    for (let day = 1; day <= 31; day++) {
+      file.now = NOW + day * DAY
+      open().noteListed(new Set(['open']))
+    }
+    assert.deepEqual([...open().readProtected()], [['open', 'question']])
+  })
+  it('has a size limit that drops only sessions no longer listed, and refuses when all are', () => {
+    const { file, open } = memoryFile()
+    const small = () => createProtectedMemory({ read: () => file.text, write: (next) => void (file.text = next), now: () => file.now }, 2)
+    small().rememberProtected('a', 'question')
+    small().rememberProtected('b', 'briefing')
+    assert.throws(() => small().rememberProtected('c', 'question'))
+    file.now = NOW + DAY
+    small().noteListed(new Set(['a']))
+    small().rememberProtected('c', 'question')
+    assert.deepEqual([...open().readProtected().keys()].sort(), ['a', 'c'])
+  })
+})
+
 describe('collectHoldSources', () => {
   const status = (extra: Partial<ProjectBriefingStatus>) => ({ project: 'alpha', pendingDrafts: [], ...extra }) as unknown as ProjectBriefingStatus
   const deps: HoldSourceDeps = {
@@ -308,6 +461,69 @@ describe('collectHoldSources', () => {
       const got = collectHoldSources({ ...deps, ...change })
       assert.ok('error' in got && got.error.length > 0 && !got.error.includes('\n'))
     }
+  })
+})
+
+describe('an owner question', () => {
+  const draft = (id: string, terminal: string) => ({ id, tasks: 'T1', evidence: 'e', question: 'Go on?', options: ['yes', 'no'], recommendation: 'yes', impact: 'i', parallel: 'p', terminal })
+  const inPlans = (test: (world: { deps: HoldSourceDeps; decisions: (project: string, text: string) => void; ledger: (kind: string, ids: string[], project?: string) => void }) => void) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'driver-facts-'))
+    try {
+      const root = defaultPaths(home)
+      const paths = { ...root, stateDir: path.join(home, 'state'), plansDir: path.join(home, 'plans'), ledgerPath: path.join(home, 'state', 'ledger.jsonl') }
+      for (const dir of [paths.stateDir, path.join(paths.plansDir, 'decisions')]) fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'alpha\nbeta\n')
+      test({
+        deps: {
+          readPaused: () => ({ projects: [], agents: [] }),
+          readBriefingStatuses: () => getBriefingStatuses('beta', paths),
+          readOpenDrafts: () => readOpenDrafts(paths, 'beta')
+        },
+        decisions: (project, text) => fs.writeFileSync(path.join(paths.plansDir, 'decisions', `${project}.json`), text),
+        ledger: (kind, ids, project = 'alpha') => fs.appendFileSync(paths.ledgerPath, `${JSON.stringify({ kind, project, ids, detail: 'd', at: NOW })}\n`)
+      })
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true })
+    }
+  }
+  const open = (deps: HoldSourceDeps): boolean => {
+    const got = collectHoldSources(deps)
+    assert.ok('sources' in got, 'error' in got ? got.error : '')
+    return holdFact(ident(), got.sources).ownerQuestionOpen
+  }
+
+  it('holds its session as a draft and while it is handed out, until it is answered', () => {
+    inPlans(({ deps, decisions, ledger }) => {
+      assert.equal(open(deps), false)
+      decisions('alpha', JSON.stringify([draft('D1', 'term_1')]))
+      assert.equal(open(deps), true, 'draft')
+      ledger('sent', ['D1'])
+      assert.equal(open(deps), true, 'sent')
+      ledger('reported', ['D1'])
+      assert.equal(open(deps), true, 'kept on hold by the owner')
+      ledger('answer', ['D1'], 'other')
+      assert.equal(open(deps), true, 'an answer in another project')
+      ledger('answer', ['D1'])
+      assert.equal(open(deps), false, 'answered')
+    })
+  })
+  it('is an error when a decisions file or the ledger cannot be read, except of an excluded project', () => {
+    inPlans(({ deps, decisions }) => {
+      const only = { ...deps, readBriefingStatuses: () => [] }
+      decisions('beta', '{')
+      assert.ok('sources' in collectHoldSources(only))
+      decisions('alpha', '{')
+      assert.ok('error' in collectHoldSources(only))
+    })
+  })
+  it('is an error once a question was handed out and nothing reads the ones that are still open', () => {
+    inPlans(({ deps, decisions, ledger }) => {
+      const { readOpenDrafts: _reader, ...old } = deps
+      decisions('alpha', JSON.stringify([draft('D1', 'term_1')]))
+      assert.equal(open(old), true)
+      ledger('sent', ['D1'])
+      assert.ok('error' in collectHoldSources(old))
+    })
   })
 })
 

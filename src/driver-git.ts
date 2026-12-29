@@ -10,7 +10,7 @@
  * which `git status` would run and no setting turns off, is not read at all, unless it is an exact
  * copy of the owner's own.
  */
-import { execFile } from 'node:child_process'
+import { execFile, type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import type { GitFact } from './driver-types'
@@ -94,6 +94,25 @@ export function buildGitArgs(cwd: string, args: readonly string[]): string[] {
   return ['-C', cwd, ...SAFE_CONFIG.flatMap((c) => ['-c', c]), ...args.slice(0, at + 1), ...safetyFlags(args[at]), ...args.slice(at + 1)]
 }
 
+/** Git processes at a time, over every runner and worktree. The time limit of a call starts when its process does. */
+export const GIT_MAX_CONCURRENT = 4
+let gitRunning = 0
+const gitQueue: Array<() => void> = []
+
+/** Runs `task` when a place is free, first come first served. `task` must not wait for another place. */
+async function withGitSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (gitRunning < GIT_MAX_CONCURRENT) gitRunning += 1
+  else await new Promise<void>((resolve) => gitQueue.push(resolve))
+  try {
+    return await task()
+  } finally {
+    // The place goes straight to the next call in line, so no later one can take it first.
+    const next = gitQueue.shift()
+    if (next) next()
+    else gitRunning -= 1
+  }
+}
+
 /**
  * Runs git with an argument list and no shell. Never throws: a failure to run is `code: null`.
  * A command that reads tracked files of the worktree (`status`, `diff` against it) can still run a
@@ -101,18 +120,20 @@ export function buildGitArgs(cwd: string, args: readonly string[]): string[] {
  */
 export const nodeGitRunner: GitRunner = createGitRunner()
 
+/** `execFile` as this file uses it; a test puts its own in place. */
+export type GitExec = (
+  file: string,
+  args: readonly string[],
+  options: ExecFileOptionsWithStringEncoding,
+  done: (err: ExecFileException | null, stdout: string, stderr: string) => void
+) => void
+
 /** `nodeGitRunner` with an output limit of its own. Output over the limit is dropped whole, never cut. */
-export function createGitRunner(maxOutputBytes: number = GIT_MAX_OUTPUT_BYTES): GitRunner {
-  return (cwd, args, opts = {}) => new Promise((resolve) => {
-    const options = {
-      env: buildGitEnv(),
-      timeout: opts.timeoutMs ?? GIT_TIMEOUT_MS,
-      maxBuffer: maxOutputBytes,
-      encoding: 'utf8' as const,
-      windowsHide: true
-    }
+export function createGitRunner(maxOutputBytes: number = GIT_MAX_OUTPUT_BYTES, exec: GitExec = execFile): GitRunner {
+  const run = (cwd: string, args: readonly string[], timeout: number): Promise<GitResult> => new Promise((resolve) => {
+    const options = { env: buildGitEnv(), timeout, maxBuffer: maxOutputBytes, encoding: 'utf8' as const, windowsHide: true }
     try {
-      execFile('git', buildGitArgs(cwd, args), options, (err, stdout, stderr) => {
+      exec('git', buildGitArgs(cwd, args), options, (err, stdout, stderr) => {
         if (!err) resolve({ code: 0, stdout, stderr })
         else if ((err as NodeJS.ErrnoException).code === OUTPUT_LIMIT_ERROR) resolve({ code: null, stdout: '', stderr: `git wrote more than ${maxOutputBytes} bytes` })
         else if (typeof err.code === 'number') resolve({ code: err.code, stdout, stderr })
@@ -123,6 +144,7 @@ export function createGitRunner(maxOutputBytes: number = GIT_MAX_OUTPUT_BYTES): 
       resolve({ code: null, stdout: '', stderr: err instanceof Error ? err.message : String(err) })
     }
   })
+  return (cwd, args, opts = {}) => withGitSlot(() => run(cwd, args, opts.timeoutMs ?? GIT_TIMEOUT_MS))
 }
 
 export interface StatusV2 {
@@ -281,19 +303,34 @@ interface BaseRef {
   ref: string
 }
 
+/** A base branch, and the ref to compare with; null when the named base has none here. */
+type ResolvedBase = BaseRef | { name: string; ref: null }
+
 const REMOTE_REF_PREFIX = 'refs/remotes/origin/'
+const LOCAL_REF_PREFIX = 'refs/heads/'
 const DEFAULT_BRANCH_NAMES: readonly string[] = ['main', 'master']
 
-/** The hint when a ref for it exists (the remote's first), else the remote's default branch, else main or master there. */
-async function resolveBase(git: Git, hint: string): Promise<BaseRef | null> {
+/**
+ * The named base (the remote's branch first, then a local one). One that is not here has no ref and
+ * is never replaced: a comparison with another branch would be reported as one with it. With no base
+ * named, the remote's default branch, else main or master there.
+ */
+async function resolveBase(git: Git, hint: string): Promise<ResolvedBase | null> {
   const exists = async (ref: string): Promise<boolean> => (await optional(git, 'show-ref', '--verify', '--quiet', ref)) !== null
   const remote = (name: string): BaseRef => ({ name, ref: `${REMOTE_REF_PREFIX}${name}` })
-  const hinted = hint ? [remote(hint), { name: hint, ref: `refs/heads/${hint}` }] : []
-  for (const candidate of hinted) if (await exists(candidate.ref)) return candidate
+  if (hint) {
+    for (const ref of [remote(hint).ref, `${LOCAL_REF_PREFIX}${hint}`]) if (await exists(ref)) return { name: hint, ref }
+    return { name: hint, ref: null }
+  }
   const target = await optional(git, 'symbolic-ref', '--quiet', `${REMOTE_REF_PREFIX}HEAD`)
   const defaults = target?.startsWith(REMOTE_REF_PREFIX) ? [target.slice(REMOTE_REF_PREFIX.length)] : []
   for (const candidate of [...defaults, ...DEFAULT_BRANCH_NAMES].map(remote)) if (await exists(candidate.ref)) return candidate
   return null
+}
+
+/** As git shortens it: `origin/main`, or `main` for a local branch. */
+function shortRef(ref: string): string {
+  return ref.startsWith(LOCAL_REF_PREFIX) ? ref.slice(LOCAL_REF_PREFIX.length) : `origin/${ref.slice(REMOTE_REF_PREFIX.length)}`
 }
 
 interface BaseComparison {
@@ -309,11 +346,11 @@ const EXIT_TO_BOOLEAN: Readonly<Record<string, boolean | undefined>> = { '0': tr
  * How `tip` relates to the base. Each part is null when it could not be read. All are when the
  * ancestor check fails, as with a missing commit: `rev-list` then still gives a number, a wrong one.
  */
-async function compareWithBase(git: Git, tip: string, base: BaseRef): Promise<BaseComparison> {
+async function compareWithBase(git: Git, tip: string, baseRef: string): Promise<BaseComparison> {
   const [count, ancestor, common] = await Promise.all([
-    git('rev-list', '--count', `${base.ref}..${tip}`),
-    git('merge-base', '--is-ancestor', tip, base.ref),
-    git('merge-base', tip, base.ref)
+    git('rev-list', '--count', `${baseRef}..${tip}`),
+    git('merge-base', '--is-ancestor', tip, baseRef),
+    git('merge-base', tip, baseRef)
   ])
   const mergedIntoBase = EXIT_TO_BOOLEAN[String(ancestor.code)]
   if (mergedIntoBase === undefined) return NO_COMPARISON
@@ -355,7 +392,7 @@ async function readFact(git: Git, cwd: string, baseHint: string): Promise<{ fact
   checkSameCommit(tip, statusText)
   const status = parseStatusV2(statusText)
   const [compared, tracked, commitSeconds] = await Promise.all([
-    base ? compareWithBase(git, tip, base) : NO_COMPARISON,
+    base?.ref ? compareWithBase(git, tip, base.ref) : NO_COMPARISON,
     readUpstream(git, status),
     required(git, 'log', '-1', '--no-show-signature', '--format=%ct', tip)
   ])
@@ -369,6 +406,7 @@ async function readFact(git: Git, cwd: string, baseHint: string): Promise<{ fact
     upstream: tracked.upstream,
     ahead: tracked.ahead,
     base: base?.name ?? null,
+    baseRef: base?.ref ? shortRef(base.ref) : null,
     aheadOfBase: compared.aheadOfBase,
     mergedIntoBase: compared.mergedIntoBase,
     mainCheckout: layout.mainCheckout,

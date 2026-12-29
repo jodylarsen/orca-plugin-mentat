@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
-import { createPrFactCache, findPrFact, remoteMatchesPin, reviewFactFor, type ForgeSources } from './driver-forge'
+import { MAX_KEPT_ANSWERS, createConflictMemory, createPrFactCache, findPrFact, remoteMatchesPin, reviewFactFor, type ForgeSources } from './driver-forge'
 import { writeVerdictFile, type FetchFn, type ProviderVerdict } from './pr-review'
 
 const TOKEN = 'MARKERTOKEN0123456789'
@@ -11,6 +11,8 @@ const HEAD = 'a'.repeat(40)
 const OTHER = 'b'.repeat(40)
 const BASE = 'c'.repeat(40)
 const API = 'https://forge.example/api/v1/'
+const MINUTE = 60_000
+const DAY = 24 * 60 * MINUTE
 
 type Answer = unknown | { status: number; body?: unknown }
 interface Fake {
@@ -130,7 +132,8 @@ describe('findPrFact on GitHub', () => {
     const table: Array<[unknown[], string, string[]]> = [
       [[ok], 'success', []],
       [[ok, check('n', 'completed', 'neutral'), check('s', 'completed', 'skipped')], 'success', []],
-      [[check('s', 'completed', 'skipped')], 'success', []],
+      [[check('s', 'completed', 'skipped')], 'none', []],
+      [[check('n', 'completed', 'neutral'), check('s', 'completed', 'skipped')], 'none', []],
       [[ok, check('q', 'queued')], 'pending', []],
       [[ok, check('p', 'in_progress')], 'pending', []],
       ...['failure', 'cancelled', 'timed_out', 'action_required'].map((c): [unknown[], string, string[]] => [[ok, check('q', 'queued'), check('bad', 'completed', c)], 'failure', ['bad']]),
@@ -144,6 +147,24 @@ describe('findPrFact on GitHub', () => {
       }
     }
     assert.deepEqual(await findGh(github({ protection: { status: 500 } })), { pr: null, source: 'error' })
+  })
+  it('never says a pull request does not exist, or is the branch\'s last one, from a full page that lacks it', async () => {
+    const other = ghPull({ head: { sha: OTHER, ref: 'other', repo: { full_name: 'owner/repo' } } })
+    const old = ghPull({ number: 9, state: 'closed', head: { sha: OTHER, ref: 'fix-x', repo: { full_name: 'owner/repo' } } })
+    const find = (pulls: Record<string, any>[], tip?: string) => findPrFact(sources(github({ pulls })), 'github.com', 'owner/repo', 'fix-x', tip)
+    const failed = { pr: null, source: 'error' }
+    assert.deepEqual(await find(Array(100).fill(other)), failed)
+    assert.deepEqual(await find([old, ...Array(99).fill(other)], HEAD), failed)
+    assert.equal((await find([old, ...Array(98).fill(other)], HEAD)).source, 'ok')
+    assert.equal((await find([ghPull(), ...Array(99).fill(other)], HEAD)).source, 'ok')
+  })
+  it('does not take a CI answer of another shape for an empty one', async () => {
+    const f = github({})
+    const odd: FetchFn = async (url, init) => {
+      const res = await f.fetchFn(url, init)
+      return url.includes('/check-runs') ? { ...res, json: async () => ({ message: 'odd' }) } : res
+    }
+    assert.deepEqual(await findGh({ ...f, fetchFn: odd }), { pr: null, source: 'error' })
   })
   it('takes the merged pull request whose head is the tip when a branch name was reused', async () => {
     const merged = (number: number, sha: string, day: string) =>
@@ -237,16 +258,28 @@ describe('findPrFact on Forgejo or Gitea', () => {
     assert.equal(await number(world), 9)
     assert.equal(await number(world, BASE), 9)
   })
-  it('stops after two pages of closed ones', async () => {
-    const f = gitea({ closed: Array(9).fill(fullPage) })
-    assert.deepEqual(await findGt(f), { pr: 'none', source: 'ok' })
+  it('does not say none, or name an older one, when the search of closed ones stops at its page limit', async () => {
+    const closed = (sha: string) => gtPull('fix-x', { number: 9, state: 'closed', merged: true, head: { label: 'fix-x', ref: 'refs/pull/9/head', sha, repo_id: 1 } })
+    const find = (f: Fake) => findPrFact(sources(f), 'forge.example', 'owner/repo', 'fix-x', HEAD)
+    const failed = { pr: null, source: 'error' }
+    const f = gitea({ closed: [fullPage, fullPage, [closed(HEAD)]] })
+    assert.deepEqual(await find(f), failed, 'the merged one is on page three')
     assert.equal(f.urls.filter((u) => u.searchParams.get('state') === 'closed').length, 2)
+    assert.deepEqual(await findGt(gitea({ closed: Array(9).fill(fullPage) })), failed)
+    assert.deepEqual(await find(gitea({ closed: [[closed(OTHER), ...fullPage.slice(1)], fullPage] })), failed)
+    assert.deepEqual(await find(gitea({ closed: [[closed(OTHER), null]] })), failed, 'the unreadable entry may be the one')
+    assert.equal((await find(gitea({ closed: [[closed(OTHER)]] }))).source, 'ok')
   })
   it('does not call a draft conflicted: the forge reports every draft as not mergeable', async () => {
     const mergeable = async (extra: Record<string, unknown>) => ((await findGt(gitea({ open: [[gtPull('fix-x', extra)]] }))).pr as { mergeable: string }).mergeable
     assert.equal(await mergeable({ mergeable: false }), 'unknown', 'one look cannot tell a conflict from a check in progress')
     assert.equal(await mergeable({ mergeable: false, draft: true }), 'unknown')
     assert.equal(await mergeable({ mergeable: undefined }), 'unknown')
+  })
+  it('says that a conflict is suspected after one look, and only then', async () => {
+    const suspected = async (extra: Record<string, unknown>) => ((await findGt(gitea({ open: [[gtPull('fix-x', extra)]] }))).pr as { conflictSuspected?: boolean }).conflictSuspected
+    assert.equal(await suspected({ mergeable: false }), true)
+    for (const extra of [{}, { mergeable: undefined }, { mergeable: false, draft: true }]) assert.equal(await suspected(extra), undefined, JSON.stringify(extra))
   })
   it('maps the commit statuses', async () => {
     const ci = async (status: Answer) => {
@@ -260,7 +293,11 @@ describe('findPrFact on Forgejo or Gitea', () => {
     assert.deepEqual(await ci(of('success', 'pending', 'warning')), ['pending', []])
     assert.deepEqual(await ci(of('success', 'warning')), ['unknown', []])
     assert.deepEqual(await ci(of('skipped')), ['none', []])
-    assert.deepEqual(await ci(null), ['none', []])
+    assert.deepEqual(await ci(of()), ['none', []])
+    assert.deepEqual(await ci({ state: '', total_count: 0, statuses: null }), ['none', []], 'how these forges write an empty list')
+    for (const odd of [null, [], 'x', {}, { message: 'odd' }, { statuses: null }, { total_count: 1, statuses: null }, { statuses: {} }, { statuses: [null] }]) {
+      assert.deepEqual(await ci(odd), ['unknown', []], JSON.stringify(odd))
+    }
     assert.deepEqual(await ci({ ...of('success'), total_count: 40 }), ['unknown', []])
   })
   it('is an error when a list or the CI read fails', async () => {
@@ -313,6 +350,56 @@ describe('createPrFactCache', () => {
     await find('forge.example', 'owner/repo', 'fix-x', OTHER)
     assert.ok(f.urls.length > used)
   })
+  describe('with a fresh read', () => {
+    /** One open pull request whose CI is `ci.state`; a CI answer already given waits for `gate` when it is set. */
+    const world = () => {
+      const ci = { state: 'success' as string, down: false, gate: null as Promise<void> | null }
+      const f = fake((u) => (ci.down ? { status: 500 } : u.pathname.endsWith('/status') ? { total_count: 1, statuses: [{ context: 'ci', status: ci.state }] } : [gtPull('fix-x')]))
+      const fetchFn: FetchFn = async (url, init) => {
+        const res = await f.fetchFn(url, init)
+        const body = await res.json()
+        if (ci.gate && url.endsWith('/status')) await ci.gate
+        return { ...res, json: async () => body }
+      }
+      const find = createPrFactCache(sources({ ...f, fetchFn }))
+      const read = async (fresh?: boolean) => {
+        const { pr, source } = await find('forge.example', 'owner/repo', 'fix-x', HEAD, ...(fresh === undefined ? [] : [{ fresh }]))
+        return pr && pr !== 'none' ? pr.ci : source
+      }
+      return { ci, f, read }
+    }
+    it('sees a CI failure behind a green answer, and replaces that answer', async () => {
+      const { ci, f, read } = world()
+      assert.equal(await read(), 'success')
+      ci.state = 'failure'
+      assert.equal(await read(), 'success', 'from memory')
+      assert.equal(await read(false), 'success')
+      assert.equal(await read(true), 'failure')
+      const used = f.urls.length
+      assert.equal(await read(), 'failure')
+      assert.equal(f.urls.length, used)
+    })
+    it('drops the old answer when it fails', async () => {
+      const { ci, read } = world()
+      assert.equal(await read(), 'success')
+      ci.down = true
+      assert.equal(await read(true), 'error')
+      assert.equal(await read(), 'error')
+    })
+    it('does not join a read that began earlier, nor lets that one overwrite it', async () => {
+      const { ci, read } = world()
+      let open = (): void => {}
+      ci.gate = new Promise((resolve) => (open = resolve))
+      const old = read()
+      await new Promise((resolve) => setImmediate(resolve))
+      ci.gate = null
+      ci.state = 'failure'
+      assert.equal(await read(true), 'failure')
+      open()
+      assert.equal(await old, 'success', 'the read that was overtaken')
+      assert.equal(await read(), 'failure')
+    })
+  })
   it('reports a Forgejo conflict only after two looks a minute apart at the same head', async () => {
     let now = 0
     let extra: Record<string, unknown> = { mergeable: false }
@@ -320,7 +407,9 @@ describe('createPrFactCache', () => {
     const find = createPrFactCache(sources(f, { now: () => now }), 10_000)
     const at = async (ms: number): Promise<string> => {
       now = ms
-      return ((await find('forge.example', 'owner/repo', 'fix-x')).pr as { mergeable: string }).mergeable
+      const { mergeable, conflictSuspected } = (await find('forge.example', 'owner/repo', 'fix-x')).pr as { mergeable: string; conflictSuspected?: boolean }
+      assert.equal(conflictSuspected, mergeable === 'unknown' ? true : undefined)
+      return mergeable
     }
     assert.equal(await at(0), 'unknown')
     assert.equal(await at(30_000), 'unknown')
@@ -332,6 +421,28 @@ describe('createPrFactCache', () => {
     assert.equal(await at(160_000), 'yes')
     extra = { ...extra, mergeable: false }
     assert.equal(await at(230_000), 'unknown', 'a clean look starts again')
+  })
+  it('forgets a conflict nobody looked at for a day, and the oldest above the limit', async () => {
+    const memory = createConflictMemory(3)
+    assert.equal(memory('a', HEAD, true, 0), false)
+    assert.equal(memory('a', HEAD, true, MINUTE), true, 'control: confirmed')
+    assert.equal(memory('a', HEAD, true, 2 * DAY), false, 'starts again after a day without a look')
+    for (const key of ['b', 'c', 'd']) memory(key, HEAD, true, 2 * DAY + 1)
+    assert.equal(memory.size(), 3)
+    assert.equal(memory('d', HEAD, true, 2 * DAY + 2 * MINUTE), true)
+    assert.equal(memory('a', HEAD, true, 2 * DAY + 2 * MINUTE), false, 'dropped for d')
+  })
+  it('keeps a limited number of answers', async () => {
+    const f = gitea({ open: [[gtPull('fix-x')]] })
+    const find = createPrFactCache(sources(f))
+    const ask = (branch: string) => find('forge.example', 'owner/repo', branch)
+    await ask('first')
+    for (let i = 0; i < MAX_KEPT_ANSWERS; i++) await ask(`b${i}`)
+    const used = f.urls.length
+    await ask(`b${MAX_KEPT_ANSWERS - 1}`)
+    assert.equal(f.urls.length, used)
+    await ask('first')
+    assert.ok(f.urls.length > used, 'the oldest made room')
   })
   it('does not keep an error', async () => {
     let down = true
@@ -391,31 +502,77 @@ function writeDelta(dir: string, head: string, fromHead: string, round: number, 
   return out
 }
 
+/** A whole-PR run whose only reviewer failed. */
+function writeFailed(dir: string, head: string, finishedAt: string): void {
+  writeVerdictFile(path.join(dir, `owner__repo-7-${head.slice(0, 12)}`), {
+    schema: 1, kind: 'whole', repo: 'owner/repo', number: 7, head, base: BASE, diffHash: 'd'.repeat(64), round: 3, ci: 'success',
+    verdict: 'error', errorKind: 'timeout', providers: [{ name: 'codex', verdict: 'error', errorKind: 'timeout' }], startedAt: '2026-01-01T00:00:00.000Z', finishedAt
+  })
+}
+
 describe('reviewFactFor', () => {
   after(() => tmpDirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true })))
 
   it('reads a clean verdict', () => {
     const dir = runs()
     const runDir = writeRun(dir, HEAD, 'clean', 1)
-    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD), { review: { head: HEAD, verdict: 'clean', round: 1, scope: 'whole', runDir }, source: 'ok' })
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD), { review: { head: HEAD, verdict: 'clean', round: 1, scope: 'whole', basis: 'whole', runDir }, source: 'ok' })
     assert.equal((reviewFactFor(dir, 'Owner/Repo', 7, HEAD).review as { verdict: string }).verdict, 'clean')
   })
   it('reads findings of round 2', () => {
     const dir = runs()
     writeRun(dir, OTHER, 'findings', 1)
     const runDir = writeRun(dir, HEAD, 'findings', 2)
-    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD).review, { head: HEAD, verdict: 'findings', round: 2, scope: 'whole', runDir })
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD).review, { head: HEAD, verdict: 'findings', round: 2, scope: 'whole', basis: 'whole', runDir })
   })
   it('counts whole-PR rounds only, and marks a delta run', () => {
     const dir = runs()
     writeRun(dir, OTHER, 'findings', 1, '2026-01-01T01:00:00.000Z')
     writeRun(dir, BASE, 'findings', 2, '2026-01-01T02:00:00.000Z')
     const delta = writeDelta(dir, HEAD, BASE, 3, '2026-01-01T03:00:00.000Z')
-    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD).review, { head: HEAD, verdict: 'clean', round: 2, scope: 'delta', runDir: delta })
+    assert.deepEqual(reviewFactFor(dir, 'owner/repo', 7, HEAD).review, { head: HEAD, verdict: 'clean', round: 2, scope: 'delta', fromHead: BASE, basis: 'delta-unanchored', runDir: delta })
     const next = 'e'.repeat(40)
     writeRun(dir, next, 'clean', 4, '2026-01-01T04:00:00.000Z')
     assert.equal((reviewFactFor(dir, 'owner/repo', 7, next).review as { round: number }).round, 3)
     assert.equal((reviewFactFor(dir, 'owner/repo', 7, HEAD).review as { round: number }).round, 2, 'a later whole round is not counted')
+  })
+  describe('says what a delta verdict rests on', () => {
+    const sha = (c: string) => c.repeat(40)
+    const at = (hour: number) => `2026-01-01T${String(hour).padStart(2, '0')}:00:00.000Z`
+    const [R1, R2, R3, D1, D2] = ['1', '2', '3', '4', '5'].map(sha)
+    const rounds = (dir: string, ...heads: string[]) => heads.forEach((h, i) => writeRun(dir, h, 'findings', i + 1, at(i + 1)))
+    const basis = (dir: string, head: string) => (reviewFactFor(dir, 'owner/repo', 7, head).review as { basis: string }).basis
+    const cases: Array<[string, (dir: string) => void, string, string]> = [
+      ['a delta from the third whole round', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D1, R3, 4, at(5)) }, D1, 'delta-chain'],
+      ['a delta from a delta from the third whole round', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D1, R3, 4, at(5), 'findings'); writeDelta(d, D2, D1, 5, at(6)) }, D2, 'delta-chain'],
+      ['a delta after no whole round', (d) => { writeDelta(d, D1, R3, 1, at(5)) }, D1, 'delta-unanchored'],
+      ['a delta after two whole rounds', (d) => { rounds(d, R1, R2); writeDelta(d, D1, R2, 3, at(5)) }, D1, 'delta-unanchored'],
+      ['a third whole round that came after the delta', (d) => { rounds(d, R1, R2); writeDelta(d, D1, R2, 3, at(5)); writeRun(d, R3, 'findings', 4, at(6)) }, D1, 'delta-unanchored'],
+      ['a delta from a head nobody reviewed', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D2, D1, 4, at(5)) }, D2, 'delta-unanchored'],
+      ['a delta from a round before the last one', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D1, R2, 4, at(5)) }, D1, 'delta-unanchored'],
+      ['a gap in the chain', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D1, sha('6'), 4, at(5)); writeDelta(d, D2, D1, 5, at(6)) }, D2, 'delta-unanchored'],
+      ['a link that was reviewed only later', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D2, D1, 4, at(5)); writeDelta(d, D1, R3, 5, at(6)) }, D2, 'delta-unanchored'],
+      ['deltas that start from each other', (d) => { rounds(d, R1, R2, R3); writeDelta(d, D1, D2, 4, at(5)); writeDelta(d, D2, D1, 5, at(5)) }, D1, 'delta-unanchored'],
+      ['a last round whose reviewers failed', (d) => { rounds(d, R1, R2); writeFailed(d, R3, at(3)); writeDelta(d, D1, R3, 4, at(5)) }, D1, 'delta-unanchored']
+    ]
+    for (const [name, write, head, want] of cases) {
+      it(`${name}: ${want}`, () => {
+        const dir = runs()
+        write(dir)
+        assert.equal(basis(dir, head), want)
+      })
+    }
+    it('and prefers the whole review, then the chained delta, when a head has several clean runs', () => {
+      const dir = runs()
+      rounds(dir, R1, R2, R3)
+      writeDelta(dir, D1, R3, 4, at(5))
+      writeDelta(dir, D1, R1, 4, at(6))
+      const review = reviewFactFor(dir, 'owner/repo', 7, D1).review as { basis: string; fromHead?: string }
+      assert.deepEqual([review.basis, review.fromHead], ['delta-chain', R3])
+      writeRun(dir, D1, 'clean', 4, at(4))
+      const whole = reviewFactFor(dir, 'owner/repo', 7, D1).review as { basis: string; fromHead?: string }
+      assert.deepEqual([whole.basis, 'fromHead' in whole], ['whole', false])
+    })
   })
   it('takes the run that finished last on a head', () => {
     const dir = runs()

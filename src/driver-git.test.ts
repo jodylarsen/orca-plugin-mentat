@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
-import { GIT_MAX_OUTPUT_BYTES, buildGitArgs, buildGitEnv, collectGitFact, createGitRunner, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitRunner } from './driver-git'
+import { GIT_MAX_CONCURRENT, GIT_MAX_OUTPUT_BYTES, buildGitArgs, buildGitEnv, collectGitFact, createGitRunner, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitExec, type GitRunner } from './driver-git'
 
 const OID = 'a'.repeat(40)
 const header = (...extra: string[]): string => [`# branch.oid ${OID}`, '# branch.head fix-x', ...extra].join('\n')
@@ -121,6 +121,39 @@ describe('buildGitArgs', () => {
     assert.deepEqual(tail(['--no-replace-objects', '--work-tree=.', 'status'], 2), ['status', '--ignore-submodules=dirty'])
     // No command at all: the arguments pass through unchanged.
     assert.deepEqual(tail(['-c', 'a=b'], 2), ['-c', 'a=b'])
+  })
+})
+
+describe('createGitRunner', () => {
+  it('runs at most four git processes at a time over all runners, and every call in the end', async () => {
+    const waiting: Array<() => void> = []
+    let peak = 0
+    const exec: GitExec = (_file, _args, _options, done) => {
+      waiting.push(() => done(null, 'out', ''))
+      peak = Math.max(peak, waiting.length)
+    }
+    const runners = [createGitRunner(1000, exec), createGitRunner(2000, exec)]
+    const calls = Array.from({ length: 11 }, (_, i) => runners[i % 2]('/work/repo', ['status']))
+    let ended = 0
+    while (ended < calls.length) {
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.ok(waiting.length > 0, 'the next call starts when one ends')
+      waiting.shift()!()
+      ended += 1
+    }
+    assert.ok((await Promise.all(calls)).every((r) => r.code === 0 && r.stdout === 'out'))
+    assert.deepEqual([GIT_MAX_CONCURRENT, peak], [4, 4])
+  })
+  it('gives the place back when git fails or cannot be started', async () => {
+    const failed: GitExec = (_file, _args, _options, done) => done(Object.assign(new Error('no'), { code: 'ENOENT' }), '', '')
+    const throws: GitExec = () => {
+      throw new Error('bad argument')
+    }
+    for (const exec of [failed, throws]) {
+      const run = createGitRunner(1000, exec)
+      const got = await Promise.all(Array.from({ length: 9 }, () => run('/work/repo', ['status'])))
+      assert.ok(got.every((r) => r.code === null && r.stderr !== ''))
+    }
   })
 })
 
@@ -379,6 +412,7 @@ describe('collectGitFact on a real repository', { skip: hasGit ? false : 'git is
       upstream: null,
       ahead: null,
       base: 'main',
+      baseRef: 'main',
       aheadOfBase: 1,
       mergedIntoBase: false,
       mainCheckout: true,
@@ -423,13 +457,38 @@ describe('collectGitFact on a real repository', { skip: hasGit ? false : 'git is
     assert.equal((await collectGitFact(nodeGitRunner, dir, 'main'))?.fact.mainCheckout, true)
   })
 
+  it('never compares with another branch when the named base is missing', async () => {
+    const { dir, git } = makeRepo()
+    git('update-ref', 'refs/remotes/origin/main', 'fix-x')
+    const got = await collectGitFact(nodeGitRunner, dir, 'release')
+    assert.ok(got)
+    const { base, baseRef, aheadOfBase, mergedIntoBase } = got.fact
+    assert.deepEqual([base, baseRef, aheadOfBase, mergedIntoBase, got.mergeBase], ['release', null, null, null, null])
+    git('update-ref', 'refs/remotes/origin/release', 'main')
+    const found = await collectGitFact(nodeGitRunner, dir, 'release')
+    assert.deepEqual([found?.fact.baseRef, found?.fact.aheadOfBase, found?.fact.mergedIntoBase], ['origin/release', 1, false], 'once it is there')
+  })
+
+  it('names the exact ref it compared with: the remote branch, a local one without a remote, or the default', async () => {
+    const { dir, git } = makeRepo()
+    const refs = async (hint: string) => {
+      const fact = (await collectGitFact(nodeGitRunner, dir, hint))?.fact
+      return [fact?.base, fact?.baseRef]
+    }
+    assert.deepEqual(await refs('main'), ['main', 'main'], 'only a local base')
+    assert.deepEqual(await refs(''), [null, null], 'a local branch is never the default')
+    git('update-ref', 'refs/remotes/origin/main', 'main')
+    assert.deepEqual(await refs('main'), ['main', 'origin/main'])
+    assert.deepEqual(await refs(''), ['main', 'origin/main'], 'no base named')
+  })
+
   it('prefers the remote branch, then the remote default, then main, and has no base without one', async () => {
     const { dir, git } = makeRepo()
     assert.equal((await collectGitFact(nodeGitRunner, dir, ''))?.fact.base, null)
     assert.equal((await collectGitFact(nodeGitRunner, dir, ''))?.fact.aheadOfBase, null)
     git('update-ref', 'refs/remotes/origin/main', 'fix-x')
     assert.equal((await collectGitFact(nodeGitRunner, dir, 'main'))?.fact.aheadOfBase, 0, 'origin/main, not the local main')
-    assert.equal((await collectGitFact(nodeGitRunner, dir, 'no-such'))?.fact.base, 'main')
+    assert.equal((await collectGitFact(nodeGitRunner, dir, ''))?.fact.base, 'main')
     git('update-ref', 'refs/remotes/origin/develop', 'main')
     git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/develop')
     assert.equal((await collectGitFact(nodeGitRunner, dir, ''))?.fact.base, 'develop')

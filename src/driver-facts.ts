@@ -16,11 +16,20 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { slugProject } from './blocker-document'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
-import type { ProjectBriefingStatus } from './protocol'
+import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
 import { deriveSessionState } from './session-states'
-import { TERMINAL_LIST_LIMIT, isProjectExcluded, type CliRunner } from './supervisor-state'
+import {
+  TERMINAL_LIST_LIMIT,
+  isProjectExcluded,
+  ledgerWarning,
+  readDecisionDrafts,
+  readLedgerDetailed,
+  type CliRunner,
+  type SupervisorPaths
+} from './supervisor-state'
 
 /** An agent's last message is kept to this length. */
 export const LAST_MESSAGE_MAX_CHARS = 2_000
@@ -163,6 +172,9 @@ export function sessionFact(agent: unknown, terminal: unknown | undefined, signa
 // Roles and holds
 // ---------------------------------------------------------------------------
 
+/** A role the driver never touches. */
+export type ProtectedRole = 'supervisor' | 'question' | 'briefing'
+
 /** Where roles are read from. `null`: could not be read. */
 export interface RoleSources {
   supervisorHandles: readonly string[] | null
@@ -171,17 +183,27 @@ export interface RoleSources {
   briefingHandles: readonly string[] | null
   /** Treat "no supervisor is known at all" as not known, rather than as there being none. */
   requireSupervisor?: boolean
+  /**
+   * Roles by Orca session ID, which stays when the handle changes: what the sources say now and
+   * what they said before. Null: not known, so no session may be driven. Absent: no memory is
+   * wired, and only the handles protect a session.
+   */
+  protectedSessions?: ReadonlyMap<string, ProtectedRole> | null
+  /** Sessions Orca listed twice with different facts: which handle is theirs is not known, so neither is their role. */
+  ambiguousSessions?: ReadonlySet<string>
 }
 
 export function roleFact(identity: SessionIdentity, sources: RoleSources): RoleFact {
-  const { supervisorHandles, supervisorSessionIds = [], askSessions, briefingHandles, requireSupervisor = false } = sources
+  const { supervisorHandles, supervisorSessionIds = [], askSessions, briefingHandles, requireSupervisor = false, protectedSessions } = sources
   const holdsHandle = (handles: readonly string[] | null): boolean => identity.handle !== undefined && (handles ?? []).includes(identity.handle)
+  const remembered = protectedSessions?.get(identity.sessionId)
   const noSupervisorKnown = (supervisorHandles ?? []).length === 0 && supervisorSessionIds.length === 0
+  const unread = [supervisorHandles, askSessions, briefingHandles, protectedSessions].includes(null) || sources.ambiguousSessions?.has(identity.sessionId) === true
   return {
-    supervisor: holdsHandle(supervisorHandles) || supervisorSessionIds.includes(identity.sessionId),
-    question: holdsHandle(askSessions),
-    briefing: holdsHandle(briefingHandles),
-    unknown: supervisorHandles === null || askSessions === null || briefingHandles === null || (requireSupervisor && noSupervisorKnown)
+    supervisor: holdsHandle(supervisorHandles) || supervisorSessionIds.includes(identity.sessionId) || remembered === 'supervisor',
+    question: holdsHandle(askSessions) || remembered === 'question',
+    briefing: holdsHandle(briefingHandles) || remembered === 'briefing',
+    unknown: unread || (requireSupervisor && noSupervisorKnown)
   }
 }
 
@@ -208,12 +230,34 @@ export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldF
   }
 }
 
+/** A project's owner questions without an answer. `error`: they could not be read, and `drafts` says nothing. */
+export interface OpenDrafts {
+  project: string
+  drafts: readonly DecisionDraft[]
+  error?: string
+}
+
+/** The terminals of the sessions that raised these questions. The caller must check for an `error` first. */
+export function openQuestionHandles(open: readonly OpenDrafts[]): Set<string> {
+  return new Set(open.flatMap((p) => p.drafts.flatMap((d) => str(d.terminal) ?? [])))
+}
+
 /**
- * Terminals whose owner question is still pending. A status that carries an `error` lists no
- * drafts because it could not read them: the caller must check for that.
+ * Every decision draft the owner has not answered. One that was handed to a session (`sent`) is
+ * still open: that only says who asks. `getBriefingStatuses` leaves those out of `pendingDrafts`.
  */
-export function openQuestionHandles(statuses: readonly ProjectBriefingStatus[]): Set<string> {
-  return new Set(statuses.flatMap((s) => s.pendingDrafts.flatMap((d) => str(d.terminal) ?? [])))
+export function readOpenDrafts(paths: SupervisorPaths, excludedProjects?: string): OpenDrafts[] {
+  const projects = (readTextIfPresent(path.join(paths.plansDir, 'projects')) ?? '').split(/\s+/).filter((p) => /^[a-z0-9-]+$/.test(p))
+  const ledger = readLedgerDetailed(paths)
+  const ledgerError = ledgerWarning(ledger)
+  return projects
+    .filter((project) => !isProjectExcluded(project, excludedProjects))
+    .map((project) => {
+      const { drafts, error: draftError } = readDecisionDrafts(paths, project)
+      const answered = new Set(ledger.events.filter((e) => e.project === project && e.kind === 'answer').flatMap((e) => (e.ids ?? []).map(String)))
+      const error = [draftError, ledgerError].filter(Boolean).join('; ')
+      return { project, drafts: drafts.filter((d) => !answered.has(String(d.id))), ...(error ? { error } : {}) }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +271,18 @@ export function openQuestionHandles(statuses: readonly ProjectBriefingStatus[]):
 export function statusSinceFor(previous: { status: string; since: number } | undefined, status: string, updatedAt: number | undefined, now: number): number {
   if (previous) return previous.status === status ? previous.since : now
   return updatedAt !== undefined && updatedAt >= EARLIEST_SANE_MS && updatedAt <= now ? updatedAt : now
+}
+
+const MAX_SESSION_TIMES = 2_000
+
+/**
+ * Keeps a memory of session times (or anything else by session or pane key) from growing without
+ * end: drops the keys not in `present`, which must come from a complete list, then those set first.
+ * Changes `memory` itself, which lives as long as the driver.
+ */
+export function pruneSessionTimes(memory: Map<string, unknown>, present: ReadonlySet<string>, limit: number = MAX_SESSION_TIMES): void {
+  for (const key of [...memory.keys()]) if (!present.has(key)) memory.delete(key)
+  for (const key of [...memory.keys()].slice(0, Math.max(0, memory.size - limit))) memory.delete(key)
 }
 
 /** When this machine booted, from the current time and `os.uptime()`. */
@@ -257,15 +313,43 @@ async function readList(cli: CliRunner, args: string[], key: string): Promise<{ 
   }
 }
 
-/** Every agent and terminal of this machine's Orca. Not ok when either list failed or is incomplete: the pass then does nothing. */
-export async function listSessions(cli: CliRunner): Promise<{ ok: true; agents: unknown[]; terminals: unknown[] } | { ok: false; reason: string }> {
+/** What a session is doing. Left out of a session whose rows disagree, so that its status is unknown. */
+const ACTIVITY_FIELDS: ReadonlySet<string> = new Set(['state', 'mainAgentState', 'workingMode', 'lastAssistantMessage', 'updatedAt'])
+
+/** What all rows of one session agree on, without its activity. */
+function agreedRow(rows: readonly Json[]): Json {
+  return Object.fromEntries(Object.entries(rows[0]).filter(([key, value]) => !ACTIVITY_FIELDS.has(key) && rows.every((r) => isDeepStrictEqual(r[key], value))))
+}
+
+/** One row for each session: equal rows are one, and rows that disagree leave only what they agree on. */
+function uniqueSessions(agents: readonly unknown[]): { agents: unknown[]; ambiguous: string[] } {
+  const groups = new Map<unknown, Json[]>()
+  for (const agent of agents) {
+    const row = rec(agent)
+    const id = str(row.orcaSessionId)
+    // A row without an ID is nobody's double: it stands by itself.
+    const key = id ? JSON.stringify([row.hostId ?? 'local', id]) : agent
+    groups.set(key, [...(groups.get(key) ?? []), row])
+  }
+  const all = [...groups.values()].map((rows) => ({ rows, same: rows.every((r) => isDeepStrictEqual(r, rows[0])) }))
+  return {
+    agents: all.map(({ rows, same }) => (same ? rows[0] : agreedRow(rows))),
+    ambiguous: all.flatMap(({ rows, same }) => (same ? [] : str(rows[0].orcaSessionId) ?? []))
+  }
+}
+
+/** Every agent and terminal of this machine's Orca. Not ok when either list failed or is incomplete: the pass then does nothing. A session listed twice with different facts is in `ambiguous`. */
+export async function listSessions(
+  cli: CliRunner
+): Promise<{ ok: true; agents: unknown[]; terminals: unknown[]; ambiguous?: ReadonlySet<string> } | { ok: false; reason: string }> {
   const [agents, terminals] = await Promise.all([
     readList(cli, ['agent', 'list', '--environment', 'local'], 'agents'),
     readList(cli, ['terminal', 'list', '--environment', 'local', '--limit', String(TERMINAL_LIST_LIMIT)], 'terminals')
   ])
   if (!agents.ok) return agents
   if (!terminals.ok) return terminals
-  return { ok: true, agents: agents.items, terminals: terminals.items }
+  const unique = uniqueSessions(agents.items)
+  return { ok: true, agents: unique.agents, terminals: terminals.items, ...(unique.ambiguous.length > 0 ? { ambiguous: new Set(unique.ambiguous) } : {}) }
 }
 
 /** `true` or `false` where Orca gave a verdict, undefined where it did not look. */
@@ -276,20 +360,15 @@ function waitVerdict(row: Json): boolean | undefined {
 
 /**
  * Whether each terminal's agent is parked on a prompt only a person may answer, by handle. Null when
- * the call failed. A handle missing from the map was not looked at. Rows carry their handle in
+ * the call failed or its list is incomplete. A handle missing from the map was not looked at. Rows carry their handle in
  * `address`; pass the terminals of the same pass to join by pane as well.
  */
 export async function readPermissionWaits(cli: CliRunner, terminals: readonly unknown[] = []): Promise<Map<string, boolean> | null> {
-  let worktrees: readonly unknown[] | null
-  try {
-    worktrees = list(rec(await cli(['worktree', 'ps', '--environment', 'local', '--agent-wait', '--limit', WORKTREE_PS_LIMIT])).worktrees)
-  } catch {
-    // Not looked at, which is what null says.
-    return null
-  }
-  if (!worktrees) return null
+  const read = await readList(cli, ['worktree', 'ps', '--environment', 'local', '--agent-wait', '--limit', WORKTREE_PS_LIMIT], 'worktrees')
+  // Not looked at everywhere, which is what null says.
+  if (!read.ok) return null
   const waits = new Map<string, boolean>()
-  for (const row of worktrees.flatMap((w) => list(rec(w).agents) ?? []).map(rec)) {
+  for (const row of read.items.flatMap((w) => list(rec(w).agents) ?? []).map(rec)) {
     const address = str(row.address)
     const handle = str(rec(terminalOf(row, terminals)).handle) ?? (address?.startsWith(TERMINAL_HANDLE_PREFIX) ? address : undefined)
     const verdict = waitVerdict(row)
@@ -352,6 +431,8 @@ export interface RoleSourceDeps {
   readAskSessions: () => string | null
   /** The briefing runner's record as stored (`briefing.ledger`); nothing when none was stored yet. */
   readBriefingRecord: () => Promise<unknown>
+  /** What keeps a role when a handle changes or a record forgets a session. Pass the session lists along with it. */
+  protectedMemory?: ProtectedMemory
 }
 
 /** The strings of a list, or null when it is not a list of non-empty strings only. */
@@ -381,15 +462,125 @@ async function orNull<T>(read: () => T | Promise<T>): Promise<T | null> {
   }
 }
 
-/** Where every role is read from. A source that cannot be read, or holds something else than handles, is null. */
-export async function collectRoleSources(deps: RoleSourceDeps): Promise<RoleSources> {
+/** What `listSessions` read, as far as roles need it. */
+export interface SessionLists {
+  agents: readonly unknown[]
+  terminals: readonly unknown[]
+  ambiguous?: ReadonlySet<string>
+}
+
+/** The sessions the handles in `sources` belong to now, with their role. */
+function rolesByListing({ agents, terminals }: SessionLists, sources: RoleSources): Map<string, ProtectedRole> {
+  const byRole: Array<[ProtectedRole, readonly string[] | null]> = [
+    ['supervisor', sources.supervisorHandles],
+    ['question', sources.askSessions],
+    ['briefing', sources.briefingHandles]
+  ]
+  const entries = agents.map(rec).flatMap((agent): Array<[string, ProtectedRole]> => {
+    const sessionId = str(agent.orcaSessionId)
+    const handles = [str(rec(terminalOf(agent, terminals)).handle), str(agent.terminalHandle)]
+    const role = byRole.find(([, known]) => handles.some((h) => h !== undefined && known?.includes(h)))?.[0]
+    return sessionId && role ? [[sessionId, role]] : []
+  })
+  return new Map(entries)
+}
+
+/** Adds the roles seen now to the memory and gives both. Throws when the memory cannot be read or written. */
+function rememberRoles(memory: ProtectedMemory, lists: SessionLists, now: ReadonlyMap<string, ProtectedRole>): Map<string, ProtectedRole> {
+  memory.noteListed(new Set(lists.agents.flatMap((a) => str(rec(a).orcaSessionId) ?? [])))
+  const known = memory.readProtected()
+  for (const [sessionId, role] of now) if (!known.has(sessionId)) memory.rememberProtected(sessionId, role)
+  return new Map([...now, ...known])
+}
+
+/**
+ * Where every role is read from. A source that cannot be read, or holds something else than handles,
+ * is null. With `lists` the supervisor's session ID is given too, and with a memory every session
+ * once seen with a role. A memory without the lists could miss a new session, so it counts as unread.
+ */
+export async function collectRoleSources(deps: RoleSourceDeps, lists?: SessionLists): Promise<RoleSources> {
   const [resolved, askSessions, briefingHandles] = await Promise.all([
     orNull(deps.supervisorHandle),
     orNull(() => parseAskSessions(deps.readAskSessions())),
     orNull(async () => parseBriefingHandles(await deps.readBriefingRecord()))
   ])
   const supervisorHandles = resolved === null ? null : [...new Set([resolved, deps.supervisorTerminal ?? ''].filter(Boolean))]
-  return { supervisorHandles, askSessions, briefingHandles }
+  const sources: RoleSources = { supervisorHandles, askSessions, briefingHandles }
+  const seen = lists ? rolesByListing(lists, sources) : null
+  const { protectedMemory: memory } = deps
+  return {
+    ...sources,
+    ...(seen ? { supervisorSessionIds: [...seen].filter(([, role]) => role === 'supervisor').map(([id]) => id) } : {}),
+    ...(lists?.ambiguous ? { ambiguousSessions: lists.ambiguous } : {}),
+    ...(memory ? { protectedSessions: seen && lists ? await orNull(() => rememberRoles(memory, lists, seen)) : null } : {})
+  }
+}
+
+/** Remembers which sessions were seen with a role. Every method throws when the store fails. */
+export interface ProtectedMemory {
+  readProtected: () => ReadonlyMap<string, ProtectedRole>
+  rememberProtected: (sessionId: string, role: ProtectedRole) => void
+  /** Told which sessions Orca lists, from a complete list only: the others are forgotten after a while. */
+  noteListed: (sessionIds: ReadonlySet<string>) => void
+}
+
+export interface ProtectedStore {
+  /** The stored text; null when nothing was stored yet: `() => readTextIfPresent(file)`. */
+  read: () => string | null
+  /** Must replace the text whole (temporary file, then rename). */
+  write: (text: string) => void
+  now: () => number
+}
+
+/** A session Orca no longer lists keeps its role this long: a resumed session comes back with its ID. */
+const PROTECTED_KEEP_MS = 30 * 24 * 60 * 60_000
+/** How far behind the stored "last listed" time may be, so that not every pass writes. */
+const PROTECTED_REFRESH_MS = 60 * 60_000
+const PROTECTED_LIMIT = 2_000
+const PROTECTED_SCHEMA = 1
+const PROTECTED_ROLES: ReadonlySet<unknown> = new Set<ProtectedRole>(['supervisor', 'question', 'briefing'])
+
+type ProtectedEntries = ReadonlyArray<readonly [string, { role: ProtectedRole; seenAt: number }]>
+
+function parseProtected(text: string | null): ProtectedEntries {
+  if (text === null) return []
+  const raw = rec(JSON.parse(text))
+  const { sessions } = raw
+  if (raw.schema !== PROTECTED_SCHEMA || sessions === null || typeof sessions !== 'object' || Array.isArray(sessions)) throw new Error('not a list of protected sessions')
+  return Object.entries(sessions).map(([id, value]) => {
+    const { role, seenAt } = rec(value)
+    if (!PROTECTED_ROLES.has(role) || typeof seenAt !== 'number') throw new Error('a protected session has no role or time')
+    return [id, { role: role as ProtectedRole, seenAt }] as const
+  })
+}
+
+/**
+ * The memory over one stored text, read each time so that it outlives a reload and another window's
+ * writes are seen. At `limit` sessions the longest unlisted make room; when all are still listed,
+ * remembering throws, and the roles are then unknown rather than forgotten.
+ */
+export function createProtectedMemory(store: ProtectedStore, limit: number = PROTECTED_LIMIT): ProtectedMemory {
+  const load = (): ProtectedEntries => parseProtected(store.read())
+  const save = (entries: ProtectedEntries): void => store.write(`${JSON.stringify({ schema: PROTECTED_SCHEMA, sessions: Object.fromEntries(entries) })}\n`)
+  return {
+    readProtected: () => new Map(load().map(([id, { role }]) => [id, role])),
+    rememberProtected: (sessionId, role) => {
+      const now = store.now()
+      const others = load().filter(([id]) => id !== sessionId)
+      const excess = Math.max(0, others.length + 1 - limit)
+      const unlisted = others.filter(([, e]) => now - e.seenAt > 2 * PROTECTED_REFRESH_MS).sort(([, a], [, b]) => a.seenAt - b.seenAt)
+      if (unlisted.length < excess) throw new Error(`more than ${limit} sessions have a role`)
+      const dropped = new Set(unlisted.slice(0, excess).map(([id]) => id))
+      save([...others.filter(([id]) => !dropped.has(id)), [sessionId, { role, seenAt: now }]])
+    },
+    noteListed: (sessionIds) => {
+      const now = store.now()
+      const entries = load()
+      const isStale = ([id, e]: ProtectedEntries[number]): boolean => (sessionIds.has(id) ? now - e.seenAt > PROTECTED_REFRESH_MS : now - e.seenAt > PROTECTED_KEEP_MS)
+      if (!entries.some(isStale)) return
+      save(entries.flatMap((entry) => (!isStale(entry) ? [entry] : sessionIds.has(entry[0]) ? [[entry[0], { ...entry[1], seenAt: now }] as const] : [])))
+    }
+  }
 }
 
 export interface HoldSourceDeps {
@@ -399,6 +590,18 @@ export interface HoldSourceDeps {
   excludedProjects?: string
   /** `getBriefingStatuses`. */
   readBriefingStatuses: () => ProjectBriefingStatus[]
+  /** `readOpenDrafts`. Without it, holds are an error as soon as any question was ever handed out: it may still be open. */
+  readOpenDrafts?: () => OpenDrafts[]
+}
+
+/** The open questions as far as the briefing statuses show them, which is up to the first hand-out. */
+function pendingAsOpen(statuses: readonly ProjectBriefingStatus[]): OpenDrafts[] {
+  return statuses.map(({ project, pendingDrafts, cooldownUntil }) => ({
+    project,
+    drafts: pendingDrafts,
+    // Set by the first question handed out, and never cleared.
+    ...(cooldownUntil > 0 ? { error: 'questions were handed out, and whether they are answered was not read' } : {})
+  }))
 }
 
 /** Everything that can hold a session back, or why it could not all be read: the pass then drives nothing. */
@@ -407,14 +610,15 @@ export function collectHoldSources(deps: HoldSourceDeps): { sources: HoldSources
     const paused = deps.readPaused()
     if (paused.error) return { error: reasonOf('paused list', paused.error) }
     const statuses = deps.readBriefingStatuses()
-    const unread = statuses.find((s) => s.error)
+    const open = deps.readOpenDrafts ? deps.readOpenDrafts() : pendingAsOpen(statuses)
+    const unread = [...statuses, ...open].find((s) => s.error)
     if (unread) return { error: reasonOf(`owner questions of ${unread.project}`, unread.error) }
     return {
       sources: {
         pausedProjects: new Set(paused.projects),
         pausedAgents: new Set(paused.agents),
         excluded: (project) => isProjectExcluded(project, deps.excludedProjects),
-        openQuestionHandles: openQuestionHandles(statuses)
+        openQuestionHandles: openQuestionHandles(open)
       }
     }
   } catch (err: unknown) {
