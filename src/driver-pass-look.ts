@@ -4,9 +4,11 @@
  * what it would do there, made by the same rules and limits, so that the journal's `would` lines are
  * the messages act mode would have sent.
  */
-import { listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
-import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, readWorld, shadowOf, type FactContext, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
-import { errorText, type Outcome, type PassRun } from './driver-pass-run'
+import { holdFact, holdReason, listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
+import { doubleHold } from './driver-double-holds'
+import { canonicalPath } from './driver-place'
+import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, pinProblemOf, readWorld, rulesFor, shadowOf, type FactContext, type FactDeps, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
+import { errorText, type DriverPassDeps, type GateRunRequest, type Outcome, type PassRun } from './driver-pass-run'
 import { cleanText } from './driver-scrub'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { readRecord } from './driver-store'
@@ -152,6 +154,29 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings, now, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
   if (shadowedBy !== undefined) return `the work is carried by another session now: ${shadowedBy}`
   return (real ? deps.mayAct(target.identity.project) : null) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }
+}
+
+/**
+ * Why a gate may not run now in the worktree of a run that began, or null: what the second look asks of the
+ * place, read again. The session's own turn and its message do not matter to a gate.
+ */
+export async function gatePlaceProblem(deps: Pick<DriverPassDeps, keyof FactDeps | 'now' | 'readPolicy' | 'settingsNow'>, { identity, worktreePath }: Pick<GateRunRequest, 'identity' | 'worktreePath'>): Promise<string | null> {
+  const git = await createGitReader(deps.git)(worktreePath, '')
+  if (!git) return 'git could not be read in the worktree'
+  if ('configChanged' in git) return git.configChanged
+  const read = await readWorld(deps, deps.now())
+  if (!read.ok) return read.reason
+  if (read.world.problems[0]) return read.world.problems[0]
+  // From here to the gate nothing is waited for.
+  const names = deps.memory.repoNames
+  const holds = deps.holds(undefined, names ?? undefined)
+  if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`
+  const own = holdReason(holdFact(identity, holds.sources))
+  if (own) return own
+  const held = doubleHold(read.world.doubles, canonicalPath(worktreePath), holds.sources)
+  if (held) return `another session in this worktree is ${held === 'paused' ? 'paused' : 'waiting for an answer to an owner question'}, and Orca lists it twice`
+  const rules = rulesFor(deps.readPolicy().config, identity.project, { ...deps.settingsNow(), repoNames: names })
+  return rules ? pinProblemOf(rules, git.fact) : 'the approved rules have no project for this repository'
 }
 
 export const changedReason = (d: DriverDecision): string => d.held ?? `the work is now ${workStateLabel(d.state)}`

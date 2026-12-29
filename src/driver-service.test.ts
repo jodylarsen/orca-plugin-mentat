@@ -15,7 +15,7 @@ import { LONG_PASS_MS } from './driver-watchdog'
 import type { PluginSettings } from './protocol'
 import type { TestRunResult } from './pr-lifecycle-test'
 import { policySha256 } from './quality-gates'
-import { FakeWorld, HOUR, MINUTE, T0, passDeps, pluginSettings, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { agentRow, FakeWorld, HOUR, MINUTE, T0, passDeps, pluginSettings, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 
 const DIRTY = tree({ dirty: 1 })
 const INTERVAL = 120_000
@@ -460,6 +460,53 @@ describe('the gate job', () => {
       assert.equal(s.gateCalls.length, 1)
       assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), why)
     }
+  })
+
+  describe('that is held by something new during its first gate', () => {
+    const THREE = JSON.stringify({ schema: 1, projects: { example: { base: 'main', repo: 'owner/repo', gates: ['lint', 'test', 'build'].map((id) => ({ id, kind: id === 'test' ? 'test' : 'lint', argv: [id] })) } } })
+    /** `s2` runs the gates in the worktree of `s1`, which Orca lists twice. */
+    const beside = async () => {
+      const s = await started(THREE, (world) => {
+        const [s1] = world.sessions
+        world.add([session('s2', { worktree: s1.worktree, updatedAt: T0 - 2 * HOUR }), world.trees.get(s1.worktree)!])
+        world.extraAgents = [{ ...agentRow(s1), title: 'Another title', paneKey: 'tab-b:leaf-b' }]
+      })
+      assert.deepEqual([s.gateCalls.length, recordOf(s.dir, 's2').intent?.action], [1, 'run-gates'])
+      return s
+    }
+    type Started = Awaited<ReturnType<typeof beside>>
+    const changes: Array<[string, (s: Started) => void, RegExp]> = [
+      ['the double is paused under a pane only one row names', (s) => s.world.pausedAgents.add('agent:local:tab-b:leaf-b'), /worktree is paused/],
+      ['the double has an open owner question', (s) => s.world.questions.add('term_s1'), /owner question/],
+      ['its own session has an open owner question', (s) => s.world.questions.add('term_s2'), /owner question/],
+      ['the origin is another repository', (s) => { for (const t of s.world.trees.values()) t.origin = 'https://forge.example/other/repo.git' }, /rules name "owner\/repo"/],
+      ['another repository gets the same name', (s) => { s.world.repos = ['example', 'Example'] }, /no project for this repository/],
+      ['the sessions cannot be listed', (s) => { s.world.truncated = true }, /agent list|terminal list/]
+    ]
+    for (const [name, change, why] of changes) {
+      it(`starts no further gate when ${name}, and is called off, not failed`, async () => {
+        const s = await beside()
+        change(s)
+        s.gateCalls[0].finish()
+        await s.timers.settle()
+        assert.equal(s.gateCalls.length, 1)
+        const record = recordOf(s.dir, 's2')
+        assert.deepEqual([record.intent, record.receipts.map((r) => [r.gateId, r.passed])], [null, [['lint', true]]])
+        const results = readJournalTail(s.deps.paths, 50).filter((e) => e.event === 'gate-result')
+        assert.deepEqual(results.map((e) => e.result).sort(), ['done', 'unknown'])
+        assert.match(results.map((e) => e.detail).join('\n'), why)
+        assert.match(results.map((e) => e.detail).join('\n'), /called off/)
+      })
+    }
+
+    it('goes on beside a double that nothing holds', async () => {
+      const s = await beside()
+      for (const i of [0, 1, 2]) {
+        s.gateCalls[i].finish()
+        await s.timers.settle()
+      }
+      assert.deepEqual(recordOf(s.dir, 's2').receipts.map((r) => r.gateId), ['lint', 'test', 'build'])
+    })
   })
 
   describe('with a secret in what a gate or git printed', () => {

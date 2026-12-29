@@ -399,7 +399,7 @@ function mayHaveWork(target: Target, record: DriverRecord | null, git: GitFact, 
   return 'work' in adoptWork({ identity: target.identity, git, pr, policy, defaultCriteria, now: 0 })
 }
 
-/** Why nothing is done in a worktree: its origin is not the repository the project's rules name. */
+/** Why the rules are not for a worktree: its origin is not the repository the project's rules name. */
 function wrongRepository(pin: ProjectPolicy, git: GitFact): string {
   const named = (host: string | null | undefined, repo: string | null | undefined): string => JSON.stringify([host, repo].filter(Boolean).join('/') || 'no remote')
   return `the project's rules are for another repository: the worktree's origin is ${named(git.remoteHost, git.remoteRepo)}, the project's rules name ${named(pin.host && pinnedHost(pin.host), pin.repo)}`
@@ -424,8 +424,12 @@ function knownMerge(record: DriverRecord, { host, worktreePath }: SessionIdentit
 }
 
 /** The rules of a repository. Those under a name that several have are nobody's. */
-const rulesFor = (rules: DriverPolicyConfig, project: string, repos: RepoNames): ProjectPolicy | null =>
+export const rulesFor = (rules: DriverPolicyConfig, project: string, repos: RepoNames): ProjectPolicy | null =>
   entryMeaning(Object.keys(rules.projects), project, repos) === undefined ? null : projectPolicy(rules, project)
+
+/** Why the rules are not for the worktree of `git`, or null. An agent can change its worktree's origin. */
+export const pinProblemOf = (pin: ProjectPolicy | null, git: GitFact): string | null =>
+  pin === null || remoteMatchesPin(pin, git.remoteHost ?? '', git.remoteRepo ?? '') ? null : cleanText(wrongRepository(pin, git))
 
 /**
  * The facts of a session of which it is not known whether the project's rules are for it: of these rules
@@ -434,13 +438,13 @@ const rulesFor = (rules: DriverPolicyConfig, project: string, repos: RepoNames):
  */
 function withoutRules(ctx: FactContext, target: Target, record: DriverRecord | null, git: GitFact | null, why: string): RemoteFacts {
   if (git && !mayHaveWork(target, record, git, null, ctx)) return { git, mergeBase: null, policy: null, ...NOT_READ }
-  return { git: null, pinProblem: cleanText(why), mergeBase: null, policy: null, ...NOT_READ }
+  return { git: null, pinProblem: why, mergeBase: null, policy: null, ...NOT_READ }
 }
 
 /** The same for a worktree whose origin is not the repository the project's rules name. */
-async function elsewhere(ctx: FactContext, target: Target, record: DriverRecord | null, pin: ProjectPolicy, judged: GitFact): Promise<RemoteFacts> {
-  const again = pin.base ? await ctx.readGit(target.identity.worktreePath, '') : { fact: judged }
-  const facts = withoutRules(ctx, target, record, again && 'fact' in again ? again.fact : null, wrongRepository(pin, judged))
+async function elsewhere(ctx: FactContext, target: Target, record: DriverRecord | null, why: string): Promise<RemoteFacts> {
+  const again = await ctx.readGit(target.identity.worktreePath, '')
+  const facts = withoutRules(ctx, target, record, again && 'fact' in again ? again.fact : null, why)
   return facts.pinProblem === undefined ? facts : { ...facts, prSource: 'not-asked', problem: facts.pinProblem }
 }
 
@@ -460,8 +464,9 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   // What somebody does in its worktree later is not the work of a session that is gone.
   if (!target.entry && record?.work && git.branch !== record.work.branch) return { git: null, worktreeOn: git.branch, mergeBase: null, policy, ...NOT_READ }
   if (!isNameKnown) return withoutRules(ctx, target, record, git, 'the repositories could not be read, so whether the rules under this name are for this one is not known')
-  // Before the rules are used or a forge is asked: an agent can change its worktree's origin, and another repository's CI proves nothing.
-  if (policy && !remoteMatchesPin(policy, git.remoteHost ?? '', git.remoteRepo ?? '')) return elsewhere(ctx, target, record, policy, git)
+  // Before the rules are used or a forge is asked: another repository's CI proves nothing.
+  const isElsewhere = pinProblemOf(policy, git)
+  if (isElsewhere) return elsewhere(ctx, target, record, isElsewhere)
   if (!mayHaveWork(target, record, git, policy, ctx)) return { git, mergeBase, policy, ...NOT_READ }
   const { pr: found, source: prSource, failure: prFailure } = await readPullRequest(ctx, git, fresh)
   const pr = found && found !== 'none' ? cleanPr(found) : found

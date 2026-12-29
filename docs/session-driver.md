@@ -687,7 +687,9 @@ Before every gate, and once after the last, the runner asks whether it may go on
 stopped, it still holds the lock, the mode is still `act`, gate runs are on, the project is still
 listed, no hold of the owner keeps the session back (a pause, an exclusion or an open owner question, by
 the same test as in a pass; holds that cannot be read count as one), the approved rules are the same, and
-the record still carries this run's intent. If not, the run is called off between two gates, the journal says why, and it is
+the record still carries this run's intent. It also reads the sessions, the repositories, the holds and the worktree's `origin` again, as the second look
+does (`gatePlaceProblem` in `src/driver-pass-look.ts`): no hold of a session in the worktree that Orca lists twice, rules that
+are still for this repository. What cannot be read counts as a reason. If not, the run is called off between two gates, the journal says why, and it is
 not counted as given up. Results are stored only while the lock and the intent are still this run's.
 
 Each gate goes
@@ -1284,7 +1286,6 @@ Sessions:
   renamed or the others are excluded (§8). Of a group in which one has the canonical name, only that one can be left by exclusions.
 - The rest of Mentat compares exclusions by the canonical name only: a repository that is left of such a group is driven,
   but its project stays excluded on the map and in the briefings.
-- A second repository that appears while gates run stops them at the next command after a pass has read the list.
 - When a session takes over work while that work's gates run, the results are stored with the old
   session and the gates run once more.
 

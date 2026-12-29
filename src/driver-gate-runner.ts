@@ -85,7 +85,7 @@ export interface GateRunInput {
    * switched off, the project paused, the lock lost), or null. An error counts as a reason. Default:
    * always go on.
    */
-  mayContinue?: () => string | null
+  mayContinue?: () => string | null | Promise<string | null>
   deps: GateRunDeps
 }
 
@@ -506,9 +506,9 @@ async function runGate(input: GateRunInput, gate: GateDef): Promise<GateReceipt>
 }
 
 /** Why the run must not go on, or undefined. */
-function stopReason({ mayContinue }: GateRunInput): string | undefined {
+async function stopReason({ mayContinue }: GateRunInput): Promise<string | undefined> {
   try {
-    const reason = mayContinue?.() ?? null
+    const reason = (await mayContinue?.()) ?? null
     return reason === null ? undefined : reason || 'the run was called off'
   } catch (err) {
     return `could not tell whether the run may go on: ${errorText(err)}`
@@ -516,8 +516,8 @@ function stopReason({ mayContinue }: GateRunInput): string | undefined {
 }
 
 /** The outcome, with the reason when the run was called off during its last gate. */
-function withLastWord(input: GateRunInput, outcome: GateRunOutcome): GateRunOutcome {
-  const calledOff = stopReason(input)
+async function withLastWord(input: GateRunInput, outcome: GateRunOutcome): Promise<GateRunOutcome> {
+  const calledOff = await stopReason(input)
   return calledOff === undefined ? outcome : { ...outcome, calledOff }
 }
 
@@ -532,7 +532,7 @@ async function runInSlot(input: GateRunInput): Promise<GateRunOutcome> {
   if (before) return { receipts: [], voided: before }
   const receipts: GateReceipt[] = []
   for (const gate of input.gates) {
-    const calledOff = stopReason(input)
+    const calledOff = await stopReason(input)
     if (calledOff !== undefined) return { receipts, calledOff }
     const receipt = await runGate(input, gate)
     const after = await treeProblem(input)

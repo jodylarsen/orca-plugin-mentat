@@ -22,7 +22,7 @@ export interface GateJobDeps {
   git: GateRunDeps['git']
   hold: () => Hold
   /** Why gates may not run now for this request (switched off, paused, other rules), or null. Asked before every gate. */
-  mayRun: (request: GateRunRequest) => string | null
+  mayRun: (request: GateRunRequest) => Promise<string | null>
   onError: (what: string) => void
   /** The receipts are stored. */
   onDone: () => void
@@ -87,8 +87,9 @@ export function createGateJob(deps: GateJobDeps): GateJob {
   }
 
   /** Why the run must not go on: the lock, the owner's switches, or another action in place of this one. */
-  const stopReason = (request: GateRunRequest, held: Held): string | null => {
-    const why = stopped ? 'the driver was stopped' : (held.lost() ?? deps.mayRun(request))
+  const stopReason = async (request: GateRunRequest, held: Held): Promise<string | null> => {
+    const ended = (): string | null => (stopped ? 'the driver was stopped' : held.lost())
+    const why = ended() ?? (await deps.mayRun(request)) ?? ended()
     if (why) return why
     const { record, error } = readRecord(deps.paths, request.key, deps.now())
     if (!record) return error ?? 'the record is gone'

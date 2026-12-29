@@ -5,7 +5,7 @@
  * Passes, the end of a gate job and the owner's actions all change records in one synchronous step
  * (`changeRecord`), so none can lose another's change and the owner never waits for a pass.
  */
-import { holdFact, holdReason, turnOutcomeFromEvent } from './driver-facts'
+import { turnOutcomeFromEvent } from './driver-facts'
 import { cleanUpDriverFiles, type CleanupFs } from './driver-cleanup'
 import { createDeliveryLedger } from './driver-deliveries'
 import { createGateJob, type GateJobDeps } from './driver-gate-job'
@@ -16,10 +16,10 @@ import { createLockKeeper } from './driver-lock-keeper'
 import { createDriverMemory, type FactDeps } from './driver-pass-facts'
 import { actionText, knownResults, ownerEntry, readCriteria, readHold, readShown, type Shown } from './driver-owner'
 import { errorText, type GateRunRequest } from './driver-pass-run'
-import { approvePolicy, policyState } from './driver-policy-store'
+import { approvePolicy, policyState, type PolicyState } from './driver-policy-store'
 import { privateDirState, unsafeDir } from './driver-private-dir'
+import { gatePlaceProblem } from './driver-pass-look'
 import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './driver-runner'
-import { cleanText } from './driver-scrub'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { drivenNames } from './driver-shared-names'
 import { appendJournal, listRecords, readRecord, writeRecord, type DriverPaths } from './driver-store'
@@ -167,20 +167,22 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     return switchedToObserving(settingsNow(), project) ?? keeper.lost() ?? unsafeDir(paths.dir)
   }
 
+  const rulesNow = (): PolicyState => policyState({ paths, policyFile: deps.settings().policyFile })
+
   /** Why the gates of a run that began may not go on: what the owner switched since. The lock is the job's to check. */
-  const mayRunGates = ({ identity, policySha256 }: GateRunRequest): string | null => {
+  const mayRunGates = async (request: GateRunRequest): Promise<string | null> => gatesSwitchedOff(request) ?? (await gatePlaceProblem({ ...deps.facts, memory, now: deps.now, readPolicy: rulesNow, settingsNow }, request)) ?? gatesSwitchedOff(request)
+
+  /** The part of it that follows the owner's switches. */
+  const gatesSwitchedOff = ({ identity, policySha256 }: GateRunRequest): string | null => {
     const settings = settingsNow()
     const observing = switchedToObserving(settings, identity.project)
     if (observing) return observing
     if (!settings.runGates) return 'gate runs are off now'
     const open = unsafeDir(paths.dir)
     if (open) return open
-    const rules = policyState({ paths, policyFile: settings.policyFile })
+    const rules = rulesNow()
     if (rules.approvedSha256 !== policySha256) return 'the approved project rules changed'
-    if (rules.refused) return rules.refused
-    const holds = deps.facts.holds(undefined, memory.repoNames ?? undefined)
-    if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`
-    return holdReason(holdFact(identity, holds.sources))
+    return rules.refused ?? null
   }
 
   /** The view before any pass has ended. */
