@@ -36,22 +36,22 @@ const gateRunOf = (d: DriverDecision): GateRun | undefined => d.actions.find((a)
 
 type Doing = 'nudge' | 'run-gates'
 
-/** What a line is about: advisory gates are due for a commit, whatever else is going on with the work. */
-function subjectOf(decision: DriverDecision): string {
-  const run = gateRunOf(decision)
+/** What a line is about. One about a run of advisory gates is about the commit, whatever else is going on with the work; one about a message never is. */
+function subjectOf(decision: DriverDecision, event: Doing): string {
+  const run = event === 'run-gates' ? gateRunOf(decision) : undefined
   return run?.advisory ? `advisory ${run.tip} ${run.gates.join()}` : decision.factsKey
 }
 
-const onceKey = ({ o, decision }: Plan, what: string): string => JSON.stringify([o.target.identity.key, subjectOf(decision), what])
+const onceKey = ({ o, decision }: Plan, event: Doing, held: boolean): string => JSON.stringify([o.target.identity.key, subjectOf(decision, event), `${held ? 'held ' : ''}${event}`])
 
-const wasRemembered = (run: PassRun, plan: Plan, what: string): boolean => run.deps.memory.wouldSeen.has(onceKey(plan, what))
+const wasRemembered = (run: PassRun, plan: Plan, event: Doing, held = false): boolean => run.deps.memory.wouldSeen.has(onceKey(plan, event, held))
 
 /** False when it was remembered already. */
-function rememberOnce(run: PassRun, plan: Plan, what: string): boolean {
+function rememberOnce(run: PassRun, plan: Plan, event: Doing, held = false): boolean {
   const { wouldSeen } = run.deps.memory
-  if (wasRemembered(run, plan, what)) return false
+  if (wasRemembered(run, plan, event, held)) return false
   if (wouldSeen.size >= MAX_WOULD_SEEN) wouldSeen.clear()
-  wouldSeen.add(onceKey(plan, what))
+  wouldSeen.add(onceKey(plan, event, held))
   return true
 }
 
@@ -63,7 +63,7 @@ function noteNotDone(run: PassRun, { o, decision }: Plan, event: Doing, why: str
 
 /** What is due and was held back, and why: one line per session and facts key. */
 function noteHold(run: PassRun, plan: Plan, event: Doing, why: string): void {
-  if (rememberOnce(run, plan, `held ${event}`)) noteNotDone(run, plan, event, why, true)
+  if (rememberOnce(run, plan, event, true)) noteNotDone(run, plan, event, why, true)
 }
 
 /** It would have been done now, were the driver allowed to act here; the decision made with the real settings says why it is not. */

@@ -176,6 +176,27 @@ describe('a pass with advisory gates', () => {
     assert.deepEqual(journal('run-gates').map((e) => [e.result, e.held, e.rule, e.detail]), [['would', undefined, 'run-gates', 'observe mode; advisory: lint, guards']])
   })
 
+  it('changes nothing about the lines for messages that are held back meanwhile', async () => {
+    const { dir, world, deps, pass, journal } = setup(ADVISORY, [session('s1'), tree()])
+    const over = { settings: actSettings({ driverRunGates: true, driverDisabledRules: 'undraft,merge' }), startGateRun: () => false }
+    const held = (): string[] => journal('nudge').map((e) => `${e.held} ${e.rule}`)
+    const next = (): Promise<DriverPassResult> => {
+      world.now += 2 * MINUTE
+      return pass(over)
+    }
+    world.pr = pullRequest({ ci: 'success', draft: true })
+    await next()
+    await next()
+    assert.deepEqual(held(), ['true undraft'])
+    world.pr = pullRequest({ ci: 'success' })
+    await next()
+    assert.deepEqual(held(), ['true undraft', 'true merge'], 'another message at the same commit has its own line')
+    const record = recordOf(dir, 's1')
+    writeRecord(deps.paths, withReceipts(record, [receipt(LINT, true), receipt(GUARDS, true)]), record.rev)
+    await next()
+    assert.deepEqual(held(), ['true undraft', 'true merge'], 'the results are no news about the message')
+  })
+
   it('forgets a run whose job is gone', async () => {
     const { world, pass } = setup(ADVISORY, [session('s1'), tree()])
     await pass()
