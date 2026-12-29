@@ -1,0 +1,260 @@
+/**
+ * Joins the session driver to the worker (docs/session-driver.md section 7): where each source the
+ * driver reads really is, how a message goes out through Orca, and the panel's `driver.*` requests.
+ *
+ * Forge tokens are read when a request needs one and go nowhere else: not into a record, the
+ * journal, the view, a log line or an error.
+ */
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { slugProject } from './blocker-document'
+import { BRIEFING_LEDGER_KEY } from './briefing-runner'
+import { collectHoldSources, collectRoleSources, readTextIfPresent, type HoldSources, type RoleSources } from './driver-facts'
+import { createPrFactCache, reviewFactFor, type PrLookup } from './driver-forge'
+import { nodeGitRunner } from './driver-git'
+import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
+import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
+import { driverSettingsFrom, isDriverMode } from './driver-settings'
+import { driverPaths } from './driver-store'
+import type { DriverMode, SessionIdentity } from './driver-types'
+import { runTestCommand } from './pr-lifecycle-test'
+import { configProblems, PR_REVIEW_CONFIG_FILE, readPrReviewConfig, readTokenFile, type FetchFn, type PrReviewConfig } from './pr-review'
+import type { PluginSettings } from './protocol'
+import { getBriefingStatuses, isProjectExcluded, OrcaCliError, readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
+
+/** Where `mentat-pr-review` writes its runs, inside the state folder. */
+const REVIEW_RUNS_DIR = 'pr-review'
+const MAX_DETAIL_CHARS = 200
+
+export interface DriverWiringDeps {
+  settings: () => PluginSettings
+  paths: () => SupervisorPaths
+  cli: CliRunner
+  /** The supervisor's terminal; '' when there is none, null while that is not known. */
+  supervisorHandle: () => string | null
+  /** `orca.storage.get`. */
+  readStored: (key: string) => Promise<unknown>
+  notify: (title: string, body: string) => void
+  logError: (source: string, err: unknown) => void
+  onView: (changed: boolean) => void
+  fetchFn?: FetchFn
+  env?: Readonly<Record<string, string | undefined>>
+}
+
+// ---------------------------------------------------------------------------
+// Who is who, and what holds a session back
+// ---------------------------------------------------------------------------
+
+export function readRoles(deps: DriverWiringDeps): Promise<RoleSources> {
+  return collectRoleSources({
+    supervisorHandle: deps.supervisorHandle,
+    supervisorTerminal: deps.settings().supervisorTerminal,
+    readAskSessions: () => readTextIfPresent(deps.paths().askSessionsPath),
+    readBriefingRecord: () => deps.readStored(BRIEFING_LEDGER_KEY)
+  })
+}
+
+const isListOrAbsent = (value: unknown): boolean => value === undefined || Array.isArray(value)
+
+/** `readPausedState` takes valid JSON of another shape as nothing paused; for the driver that is a list it cannot read. */
+function readPausedStrictly(paths: SupervisorPaths): { projects: string[]; agents: string[]; error?: string } {
+  const text = readTextIfPresent(paths.pausedPath)
+  if (text === null) return { projects: [], agents: [] }
+  const raw: unknown = JSON.parse(text)
+  const { projects, agents } = (raw ?? {}) as { projects?: unknown; agents?: unknown }
+  const isObject = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+  if (!isObject || !isListOrAbsent(projects) || !isListOrAbsent(agents)) throw new Error('the file does not hold lists of projects and agents')
+  return readPausedState(paths)
+}
+
+/** The list of projects names the files with owner questions: without it, questions that exist would go unseen. */
+function checkProjectList(paths: SupervisorPaths): void {
+  const text = readTextIfPresent(path.join(paths.plansDir, 'projects'))
+  if (text !== null) {
+    if (text.trim() !== '' && !text.split(/\s+/).some((p) => /^[a-z0-9-]+$/.test(p))) throw new Error('the project list names no project')
+    return
+  }
+  const decisions = path.join(paths.plansDir, 'decisions')
+  if (fs.existsSync(decisions) && fs.readdirSync(decisions).some((f) => f.endsWith('.json'))) throw new Error('there are owner questions, but the project list is missing')
+}
+
+export function readHolds(deps: DriverWiringDeps): { sources: HoldSources } | { error: string } {
+  const paths = deps.paths()
+  const { excludedProjects } = deps.settings()
+  return collectHoldSources({
+    readPaused: () => readPausedStrictly(paths),
+    excludedProjects,
+    readBriefingStatuses: () => {
+      checkProjectList(paths)
+      return getBriefingStatuses(excludedProjects, paths)
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Forges and the review tool
+// ---------------------------------------------------------------------------
+
+/** The `prReview*` settings as the worker last wrote them; null when there are none to read. */
+function reviewConfig(stateDir: string): PrReviewConfig | null {
+  try {
+    return readPrReviewConfig(path.join(stateDir, PR_REVIEW_CONFIG_FILE)).config
+  } catch {
+    // Not written yet, or damaged: the forge and the review tool count as not set up, which is never "clean".
+    return null
+  }
+}
+
+type PrLookupFn = (remoteHost: string, repo: string, branch: string, tip?: string) => Promise<PrLookup>
+
+/** The pull request reader. Its cache starts anew when the forge address or the token file changes. */
+export function createForgeLookup(deps: DriverWiringDeps): PrLookupFn {
+  const env = deps.env ?? process.env
+  const fetchFn: FetchFn = deps.fetchFn ?? ((url, init) => fetch(url, init))
+  const githubToken = (): string | null => env.GH_TOKEN || env.GITHUB_TOKEN || null
+  let cached: { id: string; lookup: PrLookupFn } | null = null
+  return (...args) => {
+    const { forgeApiUrl = '', tokenFile = '' } = reviewConfig(deps.paths().stateDir) ?? {}
+    const id = JSON.stringify([forgeApiUrl, tokenFile])
+    if (cached?.id !== id) {
+      const gitea = { apiUrl: forgeApiUrl, token: () => (tokenFile ? readTokenFile(tokenFile) : null) }
+      cached = { id, lookup: createPrFactCache({ fetchFn, githubToken, ...(forgeApiUrl ? { gitea } : {}), now: Date.now }) }
+    }
+    return cached.lookup(...args)
+  }
+}
+
+/** The folder with the review tool's runs, or null when the tool is not set up. */
+export function reviewRunsDir(stateDir: string): string | null {
+  const config = reviewConfig(stateDir)
+  return config && configProblems(config).length === 0 ? path.join(stateDir, REVIEW_RUNS_DIR) : null
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/** How Orca addresses the session, or null when it has no address. */
+function addressOf({ kind, handle, sessionId }: SessionIdentity): string | null {
+  if (kind === 'terminal') return handle || null
+  return sessionId ? `orca_session_id:${sessionId}` : null
+}
+
+/** An answer from Orca that still leaves open whether the message was delivered. */
+const OPEN_ANSWER_RE = /time[d_ -]*out|unknown|pending|in[_ -]progress|unreachable|unavailable|disconnected|connection|interrupted/i
+
+const shortText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, MAX_DETAIL_CHARS)
+
+const requestIdOf = (reply: unknown): string | undefined => {
+  const { requestId, messageId } = (reply ?? {}) as { requestId?: unknown; messageId?: unknown }
+  return [requestId, messageId].find((id): id is string => typeof id === 'string' && id !== '')
+}
+
+/**
+ * Mails one message to a session, as the hand-out of owner questions does. `failed` means Orca
+ * refused it. Everything else that is not a success is `unknown`: it may have arrived, so it counts
+ * as sent and is not repeated.
+ */
+export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supervisorHandle'>, request: NudgeRequest): Promise<NudgeSendResult> {
+  const to = addressOf(request.identity)
+  if (!to) return { result: 'failed', detail: 'the session has no address' }
+  // Without --from, Orca takes the terminal Orca itself was started from as the sender.
+  const from = deps.supervisorHandle()
+  if (!from) return { result: 'failed', detail: 'there is no supervisor session to send the message as' }
+  const args = ['orchestration', 'send', '--environment', 'local', '--from', from, '--to', to, '--type', 'question', '--subject', request.subject, '--body-file', '-']
+  try {
+    const requestId = requestIdOf(await deps.cli(args, { stdin: request.body }))
+    return { result: 'sent', ...(requestId ? { requestId } : {}) }
+  } catch (err: unknown) {
+    const refused = err instanceof OrcaCliError && !OPEN_ANSWER_RE.test(`${err.code} ${err.message}`)
+    return { result: refused ? 'failed' : 'unknown', detail: shortText(err) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The service
+// ---------------------------------------------------------------------------
+
+/** The driver on this machine's Orca, git, forges and clock. It does nothing until `start`. */
+export function setupDriver(deps: DriverWiringDeps): DriverService {
+  const { stateDir } = deps.paths()
+  return createDriverService({
+    paths: driverPaths(stateDir),
+    settings: () => driverSettingsFrom(deps.settings(), deps.paths().home),
+    now: Date.now,
+    uptime: os.uptime,
+    pid: process.pid,
+    facts: {
+      cli: deps.cli,
+      git: nodeGitRunner,
+      prLookup: createForgeLookup(deps),
+      reviewLookup: (repo, number, head) => reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now()),
+      roles: () => readRoles(deps),
+      holds: () => readHolds(deps),
+      excluded: (project) => [project, slugProject(project)].some((p) => isProjectExcluded(p, deps.settings().excludedProjects))
+    },
+    sendNudge: (request) => sendDriverNudge(deps, request),
+    worktreeExists: (worktreePath) => fs.existsSync(worktreePath),
+    runCommand: runTestCommand,
+    notify: deps.notify,
+    requestKey: randomUUID,
+    logError: deps.logError,
+    onView: deps.onView,
+    setTimer: (task, ms) => setTimeout(task, ms).unref(),
+    clearTimer: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// The panel's requests
+// ---------------------------------------------------------------------------
+
+export interface DriverHandlerDeps {
+  driver: DriverService
+  /** `orca.panels.handle`. */
+  handle: (name: string, handler: (input: unknown) => Promise<unknown>) => void
+  /** Settles when the settings are read. */
+  ready: () => Promise<unknown>
+  saveMode: (mode: DriverMode) => Promise<void>
+  /** A fresh snapshot, which holds the driver's view. */
+  snapshot: () => Promise<unknown>
+  logError: (source: string, err: unknown) => void
+}
+
+function fieldsOf(input: unknown): Record<string, unknown> {
+  if (input === null || input === undefined) return {}
+  if (typeof input !== 'object' || Array.isArray(input)) throw new Error('The request must be an object.')
+  return input as Record<string, unknown>
+}
+
+/** The panel shows a reply as success, so a refusal is thrown. */
+function orThrow(result: OwnerResult | { ok: boolean; error?: string }): void {
+  if (!result.ok) throw new Error(('error' in result && result.error) || 'The driver refused the request.')
+}
+
+/** Registers `driver.setMode`, `passNow`, `approvePolicy`, `setCriteria` and `accept`. */
+export function registerDriverHandlers(deps: DriverHandlerDeps): void {
+  const { driver } = deps
+  const add = (name: string, act: (fields: Record<string, unknown>) => Promise<void>): void =>
+    deps.handle(`driver.${name}`, async (input) => {
+      try {
+        await deps.ready()
+        await act(fieldsOf(input))
+      } catch (err: unknown) {
+        deps.logError('driver', err)
+        throw err
+      }
+      return { snapshot: await deps.snapshot() }
+    })
+  add('setMode', async ({ mode }) => {
+    if (!isDriverMode(mode)) throw new Error('The driver mode must be off, observe or act.')
+    await deps.saveMode(mode)
+    driver.poke('the mode changed')
+  })
+  add('passNow', async () => orThrow(await driver.passNow()))
+  add('approvePolicy', async ({ sha256 }) => orThrow(await driver.approvePolicy(sha256)))
+  add('setCriteria', async ({ key, criteria }) => orThrow(await driver.setCriteria(key, criteria)))
+  add('accept', async ({ key }) => orThrow(await driver.accept(key)))
+}

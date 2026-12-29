@@ -57,7 +57,8 @@ export interface BriefingStore {
   set(key: string, value: unknown): Promise<void>
 }
 
-const LEDGER_KEY = 'briefing.ledger'
+/** Storage key of Mentat's own record of the briefing sessions it launched. */
+export const BRIEFING_LEDGER_KEY = 'briefing.ledger'
 const MAX_LEDGER_BRIEFINGS = 200
 
 /**
@@ -133,14 +134,14 @@ export function createBriefingRunner(deps: BriefingRunnerDeps): BriefingRunner {
   let ledger: BriefingLedger | null = null
 
   /** Rejects when the storage cannot be read: without the record nothing is reused, closed or sent. */
-  const loadLedger = async (): Promise<BriefingLedger> => (ledger ??= parseLedger(await deps.store.get(LEDGER_KEY)))
+  const loadLedger = async (): Promise<BriefingLedger> => (ledger ??= parseLedger(await deps.store.get(BRIEFING_LEDGER_KEY)))
 
   /** Change the record and save it. A save that fails is logged; this worker goes on with what it knows. */
   const updateLedger = async (change: (current: BriefingLedger) => BriefingLedger): Promise<void> => {
     const next = change(await loadLedger())
     ledger = { sessions: newest(next.sessions), sent: newest(next.sent) }
     try {
-      await deps.store.set(LEDGER_KEY, ledger)
+      await deps.store.set(BRIEFING_LEDGER_KEY, ledger)
     } catch (err: unknown) {
       logError('briefing', `Mentat's record of briefing sessions and sent tasks was not saved: ${errorMessage(err)}`)
     }
