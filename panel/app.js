@@ -15,6 +15,8 @@ import {
   ZOOM_MAX,
   ZOOM_MIN
 } from './logic.js'
+import { createDriverController } from './driver-actions.js'
+import { driverTabHtml } from './driver-tab.js'
 import { createOwnerBriefingController } from './owner-briefing-actions.js'
 import { proposalActionKey } from './prompt-proposals.js'
 import { createDetailController } from './session-detail.js'
@@ -76,6 +78,22 @@ const ownerBriefing = createOwnerBriefingController({
   showToast
 })
 ownerBriefing.init(document)
+
+// The Driver tab: its state (open criteria editor, confirmation waiting) and its own listeners.
+const driver = createDriverController({
+  api,
+  getSnapshot: () => snapshot,
+  setSnapshot: (snap) => {
+    snapshot = snap
+  },
+  render: (force) => renderAll(force),
+  reload: () => loadSnapshot(true),
+  showToast,
+  root: () => $('main-view'),
+  getActiveElement: () => document.activeElement,
+  hasFocus: () => document.hasFocus()
+})
+driver.init(document)
 
 function showToast(msg, isError = false) {
   const el = $('toast')
@@ -207,6 +225,7 @@ function renderTabs(snap) {
   const s = snap.summary
   const tabs = [
     { id: 'supervisor', label: 'Mentat', count: null },
+    { id: 'driver', label: 'Driver', count: snap.driver ? snap.driver.escalations.length : null, warn: Boolean(snap.driver?.escalations.length) },
     { id: 'mindmap', label: 'Agents', count: s.totalAgents },
     { id: 'tickets', label: 'Tickets', count: (snap.tickets || []).length },
     { id: 'briefings', label: 'Briefings', count: s.pendingDecisions + s.activeBlockers, warn: s.activeBlockers > 0 },
@@ -258,6 +277,7 @@ function renderAll(force = false) {
     const vp = main.querySelector('.mm-viewport')
     const prevScroll = vp ? { top: vp.scrollTop, left: vp.scrollLeft } : null
     const prevDetail = detail.capture()
+    const prevDriverFocus = activeTab === 'driver' ? driver.captureFocus() : ''
     // Boxes the owner scrolls while reading (a proposal and its diff) keep their place across a refresh.
     const keptScroll = new Map(
       Array.from(main.querySelectorAll('[data-keep-scroll]'), (el) => [el.dataset.keepScroll, el.scrollTop])
@@ -269,6 +289,7 @@ function renderAll(force = false) {
       renderMindMap(main, snapshot, mmState)
     }
     else if (activeTab === 'supervisor') renderSupervisorView(main, snapshot, promptUi)
+    else if (activeTab === 'driver') main.innerHTML = driverTabHtml(snapshot.driver, driver.ui, { machine: snapshot.workStateMachine })
     else if (activeTab === 'tickets') renderTicketsView(main, snapshot)
     else if (activeTab === 'briefings') renderBriefingsView(main, snapshot, ownerBriefing.ui)
     else if (activeTab === 'coverage') renderCoverageView(main, snapshot)
@@ -287,6 +308,7 @@ function renderAll(force = false) {
       nextVp.scrollLeft = prevScroll.left
     }
     detail.restore(prevDetail)
+    driver.restoreFocus(prevDriverFocus)
     for (const el of main.querySelectorAll('[data-keep-scroll]')) {
       const top = keptScroll.get(el.dataset.keepScroll)
       if (top) el.scrollTop = top
@@ -305,6 +327,7 @@ async function loadSnapshot(refresh = false) {
     snapshot = await api.plugin.request(method)
     initDefaultExpansion(snapshot)
     ownerBriefing.onSnapshot()
+    driver.onSnapshot()
     renderAll(refresh)
   } catch (err) {
     reportError('panel:snapshot', err)
