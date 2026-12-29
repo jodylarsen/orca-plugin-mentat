@@ -13,7 +13,6 @@ import { bootTimeMs, orcaRuntimeId } from './driver-facts'
 import { carryOut } from './driver-pass-actions'
 import {
   LOCAL_HOST,
-  canonicalPath,
   collectRemoteFacts,
   completeFacts,
   createGitReader,
@@ -21,6 +20,7 @@ import {
   eachLimited,
   goneIdentity,
   knowsHolds,
+  heldDoubleOf,
   readWorld,
   sessionLabel,
   shadowOf,
@@ -31,6 +31,7 @@ import {
 } from './driver-pass-facts'
 import { entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
 import type { DirState } from './driver-private-dir'
+import { canonicalPath } from './driver-place'
 import { projectNameProblems } from './driver-project-names'
 import type { PolicyState } from './driver-policy-store'
 import type { DriverRuntimeSettings } from './driver-settings'
@@ -103,6 +104,8 @@ function takeOverWork(run: PassRun, target: Target, remote: RemoteFacts, mine: D
   const { paths } = run.deps
   // Only the session that carries the worktree's work, with the work it has not had itself.
   if (shadowedBy !== undefined || target.entry?.hasRole || !target.entry || !remote.git?.branch) return mine
+  // What held the work must not be lost with the session it was held for.
+  if (heldDoubleOf(run.world, target.entry)) return mine
   const key = workKey(identity.host, identity.worktreePath, remote.git.branch)
   if (knowsWork(mine, key)) return mine
   const others = [...records.values()].filter((r) => r.key !== identity.key && knowsWork(r, key)).sort((a, b) => b.lastSeenAt - a.lastSeenAt)

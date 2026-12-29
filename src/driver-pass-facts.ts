@@ -3,8 +3,6 @@
  * who is who, what holds a session back, and the facts about one session's worktree, pull request and
  * review. Nothing is written or sent here. A read that fails is unknown, never "none".
  */
-import fs from 'node:fs'
-import path from 'node:path'
 import {
   agentWorktree,
   folderSessionIdentity,
@@ -29,7 +27,9 @@ import type { ForgeMeter } from './driver-forge-reads'
 import { readRepoNames, type RepoNamesRead } from './driver-project-names'
 import { entryMeaning, type RepoNames } from './driver-shared-names'
 import type { MergeRead, PinFact } from './driver-forge-types'
-import { doubleListingProblems, type DoubleListing, type SiblingListing } from './driver-listed-twice'
+import { doubleHold, doubleSessions, placesOf, type DoubleSession } from './driver-double-holds'
+import { LOCAL_HOST, canonicalPath } from './driver-place'
+import { doubleListingProblems, type DoubleHold, type DoubleListing, type SiblingListing } from './driver-listed-twice'
 import { GitConfigChangedError, collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
 import type {
   CriterionKind,
@@ -55,7 +55,7 @@ import { mergeReadAt, workByKey } from './session-driver-merge'
 import { adoptWork, baseBranch, effectiveDefaultCriteria, workKey } from './work-item'
 
 /** Only sessions of this machine's Orca are driven in this version. */
-export const LOCAL_HOST = 'local'
+export { LOCAL_HOST }
 /** A gate run that was given up is tried again after this long. */
 export const GATE_RETRY_MS = 30 * 60_000
 
@@ -129,6 +129,8 @@ export interface World {
   homeless: SessionEntry[]
   /** The rows of `agent list` whose agent is in a turn, waits for input or cannot be told, by worktree. */
   busy: ReadonlyArray<{ place: string; agent: unknown; listedTwice?: true }>
+  /** The sessions of this machine that Orca lists twice. */
+  doubles: readonly DoubleSession[]
   /** Session IDs Orca lists, also of sessions without a usable identity. */
   listed: ReadonlySet<string>
   waits: Map<string, boolean> | null
@@ -190,8 +192,7 @@ function busyDoubles(doubles: readonly DoubleListing[], terminals: readonly unkn
   return doubles.flatMap(({ agent, rows }) => {
     const seen = rows.map((row) => ({ row, terminal: terminalOf(row, terminals) }))
     if ((field(agent, 'hostId') ?? LOCAL_HOST) !== LOCAL_HOST || !seen.some(({ row, terminal }) => mayBeBusy(row, terminal, waits))) return []
-    const worktrees = seen.flatMap(({ row, terminal }) => [agentWorktree(row, terminal), agentWorktree(row, undefined)]).filter((w): w is string => w !== undefined)
-    return [...new Set(worktrees.map(canonicalPath))].map((place) => ({ place, agent, listedTwice: true as const }))
+    return placesOf(seen).map((place) => ({ place, agent, listedTwice: true as const }))
   })
 }
 
@@ -254,7 +255,7 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
     ...(repos.ok ? [] : [`the repositories could not be read, so which one a name means is not known (${repos.reason})`]),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
-  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: busyAgents(listing, waits), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}) } : { holds: holds.sources }), problems, warnings: doubleListingProblems(listing.doubles?.length ?? 0) } }
+  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: busyAgents(listing, waits), doubles: doubleSessions(listing.doubles ?? [], listing.terminals), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}) } : { holds: holds.sources }), problems, warnings: doubleListingProblems(listing.doubles?.length ?? 0) } }
 }
 
 // ---------------------------------------------------------------------------
@@ -466,6 +467,9 @@ function statusSince(memory: DriverMemory, key: string, status: AgentState, upda
   return since
 }
 
+/** What holds a session of this one's worktree that Orca lists twice, or undefined. */
+export const heldDoubleOf = ({ doubles, holds, rememberedHolds }: World, { place }: SessionEntry): DoubleHold | undefined => doubleHold(doubles, place, holds, rememberedHolds)
+
 function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing {
   const { identity, agent, terminal, updatedAt } = entry
   const permissionWait = identity.handle ? (world.waits?.get(identity.handle) ?? null) : null
@@ -477,8 +481,9 @@ function presentSession(entry: SessionEntry, world: World, memory: DriverMemory,
   // The outcome is of the turn before the one that runs now.
   if (paneKey && read.status === 'working') memory.turnOutcomes.delete(paneKey)
   const ended = paneKey ? memory.turnOutcomes.get(paneKey) : undefined
+  const doubleHeld = heldDoubleOf(world, entry)
   const holding = world.busy.filter((b) => b.place === entry.place && b.agent !== agent)
-  return { ...read, quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(holding.length > 0 ? { siblingBusy: true } : {}), ...(holding.some((b) => b.listedTwice) ? { siblingListedTwice: true as const } : {}) }
+  return { ...read, quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(holding.length > 0 ? { siblingBusy: true } : {}), ...(holding.some((b) => b.listedTwice) ? { siblingListedTwice: true as const } : {}), ...(doubleHeld ? { doubleHeld } : {}) }
 }
 
 /** What `completeFacts` puts together. */
@@ -530,6 +535,13 @@ function carriedHolds(identity: SessionIdentity, record: DriverRecord | null, { 
   }
 }
 
+/** A worktree is held with the session in it that Orca lists twice: whose work it is cannot be told apart. */
+const withDoubleHold = (holds: HoldFact, held: DoubleHold | undefined): HoldFact => ({
+  ...holds,
+  agentPaused: holds.agentPaused || held === 'paused',
+  ownerQuestionOpen: holds.ownerQuestionOpen || held === 'owner-question'
+})
+
 /** Whether a pass can tell who is held. When it cannot, any session may be a paused one. */
 export const knowsHolds = ({ holds, rememberedHolds }: World): boolean => holds !== null || rememberedHolds !== undefined
 
@@ -565,7 +577,7 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
     observedAt: now,
     session: entry ? presentSession(entry, world, ctx.deps.memory, ownerDraft, now) : goneSession(identity, record, now),
     role: roleFact(identity, world.roles),
-    holds: world.holds ? holdFact(identity, world.holds) : carriedHolds(identity, record, world, ctx.deps),
+    holds: withDoubleHold(world.holds ? holdFact(identity, world.holds) : carriedHolds(identity, record, world, ctx.deps), entry ? heldDoubleOf(world, entry) : undefined),
     bootAt: ctx.bootAt,
     ...(ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
     git,
@@ -582,16 +594,6 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
     ...(remote.worktreeOn !== undefined ? { worktreeOn: remote.worktreeOn } : {}),
     ...(target.noRepository ? { noRepository: true } : {}),
     files: files.length > 0 ? (ctx.deps.readFiles ?? readFileFacts)(identity.worktreePath, files) : {}
-  }
-}
-
-/** The folder a path stands for, links resolved, so that two spellings of one worktree are the same. */
-export function canonicalPath(folder: string): string {
-  try {
-    return fs.realpathSync.native(folder)
-  } catch {
-    // Not there, or not to be read: compared as it is written.
-    return path.resolve(folder)
   }
 }
 

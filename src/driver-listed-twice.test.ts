@@ -92,6 +92,69 @@ describe('a session listed twice in a shared worktree', () => {
     assert.deepEqual([recordOf(dir, 's1').work, recordOf(dir, 's2').work?.branch], [null, 'feat-x'])
   })
 
+  const HOLDS: Array<[string, (world: FakeWorld) => void, state: string, rule: string]> = [
+    ['is paused under its terminal', (w) => w.pausedAgents.add('term_s1'), 'paused', 'paused'],
+    ['is paused under its pane', (w) => w.pausedAgents.add(`agent:local:${String(agentRow(w.sessions[0]).paneKey)}`), 'paused', 'paused'],
+    ['is paused under the pane only one row has', (w) => w.pausedAgents.add('agent:local:tab-b:leaf-b'), 'paused', 'paused'],
+    ['is paused, known by its session ID', (w) => w.heldSessions.paused.add('s1'), 'paused', 'paused'],
+    ['has an open owner question', (w) => w.questions.add('term_s1'), 'needs_owner', 'owner-question'],
+    ['has an open owner question, known by its session ID', (w) => w.heldSessions.asked.add('s1'), 'needs_owner', 'owner-question']
+  ]
+  for (const [name, hold, state, rule] of HOLDS) {
+    for (const [what, where] of [['message', tree({ dirty: 2 })], ['gate run', tree()]] as const) {
+      it(`keeps its work, and the other session gets no ${what}, when it ${name}`, async () => {
+        const { dir, world, pass } = setup(where, { ...TITLE_AND_TIME, paneKey: 'tab-b:leaf-b' })
+        const [double] = world.extraAgents
+        world.extraAgents = []
+        world.sessions[0].updatedAt = T0 - MINUTE
+        await pass()
+        const work = recordOf(dir, 's1').work
+        assert.ok(work, 'it carried the work while it was listed once')
+        world.extraAgents = [double]
+        world.now += HOUR
+        hold(world)
+        await pass()
+        assert.deepEqual([world.sent.length, world.started.length], [0, 0])
+        assert.equal(recordOf(dir, 's1').work?.key, work.key)
+        const other = recordOf(dir, 's2')
+        assert.deepEqual([other.state, other.rule, other.work], [state, rule, null])
+      })
+    }
+  }
+
+  it('hands its work over once it is held no longer', async () => {
+    const { dir, world, pass } = setup(tree({ dirty: 2 }), TITLE_AND_TIME)
+    world.pausedAgents.add('term_s1')
+    await pass()
+    assert.deepEqual([world.sent.length, recordOf(dir, 's2').work], [0, null])
+    world.pausedAgents.clear()
+    world.now += MINUTE
+    await pass()
+    assert.deepEqual([world.sent.map((n) => n.identity.sessionId), recordOf(dir, 's2').work?.branch], [['s2'], 'feat-x'])
+  })
+
+  it('keeps its work while it is not known whether it is held', async () => {
+    const { dir, world, pass } = setup(tree({ dirty: 2 }), TITLE_AND_TIME)
+    world.holdError = 'the file is damaged'
+    await pass()
+    assert.deepEqual([world.sent.length, recordOf(dir, 's2').state, recordOf(dir, 's2').work], [0, 'unknown', null])
+  })
+
+  it('holds the other session also when that one has the work already', async () => {
+    const { dir, world, pass } = setup(tree({ dirty: 2 }), TITLE_AND_TIME)
+    world.holdError = 'nothing is sent in this pass'
+    world.extraAgents.length = 0
+    world.sessions[1].updatedAt = T0 - MINUTE
+    await pass()
+    assert.ok(recordOf(dir, 's2').work)
+    world.holdError = ''
+    world.extraAgents.push({ ...agentRow(world.sessions[0]), ...TITLE_AND_TIME })
+    world.pausedAgents.add('term_s1')
+    world.now += HOUR
+    await pass()
+    assert.deepEqual([world.sent.length, recordOf(dir, 's2').state], [0, 'paused'])
+  })
+
   it('raises the alarm of a stall when the work is held for it, and says why', async () => {
     const { dir, world, pass, journal } = setup(tree({ dirty: 2 }), { ...DONE, ...ELSEWHERE }, { state: 'working' })
     for (let minutes = 0; minutes <= 200; minutes += 20) {

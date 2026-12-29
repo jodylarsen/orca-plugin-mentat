@@ -19,11 +19,13 @@ import type {
   RoundCap,
   ProjectPolicy,
   RuleId,
+  SessionFact,
   SessionFacts,
   SessionIdentity,
   WorkItem,
   WorkState
 } from './driver-types'
+import { DOUBLE_HOLD_TEXT, type DoubleHold, type SiblingListing } from './driver-listed-twice'
 import type { ForgePart, PinFact } from './driver-forge-types'
 import { isBlockedByText, type Due } from './session-driver-guards'
 import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
@@ -216,6 +218,14 @@ function worktreeMoved({ input: { record, facts }, work, unacknowledged }: Conte
   }
 }
 
+/** The worktree's work stays with a session that is held and that Orca lists twice: this one shows the hold. */
+function heldWithDouble(held: DoubleHold): Verdict {
+  const reason = DOUBLE_HOLD_TEXT[held]
+  if (held === 'paused') return { state: 'paused', rule: 'paused', reason }
+  if (held === 'owner-question') return { state: 'needs_owner', rule: 'owner-question', reason, next: 'answer the open question' }
+  return factsUnknown(reason)
+}
+
 /** Rules 1 to 5: sessions the driver leaves alone, and facts without which there is no work item. */
 function leaveAloneRules(ctx: Context): Verdict | null {
   const { role, holds, git } = ctx.input.facts
@@ -227,10 +237,12 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   if (holds.projectExcluded) return leave('role', 'The project is excluded.')
   if (ctx.input.facts.noRepository) return leave('no-work', 'There is no work item: Orca names no repository for this session.')
   const { shadowedBy } = ctx.input
+  const { doubleHeld }: SessionFact & SiblingListing = ctx.input.facts.session
   if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(shadowedBy, 80)}.`)
   const moved = worktreeMoved(ctx)
   if (moved) return moved
   if (!git && ctx.input.facts.worktreeOn === undefined) return goneForGood(ctx) ?? gitUnknown(ctx.input.facts)
+  if (!ctx.work && doubleHeld) return heldWithDouble(doubleHeld)
   if (!ctx.work) return leave('no-work', `There is no work item: ${ctx.noWork}.`)
   if (holds.projectPaused) return { state: 'paused', rule: 'paused', reason: 'The project is paused.' }
   if (holds.agentPaused) return { state: 'paused', rule: 'paused', reason: 'The agent is paused.' }

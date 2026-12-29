@@ -15,6 +15,18 @@ export interface DoubleListing {
 /** Part of a session's facts: the session that holds its worktree is one Orca lists twice. */
 export interface SiblingListing {
   siblingListedTwice?: true
+  /** What holds a session of this worktree that Orca lists twice. The work it had stays with it. */
+  doubleHeld?: DoubleHold
+}
+
+/** `not-known`: the pauses and questions could not be read. */
+export type DoubleHold = 'paused' | 'owner-question' | 'not-known'
+
+/** Why a session without work of its own gets none in such a worktree. */
+export const DOUBLE_HOLD_TEXT: Readonly<Record<DoubleHold, string>> = {
+  paused: 'Another session in this worktree is paused, and Orca lists it twice, so its work stays with it.',
+  'owner-question': 'An owner question is open from another session in this worktree, and Orca lists it twice, so its work stays with it.',
+  'not-known': 'It is not known whether another session in this worktree, which Orca lists twice, is paused or waits for the owner.'
 }
 
 /** Why the guard `sibling-busy` holds. No name: which of the two titles is right is not known either. */

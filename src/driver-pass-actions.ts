@@ -7,7 +7,8 @@
  */
 import { isDeepStrictEqual } from 'node:util'
 import { HOUR_MS, MAX_NUDGES_PER_HOUR, type DeliveryLedger } from './driver-deliveries'
-import { canonicalPath, sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts'
+import { sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts'
+import { canonicalPath } from './driver-place'
 import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, type Plan, type SecondLook } from './driver-pass-look'
 import { entryFor, errorText, journal, updateOutcome, type GateRunRequest, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
 import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, NoWorkCode, NudgeRecord } from './driver-types'

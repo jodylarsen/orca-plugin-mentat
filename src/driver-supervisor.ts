@@ -4,7 +4,7 @@
  * session of a newly picked target is protected before any wake has found it, also with the clock off.
  */
 import { agentWorktree, readList, terminalOf, type SessionLists } from './driver-facts'
-import { canonicalPath } from './driver-pass-facts'
+import { canonicalPath } from './driver-place'
 import { MENTAT_WORKTREE_NAME, findMentatWorktree, findTargetProject, parseSupervisorTarget, pickWorktreeSession } from './supervisor-target'
 import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-state'
 

@@ -152,6 +152,10 @@ export class FakeWorld {
   waitsFail = false
   roles: RoleSources = { supervisorHandles: ['term_sup'], askSessions: [], briefingHandles: [], protectedSessions: new Map() }
   paused = new Set<string>()
+  /** Sessions paused under the name of their terminal or pane. */
+  pausedAgents = new Set<string>()
+  /** Sessions a pause or a question is known to be for, by session ID. */
+  heldSessions = { paused: new Set<string>(), asked: new Set<string>() }
   /** Terminals with an open owner question. */
   questions = new Set<string>()
   /** What `project list` and `worktree list` give. */
@@ -295,7 +299,7 @@ function gitAnswer(t: FakeTree, command: string): { code: number; stdout: string
 
 function holdSources(world: FakeWorld, excluded: HoldSources['excluded']): { sources: HoldSources } | { error: string } {
   if (world.holdError) return { error: world.holdError }
-  return { sources: { pausedProjects: new Set(world.paused), pausedAgents: new Set(), excluded, openQuestionHandles: new Set(world.questions) } }
+  return { sources: { pausedProjects: new Set(world.paused), pausedAgents: new Set(world.pausedAgents), excluded, openQuestionHandles: new Set(world.questions), heldSessions: { paused: new Set(world.heldSessions.paused), asked: new Set(world.heldSessions.asked) } } }
 }
 
 /** The dependencies of a pass over `world`, with its files under `dir`. */

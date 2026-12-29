@@ -229,6 +229,9 @@ worktree takes it over. Every worktree that one of its rows names counts as busy
 for input, has a state that cannot be told, or names a terminal whose prompt was not looked at. The other
 session is then held like beside any busy one, and the reason of the hold and of the stall alarm say that
 Orca lists a session twice. The Driver tab says how many there are.
+When the session listed twice is paused or has an open owner question, under its ID or any terminal or pane one of its
+rows names (`src/driver-double-holds.ts`), its worktree is held with it: its work stays with it, and the other session gets no work, message
+or gate run and shows the hold as its state. The same holds, as `unknown`, while the pauses and questions cannot be read.
 
 **Coming back to a branch.** A record remembers the last ten pieces of work its session left, those
 with a merge that waits for the owner the longest, then those the owner had a say in. When the session returns to a branch, its criteria, acceptance,
