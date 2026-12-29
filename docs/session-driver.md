@@ -627,8 +627,9 @@ policy-approved.json                 the approved copy of the project rules
 - **Clean-up.** Once a day, gate logs older than 14 days and archived records older than 30 days are
   deleted.
 - **Private to the owner.** These files quote sessions and forges, so they are written readable by the
-  owner only (mode `0600`, new folders `0700`); a journal that was open to others is closed at the next
-  line. Windows has no such modes and relies on the folder's own permissions. Secrets are redacted where
+  owner only (mode `0600`, folders `0700`), the lock file and the gate logs too. The driver's folder and
+  the gate-log folders are closed when they are found open to others, and a journal that was open is
+  closed at the next line. Windows has no such modes and relies on the folder's own permissions. Secrets are redacted where
   text comes in, with the scrubber gate logs go through: a session's title and last message, a pull
   request's URL, base and check names, a gate's output, the lines the diff guards quote, git's own
   errors and configuration keys, the names of files a gate left behind, and the text of errors

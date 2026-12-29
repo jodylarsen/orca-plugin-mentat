@@ -6,7 +6,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { readJournalTail, writeJsonAtomic, type DriverPaths } from './driver-store'
+import { readJournalTail, renameWithRetry, writeJsonAtomic, type DriverPaths } from './driver-store'
 
 export const HOUR_MS = 60 * 60_000
 export const MAX_NUDGES_PER_HOUR = 12
@@ -70,7 +70,7 @@ export function createDeliveryLedger(paths: DriverPaths, now: () => number): Del
   /** A damaged file is put aside, and the hour counts as full: nobody knows how much of it was used. */
   const replaceDamaged = (): never => {
     const at = now()
-    fs.renameSync(file, `${file}.corrupt-${at}`)
+    renameWithRetry(file, `${file}.corrupt-${at}`)
     save(Array.from({ length: MAX_NUDGES_PER_HOUR }, (_, i): Delivery => ({ id: `damaged-${at}-${i}`, at, result: 'unknown' })))
     throw new Error('the list of messages sent was damaged; nothing is sent for an hour')
   }

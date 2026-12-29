@@ -184,3 +184,25 @@ describe('DriverLock', () => {
     assert.equal(lock.refresh(), false)
   })
 })
+
+describe('who may read the lock', { skip: process.platform === 'win32' && 'Windows has no such modes' }, () => {
+  const modes = (): number[] => [path.dirname(lockPath), lockPath].map((p) => fs.statSync(p).mode & 0o777)
+  for (const found of ['new', 'open to others'] as const) {
+    it(`is the owner alone, with a folder that is ${found}`, () => {
+      if (found !== 'new') {
+        fs.mkdirSync(path.dirname(lockPath))
+        fs.chmodSync(path.dirname(lockPath), 0o755)
+      }
+      const lock = acquired()
+      assert.deepEqual(modes(), [0o700, 0o600])
+      assert.ok(lock.refresh())
+      assert.deepEqual(modes(), [0o700, 0o600])
+    })
+  }
+  it('is the owner alone after a stale lock was replaced', () => {
+    putLock(ownerText('old', 1), 1)
+    fs.chmodSync(lockPath, 0o644)
+    acquired()
+    assert.deepEqual(modes(), [0o700, 0o600])
+  })
+})

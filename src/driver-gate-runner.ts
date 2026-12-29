@@ -13,6 +13,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { formatGuardFindings, packageFilesToCompare, scanDiff } from './diff-guards'
+import { ensurePrivateDir } from './driver-private-dir'
 import type { DriverPolicyConfig, GateDef, GateReceipt } from './driver-types'
 import { readTreeStatus, type TreeStatus } from './driver-git'
 import { CONFIG_LIST, FILTER_QUESTION, filtersOff, withGitOptions } from './driver-git-filters'
@@ -511,7 +512,7 @@ function withLastWord(input: GateRunInput, outcome: GateRunOutcome): GateRunOutc
 
 async function runInSlot(input: GateRunInput): Promise<GateRunOutcome> {
   try {
-    fs.mkdirSync(input.deps.logDir, { recursive: true })
+    ensurePrivateDir(input.deps.logDir)
   } catch (err) {
     return { receipts: [], voided: `could not make the log folder: ${errorText(err)}` }
   }

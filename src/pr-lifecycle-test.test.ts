@@ -228,6 +228,14 @@ describe('runTestCommand: secret scrub', () => {
   })
 })
 
+describe('runTestCommand: the log folder', { skip: process.platform === 'win32' && 'Windows has no such modes' }, () => {
+  it('is made for the owner alone', async () => {
+    const logPath = path.join(tempDir(), 'logs', 'run.log')
+    await runTestCommand(nodeRun('console.log(1)', { logPath }))
+    assert.deepEqual([path.dirname(logPath), logPath].map((p) => fs.statSync(p).mode & 0o777), [0o700, 0o600])
+  })
+})
+
 describe('runTestCommand: colour codes around secrets', () => {
   const token = 'ghp_' + 'A1b2C3d4E5'.repeat(4)
 

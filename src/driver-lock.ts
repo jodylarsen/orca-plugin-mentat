@@ -21,6 +21,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { ensurePrivateDir } from './driver-private-dir'
 
 export interface LockOwner {
   pid: number
@@ -109,7 +110,7 @@ function readLockFile(file: string): LockFile {
 function createExclusive(file: string, text: string): boolean {
   let fd: number
   try {
-    fd = fs.openSync(file, 'wx')
+    fd = fs.openSync(file, 'wx', 0o600)
   } catch (err: unknown) {
     if (errorCode(err) === 'EEXIST') return false
     throw err
@@ -212,7 +213,7 @@ function tryAcquire(file: string, staleMs: number, deps: LockDeps): LockResult {
   const owner: LockOwner = { pid: deps.pid, startedAt: at, refreshedAt: at, token: deps.token() }
   const text = JSON.stringify(owner)
   const taken = (): LockResult => ({ ok: true, lock: holdLock(file, owner, deps.now) })
-  fs.mkdirSync(path.dirname(file), { recursive: true })
+  ensurePrivateDir(path.dirname(file))
   if (createExclusive(file, text)) return taken()
   let found: LockFile
   try {

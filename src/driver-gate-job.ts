@@ -8,6 +8,7 @@ import { runGates, type GateRunDeps, type GateRunOutcome } from './driver-gate-r
 import type { Hold } from './driver-lock-keeper'
 import { GATE_RETRY_MS } from './driver-pass-facts'
 import { changeRecord, errorText, type GateJobInFlight, type GateRunRequest } from './driver-pass-run'
+import { ensurePrivateDir } from './driver-private-dir'
 import { appendJournal, readRecord, recordFileName, type DriverPaths } from './driver-store'
 import type { DriverIntent, DriverMode, DriverRecord, GateReceipt, JournalEntry } from './driver-types'
 import { createSemaphore } from './pr-lifecycle-test'
@@ -109,6 +110,7 @@ export function createGateJob(deps: GateJobDeps): GateJob {
 
   const run = async (request: GateRunRequest, held: Held): Promise<void> => {
     try {
+      ensurePrivateDir(deps.paths.gateLogsDir)
       const logDir = path.join(deps.paths.gateLogsDir, recordFileName(request.key).replace(/\.json$/, ''))
       const { worktreePath, tip, mergeBase, gates, projectGates } = request
       const outcome = await runGates({ worktreePath, tip, ...(mergeBase ? { mergeBase } : {}), gates, projectGates, mayContinue: () => stopReason(request, held), deps: { runCommand, git: deps.git, now: deps.now, logDir, slot } })

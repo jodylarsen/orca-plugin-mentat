@@ -321,12 +321,12 @@ describe('turn outcomes', () => {
 })
 
 describe('the gate job', () => {
-  const started = async (rules = RULES, prepare: (world: FakeWorld) => void = () => {}) => {
+  const started = async (rules = RULES, prepare: (world: FakeWorld, paths: DriverPaths) => void = () => {}) => {
     // The gate runner looks at the folder itself.
     const worktree = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-gates-')))
     dirs.push(worktree)
     const s = { ...setup({ driverRunGates: true }, [session('s1', { worktree }), tree()]), worktree }
-    prepare(s.world)
+    prepare(s.world, s.deps.paths)
     fs.writeFileSync(s.policyFile, rules)
     assert.deepEqual(await s.service.approvePolicy(policySha256(rules)), { ok: true })
     s.service.start()
@@ -350,6 +350,15 @@ describe('the gate job', () => {
     assert.equal(fs.existsSync(s.deps.paths.lockPath), false)
     await s.timers.advance(POKE_DELAY_MS)
     assert.equal(recordOf(s.dir, 's1').state, 'gates_failed')
+  })
+
+  it('keeps the folders of the driver to the owner, also those that were open', { skip: process.platform === 'win32' && 'Windows has no such modes' }, async () => {
+    const s = await started(RULES, (_world, { dir, gateLogsDir }) => {
+      fs.mkdirSync(gateLogsDir, { recursive: true })
+      for (const d of [dir, gateLogsDir]) fs.chmodSync(d, 0o755)
+    })
+    const { dir, gateLogsDir } = s.deps.paths
+    assert.deepEqual([dir, gateLogsDir, ...fs.readdirSync(gateLogsDir).map((f) => path.join(gateLogsDir, f))].map((p) => fs.statSync(p).mode & 0o777), [0o700, 0o700, 0o700])
   })
 
   it('starts no gate, and no further one, while the rules file is something else than a file', async () => {

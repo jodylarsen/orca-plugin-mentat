@@ -586,7 +586,7 @@ interface LogSink {
 }
 
 function createLogSink(logPath: string, maxBytes: number): LogSink {
-  fs.mkdirSync(path.dirname(logPath), { recursive: true })
+  fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 })
   const fd = fs.openSync(logPath, 'w', 0o600)
   const tailLimit = Math.min(MAX_RETAINED_TAIL_BYTES, Math.floor(maxBytes / 2))
   const headLimit = maxBytes - tailLimit

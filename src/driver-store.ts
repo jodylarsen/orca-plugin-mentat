@@ -93,7 +93,7 @@ function errorText(err: unknown): string {
 }
 
 /** Rename, retried while a Windows scanner or reader holds one of the files. */
-function renameWithRetry(from: string, to: string): void {
+export function renameWithRetry(from: string, to: string): void {
   for (let attempt = 1; ; attempt++) {
     try {
       fs.renameSync(from, to)

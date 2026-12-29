@@ -221,6 +221,21 @@ describe('runGates: a changed tree voids the run', () => {
   })
 })
 
+describe('runGates: the log folder', { skip: process.platform === 'win32' && 'Windows has no such modes' }, () => {
+  for (const found of ['new', 'open to others'] as const) {
+    it(`is the owner's alone when it is ${found}`, async () => {
+      const h = harness([guards])
+      const { logDir } = h.input.deps
+      if (found !== 'new') {
+        fs.mkdirSync(logDir, { recursive: true })
+        fs.chmodSync(logDir, 0o755)
+      }
+      const [r] = (await runGates(h.input)).receipts
+      assert.deepEqual([logDir, r.logPath].map((p) => fs.statSync(p).mode & 0o777), [0o700, 0o600])
+    })
+  }
+})
+
 describe('runGates: a run that is called off', () => {
   const PAUSED = 'the project is paused'
   /** Gates of which the named one makes the owner pause the project while it runs. */

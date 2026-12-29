@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import * as fs from 'node:fs'
+import fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -64,6 +64,21 @@ describe('the delivery ledger', () => {
       clock.now += HOUR
       assert.equal(ledger.times().filter((at) => clock.now - at < HOUR).length, 0)
     }
+  })
+
+  it('puts a damaged file aside also when another program holds it for a moment', (t) => {
+    const { paths, ledger } = setup()
+    fs.mkdirSync(paths.dir, { recursive: true })
+    fs.writeFileSync(deliveriesFile(paths), '{')
+    const rename = fs.renameSync
+    let refused = 0
+    t.mock.method(fs, 'renameSync', (from: string, to: string) => {
+      if (to.includes('.corrupt-') && refused++ < 2) throw Object.assign(new Error('busy'), { code: 'EPERM' })
+      rename(from, to)
+    })
+    assert.throws(() => ledger.times(), /damaged/)
+    assert.equal(refused, 3)
+    assert.ok(ledger.times().length >= 12)
   })
 
   it('throws when it cannot be read at all', () => {
