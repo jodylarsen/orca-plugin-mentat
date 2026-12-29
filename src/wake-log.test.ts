@@ -58,6 +58,16 @@ describe('wake log', () => {
     assert.equal(read[0].message.length, 1001)
   })
 
+  it('starts a new line after one that was cut short', () => {
+    const file = tempFile()
+    appendWakeLog(file, entry('one'))
+    fs.appendFileSync(file, '{"at":"2027')
+    appendWakeLog(file, entry('two'))
+    appendWakeLog(file, entry('three'))
+    assert.deepEqual(messages(file, 5), ['one', 'two', 'three'])
+    assert.equal(fs.readFileSync(file, 'utf8').split('\n').length, 5)
+  })
+
   it('throws when the log cannot be read or written, so the caller can report it', () => {
     const file = tempFile()
     fs.mkdirSync(file, { recursive: true })

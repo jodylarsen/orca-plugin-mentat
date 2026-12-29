@@ -16,15 +16,30 @@ function sizeOf(file: string): number {
   return fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0
 }
 
+/** True when the file's last line has no newline: a write cut short by a crash. */
+function endsMidLine(file: string, size: number): boolean {
+  if (size === 0) return false
+  const fd = fs.openSync(file, 'r')
+  try {
+    const last = Buffer.alloc(1)
+    return fs.readSync(fd, last, 0, 1, size - 1) === 1 && last.toString('latin1') !== '\n'
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 /**
  * Append one entry with a single write; a log of `maxBytes` or more is moved to `<file>.1` first.
- * Throws when the file cannot be written: the wake reports that and goes on.
+ * An entry after a line cut short starts on its own line. Throws when the file cannot be written: the wake reports that and goes on.
  */
 export function appendWakeLog(file: string, entry: WakeLogEntry, maxBytes: number = WAKE_LOG_MAX_BYTES): void {
   const message = entry.message.length > MAX_MESSAGE_CHARS ? `${entry.message.slice(0, MAX_MESSAGE_CHARS)}…` : entry.message
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  if (sizeOf(file) >= maxBytes) fs.renameSync(file, `${file}.1`)
-  fs.appendFileSync(file, `${JSON.stringify({ ...entry, message })}\n`, { encoding: 'utf8', mode: 0o600 })
+  const size = sizeOf(file)
+  const full = size >= maxBytes
+  const separator = !full && endsMidLine(file, size) ? '\n' : ''
+  if (full) fs.renameSync(file, `${file}.1`)
+  fs.appendFileSync(file, `${separator}${JSON.stringify({ ...entry, message })}\n`, { encoding: 'utf8', mode: 0o600 })
 }
 
 function readLines(file: string): string[] {
