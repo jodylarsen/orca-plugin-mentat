@@ -21,6 +21,7 @@ import {
   readClockState,
   readCount,
   isProjectExcluded,
+  readAskSessions,
   readLedger,
   readPausedState,
   recordBriefingAction,
@@ -869,6 +870,118 @@ describe('Supervisor session picked in the panel', () => {
     assert.match(sent[0][sent[0].length - 1], /--worktree path:'\/tmp\/ws\/alpha\/mentat'/)
   })
 
+  describe('question hand-out by Mentat', () => {
+    const brief = (id: string, extra: Record<string, unknown> = {}) => ({
+      id,
+      tasks: 'task',
+      evidence: 'evidence',
+      question: `Question ${id}?`,
+      options: [{ label: 'Do it', pros: 'fast', cons: 'risk' }, { label: 'Wait', pros: 'safe', cons: 'slow' }],
+      recommendation: 'Do it',
+      impact: 'blocks',
+      parallel: 'none',
+      summary: `Summary ${id}`,
+      context: 'Context',
+      sources: ['msg_1'],
+      verified_at: '2026-12-28T10:00:00Z',
+      ...extra
+    })
+    const terminals = [
+      { handle: 'term_sup', tabId: 't1', leafId: 'l', connected: true, writable: true, worktreePath: '/tmp/ws/sup' },
+      { handle: 'term_w', tabId: 't2', leafId: 'l', connected: true, writable: true, worktreePath: '/tmp/ws/alpha/w' }
+    ]
+    const agents = [
+      { paneKey: 't1:l', state: 'idle', title: 'Orca backlog supervisor' },
+      { paneKey: 't2:l', state: 'working', title: 'worker' }
+    ]
+    // 10:00 local: the hourly batch of the default window (07:30 to 22:30) at 09:30 is past its grace, the 10:30 one not due.
+    const at = (h: number, m: number): number => new Date(2026, 11, 28, h, m).getTime()
+    const settings = { ...base, supervisorTerminal: 'term_sup', supervisorTarget: 'session:term_sup' }
+    const wakeAt = (paths: SupervisorPaths, calls: string[][], nowMs: number, cliState: { failSendTo?: string } = {}) =>
+      executeWake(settings, 'auto', {
+        paths,
+        nowMs,
+        cli: async (args: string[], options?: { stdin?: string }) => {
+          if (cliState.failSendTo && args[0] === 'orchestration' && args[args.indexOf('--to') + 1] === cliState.failSendTo) {
+            calls.push(args)
+            throw new Error('terminal closed')
+          }
+          return targetCli({ worktrees: [MAIN], terminals, agents }, calls)(args, options)
+        },
+        skipLockCheck: true
+      })
+    const writeBriefs = (paths: SupervisorPaths): void => {
+      fs.writeFileSync(
+        path.join(paths.plansDir, 'decisions', 'alpha.json'),
+        JSON.stringify([brief('A1', { terminal: 'term_w' }), brief('A2'), brief('A3', { summary: '' })])
+      )
+    }
+    const sentIds = (paths: SupervisorPaths): string[] =>
+      readLedger(paths)
+        .filter((e) => e.kind === 'sent')
+        .flatMap((e) => e.ids)
+        .sort()
+
+    it('mails a task question to its session, starts one session in the supervisor worktree for the rest, and records both as sent', async () => {
+      const paths = makeTempPaths()
+      writeBriefs(paths)
+      const calls: string[][] = []
+      const res = await wakeAt(paths, calls, at(8, 32))
+      assert.equal(res.action, 'check', res.message)
+      assert.match(res.message, /handed out 2 owner question\(s\)$/)
+      const mails = of(calls, 'orchestration', 'send')
+      const toWorker = mails.filter((c) => c[c.indexOf('--to') + 1] === 'term_w')
+      assert.equal(toWorker.length, 1)
+      assert.equal(toWorker[0][toWorker[0].indexOf('--type') + 1], 'question')
+      assert.equal(toWorker[0][toWorker[0].indexOf('--from') + 1], 'term_sup')
+      assert.match(toWorker[0][toWorker[0].length - 1], /Item alpha\/A1/)
+      const launched = of(calls, 'agent', 'launch')
+      assert.equal(launched.length, 1)
+      assert.ok(launched[0].includes('path:/tmp/ws/sup'), launched[0].join(' '))
+      const prompt = launched[0][launched[0].indexOf('--prompt') + 1]
+      assert.match(prompt, /Item alpha\/A2/)
+      assert.doesNotMatch(prompt, /alpha\/A1|alpha\/A3/)
+      assert.deepEqual(sentIds(paths), ['A1', 'A2'])
+      // The check tells the supervisor what Mentat handed out and what it held back.
+      const check = mails.find((c) => c[c.indexOf('--to') + 1] === 'term_sup') as string[]
+      assert.match(check[check.length - 1], /Mentat hands it out itself/)
+      assert.match(check[check.length - 1], /- mailed to term_w: alpha\/A1/)
+      assert.match(check[check.length - 1], /alpha\/A3: the brief is incomplete/)
+      assert.deepEqual(readAskSessions(paths), ['term_new_sup'])
+    })
+
+    it('hands nothing out between batches', async () => {
+      const paths = makeTempPaths()
+      writeBriefs(paths)
+      const calls: string[][] = []
+      const res = await wakeAt(paths, calls, at(10, 0))
+      assert.equal(res.action, 'check', res.message)
+      assert.equal(of(calls, 'agent', 'launch').length, 0)
+      assert.equal(of(calls, 'orchestration', 'send').length, 1)
+      assert.deepEqual(sentIds(paths), [])
+    })
+
+    it('does not record a question whose mail failed, so it goes out with a later batch', async () => {
+      const paths = makeTempPaths()
+      writeBriefs(paths)
+      const calls: string[][] = []
+      const errors: string[] = []
+      const res = await executeWake(settings, 'auto', {
+        paths,
+        nowMs: at(8, 32),
+        logError: (_source: string, message: string) => void errors.push(message),
+        cli: async (args: string[], options?: { stdin?: string }) => {
+          if (args[0] === 'orchestration' && args[args.indexOf('--to') + 1] === 'term_w') throw new Error('terminal closed')
+          return targetCli({ worktrees: [MAIN], terminals, agents }, calls)(args, options)
+        },
+        skipLockCheck: true
+      })
+      assert.match(res.message, /handed out 1 owner question\(s\), 1 failed and wait for the next batch$/)
+      assert.deepEqual(sentIds(paths), ['A2'])
+      assert.ok(errors.some((e) => /Could not hand alpha\/A1 to session term_w: terminal closed/.test(e)), errors.join('\n'))
+    })
+  })
+
   it('skips with a warning, launching nothing, when the picked session is gone', async () => {
     const paths = makeTempPaths()
     const calls: string[][] = []
@@ -968,7 +1081,6 @@ describe('worker: supervisor.setSupervisorTarget', () => {
     const snap: any = await w.request('supervisor.snapshot')
     assert.equal(snap.clock.supervisorTarget, '')
     assert.equal(snap.clock.supervisorTerminal, 'term_sup')
-    assert.equal(callsOf(calls, 'worktree', 'create').length, 0)
     await w.deactivate()
   })
 

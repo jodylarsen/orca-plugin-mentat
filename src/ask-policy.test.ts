@@ -333,7 +333,25 @@ describe('ask note', () => {
 
   it('quotes the worktree path for the shell it will be pasted into', () => {
     assert.match(askDelegationLine("/ws/it's here/mentat", false), /path:'\/ws\/it'\\''s here\/mentat'/)
-    assert.match(askDelegationLine("C:\\ws\\it's\\mentat", true), /path:'C:\\ws\\it''s\\mentat'/)
+    // Windows: double quotes read the same in PowerShell and Git Bash; a path they cannot hold keeps the PowerShell form.
+    assert.match(askDelegationLine("C:\\ws\\it's\\mentat", true), /path:"C:\\ws\\it's\\mentat" /)
+    assert.match(askDelegationLine("C:\\ws\\a$b's", true), /path:'C:\\ws\\a\$b''s' /)
+    assert.match(askDelegationLine('C:\\ws\\', true), /path:'C:\\ws\\' /)
+  })
+
+  it('names a new session for a task whose session is gone, and keeps question text off the command line', () => {
+    const line = askDelegationLine('/ws/mentat', false)
+    assert.match(line, /or about a task whose session is gone, goes to a new session/)
+    assert.match(line, /never put question text on the command line/)
+  })
+
+  it('says Mentat hands the batch out when it does, with the digest on or off', () => {
+    const base = { window: DEFAULT_DIGEST_WINDOW, priorAnswers: [], defaults: [], handoffByMentat: true }
+    const due = formatAskNote({ ...base, digestEnabled: true, status: { due: true, slotKey: '2026-12-28 08:30', next: '09:30', outsideWindow: false } })
+    assert.match(due, /the 08:30 batch is due in this check, and Mentat hands it out itself/)
+    assert.match(due, /Hand out nothing of that batch yourself/)
+    const off = formatAskNote({ ...base, digestEnabled: false, status: { due: false, next: '09:30', outsideWindow: false } })
+    assert.match(off, /Ask digest: off\. Mentat hands every open question with a complete brief/)
   })
 
   it('lists earlier answers, defaults and refused defaults', () => {
