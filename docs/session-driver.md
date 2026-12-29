@@ -523,6 +523,8 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
 - **Which repository.** `repo` (`owner/name`) and optionally `host` name the project's repository
   on its forge. With them, pull requests and CI are read only for a worktree whose `origin` is that
   repository; a worktree whose `origin` was pointed at a fork gets no forge facts and an alarm.
+  A port in `host` is allowed and not compared, because the ssh and the web address of one repository have
+  different ones; the panel says so beside the rules before they are approved.
   Without them the worktree's own `origin` decides which repository is asked, which a worker can
   change.
 - **Coverage check.** For every project the driver reports which of the kinds `lint`, `test` and

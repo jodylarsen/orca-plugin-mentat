@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
 import { MAX_KEPT_ANSWERS, createConflictMemory, createPrFactCache, findPrFact, remoteMatchesPin, reviewFactFor, type ForgeSources } from './driver-forge'
+import { parseRemoteUrl } from './driver-git'
 import { createForgeMeter } from './driver-forge-reads'
 import type { PrFact } from './driver-types'
 import { writeVerdictFile, type FetchFn, type ProviderVerdict } from './pr-review'
@@ -526,7 +527,13 @@ describe('remoteMatchesPin', () => {
     [{ repo: 'owner/repo' }, 'any.example', 'owner/repo2', false],
     [{ repo: 'owner/repo' }, 'any.example', '', false],
     [{ repo: 'owner/repo', host: 'Forge.Example' }, 'forge.example', 'owner/repo', true],
-    [{ repo: 'owner/repo', host: 'forge.example' }, 'evil.example', 'owner/repo', false]
+    [{ repo: 'owner/repo', host: 'forge.example' }, 'evil.example', 'owner/repo', false],
+    [{ repo: 'owner/repo', host: 'forge.example:3000' }, 'evil.example', 'owner/repo', false],
+    [{ repo: 'owner/repo', host: 'forge.example:3000' }, 'forge.example', 'fork/repo', false],
+    ...['https://forge.example:3000/owner/repo.git', 'https://forge.example/owner/repo', 'ssh://git@forge.example:2222/owner/repo.git', 'git@forge.example:owner/repo.git'].map((url): [Parameters<typeof remoteMatchesPin>[0], string, string, boolean] => {
+      const { host, repo } = parseRemoteUrl(url)!
+      return [{ repo: 'owner/repo', host: 'Forge.example:3000' }, host, repo, true]
+    })
   ]
   for (const [pin, host, repo, want] of cases) {
     it(`${JSON.stringify(pin)} and ${host} ${repo} is ${want}`, () => assert.equal(remoteMatchesPin(pin, host, repo), want))

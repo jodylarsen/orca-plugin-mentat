@@ -23,7 +23,7 @@ import {
   type RoleSources,
   type SessionLists
 } from './driver-facts'
-import { remoteMatchesPin, type CachedPrLookup, type PrLookup, type ReviewLookup } from './driver-forge'
+import { pinnedHost, remoteMatchesPin, type CachedPrLookup, type PrLookup, type ReviewLookup } from './driver-forge'
 import type { ForgeMeter } from './driver-forge-reads'
 import type { MergeRead } from './driver-forge-types'
 import { GitConfigChangedError, collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
@@ -351,7 +351,7 @@ function mayHaveWork(target: Target, record: DriverRecord | null, git: GitFact, 
 /** Why the forge is not asked: the worktree's origin is not the repository the project's rules name. */
 function wrongRepository(pin: ProjectPolicy, git: GitFact): string {
   const named = (host: string | null | undefined, repo: string | null | undefined): string => JSON.stringify([host, repo].filter(Boolean).join('/') || 'no remote')
-  return `the pull request was not looked up: the worktree's origin is ${named(git.remoteHost, git.remoteRepo)}, the project's rules name ${named(pin.host, pin.repo)}`
+  return `the pull request was not looked up: the worktree's origin is ${named(git.remoteHost, git.remoteRepo)}, the project's rules name ${named(pin.host && pinnedHost(pin.host), pin.repo)}`
 }
 
 async function readPullRequest(ctx: FactContext, git: GitFact, pin: ProjectPolicy | null, fresh: boolean): Promise<PrLookup & { problem?: string }> {

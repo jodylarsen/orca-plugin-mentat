@@ -344,13 +344,16 @@ function forgeAt(sources: ForgeSources, remoteHost: string): Forge | null {
 
 const plainRepo = (repo: string): string => repo.toLowerCase().replace(/\.git$/, '')
 
+/** The host name of a pin. Its port counts for nothing: the ssh and the web address of one repository have different ones. */
+export const pinnedHost = (host: string): string => host.toLowerCase().replace(/:\d+$/, '')
+
 /**
- * Whether a worktree's `origin` is the repository the project's rules name. True when they name
+ * Whether a worktree's `origin` is the repository the project's rules name, whatever the ports. True when they name
  * none. Ask before any lookup: a worker can point `origin` at a fork whose checks it controls.
  */
 export function remoteMatchesPin(pin: { repo?: string; host?: string } | null | undefined, remoteHost: string, remoteRepo: string): boolean {
   if (!pin?.repo) return true
-  return plainRepo(pin.repo) === plainRepo(remoteRepo) && (!pin.host || pin.host.toLowerCase() === remoteHost.toLowerCase())
+  return plainRepo(pin.repo) === plainRepo(remoteRepo) && (!pin.host || pinnedHost(pin.host) === remoteHost.toLowerCase())
 }
 
 type LookupArgs = [remoteHost: string, repo: string, branch: string, tip?: string]

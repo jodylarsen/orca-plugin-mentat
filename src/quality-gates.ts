@@ -224,7 +224,7 @@ function readHost(value: unknown, report: Report): string | undefined {
   const host = typeof value === 'string' ? value.toLowerCase() : ''
   const match = HOST_RE.exec(host)
   if (match && (match[1] === undefined || (Number(match[1]) >= 1 && Number(match[1]) <= MAX_PORT))) return host
-  report('host must be a host name, with ":port" when it needs one')
+  report('host must be a host name; a ":port" after it is allowed and not compared')
   return undefined
 }
 
@@ -418,12 +418,15 @@ const displayText = (text: string): string => (/[^\x20-\x7e]/.test(text) ? quote
 /** One argument of a command: also quoted when it is not one plain word. */
 const displayArg = (arg: string): string => (arg === '' || /[\s"'`]/.test(arg) ? quote(arg) : displayText(arg))
 
+/** The pinned host as the owner reads it before approving. */
+const displayHost = (host: string): string => host.replace(/:(\d+)$/, ' (its port $1 is not compared)')
+
 function projectView(project: string, policy: ProjectPolicy): DriverGateProjectView {
   return {
     project,
     base: displayText(policy.base),
     ...(policy.repo ? { repo: policy.repo } : {}),
-    ...(policy.host ? { host: policy.host } : {}),
+    ...(policy.host ? { host: displayHost(policy.host) } : {}),
     ...(policy.criteria ? { criteria: policy.criteria } : {}),
     ...(policy.files ? { files: policy.files.map(displayArg) } : {}),
     ...(policy.gatesWaived ? { gatesWaived: true } : {}),

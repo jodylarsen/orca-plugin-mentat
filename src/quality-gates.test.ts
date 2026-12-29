@@ -464,6 +464,8 @@ describe('gatesView', () => {
   it('shows the repository pin of a project that has one', () => {
     const [view] = gatesView({ file, text: fileWithProject({ repo: 'owner/repo', host: 'git.example.com' }), approvedSha256: '' }).projects
     assert.deepEqual([view.repo, view.host], ['owner/repo', 'git.example.com'])
+    const [withPort] = gatesView({ file, text: fileWithProject({ repo: 'owner/repo', host: 'git.example.com:3000' }), approvedSha256: '' }).projects
+    assert.equal(withPort.host, 'git.example.com (its port 3000 is not compared)', 'the owner reads it before approving')
     const [plain] = gatesView({ file, text, approvedSha256: '' }).projects
     assert.deepEqual([Object.hasOwn(plain, 'repo'), Object.hasOwn(plain, 'host')], [false, false])
   })
