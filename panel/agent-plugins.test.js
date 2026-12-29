@@ -1,0 +1,142 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { agentPluginsHtml, agentStateText } from './agent-plugins.js'
+
+const XSS = '<img src=x onerror="alert(1)">'
+const agent = (over = {}) => ({
+  id: 'claude',
+  label: 'Claude Code',
+  status: 'installed',
+  found: true,
+  executable: '/usr/bin/claude',
+  pluginVersion: '0.1.0',
+  hasTools: true,
+  stale: false,
+  removedByOwner: false,
+  detail: '',
+  at: '2026-12-29T12:00:00.000Z',
+  ...over
+})
+const view = (over = {}) => ({
+  autoInstall: true,
+  stableDir: '/home/u/.local/state/mentat/agent-plugin',
+  pluginVersion: '0.1.0',
+  hasTools: true,
+  problem: '',
+  available: true,
+  agents: [agent(), agent({ id: 'codex', label: 'Codex', executable: '/usr/bin/codex' }), agent({ id: 'antigravity', label: 'Antigravity', executable: '/usr/bin/agy' })],
+  ...over
+})
+/** The HTML of one agent tool's row. */
+const row = (html, id) => new RegExp(`<div class="agent-plugin-row" data-agent="${id}">[\\s\\S]*?</div>\\s*</div>`).exec(html)?.[0] ?? ''
+
+test('agent plugins: one row for each agent tool, with its state, version and tools', () => {
+  const html = agentPluginsHtml(view(), {})
+  assert.match(html, /Agent plugins/)
+  for (const id of ['claude', 'codex', 'antigravity']) assert.match(row(html, id), /Installed/, id)
+  assert.match(row(html, 'claude'), /Claude Code/)
+  assert.match(row(html, 'claude'), /version 0\.1\.0/)
+  assert.match(row(html, 'claude'), /with the review tools/)
+  assert.match(row(html, 'claude'), /data-agent-plugins-action="install" data-agent="claude"[^>]*>Reinstall</)
+  assert.match(row(html, 'claude'), /data-agent-plugins-action="remove" data-agent="claude"[^>]*>Remove</)
+  assert.doesNotMatch(row(html, 'claude'), /disabled/)
+})
+
+test('agent plugins: says where the stable copy is and shows the setting ticked', () => {
+  const html = agentPluginsHtml(view(), {})
+  assert.match(html, /\/home\/u\/\.local\/state\/mentat\/agent-plugin/)
+  assert.match(html, /data-agent-plugins-field="auto" checked/)
+  assert.doesNotMatch(agentPluginsHtml(view({ autoInstall: false }), {}), /data-agent-plugins-field="auto" checked/)
+})
+
+test('agent plugins: every state in words', () => {
+  assert.equal(agentStateText(agent()), 'Installed')
+  assert.equal(agentStateText(agent({ stale: true })), 'Installed, out of date')
+  assert.equal(agentStateText(agent({ status: 'failed' })), 'Install failed')
+  assert.equal(agentStateText(agent({ status: 'failed', removedByOwner: true })), 'Removal failed')
+  assert.equal(agentStateText(agent({ status: 'not-found', found: false })), 'Not found on this machine')
+  assert.equal(agentStateText(agent({ status: 'removed', removedByOwner: true })), 'Removed by you')
+  assert.equal(agentStateText(agent({ status: 'off' })), 'Not installed')
+  assert.equal(agentStateText(agent({ status: 'unknown' })), 'Not checked yet')
+  assert.equal(agentStateText(agent({ status: 'something-new' })), 'Not checked yet')
+})
+
+test('agent plugins: an agent tool that is not installed offers Install and no Remove', () => {
+  for (const status of ['off', 'removed', 'failed', 'unknown']) {
+    const html = row(agentPluginsHtml(view({ agents: [agent({ status, pluginVersion: '', hasTools: false })] }), {}), 'claude')
+    assert.match(html, /data-agent-plugins-action="install" data-agent="claude">Install</, status)
+    assert.doesNotMatch(html, /version/, status)
+    assert.doesNotMatch(html, /review tools/, status)
+  }
+  const off = row(agentPluginsHtml(view({ agents: [agent({ status: 'off' })] }), {}), 'claude')
+  assert.match(off, /data-agent-plugins-action="remove" data-agent="claude" disabled/)
+  // A failed removal may be tried again.
+  const failedRemoval = row(agentPluginsHtml(view({ agents: [agent({ status: 'failed', removedByOwner: true, detail: 'Not removed: x' })] }), {}), 'claude')
+  assert.doesNotMatch(failedRemoval, /data-agent-plugins-action="remove" data-agent="claude" disabled/)
+})
+
+test('agent plugins: an agent tool that was not found can be looked for again with Install, and has no Remove', () => {
+  const html = row(agentPluginsHtml(view({ agents: [agent({ status: 'not-found', found: false, executable: '' })] }), {}), 'claude')
+  assert.match(html, /Not found on this machine/)
+  assert.match(html, /looks for it on PATH when it starts, and when you press Install/)
+  assert.match(html, /data-agent-plugins-action="install" data-agent="claude">Install</)
+  assert.match(html, /data-agent-plugins-action="remove" data-agent="claude" disabled/)
+})
+
+test('agent plugins: says when the plugin came without the review tools', () => {
+  assert.match(row(agentPluginsHtml(view({ agents: [agent({ hasTools: false })] }), {}), 'claude'), /skills only, without the review tools/)
+  assert.match(agentPluginsHtml(view({ hasTools: false }), {}), /This Mentat has no review tool server for agents/)
+  assert.doesNotMatch(agentPluginsHtml(view(), {}), /This Mentat has no review tool server for agents/)
+})
+
+test('agent plugins: shows the last problem of an agent tool and the problem of the whole', () => {
+  const html = agentPluginsHtml(view({ problem: 'The agent plugin cannot be read', agents: [agent({ status: 'failed', detail: 'claude plugin install failed (exit 1): no' })] }), {})
+  assert.match(row(html, 'claude'), /<div class="ins-k c-error">claude plugin install failed \(exit 1\): no<\/div>/)
+  assert.match(html, /<div class="ins-k c-error">The agent plugin cannot be read<\/div>/)
+})
+
+test('agent plugins: an out-of-date install says what to press', () => {
+  const html = row(agentPluginsHtml(view({ agents: [agent({ stale: true })] }), {}), 'claude')
+  assert.match(html, /Installed, out of date/)
+  assert.match(html, /Press Reinstall/)
+})
+
+test('agent plugins: Remove asks for a second press, for that agent tool only', () => {
+  const html = agentPluginsHtml(view(), { confirmRemove: 'codex' })
+  assert.match(row(html, 'codex'), /class="mm-btn is-armed" data-agent-plugins-action="remove" data-agent="codex">Press again to remove</)
+  assert.match(row(html, 'claude'), /data-agent-plugins-action="remove" data-agent="claude">Remove</)
+})
+
+test('agent plugins: while a request runs, every control is off and the pressed button says so', () => {
+  const html = agentPluginsHtml(view(), { busy: 'install:codex' })
+  assert.match(row(html, 'codex'), /data-agent-plugins-action="install" data-agent="codex" disabled><span class="mm-spinner" aria-hidden="true"><\/span> Installing/)
+  assert.match(row(html, 'claude'), /data-agent-plugins-action="install" data-agent="claude" disabled>Reinstall</)
+  assert.match(html, /data-agent-plugins-field="auto" checked disabled/)
+  assert.match(row(agentPluginsHtml(view(), { busy: 'remove:claude' }), 'claude'), /Removing/)
+})
+
+test('agent plugins: with the installer not available, says so and turns every control off', () => {
+  const html = agentPluginsHtml(view({ available: false }), {})
+  assert.match(html, /not available/)
+  assert.equal((html.match(/<button[^>]*>/g) || []).every((b) => / disabled/.test(b)), true)
+  assert.match(html, /data-agent-plugins-field="auto" checked disabled/)
+})
+
+test('agent plugins: not loaded yet', () => {
+  assert.match(agentPluginsHtml(undefined, {}), /Not loaded yet/)
+})
+
+test('agent plugins: every text that came from an agent tool or the machine is escaped', () => {
+  const html = agentPluginsHtml(
+    view({
+      stableDir: `/state/${XSS}`,
+      pluginVersion: XSS,
+      problem: XSS,
+      agents: [agent({ id: XSS, label: XSS, executable: XSS, pluginVersion: XSS, detail: XSS, at: XSS, status: XSS }), agent({ id: 'codex', detail: XSS, status: 'failed' }), agent({ id: 'antigravity', pluginVersion: XSS })]
+    }),
+    { busy: XSS, confirmRemove: XSS }
+  )
+  assert.equal(html.includes('<img'), false)
+  assert.equal(html.includes('onerror="'), false)
+  assert.equal(html.split('&lt;img').length - 1, 11, 'the texts are there, escaped')
+})
