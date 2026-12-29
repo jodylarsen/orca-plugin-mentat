@@ -330,6 +330,30 @@ export function machineLookup(env: Readonly<Record<string, string | undefined>> 
   }
 }
 
+type Environment = Readonly<Record<string, string | undefined>>
+
+const NO_TRUSTED_FOLDER = 'PATH has no folder a gate may take programs from: every entry is relative, empty or inside the worktree'
+/** Windows looks in the current folder before PATH, unless this is set. */
+const NO_CURRENT_FOLDER = 'NoDefaultCurrentDirectoryInExePath'
+
+/** Whether PATH is set and leaves nothing to look in. Without a PATH the system uses its own folders, which is no danger. */
+const hasNoTrustedFolder = (how: CommandLookup): boolean => how.pathEnv !== undefined && trustedPathEntries(how).trusted.length === 0
+
+/**
+ * The environment a gate's process gets: PATH has only the folders that may supply a command, so what
+ * the gate starts by name (`cargo` starts `rustc`) cannot come from the worktree either. With none
+ * left the gate must not run, because an empty PATH means the current folder.
+ */
+export function gateEnvironment(env: Environment, how: CommandLookup): { env: Environment } | { problem: string } {
+  if (hasNoTrustedFolder(how)) return { problem: NO_TRUSTED_FOLDER }
+  const isWindows = how.platform === 'win32'
+  const isPath = (name: string): boolean => (isWindows ? name.toUpperCase() === 'PATH' : name === 'PATH')
+  const key = Object.keys(env).find(isPath)
+  const others = Object.fromEntries(Object.entries(env).filter(([name]) => !isPath(name)))
+  const pathEnv = how.pathEnv === undefined ? undefined : trustedPathEntries(how).trusted.join(how.pathApi.delimiter)
+  return { env: { ...others, ...(key === undefined ? {} : { [key]: pathEnv }), ...(isWindows ? { [NO_CURRENT_FOLDER]: '1' } : {}) } }
+}
+
 // ---------------------------------------------------------------------------
 // Whether the gates can run here
 // ---------------------------------------------------------------------------
@@ -352,6 +376,7 @@ function commandAvailability(argv0: string, how: CommandLookup): Omit<GateAvaila
   const { platform, pathApi, isFile } = how
   const notFound = { status: 'unavailable', reason: `command not found: ${argv0}` } as const
   const isAbsolute = pathApi.isAbsolute(argv0)
+  if (hasNoTrustedFolder(how)) return { status: 'unavailable', reason: NO_TRUSTED_FOLDER }
   if (!isAbsolute && hasFolder(argv0, platform)) return { status: 'unknown', reason: `${argv0} is looked up in each worktree` }
   const resolved = resolveCommand(argv0, how)
   if (resolved === null) return notFound
@@ -415,12 +440,15 @@ async function runCommandGate(input: GateRunInput, gate: GateDef, logPath: strin
   const { env = process.env, platform, runCommand } = input.deps
   const place = gateFolder(input.worktreePath, gate.cwd)
   if ('problem' in place) return notRun(`not run: ${place.problem}`)
-  const command = resolveCommand(gate.argv[0], { ...machineLookup(env, platform), cwd: place.folder, worktree: place.worktree })
+  const lookup: CommandLookup = { ...machineLookup(env, platform), cwd: place.folder, worktree: place.worktree }
+  const environment = gateEnvironment(env, lookup)
+  if ('problem' in environment) return notRun(`not run: ${environment.problem}`)
+  const command = resolveCommand(gate.argv[0], lookup)
   if (command === null) return notRun(`could not start: command not found: ${gate.argv[0]}`)
   const result = await runCommand({
     argv: [command, ...gate.argv.slice(1)],
     cwd: place.folder,
-    env,
+    env: environment.env,
     timeoutMs: gate.timeoutSeconds * 1000,
     logPath,
     maxLogBytes: MAX_GATE_LOG_BYTES,

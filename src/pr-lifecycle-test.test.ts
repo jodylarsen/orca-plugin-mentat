@@ -304,8 +304,8 @@ describe('runTestCommand: environment', () => {
   })
 
   it('buildTestEnv: matches Windows names case-insensitively and keeps SystemRoot', () => {
-    const { env } = buildTestEnv({ Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe', Foo: 'bar' }, [], 'win32')
-    assert.deepEqual(env, { Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe' })
+    const { env } = buildTestEnv({ Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe', NoDefaultCurrentDirectoryInExePath: '1', Foo: 'bar' }, [], 'win32')
+    assert.deepEqual(env, { Path: 'C:\\x', SYSTEMROOT: 'C:\\Windows', TEMP: 'C:\\t', ComSpec: 'cmd.exe', NoDefaultCurrentDirectoryInExePath: '1' })
   })
 
   it('buildTestEnv: returns the values it added for extras even when the configured name differs in case (Windows)', () => {

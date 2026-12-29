@@ -4,7 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { gateAvailability, machineLookup, resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
+import { gateAvailability, gateEnvironment, machineLookup, resolveCommand, runGates, type CommandLookup, type GateRunInput, type GitRunner } from './driver-gate-runner'
 import type { DriverPolicyConfig, GateDef, GateReceipt, GatesFact } from './driver-types'
 import { createSemaphore, runTestCommand, type Semaphore, type TestRunOptions, type TestRunResult } from './pr-lifecycle-test'
 import { BROKEN_GATE_RETRY_MS, DIFF_GUARDS_COMMAND, gateCommandHash, planGates } from './quality-gates'
@@ -696,8 +696,70 @@ describe('resolveCommand', () => {
       assert.deepEqual(h.ran.map((o) => o.argv), found ? [[path.join(tools, 'run'), 'a']] : [])
       assert.equal(r.passed, found)
       assert.equal(r.commandHash, gateCommandHash(gate('a')))
-      if (!found) assert.match(r.logTail, /command not found: run/)
+      if (!found) assert.match(r.logTail, /not run: PATH has no folder/)
     }
+  })
+})
+
+describe('gateEnvironment', () => {
+  const win = (Path: string, over: Record<string, string> = {}) => ({ env: { Path, SystemRoot: 'C:\\Windows', ...over }, platform: 'win32' as const, worktree: 'C:\\work\\repo' })
+  const posix = (PATH: string | undefined) => ({ env: { PATH, HOME: '/home/example' }, platform: 'linux' as const, worktree: '/work/repo' })
+  const FLAG = { NoDefaultCurrentDirectoryInExePath: '1' }
+  const rows: Array<[string, ReturnType<typeof win> | ReturnType<typeof posix>, Record<string, string | undefined> | null]> = [
+    ['posix: a trusted PATH stays', posix('/usr/bin:/opt/bin'), { PATH: '/usr/bin:/opt/bin', HOME: '/home/example' }],
+    ['posix: relative and empty entries and those in the worktree go', posix('node_modules/.bin:.::/work/repo/bin:/work/repo-tools:/usr/bin:'), { PATH: '/work/repo-tools:/usr/bin', HOME: '/home/example' }],
+    ['posix: nothing trusted is left', posix('.:/work/repo/bin'), null],
+    ['posix: an empty PATH', posix(''), null],
+    ['posix: no PATH, so the system decides', posix(undefined), { PATH: undefined, HOME: '/home/example' }],
+    ['win32: the key keeps its spelling, whatever its case', win('C:\\tools;.;c:\\WORK\\repo\\bin;"C:\\Program Files\\x";\\bin;C:bin'), { Path: 'C:\\tools;C:\\Program Files\\x', SystemRoot: 'C:\\Windows', ...FLAG }],
+    ['win32: a second spelling does not stay', win('C:\\tools', { PATH: '.' }), { Path: 'C:\\tools', SystemRoot: 'C:\\Windows', ...FLAG }],
+    ['win32: nothing trusted is left', win('.;C:\\work\\repo\\bin'), null]
+  ]
+  for (const [name, { env, platform, worktree }, expected] of rows) {
+    it(name, () => {
+      const pathApi = platform === 'win32' ? path.win32 : path.posix
+      const got = gateEnvironment(env, { ...machineLookup(env, platform), pathApi, realPath: (p) => p, cwd: worktree, worktree })
+      if (expected) assert.deepEqual(got, { env: expected })
+      else assert.match('problem' in got ? got.problem : '', /PATH has no folder/)
+    })
+  }
+
+  describe('what a gate starts by name', { skip: process.platform === 'win32' && 'the programs are shell scripts' }, () => {
+    const script = (file: string, text: string): void => {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, `#!/bin/sh\n${text}\n`, { mode: 0o755 })
+    }
+    /** `tool` starts `helper` by name. The real one fails, a decoy in the worktree passes. */
+    const receiptWith = async (pathOf: (tools: string, worktree: string) => string[]): Promise<GateReceipt> => {
+      const h = harness([gate('a', { argv: ['tool'] })])
+      const { worktreePath } = h.input
+      const tools = fs.realpathSync(tempDir())
+      script(path.join(tools, 'tool'), 'helper')
+      script(path.join(tools, 'helper'), 'exit 1')
+      for (const place of ['node_modules/.bin', '.']) script(path.join(worktreePath, place, 'helper'), 'exit 0')
+      const env = { ...ENV, PATH: [...pathOf(tools, worktreePath), '/usr/bin', '/bin'].join(':') }
+      return (await runGates({ ...h.input, deps: { ...h.input.deps, runCommand: runTestCommand, env } })).receipts[0]
+    }
+    const cases: Array<[string, Parameters<typeof receiptWith>[0]]> = [
+      ['a clean PATH', (tools) => [tools]],
+      ['a relative folder in front', (tools) => ['node_modules/.bin', tools]],
+      ['the current folder in front', (tools) => ['.', tools]],
+      ['an empty entry in front', (tools) => ['', tools]],
+      ['a folder of the worktree in front', (tools, worktree) => [path.join(worktree, 'node_modules/.bin'), tools]]
+    ]
+    for (const [name, pathOf] of cases) {
+      it(`is not a file of the worktree with ${name}`, async () => {
+        const r = await receiptWith(pathOf)
+        assert.deepEqual([r.exit, r.passed], [1, false], r.logTail)
+      })
+    }
+  })
+
+  it('does not run a gate when no folder is left, not even one with an absolute path, and says why', async () => {
+    const h = harness([gate('a', { argv: [process.execPath, 'a'] })])
+    const [r] = (await runGates({ ...h.input, deps: { ...h.input.deps, env: { ...ENV, PATH: '.' } } })).receipts
+    assert.deepEqual([h.ran.length, r.exit, r.timedOut, r.passed], [0, null, false, false])
+    assert.match(r.logTail, /^not run: PATH has no folder/)
   })
 })
 
@@ -720,6 +782,7 @@ describe('gateAvailability', () => {
     ['posix: a command on PATH', 'cargo', machine('linux', ['/opt/bin/cargo']), 'ok'],
     ['posix: a command that is nowhere on PATH', 'cargo', machine('linux', ['/other/cargo']), 'unavailable', /not found.*cargo/],
     ['posix: a command only a skipped PATH entry has', 'cargo', machine('linux', ['cargo', './cargo'], { pathEnv: '.:/usr/bin' }), 'unavailable', /not found/],
+    ['posix: an absolute path with nothing trusted on PATH', '/opt/x', machine('linux', ['/opt/x'], { pathEnv: '.' }), 'unavailable', /PATH has no folder/],
     ['posix: no PATH', 'cargo', machine('linux', [], { pathEnv: undefined }), 'unknown', /PATH/],
     ['posix: an absolute path', '/opt/x', machine('linux', ['/opt/x']), 'ok'],
     ['posix: an absolute path that is missing', '/opt/x', machine('linux', []), 'unavailable', /not found.*\/opt\/x/],

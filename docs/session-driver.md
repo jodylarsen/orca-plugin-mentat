@@ -554,7 +554,9 @@ not counted as given up. Results are stored only while the lock and the intent a
 
 Each gate goes
 through `runTestCommand` (no shell, allow-listed environment without tokens, timeout, process
-tree kill, scrubbed log). After each gate the driver reads the tip and the tree again: if either
+tree kill, scrubbed log). Its `PATH` has only the folders that are absolute and outside the worktree, so
+neither the gate's command nor a program it starts by name comes from the worktree (§10). When no such
+folder is left the gate is not run, and its receipt says why. After each gate the driver reads the tip and the tree again: if either
 changed, or a file under a git filter may have changed, the result is discarded and the run is given up. The panel shows why, and the same commit is
 not tried again for 30 minutes; a new commit is tried at once.
 
@@ -821,6 +823,13 @@ and from files in the state folder, and the worker runs as the same user as the 
   to hide changes. They do not hold against a worker that sets out to cheat, for example by
   changing files git ignores. The forge's CI on the pushed commit is the independent check, which
   is why `ci-green` is in the default criteria.
+- What a gate's process gets of the environment is an allow-list. `PATH` is cut down to trusted folders (§5.2),
+  and on Windows `NoDefaultCurrentDirectoryInExePath` is set, so that a program is not looked up in the
+  current folder first. Variables that name other places for code (`LD_LIBRARY_PATH`, `LD_PRELOAD`,
+  `NODE_PATH`, `NODE_OPTIONS`, `PYTHONPATH`, `RUSTC_WRAPPER`, `CARGO_HOME`, `GOFLAGS` and the like) are not
+  passed on at all. Not covered: `HOME`, `USERPROFILE`, `APPDATA`, the `XDG_` folders and the temporary folder are passed as Orca has
+  them, and tools read their settings there; a trusted `PATH` folder outside the worktree can be one an agent may write to;
+  and a tool can add folders of the worktree itself, as `npm run` does with `node_modules/.bin`.
 - `merged-to-base` and `pushed` are judged from the worktree's own git references, which are as of the
   last fetch or push. `pr-open`,
   `ci-green` and `pr-merged` come from the forge and do not depend on them.
