@@ -44,13 +44,15 @@ const CRITERION_KIND_SET: Record<CriterionKind, true> = {
 export const GATE_KINDS: readonly GateKind[] = Object.keys(GATE_KIND_SET) as GateKind[]
 
 const FILE_KEYS = ['schema', 'projects']
-const PROJECT_KEYS = ['base', 'criteria', 'gates']
+const PROJECT_KEYS = ['base', 'criteria', 'repo', 'host', 'gates']
 const GATE_KEYS = ['id', 'kind', 'argv', 'cwd', 'timeoutSeconds', 'required']
 const SLUG_RE = /^[a-z0-9._-]{1,80}$/
 const GATE_ID_RE = /^[A-Za-z0-9._-]{1,40}$/
 /** Control, format, private-use and unassigned characters: the owner cannot see them. */
 const INVISIBLE_RE = /[\p{C}\p{Zl}\p{Zp}]/u
-const INVISIBLE_ALL_RE = /[\p{C}\p{Zl}\p{Zp}]/gu
+const REPO_RE = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/
+const HOST_RE = /^(?=.{1,253}(?::|$))[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::(\d{1,5}))?$/
+const MAX_PORT = 65_535
 
 // ---------------------------------------------------------------------------
 // The rules file
@@ -158,6 +160,22 @@ function readBase(value: unknown, report: Report): string {
   return ''
 }
 
+function readRepo(value: unknown, report: Report): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === 'string' && REPO_RE.test(value) && !value.split('/').some((part) => part === '.' || part === '..')) return value
+  report('repo must be "owner/name"')
+  return undefined
+}
+
+function readHost(value: unknown, report: Report): string | undefined {
+  if (value === undefined) return undefined
+  const host = typeof value === 'string' ? value.toLowerCase() : ''
+  const match = HOST_RE.exec(host)
+  if (match && (match[1] === undefined || (Number(match[1]) >= 1 && Number(match[1]) <= MAX_PORT))) return host
+  report('host must be a host name, with ":port" when it needs one')
+  return undefined
+}
+
 function readProject(slug: string, value: unknown, reportFile: Report): ProjectPolicy {
   const report: Report = (problem) => reportFile(`project ${JSON.stringify(slug)}: ${problem}`)
   if (!SLUG_RE.test(slug)) report('the slug must be 1 to 80 lower-case letters, digits, ".", "_" or "-"')
@@ -167,7 +185,9 @@ function readProject(slug: string, value: unknown, reportFile: Report): ProjectP
   }
   reportUnknownKeys(value, PROJECT_KEYS, report)
   const criteria = readCriteria(value.criteria, report)
-  return { base: readBase(value.base, report), ...(criteria ? { criteria } : {}), gates: readGates(value.gates, report) }
+  const repo = readRepo(value.repo, report)
+  const host = readHost(value.host, report)
+  return { base: readBase(value.base, report), ...(criteria ? { criteria } : {}), ...(repo ? { repo } : {}), ...(host ? { host } : {}), gates: readGates(value.gates, report) }
 }
 
 function parseJson(text: string): { value: unknown } | { error: string } {
@@ -197,6 +217,11 @@ export function parsePolicy(text: string): { config: DriverPolicyConfig; problem
   if (!isObject(root.projects)) return reject(...problems, 'projects must be an object')
   const projects = Object.fromEntries(Object.entries(root.projects).map(([slug, value]) => [slug, readProject(slug, value, report)]))
   return problems.length > 0 ? reject(...problems) : { config: { projects }, problems }
+}
+
+/** The rules of one project, or null. Only the file's own entries count, so a slug such as `constructor` finds nothing by accident. */
+export function projectPolicy(config: DriverPolicyConfig, slug: string): ProjectPolicy | null {
+  return Object.hasOwn(config.projects, slug) ? config.projects[slug] : null
 }
 
 export function policySha256(text: string): string {
@@ -271,20 +296,24 @@ export function dueAdvisoryGates(policy: ProjectPolicy | null, tip: string, rece
 // The panel's view
 // ---------------------------------------------------------------------------
 
-const escapeInvisible = (text: string): string =>
-  text.replace(INVISIBLE_ALL_RE, (c) => c.split('').map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''))
+/** Quote text, with every UTF-16 unit outside printable ASCII as an escape. */
+const quote = (text: string): string => JSON.stringify(text).replace(/[^\x20-\x7e]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`)
 
-/** One argument as the owner reads it before approving: quoted when it is not one plain word. */
-function displayArg(arg: string): string {
-  return arg === '' || /[\s"'`]/.test(arg) || INVISIBLE_RE.test(arg) ? escapeInvisible(JSON.stringify(arg)) : arg
-}
+/**
+ * Text as the owner reads it before approving. Outside printable ASCII there are blanks, characters
+ * that draw nothing and letters that look like others, so text with any of them is shown escaped.
+ */
+const displayText = (text: string): string => (/[^\x20-\x7e]/.test(text) ? quote(text) : text)
+
+/** One argument of a command: also quoted when it is not one plain word. */
+const displayArg = (arg: string): string => (arg === '' || /[\s"'`]/.test(arg) ? quote(arg) : displayText(arg))
 
 function projectView(project: string, policy: ProjectPolicy): DriverGateProjectView {
   return {
     project,
-    base: policy.base,
+    base: displayText(policy.base),
     ...(policy.criteria ? { criteria: policy.criteria } : {}),
-    gates: policy.gates.map(({ id, kind, argv, cwd, timeoutSeconds, required }) => ({ id, kind, command: argv.map(displayArg).join(' '), cwd, timeoutSeconds, required })),
+    gates: policy.gates.map(({ id, kind, argv, cwd, timeoutSeconds, required }) => ({ id, kind, command: argv.map(displayArg).join(' '), cwd: displayText(cwd), timeoutSeconds, required })),
     missingKinds: missingGateKinds(policy)
   }
 }

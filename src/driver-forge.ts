@@ -294,6 +294,17 @@ function searchFor(sources: ForgeSources, remoteHost: string): ((repo: string, b
   return token ? (...args) => findOnGitea(createForgeClient(base.toString(), token, sources.fetchFn, REQUEST_TIMEOUT_MS), ...args) : null
 }
 
+const plainRepo = (repo: string): string => repo.toLowerCase().replace(/\.git$/, '')
+
+/**
+ * Whether a worktree's `origin` is the repository the project's rules name. True when they name
+ * none. Ask before any lookup: a worker can point `origin` at a fork whose checks it controls.
+ */
+export function remoteMatchesPin(pin: { repo?: string; host?: string } | null | undefined, remoteHost: string, remoteRepo: string): boolean {
+  if (!pin?.repo) return true
+  return plainRepo(pin.repo) === plainRepo(remoteRepo) && (!pin.host || pin.host.toLowerCase() === remoteHost.toLowerCase())
+}
+
 type LookupArgs = [remoteHost: string, repo: string, branch: string, tip?: string]
 
 async function lookOnce(sources: ForgeSources, ...[remoteHost, repo, branch, tip]: LookupArgs): Promise<RawLookup> {
@@ -385,6 +396,19 @@ interface FoundVerdict {
   verdict: VerdictFile
 }
 
+/** A verdict may be dated this far ahead, for a clock that is a little off. */
+const MAX_CLOCK_SKEW_MS = 5 * 60_000
+
+const finishedMs = (run: FoundVerdict): number => Date.parse(run.verdict.finishedAt)
+
+/** The run that speaks for a head: the last one, leaving out each clean run that findings outweigh. */
+function decidingRun(runs: readonly FoundVerdict[]): FoundVerdict | undefined {
+  const findingsAt = Math.max(...runs.filter((r) => r.verdict.verdict === 'findings').map(finishedMs))
+  const counts = (r: FoundVerdict): boolean =>
+    r.verdict.verdict !== 'clean' || findingsAt === -Infinity || (r.verdict.kind === 'whole' && finishedMs(r) > findingsAt)
+  return runs.filter(counts).reduce<FoundVerdict | undefined>((a, b) => (!a || finishedMs(b) > finishedMs(a) ? b : a), undefined)
+}
+
 /** Characters of the head SHA in a run folder's name (`runReview` in pr-review-run.ts). */
 const RUN_HEAD_CHARS = 12
 
@@ -411,11 +435,12 @@ function wholeRound(verdict: VerdictFile, all: readonly VerdictFile[]): number {
 /**
  * The review tool's verdict for a pull request's exact head. `runsDir` is `<state dir>/pr-review`,
  * where a run writes `<owner>__<repo>-<number>-<first 12 of head>[-delta-<from>]/verdict.json`.
- * The head recorded in the file counts, not the folder's name. Of several runs on one head, whole
- * or delta, the one that finished last counts. A run without a verdict file has not finished.
+ * The head recorded in the file counts, not the folder's name. Of several runs on one head the one
+ * that finished last counts, but findings are replaced only by a later clean run over the whole pull
+ * request. A run without a verdict file has not finished; one dated in the future is an error.
  * The round is counted here, as the tool's own number includes delta runs.
  */
-export function reviewFactFor(runsDir: string | null, repo: string, number: number, head: string): ReviewLookup {
+export function reviewFactFor(runsDir: string | null, repo: string, number: number, head: string, now: number = Date.now()): ReviewLookup {
   if (runsDir === null) return { review: null, source: 'unconfigured' }
   const folders = runFolders(runsDir)
   if (!folders) return { review: null, source: 'error' }
@@ -433,7 +458,9 @@ export function reviewFactFor(runsDir: string | null, repo: string, number: numb
     const v = read.verdict
     if (v.kind !== 'branch' && v.repo.toLowerCase() === repo.toLowerCase() && v.number === number) all.push({ runDir, verdict: v })
   }
-  const last = all.filter((f) => f.verdict.head === head).reduce<FoundVerdict | undefined>((a, b) => (!a || Date.parse(b.verdict.finishedAt) > Date.parse(a.verdict.finishedAt) ? b : a), undefined)
+  const onHead = all.filter((f) => f.verdict.head === head)
+  if (onHead.some((f) => finishedMs(f) > now + MAX_CLOCK_SKEW_MS)) return { review: null, source: 'error' }
+  const last = decidingRun(onHead)
   if (!last) return { review: 'none', source: 'ok' }
   const review: ReviewFact = {
     head,

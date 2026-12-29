@@ -36,6 +36,7 @@ export const CRITERION_KINDS: readonly CriterionKind[] = Object.keys(KIND_SET) a
 
 const SHORT_SHA = 12
 const MAX_ONE_LINE = 200
+const MAX_NAME = 60
 /** How many names (checks, gates) one piece of evidence lists. */
 const MAX_NAMES = 5
 
@@ -48,8 +49,36 @@ export function oneLine(text: string, max = MAX_ONE_LINE): string {
   return line.length > max ? `${line.slice(0, max - 3)}...` : line
 }
 
+/**
+ * A name from the forge, git or a gate as a JSON string of printable ASCII, so it cannot look like a
+ * sentence of Mentat's own: every other character, a no-break space included, is written `\uXXXX`.
+ * `max` caps the escaped text; a longer name ends in "..." inside the quotes.
+ */
+export function quoteName(name: string, max = MAX_NAME): string {
+  const units = [...name.slice(0, max + 1)].map((c) =>
+    JSON.stringify(c)
+      .slice(1, -1)
+      .replace(/[^\x20-\x7e]/g, (u) => `\\u${u.charCodeAt(0).toString(16).padStart(4, '0')}`)
+  )
+  const full = units.join('')
+  if (name.length <= max && full.length <= max) return `"${full}"`
+  let kept = ''
+  for (const unit of units) {
+    if (kept.length + unit.length > max - 3) break
+    kept += unit
+  }
+  return `"${kept}..."`
+}
+
+/** Names for evidence and reasons, each as `quoteName`: capped in number and length. */
+export function quotedNames(names: readonly string[]): string {
+  const shown = names.slice(0, MAX_NAMES).map((n) => quoteName(n))
+  return names.length > MAX_NAMES ? `${shown.join(', ')} and ${names.length - MAX_NAMES} more` : shown.join(', ')
+}
+
+/** The start of a commit SHA. The forge reports heads, so anything that is not a SHA is quoted as a name. */
 export function shortSha(sha: string): string {
-  return oneLine(sha).slice(0, SHORT_SHA)
+  return /^[0-9a-f]+$/i.test(sha) ? sha.slice(0, SHORT_SHA) : quoteName(sha, SHORT_SHA)
 }
 
 /** Names from facts, for a sentence: capped in number and length. */
@@ -174,7 +203,7 @@ export function adoptWork(input: {
   const base = baseBranch(policy, git)
   if (!git.branch) return none('HEAD is not on a branch')
   if (!base) return none('the base branch could not be resolved')
-  if (git.branch === base) return none(`the worktree is on the base branch ${oneLine(base, 80)}`)
+  if (git.branch === base) return none(`the worktree is on the base branch ${quoteName(base)}`)
   if (!dirty && !ahead) {
     return none(git.aheadOfBase === null ? 'the distance to the base branch is not known' : 'the branch has no change of its own')
   }
@@ -240,7 +269,7 @@ function pushed(facts: SessionFacts): Finding {
   const closed = closedByMerge(facts)
   if (closed) return closed
   if (!git.upstream) return ['unmet', 'the branch has no remote branch']
-  const upstream = oneLine(git.upstream, 80)
+  const upstream = quoteName(git.upstream)
   // Git gives no distance when the remote branch no longer exists.
   if (git.ahead === null) {
     return maybeDeletedAtMerge(facts) ? ['unknown', `${upstream} is gone and the forge was not read`] : ['unmet', `${upstream} no longer exists`]
@@ -252,12 +281,12 @@ function pushed(facts: SessionFacts): Finding {
 function gateFinding(gates: GatesFact, runGates: boolean): Finding {
   const broken = gates.failing.filter(couldNotRun).map((f) => f.id)
   const failed = gates.failing.filter((f) => !couldNotRun(f)).map((f) => f.id)
-  const notRun = broken.length > 0 ? `could not be run: ${nameList(broken)}` : ''
-  if (failed.length > 0) return ['unmet', `failed: ${nameList(failed)}${notRun ? `; ${notRun}` : ''}`]
+  const notRun = broken.length > 0 ? `could not be run: ${quotedNames(broken)}` : ''
+  if (failed.length > 0) return ['unmet', `failed: ${quotedNames(failed)}${notRun ? `; ${notRun}` : ''}`]
   if (notRun) return ['unknown', notRun]
   if (gates.running) return ['unmet', 'a gate run is in progress']
   if (gates.due.length > 0) {
-    return runGates ? ['unmet', `not run on this tip: ${nameList(gates.due)}`] : ['unknown', 'gate runs are turned off']
+    return runGates ? ['unmet', `not run on this tip: ${quotedNames(gates.due)}`] : ['unknown', 'gate runs are turned off']
   }
   return ['met', `every required gate passed on ${shortSha(gates.tip)}`]
 }
@@ -300,7 +329,7 @@ function ciGreen(facts: SessionFacts): Finding {
     case 'pending':
       return ['unmet', `CI is running on ${head}`]
     case 'failure':
-      return ['unmet', `CI failed on ${head}${pr.ciFailing.length > 0 ? `: ${nameList(pr.ciFailing)}` : ''}`]
+      return ['unmet', `CI failed on ${head}${pr.ciFailing.length > 0 ? `: ${quotedNames(pr.ciFailing)}` : ''}`]
     case 'none':
       return ['unknown', `${head} has no CI`]
     default:
@@ -332,14 +361,14 @@ function prMerged(facts: SessionFacts): Finding {
 
 function mergedToBase({ git }: SessionFacts, work: WorkItem): Finding {
   if (!git) return NO_GIT
-  const base = oneLine(work.base, 80) || 'the base branch'
+  const base = work.base ? quoteName(work.base) : 'the base branch'
   if (git.mergedIntoBase === null) return ['unknown', `not known whether the tip is in ${base}`]
   return git.mergedIntoBase ? ['met', `the tip is in ${base}`] : ['unmet', `the tip is not in ${base}`]
 }
 
 function fileExists({ files }: SessionFacts, path: string | undefined): Finding {
   if (!path) return ['unknown', 'the criterion names no file']
-  const name = oneLine(path, 120)
+  const name = quoteName(path, 120)
   if (!Object.hasOwn(files, path)) return ['unknown', `${name} was not looked at`]
   return files[path] ? ['met', `${name} exists`] : ['unmet', `${name} is missing or empty`]
 }

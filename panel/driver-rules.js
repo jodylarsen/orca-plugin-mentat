@@ -25,12 +25,20 @@ function gateHtml(g) {
     </li>`
 }
 
+/** Which repository the project's pull requests are looked up in. */
+function pinText(p) {
+  if (!p.repo && !p.host) return "the worktree's own remote"
+  if (p.repo && p.host) return `${p.repo} on ${p.host} only`
+  return p.repo ? `${p.repo} only` : `any repository on ${p.host}`
+}
+
 function projectHtml(p, criterionLabel) {
   const criteria = p.criteria ? p.criteria.map(criterionLabel).join(', ') || 'none' : 'the default'
   return `
     <div class="brief-draft driver-item">
       <div><b>${esc(p.project)}</b></div>
       <div><span class="ins-k">Base branch:</span> ${esc(p.base || 'taken from the repository')}</div>
+      <div><span class="ins-k">Repository:</span> ${esc(pinText(p))}</div>
       <div><span class="ins-k">Finished when:</span> ${esc(criteria)}</div>
       ${p.gates.length ? `<ul class="driver-list">${p.gates.map(gateHtml).join('')}</ul>` : '<div class="ins-k">No quality gates.</div>'}
       ${p.missingKinds.length ? `<div class="ins-k">Note: ${esc(missingText(p.missingKinds))}</div>` : ''}

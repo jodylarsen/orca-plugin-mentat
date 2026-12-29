@@ -259,7 +259,7 @@ describe('the rule table', () => {
 
   it('says why a gate could not be run, on one quoted line', () => {
     const { decision, record } = decide({ facts: facts({ gates: gates({ failing: [broken] }) }) })
-    assert.equal(decision.reason, 'Gate scan could not be run on aaaaaaaaaaaa: "spawn scan \\"x\\" ENOENT".')
+    assert.equal(decision.reason, 'Gate "scan" could not be run on aaaaaaaaaaaa: "spawn scan \\"x\\" ENOENT".')
     assert.deepEqual([decision.next, decision.alarms.map((a) => a.kind)], ['fix the gate command or the machine', ['gate-broken']])
     assert.deepEqual(record.failedGateTips, [], 'no fix round')
     assert.deepEqual(decide({ facts: facts({ gates: gates({ failing: [failure, broken] }) }) }).record.failedGateTips, [TIP])
@@ -322,7 +322,7 @@ describe('work item', () => {
     const shadowed = decide({ record: before, facts: messy, shadowedBy: `lead\n${'x'.repeat(200)}` })
     const { decision, record } = shadowed
     assert.deepEqual([decision.state, decision.rule, decision.next, decision.actions, decision.alarms, decision.criteria], ['unmanaged', 'no-work', null, [], [], []])
-    assert.match(decision.reason, /^Another session in this worktree carries the work: lead x+\.\.\.\.$/)
+    assert.match(decision.reason, /^Another session in this worktree carries the work: "lead\\nx+\.\.\."\.$/)
     assert.ok(decision.reason.length < 140)
     assert.deepEqual([record.work, record.escalated, record.failedCiHeads], [null, [], []])
     const later = decide({ record, facts: messy })
@@ -740,6 +740,16 @@ describe('record helpers', () => {
     assert.deepEqual([none.work, sessionView(none).project, sessionView(none).worktreePath], [null, 'example', '/work/repo'])
     const later = decide({ record: none, identity: { ...identity, project: '', worktreePath: '' }, facts: facts({ git: null }) }).record
     assert.deepEqual([later.project, later.worktreePath], ['example', '/work/repo'])
+  })
+
+  it('skips broken entries in the lists of a record', () => {
+    const broken = JSON.parse(JSON.stringify({ ...record, nudges: [null, 3], criteria: [null], receipts: [null], work: { ...record.work, source: 'owner', criteria: [null, { id: 'C1', kind: 'committed' }] } }))
+    const view = sessionView(broken)
+    assert.deepEqual([view.nudges, 'lastNudgeAt' in view, view.criteria], [0, false, []])
+    assert.equal(sessionView({ ...broken, nudges: null, criteria: null }).nudges, 0)
+    assert.deepEqual(withReceipts(broken, [receipt()]).receipts, [receipt()])
+    const next = decide({ record: broken })
+    assert.deepEqual([next.decision.state, next.record.work?.criteria.length], ['done', 1])
   })
 
   it('makes the panel row', () => {

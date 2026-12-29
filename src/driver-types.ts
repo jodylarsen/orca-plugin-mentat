@@ -289,6 +289,14 @@ export interface ProjectPolicy {
   base: string
   /** Completion criteria for work in this project; absent: the `driverDefaultCriteria` setting. */
   criteria?: CriterionKind[]
+  /**
+   * The project's repository on its forge, as `owner/name`. When set, pull requests and CI are read
+   * only for a worktree whose `origin` is this repository; a worktree that points elsewhere has no
+   * forge facts. Absent: the worktree's own `origin` decides which repository is asked.
+   */
+  repo?: string
+  /** Host name of that forge (for example `github.com`); absent: any configured forge. */
+  host?: string
   gates: GateDef[]
 }
 
@@ -564,6 +572,10 @@ export interface DriverSessionView {
 export interface DriverGateProjectView {
   project: string
   base: string
+  /** The repository the project is pinned to (`owner/name`); absent: the worktree's own remote is asked. */
+  repo?: string
+  /** The forge host the project is pinned to; absent: any configured forge. */
+  host?: string
   /** The project's own completion criteria; absent: the default applies. */
   criteria?: CriterionKind[]
   gates: Array<{ id: string; kind: GateKind; command: string; cwd: string; timeoutSeconds: number; required: boolean }>

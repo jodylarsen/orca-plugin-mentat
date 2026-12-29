@@ -12,7 +12,8 @@ import {
   missingGateKinds,
   parsePolicy,
   planGates,
-  policySha256
+  policySha256,
+  projectPolicy
 } from './quality-gates'
 
 const TIP = 'a'.repeat(40)
@@ -120,6 +121,17 @@ describe('parsePolicy', () => {
     ['a base that is not a string', fileWithProject({ base: 1 }), /base/],
     ['a base git would read as an option', fileWithProject({ base: '--all' }), /base/],
     ['an unknown criterion', fileWithProject({ criteria: ['committed', 'vibes'] }), /vibes/],
+    ['a repo without an owner', fileWithProject({ repo: 'name' }), /repo/],
+    ['a repo with three parts', fileWithProject({ repo: 'a/b/c' }), /repo/],
+    ['a repo with a ".." segment', fileWithProject({ repo: '../name' }), /repo/],
+    ['a repo that is a URL', fileWithProject({ repo: 'https://example.com/a/b' }), /repo/],
+    ['a repo that is not a string', fileWithProject({ repo: 1 }), /repo/],
+    ['a host that is a URL', fileWithProject({ host: 'https://example.com' }), /host/],
+    ['a host with a user', fileWithProject({ host: 'user@example.com' }), /host/],
+    ['a host with a path', fileWithProject({ host: 'example.com/x' }), /host/],
+    ['a host with an empty label', fileWithProject({ host: 'example..com' }), /host/],
+    ['a host with a bad port', fileWithProject({ host: 'example.com:99999' }), /host/],
+    ['an empty host', fileWithProject({ host: '' }), /host/],
     ['criteria that are not a list', fileWithProject({ criteria: 'committed' }), /criteria/],
     ['an empty criteria list', fileWithProject({ criteria: [] }), /criteria/],
     ['gates that are not a list', fileWithProject({ gates: {} }), /gates/],
@@ -135,6 +147,31 @@ describe('parsePolicy', () => {
       assert.match(problems[0], message)
     })
   }
+
+  it('reads the repository pin, with the host in lower case', () => {
+    const { config, problems } = parsePolicy(fileWithProject({ repo: 'Owner/repo.js', host: 'Git.Example.com:3000' }))
+    assert.deepEqual(problems, [])
+    assert.deepEqual(config.projects.example, { base: '', repo: 'Owner/repo.js', host: 'git.example.com:3000', gates: [] })
+  })
+
+  it('keeps projects named like built-in properties apart from those properties', () => {
+    // Written as text: `__proto__` in an object literal would set the prototype instead.
+    const { config, problems } = parsePolicy('{"schema":1,"projects":{"constructor":{"base":"one"},"__proto__":{"base":"two"}}}')
+    assert.deepEqual(problems, [])
+    assert.deepEqual(Object.keys(config.projects).sort(), ['__proto__', 'constructor'])
+    assert.equal(Object.getPrototypeOf(config.projects), Object.prototype)
+    assert.equal(projectPolicy(config, 'constructor')?.base, 'one')
+    assert.equal(projectPolicy(config, '__proto__')?.base, 'two')
+    assert.equal(Object.hasOwn(config.projects, 'toString'), false)
+    for (const slug of ['toString', 'valueOf', 'example']) assert.equal(projectPolicy(config, slug), null, slug)
+    const none = parsePolicy('{"schema":1,"projects":{}}').config
+    for (const slug of ['constructor', '__proto__']) assert.equal(projectPolicy(none, slug), null, slug)
+  })
+
+  it('reports a gate key named __proto__ as unknown', () => {
+    const { problems } = parsePolicy('{"schema":1,"projects":{"example":{"gates":[{"id":"a","kind":"lint","argv":["x"],"__proto__":{"required":false}}]}}}')
+    assert.match(problems.join(), /unknown key "__proto__"/)
+  })
 
   it('drops the valid projects too and names every problem', () => {
     const text = JSON.stringify({ schema: 1, projects: { good: { gates: [gate()] }, bad: { gates: [gate({ cwd: '..', timeoutSeconds: -1 })] } } })
@@ -241,6 +278,23 @@ describe('gatesView', () => {
   it('makes invisible characters in a command visible', () => {
     const view = gatesView({ file, text: fileWithGate({ argv: ['run', 'a\u202eb'] }), approvedSha256: '' })
     assert.equal(view.projects[0].gates[0].command, 'run "a\\u202eb"')
+  })
+  const hidden: Array<[string, string, string]> = [
+    ['a Hangul filler', 'a\u3164', '"a\\u3164"'],
+    ['a variation selector', 'a\ufe0f', '"a\\ufe0f"'],
+    ['a Cyrillic look-alike', 'c\u0430rgo', '"c\\u0430rgo"'],
+    ['an astral character', '\u{1f600}', '"\\ud83d\\ude00"'],
+    ['DEL', 'a\x7f', '"a\\u007f"']
+  ]
+  for (const [name, arg, shown] of hidden) {
+    it(`shows ${name} as an escape in a command`, () => {
+      assert.equal(gatesView({ file, text: fileWithGate({ argv: [arg, 'x'] }), approvedSha256: '' }).projects[0].gates[0].command, `${shown} x`)
+    })
+  }
+  it('shows look-alikes in the folder and the base as escapes too', () => {
+    const view = gatesView({ file, text: fileWithProject({ base: 'm\u0430in', gates: [gate({ cwd: 'sub/\u3164' })] }), approvedSha256: '' })
+    assert.equal(view.projects[0].base, '"m\\u0430in"')
+    assert.equal(view.projects[0].gates[0].cwd, '"sub/\\u3164"')
   })
   it('is approved only for exactly the approved bytes', () => {
     const approvedSha256 = policySha256(text)

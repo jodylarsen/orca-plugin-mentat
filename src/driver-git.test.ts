@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
-import { collectGitFact, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitRunner } from './driver-git'
+import { buildGitArgs, buildGitEnv, collectGitFact, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitRunner } from './driver-git'
 
 const OID = 'a'.repeat(40)
 const header = (...extra: string[]): string => [`# branch.oid ${OID}`, '# branch.head fix-x', ...extra].join('\n')
@@ -84,6 +84,200 @@ function makeRepo(): { dir: string; git: (...args: string[]) => string; commit: 
   commit('b.txt')
   return { dir, git, commit }
 }
+
+describe('buildGitEnv', () => {
+  it('passes only the allowlist, no secret and no GIT_ variable of its own', () => {
+    const env = buildGitEnv({
+      PATH: '/bin', HOME: '/home/example', XDG_CONFIG_HOME: '/cfg', LC_ALL: 'de_DE.UTF-8', MY_API_TOKEN: 'MARKERSECRET', LC_SECRET: 'MARKERSECRET', OTHER: 'x',
+      GIT_DIR: '/evil', GIT_INDEX_FILE: '/evil', GIT_CONFIG_COUNT: '1', GIT_CONFIG_GLOBAL: '/evil', GIT_SSH_COMMAND: 'evil', GIT_ASKPASS: 'evil', git_dir: '/evil', SSH_AUTH_SOCK: '/s'
+    })
+    assert.deepEqual(env, {
+      PATH: '/bin', HOME: '/home/example', XDG_CONFIG_HOME: '/cfg', LC_ALL: 'C',
+      GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_ALLOW_PROTOCOL: '', GIT_ASKPASS: '', GIT_GRAFT_FILE: os.devNull
+    })
+  })
+})
+
+describe('buildGitArgs', () => {
+  it('adds the flags that keep status and diffs from running programs, right after the command', () => {
+    const tail = (args: string[], n: number) => buildGitArgs('/work/repo', args).slice(-n)
+    assert.deepEqual(tail(['diff', 'a', 'b'], 6), ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', 'a', 'b'])
+    assert.deepEqual(tail(['--literal-pathspecs', 'show', 'x'], 6), ['--literal-pathspecs', 'show', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', 'x'])
+    assert.deepEqual(tail(['--no-optional-locks', 'status', '--porcelain'], 4), ['--no-optional-locks', 'status', '--ignore-submodules=dirty', '--porcelain'])
+    assert.deepEqual(tail(['rev-parse', 'HEAD'], 2), ['rev-parse', 'HEAD'])
+    assert.deepEqual(buildGitArgs('/work/repo', ['status']).slice(0, 2), ['-C', '/work/repo'])
+  })
+})
+
+/** git as a plain caller would run it: the control that shows a planted program does run without the driver's settings. */
+const plainGit = (dir: string, ...args: string[]) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' })
+
+/** The driver's runner with the owner's global configuration taken from `globalConfig`. */
+const runnerWithGlobal = (globalConfig: string): GitRunner => (cwd, args) =>
+  new Promise((resolve) => {
+    execFile('git', buildGitArgs(cwd, args), { env: { ...buildGitEnv(process.env), GIT_CONFIG_GLOBAL: globalConfig } }, (err, stdout, stderr) =>
+      resolve({ code: err ? (typeof err.code === 'number' ? err.code : null) : 0, stdout, stderr })
+    )
+  })
+
+/** A command, for a git setting, that leaves `marker` behind and passes its input through. */
+const markerCommand = (marker: string): string => `touch '${marker.replaceAll('\\', '/')}'; cat`
+
+/** Give a tracked file a new time and the same size, so git must read it again to know whether it changed. */
+function touchTracked(dir: string, file = 'a.txt'): void {
+  const p = path.join(dir, file)
+  fs.writeFileSync(p, 'A.txt'.padEnd(fs.statSync(p).size).slice(0, fs.statSync(p).size))
+  fs.utimesSync(p, 1_000_000_000, 1_000_000_000)
+}
+
+describe('collectGitFact on a hostile repository', { skip: hasGit ? false : 'git is not installed' }, () => {
+  after(() => tmpDirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true })))
+
+  function filterRepo(): { dir: string; git: (...args: string[]) => string; marker: string } {
+    const { dir, git } = makeRepo()
+    fs.writeFileSync(path.join(dir, '.gitattributes'), '* filter=x\n')
+    return { dir, git, marker: path.join(path.dirname(dir), 'marker') }
+  }
+
+  it('never runs a filter the repository defines, and says why there is no fact', async () => {
+    const { dir, git, marker } = filterRepo()
+    git('config', 'filter.x.clean', markerCommand(marker))
+    touchTracked(dir)
+    assert.equal(await collectGitFact(nodeGitRunner, dir, 'main'), null)
+    assert.ok(!fs.existsSync(marker))
+    assert.match((await gitFactProblem(nodeGitRunner, dir)) ?? '', /own git configuration defines a filter program \(filter\.x\.clean\)/)
+    plainGit(dir, 'status')
+    assert.ok(fs.existsSync(marker), 'control: plain git does run it')
+  })
+
+  it('refuses a filter from an included file, from the worktree configuration, and one added to git-lfs', async () => {
+    const included = filterRepo()
+    fs.writeFileSync(path.join(included.dir, '.git', 'extra'), '[filter "a.b"]\n\tprocess = cat\n')
+    included.git('config', 'include.path', 'extra')
+    assert.match((await gitFactProblem(nodeGitRunner, included.dir)) ?? '', /filter\.a\.b\.process/)
+    const perWorktree = filterRepo()
+    perWorktree.git('config', 'extensions.worktreeConfig', 'true')
+    perWorktree.git('config', '--worktree', 'filter.w.smudge', 'cat')
+    assert.match((await gitFactProblem(nodeGitRunner, perWorktree.dir)) ?? '', /filter\.w\.smudge/)
+    const lfs = filterRepo()
+    lfs.git('config', 'lfs.extension.foo.clean', 'cat')
+    assert.match((await gitFactProblem(nodeGitRunner, lfs.dir)) ?? '', /lfs\.extension\.foo\.clean/)
+    for (const { dir } of [included, perWorktree, lfs]) assert.equal(await collectGitFact(nodeGitRunner, dir, 'main'), null)
+  })
+
+  it('accepts a filter from the owner\'s global configuration', async () => {
+    const { dir } = filterRepo()
+    const globalConfig = path.join(path.dirname(dir), 'global')
+    fs.writeFileSync(globalConfig, '[filter "x"]\n\tclean = cat\n')
+    const run = runnerWithGlobal(globalConfig)
+    assert.match((await run(dir, ['config', '--list', '--show-scope'])).stdout, /global\s+filter\.x\.clean/)
+    assert.equal(await gitFactProblem(run, dir), null)
+    assert.ok(await collectGitFact(run, dir, 'main'))
+  })
+
+  it('says so when the configuration cannot be read', async () => {
+    const { dir } = makeRepo()
+    fs.appendFileSync(path.join(dir, '.git', 'config'), '\n[broken')
+    assert.match((await gitFactProblem(nodeGitRunner, dir)) ?? '', /could not be read/)
+    assert.equal(await collectGitFact(nodeGitRunner, dir, 'main'), null)
+  })
+
+  it('does not run a filter defined inside a submodule', async () => {
+    const { dir, git } = makeRepo()
+    const other = makeRepo()
+    git('-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', other.dir, 'sub')
+    git('commit', '-q', '-m', 'sub')
+    const sub = path.join(dir, 'sub')
+    const marker = path.join(path.dirname(dir), 'marker')
+    execFileSync('git', ['-C', sub, 'config', 'filter.x.clean', markerCommand(marker)])
+    fs.writeFileSync(path.join(sub, '.gitattributes'), '* filter=x\n')
+    touchTracked(sub)
+    assert.ok(await collectGitFact(nodeGitRunner, dir, 'main'))
+    git('config', 'diff.submodule', 'diff')
+    assert.equal((await nodeGitRunner(dir, ['diff'])).code, 0)
+    assert.ok(!fs.existsSync(marker))
+    plainGit(dir, 'status')
+    assert.ok(fs.existsSync(marker), 'control: plain git does run it')
+  })
+
+  it('gets settings git accepts: status and a diff work, and hooks, monitors, diff and text programs do not run', async () => {
+    const { dir, git } = makeRepo()
+    const marker = path.join(path.dirname(dir), 'marker')
+    const run = markerCommand(marker)
+    fs.writeFileSync(path.join(dir, '.gitattributes'), '* diff=x\n')
+    for (const key of ['core.fsmonitor', 'diff.external', 'diff.x.command', 'diff.x.textconv', 'core.pager']) git('config', key, run)
+    for (const args of [['status', '--porcelain=v2'], ['diff', 'main', 'fix-x'], ['diff'], ['show', 'HEAD'], ['log', '-p', '-1']]) {
+      const got = await nodeGitRunner(dir, args)
+      assert.equal(got.code, 0, `${args.join(' ')}: ${got.stderr}`)
+      assert.equal(got.stderr, '')
+    }
+    assert.match((await nodeGitRunner(dir, ['diff', 'main', 'fix-x'])).stdout, /^\+b\.txt$/m)
+    assert.ok(!fs.existsSync(marker))
+    for (const [key, want] of [['core.hooksPath', os.devNull], ['protocol.allow', 'never'], ['core.sshCommand', 'false'], ['credential.helper', '']]) {
+      const got = await nodeGitRunner(dir, ['config', '--get', key])
+      assert.deepEqual([got.code, got.stdout.trim()], [0, want], key)
+    }
+  })
+
+  it('fetches nothing for a missing object: no program starts and the comparison is unknown', async () => {
+    const { dir, git } = makeRepo()
+    const marker = path.join(path.dirname(dir), 'marker')
+    const commit = `tree ${git('rev-parse', 'HEAD^{tree}')}\nparent ${'1'.repeat(40)}\nauthor e <e@example.com> 1700000000 +0000\ncommitter e <e@example.com> 1700000000 +0000\n\nx\n`
+    const oid = execFileSync('git', ['-C', dir, 'hash-object', '-t', 'commit', '-w', '--stdin', '--literally'], { input: commit, encoding: 'utf8' }).trim()
+    git('update-ref', 'refs/remotes/origin/main', oid)
+    git('remote', 'add', 'origin', 'ssh://git@forge.invalid/owner/repo.git')
+    git('config', 'core.repositoryFormatVersion', '1')
+    git('config', 'extensions.partialClone', 'origin')
+    git('config', 'remote.origin.promisor', 'true')
+    git('config', 'core.sshCommand', markerCommand(marker))
+    const got = await collectGitFact(nodeGitRunner, dir, 'main')
+    assert.ok(got)
+    assert.deepEqual([got.fact.base, got.fact.aheadOfBase, got.fact.mergedIntoBase, got.mergeBase], ['main', null, null, null])
+    assert.ok(!fs.existsSync(marker))
+    plainGit(dir, 'cat-file', '-e', '1'.repeat(40))
+    assert.ok(fs.existsSync(marker), 'control: plain git does start it')
+  })
+
+  it('takes only a branch of origin as the remote branch', async () => {
+    const { dir, git } = makeRepo()
+    const upstream = async () => {
+      const got = await collectGitFact(nodeGitRunner, dir, 'main')
+      return got && [got.fact.upstream, got.fact.ahead]
+    }
+    git('remote', 'add', 'origin', 'https://forge.example/owner/repo.git')
+    git('remote', 'add', 'other', 'https://forge.example/other/repo.git')
+    for (const ref of ['refs/remotes/origin/fix-x', 'refs/remotes/other/fix-x', 'refs/heads/origin/local']) git('update-ref', ref, 'main')
+    const track = (remote: string, branch: string): void => {
+      git('config', 'branch.fix-x.remote', remote)
+      git('config', 'branch.fix-x.merge', `refs/heads/${branch}`)
+    }
+    track('origin', 'fix-x')
+    assert.deepEqual(await upstream(), ['origin/fix-x', 1])
+    const noRefs: GitRunner = (cwd, args, opts) => (args[0] === 'for-each-ref' ? Promise.resolve({ code: null, stdout: '', stderr: '' }) : nodeGitRunner(cwd, args, opts))
+    assert.equal(await collectGitFact(noRefs, dir, 'main'), null, 'an upstream that could not be checked')
+    track('.', 'origin/local')
+    assert.deepEqual(await upstream(), [null, null], 'a local branch named like a remote one')
+    track('other', 'fix-x')
+    assert.deepEqual(await upstream(), [null, null])
+    git('config', 'remote.other.fetch', '+refs/heads/*:refs/remotes/origin/*')
+    assert.deepEqual(await upstream(), [null, null], 'another remote that writes under origin')
+    track('origin', 'fix-x')
+    git('update-ref', '-d', 'refs/remotes/origin/fix-x')
+    assert.deepEqual(await upstream(), ['origin/fix-x', null], 'a deleted remote branch')
+  })
+
+  it('ignores replacement objects and grafts', async () => {
+    const { dir, git } = makeRepo()
+    const before = (await nodeGitRunner(dir, ['diff', 'main', 'fix-x'])).stdout
+    const fakeBlob = execFileSync('git', ['-C', dir, 'hash-object', '-w', '--stdin'], { input: 'forged', encoding: 'utf8' }).trim()
+    git('replace', git('rev-parse', 'fix-x:b.txt'), fakeBlob)
+    assert.match(git('diff', 'main', 'fix-x'), /forged/, 'control: plain git shows the replacement')
+    assert.equal((await nodeGitRunner(dir, ['diff', 'main', 'fix-x'])).stdout, before)
+    fs.mkdirSync(path.join(dir, '.git', 'info'), { recursive: true })
+    fs.writeFileSync(path.join(dir, '.git', 'info', 'grafts'), `${git('rev-parse', 'main')} ${git('rev-parse', 'fix-x')}\n`)
+    assert.equal((await collectGitFact(nodeGitRunner, dir, 'main'))?.fact.mergedIntoBase, false)
+  })
+})
 
 describe('collectGitFact on a real repository', { skip: hasGit ? false : 'git is not installed' }, () => {
   after(() => tmpDirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true })))

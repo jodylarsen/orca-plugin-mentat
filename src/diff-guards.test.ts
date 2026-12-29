@@ -103,9 +103,27 @@ describe('scanDiff: deleted tests', () => {
     assert.deepEqual(kinds('diff --git a/tests/a b.rs b/tests/a b.rs\ndeleted file mode 100644\nindex 1111111..0000000\n'), ['deleted-test'])
     assert.deepEqual(kinds('diff --git a/tests/a.png b/tests/a.png\ndeleted file mode 100644\nBinary files a/tests/a.png and /dev/null differ\n'), ['deleted-test'])
   })
-  it('does not read a rename as a deletion', () => {
-    assert.deepEqual(scanDiff('diff --git a/tests/a.rs b/src/b.rs\nsimilarity index 100%\nrename from tests/a.rs\nrename to src/b.rs\n'), [])
-  })
+  const renamed = (from: string, to: string): string => `diff --git a/${from} b/${to}\nsimilarity index 100%\nrename from ${from}\nrename to ${to}\n`
+  for (const [from, to] of [
+    ['src/pay.test.ts', 'src/pay.ts.bak'],
+    ['src/pay.test.ts', 'src/pay.test.ts.bak'],
+    ['tests/a.test.ts', 'tests/a.txt'],
+    ['tests/a.rs', 'tests/a.rs.off'],
+    ['tests/a.rs', 'src/b.rs']
+  ]) {
+    it(`reports a test renamed away: ${from} to ${to}`, () => {
+      assert.deepEqual(scanDiff(renamed(from, to)), [{ kind: 'deleted-test', file: from, line: null, text: `test file renamed to ${to}` }])
+    })
+  }
+  for (const [from, to] of [
+    ['src/a.test.ts', 'src/b.test.ts'],
+    ['src/a.test.ts', 'web/a.spec.tsx'],
+    ['tests/a.rs', 'tests/sub/b.rs'],
+    ['tests/data.txt', 'tests/data.csv'],
+    ['src/a.ts', 'src/b.ts']
+  ]) {
+    it(`does not read a rename as a deletion: ${from} to ${to}`, () => assert.deepEqual(scanDiff(renamed(from, to)), []))
+  }
   it('decodes a path git quoted', () => {
     const found = scanDiff('diff --git "a/tests/\\303\\251 \\"q\\".rs" "b/tests/\\303\\251 \\"q\\".rs"\ndeleted file mode 100644\n')
     assert.deepEqual(found.map((f) => f.file), ['tests/\u00e9 "q".rs'])
@@ -115,7 +133,7 @@ describe('scanDiff: deleted tests', () => {
 describe('scanDiff: gate configuration', () => {
   for (const file of [
     '.github/workflows/ci.yml', '.forgejo/workflows/ci.yml', '.gitea/workflows/ci.yml', '.eslintrc.json', 'web/eslint.config.mjs', 'biome.jsonc', 'clippy.toml',
-    '.clippy.toml', 'rustfmt.toml', 'deny.toml', 'ruff.toml', '.ruff.toml', '.gitleaks.toml', '.pre-commit-config.yaml', 'web/tsconfig.build.json', 'typos.toml', '.ansible-lint', '.shellcheckrc'
+    '.clippy.toml', 'rustfmt.toml', 'deny.toml', 'ruff.toml', '.ruff.toml', '.gitleaks.toml', '.pre-commit-config.yaml', 'web/tsconfig.build.json', 'typos.toml', '.ansible-lint', '.shellcheckrc', '.gitattributes', 'web/.gitattributes'
   ]) {
     it(`reports ${file} once`, () => {
       assert.deepEqual(scanDiff(added(file, 'a', 'b')).map((f) => [f.kind, f.file, f.line]), [['gate-config', file, null]])
@@ -129,6 +147,20 @@ describe('scanDiff: gate configuration', () => {
   it('leaves build files alone', () => {
     for (const file of ['Makefile', 'justfile', 'Cargo.toml', 'package.json']) assert.deepEqual(scanDiff(added(file, 'x')), [], file)
   })
+})
+
+describe('scanDiff: changes git does not show as text', () => {
+  const binary = (file: string): string => `diff --git a/${file} b/${file}\nindex 1111111..2222222 100644\nBinary files a/${file} and b/${file} differ\n`
+  const patch = (file: string): string => `diff --git a/${file} b/${file}\nindex 1111111..2222222 100644\nGIT binary patch\nliteral 3\nabc\n\n`
+  for (const file of ['src/a.py', 'src/a.ts', 'src/lib.rs', 'run.sh', 'tests/data.bin', 'deny.toml']) {
+    it(`reports ${file}`, () => {
+      for (const diff of [binary(file), patch(file)]) {
+        const found = scanDiff(diff)
+        assert.deepEqual(found.map((f) => [f.file, f.line, f.text]), [[file, null, `the change to ${file} cannot be read as text`]])
+      }
+    })
+  }
+  it('leaves other binary files alone', () => assert.deepEqual(scanDiff(binary('docs/logo.png')), []))
 })
 
 describe('scanDiff: odd input', () => {
