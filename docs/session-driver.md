@@ -866,7 +866,7 @@ and from files in the state folder, and the worker runs as the same user as the 
   rule. It refuses a tree with files marked to hide changes, and a file
   hidden by a private ignore rule (`.git/info/exclude`, or an ignore file the repository's own
   configuration names). Two kinds of hidden file do not stop a run: files the owner's global
-  ignore file hides, and the state of agent tools (anything under a `.claude` folder, and a
+  ignore file hides, unless that file is in the worktree or a link into it, and the state of agent tools (anything under a `.claude` folder, and a
   top-level `.mentat` folder). A test runner that walks into such a folder is the project's
   concern, not the driver's.
 - Known gap: a tracked file swapped in the same second as `git add`, with the same size and its

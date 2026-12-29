@@ -576,6 +576,37 @@ describe('runGates: real git and a real command', () => {
         assert.match((await r.run([reads], undefined, env)).voided ?? '', /names: "conftest\.py";/)
       })
     }
+    const inWorktree: Array<[string, (r: Repo) => string]> = [
+      ['is in the worktree', (r) => path.join(r.root, 'out', 'ignore')],
+      ['is a link into the worktree', (r) => {
+        const link = path.join(r.home, 'ignore')
+        fs.symlinkSync(path.join(r.root, 'out', 'ignore'), link)
+        return link
+      }],
+      ['is a link in the worktree to a file outside', (r) => {
+        const file = path.join(r.home, 'ignore')
+        fs.writeFileSync(file, 'conftest.py\n')
+        const link = path.join(r.root, 'out', 'link')
+        fs.symlinkSync(file, link)
+        return link
+      }]
+    ]
+    for (const [name, fileOf] of inWorktree) {
+      it(`hides nothing when it ${name}`, { skip: process.platform === 'win32' && name.includes('link') && 'links need a privilege on Windows' }, async () => {
+        const r = await repo()
+        // `out/` is ignored by the repository, so the file itself voids no run.
+        fs.mkdirSync(path.join(r.root, 'out'))
+        r.write('out/ignore', 'conftest.py\n')
+        await r.git('config', '--file', r.globalConfig, 'core.excludesFile', fileOf(r))
+        assert.equal((await r.run([reads])).voided, undefined)
+        plant(r, 'conftest.py')
+        assert.equal(await r.git('status', '--porcelain'), '', 'git status alone sees nothing')
+        const out = await r.run([reads])
+        assert.deepEqual(out.receipts, [])
+        assert.match(out.voided ?? '', /names: "conftest\.py";/)
+      })
+    }
+
     it('means no patterns when the file is missing or its path is relative', async () => {
       for (const value of [path.join(NO_CONFIG, 'gone'), 'ignore']) {
         const r = await repo()

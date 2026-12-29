@@ -132,6 +132,13 @@ function isAgentState(file: string): boolean {
   return segments.some((s) => AGENT_STATE_NAMES.anyDepth.includes(s)) || (segments.length > 1 && AGENT_STATE_NAMES.topLevel.includes(segments[0]))
 }
 
+/** Whether a file, or what it links to, is in the worktree. Throws when a path cannot be resolved. */
+function leadsInto(worktreePath: string, file: string): boolean {
+  const roots = [path.resolve(worktreePath), fs.realpathSync(worktreePath)]
+  const places = [file, path.join(fs.realpathSync(path.dirname(file)), path.basename(file)), fs.realpathSync(file)]
+  return roots.some((root) => places.some((place) => isInside(root, place, path)))
+}
+
 function fileExists(file: string): boolean {
   try {
     fs.statSync(file)
@@ -146,7 +153,8 @@ function fileExists(file: string): boolean {
 /**
  * The owner's own ignore file, or undefined when there is none. Read at global scope only: the
  * repository's `core.excludesFile` is the worker's to set. A relative path is not used, because git
- * would look for it in the worktree.
+ * would look for it in the worktree; nor is a file in the worktree or a link into it, which the worker
+ * can write. What only such a file hides counts as untracked.
  */
 async function globalIgnoreFile(input: GateRunInput): Promise<string | undefined> {
   const { env = process.env, platform = process.platform, git } = input.deps
@@ -156,7 +164,7 @@ async function globalIgnoreFile(input: GateRunInput): Promise<string | undefined
   const home = envValue(env, 'HOME', platform) || os.homedir()
   const configHome = envValue(env, 'XDG_CONFIG_HOME', platform) || path.join(home, '.config')
   const file = code === 0 ? stdout.replace(/\r?\n$/, '') : path.join(configHome, 'git', 'ignore') // exit 1: not set
-  return path.isAbsolute(file) && fileExists(file) ? file : undefined
+  return path.isAbsolute(file) && fileExists(file) && !leadsInto(input.worktreePath, file) ? file : undefined
 }
 
 /** Untracked files the owner has not agreed to: named by no `.gitignore`, not by the owner's global ignore file, and not agent state. */
