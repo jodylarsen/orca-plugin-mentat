@@ -181,6 +181,46 @@ describe('lost work whose worktree is on another branch now', () => {
   })
 })
 
+describe('lost work with another session in its worktree', () => {
+  const own = tree({ dirty: 6 })
+  const other = tree({ branch: 'feat-b', tip: 'b'.repeat(40), dirty: 1 })
+  /** `s1` is gone with changes on feat-x, and `s2` works on in the worktree as `t` has it. */
+  async function joined(t: FakeTree) {
+    const s = serviceFake(dirs, {}, [session('s1'), own])
+    await s.pass()
+    s.world.sessions = []
+    s.world.add([session('s2', { worktree: '/work/s1', updatedAt: s.world.now }), t])
+    await s.pass(2 * MINUTE)
+    return s
+  }
+
+  it('stays on the list while the other one works on another branch, and is told of once', async () => {
+    const s = await joined(other)
+    await s.pass(2 * MINUTE)
+    const { work, reason, pastWork } = s.record('s1')
+    assert.deepEqual([s.listed(), s.record('s1').state, work?.branch, pastWork], [['s1'], 'session_lost', 'feat-x', undefined])
+    assert.match(reason, /the worktree is now on another branch \("feat-b"\)/)
+    assert.equal(s.world.notes.length, 1)
+    assert.equal(s.record('s2').work?.branch, 'feat-b')
+  })
+
+  it('is taken over when the other one goes to its branch', async () => {
+    const s = await joined(other)
+    s.world.trees.set('/work/s1', own)
+    await s.pass(2 * MINUTE)
+    await s.pass(2 * MINUTE)
+    assert.deepEqual([s.listed(), s.record('s2').work?.branch, s.record('s1').work], [[], 'feat-x', null])
+  })
+
+  it('is not given up while git cannot be read', async () => {
+    const s = await joined({ ...own, fails: true })
+    assert.deepEqual([s.record('s1').state, s.record('s1').work?.branch, s.record('s1').pastWork], ['unknown', 'feat-x', undefined])
+    s.world.trees.set('/work/s1', other)
+    await s.pass(2 * MINUTE)
+    assert.deepEqual(s.listed(), ['s1'])
+  })
+})
+
 describe('work that is not driven because the default criteria cannot be used', () => {
   const UNUSABLE = { driverDefaultCriteria: 'committed,no-such-check' }
   async function undriven(t: FakeTree) {

@@ -231,7 +231,9 @@ When several sessions share one work item (a terminal and chats in the same work
 drives one: the reachable session with the most recent activity, kept until it is gone. When another
 session takes the work over, `transferWork` gives it the criteria with their source, the acceptance,
 the fix rounds with a cap that was reached, the exit marker and the gate receipts. The nudges stay
-with the session they went to.
+with the session they went to. A session that is gone gives its work up only to one on the same branch: while the
+others in the worktree are on another branch, or git cannot be read there, the work stays its own and is listed as
+lost (rule 3b).
 
 **A session Orca lists twice** with different facts is one session of which nothing the rows disagree on is
 known, its role included (`src/driver-listed-twice.ts`). It never carries the work: another session of the

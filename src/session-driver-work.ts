@@ -9,7 +9,7 @@ import { MAX_PAST_WORK } from './driver-limits'
 import { objectsIn } from './session-driver-guards'
 import { openMergesOf } from './session-driver-merge'
 import { withReceipts } from './session-driver-records'
-import type { DecideInput } from './session-driver-rules'
+import { carriedBy, type DecideInput } from './session-driver-rules'
 import { adoptWork, baseBranch, baseNotFound, criteriaProblems, defaultWorkCriteria, effectiveDefaultCriteria, newWorkItem, oneLine, quoteName, workKey } from './work-item'
 
 /** The fix rounds of one work item. */
@@ -119,7 +119,7 @@ function resolve(input: DecideInput, current: WorkItem | null, past: readonly Pa
   const session: SessionFact & SiblingListing = facts.session
   const keep = (none: string, work: WorkItem | null = null): Resolution => ({ work, kept: current, none, changed: false })
   if (role.unknown || role.supervisor || role.question || role.briefing || holds.projectExcluded) return keep('the driver leaves this session alone')
-  if (input.shadowedBy !== undefined) return { work: null, kept: null, none: 'another session carries the work', changed: current !== null }
+  if (carriedBy(input) !== undefined) return { work: null, kept: null, none: 'another session carries the work', changed: current !== null }
   if (!git) return keep('git was not read', current)
   if (!git.branch) return keep('HEAD is not on a branch')
   const key = workKey(identity.host, identity.worktreePath, git.branch)

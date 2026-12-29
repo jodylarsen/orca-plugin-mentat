@@ -117,6 +117,12 @@ export interface DecideInput {
   shadowedBy?: string
 }
 
+/**
+ * The label of the session that carries this one's work, or undefined. A session that is gone gives its
+ * work up only to one that is on the same branch; when git was not read on it, that is not known.
+ */
+export const carriedBy = ({ shadowedBy, facts: { session, git } }: DecideInput): string | undefined => (session.present || git ? shadowedBy : undefined)
+
 const PR_KINDS: readonly CriterionKind[] = ['pr-open', 'ci-green', 'review-clean', 'pr-merged']
 const MERGE_KINDS: readonly CriterionKind[] = ['pr-merged', 'merged-to-base']
 /** A merge cannot be taken back, so a file and the owner's word come before it like any check. */
@@ -263,9 +269,9 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   if (role.briefing) return leave('role', 'This is a briefing agent session.')
   if (holds.projectExcluded) return leave('role', 'The project is excluded.')
   if (ctx.input.facts.noRepository) return leave('no-work', 'There is no work item: Orca names no repository for this session.')
-  const { shadowedBy } = ctx.input
+  const carrier = carriedBy(ctx.input)
   const { doubleHeld }: SessionFact & SiblingListing = ctx.input.facts.session
-  if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(shadowedBy, 80)}.`)
+  if (carrier !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(carrier, 80)}.`)
   const moved = worktreeMoved(ctx)
   if (moved) return moved
   // A pause is known whatever git says: what cannot be read is no news while the owner wants nothing done.
