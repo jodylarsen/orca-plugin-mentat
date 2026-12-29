@@ -586,6 +586,34 @@ describe('guards', () => {
     })
   }
 
+  it('asks for no merge and no exit routine over a tree that is not clean, whatever the criteria say', () => {
+    const noCommit = withKinds(['pr-merged'])
+    const merged = MERGED.pr
+    const run = (tree: Partial<GitFact>, over: Partial<SessionFacts> = {}, by = settings()) => decide({ facts: facts({ git: git(tree), ...over }), settings: by, ...noCommit })
+    for (const by of [settings(), settings({ disabledRules: DEFAULT_DRIVER_SETTINGS.disabledRules })]) {
+      const mergesOn = !by.disabledRules?.has('merge')
+      for (const tree of [{ dirty: 3 }, { untracked: 1 }]) {
+        const ready = run(tree, {}, by).decision
+        assert.deepEqual([ready.state, ready.rule, ready.actions], ['merge_ready', 'merge', []])
+        assert.deepEqual(ready.guards, mergesOn ? ['tree-not-clean'] : ['rule-off', 'tree-not-clean'])
+        const { decision, record } = run(tree, { pr: merged }, by)
+        assert.deepEqual([decision.state, decision.rule, decision.actions, decision.guards], ['merged', 'exit-routine', [], ['tree-not-clean']])
+        assert.match(record.held ?? '', /worktree is not clean/)
+        const cutOff = run(tree, { session: session({ lastTurnOutcome: 'failure' }) }, by).decision
+        assert.deepEqual([cutOff.rule, cutOff.actions, cutOff.guards?.at(-1)], ['interrupted', [], 'tree-not-clean'], 'that message names the merge as the step after it')
+      }
+      for (const over of [{}, { pr: merged }]) assert.deepEqual(run({ treeUnknown: '"big.bin" may have changed' }, over, by).decision.actions, [])
+      assert.equal(run({}, { pr: merged }, by).decision.actions[0]?.kind, 'nudge')
+      assert.equal(run({}, {}, by).decision.actions.length, mergesOn ? 1 : 0)
+    }
+    assert.equal(run({ dirty: 1, ahead: 1 }, { session: session({ lastMessage: 'Shall I merge?' }) }).decision.actions.length, 0)
+  })
+
+  it('still sends every other message over a tree that is not clean', () => {
+    const { decision } = decide({ facts: facts({ git: git({ dirty: 1 }), pr: pr({ ci: 'failure' }) }), ...withKinds(['ci-green', 'pr-merged']) })
+    assert.deepEqual([decision.rule, decision.actions[0]?.kind], ['fix-ci', 'nudge'])
+  })
+
   it('2 lets a nudge out at 10 minutes', () => {
     const { decision, record } = decide({ facts: dirty({ statusSince: NOW - 10 * MIN }), record: { ...decide().record, held: 'old' } })
     assert.equal(decision.actions.length, 1)

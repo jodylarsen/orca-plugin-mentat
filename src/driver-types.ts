@@ -566,7 +566,7 @@ export type GuardId =
   | 'renudge-time'
   | 'daily-limit'
   | 'nudge-cap'
-  | 'send-refused' | 'no-sender'
+  | 'send-refused' | 'no-sender' | 'tree-not-clean'
 
 /** The step the work itself needs next, also while something about the session hides it (a question, a cut-off turn). */
 export interface WorkStep {

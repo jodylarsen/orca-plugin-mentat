@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import type { UnreadStretch } from './driver-forge-types'
 import type { DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { MAX_UNCHECKED_MERGES } from './driver-limits'
-import { MERGE_NOT_ASKED, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
+import { MERGE_NOT_ASKED, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { openMergesOf, shownUnverified, unlistedMerge, withKnownMerge, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
@@ -147,7 +147,7 @@ function switchedOff({ rule, then }: Verdict, { disabledRules }: DriverSettings)
 function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded {
   const { due } = verdict
   if (!due) return { verdict, actions: [] }
-  const held = heldGuards(ctx.input, due)
+  const held = [...heldGuards(ctx.input, due), ...treeGuard(ctx.input.facts, [verdict.rule, verdict.then])]
   if (due.kind === 'run-gates') {
     const slot = slotReason(ctx.input.facts)
     const all: Held[] = slot ? [...held, { guard: 'gate-slot', reason: slot }] : held

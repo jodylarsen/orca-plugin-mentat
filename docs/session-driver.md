@@ -232,7 +232,7 @@ action is due, subject to the guards in §4.2.
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused | `paused` | `paused` | none |
 | 5a | Every criterion met or merged without it (§3), session still open, and this work or work on an earlier branch of the session was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list |
-| 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 hold it |
+| 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 or guard 13 (§4.2) hold it |
 | 7 | Every criterion met or merged without it. For a session that is listed and can be reached, rules 9 to 12 come before it; a question in the last message (14) does not | `done` | `done` | none |
 | 8 | Session not listed or not reachable, and a criterion is known to be unmet, or what is not known can never be read (no forge set up, no CI) | `session_lost` | `session-lost` | escalate |
 | 8a | As 8, no criterion is known to be unmet, and one is not known because its fact was not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
@@ -390,6 +390,11 @@ reason and, once per facts key, the journal gets a `would` entry.
 12. There is a supervisor session to send as (`no-sender`). Without one the message waits: Orca is not asked,
     so it is no refusal, nothing is counted, and it goes in the first pass that has a sender, after the usual
     second look (§7).
+
+13. The worktree is known to be clean, for a message that asks for a merge or the exit routine, or for a
+    cut-off turn to go on with one of them (`tree-not-clean`). This holds whatever the criteria say: without
+    `committed` among them the work is ready to merge, or merged, with files nobody committed, and an exit
+    routine may remove the worktree. The state stays what the facts say.
 
 **Merges are off by default.** The kind `merge` has a setting of its own, `driverNudgeMerge`, off until
 the owner turns it on, whatever `driverDisabledRules` says. The default criteria check commits, CI and

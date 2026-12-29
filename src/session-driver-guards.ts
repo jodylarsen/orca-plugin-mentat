@@ -75,6 +75,16 @@ export function heldGuards({ settings, identity, facts, record, now }: GuardInpu
   return [...observedBecause(settings, identity.project), ...findings(list)]
 }
 
+/** Steps after which work that is not committed can be lost: an exit routine may remove the worktree. */
+const NEEDS_CLEAN_TREE: ReadonlySet<RuleId> = new Set<RuleId>(['merge', 'exit-routine'])
+
+/** No merge and no exit routine is asked for unless the tree is known to be clean, whatever the criteria say. `rules`: the steps the message names. */
+export function treeGuard({ git }: SessionFacts, rules: ReadonlyArray<RuleId | undefined>): Held[] {
+  if (!rules.some((rule) => rule !== undefined && NEEDS_CLEAN_TREE.has(rule))) return []
+  const isKnown = git !== null && git.treeUnknown === undefined
+  return findings([['tree-not-clean', isKnown ? git.dirty + git.untracked > 0 && 'the worktree is not clean, and work in it could be lost' : 'it is not known whether the worktree is clean']])
+}
+
 /** Why a due run of gates waits, once nothing about the session holds it: one slot serves the whole machine. */
 export function slotReason({ gates }: SessionFacts): string | null {
   return gates?.slotHeldBy === undefined ? null : `waiting for the gate slot, held by ${quoteName(gates.slotHeldBy, 80)}`
