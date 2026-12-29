@@ -6,8 +6,9 @@ import type { ForgeHostReads } from './driver-forge-types'
 import type { PolicyState } from './driver-policy-store'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { NO_WORK_TEXT, noWorkCode, recentStops } from './driver-stops'
-import type { DriverSessionView, DriverView, JournalEntry, WithoutWorkView } from './driver-types'
+import type { DriverSessionView, DriverView, JournalEntry, WithoutWorkView, WorkState } from './driver-types'
 import { needsDecision, sessionView } from './session-driver'
+import { MERGE_NOT_ASKED } from './session-driver-guards'
 import { effectiveDefaultCriteria, adoptWork } from './work-item'
 import { WORK_STATES, workStateUrgency } from './work-states'
 
@@ -37,7 +38,10 @@ export interface ViewInput {
 
 const zeroCounts = (): Record<string, number> => Object.fromEntries(WORK_STATES.map((s) => [s, 0]))
 
-const byUrgency = (a: DriverSessionView, b: DriverSessionView): number => workStateUrgency(a.state) - workStateUrgency(b.state) || a.since - b.since
+/** The state a row is listed by: of work held by a lost part the one before. */
+const listedState = ({ state, unconfirmed }: DriverSessionView): WorkState => unconfirmed?.state ?? state
+
+const byUrgency = (a: DriverSessionView, b: DriverSessionView): number => workStateUrgency(listedState(a)) - workStateUrgency(listedState(b)) || a.since - b.since
 
 function rowOf({ record, facts }: Outcome): DriverSessionView {
   const { pr } = facts
@@ -62,6 +66,15 @@ function withoutWork(outcomes: readonly Outcome[], settings: DriverRuntimeSettin
       return code ? [{ key: record.key, label: sessionLabel(identity), project: identity.project, code, reason: NO_WORK_TEXT[code], stops: stops.length, lastAt: Math.max(...stops) }] : []
     })
     .sort((a, b) => b.stops - a.stops || b.lastAt - a.lastAt)
+}
+
+/** Whether the owner's list has the row: also when it was on it before a part was lost. The supervisor's check and the journal do not go by this. */
+function isListed(row: DriverSessionView, { stallMinutes, disabledRules }: DriverRuntimeSettings, now: number): boolean {
+  if (needsDecision(row, { now, stallMinutes })) return true
+  if (!row.unconfirmed) return false
+  const { state, since } = row.unconfirmed
+  const held = state === 'merge_ready' && disabledRules?.has('merge') ? { held: MERGE_NOT_ASKED } : {}
+  return needsDecision({ ...row, state, since, quietSince: since, ...held }, { now, stallMinutes })
 }
 
 type SessionPart = Pick<DriverView, 'counts' | 'withoutCriteria' | 'withoutWork' | 'withoutWorkTotal' | 'sessions' | 'escalations' | 'sessionTotal' | 'escalationTotal' | 'lastObservedAt'>
@@ -94,7 +107,7 @@ function sessionPart(input: ViewInput): SessionPart {
   for (const o of outcomes) counts[o.record.state] += 1
   const rows = outcomes.map((o) => ({ row: rowOf(o), driven: o.record.work !== null }))
   const driven = rows.filter((r) => r.driven).map((r) => r.row)
-  const undecided = rows.map((r) => r.row).filter((row) => needsDecision(row, { now, stallMinutes: settings.stallMinutes }))
+  const undecided = rows.map((r) => r.row).filter((row) => isListed(row, settings, now))
   const leftAlone = withoutWork(outcomes, settings, now)
   return {
     lastObservedAt: input.off ? (previous?.lastObservedAt ?? null) : now,

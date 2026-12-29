@@ -211,6 +211,39 @@ export function workStateLabel(state: WorkState): string {
   return Object.hasOwn(STATES, state) ? STATES[state].label : STATES.unknown.label
 }
 
+// The same as a clause that fits "... when it was last read".
+const WAS: Record<WorkState, string> = {
+  needs_commit: 'the work needed a commit',
+  gates_due: 'the quality gates were due',
+  gates_running: 'the quality gates were running',
+  gates_failed: 'a quality gate had failed',
+  needs_push: 'the work needed a push',
+  needs_pr: 'the work needed a pull request',
+  ci_pending: 'the work was waiting for CI',
+  conflict: 'the pull request had a merge conflict',
+  ci_failed: 'CI had failed',
+  review_due: 'a review was due',
+  review_findings: 'the review had findings',
+  pr_draft: 'the pull request was a draft',
+  merge_ready: 'the work was ready to merge',
+  unfinished: 'the work was unfinished',
+  merged: 'the work was merged',
+  done: 'the work was done',
+  working: 'the session was working',
+  needs_owner: 'the session was waiting for the owner',
+  interrupted: "the session's last turn had been cut off",
+  session_lost: 'the session was lost',
+  blocked: 'the work was blocked',
+  unknown: 'the state was not known',
+  paused: 'the work was paused',
+  unmanaged: 'the session was not driven'
+}
+
+/** What a remembered state was, as a clause. Never throws, like `workStateLabel`. */
+export function workStateWas(state: WorkState): string {
+  return Object.hasOwn(WAS, state) ? WAS[state] : WAS.unknown
+}
+
 /** Panel order: who needs a person first, then a nudge, then waiting, then nothing to do. */
 const URGENCY: readonly (readonly WorkState[])[] = [
   ['blocked'],

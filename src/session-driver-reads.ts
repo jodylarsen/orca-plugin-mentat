@@ -9,7 +9,7 @@ import type { ForgePart, LastRead, LostPart } from './driver-forge-types'
 import type { CriterionKind, RuleId, SessionFacts, WorkItem, WorkState } from './driver-types'
 import { newsAbout, type Verdict } from './session-driver-rules'
 import { forgeSilence, mergeCoverage, shortSha, tipInBase } from './work-item'
-import { workStateLabel } from './work-states'
+import { workStateWas } from './work-states'
 
 /**
  * Which criteria rest on which part of the forge's facts. `merged-to-base` rests on the pull request too when
@@ -126,7 +126,7 @@ function lostText({ last, part }: Lost, facts: SessionFacts): string {
     ci: `The CI state of ${pull} was not read.`,
     review: `The review verdict of ${pull} was not read.`
   }
-  const what = last.mergedPr !== undefined ? `PR #${last.mergedPr} was merged` : `The state at ${shortSha(last.tip)} was ${workStateLabel(last.state).toLowerCase()}`
+  const what = last.mergedPr !== undefined ? `PR #${last.mergedPr} was merged` : `At ${shortSha(last.tip)}, ${workStateWas(last.state)}`
   return `${texts[part]} ${what} when it was last read.`
 }
 

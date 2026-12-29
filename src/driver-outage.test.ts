@@ -179,3 +179,34 @@ describe('a session that points its worktree at another repository', () => {
     })
   }
 })
+
+describe("the owner's list during an outage", () => {
+  it('does not get work that has waited for a merge for less than a day', async () => {
+    const { world, pass } = setup([[session('one'), tree()]], { settings: actSettings({ driverNudgeMerge: false }) })
+    world.pr = pullRequest({ ci: 'success' })
+    await pass()
+    assert.deepEqual((await pass(3 * 60)).view.escalations, [])
+    world.pr = null
+    const { view } = await pass()
+    assert.deepEqual([view.escalations, view.sessions[0].unconfirmed?.state], [[], 'merge_ready'])
+  })
+
+  it('keeps the sessions it had, as not confirmed', async () => {
+    for (const [answer, minutes, state] of [[pullRequest({ closed: true }), 2, 'blocked'], [pullRequest({ ci: 'success' }), 25 * 60, 'merge_ready']] as const) {
+      const { world, pass, told } = setup([[session('one'), tree()], [session('busy', { state: 'working' }), tree()]], { settings: actSettings({ driverNudgeMerge: false }) })
+      world.pr = answer
+      await pass()
+      const before = (await pass(minutes)).view
+      assert.deepEqual(before.escalations.map((s) => [s.key, s.state]), [['local:one', state]])
+      const news = told()
+
+      world.pr = null
+      const { view } = await pass()
+      assert.deepEqual(view.escalations.map((s) => [s.key, s.state, s.unconfirmed?.state, s.unconfirmed?.part]), [['local:one', 'unknown', state, 'pr']])
+      assert.equal(view.escalationTotal, 1)
+      assert.deepEqual(told(), news)
+      world.pr = answer
+      assert.deepEqual((await pass()).view.escalations.map((s) => [s.key, s.state, s.unconfirmed]), [['local:one', state, undefined]])
+    }
+  })
+})

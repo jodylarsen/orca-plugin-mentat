@@ -290,7 +290,8 @@ What a lost part does: work that rests on it is held. Nothing is sent, run, rais
 clock moves: the marks of merges, the nudge counts, the fix rounds, the time of the last progress and the start
 of a stall stay as they are, so a stall that was told of before an outage is not told of again after it. Work
 that stays held for `stallMinutes` is put on the list once for its tip and part, however many outages follow;
-the time counts from the first pass that lost the part and ends when it is read again.
+the time counts from the first pass that lost the part and ends when it is read again. The Driver tab keeps a
+held session in the list it was in and says what it was and what was not read (§9).
 
 What a lost part does not do:
 
@@ -746,7 +747,8 @@ rounded or moved into range without a word.
 A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer (§7); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
 the sessions without a work item that stopped in the last day (§3); the escalation list, with
 **Acknowledge the merge** for a merge without its checks; the driven
-sessions with state, reason, next step, criteria marks and why an action is held; the state
+sessions with state, reason, next step, criteria marks and why an action is held (a session held by a lost part, §4,
+stays in the list it was in, with its earlier state and "not confirmed in this pass"); the state
 diagram (from `workStateMachineView()`); the project rules with every gate command and an
 Approve button bound to the hash shown; the last journal entries. For each gate the view says whether
 its command is on this machine (a script inside the repository cannot be told), and its newest run

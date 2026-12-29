@@ -367,6 +367,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     reason: record.reason,
     next: record.next,
     ...(record.held ? { held: record.held } : {}),
+    ...(record.lost?.from && work?.lastRead ? { unconfirmed: { state: work.lastRead.state, rule: work.lastRead.rule, since: quietSince(record), part: record.lost.part } } : {}),
     ...(waitsForMerge(record) ? { waitsForMerge: true as const } : {}),
     criteria: objectsIn(record.criteria),
     ...(work ? shownWork(work, record.lastTip) : {}),

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { CriterionKind, DriverRecord, PrFact, SessionFacts, UncheckedMerge } from './driver-types'
-import { DEFAULT_DRIVER_SETTINGS, needsDecision, sessionView, transferWork, type DecideInput } from './session-driver'
+import { DEFAULT_DRIVER_SETTINGS, driverNote, needsDecision, sessionView, transferWork, type DecideInput } from './session-driver'
 import { MIN, NOW, OTHER, POLICY, REVIEWED, TIP, decide, facts, failure, gates, git, holds, pr, review, session, settings, withKinds } from './session-driver-fixtures'
 
 const NO_ANSWER = { pr: null, prSource: 'error', prFailure: 'unreachable', review: null, reviewSource: 'error' } as const
@@ -326,6 +326,47 @@ describe('a session and a worktree that go away during an outage', () => {
   })
 })
 
+describe('how a remembered state is told', () => {
+  it('in words that fit a sentence', () => {
+    const cases: Array<[SessionFacts, RegExp]> = [
+      [facts({ session: gone, pr: pr({ ci: 'pending' }) }), /At a+, the session was lost when it was last read\.$/],
+      [facts({ session: session({ status: 'waiting' }) }), /the session was waiting for the owner when it was last read\.$/],
+      [facts(), /the work was ready to merge when it was last read\.$/]
+    ]
+    for (const [f, words] of cases) {
+      const pass = player()
+      pass(0, f)
+      assert.match(pass(2, silent(facts())).reason, words)
+    }
+  })
+})
+
+describe('what is shown of held work', () => {
+  it('is the state before, beside the unknown', () => {
+    const pass = player()
+    pass(0, facts({ pr: pr({ closed: true }) }))
+    const row = sessionView(pass(2, silent(facts())).record)
+    assert.deepEqual([row.state, row.unconfirmed], ['unknown', { state: 'blocked', rule: 'pr-closed', since: NOW, part: 'pr' }])
+    assert.equal(sessionView(pass(4, facts()).record).unconfirmed, undefined)
+    assert.equal(driverNote([row], { now: NOW + 2 * MIN, stallMinutes: 120 }), '', 'the check says nothing of it')
+  })
+})
+
+describe('a blocked session', () => {
+  it('is escalated once for a tip, whatever words it uses, and shows the last ones', () => {
+    const pass = player()
+    const says = (words: string) => facts({ session: session({ lastMessage: `BLOCKED: ${words}` }) })
+    assert.deepEqual(pass(0, says('no access')).act, ['escalate agent-blocked'])
+    for (let i = 1; i <= 25; i++) {
+      const out = pass(2 * i, says(`reason number ${i}`))
+      assert.deepEqual([out.act, out.reason.includes(`reason number ${i}`)], [[], true])
+    }
+    const { record } = pass(60, facts({ session: session({ status: 'blocked' }) }))
+    assert.equal(record.escalated.length, 1)
+    assert.deepEqual(pass(62, facts({ git: git({ tip: OTHER }), session: session({ lastMessage: 'BLOCKED: no access' }) })).act, ['escalate agent-blocked'])
+  })
+})
+
 describe('what a pass that lost a part does not tell', () => {
   it('a wait for the gate slot of two hours', () => {
     const waits = facts({ gates: gates({ due: ['lint'], slotHeldBy: 'another' }) })
@@ -357,21 +398,6 @@ describe('what a pass that lost a part does not tell', () => {
     const clean = player(own)
     assert.equal(clean(0, facts({ pr: pr(merged) })).decision.unverified, undefined)
     assert.equal(clean(2, facts({ pr: noCi(merged) })).decision.unverified, undefined, 'nothing was missing when it was read')
-  })
-})
-
-describe('a blocked session', () => {
-  it('is escalated once for a tip, whatever words it uses, and shows the last ones', () => {
-    const pass = player()
-    const says = (words: string) => facts({ session: session({ lastMessage: `BLOCKED: ${words}` }) })
-    assert.deepEqual(pass(0, says('no access')).act, ['escalate agent-blocked'])
-    for (let i = 1; i <= 25; i++) {
-      const out = pass(2 * i, says(`reason number ${i}`))
-      assert.deepEqual([out.act, out.reason.includes(`reason number ${i}`)], [[], true])
-    }
-    const { record } = pass(60, facts({ session: session({ status: 'blocked' }) }))
-    assert.equal(record.escalated.length, 1)
-    assert.deepEqual(pass(62, facts({ git: git({ tip: OTHER }), session: session({ lastMessage: 'BLOCKED: no access' }) })).act, ['escalate agent-blocked'])
   })
 })
 

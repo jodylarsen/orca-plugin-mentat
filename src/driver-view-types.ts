@@ -2,7 +2,7 @@
  * What the panel shows of the session driver (docs/session-driver.md section 9): the shape of the
  * view the worker sends. Types only; import them from `driver-types.ts`.
  */
-import type { ForgeHostView } from './driver-forge-types'
+import type { ForgeHostView, ForgePart } from './driver-forge-types'
 import type { CriterionKind, CriterionResult, DriverHold, DriverMode, GateKind, JournalEntry, RuleId, WorkSource, WorkState } from './driver-types'
 
 /** A merge without all its checks that the owner has not acknowledged: what `driver.acknowledgeMerge` sends back, and what to show of it. */
@@ -31,6 +31,11 @@ export interface DriverSessionView {
   reason: string
   next: string | null
   held?: string
+  /**
+   * The state is `unknown` only because a request for `part` failed: the last decision made without that,
+   * and since when nothing had moved then. It is still the owner's to look at, only not confirmed now.
+   */
+  unconfirmed?: { state: WorkState; rule: RuleId; since: number; part: ForgePart }
   /** Only the merge is left, and the driver does not ask for merges: somebody else's step. */
   waitsForMerge?: true
   criteria: CriterionResult[]
