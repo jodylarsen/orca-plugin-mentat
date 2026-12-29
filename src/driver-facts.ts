@@ -1,0 +1,315 @@
+/**
+ * Session facts of the driver (docs/session-driver.md §2): who a session is, what it is doing,
+ * which role it has and what holds it back, taken from the JSON Orca returns.
+ *
+ * Fields read, as Orca CLI 1.4.324 returns them:
+ * - `agent list`: orcaSessionId, kind, agent, state, mainAgentState, worktreeId, repo, paneKey,
+ *   title, lastAssistantMessage, terminalHandle (live terminals only)
+ * - `terminal list`: handle, tabId, leafId, worktreePath, connected, writable, verdict
+ * - `worktree ps --agent-wait`: worktrees[].agents[] with paneKey, address (the terminal handle, or
+ *   `orca_session_id:<id>` for a chat) and agentWait: `{ source, since }` while the agent is parked
+ *   on a prompt, null when Orca looked and found none, absent when it did not look
+ * - `terminal read --screen`: terminal.source and terminal.draft
+ *
+ * What was not read is `null` or `unknown`, never "none".
+ */
+import { slugProject } from './blocker-document'
+import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
+import type { ProjectBriefingStatus } from './protocol'
+import { deriveSessionState } from './session-states'
+import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-state'
+
+/** An agent's last message is kept to this length. */
+export const LAST_MESSAGE_MAX_CHARS = 2_000
+const REASON_MAX_CHARS = 200
+/** An update time before this is not a time in ms (seconds, zero, a counter). */
+const EARLIEST_SANE_MS = Date.UTC(2020, 0, 1)
+const WORKTREE_PS_LIMIT = '2000'
+const TERMINAL_HANDLE_PREFIX = 'term_'
+
+type Json = Readonly<Record<string, unknown>>
+
+function rec(v: unknown): Json {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : {}
+}
+
+/** A non-empty string, or undefined. */
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 ? v : undefined
+}
+
+function list(v: unknown): readonly unknown[] | null {
+  return Array.isArray(v) ? v : null
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+/** A session's identity with its pane, which the panel uses to pause a session that has no terminal. */
+export interface DriverSessionIdentity extends SessionIdentity {
+  paneKey?: string
+}
+
+function isChat(agent: Json): boolean {
+  return agent.kind === 'chat'
+}
+
+function paneKeyOf(terminal: Json): string | undefined {
+  const tab = str(terminal.tabId)
+  const leaf = str(terminal.leafId)
+  return tab && leaf ? `${tab}:${leaf}` : undefined
+}
+
+/** The terminal an agent runs in: by handle, else by pane. Chats have none. */
+export function terminalOf(agent: unknown, terminals: readonly unknown[]): unknown | undefined {
+  const a = rec(agent)
+  if (isChat(a)) return undefined
+  const handle = str(a.terminalHandle)
+  const byHandle = handle ? terminals.find((t) => rec(t).handle === handle) : undefined
+  if (byHandle) return byHandle
+  const pane = str(a.paneKey)
+  return pane ? terminals.find((t) => paneKeyOf(rec(t)) === pane) : undefined
+}
+
+/** `<repo>::<path>`; a folder workspace (`folder:<id>`) has neither part. */
+function splitWorktreeId(worktreeId: string | undefined): { repo?: string; path?: string } {
+  const at = worktreeId?.indexOf('::') ?? -1
+  if (!worktreeId || at < 0) return {}
+  return { repo: str(worktreeId.slice(0, at).split(/[\\/]/).at(-1)), path: str(worktreeId.slice(at + 2)) }
+}
+
+/**
+ * Who a session is. Null when Orca gives no session ID (a terminal agent before its first report),
+ * no worktree path or no project.
+ */
+export function sessionIdentity(agent: unknown, terminal: unknown | undefined, host: string): DriverSessionIdentity | null {
+  const a = rec(agent)
+  const t = rec(terminal)
+  const fromId = splitWorktreeId(str(a.worktreeId))
+  const sessionId = str(a.orcaSessionId)
+  const worktreePath = str(t.worktreePath) ?? fromId.path
+  const project = (str(a.repo) ?? fromId.repo)?.toLowerCase()
+  if (!sessionId || !worktreePath || !project) return null
+  const handle = isChat(a) ? undefined : str(t.handle) ?? str(a.terminalHandle)
+  const agentName = str(a.agent)
+  const label = str(a.title) ?? str(a.workspace)
+  const paneKey = str(a.paneKey)
+  return {
+    key: `${host}:${sessionId}`,
+    host,
+    sessionId,
+    kind: isChat(a) ? 'chat' : 'terminal',
+    project,
+    worktreePath,
+    ...(handle ? { handle } : {}),
+    ...(agentName ? { agent: agentName } : {}),
+    ...(label ? { label } : {}),
+    ...(paneKey ? { paneKey } : {})
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session fact
+// ---------------------------------------------------------------------------
+
+export interface SessionSignals {
+  statusSince: number
+  permissionWait: boolean | null
+  ownerDraft: boolean | null
+  lastTurnOutcome?: TurnOutcome
+}
+
+/** Statuses that hold for the whole session even when the main agent itself is idle or working. */
+const NEEDS_ATTENTION: ReadonlySet<string> = new Set(['waiting', 'blocked', 'error'])
+
+/**
+ * The raw state the status is derived from. `state` stays `working` while a background loop runs
+ * behind an idle main agent, so `mainAgentState` decides when present. The exception: a `state`
+ * that needs a person or failed is never hidden by the main agent's.
+ */
+function effectiveRawState(agent: Json): string | undefined {
+  const state = str(agent.state)
+  const main = str(agent.mainAgentState)
+  return !main || NEEDS_ATTENTION.has(deriveSessionState(state)) ? state : main
+}
+
+function isReachable(agent: Json, terminal: unknown | undefined): boolean {
+  if (isChat(agent)) return true
+  const t = rec(terminal)
+  return t.connected === true && t.writable === true && t.verdict !== 'exited'
+}
+
+/** What a session is doing. The end of a long last message is kept, as that is where an agent asks. */
+export function sessionFact(agent: unknown, terminal: unknown | undefined, signals: SessionSignals): SessionFact {
+  const a = rec(agent)
+  const message = str(a.lastAssistantMessage) ?? ''
+  return {
+    present: true,
+    kind: isChat(a) ? 'chat' : 'terminal',
+    rawState: (str(a.state) ?? '').toLowerCase(),
+    status: deriveSessionState(effectiveRawState(a), message),
+    statusSince: signals.statusSince,
+    reachable: isReachable(a, terminal),
+    lastMessage: message.slice(-LAST_MESSAGE_MAX_CHARS),
+    permissionWait: signals.permissionWait,
+    ownerDraft: signals.ownerDraft,
+    ...(signals.lastTurnOutcome ? { lastTurnOutcome: signals.lastTurnOutcome } : {})
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Roles and holds
+// ---------------------------------------------------------------------------
+
+/** Where roles are read from. `null`: could not be read. */
+export interface RoleSources {
+  supervisorHandles: readonly string[] | null
+  supervisorSessionIds?: readonly string[]
+  askSessions: readonly string[] | null
+  briefingHandles: readonly string[] | null
+  /** Treat "no supervisor is known at all" as not known, rather than as there being none. */
+  requireSupervisor?: boolean
+}
+
+export function roleFact(identity: SessionIdentity, sources: RoleSources): RoleFact {
+  const { supervisorHandles, supervisorSessionIds = [], askSessions, briefingHandles, requireSupervisor = false } = sources
+  const holdsHandle = (handles: readonly string[] | null): boolean => identity.handle !== undefined && (handles ?? []).includes(identity.handle)
+  const noSupervisorKnown = (supervisorHandles ?? []).length === 0 && supervisorSessionIds.length === 0
+  return {
+    supervisor: holdsHandle(supervisorHandles) || supervisorSessionIds.includes(identity.sessionId),
+    question: holdsHandle(askSessions),
+    briefing: holdsHandle(briefingHandles),
+    unknown: supervisorHandles === null || askSessions === null || briefingHandles === null || (requireSupervisor && noSupervisorKnown)
+  }
+}
+
+export interface HoldSources {
+  pausedProjects: ReadonlySet<string>
+  pausedAgents: ReadonlySet<string>
+  excluded: (project: string) => boolean
+  openQuestionHandles: ReadonlySet<string>
+}
+
+/**
+ * What holds a session back. The paused list and the exclusions hold project slugs, so a project
+ * is looked up by its name and by its slug. The panel pauses a session by its terminal handle, or
+ * by its node ID (`agent:<host>:<pane>`) when it has none.
+ */
+export function holdFact(identity: DriverSessionIdentity, sources: HoldSources): HoldFact {
+  const names = [identity.project, slugProject(identity.project)]
+  const pauseKeys = [identity.handle, `agent:${identity.host}:${identity.paneKey ?? identity.sessionId}`]
+  return {
+    projectPaused: names.some((n) => sources.pausedProjects.has(n)),
+    agentPaused: pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)),
+    projectExcluded: names.some((n) => sources.excluded(n)),
+    ownerQuestionOpen: identity.handle !== undefined && sources.openQuestionHandles.has(identity.handle)
+  }
+}
+
+/**
+ * Terminals whose owner question is still pending. A status that carries an `error` lists no
+ * drafts because it could not read them: the caller must check for that.
+ */
+export function openQuestionHandles(statuses: readonly ProjectBriefingStatus[]): Set<string> {
+  return new Set(statuses.flatMap((s) => s.pendingDrafts.flatMap((d) => str(d.terminal) ?? [])))
+}
+
+// ---------------------------------------------------------------------------
+// Times
+// ---------------------------------------------------------------------------
+
+/**
+ * When a session entered its status, carried from pass to pass. A session first seen takes Orca's
+ * own update time when that is a sane past time, else now.
+ */
+export function statusSinceFor(previous: { status: string; since: number } | undefined, status: string, updatedAt: number | undefined, now: number): number {
+  if (previous) return previous.status === status ? previous.since : now
+  return updatedAt !== undefined && updatedAt >= EARLIEST_SANE_MS && updatedAt <= now ? updatedAt : now
+}
+
+/** When this machine booted, from the current time and `os.uptime()`. */
+export function bootTimeMs(now: number, uptimeSeconds: number): number {
+  return now - uptimeSeconds * 1000
+}
+
+// ---------------------------------------------------------------------------
+// Collectors
+// ---------------------------------------------------------------------------
+
+function reasonOf(what: string, err: unknown): string {
+  const text = err instanceof Error ? err.message : String(err)
+  return `${what}: ${text.replace(/\s+/g, ' ').trim()}`.slice(0, REASON_MAX_CHARS)
+}
+
+/** One complete list from Orca, or why it cannot be used. */
+async function readList(cli: CliRunner, args: string[], key: string): Promise<{ ok: true; items: unknown[] } | { ok: false; reason: string }> {
+  const what = args.slice(0, 2).join(' ')
+  try {
+    const res = rec(await cli(args))
+    const items = list(res[key])
+    if (!items) return { ok: false, reason: `${what}: no ${key} in the answer` }
+    const short = typeof res.totalCount === 'number' && res.totalCount > items.length
+    return res.truncated === true || short ? { ok: false, reason: `${what}: the list is truncated` } : { ok: true, items: [...items] }
+  } catch (err: unknown) {
+    return { ok: false, reason: reasonOf(what, err) }
+  }
+}
+
+/** Every agent and terminal of this machine's Orca. Not ok when either list failed or is incomplete: the pass then does nothing. */
+export async function listSessions(cli: CliRunner): Promise<{ ok: true; agents: unknown[]; terminals: unknown[] } | { ok: false; reason: string }> {
+  const [agents, terminals] = await Promise.all([
+    readList(cli, ['agent', 'list', '--environment', 'local'], 'agents'),
+    readList(cli, ['terminal', 'list', '--environment', 'local', '--limit', String(TERMINAL_LIST_LIMIT)], 'terminals')
+  ])
+  if (!agents.ok) return agents
+  if (!terminals.ok) return terminals
+  return { ok: true, agents: agents.items, terminals: terminals.items }
+}
+
+/** `true` or `false` where Orca gave a verdict, undefined where it did not look. */
+function waitVerdict(row: Json): boolean | undefined {
+  if (row.agentWait === null) return false
+  return typeof row.agentWait === 'object' ? true : undefined
+}
+
+/**
+ * Whether each terminal's agent is parked on a prompt only a person may answer, by handle. Null when
+ * the call failed. A handle missing from the map was not looked at. Rows carry their handle in
+ * `address`; pass the terminals of the same pass to join by pane as well.
+ */
+export async function readPermissionWaits(cli: CliRunner, terminals: readonly unknown[] = []): Promise<Map<string, boolean> | null> {
+  let worktrees: readonly unknown[] | null
+  try {
+    worktrees = list(rec(await cli(['worktree', 'ps', '--environment', 'local', '--agent-wait', '--limit', WORKTREE_PS_LIMIT])).worktrees)
+  } catch {
+    // Not looked at, which is what null says.
+    return null
+  }
+  if (!worktrees) return null
+  const waits = new Map<string, boolean>()
+  for (const row of worktrees.flatMap((w) => list(rec(w).agents) ?? []).map(rec)) {
+    const address = str(row.address)
+    const handle = str(rec(terminalOf(row, terminals)).handle) ?? (address?.startsWith(TERMINAL_HANDLE_PREFIX) ? address : undefined)
+    const verdict = waitVerdict(row)
+    if (handle && verdict !== undefined) waits.set(handle, verdict || waits.get(handle) === true)
+  }
+  return waits
+}
+
+/**
+ * Whether the owner has unsent text in a terminal's composer. Orca adds `draft` only when it finds
+ * text, and only to a read of the rendered screen, so "no" needs `source: 'screen'`. Null when the
+ * call failed, the screen could not be rendered, or there is no handle (a chat).
+ */
+export async function readOwnerDraft(cli: CliRunner, handle: string): Promise<boolean | null> {
+  if (!handle) return null
+  try {
+    const terminal = rec(rec(await cli(['terminal', 'read', '--environment', 'local', '--terminal', handle, '--screen', '--limit', '1'])).terminal)
+    if (str(terminal.draft)) return true
+    return terminal.source === 'screen' ? false : null
+  } catch {
+    // Not known, which is what null says.
+    return null
+  }
+}
