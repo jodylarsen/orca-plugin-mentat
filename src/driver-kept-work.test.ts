@@ -133,10 +133,19 @@ describe('the record of such work', () => {
     assert.equal(archived(s), 1)
   })
 
-  it('is taken over in the very pass in which its time is over, and archived after it', async () => {
+  for (const [name, own, criteria] of [['finished', tree(), ['committed']], ['unfinished', tree({ dirty: 1 }), ['committed', 'owner-accepted']]] as const) {
+    it(`is not taken over any more once its time is over, by the first pass after a long stop either: ${name}`, async () => {
+      const s = await leftBehind(own, (x) => withCriteria(x, ...criteria))
+      s.world.now += 15 * DAY
+      const { work } = await nextSession(s, tree({ dirty: 1 }))
+      assert.deepEqual([work?.source, archived(s)], ['default', 1])
+      assert.notDeepEqual(work?.criteria.map((c) => c.kind), criteria)
+    })
+  }
+
+  it('is taken over on its last day', async () => {
     const s = await finished()
-    s.world.now += 15 * DAY
+    s.world.now += 14 * DAY - HOUR
     assert.deepEqual(kinds(await nextSession(s, tree({ dirty: 1 }))), ['committed'])
-    assert.equal(archived(s), 1)
   })
 })

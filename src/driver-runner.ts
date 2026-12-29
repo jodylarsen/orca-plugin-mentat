@@ -218,7 +218,7 @@ function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: Rea
   return { targets, over }
 }
 
-/** After every session was judged: one of them may have taken the work over. */
+/** After every session was judged: some records are found to be over only while their worktree is read. */
 function archiveAll(run: PassRun, records: readonly DriverRecord[]): void {
   for (const { key } of records) {
     try {
@@ -261,6 +261,8 @@ async function judgeSessions(run: PassRun, bench: Bench): Promise<void> {
   const records = new Map(listed.records.map((r) => [r.key, r]))
   const driven = drivenByWorktree(world.entries, records)
   const gone = goneTargets(run, listed.records, driven)
+  // A record whose time is over hands nothing on, also when no pass came to archive it in time.
+  const inTime = new Map([...records].filter(([, record]) => !gone.over.includes(record)))
   await eachLimited([...liveTargets(world, driven, records), ...gone.targets], CONCURRENCY, async (target) => {
     try {
       const record = records.get(target.identity.key) ?? null
@@ -271,7 +273,7 @@ async function judgeSessions(run: PassRun, bench: Bench): Promise<void> {
         return
       }
       if (remote.problem) run.errors.push(`${sessionLabel(target.identity)}: ${remote.problem}`)
-      decideOne(run, bench, target, remote, records)
+      decideOne(run, bench, target, remote, inTime)
     } catch (err: unknown) {
       run.errors.push(`${sessionLabel(target.identity)}: ${errorText(err)}`)
     }
