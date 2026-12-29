@@ -14,6 +14,7 @@
  */
 import * as path from 'node:path'
 import { AGENT_PLUGIN_NAME, mcpServerEntry, prepareStableCopy, wantedTree, type StableCopy, type TreeFs, type WantedTree } from './agent-plugin-copy'
+import type { ToolRecord } from './agent-plugin-records'
 import { cleanText } from './driver-scrub'
 
 /** The agent tools Mentat installs its plugin into. The panel names one by `id`, never by path or command. */
@@ -130,6 +131,8 @@ export interface AgentPluginIo {
   which(command: string): string | null
   /** Runs a program with an argument array and no shell. Never throws. */
   run(executable: string, args: string[], options: { timeoutMs: number; cwd: string }): Promise<RunResult>
+  /** Whether the plugin is in the agent tool, read from the tool's own local record and never by running the tool. */
+  pluginRecord(id: AgentPluginAgentId): ToolRecord
   /** Milliseconds since the epoch. */
   now(): number
   /** The user's home folder, taken out of every problem text that is stored or shown. */
@@ -143,7 +146,11 @@ export interface AgentPluginSetup {
   sourceDir: string
   stateDir: string
   mcpCliPath: string | null
+  /** True once the worker is being disposed: no further command is started and nothing more is written. */
+  stopped?: () => boolean
 }
+
+const halted = (setup: AgentPluginSetup): boolean => setup.stopped?.() === true
 
 export type AgentPluginStatus = 'installed' | 'failed' | 'not-found' | 'removed' | 'off'
 
@@ -165,8 +172,10 @@ export interface AgentPluginRecord {
   detail: string
   /** When this record was written, ISO 8601. */
   at: string
-  /** The owner pressed Remove: nothing is installed again until the owner presses Install. */
+  /** The owner pressed Remove, or took the plugin out in the tool itself: nothing is installed again until the owner presses Install. */
   removedByOwner?: boolean
+  /** The tool's own record in which the plugin was seen after an install. Only its absence there says the owner removed it. */
+  toolRecord?: string
 }
 
 export type AgentPluginState = Partial<Record<AgentPluginAgentId, AgentPluginRecord>>
@@ -193,39 +202,97 @@ function recordFrom(raw: unknown): AgentPluginRecord | null {
     hasTools: r.hasTools === true,
     detail: text(r.detail, MAX_DETAIL_CHARS),
     at: text(r.at, 40),
-    ...(r.removedByOwner === true ? { removedByOwner: true } : {})
+    ...(r.removedByOwner === true ? { removedByOwner: true } : {}),
+    ...(text(r.toolRecord, 1024) ? { toolRecord: text(r.toolRecord, 1024) } : {})
   }
 }
 
-/** The stored state. A file that is missing, too large or not readable as state is an empty state: every agent tool is then looked at again. */
-export function readAgentPluginState(stateDir: string, tfs: TreeFs): AgentPluginState {
-  const state: AgentPluginState = {}
-  try {
-    const file = stateFile(stateDir)
-    if (tfs.kind(file) !== 'file') return state
-    const data = tfs.read(file)
-    if (data.length > MAX_STATE_BYTES) return state
-    const agents = JSON.parse(data.toString('utf8'))?.agents
-    for (const agent of AGENT_PLUGIN_AGENTS) {
-      const record = recordFrom(agents?.[agent.id])
-      if (record) state[agent.id] = record
-    }
-  } catch {
-    // Unreadable state is no state: the next start installs again, which every agent tool allows.
-  }
-  return state
+/** The stored state, and why it could not be read. With a problem the state is empty and nothing is known. */
+export interface StoredAgentPluginState {
+  state: AgentPluginState
+  problem: string
 }
+
+/**
+ * Reads the stored state. A missing file is a first run: an empty state and no problem. A file
+ * that is there and is not the state Mentat wrote (not a regular file, too large, unreadable, not
+ * JSON, a record that is not one) is a problem: it may have said that the owner removed a plugin,
+ * so start-up then runs nothing and writes nothing.
+ */
+export function loadAgentPluginState(stateDir: string, tfs: TreeFs, home = ''): StoredAgentPluginState {
+  const file = stateFile(stateDir)
+  const bad = (why: string): StoredAgentPluginState => ({
+    state: {},
+    problem: scrubDetail(`Mentat's record of the agent plugins (${file}) ${why}, so it does not know what you removed. Nothing is installed or refreshed when Mentat starts. Press Install or Remove for an agent tool to start the record again.`, home)
+  })
+  try {
+    const kind = tfs.kind(file)
+    if (kind === 'missing') return { state: {}, problem: '' }
+    if (kind !== 'file') return bad('is not a regular file')
+    const data = tfs.read(file)
+    if (data.length > MAX_STATE_BYTES) return bad('is too large')
+    const parsed: unknown = JSON.parse(data.toString('utf8'))
+    const agents = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).agents : undefined
+    if (!agents || typeof agents !== 'object' || Array.isArray(agents)) return bad('is not a record Mentat wrote')
+    const state: AgentPluginState = {}
+    for (const agent of AGENT_PLUGIN_AGENTS) {
+      const raw = (agents as Record<string, unknown>)[agent.id]
+      if (raw === undefined) continue
+      const record = recordFrom(raw)
+      if (!record) return bad(`has a record for ${agent.label} that Mentat cannot read`)
+      state[agent.id] = record
+    }
+    return { state, problem: '' }
+  } catch {
+    return bad('cannot be read')
+  }
+}
+
+/** The stored state alone; empty when it is missing or cannot be read (`loadAgentPluginState` says which). */
+export const readAgentPluginState = (stateDir: string, tfs: TreeFs): AgentPluginState => loadAgentPluginState(stateDir, tfs).state
+
+const load = (setup: AgentPluginSetup): StoredAgentPluginState => loadAgentPluginState(setup.stateDir, setup.io.fs, setup.io.home)
 
 function writeAgentPluginState(stateDir: string, state: AgentPluginState, tfs: TreeFs): void {
   const data = Buffer.from(`${JSON.stringify({ schema: 1, agents: state }, null, 2)}\n`)
   tfs.write(stateFile(stateDir), data, { tmpDir: stateDir, mode: STATE_FILE_MODE })
 }
 
-/** One read, one change, one write, with nothing awaited in between. */
-function changeState(setup: AgentPluginSetup, change: (state: AgentPluginState) => AgentPluginState): AgentPluginState {
-  const next = change(readAgentPluginState(setup.stateDir, setup.io.fs))
+/**
+ * What stands for the agent tools whose records were lost when the owner starts the record again
+ * for one of them: left alone at start-up, as if removed, because that is what may have been stored.
+ */
+function heldState(setup: AgentPluginSetup, owner: AgentPluginAgentId): AgentPluginState {
+  const held: AgentPluginState = {}
+  for (const agent of AGENT_PLUGIN_AGENTS) {
+    if (agent.id === owner) continue
+    const executable = lookUp(setup, agent)
+    held[agent.id] = {
+      found: Boolean(executable),
+      executable: executable ?? '',
+      status: 'removed',
+      treeHash: '',
+      pluginVersion: '',
+      hasTools: false,
+      detail: `Mentat's record of this plugin was lost, so it does not know whether the plugin is in ${agent.label} or whether you removed it, and leaves it as it is. Press Install to have it here.`,
+      at: stamp(setup.io),
+      removedByOwner: true
+    }
+  }
+  return held
+}
+
+/**
+ * One read, one change, one write, with nothing awaited in between. A stored state that cannot be
+ * read is never written over, except for the owner's own press (`owner`), which starts it again.
+ * Nothing is written once the worker is stopping.
+ */
+function changeState(setup: AgentPluginSetup, change: (state: AgentPluginState) => AgentPluginState, owner?: AgentPluginAgentId): StoredAgentPluginState {
+  const stored = load(setup)
+  if (halted(setup) || (stored.problem && !owner)) return stored
+  const next = change(stored.problem && owner ? heldState(setup, owner) : stored.state)
   writeAgentPluginState(setup.stateDir, next, setup.io.fs)
-  return next
+  return { state: next, problem: '' }
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +349,7 @@ function stepProblem(step: CommandStep, res: RunResult): string {
 /** Runs the steps in order and stops at the first that fails. Returns '' or the problem, scrubbed. */
 async function runSteps(setup: AgentPluginSetup, agent: AgentDef, executable: string, steps: CommandStep[]): Promise<string> {
   for (const step of steps) {
+    if (halted(setup)) return 'Mentat is stopping, so the command was not run'
     let res: RunResult
     try {
       res = await setup.io.run(executable, step.args, { timeoutMs: AGENT_PLUGIN_TIMEOUT_MS, cwd: setup.stateDir })
@@ -337,26 +405,72 @@ export interface AgentPluginOutcome {
   state: AgentPluginState
   /** The tree of this Mentat; null when it could not be read. */
   tree: CurrentTree | null
-  /** A problem with the tree or the state file, for the owner; '' when there is none. */
+  /** A problem with the tree or the copy, for the owner; '' when there is none. */
   problem: string
+  /** The stored state could not be read: nothing was run or written at start-up. '' when it could. */
+  stateProblem: string
   /** The command lines that were run, for the log: `claude plugin install …`. */
   ran: string[]
 }
 
-type Decision = { record: AgentPluginRecord; steps?: CommandStep[]; executable?: string }
+type Decision = { record: AgentPluginRecord; steps?: CommandStep[]; executable?: string; refresh?: boolean }
 
 /** What start-up does about one agent tool, before any command runs. */
 function decideAtStart(prev: AgentPluginRecord | undefined, executable: string | null, tree: CurrentTree, autoInstall: boolean, stableDir: string, at: string, id: AgentPluginAgentId): Decision {
   const none = { treeHash: '', pluginVersion: '', hasTools: false, detail: '' }
   /** What is known of the plugin in this tool, which a tool gone from PATH for a while does not lose. */
   const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
+  // The owner removed it, also while the tool was not on PATH: it stays out, whatever the setting says.
+  if (prev?.removedByOwner) {
+    if (!executable) return { record: { ...prev, found: false, executable: '' } }
+    return { record: { ...prev, found: true, executable, status: known ? prev.status : 'removed' } }
+  }
   if (!executable) return { record: known ? { ...known, found: false, executable: '' } : { ...none, found: false, executable: '', status: 'not-found', at } }
-  // The owner removed it: it stays as it is, whatever the setting says.
-  if (known?.removedByOwner) return { record: { ...known, found: true, executable } }
   if (!autoInstall) return { record: known ? { ...known, found: true, executable } : { ...none, found: true, executable, status: 'off', at } }
   if (prev?.status === 'installed' && prev.treeHash === tree.treeHash) return { record: { ...prev, found: true, executable } }
-  const steps = prev?.status === 'installed' ? refreshSteps(id, stableDir) : installSteps(id, stableDir)
-  return { record: { found: true, executable, status: 'installed', treeHash: tree.treeHash, pluginVersion: tree.version, hasTools: tree.hasTools, detail: '', at }, steps, executable }
+  const refresh = prev?.status === 'installed'
+  const steps = refresh ? refreshSteps(id, stableDir) : installSteps(id, stableDir)
+  const record: AgentPluginRecord = { found: true, executable, status: 'installed', treeHash: tree.treeHash, pluginVersion: tree.version, hasTools: tree.hasTools, detail: '', at }
+  return { record, steps, executable, refresh }
+}
+
+function toolRecordOf(setup: AgentPluginSetup, id: AgentPluginAgentId): ToolRecord {
+  try {
+    return setup.io.pluginRecord(id)
+  } catch (err: unknown) {
+    return { state: 'unreadable', path: '', reason: errorText(err) }
+  }
+}
+
+/** Where the plugin was seen in the tool's own record after an install, for the next refresh to compare with. */
+function seenIn(setup: AgentPluginSetup, id: AgentPluginAgentId): { toolRecord?: string } {
+  const seen = toolRecordOf(setup, id)
+  return seen.path && (seen.state === 'present' || seen.state === 'disabled') ? { toolRecord: seen.path } : {}
+}
+
+/**
+ * Before a refresh: is the plugin still in the agent tool? A refresh is an install for Codex and
+ * Antigravity, so it would bring back what the owner took out with the tool's own command. Returns
+ * null to go on, or the record to keep with no command run. Only the absence from the record the
+ * plugin was seen in says the owner removed it: a tool whose account wrapper keeps its
+ * configuration elsewhere has no plugin in the folder Mentat can see, and that says nothing.
+ */
+function heldBack(setup: AgentPluginSetup, agent: AgentDef, prev: AgentPluginRecord, executable: string, at: string): AgentPluginRecord | null {
+  const seen = toolRecordOf(setup, agent.id)
+  if (seen.state === 'present') return null
+  const where = seen.path ? ` (${seen.path})` : ''
+  const say = (detail: string): string => scrubDetail(detail, setup.io.home)
+  if (seen.state === 'absent' && prev.toolRecord && prev.toolRecord === seen.path) {
+    const detail = say(`The plugin is no longer in ${agent.label}'s own record${where}: it was removed there. Mentat leaves it out until you press Install.`)
+    return { found: true, executable, status: 'removed', treeHash: '', pluginVersion: '', hasTools: false, detail, at, removedByOwner: true }
+  }
+  const why =
+    seen.state === 'absent'
+      ? `Mentat does not find the plugin in ${agent.label}'s record${where} and cannot tell whether you removed it. Press Reinstall to have this Mentat's plugin, or Remove to leave it out.`
+      : seen.state === 'disabled'
+        ? `the plugin is switched off in ${agent.label}${where}, and bringing it up to date would switch it on again. Press Reinstall to do both.`
+        : `${agent.label}'s record of its plugins${where} cannot be read (${seen.reason ?? 'unknown reason'}), so Mentat cannot tell whether you removed the plugin.`
+  return { ...prev, found: true, executable, detail: say(`Not brought up to date: ${why}`) }
 }
 
 const failed = (record: AgentPluginRecord, detail: string): AgentPluginRecord => ({ ...record, status: 'failed', treeHash: '', detail })
@@ -371,13 +485,16 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
   try {
     const { io, stateDir } = setup
     const stableDir = stableCopyDir(stateDir)
-    const before = readAgentPluginState(stateDir, io.fs)
-    const found = new Map(AGENT_PLUGIN_AGENTS.map((agent) => [agent.id, lookUp(setup, agent)]))
+    const first = load(setup)
     const read = currentTree(setup)
+    // A record that cannot be read may say what the owner removed: run nothing and leave the file as it is.
+    if (first.problem) return { state: {}, tree: read.tree, problem: read.problem, stateProblem: first.problem, ran }
+    const before = first.state
+    const found = new Map(AGENT_PLUGIN_AGENTS.map((agent) => [agent.id, lookUp(setup, agent)]))
     const at = stamp(io)
     if (!read.tree) {
       // Without a tree nothing can be installed: say so on every agent tool that would have been.
-      const state = changeState(setup, (state) => {
+      const stored = changeState(setup, (state) => {
         const next: AgentPluginState = { ...state }
         for (const agent of AGENT_PLUGIN_AGENTS) {
           const executable = found.get(agent.id) ?? null
@@ -386,7 +503,7 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
         }
         return next
       })
-      return { state, tree: null, problem: read.problem, ran }
+      return { state: stored.state, tree: null, problem: read.problem, stateProblem: stored.problem, ran }
     }
     const tree = read.tree
     const decisions = new Map(AGENT_PLUGIN_AGENTS.map((agent) => [agent.id, decideAtStart(before[agent.id], found.get(agent.id) ?? null, tree, options.autoInstall, stableDir, at, agent.id)]))
@@ -401,17 +518,38 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
       if (!decision.steps || !decision.executable) results.set(agent.id, decision.record)
       else if (copied.problem) results.set(agent.id, failed(decision.record, copied.problem))
       else {
+        if (halted(setup)) break
+        // The commands before this one took time: what is stored now decides, not what was read at the start.
+        const live = load(setup)
+        if (live.problem || live.state[agent.id]?.removedByOwner) continue
+        const prev = before[agent.id]
+        const held = decision.refresh && prev ? heldBack(setup, agent, prev, decision.executable, at) : null
+        if (held) {
+          results.set(agent.id, held)
+          continue
+        }
         for (const step of decision.steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
         const problem = await runSteps(setup, agent, decision.executable, decision.steps)
-        results.set(agent.id, problem ? failed(decision.record, problem) : decision.record)
+        results.set(agent.id, problem ? failed(decision.record, problem) : { ...decision.record, ...seenIn(setup, agent.id) })
       }
     }
-    // The commands took time: write only the agent tools this run looked at, over whatever is stored now.
-    const state = changeState(setup, (state) => ({ ...state, ...Object.fromEntries(results) }))
-    return { state, tree, problem: copied.problem, ran }
+    // The commands took time: write only the agent tools this run looked at, over whatever is stored
+    // now, and never over a Remove that was stored meanwhile.
+    const stored = changeState(setup, (state) => {
+      const next: AgentPluginState = { ...state }
+      for (const [id, record] of results) {
+        if (!state[id]?.removedByOwner || record.removedByOwner) next[id] = record
+      }
+      return next
+    })
+    return { state: stored.state, tree, problem: copied.problem, stateProblem: stored.problem, ran }
   } catch (err: unknown) {
-    return { state: safeState(setup), tree: null, problem: scrubDetail(`Agent plugins: ${errorText(err)}`, setup.io.home), ran }
+    return unforeseen(setup, err, ran)
   }
+}
+
+function unforeseen(setup: AgentPluginSetup, err: unknown, ran: string[]): AgentPluginOutcome {
+  return { state: safeState(setup), tree: null, problem: scrubDetail(`Agent plugins: ${errorText(err)}`, setup.io.home), stateProblem: '', ran }
 }
 
 function safeState(setup: AgentPluginSetup): AgentPluginState {
@@ -433,12 +571,12 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
     if (!executable) {
       // Nothing was done, so what is known of the plugin in this tool stays.
       const detail = `${agent.command} was not found on PATH`
-      const state = changeState(setup, (state) => {
+      const stored = changeState(setup, (state) => {
         const prev = state[id]
         const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
         return { ...state, [id]: known ? { ...known, found: false, executable: '', detail, at } : { ...blank, found: false, executable: '', status: 'not-found', detail, at } }
-      })
-      return { state, tree: currentTree(setup).tree, problem: '', ran }
+      }, id)
+      return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
     }
     const { copy, problem: copyProblem } = copyTree(setup)
     let record: AgentPluginRecord
@@ -449,13 +587,13 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
       const problem = await runSteps(setup, agent, executable, steps)
       record = problem
         ? { ...blank, found: true, executable, status: 'failed', detail: problem, at }
-        : { found: true, executable, status: 'installed', treeHash: copy.treeHash, pluginVersion: copy.version, hasTools: copy.hasTools, detail: '', at }
+        : { found: true, executable, status: 'installed', treeHash: copy.treeHash, pluginVersion: copy.version, hasTools: copy.hasTools, detail: '', at, ...seenIn(setup, id) }
     }
     // Pressing Install takes back an earlier Remove, also when the install failed: the next start tries again.
-    const state = changeState(setup, (state) => ({ ...state, [id]: record }))
-    return { state, tree: copy ? { treeHash: copy.treeHash, version: copy.version, hasTools: copy.hasTools } : null, problem: copyProblem, ran }
+    const stored = changeState(setup, (state) => ({ ...state, [id]: record }), id)
+    return { state: stored.state, tree: copy ? { treeHash: copy.treeHash, version: copy.version, hasTools: copy.hasTools } : null, problem: copyProblem, stateProblem: stored.problem, ran }
   } catch (err: unknown) {
-    return { state: safeState(setup), tree: null, problem: scrubDetail(`Agent plugins: ${errorText(err)}`, setup.io.home), ran }
+    return unforeseen(setup, err, ran)
   }
 }
 
@@ -468,23 +606,24 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
     const at = stamp(setup.io)
     const blank = { treeHash: '', pluginVersion: '', hasTools: false, removedByOwner: true as const }
     if (!executable) {
-      // Nothing was removed, so what is known of the plugin in this tool stays, and so does who installs it.
+      // Nothing was removed, so what is known of the plugin in this tool stays. The owner's wish is
+      // kept all the same: start-up leaves this tool alone when its command is back.
       const detail = `${agent.command} was not found on PATH, so nothing was removed`
-      const state = changeState(setup, (state) => {
+      const stored = changeState(setup, (state) => {
         const prev = state[id]
         const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
-        return { ...state, [id]: known ? { ...known, found: false, executable: '', detail, at } : { treeHash: '', pluginVersion: '', hasTools: false, found: false, executable: '', status: 'not-found', detail, at } }
-      })
-      return { state, tree: currentTree(setup).tree, problem: '', ran }
+        return { ...state, [id]: known ? { ...known, found: false, executable: '', detail, at, removedByOwner: true } : { ...blank, found: false, executable: '', status: 'not-found', detail, at } }
+      }, id)
+      return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
     }
     const steps = removeSteps(id)
     for (const step of steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
     const problem = await runSteps(setup, agent, executable, steps)
     const record: AgentPluginRecord = { ...blank, found: true, executable, status: problem ? 'failed' : 'removed', detail: problem ? `Not removed: ${problem}`.slice(0, MAX_DETAIL_CHARS) : '', at }
-    const state = changeState(setup, (state) => ({ ...state, [id]: record }))
-    return { state, tree: currentTree(setup).tree, problem: '', ran }
+    const stored = changeState(setup, (state) => ({ ...state, [id]: record }), id)
+    return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
   } catch (err: unknown) {
-    return { state: safeState(setup), tree: null, problem: scrubDetail(`Agent plugins: ${errorText(err)}`, setup.io.home), ran }
+    return unforeseen(setup, err, ran)
   }
 }
 

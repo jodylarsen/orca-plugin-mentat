@@ -11,7 +11,7 @@ import { afterEach, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import { nodeTreeFs } from './agent-plugin-copy'
 import { AGENT_PLUGIN_STATE_FILE, readAgentPluginState, stableCopyDir, type RunResult } from './agent-plugins'
-import { realAgentPluginDeps, type AgentPluginDeps } from './agent-plugins-service'
+import { createAgentPluginsService, realAgentPluginDeps, type AgentPluginDeps } from './agent-plugins-service'
 import { ERROR_LOG_FILE } from './error-log'
 import { defaultPaths, type SupervisorPaths } from './supervisor-state'
 import activate, { deactivate } from './worker'
@@ -57,6 +57,7 @@ function fakeDeps(paths: SupervisorPaths, found: string[] = ['claude', 'codex', 
         const json = executable === BIN.claude ? { outcome: 'ok' } : { pluginId: 'mentat@mentat' }
         return { code: 0, stdout: `${JSON.stringify(json)}\n`, stderr: '', timedOut: false }
       },
+      pluginRecord: (id) => ({ state: 'present', path: path.join(paths.home, 'tool-config', id) }),
       now: () => Date.UTC(2026, 11, 29),
       home: paths.home
     }
@@ -123,6 +124,61 @@ describe('worker: agent plugins at start-up', () => {
     assert.deepEqual(fake.calls, [])
     assert.equal(snap.agentPlugins.agents[0].status, 'installed')
     await second.w.deactivate()
+  })
+
+  it('runs nothing at start when the stored state cannot be read, leaves the file, and says so on the card', async () => {
+    const paths = freshPaths()
+    const fake = fakeDeps(paths)
+    fs.mkdirSync(paths.stateDir, { recursive: true })
+    const file = path.join(paths.stateDir, AGENT_PLUGIN_STATE_FILE)
+    fs.writeFileSync(file, '{"schema":1,"agents":{"codex":{"status":"removed","removedByOwner":tr')
+    const { w } = await mount(paths, fake.deps)
+    await waitFor(() => errorLog(paths).includes('record of the agent plugins'), 'the problem in the error log')
+    assert.deepEqual(fake.calls, [])
+    assert.equal(fs.readFileSync(file, 'utf8'), '{"schema":1,"agents":{"codex":{"status":"removed","removedByOwner":tr')
+    assert.equal(fs.existsSync(stableCopyDir(paths.stateDir)), false)
+    const snap: any = await w.request('supervisor.snapshot')
+    assert.match(snap.agentPlugins.problem, /record of the agent plugins .* cannot be read, so it does not know what you removed/)
+    assert.deepEqual(snap.agentPlugins.agents.map((a: any) => a.status), ['unknown', 'unknown', 'unknown'])
+    // The owner's press starts the record again; the problem goes.
+    const after: any = await w.request('agentPlugins.install', { agent: 'codex' })
+    assert.equal(after.agentPlugins.problem, '')
+    assert.deepEqual(after.agentPlugins.agents.map((a: any) => [a.status, a.removedByOwner]), [['removed', true], ['installed', false], ['removed', true]])
+    await w.deactivate()
+  })
+
+  it('starts no further command and writes no state once the worker is deactivated', async () => {
+    const paths = freshPaths()
+    const fake = fakeDeps(paths)
+    let release: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const run = fake.deps.io.run
+    fake.deps.io.run = async (executable, args, options) => {
+      const res = await run(executable, args, options)
+      await gate
+      return res
+    }
+    const { w } = await mount(paths, fake.deps)
+    await waitFor(() => fake.calls.length === 1, 'the first command')
+    await w.deactivate()
+    release!()
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(fake.calls.length, 1, fake.calls.join('\n'))
+    assert.equal(fs.existsSync(path.join(paths.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
+  })
+
+  it('starts nothing in a service that was stopped before its start-up run', async () => {
+    const paths = freshPaths()
+    const fake = fakeDeps(paths)
+    const errors: string[] = []
+    const service = createAgentPluginsService({ deps: fake.deps, stateDir: paths.stateDir, autoInstall: () => true, log: () => {}, logError: (_source, err) => errors.push(String(err)) })
+    service.stop()
+    await service.start()
+    await service.settingChanged()
+    await service.install('codex')
+    await service.remove('codex')
+    assert.deepEqual([fake.calls, errors], [[], []])
+    assert.equal(fs.existsSync(path.join(paths.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
   })
 
   it('installs nothing at start with the setting off, and says what it found', async () => {

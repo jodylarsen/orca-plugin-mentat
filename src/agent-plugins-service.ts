@@ -12,7 +12,7 @@ import {
   currentTree,
   installAgentPlugin,
   isAgentPluginAgentId,
-  readAgentPluginState,
+  loadAgentPluginState,
   removeAgentPlugin,
   syncAgentPlugins,
   type AgentPluginAgentId,
@@ -66,6 +66,8 @@ export interface AgentPluginsService {
   install(agent: unknown): Promise<void>
   /** The owner's Remove. */
   remove(agent: unknown): Promise<void>
+  /** The worker is being disposed: no run starts, a run under way starts no further command, and nothing more is written. */
+  stop(): void
   view(): AgentPluginsView
 }
 
@@ -77,7 +79,8 @@ export function createAgentPluginsService(options: {
   logError: (source: string, err: unknown) => void
 }): AgentPluginsService {
   const { deps, stateDir, log, logError } = options
-  const setup: AgentPluginSetup | null = deps ? { ...deps, stateDir } : null
+  let stopped = false
+  const setup: AgentPluginSetup | null = deps ? { ...deps, stateDir, stopped: () => stopped } : null
   const queue = createSerialQueue()
   let tree: CurrentTree | null = null
   let problem = ''
@@ -89,6 +92,7 @@ export function createAgentPluginsService(options: {
     problem = out.problem
     for (const line of out.ran) log(`Agent plugins: ran ${line}`)
     if (out.problem) logError('agent-plugins', out.problem)
+    if (out.stateProblem) logError('agent-plugins', out.stateProblem)
     for (const agent of AGENT_PLUGIN_AGENTS) {
       const record = out.state[agent.id]
       if ((only && agent.id !== only) || !out.ran.length) continue
@@ -98,8 +102,11 @@ export function createAgentPluginsService(options: {
 
   const run = async (what: string, work: (setup: AgentPluginSetup) => Promise<AgentPluginOutcome>, only?: AgentPluginAgentId): Promise<void> => {
     if (!setup) throw new Error('The agent plugin installer is not available in this Mentat.')
+    if (stopped) return
     try {
-      take(await queue(() => work(setup)), only)
+      const out = await queue(() => work(setup))
+      // What a run found after the worker stopped is no longer anyone's news.
+      if (!stopped) take(out, only)
     } catch (err: unknown) {
       // The runner does not throw; this is for what was not foreseen.
       logError('agent-plugins', `${what} failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -125,6 +132,9 @@ export function createAgentPluginsService(options: {
       const id = agentId(agent, 'agentPlugins.remove')
       return run('Agent plugin removal', (s) => removeAgentPlugin(s, id), id)
     },
+    stop: () => {
+      stopped = true
+    },
     view: () => {
       // Before the first run of this activation the tree is not known yet: read it, which writes nothing.
       if (setup && !tree && !problem) {
@@ -132,8 +142,9 @@ export function createAgentPluginsService(options: {
         tree = read.tree
         problem = read.problem
       }
-      const state = readAgentPluginState(stateDir, setup?.io.fs ?? nodeTreeFs)
-      return agentPluginsView({ state, tree, problem, autoInstall: options.autoInstall(), stateDir, available: Boolean(setup) })
+      // Read at every view: the problem goes away when the file can be read again.
+      const stored = loadAgentPluginState(stateDir, setup?.io.fs ?? nodeTreeFs, setup?.io.home)
+      return agentPluginsView({ state: stored.state, tree, problem: stored.problem || problem, autoInstall: options.autoInstall(), stateDir, available: Boolean(setup) })
     }
   }
 }

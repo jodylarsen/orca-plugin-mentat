@@ -8,7 +8,10 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { nodeTreeFs } from './agent-plugin-copy'
+import { readToolRecord } from './agent-plugin-records'
 import type { AgentPluginIo, RunResult } from './agent-plugins'
+import { envValue, machinePaths, noTrustedFolder, trustedEnvironment, type Environment } from './driver-trusted-path'
+import { killProcessTree } from './pr-lifecycle-test'
 
 /** The extensions tried for a command on Windows, in this order, whatever PATHEXT says. */
 const WINDOWS_EXTENSIONS = ['.exe', '.cmd', '.bat', '.com']
@@ -70,12 +73,12 @@ export function spawnPlan(executable: string, args: readonly string[], platform:
 }
 
 /** The environment an agent tool runs in: the worker's own, without colour and without a pager. */
-function runEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function runEnvironment(env: Environment): NodeJS.ProcessEnv {
   return { ...env, NO_COLOR: '1', FORCE_COLOR: undefined, TERM: 'dumb', PAGER: undefined }
 }
 
 /** Runs one program to its end or to the time limit. Never throws and never rejects. */
-export function runProcess(executable: string, args: string[], options: { timeoutMs: number; cwd: string; env?: NodeJS.ProcessEnv }): Promise<RunResult> {
+export function runProcess(executable: string, args: string[], options: { timeoutMs: number; cwd: string; env?: Environment }): Promise<RunResult> {
   return new Promise<RunResult>((resolve) => {
     const env = options.env ?? process.env
     const plan = spawnPlan(executable, args, process.platform, env.ComSpec)
@@ -104,6 +107,8 @@ export function runProcess(executable: string, args: string[], options: { timeou
         env: runEnvironment(env),
         stdio: ['ignore', 'pipe', 'pipe'],
         shell: false,
+        // A process group of its own on POSIX, so that the time limit can end everything the tool started.
+        detached: process.platform !== 'win32',
         windowsHide: true,
         windowsVerbatimArguments: plan.verbatim
       })
@@ -114,7 +119,9 @@ export function runProcess(executable: string, args: string[], options: { timeou
     const running = child
     const timer = setTimeout(() => {
       timedOut = true
-      running.kill('SIGKILL')
+      // The whole tree: an agent tool starts helpers (a Node under a launcher, an MCP server) that would live on.
+      if (running.pid !== undefined) killProcessTree(running.pid, 'hard')
+      else running.kill('SIGKILL')
       // A child of the tool may keep the pipes open: do not wait for them.
       finish({ code: null, ...out, timedOut: true })
     }, options.timeoutMs)
@@ -134,12 +141,28 @@ export function runProcess(executable: string, args: string[], options: { timeou
   })
 }
 
-/** The installer's I/O on this machine. `env` is the environment the agent tools are looked up and run in. */
-export function nodeAgentPluginIo(env: NodeJS.ProcessEnv = process.env): AgentPluginIo {
+/**
+ * The installer's I/O on this machine. `env` is the worker's environment. The agent tools are
+ * looked up on, and run with, only the PATH folders `trustedEnvironment` keeps (absolute, existing;
+ * on Windows the current folder is switched off as a place for programs): a relative or empty
+ * entry would mean the state folder, which is where they run. With no such folder nothing is
+ * found and nothing is run.
+ */
+export function nodeAgentPluginIo(env: Environment = process.env, platform: NodeJS.Platform = process.platform): AgentPluginIo {
+  const trusted = (): Environment | null => trustedEnvironment(env, { ...machinePaths(env, platform), worktree: null })
   return {
     fs: nodeTreeFs,
-    which: (command) => findExecutable(command, { pathEnv: env.PATH ?? env.Path, platform: process.platform, pathApi: path, isFile: isRunnableFile }),
-    run: (executable, args, options) => runProcess(executable, args, { ...options, env }),
+    which: (command) => {
+      const safe = trusted()
+      return safe ? findExecutable(command, { pathEnv: envValue(safe, 'PATH', platform), platform, pathApi: path, isFile: isRunnableFile }) : null
+    },
+    run: async (executable, args, options) => {
+      const safe = trusted()
+      if (!safe) return { code: null, stdout: '', stderr: '', timedOut: false, error: noTrustedFolder('an agent tool') }
+      return runProcess(executable, args, { ...options, env: safe })
+    },
+    // The home folder the tools themselves will see, which is the worker's own unless the environment says otherwise.
+    pluginRecord: (id) => readToolRecord(id, { env, home: (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir() }),
     now: () => Date.now(),
     home: os.homedir()
   }

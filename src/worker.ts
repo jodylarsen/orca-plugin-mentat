@@ -410,6 +410,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
 
   const cleanup = () => {
     disposed = true
+    agentPlugins.stop()
     if (refreshTimer) {
       clearTimeout(refreshTimer)
       refreshTimer = null
@@ -2553,6 +2554,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       .then((read) => {
         // Unread settings would mean the default, which installs: an owner who switched it off must not get the plugin for that.
         if (read === false) return logError('agent-plugins', 'The settings could not be read, so the agent plugin is not installed or refreshed at this start.')
+        // Disposed while the settings loaded: this worker installs nothing any more.
+        if (disposed) return
         return agentPlugins.start()
       })
       .then(() => {

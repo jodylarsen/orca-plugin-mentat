@@ -19,6 +19,7 @@ import {
   installAgentPlugin,
   installSteps,
   isAgentPluginAgentId,
+  loadAgentPluginState,
   readAgentPluginState,
   refreshSteps,
   removeAgentPlugin,
@@ -26,10 +27,12 @@ import {
   scrubDetail,
   stableCopyDir,
   syncAgentPlugins,
+  type AgentPluginAgentId,
   type AgentPluginSetup,
   type RunResult
 } from './agent-plugins'
-import { MAX_OUTPUT_BYTES, findExecutable, runProcess, spawnPlan } from './agent-plugins-node'
+import type { ToolRecord } from './agent-plugin-records'
+import { MAX_OUTPUT_BYTES, findExecutable, nodeAgentPluginIo, runProcess, spawnPlan } from './agent-plugins-node'
 
 const tempDirs: string[] = []
 const tempDir = (): string => {
@@ -60,8 +63,13 @@ interface World {
   sourceDir: string
   home: string
   /** Replace what a command answers; return undefined for the good answer. */
-  answer: { fn: (executable: string, args: string[]) => RunResult | Promise<RunResult> | undefined }
+  answer: { fn: (executable: string, args: string[]) => RunResult | undefined | Promise<RunResult | undefined> }
   found: Record<string, string | null>
+  /** What each tool's own record says of the plugin. Present unless a test says otherwise. */
+  records: Partial<Record<AgentPluginAgentId, ToolRecord>>
+  /** How often each tool's record was read. */
+  recordReads: string[]
+  stop: { now: boolean }
 }
 
 function world(options: { found?: string[]; mcp?: boolean } = {}): World {
@@ -79,11 +87,19 @@ function world(options: { found?: string[]; mcp?: boolean } = {}): World {
   const calls: string[] = []
   const answer: World['answer'] = { fn: () => undefined }
   const found: Record<string, string | null> = Object.fromEntries((options.found ?? ['claude', 'codex', 'agy']).map((name) => [name, BIN[name]]))
+  const records: World['records'] = {}
+  const recordReads: string[] = []
+  const stop = { now: false }
   const setup: AgentPluginSetup = {
     sourceDir,
     stateDir,
     mcpCliPath,
+    stopped: () => stop.now,
     io: {
+      pluginRecord: (id) => {
+        recordReads.push(id)
+        return records[id] ?? { state: 'present', path: recordPath(home, id) }
+      },
       fs: nodeTreeFs,
       which: (command) => found[command] ?? null,
       run: async (executable, args) => {
@@ -94,8 +110,11 @@ function world(options: { found?: string[]; mcp?: boolean } = {}): World {
       home
     }
   }
-  return { setup, calls, stateDir, sourceDir, home, answer, found }
+  return { setup, calls, stateDir, sourceDir, home, answer, found, records, recordReads, stop }
 }
+
+const recordPath = (home: string, id: string): string => path.join(home, 'tool-config', id)
+const put = (root: string, rel: string, text: string): void => fs.writeFileSync(path.join(root, ...rel.split('/')), text)
 
 const stored = (w: World) => readAgentPluginState(w.stateDir, nodeTreeFs)
 
@@ -385,20 +404,78 @@ describe('agent plugins: start-up', () => {
     assert.equal(stored(w).codex?.status, 'failed')
   })
 
-  it('starts from nothing when the state file is not JSON, and repairs it', async () => {
-    const w = world({ found: ['agy'] })
-    fs.mkdirSync(w.stateDir, { recursive: true })
-    fs.writeFileSync(path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE), '{ "agents": { "antigravity": { "status": "installed", ')
-    await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.equal(w.calls.length, 1)
-    assert.equal(stored(w).antigravity?.status, 'installed')
+  it('takes a missing state file for a first run, with no problem', () => {
+    const w = world()
+    assert.deepEqual(loadAgentPluginState(w.stateDir, nodeTreeFs, w.home), { state: {}, problem: '' })
   })
 
-  it('ignores a stored record with a status it does not know', async () => {
+  // A state file that is there and cannot be read may have said that the owner removed a plugin.
+  const BROKEN: Array<[string, (file: string) => void, RegExp]> = [
+    ['cut off', (file) => fs.writeFileSync(file, '{ "agents": { "antigravity": { "status": "removed", "removedByOwner": true, '), /cannot be read/],
+    ['empty', (file) => fs.writeFileSync(file, ''), /cannot be read/],
+    ['too large', (file) => fs.writeFileSync(file, JSON.stringify({ schema: 1, agents: {}, pad: 'x'.repeat(70 * 1024) })), /is too large/],
+    ['a folder', (file) => fs.mkdirSync(file), /is not a regular file/],
+    ['not a record', (file) => fs.writeFileSync(file, '[]'), /is not a record Mentat wrote/],
+    ['without agents', (file) => fs.writeFileSync(file, '{"schema":1}'), /is not a record Mentat wrote/],
+    ['a record with a status it does not know', (file) => fs.writeFileSync(file, JSON.stringify({ agents: { claude: { status: 'pwned', detail: 'x' } } })), /has a record for Claude Code that Mentat cannot read/],
+    ['a record that is no object', (file) => fs.writeFileSync(file, JSON.stringify({ agents: { codex: null } })), /has a record for Codex that Mentat cannot read/]
+  ]
+  for (const [name, make, why] of BROKEN) {
+    it(`runs nothing and writes nothing at start-up when the state file is ${name}`, async () => {
+      const w = world()
+      fs.mkdirSync(w.stateDir, { recursive: true })
+      const file = path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE)
+      make(file)
+      const before = fs.statSync(file).isFile() ? fs.readFileSync(file, 'utf8') : 'a folder'
+      for (const autoInstall of [true, false]) {
+        const out = await syncAgentPlugins(w.setup, { autoInstall })
+        assert.deepEqual(w.calls, [])
+        assert.match(out.stateProblem, why)
+        assert.match(out.stateProblem, /Nothing is installed or refreshed when Mentat starts/)
+        assert.equal(out.stateProblem.includes(w.home), false, 'the home folder is not shown')
+        assert.deepEqual(out.state, {})
+      }
+      assert.equal(fs.statSync(file).isFile() ? fs.readFileSync(file, 'utf8') : 'a folder', before, 'the file is left as it is')
+      assert.deepEqual(fs.readdirSync(w.stateDir), [AGENT_PLUGIN_STATE_FILE], 'nothing was copied either')
+    })
+  }
+
+  it('leaves an unknown agent in the state file alone and reads the others', () => {
     const w = world({ found: [] })
     fs.mkdirSync(w.stateDir, { recursive: true })
-    fs.writeFileSync(path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE), JSON.stringify({ agents: { claude: { status: 'pwned', detail: 'x' }, other: { status: 'installed' } } }))
-    assert.deepEqual(stored(w), {})
+    fs.writeFileSync(path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE), JSON.stringify({ agents: { other: { status: 'installed' }, codex: { status: 'removed', removedByOwner: true } } }))
+    const read = loadAgentPluginState(w.stateDir, nodeTreeFs, w.home)
+    assert.equal(read.problem, '')
+    assert.deepEqual(Object.keys(read.state), ['codex'])
+  })
+
+  it('starts the record again when the owner presses Install, and leaves the other agent tools alone from then on', async () => {
+    const w = world()
+    fs.mkdirSync(w.stateDir, { recursive: true })
+    fs.writeFileSync(path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE), 'not json')
+    const out = await installAgentPlugin(w.setup, 'codex')
+    assert.equal(out.stateProblem, '')
+    assert.equal(w.calls.length, 2)
+    const state = stored(w)
+    assert.equal(state.codex?.status, 'installed')
+    for (const id of ['claude', 'antigravity'] as const) {
+      assert.deepEqual([state[id]?.status, state[id]?.removedByOwner, state[id]?.found], ['removed', true, true], id)
+      assert.match(state[id]?.detail ?? '', /record of this plugin was lost/)
+    }
+    w.calls.length = 0
+    put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+    const next = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(next.stateProblem, '')
+    assert.deepEqual(w.calls, ['codex plugin add mentat@mentat --json'], 'only the tool the owner installed into is refreshed')
+  })
+
+  it('starts the record again when the owner presses Remove', async () => {
+    const w = world({ found: ['agy'] })
+    fs.mkdirSync(w.stateDir, { recursive: true })
+    fs.writeFileSync(path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE), '{}')
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual(w.calls, ['agy plugin uninstall mentat'])
+    assert.deepEqual([stored(w).antigravity?.status, stored(w).claude?.removedByOwner, stored(w).claude?.found], ['removed', true, false])
   })
 
   it('writes the state file for the owner only', { skip: process.platform === 'win32' }, async () => {
@@ -470,9 +547,39 @@ describe('agent plugins: the owner installs and removes', () => {
     await syncAgentPlugins(w.setup, { autoInstall: true })
     w.found.agy = null
     await removeAgentPlugin(w.setup, 'antigravity')
-    assert.deepEqual([stored(w).antigravity?.status, stored(w).antigravity?.removedByOwner, stored(w).antigravity?.detail], ['installed', undefined, 'agy was not found on PATH, so nothing was removed'])
+    assert.deepEqual([stored(w).antigravity?.status, stored(w).antigravity?.detail], ['installed', 'agy was not found on PATH, so nothing was removed'])
     await installAgentPlugin(w.setup, 'antigravity')
     assert.deepEqual([stored(w).antigravity?.status, stored(w).antigravity?.found, stored(w).antigravity?.detail], ['installed', false, 'agy was not found on PATH'])
+  })
+
+  it('remembers a Remove pressed while the agent tool is gone from PATH: start-up leaves the tool alone when it is back', async () => {
+    const w = world({ found: ['agy'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.found.agy = null
+    w.calls.length = 0
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual([stored(w).antigravity?.status, stored(w).antigravity?.removedByOwner], ['installed', true], 'nothing was removed, and the wish is kept')
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.found.agy = BIN.agy
+    put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [], 'no refresh, no install')
+    assert.deepEqual([stored(w).antigravity?.found, stored(w).antigravity?.removedByOwner], [true, true])
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual([w.calls.length, stored(w).antigravity?.status, stored(w).antigravity?.removedByOwner], [1, 'installed', undefined], 'Install takes it back')
+  })
+
+  it('remembers a Remove for an agent tool that was never found: it is not installed when the tool appears', async () => {
+    const w = world({ found: [] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    await removeAgentPlugin(w.setup, 'claude')
+    assert.deepEqual([stored(w).claude?.status, stored(w).claude?.removedByOwner, stored(w).claude?.detail], ['not-found', true, 'claude was not found on PATH, so nothing was removed'])
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([stored(w).claude?.status, stored(w).claude?.removedByOwner], ['not-found', true], 'a start without the tool keeps it')
+    w.found.claude = BIN.claude
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual([stored(w).claude?.status, stored(w).claude?.removedByOwner, stored(w).claude?.found], ['removed', true, true])
   })
 
   it('installs again when the owner presses Install, and start-up keeps it current from then on', async () => {
@@ -554,7 +661,7 @@ describe('agent plugins: the owner installs and removes', () => {
     await installAgentPlugin(w.setup, 'codex')
     assert.deepEqual([stored(w).codex?.status, stored(w).codex?.detail], ['not-found', 'codex was not found on PATH'])
     await removeAgentPlugin(w.setup, 'claude')
-    assert.deepEqual([stored(w).claude?.status, stored(w).claude?.removedByOwner], ['not-found', undefined])
+    assert.deepEqual([stored(w).claude?.status, stored(w).claude?.detail], ['not-found', 'claude was not found on PATH, so nothing was removed'])
     assert.deepEqual(w.calls, [])
   })
 
@@ -563,9 +670,177 @@ describe('agent plugins: the owner installs and removes', () => {
     fs.writeFileSync(path.join(w.home, 'state'), 'a file where the state folder should be')
     for (const run of [() => syncAgentPlugins(w.setup, { autoInstall: true }), () => installAgentPlugin(w.setup, 'codex'), () => removeAgentPlugin(w.setup, 'codex')]) {
       const out = await run()
-      assert.match(out.problem, /^Agent plugins: /)
-      assert.equal(out.problem.includes(w.home), false)
+      const said = out.problem || out.stateProblem
+      assert.match(said, /^(Agent plugins: |Mentat's record of the agent plugins )/)
+      assert.equal(said.includes(w.home), false)
     }
+    assert.deepEqual(w.calls.filter((call) => !call.includes('remove')), [], 'nothing was installed')
+  })
+})
+
+describe("agent plugins: the plugin in the tool's own record", () => {
+  /** Installed everywhere, then a changed tree: the next start has a refresh due for every tool. */
+  async function installedThenChanged(found?: string[]): Promise<World> {
+    const w = world({ found })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+    w.calls.length = 0
+    w.recordReads.length = 0
+    return w
+  }
+
+  it('remembers after an install where the tool keeps its record of the plugin', async () => {
+    const w = world()
+    w.records.antigravity = { state: 'absent', path: recordPath(w.home, 'antigravity') }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([stored(w).claude?.toolRecord, stored(w).codex?.toolRecord, stored(w).antigravity?.toolRecord], [recordPath(w.home, 'claude'), recordPath(w.home, 'codex'), undefined])
+    assert.equal(stored(w).antigravity?.status, 'installed', 'an install the record does not show is still an install: the tool said so')
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.equal(stored(w).antigravity?.toolRecord, undefined)
+    delete w.records.antigravity
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.equal(stored(w).antigravity?.toolRecord, recordPath(w.home, 'antigravity'))
+  })
+
+  it('refreshes when the plugin is still in the tool, and reads the record before it', async () => {
+    const w = await installedThenChanged()
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, ['codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
+    assert.deepEqual(w.recordReads, ['claude', 'claude', 'codex', 'codex', 'antigravity', 'antigravity'], 'asked before each refresh, and seen again after it')
+  })
+
+  for (const id of ['claude', 'codex', 'antigravity'] as const) {
+    it(`does not bring back a plugin the owner took out of ${id} with the tool's own command`, async () => {
+      const w = await installedThenChanged()
+      w.records[id] = { state: 'absent', path: recordPath(w.home, id) }
+      await syncAgentPlugins(w.setup, { autoInstall: true })
+      const command = AGENT_PLUGIN_AGENTS.find((agent) => agent.id === id)!.command
+      assert.deepEqual(w.calls.filter((call) => call.startsWith(`${command} `)), [], 'no command for this tool')
+      const record = stored(w)[id]
+      assert.deepEqual([record?.status, record?.removedByOwner, record?.treeHash], ['removed', true, ''])
+      assert.match(record?.detail ?? '', /is no longer in .* own record \(~.*\): it was removed there/)
+      // And it stays out: a later start, and a later tree, install nothing.
+      delete w.records[id]
+      put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed again\n')
+      w.calls.length = 0
+      await syncAgentPlugins(w.setup, { autoInstall: true })
+      assert.deepEqual(w.calls.filter((call) => call.startsWith(`${command} `)), [])
+      assert.equal(stored(w)[id]?.status, 'removed')
+    })
+  }
+
+  it('does not call a plugin removed when it is missing from a record it was never seen in', async () => {
+    // An account wrapper may keep the tool's configuration where Mentat does not look.
+    const w = world({ found: ['codex'] })
+    w.records.codex = { state: 'absent', path: recordPath(w.home, 'codex') }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    const installed = stored(w).codex
+    put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+    w.calls.length = 0
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [], 'no refresh either: it may have been removed')
+    const record = stored(w).codex
+    assert.deepEqual([record?.status, record?.removedByOwner, record?.treeHash], ['installed', undefined, installed?.treeHash])
+    assert.match(record?.detail ?? '', /^Not brought up to date: Mentat does not find the plugin in Codex's record .* cannot tell whether you removed it\. Press Reinstall/)
+  })
+
+  it('runs nothing and says why when the record cannot be read', async () => {
+    const w = await installedThenChanged(['agy'])
+    const before = stored(w).antigravity
+    w.records.antigravity = { state: 'unreadable', path: recordPath(w.home, 'antigravity'), reason: 'EACCES: permission denied' }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    const record = stored(w).antigravity
+    assert.deepEqual([record?.status, record?.treeHash, record?.removedByOwner], ['installed', before?.treeHash, undefined])
+    assert.match(record?.detail ?? '', /^Not brought up to date: Antigravity's record of its plugins \(~.*\) cannot be read \(EACCES: permission denied\)/)
+    // Readable again: the refresh happens and the note goes.
+    delete w.records.antigravity
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([w.calls.length, stored(w).antigravity?.detail], [1, ''])
+  })
+
+  it('runs nothing when the reader of the record throws', async () => {
+    const w = await installedThenChanged(['codex'])
+    w.setup.io.pluginRecord = () => {
+      throw new Error('boom')
+    }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.match(stored(w).codex?.detail ?? '', /cannot be read \(boom\)/)
+  })
+
+  it('does not switch a plugin on again that the owner switched off in Codex', async () => {
+    const w = await installedThenChanged(['codex'])
+    w.records.codex = { state: 'disabled', path: recordPath(w.home, 'codex') }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.removedByOwner], ['installed', undefined])
+    assert.match(stored(w).codex?.detail ?? '', /switched off in Codex .* would switch it on again\. Press Reinstall to do both/)
+  })
+
+  it('does not ask the record when no refresh is due', async () => {
+    const w = world()
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.recordReads.length = 0
+    w.records.codex = { state: 'absent', path: recordPath(w.home, 'codex') }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([w.recordReads, w.calls.length > 0, stored(w).codex?.status], [[], true, 'installed'])
+  })
+})
+
+describe('agent plugins: a run that is overtaken', () => {
+  it('starts no further command and writes nothing once the worker stops', async () => {
+    const w = world()
+    w.answer.fn = (executable) => {
+      if (executable === BIN.claude) w.stop.now = true
+      return undefined
+    }
+    const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [`claude plugin marketplace add ${stableCopyDir(w.stateDir)} --json`], 'the command that was running ended; none followed')
+    assert.equal(fs.existsSync(path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
+    assert.deepEqual(out.state, {})
+    assert.deepEqual(out.ran.filter((line) => !line.startsWith('claude ')), [], 'no command of another tool is reported as run')
+  })
+
+  it('does not write over a state file that became unreadable while its commands ran', async () => {
+    const w = world({ found: ['agy'] })
+    const file = path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE)
+    w.answer.fn = () => {
+      fs.writeFileSync(file, '{"agents":{"codex":{"status":"removed","removedByOwner":tr')
+      return undefined
+    }
+    const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(w.calls.length, 1)
+    assert.match(out.stateProblem, /cannot be read/)
+    assert.equal(fs.readFileSync(file, 'utf8'), '{"agents":{"codex":{"status":"removed","removedByOwner":tr')
+  })
+
+  it('does not run an owner action after the worker stopped', async () => {
+    const w = world({ found: ['codex'] })
+    w.stop.now = true
+    await installAgentPlugin(w.setup, 'codex')
+    await removeAgentPlugin(w.setup, 'codex')
+    assert.deepEqual(w.calls, [])
+    assert.equal(fs.existsSync(path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
+  })
+
+  it('does not undo a Remove that was stored while its commands ran', async () => {
+    // An older run (a worker being replaced) is in the middle of its commands when the owner presses Remove in the new one.
+    const w = world()
+    let removed = false
+    w.answer.fn = async (executable, args) => {
+      if (executable === BIN.claude && args[1] === 'install' && !removed) {
+        removed = true
+        await removeAgentPlugin(w.setup, 'codex')
+        await removeAgentPlugin(w.setup, 'claude')
+      }
+      return undefined
+    }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls.filter((call) => call.startsWith('codex plugin') && !call.includes('remove')), [], 'Codex was not installed after its Remove')
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.removedByOwner], ['removed', true])
+    assert.deepEqual([stored(w).claude?.status, stored(w).claude?.removedByOwner], ['removed', true], "the run's own record does not go over the Remove")
+    assert.equal(stored(w).antigravity?.status, 'installed', 'the other tools go on')
   })
 })
 
@@ -679,6 +954,29 @@ describe('agent plugins: starting a program', () => {
     assert.ok(Date.now() - started < 10_000)
   })
 
+  it('ends everything the program started at the time limit, not only the program', { skip: process.platform === 'win32' }, async () => {
+    const dir = tempDir()
+    const pidFile = path.join(dir, 'helper.pid')
+    const helper = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`
+    const script = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(helper)}], { stdio: "ignore" }); setInterval(() => {}, 1000)`
+    const res = await runProcess(process.execPath, ['-e', script], { timeoutMs: 1500, cwd: dir })
+    assert.equal(res.timedOut, true)
+    const pid = Number(fs.readFileSync(pidFile, 'utf8'))
+    assert.ok(pid > 1)
+    const alive = (): boolean => {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+    for (let i = 0; i < 50 && alive(); i++) await new Promise((resolve) => setTimeout(resolve, 100))
+    const left = alive()
+    if (left) process.kill(pid, 'SIGKILL')
+    assert.equal(left, false, 'the helper is gone too')
+  })
+
   it('keeps only the start of a very long output', async () => {
     // Two writes, so that the output does not arrive in pieces that happen to end at the limit.
     const script = `process.stdout.write("y".repeat(1000)); setTimeout(() => process.stdout.write("y".repeat(${MAX_OUTPUT_BYTES * 3})), 200)`
@@ -700,5 +998,50 @@ describe('agent plugins: starting a program', () => {
     const res = await runProcess(path.join(tempDir(), 'no-such-program'), [], { timeoutMs: 20_000, cwd: tempDir() })
     assert.equal(res.code, null)
     assert.match(res.error ?? '', /ENOENT/)
+  })
+})
+
+describe('agent plugins: the PATH the agent tools are found on and run with', () => {
+  const fakeTool = (dir: string, name: string): string => {
+    const file = path.join(dir, name)
+    fs.writeFileSync(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    return file
+  }
+
+  it('looks only in absolute folders that exist, and gives the program no other', { skip: process.platform === 'win32' }, async () => {
+    const bin = fs.realpathSync(tempDir())
+    const cwd = fs.realpathSync(tempDir())
+    const tool = fakeTool(bin, 'codex')
+    fakeTool(cwd, 'agy')
+    const gone = path.join(bin, 'gone')
+    const io = nodeAgentPluginIo({ PATH: ['', '.', 'relative/bin', gone, bin, ''].join(path.delimiter), HOME: cwd })
+    assert.equal(io.which('codex'), tool)
+    assert.equal(io.which('agy'), null, 'the current folder is not on the PATH')
+    const res = await io.run(process.execPath, ['-e', 'process.stdout.write(process.env.PATH)'], { timeoutMs: 20_000, cwd })
+    assert.deepEqual([res.code, res.stdout], [0, bin])
+  })
+
+  it('finds nothing and runs nothing when PATH has no folder to trust', { skip: process.platform === 'win32' }, async () => {
+    const cwd = tempDir()
+    fakeTool(cwd, 'agy')
+    const marker = path.join(cwd, 'ran')
+    const io = nodeAgentPluginIo({ PATH: ['.', '', 'bin'].join(path.delimiter) })
+    assert.equal(io.which('agy'), null)
+    const res = await io.run(process.execPath, ['-e', `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "x")`], { timeoutMs: 20_000, cwd })
+    assert.equal(res.code, null)
+    assert.match(res.error ?? '', /^PATH has no folder an agent tool may take programs from/)
+    assert.equal(fs.existsSync(marker), false)
+  })
+
+  it("reads each tool's record under the folders its environment names", () => {
+    const home = tempDir()
+    const codexHome = path.join(home, 'codex-home')
+    fs.mkdirSync(codexHome)
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), '[plugins."mentat@mentat"]\nenabled = true\n')
+    const io = nodeAgentPluginIo({ PATH: home, HOME: home, USERPROFILE: home, CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: path.join(home, 'none') })
+    assert.deepEqual(io.pluginRecord('codex'), { state: 'present', path: path.join(codexHome, 'config.toml') })
+    assert.deepEqual(io.pluginRecord('claude'), { state: 'absent', path: path.join(home, 'none', 'plugins', 'installed_plugins.json') })
+    // Antigravity has no variable of its own: it follows the home folder of the environment it runs in.
+    assert.deepEqual(io.pluginRecord('antigravity'), { state: 'absent', path: path.join(home, '.gemini', 'config', 'plugins', 'mentat') })
   })
 })
