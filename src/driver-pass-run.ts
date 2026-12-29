@@ -66,6 +66,8 @@ export interface DriverPassDeps extends FactDeps {
   gatesGivenUp: (key: string, tip: string) => string | null
   /** Starts a gate job outside the pass; false when one is already in flight. */
   startGateRun: (request: GateRunRequest) => boolean
+  /** Why no message can be sent in the supervisor's name now, or null. */
+  senderProblem: () => string | null
   notify: (title: string, body: string) => void
   /** Why nothing may be sent or run in this project any more (stopped, lock lost, switched off meanwhile), or null. */
   mayAct: (project: string) => string | null
@@ -105,6 +107,8 @@ export interface PassRun {
   /** Messages Orca refused. */
   refused: number
   started: number
+  /** The same counts for what would have been done where the driver may not act. */
+  readonly simulated: { sent: number; refused: number; started: number }
 }
 
 export const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))

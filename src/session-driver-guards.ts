@@ -54,6 +54,11 @@ export function heldReason(input: GuardInput, due: Due): string | null {
   return null
 }
 
+/** Whether a hold only is time that has to pass (the idle time, the wait after a message), which is no news. */
+export function isTimeWait(held: string): boolean {
+  return /^(idle for|last nudge) \d/.test(held)
+}
+
 /** The entries of a stored list that are objects: a damaged record must not take the panel or a pass down. */
 export function objectsIn<T extends object>(list: readonly T[] | null | undefined): T[] {
   return Array.isArray(list) ? list.filter((x) => typeof x === 'object' && x !== null) : []

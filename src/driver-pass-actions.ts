@@ -6,16 +6,15 @@
  * again, and only the same decision on fresh facts is carried out. Escalations send nothing.
  */
 import { isDeepStrictEqual } from 'node:util'
-import { listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
 import { HOUR_MS, MAX_NUDGES_PER_HOUR, type DeliveryLedger } from './driver-deliveries'
 import { gitFactProblem } from './driver-git'
-import { LOCAL_HOST, collectRemoteFacts, completeFacts, canonicalPath, createGitReader, drivenByWorktree, readWorld, sessionLabel, shadowOf, type FactContext, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
+import { canonicalPath, sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts'
+import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, type Plan, type SecondLook } from './driver-pass-look'
 import { entryFor, errorText, journal, updateOutcome, type GateRunRequest, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
-import { readRecord } from './driver-store'
-import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, NudgeRecord, SessionFacts, SessionIdentity } from './driver-types'
+import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, NudgeRecord } from './driver-types'
 import { dueAdvisoryGates, gateCommandHash, isDiffGuardsGate } from './quality-gates'
-import { decideSession, recordNudge, withIntent } from './session-driver'
-import { workStateLabel } from './work-states'
+import { recordNudge, withIntent } from './session-driver'
+import { isTimeWait } from './session-driver-guards'
 
 export const MAX_NUDGES_PER_PASS = 3
 /** Attempts Orca refused in one pass. They are no messages, so they do not use up the limit on those. */
@@ -30,142 +29,43 @@ type GateRun = Extract<DriverAction, { kind: 'run-gates' }>
 const nudgeOf = (d: DriverDecision): Nudge | undefined => d.actions.find((a): a is Nudge => a.kind === 'nudge')
 const gateRunOf = (d: DriverDecision): GateRun | undefined => d.actions.find((a): a is GateRun => a.kind === 'run-gates')
 
-/** One `would` line per session and facts key: what is due, and why it was not done. */
-function noteWould(run: PassRun, o: Outcome, event: 'nudge' | 'run-gates', why: string): void {
+// ---------------------------------------------------------------------------
+// The journal lines for what was not done
+// ---------------------------------------------------------------------------
+
+type Doing = 'nudge' | 'run-gates'
+
+const onceKey = ({ o, decision }: Plan, what: string): string => JSON.stringify([o.target.identity.key, decision.factsKey, what])
+
+const wasRemembered = (run: PassRun, plan: Plan, what: string): boolean => run.deps.memory.wouldSeen.has(onceKey(plan, what))
+
+/** False when it was remembered already. */
+function rememberOnce(run: PassRun, plan: Plan, what: string): boolean {
   const { wouldSeen } = run.deps.memory
-  const id = JSON.stringify([o.target.identity.key, o.decision.factsKey, event])
-  if (wouldSeen.has(id)) return
+  if (wasRemembered(run, plan, what)) return false
   if (wouldSeen.size >= MAX_WOULD_SEEN) wouldSeen.clear()
-  wouldSeen.add(id)
-  const next = o.decision.next ? `; next: ${o.decision.next}` : ''
-  journal(run, [entryFor(run, o, { event, result: 'would', detail: `${why}${next}` })])
+  wouldSeen.add(onceKey(plan, what))
+  return true
 }
 
-/**
- * Whether the action would go out if the driver might act here. In observe mode the core holds every
- * action for the mode alone; without this look the journal would list steps that act mode holds back.
- */
-function dueIfAllowed(run: PassRun, o: Outcome): boolean {
-  const { settings } = run.deps
-  const { identity, shadowedBy } = o.target
-  const allowed = { ...settings, mode: 'act' as const, actProjects: new Set([...settings.actProjects, identity.project]) }
-  const { decision } = decideSession({ record: o.record, identity, facts: o.facts, policy: o.remote.policy, settings: allowed, now: run.now, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
-  return Boolean(nudgeOf(decision) ?? gateRunOf(decision))
+function noteNotDone(run: PassRun, { o, decision }: Plan, event: Doing, why: string, held: boolean): void {
+  const next = decision.next ? `; next: ${decision.next}` : ''
+  journal(run, [entryFor(run, { target: o.target, decision }, { event, result: 'would', detail: `${why}${next}`, ...(held ? { held } : {}) })])
 }
 
-/** Journal the actions a mode, a project list or a guard held back. */
-export function noteHeld(run: PassRun): void {
-  const { settings } = run.deps
-  for (const o of run.outcomes.values()) {
-    const { held, rule } = o.decision
-    if (!held) continue
-    const mayAct = settings.mode === 'act' && settings.actProjects.has(o.target.identity.project)
-    if (mayAct || dueIfAllowed(run, o)) noteWould(run, o, rule === 'run-gates' ? 'run-gates' : 'nudge', held)
-  }
+/** What is due and was held back, and why: one line per session and facts key. */
+function noteHold(run: PassRun, plan: Plan, event: Doing, why: string): void {
+  if (rememberOnce(run, plan, `held ${event}`)) noteNotDone(run, plan, event, why, true)
+}
+
+/** It would have been done now, were the driver allowed to act here; the decision made with the real settings says why it is not. */
+function noteWould(run: PassRun, plan: Plan, event: Doing): void {
+  noteNotDone(run, plan, event, plan.o.decision.held ?? 'the driver may not act here', false)
 }
 
 // ---------------------------------------------------------------------------
-// The second look, right before an action
+// Intents
 // ---------------------------------------------------------------------------
-
-interface SecondLook {
-  target: Target
-  facts: SessionFacts
-  decision: DriverDecision
-  record: DriverRecord
-  remote: RemoteFacts
-  policySha256: string
-}
-
-async function draftProblem(run: PassRun, { kind, handle = '' }: SessionIdentity): Promise<string | null> {
-  if (kind !== 'terminal') return null
-  const draft = await readOwnerDraft(run.deps.cli, handle)
-  if (draft === false) return null
-  return draft ? 'the owner has unsent text in the session' : 'could not tell whether the owner has unsent text in the session'
-}
-
-/** Why this is no longer the session that was judged, or null. */
-function movedProblem(judged: SessionIdentity, now: SessionIdentity | undefined): string | null {
-  if (!now) return 'Orca no longer lists the session'
-  if (now.kind !== judged.kind || now.handle !== judged.handle) return 'the session has another terminal now'
-  if (now.project !== judged.project || now.worktreePath !== judged.worktreePath) return 'the session is in another project or worktree now'
-  return null
-}
-
-/** The session as Orca lists it now; read before git and the forge are asked, so that they are asked about the right place. */
-async function relist(run: PassRun, judged: SessionIdentity): Promise<string | null> {
-  const listing = await listSessions(run.deps.cli)
-  if (!listing.ok) return listing.reason
-  const found = listing.agents.map((a) => sessionIdentity(a, terminalOf(a, listing.terminals), LOCAL_HOST)).find((i) => i?.key === judged.key)
-  return movedProblem(judged, found ?? undefined)
-}
-
-/** The session that carries the work of this worktree now instead of this one, or undefined. */
-function shadowNow(run: PassRun, entry: SessionEntry, now: number): string | undefined {
-  const group = run.world.entries.filter((e) => e.place === entry.place)
-  const records = group.flatMap(({ identity }) => readRecord(run.deps.paths, identity.key, now).record ?? [])
-  return shadowOf(entry, drivenByWorktree(group, new Map(records.map((r) => [r.key, r]))))
-}
-
-/** The rules as they are approved now, in the pass's context; text when they cannot be used. */
-function contextNow(run: PassRun): { ctx: FactContext; policySha256: string } | string {
-  const policy = run.deps.readPolicy()
-  if (policy.error) return policy.error
-  const ctx = { ...run.ctx, settings: run.deps.settingsNow(), rules: policy.config, rulesApproved: policy.approvedSha256 !== '', readGit: createGitReader(run.deps.git) }
-  return { ctx, policySha256: policy.approvedSha256 }
-}
-
-/**
- * Read everything about the session again and decide again, or say why the action is off. Nothing read
- * earlier in the pass is used. The slow reads (git, the forge) come first; then who the session is and
- * what it does, with the owner's draft; last, in one step with the decision, what can be read at once.
- */
-async function lookAgain(run: PassRun, o: Outcome): Promise<SecondLook | string> {
-  const { deps } = run
-  const judged = o.target.identity
-  const moved = await relist(run, judged)
-  if (moved) return moved
-  const context = contextNow(run)
-  if (typeof context === 'string') return context
-  const remote = await collectRemoteFacts(context.ctx, o.target, o.record, true)
-  const [read, draft] = await Promise.all([readWorld(deps, deps.now()), draftProblem(run, judged)])
-  if (!read.ok) return read.reason
-  if (draft) return draft
-  // From here to the act nothing is waited for.
-  const holds = deps.holds()
-  if ('error' in holds) return `what holds sessions back could not be read (${holds.error})`
-  const world: World = { ...read.world, holds: holds.sources }
-  run.world = world
-  if (world.problems[0]) return world.problems[0]
-  const entry = world.entries.find((e) => e.identity.key === judged.key)
-  const movedNow = movedProblem(judged, entry?.identity)
-  if (movedNow || !entry) return movedNow ?? 'Orca no longer lists the session'
-  const settings = deps.settingsNow()
-  if (deps.readPolicy().approvedSha256 !== context.policySha256) return 'the approved project rules changed'
-  const now = deps.now()
-  const { record: stored, error } = readRecord(deps.paths, judged.key, now)
-  if (!stored) return error ?? 'the record is gone'
-  // The intent is this action's own; the guard on it is for actions of an earlier pass.
-  const record = withIntent(stored, null)
-  const shadowedBy = shadowNow(run, entry, now)
-  const target: Target = { identity: entry.identity, entry, ...(shadowedBy !== undefined ? { shadowedBy } : {}) }
-  const job = deps.gateJob()
-  const facts = completeFacts({ ctx: { ...context.ctx, settings }, world, target, remote, record, gatesRunning: job?.key === judged.key && job.tip === remote.git?.tip, now })
-  const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings, now, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
-  if (shadowedBy !== undefined) return `the work is carried by another session now: ${shadowedBy}`
-  return deps.mayAct(target.identity.project) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }
-}
-
-const changedReason = (d: DriverDecision): string => d.held ?? `the work is now ${workStateLabel(d.state)}`
-
-/** `lookAgain` that never throws. */
-async function secondLook(run: PassRun, o: Outcome): Promise<SecondLook | string> {
-  try {
-    return await lookAgain(run, o)
-  } catch (err: unknown) {
-    return `the second look failed: ${errorText(err)}`
-  }
-}
 
 function writeIntent(run: PassRun, o: Outcome, action: 'nudge' | 'run-gates', binding?: GateBinding): string | null {
   const requestKey = run.deps.requestKey()
@@ -177,7 +77,7 @@ function writeIntent(run: PassRun, o: Outcome, action: 'nudge' | 'run-gates', bi
 /** The action is off: clear its intent and say why. */
 function cancel(run: PassRun, o: Outcome, event: 'nudge' | 'run-gates', why: string): void {
   updateOutcome(run, o, (r) => withIntent(r, null))
-  journal(run, [entryFor(run, o, { event, result: 'would', detail: `called off: ${why}` })])
+  journal(run, [entryFor(run, o, { event, result: 'would', held: true, detail: `called off: ${why}` })])
 }
 
 // ---------------------------------------------------------------------------
@@ -185,31 +85,33 @@ function cancel(run: PassRun, o: Outcome, event: 'nudge' | 'run-gates', why: str
 // ---------------------------------------------------------------------------
 
 /** Messages of the last hour, over all sessions; text when that is not known. */
-function sentLastHour({ deps }: PassRun): number | string {
+function sentLastHour({ deps }: PassRun, real: boolean): number | string {
   try {
-    return deps.deliveries.times().filter((at) => deps.now() - at < HOUR_MS).length
+    return [...deps.deliveries.times(), ...(real ? [] : deps.memory.simulatedTimes)].filter((at) => deps.now() - at < HOUR_MS).length
   } catch (err: unknown) {
     return `it is not known how many messages went out: ${errorText(err)}`
   }
 }
 
 /** Orca refused a message about this very step a short time ago. */
-function refusedLately({ record, decision }: Outcome, now: number): boolean {
+function refusedLately({ record, decision }: Plan, now: number): boolean {
   const isSame = (n: NudgeRecord): boolean => (n.progressKey !== undefined ? n.progressKey === decision.progressKey : n.factsKey === decision.factsKey)
   return record.nudges.some((n) => n.result === 'failed' && n.clearedAt === undefined && isSame(n) && now - n.at < REFUSED_WAIT_MS)
 }
 
 /** Why no message goes out now whatever the session needs, or null. */
-function sendingStopped(run: PassRun, o: Outcome): string | null {
-  const { deps } = run
+function sendingStopped(run: PassRun, plan: Plan): string | null {
+  const { deps, simulated } = run
   if (run.blocked) return run.blocked
-  const lastHour = sentLastHour(run)
+  const lastHour = sentLastHour(run, plan.real)
+  const sent = run.sent + (plan.real ? 0 : simulated.sent)
+  const refused = run.refused + (plan.real ? 0 : simulated.refused)
   if (typeof lastHour === 'string') return lastHour
-  if (run.sent >= MAX_NUDGES_PER_PASS) return `${MAX_NUDGES_PER_PASS} messages went out in this pass`
-  if (run.refused >= MAX_REFUSED_PER_PASS) return `Orca refused ${run.refused} messages in this pass`
+  if (sent >= MAX_NUDGES_PER_PASS) return `${MAX_NUDGES_PER_PASS} messages went out in this pass`
+  if (refused >= MAX_REFUSED_PER_PASS) return `Orca refused ${refused} messages in this pass`
   if (lastHour >= MAX_NUDGES_PER_HOUR) return `${lastHour} messages went out in the last hour (limit ${MAX_NUDGES_PER_HOUR})`
-  if (refusedLately(o, deps.now())) return 'Orca refused this message a short time ago'
-  return deps.mayAct(o.target.identity.project)
+  if (refusedLately(plan, deps.now())) return 'Orca refused this message a short time ago'
+  return plan.real ? deps.mayAct(plan.o.target.identity.project) : null
 }
 
 async function trySend(run: PassRun, look: SecondLook, nudge: Nudge, requestKey: string): Promise<NudgeSendResult> {
@@ -236,14 +138,45 @@ function inLedger(run: PassRun, change: (ledger: DeliveryLedger) => void): strin
 
 const JOURNAL_RESULT = { sent: 'done', failed: 'failed', unknown: 'unknown' } as const
 
-async function sendOne(run: PassRun, o: Outcome, planned: Nudge): Promise<void> {
+/** The message, when the second look calls for the very one that was planned; else why it is off. */
+async function confirmNudge(run: PassRun, plan: Plan): Promise<{ look: SecondLook; nudge: Nudge } | string> {
+  const look = await secondLook(run, plan)
+  if (typeof look === 'string') return look
+  const nudge = nudgeOf(look.decision)
+  const { factsKey, progressKey } = plan.decision
+  const isSame = nudge?.rule === nudgeOf(plan.decision)?.rule && look.decision.factsKey === factsKey && look.decision.progressKey === progressKey
+  return nudge && isSame ? { look, nudge } : changedReason(look.decision)
+}
+
+const nudgeRecord = ({ decision }: Plan, rule: NudgeRecord['rule'], at: number, result: NudgeRecord['result']): NudgeRecord => ({
+  at,
+  rule,
+  factsKey: decision.factsKey,
+  ...(decision.progressKey !== undefined ? { progressKey: decision.progressKey } : {}),
+  result
+})
+
+/** Everything but the message: observe mode, or a project the driver may not act in. */
+async function simulateSend(run: PassRun, plan: Plan): Promise<void> {
+  const confirmed = await confirmNudge(run, plan)
+  if (typeof confirmed === 'string') return noteHold(run, plan, 'nudge', `called off: ${confirmed}`)
+  const problem = run.deps.senderProblem()
+  rememberSimulated(run, plan.record, nudgeRecord(plan, confirmed.nudge.rule, run.deps.now(), problem ? 'failed' : 'sent'))
+  if (problem) {
+    run.simulated.refused += 1
+    return noteHold(run, plan, 'nudge', problem)
+  }
+  run.simulated.sent += 1
+  noteWould(run, plan, 'nudge')
+}
+
+async function sendOne(run: PassRun, plan: Plan): Promise<void> {
+  const { o } = plan
   const requestKey = writeIntent(run, o, 'nudge')
   if (!requestKey) return
-  const look = await secondLook(run, o)
-  if (typeof look === 'string') return cancel(run, o, 'nudge', look)
-  const nudge = nudgeOf(look.decision)
-  const { factsKey, progressKey } = o.decision
-  if (!nudge || nudge.rule !== planned.rule || look.decision.factsKey !== factsKey || look.decision.progressKey !== progressKey) return cancel(run, o, 'nudge', changedReason(look.decision))
+  const confirmed = await confirmNudge(run, plan)
+  if (typeof confirmed === 'string') return cancel(run, o, 'nudge', confirmed)
+  const { look, nudge } = confirmed
   const at = run.deps.now()
   // Entered first: a message that is not in the ledger must not go out.
   const notEntered = inLedger(run, (ledger) => ledger.note({ id: requestKey, at, result: 'unknown' }))
@@ -252,20 +185,20 @@ async function sendOne(run: PassRun, o: Outcome, planned: Nudge): Promise<void> 
   if (result === 'failed') run.refused += 1
   else run.sent += 1
   inLedger(run, (ledger) => ledger.settle(requestKey, result))
-  updateOutcome(run, o, (r) => withIntent(recordNudge(r, { at, rule: nudge.rule, factsKey, ...(progressKey !== undefined ? { progressKey } : {}), result, ...(requestId ? { requestId } : {}) }), null))
+  updateOutcome(run, o, (r) => withIntent(recordNudge(r, { ...nudgeRecord(plan, nudge.rule, at, result), ...(requestId ? { requestId } : {}) }), null))
   journal(run, [entryFor(run, o, { event: 'nudge', result: JOURNAL_RESULT[result], detail: detail ?? nudge.subject })])
 }
 
-const longestIdleFirst = (a: Outcome, b: Outcome): number => a.facts.session.statusSince - b.facts.session.statusSince
+/** What really goes out comes first, so that nothing that is only noted takes its place; then the longest idle. */
+const inOrder = (a: Plan, b: Plan): number => Number(b.real) - Number(a.real) || a.o.facts.session.statusSince - b.o.facts.session.statusSince
 
-/** Send the messages that are due, longest idle first, within the caps of the pass and the hour. */
-export async function sendNudges(run: PassRun): Promise<void> {
-  const due = [...run.outcomes.values()].filter((o) => nudgeOf(o.decision) && !o.recovered).sort(longestIdleFirst)
-  for (const o of due) {
+/** Send the messages that are due, within the caps of the pass and the hour. */
+async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
+  for (const plan of plans.filter((p) => nudgeOf(p.decision) && !p.o.recovered)) {
     // The draft is looked for first: while there is one, the longer look is not worth its reads.
-    const stopped = sendingStopped(run, o) ?? (await draftProblem(run, o.target.identity))
-    if (stopped) noteWould(run, o, 'nudge', stopped)
-    else await sendOne(run, o, nudgeOf(o.decision)!)
+    const stopped = sendingStopped(run, plan) ?? (await draftProblem(run, plan.o.target.identity))
+    if (stopped) noteHold(run, plan, 'nudge', stopped)
+    else await (plan.real ? sendOne : simulateSend)(run, plan)
   }
 }
 
@@ -324,27 +257,57 @@ async function gateRequest(run: PassRun, look: SecondLook | string, planned: Gat
 }
 
 /** Start the gate job; it asks again before each gate whether it may go on. */
-async function startOne(run: PassRun, o: Outcome, action: GateRun): Promise<void> {
-  const planned = gatePlan(o.target, action, o.remote, o.record, run.policySha256, run.now)
+async function startOne(run: PassRun, plan: Plan, planned: GatePlan): Promise<void> {
+  const { o } = plan
   const requestKey = writeIntent(run, o, 'run-gates', planned.binding)
   if (!requestKey) return
-  const request = await gateRequest(run, await secondLook(run, o), planned, requestKey)
+  const request = await gateRequest(run, await secondLook(run, plan), planned, requestKey)
   if (typeof request === 'string') return cancel(run, o, 'run-gates', request)
   if (!run.deps.startGateRun(request)) return cancel(run, o, 'run-gates', 'another gate run is in progress')
   run.started += 1
   journal(run, [entryFor(run, o, { event: 'run-gates', result: 'done', detail: request.gates.map((g) => g.id).join(', ') })])
 }
 
+async function simulateStart(run: PassRun, plan: Plan, planned: GatePlan): Promise<void> {
+  const request = await gateRequest(run, await secondLook(run, plan), planned, '')
+  if (typeof request === 'string') return noteHold(run, plan, 'run-gates', `called off: ${request}`)
+  run.simulated.started += 1
+  rememberOnce(run, plan, 'run-gates')
+  noteWould(run, plan, 'run-gates')
+}
+
+/** Why no gate job starts for this session now, or null. */
+function startStopped(run: PassRun, { o, real }: Plan, tip: string): string | null {
+  const { deps, simulated } = run
+  const { identity } = o.target
+  const givenUp = deps.gatesGivenUp(identity.key, tip)
+  if (givenUp) run.errors.push(`${sessionLabel(identity)}: the last gate run was given up: ${givenUp}`)
+  const taken = deps.gateJob() || (!real && simulated.started > 0) ? 'another gate run is in progress' : null
+  return run.blocked ?? (real ? deps.mayAct(identity.project) : null) ?? givenUp ?? taken
+}
+
 /** Start one gate job, for the session idle longest. The others wait: one runs on the machine at a time. */
-export async function startGates(run: PassRun): Promise<void> {
-  const due = [...run.outcomes.values()].filter((o) => gateRunOf(o.decision) && !o.recovered).sort(longestIdleFirst)
-  for (const o of due) {
-    const { identity } = o.target
-    const planned = gateRunOf(o.decision)!
-    const givenUp = run.deps.gatesGivenUp(identity.key, planned.tip)
-    if (givenUp) run.errors.push(`${sessionLabel(identity)}: the last gate run was given up: ${givenUp}`)
-    const stopped = run.blocked ?? run.deps.mayAct(identity.project) ?? givenUp ?? (run.deps.gateJob() ? 'another gate run is in progress' : null)
-    if (stopped) noteWould(run, o, 'run-gates', stopped)
-    else await startOne(run, o, planned)
+async function startGates(run: PassRun, plans: readonly Plan[]): Promise<void> {
+  for (const plan of plans.filter((p) => gateRunOf(p.decision) && !p.o.recovered)) {
+    const { o, real, decision, record } = plan
+    const action = gateRunOf(decision)!
+    // Nothing runs, so the gates stay due: once noted, it is the next session's turn.
+    if (!real && wasRemembered(run, plan, 'run-gates')) continue
+    const stopped = startStopped(run, plan, action.tip)
+    const planned = gatePlan(o.target, action, o.remote, record, run.policySha256, run.now)
+    if (stopped) noteHold(run, plan, 'run-gates', stopped)
+    else await (real ? startOne : simulateStart)(run, plan, planned)
   }
+}
+
+/** Do what the pass decided, or note what would have been done where the driver may not act. */
+export async function carryOut(run: PassRun): Promise<void> {
+  const plans = [...run.outcomes.values()].map((o) => planFor(run, o)).sort(inOrder)
+  for (const plan of plans) {
+    const { held, rule } = plan.decision
+    // Time that has to pass is no news where nothing goes out anyway.
+    if (held && (plan.real || !isTimeWait(held))) noteHold(run, plan, rule === 'run-gates' ? 'run-gates' : 'nudge', held)
+  }
+  await sendNudges(run, plans)
+  await startGates(run, plans)
 }

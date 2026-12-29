@@ -242,6 +242,71 @@ describe('what a pass sends', () => {
   })
 })
 
+describe('observe mode', () => {
+  type Script = (w: FakeWorld, pass: number) => void
+  const eligible = (count: number): Array<[FakeSession, FakeTree]> => Array.from({ length: count }, (_, i) => [session(`s${i}`, { updatedAt: T0 - HOUR - i * MINUTE }), DIRTY])
+
+  /** What went out, or would have, as "<pass> <event> <session>", over the same world. */
+  async function trace(mode: 'observe' | 'act', list: () => Array<[FakeSession, FakeTree]>, script: Script, passes: number, gap: number): Promise<{ out: string[]; held: string[] }> {
+    const s = setup(...list())
+    const out: string[] = []
+    const held: string[] = []
+    let read = 0
+    for (let i = 0; i < passes; i++) {
+      script(s.world, i)
+      await s.pass({ settings: actSettings({ driverMode: mode, driverRunGates: true }) })
+      const lines = s.journal().filter((e) => e.event === 'nudge' || e.event === 'run-gates')
+      for (const e of lines.slice(read)) {
+        const went = mode === 'act' ? e.result === 'done' : e.result === 'would' && !e.held
+        if (went) out.push(`${i} ${e.event} ${e.key}`)
+        else held.push(`${e.key}: ${e.detail}`)
+      }
+      read = lines.length
+      s.world.now += gap
+    }
+    if (mode === 'observe') assert.deepEqual([s.world.sent.length, s.world.started.length, s.world.nudgeTimes.length, [...recordFiles(s.dir).values()].filter((r) => !r.includes('"nudges":[]')).length], [0, 0, 0, 0])
+    return { out, held }
+  }
+
+  const worlds: Array<[string, () => Array<[FakeSession, FakeTree]>, Script, number, number]> = [
+    ['one session over a day', () => eligible(1), () => {}, 60, 25 * MINUTE],
+    ['a day of moving work, past the daily limit', () => eligible(1), (w, i) => void w.trees.set('/work/s0', tree({ dirty: 1, tip: i.toString(16).padStart(40, '0') })), 40, 30 * MINUTE],
+    ['more than a pass and an hour may take', () => eligible(20), () => {}, 14, 10 * MINUTE],
+    ['drafts that come and go', () => eligible(3), (w, i) => void (w.sessions[1].draft = i < 3 ? 'wait' : null), 6, 2 * MINUTE],
+    ['a pause for a while', () => eligible(2), (w, i) => void (i < 2 ? w.paused.add('example') : w.paused.clear()), 5, 2 * MINUTE],
+    ['no supervisor for a while', () => eligible(2), (w, i) => void (w.noSender = i < 3 ? 'there is no supervisor' : null), 8, 20 * MINUTE],
+    ['never a supervisor', () => eligible(2), (w) => void (w.noSender = 'there is no supervisor'), 8, 35 * MINUTE],
+    ['finished work', () => [[session('s0'), tree()]], (w) => void (w.pr = pullRequest({ merged: true, closed: true, ci: 'success' })), 8, 65 * MINUTE],
+    ['chats, a busy worktree and an owner question', () => [[session('c', { kind: 'chat' }), DIRTY], [session('a', { worktree: '/work/ab' }), DIRTY], [session('b', { worktree: '/work/ab', state: 'working' }), DIRTY], [session('q', { message: 'Which database do you want?' }), DIRTY], [session('ok'), DIRTY]], () => {}, 4, 5 * MINUTE],
+    ['gates for two sessions', () => [[session('s0'), tree()], [session('s1', { updatedAt: T0 - 2 * HOUR }), tree()]], (w) => void (w.policy = WITH_GATES), 1, MINUTE]
+  ]
+  for (const [name, list, script, passes, gap] of worlds) {
+    it(`says it would do exactly what act mode does: ${name}`, async () => {
+      const [act, observe] = [await trace('act', list, script, passes, gap), await trace('observe', list, script, passes, gap)]
+      assert.deepEqual(observe.out, act.out)
+      if (!['never a supervisor'].includes(name)) assert.ok(act.out.length > 0, 'the world gives act mode something to do')
+    })
+  }
+
+  it('says why a message would not go out', async () => {
+    const drafts = await trace('observe', () => eligible(1), (w) => void (w.sessions[0].draft = 'wait'), 3, 2 * MINUTE)
+    assert.deepEqual([drafts.out, drafts.held.length], [[], 1])
+    assert.match(drafts.held[0], /unsent text/)
+    const many = await trace('observe', () => eligible(4), () => {}, 1, MINUTE)
+    assert.equal(many.out.length, 3)
+    assert.match(many.held[0], /3 messages went out in this pass/)
+    const alone = await trace('observe', () => eligible(1), (w) => void (w.noSender = 'there is no supervisor'), 1, MINUTE)
+    assert.match(alone.held[0], /there is no supervisor/)
+  })
+
+  it('does not count towards the limits of act mode', async () => {
+    const { world, pass } = setup(...eligible(3))
+    await pass({ settings: actSettings({ driverMode: 'observe' }) })
+    await pass()
+    assert.equal(world.sent.length, 3)
+  })
+})
+
 describe('when a pass sends nothing at all', () => {
   const ended: Array<[string, (w: FakeWorld) => void, RegExp]> = [
     ['a truncated list', (w) => void (w.truncated = true), /truncated/],
@@ -423,12 +488,12 @@ describe('which sessions are driven', () => {
 
   it('observes chats and sends to them only when the owner said so', async () => {
     const { dir, world, pass, journal } = setup([session('s1', { kind: 'chat' }), DIRTY])
-    for (const driverMode of ['act'] as const) {
+    for (const driverMode of ['observe', 'act'] as const) {
       await pass({ settings: actSettings({ driverMode }) })
       assert.deepEqual([world.sent.length, recordOf(dir, 's1').state], [0, 'needs_commit'])
       const line = journal('nudge').at(-1)
-      assert.equal(line?.result, 'would')
-      assert.match(line?.detail ?? '', driverMode === 'act' ? /chats are not driven/ : /./)
+      assert.deepEqual([line?.result, line?.held], ['would', true])
+      assert.match(line?.detail ?? '', /chats are not driven/)
       world.now += 2 * MINUTE
     }
     await pass({ settings: actSettings({ driverDriveChats: true }) })

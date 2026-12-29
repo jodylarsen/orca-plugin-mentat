@@ -144,6 +144,8 @@ export function reviewRunsDir(stateDir: string): string | null {
 // Messages
 // ---------------------------------------------------------------------------
 
+const NO_SENDER = 'there is no supervisor session to send the message as'
+
 /** How Orca addresses the session, or null when it has no address. */
 function addressOf({ kind, handle, sessionId }: SessionIdentity): string | null {
   if (kind === 'terminal') return handle || null
@@ -170,7 +172,7 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
   if (!to) return { result: 'failed', detail: 'the session has no address' }
   // Without --from, Orca takes the terminal Orca itself was started from as the sender.
   const from = deps.supervisorHandle()
-  if (!from) return { result: 'failed', detail: 'there is no supervisor session to send the message as' }
+  if (!from) return { result: 'failed', detail: NO_SENDER }
   // Never to the supervisor itself, whatever was read about the session before.
   if (to === from) return { result: 'failed', detail: 'the session is the supervisor' }
   const args = ['orchestration', 'send', '--environment', 'local', '--from', from, '--to', to, '--type', 'question', '--subject', request.subject, '--body-file', '-']
@@ -206,6 +208,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       excluded: (project) => [project, slugProject(project)].some((p) => isProjectExcluded(p, deps.settings().excludedProjects))
     },
     sendNudge: (request) => sendDriverNudge(deps, request),
+    senderProblem: () => (deps.supervisorHandle() ? null : NO_SENDER),
     worktreeExists: (worktreePath) => fs.existsSync(worktreePath),
     runCommand: runTestCommand,
     notify: deps.notify,

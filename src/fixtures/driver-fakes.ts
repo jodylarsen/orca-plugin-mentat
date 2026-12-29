@@ -149,6 +149,8 @@ export class FakeWorld {
   job: GateJobInFlight | null = null
   lockHeld = false
   stopReason: string | null = null
+  /** Why no message can be sent as the supervisor. */
+  noSender: string | null = null
   /** The settings from now on, when they changed during a pass. */
   settingsNow: DriverRuntimeSettings | null = null
   /** Called when a message goes out: a test can change the world before the next one. */
@@ -288,6 +290,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     sendNudge: async (request) => {
       world.sent.push(request)
       world.onSend(request)
+      if (world.noSender) return { result: 'failed', detail: world.noSender }
       if (world.sendResult instanceof Error) throw world.sendResult
       return world.sendResult
     },
@@ -304,6 +307,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
       world.job = request
       return true
     },
+    senderProblem: () => world.noSender,
     notify: (_title, body) => void world.notes.push(body),
     mayAct: () => world.stopReason,
     requestKey: () => `key-${++requests}`,

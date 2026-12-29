@@ -257,6 +257,7 @@ test('driver tab: journal lines tell sent, would, held and alarm apart', () => {
   const e = { at: T0, key: 'k', to: 'needs_push', rule: 'push', event: 'nudge', result: 'done', mode: 'act' }
   assert.equal(journalText(e, machine), 'sent a message (needs a push)')
   assert.equal(journalText({ ...e, result: 'would', mode: 'observe' }, machine), 'would send a message (needs a push)')
+  assert.equal(journalText({ ...e, result: 'would', mode: 'observe', held: true }, machine), 'held a message back (needs a push)')
   assert.equal(journalText({ ...e, result: 'would', detail: 'idle for 3 of 10 minutes' }, machine), 'held a message back (needs a push): idle for 3 of 10 minutes')
   assert.equal(journalText({ ...e, event: 'state', from: 'needs_commit' }, machine), 'needs a commit → needs a push')
   assert.equal(journalText({ ...e, event: 'alarm', detail: 'no commit for 90 minutes' }, machine), 'alarm: no commit for 90 minutes')

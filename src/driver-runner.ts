@@ -7,7 +7,7 @@
  */
 import { isDeepStrictEqual } from 'node:util'
 import { bootTimeMs, orcaRuntimeId } from './driver-facts'
-import { noteHeld, sendNudges, startGates } from './driver-pass-actions'
+import { carryOut } from './driver-pass-actions'
 import {
   LOCAL_HOST,
   canonicalPath,
@@ -287,14 +287,10 @@ async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: num
   const runtimeId = (await orcaRuntimeId(deps.cli)) ?? before
   const restarted = before !== undefined && runtimeId !== before
   const ctx = contextOf(deps, policy, now, restarted)
-  const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems], blocked: world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0 }
+  const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems], blocked: world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0, simulated: { sent: 0, refused: 0, started: 0 } }
   await judgeSessions(run)
   notifyNews(run)
-  noteHeld(run)
-  if (deps.settings.mode === 'act') {
-    await sendNudges(run)
-    await startGates(run)
-  }
+  await carryOut(run)
   return { run, ...(runtimeId !== undefined ? { runtimeId } : {}) }
 }
 

@@ -70,7 +70,7 @@ function setup(plugin: Partial<PluginSettings> = {}, ...list: Array<[FakeSession
   const errors: string[] = []
   const views: boolean[] = []
   const gateCalls: Array<{ argv: readonly string[]; finish: (r?: Partial<TestRunResult>) => void }> = []
-  const { cli, git, prLookup, reviewLookup, roles, holds, excluded, sendNudge, worktreeExists, notify, requestKey } = passDeps(world, dir)
+  const { cli, git, prLookup, reviewLookup, roles, holds, excluded, sendNudge, senderProblem, worktreeExists, notify, requestKey } = passDeps(world, dir)
   const deps: DriverServiceDeps = {
     paths: driverPaths(dir),
     settings: () => driverSettingsFrom(state.plugin, dir),
@@ -79,6 +79,7 @@ function setup(plugin: Partial<PluginSettings> = {}, ...list: Array<[FakeSession
     pid: process.pid,
     facts: { cli, git, prLookup, reviewLookup, roles, holds, excluded },
     sendNudge,
+    senderProblem,
     worktreeExists,
     notify,
     requestKey,
@@ -197,10 +198,11 @@ describe('the timer', () => {
   it('reports a pass that took too long with the next one', async () => {
     const s = setup({ driverMode: 'observe' }, [session('s1'), tree()])
     s.world.onCli = (args) => {
-      if (args[0] === 'agent') s.world.now += 11 * MINUTE
+      if (args[0] !== 'agent') return
+      s.world.now += 11 * MINUTE
+      s.world.onCli = () => {}
     }
     await s.service.passNow()
-    s.world.onCli = () => {}
     await s.service.passNow()
     assert.match(readHeartbeat(s.deps.paths)?.errors.join() ?? '', /took 11 minutes/)
   })

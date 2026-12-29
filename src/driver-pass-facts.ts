@@ -30,6 +30,7 @@ import type {
   DriverSettings,
   GitFact,
   HoldFact,
+  NudgeRecord,
   PrFact,
   ProjectPolicy,
   SessionFact,
@@ -53,12 +54,23 @@ export interface DriverMemory {
   statusSince: Map<string, { status: AgentState; since: number }>
   /** Per pane key: how the last turn ended. */
   turnOutcomes: Map<string, { outcome: TurnOutcome; at: number }>
-  /** Actions already journalled as `would`. */
+  /** Holds already in the journal, and gate runs that would have been started. */
   wouldSeen: Set<string>
+  /** Per session key: the messages it would have got where the driver may not act. */
+  simulated: Map<string, SimulatedNudges>
+  /** When those messages, of all sessions, would have gone out: the last day. */
+  simulatedTimes: number[]
+}
+
+/** What stands in for a record's nudges in observe mode, where the record itself gets none. */
+export interface SimulatedNudges {
+  nudges: NudgeRecord[]
+  /** The finished work whose exit routine would have been asked for. */
+  exit?: { workKey: string; tip: string }
 }
 
 export function createDriverMemory(): DriverMemory {
-  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set() }
+  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [] }
 }
 
 export interface FactDeps {
@@ -164,7 +176,9 @@ function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { 
   const listed = (key: string): string[] => agents.flatMap((a) => (typeof field(a, key) === 'string' ? [field(a, key) as string] : []))
   const keep = (map: Map<string, unknown>, before: ReadonlySet<string>, present: readonly string[]): void =>
     pruneSessionTimes(map, new Set([...present, ...[...map.keys()].filter((k) => !before.has(k))]))
-  keep(memory.statusSince, known.sessions, listed('orcaSessionId').map((id) => `${LOCAL_HOST}:${id}`))
+  const sessions = listed('orcaSessionId').map((id) => `${LOCAL_HOST}:${id}`)
+  keep(memory.statusSince, known.sessions, sessions)
+  keep(memory.simulated, known.sessions, sessions)
   keep(memory.turnOutcomes, known.panes, listed('paneKey'))
 }
 

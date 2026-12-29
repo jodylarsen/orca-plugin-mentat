@@ -183,14 +183,14 @@ const EVENT_TEXT = {
   owner: { done: 'recorded your action', would: 'would record your action', held: 'did not take your action', failed: 'could not record your action', unknown: 'may have recorded your action' }
 }
 
-/** What one journal entry says, in words (plain text). A `would` in act mode is an action a guard held back. */
+/** What one journal entry says, in words (plain text). A `would` that is marked `held`, and any in act mode, is an action that was held back. */
 export function journalText(entry, machine) {
   const to = workStateText(machine, entry.to)
   const detail = entry.detail ? `: ${entry.detail}` : ''
   if (entry.event === 'alarm') return `alarm${detail || ` while ${to}`}`
   if (entry.event === 'state') return `${entry.from ? `${workStateText(machine, entry.from)} → ${to}` : `now ${to}`}${detail}`
   const texts = own(EVENT_TEXT, entry.event, null)
-  const result = entry.result === 'would' && entry.mode === 'act' ? 'held' : entry.result
+  const result = entry.result === 'would' && (entry.held === true || entry.mode === 'act') ? 'held' : entry.result
   return `${texts ? own(texts, result, texts.unknown) : 'something happened'} (${to})${detail}`
 }
 

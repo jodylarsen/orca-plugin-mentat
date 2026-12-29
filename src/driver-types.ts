@@ -665,6 +665,8 @@ export interface JournalEntry {
   mode: DriverMode
   factsKey?: string
   detail?: string
+  /** `would` only: the action was due and something held it back, which `detail` names. Absent: it would have gone out now. */
+  held?: boolean
 }
 
 // ---------------------------------------------------------------------------
