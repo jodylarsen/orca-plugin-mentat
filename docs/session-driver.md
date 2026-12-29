@@ -401,8 +401,11 @@ free does not start that count again.
 A session is `interrupted` when its last turn did not end by itself: Orca reported the turn's
 outcome as `failure` or `interruption`, its status is `error`, or the record shows it `working`
 at the last pass and the machine or Orca started after that pass (Orca's start is seen as a new
-runtime ID). It is over as soon as there is evidence of a newer turn: the session works, or a turn
-ended with success after it. A turn the owner cancelled is a decision of the owner: it is no
+runtime ID). It is over as soon as there is evidence of a newer turn that did not itself fail
+(`src/session-driver-interruption.ts`): the session works; a turn ended after it with another outcome than
+those two; or the branch has another tip than when the turn was cut off (`interruptedTip`), also when no event
+told of the turn, as after a reload of the plugin. A second failed turn begins it again, whatever it committed. A
+later time of Orca's own with no known outcome ends nothing: that turn may have failed too. A turn the owner cancelled is a decision of the owner: it is no
 interruption, leads to no resume nudge and ends an earlier interruption. A reload of the plugin alone
 is not a restart. Work that is to be escalated is escalated, cut off or not, and the nudge cap of the
 step that comes next holds for the resume nudge too.
@@ -780,8 +783,8 @@ policy-approved.json                 the approved copy of the project rules
   goes after 24 hours too. On no branch, as in the middle of a rebase, it is kept as before. The cost: each such record is
   one more worktree read by git (12 to 14 processes, §10) and one more branch asked of the forge in every pass,
   also when nobody means to go on with it; removing the worktree ends that. Finished work that is kept for the next
-  session is not read any more after a day, and neither is work whose worktree is on another branch for that
-  long. Records are archived at the end of a pass, after another session could take the work over. A merge that waits for the
+  session is not read any more after a day. Work the owner shaped whose worktree is on another branch is after
+  a day neither judged nor shown, until a session comes back to its branch. Records are archived at the end of a pass, after another session could take the work over. A merge that waits for the
   owner keeps its record as long as it waits (§3).
 - **Clean-up.** Once a day, gate logs older than 14 days and archived records older than 30 days are
   deleted.

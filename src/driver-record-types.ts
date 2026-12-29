@@ -105,8 +105,12 @@ export interface DriverRecord {
   /** Session status and tip at the last pass, to notice an interruption or progress. */
   lastStatus?: AgentState
   lastTip?: string
-  /** Set when a turn was cut off (restart, error, limit); cleared when the session works again. */
+  /** Set when a turn was cut off (restart, error, limit); cleared at any evidence of a newer turn that did not fail. */
   interruptedAt?: number
+  /** The tip then: another one is such evidence. */
+  interruptedTip?: string
+  /** When a cut-off turn was found to be over, while the last turn Orca reported is still that one. */
+  interruptionOverAt?: number
   /** Tips whose required gates failed, heads whose CI failed: one fix round each. Newest last, capped. */
   failedGateTips: string[]
   failedCiHeads: string[]

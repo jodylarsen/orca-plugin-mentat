@@ -15,6 +15,7 @@ import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, progressKey, quiet
 import { nudgeText } from './session-driver-nudges'
 import { openMergesOf, shownUnverified, unlistedMerge, withKnownMerge, withMergesOfOthers, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, offersDueStep, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
+import { trackInterruption, type Interruption } from './session-driver-interruption'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
 import { stallKey, stallText, trackWait, type StallClock } from './session-driver-stall'
@@ -255,25 +256,6 @@ function identityFields(identity: SessionIdentity): Pick<DriverRecord, 'handle' 
   }
 }
 
-/**
- * When the last turn was cut off (design 4.1), or undefined. It is over once there is evidence of a
- * newer turn: the session works, or a turn ended well after it. A turn the owner cancelled is a
- * decision of the owner, so it is no interruption and ends an earlier one.
- */
-function trackInterruption(before: number | undefined, input: DecideInput): number | undefined {
-  const { record, facts, now } = input
-  const { session, bootAt, orcaStartedAt } = facts
-  const { lastTurnOutcome: outcome, lastTurnEndedAt } = session
-  if (!session.present) return before
-  if (session.status === 'working' || outcome === 'cancellation') return undefined
-  const endedWellAfter = (at: number): boolean => outcome === 'success' && lastTurnEndedAt !== undefined && lastTurnEndedAt > at
-  if (before !== undefined && !endedWellAfter(before)) return before
-  const failed = outcome === 'failure' || outcome === 'interruption' || session.status === 'error'
-  const restartedAt = Math.max(bootAt ?? 0, orcaStartedAt ?? 0)
-  const cutOff = record?.lastStatus === 'working' && restartedAt > record.lastSeenAt && !endedWellAfter(record.lastSeenAt)
-  return failed || cutOff ? now : undefined
-}
-
 function addCapped(list: readonly string[], value: string, max: number): string[] {
   return list.includes(value) ? [...list] : [...list, value].slice(-max)
 }
@@ -407,13 +389,14 @@ const SAID_BY_SESSION: ReadonlySet<RuleId> = new Set<RuleId>(['permission-wait',
 // ---------------------------------------------------------------------------
 
 interface PassContext extends Context {
-  interruptedAt?: number
+  interruption: Interruption
   roundsPr?: number
 }
 
 function buildContext(input: DecideInput, base: DriverRecord, resolved: ResolvedWork): PassContext {
   const { work: found, changed } = resolved
-  const interruptedAt = trackInterruption(changed ? undefined : base.interruptedAt, input)
+  const { interruptedAt, interruptedTip, interruptionOverAt } = base
+  const interruption = trackInterruption({ ...(changed ? {} : { interruptedAt, interruptedTip }), interruptionOverAt }, input)
   const criteria = found ? evaluateCriteria(found, input.facts, input.settings.runGates) : []
   const work = found && withMergeMarks(found, input.facts, criteria, input.now)
   const rounds = roundsForPull(changed ? (resolved.rounds ?? NO_ROUNDS) : base, input.facts)
@@ -429,8 +412,8 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
     unverified: work ? mergedWithout(work, input.facts, criteria) : [],
     unacknowledged,
     mergesInWorktree: withMergesOfOthers(unacknowledged, input.worktreeMerges),
-    interrupted: interruptedAt !== undefined,
-    interruptedAt,
+    interrupted: interruption.interruptedAt !== undefined,
+    interruption,
     // Work that got past the check starts its rounds again.
     failedGateTips: trackGateRounds(past === 'fix-gates' ? [] : rounds.failedGateTips, work, input),
     failedCiHeads: trackCiRounds(past === 'fix-ci' ? [] : rounds.failedCiHeads, work, input),
@@ -460,10 +443,12 @@ interface Outcome {
   escalated: string[]
 }
 
+const withoutUndefined = <T extends object>(value: T): T => Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T
+
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, roundsPr: _pr, wait: _wait, notedStop, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, interruptedTip: _tip, interruptionOverAt: _over, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, roundsPr: _pr, wait: _wait, notedStop, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -479,7 +464,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     // A session Orca does not list was not seen: its last status still tells whether a turn was cut off.
     ...(facts.session.present ? { lastStatus: facts.session.status, lastSeenAt: now } : {}),
     ...(tip !== undefined ? { lastTip: tip } : {}),
-    ...(ctx.interruptedAt !== undefined ? { interruptedAt: ctx.interruptedAt } : {}),
+    ...withoutUndefined(ctx.interruption),
     failedGateTips: ctx.failedGateTips,
     failedCiHeads: ctx.failedCiHeads,
     ...(ctx.failedReviewHeads.length > 0 ? { failedReviewHeads: ctx.failedReviewHeads } : {}),

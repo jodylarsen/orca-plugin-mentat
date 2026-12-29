@@ -257,6 +257,8 @@ const RECORD_CHECKS: Record<string, Check> = {
   wait: optional(shape({ on: isText, since: isNumber })),
   escalationOpen: optional(oneOf([true])),
   interruptedAt: optional(isNumber),
+  interruptedTip: optional(isText),
+  interruptionOverAt: optional(isNumber),
   criteria: listOf(isResult, MAX_CRITERIA),
   failedGateTips: isTextList,
   failedCiHeads: isTextList,
