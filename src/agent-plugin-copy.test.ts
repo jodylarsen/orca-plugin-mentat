@@ -1,0 +1,240 @@
+/**
+ * The stable copy of the agent plugin: what is copied, what a second run leaves alone, the hash of
+ * the whole tree and the MCP entry that is written only when the server's entry file exists.
+ */
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  MCP_FILES,
+  hashTree,
+  mcpServerEntry,
+  nodeTreeFs,
+  prepareStableCopy,
+  wantedTree,
+  type McpEntry,
+  type TreeFs
+} from './agent-plugin-copy'
+
+const tempDirs: string[] = []
+const tempDir = (): string => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-agent-copy-'))
+  tempDirs.push(dir)
+  return dir
+}
+afterEach(() => {
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+const put = (root: string, rel: string, text: string): void => {
+  const file = path.join(root, ...rel.split('/'))
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, text)
+}
+const get = (root: string, rel: string): string => fs.readFileSync(path.join(root, ...rel.split('/')), 'utf8')
+const has = (root: string, rel: string): boolean => fs.existsSync(path.join(root, ...rel.split('/')))
+
+/** A small plugin tree with the shape of `agent-plugin/`. */
+function sourceTree(): string {
+  const dir = path.join(tempDir(), 'agent-plugin')
+  put(dir, '.claude-plugin/marketplace.json', '{"name":"mentat"}')
+  put(dir, 'mentat/plugin.json', '{"name":"mentat","version":"0.1.0"}')
+  put(dir, 'mentat/skills/tdd/SKILL.md', '# tdd\n')
+  put(dir, 'mentat/skills/tdd/agents/openai.yaml', 'policy:\n')
+  return dir
+}
+
+const ENTRY: McpEntry = { command: 'node', args: ['--use-system-ca', '/plugin/src/pr-review-mcp-cli.ts', '--config', '/state/pr-review.json'] }
+
+/** The real files, with every write and removal counted. */
+function countingFs(): { fs: TreeFs; writes: string[]; removals: string[] } {
+  const writes: string[] = []
+  const removals: string[] = []
+  return {
+    writes,
+    removals,
+    fs: {
+      ...nodeTreeFs,
+      write: (file, data, how) => {
+        writes.push(file)
+        nodeTreeFs.write(file, data, how)
+      },
+      remove: (target) => {
+        removals.push(target)
+        nodeTreeFs.remove(target)
+      }
+    }
+  }
+}
+
+describe('agent plugin copy: the tree', () => {
+  it('copies every file of a new tree and reports them', () => {
+    const source = sourceTree()
+    const stable = path.join(tempDir(), 'state', 'agent-plugin')
+    const res = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    assert.deepEqual(res.written, ['.claude-plugin/marketplace.json', 'mentat/plugin.json', 'mentat/skills/tdd/SKILL.md', 'mentat/skills/tdd/agents/openai.yaml'])
+    assert.deepEqual(res.removed, [])
+    assert.equal(get(stable, 'mentat/skills/tdd/SKILL.md'), '# tdd\n')
+    assert.equal(res.version, '0.1.0')
+    assert.equal(res.hasTools, false)
+  })
+
+  it('writes nothing on a second run over an unchanged tree', () => {
+    const source = sourceTree()
+    const stable = path.join(tempDir(), 'agent-plugin')
+    const first = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: ENTRY }, nodeTreeFs)
+    const counted = countingFs()
+    const second = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: ENTRY }, counted.fs)
+    assert.deepEqual(second.written, [])
+    assert.deepEqual(second.removed, [])
+    assert.deepEqual(counted.writes, [])
+    assert.deepEqual(counted.removals, [])
+    assert.equal(second.treeHash, first.treeHash)
+  })
+
+  it('rewrites only a file whose content changed', () => {
+    const source = sourceTree()
+    const stable = path.join(tempDir(), 'agent-plugin')
+    const first = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    put(source, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+    const second = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    assert.deepEqual(second.written, ['mentat/skills/tdd/SKILL.md'])
+    assert.equal(get(stable, 'mentat/skills/tdd/SKILL.md'), '# tdd, changed\n')
+    assert.notEqual(second.treeHash, first.treeHash)
+  })
+
+  it('removes a file and a folder that are gone from the source', () => {
+    const source = sourceTree()
+    const stable = path.join(tempDir(), 'agent-plugin')
+    put(source, 'mentat/skills/old/SKILL.md', '# old\n')
+    prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    fs.rmSync(path.join(source, 'mentat', 'skills', 'old'), { recursive: true })
+    fs.rmSync(path.join(source, 'mentat', 'skills', 'tdd', 'agents', 'openai.yaml'))
+    const res = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    assert.deepEqual(res.removed.sort(), ['mentat/skills/old', 'mentat/skills/tdd/agents'])
+    assert.equal(has(stable, 'mentat/skills/old'), false)
+    assert.equal(has(stable, 'mentat/skills/tdd/agents'), false)
+    assert.equal(has(stable, 'mentat/skills/tdd/SKILL.md'), true)
+  })
+
+  it('leaves no temporary file in the copy or beside it', () => {
+    const source = sourceTree()
+    const state = tempDir()
+    const stable = path.join(state, 'agent-plugin')
+    prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: ENTRY }, nodeTreeFs)
+    const all = fs.readdirSync(state, { recursive: true }).map(String)
+    assert.deepEqual(all.filter((name) => /tmp/i.test(name)), [])
+  })
+
+  it('removes a link in the copy without following it, and leaves its target alone', { skip: process.platform === 'win32' }, () => {
+    const source = sourceTree()
+    const stable = path.join(tempDir(), 'agent-plugin')
+    const outside = tempDir()
+    put(outside, 'keep.txt', 'keep')
+    prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    fs.symlinkSync(outside, path.join(stable, 'mentat', 'linked'))
+    const res = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    assert.deepEqual(res.removed, ['mentat/linked'])
+    assert.equal(get(outside, 'keep.txt'), 'keep')
+  })
+
+  it('refuses a copy folder that is a link', { skip: process.platform === 'win32' }, () => {
+    const source = sourceTree()
+    const outside = tempDir()
+    const stable = path.join(tempDir(), 'agent-plugin')
+    fs.symlinkSync(outside, stable)
+    assert.throws(() => prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs), /is not a folder/)
+    assert.deepEqual(fs.readdirSync(outside), [])
+  })
+
+  it('does not copy a link found in the source', { skip: process.platform === 'win32' }, () => {
+    const source = sourceTree()
+    const outside = tempDir()
+    put(outside, 'secret.txt', 'secret')
+    fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(source, 'mentat', 'link.txt'))
+    const stable = path.join(tempDir(), 'agent-plugin')
+    const res = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    assert.equal(res.written.includes('mentat/link.txt'), false)
+    assert.equal(has(stable, 'mentat/link.txt'), false)
+  })
+
+  it('fails with a clear message when the source has no plugin', () => {
+    const empty = tempDir()
+    assert.throws(() => prepareStableCopy({ sourceDir: empty, stableDir: path.join(tempDir(), 'x'), mcp: null }, nodeTreeFs), /no plugin/)
+  })
+})
+
+describe('agent plugin copy: the hash', () => {
+  const files = (entries: Record<string, string>) => new Map(Object.entries(entries).map(([k, v]) => [k, Buffer.from(v)]))
+
+  it('is the same whatever order the files were read in', () => {
+    assert.equal(hashTree(files({ 'a/x': '1', 'b/y': '2' })), hashTree(files({ 'b/y': '2', 'a/x': '1' })))
+  })
+
+  it('changes with a content, with a path, and when content moves between two files', () => {
+    const base = hashTree(files({ a: 'one', b: 'two' }))
+    assert.notEqual(hashTree(files({ a: 'one', b: 'twO' })), base)
+    assert.notEqual(hashTree(files({ a: 'one', c: 'two' })), base)
+    assert.notEqual(hashTree(files({ a: 'onet', b: 'wo' })), base)
+    assert.match(base, /^[0-9a-f]{64}$/)
+  })
+})
+
+describe('agent plugin copy: the MCP entry', () => {
+  it('names node, the system CA switch, the entry file and the review config of the state folder', () => {
+    const entry = mcpServerEntry('/plugins/mentat-1.2.3/src/pr-review-mcp-cli.ts', '/home/u/state', path.posix)
+    assert.deepEqual(entry, {
+      command: 'node',
+      args: ['--use-system-ca', '/plugins/mentat-1.2.3/src/pr-review-mcp-cli.ts', '--config', '/home/u/state/pr-review.json']
+    })
+  })
+
+  it('writes the entry for each agent tool when there is one, under the server name mentat', () => {
+    const source = sourceTree()
+    const stable = path.join(tempDir(), 'agent-plugin')
+    const res = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: ENTRY }, nodeTreeFs)
+    assert.equal(res.hasTools, true)
+    assert.deepEqual(MCP_FILES, ['mentat/.mcp.json', 'mentat/mcp_config.json'])
+    for (const rel of MCP_FILES) assert.deepEqual(JSON.parse(get(stable, rel)), { mcpServers: { mentat: ENTRY } })
+  })
+
+  it('writes no entry without one, and removes an entry written before', () => {
+    const source = sourceTree()
+    const stable = path.join(tempDir(), 'agent-plugin')
+    const withTools = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: ENTRY }, nodeTreeFs)
+    const without = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    assert.equal(without.hasTools, false)
+    for (const rel of MCP_FILES) assert.equal(has(stable, rel), false)
+    assert.deepEqual(without.removed.sort(), [...MCP_FILES])
+    assert.notEqual(without.treeHash, withTools.treeHash)
+  })
+
+  it('gives a different hash when the entry file moved, so that each agent tool is refreshed', () => {
+    const source = sourceTree()
+    const a = wantedTree(source, ENTRY, nodeTreeFs)
+    const b = wantedTree(source, { ...ENTRY, args: ['--use-system-ca', '/plugin-2/src/pr-review-mcp-cli.ts', '--config', '/state/pr-review.json'] }, nodeTreeFs)
+    assert.notEqual(a.treeHash, b.treeHash)
+  })
+
+  it('replaces an MCP file the source ships with the generated one', () => {
+    const source = sourceTree()
+    put(source, 'mentat/.mcp.json', '{"mcpServers":{"other":{}}}')
+    const stable = path.join(tempDir(), 'agent-plugin')
+    prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: ENTRY }, nodeTreeFs)
+    assert.deepEqual(Object.keys(JSON.parse(get(stable, 'mentat/.mcp.json')).mcpServers), ['mentat'])
+  })
+})
+
+describe('agent plugin copy: the repository tree', () => {
+  it('copies the real agent-plugin folder and reads its version', () => {
+    const source = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'agent-plugin')
+    const stable = path.join(tempDir(), 'agent-plugin')
+    const res = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    assert.match(res.version, /^\d+\.\d+\.\d+$/)
+    assert.ok(res.written.includes('mentat/skills/review-work/SKILL.md'))
+    assert.ok(res.written.includes('.agents/plugins/marketplace.json'))
+  })
+})

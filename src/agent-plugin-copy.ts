@@ -1,0 +1,218 @@
+/**
+ * The stable copy of the agent plugin. Orca keeps an installed plugin in a folder whose name
+ * changes with every version, so the agent tools are pointed at a copy of `agent-plugin/` under the
+ * state folder instead. The copy is made by content: only a file that differs is written (to a
+ * temporary file outside the tree, then renamed into place, so a tool that reads the tree never
+ * sees half a file), and what is gone from the source is removed. The MCP entry of the review tool
+ * is generated into the copy, never shipped in the source.
+ *
+ * Everything here goes through a `TreeFs`, so the tests can count the writes.
+ */
+import { createHash } from 'node:crypto'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import { renameWithRetry } from './driver-store'
+
+/** The plugin's folder inside the tree, and its name in every agent tool. */
+export const AGENT_PLUGIN_NAME = 'mentat'
+/** The name of the MCP server in the plugin. */
+export const MCP_SERVER_NAME = 'mentat'
+/** Where the MCP entry goes: `.mcp.json` is read by Claude Code and Codex, `mcp_config.json` by Antigravity. */
+export const MCP_FILES = [`${AGENT_PLUGIN_NAME}/.mcp.json`, `${AGENT_PLUGIN_NAME}/mcp_config.json`] as const
+/** The manifest the plugin's version is read from. */
+const VERSION_MANIFEST = `${AGENT_PLUGIN_NAME}/plugin.json`
+/** The review tool's config in the state folder (`PR_REVIEW_CONFIG_FILE` of the review tool). */
+const REVIEW_CONFIG_FILE = 'pr-review.json'
+
+/** A tree larger than this is not a plugin: the copy stops instead of filling the state folder. */
+const MAX_FILES = 2000
+const MAX_TREE_BYTES = 20 * 1024 * 1024
+const MAX_DEPTH = 12
+const FILE_MODE = 0o644
+
+export type TreeEntryKind = 'file' | 'dir' | 'other'
+export interface TreeEntry {
+  name: string
+  kind: TreeEntryKind
+}
+
+/** The file access the copy needs. Links are never followed: a link is `other`. */
+export interface TreeFs {
+  /** What `target` is, or `missing`. */
+  kind(target: string): TreeEntryKind | 'missing'
+  /** The entries of a folder, sorted by name. */
+  list(dir: string): TreeEntry[]
+  read(file: string): Buffer
+  /** Writes through a temporary file in `how.tmpDir` and a rename; creates the folders. */
+  write(file: string, data: Buffer, how: { tmpDir: string; mode: number }): void
+  /** Removes a file, a link, or a folder with all it holds. */
+  remove(target: string): void
+}
+
+/** How an agent tool starts the review tool's MCP server. */
+export interface McpEntry {
+  command: string
+  args: string[]
+}
+
+export interface WantedTree {
+  /** Relative path with `/` to content, for every file the copy must hold. */
+  files: Map<string, Buffer>
+  /** sha256 over the sorted paths and their contents. */
+  treeHash: string
+  /** The plugin's version from its manifest; '' when it has none. */
+  version: string
+  /** The tree carries the MCP entry of the review tool. */
+  hasTools: boolean
+}
+
+export interface StableCopy extends Omit<WantedTree, 'files'> {
+  /** Relative paths written by this run. */
+  written: string[]
+  /** Relative paths removed by this run (a folder is named once, not its files). */
+  removed: string[]
+}
+
+/** `node --use-system-ca <entry file> --config <stateDir>/pr-review.json`. */
+export function mcpServerEntry(cliPath: string, stateDir: string, pathApi: Pick<typeof path, 'join'> = path): McpEntry {
+  return { command: 'node', args: ['--use-system-ca', cliPath, '--config', pathApi.join(stateDir, REVIEW_CONFIG_FILE)] }
+}
+
+/** sha256 over the sorted relative paths and their contents; a length before each part keeps two trees from colliding. */
+export function hashTree(files: ReadonlyMap<string, Buffer>): string {
+  const hash = createHash('sha256')
+  for (const rel of [...files.keys()].sort()) {
+    const data = files.get(rel)!
+    hash.update(`${Buffer.byteLength(rel)}:${rel}\n${data.length}:`)
+    hash.update(data)
+    hash.update('\n')
+  }
+  return hash.digest('hex')
+}
+
+const onDisk = (root: string, rel: string): string => path.join(root, ...rel.split('/'))
+
+/** Every regular file under `dir`, as relative path to content. Links and special files are left out. */
+function readSource(dir: string, tfs: TreeFs): Map<string, Buffer> {
+  const files = new Map<string, Buffer>()
+  let bytes = 0
+  const walk = (rel: string, depth: number): void => {
+    if (depth > MAX_DEPTH) throw new Error(`the plugin tree ${dir} is nested deeper than ${MAX_DEPTH} folders`)
+    for (const entry of tfs.list(rel ? onDisk(dir, rel) : dir)) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name
+      if (entry.kind === 'dir') walk(child, depth + 1)
+      else if (entry.kind === 'file') {
+        const data = tfs.read(onDisk(dir, child))
+        bytes += data.length
+        if (files.size >= MAX_FILES || bytes > MAX_TREE_BYTES) throw new Error(`the plugin tree ${dir} is larger than a plugin (${MAX_FILES} files, ${MAX_TREE_BYTES} bytes)`)
+        files.set(child, data)
+      }
+    }
+  }
+  walk('', 0)
+  return files
+}
+
+function manifestVersion(files: ReadonlyMap<string, Buffer>): string {
+  try {
+    const version = JSON.parse(files.get(VERSION_MANIFEST)?.toString('utf8') ?? '{}').version
+    return typeof version === 'string' && /^[\w.+-]{1,40}$/.test(version) ? version : ''
+  } catch {
+    return '' // a manifest that is not JSON has no version; the agent tool will say what is wrong with it
+  }
+}
+
+/**
+ * What the copy must hold: the source tree, with the MCP entry generated when there is one. An MCP
+ * file in the source is never copied: the entry names a path on this machine, so only the
+ * installer writes it. Reads the source, writes nothing. Throws when the source has no plugin.
+ */
+export function wantedTree(sourceDir: string, mcp: McpEntry | null, tfs: TreeFs): WantedTree {
+  if (tfs.kind(sourceDir) !== 'dir') throw new Error(`the plugin tree ${sourceDir} is missing: no plugin to install`)
+  const files = readSource(sourceDir, tfs)
+  if (!files.has(VERSION_MANIFEST)) throw new Error(`the plugin tree ${sourceDir} has no ${VERSION_MANIFEST}: no plugin to install`)
+  for (const rel of MCP_FILES) files.delete(rel)
+  if (mcp) {
+    const text = Buffer.from(`${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: { command: mcp.command, args: mcp.args } } }, null, 2)}\n`)
+    for (const rel of MCP_FILES) files.set(rel, text)
+  }
+  return { files, treeHash: hashTree(files), version: manifestVersion(files), hasTools: Boolean(mcp) }
+}
+
+/** The folders that hold a wanted file, as relative paths. */
+function wantedFolders(files: ReadonlyMap<string, Buffer>): Set<string> {
+  const folders = new Set<string>()
+  for (const rel of files.keys()) {
+    const parts = rel.split('/')
+    for (let n = 1; n < parts.length; n++) folders.add(parts.slice(0, n).join('/'))
+  }
+  return folders
+}
+
+/** Makes `stableDir` hold exactly `files`. Removes first, so that a file may take the place of a folder. */
+function syncTree(files: ReadonlyMap<string, Buffer>, stableDir: string, tfs: TreeFs): { written: string[]; removed: string[] } {
+  const root = tfs.kind(stableDir)
+  if (root !== 'missing' && root !== 'dir') throw new Error(`${stableDir} is not a folder, so the plugin is not copied there`)
+  const folders = wantedFolders(files)
+  const removed: string[] = []
+  const prune = (rel: string): void => {
+    for (const entry of tfs.list(rel ? onDisk(stableDir, rel) : stableDir)) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name
+      const keep = entry.kind === 'dir' ? folders.has(child) : entry.kind === 'file' && files.has(child)
+      if (!keep) {
+        tfs.remove(onDisk(stableDir, child))
+        removed.push(child)
+      } else if (entry.kind === 'dir') prune(child)
+    }
+  }
+  if (root === 'dir') prune('')
+  const written: string[] = []
+  const tmpDir = `${stableDir}.tmp`
+  for (const rel of [...files.keys()].sort()) {
+    const target = onDisk(stableDir, rel)
+    const data = files.get(rel)!
+    if (tfs.kind(target) === 'file' && tfs.read(target).equals(data)) continue
+    tfs.write(target, data, { tmpDir, mode: FILE_MODE })
+    written.push(rel)
+  }
+  if (tfs.kind(tmpDir) !== 'missing') tfs.remove(tmpDir)
+  return { written, removed }
+}
+
+/** Brings the stable copy up to date with the source and the MCP entry. Throws with a message for the owner. */
+export function prepareStableCopy(options: { sourceDir: string; stableDir: string; mcp: McpEntry | null }, tfs: TreeFs): StableCopy {
+  const { files, ...wanted } = wantedTree(options.sourceDir, options.mcp, tfs)
+  return { ...wanted, ...syncTree(files, options.stableDir, tfs) }
+}
+
+let tmpCounter = 0
+
+const kindOf = (stat: fs.Stats | fs.Dirent): TreeEntryKind => (stat.isSymbolicLink() ? 'other' : stat.isDirectory() ? 'dir' : stat.isFile() ? 'file' : 'other')
+
+/** The real files. */
+export const nodeTreeFs: TreeFs = {
+  kind: (target) => {
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false })
+    return stat ? kindOf(stat) : 'missing'
+  },
+  list: (dir) =>
+    fs
+      .readdirSync(dir, { withFileTypes: true })
+      .map((entry) => ({ name: entry.name, kind: kindOf(entry) }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+  read: (file) => fs.readFileSync(file),
+  write: (file, data, how) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.mkdirSync(how.tmpDir, { recursive: true, mode: 0o700 })
+    tmpCounter += 1
+    const tmp = path.join(how.tmpDir, `${process.pid}.${tmpCounter}.tmp`)
+    try {
+      fs.writeFileSync(tmp, data, { mode: how.mode })
+      renameWithRetry(tmp, file)
+    } catch (err: unknown) {
+      fs.rmSync(tmp, { force: true })
+      throw err
+    }
+  },
+  remove: (target) => fs.rmSync(target, { recursive: true, force: true })
+}
