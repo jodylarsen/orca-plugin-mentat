@@ -735,9 +735,11 @@ Work and criteria:
 
 - Work that was merged without one of its checks stays on the list, also after its session has closed,
   until the owner acknowledges the merge. The first pass lists the old ones too. A session remembers ten
-  earlier branches; with more unacknowledged merges than that the oldest is lost.
-- When the tip moves after a merge and the base still has it, `gates-pass` is judged at the new tip and
-  can be listed as unverified although it passed before the merge.
+  earlier branches; with unacknowledged merges on more than that the oldest branch is lost.
+- With ten unacknowledged merges on one branch the next one is told of by an alarm only (§3). When yet
+  another pull request follows before the owner acknowledged one, it gets no mark.
+- When the tip moves after a merge that had all its checks and the base still has it, `gates-pass` is
+  judged at the new tip and can be listed as unverified although it passed before the merge.
 - A state that changes to `unknown` and back starts the stall time again.
 - When the base branch cannot be resolved, a clean branch stays `unmanaged`; only the reason says so.
 
