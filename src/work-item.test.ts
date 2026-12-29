@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Criterion, CriterionKind, CriterionStatus, GateDef, GatesFact, GitFact, PrFact, ReviewFact, SessionFacts, SessionIdentity, WorkItem } from './driver-types'
-import { CRITERION_KINDS, adoptWork, allMet, buildCriteria, criteriaProblems, effectiveDefaultCriteria, evaluateCriteria, oneLine, parseCriteriaList, quoteName, shortSha, workKey } from './work-item'
+import { CRITERION_KINDS, adoptWork, allMet, buildCriteria, criteriaProblems, effectiveDefaultCriteria, evaluateCriteria, mergeCoverage, mergedWithout, oneLine, parseCriteriaList, quoteName, shortSha, workKey } from './work-item'
 
 const TIP = 'a'.repeat(40)
 const OTHER = 'b'.repeat(40)
@@ -131,12 +131,17 @@ describe('adoption', () => {
   })
 
   it('takes base and criteria from the project rules and drops a remote prefix', () => {
-    const r = adopt(git({ base: 'origin/main' }), { policy: { base: 'develop', criteria: ['committed'], gates: [] } })
+    const r = adopt(git({ base: 'develop', baseRef: 'origin/develop' }), { policy: { base: 'develop', criteria: ['committed'], gates: [] } })
     assert.ok('work' in r)
     assert.equal(r.work.base, 'develop')
     assert.deepEqual(r.work.criteria, [{ id: 'C1', kind: 'committed' }])
     const d = adopt(git({ base: 'origin/main' }))
     assert.ok('work' in d && d.work.base === 'main')
+  })
+
+  it('does not take commits ahead of another branch for commits ahead of the base', () => {
+    assert.ok('none' in adopt(git({ base: 'release', baseRef: null }), { policy: { base: 'release', gates: [] } }))
+    assert.ok('none' in adopt(git({ base: 'main' }), { policy: { base: 'release', gates: [] } }))
   })
 
   const none: Array<[string, GitFact, boolean]> = [
@@ -211,7 +216,17 @@ describe('evaluateCriteria', () => {
     ['ci-green', 'failed', { pr: pr({ ci: 'failure', ciFailing: ['build'] }) }, 'unmet'],
     ['ci-green', 'unreadable', { pr: pr({ ci: 'unknown' }) }, 'unknown'],
     ['ci-green', 'no CI', { pr: pr({ ci: 'none' }) }, 'unknown'],
-    ['ci-green', 'merged', { pr: pr({ merged: true, ci: 'none' }) }, 'met'],
+    ['ci-green', 'merged, green', { pr: pr({ merged: true }) }, 'met'],
+    ['ci-green', 'merged, no CI', { pr: pr({ merged: true, ci: 'none' }) }, 'unknown'],
+    ['ci-green', 'merged, failed', { pr: pr({ merged: true, ci: 'failure' }) }, 'unmet'],
+    ['gates-pass', 'merged, passed', { pr: pr({ merged: true }) }, 'met'],
+    ['gates-pass', 'merged, not run', { pr: pr({ merged: true }), gates: gates({ due: ['lint'] }) }, 'unmet'],
+    ['gates-pass', 'merged, not approved', { pr: pr({ merged: true }), gates: gates({ approved: false }) }, 'unknown'],
+    ['gates-pass', 'a tree with changes', { git: git({ dirty: 1 }) }, 'unmet'],
+    ['review-clean', 'clean over the whole pull request', { review: review({ basis: 'whole' }) }, 'met'],
+    ['review-clean', 'a clean delta that chains back', { review: review({ scope: 'delta', basis: 'delta-chain', round: 3 }) }, 'met'],
+    ['review-clean', 'a clean delta without the chain', { review: review({ scope: 'delta', basis: 'delta-unanchored', round: 0 }) }, 'unmet'],
+    ['review-clean', 'a clean delta nobody placed', { review: review({ scope: 'delta', round: 0 }) }, 'unmet'],
     ['ci-green', 'no pull request', { pr: 'none' }, 'unmet'],
     ['ci-green', 'no git', { git: null }, 'unknown'],
     ['review-clean', 'clean', {}, 'met'],
@@ -229,6 +244,24 @@ describe('evaluateCriteria', () => {
     ['merged-to-base', 'not yet', {}, 'unmet'],
     ['merged-to-base', 'contained', { git: git({ mergedIntoBase: true }) }, 'met'],
     ['merged-to-base', 'not known', { git: git({ mergedIntoBase: null }) }, 'unknown'],
+    ['merged-to-base', 'contained in a remote base', { git: git({ mergedIntoBase: true, baseRef: 'origin/main' }) }, 'met'],
+    ['merged-to-base', 'contained in a local base', { git: git({ mergedIntoBase: true, baseRef: 'refs/heads/main' }) }, 'met'],
+    ['merged-to-base', 'contained in another base', { git: git({ mergedIntoBase: true, base: 'main', baseRef: 'origin/release' }) }, 'unknown'],
+    ['merged-to-base', 'the base did not resolve', { git: git({ mergedIntoBase: true, base: 'main', baseRef: null }) }, 'unknown'],
+    ['merged-to-base', 'another base without a ref', { git: git({ mergedIntoBase: true, base: 'release' }) }, 'unknown'],
+    ['merged-to-base', 'a branch that only ends like the base', { git: git({ mergedIntoBase: true, baseRef: 'origin/old/main' }) }, 'unknown'],
+    ['merged-to-base', 'squash merged', { pr: pr({ merged: true }) }, 'met'],
+    ['merged-to-base', 'squash merged, ancestry not read', { git: git({ mergedIntoBase: null }), pr: pr({ merged: true }) }, 'met'],
+    ['merged-to-base', 'squash merged into another branch', { pr: pr({ merged: true, base: 'parent' }) }, 'unmet'],
+    ['merged-to-base', 'an older head was merged', { pr: pr({ merged: true, head: OTHER }) }, 'unmet'],
+    ['pr-open', 'into another branch', { pr: pr({ base: 'parent' }) }, 'unmet'],
+    ['ci-green', 'into another branch', { pr: pr({ base: 'parent' }) }, 'unmet'],
+    ['review-clean', 'into another branch', { pr: pr({ base: 'parent' }) }, 'unmet'],
+    ['pr-merged', 'into another branch', { pr: pr({ base: 'parent', merged: true }) }, 'unmet'],
+    ['pr-merged', 'not known whether it has the tip', { pr: pr({ merged: true, head: OTHER }), git: git({ mergedIntoBase: null }) }, 'unknown'],
+    ['pr-merged', 'the tip is in a base nobody compared', { pr: pr({ merged: true, head: OTHER }), git: git({ mergedIntoBase: true, baseRef: 'origin/release' }) }, 'unknown'],
+    ['pushed', 'remote branch gone, merge does not say', { pr: pr({ merged: true, head: OTHER }), git: git({ ahead: null, mergedIntoBase: null }) }, 'unknown'],
+    ['pushed', 'commits after a merge that does not say', { pr: pr({ merged: true, head: OTHER }), git: git({ ahead: 1, mergedIntoBase: null }) }, 'unmet'],
     ['file-exists', 'there', {}, 'met'],
     ['file-exists', 'missing or empty', { files: { 'out/report.md': false } }, 'unmet'],
     ['file-exists', 'not looked at', { files: {} }, 'unknown'],
@@ -242,7 +275,7 @@ describe('evaluateCriteria', () => {
     })
   }
 
-  const CLOSED_BY_MERGE = buildCriteria(['pushed', 'gates-pass', 'pr-open', 'ci-green', 'pr-merged'])
+  const CLOSED_BY_MERGE = buildCriteria(['pushed', 'pr-open', 'pr-merged'])
   const gone = { upstream: 'origin/fix-x', ahead: null }
   it('lets a merged pull request close what came before it', () => {
     for (const f of [
@@ -255,11 +288,41 @@ describe('evaluateCriteria', () => {
 
   it('counts a merged pull request for nothing when the branch has commits it did not carry', () => {
     const f = facts({ pr: pr({ merged: true, head: OTHER }), git: git(gone), gates: gates({ due: ['lint'] }), review: review({ head: OTHER }) })
-    const results = evaluateCriteria(work(buildCriteria([...CLOSED_BY_MERGE.map((c) => c.kind), 'review-clean'])), f)
+    const results = evaluateCriteria(work(buildCriteria(['pushed', 'gates-pass', 'pr-open', 'ci-green', 'pr-merged', 'review-clean'])), f)
     assert.deepEqual(results.map((r) => r.status), Array(6).fill('unmet'))
     for (const r of results.slice(2)) assert.equal(r.evidence, 'PR #7 was merged at bbbbbbbbbbbb; the tip aaaaaaaaaaaa has commits it did not carry')
     assert.match(results[0].evidence, /no longer exists/)
     assert.match(results[1].evidence, /not run on this tip/)
+  })
+
+  it('does not call a check passed because of the merge', () => {
+    const f = facts({ pr: pr({ merged: true, ci: 'failure', ciFailing: ['build'] }), gates: gates({ due: ['lint'] }), review: review({ verdict: 'findings' }) })
+    const results = evaluateCriteria(work(buildCriteria(['gates-pass', 'ci-green', 'review-clean'])), f)
+    assert.deepEqual(results.map((r) => [r.status, r.evidence]), [
+      ['unmet', 'PR #7 was merged without it: not run on this tip: "lint"'],
+      ['unmet', 'PR #7 was merged without it: CI failed on aaaaaaaaaaaa: "build"'],
+      ['unmet', 'PR #7 was merged without it: the review of aaaaaaaaaaaa has findings (round 1)']
+    ])
+    assert.deepEqual(mergedWithout(work(buildCriteria(['committed', 'gates-pass', 'ci-green', 'review-clean'])), f, results), ['gates-pass', 'ci-green', 'review-clean'])
+    const open = facts({ pr: pr({ ci: 'failure' }) })
+    assert.deepEqual(mergedWithout(work(buildCriteria(['ci-green'])), open, evaluateCriteria(work(buildCriteria(['ci-green'])), open)), [])
+  })
+
+  it('judges CI of a merged pull request on its own head when the base has the tip', () => {
+    const f = facts({ pr: pr({ merged: true, head: OTHER }), git: git({ mergedIntoBase: true }) })
+    assert.equal(evaluateCriteria(work(buildCriteria(['ci-green'])), f)[0].status, 'met')
+  })
+
+  it('names the branch a pull request goes into when it is not the base', () => {
+    assert.equal(evaluateCriteria(work(buildCriteria(['pr-open'])), facts({ pr: pr({ base: 'parent' }) }))[0].evidence, 'PR #7 targets "parent", not "main"')
+  })
+
+  it('has three answers to whether a merge carried the work', () => {
+    const state = (p: Partial<PrFact>, g: Partial<GitFact>) => mergeCoverage(facts({ pr: pr({ merged: true, ...p }), git: git(g) }), work([]))?.state
+    assert.deepEqual([state({}, {}), state({ head: OTHER }, { mergedIntoBase: true })], ['covered', 'covered'])
+    assert.equal(state({ head: OTHER }, { mergedIntoBase: false }), 'not-covered')
+    assert.deepEqual([state({ head: OTHER }, { mergedIntoBase: null }), state({ head: OTHER }, { mergedIntoBase: false, baseRef: 'origin/release' })], ['unknown', 'unknown'])
+    assert.deepEqual([state({ base: 'parent' }, {}), state({ base: 'parent' }, { mergedIntoBase: true })], [undefined, undefined])
   })
 
   it('says a gate could not be run', () => {

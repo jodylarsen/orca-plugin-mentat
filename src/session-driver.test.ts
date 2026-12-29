@@ -233,8 +233,20 @@ describe('the rule table', () => {
     ['35 file missing', { facts: facts({ files: { 'a.md': false } }), ...withKinds([], ['a.md']) }, 'unfinished', 'continue', 'nudge'],
     ['35 file not looked at', withKinds([], ['a.md']), 'unknown', 'facts-unknown', null],
     ['36 owner acceptance', withKinds(['committed', 'owner-accepted']), 'needs_owner', 'owner-accept', null],
-    ['37 merged with findings', { facts: { ...MERGED, review: review({ verdict: 'findings' }) }, ...withKinds(REVIEWED) }, 'blocked', 'no-rule', 'escalate'],
-    ['merged without a verdict', { facts: { ...MERGED, review: 'none' }, ...withKinds(REVIEWED) }, 'blocked', 'unverifiable', 'escalate']
+    ['6 merged with findings', { facts: { ...MERGED, review: review({ verdict: 'findings' }) }, ...withKinds(REVIEWED) }, 'merged', 'exit-routine', 'nudge'],
+    ['6 merged without a verdict', { facts: { ...MERGED, review: 'none' }, ...withKinds(REVIEWED) }, 'merged', 'exit-routine', 'nudge'],
+    ['6 merged, only merged-to-base wanted', { facts: facts({ pr: 'none', git: git({ mergedIntoBase: true }) }), ...withKinds(['committed', 'merged-to-base']) }, 'merged', 'exit-routine', 'nudge'],
+    ['6 squash merged, merged-to-base wanted', { facts: MERGED, ...withKinds(['pr-merged', 'merged-to-base']) }, 'merged', 'exit-routine', 'nudge'],
+    ['22a merge that does not say what it carried', { facts: facts({ git: git({ tip: OTHER, mergedIntoBase: null }), gates: gates({ tip: OTHER }), pr: pr({ merged: true }) }) }, 'unknown', 'facts-unknown', null],
+    ['22a the same, remote branch gone', { facts: facts({ git: git({ tip: OTHER, ahead: null, mergedIntoBase: null }), gates: gates({ tip: OTHER }), pr: pr({ merged: true }) }) }, 'unknown', 'facts-unknown', null],
+    ['24a targets a stack parent', { facts: facts({ pr: pr({ base: 'parent' }) }) }, 'blocked', 'pr-base-mismatch', 'escalate'],
+    ['24a merged into a stack parent', { facts: facts({ pr: pr({ base: 'parent', merged: true, closed: true }), git: git({ ahead: null }) }) }, 'blocked', 'pr-base-mismatch', 'escalate'],
+    ['31 clean delta without its whole rounds', { facts: facts({ review: review({ scope: 'delta', basis: 'delta-unanchored', round: 0 }) }), ...withKinds(REVIEWED) }, 'review_due', 'run-review', 'nudge'],
+    ['34 clean delta after three whole rounds', { facts: facts({ review: review({ scope: 'delta', basis: 'delta-chain', round: 3 }) }), ...withKinds(REVIEWED) }, 'merge_ready', 'merge', 'nudge'],
+    ['33a not known whether it can be merged', { facts: facts({ pr: pr({ mergeable: 'unknown' }) }) }, 'ci_pending', 'wait-ci', null],
+    ['33a conflict not confirmed', { facts: facts({ pr: pr({ mergeable: 'unknown', conflictSuspected: true }) }) }, 'ci_pending', 'wait-ci', null],
+    ['33 draft before 33a', { facts: facts({ pr: pr({ draft: true, mergeable: 'unknown' }) }) }, 'pr_draft', 'undraft', 'nudge'],
+    ['34 the base did not resolve', { facts: facts({ git: git({ base: 'main', baseRef: null, mergedIntoBase: null }) }), ...withKinds(['merged-to-base']) }, 'blocked', 'unverifiable', 'escalate']
   ]
   for (const [name, input, state, rule, action] of rows) {
     it(name, () => {
@@ -328,6 +340,71 @@ describe('after the merge', () => {
   })
 })
 
+describe('bases and merges', () => {
+  const RELEASE: ProjectPolicy = { base: 'release', gates: [] }
+
+  it('never calls the work merged into a base that was not compared', () => {
+    const wrong = facts({ pr: 'none', git: git({ base: 'main', baseRef: 'origin/main', mergedIntoBase: true }) })
+    const { decision } = decide({ facts: { ...wrong, git: git({ dirty: 1, base: 'release', baseRef: null, mergedIntoBase: null, aheadOfBase: null }) }, policy: { ...RELEASE, criteria: ['merged-to-base'] } })
+    assert.deepEqual([decision.state, decision.rule], ['blocked', 'unverifiable'])
+    assert.match(decision.reason, /"release"/)
+    const other = decide({ facts: { ...wrong, git: { ...wrong.git!, dirty: 1 } }, policy: { ...RELEASE, criteria: ['merged-to-base'] } }).decision
+    assert.deepEqual([other.state, other.criteria[0].status], ['blocked', 'unknown'])
+    assert.doesNotMatch(JSON.stringify(other), /the tip is in/)
+  })
+
+  it('follows a changed base in the approved rules, with the default criteria only', () => {
+    const first = decide()
+    const now = facts({ pr: 'none', git: git({ base: 'release', baseRef: 'origin/release' }) })
+    const { record, decision } = decide({ record: first.record, facts: now, policy: { ...POLICY, base: 'release' } })
+    assert.deepEqual([record.work?.base, record.work?.rev], ['release', 1])
+    const [action] = decision.actions
+    assert.ok(action.kind === 'nudge')
+    assert.match(action.body, /open a pull request for this branch into "release"/)
+    const kept = decide({ record, facts: { ...now, git: git({ base: null, baseRef: null }) } }).record
+    assert.equal(kept.work?.base, 'release', 'an unresolved base replaces nothing')
+    const own = decide(withKinds(['committed', 'pr-merged'])).record
+    assert.equal(decide({ record: own, facts: now, policy: { ...POLICY, base: 'release' } }).record.work?.base, 'main')
+  })
+
+  it('shows a pull request into a stack parent as such, open or merged', () => {
+    for (const over of [{}, { merged: true, closed: true }, { ci: 'failure' as const }, { mergeable: 'no' as const }]) {
+      const { decision } = decide({ facts: facts({ pr: pr({ base: 'parent', ...over }) }) })
+      assert.equal(decision.rule, 'pr-base-mismatch')
+      assert.match(decision.reason, /PR #7 .*"parent".*"main"/)
+      assert.deepEqual(decision.alarms.map((a) => a.kind), ['pr-base-mismatch'])
+    }
+  })
+
+  it('says why it waits for the merge check, and lists a wait that lasts', () => {
+    const suspected = facts({ pr: pr({ mergeable: 'unknown', conflictSuspected: true }) })
+    const first = decide({ facts: suspected })
+    assert.match(first.decision.reason, /conflict.*not confirmed/)
+    assert.match(decide({ facts: facts({ pr: pr({ mergeable: 'unknown' }) }) }).decision.reason, /not said whether PR #7 can be merged/)
+    assert.deepEqual(decide({ record: first.record, facts: suspected, now: NOW + 120 * MIN }).decision.alarms.map((a) => a.kind), ['stall'])
+  })
+
+  it('tells once that work was merged without its checks, and lists the session', () => {
+    const f = { ...MERGED, pr: pr({ merged: true, closed: true, ci: 'failure' }), gates: gates({ failing: [broken] }) }
+    const first = decide({ facts: f })
+    assert.deepEqual([first.decision.state, first.decision.actions[0]?.kind, first.decision.unverified], ['merged', 'nudge', ['gates-pass', 'ci-green']])
+    assert.deepEqual(first.decision.alarms, [{ kind: 'merged-unverified', detail: 'PR #7 was merged without gates-pass, ci-green' }])
+    const row = sessionView(first.record)
+    assert.deepEqual(row.unverified, ['gates-pass', 'ci-green'])
+    assert.equal(needsDecision(row, { now: NOW, stallMinutes: 120 }), true)
+    assert.match(driverNote([row], { now: NOW, stallMinutes: 120 }), /> merged without: gates-pass, ci-green/)
+    const next = decide({ record: first.record, facts: { ...f, git: git({ upstream: null, ahead: null }) } }).decision
+    assert.deepEqual([next.alarms, next.unverified], [[], ['gates-pass', 'ci-green']])
+    const clean = decide({ facts: MERGED })
+    assert.deepEqual([clean.decision.unverified, clean.decision.alarms, 'unverified' in clean.record], [undefined, [], false])
+  })
+
+  it('starts nothing for the checks of merged work', () => {
+    const { decision } = decide({ facts: { ...MERGED, gates: gates({ due: ['lint'] }) }, ...withKinds(['gates-pass', 'pr-merged', 'owner-accepted']) })
+    assert.deepEqual([decision.state, decision.actions, decision.unverified], ['needs_owner', [], ['gates-pass']])
+  })
+})
+
 describe('work item', () => {
   it('keeps the work item while the branch stays the same', () => {
     const first = decide().record
@@ -338,7 +415,7 @@ describe('work item', () => {
     const first = { ...decide().record, failedCiHeads: [OTHER], escalated: ['x'] }
     const policy: ProjectPolicy = { ...POLICY, criteria: ['committed', 'pr-open'] }
     const { record, decision } = decide({ record: first, now: NOW + MIN, policy })
-    assert.deepEqual(record.work, { ...first.work, criteria: buildCriteria(['committed', 'pr-open']) })
+    assert.deepEqual(record.work, { ...first.work, criteria: buildCriteria(['committed', 'pr-open']), rev: 1 })
     assert.deepEqual([decision.state, record.failedCiHeads, record.escalated], ['done', [OTHER], []])
     const off = decide({ record: first, settings: settings({ runGates: false }) }).record
     assert.ok(!off.work?.criteria.some((c) => c.kind === 'gates-pass'))

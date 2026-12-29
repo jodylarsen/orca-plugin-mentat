@@ -107,8 +107,10 @@ export function fixCiStep(pr: PrFact): NudgeStep {
   }
 }
 
-export function runReviewStep(pr: PrFact): NudgeStep {
-  return { short: `review PR #${pr.number}`, instruction: `run the review tool on PR #${pr.number} at head ${shortSha(pr.head)}` }
+/** `whole`: the last review covered only a part, so the whole pull request has to be reviewed. */
+export function runReviewStep(pr: PrFact, whole = false): NudgeStep {
+  const scope = whole ? '. Review the whole pull request, not only the last changes' : ''
+  return { short: `review PR #${pr.number}`, instruction: `run the review tool on PR #${pr.number} at head ${shortSha(pr.head)}${scope}` }
 }
 
 export function fixReviewStep(pr: PrFact, review: ReviewFact): NudgeStep {
@@ -135,12 +137,6 @@ export function mergeStep(pr: PrFact | null, base: string): NudgeStep {
     return {
       short: `merge into ${target}`,
       instruction: `every criterion before the merge is met; merge this branch into ${target} under your standing merge rules. ${RESERVED_MERGE}`
-    }
-  }
-  if (pr.merged) {
-    return {
-      short: `check that ${target} has the work`,
-      instruction: `PR #${pr.number} is already merged, but the tip of this branch is not in ${target} here. Fetch, check what ${target} lacks, and land what is missing under your standing merge rules. ${RESERVED_MERGE}`
     }
   }
   return {
@@ -313,6 +309,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     ...(record.held ? { held: record.held } : {}),
     criteria: objectsIn(record.criteria),
     ...(work ? { criteriaSource: work.source } : {}),
+    ...(record.unverified?.length ? { unverified: [...record.unverified] } : {}),
     quietSince: Math.max(record.stateSince, record.lastProgressAt),
     nudges: counted.length,
     ...(lastNudgeAt !== undefined ? { lastNudgeAt } : {}),

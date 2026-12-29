@@ -40,7 +40,7 @@ import {
   undraftStep,
   type NudgeStep
 } from './session-driver-nudges'
-import { allMet, couldNotRun, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, shortSha } from './work-item'
+import { couldNotRun, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, shortSha, targetsOtherBase, tipInBase } from './work-item'
 
 /** What one rule says, before the guards. */
 export interface Verdict {
@@ -67,6 +67,8 @@ export interface Context {
   /** Why there is no work item. */
   noWork: string
   criteria: CriterionResult[]
+  /** The checks the merge went ahead without. Nothing is due for them any more; they are reported. */
+  unverified: CriterionKind[]
   interrupted: boolean
   failedGateTips: string[]
   failedCiHeads: string[]
@@ -97,8 +99,10 @@ const MERGE_KINDS: readonly CriterionKind[] = ['pr-merged', 'merged-to-base']
 const BEFORE_MERGE: readonly CriterionKind[] = ['committed', 'pushed', 'gates-pass', 'pr-open', 'ci-green', 'review-clean']
 
 const wants = (ctx: Context, kind: CriterionKind): boolean => ctx.criteria.some((c) => c.kind === kind)
-/** The work has this criterion and it is not met. */
-const lacks = (ctx: Context, kind: CriterionKind): boolean => ctx.criteria.some((c) => c.kind === kind && c.status !== 'met')
+/** The criteria something is still to be done for: not met, and no check a merge went ahead without. */
+const openCriteria = (ctx: Context): CriterionResult[] => ctx.criteria.filter((c) => c.status !== 'met' && !ctx.unverified.includes(c.kind))
+/** The work has this criterion and something is still to be done for it. */
+const lacks = (ctx: Context, kind: CriterionKind): boolean => openCriteria(ctx).some((c) => c.kind === kind)
 
 const nudge = (state: WorkState, rule: RuleId, reason: string, step: NudgeStep): Verdict => ({
   state,
@@ -148,12 +152,13 @@ function leaveAloneRules(ctx: Context): Verdict | null {
 
 /** Rules 6 and 7, before the holds. */
 function finishedRules(ctx: WorkContext): Verdict | null {
-  if (!allMet(ctx.criteria)) return null
+  if (ctx.criteria.length === 0 || openCriteria(ctx).length > 0) return null
   const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
   if (merged && ctx.input.facts.session.present) {
-    return nudge('merged', 'exit-routine', 'The work is merged and its session is still open.', exitRoutineStep())
+    return nudge('merged', 'exit-routine', `The work is merged${ctx.unverified.length > 0 ? ` without ${ctx.unverified.join(', ')}` : ''} and its session is still open.`, exitRoutineStep())
   }
-  return { state: 'done', rule: 'done', reason: 'Every completion criterion is met.' }
+  const reason = ctx.unverified.length > 0 ? `The work is merged, without ${ctx.unverified.join(', ')}.` : 'Every completion criterion is met.'
+  return { state: 'done', rule: 'done', reason }
 }
 
 /** The agent's question is an offer of the very step that is due, for the pull request that is there. */
@@ -269,11 +274,38 @@ function failedGates(ctx: WorkContext, failed: readonly GateFailure[]): Verdict 
   return nudge('gates_failed', 'fix-gates', `Required gates failed on ${shortSha(ctx.git.tip)}: ${names}.`, fixGatesStep(failed))
 }
 
+/** Rule 22a: a new pull request may only be asked for when the facts show commits the merge lacks. */
+const coverageUnknown = (pr: PrFact): Verdict =>
+  factsUnknown(`PR #${pr.number} is merged at ${shortSha(pr.head)}, and it is not known whether that has the tip of the branch.`)
+
+/** Rule 24a: a pull request into another branch does not deliver this work, whether it is open or merged. */
+function baseMismatch(pr: PrFact, { base }: WorkItem): Verdict {
+  const verb = pr.merged ? 'was merged into' : 'targets'
+  return {
+    state: 'blocked',
+    rule: 'pr-base-mismatch',
+    reason: `PR #${pr.number} ${verb} ${quoteName(pr.base)}, and the base of this work is ${quoteName(base)}.`,
+    next: 'decide where the work goes: change the base of the pull request or the project rules',
+    alarm: 'pr-base-mismatch',
+    escalate: true
+  }
+}
+
+/** Rule 24a before a push is asked for: the remote branch may have been deleted at that merge. */
+function mergedElsewhere(ctx: WorkContext): Verdict | null {
+  const { pr } = ctx.input.facts
+  if (!pr || pr === 'none' || !pr.merged || !PR_KINDS.some((kind) => wants(ctx, kind))) return null
+  return targetsOtherBase(pr, ctx.work) ? baseMismatch(pr, ctx.work) : null
+}
+
 /** Rule 20. */
 function pushRule(ctx: WorkContext): Verdict | null {
   if (!lacks(ctx, 'pushed')) return null
   const { upstream, ahead } = ctx.git
-  if (maybeDeletedAtMerge(ctx.input.facts)) return factsUnknown('The remote branch is gone and the forge could not be read.')
+  if (maybeDeletedAtMerge(ctx.input.facts, ctx.work)) {
+    const { pr } = ctx.input.facts
+    return pr && pr !== 'none' ? coverageUnknown(pr) : factsUnknown('The remote branch is gone and the forge could not be read.')
+  }
   const reason = !upstream ? 'The branch has no remote branch.' : ahead === null ? 'The remote branch no longer exists.' : `${ahead} commits are not on the remote branch.`
   return nudge('needs_push', 'push', reason, pushStep())
 }
@@ -303,10 +335,12 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
     if (facts.reviewSource === 'unconfigured') return unverifiable('The review tool is not set up, so review-clean cannot be checked.', 'set up the review tool or drop the criterion')
     return factsUnknown('The review verdict could not be read.')
   }
-  const noVerdict = review === 'none' || review.head !== pr.head || review.verdict === 'error'
-  // Merged work cannot be reviewed or fixed on this pull request any more; findings fall through to rule 37.
-  if (pr.merged) return noVerdict ? unverifiable(`${where} was merged without a readable review verdict.`, 'check the merged change') : null
-  if (noVerdict) return nudge('review_due', 'run-review', `${where} has no finished review.`, runReviewStep(pr))
+  if (review === 'none' || review.head !== pr.head || review.verdict === 'error') {
+    return nudge('review_due', 'run-review', `${where} has no finished review.`, runReviewStep(pr))
+  }
+  if (review.verdict === 'clean') {
+    return nudge('review_due', 'run-review', `The clean review of ${where} covers only a delta that no whole-PR review leads up to.`, runReviewStep(pr, true))
+  }
   if (review.round >= settings.maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${settings.maxReviewRounds} on PR #${pr.number} still has findings.`)
   return nudge('review_findings', 'fix-review', `The review of ${where} has findings.`, fixReviewStep(pr, review))
 }
@@ -320,10 +354,14 @@ function pullRequestRules(ctx: WorkContext): Verdict | null {
     return factsUnknown('The pull request could not be read from the forge.')
   }
   if (pr === 'none') return nudge('needs_pr', 'open-pr', 'The branch has no pull request.', openPrStep(ctx.work.base))
-  if (mergeCoverage(ctx.input.facts)?.state === 'left-behind') {
+  if (targetsOtherBase(pr, ctx.work) && (pr.merged || !pr.closed)) return baseMismatch(pr, ctx.work)
+  const merge = mergeCoverage(ctx.input.facts, ctx.work)?.state
+  // Merged work can no longer be reviewed, fixed or marked ready on this pull request.
+  if (merge === 'covered') return null
+  if (merge === 'unknown') return coverageUnknown(pr)
+  if (merge === 'not-covered') {
     return nudge('needs_pr', 'open-pr', `PR #${pr.number} is merged and lacks commits of this branch, so they need a new pull request.`, openPrStep(ctx.work.base, pr))
   }
-  if (pr.merged) return reviewRules(ctx, pr)
   if (pr.closed) {
     return { state: 'blocked', rule: 'pr-closed', reason: `PR #${pr.number} was closed without a merge.`, next: 'decide whether the work goes on', escalate: true }
   }
@@ -336,17 +374,28 @@ function pullRequestRules(ctx: WorkContext): Verdict | null {
   return pr.draft ? nudge('pr_draft', 'undraft', `PR #${pr.number} is a draft.`, undraftStep(pr)) : null
 }
 
+/** Rule 33a: only a forge that says the pull request can be merged allows the merge nudge. */
+function mergeableUnknown(pr: PrFact): Verdict {
+  const reason = pr.conflictSuspected
+    ? `The forge reported a conflict on PR #${pr.number} once and it is not confirmed yet.`
+    : `The forge has not said whether PR #${pr.number} can be merged.`
+  return { state: 'ci_pending', rule: 'wait-ci', reason }
+}
+
 /** Rule 34. */
 function mergeRule(ctx: WorkContext): Verdict | null {
   if (!MERGE_KINDS.some((kind) => lacks(ctx, kind))) return null
   if (BEFORE_MERGE.some((kind) => lacks(ctx, kind))) return null
   const { git, work } = ctx
-  if (!lacks(ctx, 'pr-merged') && git.mergedIntoBase === null) {
-    if (git.base === null) return unverifiable('The base branch could not be resolved, so merged-to-base cannot be checked.', 'name the base branch in the project rules')
+  const inBase = tipInBase(git, work.base)
+  if (!lacks(ctx, 'pr-merged') && inBase.merged === null) {
+    const base = work.base ? `branch ${quoteName(work.base)}` : 'branch'
+    if (!inBase.known) return unverifiable(`The base ${base} could not be compared with the tip, so merged-to-base cannot be checked.`, 'make the base branch readable or name another in the project rules')
     return factsUnknown('Whether the base branch has the tip could not be read.')
   }
   const { pr } = ctx.input.facts
   const known = PR_KINDS.some((kind) => wants(ctx, kind)) && pr && pr !== 'none' ? pr : null
+  if (known && known.mergeable !== 'yes') return mergeableUnknown(known)
   return nudge('merge_ready', 'merge', 'Every criterion before the merge is met.', mergeStep(known, work.base || known?.base || ''))
 }
 
@@ -359,7 +408,7 @@ function remainingRules(ctx: WorkContext): Verdict {
   if (missing.length > 0) return nudge('unfinished', 'continue', 'A file the work has to deliver is missing or empty.', continueStep(missing))
   if (paths.some((p) => !Object.hasOwn(files, p))) return factsUnknown('A file the work has to deliver was not looked at.')
   if (paths.length < wanted.length) return unverifiable('A file-exists criterion names no file.', 'name the file or drop the criterion')
-  const open = ctx.criteria.filter((c) => c.status !== 'met')
+  const open = openCriteria(ctx)
   if (open.length > 0 && open.every((c) => c.kind === 'owner-accepted')) {
     return { state: 'needs_owner', rule: 'owner-accept', reason: 'Only the acceptance by the owner is missing.', next: 'accept the work in Mentat' }
   }
@@ -391,7 +440,7 @@ function cappedPipeline(ctx: WorkContext): Verdict {
 /** Rules 15 to 37: the next step the work itself needs. */
 function pipelineRules(ctx: WorkContext): Verdict {
   if (lacks(ctx, 'committed')) return commitVerdict(ctx.git)
-  return gateRules(ctx) ?? pushRule(ctx) ?? pullRequestRules(ctx) ?? mergeRule(ctx) ?? remainingRules(ctx)
+  return gateRules(ctx) ?? mergedElsewhere(ctx) ?? pushRule(ctx) ?? pullRequestRules(ctx) ?? mergeRule(ctx) ?? remainingRules(ctx)
 }
 
 /** The verdict, and the fix-round cap to remember, also while something else hides it. */

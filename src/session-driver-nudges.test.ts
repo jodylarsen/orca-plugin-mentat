@@ -102,7 +102,6 @@ describe('nudge text', () => {
   it('leaves the merge to the standing rules and names the exact head', () => {
     assert.match(mergeStep(pr, 'main').instruction, /PR #7 at a{12}; merge it under your standing merge rules/)
     assert.match(mergeStep(null, 'main').instruction, /main/)
-    assert.match(mergeStep({ ...pr, merged: true }, 'main').instruction, /already merged/)
   })
 
   it('continues an interrupted turn, with the pipeline step when there is one', () => {

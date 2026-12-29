@@ -7,11 +7,11 @@
  * state. A fact that was not read is never taken as met, as "none" or as passed.
  */
 import { createHash } from 'node:crypto'
-import type { DriverAction, DriverAlarm, DriverDecision, DriverRecord, DriverSettings, DueStep, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import type { Criterion, CriterionKind, DriverAction, DriverAlarm, DriverDecision, DriverRecord, DriverSettings, DueStep, GitFact, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { heldReason, nudgeBudget, objectsIn, progressKey, type BudgetStep, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { applyRules, capIsPast, type Context, type DecideInput, type Verdict } from './session-driver-rules'
-import { adoptWork, buildCriteria, couldNotRun, criteriaProblems, effectiveDefaultCriteria, evaluateCriteria, newWorkItem, oneLine, quoteName, workKey } from './work-item'
+import { adoptWork, baseBranch, buildCriteria, couldNotRun, criteriaProblems, effectiveDefaultCriteria, evaluateCriteria, mergedWithout, newWorkItem, oneLine, quoteName, workKey } from './work-item'
 import { STALL_STATES, hasStalled, transitionKind } from './work-states'
 
 export { classifyLastMessage } from './session-driver-messages'
@@ -53,11 +53,11 @@ export function computeFactsKey(state: WorkState, facts: SessionFacts): string {
   const { git, pr, review, gates } = facts
   const basis = [
     state,
-    git && [git.tip, git.branch, git.dirty > 0, git.untracked > 0, git.upstream, git.ahead, git.mergedIntoBase],
+    git && [git.tip, git.branch, git.dirty > 0, git.untracked > 0, git.upstream, git.ahead, git.mergedIntoBase, git.base, git.baseRef],
     pr && pr !== 'none'
-      ? [pr.number, pr.head, pr.ci, [...pr.ciFailing].sort(), pr.draft, pr.mergeable === 'no', pr.merged, pr.closed]
+      ? [pr.number, pr.head, pr.base, pr.ci, [...pr.ciFailing].sort(), pr.draft, pr.mergeable === 'no', pr.merged, pr.closed]
       : [pr, facts.prSource],
-    review && review !== 'none' ? [review.head, review.verdict, review.round] : [review, facts.reviewSource],
+    review && review !== 'none' ? [review.head, review.verdict, review.round, review.basis] : [review, facts.reviewSource],
     gates && [
       gates.configured,
       gates.approved,
@@ -191,14 +191,20 @@ interface ResolvedWork {
   newCriteria?: boolean
 }
 
-/** Default criteria follow the project rules and the settings at every pass; the owner's own stay as set. */
-function refreshDefaults(current: WorkItem, { policy, settings }: DecideInput): ResolvedWork {
+/** The base and the criteria of default work follow the project rules and the settings at every pass; the owner's own stay as set. */
+function refreshDefaults(current: WorkItem, git: GitFact, { policy, settings }: DecideInput): ResolvedWork {
   const same: ResolvedWork = { work: current, kept: current, none: '', changed: false }
-  if (current.source !== 'default') return same
+  const base = (current.source === 'default' || !current.base ? baseBranch(policy, git) : '') || current.base
+  if (current.source !== 'default') return base === current.base ? same : refreshed({ ...current, base })
   const criteria = buildCriteria(policy?.criteria ?? effectiveDefaultCriteria(policy, settings))
   if (criteria.length === 0) return { work: null, kept: null, none: 'no completion criteria are set for this work', changed: true }
-  if (criteria.map((c) => c.kind).join() === current.criteria.map((c) => c.kind).join()) return same
-  const work: WorkItem = { ...current, criteria }
+  const list = (all: readonly Criterion[]): string => JSON.stringify(all.map((c) => [c.kind, c.path]))
+  return base === current.base && list(criteria) === list(current.criteria) ? same : refreshed({ ...current, base, criteria })
+}
+
+/** Work whose terms changed: an owner action that was shown the old ones no longer applies. */
+function refreshed(changed: WorkItem): ResolvedWork {
+  const work: WorkItem = { ...changed, rev: (changed.rev ?? 0) + 1 }
   return { work, kept: work, none: '', changed: false, newCriteria: true }
 }
 
@@ -219,7 +225,7 @@ function resolveWork(input: DecideInput): ResolvedWork {
   if (input.shadowedBy !== undefined) return { work: null, kept: null, none: 'another session carries the work', changed: current !== null }
   if (!git) return keep('git was not read', current)
   if (!git.branch) return keep('HEAD is not on a branch')
-  if (current && current.key === workKey(identity.host, identity.worktreePath, git.branch)) return refreshDefaults(current, input)
+  if (current && current.key === workKey(identity.host, identity.worktreePath, git.branch)) return refreshDefaults(current, git, input)
   const changed = current !== null
   if (ownerCriteria && ownerCriteria.length > 0) {
     const problems = criteriaProblems(ownerCriteria)
@@ -288,11 +294,16 @@ interface News {
 }
 
 /** Every alarm the state calls for; the caller drops those already raised. */
-function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { facts, settings, now }: DecideInput): News[] {
+function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, unverified: readonly CriterionKind[], { facts, settings, now }: DecideInput): News[] {
   const news: News[] = []
   const minutes = (since: number): number => Math.floor((now - since) / MINUTE_MS)
   const tell = (kind: string, detail: string, about = factsKey): void => void news.push({ alarm: { kind, detail }, key: `${kind}:${verdict.state}:${about}` })
   if (verdict.alarm) tell(verdict.alarm, verdict.reason, verdict.newsKey)
+  const { pr, git } = facts
+  if (unverified.length > 0 && pr && pr !== 'none') {
+    const detail = `PR #${pr.number} was merged without ${unverified.join(', ')}`
+    news.push({ alarm: { kind: 'merged-unverified', detail }, key: `merged-unverified:${pr.number}:${git?.tip ?? ''}` })
+  }
   if (verdict.state === 'working') {
     const since = Math.max(facts.session.statusSince, timing.lastProgressAt)
     if (now - since > settings.stuckMinutes * MINUTE_MS) tell('stuck', `working for ${minutes(since)} minutes with no new commit`)
@@ -326,6 +337,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
     work,
     noWork: resolved.none,
     criteria,
+    unverified: work ? mergedWithout(work, input.facts, criteria) : [],
     interrupted: interruptedAt !== undefined,
     interruptedAt,
     // Work that got past the check starts its rounds again.
@@ -351,7 +363,7 @@ interface Outcome {
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -372,6 +384,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     failedCiHeads: ctx.failedCiHeads,
     ...(outcome.step ? { step: outcome.step } : {}),
     ...(outcome.roundCap ? { roundCap: outcome.roundCap } : {}),
+    ...(decision.unverified ? { unverified: decision.unverified } : {}),
     alarmsRaised: outcome.alarmKeys.reduce((list, key) => addCapped(list, key, MAX_ALARMS_RAISED), [...base.alarmsRaised]),
     escalated: outcome.escalated,
     lastProgressAt: outcome.lastProgressAt
@@ -397,7 +410,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
 
   const from = input.record && !resolved.changed ? base.state : undefined
   const quietSince = Math.max(stateSince, lastProgressAt)
-  const news = dueAlarms(verdict, factsKey, { quietSince, lastProgressAt, from }, input).filter((n) => !base.alarmsRaised.includes(n.key))
+  const news = dueAlarms(verdict, factsKey, { quietSince, lastProgressAt, from }, ctx.unverified, input).filter((n) => !base.alarmsRaised.includes(n.key))
 
   const escalatedBefore = resolved.changed || resolved.newCriteria ? [] : base.escalated
   const about = escalationKey(verdict, factsKey, quietSince, input)
@@ -416,7 +429,8 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
     ...(held ? { held } : {}),
     alarms: news.map((n) => n.alarm),
     factsKey,
-    ...(step ? { progressKey: step.progressKey } : {})
+    ...(step ? { progressKey: step.progressKey } : {}),
+    ...(ctx.unverified.length > 0 ? { unverified: [...ctx.unverified] } : {})
   }
   const record = nextRecord(input, base, {
     ctx,
