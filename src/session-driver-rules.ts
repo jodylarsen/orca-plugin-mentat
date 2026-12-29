@@ -247,10 +247,11 @@ function agentBlocked({ work, git }: WorkContext, message: string): Verdict {
 }
 
 /** Rule 14, and the answer a nudge asks for ("BLOCKED: ..."), which does not make Orca report the status as blocked. */
-function lastMessageRules(ctx: WorkContext, pipeline: Verdict | null): Verdict | null {
+function lastMessageRules(ctx: WorkContext, pipeline: Verdict | null, isFinished: boolean): Verdict | null {
   const { settings, facts } = ctx.input
   const { lastMessage, quotable = lastMessage } = facts.session
-  const kind = classifyLastMessage(lastMessage)
+  // Finished work often tells of a blocker that is over.
+  const kind = classifyLastMessage(lastMessage, { onlyBlockedLine: isFinished })
   if (kind === 'blocker') {
     return agentBlocked(ctx, quotable)
   }
@@ -295,7 +296,7 @@ function lostRule(ctx: WorkContext): Verdict | null {
 }
 
 /** Rules 9 to 12 and 14: what keeps every nudge back, whatever the work needs. `pipeline` is what the work itself needs. */
-function sessionRules(ctx: WorkContext, pipeline: Verdict | null): Verdict | null {
+function sessionRules(ctx: WorkContext, pipeline: Verdict | null, { isFinished = false } = {}): Verdict | null {
   const { session, holds } = ctx.input.facts
   if (session.permissionWait === true || session.status === 'waiting') {
     return { state: 'needs_owner', rule: 'permission-wait', reason: 'The session waits on a prompt only a person may answer.', next: 'answer the prompt in the session' }
@@ -307,11 +308,12 @@ function sessionRules(ctx: WorkContext, pipeline: Verdict | null): Verdict | nul
     return agentBlocked(ctx, session.quotable ?? session.lastMessage)
   }
   if (session.status === 'working') return { state: 'working', rule: 'working', reason: 'The agent is in a turn.' }
-  return lastMessageRules(ctx, pipeline)
+  return lastMessageRules(ctx, pipeline, isFinished)
 }
 
 /**
- * What the session shows over finished work. A prompt, an open owner question and a blocker always do. A
+ * What the session shows over finished work. A prompt, an open owner question and a reported blocker (the
+ * status, or the line "BLOCKED: ...") always do. A
  * running turn does over `done`, while merged work is not shown as working on its exit routine. A mere
  * question in the last message holds only the exit routine: "Want me to do more?" must not keep finished
  * work on the list. A session that is gone or cannot be reached shows nothing over `done`.
@@ -319,7 +321,7 @@ function sessionRules(ctx: WorkContext, pipeline: Verdict | null): Verdict | nul
 function finishedSession(ctx: WorkContext, verdict: Verdict, state: WorkState): Verdict | null {
   const isDone = state === 'done'
   if (isDone && goneText(ctx.input.facts.session) !== null) return null
-  const held = sessionRules(ctx, verdict)
+  const held = sessionRules(ctx, verdict, { isFinished: true })
   if (held?.rule === 'working' && !isDone) return null
   if (held?.rule === 'asked-owner' && (isDone || ctx.unacknowledged.length > 0)) return null
   return held
@@ -609,7 +611,7 @@ export interface Judged {
   roundCap?: RoundCap
   /** The rule of the step the work itself needs, whatever hides it. */
   workStep?: RuleId
-  /** This pass did not read what the work needs of the forge, and the work was finished before. */
+  /** The work is finished while something of the forge was not read: seen in this pass, or before and nothing says otherwise. */
   finished?: 'merged' | 'done'
 }
 
@@ -621,7 +623,12 @@ export function applyRules(ctx: Context): Judged {
   if (!git || !ctx.work) return { verdict: gitUnknown(ctx.input.facts), ...keep }
   const withWork: WorkContext = { ...ctx, git, work: ctx.work }
   const finished = finishedRules(withWork)
-  if (finished) return { verdict: finishedSession(withWork, finished, finished.state) ?? finished }
+  if (finished) {
+    const { state } = finished
+    // An outage that is not over must not lose that the work was finished.
+    const isKept = ctx.input.record?.unread !== undefined && (state === 'merged' || state === 'done')
+    return { verdict: finishedSession(withWork, finished, state) ?? finished, ...(isKept ? { finished: state } : {}) }
+  }
   // The step the work needs comes first: a question may be answered only when it is about that step.
   const pipeline = cappedPipeline(withWork)
   const cap = pipeline.cap ?? ctx.roundCap

@@ -387,6 +387,31 @@ describe('finished work whose session waits for a person', () => {
     })
   }
 
+  it('takes only the line the driver asks for as a blocker', () => {
+    const LOOSE = 'This was blocked on the missing token earlier; everything is pushed now.'
+    const said = (lastMessage: string, input: Partial<DecideInput> = {}) => decide({ facts: facts({ ...DELIVERED, session: session({ lastMessage }) }), ...own, ...input }).decision
+    for (const text of [LOOSE, 'Blocker: the token, which is there now.', 'BLOCKED: none']) assert.deepEqual([said(text).state, said(text).actions], ['done', []], text)
+    assert.equal(said('**BLOCKED:** no access').rule, 'agent-blocked')
+    assert.equal(said(LOOSE, { facts: facts({ session: session({ status: 'blocked', lastMessage: LOOSE }) }), ...withKinds(['committed']) }).rule, 'agent-blocked', 'the status is no text')
+    const merged = (lastMessage: string) => decide({ facts: { ...MERGED, session: session({ lastMessage }) } }).decision
+    assert.equal(merged(LOOSE).rule, 'exit-routine')
+    assert.equal(merged(`${LOOSE} Which name do you prefer?`).rule, 'asked-owner', 'a question beside it still holds the exit routine')
+    assert.equal(merged('BLOCKED: no access').rule, 'agent-blocked')
+    const open = decide({ facts: facts({ git: git({ dirty: 1 }), session: session({ lastMessage: LOOSE }) }) }).decision
+    assert.equal(open.rule, 'agent-blocked', 'unfinished work is judged as before')
+  })
+
+  it('is done when it goes away after a merge that was read without its CI, in an outage', () => {
+    const silent = { pr: null, prSource: 'error' as const }
+    const merge = pr({ merged: true, closed: true, ci: 'unknown', ciSource: 'error' })
+    const kinds = withKinds(['committed', 'pushed', 'pr-open', 'pr-merged'])
+    const passes: SessionFacts[] = [facts(), facts(silent), facts({ pr: merge, holds: holds({ ownerQuestionOpen: true }) })]
+    const record = passes.reduce<DriverRecord | null>((before, f, i) => decide({ facts: f, record: before, now: NOW + i * MIN, ...kinds }).record, null)
+    assert.deepEqual([record?.state, record?.rule], ['needs_owner', 'owner-question'])
+    const gone = decide({ record, facts: facts({ ...silent, git: null, gates: null, worktreeGone: true, session: session({ present: false, reachable: false }) }), now: NOW + 3 * MIN }).decision
+    assert.deepEqual([gone.state, gone.rule], ['done', 'done'])
+  })
+
   it('is done again when the session and its worktree go away, whatever it showed last', () => {
     for (const [name, over, state] of cases) {
       const before = run(over).record

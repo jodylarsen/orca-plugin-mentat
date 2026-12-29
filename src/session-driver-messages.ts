@@ -48,12 +48,13 @@ function messageTail(text: string): string {
 /**
  * What the end of an agent's message asks for. The most restrictive class wins: a blocker, then
  * waiting for the owner, then a question. It only ever holds a step back; it proves nothing.
+ * `onlyBlockedLine`: of a blocker only the line "BLOCKED: ..." counts, which the driver's messages ask for.
  */
-export function classifyLastMessage(text: string): MessageClass {
+export function classifyLastMessage(text: string, { onlyBlockedLine = false } = {}): MessageClass {
   const tail = messageTail(text)
   if (!tail) return 'none'
-  if ([...tail.matchAll(BLOCKED_LINE_RE)].some((m) => !NOTHING_RE.test(m[1]))) return 'blocker'
-  if (isExplicitAgentBlocker(tail)) return 'blocker'
+  const lines = [...tail.matchAll(BLOCKED_LINE_RE)].filter((m) => !NOTHING_RE.test(m[1]))
+  if (onlyBlockedLine ? lines.some(([line]) => /BLOCKED/i.test(line.split(':', 1)[0])) : lines.length > 0 || isExplicitAgentBlocker(tail)) return 'blocker'
   if (WAITING_OWNER_RE.test(tail)) return 'waiting-owner'
   return ASKING_RE.test(tail) || asksOwner(text) ? 'question' : 'none'
 }
