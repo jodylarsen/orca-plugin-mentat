@@ -715,6 +715,45 @@ describe('the gate job', () => {
       })
     })
 
+    it('gives the check nothing after a pass that found it open and broke off, until one has judged the sessions over a safe folder', async (t) => {
+      const s = setup({}, [session('s1', { message: 'BLOCKED: no access' }), tree()])
+      await s.service.passNow()
+      assert.match(s.service.note(), /no access/)
+      fs.chmodSync(s.deps.paths.dir, 0o777)
+      const { free } = stuck(t, s.deps.paths.dir)
+      s.world.truncated = true
+      await s.service.passNow()
+      const row = s.service.view()!.sessions[0]
+      assert.deepEqual(await s.service.setCriteria({ key: row.key, workKey: row.workKey, workRev: row.workRev, criteria: ['pushed'] }), { ok: true })
+      free()
+      fs.chmodSync(s.deps.paths.dir, 0o700)
+      assert.equal(s.service.note(), '')
+      await s.service.passNow()
+      assert.equal(s.service.note(), '', 'that pass judged no session')
+      s.world.truncated = false
+      await s.service.passNow()
+      assert.match(s.service.note(), /no access/)
+    })
+
+    it('gives the check nothing while a pass that found it open still runs', async (t) => {
+      const s = setup({}, [session('s1', { message: 'BLOCKED: no access' }), tree()])
+      await s.service.passNow()
+      const { prLookup } = s.deps.facts
+      fs.chmodSync(s.deps.paths.dir, 0o777)
+      const { free } = stuck(t, s.deps.paths.dir)
+      const notes: string[] = []
+      s.deps.facts.prLookup = (...args) => {
+        free()
+        fs.chmodSync(s.deps.paths.dir, 0o700)
+        notes.push(s.service.note())
+        return prLookup(...args)
+      }
+      s.world.now += MINUTE
+      await s.service.passNow()
+      assert.ok(notes.length > 0)
+      assert.deepEqual([...new Set(notes)], [''])
+    })
+
     it('gives the check nothing from the moment others may write there', async (t) => {
       const s = setup({}, [session('s1', { message: 'BLOCKED: no access' }), tree()])
       await s.service.passNow()

@@ -268,12 +268,15 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     lastMs = lastEndedAt - began
     last = { ...result.view, gates: gatesNow() }
     rows = result.rows ?? rows
-    look = result.look ?? (settings.mode === 'off' ? null : look)
+    look = result.look ?? (settings.mode === 'off' ? null : withFolder(look))
     blocked = result.blocked ?? null
     showChangedMeanwhile()
     if (!result.skipped && settings.mode !== 'off') cleanUp()
     return result
   }
+
+  /** An older look, after a pass that found the folder open and judged no session: nothing rests on it until one has. */
+  const withFolder = (old: LastLook | null): LastLook | null => old && { ...old, unsafeFolder: old.unsafeFolder || memory.folder.unsafe === true }
 
   const cancelTimer = (): void => {
     if (timer) deps.clearTimer(timer.handle)
@@ -448,7 +451,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       // What the driver only observes steers nobody: a supervisor that reads of it may act on it.
       if (!last || settings.mode !== 'act' || !observedLately(last, settings, now)) return ''
       // The rows come from records that anybody may have written, then or now.
-      if (look?.unsafeFolder || unsafeFolder()) return ''
+      if (look?.unsafeFolder || memory.folder.unsafe || unsafeFolder()) return ''
       const list = driverNote(rows.filter((r) => !isObserved(settings, r.project)), { now, stallMinutes: settings.stallMinutes })
       const drives = blocked || watchdog.problem() ? '' : drivesLine(settings, list !== '')
       return drives || list ? [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n') : ''
