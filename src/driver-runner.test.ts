@@ -658,6 +658,25 @@ describe('which sessions are driven', () => {
     assert.deepEqual((await pass()).view.escalations.map((s) => s.openMerges?.[0].branch), ['feat-x'])
   })
 
+  it('gives such a session no other branch the owner opens in its worktree afterwards', async () => {
+    const { dir, world, pass, journal } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'failure' })
+    await pass()
+    world.trees.set('/work/s1', tree({ branch: 'main', aheadOfBase: 0 }))
+    world.now += 2 * MINUTE
+    await pass()
+    world.sessions = []
+    world.pr = 'none'
+    for (const branch of ['feat-y', 'feat-x']) {
+      world.trees.set('/work/s1', tree({ branch, tip: BASE_SHA, dirty: 1 }))
+      world.now += 2 * MINUTE
+      const { view } = await pass()
+      const record = recordOf(dir, 's1')
+      assert.deepEqual([record.state, record.work, view.escalations.map((s) => s.openMerges?.map((m) => m.branch))], ['unmanaged', null, [['feat-x']]], branch)
+    }
+    assert.deepEqual([journal('escalate'), world.notes.length], [[], 1])
+  })
+
   it('gives a session that is gone no work it did not have', async () => {
     const { dir, world, pass } = setup([session('s1'), tree({ aheadOfBase: 0 })])
     await pass()

@@ -134,7 +134,8 @@ state is `unknown`.
 **Adoption.** A session gets a work item when all of these hold: it has none of the roles in §2,
 its project is not excluded, HEAD is on a branch other than the base, the worktree is not the
 main checkout sitting on the base branch, and the branch has a commit the base lacks or the tree
-is dirty. A clean branch with nothing ahead of the base is adopted as finished work, and asked for the
+is dirty. A session that Orca no longer lists and that carries no work adopts none, and takes none of its
+earlier branches up again. A clean branch with nothing ahead of the base is adopted as finished work, and asked for the
 exit routine once, when a pull request into the base was merged with exactly this tip. Otherwise the session is `unmanaged`, and it is counted under "without completion
 criteria" when it has uncommitted or unmerged work.
 

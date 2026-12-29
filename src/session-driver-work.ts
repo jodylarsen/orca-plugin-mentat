@@ -98,7 +98,7 @@ function workOnBranch(input: DecideInput, git: GitFact, past: PastWork | undefin
 }
 
 function resolve(input: DecideInput, current: WorkItem | null, past: readonly PastWork[]): Resolution {
-  const { identity, facts } = input
+  const { identity, facts, record } = input
   const { git, role, holds } = facts
   const keep = (none: string, work: WorkItem | null = null): Resolution => ({ work, kept: current, none, changed: false })
   if (role.unknown || role.supervisor || role.question || role.briefing || holds.projectExcluded) return keep('the driver leaves this session alone')
@@ -107,6 +107,8 @@ function resolve(input: DecideInput, current: WorkItem | null, past: readonly Pa
   if (!git.branch) return keep('HEAD is not on a branch')
   const key = workKey(identity.host, identity.worktreePath, git.branch)
   if (current?.key === key) return refreshDefaults(current, git, input)
+  // What somebody does in its worktree later is not the work of a session that is gone.
+  if (record && !current && !facts.session.present) return keep('the session is gone and carried no work')
   const found = workOnBranch(input, git, past.find((p) => p.work.key === key))
   // A session that had no work and has none now went through no change.
   return found.work || current ? found : { ...found, changed: false }
