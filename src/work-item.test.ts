@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Criterion, CriterionKind, CriterionStatus, GateDef, GatesFact, GitFact, PrFact, ReviewFact, SessionFacts, SessionIdentity, WorkItem } from './driver-types'
-import { CRITERION_KINDS, adoptWork, allMet, buildCriteria, criteriaProblems, effectiveDefaultCriteria, evaluateCriteria, mergeCoverage, mergedWithout, oneLine, parseCriteriaList, quoteName, shortSha, workKey } from './work-item'
+import { CRITERION_KINDS, adoptWork, allMet, buildCriteria, criteriaFor, criteriaProblems, effectiveDefaultCriteria, evaluateCriteria, mergeCoverage, mergedWithout, oneLine, parseCriteriaList, quoteName, shortSha, workKey } from './work-item'
 
 const TIP = 'a'.repeat(40)
 const OTHER = 'b'.repeat(40)
@@ -99,7 +99,13 @@ describe('criteria lists', () => {
       { id: 'C4', kind: 'pr-open' }
     ])
     assert.deepEqual(buildCriteria(['committed'], ['a.md'])[1], { id: 'C2', kind: 'file-exists', path: 'a.md' })
-    assert.deepEqual(buildCriteria(['file-exists']), [{ id: 'C1', kind: 'file-exists' }])
+    assert.deepEqual(buildCriteria(['committed'], ['a.md', 'a.md']).length, 2)
+    assert.deepEqual(buildCriteria(['file-exists']), [], 'never a criterion without its path')
+    assert.deepEqual(criteriaFor(['file-exists']).problems, ['file-exists needs a path'])
+    assert.deepEqual(criteriaFor(['committed', 'file-exists'], ['a.md']), { criteria: buildCriteria(['committed'], ['a.md']), problems: [] })
+    assert.equal(criteriaFor([], ['a.md', '../b']).problems.length, 1)
+    assert.equal(criteriaFor([], Array.from({ length: 20 }, (_, i) => `f${i}`)).problems.length, 0)
+    assert.equal(criteriaFor([], Array.from({ length: 21 }, (_, i) => `f${i}`)).problems.length, 1)
   })
 
   const c = (over: Partial<Criterion>): Criterion => ({ id: 'C1', kind: 'file-exists', path: 'a.md', ...over })
@@ -115,6 +121,13 @@ describe('criteria lists', () => {
     ['refuses a drive path', [c({ path: 'C:/x' })], 1],
     ['refuses a backslash', [c({ path: 'a\\b' })], 1],
     ['refuses NUL', [c({ path: 'a\0b' })], 1],
+    ['refuses . as a folder', [c({ path: './a.md' })], 1],
+    ['refuses an empty folder name', [c({ path: 'a//b' })], 1],
+    ['refuses a folder', [c({ path: 'a/' })], 1],
+    ['refuses a line break', [c({ path: 'a\nb' })], 1],
+    ['refuses a character nobody can see', [c({ path: 'a\u202eb' })], 1],
+    ['accepts 200 characters', [c({ path: 'a'.repeat(200) })], 0],
+    ['refuses 201 characters', [c({ path: 'a'.repeat(201) })], 1],
     ['refuses a path on another kind', [c({ kind: 'committed' })], 1]
   ]
   for (const [name, list, count] of problems) it(name, () => assert.equal(criteriaProblems(list).length, count))
@@ -161,6 +174,30 @@ describe('adoption', () => {
   }
 
   it('adopts a dirty tree with no commit yet', () => assert.ok('work' in adopt(git({ aheadOfBase: 0, untracked: 1 }))))
+  it('takes the files of the project rules, and refuses file-exists without any', () => {
+    const files = adopt(git(), { policy: { base: '', criteria: ['committed', 'file-exists'], files: ['out/a.md', 'out/b.md'], gates: [] } })
+    assert.ok('work' in files)
+    assert.deepEqual(files.work.criteria, buildCriteria(['committed'], ['out/a.md', 'out/b.md']))
+    const unused = adopt(git(), { policy: { base: '', criteria: ['committed'], files: ['out/a.md'], gates: [] } })
+    assert.ok('work' in unused && unused.work.criteria.length === 1)
+    for (const policy of [{ base: '', criteria: ['file-exists' as const], gates: [] }, { base: '', criteria: ['file-exists' as const], files: ['../a'], gates: [] }]) {
+      const r = adopt(git(), { policy })
+      assert.ok('none' in r && r.unfinished)
+      assert.match(r.none, /cannot be used/)
+    }
+  })
+
+  it('adopts a clean branch as finished work only when its tip was merged into the base', () => {
+    const clean = git({ aheadOfBase: 0, mergedIntoBase: true })
+    const merged = pr({ merged: true, closed: true })
+    assert.ok('work' in adopt(clean, { pr: merged }))
+    assert.ok('work' in adopt(git({ aheadOfBase: null, mergedIntoBase: null }), { pr: merged }))
+    for (const other of [undefined, null, 'none' as const, pr(), pr({ closed: true }), { ...merged, head: OTHER }, { ...merged, base: 'parent' }]) {
+      const r = adopt(clean, { pr: other })
+      assert.ok('none' in r && !r.unfinished, JSON.stringify(other))
+    }
+  })
+
   it('does not adopt work without criteria', () => {
     const r = adopt(git(), { defaultCriteria: [] })
     assert.ok('none' in r && r.unfinished)
@@ -345,8 +382,11 @@ describe('evaluateCriteria', () => {
     assert.equal(evaluateCriteria(w, facts(), false)[0].status, 'met')
   })
 
-  it('meets owner-accepted only with a time of acceptance', () => {
-    assert.equal(evaluateCriteria(work(buildCriteria(['owner-accepted']), { acceptedAt: 3 }), facts())[0].status, 'met')
+  it('meets owner-accepted only at the tip the owner accepted', () => {
+    const at = (over: Partial<WorkItem>, f = facts()) => evaluateCriteria(work(buildCriteria(['owner-accepted']), over), f)[0].status
+    assert.equal(at({ acceptedAt: 3, acceptedTip: TIP }), 'met')
+    assert.deepEqual([at({}), at({ acceptedAt: 3 }), at({ acceptedAt: 3, acceptedTip: OTHER }), at({ acceptedTip: TIP })], ['unmet', 'unmet', 'unmet', 'unmet'])
+    assert.equal(at({ acceptedAt: 3, acceptedTip: TIP }, facts({ git: null })), 'unknown')
   })
 
   it('never calls an empty list finished', () => {

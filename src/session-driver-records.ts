@@ -4,7 +4,9 @@
  * returns a new record.
  */
 import type { Criterion, DriverIntent, DriverRecord, GateReceipt, NudgeRecord, WorkItem } from './driver-types'
+import { MAX_LOG_CHARS, MAX_RECEIPTS, MAX_TEXT } from './driver-limits'
 import { objectsIn } from './session-driver-guards'
+import { criteriaProblems } from './work-item'
 
 /** Nudges kept in a record; well above any daily cap. */
 const MAX_NUDGE_HISTORY = 200
@@ -26,17 +28,49 @@ export function withIntent(record: DriverRecord, intent: DriverIntent | null): D
   return { ...record, intent: intent && { ...intent } }
 }
 
-/** Add gate receipts: the newest per gate, tip and command, for the two tips with the newest runs. */
-export function withReceipts(record: DriverRecord, receipts: readonly GateReceipt[]): DriverRecord {
+/** A receipt says "passed" only for an exit 0 without a timeout, whatever its writer put there. */
+function coherent(receipt: GateReceipt): GateReceipt {
+  return receipt.passed && (receipt.exit !== 0 || receipt.timedOut) ? { ...receipt, passed: false } : receipt
+}
+
+/** Over the limit, receipts of commands that are no longer the project's go first, then older runs of the same gate and tip. */
+function withinLimit(receipts: readonly GateReceipt[], currentHashes: ReadonlySet<string> | undefined): GateReceipt[] {
+  if (receipts.length <= MAX_RECEIPTS) return [...receipts]
+  const newestRun = new Map(receipts.map((r) => [JSON.stringify([r.gateId, r.tip]), r]))
+  const rank = (r: GateReceipt): number =>
+    (currentHashes && !currentHashes.has(r.commandHash) ? 0 : 2) + (newestRun.get(JSON.stringify([r.gateId, r.tip])) === r ? 1 : 0)
+  const kept = new Set([...receipts].sort((a, b) => rank(b) - rank(a) || b.at - a.at).slice(0, MAX_RECEIPTS))
+  return receipts.filter((r) => kept.has(r))
+}
+
+/** Log ends cut to what a record can hold: the newest receipts keep theirs. Expects the oldest first. */
+function withCappedLogs(receipts: readonly GateReceipt[]): GateReceipt[] {
+  let room = MAX_LOG_CHARS
+  return [...receipts]
+    .reverse()
+    .map((r) => {
+      const size = Math.min(r.logTail.length, MAX_TEXT, room)
+      room -= size
+      return size === r.logTail.length ? r : { ...r, logTail: size > 0 ? r.logTail.slice(-size) : '' }
+    })
+    .reverse()
+}
+
+/**
+ * Add gate receipts: the newest per gate, tip and command, for the two tips with the newest runs,
+ * inside the limits of a stored record. `currentHashes`: the command hashes of the gates as they are
+ * now; receipts of other commands are the first to go when there are too many.
+ */
+export function withReceipts(record: DriverRecord, receipts: readonly GateReceipt[], currentHashes?: ReadonlySet<string>): DriverRecord {
   const newest = new Map<string, GateReceipt>()
-  for (const r of [...objectsIn(record.receipts), ...receipts]) {
+  for (const r of [...objectsIn(record.receipts), ...receipts].map(coherent)) {
     const key = JSON.stringify([r.gateId, r.tip, r.commandHash])
     const known = newest.get(key)
     if (!known || r.at >= known.at) newest.set(key, r)
   }
   const sorted = [...newest.values()].sort((a, b) => a.at - b.at)
   const tips = new Set([...new Set([...sorted].reverse().map((r) => r.tip))].slice(0, 2))
-  return { ...record, receipts: sorted.filter((r) => tips.has(r.tip)) }
+  return { ...record, receipts: withCappedLogs(withinLimit(sorted.filter((r) => tips.has(r.tip)), currentHashes)) }
 }
 
 /**
@@ -46,13 +80,17 @@ export function withReceipts(record: DriverRecord, receipts: readonly GateReceip
  */
 export function withOwnerCriteria(record: DriverRecord, criteria: readonly Criterion[], now: number): DriverRecord {
   if (!record.work) return record
-  const work: WorkItem = { ...record.work, criteria: criteria.map((c) => ({ ...c })), source: 'owner' }
+  const work: WorkItem = { ...record.work, criteria: criteria.map((c) => ({ ...c })), source: 'owner', rev: (record.work.rev ?? 0) + 1 }
   return { ...record, work, escalated: [], lastProgressAt: now }
 }
 
-/** The owner pressed Accept. A record with no work item is returned as it is. */
-export function withOwnerAccepted(record: DriverRecord, now: number): DriverRecord {
-  return record.work ? { ...record, work: { ...record.work, acceptedAt: now } } : record
+/**
+ * The owner accepted the work at `tip`, the last tip seen unless named. A record with no work item or
+ * no known tip is returned as it is.
+ */
+export function withOwnerAccepted(record: DriverRecord, now: number, tip: string | undefined = record.lastTip): DriverRecord {
+  if (!record.work || tip === undefined) return record
+  return { ...record, work: { ...record.work, acceptedAt: now, acceptedTip: tip, rev: (record.work.rev ?? 0) + 1 } }
 }
 
 /**
@@ -63,4 +101,40 @@ export function withOwnerReset(record: DriverRecord, now: number): DriverRecord 
   const { roundCap: _roundCap, ...rest } = record
   const nudges = objectsIn(record.nudges).map((n) => (n.clearedAt === undefined ? { ...n, clearedAt: now } : n))
   return { ...rest, nudges, failedGateTips: [], failedCiHeads: [], escalated: [], lastProgressAt: now }
+}
+
+/** The work the owner was looking at: `workKey`, `workRev` and `tip` of the panel row. */
+export interface ShownWork {
+  workKey?: string
+  workRev?: number
+  tip?: string
+}
+
+export type OwnerAction = { kind: 'criteria'; criteria: readonly Criterion[] } | { kind: 'accept' } | { kind: 'reset' }
+
+/** Why the action does not apply to the work as it is now, or null. */
+function ownerActionProblem({ work, lastTip }: DriverRecord, shown: ShownWork, action: OwnerAction): string | null {
+  if (!work) return 'This session has no work item now.'
+  if (shown.workKey !== work.key) return 'The session is on other work than the one shown. Look at it again.'
+  if (shown.workRev !== (work.rev ?? 0)) return 'The criteria or the acceptance of this work changed since they were shown. Look at them again.'
+  if (action.kind === 'criteria') {
+    const problems = criteriaProblems(action.criteria)
+    return problems.length > 0 ? problems.join('; ') : null
+  }
+  if (action.kind === 'reset') return null
+  if (!objectsIn(work.criteria).some((c) => c.kind === 'owner-accepted')) return 'This work does not ask for your acceptance.'
+  return shown.tip !== undefined && shown.tip === lastTip ? null : 'The work has another commit than the one shown. Look at it again.'
+}
+
+/** What the owner did in the panel, applied only to the very work the owner was shown. */
+export function applyOwnerAction(
+  record: DriverRecord,
+  shown: ShownWork,
+  action: OwnerAction,
+  now: number
+): { ok: true; record: DriverRecord } | { ok: false; reason: string } {
+  const reason = ownerActionProblem(record, shown, action)
+  if (reason !== null) return { ok: false, reason }
+  if (action.kind === 'criteria') return { ok: true, record: withOwnerCriteria(record, action.criteria, now) }
+  return { ok: true, record: action.kind === 'accept' ? withOwnerAccepted(record, now, shown.tip) : withOwnerReset(record, now) }
 }

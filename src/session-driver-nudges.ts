@@ -13,6 +13,7 @@ import type {
   GateFailure,
   PrFact,
   ReviewFact,
+  WorkItem,
   WorkState
 } from './driver-types'
 import { countedNudges, objectsIn } from './session-driver-guards'
@@ -287,6 +288,18 @@ export function driverNote(views: readonly DriverSessionView[], lasting?: { now:
   ].join('\n')
 }
 
+/** What an owner action has to send back: it is refused when the work is no longer the one shown. */
+function shownWork(work: WorkItem, tip: string | undefined): Partial<DriverSessionView> {
+  const files = objectsIn(work.criteria).flatMap((c) => (c.kind === 'file-exists' && c.path ? [c.path] : []))
+  return {
+    criteriaSource: work.source,
+    workKey: work.key,
+    workRev: work.rev ?? 0,
+    ...(tip !== undefined ? { tip } : {}),
+    ...(files.length > 0 ? { files } : {})
+  }
+}
+
 /** One row of the Driver tab. Without a work item it names the last seen project and worktree, and no branch. */
 export function sessionView(record: DriverRecord, prUrl?: string): DriverSessionView {
   const { work } = record
@@ -308,7 +321,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     next: record.next,
     ...(record.held ? { held: record.held } : {}),
     criteria: objectsIn(record.criteria),
-    ...(work ? { criteriaSource: work.source } : {}),
+    ...(work ? shownWork(work, record.lastTip) : {}),
     ...(record.unverified?.length ? { unverified: [...record.unverified] } : {}),
     quietSince: Math.max(record.stateSince, record.lastProgressAt),
     nudges: counted.length,

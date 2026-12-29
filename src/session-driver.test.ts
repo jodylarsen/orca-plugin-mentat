@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { recordProblem } from './driver-store'
 import type {
   CriterionKind,
   DriverRecord,
@@ -36,130 +37,33 @@ import {
   withReceipts,
   type DecideInput
 } from './session-driver'
+import {
+  broken,
+  decide,
+  deepFreeze,
+  facts,
+  failure,
+  gates,
+  git,
+  holds,
+  identity,
+  MERGED,
+  MERGED_DONE,
+  MIN,
+  NOW,
+  OTHER,
+  POLICY,
+  pr,
+  review,
+  REVIEWED,
+  role,
+  session,
+  settings,
+  sha,
+  TIP,
+  withKinds
+} from './session-driver-fixtures'
 import { adoptWork, buildCriteria, effectiveDefaultCriteria } from './work-item'
-
-const MIN = 60_000
-const NOW = 1_000_000 * MIN
-const sha = (c: string): string => c.repeat(40)
-const TIP = sha('a')
-const OTHER = sha('b')
-
-const identity: SessionIdentity = {
-  key: 'local:s1',
-  host: 'local',
-  sessionId: 's1',
-  handle: 'term_1',
-  kind: 'terminal',
-  agent: 'claude',
-  label: 'worker',
-  project: 'example',
-  worktreePath: '/work/repo'
-}
-const session = (over: Partial<SessionFact> = {}): SessionFact => ({
-  present: true,
-  kind: 'terminal',
-  rawState: 'done',
-  status: 'done',
-  statusSince: NOW - 30 * MIN,
-  reachable: true,
-  lastMessage: 'The change is in.',
-  lastTurnOutcome: 'success',
-  permissionWait: false,
-  ownerDraft: false,
-  ...over
-})
-const git = (over: Partial<GitFact> = {}): GitFact => ({
-  tip: TIP,
-  branch: 'fix-x',
-  dirty: 0,
-  untracked: 0,
-  upstream: 'origin/fix-x',
-  ahead: 0,
-  base: 'main',
-  aheadOfBase: 2,
-  mergedIntoBase: false,
-  mainCheckout: false,
-  remoteRepo: 'owner/repo',
-  remoteHost: 'forge.example',
-  lastCommitAt: 1,
-  ...over
-})
-const pr = (over: Partial<PrFact> = {}): PrFact => ({
-  number: 7,
-  url: 'https://forge.example/owner/repo/pulls/7',
-  head: TIP,
-  base: 'main',
-  draft: false,
-  merged: false,
-  closed: false,
-  mergeable: 'yes',
-  ci: 'success',
-  ciFailing: [],
-  ...over
-})
-const review = (over: Partial<ReviewFact> = {}): ReviewFact => ({ head: TIP, verdict: 'clean', round: 1, runDir: '/work/reviews/1', ...over })
-const gates = (over: Partial<GatesFact> = {}): GatesFact => ({
-  configured: true,
-  approved: true,
-  tip: TIP,
-  due: [],
-  failing: [],
-  advisoryFailing: [],
-  running: false,
-  ...over
-})
-const failure: GateFailure = { id: 'lint', kind: 'lint', exit: 1, timedOut: false, logTail: 'boom' }
-const broken: GateFailure = { id: 'scan', kind: 'security', exit: null, timedOut: false, logTail: 'starting\nspawn scan "x" ENOENT\n' }
-const role = (over: Partial<RoleFact> = {}): RoleFact => ({ supervisor: false, question: false, briefing: false, unknown: false, ...over })
-const holds = (over: Partial<HoldFact> = {}): HoldFact => ({
-  projectPaused: false,
-  agentPaused: false,
-  projectExcluded: false,
-  ownerQuestionOpen: false,
-  ...over
-})
-/** An idle session whose branch is clean, pushed, gated, open as a pull request and green: only the merge is left. */
-const facts = (over: Partial<SessionFacts> = {}): SessionFacts => ({
-  observedAt: NOW,
-  session: session(),
-  role: role(),
-  holds: holds(),
-  git: git(),
-  pr: pr(),
-  prSource: 'ok',
-  review: review(),
-  reviewSource: 'ok',
-  gates: gates(),
-  files: {},
-  ...over
-})
-const settings = (over: Partial<DriverSettings> = {}): DriverSettings => ({
-  ...DEFAULT_DRIVER_SETTINGS,
-  mode: 'act',
-  actProjects: new Set(['example']),
-  runGates: true,
-  ...over
-})
-
-/** One required gate, so the default criteria include gates-pass. */
-const POLICY: ProjectPolicy = { base: '', gates: [{ id: 'lint', kind: 'lint', argv: ['lint'], cwd: '.', timeoutSeconds: 60, required: true }] }
-
-function deepFreeze<T>(value: T): T {
-  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
-    Object.freeze(value)
-    for (const v of Object.values(value)) deepFreeze(v)
-  }
-  return value
-}
-
-/** Every decision in this file runs on frozen input, so a mutation anywhere fails the test. */
-const decide = (over: Partial<DecideInput> = {}) =>
-  decideSession(deepFreeze({ record: null, identity, facts: facts(), policy: POLICY, settings: settings(), now: NOW, ...over }))
-const withKinds = (kinds: CriterionKind[], paths: string[] = []): Partial<DecideInput> => ({ ownerCriteria: buildCriteria(kinds, paths) })
-
-const REVIEWED: CriterionKind[] = ['committed', 'pushed', 'gates-pass', 'pr-open', 'ci-green', 'review-clean', 'pr-merged']
-const MERGED = facts({ pr: pr({ merged: true, closed: true }) })
-const MERGED_DONE: Partial<DecideInput> = { facts: { ...MERGED, session: session({ present: false }) } }
 
 type Row = [name: string, input: Partial<DecideInput>, state: WorkState, rule: RuleId, action: 'nudge' | 'run-gates' | 'escalate' | null]
 
@@ -246,6 +150,11 @@ describe('the rule table', () => {
     ['33a not known whether it can be merged', { facts: facts({ pr: pr({ mergeable: 'unknown' }) }) }, 'ci_pending', 'wait-ci', null],
     ['33a conflict not confirmed', { facts: facts({ pr: pr({ mergeable: 'unknown', conflictSuspected: true }) }) }, 'ci_pending', 'wait-ci', null],
     ['33 draft before 33a', { facts: facts({ pr: pr({ draft: true, mergeable: 'unknown' }) }) }, 'pr_draft', 'undraft', 'nudge'],
+    ['17 a run in progress, nothing listed as due', { facts: facts({ gates: gates({ running: true, failing: [failure] }) }) }, 'gates_running', 'gates-running', null],
+    ['26 not known whether it conflicts', { facts: facts({ pr: pr({ mergeable: 'unknown', ci: 'failure' }) }) }, 'ci_failed', 'fix-ci', 'nudge'],
+    ['32 review past the last round', { facts: facts({ review: review({ verdict: 'findings', round: 4 }) }), ...withKinds(REVIEWED) }, 'blocked', 'round-cap', 'escalate'],
+    ['35 one of two files missing', { facts: facts({ files: { 'a.md': true, 'b.md': false } }), ...withKinds([], ['a.md', 'b.md']) }, 'unfinished', 'continue', 'nudge'],
+    ['35 one file missing, one not looked at', { facts: facts({ files: { 'b.md': false } }), ...withKinds([], ['a.md', 'b.md']) }, 'unfinished', 'continue', 'nudge'],
     ['34 the base did not resolve', { facts: facts({ git: git({ base: 'main', baseRef: null, mergedIntoBase: null }) }), ...withKinds(['merged-to-base']) }, 'blocked', 'unverifiable', 'escalate']
   ]
   for (const [name, input, state, rule, action] of rows) {
@@ -755,6 +664,19 @@ describe('fix rounds', () => {
     assert.deepEqual([three.state, three.rule], ['blocked', 'round-cap'])
   })
 
+  it('blocks far past a limit too, as after the owner lowered it', () => {
+    const tips = ['1', '2', '3', '4', '5', '6'].map(sha)
+    const record = { ...decide().record, failedGateTips: tips, failedCiHeads: tips }
+    for (const f of [facts({ gates: gates({ failing: [failure] }) }), facts({ pr: pr({ ci: 'failure' }) })]) {
+      assert.equal(decide({ record, facts: f }).decision.rule, 'round-cap')
+    }
+    const two = { ...decide().record, failedGateTips: [sha('1')], failedCiHeads: [sha('1')] }
+    const lowered = settings({ maxGateRounds: 0, maxCiRounds: 0 })
+    for (const f of [facts({ gates: gates({ failing: [failure] }) }), facts({ pr: pr({ ci: 'failure' }) })]) {
+      assert.equal(decide({ record: two, facts: f, settings: lowered }).decision.rule, 'round-cap')
+    }
+  })
+
   const on = (tip: string, over: Partial<SessionFacts> = {}, prOver: Partial<PrFact> = {}, plan: Partial<GatesFact> = {}): SessionFacts =>
     facts({ git: git({ tip }), gates: gates({ tip, ...plan }), pr: pr({ head: tip, ...prOver }), review: 'none', ...over })
   const cappedCi = () => ['1', '2', '3'].map(sha).reduce<DriverRecord | null>((record, tip) => failCi(record, tip).record, null)!
@@ -1181,6 +1103,20 @@ describe('record helpers', () => {
     )
   })
 
+  it('keeps what the store accepts, and drops receipts of old commands first', () => {
+    const many = Array.from({ length: 900 }, (_, i) => receipt({ gateId: `g${i % 300}`, commandHash: `h${Math.floor(i / 300)}`, at: i, logTail: 'x'.repeat(30_000) }))
+    const r = withReceipts(record, many, new Set(['h0']))
+    assert.deepEqual([r.receipts.length, recordProblem(r)], [500, null])
+    assert.equal(r.receipts.filter((x) => x.commandHash === 'h0').length, 300, 'every receipt of a current command stays')
+    assert.ok(r.receipts.reduce((sum, x) => sum + x.logTail.length, 0) <= 1_000_000)
+    assert.equal(r.receipts.at(-1)?.logTail.length, 20_000)
+    const same = Array.from({ length: 600 }, (_, i) => receipt({ gateId: `g${i % 200}`, commandHash: `h${i}`, at: i }))
+    const latest = withReceipts(record, same).receipts
+    assert.equal(latest.filter((x) => x.at >= 400).length, 200, 'the newest run of every gate stays')
+    assert.equal(recordProblem(withReceipts(record, [receipt({ exit: 1 }), receipt({ gateId: 't', timedOut: true })])), null)
+    assert.deepEqual(withReceipts(record, [receipt({ exit: 1 })]).receipts[0].passed, false)
+  })
+
   it('takes criteria and acceptance from the owner', () => {
     const own = withOwnerCriteria({ ...record, escalated: ['x'] }, buildCriteria(['committed', 'owner-accepted']), NOW)
     assert.deepEqual([own.work?.source, own.work?.criteria.length, own.escalated], ['owner', 2, []])
@@ -1215,6 +1151,8 @@ describe('record helpers', () => {
       [view.label, view.project, view.branch, view.state, view.nudges, view.lastNudgeAt, view.criteriaSource, view.prUrl],
       ['worker', 'example', 'fix-x', 'merge_ready', 1, 5, 'default', 'https://forge.example/pr/7']
     )
+    assert.deepEqual([view.workKey, view.workRev, view.tip, 'files' in view], ['local:/work/repo#fix-x', 0, TIP, false])
+    assert.deepEqual(sessionView(withOwnerCriteria(record, buildCriteria([], ['a.md', 'b.md']), NOW)).files, ['a.md', 'b.md'])
     assert.equal(sessionView(initialRecord({ ...identity, label: undefined, agent: undefined }, NOW)).label, 's1')
   })
 

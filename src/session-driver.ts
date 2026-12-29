@@ -7,16 +7,19 @@
  * state. A fact that was not read is never taken as met, as "none" or as passed.
  */
 import { createHash } from 'node:crypto'
-import type { Criterion, CriterionKind, DriverAction, DriverAlarm, DriverDecision, DriverRecord, DriverSettings, DueStep, GitFact, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import type { CriterionKind, DriverAction, DriverAlarm, DriverDecision, DriverRecord, DriverSettings, DueStep, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { heldReason, nudgeBudget, objectsIn, progressKey, type BudgetStep, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { applyRules, capIsPast, type Context, type DecideInput, type Verdict } from './session-driver-rules'
-import { adoptWork, baseBranch, buildCriteria, couldNotRun, criteriaProblems, effectiveDefaultCriteria, evaluateCriteria, mergedWithout, newWorkItem, oneLine, quoteName, workKey } from './work-item'
+import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
+import { couldNotRun, evaluateCriteria, mergedWithout, oneLine, quoteName } from './work-item'
 import { STALL_STATES, hasStalled, transitionKind } from './work-states'
 
 export { classifyLastMessage } from './session-driver-messages'
 export { driverNote, needsDecision, sessionView } from './session-driver-nudges'
-export { recordNudge, withIntent, withOwnerAccepted, withOwnerCriteria, withOwnerReset, withReceipts } from './session-driver-records'
+export { applyOwnerAction, recordNudge, withIntent, withOwnerAccepted, withOwnerCriteria, withOwnerReset, withReceipts } from './session-driver-records'
+export type { OwnerAction, ShownWork } from './session-driver-records'
+export { transferWork } from './session-driver-work'
 export type { DecideInput } from './session-driver-rules'
 
 const MINUTE_MS = 60_000
@@ -179,65 +182,6 @@ function identityFields(identity: SessionIdentity): Pick<DriverRecord, 'handle' 
   }
 }
 
-interface ResolvedWork {
-  /** The work item to decide on. */
-  work: WorkItem | null
-  /** The work item the record keeps. It outlives a pass that cannot tell the branch (a rebase, a failed read). */
-  kept: WorkItem | null
-  none: string
-  /** Another branch than before, or the work item was dropped: rounds and escalations start again. */
-  changed: boolean
-  /** The criteria follow new rules or settings: what was given up on may be raised again. */
-  newCriteria?: boolean
-}
-
-/** The base and the criteria of default work follow the project rules and the settings at every pass; the owner's own stay as set. */
-function refreshDefaults(current: WorkItem, git: GitFact, { policy, settings }: DecideInput): ResolvedWork {
-  const same: ResolvedWork = { work: current, kept: current, none: '', changed: false }
-  const base = (current.source === 'default' || !current.base ? baseBranch(policy, git) : '') || current.base
-  if (current.source !== 'default') return base === current.base ? same : refreshed({ ...current, base })
-  const criteria = buildCriteria(policy?.criteria ?? effectiveDefaultCriteria(policy, settings))
-  if (criteria.length === 0) return { work: null, kept: null, none: 'no completion criteria are set for this work', changed: true }
-  const list = (all: readonly Criterion[]): string => JSON.stringify(all.map((c) => [c.kind, c.path]))
-  return base === current.base && list(criteria) === list(current.criteria) ? same : refreshed({ ...current, base, criteria })
-}
-
-/** Work whose terms changed: an owner action that was shown the old ones no longer applies. */
-function refreshed(changed: WorkItem): ResolvedWork {
-  const work: WorkItem = { ...changed, rev: (changed.rev ?? 0) + 1 }
-  return { work, kept: work, none: '', changed: false, newCriteria: true }
-}
-
-/** The record's work item without criteria that are not objects. */
-function readableWork(record: DriverRecord | null): WorkItem | null {
-  const work = record?.work
-  if (!work) return null
-  const criteria = objectsIn(work.criteria)
-  return criteria.length === work.criteria?.length ? work : { ...work, criteria }
-}
-
-function resolveWork(input: DecideInput): ResolvedWork {
-  const { identity, facts, policy, settings, now, ownerCriteria } = input
-  const { git, role, holds } = facts
-  const current = readableWork(input.record)
-  const keep = (none: string, work: WorkItem | null = null): ResolvedWork => ({ work, kept: current, none, changed: false })
-  if (role.unknown || role.supervisor || role.question || role.briefing || holds.projectExcluded) return keep('the driver leaves this session alone')
-  if (input.shadowedBy !== undefined) return { work: null, kept: null, none: 'another session carries the work', changed: current !== null }
-  if (!git) return keep('git was not read', current)
-  if (!git.branch) return keep('HEAD is not on a branch')
-  if (current && current.key === workKey(identity.host, identity.worktreePath, git.branch)) return refreshDefaults(current, git, input)
-  const changed = current !== null
-  if (ownerCriteria && ownerCriteria.length > 0) {
-    const problems = criteriaProblems(ownerCriteria)
-    if (problems.length > 0) return { work: null, kept: null, none: `the criteria the owner set cannot be used (${oneLine(problems.join('; '))})`, changed }
-    const work = newWorkItem({ identity, git, policy, criteria: ownerCriteria, source: 'owner', now })
-    return { work, kept: work, none: '', changed }
-  }
-  const adopted = adoptWork({ identity, git, policy, defaultCriteria: effectiveDefaultCriteria(policy, settings), now })
-  if ('none' in adopted) return { work: null, kept: null, none: adopted.none, changed }
-  return { work: adopted.work, kept: adopted.work, none: '', changed }
-}
-
 /**
  * When the last turn was cut off (design 4.1), or undefined. It is over once there is evidence of a
  * newer turn: the session works, or a turn ended well after it. A turn the owner cancelled is a
@@ -330,7 +274,8 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
   const { work, changed } = resolved
   const interruptedAt = trackInterruption(changed ? undefined : base.interruptedAt, input)
   const criteria = work ? evaluateCriteria(work, input.facts, input.settings.runGates) : []
-  const cap = changed ? undefined : base.roundCap
+  const rounds: Rounds = changed ? (resolved.rounds ?? { failedGateTips: [], failedCiHeads: [] }) : base
+  const cap = rounds.roundCap
   const past = cap && capIsPast(cap, input.facts.git?.tip, criteria) ? cap.rule : null
   return {
     input,
@@ -341,8 +286,8 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
     interrupted: interruptedAt !== undefined,
     interruptedAt,
     // Work that got past the check starts its rounds again.
-    failedGateTips: trackGateRounds(changed || past === 'fix-gates' ? [] : base.failedGateTips, work, input),
-    failedCiHeads: trackCiRounds(changed || past === 'fix-ci' ? [] : base.failedCiHeads, work, input),
+    failedGateTips: trackGateRounds(past === 'fix-gates' ? [] : rounds.failedGateTips, work, input),
+    failedCiHeads: trackCiRounds(past === 'fix-ci' ? [] : rounds.failedCiHeads, work, input),
     ...(cap && !past ? { roundCap: cap } : {})
   }
 }
@@ -350,6 +295,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
 interface Outcome {
   ctx: ReturnType<typeof buildContext>
   kept: WorkItem | null
+  pastWork: PastWork[]
   decision: DriverDecision
   stateSince: number
   lastProgressAt: number
@@ -363,7 +309,7 @@ interface Outcome {
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, pastWork: _pastWork, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -385,6 +331,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     ...(outcome.step ? { step: outcome.step } : {}),
     ...(outcome.roundCap ? { roundCap: outcome.roundCap } : {}),
     ...(decision.unverified ? { unverified: decision.unverified } : {}),
+    ...(outcome.pastWork.length > 0 ? { pastWork: outcome.pastWork } : {}),
     alarmsRaised: outcome.alarmKeys.reduce((list, key) => addCapped(list, key, MAX_ALARMS_RAISED), [...base.alarmsRaised]),
     escalated: outcome.escalated,
     lastProgressAt: outcome.lastProgressAt
@@ -435,6 +382,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const record = nextRecord(input, base, {
     ctx,
     kept: resolved.kept,
+    pastWork: resolved.pastWork,
     decision,
     stateSince,
     lastProgressAt,

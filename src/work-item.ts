@@ -19,6 +19,7 @@ import type {
   SessionIdentity,
   WorkItem
 } from './driver-types'
+import { MAX_FILES, MAX_FILE_PATH } from './driver-limits'
 
 // Keyed by kind so the compiler rejects a missing or an invented one.
 const KIND_SET: Record<CriterionKind, true> = {
@@ -103,20 +104,30 @@ export function parseCriteriaList(text: string): { kinds: CriterionKind[]; probl
 
 /**
  * Criteria with the IDs C1, C2, ... in order. Each path makes one `file-exists` criterion, at the
- * place of that kind in the list, or at the end when the list does not name it.
+ * place of that kind in the list, or at the end when the list does not name it. A `file-exists`
+ * without a path is left out: `criteriaFor` says so as a problem.
  */
 export function buildCriteria(kinds: readonly CriterionKind[], filePaths: readonly string[] = []): Criterion[] {
-  const files = filePaths.map((path): Omit<Criterion, 'id'> => ({ kind: 'file-exists', path }))
-  const listed = kinds.flatMap((kind): Array<Omit<Criterion, 'id'>> => (kind === 'file-exists' && files.length > 0 ? files : [{ kind }]))
+  const files = [...new Set(filePaths)].map((path): Omit<Criterion, 'id'> => ({ kind: 'file-exists', path }))
+  const listed = kinds.flatMap((kind): Array<Omit<Criterion, 'id'>> => (kind === 'file-exists' ? files : [{ kind }]))
   const all = kinds.includes('file-exists') ? listed : [...listed, ...files]
   return all.map((c, i) => ({ id: `C${i + 1}`, ...c }))
 }
 
-/** A path inside the worktree: relative, forward slashes, no `..`, no drive letter. */
-function isSafeRelativePath(path: string): boolean {
-  if (!path.trim() || /[\\\0]/.test(path)) return false
-  if (path.startsWith('/') || /^[A-Za-z]:/.test(path)) return false
-  return !path.split('/').includes('..')
+/** Criteria from kinds and paths, for the project's rules and for the owner, with everything that is wrong with them. */
+export function criteriaFor(kinds: readonly CriterionKind[], filePaths: readonly string[] = []): { criteria: Criterion[]; problems: string[] } {
+  const criteria = buildCriteria(kinds, filePaths)
+  if (kinds.includes('file-exists') && filePaths.length === 0) return { criteria, problems: ['file-exists needs a path'] }
+  return { criteria, problems: criteriaProblems(criteria) }
+}
+
+/** What is wrong with the path of a file inside the worktree, or null. */
+export function filePathProblem(path: string): string | null {
+  if (path.length > MAX_FILE_PATH) return `the path is longer than ${MAX_FILE_PATH} characters`
+  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(path)) return 'the path has characters nobody can see'
+  const parts = path.split('/')
+  const safe = path.trim() !== '' && !path.includes('\\') && !/^[A-Za-z]:/.test(path) && !parts.some((p) => p === '' || p === '.' || p === '..')
+  return safe ? null : 'the path must be relative to the worktree, with forward slashes and no "." or ".."'
 }
 
 /** What is wrong with a criteria list, in words for the owner. Empty: it can be used. */
@@ -130,11 +141,21 @@ export function criteriaProblems(criteria: readonly Criterion[]): string[] {
     seen.add(c.id)
     if (!isKind(c.kind)) problems.push(`${id}: unknown kind "${oneLine(String(c.kind), 60)}"`)
     else if (c.kind === 'file-exists') {
-      if (!c.path) problems.push(`${id}: file-exists needs a path`)
-      else if (!isSafeRelativePath(c.path)) problems.push(`${id}: the path must be relative to the worktree, with forward slashes and no ".."`)
+      const wrong = c.path ? filePathProblem(c.path) : 'file-exists needs a path'
+      if (wrong) problems.push(`${id}: ${wrong}`)
     } else if (c.path !== undefined) problems.push(`${id}: only file-exists takes a path`)
   }
-  return problems
+  const files = criteria.filter((c) => c.kind === 'file-exists').length
+  return files > MAX_FILES ? [...problems, `${files} files (limit ${MAX_FILES})`] : problems
+}
+
+/** The criteria of work nobody set any for: those of the project's rules, else the defaults. `none`: why there are none to use. */
+export function defaultWorkCriteria(policy: ProjectPolicy | null, defaults: readonly CriterionKind[]): { criteria: Criterion[] } | { none: string } {
+  const kinds = policy?.criteria ?? defaults
+  if (kinds.length === 0) return { none: 'no completion criteria are set for this work' }
+  // Without a criterion that asks for them, the files of the rules are for nobody.
+  const { criteria, problems } = criteriaFor(kinds, kinds.includes('file-exists') ? policy?.files : [])
+  return problems.length > 0 ? { none: `the completion criteria cannot be used (${oneLine(problems.join('; '))})` } : { criteria }
 }
 
 /**
@@ -185,14 +206,21 @@ export function newWorkItem(input: {
   }
 }
 
+/** The pull request that merged exactly this tip into the base, if the facts show one. */
+function mergedAtTip(pr: SessionFacts['pr'] | undefined, git: GitFact, base: string): boolean {
+  return Boolean(pr) && pr !== 'none' && pr?.merged === true && pr.head === git.tip && pr.base === base
+}
+
 /**
  * Adoption: a session's branch becomes a work item when it is not the base branch and has a commit
- * the base lacks or a dirty tree. Otherwise `none` says why not, and `unfinished` whether the facts
+ * the base lacks or a dirty tree. A clean branch with nothing left is adopted as finished work when
+ * `pr` shows that its tip was merged, so that its session is asked to close out. Otherwise `none` says why not, and `unfinished` whether the facts
  * show uncommitted or unmerged work. A distance that is not known is not counted as unfinished.
  */
 export function adoptWork(input: {
   identity: SessionIdentity
   git: GitFact
+  pr?: SessionFacts['pr']
   policy: ProjectPolicy | null
   defaultCriteria: readonly CriterionKind[]
   now: number
@@ -206,12 +234,12 @@ export function adoptWork(input: {
   if (!git.branch) return none('HEAD is not on a branch')
   if (!base) return none('the base branch could not be resolved')
   if (git.branch === base) return none(`the worktree is on the base branch ${quoteName(base)}`)
-  if (!dirty && !ahead) {
+  if (!dirty && !ahead && !mergedAtTip(input.pr, git, base)) {
     return none(distance === null ? 'the distance to the base branch is not known' : 'the branch has no change of its own')
   }
-  const criteria = buildCriteria(policy?.criteria ?? input.defaultCriteria)
-  if (criteria.length === 0) return none('no completion criteria are set for this work')
-  return { work: newWorkItem({ identity: input.identity, git, policy, criteria, source: 'default', now: input.now }) }
+  const found = defaultWorkCriteria(policy, input.defaultCriteria)
+  if ('none' in found) return none(found.none)
+  return { work: newWorkItem({ identity: input.identity, git, policy, criteria: found.criteria, source: 'default', now: input.now }) }
 }
 
 // ---------------------------------------------------------------------------
@@ -428,6 +456,15 @@ function fileExists({ files }: SessionFacts, path: string | undefined): Finding 
   return files[path] ? ['met', `${name} exists`] : ['unmet', `${name} is missing or empty`]
 }
 
+/** The owner accepted one commit. Nobody has looked at a later one. */
+function ownerAccepted({ git }: SessionFacts, { acceptedAt, acceptedTip }: WorkItem): Finding {
+  if (acceptedAt === undefined) return ['unmet', 'the owner has not accepted the work']
+  if (!git) return NO_GIT
+  if (acceptedTip === undefined) return ['unmet', 'the acceptance by the owner names no commit']
+  if (acceptedTip !== git.tip) return ['unmet', `the owner accepted ${shortSha(acceptedTip)}, not the tip ${shortSha(git.tip)}`]
+  return ['met', `the owner accepted ${shortSha(git.tip)}`]
+}
+
 /** The criteria about a pull request, once there is one that can meet them. */
 function pullRequestFinding(kind: CriterionKind, work: WorkItem, facts: SessionFacts): Finding {
   const missing = noPr(facts, work)
@@ -456,7 +493,7 @@ function evaluateOne(criterion: Criterion, work: WorkItem, facts: SessionFacts, 
     case 'file-exists':
       return fileExists(facts, criterion.path)
     case 'owner-accepted':
-      return work.acceptedAt !== undefined ? ['met', 'the owner accepted the work'] : ['unmet', 'the owner has not accepted the work']
+      return ownerAccepted(facts, work)
     default:
       return ['unknown', 'unknown criterion']
   }
