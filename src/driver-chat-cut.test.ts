@@ -267,6 +267,36 @@ describe('the second look at a chat', () => {
   }
 })
 
+describe('what the second look read of a chat', () => {
+  const [, message] = ENDS[5]
+  const cases: Array<[string, unknown, string]> = [
+    // The same first 200 characters, and the same row of the list.
+    ['another message', conversation('s1', ENDS[0][1]), 'asked-owner'],
+    ['one that is not proven', conversation('s1', message, { state: 'working' }), 'commit']
+  ]
+  for (const settings of [CHATS_ON, actSettings({ driverMode: 'observe', driverDriveChats: true })]) {
+    for (const [name, answer, rule] of cases) {
+      it(`counts in the next passes, so that nothing is called off twice: ${name}, ${settings.mode}`, async () => {
+        const { dir, world, pass, nudges } = setup(listed(message))
+        world.conversations.set('s1', conversation('s1', message))
+        let reads = 0
+        world.onCli = (args) => {
+          if (args[0] === 'agent' && args[1] === 'read' && ++reads === 2) world.conversations.set('s1', answer)
+        }
+        const calledOff = () => nudges().filter((e) => /called off/.test(e.detail ?? '')).length
+        await pass(settings)
+        assert.equal(calledOff(), 1, 'control')
+        for (let i = 0; i < 2; i++) {
+          world.now += 2 * MINUTE
+          await pass(settings)
+          assert.deepEqual([calledOff(), recordOf(dir, 's1').rule, recordOf(dir, 's1').intent, world.sent.length], [1, rule, null, 0])
+          assert.equal(world.chatsAsked.length, name === 'another message' ? 2 : 3 + i)
+        }
+      })
+    }
+  }
+})
+
 describe('a chat that can no longer be read', () => {
   const REPORT = ENDS[5][1]
   const conflict = pullRequest({ ci: 'success', mergeable: 'no' })

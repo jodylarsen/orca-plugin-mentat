@@ -7,7 +7,7 @@
 import { holdFact, holdReason, listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
 import { doubleHold } from './driver-double-holds'
 import { canonicalPath } from './driver-place'
-import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, mergesOfOthers, pinProblemOf, readChatAgain, readWorld, rulesFor, shadowOf, type FactContext, type FactDeps, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
+import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, mergesOfOthers, pinProblemOf, readChatNow, readWorld, rulesFor, shadowOf, type FactContext, type FactDeps, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
 import { errorText, type DriverPassDeps, type GateRunRequest, type Outcome, type PassRun } from './driver-pass-run'
 import { cleanText } from './driver-scrub'
 import type { DriverRuntimeSettings } from './driver-settings'
@@ -137,7 +137,7 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   if (draft) return draft
   // After the list, so that both show the same message: one written meanwhile is not the listed one.
   const listedNow = read.world.entries.find((e) => e.identity.key === judged.key)
-  const chats = listedNow && (await readChatAgain(deps, listedNow))
+  const chats = listedNow && (await readChatNow(deps, listedNow))
   // From here to the act nothing is waited for.
   const holds = deps.holds(undefined, deps.memory.repoNames ?? undefined)
   if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`

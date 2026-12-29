@@ -3,7 +3,7 @@
  * who is who, what holds a session back, and the facts about one session's worktree, pull request and
  * review. Nothing is written or sent here. A read that fails is unknown, never "none".
  */
-import { createChatMemory, needsReading, pruneChats, readChat, readChats, type ChatMemory, type ChatRead } from './driver-chat-message'
+import { createChatMemory, needsReading, pruneChats, readChatAgain, readChats, type ChatMemory, type ChatRead } from './driver-chat-message'
 import type { ChatReadCounts } from './driver-chat-types'
 import type { FolderTold } from './driver-folder-health'
 import type { CoordinatorLinks } from './coordinator-links'
@@ -578,9 +578,9 @@ export async function readChatMessages(deps: FactDeps, world: World, targets: re
   return counts
 }
 
-/** The conversation of this one chat as Orca has it now, past the memory of it, as before an action. */
-export async function readChatAgain({ cli }: FactDeps, { identity, agent }: SessionEntry): Promise<World['chats']> {
-  return needsReading(agent) ? new Map([[identity.sessionId, (await readChat(cli, agent)).read]]) : undefined
+/** The conversation of this one chat as Orca has it now, as before an action. */
+export async function readChatNow({ cli, memory }: FactDeps, { identity, agent }: SessionEntry): Promise<World['chats']> {
+  return needsReading(agent) ? new Map([[identity.sessionId, await readChatAgain(cli, agent, memory.chats)]]) : undefined
 }
 
 /** What `completeFacts` puts together. */

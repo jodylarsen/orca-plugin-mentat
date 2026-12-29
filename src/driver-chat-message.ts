@@ -141,6 +141,14 @@ function remember<T>(map: Map<string, T>, key: string, value: T): void {
   if (map.size > MAX_CHATS_KEPT) map.delete([...map.keys()][0])
 }
 
+/** One chat read again, past the memory of it, which then has what this read found: a text that is out of date must not come back in the next pass. */
+export async function readChatAgain(cli: CliRunner, agent: unknown, { known }: ChatMemory): Promise<ChatRead> {
+  const { read } = await readChat(cli, agent)
+  if ('message' in read) remember(known, sessionIdOf(agent), { row: rowOf(agent), message: read.message })
+  else known.delete(sessionIdOf(agent))
+  return read
+}
+
 /** Without the chats Orca no longer lists. */
 export function pruneChats({ known, askedAt }: ChatMemory, listed: ReadonlySet<string>): void {
   for (const map of [known, askedAt]) for (const id of [...map.keys()]) if (!listed.has(id)) map.delete(id)

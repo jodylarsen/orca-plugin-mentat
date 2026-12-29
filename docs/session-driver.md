@@ -991,7 +991,7 @@ A pass:
 from earlier in the pass: the session list, git, the forge past its cache, the review verdict, the
 roles, permission prompts, the owner's draft, pauses, exclusions and questions, the settings, the
 approved rules, and which session carries the worktree's work. The conversation of a chat with a long last message is read
-again too, past the memory of it; a chat that said something else since gets nothing. The slow reads come first. The driver
+again too, past the memory of it, which then has what this read found; a chat that said something else since gets nothing. The slow reads come first. The driver
 decides again on these facts and acts only when the same step comes out for the same facts; otherwise
 the action is called off and the journal says why.
 
