@@ -487,10 +487,11 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   })
   print(`CI: ${ci}`)
   if (ciBlocksReview(ci)) {
-    const report = await failingCiReport(forge, args.repo, head)
+    // Job logs are text from the forge: the token is taken out before the report is printed (a caller may keep the output) or stored.
+    const report = withoutSecret(await failingCiReport(forge, args.repo, head), token)
     print(report)
     saveVerdict(deps, outDir, identity(ci), { diffHash: null, round: null, verdict: 'error', errorKind: 'ci', providers: [] }, deltaFrom ? emptyDeltaFields(deltaFrom) : undefined)
-    return { exitCode: EXIT.ci, verdict: 'ci-failed', outDir, detail: `CI on head ${head} ended as "${ci}", so nothing was reviewed. ${withoutSecret(report, token).slice(0, CI_DETAIL_CHARS)}` }
+    return { exitCode: EXIT.ci, verdict: 'ci-failed', outDir, detail: `CI on head ${head} ended as "${ci}", so nothing was reviewed. ${report.slice(0, CI_DETAIL_CHARS)}` }
   }
   if (args.ciOnly) return { exitCode: EXIT.clean, verdict: 'ci-only' }
 
