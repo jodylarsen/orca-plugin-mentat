@@ -845,6 +845,38 @@ describe('a pass that does not end', () => {
     assert.deepEqual([s.service.view()?.watchdog, s.service.view()?.sessions.length], [undefined, 1])
   })
 
+  it('is notified again only after a pass that ended in time, in observe mode too', async () => {
+    const s = setup({ driverMode: 'observe' }, [session('s1'), tree()])
+    const { roles } = s.deps.facts
+    let release: (() => void) | null = null
+    /** The next read of the roles waits: only the first of a pass. */
+    let slow = false
+    const service = createDriverService({ ...s.deps, facts: { ...s.deps.facts, roles: async (lists) => {
+      if (slow) {
+        slow = false
+        await new Promise<void>((resolve) => (release = resolve))
+      }
+      return roles(lists)
+    } } })
+    services.push(service)
+    const slowPass = async (): Promise<void> => {
+      slow = true
+      const pass = service.passNow()
+      await s.timers.settle()
+      await s.timers.advance(LONG_PASS_MS)
+      assert.ok(service.view()?.watchdog)
+      release?.()
+      await pass
+      await s.timers.settle()
+    }
+    await slowPass()
+    await slowPass()
+    assert.equal(s.world.notes.length, 1, 'the same condition')
+    await service.passNow()
+    await slowPass()
+    assert.equal(s.world.notes.length, 2)
+  })
+
   it('leaves no timer behind when the driver stops', async () => {
     const s = hung()
     s.service.start()

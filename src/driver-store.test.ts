@@ -553,7 +553,7 @@ describe('heartbeat', () => {
   it('is null when missing or unusable', () => {
     assert.equal(readHeartbeat(paths), null)
     fs.mkdirSync(paths.dir, { recursive: true })
-    for (const text of ['{', '{"at":1}', 'null']) {
+    for (const text of ['{', '{"at":1}', 'null', JSON.stringify({ ...beat, notNotified: 'many' })]) {
       fs.writeFileSync(paths.heartbeatPath, text)
       assert.equal(readHeartbeat(paths), null, text)
     }

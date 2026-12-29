@@ -964,6 +964,20 @@ describe('what a pass writes', () => {
     assert.match(world.notes[4], /and 4 more/)
   })
 
+  it('notifies about no session in observe mode, counts what it left out and lists it all the same', async () => {
+    const list = Array.from({ length: 8 }, (_, i): [FakeSession, FakeTree] => [session(`s${i}`, { message: 'BLOCKED: no access' }), tree()])
+    const { dir, world, pass, journal } = setup(...list)
+    const observe = { settings: actSettings({ driverMode: 'observe' }) }
+    const { view } = await pass(observe)
+    assert.deepEqual([world.notes, readHeartbeat(driverPaths(dir))?.notNotified], [[], 8])
+    assert.deepEqual([view.escalations.length, journal('escalate').length], [8, 8])
+    world.now += 2 * MINUTE
+    await pass(observe)
+    assert.deepEqual([world.notes, readHeartbeat(driverPaths(dir))?.notNotified], [[], 0], 'the same news once')
+    await pass()
+    assert.deepEqual([world.notes, readHeartbeat(driverPaths(dir))?.notNotified], [[], undefined])
+  })
+
   it('counts every state and lists the driven sessions by urgency', async () => {
     const { pass } = setup([session('s1'), DIRTY], [session('s2', { message: 'BLOCKED: no access' }), tree()], [session('s3', { project: 'none' }), tree({ branch: 'main', dirty: 1 })])
     const { view } = await pass()

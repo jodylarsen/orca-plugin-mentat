@@ -34,6 +34,8 @@ export interface DriverHeartbeat {
   pid: number
   /** Orca's runtime at the last pass that judged the sessions, to notice a restart. */
   runtimeId?: string
+  /** Observe mode: the sessions with news at that pass that act mode would have notified about. */
+  notNotified?: number
 }
 
 export const JOURNAL_MAX_BYTES = 5 * 1024 * 1024
@@ -475,7 +477,8 @@ export function writeHeartbeat(paths: DriverPaths, beat: DriverHeartbeat): void 
 function isHeartbeat(value: unknown): value is DriverHeartbeat {
   if (!isObject(value)) return false
   const numbers = [value.at, value.durationMs, value.sessions, value.pid]
-  const { errors, runtimeId } = value
+  const { errors, runtimeId, notNotified } = value
+  if (notNotified !== undefined && !Number.isFinite(notNotified)) return false
   if (runtimeId !== undefined && typeof runtimeId !== 'string') return false
   return numbers.every(n => Number.isFinite(n)) && Array.isArray(errors) && errors.every(e => typeof e === 'string')
 }

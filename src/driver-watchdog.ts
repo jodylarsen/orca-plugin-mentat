@@ -12,8 +12,8 @@ export interface PassWatchdogDeps {
   now: () => number
   setTimer: (task: () => void, ms: number) => unknown
   clearTimer: (timer: unknown) => void
-  /** Called once per pass, when it has run too long. */
-  onHung: (text: string) => void
+  /** Called once per pass, when it has run too long. `isNews` is false when the pass before was too long as well. */
+  onHung: (text: string, isNews: boolean) => void
 }
 
 export interface PassWatchdog {
@@ -29,6 +29,7 @@ export interface PassWatchdog {
 
 export function createPassWatchdog(deps: PassWatchdogDeps): PassWatchdog {
   let pass: { began: number; doing: string; timer: unknown; late: boolean; hung: Promise<void> } | null = null
+  let lastWasLate = false
 
   const problem = (): string | undefined => {
     if (!pass?.late) return undefined
@@ -37,7 +38,10 @@ export function createPassWatchdog(deps: PassWatchdogDeps): PassWatchdog {
   }
 
   const end = (): void => {
-    if (pass) deps.clearTimer(pass.timer)
+    if (pass) {
+      deps.clearTimer(pass.timer)
+      lastWasLate = pass.late
+    }
     pass = null
   }
 
@@ -50,7 +54,7 @@ export function createPassWatchdog(deps: PassWatchdogDeps): PassWatchdog {
         if (!pass) return
         pass.late = true
         tell()
-        deps.onHung(problem() ?? '')
+        deps.onHung(problem() ?? '', !lastWasLate)
       }, LONG_PASS_MS)
       pass = { began: deps.now(), doing: 'starting', timer, late: false, hung }
     },

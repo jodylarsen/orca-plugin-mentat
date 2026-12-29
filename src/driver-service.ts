@@ -128,9 +128,9 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     now: deps.now,
     setTimer: deps.setTimer,
     clearTimer: deps.clearTimer,
-    onHung: (text) => {
+    onHung: (text, isNews) => {
       last ??= neverRan()
-      deps.notify('Mentat driver', text)
+      if (isNews) deps.notify('Mentat driver', text)
       deps.onView(true)
     }
   })

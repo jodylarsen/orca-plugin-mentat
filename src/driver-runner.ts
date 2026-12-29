@@ -28,7 +28,7 @@ import {
 import { entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
 import type { PolicyState } from './driver-policy-store'
 import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
-import type { DriverDecision, DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
+import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, driverRows } from './driver-view'
 import { openMerges } from './session-driver-merge'
 import { decideSession, initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
@@ -243,11 +243,16 @@ async function judgeSessions(run: PassRun): Promise<void> {
   })
 }
 
-/** One notification per session with news, at most five and one line for the rest. */
+const hasNews = ({ decision: { alarms, actions } }: Outcome): boolean => alarms.length > 0 || actions.some((a) => a.kind === 'escalate')
+
+/**
+ * One notification per session with news, at most five and one line for the rest. Observe mode only
+ * measures: it notifies about no session, the heartbeat counts what was left out.
+ */
 function notifyNews(run: PassRun): void {
-  const isNews = (d: DriverDecision): boolean => d.alarms.length > 0 || d.actions.some((a) => a.kind === 'escalate')
+  if (run.deps.settings.mode !== 'act') return
   const lines = [...run.outcomes.values()]
-    .filter((o) => isNews(o.decision))
+    .filter(hasNews)
     .map(({ target, decision }) => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`)
   const more = lines.length - MAX_NOTIFICATIONS
   const shown = more > 0 ? [...lines.slice(0, MAX_NOTIFICATIONS - 1), `and ${more + 1} more; see the Driver tab.`] : lines
@@ -306,7 +311,8 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   const recent = tail(deps, errors)
   const outcomes = off ? [] : run ? [...run.outcomes.values()] : null
   const runtimeId = work.runtimeId ?? readHeartbeat(deps.paths)?.runtimeId
-  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+  const notNotified = run && deps.settings.mode === 'observe' ? { notNotified: [...run.outcomes.values()].filter(hasNews).length } : {}
+  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified }
   try {
     writeHeartbeat(deps.paths, beat)
   } catch (err: unknown) {
