@@ -33,6 +33,8 @@ export interface ViewInput {
   previous?: DriverView
   /** How the pass's requests to the forges ended; absent when it did not get that far. */
   forges?: readonly ForgeHostReads[]
+  /** Why messages wait for a sender, or '' when none does; absent when the pass did not get that far. */
+  noSender?: string
 }
 
 const zeroCounts = (): Record<string, number> => Object.fromEntries(WORK_STATES.map((s) => [s, 0]))
@@ -119,6 +121,12 @@ function forgePart({ forges, off, previous, settings, now }: ViewInput): Pick<Dr
   return !off && previous?.forges && observedLately(previous, settings, now) ? { forges: previous.forges } : {}
 }
 
+/** The line about messages without a sender, kept like the forges' when a pass did not get that far. */
+function senderPart({ noSender, off, previous, settings, now }: ViewInput): Pick<DriverView, 'noSender'> {
+  const text = noSender ?? (!off && previous && observedLately(previous, settings, now) ? previous.noSender : '')
+  return text ? { noSender: text } : {}
+}
+
 /** The part of the view that follows the settings and the rules file at once, without a pass. */
 export function settingsPart(settings: DriverRuntimeSettings): Pick<DriverView, 'mode' | 'intervalSeconds' | 'settingsProblems' | 'actProjects' | 'driveChats' | 'disabledRules'> {
   return { mode: settings.mode, intervalSeconds: settings.intervalSeconds, settingsProblems: [...settings.problems], actProjects: [...settings.actProjects].sort(), driveChats: settings.driveChats === true, disabledRules: [...(settings.disabledRules ?? [])] }
@@ -135,6 +143,7 @@ export function buildDriverView(input: ViewInput): DriverView {
     ...(problems.length > 0 ? { error: problems.join('; ') } : {}),
     ...sessionPart(input),
     ...forgePart(input),
+    ...senderPart(input),
     gates: policy.view,
     recent: [...recent]
   }

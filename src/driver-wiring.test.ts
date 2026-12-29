@@ -283,6 +283,27 @@ describe('the forges', () => {
 })
 
 describe('the driver as wired', () => {
+  it('waits without a supervisor session, asks Orca for nothing, and sends as the one that comes', async () => {
+    const world = new FakeWorld()
+    world.add([session('s1', { worktree: realWorktree() }), tree()])
+    const sends: string[][] = []
+    let supervisor = ''
+    const cli: DriverWiringDeps['cli'] = async (args, options) => {
+      if (args[1] !== 'send') return world.cli(args, options)
+      sends.push(args)
+      return { messageId: 'msg_1' }
+    }
+    const driver = setupDriver(wiring({ cli, supervisorHandle: () => supervisor, settings: () => pluginSettings({ driverMode: 'act', driverActProjects: 'example' }) }))
+    for (let i = 0; i < 4; i++) assert.deepEqual(await driver.passNow(), { ok: true })
+    assert.deepEqual([sends, driver.view()?.sessions.map((s) => s.state)], [[], ['needs_commit']])
+    assert.match(driver.view()?.noSender ?? '', /^1 message waits: there is no supervisor session/)
+    supervisor = 'term_sup'
+    await driver.passNow()
+    driver.stop()
+    assert.deepEqual(sends.map((a) => a[a.indexOf('--from') + 1]), ['term_sup'])
+    assert.equal(driver.view()?.noSender, undefined)
+  })
+
   it('judges the sessions of a pass with real git facts', async () => {
     const world = new FakeWorld()
     world.add([session('s1', { worktree: realWorktree() }), tree()])

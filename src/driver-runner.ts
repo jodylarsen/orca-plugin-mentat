@@ -8,6 +8,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
+import { storedSender, trackSender, type SenderHealth } from './driver-sender'
 import { bootTimeMs, orcaRuntimeId } from './driver-facts'
 import { carryOut } from './driver-pass-actions'
 import {
@@ -285,6 +286,14 @@ function noteForges(run: PassRun, stored: unknown): { reads: ForgeHostReads[]; h
   return { reads, health }
 }
 
+/** What the pass learned about sending. Like a forge that does not answer, it is about the driver and no session, but only `act` mode sends. */
+function noteSender(run: PassRun, stored: unknown): SenderHealth | undefined {
+  if (run.deps.settings.mode !== 'act') return undefined
+  const { health, notify } = trackSender(stored, { problem: run.deps.senderProblem(), held: run.waitingForSender })
+  if (notify) tell(run, notify)
+  return health
+}
+
 function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, restarted: boolean): FactContext {
   return {
     deps,
@@ -302,6 +311,8 @@ interface Work {
   error?: string
   runtimeId?: string
   forges?: ReturnType<typeof noteForges>
+  /** Set when the pass got as far as sending. */
+  sending?: { health?: SenderHealth }
 }
 
 async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: number): Promise<Work> {
@@ -318,14 +329,15 @@ async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: num
   const runtimeId = (await orcaRuntimeId(deps.cli)) ?? before
   const restarted = before !== undefined && runtimeId !== before
   const ctx = contextOf(deps, policy, now, restarted)
-  const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems], blocked: world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0, simulated: { sent: 0, refused: 0, started: 0 } }
+  const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems], blocked: world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0, waitingForSender: 0, simulated: { sent: 0, refused: 0, started: 0 } }
   deps.onStep?.('reading and judging the work of each session')
   await judgeSessions(run)
   notifyNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
   const forges = noteForges(run, lastBeat?.forges)
-  return { run, forges, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+  const health = noteSender(run, lastBeat?.noSender)
+  return { run, forges, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
 }
 
 /** The pass's own report: heartbeat and view. Both are written also when the pass ended early. */
@@ -338,15 +350,16 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   const lastBeat = readHeartbeat(deps.paths)
   const runtimeId = work.runtimeId ?? lastBeat?.runtimeId
   const forges = work.forges?.health ?? forgesNotAsked(lastBeat?.forges)
+  const noSender = work.sending || off ? work.sending?.health : storedSender(lastBeat?.noSender)
   const leftOut = run ? sessionsWithNews(run, { observed: true }).length : 0
   const notNotified = run && (leftOut > 0 || deps.settings.mode === 'observe') ? { notNotified: leftOut } : {}
-  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified, ...(forges.length > 0 ? { forges } : {}) }
+  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified, ...(forges.length > 0 ? { forges } : {}), ...(noSender ? { noSender } : {}) }
   try {
     writeHeartbeat(deps.paths, beat)
   } catch (err: unknown) {
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
-  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
+  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
   const rows = outcomes && driverRows(outcomes, { now, stallMinutes: deps.settings.stallMinutes })
   return { view, ...(rows ? { rows } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
 }

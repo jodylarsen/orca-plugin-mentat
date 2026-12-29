@@ -115,6 +115,7 @@ function statusHtml(view, nowMs) {
     ${warningHtml(beat.warning)}
     ${warningHtml(seen?.warning)}
     ${warningHtml(view.watchdog)}
+    ${warningHtml(view.noSender)}
     ${forgesHtml(view.forges)}`
 }
 

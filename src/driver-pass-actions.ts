@@ -167,16 +167,19 @@ const nudgeRecord = ({ decision }: Plan, rule: NudgeRecord['rule'], at: number, 
   result
 })
 
+/** The message waits for a session to send it as (the guard `no-sender`). It was not sent and not refused: nothing is counted against the work. */
+function waitForSender(run: PassRun, plan: Plan, why: string): void {
+  if (plan.real) run.waitingForSender += 1
+  noteHold(run, plan, 'nudge', why)
+}
+
 /** Everything but the message: observe mode, or a project the driver may not act in. */
 async function simulateSend(run: PassRun, plan: Plan): Promise<void> {
   const confirmed = await confirmNudge(run, plan)
   if (typeof confirmed === 'string') return noteHold(run, plan, 'nudge', `called off: ${confirmed}`)
-  const problem = run.deps.senderProblem()
-  rememberSimulated(run, plan.record, nudgeRecord(plan, confirmed.nudge.rule, run.deps.now(), problem ? 'failed' : 'sent'))
-  if (problem) {
-    run.simulated.refused += 1
-    return noteHold(run, plan, 'nudge', problem)
-  }
+  const nobody = run.deps.senderProblem()
+  if (nobody) return waitForSender(run, plan, nobody)
+  rememberSimulated(run, plan.record, nudgeRecord(plan, confirmed.nudge.rule, run.deps.now(), 'sent'))
   run.simulated.sent += 1
   noteWould(run, plan, 'nudge')
 }
@@ -189,6 +192,12 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
   const confirmed = await confirmNudge(run, plan)
   if (typeof confirmed === 'string') return cancel(run, o, planned, confirmed)
   const { look, nudge } = confirmed
+  // Asked again, with nothing awaited from here to the sending: without a sender Orca is not asked, so it is no refusal.
+  const nobody = run.deps.senderProblem()
+  if (nobody) {
+    run.waitingForSender += 1
+    return cancel(run, o, planned, nobody)
+  }
   const at = run.deps.now()
   // Entered first: a message that is not in the ledger must not go out.
   const notEntered = inLedger(run, (ledger) => ledger.note({ id: requestKey, at, result: 'unknown' }))
@@ -207,6 +216,11 @@ const inOrder = (a: Plan, b: Plan): number => Number(b.real) - Number(a.real) ||
 /** Send the messages that are due, within the caps of the pass and the hour. */
 async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
   for (const plan of plans.filter((p) => nudgeOf(p.decision) && !p.o.recovered)) {
+    const nobody = run.blocked ? null : run.deps.senderProblem()
+    if (nobody) {
+      waitForSender(run, plan, nobody)
+      continue
+    }
     // The draft is looked for first: while there is one, the longer look is not worth its reads.
     const stopped = sendingStopped(run, plan) ?? (await draftProblem(run, plan.o.target.identity))
     if (stopped) noteHold(run, plan, 'nudge', stopped)
@@ -331,7 +345,8 @@ function noteStop(run: PassRun, { o, decision }: Plan): void {
   // Stored first: a line that is missing is better than one that comes again in every pass.
   const counted = (r: DriverRecord): Partial<DriverRecord> => (isNew && code ? { noWorkStops: withStop(r.noWorkStops, stop.at, run.now) } : {})
   if (!updateOutcome(run, o, (r) => ({ ...r, notedStop: stop, ...counted(r) })) || !isNew) return
-  const note = code ? noWorkNote(code, o.facts, stop) : stopNote(decision, o.facts, stop, run.deps.settings, run.now)
+  const read = code ? noWorkNote(code, o.facts, stop) : stopNote(decision, o.facts, stop, run.deps.settings, run.now)
+  const note = nudgeOf(decision) && run.deps.senderProblem() ? { ...read, guards: [...read.guards, 'no-sender' as const] } : read
   journal(run, [entryFor(run, { target: o.target, decision }, { event: 'stop', result: 'done', stop: note, detail: stopText(note) })])
 }
 

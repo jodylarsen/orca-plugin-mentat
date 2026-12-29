@@ -114,6 +114,8 @@ export interface PassRun {
   /** Messages Orca refused. */
   refused: number
   started: number
+  /** Messages that were due and waited, because there is no session to send them as. */
+  waitingForSender: number
   /** The same counts for what would have been done where the driver may not act. */
   readonly simulated: { sent: number; refused: number; started: number }
 }

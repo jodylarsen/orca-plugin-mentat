@@ -378,6 +378,9 @@ reason and, once per facts key, the journal gets a `would` entry.
     resume nudge names the step after it, so that step's switch holds it too. Only rules that send a
     nudge have a switch. A session that offers a step whose kind is off gets no answer; its question
     stays with the owner.
+12. There is a supervisor session to send as (`no-sender`). Without one the message waits: Orca is not asked,
+    so it is no refusal, nothing is counted, and it goes in the first pass that has a sender, after the usual
+    second look (§7).
 
 **Merges are off by default.** The kind `merge` has a setting of its own, `driverNudgeMerge`, off until
 the owner turns it on, whatever `driverDisabledRules` says. The default criteria check commits, CI and
@@ -597,7 +600,7 @@ Under `<stateDir>/driver/`:
 ```
 sessions/<host>__<sessionId>.json   one DriverRecord per session, written atomically
 journal.jsonl                        append-only JournalEntry lines, rotated at 5 MB (one old file kept)
-heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId, notNotified, forges }
+heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId, notNotified, forges, noSender }
 driver.lock                          held by the running loop
 gate-logs/<session>/<tip12>-<gate>.log
 deliveries.json                      when each message of the last 24 hours went out, or may have
@@ -697,7 +700,7 @@ written before anything is sent, in both modes (`src/driver-stops.ts`). It has t
 its progress key, every guard that kept it back by its name (`idle-time`, `chat`, `dirty`, ...), or the
 rule that came before the step (a question, a prompt, a blocker), the idle time still to pass, and how
 the last message was read: `none`, `question`, `offer`, `waiting-owner`, `blocker` or `not-read`. It
-quotes no message. A restart, or a stop that only gets another name, writes no second line. The owner's
+quotes no message. A message that is due and has no session to be sent as names the guard `no-sender`. A restart, or a stop that only gets another name, writes no second line. The owner's
 draft and the caps per hour and per pass are looked at only right before sending, so they are not in
 it: the `would` or `nudge` line has them. A stop of paused work names the rule `paused` and no step, because
 the step is not looked for; lifting the pause writes no second line for the same stop. A session without a work item gets the line of §3.
@@ -738,6 +741,12 @@ up is no outage. The count of silent passes and whether the owner was told are k
 does to a decision is in §4. A failed request for the CI state takes nothing from the pull request that was read
 before it: only the CI state is unknown.
 
+**No session to send as.** While messages wait for a supervisor session in `act` mode, the heartbeat
+(`noSender`) and the Driver tab have one line with their number, and no session raises a notification for it
+(`src/driver-sender.ts`). After three passes in a row in which messages waited, one notification goes out; the
+next needs a sender first. A pass with nothing to send, and one that broke off, neither lengthens the stretch
+nor ends it. The stretch is kept in the heartbeat, so a reload does not repeat what was told.
+
 ## 8. Settings
 
 | Key | Default | Meaning |
@@ -761,7 +770,7 @@ rounded or moved into range without a word.
 
 ## 9. Panel
 
-A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer (§7); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
+A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer and one for messages without a session to send them as (§7); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
 the sessions without a work item that stopped in the last day (§3); the escalation list, with
 **Acknowledge the merge** for a merge without its checks; the driven
 sessions with state, reason, next step, criteria marks and why an action is held (a session whose state
@@ -871,7 +880,7 @@ and from files in the state folder, and the worker runs as the same user as the 
 - Paused and excluded projects are never acted on.
 - Local sessions only. Sessions on paired hosts are not listed and not judged.
 - A nudge is sent as the supervisor session, as every mail from Mentat is. With no supervisor session
-  nothing is sent, and the journal says so.
+  nothing is sent, and the journal, the heartbeat and the Driver tab say so (§7).
 - The Forgejo or Gitea address and token file are the ones in the `prReview*` settings. The GitHub
   token is the environment variable `GH_TOKEN` or `GITHUB_TOKEN` of the Orca process; with neither,
   GitHub pull requests count as not set up. A token is read when a request needs it and is never

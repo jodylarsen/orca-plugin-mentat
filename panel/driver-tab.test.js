@@ -48,7 +48,7 @@ test('driver tab: every dynamic field is escaped', () => {
   const project = { project: XSS, base: XSS, repo: XSS, host: XSS, criteria: [XSS], gates: [gate({ id: XSS, kind: XSS, command: XSS, cwd: XSS, timeoutSeconds: XSS, available: XSS, last: run })], missingKinds: [XSS] }
   const v = view({
     mode: XSS, error: XSS, watchdog: XSS, driveChats: XSS, disabledRules: [XSS], actProjects: [XSS], settingsProblems: [XSS], sessions: [s, { ...s, prUrl: XSS }], escalations: [s, { ...s, key: `${XSS}2` }], counts: { blocked: XSS },
-    sessionTotal: XSS, escalationTotal: XSS, lastObservedAt: XSS, forges: [{ host: XSS, problem: XSS, note: XSS }],
+    sessionTotal: XSS, escalationTotal: XSS, lastObservedAt: XSS, noSender: XSS, forges: [{ host: XSS, problem: XSS, note: XSS }],
     gates: rules({ file: XSS, sha256: XSS, problems: [XSS], projects: [project], active: [project] }),
     recent: [entry, { ...entry, event: XSS, result: XSS }, { ...entry, event: 'alarm' }, { ...entry, event: 'stop' }, { ...entry, event: 'owner' }, { ...entry, event: 'forge' }]
   })
@@ -355,4 +355,8 @@ test('driver tab: work that only lacks its merge is shown as waiting for one, no
   const shown = (over) => render(view({ sessions: [session({ held, ...over })] }))
   assert.match(shown({ waitsForMerge: true }), /Waiting for a merge:<\/span> the driver does not ask for merges/)
   assert.match(shown({}), /Held back:<\/span> the driver does not ask for merges/)
+})
+
+test('driver tab: says in one line that messages wait for a session to send them as', () => {
+  assert.match(render(view({ noSender: '2 messages wait: there is no supervisor session.' })), /Warning: 2 messages wait: there is no supervisor session\./)
 })

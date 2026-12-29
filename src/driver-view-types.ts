@@ -172,6 +172,8 @@ export interface DriverView {
   escalationTotal?: number
   /** The forge hosts the last pass read pull requests from, or would have. */
   forges?: ForgeHostView[]
+  /** Messages of the last pass wait because there is no supervisor session to send them as: the line that says so. */
+  noSender?: string
   gates: DriverGatesView
   /** Newest first, capped. */
   recent: JournalEntry[]
