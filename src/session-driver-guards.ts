@@ -3,7 +3,7 @@
  * guards on the session and the settings, and the budgets that keep nudges bounded. Pure.
  */
 import { createHash } from 'node:crypto'
-import type { DriverRecord, DueStep, DriverSettings, GuardId, NudgeRecord, RuleId, SessionFact, SessionFacts, SessionIdentity, WorkState } from './driver-types'
+import type { DriverRecord, DueStep, DriverSettings, GuardId, HoldFact, NudgeRecord, RuleId, SessionFact, SessionFacts, SessionIdentity, WorkState } from './driver-types'
 import type { AgentState } from './protocol'
 import { siblingReason } from './driver-listed-twice'
 import type { NudgeStep } from './session-driver-nudges'
@@ -72,6 +72,9 @@ export const observedBecause = (settings: ActSettings, project: string): Held[] 
 }
 
 export const isObserved = (settings: ActSettings, project: string): boolean => observedBecause(settings, project).length > 0
+
+/** The owner paused the session or its project. Such a session is also left out of the supervisor's check, whatever else is true of it. */
+export const isPaused = ({ projectPaused, agentPaused }: HoldFact): boolean => projectPaused || agentPaused
 
 /** Since when the session is idle. A turn between two passes can leave the status and its time as they were. */
 export const idleSince = ({ statusSince, lastTurnEndedAt = 0 }: SessionFact): number => Math.max(statusSince, lastTurnEndedAt)

@@ -9,6 +9,7 @@ import type { DriverRuntimeSettings } from './driver-settings'
 import { NO_WORK_TEXT, noWorkCode, recentStops } from './driver-stops'
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, WithoutWorkView } from './driver-types'
 import { needsDecision, sessionView } from './session-driver'
+import { isPaused } from './session-driver-guards'
 import { effectiveDefaultCriteria, adoptWork, baseNotFound } from './work-item'
 import { WORK_STATES, workStateUrgency } from './work-states'
 
@@ -90,9 +91,10 @@ export function observedLately(view: Pick<DriverView, 'lastObservedAt'>, setting
   return typeof at === 'number' && now - at <= freshForMs(settings)
 }
 
-/** Every row with work and every row that needs a decision. The view shows the first of each. */
+/** What the supervisor's check is made from: every row with work and every row that needs a decision, but none of a paused session. */
 export function driverRows(outcomes: readonly Outcome[], timing: { now: number; stallMinutes: number }): DriverSessionView[] {
   return outcomes
+    .filter((o) => !isPaused(o.facts.holds))
     .map((o) => ({ row: rowOf(o), driven: o.record.work !== null }))
     .filter(({ row, driven }) => driven || needsDecision(row, timing))
     .map(({ row }) => row)

@@ -27,7 +27,7 @@ import type {
 } from './driver-types'
 import { DOUBLE_HOLD_TEXT, type DoubleHold, type SiblingListing } from './driver-listed-twice'
 import type { ForgePart, PinFact } from './driver-forge-types'
-import { isBlockedByText, type Due } from './session-driver-guards'
+import { isBlockedByText, isPaused, type Due } from './session-driver-guards'
 import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
 import {
   commitStep,
@@ -206,7 +206,7 @@ function worktreeMoved({ input: { record, facts }, work, unacknowledged }: Conte
   if (on === undefined || !work) return null
   const where = `The session is gone, and the worktree is now on ${on === '' ? 'no branch' : `another branch (${quoteName(on)})`}`
   if (finishedBefore(record, record?.lastTip)) return { state: 'done', rule: 'done', reason: `${where}${unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''}.` }
-  if (facts.holds.projectPaused || facts.holds.agentPaused) return null
+  if (isPaused(facts.holds)) return null
   const tip = record?.lastTip
   return {
     state: 'session_lost',
@@ -226,6 +226,12 @@ function heldWithDouble(held: DoubleHold): Verdict {
   return factsUnknown(reason)
 }
 
+/** Rule 5. */
+function pausedRule({ input: { facts: { holds } } }: Context): Verdict | null {
+  if (!isPaused(holds)) return null
+  return { state: 'paused', rule: 'paused', reason: `The ${holds.projectPaused ? 'project' : 'agent'} is paused.` }
+}
+
 /** Rules 1 to 5: sessions the driver leaves alone, and facts without which there is no work item. */
 function leaveAloneRules(ctx: Context): Verdict | null {
   const { role, holds, git } = ctx.input.facts
@@ -241,12 +247,11 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(shadowedBy, 80)}.`)
   const moved = worktreeMoved(ctx)
   if (moved) return moved
-  if (!git && ctx.input.facts.worktreeOn === undefined) return goneForGood(ctx) ?? gitUnknown(ctx.input.facts)
+  // A pause is known whatever git says: what cannot be read is no news while the owner wants nothing done.
+  if (!git && ctx.input.facts.worktreeOn === undefined) return goneForGood(ctx) ?? pausedRule(ctx) ?? gitUnknown(ctx.input.facts)
   if (!ctx.work && doubleHeld) return heldWithDouble(doubleHeld)
   if (!ctx.work) return leave('no-work', `There is no work item: ${ctx.noWork}.`)
-  if (holds.projectPaused) return { state: 'paused', rule: 'paused', reason: 'The project is paused.' }
-  if (holds.agentPaused) return { state: 'paused', rule: 'paused', reason: 'The agent is paused.' }
-  return null
+  return pausedRule(ctx)
 }
 
 /** Rules 5a to 7, before the holds. */

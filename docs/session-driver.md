@@ -259,11 +259,11 @@ action is due, subject to the guards in §4.2.
 |---|---|---|---|---|
 | 1 | Role unknown, or supervisor, question or briefing session | `unmanaged` | `role` | none |
 | 2 | Project excluded | `unmanaged` | `role` | none |
-| 3 | Git facts not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
+| 3 | Git facts not read, and neither the project nor the agent paused | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 3a | As 3, and the session and its worktree are both gone: work that was finished at the last pass that could tell | `done` | `done` | none |
 | 3b | The session is gone, and its worktree is on another branch than its work, or on none | `session_lost` with a reason that says so; `done` when the work was finished; `paused` as in 5 | `session-lost` / `done` / `paused` | escalate, once for the tip |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
-| 5 | Project or agent paused | `paused` | `paused` | none |
+| 5 | Project or agent paused; comes before 3, not before 3a or 4 | `paused` | `paused` | none; never in the supervisor's check (§4.5) |
 | 5a | Every criterion met or merged without it (§3), session still open, and this work or work on an earlier branch of the session was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list |
 | 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 or guard 13 (§4.2) hold it |
 | 7 | Every criterion met or merged without it. For a session that is listed and can be reached, rules 9 to 12 come before it; a question in the last message (14) does not | `done` | `done` | none |
@@ -586,6 +586,11 @@ supervisor's check. It is judged, journalled and listed on the Driver tab like a
 at all, and in `act` mode none of the sessions, states and counts of a project outside
 `driverActProjects` is in it. A supervisor that reads of a session may act on it, so a fault of the
 driver would reach the session after all.
+
+**Nor about a paused one.** A session that is paused, or whose project is, is not in the block whatever else
+is true of it (`isPaused`, `driverRows`): the owner wants nothing done there. A merge without its checks in a
+paused project still raises its notification and is on the owner's list, and so is the alarm that a
+repository's git settings changed.
 
 The block has at most 6,000 characters (`MAX_CHECK_NOTE_CHARS`), of which the list has 4,000
 (`MAX_NOTE_CHARS`) and 20 sessions, the most urgent first. Its last line says how many were left out and

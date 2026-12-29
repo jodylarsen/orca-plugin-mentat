@@ -60,7 +60,7 @@ const FINISHED: ReadonlySet<WorkState> = new Set<WorkState>(['merged', 'done', '
 
 export interface DriverPassResult {
   view: DriverView
-  /** Every row with work or in need of a decision, also those the view leaves out. Absent when the sessions were not judged. */
+  /** The rows for the supervisor's check, also those the view leaves out. Absent when the sessions were not judged. */
   rows?: DriverSessionView[]
   /** Why the pass sent and ran nothing, or null. */
   blocked?: string | null
