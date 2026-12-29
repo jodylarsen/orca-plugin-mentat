@@ -189,6 +189,17 @@ export function resolveOrcaCli(): string {
 
 export type CliRunner = (args: string[], options?: { timeoutMs?: number; stdin?: string }) => Promise<any>
 
+/** Orca answered the command with an error, so it refused it. Every other failure leaves open what happened. */
+export class OrcaCliError extends Error {
+  readonly code: string
+
+  constructor(message: string, code: string) {
+    super(message)
+    this.name = 'OrcaCliError'
+    this.code = code
+  }
+}
+
 export const defaultCliRunner: CliRunner = async (args, options = {}) => {
   const cli = resolveOrcaCli()
   const timeoutMs = options.timeoutMs ?? 20000
@@ -213,7 +224,7 @@ export const defaultCliRunner: CliRunner = async (args, options = {}) => {
               return
             }
             const msg = parsed?.error?.message || parsed?.error || `Orca CLI error: ${args.slice(0, 2).join(' ')}`
-            reject(new Error(String(msg)))
+            reject(parsed?.ok === false ? new OrcaCliError(String(msg), String(parsed.error?.code ?? '')) : new Error(String(msg)))
             return
           } catch {
             // fall through
@@ -1978,6 +1989,8 @@ export interface WakeOptions {
    * A failure is logged and never fails the wake.
    */
   onSelfReviewFinished?: (check: number) => void | Promise<void>
+  /** The session driver's list for the supervisor, added at the end of every check; '' adds nothing. */
+  driverNote?: () => string
 }
 
 /** What a wake reports while it runs, so its state and its log line can be written at the end. */
@@ -2133,6 +2146,16 @@ function liveAgentSessions(terminals: any[], agents: any[]): Set<string> {
   )
 }
 
+/** The driver's list; a check goes out without it when it cannot be made. */
+function readDriverNote(opts: WakeOptions): string {
+  try {
+    return opts.driverNote?.() ?? ''
+  } catch (err: unknown) {
+    opts.logError?.('driver', `The driver's note is missing from the check: ${errorMessage(err)}`)
+    return ''
+  }
+}
+
 async function performWake(
   settings: PluginSettings,
   mode: WakeMode,
@@ -2231,6 +2254,8 @@ async function performWake(
       }
       body = `${body}\n\n${notes.join(' ')}`
     }
+    const driver = readDriverNote(opts)
+    if (driver) body = `${body}\n\n${driver}`
     return check.resend ? `${resendNote(wake, cycle, nowMs)}\n\n${body}` : body
   }
 

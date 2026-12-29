@@ -1,0 +1,322 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { mockHost, mountWorker } from 'orca/testing'
+import { BRIEFING_LEDGER_KEY } from './briefing-runner'
+import type { NudgeRequest } from './driver-pass-run'
+import { driverPaths } from './driver-store'
+import type { SessionIdentity } from './driver-types'
+import { createForgeLookup, readHolds, readRoles, reviewRunsDir, sendDriverNudge, setupDriver, type DriverWiringDeps } from './driver-wiring'
+import { FakeWorld, pluginSettings, session, tree } from './fixtures/driver-fakes'
+import { PR_REVIEW_CONFIG_FILE } from './pr-review'
+import { policySha256 } from './quality-gates'
+import { defaultPaths, OrcaCliError, type SupervisorPaths } from './supervisor-state'
+import activate, { deactivate } from './worker'
+import { workStateMachineView } from './work-states'
+
+const dirs: string[] = []
+afterEach(() => {
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+})
+
+function tempPaths(): SupervisorPaths {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-wiring-'))
+  dirs.push(home)
+  // All below the temp folder: the state folder's default place depends on the system.
+  const paths = { ...defaultPaths(home), stateDir: path.join(home, 'state'), pausedPath: path.join(home, 'state', 'paused.json'), askSessionsPath: path.join(home, 'state', 'ask-sessions.json'), plansDir: path.join(home, 'plans') }
+  for (const dir of [paths.stateDir, paths.plansDir]) fs.mkdirSync(dir, { recursive: true })
+  return paths
+}
+
+/** A real worktree on a branch of its own, with one commit and one file that is not committed. */
+function realWorktree(): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-wiring-git-')))
+  dirs.push(dir)
+  const [repo, worktree] = [path.join(dir, 'repo'), path.join(dir, 'topic')]
+  // Not the machine's own git settings: they could sign commits or run hooks.
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' } as NodeJS.ProcessEnv
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', ...args], { env, stdio: 'ignore' })
+  git('init', '-b', 'main', repo)
+  git('-C', repo, 'commit', '--allow-empty', '-m', 'first')
+  git('-C', repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+  git('-C', repo, 'worktree', 'add', '-b', 'topic', worktree)
+  fs.writeFileSync(path.join(worktree, 'new.txt'), 'new')
+  return worktree
+}
+
+function wiring(over: Partial<DriverWiringDeps> = {}): DriverWiringDeps {
+  const paths = tempPaths()
+  return {
+    settings: () => pluginSettings(),
+    paths: () => paths,
+    cli: async () => ({}),
+    supervisorHandle: () => 'term_sup',
+    readStored: async () => undefined,
+    notify: () => {},
+    logError: () => {},
+    onView: () => {},
+    env: {},
+    ...over
+  }
+}
+
+const TERMINAL = { key: 'local:s1', kind: 'terminal', handle: 'term_s1', sessionId: 's1' } as SessionIdentity
+const CHAT = { key: 'local:s2', kind: 'chat', sessionId: 's2' } as SessionIdentity
+const nudge = (identity: SessionIdentity): NudgeRequest => ({ identity, subject: 'Next step', body: 'Commit your work.', requestKey: 'key-1' })
+
+describe('a message to a session', () => {
+  const sendTo = async (identity: SessionIdentity, answer: () => unknown = () => ({ messageId: 'msg_1' }), supervisor: string | null = 'term_sup') => {
+    const calls: Array<{ args: string[]; stdin?: string }> = []
+    const cli = async (args: string[], options?: { stdin?: string }) => {
+      calls.push({ args, stdin: options?.stdin })
+      return answer()
+    }
+    return { calls, res: await sendDriverNudge({ cli, supervisorHandle: () => supervisor }, nudge(identity)) }
+  }
+  const fail = (err: unknown) => () => {
+    throw err
+  }
+
+  it('is mailed as a question from the supervisor, with the text on stdin', async () => {
+    const { calls, res } = await sendTo(TERMINAL)
+    assert.deepEqual(res, { result: 'sent', requestId: 'msg_1' })
+    assert.deepEqual(calls, [
+      {
+        args: ['orchestration', 'send', '--environment', 'local', '--from', 'term_sup', '--to', 'term_s1', '--type', 'question', '--subject', 'Next step', '--body-file', '-'],
+        stdin: 'Commit your work.'
+      }
+    ])
+  })
+
+  it('goes to a chat by its session ID', async () => {
+    const { calls } = await sendTo(CHAT)
+    assert.equal(calls[0].args[calls[0].args.indexOf('--to') + 1], 'orca_session_id:s2')
+  })
+
+  it('failed when Orca refused it, and is unknown after anything that leaves the delivery open', async () => {
+    const cases: Array<[unknown, string]> = [
+      [new OrcaCliError('No such terminal', 'not_found'), 'failed'],
+      [new OrcaCliError('The runtime timed out', 'runtime_timeout'), 'unknown'],
+      [new OrcaCliError('Delivery is unknown', 'send_unknown'), 'unknown'],
+      [new Error('Command failed: SIGTERM'), 'unknown'],
+      ['odd', 'unknown']
+    ]
+    for (const [err, want] of cases) assert.equal((await sendTo(TERMINAL, fail(err))).res.result, want, String(err))
+  })
+
+  it('is not sent without a sender or an address', async () => {
+    for (const supervisor of ['', null]) {
+      const { calls, res } = await sendTo(TERMINAL, undefined, supervisor)
+      assert.deepEqual([calls.length, res.result], [0, 'failed'])
+    }
+    const { calls, res } = await sendTo({ ...TERMINAL, handle: '' })
+    assert.deepEqual([calls.length, res.result], [0, 'failed'])
+  })
+})
+
+describe('roles', () => {
+  it('come from the supervisor, the question sessions and the briefing record', async () => {
+    const deps = wiring({
+      settings: () => pluginSettings({ supervisorTerminal: 'term_set' }),
+      readStored: async (key) => (key === BRIEFING_LEDGER_KEY ? { sessions: { b1: ['term_brief'] } } : undefined)
+    })
+    fs.writeFileSync(deps.paths().askSessionsPath, '["term_ask"]')
+    assert.deepEqual(await readRoles(deps), { supervisorHandles: ['term_sup', 'term_set'], askSessions: ['term_ask'], briefingHandles: ['term_brief'] })
+  })
+
+  it('are unknown, not empty, when a source cannot be read', async () => {
+    const deps = wiring({ supervisorHandle: () => null, readStored: () => Promise.reject(new Error('no storage')) })
+    fs.writeFileSync(deps.paths().askSessionsPath, '{')
+    assert.deepEqual(await readRoles(deps), { supervisorHandles: null, askSessions: null, briefingHandles: null })
+  })
+})
+
+describe('holds', () => {
+  it('are empty when nothing was ever paused or asked', () => {
+    const res = readHolds(wiring())
+    assert.ok('sources' in res)
+    assert.deepEqual([res.sources.pausedProjects.size, res.sources.openQuestionHandles?.size ?? 0], [0, 0])
+  })
+
+  it('name the paused projects', () => {
+    const deps = wiring()
+    fs.writeFileSync(deps.paths().pausedPath, '{"projects":["example"]}')
+    const res = readHolds(deps)
+    assert.ok('sources' in res && res.sources.pausedProjects.has('example'))
+  })
+
+  for (const text of ['{', '[]', 'null', '"x"', '{"projects":"example"}', '{"agents":{}}']) {
+    it(`are an error when the paused list holds ${text}`, () => {
+      const deps = wiring()
+      fs.writeFileSync(deps.paths().pausedPath, text)
+      assert.ok('error' in readHolds(deps))
+    })
+  }
+
+  it('are an error when owner questions exist but the project list is missing or names nothing', () => {
+    const deps = wiring()
+    const { plansDir } = deps.paths()
+    fs.mkdirSync(path.join(plansDir, 'decisions'))
+    fs.writeFileSync(path.join(plansDir, 'decisions', 'example.json'), '[]')
+    assert.ok('error' in readHolds(deps))
+    fs.writeFileSync(path.join(plansDir, 'projects'), '!!')
+    assert.ok('error' in readHolds(deps))
+    fs.writeFileSync(path.join(plansDir, 'projects'), 'example\n')
+    assert.ok('sources' in readHolds(deps))
+  })
+})
+
+describe('the forges', () => {
+  const TOKEN = 'secret-token-123'
+  const writeConfig = (deps: DriverWiringDeps, settings: Record<string, unknown>) =>
+    fs.writeFileSync(path.join(deps.paths().stateDir, PR_REVIEW_CONFIG_FILE), JSON.stringify({ settings }))
+  const recorded = (over: Partial<DriverWiringDeps> = {}) => {
+    const asked: Array<{ url: string; auth?: string }> = []
+    const deps = wiring({
+      fetchFn: async (url, init) => {
+        asked.push({ url, auth: init.headers.Authorization })
+        throw new Error(`refused ${init.headers.Authorization}`)
+      },
+      ...over
+    })
+    return { asked, deps, lookup: createForgeLookup(deps) }
+  }
+
+  it('are not asked without a token or an address', async () => {
+    const { asked, lookup } = recorded()
+    assert.equal((await lookup('github.com', 'owner/repo', 'topic')).source, 'unconfigured')
+    assert.equal((await lookup('forge.example', 'owner/repo', 'topic')).source, 'unconfigured')
+    assert.deepEqual(asked, [])
+  })
+
+  it('takes the GitHub token from the environment and shows it in no result', async () => {
+    const { asked, lookup } = recorded({ env: { GITHUB_TOKEN: TOKEN } })
+    const res = await lookup('github.com', 'owner/repo', 'topic')
+    assert.ok(asked.length > 0 && asked.every((a) => a.auth?.includes(TOKEN)))
+    assert.equal(res.source, 'error')
+    assert.doesNotMatch(JSON.stringify(res), /secret/)
+  })
+
+  it('takes the address and the token file from the review settings, also when they change later', async () => {
+    const { asked, deps, lookup } = recorded()
+    const tokenFile = path.join(deps.paths().home, 'token')
+    writeConfig(deps, { prReviewForgeApiUrl: 'https://forge.example/api/v1', prReviewTokenFile: tokenFile })
+    assert.deepEqual(await lookup('forge.example', 'owner/repo', 'topic'), { pr: null, source: 'error' }, 'an unreadable token file is an error')
+    assert.equal(asked.length, 0)
+    fs.writeFileSync(tokenFile, `${TOKEN}\n`)
+    writeConfig(deps, { prReviewForgeApiUrl: 'https://other.example/api/v1', prReviewTokenFile: tokenFile })
+    await lookup('other.example', 'owner/repo', 'topic')
+    assert.ok(asked[0].url.startsWith('https://other.example/') && asked[0].auth?.includes(TOKEN))
+  })
+
+  it('knows the folder of review runs only when the review tool is set up', () => {
+    const deps = wiring()
+    const { stateDir } = deps.paths()
+    assert.equal(reviewRunsDir(stateDir), null)
+    const forge = { prReviewForgeApiUrl: 'https://forge.example/api/v1', prReviewTokenFile: '/work/token' }
+    writeConfig(deps, forge)
+    assert.equal(reviewRunsDir(stateDir), null)
+    writeConfig(deps, { ...forge, prReviewClaudeCommand: 'claude' })
+    assert.equal(reviewRunsDir(stateDir), path.join(stateDir, 'pr-review'))
+  })
+})
+
+describe('the driver as wired', () => {
+  it('judges the sessions of a pass with real git facts', async () => {
+    const world = new FakeWorld()
+    world.add([session('s1', { worktree: realWorktree() }), tree()])
+    const deps = wiring({ cli: world.cli })
+    const driver = setupDriver(deps)
+    assert.deepEqual(await driver.passNow(), { ok: true })
+    driver.stop()
+    assert.deepEqual(driver.view()?.sessions.map((s) => [s.key, s.state]), [['local:s1', 'needs_commit']])
+  })
+})
+
+describe('the worker', () => {
+  const RULES = JSON.stringify({ schema: 1, projects: { example: { base: 'main', gates: [] } } })
+
+  async function mount(settings: Record<string, string | boolean | number> = {}) {
+    const paths = tempPaths()
+    const world = new FakeWorld()
+    world.add([session('s1', { worktree: realWorktree() }), tree()])
+    const calls: string[][] = []
+    const cli = async (args: string[]) => {
+      calls.push(args)
+      return world.cli(args).catch((err: unknown) => {
+        if (args[0] === 'worktree' && args[1] === 'ps') throw err
+        return {}
+      })
+    }
+    const policyFile = path.join(paths.home, 'rules.json')
+    const host = mockHost({ settings: { supervisorTerminal: '', clockEnabled: false, driverPolicyFile: policyFile, ...settings } })
+    const w = await mountWorker(
+      {
+        default: (orca) =>
+          activate(orca, { paths, cli, probeLock: async () => false, acquireLock: async () => null as any, releaseLock: () => {}, disableTimers: true }),
+        deactivate
+      },
+      { host }
+    )
+    return { paths, world, calls, policyFile, host, w }
+  }
+
+  it('does not judge sessions before it knows whether there is a supervisor', async () => {
+    const { paths, w } = await mount()
+    await w.request('driver.passNow', {}).then(
+      () => assert.fail('the pass must report that the roles are not known'),
+      (err: Error) => assert.match(err.message, /role|supervisor/i)
+    )
+    const { sessionsDir } = driverPaths(paths.stateDir)
+    assert.deepEqual(fs.existsSync(sessionsDir) ? fs.readdirSync(sessionsDir) : [], [])
+    await w.deactivate()
+  })
+
+  it('has the work states in the snapshot at once and the view after a pass', async () => {
+    const { w, calls } = await mount()
+    const first = (await w.request('supervisor.refresh')) as any
+    assert.deepEqual(first.workStateMachine, JSON.parse(JSON.stringify(workStateMachineView())))
+    assert.equal(first.driver, undefined)
+    const { snapshot } = (await w.request('driver.passNow', {})) as any
+    assert.deepEqual([snapshot.driver.mode, snapshot.driver.sessions.map((s: any) => s.key)], ['observe', ['local:s1']])
+    const cached = (await w.request('supervisor.snapshot')) as any
+    assert.equal(cached.driver.lastPassAt, snapshot.driver.lastPassAt)
+    assert.equal(calls.some((c) => c[1] === 'send' || c[1] === 'launch'), false)
+    await w.deactivate()
+  })
+
+  it('stores a mode it knows and refuses any other', async () => {
+    const { host, w } = await mount()
+    await w.request('supervisor.refresh')
+    await w.request('driver.passNow', {})
+    const { snapshot } = (await w.request('driver.setMode', { mode: 'act' })) as any
+    assert.equal(snapshot.driver.mode, 'act')
+    const saved = host.callsOf('settings.set') as unknown[]
+    assert.ok(JSON.stringify(saved).includes('driverMode'))
+    for (const input of [{ mode: 'go' }, {}, null, []]) await assert.rejects(w.request('driver.setMode', input as any))
+    await w.deactivate()
+  })
+
+  it('approves the rules it showed, and turns a refusal into a failed request', async () => {
+    const { policyFile, w } = await mount()
+    fs.writeFileSync(policyFile, RULES)
+    await w.request('supervisor.refresh')
+    const shown = ((await w.request('driver.passNow', {})) as any).snapshot.driver.gates
+    assert.deepEqual([shown.approved, shown.sha256], [false, policySha256(RULES)])
+    await assert.rejects(w.request('driver.approvePolicy', { sha256: 'f'.repeat(64) }))
+    const { snapshot } = (await w.request('driver.approvePolicy', { sha256: shown.sha256 })) as any
+    assert.equal(snapshot.driver.gates.approved, true)
+    await w.deactivate()
+  })
+
+  it('refuses criteria and acceptance for a session it does not know', async () => {
+    const { w } = await mount()
+    await w.request('supervisor.refresh')
+    await assert.rejects(w.request('driver.setCriteria', { key: 'local:none', criteria: ['committed'] }))
+    await assert.rejects(w.request('driver.accept', { key: 7 }))
+    await w.deactivate()
+  })
+})

@@ -5,6 +5,7 @@ import { describe, it } from 'node:test'
 import { DRIVER_SETTING_DEFAULTS, driverSettingsFrom } from './driver-settings'
 import type { PluginSettings } from './protocol'
 import { DEFAULT_DRIVER_SETTINGS } from './session-driver'
+import { parseCriteriaList } from './work-item'
 
 const HOME = '/home/example'
 const WIN_HOME = 'C:\\Users\\example'
@@ -120,5 +121,12 @@ describe('driver settings', () => {
       assert.equal(res.policyFile, file, JSON.stringify(text))
       assert.equal(res.problems.length, problem ? 1 : 0, JSON.stringify(text))
     }
+  })
+})
+
+describe('the two lists of defaults', () => {
+  it('say the same, so they cannot drift apart', () => {
+    assert.deepEqual(parseCriteriaList(DRIVER_SETTING_DEFAULTS.driverDefaultCriteria), { kinds: [...DEFAULT_DRIVER_SETTINGS.defaultCriteria], problems: [] })
+    assert.equal(DRIVER_SETTING_DEFAULTS.driverAnswerNextStep, DEFAULT_DRIVER_SETTINGS.answerNextStep)
   })
 })

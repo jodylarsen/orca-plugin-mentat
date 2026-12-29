@@ -1,0 +1,297 @@
+/** Fakes for the session driver's tests: an Orca with sessions, worktrees with git answers, and the dependencies of one pass. */
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import type { HoldSources, RoleSources } from '../driver-facts'
+import type { GitRunner } from '../driver-git'
+import { createDriverMemory } from '../driver-pass-facts'
+import type { DriverPassDeps, GateRunRequest, NudgeRequest, NudgeSendResult } from '../driver-pass-run'
+import type { PolicyState } from '../driver-policy-store'
+import { driverSettingsFrom, DRIVER_SETTING_DEFAULTS, type DriverRuntimeSettings } from '../driver-settings'
+import { driverPaths, readRecord } from '../driver-store'
+import type { DriverRecord, PrFact, ProjectPolicy } from '../driver-types'
+import type { PluginSettings } from '../protocol'
+import type { CliRunner } from '../supervisor-state'
+
+export const MINUTE = 60_000
+export const HOUR = 60 * MINUTE
+export const T0 = Date.UTC(2026, 5, 1, 12)
+export const TIP = 'a'.repeat(40)
+export const BASE_SHA = 'b'.repeat(40)
+
+export interface FakeTree {
+  tip: string
+  branch: string
+  dirty: number
+  untracked: number
+  upstream: string | null
+  ahead: number | null
+  aheadOfBase: number
+  merged: boolean
+  origin: string
+  fails?: boolean
+}
+
+export interface FakeSession {
+  id: string
+  worktree: string
+  project: string
+  state: string
+  updatedAt: number
+  title: string
+  message: string
+  connected: boolean
+  waiting: boolean
+  draft: string | null
+  /** What the screen read gives: `screen`, or anything else when it could not be rendered. */
+  screen: string
+  host: string
+}
+
+export const tree = (over: Partial<FakeTree> = {}): FakeTree => ({
+  tip: TIP,
+  branch: 'feat-x',
+  dirty: 0,
+  untracked: 0,
+  upstream: 'origin/feat-x',
+  ahead: 0,
+  aheadOfBase: 1,
+  merged: false,
+  origin: 'https://forge.example/owner/repo.git',
+  ...over
+})
+
+export const session = (id: string, over: Partial<FakeSession> = {}): FakeSession => ({
+  id,
+  worktree: `/work/${id}`,
+  project: 'example',
+  state: 'done',
+  updatedAt: T0 - HOUR,
+  title: `Session ${id}`,
+  message: 'All done.',
+  connected: true,
+  waiting: false,
+  draft: null,
+  screen: 'screen',
+  host: 'local',
+  ...over
+})
+
+export const pullRequest = (over: Partial<PrFact> = {}): PrFact => ({
+  number: 7,
+  url: 'https://forge.example/owner/repo/pulls/7',
+  head: TIP,
+  base: 'main',
+  draft: false,
+  merged: false,
+  closed: false,
+  mergeable: 'yes',
+  ci: 'pending',
+  ciFailing: [],
+  ...over
+})
+
+export const EMPTY_POLICY: PolicyState = {
+  config: { projects: {} },
+  approvedSha256: '',
+  view: { file: '/rules.json', found: false, sha256: '', approved: false, problems: [], projects: [] },
+  changed: false
+}
+
+export const policyWith = (projects: Record<string, ProjectPolicy>): PolicyState => ({
+  ...EMPTY_POLICY,
+  config: { projects },
+  approvedSha256: 'c'.repeat(64)
+})
+
+export function pluginSettings(over: Partial<PluginSettings> = {}): PluginSettings {
+  return {
+    supervisorTerminal: '',
+    automationId: '',
+    clockEnabled: false,
+    intervalSeconds: 600,
+    includePairedHosts: false,
+    refreshSeconds: 15,
+    excludedProjects: '',
+    ...DRIVER_SETTING_DEFAULTS,
+    ...over
+  }
+}
+
+export const actSettings = (over: Partial<PluginSettings> = {}): DriverRuntimeSettings =>
+  driverSettingsFrom(pluginSettings({ driverMode: 'act', driverActProjects: 'example', ...over }), '/home/example')
+
+/** Everything a test may change between passes, and what the driver did. */
+export class FakeWorld {
+  now = T0
+  sessions: FakeSession[] = []
+  trees = new Map<string, FakeTree>()
+  pr: PrFact | 'none' | null = 'none'
+  runtimeId: string | null = 'runtime-1'
+  truncated = false
+  waitsFail = false
+  roles: RoleSources = { supervisorHandles: ['term_sup'], askSessions: [], briefingHandles: [] }
+  paused = new Set<string>()
+  holdError = ''
+  policy: PolicyState = EMPTY_POLICY
+  job: Pick<GateRunRequest, 'key' | 'tip'> | null = null
+  lockHeld = false
+  stopReason: string | null = null
+  sendResult: NudgeSendResult | Error = { result: 'sent', requestId: 'req-1' }
+  /** What `git config --list --show-scope --name-only -z` prints, in every worktree. */
+  gitConfig: () => string = () => ''
+  /** Called with each CLI call before it is answered: a test can change the world half way. */
+  onCli: (args: readonly string[]) => void = () => {}
+
+  readonly sent: NudgeRequest[] = []
+  readonly started: GateRunRequest[] = []
+  readonly notes: string[] = []
+  readonly nudgeTimes: number[] = []
+  readonly prAsked: string[] = []
+  readonly gitCwds: string[] = []
+
+  add(...list: Array<[FakeSession, FakeTree]>): void {
+    for (const [s, t] of list) {
+      this.sessions.push(s)
+      this.trees.set(s.worktree, t)
+    }
+  }
+
+  readonly cli: CliRunner = async (args) => {
+    this.onCli(args)
+    const call = args.slice(0, 2).join(' ')
+    if (call === 'agent list') return { agents: this.sessions.map((s) => agentRow(s)), truncated: this.truncated }
+    if (call === 'terminal list') return { terminals: this.sessions.map(terminalRow) }
+    if (call === 'worktree ps') {
+      if (this.waitsFail) throw new Error('no answer')
+      return { worktrees: [{ agents: this.sessions.map((s) => ({ paneKey: paneKey(s), address: `term_${s.id}`, agentWait: s.waiting ? { source: 'prompt' } : null })) }] }
+    }
+    if (args[0] === 'status') return this.runtimeId === null ? {} : { runtime: { runtimeId: this.runtimeId } }
+    if (call === 'terminal read') {
+      const s = this.sessions.find((x) => `term_${x.id}` === args[args.indexOf('--terminal') + 1])
+      return { terminal: { source: s?.screen, ...(s?.draft ? { draft: s.draft } : {}) } }
+    }
+    throw new Error(`unexpected call: ${call}`)
+  }
+
+  readonly git: GitRunner = async (cwd, args) => {
+    this.gitCwds.push(cwd)
+    const t = this.trees.get(cwd)
+    if (!t || t.fails) return { code: 128, stdout: '', stderr: 'fatal: not a git repository' }
+    if (args[0] === 'config' && args.includes('--list')) return { code: 0, stdout: this.gitConfig(), stderr: '' }
+    return { stderr: '', ...gitAnswer(t, args.join(' ')) }
+  }
+}
+
+const paneKey = (s: FakeSession): string => `tab-${s.id}:leaf-${s.id}`
+
+function agentRow(s: FakeSession): Record<string, unknown> {
+  return {
+    orcaSessionId: s.id,
+    kind: 'terminal',
+    agent: 'claude',
+    state: s.state,
+    mainAgentState: s.state,
+    worktreeId: `/repos/${s.project}::${s.worktree}`,
+    repo: s.project,
+    hostId: s.host,
+    paneKey: paneKey(s),
+    title: s.title,
+    lastAssistantMessage: s.message,
+    updatedAt: s.updatedAt,
+    terminalHandle: `term_${s.id}`
+  }
+}
+
+function terminalRow(s: FakeSession): Record<string, unknown> {
+  return { handle: `term_${s.id}`, tabId: `tab-${s.id}`, leafId: `leaf-${s.id}`, worktreePath: s.worktree, connected: s.connected, writable: s.connected }
+}
+
+function statusText(t: FakeTree): string {
+  return [
+    `# branch.oid ${t.tip}`,
+    `# branch.head ${t.branch || '(detached)'}`,
+    ...(t.upstream ? [`# branch.upstream ${t.upstream}`] : []),
+    ...(t.upstream && t.ahead !== null ? [`# branch.ab +${t.ahead} -0`] : []),
+    ...Array.from({ length: t.dirty }, (_, i) => `1 .M N... 100644 100644 100644 0 0 file${i}`),
+    ...Array.from({ length: t.untracked }, (_, i) => `? new${i}`)
+  ].join('\n')
+}
+
+function gitAnswer(t: FakeTree, command: string): { code: number; stdout: string } {
+  const ok = (stdout: string): { code: number; stdout: string } => ({ code: 0, stdout })
+  if (command.startsWith('rev-parse --is-inside')) return ok('true\n\n/repo/.git/worktrees/x\n/repo/.git\n')
+  if (command.startsWith('rev-parse')) return ok(`${t.tip}\n`)
+  if (command.includes('--porcelain=v2')) return ok(statusText(t))
+  if (command.includes('status --porcelain')) return ok(t.dirty + t.untracked > 0 ? ' M file' : '')
+  if (command.startsWith('config')) return t.origin ? ok(`${t.origin}\n`) : { code: 1, stdout: '' }
+  if (command.startsWith('show-ref')) return { code: command.endsWith('refs/remotes/origin/main') ? 0 : 1, stdout: '' }
+  if (command.startsWith('rev-list')) return ok(`${t.aheadOfBase}\n`)
+  if (command.startsWith('merge-base --is-ancestor')) return { code: t.merged ? 0 : 1, stdout: '' }
+  if (command.startsWith('merge-base')) return ok(`${BASE_SHA}\n`)
+  if (command.startsWith('for-each-ref')) return ok(t.upstream ? `origin refs/remotes/${t.upstream}\n` : ' \n')
+  if (command.includes('ls-files')) return ok('')
+  if (command.startsWith('log')) return ok(`${Math.floor((T0 - HOUR) / 1000)}\n`)
+  return { code: 1, stdout: '' }
+}
+
+function holdSources(world: FakeWorld): { sources: HoldSources } | { error: string } {
+  if (world.holdError) return { error: world.holdError }
+  return { sources: { pausedProjects: new Set(world.paused), pausedAgents: new Set(), excluded: () => false, openQuestionHandles: new Set() } }
+}
+
+/** The dependencies of a pass over `world`, with its files under `dir`. */
+export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPassDeps> = {}): DriverPassDeps {
+  let requests = 0
+  return {
+    paths: driverPaths(dir),
+    settings: actSettings(),
+    now: () => world.now,
+    uptime: () => 30 * 24 * 3600,
+    pid: 4242,
+    cli: (args, options) => world.cli(args, options),
+    git: (cwd, args) => world.git(cwd, args),
+    prLookup: async (host, repo, branch) => {
+      world.prAsked.push(`${host} ${repo} ${branch}`)
+      return { pr: world.pr, source: world.pr === null ? 'error' : 'ok' }
+    },
+    reviewLookup: () => ({ review: null, source: 'unconfigured' }),
+    roles: async () => world.roles,
+    holds: () => holdSources(world),
+    excluded: () => false,
+    memory: createDriverMemory(),
+    takeLock: () => (world.lockHeld ? { ok: false, reason: 'the lock is held' } : { ok: true, release: () => {} }),
+    readPolicy: () => world.policy,
+    worktreeExists: (p) => world.trees.has(p),
+    sendNudge: async (request) => {
+      world.sent.push(request)
+      if (world.sendResult instanceof Error) throw world.sendResult
+      return world.sendResult
+    },
+    nudgeTimes: () => world.nudgeTimes,
+    noteNudge: (at) => void world.nudgeTimes.push(at),
+    gateJob: () => world.job,
+    gatesGivenUp: () => null,
+    startGateRun: (request) => {
+      if (world.job) return false
+      world.started.push(request)
+      world.job = { key: request.key, tip: request.tip }
+      return true
+    },
+    notify: (_title, body) => void world.notes.push(body),
+    mayAct: () => world.stopReason,
+    requestKey: () => `key-${++requests}`,
+    ...over
+  }
+}
+
+export function recordOf(dir: string, id: string): DriverRecord {
+  const { record } = readRecord(driverPaths(dir), `local:${id}`, T0)
+  if (!record) throw new Error(`no record of ${id}`)
+  return record
+}
+
+export function recordFiles(dir: string): Map<string, string> {
+  const { sessionsDir } = driverPaths(dir)
+  if (!fs.existsSync(sessionsDir)) return new Map()
+  return new Map(fs.readdirSync(sessionsDir).map((name) => [name, fs.readFileSync(path.join(sessionsDir, name), 'utf8')]))
+}

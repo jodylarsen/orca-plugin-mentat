@@ -1,0 +1,316 @@
+/**
+ * One pass of the session driver (docs/session-driver.md section 7): read, decide, store, act.
+ *
+ * Every dependency is injected and a pass never throws. A session is decided on in one synchronous
+ * step (read its record, decide, write), so the owner's changes from the panel and the end of a gate
+ * job can come at any time without being lost.
+ */
+import { isDeepStrictEqual } from 'node:util'
+import { bootTimeMs, orcaRuntimeId } from './driver-facts'
+import { noteHeld, sendNudges, startGates } from './driver-pass-actions'
+import {
+  LOCAL_HOST,
+  collectRemoteFacts,
+  completeFacts,
+  createGitReader,
+  drivenByWorktree,
+  eachLimited,
+  goneIdentity,
+  readWorld,
+  sessionLabel,
+  type FactContext,
+  type RemoteFacts,
+  type Target,
+  type World
+} from './driver-pass-facts'
+import { entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
+import type { PolicyState } from './driver-policy-store'
+import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
+import type { DriverDecision, DriverRecord, DriverView, JournalEntry, WorkState } from './driver-types'
+import { RECENT_ENTRIES, buildDriverView } from './driver-view'
+import { decideSession, recordNudge, withIntent } from './session-driver'
+import { workKey } from './work-item'
+import { workStateLabel } from './work-states'
+
+export type { DriverPassDeps, GateRunRequest, NudgeRequest, NudgeSendResult } from './driver-pass-run'
+
+const CONCURRENCY = 4
+/** A record that only has a new `lastSeenAt` is written this often. */
+const SEEN_WRITE_MS = 10 * 60_000
+export const ARCHIVE_AFTER_MS = 24 * 60 * 60_000
+const MAX_NOTIFICATIONS = 5
+const NOTIFICATION_TITLE = 'Mentat driver'
+/** Work in these states loses nothing when its worktree is removed. */
+const FINISHED: ReadonlySet<WorkState> = new Set<WorkState>(['merged', 'done', 'unmanaged'])
+
+export interface DriverPassResult {
+  view: DriverView
+  /** Another process holds the lock: nothing was read or written. */
+  skipped?: string
+  /** Why the pass ended before it judged the sessions. */
+  error?: string
+  changed: boolean
+  sent: number
+  started: number
+  errors: string[]
+}
+
+/** The heartbeat with Orca's runtime ID at the last pass that judged the sessions, to notice a restart. */
+interface StoredHeartbeat extends DriverHeartbeat {
+  runtimeId?: string
+}
+
+function lastRuntimeId(deps: DriverPassDeps): string | undefined {
+  const beat: StoredHeartbeat | null = readHeartbeat(deps.paths)
+  return typeof beat?.runtimeId === 'string' ? beat.runtimeId : undefined
+}
+
+// ---------------------------------------------------------------------------
+// Deciding on one session
+// ---------------------------------------------------------------------------
+
+/** What an earlier pass or process left unfinished. Whether a message left cannot be learned: it counts as sent. */
+function recoverIntent(run: PassRun, record: DriverRecord | null): { record: DriverRecord | null; recovered: boolean } {
+  const intent = record?.intent
+  if (!record || !intent) return { record, recovered: false }
+  if (intent.action === 'run-gates' && run.deps.gateJob()?.key === record.key) return { record, recovered: false }
+  const cleared = withIntent(record, null)
+  if (intent.action !== 'nudge') return { record: cleared, recovered: false }
+  return { record: recordNudge(cleared, { at: intent.startedAt, rule: intent.rule, factsKey: intent.factsKey, result: 'unknown' }), recovered: true }
+}
+
+/** Criteria the owner set for this very work while another session carried it. */
+function inheritedCriteria(target: Target, remote: RemoteFacts, records: ReadonlyMap<string, DriverRecord>) {
+  const { identity } = target
+  if (!remote.git?.branch) return undefined
+  const key = workKey(identity.host, identity.worktreePath, remote.git.branch)
+  return [...records.values()].find((r) => r.key !== identity.key && r.work?.source === 'owner' && r.work.key === key)?.work?.criteria
+}
+
+/** The record as it reads back from its file, without what every pass changes. */
+function contentOf(record: DriverRecord): unknown {
+  const { lastSeenAt: _seen, rev: _rev, ...rest } = record
+  return JSON.parse(JSON.stringify(rest))
+}
+
+function needsWrite(before: DriverRecord | null, next: DriverRecord): boolean {
+  return !before || !isDeepStrictEqual(contentOf(before), contentOf(next)) || next.lastSeenAt - before.lastSeenAt > SEEN_WRITE_MS
+}
+
+function store(run: PassRun, before: DriverRecord | null, next: DriverRecord): DriverRecord | null {
+  if (before && !needsWrite(before, next)) return before
+  try {
+    const res = writeRecord(run.deps.paths, next, before?.rev ?? 0)
+    if (res.ok) return res.record
+    storeFailed(run, 'another process changed a record')
+  } catch (err: unknown) {
+    storeFailed(run, errorText(err))
+  }
+  return null
+}
+
+function decisionEntries(run: PassRun, o: Outcome, before: DriverRecord | null): JournalEntry[] {
+  const { state, reason, alarms, actions } = o.decision
+  const nudge = o.recovered && o.record.nudges.at(-1)
+  // A session seen for the first time is news only when it has work.
+  const moved = before ? before.state !== state : state !== 'unmanaged'
+  return [
+    ...(nudge ? [entryFor(run, o, { event: 'nudge', result: 'unknown', rule: nudge.rule, factsKey: nudge.factsKey, detail: 'the driver stopped before it knew whether this message left' })] : []),
+    ...(moved ? [entryFor(run, o, { event: 'state', result: 'done', detail: reason, ...(before ? { from: before.state } : {}) })] : []),
+    ...alarms.map((a) => entryFor(run, o, { event: 'alarm', result: 'done', detail: `${a.kind}: ${a.detail}` })),
+    ...actions.flatMap((a) => (a.kind === 'escalate' ? [entryFor(run, o, { event: 'escalate', result: 'done', detail: a.summary })] : []))
+  ]
+}
+
+/** Read the record, decide and write, in one synchronous step. */
+function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: ReadonlyMap<string, DriverRecord>): void {
+  const { key } = target.identity
+  const { deps, now, ctx, world } = run
+  const read = readRecord(deps.paths, key, now)
+  if (read.error) storeFailed(run, read.error)
+  const { record, recovered } = recoverIntent(run, read.record)
+  const job = deps.gateJob()
+  const facts = completeFacts({ ctx, world, target, remote, record, gatesRunning: job?.key === key && job.tip === remote.git?.tip, now })
+  const ownerCriteria = target.shadowedBy === undefined ? inheritedCriteria(target, remote, records) : undefined
+  const decided = decideSession({
+    record,
+    identity: target.identity,
+    facts,
+    policy: remote.policy,
+    settings: deps.settings,
+    now,
+    ...(ownerCriteria ? { ownerCriteria } : {}),
+    ...(target.shadowedBy !== undefined ? { shadowedBy: target.shadowedBy } : {})
+  })
+  const stored = store(run, read.record, decided.record)
+  const outcome: Outcome = { target, remote, facts, decision: decided.decision, record: stored ?? decided.record, recovered }
+  run.outcomes.set(key, outcome)
+  // Without a stored record the next pass finds the same news again: it is told then.
+  if (stored) journal(run, decisionEntries(run, outcome, read.record))
+}
+
+// ---------------------------------------------------------------------------
+// The pass
+// ---------------------------------------------------------------------------
+
+/** Sessions Orca no longer lists whose work is still looked at. The others are archived in time. */
+function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, { key: string }>, labels: ReadonlyMap<string, string>): Target[] {
+  const { deps, now, world } = run
+  return records
+    .filter((r) => r.host === LOCAL_HOST && !world.listed.has(r.sessionId))
+    .flatMap((record): Target[] => {
+      const identity = goneIdentity(record)
+      const settled = FINISHED.has(record.state) && !deps.worktreeExists(identity.worktreePath)
+      if (settled || now - record.lastSeenAt >= ARCHIVE_AFTER_MS) {
+        try {
+          archiveRecord(deps.paths, record.key, now)
+          run.changed = true
+        } catch (err: unknown) {
+          storeFailed(run, errorText(err))
+        }
+        return []
+      }
+      // Without a work item nothing is lost, and a session that is gone is given no new one.
+      if (!record.work) return []
+      const other = driven.get(identity.worktreePath)
+      return [{ identity, entry: null, ...(other ? { shadowedBy: labels.get(other.key) ?? other.key } : {}) }]
+    })
+}
+
+function liveTargets(world: World, driven: ReadonlyMap<string, { key: string }>, labels: ReadonlyMap<string, string>): Target[] {
+  return world.entries.map((entry) => {
+    const { identity } = entry
+    const other = driven.get(identity.worktreePath)
+    const shadowed = other && other.key !== identity.key && !entry.hasRole
+    return { identity, entry, ...(shadowed ? { shadowedBy: labels.get(other.key) ?? other.key } : {}) }
+  })
+}
+
+async function judgeSessions(run: PassRun): Promise<void> {
+  const { deps, world } = run
+  const listed = listRecords(deps.paths, run.now)
+  for (const error of listed.errors) storeFailed(run, error)
+  const records = new Map(listed.records.map((r) => [r.key, r]))
+  const driven = drivenByWorktree(world.entries, records)
+  const labels = new Map(world.entries.map((e) => [e.identity.key, sessionLabel(e.identity)]))
+  const targets = [...liveTargets(world, driven, labels), ...goneTargets(run, listed.records, driven, labels)]
+  await eachLimited(targets, CONCURRENCY, async (target) => {
+    try {
+      const remote = await collectRemoteFacts(run.ctx, target, records.get(target.identity.key) ?? null)
+      if (remote.problem) run.errors.push(`${sessionLabel(target.identity)}: ${remote.problem}`)
+      decideOne(run, target, remote, records)
+    } catch (err: unknown) {
+      run.errors.push(`${sessionLabel(target.identity)}: ${errorText(err)}`)
+    }
+  })
+}
+
+/** One notification per session with news, at most five and one line for the rest. */
+function notifyNews(run: PassRun): void {
+  const isNews = (d: DriverDecision): boolean => d.alarms.length > 0 || d.actions.some((a) => a.kind === 'escalate')
+  const lines = [...run.outcomes.values()]
+    .filter((o) => isNews(o.decision))
+    .map(({ target, decision }) => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`)
+  const more = lines.length - MAX_NOTIFICATIONS
+  const shown = more > 0 ? [...lines.slice(0, MAX_NOTIFICATIONS - 1), `and ${more + 1} more; see the Driver tab.`] : lines
+  for (const body of shown) {
+    try {
+      run.deps.notify(NOTIFICATION_TITLE, body)
+    } catch (err: unknown) {
+      run.errors.push(`a notification: ${errorText(err)}`)
+    }
+  }
+}
+
+function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, restarted: boolean): FactContext {
+  return {
+    deps,
+    settings: deps.settings,
+    rules: policy.config,
+    rulesApproved: policy.approvedSha256 !== '',
+    bootAt: bootTimeMs(now, deps.uptime()),
+    ...(restarted ? { orcaStartedAt: now } : {}),
+    readGit: createGitReader(deps.git)
+  }
+}
+
+interface Work {
+  run?: PassRun
+  error?: string
+  runtimeId?: string
+}
+
+async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: number): Promise<Work> {
+  // With the approved copy unreadable, no project's rules are known: criteria that came from them would be rebuilt wrongly.
+  if (policy.error) return { error: policy.error }
+  const read = await readWorld(deps, now)
+  if (!read.ok) return { error: read.reason }
+  const { world } = read
+  const before = lastRuntimeId(deps)
+  const runtimeId = (await orcaRuntimeId(deps.cli)) ?? before
+  const restarted = before !== undefined && runtimeId !== before
+  const ctx = contextOf(deps, policy, now, restarted)
+  const run: PassRun = { deps, ctx, rules: policy.config, now, world, errors: [...world.problems], blocked: world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, started: 0 }
+  await judgeSessions(run)
+  notifyNews(run)
+  noteHeld(run)
+  if (deps.settings.mode === 'act') {
+    await sendNudges(run)
+    await startGates(run)
+  }
+  return { run, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+}
+
+/** The pass's own report: heartbeat and view. Both are written also when the pass ended early. */
+function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Work, off = false): DriverPassResult {
+  const { run, error } = work
+  const errors = [...(deps.carriedErrors ?? []), ...(error ? [error] : []), ...(run?.errors ?? [])]
+  const durationMs = deps.now() - now
+  const recent = tail(deps, errors)
+  const outcomes = off ? [] : run ? [...run.outcomes.values()] : null
+  const runtimeId = work.runtimeId ?? lastRuntimeId(deps)
+  const beat: StoredHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+  try {
+    writeHeartbeat(deps.paths, beat)
+  } catch (err: unknown) {
+    errors.push(`the heartbeat: ${errorText(err)}`)
+  }
+  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, ...(deps.previousView ? { previous: deps.previousView } : {}) })
+  return { view, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
+}
+
+function tail(deps: DriverPassDeps, errors: string[]): JournalEntry[] {
+  try {
+    return readJournalTail(deps.paths, RECENT_ENTRIES)
+  } catch (err: unknown) {
+    errors.push(`the journal: ${errorText(err)}`)
+    return []
+  }
+}
+
+function skippedResult(deps: DriverPassDeps, policy: PolicyState, now: number, reason: string): DriverPassResult {
+  const skipped = `another process holds the driver lock (${reason})`
+  const { previousView: previous } = deps
+  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs: 0, running: false, errors: [skipped], recent: previous?.recent ?? [], outcomes: null, ...(previous ? { previous } : {}) })
+  return { view: { ...view, lastPassAt: previous?.lastPassAt ?? null, lastPassMs: previous?.lastPassMs ?? null }, skipped, changed: false, sent: 0, started: 0, errors: [skipped] }
+}
+
+/** One pass. Never throws: what went wrong is in the result, the view and the heartbeat. */
+export async function runDriverPass(deps: DriverPassDeps): Promise<DriverPassResult> {
+  const now = deps.now()
+  const policy = deps.readPolicy()
+  if (deps.settings.mode === 'off') return finish(deps, policy, now, {}, true)
+  const lock = deps.takeLock()
+  if (!lock.ok) return skippedResult(deps, policy, now, lock.reason)
+  try {
+    let work: Work
+    try {
+      work = await passUnderLock(deps, policy, now)
+    } catch (err: unknown) {
+      work = { error: errorText(err) }
+    }
+    return finish(deps, policy, now, work)
+  } finally {
+    lock.release()
+  }
+}

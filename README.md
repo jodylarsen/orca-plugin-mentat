@@ -48,6 +48,9 @@ Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Git
 - **Owner briefing** (see [Owner briefing](#owner-briefing)):
   - A briefing agent writes a short briefing for the owner, on demand or every N hours, shown at the top of the Briefings tab
   - Follow-up questions are answered under the briefing; work the owner asks for is shown as a proposed task and mailed to the supervisor only when the owner sends it
+- **Session driver** (see [Session driver](#session-driver)):
+  - Watches every local worker session and works out from git, the forge, reviews and gate results what its work still needs
+  - In act mode, sends an idle session its next step and runs the quality gates you approved
 - **Opening links and files** (panel and `.mentat` editor):
   - Links open only over https, on github.com, tracker hosts, or hosts listed in the `allowedLinkHosts` setting (`host`, or `host:port` for a non-default port)
   - Files open only from local Orca workspace folders, `~/Developer/<project>` of a project Mentat knows, and the plans, briefings, reports and prompt folders; other files under `~` (for example `~/Notes`) are refused
@@ -296,6 +299,62 @@ agent's answers and assignment files; a sent file is renamed `.taken`, a
 dismissed one `.dismissed`). The agent can write to this folder, so Mentat
 treats the thread file as a record for display and never as permission to
 send anything.
+
+## Session driver
+
+Worker sessions often stop with work left: a commit not pushed, a pull request
+not opened, a failed CI run. The session driver finds these from facts (git,
+the forge, review verdicts, its own gate results), not from what the agent
+says, and tells the session the one step to take next. It calls no model and
+does not need the supervisor clock. The design is in
+[docs/session-driver.md](docs/session-driver.md).
+
+It starts in **observe** mode: it shows every session's work on the **Driver**
+tab, records what it would do, and sends nothing. It sends messages only when
+you set `driverMode` to `act` and list the projects in `driverActProjects`.
+Messages go out as the supervisor session, so one must exist. Only sessions on
+this machine are driven. The driver never merges, pushes, answers a permission
+prompt, or starts or closes a session.
+
+**Project rules.** What finished means in a project, and which commands check
+it, goes in `~/.mentat/driver-projects.json`, or the file you name in
+`driverPolicyFile`:
+
+```json
+{
+  "schema": 1,
+  "projects": {
+    "example": {
+      "base": "main",
+      "criteria": ["committed", "gates-pass", "pushed", "pr-open", "ci-green", "pr-merged"],
+      "gates": [
+        { "id": "lint", "kind": "lint", "argv": ["npm", "run", "lint"] }
+      ]
+    }
+  }
+}
+```
+
+No command in it runs until you press **Approve** on the Driver tab, which shows
+every command. After any change to the file the last approved copy stays in
+force until you approve again.
+
+**Pull requests and CI.** For Forgejo or Gitea the driver uses the address and
+token file of the [PR review](#self-serve-pr-review-mentat-pr-review) settings.
+For GitHub it uses `GH_TOKEN` or `GITHUB_TOKEN` from the environment Orca was
+started with. Without a token, pull requests count as not known, and work that
+needs one is not called finished.
+
+**Turning it on:**
+
+1. Leave it in `observe` for a few days and compare what it would send with what
+   you type yourself.
+2. Set `act` with one project in `driverActProjects`, and `driverRunGates` off.
+3. Approve the project rules and turn `driverRunGates` on.
+4. Add projects.
+
+Work the driver has no further step for is listed on the Driver tab, notified
+once, and added to the supervisor's next check.
 
 ## Asking the owner
 
