@@ -13,12 +13,12 @@ import { nudgeText } from './session-driver-nudges'
 import { openChecks, withMergeMark } from './session-driver-merge'
 import { applyRules, capIsPast, type Context, type DecideInput, type Verdict } from './session-driver-rules'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
-import { couldNotRun, evaluateCriteria, mergeCoverage, mergedWithout, oneLine, quoteName } from './work-item'
+import { couldNotRun, evaluateCriteria, mergeCoverage, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
 import { STALL_STATES, hasStalled, transitionKind } from './work-states'
 
 export { classifyLastMessage } from './session-driver-messages'
 export { driverNote, needsDecision, sessionView } from './session-driver-nudges'
-export { applyOwnerAction, recordNudge, withIntent, withOwnerAccepted, withOwnerCriteria, withOwnerReset, withReceipts } from './session-driver-records'
+export { applyOwnerAction, recordNudge, withAdvisoryRun, withIntent, withOwnerAccepted, withOwnerCriteria, withOwnerReset, withReceipts } from './session-driver-records'
 export type { OwnerAction, ShownWork } from './session-driver-records'
 export { transferWork } from './session-driver-work'
 export type { DecideInput } from './session-driver-rules'
@@ -141,6 +141,23 @@ function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded 
     max: budget.max
   })
   return { verdict, actions: [{ kind: 'nudge', rule: verdict.rule, ...text }], step }
+}
+
+/** Rules after which a session or its work is left alone, or something about it is not known. */
+const NO_ADVISORY: ReadonlySet<RuleId> = new Set<RuleId>([
+  'role', 'no-work', 'paused', 'permission-wait', 'owner-question', 'asked-owner', 'agent-blocked', 'working', 'interrupted', 'session-lost', 'facts-unknown', 'exit-routine', 'merged-unverified'
+])
+
+/** Advisory gates that may run now, when no other action goes out. The state and the next step stay as they are. */
+function advisoryRun({ input, work }: Context, { rule }: Verdict): DriverAction[] {
+  const { facts, settings } = input
+  const { gates, git } = facts
+  const ids = gates?.advisoryDue ?? []
+  if (!work || !git || !gates || ids.length === 0 || !settings.runGates || !gates.approved || NO_ADVISORY.has(rule)) return []
+  if (gates.running || gates.advisoryRunning || gates.tip !== git.tip) return []
+  if (mergeCoverage(facts, work)?.state === 'covered' || tipInBase(git, work.base).merged === true) return []
+  if (heldReason(input, { kind: 'run-gates', gates: ids, tip: gates.tip })) return []
+  return [{ kind: 'run-gates', rule: 'run-gates', gates: [...ids], tip: gates.tip, advisory: true }]
 }
 
 /**
@@ -391,7 +408,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   // A stall must not take the place of the step that is due.
   const escalate = about !== null && !escalatedBefore.includes(about) && (verdict.escalate || guarded.length === 0)
   const summary = oneLine(`${ctx.work ? `${quoteName(ctx.work.branch)}: ` : ''}${verdict.reason}`, 1_000)
-  const actions: DriverAction[] = escalate ? [{ kind: 'escalate', rule: verdict.rule, summary }] : guarded
+  const actions: DriverAction[] = escalate ? [{ kind: 'escalate', rule: verdict.rule, summary }] : guarded.length > 0 ? guarded : advisoryRun(ctx, verdict)
 
   const unverified = shownUnverified(ctx)
   const decision: DriverDecision = {

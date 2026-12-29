@@ -18,6 +18,7 @@ import {
   eachLimited,
   goneIdentity,
   readWorld,
+  runningGates,
   sessionLabel,
   shadowOf,
   type FactContext,
@@ -31,7 +32,7 @@ import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord,
 import type { DriverDecision, DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, driverRows } from './driver-view'
 import { openMerges } from './session-driver-merge'
-import { decideSession, initialRecord, recordNudge, transferWork, withIntent } from './session-driver'
+import { decideSession, initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
 import { workKey } from './work-item'
 import { workStateLabel } from './work-states'
 
@@ -67,7 +68,9 @@ export interface DriverPassResult {
 // ---------------------------------------------------------------------------
 
 /** What an earlier pass or process left unfinished. Whether a message left cannot be learned: it counts as sent. */
-function recoverIntent(run: PassRun, record: DriverRecord | null): { record: DriverRecord | null; recovered: boolean } {
+function recoverIntent(run: PassRun, before: DriverRecord | null): { record: DriverRecord | null; recovered: boolean } {
+  const isLost = before?.advisoryRun && run.deps.gateJob()?.requestKey !== before.advisoryRun.requestKey
+  const record = before && isLost ? withAdvisoryRun(before, null) : before
   const intent = record?.intent
   if (!record || !intent) return { record, recovered: false }
   if (intent.action === 'run-gates' && run.deps.gateJob()?.requestKey === intent.requestKey) return { record, recovered: false }
@@ -153,7 +156,7 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
   const before = takeOverWork(run, target, remote, read.record, records)
   const { record, recovered } = recoverIntent(run, before)
   const job = deps.gateJob()
-  const facts = completeFacts({ ctx, world, target, remote, record, gatesRunning: job?.key === key && job.tip === remote.git?.tip, now })
+  const facts = completeFacts({ ctx, world, target, remote, record, gatesRunning: runningGates(job, key, remote.git?.tip), now })
   const decided = decideSession({
     record,
     identity: target.identity,

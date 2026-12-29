@@ -233,6 +233,7 @@ const RECORD_CHECKS: Record<string, Check> = {
   nudges: listOf(isNudge, MAX_NUDGES),
   receipts: listOf(isReceipt, MAX_RECEIPTS),
   intent: nullable(isIntent),
+  advisoryRun: optional(isIntent),
   lastProgressAt: isNumber,
   lastSeenAt: isNumber,
   step: optional(shape({ rule: isText, factsKey: isText, progressKey: isText })),

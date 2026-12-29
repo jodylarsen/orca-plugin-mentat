@@ -29,6 +29,7 @@ import type {
   DriverPolicyConfig,
   DriverRecord,
   DriverSettings,
+  GatesFact,
   GitFact,
   HoldFact,
   NudgeRecord,
@@ -41,7 +42,7 @@ import type {
 } from './driver-types'
 import { cleanPr, cleanText } from './driver-scrub'
 import type { AgentState } from './protocol'
-import { planGates, projectPolicy } from './quality-gates'
+import { planGates, projectPolicy, runnableAdvisoryGates } from './quality-gates'
 import type { CliRunner } from './supervisor-state'
 import { adoptWork, baseBranch, effectiveDefaultCriteria } from './work-item'
 
@@ -392,6 +393,25 @@ function presentSession(entry: SessionEntry, world: World, memory: DriverMemory,
   return { ...read, quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(siblingBusy ? { siblingBusy } : {}) }
 }
 
+/** What `completeFacts` puts together. */
+interface FactInput {
+  ctx: FactContext
+  world: World
+  target: Target
+  remote: RemoteFacts
+  record: DriverRecord | null
+  gatesRunning: ReturnType<typeof runningGates>
+  ownerDraft?: boolean | null
+  now: number
+}
+
+/** What is asked of a gate job here. */
+interface GateJobLike {
+  key: string
+  tip: string
+  advisory?: boolean
+}
+
 function goneSession(identity: SessionIdentity, record: DriverRecord | null, now: number): SessionFact {
   return {
     present: false,
@@ -416,23 +436,30 @@ function carriedHolds(identity: SessionIdentity, record: DriverRecord | null, ex
   }
 }
 
+/** The gate plan of the tip, with the advisory gates a run can settle now. */
+function gatesFact({ ctx, remote: { git, policy, mergeBase }, record, gatesRunning, now }: FactInput): GatesFact | null {
+  if (!git) return null
+  const receipts = record?.receipts ?? []
+  const plan = planGates({ policy, approved: ctx.rulesApproved, tip: git.tip, mergeBase, now, receipts, running: gatesRunning === 'required' })
+  const advisoryDue = ctx.rulesApproved ? runnableAdvisoryGates(policy, git.tip, receipts, { mergeBase, now }) : []
+  return { ...plan, ...(advisoryDue.length > 0 ? { advisoryDue } : {}), ...(gatesRunning === 'advisory' ? { advisoryRunning: true } : {}) }
+}
+
+/** What the gate job in flight is to this session: a run of its required gates on this tip, of its advisory ones, or nothing. */
+export function runningGates(job: GateJobLike | null, key: string, tip: string | undefined): 'required' | 'advisory' | null {
+  if (job?.key !== key) return null
+  if (job.advisory) return 'advisory'
+  return job.tip === tip ? 'required' : null
+}
+
 /**
  * The whole set of facts, from what was read and the record as it is now. Synchronous, so that no
  * other write can come between this record and the decision made on it.
  */
-export function completeFacts(input: {
-  ctx: FactContext
-  world: World
-  target: Target
-  remote: RemoteFacts
-  record: DriverRecord | null
-  gatesRunning: boolean
-  ownerDraft?: boolean | null
-  now: number
-}): SessionFacts {
-  const { ctx, world, target, remote, record, gatesRunning, ownerDraft = null, now } = input
+export function completeFacts(input: FactInput): SessionFacts {
+  const { ctx, world, target, remote, record, ownerDraft = null, now } = input
   const { identity, entry } = target
-  const { git, policy, pr, prSource, review, reviewSource } = remote
+  const { git, pr, prSource, review, reviewSource } = remote
   const files = (record?.work?.criteria ?? []).flatMap((c) => (c.kind === 'file-exists' && c.path ? [c.path] : []))
   return {
     observedAt: now,
@@ -447,9 +474,7 @@ export function completeFacts(input: {
     prSource,
     review,
     reviewSource,
-    gates: git
-      ? planGates({ policy, approved: ctx.rulesApproved, tip: git.tip, mergeBase: remote.mergeBase, now, receipts: record?.receipts ?? [], running: gatesRunning })
-      : null,
+    gates: gatesFact(input),
     ...(target.worktreeGone ? { worktreeGone: true } : {}),
     files: files.length > 0 ? (ctx.deps.readFiles ?? readFileFacts)(identity.worktreePath, files) : {}
   }

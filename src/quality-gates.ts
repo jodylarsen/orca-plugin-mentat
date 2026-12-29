@@ -391,9 +391,15 @@ export function planGates(input: GatePlanInput): GatesFact {
   }
 }
 
-/** Advisory gates with no receipt for the tip, to run along with the required ones. */
+/** Gates that `gates-pass` does not need and that have no receipt for the tip: the advisory ones, and the required ones of a project that waived them. */
 export function dueAdvisoryGates(policy: ProjectPolicy | null, tip: string, receipts: readonly GateReceipt[], context: ReceiptContext = {}): string[] {
-  return (policy?.gates ?? []).filter((g) => !g.required && isDue(newestReceipt(g, tip, receipts, context), context.now)).map((g) => g.id)
+  return (policy?.gates ?? []).filter((g) => (!g.required || policy?.gatesWaived === true) && isDue(newestReceipt(g, tip, receipts, context), context.now)).map((g) => g.id)
+}
+
+/** `dueAdvisoryGates` that a run can settle now: a diff guard needs a merge base. */
+export function runnableAdvisoryGates(policy: ProjectPolicy | null, tip: string, receipts: readonly GateReceipt[], context: ReceiptContext): string[] {
+  const guards = new Set((policy?.gates ?? []).filter(isDiffGuardsGate).map((g) => g.id))
+  return dueAdvisoryGates(policy, tip, receipts, context).filter((id) => context.mergeBase || !guards.has(id))
 }
 
 // ---------------------------------------------------------------------------

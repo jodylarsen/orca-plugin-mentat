@@ -276,8 +276,12 @@ export interface GatesFact {
   failing: GateFailure[]
   /** Advisory (not required) gates that failed on this tip. */
   advisoryFailing: string[]
-  /** A gate run for this work is in progress. */
+  /** A run of required gates for this work is in progress. */
   running: boolean
+  /** Gates that `gates-pass` does not need, have no result for this tip, and can be run now. Absent when not worked out. */
+  advisoryDue?: string[]
+  /** A run of advisory gates alone is in progress for this session. The work does not wait for it. */
+  advisoryRunning?: boolean
 }
 
 /** `null` for a fact means it was not read this pass; code treats it as unknown, never as "none". */
@@ -521,7 +525,14 @@ export type DriverAction =
   /** A fixed message to the session. */
   | { kind: 'nudge'; rule: RuleId; subject: string; body: string }
   /** Run these gates on `tip` in the session's worktree. */
-  | { kind: 'run-gates'; rule: RuleId; gates: string[]; tip: string }
+  | {
+      kind: 'run-gates'
+      rule: RuleId
+      gates: string[]
+      tip: string
+      /** Only gates the work does not wait for: their result is recorded, and nobody is asked to fix them. */
+      advisory?: boolean
+    }
   /** Put the session on the list for the supervisor and the owner. Sent to nobody by the driver. */
   | { kind: 'escalate'; rule: RuleId; summary: string }
 
@@ -660,6 +671,8 @@ export interface DriverRecord {
   failedCiHeads: string[]
   nudges: NudgeRecord[]
   intent: DriverIntent | null
+  /** A run of advisory gates alone. Beside `intent`, because it holds no message back. */
+  advisoryRun?: DriverIntent
   receipts: GateReceipt[]
   /** Alarms already raised, as `${kind}:${state}:${factsKey}`, so none repeats. Capped. */
   alarmsRaised: string[]

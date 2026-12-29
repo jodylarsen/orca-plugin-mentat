@@ -37,12 +37,14 @@ export interface GateRunRequest {
   tip: string
   mergeBase?: string
   gates: GateDef[]
+  /** Only gates the work does not wait for. */
+  advisory?: boolean
   /** Command hashes of all the project's gates as they are now. */
   currentHashes: ReadonlySet<string>
 }
 
 /** The gate job in flight, as the passes see it. */
-export type GateJobInFlight = Pick<GateRunRequest, 'key' | 'tip' | 'requestKey'>
+export type GateJobInFlight = Pick<GateRunRequest, 'key' | 'tip' | 'requestKey' | 'advisory'>
 
 export interface DriverPassDeps extends FactDeps {
   paths: DriverPaths
@@ -63,8 +65,8 @@ export interface DriverPassDeps extends FactDeps {
   deliveries: DeliveryLedger
   /** The gate job in flight, if any. */
   gateJob: () => GateJobInFlight | null
-  /** Why the gates of this session are not run again yet at this commit, or null. */
-  gatesGivenUp: (key: string, tip: string) => string | null
+  /** Why the gates of this session, required or advisory, are not run again yet at this commit, or null. */
+  gatesGivenUp: (key: string, tip: string, advisory: boolean) => string | null
   /** Starts a gate job outside the pass; false when one is already in flight. */
   startGateRun: (request: GateRunRequest) => boolean
   /** Why no message can be sent in the supervisor's name now, or null. */

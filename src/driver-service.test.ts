@@ -351,6 +351,32 @@ describe('the gate job', () => {
     assert.equal(recordOf(s.dir, 's1').state, 'gates_failed')
   })
 
+  it('runs the gates of a project that has only advisory ones, and keeps a failure to itself', async () => {
+    const worktree = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-gates-')))
+    dirs.push(worktree)
+    const s = setup({ driverRunGates: true }, [session('s1', { worktree }), tree()])
+    s.world.pr = pullRequest({ ci: 'pending' })
+    const rules = RULES.replaceAll('"kind"', '"required":false,"kind"')
+    fs.writeFileSync(s.policyFile, rules)
+    assert.deepEqual(await s.service.approvePolicy(policySha256(rules)), { ok: true })
+    s.service.start()
+    await s.timers.advance(POKE_DELAY_MS)
+    assert.deepEqual(s.gateCalls.map((c) => c.argv), [['lint']])
+    // The work goes on meanwhile: the message about the next step is not held back, and does not end the run.
+    s.world.pr = pullRequest({ ci: 'success' })
+    await s.timers.advance(INTERVAL)
+    assert.equal(s.world.sent.length, 1)
+    s.gateCalls[0].finish({ exit: 1, logTail: 'two warnings' })
+    await s.timers.settle()
+    s.gateCalls[1].finish()
+    await s.timers.settle()
+    const record = recordOf(s.dir, 's1')
+    assert.deepEqual([record.advisoryRun, record.receipts.map((r) => [r.gateId, r.passed])], [undefined, [['lint', false], ['test', true]]])
+    await s.timers.advance(20 * MINUTE)
+    assert.deepEqual([s.world.sent.length, s.gateCalls.length, s.errors, s.service.view()?.escalations], [1, 2, [], []])
+    assert.deepEqual(s.service.view()?.gates.projects[0].gates.map((g) => g.last?.passed), [false, true])
+  })
+
   it('keeps passes going meanwhile, with the session shown as running its gates', async () => {
     const s = await started()
     await s.timers.advance(20 * MINUTE)

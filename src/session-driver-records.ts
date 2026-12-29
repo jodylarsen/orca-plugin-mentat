@@ -29,6 +29,12 @@ export function withIntent(record: DriverRecord, intent: DriverIntent | null): D
   return { ...record, intent: intent && { ...intent } }
 }
 
+/** Note or clear the run of advisory gates alone. */
+export function withAdvisoryRun(record: DriverRecord, run: DriverIntent | null): DriverRecord {
+  const { advisoryRun: _before, ...rest } = record
+  return run ? { ...rest, advisoryRun: { ...run } } : rest
+}
+
 /** A receipt says "passed" only for an exit 0 without a timeout, whatever its writer put there. */
 function coherent(receipt: GateReceipt): GateReceipt {
   return receipt.passed && (receipt.exit !== 0 || receipt.timedOut) ? { ...receipt, passed: false } : receipt

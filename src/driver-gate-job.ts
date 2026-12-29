@@ -9,9 +9,9 @@ import type { Hold } from './driver-lock-keeper'
 import { GATE_RETRY_MS } from './driver-pass-facts'
 import { changeRecord, errorText, type GateJobInFlight, type GateRunRequest } from './driver-pass-run'
 import { appendJournal, readRecord, recordFileName, type DriverPaths } from './driver-store'
-import type { DriverMode, DriverRecord, GateReceipt, JournalEntry } from './driver-types'
+import type { DriverIntent, DriverMode, DriverRecord, GateReceipt, JournalEntry } from './driver-types'
 import { createSemaphore } from './pr-lifecycle-test'
-import { withIntent, withReceipts } from './session-driver'
+import { withAdvisoryRun, withIntent, withReceipts } from './session-driver'
 
 export interface GateJobDeps {
   paths: DriverPaths
@@ -31,7 +31,7 @@ export interface GateJob {
   current(): GateJobInFlight | null
   start(request: GateRunRequest): boolean
   /** Why the gates are not run again yet at this commit: the last run was given up a short time ago. */
-  gaveUp(key: string, tip: string): string | null
+  gaveUp(key: string, tip: string, advisory?: boolean): string | null
   /** The command that runs may finish; no other is started and the result is dropped. */
   stop(): void
   /** Settles when no job is running. For tests. */
@@ -57,7 +57,14 @@ function resultEntries(record: DriverRecord, outcome: GateRunOutcome, at: number
 
 type Held = Extract<Hold, { ok: true }>
 const REPLACED = 'another action took the place of this gate run'
-const isOurs = (record: DriverRecord, { requestKey }: GateRunRequest): boolean => record.intent?.action === 'run-gates' && record.intent.requestKey === requestKey
+/** Runs of required and of advisory gates are noted in different places of the record. */
+const noted = (record: DriverRecord, { advisory }: GateRunRequest): DriverIntent | null | undefined => (advisory ? record.advisoryRun : record.intent)
+const isOurs = (record: DriverRecord, request: GateRunRequest): boolean => {
+  const intent = noted(record, request)
+  return intent?.action === 'run-gates' && intent.requestKey === request.requestKey
+}
+const cleared = (record: DriverRecord, { advisory }: GateRunRequest): DriverRecord => (advisory ? withAdvisoryRun(record, null) : withIntent(record, null))
+const givenUpKey = (key: string, advisory = false): string => `${advisory ? 'advisory' : 'required'} ${key}`
 
 export function createGateJob(deps: GateJobDeps): GateJob {
   const slot = createSemaphore(1)
@@ -67,9 +74,10 @@ export function createGateJob(deps: GateJobDeps): GateJob {
   /** Per session, its last run that was given up. Without the wait it would start again at once, for ever. */
   const givenUp = new Map<string, { tip: string; reason: string; at: number }>()
 
-  const noteEnd = ({ key, tip }: GateRunRequest, reason: string | undefined): void => {
-    if (reason === undefined) givenUp.delete(key)
-    else givenUp.set(key, { tip, reason, at: deps.now() })
+  const noteEnd = ({ key, tip, advisory }: GateRunRequest, reason: string | undefined): void => {
+    const about = givenUpKey(key, advisory)
+    if (reason === undefined) givenUp.delete(about)
+    else givenUp.set(about, { tip, reason, at: deps.now() })
   }
 
   const runCommand: GateRunDeps['runCommand'] = async (opts) => {
@@ -90,7 +98,7 @@ export function createGateJob(deps: GateJobDeps): GateJob {
     const now = deps.now()
     const res = changeRecord(deps.paths, request.key, now, (record) => {
       if (!isOurs(record, request)) throw new Error(REPLACED)
-      return withReceipts(withIntent(record, null), outcome.receipts, request.currentHashes)
+      return withReceipts(cleared(record, request), outcome.receipts, request.currentHashes)
     })
     if ('error' in res) {
       deps.onError(`the gate results of ${request.key} could not be stored: ${res.error}`)
@@ -124,12 +132,12 @@ export function createGateJob(deps: GateJobDeps): GateJob {
       if (job || stopped) return false
       const held = deps.hold()
       if (!held.ok) return false
-      job = { key: request.key, tip: request.tip, requestKey: request.requestKey }
+      job = { key: request.key, tip: request.tip, requestKey: request.requestKey, ...(request.advisory ? { advisory: true } : {}) }
       ending = run(request, held)
       return true
     },
-    gaveUp(key, tip): string | null {
-      const last = givenUp.get(key)
+    gaveUp(key, tip, advisory): string | null {
+      const last = givenUp.get(givenUpKey(key, advisory))
       return last && last.tip === tip && deps.now() - last.at < GATE_RETRY_MS ? last.reason : null
     },
     stop(): void {
