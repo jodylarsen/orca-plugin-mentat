@@ -269,6 +269,8 @@ describe('recordProblem on records the driver builds', () => {
 describe('recordProblem on damaged or planted records', () => {
   const built = drivenRecord()
   const work = built.work!
+  const cap = { rule: 'fix-ci', tip: 'a', reason: 'r', at: NOW }
+  const past = { work, failedGateTips: [], failedCiHeads: ['a'], roundCap: cap, leftAt: NOW }
   const many = (count: number, item: unknown): unknown[] => Array.from({ length: count }, () => item)
   const cases: Array<[string, Record<string, unknown>]> = [
     ['unknown state', { state: 'exploded' }],
@@ -291,9 +293,40 @@ describe('recordProblem on damaged or planted records', () => {
     ['too many receipts', { receipts: many(501, receipt) }],
     ['too many criteria', { criteria: many(101, built.criteria[0]) }],
     ['too many alarms', { alarmsRaised: many(1001, 'a') }],
+    ['receipt that passed with exit 1', { receipts: [{ ...receipt, timedOut: false, exit: 1, passed: true }] }],
+    ['receipt that passed without an exit code', { receipts: [{ ...receipt, timedOut: false, passed: true }] }],
+    ['receipt that passed and timed out', { receipts: [{ ...receipt, exit: 0, passed: true }] }],
+    ['receipt with a merge base that is not text', { receipts: [{ ...receipt, mergeBase: 1 }] }],
+    ['acceptance without a readable time', { work: { ...work, acceptedAt: 'now' } }],
+    ['accepted tip that is not text', { work: { ...work, acceptedTip: 1 } }],
+    ['negative work revision', { work: { ...work, rev: -1 } }],
+    ['exit marker that is not text', { work: { ...work, exitAskedTip: {} } }],
+    ['nudge with a broken progress key', { nudges: [{ ...built.nudges[0], progressKey: 1 }] }],
+    ['nudge with a broken clearing time', { nudges: [{ ...built.nudges[0], clearedAt: 'x' }] }],
+    ['step without a key', { step: { rule: 'commit', factsKey: 'k' } }],
+    ['round cap of another rule', { roundCap: { ...cap, rule: 'push' } }],
+    ['round cap without a tip', { roundCap: { ...cap, tip: undefined } }],
+    ['unknown kind in unverified', { unverified: ['nonsense'] }],
+    ['past work without a work item', { pastWork: [{ ...past, work: null }] }],
+    ['past work with a broken cap', { pastWork: [{ ...past, roundCap: {} }] }],
+    ['too much past work', { pastWork: many(11, past) }],
     ['too long a string', { reason: 'x'.repeat(20_001) }],
     ['too long a nested string', { receipts: [{ ...receipt, logTail: 'x'.repeat(20_001) }] }]
   ]
+
+  it('accepts every optional field of the driver', () => {
+    const full = {
+      ...built,
+      work: { ...work, acceptedAt: NOW, acceptedTip: 'a', rev: 3, exitAskedTip: 'a' },
+      nudges: [{ ...built.nudges[0], progressKey: 'p', clearedAt: NOW }],
+      receipts: [{ ...receipt, exit: 0, timedOut: false, passed: true, mergeBase: 'b' }],
+      step: { rule: 'commit', factsKey: 'k', progressKey: 'p' },
+      roundCap: cap,
+      unverified: ['ci-green'],
+      pastWork: many(10, past)
+    }
+    assert.equal(recordProblem(full), null)
+  })
 
   for (const [name, change] of cases) {
     it(`refuses ${name}`, () => {
