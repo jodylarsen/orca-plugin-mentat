@@ -5,8 +5,12 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { runDriverPass } from './driver-runner'
-import { driverPaths, readJournalTail } from './driver-store'
-import { FakeWorld, MINUTE, passDeps, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import type { DriverPassDeps } from './driver-pass-run'
+import { driverPaths, readJournalTail, writeRecord } from './driver-store'
+import type { GateDef, PrFact } from './driver-types'
+import { FakeWorld, MINUTE, T0, TIP, actSettings, passDeps, policyWith, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { gateCommandHash } from './quality-gates'
+import { withReceipts } from './session-driver'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -15,12 +19,12 @@ afterEach(() => {
 
 const OTHER_TIP = 'd'.repeat(40)
 
-function setup(...list: Array<[FakeSession, FakeTree]>) {
+function setup(list: Array<[FakeSession, FakeTree]>, over: Partial<DriverPassDeps> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-outage-'))
   dirs.push(dir)
   const world = new FakeWorld()
   world.add(...list)
-  const deps = passDeps(world, dir)
+  const deps = passDeps(world, dir, over)
   const pass = async (minutes = 2) => {
     world.now += minutes * MINUTE
     return runDriverPass(deps)
@@ -29,17 +33,17 @@ function setup(...list: Array<[FakeSession, FakeTree]>) {
   const told = (): string[] =>
     readJournalTail(driverPaths(dir), 500).reverse().filter((e) => e.event === 'alarm' || e.event === 'escalate').map((e) => `${e.key} ${e.event} ${e.detail}`)
   const lists = (...ids: string[]) => ids.map((id) => recordOf(dir, id)).map((r) => [r.escalated, r.alarmsRaised])
-  return { dir, world, pass, told, lists }
+  return { dir, world, deps, pass, told, lists }
 }
 
 describe('a pass in which the forge refuses every request', () => {
   it('raises nothing that was raised before, nor does the pass after it', async () => {
-    const { dir, world, pass, told, lists } = setup(
+    const { dir, world, pass, told, lists } = setup([
       [session('lost', { connected: false }), tree({ ahead: 2 })],
       [session('blocked', { message: 'BLOCKED: no access' }), tree()],
       [session('busy', { state: 'working' }), tree()],
       [session('no-ci'), tree()]
-    )
+    ])
     const ids = ['lost', 'blocked', 'busy', 'no-ci']
     world.pr = pullRequest({ ci: 'none' })
     await pass()
@@ -62,4 +66,59 @@ describe('a pass in which the forge refuses every request', () => {
     await pass()
     assert.deepEqual(told().slice(before.told.length).map((line) => line.split(' ').slice(0, 2)), [['local:lost', 'escalate']])
   })
+})
+
+const LINT: GateDef = { id: 'lint', kind: 'lint', argv: ['lint'], cwd: '.', timeoutSeconds: 60, required: true }
+const PARTS: Array<[string, PrFact | null]> = [
+  ['every request', null],
+  ['the requests for CI', pullRequest({ merged: true, closed: true, ci: 'unknown' })]
+]
+
+describe('merged work in a pass in which the forge refuses', () => {
+  for (const [what, refused] of PARTS) {
+    it(`${what}: no message, no gate run and no news, and it is merged again after it`, async () => {
+      const settings = actSettings({ driverRunGates: true, driverActProjects: 'example,bare,plain' })
+      const { dir, world, deps, pass, told, lists } = setup(
+        [
+          [session('due'), tree()],
+          [session('failed'), tree()],
+          [session('no-gates', { project: 'bare' }), tree()],
+          // Its turn has just ended, so the exit routine is due and has to wait.
+          [session('clean', { project: 'plain', updatedAt: T0 + MINUTE }), tree()]
+        ],
+        { settings }
+      )
+      const ids = ['due', 'failed', 'no-gates', 'clean']
+      const states = () => ids.map((id) => recordOf(dir, id)).map((r) => [r.state, r.rule])
+      const works = () => ids.map((id) => recordOf(dir, id).work)
+      world.policy = policyWith({ example: { base: 'main', gates: [LINT] }, bare: { base: 'main', gates: [], criteria: ['committed', 'gates-pass', 'ci-green', 'pr-merged'] } })
+      const merged = pullRequest({ merged: true, closed: true, ci: 'success' })
+      world.pr = merged
+      await pass()
+      const failed = recordOf(dir, 'failed')
+      const receipt = { gateId: 'lint', kind: 'lint', tip: TIP, commandHash: gateCommandHash(LINT), exit: 1, timedOut: false, passed: false, durationMs: 1, logPath: '', logTail: 'boom', at: T0 } as const
+      writeRecord(deps.paths, withReceipts(failed, [receipt]), failed.rev)
+      await pass()
+      const settled = [['merged', 'merged-unverified'], ['merged', 'merged-unverified'], ['merged', 'merged-unverified'], ['merged', 'exit-routine']]
+      assert.deepEqual(states(), settled)
+      assert.match(recordOf(dir, 'failed').criteria.find((c) => c.kind === 'gates-pass')?.evidence ?? '', /failed: "lint"/)
+      const seen = () => ({ told: told(), lists: lists(...ids), works: works(), notes: world.notes.length, sent: world.sent.length, started: world.started.length })
+      const before = seen()
+      assert.deepEqual([before.sent, before.started], [0, 0])
+
+      world.pr = refused
+      for (const minutes of [30, 2]) {
+        await pass(minutes)
+        assert.deepEqual(states(), ids.map(() => ['unknown', 'facts-unknown']))
+        assert.deepEqual(seen(), before)
+      }
+      world.pr = merged
+      await pass()
+      assert.deepEqual(states(), settled)
+      assert.deepEqual([told(), lists(...ids), world.started.length], [before.told, before.lists, 0])
+      assert.deepEqual(world.sent.map((n) => [n.identity.sessionId, /exit routine/.test(n.body)]), [['clean', true]], 'due before the outage and not sent')
+      await pass()
+      assert.equal(world.sent.length, 1)
+    })
+  }
 })

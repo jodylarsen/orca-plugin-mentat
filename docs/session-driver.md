@@ -214,6 +214,7 @@ action is due, subject to the guards in §4.2.
 | 3 | Git facts not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused | `paused` | `paused` | none |
+| 5b | Checked before 5a: this work was read as merged at this tip, and what that rests on was not read in this pass (below) | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 5a | As 6, but this work or work on an earlier branch of the session was merged without a check, and the owner has not acknowledged that | `merged` | `merged-unverified` | none; on the list |
 | 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 hold it |
 | 7 | Every criterion met or merged without it | `done` | `done` | none |
@@ -262,6 +263,17 @@ A session that is gone is called lost, with work that is "unfinished", only when
 missing. When the forge does not answer and everything that was read is met, the work may be merged:
 rule 8a then gives the state a session that is there would get, and the reason names both the session
 and the fact that was not read.
+
+**A pass that cannot read a merge does not undo it.** The work item keeps the merge the forge last reported
+(`mergeRead`: pull request, tip and base). While the pull request is not read, or it is and the CI state or
+review verdict that was met before is not, rule 5b holds: no gate run, no message, no alarm, and the marks of
+merges without their checks stay as they are. The reason names the fact and says that the work was merged when
+it was last read. A dirty tree gets no message either: whether it is new work or what the exit routine clears
+away is decided once the merge is known again. A prompt or a question the session waits on still shows, as it
+does for merged work. The merge counts for that work item, tip and base only; anything else is judged
+from the facts of the pass, and an answer that says otherwise ends it. When the forge answers again the
+work is where it was, and the exit routine is asked for if it was due and not asked for yet. Work whose
+criteria name no pull request and are met in git does not need the forge, so an outage does not touch it.
 
 Fix rounds are counted from facts: one round per distinct tip whose required gates failed, per
 distinct head whose CI failed, and the review tool's own round number. Defaults: gates 3, CI 2,
@@ -879,8 +891,11 @@ Work and criteria:
 - A state that changes to `unknown` and back starts the stall time again.
 - An outage of a forge changes the state of nearly every session whose pull request is there twice, to `unknown`
   and back, and each change is a journal line. A forge that comes and goes fills the journal faster.
-- While a forge does not answer, work that was merged there without `gates-pass` is judged by its gates
-  again: they can be run, asked for or escalated, and a `reopened` alarm can go out.
+- A merge that no pass has read yet is not known during an outage, so the work is judged as if it were open.
+  One that is first seen while its CI state cannot be read is listed as merged without it until it can.
+- While a forge does not answer, a wrong base, a closed pull request or a missing CI it reported before does
+  not hold a message back: a session whose turn was cut off can be asked to resume, and commits that `origin`
+  lacks can be asked for after a merge into another base.
 - When the base branch cannot be resolved, a clean branch stays `unmanaged`; only the reason says so.
 
 Pushed (§3):

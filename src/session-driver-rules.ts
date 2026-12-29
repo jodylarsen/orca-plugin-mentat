@@ -77,6 +77,8 @@ export interface Context {
   unverified: CriterionKind[]
   /** The merges without all their checks that the owner has not acknowledged, of this work and of the branches the session left. */
   unacknowledged: OpenMerge[]
+  /** The work was read as merged at this tip, and this pass could not read what that rests on: which fact. */
+  unreadMerge?: string
   interrupted: boolean
   failedGateTips: string[]
   failedCiHeads: string[]
@@ -234,11 +236,28 @@ function unreadFact(ctx: WorkContext): string | null {
   return verdicts.find((v) => v.rule === 'facts-unknown')?.reason ?? null
 }
 
+/** How a session that is gone or cannot be reached is named, or null when it is there. */
+function goneText({ present, reachable }: SessionFacts['session']): string | null {
+  if (present && reachable) return null
+  return present ? 'The session cannot be reached' : 'Orca no longer lists the session'
+}
+
+/**
+ * Rule 5b, before anything that a merge ends: no gate, commit or push is due for merged work, so nothing is
+ * asked for while it is not known. What the session itself waits for shows as it does for merged work.
+ */
+function unreadMergeRule(ctx: WorkContext, unread: string): Verdict {
+  const { session } = ctx.input.facts
+  const held = session.present && MERGE_KINDS.some((kind) => wants(ctx, kind)) ? sessionRules(ctx, 'exit-routine') : null
+  if (held && held.rule !== 'working') return held
+  const gone = goneText(session)
+  return factsUnknown(`${gone ? `${gone}, and it is not known whether its work is finished. ` : ''}${unread}`)
+}
+
 /** Rules 8 and 8a. Work is called unfinished only when something is known to be missing. */
 function lostRule(ctx: WorkContext): Verdict | null {
-  const { session } = ctx.input.facts
-  if (session.present && session.reachable) return null
-  const gone = session.present ? 'The session cannot be reached' : 'Orca no longer lists the session'
+  const gone = goneText(ctx.input.facts.session)
+  if (gone === null) return null
   const isUnfinished = openCriteria(ctx).some((c) => c.status === 'unmet')
   const unread = isUnfinished ? null : unreadFact(ctx)
   if (unread !== null) return factsUnknown(`${gone}, and it is not known whether its work is finished. ${unread}`)
@@ -530,6 +549,7 @@ export function applyRules(ctx: Context): Judged {
   const { git } = ctx.input.facts
   if (!git || !ctx.work) return { verdict: gitUnknown(ctx.input.facts), ...keep }
   const withWork: WorkContext = { ...ctx, git, work: ctx.work }
+  if (ctx.unreadMerge !== undefined) return { verdict: unreadMergeRule(withWork, ctx.unreadMerge), ...keep }
   const finished = finishedRules(withWork)
   if (finished) {
     const held = finished.state !== 'done' ? sessionRules(withWork, finished.rule) : null

@@ -89,8 +89,9 @@ export interface WorkItem {
   exitAskedTip?: string
   /** Merges of this work that went ahead before its checks were met, one for each pull request, oldest first, capped. */
   uncheckedMerges?: UncheckedMerge[]
-  /** The one such merge the previous version stored. Only read: it moves to `uncheckedMerges` at the next pass. */
-  uncheckedMerge?: UncheckedMerge
+  uncheckedMerge?: UncheckedMerge // The one the previous version stored: only read, the next pass moves it.
+  /** The merge the forge last reported for this work, at this tip into this base: a pass that cannot read it does not undo it. */
+  mergeRead?: { pr: number; tip: string; base: string }
   createdAt: number
 }
 

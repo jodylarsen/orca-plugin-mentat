@@ -11,7 +11,7 @@ import type { DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecor
 import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { MERGE_NOT_ASKED, heldGuards, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
-import { openMergesOf, shownUnverified, unlistedMerge, withMergeMarks } from './session-driver-merge'
+import { openMergesOf, shownUnverified, unlistedMerge, unreadMerge, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, type Context, type DecideInput, type Verdict } from './session-driver-rules'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, mergeCoverage, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
@@ -307,7 +307,7 @@ interface News {
 }
 
 /** Every alarm the state calls for; the caller drops those already raised. */
-function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, criteria }: Context, { facts, settings, now, shadowedBy }: DecideInput): News[] {
+function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, criteria, unreadMerge: unread }: Context, { facts, settings, now, shadowedBy }: DecideInput): News[] {
   const news: News[] = []
   const minutes = (since: number): number => Math.floor((now - since) / MINUTE_MS)
   const tell = (kind: string, detail: string, about = factsKey): void => void news.push({ alarm: { kind, detail }, key: `${kind}:${verdict.state}:${about}` })
@@ -317,7 +317,7 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, c
   const tellMerge = (pr: number, tip: string, kinds: readonly string[], more = ''): void =>
     void news.push({ alarm: { kind: 'merged-unverified', detail: `PR #${pr} was merged without ${kinds.join(', ')}${more}` }, key: `merged-unverified:${pr}:${tip}` })
   if (work) for (const { pr, tip, unverified } of openMergesOf(work)) tellMerge(pr, tip, unverified)
-  const unlisted = work && unlistedMerge(work, facts, criteria)
+  const unlisted = work && unread === undefined && unlistedMerge(work, facts, criteria)
   if (unlisted) tellMerge(unlisted.pr, unlisted.tip, unlisted.kinds, `; it is not on the list, because ${MAX_UNCHECKED_MERGES} merges of this branch wait there: acknowledge one of them`)
   if (verdict.state === 'working') {
     const since = Math.max(facts.session.statusSince, timing.lastProgressAt)
@@ -363,7 +363,9 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
   const { work: found, changed } = resolved
   const interruptedAt = trackInterruption(changed ? undefined : base.interruptedAt, input)
   const criteria = found ? evaluateCriteria(found, input.facts, input.settings.runGates) : []
-  const work = found && withMergeMarks(found, input.facts, criteria, input.now)
+  const unread = found && unreadMerge(found, input.facts, criteria)
+  // While a fact about the merge is not read, its marks stay exactly as they are.
+  const work = found && withMergeRead(unread ? found : withMergeMarks(found, input.facts, criteria, input.now), input.facts)
   const rounds: Rounds = changed ? (resolved.rounds ?? { failedGateTips: [], failedCiHeads: [] }) : base
   const cap = rounds.roundCap
   const past = cap && capIsPast(cap, input.facts.git?.tip, criteria) ? cap.rule : null
@@ -375,6 +377,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
     unverified: work ? mergedWithout(work, input.facts, criteria) : [],
     // Of every branch: the session is asked to close out as a whole.
     unacknowledged: [...(work ? [work] : []), ...resolved.pastWork.map((p) => p.work)].flatMap(openMergesOf),
+    ...(unread ? { unreadMerge: unread } : {}),
     interrupted: interruptedAt !== undefined,
     interruptedAt,
     // Work that got past the check starts its rounds again.
@@ -477,7 +480,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const summary = oneLine(`${ctx.work ? `${quoteName(ctx.work.branch)}: ` : ''}${verdict.reason}`, 1_000)
   const actions: DriverAction[] = escalate ? [{ kind: 'escalate', rule: verdict.rule, summary }] : guarded.length > 0 ? guarded : advisoryRun(ctx, verdict)
 
-  const unverified = ctx.work ? shownUnverified(ctx.work, facts, ctx.criteria) : []
+  const unverified = ctx.work ? shownUnverified(ctx.work, ctx.unreadMerge === undefined ? facts : { ...facts, pr: null }, ctx.criteria) : []
   const decision: DriverDecision = {
     state: verdict.state,
     rule: verdict.rule,

@@ -199,6 +199,7 @@ const isWork = shape({
   acceptedTip: optional(isText),
   rev: optional(isCount),
   exitAskedTip: optional(isText),
+  mergeRead: optional(shape({ pr: isNumber, tip: isText, base: isText })),
   uncheckedMerge: optional(isUncheckedMerge),
   uncheckedMerges: optional(listOf(isUncheckedMerge, MAX_UNCHECKED_MERGES))
 })

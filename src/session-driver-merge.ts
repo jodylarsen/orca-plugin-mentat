@@ -1,13 +1,14 @@
 /**
- * Work that was merged before its checks were met (docs/session-driver.md, sections 3 and 4): what is
- * remembered of each such merge, and the owner's acknowledgement. The marks are kept with the work item,
+ * The merges of a work item (docs/session-driver.md, sections 3 and 4): the one the forge last reported,
+ * which a pass that cannot read it does not undo, and those that went ahead before the checks were met:
+ * what is remembered of each, and the owner's acknowledgement. The marks are kept with the work item,
  * one for each pull request, so they outlive a pass that cannot read the facts, a later merge, another
  * branch, a takeover and the session itself. Pure.
  */
 import type { CriterionKind, CriterionResult, DriverRecord, OpenMerge, SessionFacts, UncheckedMerge, WorkItem } from './driver-types'
 import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { objectsIn } from './session-driver-guards'
-import { mergeCoverage, mergedWithout } from './work-item'
+import { forgeSilence, mergeCoverage, mergedWithout } from './work-item'
 
 const isSameList = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((x) => b.includes(x))
 
@@ -64,6 +65,44 @@ export function withMergeMarks(work: WorkItem, facts: SessionFacts, results: rea
   if (!changed && !legacy) return work
   // An acknowledgement of what was shown before must not cover what is new.
   return { ...rest, ...(changed && before.length > 0 ? { rev: (work.rev ?? 0) + 1 } : {}), ...(marks.length > 0 ? { uncheckedMerges: marks } : {}) }
+}
+
+/** The work item with the merge the forge reports for it now. One read earlier stays while the pull request is not read, for the same tip and base. */
+export function withMergeRead(work: WorkItem, facts: SessionFacts): WorkItem {
+  const { mergeRead: known, ...rest } = work
+  const { git, pr } = facts
+  if (!git) return work
+  const merge = mergeCoverage(facts, work)
+  const isSame = known?.tip === git.tip && known.base === work.base
+  if (merge?.state === 'covered') return isSame && known.pr === merge.pr.number ? work : { ...rest, mergeRead: { pr: merge.pr.number, tip: git.tip, base: work.base } }
+  return !known || (isSame && pr === null) ? work : rest
+}
+
+/** Kinds that say the same with and without the merge: they are read from the worktree or set by the owner. */
+const WITHOUT_MERGE: ReadonlySet<CriterionKind> = new Set<CriterionKind>(['committed', 'file-exists', 'owner-accepted'])
+const PR_KINDS: ReadonlySet<CriterionKind> = new Set<CriterionKind>(['pr-open', 'ci-green', 'review-clean', 'pr-merged'])
+
+/**
+ * Which fact about a merge read earlier was not read in this pass, in words; null when nothing about it
+ * is missing. `work` is the item as the last pass left it. A check that was already missing at the
+ * merge, and is marked so, is no loss.
+ */
+export function unreadMerge(work: WorkItem, facts: SessionFacts, results: readonly CriterionResult[]): string | null {
+  const { mergeRead: known } = work
+  const { git, pr, prSource, review, reviewSource } = facts
+  if (!known || !git || known.tip !== git.tip || known.base !== work.base) return null
+  const before = `PR #${known.pr} was merged when it was last read.`
+  if (pr === null) {
+    const open = results.filter((r) => r.status !== 'met')
+    const rests = open.some((r) => !WITHOUT_MERGE.has(r.kind)) || results.some((r) => PR_KINDS.has(r.kind))
+    return rests ? `The pull request was not read: ${prSource === 'unconfigured' ? 'no forge is set up for this repository' : forgeSilence(facts)}. ${before}` : null
+  }
+  if (pr === 'none' || pr.number !== known.pr || mergeCoverage(facts, work)?.state !== 'covered') return null
+  const marked = marksOf(work).find((mark) => mark.pr === pr.number)?.kinds ?? []
+  const isLost = (kind: CriterionKind): boolean => results.some((r) => r.kind === kind) && !marked.includes(kind)
+  if (pr.ci === 'unknown' && isLost('ci-green')) return `The CI state of PR #${pr.number} was not read. ${before}`
+  if (review === null && reviewSource === 'error' && isLost('review-clean')) return `The review verdict of PR #${pr.number} was not read. ${before}`
+  return null
 }
 
 /** The merge of this pass when it lacks a check and the work item has no room for its mark. */
