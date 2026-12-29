@@ -138,8 +138,9 @@ terms, with these meanings, in new code, UI text and agent-facing text.
   has moved, and the driver sends at most two nudges for it.
 
 **Escalation list**
-: Work the driver has no further step for. It is shown on the Driver tab, notified
-  once and added to the supervisor's check. The supervisor decides each entry.
+: Work the driver has no further step for. It is shown on the Driver tab and, in
+  *act* mode, notified once. The supervisor's check has it for the projects the
+  driver acts in. The supervisor decides each entry.
 
 **Run**
 : Only an Orca orchestration Run. Do not call a wake, check or self-review a

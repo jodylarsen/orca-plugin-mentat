@@ -54,7 +54,7 @@ Per session, each pass (`SessionFacts`):
 | Role | Supervisor handle (resolved and configured), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
 | Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting |
 | Open owner question | Ledger and decisions files | Holds the session |
-| Git | `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
+| Git | `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `show-ref`, `for-each-ref`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
 | Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked and the pull request counts as not read |
 | Review verdict | The review tool's `verdict.json` for the pull request's exact head | |
 | Gates | The driver's own receipts for the exact tip | §5 |
@@ -70,7 +70,7 @@ goes up whenever its base, its criteria or its acceptance change. Criteria kinds
 | Kind | Met when |
 |---|---|
 | `committed` | No tracked file is modified and no untracked file exists outside the ignore rules |
-| `pushed` | HEAD has an upstream and is not ahead of it |
+| `pushed` | `origin` has the tip on the branch of the same name, on a tracked branch of another name that is not the work's base, or in the work's base (see below) |
 | `gates-pass` | Every required gate of the project has a passing receipt for the exact tip and its current command, and the tree is clean |
 | `pr-open` | The forge has a pull request from the branch into the work's base (open or merged) |
 | `ci-green` | CI succeeded on the pull request's exact head, and that head is the local tip. No CI, or CI that could not be read, is not success |
@@ -96,6 +96,21 @@ same way; a base that cannot be resolved replaces nothing.
 `file-exists` takes its paths from the project's `files` or from the owner, one criterion for each:
 relative to the worktree, forward slashes, no `.`, `..` or empty part, at most 200 characters and 20
 paths. Criteria that name `file-exists` without a usable path cannot be used, and the reason says so.
+
+**Pushed means that `origin` has the tip.** The configured upstream does not decide it: a push without
+`-u` sets none, and a branch made from `origin/main` tracks that. The collector reads
+`refs/remotes/origin/<branch>`, which such a push updates too (`upstream`, `ahead`), and, when the branch
+tracks a branch of `origin` under another name, that one (`tracked`). `remoteBranch` in
+`src/work-item.ts` is the only place that says which of them counts:
+
+- the branch of the same name, when it has the tip;
+- else the tracked one, when it is not the work's base and either has the tip or is the only one there;
+- else the branch of the same name, and the evidence says how many commits it lacks, or that there is none.
+
+That a branch tracks the base says nothing. Only when the base on `origin` itself has the tip is there
+nothing left to push, and the criterion is met with that evidence. An upstream on another remote, or a
+local branch named like a remote one, proves nothing. A reference that is there and cannot be compared
+fails the whole git read, so the criterion is unknown. The push message names the branch to push to.
 
 **The base is compared, never assumed.** The collector says which ref its comparisons used
 (`baseRef`). Whether the tip is in the base, and how far ahead of it the branch is, counts only when
@@ -201,7 +216,7 @@ action is due, subject to the guards in §4.2.
 | 18a | A required gate could not be run on this tip (command not found, folder missing), and none failed | `blocked` | `unverifiable` | escalate; the run is tried again after 30 minutes, before a fix round for another gate, and is no fix round |
 | 18 | A required gate failed on this tip | `gates_failed`, or `blocked` past `maxGateRounds` | `fix-gates` / `round-cap` | nudge with the failures / escalate |
 | 19 | A required gate has no receipt for this tip | `gates_due` | `run-gates` | run the gates; a diff guard without a merge base is not started and waits with that reason |
-| 20 | `pushed` wanted, no upstream or ahead of it | `needs_push` | `push` | nudge |
+| 20 | `pushed` wanted, and no branch of `origin` that counts for the work (§3) has the tip | `needs_push` | `push` | nudge |
 | 21 | A pull-request criterion wanted, forge not set up | `blocked` | `unverifiable` | escalate |
 | 22 | Forge read failed | `unknown` | `facts-unknown` | none |
 | 22a | Pull request merged, and it is not known whether that carried the tip | `unknown` | `facts-unknown` | none |
@@ -292,14 +307,14 @@ then, so an entry means a message.
 At a cap in 5 or 6 the state becomes `blocked` with rule `nudge-cap`. Finished work never does: its
 exit routine is just not asked for.
 
-The **facts key** is a hash of the state and the facts behind it (tip, dirty flags, upstream
-distance, base, pull request number, head, base and CI state, draft and conflict flags, verdict and
+The **facts key** is a hash of the state and the facts behind it (tip, dirty flags, remote branches
+and their distance, base, pull request number, head, base and CI state, draft and conflict flags, verdict and
 round, and, when the work asks for `gates-pass`, gate failures and due gates). Time and session status
 are not in it, nor is what an advisory run finds. It keeps alarms and
 journal entries from repeating.
 
 The **progress key** is what nudges are counted by: the rule, the work item and only the facts that
-step exists to change (the tip and dirty flags for a commit, the tip and upstream for a push, the
+step exists to change (the tip and dirty flags for a commit, the tip and the branch of the same name on `origin` for a push, the
 pull request's head for CI and review fixes). A change in any other fact gives the same step no new
 allowance.
 
@@ -337,9 +352,19 @@ Mentat writes no owner-facing question text.
 The driver mails the supervisor nothing. Work in `blocked` and `session_lost`, work in any state that
 has stalled (§4), work merged without one of its checks (§3) and work held for a message that may or
 may not have arrived is on the **escalation list**: shown in the panel, raised once as an Orca
-notification (`act` mode only), and added to the next check as a computed block (`driverNote`), so the supervisor works
-from facts code gathered. In `act` mode the block also names the projects whose sessions the driver
-moves on itself, so that the two do not both push a session. With the clock off the list still reaches the owner in the panel.
+notification (`act` mode only), and, for the projects the driver acts in, added to the next check as a
+computed block (`driverNote`), so the supervisor works from facts code gathered. The block also names
+those projects, so that the two do not both push a session. With the clock off the list still reaches
+the owner in the panel.
+
+**The check says nothing about a session the driver only observes.** In `observe` mode there is no block
+at all, and in `act` mode none of the sessions, states and counts of a project outside
+`driverActProjects` is in it. A supervisor that reads of a session may act on it, so a fault of the
+driver would reach the session after all.
+
+The block has at most 6,000 characters (`MAX_CHECK_NOTE_CHARS`), of which the list has 4,000
+(`MAX_NOTE_CHARS`) and 20 sessions, the most urgent first. Its last line says how many were left out and
+that the Driver tab lists them all. It names ten projects and counts the others.
 
 ## 5. Quality gates
 
@@ -637,7 +662,8 @@ and from files in the state folder, and the worker runs as the same user as the 
   to hide changes. They do not hold against a worker that sets out to cheat, for example by
   changing files git ignores. The forge's CI on the pushed commit is the independent check, which
   is why `ci-green` is in the default criteria.
-- `merged-to-base` and `pushed` are judged from the worktree's own git references. `pr-open`,
+- `merged-to-base` and `pushed` are judged from the worktree's own git references, which are as of the
+  last fetch or push. `pr-open`,
   `ci-green` and `pr-merged` come from the forge and do not depend on them.
 - A review verdict is a file the review tool wrote. `review-clean` is as trustworthy as that file.
 - The driver never runs a program that a git configuration names: it reads git with hooks,
@@ -757,6 +783,17 @@ Work and criteria:
 - A state that changes to `unknown` and back starts the stall time again.
 - When the base branch cannot be resolved, a clean branch stays `unmanaged`; only the reason says so.
 
+Pushed (§3):
+
+- The driver does not fetch. A branch that was deleted or rewritten on the forge counts as it was at the
+  last fetch or push in that repository.
+- A clone that fetches only some branches (`--single-branch`, or `--depth` without
+  `--no-single-branch`) keeps no reference for the others, not even after a push. A pushed branch there
+  still counts as not pushed.
+- A branch pushed without `-u` leaves no trace once its remote branch is deleted and pruned. While the
+  forge cannot be read, it then looks like one that was never pushed.
+- Pull requests are looked up by the name of the local branch, also when the work was pushed under another.
+
 Sessions:
 
 - Of a session in no repository only the stops are known, not what it works on. A folder that Orca does
@@ -792,6 +829,8 @@ Forges and gates:
 
 Observe mode:
 
+- The supervisor's check says nothing about the driver (§4.5), so the list reaches the owner on the Driver
+  tab only.
 - It raises no notification about a session. The heartbeat has the number act mode would have notified
   about at the last pass (`notNotified`); the list on the Driver tab and the journal have them all. What
   was news in observe mode is not told again when the mode changes to `act`.

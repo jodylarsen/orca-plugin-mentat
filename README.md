@@ -353,8 +353,9 @@ needs one is not called finished.
 3. Approve the project rules and turn `driverRunGates` on.
 4. Add projects.
 
-Work the driver has no further step for is listed on the Driver tab, notified
-once, and added to the supervisor's next check.
+Work the driver has no further step for is listed on the Driver tab. In
+`act` mode it is also notified once and, for the projects in
+`driverActProjects`, added to the supervisor's next check.
 
 ## Asking the owner
 
