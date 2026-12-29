@@ -517,10 +517,10 @@ is the cheap mistake. The only exception is a wh-question that is answered on th
 should we do next? I will start on X." is a question. A line that ends in a colon is one too when it
 asks for a choice and only list items, code and closing paragraphs follow it: its last sentence begins with "pick",
 "choose", "select" or "decide" ("please" or a clause such as "Before I continue," may come before it), it is only a
-label ("Options:", "The options are:"), it says that there is a choice ("I see two options:", "There are two ways:"),
+label ("Options:", "The options are:"), it says that there is a choice ("I see two options:", "There are two ways:", but not "Here are the new CLI options:" or "There are two ways to run it:"),
 or it has "which one", "which option" or "tell me which". "Added two new config options:" is a statement. A question mark inside
 inline code asks nothing, unless a backtick of its line is left over, and neither does one that is code in prose
-("foo?: string", "a?.b", "a ?? b"; "x ? y : z" does).
+on both sides ("foo?: string", "a?.b", "a ?? b"; "Drop it?: nothing reads it." and "x ? y : z" ask).
 
 Code is skipped only when it is certain where it is: the message was not cut and every fence is closed. Else
 its lines are read like any text. A fence is a line that, after at most three spaces, begins with three or more
@@ -533,8 +533,9 @@ counts as one; with a paragraph of prose in it, it is a report.
 Reading the last message is the first line of defence, and it misses some questions (§12, known limits). The second is in
 every message itself: an agent with an open question the step depends on answers `BLOCKED:` and repeats it, which
 puts the question on the owner's list (rule `agent-blocked`). The line is found at the start of any line that is kept, so
-long options may follow it, and its reason may stand on the next line with text. Inside code it counts only in the last
-600 characters and with the reason on the line itself, as further up it is an example.
+long options may follow it, and its reason may stand on the next line with text. A reason that says nothing ("- None",
+"n/a", "-") is no blocker. Further up than the last 600 characters a line inside a closed fence is an example, and in a
+message that was cut no such line counts. Inside code near the end it counts with the reason on the line itself.
 
 Sessions stop on an offer of the next step more often than on anything else, and the owner's
 answer is nearly always yes. The driver works out the due step first and then reads the offer
@@ -1264,20 +1265,16 @@ Sessions:
   host are not seen.
 - Two Orca processes that store this memory at the very same moment can lose a binding. The hold still goes
   by handle, and whoever is under it then is bound again; one that had moved on by then is not.
-- Reading the last message misses some questions. The sentence about an open question in every message (§4.3) is
-  what is left for them. Missed are:
-  - a question more than 2,000 characters before the end of the message, and an offer without a question mark
-    more than 600;
-  - a wh-question that sounds rhetorical but was meant for the owner, with a statement right after it and none of
-    the words that address the owner or ask what to do ("Where do the logs go? I guessed /var/log.");
-  - a question inside a complete fenced code block, such as a whole summary that was wrapped in one;
-  - a choice without a question mark, unless a line asks for it in the ways of §4.3 and ends in a colon, with a
-    list after it;
-  - an offer or a wait without a question mark in another language than English.
-- A question mark in a report (a yes/no question the agent answers itself, a wh-question with its answer in a
-  list) can hold a session that asks nothing. It is then listed as waiting for the owner until its next turn.
-- A cut message of which only list items are left is held, also when they are dashes of a long report: that the
-  question over them was cut off cannot be ruled out.
+- **What the reader misses.** It knows a fixed list of English forms. A wait, a choice or a request for direction in
+  other words or another language is read as a report, and the sentence at the end of every message (§4.3) is what
+  stands against that. So are a question more than 2,000 characters before the end, an offer or a wait without a
+  question mark more than 600, a line `BLOCKED: ...` further up than that in a message that was cut, a question inside
+  a complete fenced code block, and a wh-question that sounds rhetorical with a statement right after it ("Where do
+  the logs go? I guessed /var/log.").
+- **What is held without need.** A yes/no question the agent answers itself, a wh-question answered in a list, "I'll
+  hold off until ..." about a person other than the owner, and a cut message of nothing but list items. Such a session
+  is listed as waiting for the owner until its next turn.
+- A session that is `blocked` only from its words still counts as busy for the others in its worktree.
 - Over finished work a refusal in plain words, without a line `BLOCKED: ...`, is no blocker: it does not hold the exit
   routine, and is not put on the list for it. The exit routine is asked for once for a tip, so a refusal that is the
   reply to that message brings no second one.

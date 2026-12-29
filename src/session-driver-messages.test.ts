@@ -134,6 +134,10 @@ describe('a question that is not answered on the spot', () => {
     'a mark before a colon at the end': 'Drop the column?:\n- old\n- new',
     'two marks at the end': 'Drop the column?? The old one is unused.',
     'two marks with a space before them': 'Drop the column ?? The old one is unused.',
+    'a mark before a colon after a sentence': 'Delete the legacy table?: nothing reads it.',
+    'two marks in a sentence': 'Drop it ?? nothing reads it.',
+    'a mark before a colon and a type in a question for the owner': 'Which type goes?: string is unused.',
+    'one of the new names': 'Choose one of the new names:\n- old\n- new',
     'a conditional in prose': 'It is now x ? y : z in the code.',
     'a heading that asks the owner': '## Which name do you prefer?\n- old\n- new',
     'a heading with nothing after it': 'The change is in.\n\n## Two names?',
@@ -215,7 +219,15 @@ describe('a question that is not answered on the spot', () => {
     'an optional member without a space': 'The type foo?:string was added.',
     'optional access': 'It reads a?.b now.',
     'an optional call': 'It calls done?.(x) now.',
+    'an optional member of a type with a name': 'The field foo?: FooOptions was added.',
+    'an optional member that is a list': 'The field foo?: [] was added.',
     'a fallback': 'It reads a ?? b now.',
+    'a fallback with names': 'It reads input.mode ?? defaultMode now.',
+    'a fallback with a literal': "The value is mode ?? 'act' now. It was mode ?? null.",
+    'new options there are': 'Here are the new CLI options:\n- --mode\n- --quiet',
+    'options that are supported': 'There are three supported options:\n- a\n- b\n- c',
+    'ways to run it': 'There are two ways to run it:\n- npm test\n- npm run check',
+    'ways to check it': 'Here are two ways to verify the fix:\n- a\n- b',
     'a mark before a bracket and a letter': 'The pattern (ab?)c was added.',
     'a mark inside a word': 'The pattern colou?r was added.',
     'options that were removed': 'The change is in. These options were removed:\n- a\n- b',
@@ -268,8 +280,10 @@ describe('the line BLOCKED: that every message asks for', () => {
     'in bold, with long options after it': `I did not do the step.\n\n**BLOCKED:** ${LINE}\n\n${LONG_OPTIONS}`,
     'with the reason on the next line': `BLOCKED:\n${LINE}`,
     'in bold, with the reason after an empty line': `**BLOCKED:**\n\n${LINE}\n${LONG_OPTIONS}`,
+    'with the reason after a rule': `**BLOCKED:**\n\n---\n\n${LINE}`,
     'with line ends of another system': `BLOCKED:\r\n\r\n${LINE}\r\n`,
-    'in a cut message with a fence that is not closed': `${LONG_LOG}\`\`\`\n\nBLOCKED: ${LINE}\n${LONG_OPTIONS}`
+    'near the end of a cut message': `${LONG_LOG}\n\nBLOCKED: ${LINE}`,
+    'below a fence that is not closed': `\`\`\`\nstep passed\n\nBLOCKED: ${LINE}\n${LONG_OPTIONS}`
   }
   for (const [name, text] of Object.entries(replies)) it(`is found ${name}`, () => blocked(text))
 
@@ -281,6 +295,18 @@ describe('the line BLOCKED: that every message asks for', () => {
   it('is not found where nothing is blocked', () => {
     const FENCED = `\`\`\`\nBLOCKED: the reason\n\`\`\`\n${REPORT.slice(0, 900)}`
     const texts = ['It is not blocked on anything.', 'BLOCKED: none', 'BLOCKED:\nnone', 'BLOCKED:', 'The answer is `BLOCKED: reason` then.', '`BLOCKED:`\nThis is the form.', '```\nBLOCKED:\n```\nThis is the form.', FENCED, `\`BLOCKED: reason\` is the form.\n${REPORT.slice(0, 900)}`]
+    const EXAMPLE = '```\nBLOCKED: the reason\n```\n'
+    texts.push(
+      // The next line says nothing, with a list marker or emphasis around it.
+      ...['- None', '* **None**', '1. n/a', '_Nothing._', '-', '- -', '\u2014', '- nothing is blocked'].map((none) => `All done.\n\n**Blocked:**\n${none}\n\nThe tests pass.`),
+      'BLOCKED: - none',
+      'BLOCKED: -',
+      // Far from the end of a cut message it is an example or a line of a log.
+      `${LONG_LOG}${EXAMPLE}${REPORT.slice(0, 900)}`,
+      `${LONG_LOG}BLOCKED: port in use\n${REPORT.slice(0, 900)}`,
+      // Another fence that is not closed does not make the example a reply.
+      `${EXAMPLE}${REPORT.slice(0, 900)}\n\`\`\`\nstep passed`
+    )
     for (const text of texts) for (const onlyBlockedLine of [true, false]) assert.equal(classifyLastMessage(text, { onlyBlockedLine }), 'none', text)
   })
 })

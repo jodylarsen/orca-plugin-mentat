@@ -4,7 +4,7 @@
  * message only ever holds a step back; it proves nothing.
  */
 import type { MessageClass, RuleId } from './driver-types'
-import { HAS_WORD_RE, LINE_BREAK_RE, QUESTION_WINDOW_CHARS, asksForChoice, asksOwner, codeLines, endsInQuestion, isItem, plain, withoutInlineCode } from './session-driver-question'
+import { HAS_WORD_RE, LINE_BREAK_RE, QUESTION_WINDOW_CHARS, asksForChoice, asksOwner, closedFences, endsInQuestion, isItem, plain, withoutInlineCode } from './session-driver-question'
 import { waitsForOwner } from './session-driver-waits'
 import { isExplicitAgentBlocker } from './session-states'
 import { oneLine } from './work-item'
@@ -13,7 +13,12 @@ import { oneLine } from './work-item'
 const MESSAGE_TAIL_CHARS = 600
 /** The line a nudge asks for (or "Blocker: ..."), with any Markdown around it, and an answer that says there is none. */
 const BLOCKED_LINE_RE = /^([\s*_`#-]*)(BLOCKE[DR])[*_`]*:(.*)$/i
-const NOTHING_RE = /^[\s*_`]*(?:none|nothing|no|n\/a|no blockers?|nothing (?:is )?blocked)?[\s*_`.!]*$/i
+const NOTHING_RE = /^[\s*_`]*(?:none|nothing|no|n\/a|no blockers?|nothing (?:is )?blocked|[-\u2013\u2014]{1,2})?[\s*_`.!]*$/i
+const ITEM_MARK_RE = /^\s*(?:[-*+\u2022]|\d{1,3}[.)])\s+/
+/** "None", "- **None**", "n/a", "-". */
+const saysNothing = (reason: string): boolean => NOTHING_RE.test(reason) || NOTHING_RE.test(reason.replace(ITEM_MARK_RE, ''))
+/** A line that is only a dash says that there is nothing; a rule or a fence is no text. */
+const DASH_LINE_RE = /^\s*(?:[-*+]\s+)?[-\u2013\u2014]{1,2}\s*$/
 /** A direct question, or an offer that waits for a yes. A bare courtesy ("let me know if you have questions") is neither. */
 const ASKING_RE = new RegExp(
   [
@@ -40,27 +45,28 @@ interface BlockedLine {
 }
 
 /**
- * The lines "BLOCKED: ..." and "Blocker: ..." with a reason, anywhere in the part of a message that is kept. A
- * reply repeats a question with its options, so the line may stand far from the end, and the reason on the next
- * line. In code the line is taken only at the end of the message and with its reason: there it may be a reply
- * that was wrapped, elsewhere it is an example.
+ * The lines "BLOCKED: ..." and "Blocker: ..." with a reason. A reply repeats a question with its options, so the
+ * line may stand far from the end, and the reason on the next line. Further up than the last
+ * `MESSAGE_TAIL_CHARS` a line in code is an example, and in a cut message, where code is not known, no line
+ * counts. In code near the end it counts with its reason on the line: a reply may have been wrapped.
  */
 function blockedLines(message: string): BlockedLine[] {
+  const isCut = message.length >= QUESTION_WINDOW_CHARS
   const lines = plain(message.trimEnd().slice(-QUESTION_WINDOW_CHARS)).split(LINE_BREAK_RE)
-  const code = codeLines(lines, message.length >= QUESTION_WINDOW_CHARS)
+  const { code } = closedFences(lines)
   const found: BlockedLine[] = []
   let toEnd = 0
   let next = ''
   for (const [i, line] of [...lines.entries()].reverse()) {
     toEnd += line.length + 1
     const match = BLOCKED_LINE_RE.exec(line)
-    const isCode = code?.has(i) || match?.[1].includes('`')
-    if (match && !(isCode && toEnd > MESSAGE_TAIL_CHARS)) {
-      const isEmpty = NOTHING_RE.test(match[3]) && !HAS_WORD_RE.test(match[3])
+    const isCode = code.has(i) || match?.[1].includes('`')
+    if (match && !((isCut || isCode) && toEnd > MESSAGE_TAIL_CHARS)) {
+      const isEmpty = NOTHING_RE.test(match[3]) && !HAS_WORD_RE.test(match[3]) && !DASH_LINE_RE.test(match[3])
       const reason = isEmpty && !isCode ? next : match[3]
-      if (!NOTHING_RE.test(reason)) found.unshift({ word: match[2], reason })
+      if (!saysNothing(reason)) found.unshift({ word: match[2], reason })
     }
-    if (HAS_WORD_RE.test(line)) next = line
+    if (HAS_WORD_RE.test(line) || DASH_LINE_RE.test(line)) next = line
   }
   return found
 }

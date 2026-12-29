@@ -37,18 +37,22 @@ const ASKS_TO_AGREE_RE = new RegExp(
 const OFFERS_ACT_RE = /[:;,\u2013\u2014-]\s(?:(?:and|so|then|also|now) ){0,3}(?:commit|push|merge|rebase|delete|remove|drop|deploy|release|publish|keep|rename|change|use|add|run|open|close|start|stop|continue|go|ready|fine)\b/i
 /** The driver knows these words in English only. A question in another script counts as one to the owner. */
 const OTHER_SCRIPT_RE = /(?!\p{Script=Latin})\p{L}/u
-/** What asks for a choice before a colon: "Pick one", nothing but a label such as "Your options", "I see two options", or "which one". "Added two options" says what was done. */
-const CHOICE_RE = new RegExp(
+/** What asks for a choice before a colon: "Pick one", nothing but a label such as "Your options", or "which one". "Added two options" says what was done. */
+const ASKS_CHOICE_RE = new RegExp(
   [
     '^(?:please )?(?:pick|choose|select|decide)\\b',
     '^(?:here are )?(?:(?:the|your|my|our) )?(?:(?:two|three|four|possible) ){0,2}(?:options?|choices?|alternatives?)(?: are)?[^\\p{L}\\p{N}]*$',
     '\\bwhich (?:one|option)\\b',
-    "\\b(?:i see|there(?: a|')re|(?:we|you) have|here are) (?:[^\\s:]+ ){0,4}(?:options?|choices?|alternatives?|approach(?:es)?|ways?)\\b",
     '^(?:before|after|to|for|if|once|when|until|so|now|then|first|next)\\b.*, (?:please )?(?:pick|choose|select|decide)\\b',
     '\\b(?:tell me|let me know) which\\b'
   ].join('|'),
   'iu'
 )
+/** "I see two options:". */
+const STATES_CHOICE_RE =
+  /\b(?:i see|there(?: a|')re|(?:we|you) have|here are) (?:[^\s:]+ ){0,4}(?:options?|choices?|alternatives?|approach(?:es)?|ways?)\b/i
+/** "Here are the new CLI options:", "There are two ways to run it:": a report of what there is. */
+const LISTS_WHAT_IS_RE = /\b(?:new|added|supported|available|ways? to (?:run|use|call|test|verify|check))\b/i
 /** A sentence that only asks for the choice, recommends one, or says that the agent waits: no answer. */
 const CLOSING_RE = new RegExp(
   `^(?:${[
@@ -103,7 +107,7 @@ const endsInColon = (text: string): boolean => /[:\uff1a]/.test(endMarks(text))
 export function asksForChoice(line: string): boolean {
   if (!endsInColon(line)) return false
   const last = undecorated(line.replace(BULLET_RE, '')).replace(ITEM_NUMBER_RE, '').split(/[.!?]\s+/).at(-1) ?? ''
-  return CHOICE_RE.test(undecorated(last))
+  return ASKS_CHOICE_RE.test(undecorated(last)) || (STATES_CHOICE_RE.test(last) && !LISTS_WHAT_IS_RE.test(last))
 }
 
 /** The line with `code` for each inline code span, where a question mark asks nothing. As it is when a backtick is left over: what is code is then not certain. */
@@ -129,19 +133,29 @@ interface Block {
   choice: boolean
 }
 
-/** Which lines are code, fences included. Null when that is not certain: the message is cut, or a fence is not closed. */
-export function codeLines(lines: readonly string[], isCut: boolean): ReadonlySet<number> | null {
-  if (isCut) return null
+/** Which lines are in a block of code that opens and closes, fences included, and whether another fence is left open. */
+export function closedFences(lines: readonly string[]): { code: ReadonlySet<number>; isOpen: boolean } {
   const code = new Set<number>()
+  let block: number[] = []
   let open: string | null = null
   for (const [i, line] of lines.entries()) {
     const fence = FENCE_RE.exec(line)
-    if (open !== null || fence) code.add(i)
+    if (open !== null || fence) block.push(i)
     if (!fence) continue
     if (open === null) open = fence[1]
-    else if (fence[2].trim() === '' && fence[1].startsWith(open)) open = null
+    else if (fence[2].trim() === '' && fence[1].startsWith(open)) {
+      for (const at of block) code.add(at)
+      block = []
+      open = null
+    }
   }
-  return open === null ? code : null
+  return { code, isOpen: open !== null }
+}
+
+/** Which lines are code. Null when that is not certain: the message is cut, or a fence is not closed. */
+function codeLines(lines: readonly string[], isCut: boolean): ReadonlySet<number> | null {
+  const { code, isOpen } = closedFences(lines)
+  return isCut || isOpen ? null : code
 }
 
 const kindOf = (line: string): Block['kind'] => {
@@ -186,13 +200,24 @@ function endOfQuestion(run: string, isLast: boolean): boolean {
   return run.includes('?') && (isLast || /(?<!\()\?[^?]*(?:[(<\u2013\u2014]|--)/.test(run))
 }
 
+/** How much is read on each side of a mark that may be code. */
+const NAME_CHARS = 60
+/** What stands after "foo?:" in code: a type or a literal. After "Drop it?:" comes a sentence. */
+const TYPE_RE = /^\s*(?:(?:string|number|boolean|bigint|symbol|unknown|null|undefined|true|false|\p{Lu}\p{Ll}+\p{Lu}[\p{L}\p{N}]*)(?![\p{L}\p{N}])|["'`[{\d])/u
+const LITERAL_RE = /^\s+(?:(?:null|undefined|true|false)(?![\p{L}\p{N}])|["'`[{\d])/u
+/** One letter, or a name such as "input.mode", "maxAge", "max_age", "items[0]" and "f()". */
+const CODE_NAME = '(?:\\p{L}|[\\w.]*(?:[\\w)\\]][._]\\w|\\p{Ll}\\p{Lu}|\\d)\\w*|\\S*[)\\]])'
+const CODE_BEFORE_RE = new RegExp(`(?:^|\\s)${CODE_NAME}\\s$`, 'u')
+const CODE_AFTER_RE = new RegExp(`^\\s+${CODE_NAME}(?![\\p{L}\\p{N}])`, 'u')
+
 /**
  * A question mark that is code in prose: "foo?: string", "done?.(x)", "a ?? b". `before` is the sentence up to it.
- * In a question that begins like one or addresses the owner a mark before a colon still ends it.
+ * It has to look like code on both sides; "Drop it ?? nothing reads it." asks. So does one that begins like a
+ * question or addresses the owner.
  */
 function isCodeMark(run: string, before: string, after: string): boolean {
-  if (run === '?:') return /^\s*\S/.test(after) && !WH_QUESTION_RE.test(undecorated(before)) && !ADDRESSES_OWNER_RE.test(before)
-  if (run === '??') return /\s$/.test(before) && /^\s+[\p{Ll}\p{N}]/u.test(after)
+  if (run === '?:') return TYPE_RE.test(after) && !WH_QUESTION_RE.test(undecorated(before)) && !ADDRESSES_OWNER_RE.test(before)
+  if (run === '??') return /\S\s$/.test(before) && (LITERAL_RE.test(after) || (CODE_BEFORE_RE.test(before.slice(-NAME_CHARS)) && CODE_AFTER_RE.test(after)))
   return run === '?.('
 }
 
@@ -209,7 +234,7 @@ function sentencesOf(text: string): Sentence[] {
   for (const { 0: run, index } of text.matchAll(/[^\p{L}\p{N}\s]+/gu)) {
     const end = index + run.length
     const isLast = end === text.length || /\s/.test(text[end])
-    const asks = endOfQuestion(run, isLast) && !isCodeMark(run, text.slice(start, index), text.slice(end, end + 8))
+    const asks = endOfQuestion(run, isLast) && !isCodeMark(run, text.slice(start, index), text.slice(end, end + NAME_CHARS))
     if (!asks && !endsStatement(run, isLast, text.slice(Math.max(start, index - 8), index), text.slice(end).trimStart().slice(0, 1))) continue
     sentences.push({ text: text.slice(start, end).trim(), asks })
     start = end
