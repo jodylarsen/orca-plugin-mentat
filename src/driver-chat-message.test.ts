@@ -69,6 +69,8 @@ describe('the whole message', () => {
     ['a tool that runs after it', conversation('s1', LONG, { entries: [assistant(LONG), { kind: 'tool', name: 'Bash', state: 'running' }] }), 'unfinished'],
     ['nothing', conversation('s1', LONG, { entries: [] }), 'no-message'],
     ['no message of the agent', conversation('s1', LONG, { entries: [user('x'), { kind: 'tool', name: 'Bash', state: 'completed' }] }), 'no-message'],
+    ['a role on what is no message', conversation('s1', LONG, { entries: [{ kind: 'tool', name: 'Bash', state: 'completed', role: 'assistant' }] }), 'no-message'],
+    ['a role on what is no message, after the owner', conversation('s1', LONG, { entries: [user('x'), { kind: 'tool', name: 'Bash', state: 'completed', role: 'assistant' }] }), 'no-message'],
     ['a message of the owner after it', conversation('s1', LONG, { entries: [assistant(LONG), user('x')] }), 'newer-message'],
     ['a message of Orca after it', conversation('s1', LONG, { entries: [assistant(LONG), { kind: 'message', role: 'system', text: 'x' }] }), 'newer-message'],
     ['a message without text', conversation('s1', LONG, { entries: [assistant(LONG), { kind: 'message', role: 'assistant' }] }), 'not-understood'],

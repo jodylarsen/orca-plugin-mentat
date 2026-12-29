@@ -82,7 +82,7 @@ export function wholeMessage(answer: unknown, { sessionId, listed }: { sessionId
   if ((state !== undefined && state !== 'done') || !entries.every(isKnownEntry)) return { problem: 'not-understood' }
   if (entries.some((e) => e.pending === true)) return { problem: 'unfinished' }
   const at = entries.map(isMessage).lastIndexOf(true)
-  if (!entries.some((e) => e.role === 'assistant')) return { problem: 'no-message' }
+  if (at < 0 || !entries.some((e) => isMessage(e) && e.role === 'assistant')) return { problem: 'no-message' }
   const newest = entries[at]
   if (newest.role !== 'assistant') return { problem: 'newer-message' }
   const after = afterProblem(entries.slice(at + 1))
