@@ -24,6 +24,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createForgeMeter, meteredReads, type ForgeMeter, type ForgeReader, type LookupReads } from './driver-forge-reads'
 import type { FactSource, ForgeFailure } from './driver-forge-types'
+import { MAX_FAILING_NAMES } from './driver-limits'
 import { cleanText } from './driver-scrub'
 import type { CiState, PrFact, ReviewFact } from './driver-types'
 import { GITHUB_API_URL, collectGithubPrFacts, githubClient, type CiFacts, type CiRollup, type PrFacts } from './pr-lifecycle-forge'
@@ -62,7 +63,6 @@ const GITHUB_PER_PAGE = 100
 const GITEA_PER_PAGE = 50
 const GITEA_OPEN_PAGES = 5
 const GITEA_CLOSED_PAGES = 2
-const MAX_FAILING_NAMES = 10
 const MAX_NAME_CHARS = 100
 const SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
 const WEB_URL_RE = /^https?:\/\/\S+$/

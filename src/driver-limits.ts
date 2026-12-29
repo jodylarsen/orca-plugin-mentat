@@ -18,3 +18,5 @@ export const MAX_PAST_WORK = 10
 export const MAX_NO_WORK_STOPS = 200
 /** Merges without all their checks that one work item keeps. */
 export const MAX_UNCHECKED_MERGES = 10
+/** Names of failed CI checks kept of a pull request. */
+export const MAX_FAILING_NAMES = 10

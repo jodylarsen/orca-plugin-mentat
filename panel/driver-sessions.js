@@ -26,13 +26,8 @@ const HOLDS = {
 
 const PARTS = { pr: 'the pull request', ci: 'the CI state', review: 'the review verdict' }
 
-/** Work whose state is unknown only because a request to the forge failed: what it was before. */
-function unconfirmedHtml(s, machine, disabledRules = []) {
-  if (!s.unconfirmed) return ''
-  const { state, part } = s.unconfirmed
-  const waits = state === 'merge_ready' && disabledRules.includes('merge') ? ' Waiting for a merge.' : ''
-  return `<div class="ins-k">Before: ${statePill(machine, state)}, not confirmed in this pass: ${esc(own(PARTS, part, 'a fact'))} was not read.${waits}</div>`
-}
+/** Work whose state is unknown only because something was not read from the forge. */
+const unreadHtml = (s) => (s.unread ? `<div class="ins-k">Not confirmed in this pass: ${esc(own(PARTS, s.unread, 'a fact'))} was not read.</div>` : '')
 
 /** The `data-*` attributes that name the work a row shows; what the view does not say is left out. */
 function boundData(s, withTip = false) {
@@ -44,11 +39,11 @@ function boundData(s, withTip = false) {
   }
 }
 
-function sessionHeadHtml(s, machine, disabledRules) {
+function sessionHeadHtml(s, machine) {
   const where = [s.project, s.branch, s.host && s.host !== 'local' ? s.host : '', s.agent].filter(Boolean).join(' · ')
   return `
     <div class="driver-head"><b>${esc(s.label || s.key)}</b> ${statePill(machine, s.state)}</div>
-    ${unconfirmedHtml(s, machine, disabledRules)}
+    ${unreadHtml(s)}
     <div class="ins-k" title="${esc(s.worktreePath)}">${esc(where)} · since ${esc(fmtWhen(s.since))}</div>
     <div>${esc(s.reason)}</div>
     <div><span class="ins-k">Next step:</span> ${esc(s.next || 'none')}</div>`
@@ -99,7 +94,7 @@ export function escalationsHtml(view, ui, machine) {
   // Holds and refusals belong to the row in the driven list; a row only listed here shows them itself.
   const driven = new Set(view.sessions.map((s) => s.key))
   const items = view.escalations
-    .map((s) => `<div class="brief-draft driver-item">${sessionHeadHtml(s, machine, view.disabledRules)}${driven.has(s.key) ? '' : holdsHtml(s, ui) + mergesHtml(s, ui) + rowErrorHtml(s, ui)}</div>`)
+    .map((s) => `<div class="brief-draft driver-item">${sessionHeadHtml(s, machine)}${driven.has(s.key) ? '' : holdsHtml(s, ui) + mergesHtml(s, ui) + rowErrorHtml(s, ui)}</div>`)
     .join('')
   const total = view.escalationTotal ?? view.escalations.length
   return `
@@ -153,11 +148,11 @@ function ownerButtonsHtml(s, ui) {
     </div>`
 }
 
-function sessionHtml(s, ui, machine, disabledRules) {
+function sessionHtml(s, ui, machine) {
   const last = s.nudges > 0 && s.lastNudgeAt ? `, last ${fmtWhen(s.lastNudgeAt)}` : ''
   return `
     <div class="brief-draft driver-item">
-      ${sessionHeadHtml(s, machine, disabledRules)}
+      ${sessionHeadHtml(s, machine)}
       ${s.held ? `<div><span class="ins-k">${s.waitsForMerge ? 'Waiting for a merge:' : 'Held back:'}</span> ${esc(s.held)}</div>` : ''}
       ${holdsHtml(s, ui)}
       ${mergesHtml(s, ui)}
@@ -175,6 +170,6 @@ export function sessionsHtml(view, ui, machine) {
     <section class="card" aria-label="Driven sessions">
       <div class="card-title"><span>Driven Sessions</span></div>
       ${cappedHtml(view.sessions.length, view.sessionTotal)}
-      ${view.sessions.map((s) => sessionHtml(s, ui, machine, view.disabledRules)).join('') || '<div class="ins-k">No session is driven now.</div>'}
+      ${view.sessions.map((s) => sessionHtml(s, ui, machine)).join('') || '<div class="ins-k">No session is driven now.</div>'}
     </section>`
 }

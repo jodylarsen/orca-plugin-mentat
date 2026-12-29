@@ -83,8 +83,8 @@ export function slotReason({ gates }: SessionFacts): string | null {
 /** Since when nothing moved: neither the state nor the tip, and no wait that is not the work's own. What a stall is counted from. */
 export const quietSince = ({ stateSince, lastProgressAt, excusedUntil = 0 }: Pick<DriverRecord, 'stateSince' | 'lastProgressAt' | 'excusedUntil'>): number => Math.max(stateSince, lastProgressAt, excusedUntil)
 
-/** Since when the state is `unknown` only because a part of the forge's facts was lost. Undefined: it is not. The record's own clocks are then those of the state before. */
-export const heldSince = ({ lost }: Pick<DriverRecord, 'lost'>): number | undefined => (lost?.from === undefined ? undefined : lost.since)
+/** Since when the state is `unknown` only because something was not read from the forge. Undefined: it is not. The record's own clocks are then those of the state before. */
+export const heldSince = ({ unread }: Pick<DriverRecord, 'unread'>): number | undefined => (unread?.held ? unread.since : undefined)
 
 /** Why no message asks for a merge, unless the owner switched that on (`driverNudgeMerge`). */
 export const MERGE_NOT_ASKED = 'the driver does not ask for merges'

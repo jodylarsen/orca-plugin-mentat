@@ -291,7 +291,7 @@ export function mergeCoverage({ pr, git }: SessionFacts, work: WorkItem): { pr: 
 /** What a merged pull request says about the steps up to the merge. It says nothing about the checks. */
 function closedByMerge(facts: SessionFacts, work: WorkItem): Finding | null {
   const merge = mergeCoverage(facts, work)
-  return merge?.state === 'covered' ? ['met', `PR #${merge.pr.number} is merged`] : null
+  return merge?.state === 'covered' ? ['met', mergedText(merge.pr)] : null
 }
 
 /** The finding of every pull-request criterion when the merge lacks commits of the branch, or may. */
@@ -308,16 +308,16 @@ function leftBehind(facts: SessionFacts, work: WorkItem): Finding | null {
 const CHECK_KINDS: readonly CriterionKind[] = ['gates-pass', 'ci-green', 'review-clean']
 
 /** A merge ends the wait for a check; it does not make the check pass. */
-function despiteMerge(own: Finding, facts: SessionFacts, work: WorkItem): Finding {
+function despiteMerge(kind: CriterionKind, own: Finding, facts: SessionFacts, work: WorkItem): Finding {
   const merge = mergeCoverage(facts, work)
-  if (merge?.state !== 'covered' || own[0] === 'met') return own
+  if (merge?.state !== 'covered' || own[0] === 'met' || checkUnread(kind, facts)) return own
   return [own[0], `PR #${merge.pr.number} was merged without it: ${own[1]}`]
 }
 
-/** The checks the work asks for that no evidence of their own had met when its pull request was merged. */
+/** The checks the work asks for that no evidence of their own had met when its pull request was merged. One that was not read is not among them. */
 export function mergedWithout(work: WorkItem, facts: SessionFacts, results: readonly CriterionResult[]): CriterionKind[] {
   if (mergeCoverage(facts, work)?.state !== 'covered') return []
-  return CHECK_KINDS.filter((kind) => results.some((r) => r.kind === kind && r.status !== 'met'))
+  return CHECK_KINDS.filter((kind) => results.some((r) => r.kind === kind && r.status !== 'met') && !checkUnread(kind, facts))
 }
 
 /** A gate that did not start (or was killed) says nothing about the code, so the worker cannot fix it. */
@@ -376,6 +376,23 @@ export function maybeDeletedAtMerge(facts: SessionFacts, work: WorkItem): boolea
   if (mergeCoverage(facts, work)?.state === 'unknown') return true
   return goneBranch(git, work) !== null && pr === null && prSource !== 'unconfigured'
 }
+
+/** A check the forge or the review tool was asked for and gave no answer about. Nobody can say then that it is missing. */
+export function checkUnread(kind: CriterionKind, { pr, review, reviewSource }: SessionFacts): boolean {
+  if (kind === 'ci-green') return pr !== null && pr !== 'none' && pr.ciSource === 'error'
+  return kind === 'review-clean' && review === null && reviewSource === 'error'
+}
+
+/** Nothing the work may need of the forge is missing from this pass. What nobody can read, because no forge is set up, is not missing. */
+export function isForgeRead({ criteria }: WorkItem, facts: SessionFacts): boolean {
+  const { pr, prSource } = facts
+  if (pr === null) return prSource === 'unconfigured'
+  return pr === 'none' || (!checkUnread('ci-green', facts) && !(checkUnread('review-clean', facts) && criteria.some((c) => c.kind === 'review-clean')))
+}
+
+/** That a pull request is merged, and since when nobody could confirm it. */
+const mergedText = ({ number, asOf }: PrFact): string => (asOf?.part === 'pr' ? `PR #${number} was merged when the forge last answered, ${timeText(asOf.at)}` : `PR #${number} is merged`)
+const timeText = (at: number): string => new Date(at).toISOString()
 
 const FORGE_SILENT: Record<ForgeFailure, string> = {
   unreachable: 'the forge did not answer',
@@ -452,13 +469,13 @@ function noPr(facts: SessionFacts, work: WorkItem): Finding | null {
 }
 
 function prOpen(pr: PrFact): Finding {
-  if (pr.merged) return ['met', `PR #${pr.number} is merged`]
+  if (pr.merged) return ['met', mergedText(pr)]
   return pr.closed ? ['unmet', `PR #${pr.number} was closed without a merge`] : ['met', `PR #${pr.number} is open`]
 }
 
 function ciGreen(pr: PrFact, git: GitFact | null): Finding {
   if (!git) return NO_GIT
-  const head = shortSha(pr.head)
+  const head = `${shortSha(pr.head)}${pr.asOf ? ` when it was last read, ${timeText(pr.asOf.at)}` : ''}`
   // After the merge the head that was merged is the one that counts.
   if (!pr.merged && pr.head !== git.tip) return ['unmet', `PR head ${head} is not the local tip ${shortSha(git.tip)}`]
   switch (pr.ci) {
@@ -471,7 +488,7 @@ function ciGreen(pr: PrFact, git: GitFact | null): Finding {
     case 'none':
       return ['unknown', `${head} has no CI`]
     default:
-      return ['unknown', `the CI state of ${head} was not read`]
+      return ['unknown', `the CI state of ${shortSha(pr.head)} was not read`]
   }
 }
 
@@ -493,7 +510,7 @@ function reviewClean(pr: PrFact, { review, reviewSource }: SessionFacts): Findin
 }
 
 function prMerged(pr: PrFact): Finding {
-  return pr.merged ? ['met', `PR #${pr.number} is merged`] : ['unmet', `PR #${pr.number} is not merged`]
+  return pr.merged ? ['met', mergedText(pr)] : ['unmet', `PR #${pr.number} is not merged`]
 }
 
 function mergedToBase(facts: SessionFacts, work: WorkItem): Finding {
@@ -504,7 +521,7 @@ function mergedToBase(facts: SessionFacts, work: WorkItem): Finding {
   if (merged) return ['met', `the tip is in ${base}`]
   const merge = mergeCoverage(facts, work)
   // After a squash or rebase merge the base never contains the tip itself.
-  if (merge?.state === 'covered') return ['met', `PR #${merge.pr.number} merged the tip into ${base}`]
+  if (merge?.state === 'covered') return ['met', merge.pr.asOf?.part === 'pr' ? mergedText(merge.pr) : `PR #${merge.pr.number} merged the tip into ${base}`]
   if (!known) return ['unknown', `${base} was not compared with the tip`]
   if (merged === null) return ['unknown', `not known whether the tip is in ${base}`]
   if (pullUnread(facts)) return ['unknown', `the tip is not in ${base}, and a pull request may have merged it: ${forgeSilence(facts)}`]
@@ -534,7 +551,7 @@ function pullRequestFinding(kind: CriterionKind, work: WorkItem, facts: SessionF
   if (missing || !pr || pr === 'none') return missing ?? NO_GIT
   if (kind === 'pr-open') return prOpen(pr)
   if (kind === 'pr-merged') return prMerged(pr)
-  return despiteMerge(kind === 'ci-green' ? ciGreen(pr, git) : reviewClean(pr, facts), facts, work)
+  return despiteMerge(kind, kind === 'ci-green' ? ciGreen(pr, git) : reviewClean(pr, facts), facts, work)
 }
 
 function evaluateOne(criterion: Criterion, work: WorkItem, facts: SessionFacts, runGates: boolean): Finding {
@@ -544,7 +561,7 @@ function evaluateOne(criterion: Criterion, work: WorkItem, facts: SessionFacts, 
     case 'pushed':
       return pushed(facts, work)
     case 'gates-pass':
-      return despiteMerge(gatesPass(facts, work, runGates), facts, work)
+      return despiteMerge('gates-pass', gatesPass(facts, work, runGates), facts, work)
     case 'pr-open':
     case 'ci-green':
     case 'review-clean':

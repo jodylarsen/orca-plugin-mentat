@@ -9,7 +9,7 @@
  * Only types live here, so every driver module can import this file without a cycle.
  */
 import type { AgentState } from './protocol'
-import type { FactSource, ForgeFailure, LastRead, LostPart } from './driver-forge-types'
+import type { FactSource, ForgeFailure, ForgePart, MergeRead, UnreadStretch } from './driver-forge-types'
 import type { NoWorkCode } from './driver-view-types'
 
 /** `off`: no passes. `observe`: passes read and journal what they would do. `act`: passes also do it. */
@@ -90,8 +90,7 @@ export interface WorkItem {
   /** Merges of this work that went ahead before its checks were met, one for each pull request, oldest first, capped. */
   uncheckedMerges?: UncheckedMerge[]
   uncheckedMerge?: UncheckedMerge // The one the previous version stored: only read, the next pass moves it.
-  /** The last decision made without a loss; a pass that lost a part it read makes no other one. */
-  lastRead?: LastRead
+  mergeRead?: MergeRead // Its pull request as last read, when that was merged.
   createdAt: number
 }
 
@@ -234,6 +233,7 @@ export interface PrFact {
   ciSource?: FactSource // `error`: a request about CI failed, or its answer could not be understood. Absent: it was answered.
   /** Names of failed CI checks, capped. */
   ciFailing: string[]
+  asOf?: { part: ForgePart; at: number } // Not read in this pass: the merge (`pr`) or its CI state (`ci`) is from the last read, at this time.
 }
 
 export interface ReviewFact {
@@ -720,7 +720,6 @@ export interface DriverRecord {
   /** Session status and tip at the last pass, to notice an interruption or progress. */
   lastStatus?: AgentState
   lastTip?: string
-  lastTree?: 'clean' | 'changed' | 'unknown' // The worktree at the last pass that read git.
   /** Set when a turn was cut off (restart, error, limit); cleared when the session works again. */
   interruptedAt?: number
   /** Tips whose required gates failed, heads whose CI failed: one fix round each. Newest last, capped. */
@@ -735,12 +734,13 @@ export interface DriverRecord {
   alarmsRaised: string[]
   /** Facts keys already put on the escalation list. Capped. */
   escalated: string[]
+  escalationOpen?: true // What the last state that was judged put on that list still held then.
   lastProgressAt: number
   lastSeenAt: number
   /** The nudge the last decision called for, whether it went out or not. */
   step?: DueStep
   roundCap?: RoundCap // The fix-round cap the work is held at.
-  lost?: LostPart // What the remembered decision read and the driver cannot read now.
+  unread?: UnreadStretch
   /** Criteria the merge went ahead without (`DriverDecision.unverified`). */
   unverified?: CriterionKind[]
   /** The gates of this tip are due and wait for the one gate slot of the machine. */

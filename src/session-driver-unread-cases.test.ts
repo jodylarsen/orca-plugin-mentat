@@ -1,6 +1,7 @@
 /**
- * What counts as a lost part of the forge's facts, what a lost part may hide, and the clocks it leaves
- * alone (docs/session-driver.md section 4, rule 38).
+ * Passes that did not read a part of the forge's facts, case by case: the merge that stays known, what is
+ * said on an unknown state, and the clocks (docs/session-driver.md section 4). The claims over all
+ * combinations are in `session-driver-unread.test.ts`.
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
@@ -27,7 +28,7 @@ function player(input: Partial<DecideInput> = {}, first: DriverRecord | null = n
   }
 }
 
-describe('an answered "not known" is no loss', () => {
+describe('an answered "not known" is an answer', () => {
   const cases: Array<[string, Partial<PrFact>, string]> = [
     ['CI failed, so the pull request is blocked', { ci: 'failure', ciFailing: ['build'], mergeable: 'unknown' }, 'nudge fix-ci'],
     ['turned into a draft', { draft: true, mergeable: 'unknown' }, 'nudge undraft'],
@@ -89,7 +90,7 @@ describe('a clock through an outage', () => {
     assert.deepEqual(raised, ['120 stall'])
   })
 
-  it('lists work held by a lost part once, whatever the number of outages', () => {
+  it('lists work that stays unknown once, whatever the number of outages', () => {
     const pass = player(ready)
     pass(0, facts())
     const escalated: number[] = []
@@ -106,7 +107,7 @@ describe('a clock through an outage', () => {
     assert.deepEqual(escalated, [122])
   })
 
-  it('counts from the first pass that lost the part, through turns and passes that could not read git', () => {
+  it('counts from the first pass that did not read the part, through turns and passes that could not read git', () => {
     const pass = player()
     pass(0, facts())
     pass(2, silent(facts()))
@@ -116,7 +117,7 @@ describe('a clock through an outage', () => {
     assert.deepEqual(pass(122, silent(facts())).act, ['escalate facts-unknown'])
   })
 
-  it('starts the count again for the same part once it was read', () => {
+  it('starts the count again once everything was read', () => {
     const pass = player()
     pass(0, facts())
     pass(2, silent(facts()))
@@ -125,18 +126,34 @@ describe('a clock through an outage', () => {
     assert.deepEqual(pass(250, silent(facts())).act, ['escalate facts-unknown'])
   })
 
+  it('does not start the count again when another part is the one that fails', () => {
+    const pass = player()
+    pass(0, facts())
+    const raised: string[] = []
+    for (let minutes = 2; minutes <= 300; minutes += 2) raised.push(...pass(minutes, minutes % 4 === 0 ? facts({ pr: noCi() }) : silent(facts())).act.map((a) => `${minutes} ${a}`))
+    assert.deepEqual(raised, ['122 escalate facts-unknown'])
+  })
+
+  it('starts the count again for another tip, and tells of that one too', () => {
+    const pass = player()
+    pass(0, facts())
+    for (const minutes of [2, 122]) pass(minutes, silent(facts()))
+    const moved = silent(facts({ git: git({ tip: OTHER }), gates: gates({ tip: OTHER }) }))
+    assert.deepEqual([pass(124, moved).act, pass(240, moved).act, pass(244, moved).act], [[], [], ['escalate facts-unknown']])
+  })
+
   it('does not count a wait for the gate slot that lasted through the outage', () => {
     const waits = facts({ gates: gates({ due: ['lint'], slotHeldBy: 'another' }) })
     const pass = player()
     for (const minutes of [0, 10]) pass(minutes, waits)
-    for (const minutes of [20, 80, 100]) pass(minutes, silent({ ...waits, gates: gates({ slotHeldBy: 'another' }) }))
+    for (const minutes of [20, 80, 100]) pass(minutes, silent(waits))
     assert.deepEqual(pass(130, facts({ gates: gates({ due: ['lint'] }) })).alarms, [])
   })
 
   it('tells of finished work that has a step again also across an outage', () => {
     const pass = player()
     pass(0, facts({ pr: pr(merged) }))
-    pass(2, silent(facts()))
+    pass(2, facts({ pr: noCi(merged), review: null, reviewSource: 'error' }))
     assert.deepEqual(pass(4, facts({ pr: pr(merged), git: git({ dirty: 1 }) })).alarms, ['reopened'])
   })
 
@@ -144,9 +161,9 @@ describe('a clock through an outage', () => {
     const pass = player()
     pass(0, facts())
     const { record } = pass(2, silent(facts()))
-    assert.ok(record.lost)
+    assert.ok(record.unread)
     const moved = transferWork(record, record, record.work!.key, NOW)
-    assert.deepEqual([moved?.from.lost, moved?.to.lost], [undefined, undefined])
+    assert.deepEqual([moved?.from.unread, moved?.to.unread], [undefined, undefined])
   })
 })
 
@@ -179,9 +196,8 @@ describe('a forge that is not set up, and another origin', () => {
     pass(0, facts({ pr: pr({ closed: true }) }))
     const out = pass(2, { ...facts(), ...OTHER_REPOSITORY })
     assert.deepEqual([out.state, out.reason], ['unknown', 'The pull request could not be read from the forge.'])
-    assert.equal(out.record.lost, undefined)
     const lost = decide({ ...withKinds(['committed', 'merged-to-base']), facts: { ...facts({ session: gone }), ...OTHER_REPOSITORY } })
-    assert.deepEqual([lost.decision.state, lost.decision.actions[0]?.kind], ['session_lost', 'escalate'])
+    assert.deepEqual([lost.decision.state, lost.decision.actions[0]?.kind], ['session_lost', 'escalate'], 'the tip is not in the base, and nothing was unread that the forge was asked for')
   })
 })
 
@@ -199,12 +215,12 @@ describe('work that needs nothing from the forge', () => {
     })
   }
 
-  it('is held when a pull request had merged it: nothing is due then, whatever its gates say', () => {
+  it('has nothing due when a pull request had merged it, whatever its gates say', () => {
     for (const mergedIntoBase of [false, true]) {
       const pass = player(withKinds(['gates-pass', 'merged-to-base']))
       const f = facts({ pr: landed, git: git({ mergedIntoBase }), gates: gates({ due: ['lint'] }) })
       assert.equal(pass(0, f).rule, 'merged-unverified')
-      assert.deepEqual([pass(2, silent(f)).state, pass(4, silent(f)).act], ['unknown', []])
+      assert.deepEqual([pass(2, silent(f)).rule, pass(4, silent(f)).act], ['merged-unverified', []])
     }
   })
 })
@@ -227,7 +243,9 @@ describe('a step that comes before anything the forge says', () => {
         assert.deepEqual(out.record.failedGateTips, name === 'fix the gates' ? [TIP] : [])
         const mergedFirst = player()
         mergedFirst(0, facts({ pr: pr(merged) }))
-        assert.deepEqual(mergedFirst(2, silent(facts(over))).act, [], 'nothing is due for merged work')
+        const whole = decide({ record: decide({ facts: facts({ pr: pr(merged) }) }).record, facts: facts({ ...over, pr: pr(merged) }), now: NOW + 2 * MIN }).decision
+        assert.deepEqual(mergedFirst(2, silent(facts(over))).act, whole.actions.map((a) => `${a.kind} ${a.rule}`), 'merged work gets no step of its gates')
+        if (name !== 'commit') assert.deepEqual(whole.actions, [])
       }
     })
   }
@@ -264,8 +282,8 @@ describe('a session rule during an outage', () => {
         const pass = player(input)
         assert.equal(pass(0, first).rule, rule)
         const out = pass(2, silent({ ...f, session: gone }))
-        assert.deepEqual([out.state, out.act], ['unknown', []], `${rule}: ${out.reason}`)
-        assert.match(out.reason, /PR #7 was merged when it was last read/)
+        assert.deepEqual([out.state, out.act], ['done', []], `${rule}: ${out.reason}`)
+        assert.match(out.decision.criteria.at(-1)?.evidence ?? '', /PR #7 was merged when the forge last answered, 1971-/)
       }
     }
   })
@@ -279,7 +297,10 @@ describe('a session rule during an outage', () => {
   it('shows no finished work as working', () => {
     const pass = player()
     pass(0, { ...f, session: session({ permissionWait: true }) })
-    assert.equal(pass(2, silent({ ...f, session: session({ status: 'working' }) })).state, 'unknown')
+    assert.equal(pass(2, silent({ ...f, session: session({ status: 'working' }) })).state, 'merged')
+    const open = player(withKinds(['committed', 'pushed', 'pr-open']))
+    assert.equal(open(0, facts()).state, 'done')
+    assert.equal(open(2, silent(facts({ session: session({ status: 'working' }) }))).state, 'unknown')
   })
 
   it('shows a prompt of a session that came back to merged work', () => {
@@ -292,29 +313,44 @@ describe('a session rule during an outage', () => {
 describe('a session and a worktree that go away during an outage', () => {
   const f = facts({ pr: pr(merged) })
   const left = { ...silent(f), git: null, gates: null, worktreeGone: true, session: gone }
-  const seen: Array<[string, SessionFacts, RegExp]> = [
-    ['changes that were not committed', facts({ git: git({ dirty: 1 }) }), /changes that were not committed/],
-    ['new files', facts({ git: git({ untracked: 2 }) }), /changes that were not committed/],
-    ['a tree nobody knows', facts({ git: git({ dirty: 1, treeUnknown: '"big.bin" may have changed' }) }), /may have had changes/]
+
+  /** A session and its worktree that went away, after one pass more: with the forge answering, or not. */
+  const leftAfter = (first: SessionFacts, last: SessionFacts, input: Partial<DecideInput> = {}) => {
+    const pass = player(input)
+    pass(0, first)
+    pass(2, last)
+    const out = pass(4, left)
+    return [out.state, out.act]
+  }
+
+  const seen: Array<[string, Partial<SessionFacts>]> = [
+    ['changes that were not committed', { git: git({ dirty: 1 }) }],
+    ['new files', { git: git({ untracked: 2 }) }],
+    ['a tree nobody knows', { git: git({ dirty: 1, treeUnknown: '"big.bin" may have changed' }) }],
+    ['nothing', {}]
   ]
-  for (const [name, last, reason] of seen) {
-    it(`is not done, and told of once: ${name}`, () => {
-      const pass = player()
-      pass(0, f)
-      assert.equal(pass(2, silent(last)).state, 'unknown')
-      const out = pass(4, left)
-      assert.deepEqual([out.state, out.act], ['session_lost', ['escalate session-lost']])
-      assert.match(out.reason, reason)
-      for (const minutes of [6, 200]) assert.deepEqual([pass(minutes, left).state, pass(minutes, left).act], ['session_lost', []])
+  for (const [name, over] of seen) {
+    it(`get the same answer whether or not the forge answered in the last pass: ${name}`, () => {
+      const last = { ...f, ...over }
+      for (const input of [{}, withKinds(['pushed', 'pr-merged'])]) assert.deepEqual(leftAfter(f, silent(last), input), leftAfter(f, last, input))
+      if (!last.git?.treeUnknown) assert.deepEqual(leftAfter(f, silent(last), withKinds(['pushed', 'pr-merged'])), ['done', []], 'nothing about the tree was asked for')
     })
   }
+
+  it('is not done when a gate had become due in the outage', () => {
+    const own = withKinds(['pushed', 'gates-pass', 'pr-open'])
+    const pass = player(own)
+    assert.equal(pass(0, facts()).state, 'done')
+    assert.deepEqual(pass(2, silent(facts({ gates: gates({ due: ['lint'] }) }))).act, ['run-gates run-gates'])
+    assert.equal(pass(4, silent(facts({ git: null, gates: null }))).state, 'unknown')
+    assert.equal(pass(6, left).state, 'unknown', 'the gate never ran')
+  })
 
   it('is not done either when the last look saw a later commit', () => {
     const pass = player()
     pass(0, f)
     pass(2, silent(facts({ git: git({ tip: OTHER }), gates: gates({ tip: OTHER }) })))
-    assert.equal(pass(4, left).state, 'unknown')
-    assert.equal(pass(6, left).state, 'unknown')
+    assert.deepEqual([pass(4, left).state, pass(6, left).state], ['unknown', 'unknown'])
     assert.deepEqual(pass(130, left).act, ['escalate facts-unknown'])
   })
 
@@ -326,28 +362,14 @@ describe('a session and a worktree that go away during an outage', () => {
   })
 })
 
-describe('how a remembered state is told', () => {
-  it('in words that fit a sentence', () => {
-    const cases: Array<[SessionFacts, RegExp]> = [
-      [facts({ session: gone, pr: pr({ ci: 'pending' }) }), /At a+, the session was lost when it was last read\.$/],
-      [facts({ session: session({ status: 'waiting' }) }), /the session was waiting for the owner when it was last read\.$/],
-      [facts(), /the work was ready to merge when it was last read\.$/]
-    ]
-    for (const [f, words] of cases) {
-      const pass = player()
-      pass(0, f)
-      assert.match(pass(2, silent(facts())).reason, words)
-    }
-  })
-})
-
-describe('what is shown of held work', () => {
-  it('is the state before, beside the unknown', () => {
+describe('what is shown of work nobody could read', () => {
+  it('is the part, and nothing of what was known before', () => {
     const pass = player()
     pass(0, facts({ pr: pr({ closed: true }) }))
     const row = sessionView(pass(2, silent(facts())).record)
-    assert.deepEqual([row.state, row.unconfirmed], ['unknown', { state: 'blocked', rule: 'pr-closed', since: NOW, part: 'pr' }])
-    assert.equal(sessionView(pass(4, facts()).record).unconfirmed, undefined)
+    assert.deepEqual([row.state, row.rule, row.unread], ['unknown', 'facts-unknown', 'pr'])
+    assert.doesNotMatch(JSON.stringify(row), /blocked|closed/)
+    assert.equal(sessionView(pass(4, facts()).record).unread, undefined)
     assert.equal(driverNote([row], { now: NOW + 2 * MIN, stallMinutes: 120 }), '', 'the check says nothing of it')
   })
 })
@@ -367,7 +389,7 @@ describe('a blocked session', () => {
   })
 })
 
-describe('what a pass that lost a part does not tell', () => {
+describe('what a pass that did not read a part does not tell', () => {
   it('a wait for the gate slot of two hours', () => {
     const waits = facts({ gates: gates({ due: ['lint'], slotHeldBy: 'another' }) })
     const pass = player()
@@ -386,7 +408,7 @@ describe('what a pass that lost a part does not tell', () => {
     const pass = player(own, { ...base, work: { ...base.work!, uncheckedMerges: list } })
     const told = pass(2, facts({ pr: pr(merged) })).record
     const out = pass(4, facts({ pr: noCi(merged) }))
-    assert.deepEqual([out.state, out.alarms], ['unknown', []])
+    assert.deepEqual([out.state, out.alarms], ['merged', []])
     assert.deepEqual(out.record.alarmsRaised, told.alarmsRaised)
   })
 
@@ -394,20 +416,104 @@ describe('what a pass that lost a part does not tell', () => {
     const pass = player(own)
     assert.deepEqual(pass(0, facts({ pr: pr(merged), review: 'none' })).decision.unverified, ['review-clean'])
     const out = pass(2, facts({ pr: noCi(merged), review: 'none' }))
-    assert.deepEqual([out.state, out.decision.unverified], ['unknown', ['review-clean']])
+    assert.deepEqual([out.state, out.decision.unverified], ['merged', ['review-clean']])
     const clean = player(own)
     assert.equal(clean(0, facts({ pr: pr(merged) })).decision.unverified, undefined)
     assert.equal(clean(2, facts({ pr: noCi(merged) })).decision.unverified, undefined, 'nothing was missing when it was read')
   })
 })
 
-describe('a remembered decision with a state nobody knows', () => {
-  it('does not break a pass that lost a part', () => {
-    const { record } = decide()
-    for (const state of ['exploded', 'constructor', 7]) {
-      const lastRead = { ...record.work!.lastRead!, state: state as unknown as DriverRecord['state'] }
-      const out = decide({ record: { ...record, work: { ...record.work!, lastRead } }, facts: silent(facts()), now: NOW + 2 * MIN })
-      assert.equal(out.decision.state, 'unknown')
+describe('a merge the forge reported stays known at that tip', () => {
+  const f = facts({ pr: pr(merged) })
+  const deleted = git({ ahead: null })
+  const inBase = withKinds(['committed', 'pushed', 'merged-to-base'])
+  const nobody: Array<[string, Partial<SessionFacts>]> = [
+    ['no forge is set up any more', NOT_SET_UP],
+    ['the origin is another one', OTHER_REPOSITORY]
+  ]
+  for (const [why, nothing] of nobody) {
+    it(`when its branch was deleted at the merge and ${why}`, () => {
+      for (const there of [true, false]) {
+        const seen = { ...f, git: deleted, ...(there ? {} : { session: gone }) }
+        const pass = player()
+        const first = pass(0, seen)
+        const out = pass(2, { ...seen, pr: null, prSource: nothing.prSource! })
+        assert.deepEqual([out.state, out.rule, out.alarms], [first.state, first.rule, []], out.reason)
+        assert.equal(out.state, there ? 'merged' : 'done')
+      }
+    })
+
+    it(`when it was a squash merge into the base and ${why}`, () => {
+      const pass = player(inBase)
+      assert.equal(pass(0, f).rule, 'exit-routine')
+      const out = pass(2, { ...f, ...nothing })
+      assert.deepEqual([out.state, out.rule, out.decision.criteria.at(-1)?.status], ['merged', 'exit-routine', 'met'], out.reason)
+      const left = pass(4, { ...f, ...nothing, session: gone })
+      assert.deepEqual([left.state, left.act], ['done', []], left.reason)
+    })
+  }
+
+  it('is replaced by what a pass reads, and by nothing else', () => {
+    const pass = player()
+    pass(0, f)
+    const kept = pass(2, silent(f)).record.work?.mergeRead
+    assert.deepEqual([kept?.pr.number, kept?.tip, kept?.at], [7, TIP, NOW])
+    assert.equal(pass(4, f).record.work?.mergeRead?.at, NOW, 'unchanged, so the record is not written for it in every pass')
+    assert.equal(pass(20, f).record.work?.mergeRead?.at, NOW + 20 * MIN)
+    assert.equal(pass(22, facts({ pr: pr({ ...merged, ci: 'failure' }) })).record.work?.mergeRead?.pr.ci, 'failure')
+    assert.equal(pass(24, facts({ pr: pr({ number: 8 }) })).record.work?.mergeRead, undefined, 'another pull request is open')
+    pass(26, f)
+    assert.equal(pass(28, facts({ pr: 'none' })).record.work?.mergeRead, undefined)
+  })
+
+  it('is dropped with another base, another tip and other work', () => {
+    const others = [git({ base: 'release', baseRef: 'origin/release' }), git({ tip: OTHER }), git({ branch: 'fix-y', upstream: 'origin/fix-y' })]
+    for (const other of others) {
+      const pass = player()
+      pass(0, f)
+      const out = pass(2, silent({ ...f, git: other, gates: gates({ tip: other.tip }) }))
+      assert.deepEqual([out.state, out.record.work?.mergeRead], ['unknown', undefined], out.reason)
     }
+  })
+
+  it('does not stand in for the CI state of another pull request', () => {
+    const pass = player()
+    pass(0, f)
+    const out = pass(2, facts({ pr: noCi({ ...merged, number: 9 }) }))
+    assert.deepEqual([out.state, out.record.unread?.held?.part, out.act], ['unknown', 'ci', []])
+  })
+
+  it('does not stand in when it lacks commits of the branch, for which another one may be open by now', () => {
+    const pass = player()
+    const late = git({ tip: OTHER, ahead: 0 })
+    const seen = facts({ pr: pr(merged), git: late, gates: gates({ tip: OTHER }) })
+    assert.equal(pass(0, seen).rule, 'open-pr')
+    const out = pass(2, silent(seen))
+    assert.deepEqual([out.state, out.act], ['unknown', []])
+  })
+})
+
+describe('marks of a merge without its checks', () => {
+  const own = withKinds(REVIEWED)
+
+  it('are not made of a check nobody could read', () => {
+    for (const over of [{ pr: noCi(merged) }, { pr: pr(merged), review: null, reviewSource: 'error' as const }]) {
+      const pass = player(own)
+      const first = pass(0, facts(over))
+      assert.deepEqual([first.state, first.alarms, first.record.work?.uncheckedMerges], ['unknown', [], undefined])
+      assert.equal(pass(2, facts({ pr: pr(merged) })).rule, 'exit-routine', 'every check was met')
+    }
+  })
+
+  it('are neither changed nor cleared in a pass that did not read the check', () => {
+    const pass = player(own)
+    const { uncheckedMerges } = pass(0, facts({ pr: pr({ ...merged, ci: 'failure' }), review: 'none' })).record.work!
+    assert.deepEqual(uncheckedMerges?.map((m) => m.kinds), [['ci-green', 'review-clean']])
+    const unread: Array<Partial<SessionFacts>> = [{ pr: noCi(merged), review: 'none' }, { pr: noCi(merged), review: null, reviewSource: 'error' }, NO_ANSWER, NOT_SET_UP, OTHER_REPOSITORY]
+    for (const [i, over] of unread.entries()) {
+      const out = pass(2 + 2 * i, facts(over))
+      assert.deepEqual([out.record.work?.uncheckedMerges, out.alarms], [uncheckedMerges, []])
+    }
+    assert.deepEqual(pass(20, facts({ pr: pr(merged), review: 'none' })).record.work?.uncheckedMerges?.map((m) => m.kinds), [['review-clean']])
   })
 })

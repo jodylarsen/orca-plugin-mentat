@@ -133,7 +133,11 @@ describe('many passes over changing facts', () => {
   })
 
   it('never meets a criterion from a fact that was not read', () => {
-    each(({ facts: f, decision }, where) => {
+    each(({ facts: read, before, decision }, where) => {
+      const merge = before?.work?.mergeRead
+      // The merge that was read at this tip stays known.
+      const isKnown = merge !== undefined && merge.tip === read.git?.tip && (read.pr === null || (read.pr !== 'none' && read.pr.ciSource === 'error'))
+      const f = isKnown ? { ...read, pr: merge.pr } : read
       for (const c of decision.criteria) if (unread(c.kind, f)) assert.notEqual(c.status, 'met', `${where}: ${c.kind} ${c.evidence}`)
     })
   })
@@ -149,7 +153,8 @@ describe('many passes over changing facts', () => {
 
   it('leaves no unfinished work quiet for longer than the limit without an action, an alarm or an entry in the list', () => {
     each(({ decision, record, now }, where) => {
-      const quiet = now - Math.max(record.stateSince, record.lastProgressAt) >= 120 * MIN
+      const quietSince = record.unread?.held ? record.unread.since : Math.max(record.stateSince, record.lastProgressAt)
+      const quiet = now - quietSince >= 120 * MIN
       if (!quiet || NOT_OVERDUE.has(decision.state)) return
       assert.ok(needsDecision(sessionView(record), { now, stallMinutes: 120 }), `${where}: not listed`)
       if (['unknown', 'blocked', 'session_lost'].includes(decision.state)) assert.ok(record.escalated.length > 0, `${where}: not escalated`)

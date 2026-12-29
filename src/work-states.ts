@@ -4,7 +4,7 @@
  * and what kind of change one state after another is. The rules that pick a state are in
  * `session-driver.ts`.
  */
-import type { RuleId, WorkState } from './driver-types'
+import type { WorkState } from './driver-types'
 import type { StateMachineView } from './protocol'
 import { ANY_STATE } from './session-states'
 
@@ -143,18 +143,6 @@ const STATES: Record<WorkState, WorkStateDef> = {
 
 export const WORK_STATES: readonly WorkState[] = Object.keys(STATES) as WorkState[]
 
-// Keyed by RuleId for the same reason.
-const RULES: Record<RuleId, true> = {
-  role: true, 'no-work': true, paused: true, 'permission-wait': true, 'owner-question': true, 'asked-owner': true, 'owner-accept': true,
-  'agent-blocked': true, working: true, stuck: true, interrupted: true, 'session-lost': true, 'facts-unknown': true, unverifiable: true,
-  continue: true, commit: true, 'run-gates': true, 'gates-running': true, 'fix-gates': true, push: true, 'open-pr': true, 'pr-closed': true,
-  'resolve-conflict': true, 'wait-ci': true, 'fix-ci': true, 'run-review': true, 'fix-review': true, undraft: true, merge: true,
-  'exit-routine': true, 'merged-unverified': true, done: true, 'round-cap': true, 'nudge-cap': true, 'no-rule': true, 'send-refused': true,
-  'pr-base-mismatch': true
-}
-/** The names of the rules, to check what a file says. */
-export const RULE_IDS: readonly RuleId[] = Object.keys(RULES) as RuleId[]
-
 export interface WorkTransition {
   from: WorkState | typeof ANY_STATE
   to: WorkState
@@ -206,42 +194,8 @@ export function workStateMachineView(): StateMachineView {
   }
 }
 
-/** Never throws: a stored state can be a word nobody knows. */
 export function workStateLabel(state: WorkState): string {
-  return Object.hasOwn(STATES, state) ? STATES[state].label : STATES.unknown.label
-}
-
-// The same as a clause that fits "... when it was last read".
-const WAS: Record<WorkState, string> = {
-  needs_commit: 'the work needed a commit',
-  gates_due: 'the quality gates were due',
-  gates_running: 'the quality gates were running',
-  gates_failed: 'a quality gate had failed',
-  needs_push: 'the work needed a push',
-  needs_pr: 'the work needed a pull request',
-  ci_pending: 'the work was waiting for CI',
-  conflict: 'the pull request had a merge conflict',
-  ci_failed: 'CI had failed',
-  review_due: 'a review was due',
-  review_findings: 'the review had findings',
-  pr_draft: 'the pull request was a draft',
-  merge_ready: 'the work was ready to merge',
-  unfinished: 'the work was unfinished',
-  merged: 'the work was merged',
-  done: 'the work was done',
-  working: 'the session was working',
-  needs_owner: 'the session was waiting for the owner',
-  interrupted: "the session's last turn had been cut off",
-  session_lost: 'the session was lost',
-  blocked: 'the work was blocked',
-  unknown: 'the state was not known',
-  paused: 'the work was paused',
-  unmanaged: 'the session was not driven'
-}
-
-/** What a remembered state was, as a clause. Never throws, like `workStateLabel`. */
-export function workStateWas(state: WorkState): string {
-  return Object.hasOwn(WAS, state) ? WAS[state] : WAS.unknown
+  return STATES[state].label
 }
 
 /** Panel order: who needs a person first, then a nudge, then waiting, then nothing to do. */

@@ -137,14 +137,14 @@ export function transferWork(from: DriverRecord, to: DriverRecord, key: string, 
   if (!moved) return null
   if (to.work?.key === key && to.work.source === 'owner' && moved.work.source !== 'owner') return null
   const { pastWork: fromPast, ...fromRest } = from
-  const { roundCap: _cap, unverified: _unverified, step: _step, lost: _lost, ...cleared } = fromRest
+  const { roundCap: _cap, unverified: _unverified, step: _step, unread: _unread, escalationOpen: _open, ...cleared } = fromRest
   const kept = objectsIn(fromPast).filter((p) => p.work?.key !== key)
   const stays: DriverRecord = mine ? { ...cleared, work: null, failedGateTips: [], failedCiHeads: [], receipts: [] } : fromRest
   return { from: { ...stays, ...(kept.length > 0 ? { pastWork: kept } : {}) }, to: takeOver(to, moved, from, now) }
 }
 
 function takeOver(to: DriverRecord, moved: PastWork, from: DriverRecord, now: number): DriverRecord {
-  const { roundCap: _cap, unverified: _unverified, step: _step, pastWork: _past, lost: _lost, ...rest } = to
+  const { roundCap: _cap, unverified: _unverified, step: _step, pastWork: _past, unread: _unread, escalationOpen: _open, ...rest } = to
   const past = pastWorkOf(to)
   const other = to.work && to.work.key !== moved.work.key ? remember(past, { work: to.work, ...roundsOf(to), leftAt: now }) : past
   const kept = other.filter((p) => p.work.key !== moved.work.key)

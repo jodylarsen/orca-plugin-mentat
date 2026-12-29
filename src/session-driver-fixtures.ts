@@ -139,10 +139,10 @@ export const decide = (over: Partial<DecideInput> = {}) =>
   decideSession(deepFreeze({ record: null, identity, facts: facts(), policy: POLICY, settings: settings(), now: NOW, ...over }))
 export const withKinds = (kinds: CriterionKind[], paths: string[] = []): Partial<DecideInput> => ({ ownerCriteria: buildCriteria(kinds, paths) })
 
-/** A work item without the decision the last pass made about it. */
-export function termsOf(work: WorkItem | null | undefined): Omit<WorkItem, 'lastRead'> | null {
+/** A work item without the merge that was read of it. */
+export function termsOf(work: WorkItem | null | undefined): Omit<WorkItem, 'mergeRead'> | null {
   if (!work) return null
-  const { lastRead: _decision, ...terms } = work
+  const { mergeRead: _read, ...terms } = work
   return terms
 }
 

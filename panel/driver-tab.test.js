@@ -40,7 +40,7 @@ test('driver tab: state order and criteria match their definitions in src', () =
 test('driver tab: every dynamic field is escaped', () => {
   const s = session({
     key: XSS, label: XSS, project: XSS, host: XSS, worktreePath: XSS, branch: XSS, agent: XSS, state: XSS, reason: XSS, next: XSS, held: XSS, prUrl: `https://x/${XSS}`,
-    workKey: XSS, workRev: XSS, tip: XSS, files: [XSS], unverified: [XSS], holds: [XSS, 'uncertain', 'cap'], unconfirmed: { state: XSS, rule: XSS, since: XSS, part: XSS }, openMerges: [{ workKey: XSS, workRev: XSS, tip: XSS, branch: XSS, pr: XSS, unverified: [XSS] }],
+    workKey: XSS, workRev: XSS, tip: XSS, files: [XSS], unverified: [XSS], holds: [XSS, 'uncertain', 'cap'], unread: XSS, openMerges: [{ workKey: XSS, workRev: XSS, tip: XSS, branch: XSS, pr: XSS, unverified: [XSS] }],
     criteria: [{ id: XSS, kind: XSS, status: XSS, evidence: XSS }, { id: 'C2', kind: 'owner-accepted', status: 'unmet', evidence: XSS }]
   })
   const entry = { at: T0, key: XSS, label: XSS, from: XSS, to: XSS, rule: 'push', event: 'state', result: 'done', mode: 'act', detail: XSS }
@@ -185,16 +185,14 @@ test('driver tab: a file path is refused exactly when the worker would refuse it
   }
 })
 
-test('driver tab: a session held by a lost part says what it was and what was not read', () => {
-  const held = (state, part) => session({ state: 'unknown', rule: 'facts-unknown', unconfirmed: { state, rule: 'merge', since: T0, part } })
-  const parts = { pr: 'the pull request', ci: 'the CI state', review: 'the review verdict' }
+test('driver tab: a session whose state could not be read says which part is missing, and nothing of what was known', () => {
+  const parts = { pr: 'the pull request', ci: 'the CI state', review: 'the review verdict', constructor: 'a fact' }
   for (const [part, words] of Object.entries(parts)) {
-    const html = render(view({ escalations: [held('blocked', part)] }))
-    assert.match(html, new RegExp(`>unknown</span>[\\s\\S]*Before: <span class="pill c-error">blocked</span>, not confirmed in this pass: ${words} was not read`))
+    const html = render(view({ escalations: [session({ state: 'unknown', rule: 'facts-unknown', unread: part })] }))
+    assert.match(html, new RegExp(`>unknown</span>[\\s\\S]*Not confirmed in this pass: ${words} was not read`))
+    assert.doesNotMatch(html, /Before:/)
   }
-  const waits = (disabledRules) => /Waiting for a merge/.test(render(view({ sessions: [held('merge_ready', 'pr')], disabledRules })))
-  assert.deepEqual([waits(['merge']), waits([]), waits(undefined)], [true, false, false])
-  assert.doesNotMatch(render(view({ sessions: [session()] })), /not confirmed/)
+  assert.doesNotMatch(render(view({ sessions: [session()] })), /not confirmed/i)
 })
 
 test('driver tab: capped lists say how many there are', () => {

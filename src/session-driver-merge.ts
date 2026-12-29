@@ -1,13 +1,18 @@
 /**
- * Work that was merged before its checks were met (docs/session-driver.md, sections 3 and 4): what is
- * remembered of each such merge, and the owner's acknowledgement. The marks are kept with the work item,
+ * The merges of a work item (docs/session-driver.md, sections 3 and 4): the merged pull request the forge
+ * last reported, which stands in when a pass cannot read it, and the merges that went ahead before the
+ * checks were met, with the owner's acknowledgement. The marks are kept with the work item,
  * one for each pull request, so they outlive a pass that cannot read the facts, a later merge, another
  * branch, a takeover and the session itself. Pure.
  */
-import type { CriterionKind, CriterionResult, DriverRecord, OpenMerge, SessionFacts, UncheckedMerge, WorkItem } from './driver-types'
+import type { MergeRead } from './driver-forge-types'
+import type { CriterionKind, CriterionResult, DriverRecord, GitFact, OpenMerge, PrFact, SessionFacts, UncheckedMerge, WorkItem } from './driver-types'
 import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { objectsIn } from './session-driver-guards'
-import { mergeCoverage, mergedWithout } from './work-item'
+import { checkUnread, mergeCoverage, mergedWithout } from './work-item'
+
+/** A merge that is read again unchanged gets a new time only after this long, so that not every pass writes the record. */
+const MERGE_READ_STEP_MS = 10 * 60_000
 
 const isSameList = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((x) => b.includes(x))
 
@@ -16,6 +21,45 @@ const marksOf = ({ uncheckedMerge, uncheckedMerges }: WorkItem): UncheckedMerge[
 
 /** The checks of a mark the owner has not acknowledged as missing yet. */
 const openKinds = ({ kinds, acknowledged }: UncheckedMerge): CriterionKind[] => kinds.filter((kind) => !acknowledged?.kinds.includes(kind))
+
+/** The remembered merge, when it is about this tip and base. */
+export function mergeReadAt({ mergeRead, base }: WorkItem, git: GitFact | null): MergeRead | null {
+  return mergeRead && git && mergeRead.tip === git.tip && mergeRead.base === base ? mergeRead : null
+}
+
+const isSamePull = (a: PrFact, b: PrFact): boolean => a.number === b.number && a.head === b.head && a.base === b.base
+
+/** The work item with its merged pull request as this pass read it. What is read replaces what was remembered; another tip or base ends it. */
+export function withMergeRead(work: WorkItem, { git, pr }: SessionFacts, now: number): WorkItem {
+  const { mergeRead: before, ...rest } = work
+  if (!git) return work
+  const known = mergeReadAt(work, git)
+  if (pr === null && known) return work
+  if (pr === null || pr === 'none' || !pr.merged) return before ? rest : work
+  if (known && isSamePull(known.pr, pr)) {
+    const isUnchanged = now - known.at < MERGE_READ_STEP_MS && JSON.stringify(known.pr) === JSON.stringify(pr)
+    if (pr.ciSource === 'error' || isUnchanged) return work
+  }
+  return { ...rest, mergeRead: { pr, tip: git.tip, base: work.base, repo: git.remoteRepo, at: now } }
+}
+
+/**
+ * The facts with the remembered merge where this pass could not read it, or its CI state. The rules see
+ * only these facts. A merge that lacks commits of the branch does not stand in: a newer pull request may
+ * have them by now.
+ */
+export function withKnownMerge(facts: SessionFacts, work: WorkItem): SessionFacts {
+  const { pr, prFailure: _failure, ...rest } = facts
+  const known = mergeReadAt(work, facts.git)
+  if (!known || pr === 'none') return facts
+  if (pr === null) {
+    const seen: SessionFacts = { ...rest, pr: { ...known.pr, asOf: { part: 'pr', at: known.at } }, prSource: 'ok' }
+    return mergeCoverage(seen, work)?.state === 'not-covered' ? facts : seen
+  }
+  if (pr.ciSource !== 'error' || known.pr.ciSource === 'error' || !isSamePull(known.pr, pr)) return facts
+  const { ciSource: _unread, ...read } = pr
+  return { ...facts, pr: { ...read, ci: known.pr.ci, ciFailing: known.pr.ciFailing, asOf: { part: 'ci', at: known.at } } }
+}
 
 /** The merge this pass sees, and the checks it lacks. */
 export interface SeenMerge {
@@ -33,11 +77,11 @@ function seenMerge(work: WorkItem, facts: SessionFacts, results: readonly Criter
  * The mark with what this pass knows of it, or null when nothing is missing any more. A check only goes
  * when it is seen met for this very pull request, or when the owner took it out of the criteria. CI and
  * the review are judged on the head that was merged; gates on the local tip, so at another tip they say
- * nothing about the merge.
+ * nothing about the merge. A check that was not read stays as it is.
  */
-function updated(mark: UncheckedMerge, work: WorkItem, seen: SeenMerge | null, results: readonly CriterionResult[]): UncheckedMerge | null {
+function updated(mark: UncheckedMerge, work: WorkItem, seen: SeenMerge | null, facts: SessionFacts, results: readonly CriterionResult[]): UncheckedMerge | null {
   const own = seen?.pr === mark.pr ? seen : null
-  const isJudged = (kind: CriterionKind): boolean => own !== null && (kind !== 'gates-pass' || own.tip === mark.tip)
+  const isJudged = (kind: CriterionKind): boolean => own !== null && !checkUnread(kind, facts) && (kind !== 'gates-pass' || own.tip === mark.tip)
   const isWanted = (kind: CriterionKind): boolean => results.some((r) => r.kind === kind)
   const stands = (kind: CriterionKind): boolean => (isWanted(kind) ? !isJudged(kind) || own?.kinds.includes(kind) === true : work.source !== 'owner')
   const kinds = [...mark.kinds.filter(stands), ...(own?.kinds ?? []).filter((kind) => isJudged(kind) && !mark.kinds.includes(kind))]
@@ -57,7 +101,7 @@ export function withMergeMarks(work: WorkItem, facts: SessionFacts, results: rea
   const { uncheckedMerge: legacy, uncheckedMerges: _before, ...rest } = work
   const before = marksOf(work)
   const seen = seenMerge(work, facts, results)
-  const kept = before.flatMap((mark) => updated(mark, work, seen, results) ?? [])
+  const kept = before.flatMap((mark) => updated(mark, work, seen, facts, results) ?? [])
   const isNew = seen !== null && seen.kinds.length > 0 && !before.some((mark) => mark.pr === seen.pr)
   const marks = isNew ? withMark(kept, { ...seen, at: now }) : kept
   const changed = marks.length !== before.length || marks.some((mark, i) => mark !== before[i])

@@ -11,11 +11,11 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { MAX_CRITERIA, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT, MAX_UNCHECKED_MERGES } from './driver-limits'
-import type { ForgeHealth, ForgePart } from './driver-forge-types'
+import { MAX_CRITERIA, MAX_FAILING_NAMES, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT, MAX_UNCHECKED_MERGES } from './driver-limits'
+import type { ForgeHealth } from './driver-forge-types'
 import type { DriverRecord, JournalEntry, WorkItem } from './driver-types'
 import { CRITERION_KINDS } from './work-item'
-import { RULE_IDS, WORK_STATES } from './work-states'
+import { WORK_STATES } from './work-states'
 
 export interface DriverPaths {
   dir: string
@@ -188,20 +188,24 @@ const isReceipt: Check = value => isReceiptShape(value) && isObject(value) && (!
 const isResult = shape({ id: isText, kind: isText, status: isText, evidence: isText })
 const isKindList = listOf(oneOf(CRITERION_KINDS), CRITERION_KINDS.length)
 const isUncheckedMerge = shape({ pr: isNumber, tip: isText, kinds: isKindList, at: isNumber, acknowledged: optional(shape({ kinds: isKindList, at: isNumber })) })
-const FORGE_PARTS: readonly ForgePart[] = ['pr', 'ci', 'review']
-const isForgePart = oneOf(FORGE_PARTS)
-/** Not part of the check of a record: one that cannot be used is dropped alone (`withoutBadReads`). */
-const isLastRead = shape({
-  tip: isText,
+/** A time a `Date` can show. */
+const isTime: Check = value => isCount(value) && (value as number) <= 8.64e15
+const isMergedPull = shape({
+  number: isCount,
+  url: isText,
+  head: isText,
   base: isText,
-  rev: isCount,
-  rule: oneOf(RULE_IDS),
-  state: oneOf(WORK_STATES),
-  about: isText,
-  read: listOf(isForgePart, FORGE_PARTS.length),
-  finished: optional(oneOf([true])),
-  mergedPr: optional(isNumber)
+  draft: isFlag,
+  merged: oneOf([true]),
+  closed: isFlag,
+  mergeable: oneOf(['yes', 'no', 'unknown']),
+  conflictSuspected: optional(isFlag),
+  ci: oneOf(['success', 'pending', 'failure', 'none', 'unknown']),
+  ciSource: optional(oneOf(['ok', 'error'])),
+  ciFailing: listOf(isText, MAX_FAILING_NAMES)
 })
+/** Not part of the check of a record: one that cannot be used is dropped alone (`withoutBadReads`). */
+const isMergeRead = shape({ pr: isMergedPull, tip: isText, base: isText, repo: nullable(isText), at: isTime })
 const isWork = shape({
   key: isText,
   worktreePath: isText,
@@ -244,8 +248,8 @@ const RECORD_CHECKS: Record<string, Check> = {
   held: optional(isText),
   lastStatus: optional(isText),
   lastTip: optional(isText),
-  lastTree: optional(oneOf(['clean', 'changed', 'unknown'])),
-  lost: optional(shape({ part: isForgePart, tip: isText, since: isNumber, from: optional(oneOf(WORK_STATES)) })),
+  unread: optional(shape({ tip: isText, since: isNumber, held: optional(shape({ part: oneOf(['pr', 'ci', 'review']), from: oneOf(WORK_STATES), fromTip: optional(isText) })) })),
+  escalationOpen: optional(oneOf([true])),
   interruptedAt: optional(isNumber),
   criteria: listOf(isResult, MAX_CRITERIA),
   failedGateTips: isTextList,
@@ -298,12 +302,12 @@ function setAside(file: string, now: number, problem: string): RecordRead {
 }
 
 function withGoodRead(work: WorkItem): WorkItem {
-  if (work.lastRead === undefined || isLastRead(work.lastRead)) return work
-  const { lastRead: _bad, ...rest } = work
+  if (work.mergeRead === undefined || isMergeRead(work.mergeRead)) return work
+  const { mergeRead: _bad, ...rest } = work
   return rest
 }
 
-/** The record without the remembered decisions that cannot be used. The next pass that reads the forge makes them anew. */
+/** The record without the remembered merges that cannot be used. The next pass that reads the forge sees them anew. */
 function withoutBadReads(record: DriverRecord): DriverRecord {
   const { work, pastWork } = record
   return { ...record, work: work && withGoodRead(work), ...(pastWork ? { pastWork: pastWork.map(p => ({ ...p, work: withGoodRead(p.work) })) } : {}) }

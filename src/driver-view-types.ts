@@ -31,11 +31,8 @@ export interface DriverSessionView {
   reason: string
   next: string | null
   held?: string
-  /**
-   * The state is `unknown` only because a request for `part` failed: the last decision made without that,
-   * and since when nothing had moved then. It is still the owner's to look at, only not confirmed now.
-   */
-  unconfirmed?: { state: WorkState; rule: RuleId; since: number; part: ForgePart }
+  /** The state is `unknown` only because this was not read in the last pass, so nothing about the work is confirmed. */
+  unread?: ForgePart
   /** Only the merge is left, and the driver does not ask for merges: somebody else's step. */
   waitsForMerge?: true
   criteria: CriterionResult[]

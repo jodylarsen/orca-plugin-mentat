@@ -76,14 +76,14 @@ const PARTS: Array<[string, PrFact | null]> = [
 
 describe('merged work in a pass in which the forge refuses', () => {
   for (const [what, refused] of PARTS) {
-    it(`${what}: no message, no gate run and no news, and it is merged again after it`, async () => {
+    it(`${what}: it stays merged, with no gate run and no news`, async () => {
       const settings = actSettings({ driverRunGates: true, driverActProjects: 'example,bare,plain' })
       const { dir, world, deps, pass, told, lists } = setup(
         [
           [session('due'), tree()],
           [session('failed'), tree()],
           [session('no-gates', { project: 'bare' }), tree()],
-          // Its turn has just ended, so the exit routine is due and has to wait.
+          // Its turn has just ended, so the exit routine is due and has to wait for the first pass of the outage.
           [session('clean', { project: 'plain', updatedAt: T0 + MINUTE }), tree()]
         ],
         { settings }
@@ -109,14 +109,14 @@ describe('merged work in a pass in which the forge refuses', () => {
       world.pr = refused
       for (const minutes of [30, 2]) {
         await pass(minutes)
-        assert.deepEqual(states(), ids.map(() => ['unknown', 'facts-unknown']))
-        assert.deepEqual(seen(), before)
+        assert.deepEqual(states(), settled)
+        assert.deepEqual({ ...seen(), sent: 0, works: before.works }, before)
       }
+      assert.deepEqual(world.sent.map((n) => [n.identity.sessionId, /exit routine/.test(n.body)]), [['clean', true]])
       world.pr = merged
       await pass()
       assert.deepEqual(states(), settled)
       assert.deepEqual([told(), lists(...ids), world.started.length], [before.told, before.lists, 0])
-      assert.deepEqual(world.sent.map((n) => [n.identity.sessionId, /exit routine/.test(n.body)]), [['clean', true]], 'due before the outage and not sent')
       await pass()
       assert.equal(world.sent.length, 1)
     })
@@ -141,13 +141,13 @@ describe('work that code had stopped, in a pass in which the forge refuses every
     await pass()
     await pass()
     assert.deepEqual(rules(), ids.map(() => 'pr-base-mismatch'))
-    const seen = () => [told(), lists(...ids), ids.map((id) => recordOf(dir, id).work), world.notes.length, world.sent.length, world.started.length]
+    const seen = () => [told(), lists(...ids), ids.map((id) => recordOf(dir, id).work?.uncheckedMerges), world.notes.length, world.sent.length, world.started.length]
     const before = seen()
     const answer = world.pr
     world.pr = null
     for (const minutes of [2, 30]) {
       await pass(minutes)
-      assert.deepEqual(rules(), ids.map(() => 'facts-unknown'))
+      assert.deepEqual(rules(), ids.map(() => 'pr-base-mismatch'))
       assert.deepEqual(seen(), before)
     }
     world.pr = answer
@@ -173,9 +173,8 @@ describe('a session that points its worktree at another repository', () => {
       assert.equal(recordOf(dir, 's1').rule, 'pr-closed')
       world.trees.set('/work/s1', tree({ origin }))
       await pass()
-      const { state, rule, lost, reason } = recordOf(dir, 's1')
-      assert.deepEqual([[state, rule], lost], [expected, undefined], reason)
-      assert.doesNotMatch(reason, /when it was last read/)
+      const { state, rule, reason } = recordOf(dir, 's1')
+      assert.deepEqual([state, rule], expected, reason)
     })
   }
 })
@@ -188,7 +187,7 @@ describe("the owner's list during an outage", () => {
     assert.deepEqual((await pass(3 * 60)).view.escalations, [])
     world.pr = null
     const { view } = await pass()
-    assert.deepEqual([view.escalations, view.sessions[0].unconfirmed?.state], [[], 'merge_ready'])
+    assert.deepEqual([view.escalations, view.sessions[0].state, view.sessions[0].unread], [[], 'unknown', 'pr'])
   })
 
   it('keeps the sessions it had, as not confirmed', async () => {
@@ -202,11 +201,56 @@ describe("the owner's list during an outage", () => {
 
       world.pr = null
       const { view } = await pass()
-      assert.deepEqual(view.escalations.map((s) => [s.key, s.state, s.unconfirmed?.state, s.unconfirmed?.part]), [['local:one', 'unknown', state, 'pr']])
+      assert.deepEqual(view.escalations.map((s) => [s.key, s.state, s.unread]), [['local:one', 'unknown', 'pr']])
       assert.equal(view.escalationTotal, 1)
       assert.deepEqual(told(), news)
       world.pr = answer
-      assert.deepEqual((await pass()).view.escalations.map((s) => [s.key, s.state, s.unconfirmed]), [['local:one', state, undefined]])
+      assert.deepEqual((await pass()).view.escalations.map((s) => [s.key, s.state, s.unread]), [['local:one', state, undefined]])
     }
+  })
+
+  it('does not keep a session whose blocker is gone', async () => {
+    const { world, pass } = setup([[session('one', { message: 'BLOCKED: no access' }), tree()], [session('two'), tree()]])
+    world.pr = pullRequest({ closed: true })
+    assert.deepEqual((await pass()).view.escalations.map((s) => s.key).sort(), ['local:one', 'local:two'])
+    world.sessions[0].message = 'It works now.'
+    world.pr = pullRequest({ ci: 'pending' })
+    await pass()
+    world.pr = null
+    assert.deepEqual((await pass()).view.escalations, [], 'read as resolved before the outage')
+
+    world.sessions[0].message = 'BLOCKED: no access'
+    assert.deepEqual((await pass()).view.escalations.map((s) => s.key), ['local:one'])
+    world.sessions[0].message = 'It works now.'
+    assert.deepEqual((await pass()).view.escalations, [], 'came and went during the outage')
+
+    world.pr = pullRequest({ ci: 'pending' })
+    world.sessions[0].message = 'BLOCKED: no network'
+    assert.deepEqual((await pass()).view.escalations.map((s) => s.key), ['local:one'])
+    world.pr = null
+    world.sessions[0].message = 'It works now.'
+    assert.deepEqual((await pass()).view.escalations, [], 'resolved during the outage')
+  })
+})
+
+describe('the review of a merge that is remembered', () => {
+  it('is looked up by that merge while the forge does not answer', async () => {
+    const asked: unknown[][] = []
+    const { dir, world, pass } = setup([[session('one'), tree()]], {
+      reviewLookup: (repo, number, head) => {
+        asked.push([repo, number, head])
+        return { review: { head, verdict: 'clean', round: 1, runDir: '/work/reviews/1' }, source: 'ok' }
+      }
+    })
+    world.policy = policyWith({ example: { base: 'main', gates: [], criteria: ['committed', 'ci-green', 'review-clean', 'pr-merged'] } })
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    await pass()
+    assert.equal(recordOf(dir, 'one').rule, 'exit-routine')
+    const [first] = asked
+    world.pr = null
+    await pass()
+    assert.equal(recordOf(dir, 'one').rule, 'exit-routine', recordOf(dir, 'one').reason)
+    assert.deepEqual(asked.at(-1), first)
+    assert.ok(asked.length > 1)
   })
 })

@@ -128,7 +128,7 @@ describe('a session that is gone, with a forge that does not answer', () => {
   const merged = facts({ pr: pr({ merged: true, closed: true }) })
   const unreachable = session({ reachable: false })
 
-  it('is not called lost when its work was merged, and is merged again after the outage', () => {
+  it('is not called lost when its work was merged', () => {
     for (const session of [unreachable, gone]) {
       const seen = { ...merged, session }
       const pass = player({ facts: seen }, seen)
@@ -136,9 +136,7 @@ describe('a session that is gone, with a forge that does not answer', () => {
       const state = session.present ? 'merged' : 'done'
       assert.equal(first.record.state, state)
       const { record, ...raised } = pass(silent(seen))
-      assert.deepEqual([record.state, record.rule, raised], ['unknown', 'facts-unknown', { alarms: [], escalations: 0 }])
-      assert.match(record.reason, session.present ? /^The session cannot be reached/ : /^Orca no longer lists the session/)
-      assert.match(record.reason, /not known whether its work is finished.*the forge did not answer/)
+      assert.deepEqual([record.state, raised], [state, { alarms: [], escalations: 0 }], record.reason)
       const back = pass()
       assert.deepEqual([back.record.state, back.alarms, back.escalations], [state, [], 0])
       assert.deepEqual([back.record.escalated, back.record.alarmsRaised], [first.record.escalated, first.record.alarmsRaised])
@@ -175,10 +173,14 @@ describe('work the driver has read as merged', () => {
   const mergedPr = pr({ merged: true, closed: true })
   const idle = settings({ mode: 'act' })
   const silent: Outage = (f) => ({ ...f, ...NOTHING_READ })
+  const withoutPull = (over: Partial<SessionFacts>): Outage => (f) => ({ ...f, pr: null, ...over })
   const FORGES: Array<[string, Outage, RegExp]> = [
-    ['gives no answer', silent, /pull request was not read: the forge did not answer/],
-    ['does not answer for the list of pull requests', (f) => ({ ...f, pr: null, prSource: 'error', prFailure: 'refused' }), /pull request was not read: .*refused/],
-    ['does not answer for CI', (f) => ({ ...f, pr: { ...mergedPr, ci: 'unknown', ciSource: 'error' } }), /CI state of PR #7 was not read/]
+    ['gives no answer', silent, /PR #7 was merged when the forge last answered, 1971-/],
+    ['does not answer for the list of pull requests', withoutPull({ prSource: 'error', prFailure: 'refused' }), /PR #7 was merged when the forge last answered, 1971-/],
+    ['gives an answer that settles nothing', withoutPull({ prSource: 'error' }), /PR #7 was merged when the forge last answered, 1971-/],
+    ['is not set up any more', withoutPull({ prSource: 'unconfigured' }), /PR #7 was merged when the forge last answered, 1971-/],
+    ['is not asked, because the origin is another one', withoutPull({ prSource: 'not-asked' }), /PR #7 was merged when the forge last answered, 1971-/],
+    ['does not answer for CI', (f) => ({ ...f, pr: { ...mergedPr, ci: 'unknown', ciSource: 'error' } }), /when it was last read, 1971-/]
   ]
   const CASES: Record<string, [SessionFacts, Partial<DecideInput>?]> = {
     'gates due': [facts({ pr: mergedPr, gates: gates({ due: ['lint'] }) })],
@@ -197,7 +199,7 @@ describe('work the driver has read as merged', () => {
       withKinds(['gates-pass', 'pr-merged', 'ci-green', 'owner-accepted'])
     ]
   }
-  for (const [how, outage, unread] of FORGES) {
+  for (const [how, outage, words] of FORGES) {
     for (const [name, [f, input = {}]] of Object.entries(CASES)) {
       it(`stays as it was when the forge ${how}: ${name}`, () => {
         const settled = decide({ ...input, facts: f })
@@ -205,15 +207,14 @@ describe('work the driver has read as merged', () => {
         const [nudge] = settled.decision.actions
         const before = nudge?.kind === 'nudge' ? recordNudge(settled.record, { at: NOW, rule: nudge.rule, factsKey: settled.decision.factsKey, result: 'sent' }) : settled.record
         const at = (record: DriverRecord, minutes: number, now: SessionFacts) => decide({ ...input, record, facts: now, now: NOW + minutes * MIN })
-        const lists = (r: DriverRecord) => [r.escalated, r.alarmsRaised, r.work, r.nudges]
+        const lists = (r: DriverRecord) => [r.escalated, r.alarmsRaised, r.work, r.nudges, r.stateSince]
         let { record } = at(before, 2, f)
         const told = lists(record)
         for (const minutes of [4, 6]) {
           const { decision, record: next } = at(record, minutes, outage(f))
           record = next
-          assert.deepEqual([decision.state, decision.rule, decision.actions, decision.alarms], ['unknown', 'facts-unknown', [], []], decision.reason)
-          assert.match(decision.reason, unread)
-          assert.match(decision.reason, /merged when it was last read/)
+          assert.deepEqual([decision.state, decision.rule, decision.actions, decision.alarms], [settled.decision.state, settled.decision.rule, [], []], decision.reason)
+          assert.match(decision.criteria.map((c) => c.evidence).join('; '), words)
           assert.deepEqual(lists(record), told)
         }
         const back = at(record, 8, f)
@@ -223,24 +224,24 @@ describe('work the driver has read as merged', () => {
     }
   }
 
-  it('asks for the exit routine after the outage when it was due and not sent before, once', () => {
+  it('is asked for the exit routine during the outage when it was due and not sent before, once', () => {
     const f = facts({ pr: mergedPr })
     for (const [, outage] of FORGES) {
       const busy = decide({ facts: { ...f, session: session({ statusSince: NOW }) } })
       assert.deepEqual([busy.decision.rule, busy.decision.actions], ['exit-routine', []])
       const out = decide({ record: busy.record, facts: outage(f), now: NOW + 20 * MIN })
-      assert.deepEqual(out.decision.actions, [])
-      const back = decide({ record: out.record, facts: f, now: NOW + 22 * MIN })
-      assert.deepEqual(back.decision.actions.map((a) => [a.kind, a.rule]), [['nudge', 'exit-routine']])
+      assert.deepEqual(out.decision.actions.map((a) => [a.kind, a.rule]), [['nudge', 'exit-routine']])
+      const sent = recordNudge(out.record, { at: NOW + 20 * MIN, rule: 'exit-routine', factsKey: out.decision.factsKey, result: 'sent' })
+      for (const now of [outage(f), f]) assert.deepEqual(decide({ record: sent, facts: now, now: NOW + 60 * MIN }).decision.actions, [])
     }
   })
 
-  it('gets no message about a dirty tree until the forge answers', () => {
+  it('is asked about new changes in its tree as with the forge answering', () => {
     const { record } = decide({ facts: facts({ pr: mergedPr }) })
     const dirty = facts({ pr: mergedPr, git: git({ dirty: 1 }) })
-    const out = decide({ record, facts: silent(dirty), now: NOW + 2 * MIN })
-    assert.deepEqual([out.decision.state, out.decision.actions, out.decision.alarms], ['unknown', [], []])
-    assert.equal(decide({ record: out.record, facts: dirty, now: NOW + 4 * MIN }).decision.state, 'needs_commit')
+    const told = [silent(dirty), dirty].map((f) => decide({ record, facts: f, now: NOW + 2 * MIN }).decision).map((d) => [d.rule, d.actions[0]?.kind, d.alarms])
+    assert.equal(told[0][0], 'commit')
+    assert.deepEqual(told[0], told[1])
   })
 
   it('is judged from the facts of the pass at a new tip, and nothing comes back with the old one', () => {
@@ -271,7 +272,7 @@ describe('work the driver has read as merged', () => {
   it('still trusts the merge when the owner changes the criteria', () => {
     const f = facts({ pr: mergedPr, gates: gates({ due: ['lint'] }) })
     const record = withOwnerCriteria(decide({ facts: f }).record, buildCriteria(['gates-pass', 'pr-merged']), NOW)
-    assert.equal(decide({ record, facts: silent(f), now: NOW + 2 * MIN }).decision.state, 'unknown')
+    assert.equal(decide({ record, facts: silent(f), now: NOW + 2 * MIN }).decision.state, 'merged')
   })
 
   it('shows a prompt that waits, also during the outage', () => {
@@ -281,16 +282,16 @@ describe('work the driver has read as merged', () => {
     assert.equal(decide({ record: first.record, facts: silent(f), now: NOW + 2 * MIN }).decision.rule, 'owner-question')
   })
 
-  it('keeps the review it had when the verdict cannot be read', () => {
+  it('is not marked as merged without a review when the verdict cannot be read', () => {
     const own = withKinds(REVIEWED)
     const f = facts({ pr: mergedPr, review: review() })
     const { record } = decide({ ...own, facts: f, settings: settings({ mode: 'observe' }) })
     const out = decide({ ...own, record, facts: { ...f, review: null, reviewSource: 'error' }, settings: idle, now: NOW + 2 * MIN })
     assert.deepEqual([out.decision.state, out.decision.alarms, out.record.work], ['unknown', [], record.work])
-    assert.match(out.decision.reason, /review verdict of PR #7 was not read/)
+    assert.match(out.decision.reason, /review verdict could not be read/)
   })
 
-  it('that was first seen while CI could not be read is listed until it is', () => {
+  it('that was first seen with a CI state the forge does not know is listed until it does', () => {
     const half = facts({ pr: { ...mergedPr, ci: 'unknown' } })
     const first = decide({ facts: half })
     const again = decide({ record: first.record, facts: half, now: NOW + 2 * MIN })

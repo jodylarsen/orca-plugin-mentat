@@ -361,13 +361,13 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     ...(record.agent ? { agent: record.agent } : {}),
     ...(record.handle ? { handle: record.handle } : {}),
     state: record.state,
-    // Work held by a lost part keeps the clock of its state; the row counts from the loss.
+    // Work whose state is not known for an unread fact keeps the clock of the state before; the row counts from then on.
     since: heldSince(record) ?? record.stateSince,
     rule: record.rule,
     reason: record.reason,
     next: record.next,
     ...(record.held ? { held: record.held } : {}),
-    ...(record.lost?.from && work?.lastRead ? { unconfirmed: { state: work.lastRead.state, rule: work.lastRead.rule, since: quietSince(record), part: record.lost.part } } : {}),
+    ...(record.unread?.held ? { unread: record.unread.held.part } : {}),
     ...(waitsForMerge(record) ? { waitsForMerge: true as const } : {}),
     criteria: objectsIn(record.criteria),
     ...(work ? shownWork(work, record.lastTip) : {}),

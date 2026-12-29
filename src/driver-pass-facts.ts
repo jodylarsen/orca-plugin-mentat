@@ -25,6 +25,7 @@ import {
 } from './driver-facts'
 import { remoteMatchesPin, type CachedPrLookup, type PrLookup, type ReviewLookup } from './driver-forge'
 import type { ForgeMeter } from './driver-forge-reads'
+import type { MergeRead } from './driver-forge-types'
 import { GitConfigChangedError, collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
 import type {
   CriterionKind,
@@ -46,7 +47,8 @@ import { cleanPr, cleanText } from './driver-scrub'
 import type { AgentState } from './protocol'
 import { planGates, projectPolicy, runnableAdvisoryGates } from './quality-gates'
 import type { CliRunner } from './supervisor-state'
-import { adoptWork, baseBranch, effectiveDefaultCriteria } from './work-item'
+import { mergeReadAt, workByKey } from './session-driver-merge'
+import { adoptWork, baseBranch, effectiveDefaultCriteria, workKey } from './work-item'
 
 /** Only sessions of this machine's Orca are driven in this version. */
 export const LOCAL_HOST = 'local'
@@ -362,6 +364,12 @@ async function readPullRequest(ctx: FactContext, git: GitFact, pin: ProjectPolic
   }
 }
 
+/** The merge the record remembers for the branch the worktree is on. */
+function knownMerge(record: DriverRecord, { host, worktreePath }: SessionIdentity, git: GitFact): MergeRead | null {
+  const work = workByKey(record, workKey(host, worktreePath, git.branch))
+  return work ? mergeReadAt(work, git) : null
+}
+
 /** `fresh`: the forge is asked now, past the memory of its answers, as before an action. */
 export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null, fresh = false): Promise<RemoteFacts> {
   const { identity } = target
@@ -377,8 +385,12 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   if (!mayHaveWork(target, record, git, policy, ctx)) return { git, mergeBase, policy, ...NOT_READ }
   const { pr: found, source: prSource, failure: prFailure, problem } = await readPullRequest(ctx, git, policy, fresh)
   const pr = found && found !== 'none' ? cleanPr(found) : found
-  const asked = pr && pr !== 'none' && git.remoteRepo && wantedKinds(record, policy, ctx.settings).includes('review-clean')
-  const { review, source: reviewSource } = asked ? ctx.deps.reviewLookup(git.remoteRepo!, pr.number, pr.head) : { review: null, source: 'error' as const }
+  // The verdicts are files of this machine: those of a merge that was read before can be read without the forge.
+  const known = pr === null && record ? knownMerge(record, identity, git) : null
+  const pull = known?.pr ?? pr
+  const repo = known ? known.repo : git.remoteRepo
+  const asked = pull && pull !== 'none' && repo && wantedKinds(record, policy, ctx.settings).includes('review-clean')
+  const { review, source: reviewSource } = asked ? ctx.deps.reviewLookup(repo, pull.number, pull.head) : { review: null, source: 'error' as const }
   return { git, mergeBase, policy, pr, prSource, ...(prFailure ? { prFailure } : {}), review, reviewSource, ...(problem ? { problem } : {}) }
 }
 

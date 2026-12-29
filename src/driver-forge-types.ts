@@ -2,7 +2,7 @@
  * How the session driver's reads of a forge ended (docs/session-driver.md section 2). Types only.
  * None of them has a token, a request header or the text of an answer in it.
  */
-import type { RuleId, WorkState } from './driver-types'
+import type { PrFact, WorkState } from './driver-types'
 
 /**
  * `ok`: the fact was read. `error`: the read failed, try again next pass. `unconfigured`: nothing can read it
@@ -50,30 +50,25 @@ export interface ForgeHostView extends ForgeHostReads {
 /** What has a request of its own, so that it can fail alone: the pull request itself, its CI, its review. */
 export type ForgePart = 'pr' | 'ci' | 'review'
 
-/** The last decision about a work item made without a loss. A pass that lost a part it read makes no other one. */
-export interface LastRead {
+/**
+ * The merged pull request of a work item as the forge last reported it: the one fact about a pull request
+ * that cannot become untrue. It counts only for the tip and the base it was read at.
+ */
+export interface MergeRead {
+  pr: PrFact
   tip: string
-  /** The base and the revision of the work it was made for. */
+  /** The base of the work then. */
   base: string
-  rev: number
-  rule: RuleId
-  state: WorkState
-  /** A hash of what makes it the same decision. */
-  about: string
-  /** The parts the criteria rest on that were read. */
-  read: ForgePart[]
-  /** Nothing was left to do for any criterion. */
-  finished?: true
-  /** The pull request that had delivered the work. */
-  mergedPr?: number
+  /** The repository it was read in; null when git named none. */
+  repo: string | null
+  at: number
 }
 
-/** A part whose request fails now although the remembered decision read it. */
-export interface LostPart {
-  part: ForgePart
+/** A stretch of passes in which something the work needs of the forge was not read. */
+export interface UnreadStretch {
   tip: string
-  /** The first pass that lost it. */
+  /** The first pass at this tip whose state was `unknown` for it. */
   since: number
-  /** The state before that, while the state is `unknown` for this alone. The record's clocks are still those of this state. */
-  from?: WorkState
+  /** Only while the state is `unknown` for it: what was not read, and the state before with its tip. The record's clocks are still those of that state. */
+  held?: { part: ForgePart; from: WorkState; fromTip?: string }
 }
