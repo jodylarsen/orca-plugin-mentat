@@ -11,7 +11,9 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { MAX_CRITERIA, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT } from './driver-limits'
 import type { DriverRecord, JournalEntry } from './driver-types'
+import { CRITERION_KINDS } from './work-item'
 import { WORK_STATES } from './work-states'
 
 export interface DriverPaths {
@@ -37,10 +39,7 @@ const JOURNAL_TAIL_BYTES = 512 * 1024
 
 // Far above what the driver writes: a file past these is damaged or planted.
 const MAX_RECORD_BYTES = 10 * 1024 * 1024
-const MAX_TEXT = 20_000
 const MAX_NUDGES = 1_000
-const MAX_RECEIPTS = 500
-const MAX_CRITERIA = 100
 const MAX_LIST = 1_000
 
 const MAX_FILE_NAME = 120
@@ -150,18 +149,31 @@ const listOf = (item: Check, max: number): Check => value => Array.isArray(value
 const shape = (fields: Record<string, Check>): Check => value =>
   isObject(value) && Object.entries(fields).every(([name, check]) => check(value[name]))
 
-const isNudge = shape({ at: isNumber, rule: isText, factsKey: isText, requestId: optional(isText), result: oneOf(['sent', 'failed', 'unknown']) })
-const isReceipt = shape({
+const isCount: Check = value => Number.isInteger(value) && (value as number) >= 0
+
+const isNudge = shape({
+  at: isNumber,
+  rule: isText,
+  factsKey: isText,
+  requestId: optional(isText),
+  result: oneOf(['sent', 'failed', 'unknown']),
+  progressKey: optional(isText),
+  clearedAt: optional(isNumber)
+})
+const isReceiptShape = shape({
   gateId: isText,
   kind: isText,
   tip: isText,
   commandHash: isText,
+  mergeBase: optional(isText),
   exit: nullable(isNumber),
   timedOut: isFlag,
   passed: isFlag,
   logTail: isText,
   at: isNumber
 })
+/** A receipt that says a gate passed although it failed or timed out was not written by the driver. */
+const isReceipt: Check = value => isReceiptShape(value) && isObject(value) && (!value.passed || (value.exit === 0 && !value.timedOut))
 const isResult = shape({ id: isText, kind: isText, status: isText, evidence: isText })
 const isWork = shape({
   key: isText,
@@ -169,10 +181,16 @@ const isWork = shape({
   branch: isText,
   base: isText,
   project: isText,
-  criteria: listOf(shape({ id: isText, kind: isText, path: optional(isText) }), MAX_CRITERIA)
+  criteria: listOf(shape({ id: isText, kind: isText, path: optional(isText) }), MAX_CRITERIA),
+  acceptedAt: optional(isNumber),
+  acceptedTip: optional(isText),
+  rev: optional(isCount),
+  exitAskedTip: optional(isText)
 })
 const isIntent = shape({ action: isText, rule: isText, factsKey: isText, requestKey: isText, startedAt: isNumber })
 const isTextList = listOf(isText, MAX_LIST)
+const isRoundCap = shape({ rule: oneOf(['fix-gates', 'fix-ci', 'fix-review']), tip: isText, reason: isText, at: isNumber })
+const isPastWork = shape({ work: isWork, failedGateTips: isTextList, failedCiHeads: isTextList, roundCap: optional(isRoundCap), leftAt: isNumber })
 
 /** Every field that later code reads. The key is the field's name. */
 const RECORD_CHECKS: Record<string, Check> = {
@@ -206,7 +224,11 @@ const RECORD_CHECKS: Record<string, Check> = {
   intent: nullable(isIntent),
   lastProgressAt: isNumber,
   lastSeenAt: isNumber,
-  rev: value => Number.isInteger(value) && (value as number) >= 0
+  step: optional(shape({ rule: isText, factsKey: isText, progressKey: isText })),
+  roundCap: optional(isRoundCap),
+  unverified: optional(listOf(oneOf(CRITERION_KINDS), CRITERION_KINDS.length)),
+  pastWork: optional(listOf(isPastWork, MAX_PAST_WORK)),
+  rev: isCount
 }
 
 /**

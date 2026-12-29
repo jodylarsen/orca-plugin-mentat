@@ -14,10 +14,12 @@ import type {
   GitFact,
   PrFact,
   ProjectPolicy,
+  ReviewFact,
   SessionFacts,
   SessionIdentity,
   WorkItem
 } from './driver-types'
+import { MAX_FILES, MAX_FILE_PATH } from './driver-limits'
 
 // Keyed by kind so the compiler rejects a missing or an invented one.
 const KIND_SET: Record<CriterionKind, true> = {
@@ -102,20 +104,30 @@ export function parseCriteriaList(text: string): { kinds: CriterionKind[]; probl
 
 /**
  * Criteria with the IDs C1, C2, ... in order. Each path makes one `file-exists` criterion, at the
- * place of that kind in the list, or at the end when the list does not name it.
+ * place of that kind in the list, or at the end when the list does not name it. A `file-exists`
+ * without a path is left out: `criteriaFor` says so as a problem.
  */
 export function buildCriteria(kinds: readonly CriterionKind[], filePaths: readonly string[] = []): Criterion[] {
-  const files = filePaths.map((path): Omit<Criterion, 'id'> => ({ kind: 'file-exists', path }))
-  const listed = kinds.flatMap((kind): Array<Omit<Criterion, 'id'>> => (kind === 'file-exists' && files.length > 0 ? files : [{ kind }]))
+  const files = [...new Set(filePaths)].map((path): Omit<Criterion, 'id'> => ({ kind: 'file-exists', path }))
+  const listed = kinds.flatMap((kind): Array<Omit<Criterion, 'id'>> => (kind === 'file-exists' ? files : [{ kind }]))
   const all = kinds.includes('file-exists') ? listed : [...listed, ...files]
   return all.map((c, i) => ({ id: `C${i + 1}`, ...c }))
 }
 
-/** A path inside the worktree: relative, forward slashes, no `..`, no drive letter. */
-function isSafeRelativePath(path: string): boolean {
-  if (!path.trim() || /[\\\0]/.test(path)) return false
-  if (path.startsWith('/') || /^[A-Za-z]:/.test(path)) return false
-  return !path.split('/').includes('..')
+/** Criteria from kinds and paths, for the project's rules and for the owner, with everything that is wrong with them. */
+export function criteriaFor(kinds: readonly CriterionKind[], filePaths: readonly string[] = []): { criteria: Criterion[]; problems: string[] } {
+  const criteria = buildCriteria(kinds, filePaths)
+  if (kinds.includes('file-exists') && filePaths.length === 0) return { criteria, problems: ['file-exists needs a path'] }
+  return { criteria, problems: criteriaProblems(criteria) }
+}
+
+/** What is wrong with the path of a file inside the worktree, or null. */
+export function filePathProblem(path: string): string | null {
+  if (path.length > MAX_FILE_PATH) return `the path is longer than ${MAX_FILE_PATH} characters`
+  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(path)) return 'the path has characters nobody can see'
+  const parts = path.split('/')
+  const safe = path.trim() !== '' && !path.includes('\\') && !/^[A-Za-z]:/.test(path) && !parts.some((p) => p === '' || p === '.' || p === '..')
+  return safe ? null : 'the path must be relative to the worktree, with forward slashes and no "." or ".."'
 }
 
 /** What is wrong with a criteria list, in words for the owner. Empty: it can be used. */
@@ -129,11 +141,21 @@ export function criteriaProblems(criteria: readonly Criterion[]): string[] {
     seen.add(c.id)
     if (!isKind(c.kind)) problems.push(`${id}: unknown kind "${oneLine(String(c.kind), 60)}"`)
     else if (c.kind === 'file-exists') {
-      if (!c.path) problems.push(`${id}: file-exists needs a path`)
-      else if (!isSafeRelativePath(c.path)) problems.push(`${id}: the path must be relative to the worktree, with forward slashes and no ".."`)
+      const wrong = c.path ? filePathProblem(c.path) : 'file-exists needs a path'
+      if (wrong) problems.push(`${id}: ${wrong}`)
     } else if (c.path !== undefined) problems.push(`${id}: only file-exists takes a path`)
   }
-  return problems
+  const files = criteria.filter((c) => c.kind === 'file-exists').length
+  return files > MAX_FILES ? [...problems, `${files} files (limit ${MAX_FILES})`] : problems
+}
+
+/** The criteria of work nobody set any for: those of the project's rules, else the defaults. `none`: why there are none to use. */
+export function defaultWorkCriteria(policy: ProjectPolicy | null, defaults: readonly CriterionKind[]): { criteria: Criterion[] } | { none: string } {
+  const kinds = policy?.criteria ?? defaults
+  if (kinds.length === 0) return { none: 'no completion criteria are set for this work' }
+  // Without a criterion that asks for them, the files of the rules are for nobody.
+  const { criteria, problems } = criteriaFor(kinds, kinds.includes('file-exists') ? policy?.files : [])
+  return problems.length > 0 ? { none: `the completion criteria cannot be used (${oneLine(problems.join('; '))})` } : { criteria }
 }
 
 /**
@@ -157,7 +179,7 @@ export function workKey(host: string, worktreePath: string, branch: string): str
 }
 
 /** The base branch for work: the project's rules, then the repository's; empty when neither names one. */
-function baseBranch(policy: ProjectPolicy | null, git: GitFact): string {
+export function baseBranch(policy: ProjectPolicy | null, git: GitFact): string {
   return (policy?.base || git.base || '').replace(/^origin\//, '')
 }
 
@@ -184,32 +206,40 @@ export function newWorkItem(input: {
   }
 }
 
+/** The pull request that merged exactly this tip into the base, if the facts show one. */
+function mergedAtTip(pr: SessionFacts['pr'] | undefined, git: GitFact, base: string): boolean {
+  return Boolean(pr) && pr !== 'none' && pr?.merged === true && pr.head === git.tip && pr.base === base
+}
+
 /**
  * Adoption: a session's branch becomes a work item when it is not the base branch and has a commit
- * the base lacks or a dirty tree. Otherwise `none` says why not, and `unfinished` whether the facts
+ * the base lacks or a dirty tree. A clean branch with nothing left is adopted as finished work when
+ * `pr` shows that its tip was merged, so that its session is asked to close out. Otherwise `none` says why not, and `unfinished` whether the facts
  * show uncommitted or unmerged work. A distance that is not known is not counted as unfinished.
  */
 export function adoptWork(input: {
   identity: SessionIdentity
   git: GitFact
+  pr?: SessionFacts['pr']
   policy: ProjectPolicy | null
   defaultCriteria: readonly CriterionKind[]
   now: number
 }): { work: WorkItem } | { none: string; unfinished: boolean } {
   const { git, policy } = input
-  const dirty = git.dirty > 0 || git.untracked > 0
-  const ahead = (git.aheadOfBase ?? 0) > 0
-  const none = (reason: string): { none: string; unfinished: boolean } => ({ none: reason, unfinished: dirty || ahead })
   const base = baseBranch(policy, git)
+  const dirty = git.dirty > 0 || git.untracked > 0
+  const distance = comparedWith(git, base) ? git.aheadOfBase : null
+  const ahead = (distance ?? 0) > 0
+  const none = (reason: string): { none: string; unfinished: boolean } => ({ none: reason, unfinished: dirty || ahead })
   if (!git.branch) return none('HEAD is not on a branch')
   if (!base) return none('the base branch could not be resolved')
   if (git.branch === base) return none(`the worktree is on the base branch ${quoteName(base)}`)
-  if (!dirty && !ahead) {
-    return none(git.aheadOfBase === null ? 'the distance to the base branch is not known' : 'the branch has no change of its own')
+  if (!dirty && !ahead && !mergedAtTip(input.pr, git, base)) {
+    return none(distance === null ? 'the distance to the base branch is not known' : 'the branch has no change of its own')
   }
-  const criteria = buildCriteria(policy?.criteria ?? input.defaultCriteria)
-  if (criteria.length === 0) return none('no completion criteria are set for this work')
-  return { work: newWorkItem({ identity: input.identity, git, policy, criteria, source: 'default', now: input.now }) }
+  const found = defaultWorkCriteria(policy, input.defaultCriteria)
+  if ('none' in found) return none(found.none)
+  return { work: newWorkItem({ identity: input.identity, git, policy, criteria: found.criteria, source: 'default', now: input.now }) }
 }
 
 // ---------------------------------------------------------------------------
@@ -221,27 +251,70 @@ type Finding = [status: CriterionStatus, evidence: string]
 const NO_GIT: Finding = ['unknown', 'git was not read']
 
 /**
- * Whether a merged pull request carried everything on the branch. `closed`: the tip is its head, or is
- * in the base branch, so nothing before the merge is left to do. `left-behind`: the branch has commits
- * it did not carry. Null: there is no merged pull request, or git was not read.
+ * Whether the collector's base comparisons are about this base branch. They are about the ref it
+ * names and no other: a base that did not resolve, or another branch, was not compared.
  */
-export function mergeCoverage({ pr, git }: SessionFacts): { pr: PrFact; state: 'closed' | 'left-behind' } | null {
-  if (!pr || pr === 'none' || !pr.merged || !git) return null
-  return { pr, state: pr.head === git.tip || git.mergedIntoBase === true ? 'closed' : 'left-behind' }
+function comparedWith(git: GitFact, base: string): boolean {
+  const ref = git.baseRef === undefined ? git.base : git.baseRef
+  if (!base || !ref) return false
+  const name = ref.replace(/^refs\/(remotes|heads)\//, '')
+  return name === base || name === `origin/${base}`
 }
 
-/** What a merged pull request says about the criteria before the merge. */
-function closedByMerge(facts: SessionFacts): Finding | null {
-  const merge = mergeCoverage(facts)
-  return merge?.state === 'closed' ? ['met', `PR #${merge.pr.number} is merged`] : null
+/** Whether the tip is in the work's base. `known` false: that base was not compared at all. */
+export function tipInBase(git: GitFact, base: string): { known: boolean; merged: boolean | null } {
+  const known = comparedWith(git, base)
+  return { known, merged: known ? git.mergedIntoBase : null }
 }
 
-/** The finding of every pull-request criterion when the merged pull request lacks commits of the branch. */
-function leftBehind(facts: SessionFacts): Finding | null {
-  const merge = mergeCoverage(facts)
-  if (merge?.state !== 'left-behind') return null
+/** The pull request goes into another branch than the work's base (a stack parent, an integration branch). */
+export function targetsOtherBase(pr: PrFact, work: WorkItem): boolean {
+  return work.base !== '' && pr.base !== work.base
+}
+
+/**
+ * Whether a merged pull request into the work's base carried everything on the branch. `covered`: the
+ * tip is its head (a squash or rebase merge included), or is in the base. `not-covered`: the branch
+ * has commits it did not carry. `unknown`: the base was not compared, so nobody may be asked for a new
+ * pull request. Null: there is no such merge, or git was not read.
+ */
+export function mergeCoverage({ pr, git }: SessionFacts, work: WorkItem): { pr: PrFact; state: 'covered' | 'not-covered' | 'unknown' } | null {
+  if (!pr || pr === 'none' || !pr.merged || !git || targetsOtherBase(pr, work)) return null
+  const { merged } = tipInBase(git, work.base)
+  if (pr.head === git.tip || merged === true) return { pr, state: 'covered' }
+  return { pr, state: merged === false ? 'not-covered' : 'unknown' }
+}
+
+/** What a merged pull request says about the steps up to the merge. It says nothing about the checks. */
+function closedByMerge(facts: SessionFacts, work: WorkItem): Finding | null {
+  const merge = mergeCoverage(facts, work)
+  return merge?.state === 'covered' ? ['met', `PR #${merge.pr.number} is merged`] : null
+}
+
+/** The finding of every pull-request criterion when the merge lacks commits of the branch, or may. */
+function leftBehind(facts: SessionFacts, work: WorkItem): Finding | null {
+  const merge = mergeCoverage(facts, work)
+  if (!merge || merge.state === 'covered') return null
+  const at = `PR #${merge.pr.number} was merged at ${shortSha(merge.pr.head)}`
   const tip = shortSha(facts.git?.tip ?? '')
-  return ['unmet', `PR #${merge.pr.number} was merged at ${shortSha(merge.pr.head)}; the tip ${tip} has commits it did not carry`]
+  if (merge.state === 'unknown') return ['unknown', `${at}; not known whether that has the tip ${tip}`]
+  return ['unmet', `${at}; the tip ${tip} has commits it did not carry`]
+}
+
+/** The checks a merge can go ahead without. */
+const CHECK_KINDS: readonly CriterionKind[] = ['gates-pass', 'ci-green', 'review-clean']
+
+/** A merge ends the wait for a check; it does not make the check pass. */
+function despiteMerge(own: Finding, facts: SessionFacts, work: WorkItem): Finding {
+  const merge = mergeCoverage(facts, work)
+  if (merge?.state !== 'covered' || own[0] === 'met') return own
+  return [own[0], `PR #${merge.pr.number} was merged without it: ${own[1]}`]
+}
+
+/** The checks the work asks for that no evidence of their own had met when its pull request was merged. */
+export function mergedWithout(work: WorkItem, facts: SessionFacts, results: readonly CriterionResult[]): CriterionKind[] {
+  if (mergeCoverage(facts, work)?.state !== 'covered') return []
+  return CHECK_KINDS.filter((kind) => results.some((r) => r.kind === kind && r.status !== 'met'))
 }
 
 /** A gate that did not start (or was killed) says nothing about the code, so the worker cannot fix it. */
@@ -250,11 +323,14 @@ export function couldNotRun(failure: GateFailure): boolean {
 }
 
 /**
- * The branch had a remote branch that is gone, and the forge was not read: it may have been deleted at
- * a merge, so nobody may be asked to push it again.
+ * The remote branch is gone and may have been deleted at a merge, so nobody may be asked to push it
+ * again: the forge was not read, or it reports a merge that may or may not have carried the tip.
  */
-export function maybeDeletedAtMerge({ git, pr, prSource }: SessionFacts): boolean {
-  return Boolean(git?.upstream) && git?.ahead === null && pr === null && prSource !== 'unconfigured'
+export function maybeDeletedAtMerge(facts: SessionFacts, work: WorkItem): boolean {
+  const { git, pr, prSource } = facts
+  if (!git || (git.upstream && git.ahead !== null)) return false
+  if (mergeCoverage(facts, work)?.state === 'unknown') return true
+  return Boolean(git.upstream) && pr === null && prSource !== 'unconfigured'
 }
 
 function committed({ git }: SessionFacts): Finding {
@@ -263,16 +339,18 @@ function committed({ git }: SessionFacts): Finding {
   return ['unmet', `${git.dirty} modified and ${git.untracked} untracked files`]
 }
 
-function pushed(facts: SessionFacts): Finding {
+function pushed(facts: SessionFacts, work: WorkItem): Finding {
   const { git } = facts
   if (!git) return NO_GIT
-  const closed = closedByMerge(facts)
+  const closed = closedByMerge(facts, work)
   if (closed) return closed
-  if (!git.upstream) return ['unmet', 'the branch has no remote branch']
+  const gone = maybeDeletedAtMerge(facts, work)
+  if (!git.upstream) return gone ? ['unknown', 'the remote branch may have been deleted at the merge'] : ['unmet', 'the branch has no remote branch']
   const upstream = quoteName(git.upstream)
   // Git gives no distance when the remote branch no longer exists.
   if (git.ahead === null) {
-    return maybeDeletedAtMerge(facts) ? ['unknown', `${upstream} is gone and the forge was not read`] : ['unmet', `${upstream} no longer exists`]
+    if (!gone) return ['unmet', `${upstream} no longer exists`]
+    return ['unknown', facts.pr === null ? `${upstream} is gone and the forge was not read` : `${upstream} is gone and may have been deleted at the merge`]
   }
   if (git.ahead > 0) return ['unmet', `${git.ahead} commits are not on ${upstream}`]
   return ['met', `tip ${shortSha(git.tip)} is on ${upstream}`]
@@ -291,38 +369,38 @@ function gateFinding(gates: GatesFact, runGates: boolean): Finding {
   return ['met', `every required gate passed on ${shortSha(gates.tip)}`]
 }
 
-function gatesPass(facts: SessionFacts, runGates: boolean): Finding {
+function gatesPass(facts: SessionFacts, work: WorkItem, runGates: boolean): Finding {
   const { git, gates } = facts
   if (!git) return NO_GIT
-  const closed = closedByMerge(facts)
-  if (closed) return closed
   if (!gates) return ['unknown', 'the gate plan was not read']
   if (!gates.configured) return ['unknown', 'the project has no gates']
   if (!gates.approved) return ['unknown', 'the gate definitions are not approved']
   if (gates.tip !== git.tip) return ['unknown', `the gate plan is for ${shortSha(gates.tip)}, not the tip`]
-  return gateFinding(gates, runGates)
+  const found = gateFinding(gates, runGates)
+  const merged = mergeCoverage(facts, work)?.state === 'covered'
+  // What is not committed was in no gate run. Once the work is merged only the merged commit counts.
+  return found[0] === 'met' && !merged && git.dirty + git.untracked > 0 ? ['unmet', 'the worktree has changes no gate has seen'] : found
 }
 
-/** The finding every pull-request criterion shares when there is no pull request to look at. */
-function noPr(facts: SessionFacts): Finding {
-  if (facts.pr === 'none') return ['unmet', 'the branch has no pull request']
-  return ['unknown', facts.prSource === 'unconfigured' ? 'no forge is set up for this repository' : 'the forge was not read']
-}
-
-function prOpen(facts: SessionFacts): Finding {
+/** The finding every pull-request criterion shares when no pull request into the base can meet it. */
+function noPr(facts: SessionFacts, work: WorkItem): Finding | null {
   const { pr } = facts
-  if (!pr || pr === 'none') return noPr(facts)
-  if (pr.merged) return closedByMerge(facts) ?? leftBehind(facts) ?? NO_GIT
+  if (pr === 'none') return ['unmet', 'the branch has no pull request']
+  if (!pr) return ['unknown', facts.prSource === 'unconfigured' ? 'no forge is set up for this repository' : 'the forge was not read']
+  if (targetsOtherBase(pr, work)) return ['unmet', `PR #${pr.number} targets ${quoteName(pr.base)}, not ${quoteName(work.base)}`]
+  return pr.merged && !facts.git ? NO_GIT : leftBehind(facts, work)
+}
+
+function prOpen(pr: PrFact): Finding {
+  if (pr.merged) return ['met', `PR #${pr.number} is merged`]
   return pr.closed ? ['unmet', `PR #${pr.number} was closed without a merge`] : ['met', `PR #${pr.number} is open`]
 }
 
-function ciGreen(facts: SessionFacts): Finding {
-  const { pr, git } = facts
-  if (!pr || pr === 'none') return noPr(facts)
-  if (pr.merged) return closedByMerge(facts) ?? leftBehind(facts) ?? NO_GIT
+function ciGreen(pr: PrFact, git: GitFact | null): Finding {
   if (!git) return NO_GIT
   const head = shortSha(pr.head)
-  if (pr.head !== git.tip) return ['unmet', `PR head ${head} is not the local tip ${shortSha(git.tip)}`]
+  // After the merge the head that was merged is the one that counts.
+  if (!pr.merged && pr.head !== git.tip) return ['unmet', `PR head ${head} is not the local tip ${shortSha(git.tip)}`]
   switch (pr.ci) {
     case 'success':
       return ['met', `CI succeeded on ${head}`]
@@ -337,33 +415,38 @@ function ciGreen(facts: SessionFacts): Finding {
   }
 }
 
-function reviewClean(facts: SessionFacts): Finding {
-  const { pr, review } = facts
-  if (!pr || pr === 'none') return noPr(facts)
-  const behind = leftBehind(facts)
-  if (behind) return behind
+/** A clean verdict on a delta counts only when the delta chains back to enough whole-PR rounds. A delta run that does not say so does not. */
+export function restsOnWholeReview({ scope, basis }: ReviewFact): boolean {
+  return basis === undefined ? scope !== 'delta' : basis !== 'delta-unanchored'
+}
+
+function reviewClean(pr: PrFact, { review, reviewSource }: SessionFacts): Finding {
   const head = shortSha(pr.head)
-  if (!review) return ['unknown', facts.reviewSource === 'unconfigured' ? 'the review tool is not set up' : 'the review verdict was not read']
-  if (review === 'none' || review.head !== pr.head || review.verdict === 'error') {
-    // A merge does not prove a clean review, and none can be asked for any more.
-    if (pr.merged) return ['unknown', `PR #${pr.number} was merged and has no readable verdict for ${head}`]
-    return ['unmet', review !== 'none' && review.head === pr.head ? `the last review of ${head} did not finish` : `no review verdict for ${head}`]
-  }
-  return review.verdict === 'clean' ? ['met', `the review of ${head} is clean`] : ['unmet', `the review of ${head} has findings (round ${review.round})`]
+  if (!review) return ['unknown', reviewSource === 'unconfigured' ? 'the review tool is not set up' : 'the review verdict was not read']
+  // Before the merge a missing verdict is a step to take; after it nobody can say what a review would have found.
+  const missing: CriterionStatus = pr.merged ? 'unknown' : 'unmet'
+  if (review === 'none' || review.head !== pr.head) return [missing, `no review verdict for ${head}`]
+  if (review.verdict === 'error') return [missing, `the last review of ${head} did not finish`]
+  if (review.verdict === 'findings') return ['unmet', `the review of ${head} has findings (round ${review.round})`]
+  if (!restsOnWholeReview(review)) return ['unmet', `the clean review of ${head} covers only a delta that no whole-PR review leads up to`]
+  return ['met', `the review of ${head} is clean`]
 }
 
-function prMerged(facts: SessionFacts): Finding {
-  const { pr } = facts
-  if (!pr || pr === 'none') return noPr(facts)
-  if (pr.merged) return closedByMerge(facts) ?? leftBehind(facts) ?? NO_GIT
-  return ['unmet', `PR #${pr.number} is not merged`]
+function prMerged(pr: PrFact): Finding {
+  return pr.merged ? ['met', `PR #${pr.number} is merged`] : ['unmet', `PR #${pr.number} is not merged`]
 }
 
-function mergedToBase({ git }: SessionFacts, work: WorkItem): Finding {
+function mergedToBase(facts: SessionFacts, work: WorkItem): Finding {
+  const { git } = facts
   if (!git) return NO_GIT
   const base = work.base ? quoteName(work.base) : 'the base branch'
-  if (git.mergedIntoBase === null) return ['unknown', `not known whether the tip is in ${base}`]
-  return git.mergedIntoBase ? ['met', `the tip is in ${base}`] : ['unmet', `the tip is not in ${base}`]
+  const { known, merged } = tipInBase(git, work.base)
+  if (merged) return ['met', `the tip is in ${base}`]
+  const merge = mergeCoverage(facts, work)
+  // After a squash or rebase merge the base never contains the tip itself.
+  if (merge?.state === 'covered') return ['met', `PR #${merge.pr.number} merged the tip into ${base}`]
+  if (!known) return ['unknown', `${base} was not compared with the tip`]
+  return merged === null ? ['unknown', `not known whether the tip is in ${base}`] : ['unmet', `the tip is not in ${base}`]
 }
 
 function fileExists({ files }: SessionFacts, path: string | undefined): Finding {
@@ -373,28 +456,44 @@ function fileExists({ files }: SessionFacts, path: string | undefined): Finding 
   return files[path] ? ['met', `${name} exists`] : ['unmet', `${name} is missing or empty`]
 }
 
+/** The owner accepted one commit. Nobody has looked at a later one. */
+function ownerAccepted({ git }: SessionFacts, { acceptedAt, acceptedTip }: WorkItem): Finding {
+  if (acceptedAt === undefined) return ['unmet', 'the owner has not accepted the work']
+  if (!git) return NO_GIT
+  if (acceptedTip === undefined) return ['unmet', 'the acceptance by the owner names no commit']
+  if (acceptedTip !== git.tip) return ['unmet', `the owner accepted ${shortSha(acceptedTip)}, not the tip ${shortSha(git.tip)}`]
+  return ['met', `the owner accepted ${shortSha(git.tip)}`]
+}
+
+/** The criteria about a pull request, once there is one that can meet them. */
+function pullRequestFinding(kind: CriterionKind, work: WorkItem, facts: SessionFacts): Finding {
+  const missing = noPr(facts, work)
+  const { pr, git } = facts
+  if (missing || !pr || pr === 'none') return missing ?? NO_GIT
+  if (kind === 'pr-open') return prOpen(pr)
+  if (kind === 'pr-merged') return prMerged(pr)
+  return despiteMerge(kind === 'ci-green' ? ciGreen(pr, git) : reviewClean(pr, facts), facts, work)
+}
+
 function evaluateOne(criterion: Criterion, work: WorkItem, facts: SessionFacts, runGates: boolean): Finding {
   switch (criterion.kind) {
     case 'committed':
       return committed(facts)
     case 'pushed':
-      return pushed(facts)
+      return pushed(facts, work)
     case 'gates-pass':
-      return gatesPass(facts, runGates)
+      return despiteMerge(gatesPass(facts, work, runGates), facts, work)
     case 'pr-open':
-      return prOpen(facts)
     case 'ci-green':
-      return ciGreen(facts)
     case 'review-clean':
-      return reviewClean(facts)
     case 'pr-merged':
-      return prMerged(facts)
+      return pullRequestFinding(criterion.kind, work, facts)
     case 'merged-to-base':
       return mergedToBase(facts, work)
     case 'file-exists':
       return fileExists(facts, criterion.path)
     case 'owner-accepted':
-      return work.acceptedAt !== undefined ? ['met', 'the owner accepted the work'] : ['unmet', 'the owner has not accepted the work']
+      return ownerAccepted(facts, work)
     default:
       return ['unknown', 'unknown criterion']
   }

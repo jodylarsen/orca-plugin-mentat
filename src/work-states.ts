@@ -232,6 +232,36 @@ export function workStateUrgency(state: WorkState): number {
   return rank === -1 ? URGENCY.length : rank
 }
 
+/**
+ * States with something to do or to wait for: when one lasts `stallMinutes` without progress, one
+ * alarm says so and the session is listed for a decision. `gates_running` has its own time limits,
+ * and `blocked` and `session_lost` are listed at once.
+ */
+export const STALL_STATES: ReadonlySet<WorkState> = new Set<WorkState>([
+  'needs_commit',
+  'gates_due',
+  'gates_failed',
+  'needs_push',
+  'needs_pr',
+  'conflict',
+  'ci_pending',
+  'ci_failed',
+  'review_due',
+  'review_findings',
+  'pr_draft',
+  'merge_ready',
+  'unfinished',
+  'interrupted',
+  'needs_owner',
+  'merged',
+  'unknown'
+])
+
+/** Whether a state in which nothing moved since `quietSince` has lasted too long: at the full `stallMinutes`, not before. */
+export function hasStalled(quietSince: number, { now, stallMinutes }: { now: number; stallMinutes: number }): boolean {
+  return now - quietSince >= stallMinutes * 60_000
+}
+
 /** The pipeline in order. A state missing here holds the work where it is. */
 const PIPELINE: readonly WorkState[] = [
   'needs_commit',

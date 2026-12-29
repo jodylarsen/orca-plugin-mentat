@@ -23,14 +23,19 @@ export function criterionLabel(kind) {
   return Object.hasOwn(CRITERION_LABELS, kind) ? CRITERION_LABELS[kind] : String(kind)
 }
 
+/** The longest path of a deliverable; `MAX_FILE_PATH` in src/driver-limits.ts (a test compares the two). */
+export const MAX_FILE_PATH = 200
+
 /**
  * Why `path` cannot name a deliverable; '' when it can. The same rule as `criteriaProblems` in
  * src/work-item.ts (a test compares the two).
  */
 export function filePathProblem(path) {
   if (!path.trim()) return 'Type the path of a file.'
-  const outside = /[\\\0]/.test(path) || path.startsWith('/') || /^[A-Za-z]:/.test(path) || path.split('/').includes('..')
-  return outside ? 'The path must be relative to the worktree, with forward slashes and no "..".' : ''
+  if (path.length > MAX_FILE_PATH) return `The path is longer than ${MAX_FILE_PATH} characters.`
+  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(path)) return 'The path has characters nobody can see.'
+  const outside = path.includes('\\') || /^[A-Za-z]:/.test(path) || path.split('/').some((part) => part === '' || part === '.' || part === '..')
+  return outside ? 'The path must be relative to the worktree, with forward slashes and no "." or "..".' : ''
 }
 
 function fileRowHtml(path, index, busy) {

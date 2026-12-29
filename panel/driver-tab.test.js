@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { WORK_STATES, workStateLabel, workStateMachineView, workStateUrgency } from '../src/work-states'
 import { CRITERION_KINDS, criteriaProblems } from '../src/work-item'
-import { CRITERION_LABELS, driverTabHtml, EDITABLE_CRITERIA, filePathProblem, heartbeat, judged, journalText, pathMachine, STATE_ORDER } from './driver-tab.js'
+import { MAX_FILE_PATH } from '../src/driver-limits'
+import { CRITERION_LABELS, driverTabHtml, EDITABLE_CRITERIA, filePathProblem, heartbeat, judged, journalText, MAX_FILE_PATH as PANEL_MAX_FILE_PATH, pathMachine, STATE_ORDER } from './driver-tab.js'
 import { esc } from './mindmap.js'
 import { buildDiagramModel } from './state-diagram.js'
 
@@ -161,8 +162,9 @@ test('driver tab: the criteria editor offers file-exists with the paths to deliv
 })
 
 test('driver tab: a file path is refused exactly when the worker would refuse it', () => {
-  const paths = ['a.txt', 'docs/a b.md', './a', 'a..b', '', '  ', '/a', 'C:/a', 'c:a', 'a\\b', 'a\0b', '..', '../a', 'a/../b', 'a/..']
-  for (const path of paths) {
+  const paths = ['a.txt', 'docs/a b.md', './a', 'a/./b', 'a..b', '', '  ', '/a', 'a//b', 'a/', 'C:/a', 'c:a', 'a\\b', 'a\0b', 'a\tb', 'a\u200bb', 'a\u2028b', '..', '../a', 'a/../b', 'a/..']
+  assert.equal(PANEL_MAX_FILE_PATH, MAX_FILE_PATH)
+  for (const path of [...paths, 'x'.repeat(MAX_FILE_PATH), 'x'.repeat(MAX_FILE_PATH + 1)]) {
     const worker = criteriaProblems([{ id: 'C1', kind: 'file-exists', path }])
     assert.equal(filePathProblem(path) !== '', worker.length > 0, JSON.stringify(path))
   }

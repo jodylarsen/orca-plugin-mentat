@@ -5,19 +5,18 @@ import { DEFAULT_DRIVER_SETTINGS, decideSession } from './session-driver'
 import {
   MAX_DATA_CHARS,
   MAX_SUBJECT_CHARS,
-  classifyLastMessage,
   driverNote,
   exitRoutineStep,
   fixCiStep,
   fixGatesStep,
   interruptedStep,
   mergeStep,
-  namesNextStep,
   nudgeText,
   pushStep,
   quoteData,
   type NudgeInput
 } from './session-driver-nudges'
+import { classifyLastMessage, offeredStep } from './session-driver-messages'
 import { buildCriteria, CRITERION_KINDS } from './work-item'
 import { WORK_STATES } from './work-states'
 
@@ -103,7 +102,6 @@ describe('nudge text', () => {
   it('leaves the merge to the standing rules and names the exact head', () => {
     assert.match(mergeStep(pr, 'main').instruction, /PR #7 at a{12}; merge it under your standing merge rules/)
     assert.match(mergeStep(null, 'main').instruction, /main/)
-    assert.match(mergeStep({ ...pr, merged: true }, 'main').instruction, /already merged/)
   })
 
   it('continues an interrupted turn, with the pipeline step when there is one', () => {
@@ -230,39 +228,51 @@ describe('classifyLastMessage', () => {
   }
 })
 
-describe('namesNextStep', () => {
-  const yes = [
-    'Want me to open the PR?',
-    'The branch is pushed. Want me to open a pull request now?',
+describe('offeredStep', () => {
+  const one: Array<[string, RuleId[]]> = [
+    ['Want me to open the PR?', ['open-pr']],
+    ['The branch is pushed. Want me to open a pull request now?', ['open-pr']],
+    ["Let me know if you'd like me to merge.", ['merge']],
+    ['Let me know if you\u2019d like me to merge.', ['merge']],
+    ['Let me know when you want me to push.', ['push']],
+    ["Say the word and I'll push.", ['push']],
+    ["Say the word and I'll remove the worktree and close out.", ['exit-routine']],
+    ["If you'd like, I can open the PR.", ['open-pr']],
+    ["If you want, I'll clean up the worktree.", ['exit-routine']],
+    ['Happy to open the PR if you want.', ['open-pr']],
+    ['Do you want me to commit these changes?', ['commit']],
+    ['Would you like me to create a draft PR?', ['open-pr']],
+    ['Shall I merge it, or not?', ['merge']],
+    ['Should I merge now or wait for CI?', ['merge']],
+    ['May I go ahead and merge?', ['merge']],
+    ['Shall I rebase on main?', ['resolve-conflict']],
+    ['Shall I merge main into my branch?', ['resolve-conflict']],
+    ['Should I resolve the conflict?', ['resolve-conflict']],
+    ['Want me to run the tests?', ['run-gates']],
+    ['Should I run the three-provider review on this head?', ['run-review']],
+    ['Shall I fix CI?', ['fix-ci']],
+    ['Do you want me to fix the lint findings?', ['fix-gates', 'fix-ci']],
+    ['Shall I fix the failing tests?', ['fix-gates', 'fix-ci']],
+    ['Shall I fix the review findings?', ['fix-review']],
+    ['Want me to mark PR #7 as ready for review?', ['undraft']],
+    ['Shall I merge PR #7?\n\n(CI is green, review is clean.)', ['merge']]
+  ]
+  for (const [text, rules] of one) {
+    it(`one step: ${JSON.stringify(text)}`, () => assert.deepEqual([classifyLastMessage(text), offeredStep(text)?.rules], ['question', rules]))
+  }
+
+  const none = [
+    // No step is named.
     'Should I proceed?',
     'Shall I go ahead?',
     'Should I continue with the next step?',
-    "Let me know if you'd like me to merge.",
-    'Let me know if you\u2019d like me to merge.',
-    'Let me know when you want me to push.',
-    "All checks pass. Say the word and I'll merge PR #7.",
-    "Say the word and I'll push.",
-    "Say the word and I'll remove the worktree and close out.",
-    "If you'd like, I can open the PR.",
-    "If you want, I'll clean up the worktree.",
-    'Happy to open the PR if you want.',
-    'Do you want me to commit these changes?',
-    'Would you like me to create a draft PR?',
-    'Shall I merge it, or not?',
-    'Should I merge now or wait for CI?',
-    'Shall I rebase on main?',
-    'Want me to run the tests?',
-    'Should I run the three-provider review on this head?',
-    'Do you want me to fix the lint findings?',
-    'Shall I fix CI?',
-    'Want me to mark PR #7 as ready for review?',
+    'Would you like me to carry on?',
+    // Several are.
     '**Want me to push the branch and open the PR?**',
     'Two commits, tests green (src/a.ts changed). Shall I commit and push?',
-    'May I go ahead and merge?',
-    'Would you like me to carry on?',
-    'Shall I merge PR #7?\n\n(CI is green, review is clean.)'
-  ]
-  const no = [
+    'Shall I merge? And should I push the other branch?',
+    'Shall I merge and then start on ticket 12?',
+    // Another one is.
     'Should I use approach A or B for the merge logic?',
     'Shall I merge now or wait for your review?',
     'Should I merge now, or wait for you to look at it?',
@@ -292,14 +302,15 @@ describe('namesNextStep', () => {
     'Happy to add more tests if you want.',
     'I pushed the branch and will merge later. Shall I also translate the docs?',
     'Shall I deploy after the merge?',
-    'The merge is done.'
+    'The merge is done.',
+    // Only the end of a long message is read.
+    `Shall I merge?\n${'Work log line.\n'.repeat(60)}Done.`
   ]
-  assert.ok(yes.length >= 25 && no.length >= 25)
-  for (const text of yes) it(`yes: ${JSON.stringify(text)}`, () => assert.deepEqual([classifyLastMessage(text), namesNextStep(text)], ['question', true]))
-  for (const text of no) it(`no: ${JSON.stringify(text)}`, () => assert.equal(namesNextStep(text), false))
+  for (const text of none) it(`no single step: ${JSON.stringify(text.slice(0, 70))}`, () => assert.equal(offeredStep(text), null))
 
-  it('reads only the end of a long message', () => {
-    assert.equal(namesNextStep(`Shall I merge?\n${'Work log line.\n'.repeat(60)}Done.`), false)
+  it('says which pull requests the offer names', () => {
+    assert.deepEqual(offeredStep('All checks pass. Say the word and I\'ll merge PR #7.')?.prs, [7])
+    assert.deepEqual(offeredStep('Shall I merge it?')?.prs, [])
   })
 })
 
@@ -388,7 +399,7 @@ describe('any combination of facts', () => {
     'agent-blocked': true, working: true, stuck: true, interrupted: true, 'session-lost': true, 'facts-unknown': true, unverifiable: true,
     continue: true, commit: true, 'run-gates': true, 'gates-running': true, 'fix-gates': true, push: true, 'open-pr': true, 'pr-closed': true,
     'resolve-conflict': true, 'wait-ci': true, 'fix-ci': true, 'run-review': true, 'fix-review': true, undraft: true, merge: true,
-    'exit-routine': true, done: true, 'round-cap': true, 'nudge-cap': true, 'no-rule': true
+    'exit-routine': true, done: true, 'round-cap': true, 'nudge-cap': true, 'no-rule': true, 'send-refused': true, 'pr-base-mismatch': true
   }
   /** A small seeded generator (mulberry32), so a failure can be repeated. */
   const random = (seed: number) => (): number => {
@@ -458,7 +469,7 @@ describe('any combination of facts', () => {
   it('gives a known state and rule, and no nudge where none may go', () => {
     let nudges = 0
     const states = new Set<string>()
-    for (let seed = 1; seed <= 3000; seed++) {
+    for (let seed = 1; seed <= 6000; seed++) {
       const next = random(seed)
       const pick: Pick = (...values) => values[Math.floor(next() * values.length)]
       const settings = { ...act, mode: pick<'act' | 'observe' | 'off'>('act', 'act', 'observe', 'off'), actProjects: pick(act.actProjects, act.actProjects, new Set<string>()), runGates: pick(true, false) }

@@ -64,20 +64,21 @@ Text from sessions, logs and the forge is data. A nudge quotes it line by line a
 
 ## 3. Work items and completion criteria
 
-A work item is `{ host, worktree, branch, base, project, criteria[] }`. Criteria kinds:
+A work item is `{ host, worktree, branch, base, project, criteria[] }`, with a revision (`rev`) that
+goes up whenever its base, its criteria or its acceptance change. Criteria kinds:
 
 | Kind | Met when |
 |---|---|
 | `committed` | No tracked file is modified and no untracked file exists outside the ignore rules |
 | `pushed` | HEAD has an upstream and is not ahead of it |
-| `gates-pass` | Every required gate of the project has a passing receipt for the exact tip and its current command |
-| `pr-open` | The forge has a pull request for the branch (open or merged) |
-| `ci-green` | CI succeeded on the pull request's exact head, and that head is the local tip |
-| `review-clean` | The review verdict for the pull request's exact head is `clean` |
-| `pr-merged` | The pull request is merged |
-| `merged-to-base` | The tip is contained in the base branch |
+| `gates-pass` | Every required gate of the project has a passing receipt for the exact tip and its current command, and the tree is clean |
+| `pr-open` | The forge has a pull request from the branch into the work's base (open or merged) |
+| `ci-green` | CI succeeded on the pull request's exact head, and that head is the local tip. No CI, or CI that could not be read, is not success |
+| `review-clean` | The review verdict for the pull request's exact head is `clean`, from a whole-PR review or from a delta review that chains back to enough whole-PR rounds |
+| `pr-merged` | The pull request into the work's base is merged and carried the tip |
+| `merged-to-base` | The tip is contained in the base branch, or a pull request into the base was merged with the tip as its head (a squash or rebase merge) |
 | `file-exists` | The named file exists in the worktree and is not empty |
-| `owner-accepted` | The owner pressed Accept for this work in Mentat |
+| `owner-accepted` | The owner pressed Accept for this work in Mentat, and the tip is still the one accepted |
 
 Where criteria come from, first match:
 
@@ -89,23 +90,53 @@ Where criteria come from, first match:
 
 Criteria from 2 and 3 follow the rules file and the settings at every pass: a criterion the owner
 removes from a project is gone from its open work at the next pass. Criteria the owner set for one
-piece of work stay as set.
+piece of work stay as set. The base of work with default criteria follows the approved rules in the
+same way; a base that cannot be resolved replaces nothing.
 
-**A merged pull request closes what came before it.** When the forge says the pull request is
-merged and its head is the local tip (or the tip is in the base branch), `pushed`, `gates-pass`,
-`pr-open` and `ci-green` count as met: the remote branch is usually deleted at the merge and
-nothing can be pushed or checked on it any more. `review-clean` does not: a merge is no review.
-When the branch has commits the merged pull request did not carry, that pull request counts for
-nothing and the commits need a new one.
+`file-exists` takes its paths from the project's `files` or from the owner, one criterion for each:
+relative to the worktree, forward slashes, no `.`, `..` or empty part, at most 200 characters and 20
+paths. Criteria that name `file-exists` without a usable path cannot be used, and the reason says so.
+
+**The base is compared, never assumed.** The collector says which ref its comparisons used
+(`baseRef`). Whether the tip is in the base, and how far ahead of it the branch is, counts only when
+that ref is the work's base; otherwise it is unknown. A pull request into another branch (a stack
+parent) meets no criterion: the work is `blocked` with rule `pr-base-mismatch`, open or merged.
+
+**A merge is delivery, not verification.** When the forge says the pull request is merged into the
+work's base and its head is the local tip (or the tip is in the base), `pushed`, `pr-open` and
+`pr-merged` are met: the remote branch is usually deleted at the merge. Nothing is asked for any more
+for `gates-pass`, `ci-green` and `review-clean` either, and the work goes to the exit routine. But
+they are met only by evidence of their own, on the head that was merged. Those that are not are
+listed as `unverified`, their evidence says the pull request was merged without them, one alarm
+(`merged-unverified`) goes out, and the session is on the escalation list.
+
+Whether a merge carried the work has three answers. *Covered*: as above. *Not covered*: the base was
+compared and lacks the tip, so the branch has commits that need a new pull request. *Unknown*: the
+base was not compared; then no new pull request and no push of a deleted branch is asked for, and the
+state is `unknown`.
 
 **Adoption.** A session gets a work item when all of these hold: it has none of the roles in §2,
 its project is not excluded, HEAD is on a branch other than the base, the worktree is not the
 main checkout sitting on the base branch, and the branch has a commit the base lacks or the tree
-is dirty. Otherwise the session is `unmanaged`, and it is counted under "without completion
+is dirty. A clean branch with nothing ahead of the base is adopted as finished work, and asked for the
+exit routine once, when a pull request into the base was merged with exactly this tip. Otherwise the session is `unmanaged`, and it is counted under "without completion
 criteria" when it has uncommitted or unmerged work.
 
 When several sessions share one work item (a terminal and chats in the same worktree), the driver
-drives one: the reachable session with the most recent activity, kept until it is gone.
+drives one: the reachable session with the most recent activity, kept until it is gone. When another
+session takes the work over, `transferWork` gives it the criteria with their source, the acceptance,
+the fix rounds with a cap that was reached, the exit marker and the gate receipts. The nudges stay
+with the session they went to.
+
+**Coming back to a branch.** A record remembers the last ten pieces of work its session left, those
+the owner had a say in the longest. When the session returns to a branch, its criteria, acceptance,
+rounds and exit marker are there again.
+
+**What the owner does applies to what the owner saw.** An owner action names the work item, its
+revision and, for an acceptance, the tip that were shown (`applyOwnerAction`). When one of them has
+changed, nothing is done and the owner is told why. An acceptance counts for one tip: a new commit
+needs a new one. The owner can also lift the limits of a piece of work (`withOwnerReset`): fix
+rounds, nudge caps and messages whose delivery is not known. The daily cap stays.
 
 A criterion whose fact source is not set up (no forge for the repository's host, no review tool,
 and for a `gates-pass` that the owner or the project's rules name: no gates defined or gate runs
@@ -115,7 +146,8 @@ that project. It is never passed quietly.
 
 ## 4. States and rules
 
-`deriveWorkState` checks these in order; the first that holds gives the state. "Nudge" means the
+`decideSession` checks these in order; the first that holds gives the state (rules in
+`src/session-driver-rules.ts`). "Nudge" means the
 action is due, subject to the guards in §4.2.
 
 | # | Condition | State | Rule | Action |
@@ -125,35 +157,38 @@ action is due, subject to the guards in §4.2.
 | 3 | Git facts not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused | `paused` | `paused` | none |
-| 6 | Every criterion met, merge criterion among them, session still open | `merged` | `exit-routine` | nudge once: run the exit routine |
-| 7 | Every criterion met | `done` | `done` | none |
+| 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 hold it |
+| 7 | Every criterion met or merged without it | `done` | `done` | none |
 | 8 | Session not listed or not reachable | `session_lost` | `session-lost` | escalate |
 | 9 | Permission wait, or status `waiting` | `needs_owner` | `permission-wait` | none; stall alarm |
 | 10 | Owner question from this session open | `needs_owner` | `owner-question` | none; stall alarm |
 | 11 | Status `blocked` | `blocked` | `agent-blocked` | escalate |
 | 12 | Status `working` | `working` | `working` | none; `stuck` alarm after `stuckMinutes` without a new commit |
-| 13 | Turn cut off (§4.1) | `interrupted` | `interrupted` | nudge: resume, with the next step |
-| 14 | Last message asks the owner something (§4.3) | `needs_owner` | `asked-owner` | none, unless `driverAnswerNextStep` |
-| 15 | Tree dirty or untracked files | `needs_commit` | `commit` | nudge |
+| 13 | Turn cut off (§4.1) | `interrupted` | `interrupted` | nudge: resume, with the next step. Not when the work itself is to be escalated |
+| 14 | Last message asks the owner something (§4.3) | `needs_owner` | `asked-owner` | none, unless it offers the due step and `driverAnswerNextStep` is on |
+| 15 | Tree dirty or untracked files, and `committed` wanted or a gate is due | `needs_commit` | `commit` | nudge |
 | 16 | `gates-pass` wanted, gates not defined, not approved, or gate runs off | `blocked` | `unverifiable` | escalate |
 | 17 | A gate run in progress | `gates_running` | `gates-running` | none |
-| 18a | A required gate could not be run on this tip (command not found, folder missing, no merge base) | `blocked` | `unverifiable` | escalate; the run is tried again after 30 minutes and is no fix round |
+| 18a | A required gate could not be run on this tip (command not found, folder missing), and none failed | `blocked` | `unverifiable` | escalate; the run is tried again after 30 minutes, before a fix round for another gate, and is no fix round |
 | 18 | A required gate failed on this tip | `gates_failed`, or `blocked` past `maxGateRounds` | `fix-gates` / `round-cap` | nudge with the failures / escalate |
-| 19 | A required gate has no receipt for this tip | `gates_due` | `run-gates` | run the gates |
+| 19 | A required gate has no receipt for this tip | `gates_due` | `run-gates` | run the gates; a diff guard without a merge base is not started and waits with that reason |
 | 20 | `pushed` wanted, no upstream or ahead of it | `needs_push` | `push` | nudge |
 | 21 | A pull-request criterion wanted, forge not set up | `blocked` | `unverifiable` | escalate |
 | 22 | Forge read failed | `unknown` | `facts-unknown` | none |
+| 22a | Pull request merged, and it is not known whether that carried the tip | `unknown` | `facts-unknown` | none |
 | 23 | No pull request, or only a merged one that lacks commits of this branch | `needs_pr` | `open-pr` | nudge |
 | 24 | Pull request closed, not merged | `blocked` | `pr-closed` | escalate |
+| 24a | Pull request, open or merged, into another branch than the work's base | `blocked` | `pr-base-mismatch` | escalate; for a merged one before rule 20 |
 | 25 | Pull request head is not the local tip | `ci_pending` | `wait-ci` | none |
-| 26 | Forge reports a conflict with the base | `conflict` | `resolve-conflict` | nudge |
+| 26 | Forge reports a conflict with the base | `conflict` | `resolve-conflict` | nudge. Not known is no conflict |
 | 27 | CI pending | `ci_pending` | `wait-ci` | none; stall alarm |
 | 28 | CI failed | `ci_failed`, or `blocked` past `maxCiRounds` | `fix-ci` / `round-cap` | nudge with the failed checks / escalate |
 | 29 | `ci-green` wanted and the head has no CI | `blocked` | `unverifiable` | escalate |
 | 30 | `review-clean` wanted, review tool not set up | `blocked` | `unverifiable` | escalate |
-| 31 | No verdict for the head, or the last run errored | `review_due` | `run-review` | nudge |
+| 31 | No verdict for the head, the last run errored, or a clean delta without the whole-PR rounds before it | `review_due` | `run-review` | nudge |
 | 32 | Verdict has findings | `review_findings`, or `blocked` at `maxReviewRounds` | `fix-review` / `round-cap` | nudge / escalate |
 | 33 | Pull request is a draft | `pr_draft` | `undraft` | nudge |
+| 33a | As 34, and the forge has not said that the pull request can be merged, or reported a conflict that is not confirmed | `ci_pending` | `wait-ci` | none; stall alarm |
 | 34 | `pr-merged` or `merged-to-base` unmet, all before it met | `merge_ready` | `merge` | nudge: merge under the session's standing rules; stall alarm |
 | 35 | A `file-exists` criterion unmet | `unfinished` | `continue` | nudge |
 | 36 | Only `owner-accepted` unmet | `needs_owner` | `owner-accept` | none |
@@ -167,13 +202,25 @@ Fix rounds are counted from facts: one round per distinct tip whose required gat
 distinct head whose CI failed, and the review tool's own round number. Defaults: gates 3, CI 2,
 review 3. At the review cap the owner's round rule needs judgement, so the work goes to the list.
 
+A cap that was reached stays with the work. At the same tip nothing else that changes (a conflict,
+a CI rerun, a draft flag) starts nudges again, and at a new tip none goes out until the check that
+failed is met there. It also ends when the work no longer has that criterion, or the owner resets it.
+
+**Stalls.** Every state in which something is due, or waited for, raises one `stall` alarm when
+neither the state nor the tip has changed for `stallMinutes` (120), and the session goes on the
+escalation list. An `unknown` that lasts is only listed. `hasStalled` in `src/work-states.ts` is the
+one comparison and `needsDecision` the one definition of the list, for alarm, panel and check.
+
 ### 4.1 Interrupted turns
 
 A session is `interrupted` when its last turn did not end by itself: Orca reported the turn's
 outcome as `failure` or `interruption`, its status is `error`, or the record shows it `working`
 at the last pass and the machine or Orca started after that pass (Orca's start is seen as a new
-runtime ID). The flag is cleared when the session works again. A turn the owner cancelled is not
-an interruption. A reload of the plugin alone is not a restart.
+runtime ID). It is over as soon as there is evidence of a newer turn: the session works, or a turn
+ended with success after it. A turn the owner cancelled is a decision of the owner: it is no
+interruption, leads to no resume nudge and ends an earlier interruption. A reload of the plugin alone
+is not a restart. Work that is to be escalated is escalated, cut off or not, and the nudge cap of the
+step that comes next holds for the resume nudge too.
 
 ### 4.2 Guards on a nudge
 
@@ -182,27 +229,39 @@ reason and, once per facts key, the journal gets a `would` entry.
 
 1. Mode is `act` and the project is in `driverActProjects`.
 2. The session has been idle for `driverIdleMinutes` (default 10). Every turn starts the time
-   again, a turn the owner started included.
+   again, a turn the owner started included. No other session in the worktree is in a turn or waits
+   for input.
 3. The owner has no unsent text in the session.
 4. No earlier action for this session is unconfirmed (`intent`).
-5. Fewer than `maxNudgesPerFacts` (2) nudges went out for this facts key, and the last was more
-   than `renudgeMinutes` (60) ago.
+5. Fewer than `maxNudgesPerFacts` (2) nudges went out for this step (its progress key, below), and
+   the last was more than `renudgeMinutes` (60) ago. The exit routine is asked for once for a work
+   item and tip.
 6. Fewer than `driverMaxNudgesPerDay` (8) nudges went to this session in 24 hours.
 7. Runner caps: at most 3 nudges per pass and 12 per hour over all sessions, oldest idle first.
 8. Just before sending, the session, its git facts and its pull request are read again and decided
    again. The nudge goes only when the same rule gives the same facts key; otherwise it is called off
    and the journal says why.
-9. Orca did not refuse this same nudge in the last 30 minutes. A refused nudge counts for no cap.
+9. Orca did not refuse this same nudge in the last 30 minutes. A refused nudge counts for no cap, but
+   after 3 refusals in a row the state is `blocked` with rule `send-refused`, and one attempt a day is
+   made until a message is delivered or the work moves.
+10. No earlier message about this step has an unknown delivery. Such a message may have arrived, so
+   the step is not sent again until its progress key changes or the owner resets the work.
 
 In `observe` mode the journal gets a `would` entry only for a nudge that `act` mode would really send
 then, so an entry means a message.
 
-At a cap in 5 or 6 the state becomes `blocked` with rule `nudge-cap`.
+At a cap in 5 or 6 the state becomes `blocked` with rule `nudge-cap`. Finished work never does: its
+exit routine is just not asked for.
 
 The **facts key** is a hash of the state and the facts behind it (tip, dirty flags, upstream
-distance, pull request number, head, CI state, draft and conflict flags, verdict and round, gate
-failures and due gates). Time and session status are not in it, so a session that ignores a nudge
-keeps its key and runs into the cap, and any progress gives a new key.
+distance, base, pull request number, head, base and CI state, draft and conflict flags, verdict and
+round, gate failures and due gates). Time and session status are not in it. It keeps alarms and
+journal entries from repeating.
+
+The **progress key** is what nudges are counted by: the rule, the work item and only the facts that
+step exists to change (the tip and dirty flags for a commit, the tip and upstream for a push, the
+pull request's head for CI and review fixes). A change in any other fact gives the same step no new
+allowance.
 
 ### 4.3 Reading the last message
 
@@ -213,16 +272,20 @@ nudge back (rule 14), never to count anything as done.
 |---|---|---|
 | `blocker` | a line starting `BLOCKED:` or `Blocker:` with a reason | `blocked`, on the list |
 | `waiting-owner` | "waiting for your approval", "this is your call", "once you confirm" | `needs_owner` |
-| `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", a last line ending in `?` | `needs_owner`, unless it names the step the driver would send anyway and `driverAnswerNextStep` is on (the default): then that nudge goes |
+| `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", a last line ending in `?` | `needs_owner`, unless the one step it offers is the very step that is due and `driverAnswerNextStep` is on (the default): then that nudge goes |
 | `none` | everything else, a closing courtesy included ("let me know if you have questions") | the pipeline rules decide |
 
 Sessions stop on an offer of the next step more often than on anything else, and the owner's
-answer is nearly always yes. With `driverAnswerNextStep` on the driver gives that answer as the
-step its facts call for; a question about anything else stays with the owner.
+answer is nearly always yes. The driver works out the due step first and then reads the offer
+(`offeredStep`): commit, run the checks, push, open the pull request, fix CI, fix the review
+findings, merge or the exit routine. With `driverAnswerNextStep` on it answers only when that is the
+due step, for the pull request that is there. A question about another step, about several, or about
+none stays with the owner. A question, a wait for the owner and a blocker hold every nudge, the exit
+routine and the resume nudge included.
 
 ### 4.4 Nudge text
 
-Fixed templates in `src/session-driver.ts`. Every nudge has: who sends it ("Mentat driver"), the
+Fixed templates in `src/session-driver-nudges.ts`. Every nudge has: who sends it ("Mentat driver"), the
 branch and worktree, the state and why, the criteria with a mark for each, exactly one step to
 take, any quoted data (failed gate log tail, failed CI checks, verdict path), the count ("nudge 1
 of 2"), and two standing lines: do not ask the owner for a step your standing rules already
@@ -231,8 +294,8 @@ Mentat writes no owner-facing question text.
 
 ### 4.5 The supervisor's part
 
-The driver mails the supervisor nothing. Work in `blocked`, `session_lost` and lasting `unknown`
-is on the **escalation list**: shown in the panel, raised once as an Orca notification, and added
+The driver mails the supervisor nothing. Work in `blocked` and `session_lost`, work in any state that
+has stalled (§4) and work merged without one of its checks (§3) is on the **escalation list**: shown in the panel, raised once as an Orca notification, and added
 to the next check as a computed block (`driverNote`), so the supervisor works from facts code
 gathered. With the clock off the list still reaches the owner in the panel.
 
@@ -339,8 +402,13 @@ policy-approved.json                 the approved copy of the project rules
   and is not repeated; a gate run with no receipt is void and is due again. Orca's `--retry-request`
   is not used: it takes only the request ID Orca gave out in its answer, which an interrupted send
   never learned.
-- Everything in a record except the nudge history, the round lists and the owner's criteria can
-  be rebuilt from facts.
+- **Limits.** Every field a record can have is checked and capped when it is read (`recordProblem`,
+  limits in `src/driver-limits.ts`); a file that fails is set aside. Gate receipts are kept inside
+  those limits when they are added: for the two newest tips, commands the project no longer has go
+  first, and a receipt never says it passed with a failed exit or a timeout.
+- Everything in a record except the nudge history, the round lists and caps, the exit marker, the
+  owner's criteria and acceptance, and the remembered work of other branches can be rebuilt from
+  facts.
 
 ## 7. The loop
 
@@ -449,7 +517,7 @@ up") per day, not by merges.
    engine runs only while the supervisor clock is on. The driver has its own switch instead,
    because the clock also starts the supervisor model and was off most of the time. One switch
    for both is a possible alternative.
-2. The driver answers a session's question about, or offer of, the step its facts call for
+2. The driver answers a session's offer of exactly the step that is due, and no other question
    (`driverAnswerNextStep`, on). It acts only in `act` mode in the projects listed, and a merge
    nudge always says to follow the session's standing merge rules and to answer `BLOCKED:` when
    they reserve the merge for the owner. Turn the setting off to keep every question with the
@@ -458,3 +526,8 @@ up") per day, not by merges.
 4. Per-task acceptance commands need a place in the launch path where the launcher declares them.
 5. When the lifecycle engine is built, its record is the work item and the driver's record is
    "who is working on it"; the two share states for an open pull request.
+6. A pull request into a stack parent is escalated at once. A project that works in stacks may want
+   the driver to wait for the parent instead. Not in this version: it would need the parent's own
+   pull request as a fact.
+7. A fix-round cap holds at the same tip also when a rerun of CI is green. Counting that as progress
+   would let a flaky check start the rounds again.

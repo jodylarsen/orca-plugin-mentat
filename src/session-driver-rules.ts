@@ -1,0 +1,471 @@
+/**
+ * The rule table of the session driver (docs/session-driver.md, section 4): from the facts about one
+ * session and its work to the one state that holds and the step it calls for, before the guards. The
+ * rules are checked in the order of the table; the first that holds gives the state. A fact that was
+ * not read is never taken as met, as "none" or as passed.
+ */
+import type {
+  Criterion,
+  CriterionKind,
+  CriterionResult,
+  DriverRecord,
+  DriverSettings,
+  GateFailure,
+  GatesFact,
+  GitFact,
+  PrFact,
+  RoundCap,
+  ProjectPolicy,
+  RuleId,
+  SessionFacts,
+  SessionIdentity,
+  WorkItem,
+  WorkState
+} from './driver-types'
+import type { Due } from './session-driver-guards'
+import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
+import {
+  commitStep,
+  continueStep,
+  exitRoutineStep,
+  fixCiStep,
+  fixGatesStep,
+  fixReviewStep,
+  interruptedStep,
+  mergeStep,
+  openPrStep,
+  pushStep,
+  resolveConflictStep,
+  runReviewStep,
+  undraftStep,
+  type NudgeStep
+} from './session-driver-nudges'
+import { couldNotRun, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, shortSha, targetsOtherBase, tipInBase } from './work-item'
+
+/** What one rule says, before the guards. */
+export interface Verdict {
+  state: WorkState
+  rule: RuleId
+  reason: string
+  next?: string
+  due?: Due
+  /** Alarm kind that goes with the rule. */
+  alarm?: string
+  /** Code has no further step: on the list at once. Other states get there when they stall. */
+  escalate?: true
+  /** An interrupted turn: the rule of the step that follows it. That step's nudge cap holds here too. */
+  then?: RuleId
+  /** The fix-round cap this verdict rests on. */
+  cap?: RoundCap
+  /** What the news is about, when it is less than all the facts: no alarm and no escalation repeats for one key. */
+  newsKey?: string
+}
+
+export interface Context {
+  input: DecideInput
+  work: WorkItem | null
+  /** Why there is no work item. */
+  noWork: string
+  criteria: CriterionResult[]
+  /** The checks the merge went ahead without. Nothing is due for them any more; they are reported. */
+  unverified: CriterionKind[]
+  interrupted: boolean
+  failedGateTips: string[]
+  failedCiHeads: string[]
+  /** The cap an earlier pass ran into and that still holds. */
+  roundCap?: RoundCap
+}
+
+/** The context once git was read and the session has a work item. */
+interface WorkContext extends Context {
+  work: WorkItem
+  git: GitFact
+}
+
+export interface DecideInput {
+  record: DriverRecord | null
+  identity: SessionIdentity
+  facts: SessionFacts
+  policy: ProjectPolicy | null
+  settings: DriverSettings
+  now: number
+  ownerCriteria?: readonly Criterion[]
+  /** Label of the session in the same worktree that carries the work. This one is then not driven. */
+  shadowedBy?: string
+}
+
+const PR_KINDS: readonly CriterionKind[] = ['pr-open', 'ci-green', 'review-clean', 'pr-merged']
+const MERGE_KINDS: readonly CriterionKind[] = ['pr-merged', 'merged-to-base']
+const BEFORE_MERGE: readonly CriterionKind[] = ['committed', 'pushed', 'gates-pass', 'pr-open', 'ci-green', 'review-clean']
+
+const wants = (ctx: Context, kind: CriterionKind): boolean => ctx.criteria.some((c) => c.kind === kind)
+/** The criteria something is still to be done for: not met, and no check a merge went ahead without. */
+const openCriteria = (ctx: Context): CriterionResult[] => ctx.criteria.filter((c) => c.status !== 'met' && !ctx.unverified.includes(c.kind))
+/** The work has this criterion and something is still to be done for it. */
+const lacks = (ctx: Context, kind: CriterionKind): boolean => openCriteria(ctx).some((c) => c.kind === kind)
+
+const nudge = (state: WorkState, rule: RuleId, reason: string, step: NudgeStep): Verdict => ({
+  state,
+  rule,
+  reason,
+  next: step.short,
+  due: { kind: 'nudge', step }
+})
+const factsUnknown = (reason: string): Verdict => ({ state: 'unknown', rule: 'facts-unknown', reason })
+const unverifiable = (reason: string, next: string, alarm = 'criterion-unverifiable'): Verdict => ({
+  state: 'blocked',
+  rule: 'unverifiable',
+  reason,
+  next,
+  alarm,
+  escalate: true
+})
+const capped = (cap: RoundCap): Verdict => ({
+  state: 'blocked',
+  rule: 'round-cap',
+  reason: cap.reason,
+  next: 'decide how to go on',
+  alarm: 'round-cap',
+  escalate: true,
+  cap,
+  newsKey: `round-cap:${cap.rule}:${cap.tip}`
+})
+const roundCap = (ctx: WorkContext, rule: RoundCap['rule'], reason: string): Verdict => capped({ rule, tip: ctx.git.tip, reason, at: ctx.input.now })
+
+/** Rules 1 to 5: sessions the driver leaves alone, and facts without which there is no work item. */
+function leaveAloneRules(ctx: Context): Verdict | null {
+  const { role, holds, git } = ctx.input.facts
+  const leave = (rule: RuleId, reason: string): Verdict => ({ state: 'unmanaged', rule, reason })
+  if (role.unknown) return leave('role', 'Mentat could not tell whether this session has a role of its own.')
+  if (role.supervisor) return leave('role', 'This is the supervisor session.')
+  if (role.question) return leave('role', 'This is a question session Mentat started.')
+  if (role.briefing) return leave('role', 'This is a briefing agent session.')
+  if (holds.projectExcluded) return leave('role', 'The project is excluded.')
+  const { shadowedBy } = ctx.input
+  if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(shadowedBy, 80)}.`)
+  if (!git) return factsUnknown('Git could not be read in the worktree.')
+  if (!ctx.work) return leave('no-work', `There is no work item: ${ctx.noWork}.`)
+  if (holds.projectPaused) return { state: 'paused', rule: 'paused', reason: 'The project is paused.' }
+  if (holds.agentPaused) return { state: 'paused', rule: 'paused', reason: 'The agent is paused.' }
+  return null
+}
+
+/** Rules 6 and 7, before the holds. */
+function finishedRules(ctx: WorkContext): Verdict | null {
+  if (ctx.criteria.length === 0 || openCriteria(ctx).length > 0) return null
+  const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
+  if (merged && ctx.input.facts.session.present) {
+    return nudge('merged', 'exit-routine', `The work is merged${ctx.unverified.length > 0 ? ` without ${ctx.unverified.join(', ')}` : ''} and its session is still open.`, exitRoutineStep())
+  }
+  const reason = ctx.unverified.length > 0 ? `The work is merged, without ${ctx.unverified.join(', ')}.` : 'Every completion criterion is met.'
+  return { state: 'done', rule: 'done', reason }
+}
+
+/** The agent's question is an offer of the very step that is due, for the pull request that is there. */
+function offersDueStep(message: string, due: RuleId | null, { pr }: SessionFacts): boolean {
+  const offer = offeredStep(message)
+  if (!offer || !due || !offer.rules.includes(due)) return false
+  return offer.prs.every((n) => pr !== null && pr !== 'none' && pr.number === n)
+}
+
+/** Rule 14, and the answer a nudge asks for ("BLOCKED: ..."), which does not make Orca report the status as blocked. */
+function lastMessageRules(ctx: WorkContext, due: RuleId | null): Verdict | null {
+  const { settings, facts } = ctx.input
+  const { lastMessage } = facts.session
+  const kind = classifyLastMessage(lastMessage)
+  if (kind === 'blocker') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(lastMessage), escalate: true }
+  if (kind === 'none') return null
+  if (kind === 'question' && settings.answerNextStep && offersDueStep(lastMessage, due, facts)) return null
+  return { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
+}
+
+/** Rule 8. */
+function lostRule(ctx: WorkContext): Verdict | null {
+  const { session } = ctx.input.facts
+  if (session.present && session.reachable) return null
+  const reason = session.present ? 'The session cannot be reached and its work is unfinished.' : 'Orca no longer lists the session and its work is unfinished.'
+  return { state: 'session_lost', rule: 'session-lost', reason, next: 'resume or replace the session', escalate: true }
+}
+
+/** Rules 9 to 12 and 14: what keeps every nudge back, whatever the work needs. `due` is the rule of the step that is due. */
+function sessionRules(ctx: WorkContext, due: RuleId | null): Verdict | null {
+  const { session, holds } = ctx.input.facts
+  if (session.permissionWait === true || session.status === 'waiting') {
+    return { state: 'needs_owner', rule: 'permission-wait', reason: 'The session waits on a prompt only a person may answer.', next: 'answer the prompt in the session' }
+  }
+  if (holds.ownerQuestionOpen) {
+    return { state: 'needs_owner', rule: 'owner-question', reason: 'An owner question from this session is open.', next: 'answer the open question' }
+  }
+  if (session.status === 'blocked') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(session.lastMessage), escalate: true }
+  if (session.status === 'working') return { state: 'working', rule: 'working', reason: 'The agent is in a turn.' }
+  return lastMessageRules(ctx, due)
+}
+
+/** Rule 13. Work code has no step for stays escalated: a cut-off turn is no reason to push on past a cap. */
+function interruptedRule(ctx: WorkContext, pipeline: Verdict): Verdict | null {
+  if (!ctx.interrupted || pipeline.escalate) return null
+  const { due } = pipeline
+  const step = due?.kind === 'nudge' ? due.step : null
+  return { ...nudge('interrupted', 'interrupted', "The agent's last turn was cut off.", interruptedStep(step)), ...(step ? { then: pipeline.rule } : {}) }
+}
+
+/** Rule 18a: the worker cannot fix a gate that did not start, so it is no fix round. */
+function brokenGates(broken: readonly GateFailure[], tip: string): Verdict {
+  const line = broken[0].logTail.split(/\r?\n/).filter((l) => l.trim()).pop() ?? ''
+  const why = line ? `: ${quoteName(line.trim(), 160)}` : ''
+  const reason = `Gate ${quotedNames(broken.map((f) => f.id))} could not be run on ${shortSha(tip)}${why}.`
+  return unverifiable(reason, 'fix the gate command or the machine', 'gate-broken')
+}
+
+/** Rule 15. */
+const commitVerdict = ({ dirty, untracked }: GitFact): Verdict =>
+  nudge('needs_commit', 'commit', `The worktree has ${dirty} modified and ${untracked} untracked files.`, commitStep())
+
+/** Why the gates of this work cannot be judged at all, or not now. */
+function gatePlanProblem(ctx: WorkContext, gates: GatesFact | null): Verdict | null {
+  if (gates && !gates.configured) return unverifiable('The project has no quality gates, so gates-pass cannot be checked.', 'define gates or drop the criterion', 'no-gates')
+  if (gates && !gates.approved) return unverifiable('The gate definitions are not the ones the owner approved.', 'approve the project rules', 'gates-unapproved')
+  const waiting = !gates || gates.due.length + gates.failing.length > 0
+  if (!ctx.input.settings.runGates && waiting) return unverifiable('Gate runs are turned off, so gates-pass cannot be checked.', 'turn gate runs on or drop the criterion')
+  return gates ? null : factsUnknown('The gate plan could not be read.')
+}
+
+/** Rule 19: start the gates that a run can settle. A diff guard without a merge base is not one of them. */
+function runGatesRule(gates: GatesFact, ids: readonly string[]): Verdict {
+  const state = { state: 'gates_due', rule: 'run-gates' } as const
+  if (ids.length === 0) {
+    const names = quotedNames(gates.noMergeBase ?? [])
+    return { ...state, reason: `Gate ${names} waits: the merge base with the base branch is not known.`, next: 'make the base branch readable in the worktree' }
+  }
+  return {
+    ...state,
+    reason: `Required gates have not run on ${shortSha(gates.tip)}.`,
+    next: `run the gates: ${quotedNames(ids)}`,
+    due: { kind: 'run-gates', gates: [...ids], tip: gates.tip }
+  }
+}
+
+/** Rules 16 to 19. A receipt that is there counts, also when gate runs are off now. Gates need a clean tree. */
+function gateRules(ctx: WorkContext): Verdict | null {
+  if (!lacks(ctx, 'gates-pass')) return null
+  const { gates } = ctx.input.facts
+  const problem = gatePlanProblem(ctx, gates)
+  if (problem || !gates) return problem
+  if (gates.running) return { state: 'gates_running', rule: 'gates-running', reason: 'A gate run for this work is in progress.' }
+  if (gates.tip !== ctx.git.tip) return factsUnknown('The gate plan is for another commit than the tip.')
+  const dirty = ctx.git.dirty + ctx.git.untracked > 0
+  const runnable = (ids: readonly string[] = []): string[] => ids.filter((id) => !gates.noMergeBase?.includes(id))
+  const failed = gates.failing.filter((f) => !couldNotRun(f))
+  // A gate that could not be run gets its next try before the worker is asked to fix the others.
+  const retry = runnable(gates.retryDue)
+  if (failed.length > 0 && retry.length > 0 && !dirty) return runGatesRule(gates, retry)
+  if (failed.length > 0) return failedGates(ctx, failed)
+  const broken = gates.failing.filter(couldNotRun)
+  if (broken.length > 0 && retry.length === 0) return brokenGates(broken, gates.tip)
+  return dirty ? commitVerdict(ctx.git) : runGatesRule(gates, runnable(gates.due))
+}
+
+/** Rule 18. */
+function failedGates(ctx: WorkContext, failed: readonly GateFailure[]): Verdict {
+  const { maxGateRounds } = ctx.input.settings
+  const rounds = ctx.failedGateTips.length
+  const names = quotedNames(failed.map((f) => f.id))
+  if (rounds > maxGateRounds) return roundCap(ctx, 'fix-gates', `Required gates failed on ${rounds} commits (limit ${maxGateRounds}), last: ${names}.`)
+  return nudge('gates_failed', 'fix-gates', `Required gates failed on ${shortSha(ctx.git.tip)}: ${names}.`, fixGatesStep(failed))
+}
+
+/** Rule 22a: a new pull request may only be asked for when the facts show commits the merge lacks. */
+const coverageUnknown = (pr: PrFact): Verdict =>
+  factsUnknown(`PR #${pr.number} is merged at ${shortSha(pr.head)}, and it is not known whether that has the tip of the branch.`)
+
+/** Rule 24a: a pull request into another branch does not deliver this work, whether it is open or merged. */
+function baseMismatch(pr: PrFact, { base }: WorkItem): Verdict {
+  const verb = pr.merged ? 'was merged into' : 'targets'
+  return {
+    state: 'blocked',
+    rule: 'pr-base-mismatch',
+    reason: `PR #${pr.number} ${verb} ${quoteName(pr.base)}, and the base of this work is ${quoteName(base)}.`,
+    next: 'decide where the work goes: change the base of the pull request or the project rules',
+    alarm: 'pr-base-mismatch',
+    escalate: true
+  }
+}
+
+/** Rule 24a before a push is asked for: the remote branch may have been deleted at that merge. */
+function mergedElsewhere(ctx: WorkContext): Verdict | null {
+  const { pr } = ctx.input.facts
+  if (!pr || pr === 'none' || !pr.merged || !PR_KINDS.some((kind) => wants(ctx, kind))) return null
+  return targetsOtherBase(pr, ctx.work) ? baseMismatch(pr, ctx.work) : null
+}
+
+/** Rule 20. */
+function pushRule(ctx: WorkContext): Verdict | null {
+  if (!lacks(ctx, 'pushed')) return null
+  const { upstream, ahead } = ctx.git
+  if (maybeDeletedAtMerge(ctx.input.facts, ctx.work)) {
+    const { pr } = ctx.input.facts
+    return pr && pr !== 'none' ? coverageUnknown(pr) : factsUnknown('The remote branch is gone and the forge could not be read.')
+  }
+  const reason = !upstream ? 'The branch has no remote branch.' : ahead === null ? 'The remote branch no longer exists.' : `${ahead} commits are not on the remote branch.`
+  return nudge('needs_push', 'push', reason, pushStep())
+}
+
+/** Rules 27 to 29. */
+function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
+  if (!lacks(ctx, 'ci-green')) return null
+  const { maxCiRounds } = ctx.input.settings
+  const where = `PR #${pr.number} at ${shortSha(pr.head)}`
+  if (pr.ci === 'pending') return { state: 'ci_pending', rule: 'wait-ci', reason: `CI is running on ${where}.` }
+  if (pr.ci === 'failure') {
+    const rounds = ctx.failedCiHeads.length
+    if (rounds > maxCiRounds) return roundCap(ctx, 'fix-ci', `CI failed on ${rounds} heads of PR #${pr.number} (limit ${maxCiRounds}).`)
+    return nudge('ci_failed', 'fix-ci', `CI failed on ${where}.`, fixCiStep(pr))
+  }
+  if (pr.ci === 'none') return unverifiable(`${where} has no CI, so ci-green cannot be checked.`, 'set up CI or drop the criterion')
+  return factsUnknown(`The CI state of ${where} could not be read.`)
+}
+
+/** Rules 30 to 32. */
+function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
+  if (!lacks(ctx, 'review-clean')) return null
+  const { facts, settings } = ctx.input
+  const { review } = facts
+  const where = `PR #${pr.number} at ${shortSha(pr.head)}`
+  if (!review) {
+    if (facts.reviewSource === 'unconfigured') return unverifiable('The review tool is not set up, so review-clean cannot be checked.', 'set up the review tool or drop the criterion')
+    return factsUnknown('The review verdict could not be read.')
+  }
+  if (review === 'none' || review.head !== pr.head || review.verdict === 'error') {
+    return nudge('review_due', 'run-review', `${where} has no finished review.`, runReviewStep(pr))
+  }
+  if (review.verdict === 'clean') {
+    return nudge('review_due', 'run-review', `The clean review of ${where} covers only a delta that no whole-PR review leads up to.`, runReviewStep(pr, true))
+  }
+  if (review.round >= settings.maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${settings.maxReviewRounds} on PR #${pr.number} still has findings.`)
+  return nudge('review_findings', 'fix-review', `The review of ${where} has findings.`, fixReviewStep(pr, review))
+}
+
+/** Rules 21 to 33: only for work with a pull-request criterion. */
+function pullRequestRules(ctx: WorkContext): Verdict | null {
+  if (!PR_KINDS.some((kind) => wants(ctx, kind))) return null
+  const { pr, prSource } = ctx.input.facts
+  if (!pr) {
+    if (prSource === 'unconfigured') return unverifiable('No forge is set up for this repository, so its pull request cannot be checked.', 'set up the forge or drop the criteria')
+    return factsUnknown('The pull request could not be read from the forge.')
+  }
+  if (pr === 'none') return nudge('needs_pr', 'open-pr', 'The branch has no pull request.', openPrStep(ctx.work.base))
+  if (targetsOtherBase(pr, ctx.work) && (pr.merged || !pr.closed)) return baseMismatch(pr, ctx.work)
+  const merge = mergeCoverage(ctx.input.facts, ctx.work)?.state
+  // Merged work can no longer be reviewed, fixed or marked ready on this pull request.
+  if (merge === 'covered') return null
+  if (merge === 'unknown') return coverageUnknown(pr)
+  if (merge === 'not-covered') {
+    return nudge('needs_pr', 'open-pr', `PR #${pr.number} is merged and lacks commits of this branch, so they need a new pull request.`, openPrStep(ctx.work.base, pr))
+  }
+  if (pr.closed) {
+    return { state: 'blocked', rule: 'pr-closed', reason: `PR #${pr.number} was closed without a merge.`, next: 'decide whether the work goes on', escalate: true }
+  }
+  if (pr.head !== ctx.git.tip) {
+    return { state: 'ci_pending', rule: 'wait-ci', reason: `PR #${pr.number} is at ${shortSha(pr.head)}, not at the local tip ${shortSha(ctx.git.tip)}.` }
+  }
+  if (pr.mergeable === 'no') return nudge('conflict', 'resolve-conflict', `PR #${pr.number} conflicts with its base.`, resolveConflictStep(pr))
+  const checks = ciRules(ctx, pr) ?? reviewRules(ctx, pr)
+  if (checks) return checks
+  return pr.draft ? nudge('pr_draft', 'undraft', `PR #${pr.number} is a draft.`, undraftStep(pr)) : null
+}
+
+/** Rule 33a: only a forge that says the pull request can be merged allows the merge nudge. */
+function mergeableUnknown(pr: PrFact): Verdict {
+  const reason = pr.conflictSuspected
+    ? `The forge reported a conflict on PR #${pr.number} once and it is not confirmed yet.`
+    : `The forge has not said whether PR #${pr.number} can be merged.`
+  return { state: 'ci_pending', rule: 'wait-ci', reason }
+}
+
+/** Rule 34. */
+function mergeRule(ctx: WorkContext): Verdict | null {
+  if (!MERGE_KINDS.some((kind) => lacks(ctx, kind))) return null
+  if (BEFORE_MERGE.some((kind) => lacks(ctx, kind))) return null
+  const { git, work } = ctx
+  const inBase = tipInBase(git, work.base)
+  if (!lacks(ctx, 'pr-merged') && inBase.merged === null) {
+    const base = work.base ? `branch ${quoteName(work.base)}` : 'branch'
+    if (!inBase.known) return unverifiable(`The base ${base} could not be compared with the tip, so merged-to-base cannot be checked.`, 'make the base branch readable or name another in the project rules')
+    return factsUnknown('Whether the base branch has the tip could not be read.')
+  }
+  const { pr } = ctx.input.facts
+  const known = PR_KINDS.some((kind) => wants(ctx, kind)) && pr && pr !== 'none' ? pr : null
+  if (known && known.mergeable !== 'yes') return mergeableUnknown(known)
+  return nudge('merge_ready', 'merge', 'Every criterion before the merge is met.', mergeStep(known, work.base || known?.base || ''))
+}
+
+/** Rules 35 to 37. */
+function remainingRules(ctx: WorkContext): Verdict {
+  const { files } = ctx.input.facts
+  const wanted = ctx.work.criteria.filter((c) => c.kind === 'file-exists').map((c) => c.path)
+  const paths = wanted.filter((p): p is string => Boolean(p))
+  const missing = paths.filter((p) => Object.hasOwn(files, p) && !files[p])
+  if (missing.length > 0) return nudge('unfinished', 'continue', 'A file the work has to deliver is missing or empty.', continueStep(missing))
+  if (paths.some((p) => !Object.hasOwn(files, p))) return factsUnknown('A file the work has to deliver was not looked at.')
+  if (paths.length < wanted.length) return unverifiable('A file-exists criterion names no file.', 'name the file or drop the criterion')
+  const open = openCriteria(ctx)
+  if (open.length > 0 && open.every((c) => c.kind === 'owner-accepted')) {
+    return { state: 'needs_owner', rule: 'owner-accept', reason: 'Only the acceptance by the owner is missing.', next: 'accept the work in Mentat' }
+  }
+  const names = open.map((c) => `${c.id} ${c.kind}`)
+  return { state: 'blocked', rule: 'no-rule', reason: `No rule covers what is left: ${nameList(names) || 'no criteria'}.`, escalate: true }
+}
+
+/** The criterion a capped step works towards. */
+const CAPPED_KIND: Record<RoundCap['rule'], CriterionKind> = { 'fix-gates': 'gates-pass', 'fix-ci': 'ci-green', 'fix-review': 'review-clean' }
+
+/** Whether the work got past the check it was capped at: a new tip meets it, or it is no longer asked for. */
+export function capIsPast(cap: RoundCap, tip: string | undefined, criteria: readonly CriterionResult[]): boolean {
+  const results = criteria.filter((c) => c.kind === CAPPED_KIND[cap.rule])
+  if (criteria.length === 0) return false
+  return results.length === 0 || (tip !== undefined && tip !== cap.tip && results.every((c) => c.status === 'met'))
+}
+
+/**
+ * The pipeline with a cap that was reached: at the same tip the work stays blocked whatever else
+ * changes, and at a new one no message goes out until the check that failed is met.
+ */
+function cappedPipeline(ctx: WorkContext): Verdict {
+  const verdict = pipelineRules(ctx)
+  const { roundCap: cap } = ctx
+  if (!cap || verdict.escalate) return verdict
+  return ctx.git.tip === cap.tip || verdict.due?.kind === 'nudge' ? capped(cap) : verdict
+}
+
+/** Rules 15 to 37: the next step the work itself needs. */
+function pipelineRules(ctx: WorkContext): Verdict {
+  if (lacks(ctx, 'committed')) return commitVerdict(ctx.git)
+  return gateRules(ctx) ?? mergedElsewhere(ctx) ?? pushRule(ctx) ?? pullRequestRules(ctx) ?? mergeRule(ctx) ?? remainingRules(ctx)
+}
+
+/** The verdict, and the fix-round cap to remember, also while something else hides it. */
+export interface Judged {
+  verdict: Verdict
+  roundCap?: RoundCap
+}
+
+export function applyRules(ctx: Context): Judged {
+  const alone = leaveAloneRules(ctx)
+  const keep = ctx.roundCap ? { roundCap: ctx.roundCap } : {}
+  if (alone) return { verdict: alone, ...keep }
+  const { git } = ctx.input.facts
+  if (!git || !ctx.work) return { verdict: factsUnknown('Git could not be read in the worktree.'), ...keep }
+  const withWork: WorkContext = { ...ctx, git, work: ctx.work }
+  const finished = finishedRules(withWork)
+  if (finished) {
+    const held = finished.due ? sessionRules(withWork, finished.rule) : null
+    // Finished work stays finished while its session works on the exit routine.
+    return { verdict: held && held.rule !== 'working' ? held : finished }
+  }
+  // The step the work needs comes first: a question may be answered only when it is about that step.
+  const pipeline = cappedPipeline(withWork)
+  const cap = pipeline.cap ?? ctx.roundCap
+  const due = pipeline.due ? pipeline.rule : null
+  const verdict = lostRule(withWork) ?? sessionRules(withWork, due) ?? interruptedRule(withWork, pipeline) ?? pipeline
+  return { verdict, ...(cap ? { roundCap: cap } : {}) }
+}

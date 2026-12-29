@@ -9,7 +9,7 @@ import { escalationsHtml, sessionsHtml } from './driver-sessions.js'
 import { esc } from './mindmap.js'
 import { buildDiagramModel, renderStateDiagramSvg } from './state-diagram.js'
 
-export { CRITERION_LABELS, criterionLabel, EDITABLE_CRITERIA, filePathProblem } from './driver-criteria.js'
+export { CRITERION_LABELS, criterionLabel, EDITABLE_CRITERIA, filePathProblem, MAX_FILE_PATH } from './driver-criteria.js'
 export { workStateText } from './driver-html.js'
 export { canApproveRules } from './driver-rules.js'
 

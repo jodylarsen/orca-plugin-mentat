@@ -67,6 +67,7 @@ export const EDITABLE_CRITERIA: CriterionKind[]
 export function criterionLabel(kind: string): string
 export function workStateText(machine: StateMachineView | undefined, state: string): string
 export function filePathProblem(path: string): string
+export const MAX_FILE_PATH: number
 export function judged(view: DriverTabView, nowMs: number): { text: string; warning: string } | null
 export function heartbeat(view: DriverTabView, nowMs: number): { text: string; warning: string }
 export function journalText(entry: JournalEntry, machine: StateMachineView | undefined): string

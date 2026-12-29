@@ -459,6 +459,10 @@ export type RuleId =
   | 'round-cap'
   | 'nudge-cap'
   | 'no-rule'
+  /** Orca refused several messages to the session in a row. */
+  | 'send-refused'
+  /** The pull request targets another branch than the work's base. */
+  | 'pr-base-mismatch'
 
 export interface DriverSettings {
   mode: DriverMode
@@ -495,7 +499,7 @@ export type DriverAction =
   | { kind: 'escalate'; rule: RuleId; summary: string }
 
 export interface DriverAlarm {
-  /** `stuck`, `stall`, `nudge-cap`, `round-cap`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `reopened`. */
+  /** `stuck`, `stall`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `reopened`. */
   kind: string
   detail: string
 }
@@ -515,6 +519,10 @@ export interface DriverDecision {
   alarms: DriverAlarm[]
   /** Hash of the facts the decision rests on. The same key is never nudged more than `maxNudgesPerFacts` times. */
   factsKey: string
+  /** The step that is due and the facts it exists to change, as a hash: what the nudge budget is counted by. Absent when no nudge is due. */
+  progressKey?: string
+  /** The pull request is merged and these criteria were not met by a check of their own. */
+  unverified?: CriterionKind[]
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +537,39 @@ export interface NudgeRecord {
   requestId?: string
   /** `unknown`: the call failed in a way that may still have delivered the message. */
   result: 'sent' | 'failed' | 'unknown'
+  /** The decision's `progressKey`. Without one the nudge counts for its `factsKey`. */
+  progressKey?: string
+  /** The owner reset the work's limits: the nudge counts only for the daily cap from then on. */
+  clearedAt?: number
+}
+
+/** The nudge a decision called for, so that the record of its sending gets the right progress key. */
+export interface DueStep {
+  rule: RuleId
+  factsKey: string
+  progressKey: string
+}
+
+/**
+ * A fix-round cap the work ran into. It holds until a new tip passes the check that failed, the work
+ * no longer has that criterion, or the owner resets it.
+ */
+export interface RoundCap {
+  /** The step that is not asked for any more. */
+  rule: 'fix-gates' | 'fix-ci' | 'fix-review'
+  /** The tip the last round failed on. */
+  tip: string
+  reason: string
+  at: number
+}
+
+/** Work this session carried before it went to another branch, to go on with when it comes back. */
+export interface PastWork {
+  work: WorkItem
+  failedGateTips: string[]
+  failedCiHeads: string[]
+  roundCap?: RoundCap
+  leftAt: number
 }
 
 /** Written before an action is carried out, cleared after its result is recorded (crash safety). */
@@ -581,6 +622,14 @@ export interface DriverRecord {
   escalated: string[]
   lastProgressAt: number
   lastSeenAt: number
+  /** The nudge the last decision called for, whether it went out or not. */
+  step?: DueStep
+  /** The fix-round cap the work is held at. */
+  roundCap?: RoundCap
+  /** Criteria the merge went ahead without (`DriverDecision.unverified`). */
+  unverified?: CriterionKind[]
+  /** Newest last, capped. */
+  pastWork?: PastWork[]
   /** Increases on every write; a writer that read an older `rev` does not overwrite. */
   rev: number
 }
@@ -630,6 +679,8 @@ export interface DriverSessionView {
   files?: string[]
   /** The pull request is merged and these criteria were not met by a check of their own. */
   unverified?: CriterionKind[]
+  /** Since when nothing moved: the later of `since` and the last progress. What a stall is counted from. */
+  quietSince?: number
   nudges: number
   lastNudgeAt?: number
   prUrl?: string
