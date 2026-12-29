@@ -71,6 +71,12 @@ export interface GateRunInput {
   /** Where the branch left its base, for the built-in diff guards. Without it that gate fails. */
   mergeBase?: string
   gates: readonly GateDef[]
+  /**
+   * Asked right before every gate and once after the last: a reason not to go on (the driver was
+   * switched off, the project paused, the lock lost), or null. An error counts as a reason. Default:
+   * always go on.
+   */
+  mayContinue?: () => string | null
   deps: GateRunDeps
 }
 
@@ -79,6 +85,11 @@ export interface GateRunOutcome {
   receipts: GateReceipt[]
   /** Why the run stopped early. The gate that was running then, and those after it, have no receipt. */
   voided?: string
+  /**
+   * What `mayContinue` answered when it ended the run. The receipts are those of the gates that had
+   * finished. Nothing was wrong with the tree, so the rest need not wait before they are run again.
+   */
+  calledOff?: string
 }
 
 /** What one gate gave, before the tree is checked again. */
@@ -334,6 +345,22 @@ async function runGate(input: GateRunInput, gate: GateDef): Promise<GateReceipt>
   }
 }
 
+/** Why the run must not go on, or undefined. */
+function stopReason({ mayContinue }: GateRunInput): string | undefined {
+  try {
+    const reason = mayContinue?.() ?? null
+    return reason === null ? undefined : reason || 'the run was called off'
+  } catch (err) {
+    return `could not tell whether the run may go on: ${errorText(err)}`
+  }
+}
+
+/** The outcome, with the reason when the run was called off during its last gate. */
+function withLastWord(input: GateRunInput, outcome: GateRunOutcome): GateRunOutcome {
+  const calledOff = stopReason(input)
+  return calledOff === undefined ? outcome : { ...outcome, calledOff }
+}
+
 async function runInSlot(input: GateRunInput): Promise<GateRunOutcome> {
   try {
     fs.mkdirSync(input.deps.logDir, { recursive: true })
@@ -344,19 +371,21 @@ async function runInSlot(input: GateRunInput): Promise<GateRunOutcome> {
   if (before) return { receipts: [], voided: before }
   const receipts: GateReceipt[] = []
   for (const gate of input.gates) {
+    const calledOff = stopReason(input)
+    if (calledOff !== undefined) return { receipts, calledOff }
     const receipt = await runGate(input, gate)
     const after = await treeProblem(input)
-    if (after) return { receipts, voided: `after gate ${gate.id}: ${after}` }
+    if (after) return withLastWord(input, { receipts, voided: `after gate ${gate.id}: ${after}` })
     receipts.push(receipt)
   }
-  return { receipts }
+  return withLastWord(input, { receipts })
 }
 
 /**
  * Run the gates one after another, all of them also after a failure, so one fix round sees every
  * failure. The tip and the tree are read before the first gate and after each one; a moved tip, a
  * tracked change, an untracked file that is not explained, or a failed read voids the run from
- * that point.
+ * that point. `mayContinue` can end the run between two gates; a gate that has begun runs to its end.
  */
 export async function runGates(input: GateRunInput): Promise<GateRunOutcome> {
   if (input.gates.length === 0) return { receipts: [] }

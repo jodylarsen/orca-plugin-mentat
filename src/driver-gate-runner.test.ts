@@ -209,6 +209,70 @@ describe('runGates: a changed tree voids the run', () => {
   })
 })
 
+describe('runGates: a run that is called off', () => {
+  const PAUSED = 'the project is paused'
+  /** Gates of which the named one makes the owner pause the project while it runs. */
+  const pausedDuring = (gates: GateDef[], during: string): Harness => {
+    let reason: string | null = null
+    return harness(gates, (id) => void (id === during && (reason = PAUSED)), { mayContinue: () => reason })
+  }
+
+  it('keeps the gate that was running, starts no other and says why', async () => {
+    const h = pausedDuring([gate('lint'), gate('test'), gate('build')], 'lint')
+    const out = await runGates(h.input)
+    assert.deepEqual([out.receipts.map((r) => r.gateId), out.calledOff, out.voided], [['lint'], PAUSED, undefined])
+    assert.deepEqual([h.ran.length, h.slot.inUse], [1, 0])
+  })
+
+  it('does not start the built-in guards either', async () => {
+    const h = pausedDuring([gate('lint'), guards], 'lint')
+    const out = await runGates(h.input)
+    assert.deepEqual([out.receipts.map((r) => r.gateId), out.calledOff], [['lint'], PAUSED])
+    assert.equal(h.gitCalls.some((c) => commandOf(c) === 'diff'), false)
+  })
+
+  it('is asked before the first gate, once the slot is free', async () => {
+    let reason: string | null = null
+    const h = harness([gate('a')], undefined, { mayContinue: () => reason })
+    const release = await h.slot.acquire()
+    const pending = runGates(h.input)
+    reason = 'the driver is off'
+    release()
+    assert.deepEqual(await pending, { receipts: [], calledOff: 'the driver is off' })
+    assert.equal(h.ran.length, 0)
+  })
+
+  it('is asked once more after the last gate', async () => {
+    const out = await runGates(pausedDuring([gate('a')], 'a').input)
+    assert.deepEqual([out.receipts.map((r) => r.gateId), out.calledOff], [['a'], PAUSED])
+  })
+
+  it('reports both when the tree changed too, without a receipt for the gate that ran', async () => {
+    const h = harness([gate('a')], (_id, state) => void (state.head = BASE), { mayContinue: () => (h.ran.length > 0 ? PAUSED : null) })
+    const out = await runGates(h.input)
+    assert.deepEqual([out.receipts, out.calledOff], [[], PAUSED])
+    assert.match(out.voided ?? '', /tip/)
+  })
+
+  it('stops when the answer cannot be had', async () => {
+    const h = harness([gate('a')], undefined, {
+      mayContinue: () => {
+        throw new Error('settings unreadable')
+      }
+    })
+    const out = await runGates(h.input)
+    assert.deepEqual([out.receipts, h.ran.length], [[], 0])
+    assert.match(out.calledOff ?? '', /settings unreadable/)
+  })
+
+  it('runs to the end while the answer is null, asked before each gate and at the end', async () => {
+    let asked = 0
+    const h = harness([gate('a'), guards], undefined, { mayContinue: () => (asked++, null) })
+    const out = await runGates(h.input)
+    assert.deepEqual([out.receipts.length, Object.hasOwn(out, 'calledOff'), asked], [2, false, 3])
+  })
+})
+
 describe('runGates: the built-in diff guards', () => {
   it('passes with no findings, on the diff from the merge base to the tip', async () => {
     const h = harness([guards])
