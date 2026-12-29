@@ -7,6 +7,7 @@ import {
   holdFact,
   listSessions,
   readFileFacts,
+  pruneSessionTimes,
   readPermissionWaits,
   roleFact,
   sessionFact,
@@ -14,7 +15,8 @@ import {
   statusSinceFor,
   terminalOf,
   type HoldSources,
-  type RoleSources
+  type RoleSources,
+  type SessionLists
 } from './driver-facts'
 import { remoteMatchesPin, type PrLookup, type ReviewLookup } from './driver-forge'
 import { collectGitFact, type GitRunner } from './driver-git'
@@ -61,7 +63,8 @@ export interface FactDeps {
   git: GitRunner
   prLookup: (remoteHost: string, repo: string, branch: string, tip?: string) => Promise<PrLookup>
   reviewLookup: (repo: string, number: number, head: string) => ReviewLookup
-  roles: () => Promise<RoleSources>
+  /** Who has a role of its own, among the sessions of one complete listing. */
+  roles: (lists: SessionLists) => Promise<RoleSources>
   holds: () => { sources: HoldSources } | { error: string }
   /** The `excludedProjects` setting, which needs no file. */
   excluded: (project: string) => boolean
@@ -122,9 +125,20 @@ function unreadRoles(roles: RoleSources): string[] {
   const parts: Array<[string, unknown]> = [
     ['the supervisor session', roles.supervisorHandles],
     ['question sessions', roles.askSessions],
-    ['briefing sessions', roles.briefingHandles]
+    ['briefing sessions', roles.briefingHandles],
+    // Handles change: without the memory by session ID a protected session could come back as a worker.
+    ['protected sessions', roles.protectedSessions]
   ]
-  return parts.filter(([, value]) => value === null).map(([name]) => name)
+  return parts.filter(([, value]) => value === null || value === undefined).map(([name]) => name)
+}
+
+/** Forget what is kept of sessions and panes that are gone. An event may name a pane newer than the list: only what was known before it goes. */
+function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { sessions: ReadonlySet<string>; panes: ReadonlySet<string> }): void {
+  const listed = (key: string): string[] => agents.flatMap((a) => (typeof field(a, key) === 'string' ? [field(a, key) as string] : []))
+  const keep = (map: Map<string, unknown>, before: ReadonlySet<string>, present: readonly string[]): void =>
+    pruneSessionTimes(map, new Set([...present, ...[...map.keys()].filter((k) => !before.has(k))]))
+  keep(memory.statusSince, known.sessions, listed('orcaSessionId').map((id) => `${LOCAL_HOST}:${id}`))
+  keep(memory.turnOutcomes, known.panes, listed('paneKey'))
 }
 
 /**
@@ -132,9 +146,11 @@ function unreadRoles(roles: RoleSources): string[] {
  * are not known: then no session may be judged at all.
  */
 export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true; world: World } | { ok: false; reason: string }> {
+  const known = { sessions: new Set(deps.memory.statusSince.keys()), panes: new Set(deps.memory.turnOutcomes.keys()) }
   const listing = await listSessions(deps.cli)
   if (!listing.ok) return listing
-  const [roles, waits] = await Promise.all([deps.roles(), readPermissionWaits(deps.cli, listing.terminals)])
+  pruneMemory(deps.memory, listing.agents, known)
+  const [roles, waits] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals)])
   const unread = unreadRoles(roles)
   if (unread.length > 0) return { ok: false, reason: `it is not known which are ${unread.join(' and ')}` }
   const holds = deps.holds()

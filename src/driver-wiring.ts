@@ -11,13 +11,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { slugProject } from './blocker-document'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
-import { collectHoldSources, collectRoleSources, readTextIfPresent, type HoldSources, type RoleSources } from './driver-facts'
+import { collectHoldSources, collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type RoleSources, type SessionLists } from './driver-facts'
 import { createPrFactCache, reviewFactFor, type PrLookup } from './driver-forge'
 import { nodeGitRunner } from './driver-git'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
 import { driverSettingsFrom, isDriverMode } from './driver-settings'
-import { driverPaths } from './driver-store'
+import { driverPaths, writeJsonAtomic } from './driver-store'
 import type { DriverMode, SessionIdentity } from './driver-types'
 import { runTestCommand } from './pr-lifecycle-test'
 import { configProblems, PR_REVIEW_CONFIG_FILE, readPrReviewConfig, readTokenFile, type FetchFn, type PrReviewConfig } from './pr-review'
@@ -47,13 +47,22 @@ export interface DriverWiringDeps {
 // Who is who, and what holds a session back
 // ---------------------------------------------------------------------------
 
-export function readRoles(deps: DriverWiringDeps): Promise<RoleSources> {
-  return collectRoleSources({
-    supervisorHandle: deps.supervisorHandle,
-    supervisorTerminal: deps.settings().supervisorTerminal,
-    readAskSessions: () => readTextIfPresent(deps.paths().askSessionsPath),
-    readBriefingRecord: () => deps.readStored(BRIEFING_LEDGER_KEY)
-  })
+/** Where the driver remembers which sessions have a role of their own, by session ID. */
+export const protectedSessionsFile = (stateDir: string): string => path.join(driverPaths(stateDir).dir, 'protected-sessions.json')
+
+/** Who has a role of its own among the sessions of `lists`, a complete listing. */
+export function readRoles(deps: DriverWiringDeps, lists: SessionLists): Promise<RoleSources> {
+  const file = protectedSessionsFile(deps.paths().stateDir)
+  return collectRoleSources(
+    {
+      supervisorHandle: deps.supervisorHandle,
+      supervisorTerminal: deps.settings().supervisorTerminal,
+      readAskSessions: () => readTextIfPresent(deps.paths().askSessionsPath),
+      readBriefingRecord: () => deps.readStored(BRIEFING_LEDGER_KEY),
+      protectedMemory: createProtectedMemory({ read: () => readTextIfPresent(file), write: (text) => writeJsonAtomic(file, JSON.parse(text)), now: Date.now })
+    },
+    lists
+  )
 }
 
 const isListOrAbsent = (value: unknown): boolean => value === undefined || Array.isArray(value)
@@ -89,7 +98,8 @@ export function readHolds(deps: DriverWiringDeps): { sources: HoldSources } | { 
     readBriefingStatuses: () => {
       checkProjectList(paths)
       return getBriefingStatuses(excludedProjects, paths)
-    }
+    },
+    readOpenDrafts: () => readOpenDrafts(paths, excludedProjects)
   })
 }
 
@@ -191,7 +201,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       git: nodeGitRunner,
       prLookup: createForgeLookup(deps),
       reviewLookup: (repo, number, head) => reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now()),
-      roles: () => readRoles(deps),
+      roles: (lists) => readRoles(deps, lists),
       holds: () => readHolds(deps),
       excluded: (project) => [project, slugProject(project)].some((p) => isProjectExcluded(p, deps.settings().excludedProjects))
     },

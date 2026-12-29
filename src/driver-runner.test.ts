@@ -3,11 +3,12 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { collectRoleSources, createProtectedMemory, readTextIfPresent } from './driver-facts'
 import type { DriverPassDeps } from './driver-pass-run'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readHeartbeat, readJournalTail, writeRecord } from './driver-store'
 import type { GateDef, JournalEntry, ProjectPolicy } from './driver-types'
-import { EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import { withIntent, withOwnerCriteria } from './session-driver'
 import { buildCriteria } from './work-item'
 
@@ -164,6 +165,8 @@ describe('when a pass sends nothing at all', () => {
   const ended: Array<[string, (w: FakeWorld) => void, RegExp]> = [
     ['a truncated list', (w) => void (w.truncated = true), /truncated/],
     ['an unknown supervisor', (w) => void (w.roles = { ...w.roles, supervisorHandles: null }), /supervisor/],
+    ['a memory of protected sessions that cannot be read', (w) => void (w.roles = { ...w.roles, protectedSessions: null }), /protected sessions/],
+    ['no memory of protected sessions at all', (w) => void (w.roles = { ...w.roles, protectedSessions: undefined }), /protected sessions/],
     ['unreadable question sessions', (w) => void (w.roles = { ...w.roles, askSessions: null }), /question sessions/],
     ['a damaged approved copy of the rules', (w) => void (w.policy = { ...EMPTY_POLICY, error: 'the approved copy is damaged' }), /damaged/]
   ]
@@ -288,6 +291,56 @@ describe('which sessions are driven', () => {
     const { work } = recordOf(dir, 's2')
     assert.deepEqual([work?.source, work?.criteria.map((c) => c.kind)], ['owner', ['committed', 'owner-accepted']])
     assert.equal(recordOf(dir, 's1').work, null)
+  })
+
+  for (const [role, sources] of [
+    ['supervisor', { supervisorHandles: ['term_s1'] }],
+    ['question', { askSessions: ['term_s1'] }],
+    ['briefing', { briefingHandles: ['term_s1'] }]
+  ] as const) {
+    it(`leaves a ${role} session alone also when it comes back under another handle, after a reload`, async () => {
+      const { dir, world, deps } = setup([session('s1'), DIRTY])
+      world.roles = { ...world.roles, ...sources }
+      const file = path.join(dir, 'protected.json')
+      // A new memory for each pass, as after a reload of the plugin.
+      const roles: DriverPassDeps['roles'] = (lists) =>
+        collectRoleSources(
+          {
+            supervisorHandle: () => world.roles.supervisorHandles?.[0] ?? '',
+            readAskSessions: () => JSON.stringify(world.roles.askSessions),
+            readBriefingRecord: async () => ({ sessions: { b1: world.roles.briefingHandles } }),
+            protectedMemory: createProtectedMemory({ read: () => readTextIfPresent(file), write: (text) => fs.writeFileSync(file, text), now: () => world.now })
+          },
+          lists
+        )
+      await runDriverPass({ ...deps, roles })
+      world.sessions[0].handle = 'term_new'
+      world.now += 2 * MINUTE
+      await runDriverPass({ ...deps, roles })
+      assert.deepEqual([world.sent.length, recordOf(dir, 's1').rule], [0, 'role'])
+    })
+  }
+
+  it('leaves a session alone that Orca lists twice with different facts, and does not take it for lost', async () => {
+    const { dir, world, pass } = setup([session('s1'), DIRTY])
+    await pass({ settings: actSettings({ driverMode: 'observe' }) })
+    // The rows agree on nothing that says which worktree or terminal is the session's.
+    world.extraAgents = [{ ...agentRow(world.sessions[0]), worktreeId: '/repos/example::/work/other', terminalHandle: 'term_b', paneKey: 'tab-b:leaf-b' }]
+    world.now += 2 * MINUTE
+    const res = await pass()
+    assert.deepEqual([world.sent.length, res.view.escalations.length], [0, 0])
+    assert.notEqual(recordOf(dir, 's1').state, 'session_lost')
+  })
+
+  it('forgets the times of sessions and panes that are gone, and keeps an event that came during the listing', async () => {
+    const { world, deps, pass } = setup([session('s1'), DIRTY], [session('s2'), DIRTY])
+    await pass()
+    deps.memory.turnOutcomes.set('tab-s2:leaf-s2', 'success')
+    world.sessions = world.sessions.slice(0, 1)
+    world.onCli = (args) => void (args[0] === 'terminal' && deps.memory.turnOutcomes.set('tab-new:leaf-new', 'success'))
+    world.now += 2 * MINUTE
+    await pass()
+    assert.deepEqual([[...deps.memory.statusSince.keys()], [...deps.memory.turnOutcomes.keys()]], [['local:s1'], ['tab-new:leaf-new']])
   })
 
   it('leaves sessions with a role, and sessions of another host, alone', async () => {

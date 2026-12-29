@@ -166,11 +166,11 @@ describe('the timer', () => {
       ...s.deps,
       facts: {
         ...s.deps.facts,
-        roles: async () => {
+        roles: async (lists) => {
           most = Math.max(most, ++open)
           await new Promise((r) => setImmediate(r))
           open -= 1
-          return roles()
+          return roles(lists)
         }
       }
     })

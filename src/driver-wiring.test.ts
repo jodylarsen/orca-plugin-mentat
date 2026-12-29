@@ -9,7 +9,7 @@ import { BRIEFING_LEDGER_KEY } from './briefing-runner'
 import type { NudgeRequest } from './driver-pass-run'
 import { driverPaths } from './driver-store'
 import type { SessionIdentity } from './driver-types'
-import { createForgeLookup, readHolds, readRoles, reviewRunsDir, sendDriverNudge, setupDriver, type DriverWiringDeps } from './driver-wiring'
+import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, reviewRunsDir, sendDriverNudge, setupDriver, type DriverWiringDeps } from './driver-wiring'
 import { FakeWorld, pluginSettings, session, tree } from './fixtures/driver-fakes'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review'
 import { policySha256 } from './quality-gates'
@@ -118,19 +118,46 @@ describe('a message to a session', () => {
 })
 
 describe('roles', () => {
+  const NOBODY = { agents: [], terminals: [] }
+
   it('come from the supervisor, the question sessions and the briefing record', async () => {
     const deps = wiring({
       settings: () => pluginSettings({ supervisorTerminal: 'term_set' }),
       readStored: async (key) => (key === BRIEFING_LEDGER_KEY ? { sessions: { b1: ['term_brief'] } } : undefined)
     })
     fs.writeFileSync(deps.paths().askSessionsPath, '["term_ask"]')
-    assert.deepEqual(await readRoles(deps), { supervisorHandles: ['term_sup', 'term_set'], askSessions: ['term_ask'], briefingHandles: ['term_brief'] })
+    assert.deepEqual(await readRoles(deps, NOBODY), {
+      supervisorHandles: ['term_sup', 'term_set'],
+      supervisorSessionIds: [],
+      askSessions: ['term_ask'],
+      briefingHandles: ['term_brief'],
+      protectedSessions: new Map()
+    })
   })
 
   it('are unknown, not empty, when a source cannot be read', async () => {
     const deps = wiring({ supervisorHandle: () => null, readStored: () => Promise.reject(new Error('no storage')) })
     fs.writeFileSync(deps.paths().askSessionsPath, '{')
-    assert.deepEqual(await readRoles(deps), { supervisorHandles: null, askSessions: null, briefingHandles: null })
+    const { supervisorHandles, askSessions, briefingHandles } = await readRoles(deps, NOBODY)
+    assert.deepEqual({ supervisorHandles, askSessions, briefingHandles }, { supervisorHandles: null, askSessions: null, briefingHandles: null })
+  })
+
+  it('stay with a session whose handle changed, in a file of the driver', async () => {
+    const deps = wiring()
+    const row = (terminalHandle: string) => ({ agents: [{ orcaSessionId: 's1', terminalHandle }], terminals: [] })
+    fs.writeFileSync(deps.paths().askSessionsPath, '["term_ask"]')
+    await readRoles(deps, row('term_ask'))
+    assert.ok(fs.existsSync(protectedSessionsFile(deps.paths().stateDir)))
+    const after = await readRoles({ ...deps }, row('term_new'))
+    assert.deepEqual(after.protectedSessions, new Map([['s1', 'question']]))
+  })
+
+  it('are not known when the memory of them is damaged', async () => {
+    const deps = wiring()
+    const file = protectedSessionsFile(deps.paths().stateDir)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, '{')
+    assert.equal((await readRoles(deps, NOBODY)).protectedSessions, null)
   })
 })
 
@@ -166,6 +193,32 @@ describe('holds', () => {
     assert.ok('error' in readHolds(deps))
     fs.writeFileSync(path.join(plansDir, 'projects'), 'example\n')
     assert.ok('sources' in readHolds(deps))
+  })
+})
+
+describe('an owner question that was handed out', () => {
+  it('holds its session until it is answered', () => {
+    const deps = wiring()
+    const paths = deps.paths()
+    fs.mkdirSync(path.join(paths.plansDir, 'decisions'), { recursive: true })
+    fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'example\n')
+    const draft = { id: 'EX-1', tasks: 'T1', evidence: 'e', question: 'Go on?', options: ['yes', 'no'], recommendation: 'yes', impact: 'i', parallel: 'p', terminal: 'term_s1' }
+    fs.writeFileSync(path.join(paths.plansDir, 'decisions', 'example.json'), JSON.stringify([draft]))
+    const lines: Array<Record<string, unknown>> = []
+    const note = (kind: string): void => {
+      lines.push({ kind, project: 'example', ids: ['EX-1'], detail: 'd', at: 1 })
+      fs.mkdirSync(path.dirname(paths.ledgerPath), { recursive: true })
+      fs.writeFileSync(paths.ledgerPath, lines.map((l) => `${JSON.stringify(l)}\n`).join(''))
+    }
+    const open = (): string[] | string => {
+      const res = readHolds(deps)
+      return 'error' in res ? res.error : [...res.sources.openQuestionHandles]
+    }
+    assert.deepEqual(open(), ['term_s1'])
+    note('sent')
+    assert.deepEqual(open(), ['term_s1'])
+    note('answer')
+    assert.deepEqual(open(), [])
   })
 })
 
