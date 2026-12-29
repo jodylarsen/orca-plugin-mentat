@@ -284,7 +284,8 @@ const PIPELINE: readonly WorkState[] = [
   'merged',
   'done'
 ]
-const FINISHED: ReadonlySet<WorkState> = new Set<WorkState>(['merged', 'done'])
+/** States in which nothing is left to do; work that leaves them is reopened. */
+export const FINISHED: ReadonlySet<WorkState> = new Set<WorkState>(['merged', 'done'])
 
 export type TransitionKind = 'first' | 'same' | 'forward' | 'back' | 'hold' | 'reopen'
 

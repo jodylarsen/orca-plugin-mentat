@@ -5,6 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { heldSessionsFile, noteAgentPause, noteProjectPause } from './driver-held-sessions'
+import { driverPaths, readJournalTail } from './driver-store'
 import { runDriverPass } from './driver-runner'
 import { readHolds, type DriverWiringDeps } from './driver-wiring'
 import { FakeWorld, MINUTE, passDeps, pluginSettings, pullRequest, recordOf, session, tree } from './fixtures/driver-fakes'
@@ -214,6 +215,22 @@ describe('a pass that can read neither the holds nor the memory of them', () => 
       assert.deepEqual(await s.pass(), ['blocked', 0, true])
     })
   }
+
+  it('tells once of finished work that has a step again, and journals no change of its state meanwhile', async () => {
+    const s = setup()
+    s.world.pr = pullRequest({ merged: true, closed: true })
+    await s.pass()
+    const before = s.world.notes.length
+    s.damage(s.paths.pausedPath, s.memory)
+    s.work.dirty = 1
+    for (let i = 0; i < 2; i++) await s.pass()
+    assert.equal(s.world.notes.length, before)
+    for (const file of [s.paths.pausedPath, s.memory]) fs.rmSync(file, { force: true })
+    for (let i = 0; i < 2; i++) await s.pass()
+    const reopened = readJournalTail(driverPaths(s.home), 100).filter((e) => e.detail?.startsWith('reopened'))
+    const changes = readJournalTail(driverPaths(s.home), 100).filter((e) => e.event === 'state' && e.from === 'merged')
+    assert.deepEqual([reopened.length, changes.length, s.world.notes.length - before], [1, 1, 1])
+  })
 
   it('still tells the owner that the git settings of a repository changed', async () => {
     const s = setup()

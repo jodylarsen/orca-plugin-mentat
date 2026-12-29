@@ -148,7 +148,9 @@ function store(run: PassRun, before: DriverRecord | null, next: DriverRecord): D
 }
 
 function decisionEntries(run: PassRun, o: Outcome, before: DriverRecord | null): JournalEntry[] {
-  const { state, reason, alarms, actions } = o.decision
+  const { reason, alarms, actions } = o.decision
+  // The record's own state: a pass that does not know who is held leaves finished work in it.
+  const { state } = o.record
   const nudge = o.recovered && o.record.nudges.at(-1)
   // A session seen for the first time is news only when it has work.
   const moved = before ? before.state !== state : state !== 'unmanaged'
