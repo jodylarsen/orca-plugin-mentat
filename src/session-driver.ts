@@ -12,7 +12,7 @@ import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { MERGE_NOT_ASKED, heldGuards, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { openMergesOf, shownUnverified, unlistedMerge, withMergeMarks } from './session-driver-merge'
-import { applyRules, capIsPast, type Context, type DecideInput, type Verdict } from './session-driver-rules'
+import { applyRules, capIsPast, newsAbout, type Context, type DecideInput, type Verdict } from './session-driver-rules'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, mergeCoverage, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
 import { STALL_STATES, hasStalled, transitionKind } from './work-states'
@@ -321,7 +321,7 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, c
   if (unlisted) tellMerge(unlisted.pr, unlisted.tip, unlisted.kinds, `; it is not on the list, because ${MAX_UNCHECKED_MERGES} merges of this branch wait there: acknowledge one of them`)
   if (verdict.state === 'working') {
     const since = Math.max(facts.session.statusSince, timing.lastProgressAt)
-    if (now - since > settings.stuckMinutes * MINUTE_MS) tell('stuck', `working for ${minutes(since)} minutes with no new commit`)
+    if (now - since > settings.stuckMinutes * MINUTE_MS) tell('stuck', `working for ${minutes(since)} minutes with no new commit`, newsAbout('stuck', work, facts.git))
   }
   // A new commit starts the time again: CI on a new head is not a stall. An unknown state is only listed.
   if (verdict.state !== 'unknown' && STALL_STATES.has(verdict.state) && hasStalled(timing.quietSince, { now, stallMinutes: timing.stallMinutes })) {

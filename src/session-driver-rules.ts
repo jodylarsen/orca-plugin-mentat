@@ -4,6 +4,7 @@
  * rules are checked in the order of the table; the first that holds gives the state. A fact that was
  * not read is never taken as met, as "none" or as passed.
  */
+import { createHash } from 'node:crypto'
 import type {
   Criterion,
   CriterionKind,
@@ -58,7 +59,11 @@ export interface Verdict {
   then?: RuleId
   /** The fix-round cap this verdict rests on. */
   cap?: RoundCap
-  /** What the news is about, when it is less than all the facts: no alarm and no escalation repeats for one key. */
+  /**
+   * What the news is about: no alarm and no escalation repeats for one key. Every verdict that escalates
+   * sets it, from the work, the tip and what its own rule read (`newsAbout`), so that a forge that stops
+   * answering, or answers again, is no news about it. Without one it is all the facts.
+   */
   newsKey?: string
 }
 
@@ -114,14 +119,20 @@ const nudge = (state: WorkState, rule: RuleId, reason: string, step: NudgeStep):
   next: step.short,
   due: { kind: 'nudge', step }
 })
+
+/** The key of news about one tip of one work item. `read`: the facts the verdict rests on besides these two. */
+export function newsAbout(what: string, work: WorkItem | null, git: GitFact | null, ...read: readonly unknown[]): string {
+  return `${what}:${createHash('sha256').update(JSON.stringify([work?.key, git?.tip, ...read])).digest('hex').slice(0, 16)}`
+}
 const factsUnknown = (reason: string): Verdict => ({ state: 'unknown', rule: 'facts-unknown', reason })
-const unverifiable = (reason: string, next: string, alarm = 'criterion-unverifiable'): Verdict => ({
+const unverifiable = (newsKey: string, reason: string, next: string, alarm = 'criterion-unverifiable'): Verdict => ({
   state: 'blocked',
   rule: 'unverifiable',
   reason,
   next,
   alarm,
-  escalate: true
+  escalate: true,
+  newsKey
 })
 const capped = (cap: RoundCap): Verdict => ({
   state: 'blocked',
@@ -205,7 +216,10 @@ function lastMessageRules(ctx: WorkContext, due: RuleId | null): Verdict | null 
   const { settings, facts } = ctx.input
   const { lastMessage, quotable = lastMessage } = facts.session
   const kind = classifyLastMessage(lastMessage)
-  if (kind === 'blocker') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(quotable), escalate: true }
+  if (kind === 'blocker') {
+    const reason = blockerReason(quotable)
+    return { state: 'blocked', rule: 'agent-blocked', reason, escalate: true, newsKey: newsAbout('agent-blocked', ctx.work, ctx.git, reason) }
+  }
   if (kind === 'none') return null
   // A step whose message is switched off gets no answer, so the question stays with the owner.
   const answers = settings.answerNextStep && due !== null && !settings.disabledRules?.has(due)
@@ -218,7 +232,7 @@ function lostRule(ctx: WorkContext): Verdict | null {
   const { session } = ctx.input.facts
   if (session.present && session.reachable) return null
   const reason = session.present ? 'The session cannot be reached and its work is unfinished.' : 'Orca no longer lists the session and its work is unfinished.'
-  return { state: 'session_lost', rule: 'session-lost', reason, next: 'resume or replace the session', escalate: true }
+  return { state: 'session_lost', rule: 'session-lost', reason, next: 'resume or replace the session', escalate: true, newsKey: newsAbout('session-lost', ctx.work, ctx.git) }
 }
 
 /** Rules 9 to 12 and 14: what keeps every nudge back, whatever the work needs. `due` is the rule of the step that is due. */
@@ -230,7 +244,10 @@ function sessionRules(ctx: WorkContext, due: RuleId | null): Verdict | null {
   if (holds.ownerQuestionOpen) {
     return { state: 'needs_owner', rule: 'owner-question', reason: 'An owner question from this session is open.', next: 'answer the open question' }
   }
-  if (session.status === 'blocked') return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(session.quotable ?? session.lastMessage), escalate: true }
+  if (session.status === 'blocked') {
+    // Not by its message: such a session can come back to this status with other words after every turn.
+    return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(session.quotable ?? session.lastMessage), escalate: true, newsKey: newsAbout('agent-blocked', ctx.work, ctx.git) }
+  }
   if (session.status === 'working') return { state: 'working', rule: 'working', reason: 'The agent is in a turn.' }
   return lastMessageRules(ctx, due)
 }
@@ -244,11 +261,11 @@ function interruptedRule(ctx: WorkContext, pipeline: Verdict): Verdict | null {
 }
 
 /** Rule 18a: the worker cannot fix a gate that did not start, so it is no fix round. */
-function brokenGates(broken: readonly GateFailure[], tip: string): Verdict {
+function brokenGates({ work, git }: WorkContext, broken: readonly GateFailure[], tip: string): Verdict {
   const line = broken[0].logTail.split(/\r?\n/).filter((l) => l.trim()).pop() ?? ''
   const why = line ? `: ${quoteName(line.trim(), 160)}` : ''
   const reason = `Gate ${quotedNames(broken.map((f) => f.id))} could not be run on ${shortSha(tip)}${why}.`
-  return unverifiable(reason, 'fix the gate command or the machine', 'gate-broken')
+  return unverifiable(newsAbout('gate-broken', work, git, broken.map((f) => f.id).sort()), reason, 'fix the gate command or the machine', 'gate-broken')
 }
 
 /** Rule 15. */
@@ -257,10 +274,11 @@ const commitVerdict = ({ dirty, untracked }: GitFact): Verdict =>
 
 /** Why the gates of this work cannot be judged at all, or not now. */
 function gatePlanProblem(ctx: WorkContext, gates: GatesFact | null): Verdict | null {
-  if (gates && !gates.configured) return unverifiable('The project has no quality gates, so gates-pass cannot be checked.', 'define gates or drop the criterion', 'no-gates')
-  if (gates && !gates.approved) return unverifiable('The gate definitions are not the ones the owner approved.', 'approve the project rules', 'gates-unapproved')
+  const about = (what: string): string => newsAbout(what, ctx.work, ctx.git)
+  if (gates && !gates.configured) return unverifiable(about('no-gates'), 'The project has no quality gates, so gates-pass cannot be checked.', 'define gates or drop the criterion', 'no-gates')
+  if (gates && !gates.approved) return unverifiable(about('gates-unapproved'), 'The gate definitions are not the ones the owner approved.', 'approve the project rules', 'gates-unapproved')
   const waiting = !gates || gates.due.length + gates.failing.length > 0
-  if (!ctx.input.settings.runGates && waiting) return unverifiable('Gate runs are turned off, so gates-pass cannot be checked.', 'turn gate runs on or drop the criterion')
+  if (!ctx.input.settings.runGates && waiting) return unverifiable(about('gate-runs-off'), 'Gate runs are turned off, so gates-pass cannot be checked.', 'turn gate runs on or drop the criterion')
   return gates ? null : factsUnknown('The gate plan could not be read.')
 }
 
@@ -295,7 +313,7 @@ function gateRules(ctx: WorkContext): Verdict | null {
   if (failed.length > 0 && retry.length > 0 && !dirty) return runGatesRule(gates, retry)
   if (failed.length > 0) return failedGates(ctx, failed)
   const broken = gates.failing.filter(couldNotRun)
-  if (broken.length > 0 && retry.length === 0) return brokenGates(broken, gates.tip)
+  if (broken.length > 0 && retry.length === 0) return brokenGates(ctx, broken, gates.tip)
   return dirty ? commitVerdict(ctx.git) : runGatesRule(gates, runnable(gates.due))
 }
 
@@ -313,15 +331,16 @@ const coverageUnknown = (pr: PrFact): Verdict =>
   factsUnknown(`PR #${pr.number} is merged at ${shortSha(pr.head)}, and it is not known whether that has the tip of the branch.`)
 
 /** Rule 24a: a pull request into another branch does not deliver this work, whether it is open or merged. */
-function baseMismatch(pr: PrFact, { base }: WorkItem): Verdict {
+function baseMismatch(pr: PrFact, { work, git }: WorkContext): Verdict {
   const verb = pr.merged ? 'was merged into' : 'targets'
   return {
     state: 'blocked',
     rule: 'pr-base-mismatch',
-    reason: `PR #${pr.number} ${verb} ${quoteName(pr.base)}, and the base of this work is ${quoteName(base)}.`,
+    reason: `PR #${pr.number} ${verb} ${quoteName(pr.base)}, and the base of this work is ${quoteName(work.base)}.`,
     next: 'decide where the work goes: change the base of the pull request or the project rules',
     alarm: 'pr-base-mismatch',
-    escalate: true
+    escalate: true,
+    newsKey: newsAbout('pr-base-mismatch', work, git, pr.number, pr.base, work.base, pr.merged)
   }
 }
 
@@ -329,7 +348,7 @@ function baseMismatch(pr: PrFact, { base }: WorkItem): Verdict {
 function mergedElsewhere(ctx: WorkContext): Verdict | null {
   const { pr } = ctx.input.facts
   if (!pr || pr === 'none' || !pr.merged || !PR_KINDS.some((kind) => wants(ctx, kind))) return null
-  return targetsOtherBase(pr, ctx.work) ? baseMismatch(pr, ctx.work) : null
+  return targetsOtherBase(pr, ctx.work) ? baseMismatch(pr, ctx) : null
 }
 
 /** Rule 20. */
@@ -342,8 +361,8 @@ function pushRule(ctx: WorkContext): Verdict | null {
   }
   const unread = unreadRemote(ctx.git)
   if (unread !== null) {
-    const news = { newsKey: `other-remote:${ctx.work.key}:${ctx.git.otherRemote}` }
-    return { ...unverifiable(`Pushed cannot be checked: ${unread}.`, 'make the branch track origin or drop the criterion'), ...news }
+    // Without the tip: where the branch goes is told of once, however many commits follow.
+    return unverifiable(`other-remote:${ctx.work.key}:${ctx.git.otherRemote}`, `Pushed cannot be checked: ${unread}.`, 'make the branch track origin or drop the criterion')
   }
   const lacking = name === null ? `The branch ${quoteName(ctx.git.branch)} is not on origin.` : `The remote branch ${quoteName(name)} no longer exists.`
   return nudge('needs_push', 'push', ahead === null ? lacking : `${ahead} commits are not on ${quoteName(name ?? '')}.`, pushStep(ctx.git.branch))
@@ -360,7 +379,7 @@ function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
     if (rounds > maxCiRounds) return roundCap(ctx, 'fix-ci', `CI failed on ${rounds} heads of PR #${pr.number} (limit ${maxCiRounds}).`)
     return nudge('ci_failed', 'fix-ci', `CI failed on ${where}.`, fixCiStep(pr))
   }
-  if (pr.ci === 'none') return unverifiable(`${where} has no CI, so ci-green cannot be checked.`, 'set up CI or drop the criterion')
+  if (pr.ci === 'none') return unverifiable(newsAbout('no-ci', ctx.work, ctx.git, pr.number, pr.head), `${where} has no CI, so ci-green cannot be checked.`, 'set up CI or drop the criterion')
   return factsUnknown(`The CI state of ${where} could not be read.`)
 }
 
@@ -371,7 +390,7 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   const { review } = facts
   const where = `PR #${pr.number} at ${shortSha(pr.head)}`
   if (!review) {
-    if (facts.reviewSource === 'unconfigured') return unverifiable('The review tool is not set up, so review-clean cannot be checked.', 'set up the review tool or drop the criterion')
+    if (facts.reviewSource === 'unconfigured') return unverifiable(newsAbout('no-review-tool', ctx.work, ctx.git), 'The review tool is not set up, so review-clean cannot be checked.', 'set up the review tool or drop the criterion')
     return factsUnknown('The review verdict could not be read.')
   }
   if (review === 'none' || review.head !== pr.head || review.verdict === 'error') {
@@ -389,11 +408,11 @@ function pullRequestRules(ctx: WorkContext): Verdict | null {
   if (!PR_KINDS.some((kind) => wants(ctx, kind))) return null
   const { pr, prSource } = ctx.input.facts
   if (!pr) {
-    if (prSource === 'unconfigured') return unverifiable('No forge is set up for this repository, so its pull request cannot be checked.', 'set up the forge or drop the criteria')
+    if (prSource === 'unconfigured') return unverifiable(newsAbout('no-forge', ctx.work, ctx.git), 'No forge is set up for this repository, so its pull request cannot be checked.', 'set up the forge or drop the criteria')
     return factsUnknown(ctx.input.facts.prFailure ? `The pull request is not known: ${forgeSilence(ctx.input.facts)}.` : 'The pull request could not be read from the forge.')
   }
   if (pr === 'none') return nudge('needs_pr', 'open-pr', 'The branch has no pull request.', openPrStep(ctx.work.base))
-  if (targetsOtherBase(pr, ctx.work) && (pr.merged || !pr.closed)) return baseMismatch(pr, ctx.work)
+  if (targetsOtherBase(pr, ctx.work) && (pr.merged || !pr.closed)) return baseMismatch(pr, ctx)
   const merge = mergeCoverage(ctx.input.facts, ctx.work)?.state
   // Merged work can no longer be reviewed, fixed or marked ready on this pull request.
   if (merge === 'covered') return null
@@ -402,7 +421,7 @@ function pullRequestRules(ctx: WorkContext): Verdict | null {
     return nudge('needs_pr', 'open-pr', `PR #${pr.number} is merged and lacks commits of this branch, so they need a new pull request.`, openPrStep(ctx.work.base, pr))
   }
   if (pr.closed) {
-    return { state: 'blocked', rule: 'pr-closed', reason: `PR #${pr.number} was closed without a merge.`, next: 'decide whether the work goes on', escalate: true }
+    return { state: 'blocked', rule: 'pr-closed', reason: `PR #${pr.number} was closed without a merge.`, next: 'decide whether the work goes on', escalate: true, newsKey: newsAbout('pr-closed', ctx.work, ctx.git, pr.number) }
   }
   if (pr.head !== ctx.git.tip) {
     return { state: 'ci_pending', rule: 'wait-ci', reason: `PR #${pr.number} is at ${shortSha(pr.head)}, not at the local tip ${shortSha(ctx.git.tip)}.` }
@@ -429,7 +448,7 @@ function mergeRule(ctx: WorkContext): Verdict | null {
   const inBase = tipInBase(git, work.base)
   if (!lacks(ctx, 'pr-merged') && inBase.merged === null) {
     const base = work.base ? `branch ${quoteName(work.base)}` : 'branch'
-    if (!inBase.known) return unverifiable(`The base ${base} could not be compared with the tip, so merged-to-base cannot be checked.`, 'make the base branch readable or name another in the project rules')
+    if (!inBase.known) return unverifiable(newsAbout('base-unknown', work, git, work.base), `The base ${base} could not be compared with the tip, so merged-to-base cannot be checked.`, 'make the base branch readable or name another in the project rules')
     return factsUnknown('Whether the base branch has the tip could not be read.')
   }
   const { pr } = ctx.input.facts
@@ -448,13 +467,13 @@ function remainingRules(ctx: WorkContext): Verdict {
   const missing = paths.filter((p) => Object.hasOwn(files, p) && !files[p])
   if (missing.length > 0) return nudge('unfinished', 'continue', 'A file the work has to deliver is missing or empty.', continueStep(missing))
   if (paths.some((p) => !Object.hasOwn(files, p))) return factsUnknown('A file the work has to deliver was not looked at.')
-  if (paths.length < wanted.length) return unverifiable('A file-exists criterion names no file.', 'name the file or drop the criterion')
+  if (paths.length < wanted.length) return unverifiable(newsAbout('file-unnamed', ctx.work, ctx.git), 'A file-exists criterion names no file.', 'name the file or drop the criterion')
   const open = openCriteria(ctx)
   if (open.length > 0 && open.every((c) => c.kind === 'owner-accepted')) {
     return { state: 'needs_owner', rule: 'owner-accept', reason: 'Only the acceptance by the owner is missing.', next: 'accept the work in Mentat' }
   }
   const names = open.map((c) => `${c.id} ${c.kind}`)
-  return { state: 'blocked', rule: 'no-rule', reason: `No rule covers what is left: ${nameList(names) || 'no criteria'}.`, escalate: true }
+  return { state: 'blocked', rule: 'no-rule', reason: `No rule covers what is left: ${nameList(names) || 'no criteria'}.`, escalate: true, newsKey: newsAbout('no-rule', ctx.work, ctx.git, names) }
 }
 
 /** The criterion a capped step works towards. */

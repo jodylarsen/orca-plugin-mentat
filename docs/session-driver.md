@@ -338,8 +338,16 @@ and their distance, base, pull request number, head, base and CI state, draft an
 round, and, when the work asks for `gates-pass`, gate failures and due gates). The conflict flag counts
 only when the due step is to resolve the conflict: a forge works it out late, so for work that is
 blocked by something else, such as a wrong base, it would tell of the same work twice. Time and session status
-are not in it, nor is what an advisory run finds. It keeps alarms and
+are not in it, nor is what an advisory run finds. It keeps the `reopened` alarm and
 journal entries from repeating.
+
+**What an alarm or an escalation is about.** A verdict that escalates, and the `stuck` alarm, are
+remembered by a key of their own (`newsAbout` in `src/session-driver-rules.ts`): the work item, the tip and
+only what that rule read, such as the gates that could not be run, the number and base of a pull request with a
+wrong base, or the words after `BLOCKED:`. A forge that stops answering, and one that answers again, is
+therefore no news about a session. A new tip or other work is news once. A branch that tracks another
+remote is told of once whatever is committed later; a cap has the key of its step or of its tip, and a
+stall that of its start.
 
 The **progress key** is what nudges are counted by: the rule, the work item and only the facts that
 step exists to change (the tip and dirty flags for a commit, the tip and the branch of the same name on `origin` for a push, the
