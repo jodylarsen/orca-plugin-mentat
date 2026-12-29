@@ -321,6 +321,14 @@ function orThrow(result: OwnerResult | { ok: boolean; error?: string }): void {
   if (!result.ok) throw new Error(('error' in result && result.error) || 'The driver refused the request.')
 }
 
+/** The owner's change of the mode, whichever way it came: stored, written in the driver's journal, and looked at soon. */
+export async function changeDriverMode({ driver, saveMode }: Pick<DriverHandlerDeps, 'driver' | 'saveMode'>, mode: unknown): Promise<void> {
+  if (!isDriverMode(mode)) throw new Error('The driver mode must be off, observe or act.')
+  await saveMode(mode)
+  driver.modeChanged(mode)
+  driver.poke('the mode changed')
+}
+
 /** Registers `driver.setMode`, `passNow`, `approvePolicy`, `setCriteria`, `accept`, `clearHold` and `acknowledgeMerge`. */
 export function registerDriverHandlers(deps: DriverHandlerDeps): void {
   const { driver } = deps
@@ -335,12 +343,7 @@ export function registerDriverHandlers(deps: DriverHandlerDeps): void {
       }
       return { snapshot: await deps.snapshot() }
     })
-  add('setMode', async ({ mode }) => {
-    if (!isDriverMode(mode)) throw new Error('The driver mode must be off, observe or act.')
-    await deps.saveMode(mode)
-    driver.modeChanged(mode)
-    driver.poke('the mode changed')
-  })
+  add('setMode', ({ mode }) => changeDriverMode(deps, mode))
   add('passNow', async () => orThrow(await driver.passNow()))
   add('approvePolicy', async ({ sha256 }) => orThrow(await driver.approvePolicy(sha256)))
   add('setCriteria', async (request) => orThrow(await driver.setCriteria(request)))
