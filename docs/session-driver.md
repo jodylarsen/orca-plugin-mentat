@@ -122,6 +122,17 @@ is dirty. A clean branch with nothing ahead of the base is adopted as finished w
 exit routine once, when a pull request into the base was merged with exactly this tip. Otherwise the session is `unmanaged`, and it is counted under "without completion
 criteria" when it has uncommitted or unmerged work.
 
+**Sessions without a work item** get no message and no gate run, in any mode, but their stops are
+counted, because the owner may be moving them along by hand. Each stop gets one journal line (§7) with
+how the last message was read and why there is no work item, as one of these codes: `no-repository`
+(Orca names no repository for the session, so git is not asked), `git-unread`, `main-checkout`,
+`base-branch`, `no-change`, `distance-unknown`, `no-branch`, `no-base`, `no-criteria`,
+`other-session` (another session in the worktree carries the work). When the worktree itself has no
+work, its own reason is given for every session in it. The view lists the sessions that stopped so in
+the last 24 hours, with the reason and the number of stops (`withoutWork`); `withoutCriteria` still
+counts only those whose work looks unfinished. Sessions with a role and those of excluded or paused
+projects get no line.
+
 When several sessions share one work item (a terminal and chats in the same worktree), the driver
 drives one: the reachable session with the most recent activity, kept until it is gone. When another
 session takes the work over, `transferWork` gives it the criteria with their source, the acceptance,
@@ -643,6 +654,8 @@ Work and criteria:
 
 Sessions:
 
+- Of a session in no repository only the stops are known, not what it works on. A folder that Orca does
+  list as a project but git cannot read counts as `git-unread`, whether or not it is a repository.
 - A session is protected only once its role was seen while its handle was registered. A former
   supervisor stays protected until 30 days after Orca stops listing it.
 - The hold for an open owner question goes by handle, so a session that reconnects loses it.

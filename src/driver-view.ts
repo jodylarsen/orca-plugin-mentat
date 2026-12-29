@@ -1,8 +1,10 @@
 /** What the panel shows of the session driver (docs/session-driver.md section 9), built after each pass. Pure. */
+import { sessionLabel } from './driver-pass-facts'
 import type { Outcome } from './driver-pass-run'
 import type { PolicyState } from './driver-policy-store'
 import type { DriverRuntimeSettings } from './driver-settings'
-import type { DriverSessionView, DriverView, JournalEntry } from './driver-types'
+import { NO_WORK_TEXT, noWorkCode, recentStops } from './driver-stops'
+import type { DriverSessionView, DriverView, JournalEntry, WithoutWorkView } from './driver-types'
 import { needsDecision, sessionView } from './session-driver'
 import { effectiveDefaultCriteria, adoptWork } from './work-item'
 import { WORK_STATES, workStateUrgency } from './work-states'
@@ -46,7 +48,19 @@ function lacksCriteria({ decision, facts, target, remote }: Outcome, settings: D
   return 'none' in adopted && adopted.unfinished
 }
 
-type SessionPart = Pick<DriverView, 'counts' | 'withoutCriteria' | 'sessions' | 'escalations' | 'sessionTotal' | 'escalationTotal' | 'lastObservedAt'>
+/** Every session without a work item that stopped in the last day, most stops first. */
+function withoutWork(outcomes: readonly Outcome[], settings: DriverRuntimeSettings, now: number): WithoutWorkView[] {
+  return outcomes
+    .flatMap(({ target, decision, facts, record, remote }): WithoutWorkView[] => {
+      const { identity, shadowedBy } = target
+      const stops = recentStops(record.noWorkStops, now)
+      const code = stops.length > 0 && noWorkCode({ identity, ...(shadowedBy !== undefined ? { shadowedBy } : {}), decision, facts, record, policy: remote.policy, settings })
+      return code ? [{ key: record.key, label: sessionLabel(identity), project: identity.project, code, reason: NO_WORK_TEXT[code], stops: stops.length, lastAt: Math.max(...stops) }] : []
+    })
+    .sort((a, b) => b.stops - a.stops || b.lastAt - a.lastAt)
+}
+
+type SessionPart = Pick<DriverView, 'counts' | 'withoutCriteria' | 'withoutWork' | 'withoutWorkTotal' | 'sessions' | 'escalations' | 'sessionTotal' | 'escalationTotal' | 'lastObservedAt'>
 
 /** How long what was seen of the sessions stands for how they are. */
 export const freshForMs = ({ intervalSeconds }: Pick<DriverRuntimeSettings, 'intervalSeconds'>): number => Math.max(STALE_INTERVALS * intervalSeconds * 1000, MIN_STALE_MS)
@@ -69,18 +83,21 @@ function sessionPart(input: ViewInput): SessionPart {
   if (!outcomes) {
     const lastObservedAt = previous?.lastObservedAt ?? null
     if (!previous || !observedLately(previous, settings, now)) return { counts: zeroCounts(), withoutCriteria: 0, sessions: [], escalations: [], sessionTotal: 0, escalationTotal: 0, lastObservedAt }
-    const { counts, withoutCriteria, sessions, escalations, sessionTotal, escalationTotal } = previous
-    return { counts, withoutCriteria, sessions, escalations, sessionTotal, escalationTotal, lastObservedAt }
+    const { counts, withoutCriteria, withoutWork, withoutWorkTotal, sessions, escalations, sessionTotal, escalationTotal } = previous
+    return { counts, withoutCriteria, withoutWork, withoutWorkTotal, sessions, escalations, sessionTotal, escalationTotal, lastObservedAt }
   }
   const counts = zeroCounts()
   for (const o of outcomes) counts[o.record.state] += 1
   const rows = outcomes.map((o) => ({ row: rowOf(o), driven: o.record.work !== null }))
   const driven = rows.filter((r) => r.driven).map((r) => r.row)
   const undecided = rows.map((r) => r.row).filter((row) => needsDecision(row, { now, stallMinutes: settings.stallMinutes }))
+  const leftAlone = withoutWork(outcomes, settings, now)
   return {
     lastObservedAt: input.off ? (previous?.lastObservedAt ?? null) : now,
     counts,
     withoutCriteria: outcomes.filter((o) => lacksCriteria(o, settings)).length,
+    withoutWork: leftAlone.slice(0, MAX_VIEW_SESSIONS),
+    withoutWorkTotal: leftAlone.length,
     sessions: driven.sort(byUrgency).slice(0, MAX_VIEW_SESSIONS),
     sessionTotal: driven.length,
     escalations: undecided.sort(byUrgency).slice(0, MAX_VIEW_SESSIONS),

@@ -173,6 +173,16 @@ describe('adoption', () => {
     })
   }
 
+  it('names the reason, and tells the main checkout from another worktree on the base branch', () => {
+    const codes = [git({ branch: 'main', mainCheckout: true }), git({ branch: 'main', mainCheckout: false }), git({ base: null }), git({ aheadOfBase: null })].map((g) => {
+      const r = adopt(g)
+      return 'none' in r && r.code
+    })
+    assert.deepEqual(codes, ['main-checkout', 'base-branch', 'no-base', 'distance-unknown'])
+    const r = adopt(git(), { defaultCriteria: [] })
+    assert.equal('none' in r && r.code, 'no-criteria')
+  })
+
   it('adopts a dirty tree with no commit yet', () => assert.ok('work' in adopt(git({ aheadOfBase: 0, untracked: 1 }))))
   it('takes the files of the project rules, and refuses file-exists without any', () => {
     const files = adopt(git(), { policy: { base: '', criteria: ['committed', 'file-exists'], files: ['out/a.md', 'out/b.md'], gates: [] } })

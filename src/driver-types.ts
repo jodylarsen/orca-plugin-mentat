@@ -9,6 +9,7 @@
  * Only types live here, so every driver module can import this file without a cycle.
  */
 import type { AgentState } from './protocol'
+import type { NoWorkCode } from './driver-view-types'
 
 /** `off`: no passes. `observe`: passes read and journal what they would do. `act`: passes also do it. */
 export type DriverMode = 'off' | 'observe' | 'act'
@@ -298,6 +299,8 @@ export interface SessionFacts {
   git: GitFact | null
   /** Why `git` is null, when the reader knows: the repository's configuration names a program, for example. */
   gitProblem?: string
+  /** Orca names no repository for the session, so there is nothing for git to read. */
+  noRepository?: true
   /** `'none'`: the forge was asked and has no pull request for the branch. */
   pr: PrFact | 'none' | null
   /** Why `pr` is null: the read failed this pass (`error`), or no forge is set up for the repository's host (`unconfigured`). */
@@ -730,6 +733,8 @@ export interface DriverRecord {
   excusedUntil?: number
   /** The stop of the session that is in the journal already: its status and since when. */
   notedStop?: { status: AgentState; at: number }
+  /** When the session stopped without a work item, in the last day, oldest first, capped. */
+  noWorkStops?: number[]
   /** What the owner can lift, as of the last decision; absent when nothing. */
   holds?: DriverHold[]
   /** Newest last, capped. */
@@ -751,8 +756,10 @@ export interface StopNote {
   heldByRule?: RuleId
   /** Idle time still to pass before the driver acts, in seconds. */
   idleLeftSeconds: number
-  /** How the session's last message was read. `offer`: a question about a step code knows. */
-  message: MessageClass | 'offer'
+  /** How the session's last message was read. `offer`: a question about a step code knows. `not-read`: Orca gave none. */
+  message: MessageClass | 'offer' | 'not-read'
+  /** The session has no work item, and why. There is no step then, and nothing that could keep one back. */
+  noWork?: NoWorkCode
 }
 
 export interface JournalEntry {
@@ -762,7 +769,7 @@ export interface JournalEntry {
   from?: WorkState
   to: WorkState
   rule: RuleId
-  /** `state`: a state change. `stop`: a session stopped with work left. `owner`: something the owner did in the panel. Otherwise the action kind or `alarm`. */
+  /** `state`: a state change. `stop`: a session stopped with work left, or without a work item. `owner`: something the owner did in the panel. Otherwise the action kind or `alarm`. */
   event: 'state' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result' | 'owner' | 'stop'
   /** `would`: observe mode, or an action a guard held back. */
   result: 'done' | 'would' | 'failed' | 'unknown'
@@ -775,4 +782,4 @@ export interface JournalEntry {
   held?: boolean
 }
 
-export type { OpenMerge, DriverSessionView, DriverGateView, DriverGateProjectView, DriverGatesView, DriverView } from './driver-view-types'
+export type { OpenMerge, DriverSessionView, DriverGateView, DriverGateProjectView, DriverGatesView, DriverView, NoWorkCode, WithoutWorkView } from './driver-view-types'

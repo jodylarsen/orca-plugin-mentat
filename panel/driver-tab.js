@@ -127,7 +127,18 @@ function headerHtml(view, ui, nowMs) {
     </section>`
 }
 
-function countsHtml(view, machine) {
+/** The sessions without a work item that stopped in the last day: what the owner may be moving along by hand. */
+function withoutWorkHtml(view, nowMs) {
+  const list = view.withoutWork ?? []
+  if (list.length === 0) return ''
+  const total = view.withoutWorkTotal ?? list.length
+  const rows = list.map((s) => `<li>${esc(s.label)}${s.project ? ` (${esc(s.project)})` : ''}: ${esc(s.reason)}. ${esc(plural(s.stops, 'stop'))}, the last ${esc(fmtAge(nowMs - s.lastAt))}</li>`)
+  const more = total > list.length ? `<div class="ins-k">${esc(`and ${total - list.length} more`)}</div>` : ''
+  return `<div class="ins-k">${esc(plural(total, 'session'))} without a work item stopped in the last day; the driver leaves them alone</div>
+      <ul class="driver-list driver-recent" data-keep-scroll="driver-without-work">${rows.join('')}</ul>${more}`
+}
+
+function countsHtml(view, machine, nowMs) {
   const chips = STATE_ORDER.filter((s) => view.counts[s] > 0).map(
     (s) => `<span class="pill ${stateTone(s)}">${esc(workStateText(machine, s))} <b>${esc(view.counts[s])}</b></span>`
   )
@@ -138,6 +149,7 @@ function countsHtml(view, machine) {
       <div class="card-title"><span>Sessions by State</span></div>
       ${chips.length ? `<div class="driver-chips">${chips.join('')}</div>` : '<div class="ins-k">No sessions counted yet.</div>'}
       ${without}
+      ${withoutWorkHtml(view, nowMs)}
     </section>`
 }
 
@@ -217,7 +229,7 @@ export function driverTabHtml(view, ui = {}, { machine, nowMs = Date.now() } = {
   if (!view) return '<section class="card"><div class="ins-k">The driver has not reported yet.</div></section>'
   return [
     headerHtml(view, ui, nowMs),
-    countsHtml(view, machine),
+    countsHtml(view, machine, nowMs),
     escalationsHtml(view, ui, machine),
     sessionsHtml(view, ui, machine),
     projectRulesHtml(view.gates, ui, criterionLabel),

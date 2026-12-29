@@ -156,6 +156,7 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   if (role.question) return leave('role', 'This is a question session Mentat started.')
   if (role.briefing) return leave('role', 'This is a briefing agent session.')
   if (holds.projectExcluded) return leave('role', 'The project is excluded.')
+  if (ctx.input.facts.noRepository) return leave('no-work', 'There is no work item: Orca names no repository for this session.')
   const { shadowedBy } = ctx.input
   if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(shadowedBy, 80)}.`)
   if (!git) return goneForGood(ctx) ?? gitUnknown(ctx.input.facts)

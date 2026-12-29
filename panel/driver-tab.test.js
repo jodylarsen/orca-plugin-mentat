@@ -216,6 +216,17 @@ test('driver tab: a stuck pass and the chat setting are shown, and nothing when 
   assert.doesNotMatch(render(view({ disabledRules: [] })), /driverDisabledRules/)
 })
 
+test('driver tab: sessions without a work item that stopped are listed with the reason and the count', () => {
+  const row = { key: 'local:s9', label: XSS, project: 'example', code: 'main-checkout', reason: 'it works on the base branch', stops: 3, lastAt: T0 - 60_000 }
+  const html = render(view({ withoutWork: [row, { ...row, label: 'Notes', project: '', stops: 1 }], withoutWorkTotal: 7 }))
+  assert.match(html, /7 sessions without a work item stopped in the last day/)
+  assert.match(html, /\(example\): it works on the base branch\. 3 stops, the last 1 min ago/)
+  assert.match(html, /Notes: it works on the base branch\. 1 stop,/)
+  assert.match(html, /and 5 more/)
+  assert.ok(!html.includes(XSS))
+  assert.doesNotMatch(render(view()), /without a work item/)
+})
+
 test('driver tab: criteria a merge did not verify are marked as such', () => {
   const criteria = [{ id: 'C1', kind: 'gates-pass', status: 'met', evidence: 'PR #1 is merged' }, { id: 'C2', kind: 'pr-merged', status: 'met', evidence: 'merged' }]
   const html = render(view({ sessions: [session({ state: 'merged', criteria, unverified: ['gates-pass'] })] }))

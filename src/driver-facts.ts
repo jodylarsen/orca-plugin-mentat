@@ -86,6 +86,14 @@ function splitWorktreeId(worktreeId: string | undefined): { repo?: string; path?
   return { repo: str(worktreeId.slice(0, at).split(/[\\/]/).at(-1)), path: str(worktreeId.slice(at + 2)) }
 }
 
+/** What a session is called, and by what it is reached. */
+function namesOf(a: Json, handle: string | undefined): Pick<SessionIdentity, 'handle' | 'agent' | 'label' | 'paneKey'> {
+  const agent = str(a.agent)
+  const label = str(a.title) ?? str(a.workspace)
+  const paneKey = str(a.paneKey)
+  return { ...(handle ? { handle } : {}), ...(agent ? { agent } : {}), ...(label ? { label } : {}), ...(paneKey ? { paneKey } : {}) }
+}
+
 /**
  * Who a session is. Null when Orca gives no session ID (a terminal agent before its first report),
  * no worktree path or no project.
@@ -99,9 +107,6 @@ export function sessionIdentity(agent: unknown, terminal: unknown | undefined, h
   const project = (str(a.repo) ?? fromId.repo)?.toLowerCase()
   if (!sessionId || !worktreePath || !project) return null
   const handle = isChat(a) ? undefined : str(t.handle) ?? str(a.terminalHandle)
-  const agentName = str(a.agent)
-  const label = str(a.title) ?? str(a.workspace)
-  const paneKey = str(a.paneKey)
   return {
     key: `${host}:${sessionId}`,
     host,
@@ -109,11 +114,22 @@ export function sessionIdentity(agent: unknown, terminal: unknown | undefined, h
     kind: isChat(a) ? 'chat' : 'terminal',
     project,
     worktreePath,
-    ...(handle ? { handle } : {}),
-    ...(agentName ? { agent: agentName } : {}),
-    ...(label ? { label } : {}),
-    ...(paneKey ? { paneKey } : {})
+    ...namesOf(a, handle)
   }
+}
+
+/**
+ * Who a session is that Orca places in no repository (a folder, or nowhere). It has no work to drive,
+ * only stops to count. Null when it has a repository or no session ID, and when only a part of the
+ * answer is there: what is missing then is not known.
+ */
+export function folderSessionIdentity(agent: unknown, terminal: unknown | undefined, host: string): SessionIdentity | null {
+  const a = rec(agent)
+  const sessionId = str(a.orcaSessionId)
+  const { repo, path } = splitWorktreeId(str(a.worktreeId))
+  if (!sessionId || str(a.repo) || repo || path) return null
+  const handle = isChat(a) ? undefined : str(rec(terminal).handle) ?? str(a.terminalHandle)
+  return { key: `${host}:${sessionId}`, host, sessionId, kind: isChat(a) ? 'chat' : 'terminal', project: '', worktreePath: '', ...namesOf(a, handle) }
 }
 
 /** The worktree an agent row is in, also when it has no session ID yet. */

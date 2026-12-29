@@ -110,8 +110,8 @@ describe('the line about a stop', () => {
     assert.deepEqual(stops()[0].stop?.guards, ['idle-time', 'chat'])
   })
 
-  it('has no step where code waits, and is not written for finished work or a session without any', async () => {
-    const { world, pass, stops } = setup([session('s1'), tree()], [session('s2', { project: 'other' }), tree({ branch: 'main', aheadOfBase: 0 })])
+  it('has no step where code waits, and is not written for finished work', async () => {
+    const { world, pass, stops } = setup([session('s1'), tree()])
     world.pr = pullRequest({ ci: 'pending' })
     await pass(observing)
     assert.deepEqual(stops().map((e) => [e.key, e.rule, e.stop?.step, e.detail]), [['local:s1', 'wait-ci', undefined, 'due: nothing code can ask for']])

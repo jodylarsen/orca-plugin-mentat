@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {
   agentWorktree,
+  folderSessionIdentity,
   holdFact,
   listSessions,
   readFileFacts,
@@ -110,6 +111,8 @@ export interface World {
   /** When the reads began: they are at least this fresh. */
   at: number
   entries: SessionEntry[]
+  /** Sessions Orca places in no repository: never driven, only their stops are counted. */
+  homeless: SessionEntry[]
   /** The rows of `agent list` whose agent is in a turn, waits for input or cannot be told, by worktree. */
   busy: ReadonlyArray<{ place: string; agent: unknown }>
   /** Session IDs Orca lists, also of sessions without a usable identity. */
@@ -125,18 +128,18 @@ function field(value: unknown, key: string): unknown {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>)[key] : undefined
 }
 
-function readEntry(agent: unknown, terminals: readonly unknown[], roles: RoleSources): SessionEntry | null {
+function readEntry(agent: unknown, terminals: readonly unknown[], roles: RoleSources, identityOf: typeof sessionIdentity): SessionEntry | null {
   const host = field(agent, 'hostId')
   if (host !== undefined && host !== null && host !== LOCAL_HOST) return null
   const terminal = terminalOf(agent, terminals)
-  const read = sessionIdentity(agent, terminal, LOCAL_HOST)
+  const read = identityOf(agent, terminal, LOCAL_HOST)
   if (!read) return null
   const identity = read.label ? { ...read, label: cleanText(read.label) } : read
   const updatedAt = field(agent, 'updatedAt')
   const role = roleFact(identity, roles)
   return {
     identity,
-    place: canonicalPath(identity.worktreePath),
+    place: identity.worktreePath ? canonicalPath(identity.worktreePath) : '',
     agent,
     terminal,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : 0,
@@ -199,13 +202,13 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
   const unread = unreadRoles(roles)
   if (unread.length > 0) return { ok: false, reason: `it is not known which are ${unread.join(' and ')}` }
   const holds = deps.holds()
-  const entries = listing.agents.flatMap((agent) => readEntry(agent, listing.terminals, roles) ?? [])
+  const read = (identityOf: typeof sessionIdentity): SessionEntry[] => listing.agents.flatMap((agent) => readEntry(agent, listing.terminals, roles, identityOf) ?? [])
   const listed = new Set(listing.agents.map((a) => field(a, 'orcaSessionId')).filter((id): id is string => typeof id === 'string'))
   const problems = [
     ...('error' in holds ? [`what holds sessions back could not be read (${cleanText(holds.error)})`] : []),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
-  return { ok: true, world: { at: now, entries, busy: busyAgents(listing.agents, listing.terminals, waits), listed, waits, roles, holds: 'error' in holds ? null : holds.sources, problems } }
+  return { ok: true, world: { at: now, entries: read(sessionIdentity), homeless: read(folderSessionIdentity), busy: busyAgents(listing.agents, listing.terminals, waits), listed, waits, roles, holds: 'error' in holds ? null : holds.sources, problems } }
 }
 
 // ---------------------------------------------------------------------------
@@ -290,6 +293,8 @@ export interface Target {
   /** Null once Orca no longer lists the session. */
   entry: SessionEntry | null
   shadowedBy?: string
+  /** Orca places the session in no repository. */
+  noRepository?: true
   /** The session is gone and so is its worktree. */
   worktreeGone?: boolean
 }
@@ -352,6 +357,7 @@ async function readPullRequest(ctx: FactContext, git: GitFact, pin: ProjectPolic
 /** `fresh`: the forge is asked now, past the memory of its answers, as before an action. */
 export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null, fresh = false): Promise<RemoteFacts> {
   const { identity } = target
+  if (target.noRepository) return { git: null, mergeBase: null, policy: null, ...NOT_READ }
   const policy = projectPolicy(ctx.rules, identity.project)
   const read = await ctx.readGit(identity.worktreePath, policy?.base ?? '')
   if (!read) {
@@ -478,6 +484,7 @@ export function completeFacts(input: FactInput): SessionFacts {
     reviewSource,
     gates: gatesFact(input),
     ...(target.worktreeGone ? { worktreeGone: true } : {}),
+    ...(target.noRepository ? { noRepository: true } : {}),
     files: files.length > 0 ? (ctx.deps.readFiles ?? readFileFacts)(identity.worktreePath, files) : {}
   }
 }

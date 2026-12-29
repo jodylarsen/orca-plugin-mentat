@@ -12,6 +12,7 @@ import type {
   GateFailure,
   GatesFact,
   GitFact,
+  NoWorkCode,
   PrFact,
   ProjectPolicy,
   ReviewFact,
@@ -224,21 +225,21 @@ export function adoptWork(input: {
   policy: ProjectPolicy | null
   defaultCriteria: readonly CriterionKind[]
   now: number
-}): { work: WorkItem } | { none: string; unfinished: boolean } {
+}): { work: WorkItem } | { none: string; code: NoWorkCode; unfinished: boolean } {
   const { git, policy } = input
   const base = baseBranch(policy, git)
   const dirty = git.dirty > 0 || git.untracked > 0
   const distance = comparedWith(git, base) ? git.aheadOfBase : null
   const ahead = (distance ?? 0) > 0
-  const none = (reason: string): { none: string; unfinished: boolean } => ({ none: reason, unfinished: dirty || ahead })
-  if (!git.branch) return none('HEAD is not on a branch')
-  if (!base) return none('the base branch could not be resolved')
-  if (git.branch === base) return none(`the worktree is on the base branch ${quoteName(base)}`)
+  const none = (code: NoWorkCode, reason: string): { none: string; code: NoWorkCode; unfinished: boolean } => ({ none: reason, code, unfinished: dirty || ahead })
+  if (!git.branch) return none('no-branch', 'HEAD is not on a branch')
+  if (!base) return none('no-base', 'the base branch could not be resolved')
+  if (git.branch === base) return none(git.mainCheckout ? 'main-checkout' : 'base-branch', `the worktree is on the base branch ${quoteName(base)}`)
   if (!dirty && !ahead && !mergedAtTip(input.pr, git, base)) {
-    return none(distance === null ? 'the distance to the base branch is not known' : 'the branch has no change of its own')
+    return distance === null ? none('distance-unknown', 'the distance to the base branch is not known') : none('no-change', 'the branch has no change of its own')
   }
   const found = defaultWorkCriteria(policy, input.defaultCriteria)
-  if ('none' in found) return none(found.none)
+  if ('none' in found) return none('no-criteria', found.none)
   return { work: newWorkItem({ identity: input.identity, git, policy, criteria: found.criteria, source: 'default', now: input.now }) }
 }
 

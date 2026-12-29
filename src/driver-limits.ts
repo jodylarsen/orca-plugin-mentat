@@ -14,3 +14,5 @@ export const MAX_FILES = 20
 export const MAX_FILE_PATH = 200
 /** Work items a session is remembered for after it went to another branch. */
 export const MAX_PAST_WORK = 10
+/** Stops of a session without a work item that its record keeps: one day of them. */
+export const MAX_NO_WORK_STOPS = 200

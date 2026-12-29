@@ -97,6 +97,36 @@ export interface DriverGatesView {
   active?: DriverGateProjectView[]
 }
 
+/**
+ * Why a session has no work item, by name, so that the journal can be counted. `main-checkout`: on the
+ * base branch in the repository's main checkout; `base-branch`: the same in a worktree of its own.
+ */
+export type NoWorkCode =
+  | 'no-repository'
+  | 'git-unread'
+  | 'main-checkout'
+  | 'base-branch'
+  | 'no-change'
+  | 'distance-unknown'
+  | 'no-branch'
+  | 'no-base'
+  | 'no-criteria'
+  | 'other-session'
+
+/** A session the driver leaves alone because it has no work item, and how often it stopped in the last day. */
+export interface WithoutWorkView {
+  key: string
+  label: string
+  /** Empty when Orca names no repository. */
+  project: string
+  code: NoWorkCode
+  /** The code in the owner's words. */
+  reason: string
+  stops: number
+  /** The newest stop. */
+  lastAt: number
+}
+
 export interface DriverView {
   mode: DriverMode
   /** The driver's loop holds its lock and is scheduled. */
@@ -119,6 +149,10 @@ export interface DriverView {
   counts: Record<string, number>
   /** Sessions with unfinished-looking work and no completion criteria. */
   withoutCriteria: number
+  /** Sessions without a work item that stopped in the last day, most stops first, capped. */
+  withoutWork?: WithoutWorkView[]
+  /** How many there are when `withoutWork` was capped. */
+  withoutWorkTotal?: number
   /** When sessions were last judged. A pass that failed before judging leaves it alone; `lastPassAt` is the last attempt. */
   lastObservedAt?: number | null
   /** Driven sessions, most urgent first, capped. */

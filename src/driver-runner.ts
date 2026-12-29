@@ -201,11 +201,14 @@ function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: Rea
     })
 }
 
-function liveTargets(world: World, driven: ReadonlyMap<string, SessionIdentity>): Target[] {
-  return world.entries.map((entry) => {
+function liveTargets(world: World, driven: ReadonlyMap<string, SessionIdentity>, records: ReadonlyMap<string, DriverRecord>): Target[] {
+  // A session that had a worktree before is not looked at while Orca names none: its work stays as it was.
+  const homeless = world.homeless.filter(({ identity }) => !records.get(identity.key)?.worktreePath).map((entry): Target => ({ identity: entry.identity, entry, noRepository: true }))
+  const placed = world.entries.map((entry) => {
     const shadowedBy = shadowOf(entry, driven)
     return { identity: entry.identity, entry, ...(shadowedBy !== undefined ? { shadowedBy } : {}) }
   })
+  return [...placed, ...homeless]
 }
 
 /** A message whose sending was never settled may have arrived: it counts for the limits of every session. */
@@ -228,7 +231,7 @@ async function judgeSessions(run: PassRun): Promise<void> {
   enterLostMessages(run, listed.records)
   const records = new Map(listed.records.map((r) => [r.key, r]))
   const driven = drivenByWorktree(world.entries, records)
-  const targets = [...liveTargets(world, driven), ...goneTargets(run, listed.records, driven)]
+  const targets = [...liveTargets(world, driven, records), ...goneTargets(run, listed.records, driven)]
   await eachLimited(targets, CONCURRENCY, async (target) => {
     try {
       const remote = await collectRemoteFacts(run.ctx, target, records.get(target.identity.key) ?? null)

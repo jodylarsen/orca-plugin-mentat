@@ -11,9 +11,9 @@ import { gitFactProblem } from './driver-git'
 import { canonicalPath, sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts'
 import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, type Plan, type SecondLook } from './driver-pass-look'
 import { entryFor, errorText, journal, updateOutcome, type GateRunRequest, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
-import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, NudgeRecord } from './driver-types'
+import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, NoWorkCode, NudgeRecord } from './driver-types'
 import { dueAdvisoryGates, gateCommandHash, isDiffGuardsGate } from './quality-gates'
-import { currentStop, hasOpenWork, stopNote, stopText } from './driver-stops'
+import { currentStop, hasOpenWork, noWorkCode, noWorkNote, stopNote, stopText, withStop } from './driver-stops'
 import { recordNudge, withAdvisoryRun, withIntent } from './session-driver'
 import { isTimeWait } from './session-driver-guards'
 
@@ -322,14 +322,23 @@ async function startGates(run: PassRun, plans: readonly Plan[]): Promise<void> {
   }
 }
 
-/** Write down once that the session stopped with work left, before anything is sent. */
+/** Why the session has no work item. Null too while it cannot be told whether it is paused. */
+function noWorkOf(run: PassRun, { target, facts, record, remote, decision }: Outcome): NoWorkCode | null {
+  if (!run.world.holds) return null
+  return noWorkCode({ identity: target.identity, ...(target.shadowedBy !== undefined ? { shadowedBy: target.shadowedBy } : {}), decision, facts, record, policy: remote.policy, settings: run.deps.settings })
+}
+
+/** Write down once that the session stopped with work left, or without a work item, before anything is sent. */
 function noteStop(run: PassRun, { o, decision }: Plan): void {
-  const found = o.record.work && hasOpenWork(decision, o.facts) ? currentStop(o.facts, o.record.notedStop) : null
+  const code = noWorkOf(run, o)
+  const isWatched = code !== null || (o.record.work !== null && hasOpenWork(decision, o.facts))
+  const found = isWatched ? currentStop(o.facts, o.record.notedStop) : null
   if (!found || isDeepStrictEqual(found.stop, o.record.notedStop)) return
   const { stop, isNew } = found
   // Stored first: a line that is missing is better than one that comes again in every pass.
-  if (!updateOutcome(run, o, (r) => ({ ...r, notedStop: stop })) || !isNew) return
-  const note = stopNote(decision, o.facts, stop, run.deps.settings, run.now)
+  const counted = (r: DriverRecord): Partial<DriverRecord> => (isNew && code ? { noWorkStops: withStop(r.noWorkStops, stop.at, run.now) } : {})
+  if (!updateOutcome(run, o, (r) => ({ ...r, notedStop: stop, ...counted(r) })) || !isNew) return
+  const note = code ? noWorkNote(code, o.facts, stop) : stopNote(decision, o.facts, stop, run.deps.settings, run.now)
   journal(run, [entryFor(run, { target: o.target, decision }, { event: 'stop', result: 'done', stop: note, detail: stopText(note) })])
 }
 

@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { MAX_CRITERIA, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT } from './driver-limits'
+import { MAX_CRITERIA, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT } from './driver-limits'
 import type { DriverRecord, JournalEntry } from './driver-types'
 import { CRITERION_KINDS } from './work-item'
 import { WORK_STATES } from './work-states'
@@ -237,6 +237,7 @@ const RECORD_CHECKS: Record<string, Check> = {
   slotWait: optional(shape({ since: isNumber, tip: isText })),
   excusedUntil: optional(isNumber),
   notedStop: optional(shape({ status: isText, at: isNumber })),
+  noWorkStops: optional(listOf(isNumber, MAX_NO_WORK_STOPS)),
   lastProgressAt: isNumber,
   lastSeenAt: isNumber,
   step: optional(shape({ rule: isText, factsKey: isText, progressKey: isText })),
