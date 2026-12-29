@@ -293,7 +293,8 @@ exit routine is just not asked for.
 
 The **facts key** is a hash of the state and the facts behind it (tip, dirty flags, upstream
 distance, base, pull request number, head, base and CI state, draft and conflict flags, verdict and
-round, gate failures and due gates). Time and session status are not in it. It keeps alarms and
+round, and, when the work asks for `gates-pass`, gate failures and due gates). Time and session status
+are not in it, nor is what an advisory run finds. It keeps alarms and
 journal entries from repeating.
 
 The **progress key** is what nudges are counted by: the rule, the work item and only the facts that

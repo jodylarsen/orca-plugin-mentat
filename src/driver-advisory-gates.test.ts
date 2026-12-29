@@ -197,6 +197,24 @@ describe('a pass with advisory gates', () => {
     assert.deepEqual(held(), ['true undraft', 'true merge'], 'the results are no news about the message')
   })
 
+  it('raises an escalation once when the project waived its gates, whatever their run finds', async () => {
+    const required = { ...LINT, required: true }
+    const { dir, world, deps, pass, journal } = setup({ base: 'main', gates: [required], gatesWaived: true, criteria: ['committed', 'pushed', 'pr-open', 'pr-merged'] }, [session('s1'), tree()])
+    world.pr = pullRequest({ closed: true })
+    await pass()
+    world.now += 2 * MINUTE
+    await pass()
+    assert.deepEqual([world.started.length, world.started[0]?.advisory, journal('escalate').length, world.notes.length], [1, true, 1, 1])
+    for (const passed of [false, true]) {
+      world.job = null
+      const record = recordOf(dir, 's1')
+      writeRecord(deps.paths, withAdvisoryRun(withReceipts(record, [{ ...receipt(required, passed), at: world.now }]), null), record.rev)
+      world.now += 2 * MINUTE
+      await pass()
+    }
+    assert.deepEqual([recordOf(dir, 's1').rule, journal('escalate').length, world.notes.length], ['pr-closed', 1, 1])
+  })
+
   it('forgets a run whose job is gone', async () => {
     const { world, pass } = setup(ADVISORY, [session('s1'), tree()])
     await pass()

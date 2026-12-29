@@ -57,8 +57,9 @@ export const DEFAULT_DRIVER_SETTINGS: DriverSettings = {
 /**
  * A hash of the state and the facts behind it: 16 hex characters. Time, the session's status and its
  * last message are not in it, so a session that ignores a nudge keeps its key and runs into the cap.
+ * `asksForGates` false: nothing waits for the project's gates, so what a run of them finds is no news.
  */
-export function computeFactsKey(state: WorkState, facts: SessionFacts): string {
+export function computeFactsKey(state: WorkState, facts: SessionFacts, asksForGates = true): string {
   const { git, pr, review, gates } = facts
   const basis = [
     state,
@@ -71,8 +72,8 @@ export function computeFactsKey(state: WorkState, facts: SessionFacts): string {
       gates.configured,
       gates.approved,
       gates.tip,
-      [...gates.due].sort(),
-      gates.failing.map((f) => `${f.id}:${f.exit}:${f.timedOut}`).sort()
+      asksForGates ? [...gates.due].sort() : [],
+      asksForGates ? gates.failing.map((f) => `${f.id}:${f.exit}:${f.timedOut}`).sort() : []
     ],
     Object.keys(facts.files)
       .sort()
@@ -435,7 +436,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const ctx = buildContext(input, base, resolved)
   const { verdict: ruled, roundCap, workStep } = applyRules(ctx)
   // The key of the state the rules gave: at a nudge cap it stays the key the nudges were counted for.
-  const factsKey = computeFactsKey(ruled.state, facts)
+  const factsKey = computeFactsKey(ruled.state, facts, ctx.criteria.some((c) => c.kind === 'gates-pass'))
   const guards = applyGuards(ctx, ruled, factsKey)
   const { verdict, actions: guarded, held, step } = guards
 
