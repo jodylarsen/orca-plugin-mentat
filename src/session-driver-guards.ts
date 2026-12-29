@@ -3,7 +3,7 @@
  * guards on the session and the settings, and the budgets that keep nudges bounded. Pure.
  */
 import { createHash } from 'node:crypto'
-import type { DriverRecord, DueStep, DriverSettings, NudgeRecord, RuleId, SessionFacts, SessionIdentity } from './driver-types'
+import type { DriverRecord, DueStep, DriverSettings, GuardId, NudgeRecord, RuleId, SessionFacts, SessionIdentity } from './driver-types'
 import type { NudgeStep } from './session-driver-nudges'
 import { quoteName } from './work-item'
 
@@ -29,29 +29,36 @@ export type Due = { kind: 'nudge'; step: NudgeStep } | { kind: 'run-gates'; gate
 /** Statuses in which no turn runs and nobody is asked anything. */
 const IDLE_STATUSES: ReadonlySet<string> = new Set(['done', 'idle', 'error'])
 
-/** Guards 1 to 4 and the gate run's own condition: why the action may not go out now. */
-export function heldReason(input: GuardInput, due: Due): string | null {
-  const { settings, identity, facts, record, now } = input
+/** Something that keeps an action back. */
+export interface Held {
+  guard: GuardId
+  reason: string
+}
+
+type Finding = [guard: GuardId, reason: string | false]
+
+/** Guards 1 to 4 and the gate run's own condition, in their order: everything that keeps the action back now. */
+export function heldGuards({ settings, identity, facts, record, now }: GuardInput, due: Due): Held[] {
   const { session, holds, git } = facts
-  if (settings.mode !== 'act') return settings.mode === 'off' ? 'the driver is off' : 'observe mode'
-  if (!settings.actProjects.has(identity.project)) return `the driver may not act in project ${quoteName(identity.project, 80)}`
-  if (!session.reachable) return 'the session cannot be reached'
-  if (session.permissionWait === true) return 'the session waits on a prompt'
-  // A chat's status says when it waits; a terminal's prompt has to be looked at.
-  if (session.kind === 'terminal' && session.permissionWait === null) return 'could not tell whether the session waits on a prompt'
-  if (holds.ownerQuestionOpen) return 'an owner question from this session is open'
-  if (session.siblingBusy) return 'another session in this worktree is in a turn or waits for input'
-  if (!IDLE_STATUSES.has(session.status)) return `the session is not idle (status ${session.status})`
   const idleMs = now - session.statusSince
-  if (idleMs < settings.idleMinutes * MINUTE_MS) {
-    return `idle for ${Math.max(0, Math.floor(idleMs / MINUTE_MS))} of ${settings.idleMinutes} minutes`
-  }
-  if (session.ownerDraft === true) return 'the owner has unsent text in the session'
-  if (record?.intent) return 'an earlier action is not confirmed yet'
-  // Whether the owner is typing in a chat cannot be read, and what is not known holds.
-  if (session.kind === 'chat' && !settings.driveChats) return 'chats are not driven (driverDriveChats is off)'
-  if (due.kind === 'run-gates' && git && git.dirty + git.untracked > 0) return 'the worktree is not clean'
-  return null
+  const list: Finding[] = [
+    ['mode', settings.mode !== 'act' && (settings.mode === 'off' ? 'the driver is off' : 'observe mode')],
+    ['project', !settings.actProjects.has(identity.project) && `the driver may not act in project ${quoteName(identity.project, 80)}`],
+    ['unreachable', !session.reachable && 'the session cannot be reached'],
+    ['prompt', session.permissionWait === true && 'the session waits on a prompt'],
+    // A chat's status says when it waits; a terminal's prompt has to be looked at.
+    ['prompt-unknown', session.kind === 'terminal' && session.permissionWait === null && 'could not tell whether the session waits on a prompt'],
+    ['owner-question', holds.ownerQuestionOpen && 'an owner question from this session is open'],
+    ['sibling-busy', session.siblingBusy === true && 'another session in this worktree is in a turn or waits for input'],
+    ['not-idle', !IDLE_STATUSES.has(session.status) && `the session is not idle (status ${session.status})`],
+    ['idle-time', idleMs < settings.idleMinutes * MINUTE_MS && `idle for ${Math.max(0, Math.floor(idleMs / MINUTE_MS))} of ${settings.idleMinutes} minutes`],
+    ['draft', session.ownerDraft === true && 'the owner has unsent text in the session'],
+    ['earlier-action', Boolean(record?.intent) && 'an earlier action is not confirmed yet'],
+    // Whether the owner is typing in a chat cannot be read, and what is not known holds.
+    ['chat', session.kind === 'chat' && !settings.driveChats && 'chats are not driven (driverDriveChats is off)'],
+    ['dirty', due.kind === 'run-gates' && git !== null && git.dirty + git.untracked > 0 && 'the worktree is not clean']
+  ]
+  return list.flatMap(([guard, reason]) => (reason === false ? [] : [{ guard, reason }]))
 }
 
 /** Why a due run of gates waits, once nothing about the session holds it: one slot serves the whole machine. */
@@ -113,7 +120,7 @@ export interface NudgeBudget {
   /** A cap is reached: the reason. `daily`: only time lifts it, not the owner's reset. */
   capped?: { rule: 'nudge-cap' | 'send-refused'; reason: string; daily?: boolean }
   /** Not yet, or not again: the reason. */
-  held?: string
+  held?: Held
   /** An earlier message about this step may or may not have arrived. */
   uncertain?: boolean
 }
@@ -142,17 +149,17 @@ export function nudgeBudget({ settings, now, record }: GuardInput, step: BudgetS
   if (refused.count >= MAX_REFUSED_IN_ROW && now - refused.lastAt < DAY_MS) {
     return { sent, max, capped: { rule: 'send-refused', reason: `Orca refused ${refused.count} messages about this step in a row` } }
   }
-  if (step.exitAsked) return { sent, max, held: 'the exit routine was already asked for' }
+  if (step.exitAsked) return { sent, max, held: { guard: 'exit-asked', reason: 'the exit routine was already asked for' } }
   const today = countedNudges(record).filter((n) => now - n.at < DAY_MS).length
   const dayText = `${today} nudges went to this session in 24 hours (limit ${settings.maxNudgesPerDay})`
   const dayReached = today >= settings.maxNudgesPerDay
-  if (step.rule === 'exit-routine') return { sent, max, ...(dayReached ? { held: dayText } : {}) }
+  if (step.rule === 'exit-routine') return { sent, max, ...(dayReached ? { held: { guard: 'daily-limit' as const, reason: dayText } } : {}) }
   if (sent < max && same.some((n) => n.result === 'unknown')) {
-    return { sent, max, uncertain: true, held: 'it is not known whether the last message about this step arrived, so it is not sent again until the work moves' }
+    return { sent, max, uncertain: true, held: { guard: 'uncertain', reason: 'it is not known whether the last message about this step arrived, so it is not sent again until the work moves' } }
   }
   const sinceLast = now - Math.max(...same.map((n) => n.at), -Infinity)
   if (sinceLast <= settings.renudgeMinutes * MINUTE_MS) {
-    return { sent, max, held: `last nudge ${Math.max(0, Math.floor(sinceLast / MINUTE_MS))} of ${settings.renudgeMinutes} minutes ago` }
+    return { sent, max, held: { guard: 'renudge-time', reason: `last nudge ${Math.max(0, Math.floor(sinceLast / MINUTE_MS))} of ${settings.renudgeMinutes} minutes ago` } }
   }
   if (sent >= max) return { sent, max, capped: { rule: 'nudge-cap', reason: `${sent} nudges for the same step brought no change` } }
   return dayReached ? { sent, max, capped: { rule: 'nudge-cap', reason: dayText, daily: true } } : { sent, max }

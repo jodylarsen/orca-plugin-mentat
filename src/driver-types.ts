@@ -523,6 +523,35 @@ export interface DriverSettings {
   driveChats?: boolean
 }
 
+/** What can keep a due action back, by name, so that the journal can be counted. In the order they are asked, the budgets last. */
+export type GuardId =
+  | 'mode'
+  | 'project'
+  | 'unreachable'
+  | 'prompt'
+  | 'prompt-unknown'
+  | 'owner-question'
+  | 'sibling-busy'
+  | 'not-idle'
+  | 'idle-time'
+  | 'draft'
+  | 'earlier-action'
+  | 'chat'
+  | 'dirty'
+  | 'gate-slot'
+  | 'exit-asked'
+  | 'uncertain'
+  | 'renudge-time'
+  | 'daily-limit'
+  | 'nudge-cap'
+  | 'send-refused'
+
+/** The step the work itself needs next, also while something about the session hides it (a question, a cut-off turn). */
+export interface WorkStep {
+  rule: RuleId
+  progressKey: string
+}
+
 export type DriverAction =
   /** A fixed message to the session. */
   | { kind: 'nudge'; rule: RuleId; subject: string; body: string }
@@ -556,6 +585,10 @@ export interface DriverDecision {
   actions: DriverAction[]
   /** Why a due action was not taken this pass ("idle for 3 of 10 minutes", "observe mode"). */
   held?: string
+  /** The same by name: every guard that keeps the due action back, the first one first. Absent when none does. */
+  guards?: GuardId[]
+  /** The step the work itself needs next; absent when code has none. */
+  workStep?: WorkStep
   alarms: DriverAlarm[]
   /** Hash of the facts the decision rests on. The same key is never nudged more than `maxNudgesPerFacts` times. */
   factsKey: string
@@ -692,12 +725,31 @@ export interface DriverRecord {
   slotWait?: { since: number; tip: string }
   /** Until when time passed that does not count towards a stall: a wait for the gate slot, or a run of the work's own gates. */
   excusedUntil?: number
+  /** The stop of the session that is in the journal already: its status and since when. */
+  notedStop?: { status: AgentState; at: number }
   /** What the owner can lift, as of the last decision; absent when nothing. */
   holds?: DriverHold[]
   /** Newest last, capped. */
   pastWork?: PastWork[]
   /** Increases on every write; a writer that read an older `rev` does not overwrite. */
   rev: number
+}
+
+/** A session stopped while its work lacks a criterion: what was due and what kept it back, before any message. No text of the session. */
+export interface StopNote {
+  /** When it stopped, ms since the epoch. */
+  since: number
+  /** The step the work itself needed; absent when code had none. `progressKey` is what its messages are counted by. */
+  step?: RuleId
+  progressKey?: string
+  /** What kept the message or gate run back, the first one first. */
+  guards: GuardId[]
+  /** The rule that let the step wait before any guard was asked: a question to the owner, a prompt, a blocker. Absent with no `guards` either: nothing kept the step back. */
+  heldByRule?: RuleId
+  /** Idle time still to pass before the driver acts, in seconds. */
+  idleLeftSeconds: number
+  /** How the session's last message was read. `offer`: a question about a step code knows. */
+  message: MessageClass | 'offer'
 }
 
 export interface JournalEntry {
@@ -707,13 +759,15 @@ export interface JournalEntry {
   from?: WorkState
   to: WorkState
   rule: RuleId
-  /** `state`: a state change. `owner`: something the owner did in the panel. Otherwise the action kind or `alarm`. */
-  event: 'state' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result' | 'owner'
+  /** `state`: a state change. `stop`: a session stopped with work left. `owner`: something the owner did in the panel. Otherwise the action kind or `alarm`. */
+  event: 'state' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result' | 'owner' | 'stop'
   /** `would`: observe mode, or an action a guard held back. */
   result: 'done' | 'would' | 'failed' | 'unknown'
   mode: DriverMode
   factsKey?: string
   detail?: string
+  /** `stop` only. */
+  stop?: StopNote
   /** `would` only: the action was due and something held it back, which `detail` names. Absent: it would have gone out now. */
   held?: boolean
 }

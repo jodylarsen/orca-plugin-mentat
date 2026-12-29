@@ -50,7 +50,7 @@ test('driver tab: every dynamic field is escaped', () => {
     mode: XSS, error: XSS, watchdog: XSS, driveChats: XSS, actProjects: [XSS], settingsProblems: [XSS], sessions: [s, { ...s, prUrl: XSS }], escalations: [s, { ...s, key: `${XSS}2` }], counts: { blocked: XSS },
     sessionTotal: XSS, escalationTotal: XSS, lastObservedAt: XSS,
     gates: rules({ file: XSS, sha256: XSS, problems: [XSS], projects: [project], active: [project] }),
-    recent: [entry, { ...entry, event: XSS, result: XSS }, { ...entry, event: 'alarm' }, { ...entry, event: 'owner' }]
+    recent: [entry, { ...entry, event: XSS, result: XSS }, { ...entry, event: 'alarm' }, { ...entry, event: 'stop' }, { ...entry, event: 'owner' }]
   })
   const editor = { key: XSS, workKey: XSS, workRev: XSS, kinds: ['file-exists'], files: [XSS], draft: XSS, problem: XSS, pathsUnknown: true }
   const uis = [
@@ -290,6 +290,7 @@ test('driver tab: journal lines tell sent, would, held and alarm apart', () => {
   assert.equal(journalText({ ...e, result: 'would', detail: 'idle for 3 of 10 minutes' }, machine), 'held a message back (needs a push): idle for 3 of 10 minutes')
   assert.equal(journalText({ ...e, event: 'state', from: 'needs_commit' }, machine), 'needs a commit → needs a push')
   assert.equal(journalText({ ...e, event: 'alarm', detail: 'no commit for 90 minutes' }, machine), 'alarm: no commit for 90 minutes')
+  assert.equal(journalText({ ...e, event: 'stop', detail: 'due: push' }, machine), 'stopped (needs a push): due: push')
   assert.equal(journalText({ ...e, event: 'owner', detail: 'you accepted the work' }, machine), 'recorded your action (needs a push): you accepted the work')
 })
 

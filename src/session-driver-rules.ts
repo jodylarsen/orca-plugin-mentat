@@ -466,6 +466,8 @@ function pipelineRules(ctx: WorkContext): Verdict {
 export interface Judged {
   verdict: Verdict
   roundCap?: RoundCap
+  /** The rule of the step the work itself needs, whatever hides it. */
+  workStep?: RuleId
 }
 
 export function applyRules(ctx: Context): Judged {
@@ -486,5 +488,5 @@ export function applyRules(ctx: Context): Judged {
   const cap = pipeline.cap ?? ctx.roundCap
   const due = pipeline.due ? pipeline.rule : null
   const verdict = lostRule(withWork) ?? sessionRules(withWork, due) ?? interruptedRule(withWork, pipeline) ?? pipeline
-  return { verdict, ...(cap ? { roundCap: cap } : {}) }
+  return { verdict, ...(due ? { workStep: due } : {}), ...(cap ? { roundCap: cap } : {}) }
 }

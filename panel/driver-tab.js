@@ -188,6 +188,7 @@ export function journalText(entry, machine) {
   const to = workStateText(machine, entry.to)
   const detail = entry.detail ? `: ${entry.detail}` : ''
   if (entry.event === 'alarm') return `alarm${detail || ` while ${to}`}`
+  if (entry.event === 'stop') return `stopped (${to})${detail}`
   if (entry.event === 'state') return `${entry.from ? `${workStateText(machine, entry.from)} → ${to}` : `now ${to}`}${detail}`
   const texts = own(EVENT_TEXT, entry.event, null)
   const result = entry.result === 'would' && (entry.held === true || entry.mode === 'act') ? 'held' : entry.result

@@ -236,6 +236,7 @@ const RECORD_CHECKS: Record<string, Check> = {
   advisoryRun: optional(isIntent),
   slotWait: optional(shape({ since: isNumber, tip: isText })),
   excusedUntil: optional(isNumber),
+  notedStop: optional(shape({ status: isText, at: isNumber })),
   lastProgressAt: isNumber,
   lastSeenAt: isNumber,
   step: optional(shape({ rule: isText, factsKey: isText, progressKey: isText })),

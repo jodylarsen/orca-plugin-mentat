@@ -7,8 +7,8 @@
  * state. A fact that was not read is never taken as met, as "none" or as passed.
  */
 import { createHash } from 'node:crypto'
-import type { CriterionKind, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
-import { heldReason, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, type BudgetStep, type NudgeBudget } from './session-driver-guards'
+import type { CriterionKind, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import { heldGuards, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { openChecks, withMergeMark } from './session-driver-merge'
 import { applyRules, capIsPast, type Context, type DecideInput, type Verdict } from './session-driver-rules'
@@ -87,6 +87,8 @@ interface Guarded {
   verdict: Verdict
   actions: DriverAction[]
   held?: string
+  /** Everything that keeps the due action back, by name; `held` is the reason of the first. */
+  guards?: GuardId[]
   /** The nudge that is due, whether it goes out or not. */
   step?: DueStep
   /** Only the gate slot of the machine keeps the due run back. */
@@ -115,27 +117,32 @@ function dueStep({ input, work }: Context, rule: RuleId, factsKey: string): DueS
 function atNudgeCap(verdict: Verdict, { rule, reason, daily }: NonNullable<NudgeBudget['capped']>, step: DueStep, short: string): Guarded {
   const hold = daily ? {} : { hold: 'cap' as const }
   const newsKey = `${rule}:${step.progressKey}`
-  if (verdict.rule === 'exit-routine') return { verdict: { ...verdict, alarm: rule, newsKey }, actions: [], held: reason, step, ...hold }
+  const guards: GuardId[] = [daily ? 'daily-limit' : rule]
+  if (verdict.rule === 'exit-routine') return { verdict: { ...verdict, alarm: rule, newsKey }, actions: [], held: reason, guards, step, ...hold }
   const text = `${reason}. Still due: ${short}.`
-  return { verdict: { state: 'blocked', rule, reason: text, next: verdict.next, alarm: rule, escalate: true, newsKey }, actions: [], step, ...hold }
+  return { verdict: { state: 'blocked', rule, reason: text, next: verdict.next, alarm: rule, escalate: true, newsKey }, actions: [], guards, step, ...hold }
 }
+
+const heldBy = (list: readonly Held[]): Pick<Guarded, 'held' | 'guards'> => ({ held: list[0].reason, guards: list.map((h) => h.guard) })
 
 /** The action the verdict asks for, or why it does not go out; at a nudge cap the state becomes `blocked`. */
 function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded {
   const { due } = verdict
   if (!due) return { verdict, actions: [] }
-  const held = heldReason(ctx.input, due)
+  const held = heldGuards(ctx.input, due)
   if (due.kind === 'run-gates') {
-    const slot = held ? null : slotReason(ctx.input.facts)
-    if (slot) return { verdict, actions: [], held: slot, slotWait: true }
-    return held ? { verdict, actions: [], held } : { verdict, actions: [{ kind: 'run-gates', rule: verdict.rule, gates: due.gates, tip: due.tip }] }
+    const slot = slotReason(ctx.input.facts)
+    const all: Held[] = slot ? [...held, { guard: 'gate-slot', reason: slot }] : held
+    if (all.length > 0) return { verdict, actions: [], ...heldBy(all), slotWait: held.length === 0 }
+    return { verdict, actions: [{ kind: 'run-gates', rule: verdict.rule, gates: due.gates, tip: due.tip }] }
   }
   const step = dueStep(ctx, verdict.rule, factsKey)
   const budget = budgetOf(ctx, verdict, step)
   if (budget.capped) return atNudgeCap(verdict, budget.capped, step, due.step.short)
   // An uncertain message is the reason to tell: the other holds pass by themselves.
-  const why = budget.uncertain ? budget.held : (held ?? budget.held)
-  if (why) return { verdict, actions: [], held: why, step, ...(budget.uncertain ? { hold: 'uncertain' as const } : {}) }
+  const own = budget.held ? [budget.held] : []
+  const why = budget.uncertain ? [...own, ...held] : [...held, ...own]
+  if (why.length > 0) return { verdict, actions: [], ...heldBy(why), step, ...(budget.uncertain ? { hold: 'uncertain' as const } : {}) }
   const text = nudgeText({
     branch: ctx.work?.branch ?? '',
     worktreePath: ctx.input.identity.worktreePath,
@@ -162,7 +169,7 @@ function advisoryRun({ input, work }: Context, { rule }: Verdict): DriverAction[
   if (!work || !git || !gates || ids.length === 0 || !settings.runGates || !gates.approved || NO_ADVISORY.has(rule)) return []
   if (gates.running || gates.slotHeldBy !== undefined || gates.advisoryRunning || gates.tip !== git.tip) return []
   if (mergeCoverage(facts, work)?.state === 'covered' || tipInBase(git, work.base).merged === true) return []
-  if (heldReason(input, { kind: 'run-gates', gates: ids, tip: gates.tip })) return []
+  if (heldGuards(input, { kind: 'run-gates', gates: ids, tip: gates.tip }).length > 0) return []
   return [{ kind: 'run-gates', rule: 'run-gates', gates: [...ids], tip: gates.tip, advisory: true }]
 }
 
@@ -377,7 +384,7 @@ interface Outcome {
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, notedStop, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -396,6 +403,8 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     ...(ctx.interruptedAt !== undefined ? { interruptedAt: ctx.interruptedAt } : {}),
     failedGateTips: ctx.failedGateTips,
     failedCiHeads: ctx.failedCiHeads,
+    // A turn that runs ends the stop.
+    ...(notedStop && facts.session.status !== 'working' ? { notedStop } : {}),
     ...(outcome.slotWait ? { slotWait: outcome.slotWait } : {}),
     ...(outcome.excusedUntil !== undefined ? { excusedUntil: outcome.excusedUntil } : {}),
     ...(outcome.step ? { step: outcome.step } : {}),
@@ -415,7 +424,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const base = input.record ?? initialRecord(identity, now)
   const resolved = resolveWork(input)
   const ctx = buildContext(input, base, resolved)
-  const { verdict: ruled, roundCap } = applyRules(ctx)
+  const { verdict: ruled, roundCap, workStep } = applyRules(ctx)
   // The key of the state the rules gave: at a nudge cap it stays the key the nudges were counted for.
   const factsKey = computeFactsKey(ruled.state, facts)
   const guards = applyGuards(ctx, ruled, factsKey)
@@ -451,6 +460,8 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
     next: verdict.next ?? null,
     actions,
     ...(held ? { held } : {}),
+    ...(guards.guards?.length ? { guards: guards.guards } : {}),
+    ...(workStep ? { workStep: { rule: workStep, progressKey: progressKey(workStep, facts, ctx.work?.key ?? '') } } : {}),
     alarms: news.map((n) => n.alarm),
     factsKey,
     ...(step ? { progressKey: step.progressKey } : {}),

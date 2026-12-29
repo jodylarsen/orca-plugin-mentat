@@ -13,6 +13,7 @@ import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, ty
 import { entryFor, errorText, journal, updateOutcome, type GateRunRequest, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
 import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, NudgeRecord } from './driver-types'
 import { dueAdvisoryGates, gateCommandHash, isDiffGuardsGate } from './quality-gates'
+import { currentStop, hasOpenWork, stopNote, stopText } from './driver-stops'
 import { recordNudge, withAdvisoryRun, withIntent } from './session-driver'
 import { isTimeWait } from './session-driver-guards'
 
@@ -321,10 +322,22 @@ async function startGates(run: PassRun, plans: readonly Plan[]): Promise<void> {
   }
 }
 
+/** Write down once that the session stopped with work left, before anything is sent. */
+function noteStop(run: PassRun, { o, decision }: Plan): void {
+  const found = o.record.work && hasOpenWork(decision, o.facts) ? currentStop(o.facts, o.record.notedStop) : null
+  if (!found || isDeepStrictEqual(found.stop, o.record.notedStop)) return
+  const { stop, isNew } = found
+  // Stored first: a line that is missing is better than one that comes again in every pass.
+  if (!updateOutcome(run, o, (r) => ({ ...r, notedStop: stop })) || !isNew) return
+  const note = stopNote(decision, o.facts, stop, run.deps.settings, run.now)
+  journal(run, [entryFor(run, { target: o.target, decision }, { event: 'stop', result: 'done', stop: note, detail: stopText(note) })])
+}
+
 /** Do what the pass decided, or note what would have been done where the driver may not act. */
 export async function carryOut(run: PassRun): Promise<void> {
   const plans = [...run.outcomes.values()].map((o) => planFor(run, o)).sort(inOrder)
   for (const plan of plans) {
+    noteStop(run, plan)
     const { held, rule } = plan.decision
     // Time that has to pass is no news where nothing goes out anyway.
     if (held && (plan.real || !isTimeWait(held))) noteHold(run, plan, rule === 'run-gates' ? 'run-gates' : 'nudge', held)
