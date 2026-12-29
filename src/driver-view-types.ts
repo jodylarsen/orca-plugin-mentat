@@ -4,6 +4,17 @@
  */
 import type { CriterionKind, CriterionResult, DriverHold, DriverMode, GateKind, JournalEntry, RuleId, WorkSource, WorkState } from './driver-types'
 
+/** A merge without all its checks that the owner has not acknowledged: what `driver.acknowledgeMerge` sends back, and what to show of it. */
+export interface OpenMerge {
+  workKey: string
+  workRev: number
+  tip: string
+  branch: string
+  /** Number of the pull request. */
+  pr: number
+  unverified: CriterionKind[]
+}
+
 export interface DriverSessionView {
   key: string
   label: string
@@ -29,6 +40,8 @@ export interface DriverSessionView {
   files?: string[]
   /** The pull request is merged and these criteria were not met by a check of their own. */
   unverified?: CriterionKind[]
+  /** Merges of this session, on this branch and on earlier ones, that wait for the owner's acknowledgement; absent when none. */
+  openMerges?: OpenMerge[]
   /** Since when nothing moved: the later of `since` and the last progress. What a stall is counted from. */
   quietSince?: number
   /** What the owner can lift with `driver.clearHold`; absent when nothing. */

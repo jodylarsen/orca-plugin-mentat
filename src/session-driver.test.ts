@@ -137,8 +137,8 @@ describe('the rule table', () => {
     ['35 file missing', { facts: facts({ files: { 'a.md': false } }), ...withKinds([], ['a.md']) }, 'unfinished', 'continue', 'nudge'],
     ['35 file not looked at', withKinds([], ['a.md']), 'unknown', 'facts-unknown', null],
     ['36 owner acceptance', withKinds(['committed', 'owner-accepted']), 'needs_owner', 'owner-accept', null],
-    ['6 merged with findings', { facts: { ...MERGED, review: review({ verdict: 'findings' }) }, ...withKinds(REVIEWED) }, 'merged', 'exit-routine', 'nudge'],
-    ['6 merged without a verdict', { facts: { ...MERGED, review: 'none' }, ...withKinds(REVIEWED) }, 'merged', 'exit-routine', 'nudge'],
+    ['6 merged with findings', { facts: { ...MERGED, review: review({ verdict: 'findings' }) }, ...withKinds(REVIEWED) }, 'merged', 'merged-unverified', null],
+    ['6 merged without a verdict', { facts: { ...MERGED, review: 'none' }, ...withKinds(REVIEWED) }, 'merged', 'merged-unverified', null],
     ['6 merged, only merged-to-base wanted', { facts: facts({ pr: 'none', git: git({ mergedIntoBase: true }) }), ...withKinds(['committed', 'merged-to-base']) }, 'merged', 'exit-routine', 'nudge'],
     ['6 squash merged, merged-to-base wanted', { facts: MERGED, ...withKinds(['pr-merged', 'merged-to-base']) }, 'merged', 'exit-routine', 'nudge'],
     ['22a merge that does not say what it carried', { facts: facts({ git: git({ tip: OTHER, mergedIntoBase: null }), gates: gates({ tip: OTHER }), pr: pr({ merged: true }) }) }, 'unknown', 'facts-unknown', null],
@@ -296,7 +296,7 @@ describe('bases and merges', () => {
   it('tells once that work was merged without its checks, and lists the session', () => {
     const f = { ...MERGED, pr: pr({ merged: true, closed: true, ci: 'failure' }), gates: gates({ failing: [broken] }) }
     const first = decide({ facts: f })
-    assert.deepEqual([first.decision.state, first.decision.actions[0]?.kind, first.decision.unverified], ['merged', 'nudge', ['gates-pass', 'ci-green']])
+    assert.deepEqual([first.decision.state, first.decision.actions[0]?.kind, first.decision.unverified], ['merged', undefined, ['gates-pass', 'ci-green']])
     assert.deepEqual(first.decision.alarms, [{ kind: 'merged-unverified', detail: 'PR #7 was merged without gates-pass, ci-green' }])
     const row = sessionView(first.record)
     assert.deepEqual(row.unverified, ['gates-pass', 'ci-green'])

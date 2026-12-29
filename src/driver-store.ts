@@ -181,6 +181,8 @@ const isReceiptShape = shape({
 /** A receipt that says a gate passed although it failed or timed out was not written by the driver. */
 const isReceipt: Check = value => isReceiptShape(value) && isObject(value) && (!value.passed || (value.exit === 0 && !value.timedOut))
 const isResult = shape({ id: isText, kind: isText, status: isText, evidence: isText })
+const isKindList = listOf(oneOf(CRITERION_KINDS), CRITERION_KINDS.length)
+const isUncheckedMerge = shape({ pr: isNumber, tip: isText, kinds: isKindList, at: isNumber, acknowledged: optional(shape({ kinds: isKindList, at: isNumber })) })
 const isWork = shape({
   key: isText,
   worktreePath: isText,
@@ -191,7 +193,8 @@ const isWork = shape({
   acceptedAt: optional(isNumber),
   acceptedTip: optional(isText),
   rev: optional(isCount),
-  exitAskedTip: optional(isText)
+  exitAskedTip: optional(isText),
+  uncheckedMerge: optional(isUncheckedMerge)
 })
 const isCommands: Check = value => isObject(value) && Object.keys(value).length <= MAX_LIST && Object.values(value).every(isText)
 const isBinding = shape({ project: isText, worktreePath: isText, branch: isText, tip: isText, policySha256: isText, commands: isCommands })
@@ -234,7 +237,7 @@ const RECORD_CHECKS: Record<string, Check> = {
   lastSeenAt: isNumber,
   step: optional(shape({ rule: isText, factsKey: isText, progressKey: isText })),
   roundCap: optional(isRoundCap),
-  unverified: optional(listOf(oneOf(CRITERION_KINDS), CRITERION_KINDS.length)),
+  unverified: optional(isKindList),
   holds: optional(listOf(oneOf(['uncertain', 'cap']), 2)),
   pastWork: optional(listOf(isPastWork, MAX_PAST_WORK)),
   rev: isCount

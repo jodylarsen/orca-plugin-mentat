@@ -289,6 +289,8 @@ export interface Target {
   /** Null once Orca no longer lists the session. */
   entry: SessionEntry | null
   shadowedBy?: string
+  /** The session is gone and so is its worktree. */
+  worktreeGone?: boolean
 }
 
 /** The facts that need git, the forge or the review tool; what the record decides is added by `completeFacts`. */
@@ -448,6 +450,7 @@ export function completeFacts(input: {
     gates: git
       ? planGates({ policy, approved: ctx.rulesApproved, tip: git.tip, mergeBase: remote.mergeBase, now, receipts: record?.receipts ?? [], running: gatesRunning })
       : null,
+    ...(target.worktreeGone ? { worktreeGone: true } : {}),
     files: files.length > 0 ? (ctx.deps.readFiles ?? readFileFacts)(identity.worktreePath, files) : {}
   }
 }

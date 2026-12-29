@@ -16,6 +16,7 @@ import type {
   WorkItem,
   WorkState
 } from './driver-types'
+import { openMerges } from './session-driver-merge'
 import { countedNudges, objectsIn } from './session-driver-guards'
 import { oneLine, quoteName, shortSha } from './work-item'
 import { STALL_STATES, WORK_STATES, hasStalled, workStateLabel, workStateUrgency } from './work-states'
@@ -243,12 +244,12 @@ export function nudgeText(input: NudgeInput): { subject: string; body: string } 
 
 /**
  * Whether the session is on the escalation list: code has no further step for it, its work was merged
- * without a check it needed, a message to it may or may not have arrived, or it is in a state that has
+ * without a check it needed and the owner has not acknowledged that, a message to it may or may not have arrived, or it is in a state that has
  * lasted too long. The one definition, for the panel, the supervisor's check and the decision.
  */
 export function needsDecision(row: DriverSessionView, timing: { now: number; stallMinutes: number }): boolean {
   if (row.state === 'blocked' || row.state === 'session_lost') return true
-  if ((row.unverified?.length ?? 0) > 0 || row.holds?.includes('uncertain')) return true
+  if ((row.openMerges?.length ?? 0) > 0 || row.holds?.includes('uncertain')) return true
   return STALL_STATES.has(row.state) && hasStalled(Math.max(row.since, row.quietSince ?? row.since), timing)
 }
 
@@ -259,7 +260,7 @@ function noteEntry(view: DriverSessionView, index: number): string {
     `why: ${oneLine(view.reason, MAX_FACT_CHARS)}`,
     ...(view.next ? [`next: ${oneLine(view.next)}`] : []),
     ...(view.held ? [`held: ${oneLine(view.held, MAX_FACT_CHARS)}`] : []),
-    ...(view.unverified?.length ? [`merged without: ${view.unverified.join(', ')}`] : [])
+    ...(view.openMerges ?? []).map((m) => `merged without: ${m.unverified.join(', ')} (PR #${m.pr} of ${oneLine(m.branch)})`)
   ]
   return [`${index + 1}. ${workStateLabel(view.state)} (${view.rule})`, ...quoted.map((line) => `> ${line}`)].join('\n')
 }
@@ -305,6 +306,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
   const { work } = record
   const counted = countedNudges(record)
   const lastNudgeAt = counted.at(-1)?.at
+  const merges = openMerges(record)
   return {
     key: record.key,
     label: record.label || record.agent || record.sessionId,
@@ -323,6 +325,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     criteria: objectsIn(record.criteria),
     ...(work ? shownWork(work, record.lastTip) : {}),
     ...(record.unverified?.length ? { unverified: [...record.unverified] } : {}),
+    ...(merges.length > 0 ? { openMerges: merges } : {}),
     quietSince: Math.max(record.stateSince, record.lastProgressAt),
     ...(work && record.holds?.length ? { holds: [...record.holds] } : {}),
     nudges: counted.length,

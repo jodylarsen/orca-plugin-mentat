@@ -9,6 +9,7 @@ const CONFIRM_READ_MS = 120_000
 const PASS_TIMEOUT_MS = 120_000
 const FILE_CHANGED = 'The project rules file changed. Nothing was approved: read the rules again.'
 const PROJECTS_CHANGED = 'The projects the driver may act in changed. The mode was not switched: press Act again.'
+const MERGE_CHANGED = 'That work changed. The merge was not acknowledged: look at the row again.'
 const HOLD_CHANGED = 'That work changed. The hold was not cleared: look at the row again.'
 
 /** The work a button was drawn for, from its `data-*` values; what it does not carry is left out. */
@@ -173,21 +174,23 @@ export function createDriverController(deps) {
     }
     if (asked.kind === 'act') await confirmAct(asked)
     else if (asked.kind === 'clear-hold') await confirmClearHold(asked)
+    else if (asked.kind === 'acknowledge-merge') await confirmMerge(asked)
     else await confirmApprove(asked)
   }
 
   function cancelConfirm() {
     const asked = ui.confirm
-    const backs = { approve: 'approve-rules', act: 'mode-act', 'clear-hold': `clear-${asked?.hold}:${asked?.key}` }
+    const backs = { approve: 'approve-rules', act: 'mode-act', 'clear-hold': `clear-${asked?.hold}:${asked?.key}`, 'acknowledge-merge': `merge:${asked?.key}:${asked?.workKey}` }
     closeConfirm()
     render(true)
     focusOn(backs[asked?.kind])
   }
 
+  const rowOf = (key) => [...(view()?.sessions || []), ...(view()?.escalations || [])].find((s) => s.key === key)
+
   /** The row the owner looked at still has this hold on the same work. */
   function holdStands(asked) {
-    const rows = [...(view()?.sessions || []), ...(view()?.escalations || [])]
-    const row = rows.find((s) => s.key === asked.key)
+    const row = rowOf(asked.key)
     return sameWork(row, asked) && Boolean(row.holds?.includes(asked.hold))
   }
 
@@ -212,6 +215,33 @@ export function createDriverController(deps) {
       data: request,
       done: 'Hold cleared',
       failed: 'The hold was not cleared'
+    })
+  }
+
+  /** The merge the owner looked at still waits, at the same commit. */
+  const mergeStands = (asked) => Boolean(rowOf(asked.key)?.openMerges?.some((m) => sameWork(m, asked) && m.tip === asked.tip))
+
+  function askMerge(data) {
+    if (ui.busy) return
+    const asked = { kind: 'acknowledge-merge', ...boundWork(data), tip: data.tip }
+    if (mergeStands(asked)) ask(asked)
+    else refuse('panel:driver-acknowledge', MERGE_CHANGED)
+  }
+
+  async function confirmMerge(asked) {
+    if (!mergeStands(asked)) {
+      refuse('panel:driver-acknowledge', MERGE_CHANGED)
+      return
+    }
+    closeConfirm()
+    const { kind: _kind, ...request } = asked
+    await ownerRequest(asked.key, {
+      busy: 'acknowledge',
+      source: 'panel:driver-acknowledge',
+      method: 'driver.acknowledgeMerge',
+      data: request,
+      done: 'Merge acknowledged',
+      failed: 'The merge was not acknowledged'
     })
   }
 
@@ -339,6 +369,7 @@ export function createDriverController(deps) {
     else if (action === 'save-criteria') await saveCriteria()
     else if (action === 'cancel-criteria') cancelCriteria()
     else if (action === 'clear-hold') askClearHold(data)
+    else if (action === 'acknowledge-merge') askMerge(data)
     else if (action === 'accept') {
       await accept(data)
     } else if (action === 'pass-now') {
@@ -352,6 +383,7 @@ export function createDriverController(deps) {
     if (ui.editor && !session(ui.editor.key)) ui.editor = null
     if (ui.confirm?.kind === 'approve' && !canApproveRules(view()?.gates)) closeConfirm()
     if (ui.confirm?.kind === 'clear-hold' && !holdStands(ui.confirm)) closeConfirm()
+    if (ui.confirm?.kind === 'acknowledge-merge' && !mergeStands(ui.confirm)) closeConfirm()
   }
 
   function init(doc) {

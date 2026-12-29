@@ -242,3 +242,35 @@ test('driver actions: focus is remembered by name only while the frame has it', 
 test('driver actions: the Driver tab is remembered across panel loads', () => {
   assert.deepEqual(sanitizeUiState({ activeTab: 'driver' }), { activeTab: 'driver' })
 })
+
+const merge = { workKey: 'w#old', workRev: 2, tip: 'def', branch: 'old', pr: 7, unverified: ['ci-green'] }
+const mergePress = { key: 'k1', workKey: 'w#old', workRev: '2', tip: 'def' }
+
+test('driver actions: a merge is acknowledged after a confirmation, for the work of that merge', async () => {
+  const h = harness()
+  h.driver = driverView({ sessions: [], escalations: [bound({ openMerges: [merge] })] })
+  await h.press('acknowledge-merge', mergePress)
+  await h.press('confirm')
+  assert.deepEqual(h.sent, [], 'a double-click does not confirm')
+  h.now += CONFIRM_GAP_MS
+  await h.press('confirm')
+  assert.deepEqual(h.sent, [['driver.acknowledgeMerge', { key: 'k1', workKey: 'w#old', workRev: 2, tip: 'def' }]])
+  assert.equal(h.controller.ui.confirm, null)
+})
+
+test('driver actions: a merge that changed while the question was open is not acknowledged', async () => {
+  const h = harness()
+  h.driver = driverView({ sessions: [bound({ openMerges: [merge] })] })
+  await h.press('acknowledge-merge', { ...mergePress, tip: 'old' })
+  assert.equal(h.controller.ui.confirm, null)
+  assert.match(h.controller.ui.error, /was not acknowledged/)
+  await h.press('acknowledge-merge', mergePress)
+  h.driver = driverView({ sessions: [bound({ openMerges: [{ ...merge, workRev: 3 }] })] })
+  h.now += CONFIRM_GAP_MS
+  await h.press('confirm')
+  assert.deepEqual(h.sent, [])
+  await h.press('acknowledge-merge', { ...mergePress, workRev: '3' })
+  h.driver = driverView()
+  h.controller.onSnapshot()
+  assert.equal(h.controller.ui.confirm, null)
+})

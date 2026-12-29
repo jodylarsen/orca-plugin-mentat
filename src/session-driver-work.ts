@@ -6,6 +6,7 @@
 import type { Criterion, DriverRecord, GitFact, PastWork, WorkItem } from './driver-types'
 import { MAX_PAST_WORK } from './driver-limits'
 import { objectsIn } from './session-driver-guards'
+import { openChecks } from './session-driver-merge'
 import { withReceipts } from './session-driver-records'
 import type { DecideInput } from './session-driver-rules'
 import { adoptWork, baseBranch, criteriaProblems, defaultWorkCriteria, effectiveDefaultCriteria, newWorkItem, oneLine, workKey } from './work-item'
@@ -56,8 +57,8 @@ function readable(work: WorkItem | null | undefined): WorkItem | null {
   return criteria.length === work.criteria?.length ? work : { ...work, criteria }
 }
 
-/** Work items worth more than what adoption would give again: the owner had a say in them. */
-const hasOwnerMark = ({ work }: PastWork): boolean => work.source === 'owner' || work.acceptedAt !== undefined
+/** Work items worth more than what adoption would give again: the owner had a say in them, or still has to. */
+const hasOwnerMark = ({ work }: PastWork): boolean => work.source === 'owner' || work.acceptedAt !== undefined || openChecks(work).length > 0
 
 /** One entry per work item, newest last. Over the limit the oldest goes that the owner had no say in, then the oldest. */
 function remember(list: readonly PastWork[], entry: PastWork): PastWork[] {

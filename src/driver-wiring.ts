@@ -248,7 +248,7 @@ function orThrow(result: OwnerResult | { ok: boolean; error?: string }): void {
   if (!result.ok) throw new Error(('error' in result && result.error) || 'The driver refused the request.')
 }
 
-/** Registers `driver.setMode`, `passNow`, `approvePolicy`, `setCriteria`, `accept` and `clearHold`. */
+/** Registers `driver.setMode`, `passNow`, `approvePolicy`, `setCriteria`, `accept`, `clearHold` and `acknowledgeMerge`. */
 export function registerDriverHandlers(deps: DriverHandlerDeps): void {
   const { driver } = deps
   const add = (name: string, act: (fields: Record<string, unknown>) => Promise<void>): void =>
@@ -273,4 +273,5 @@ export function registerDriverHandlers(deps: DriverHandlerDeps): void {
   add('setCriteria', async (request) => orThrow(await driver.setCriteria(request)))
   add('accept', async (request) => orThrow(await driver.accept(request)))
   add('clearHold', async (request) => orThrow(await driver.clearHold(request)))
+  add('acknowledgeMerge', async (request) => orThrow(await driver.acknowledgeMerge(request)))
 }

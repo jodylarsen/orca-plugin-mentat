@@ -329,6 +329,7 @@ describe('recordProblem on damaged or planted records', () => {
     ['round cap without a tip', { roundCap: { ...cap, tip: undefined } }],
     ['unknown hold', { holds: ['nonsense'] }],
     ['unknown kind in unverified', { unverified: ['nonsense'] }],
+    ['an unchecked merge without kinds', { work: { ...work, uncheckedMerge: { pr: 7, tip: 'a', at: 1 } } }],
     ['past work without a work item', { pastWork: [{ ...past, work: null }] }],
     ['past work with a broken cap', { pastWork: [{ ...past, roundCap: {} }] }],
     ['too much past work', { pastWork: many(11, past) }],
@@ -339,7 +340,7 @@ describe('recordProblem on damaged or planted records', () => {
   it('accepts every optional field of the driver', () => {
     const full = {
       ...built,
-      work: { ...work, acceptedAt: NOW, acceptedTip: 'a', rev: 3, exitAskedTip: 'a' },
+      work: { ...work, acceptedAt: NOW, acceptedTip: 'a', rev: 3, exitAskedTip: 'a', uncheckedMerge: { pr: 7, tip: 'a', kinds: ['ci-green'], at: NOW, acknowledged: { kinds: ['ci-green'], at: NOW } } },
       nudges: [{ ...built.nudges[0], progressKey: 'p', clearedAt: NOW }],
       receipts: [{ ...receipt, exit: 0, timedOut: false, passed: true, mergeBase: 'b' }],
       step: { rule: 'commit', factsKey: 'k', progressKey: 'p' },

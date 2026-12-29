@@ -232,6 +232,6 @@ describe('merged work the driver sees for the first time', () => {
 
   it('keeps failed gates of merged work off the fix path', () => {
     const { decision } = decide({ facts: { ...MERGED, gates: gates({ failing: [failure] }) } })
-    assert.deepEqual([decision.rule, decision.unverified], ['exit-routine', ['gates-pass']])
+    assert.deepEqual([decision.rule, decision.actions, decision.unverified], ['merged-unverified', [], ['gates-pass']])
   })
 })

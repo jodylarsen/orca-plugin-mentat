@@ -6,6 +6,7 @@
 import type { Criterion, DriverHold, DriverIntent, DriverRecord, GateReceipt, NudgeRecord, WorkItem } from './driver-types'
 import { MAX_LOG_CHARS, MAX_RECEIPTS, MAX_TEXT } from './driver-limits'
 import { objectsIn } from './session-driver-guards'
+import { openChecks, withMergeAcknowledged, workByKey } from './session-driver-merge'
 import { criteriaProblems } from './work-item'
 
 /** Nudges kept in a record; well above any daily cap. */
@@ -117,20 +118,34 @@ export interface ShownWork {
   tip?: string
 }
 
-export type OwnerAction = { kind: 'criteria'; criteria: readonly Criterion[] } | { kind: 'accept' } | { kind: 'reset'; hold?: DriverHold }
+export type OwnerAction = { kind: 'criteria'; criteria: readonly Criterion[] } | { kind: 'accept' } | { kind: 'reset'; hold?: DriverHold } | { kind: 'acknowledge' }
+
+const ANOTHER_COMMIT = 'The work has another commit than the one shown. Look at it again.'
+const CHANGED = 'The criteria or the acceptance of this work changed since they were shown. Look at them again.'
+
+/** The merge may be of a branch the session has left since. */
+function acknowledgeProblem(record: DriverRecord, shown: ShownWork): string | null {
+  const work = workByKey(record, shown.workKey)
+  if (!work) return 'The session is on other work than the one shown. Look at it again.'
+  if (openChecks(work).length === 0) return 'That merge was acknowledged already, or its checks are met now.'
+  if (shown.workRev !== (work.rev ?? 0)) return CHANGED
+  return shown.tip !== undefined && shown.tip === work.uncheckedMerge?.tip ? null : ANOTHER_COMMIT
+}
 
 /** Why the action does not apply to the work as it is now, or null. */
-function ownerActionProblem({ work, lastTip, holds }: DriverRecord, shown: ShownWork, action: OwnerAction): string | null {
+function ownerActionProblem(record: DriverRecord, shown: ShownWork, action: OwnerAction): string | null {
+  if (action.kind === 'acknowledge') return acknowledgeProblem(record, shown)
+  const { work, lastTip, holds } = record
   if (!work) return 'This session has no work item now.'
   if (shown.workKey !== work.key) return 'The session is on other work than the one shown. Look at it again.'
-  if (shown.workRev !== (work.rev ?? 0)) return 'The criteria or the acceptance of this work changed since they were shown. Look at them again.'
+  if (shown.workRev !== (work.rev ?? 0)) return CHANGED
   if (action.kind === 'criteria') {
     const problems = criteriaProblems(action.criteria)
     return problems.length > 0 ? problems.join('; ') : null
   }
   if (action.kind === 'reset') return action.hold === undefined || holds?.includes(action.hold) ? null : 'The work is no longer held for that. Look at it again.'
   if (!objectsIn(work.criteria).some((c) => c.kind === 'owner-accepted')) return 'This work does not ask for your acceptance.'
-  return shown.tip !== undefined && shown.tip === lastTip ? null : 'The work has another commit than the one shown. Look at it again.'
+  return shown.tip !== undefined && shown.tip === lastTip ? null : ANOTHER_COMMIT
 }
 
 /** What the owner did in the panel, applied only to the very work the owner was shown. */
@@ -142,6 +157,7 @@ export function applyOwnerAction(
 ): { ok: true; record: DriverRecord } | { ok: false; reason: string } {
   const reason = ownerActionProblem(record, shown, action)
   if (reason !== null) return { ok: false, reason }
+  if (action.kind === 'acknowledge') return { ok: true, record: withMergeAcknowledged(record, shown.workKey ?? '', now) }
   if (action.kind === 'criteria') return { ok: true, record: withOwnerCriteria(record, action.criteria, now) }
   return { ok: true, record: action.kind === 'accept' ? withOwnerAccepted(record, now, shown.tip) : withOwnerReset(record, now, action.hold) }
 }

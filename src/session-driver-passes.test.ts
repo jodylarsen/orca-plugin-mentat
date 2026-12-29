@@ -150,6 +150,18 @@ describe('many passes over changing facts', () => {
     })
   })
 
+  it('asks no session to close out while the owner has not acknowledged a merge without its checks', () => {
+    let open = 0
+    each(({ decision, record }, where) => {
+      const mark = record.work?.uncheckedMerge
+      if (!mark) return
+      open += 1
+      assert.notEqual(decision.rule, 'exit-routine', where)
+      if (decision.rule !== 'role') assert.ok(needsDecision(sessionView(record), { now: -Infinity, stallMinutes: 120 }), `${where}: not listed`)
+    })
+    assert.ok(open >= 20, `${open}`)
+  })
+
   it('keeps to one action, one nudge an hour for a step, and records the store accepts', () => {
     each(({ before, decision, record, now }, where) => {
       assert.ok(decision.actions.length <= 1, where)

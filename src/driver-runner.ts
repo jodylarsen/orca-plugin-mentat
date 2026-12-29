@@ -30,6 +30,7 @@ import type { PolicyState } from './driver-policy-store'
 import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
 import type { DriverDecision, DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, driverRows } from './driver-view'
+import { openMerges } from './session-driver-merge'
 import { decideSession, initialRecord, recordNudge, transferWork, withIntent } from './session-driver'
 import { workKey } from './work-item'
 import { workStateLabel } from './work-states'
@@ -173,15 +174,17 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
 // The pass
 // ---------------------------------------------------------------------------
 
-/** Sessions Orca no longer lists whose work is still looked at. The others are archived in time. */
+/** Sessions Orca no longer lists whose work is still looked at. The others are archived in time, but never before the owner acknowledged a merge without its checks. */
 function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, SessionIdentity>): Target[] {
   const { deps, now, world } = run
   return records
     .filter((r) => r.host === LOCAL_HOST && !world.listed.has(r.sessionId))
     .flatMap((record): Target[] => {
       const identity = goneIdentity(record)
-      const settled = FINISHED.has(record.state) && !deps.worktreeExists(identity.worktreePath)
-      if (settled || now - record.lastSeenAt >= ARCHIVE_AFTER_MS) {
+      const worktreeGone = !deps.worktreeExists(identity.worktreePath)
+      const settled = FINISHED.has(record.state) && worktreeGone
+      const waitsForOwner = openMerges(record).length > 0
+      if (!waitsForOwner && (settled || now - record.lastSeenAt >= ARCHIVE_AFTER_MS)) {
         try {
           archiveRecord(deps.paths, record.key, now)
           run.changed = true
@@ -191,9 +194,9 @@ function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: Rea
         return []
       }
       // Without a work item nothing is lost, and a session that is gone is given no new one.
-      if (!record.work) return []
+      if (!record.work && !waitsForOwner) return []
       const other = driven.get(canonicalPath(identity.worktreePath))
-      return [{ identity, entry: null, ...(other ? { shadowedBy: sessionLabel(other) } : {}) }]
+      return [{ identity, entry: null, ...(worktreeGone ? { worktreeGone } : {}), ...(other ? { shadowedBy: sessionLabel(other) } : {}) }]
     })
 }
 

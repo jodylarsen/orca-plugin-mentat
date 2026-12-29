@@ -58,6 +58,23 @@ function holdHtml(s, hold, ui) {
 
 const holdsHtml = (s, ui) => (s.holds ?? []).map((hold) => holdHtml(s, hold, ui)).join('')
 
+/** One merge without all its checks. The button names the work of that merge, which may be of a branch the session has left. */
+function mergeHtml(s, m, ui) {
+  const bound = { key: s.key, workKey: m.workKey, workRev: m.workRev, tip: m.tip }
+  const asked = ui.confirm?.kind === 'acknowledge-merge' && ui.confirm.key === s.key && ui.confirm.workKey === m.workKey
+  const missing = m.unverified.map(criterionLabel).join(', ')
+  const button = driverButton({
+    action: 'acknowledge-merge', label: 'Acknowledge the merge', focus: `merge:${s.key}:${m.workKey}`, aria: `Acknowledge the merge of PR #${m.pr} of ${s.label || s.key}`,
+    disabled: ui.busy, data: boundData(bound, true)
+  })
+  const question = `PR #${m.pr} of ${m.branch} was merged before this was verified: ${missing}. Acknowledge it? It then leaves this list, and its session may be asked to close out.`
+  return `
+    <div class="avviso driver-note">PR #${esc(m.pr)} of ${esc(m.branch)} was merged before this was verified: ${esc(missing)}. Its session is not asked to close out. ${button}</div>
+    ${asked ? confirmHtml({ message: question, action: 'confirm', label: 'Acknowledge the merge', busy: ui.busy }) : ''}`
+}
+
+const mergesHtml = (s, ui) => (s.openMerges ?? []).map((m) => mergeHtml(s, m, ui)).join('')
+
 function rowErrorHtml(s, ui) {
   return ui.rowError?.key === s.key ? `<div class="avviso driver-note c-error" role="alert">${esc(ui.rowError.text)}</div>` : ''
 }
@@ -71,7 +88,7 @@ export function escalationsHtml(view, ui, machine) {
   // Holds and refusals belong to the row in the driven list; a row only listed here shows them itself.
   const driven = new Set(view.sessions.map((s) => s.key))
   const items = view.escalations
-    .map((s) => `<div class="brief-draft driver-item">${sessionHeadHtml(s, machine)}${driven.has(s.key) ? '' : holdsHtml(s, ui) + rowErrorHtml(s, ui)}</div>`)
+    .map((s) => `<div class="brief-draft driver-item">${sessionHeadHtml(s, machine)}${driven.has(s.key) ? '' : holdsHtml(s, ui) + mergesHtml(s, ui) + rowErrorHtml(s, ui)}</div>`)
     .join('')
   const total = view.escalationTotal ?? view.escalations.length
   return `
@@ -132,6 +149,7 @@ function sessionHtml(s, ui, machine) {
       ${sessionHeadHtml(s, machine)}
       ${s.held ? `<div><span class="ins-k">Held back:</span> ${esc(s.held)}</div>` : ''}
       ${holdsHtml(s, ui)}
+      ${mergesHtml(s, ui)}
       <div class="ins-k">${esc(plural(s.nudges, 'message'))} sent${esc(last)}</div>
       ${prHtml(s.prUrl)}
       ${criteriaHtml(s)}

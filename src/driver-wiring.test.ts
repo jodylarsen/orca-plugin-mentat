@@ -387,6 +387,7 @@ describe('the worker', () => {
     await assert.rejects(w.request('driver.setCriteria', { key: 'local:none', criteria: ['committed'] }))
     await assert.rejects(w.request('driver.accept', { key: 7 }))
     await assert.rejects(w.request('driver.clearHold', { key: 'local:none', hold: 'cap' }))
+    await assert.rejects(w.request('driver.acknowledgeMerge', { key: 'local:none', workKey: 'w', workRev: 0, tip: 'a' }), /not known/)
     await w.deactivate()
   })
 

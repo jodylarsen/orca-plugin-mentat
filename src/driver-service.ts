@@ -85,6 +85,8 @@ export interface DriverService {
   setCriteria(request: unknown): Promise<OwnerResult>
   accept(request: unknown): Promise<OwnerResult>
   clearHold(request: unknown): Promise<OwnerResult>
+  /** The owner knows that work was merged without its checks: its session may be asked to close out. */
+  acknowledgeMerge(request: unknown): Promise<OwnerResult>
   /** The owner switched the mode in the panel: a journal line. */
   modeChanged(mode: DriverMode): void
 }
@@ -327,7 +329,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     const written = writeRecord(paths, { ...res.record, criteria: knownResults(before, res.record) }, before.rev)
     if (!written.ok) return refuse('The change could not be stored: another process changed the record.')
     showRecord(written.record)
-    journalOwner(actionText(action, shown), written.record)
+    journalOwner(actionText(action, shown, before), written.record)
     poke()
     return { ok: true }
   }
@@ -425,6 +427,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     setCriteria: (request) => ownerAction(request, readCriteria(request)),
     accept: (request) => ownerAction(request, { kind: 'accept' }),
     clearHold: (request) => ownerAction(request, readHold(request)),
+    acknowledgeMerge: (request) => ownerAction(request, { kind: 'acknowledge' }),
     modeChanged(mode): void {
       journalOwner(`set the driver mode to ${mode}`, ABOUT_DRIVER)
     }

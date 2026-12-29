@@ -5,6 +5,7 @@
  */
 import type { CriterionKind, CriterionResult, DriverHold, DriverMode, DriverRecord, JournalEntry } from './driver-types'
 import type { OwnerAction, ShownWork } from './session-driver'
+import { openMerges } from './session-driver-merge'
 import { criteriaFor, oneLine, parseCriteriaList, shortSha } from './work-item'
 
 /** The longest journal line about an owner action. */
@@ -59,9 +60,15 @@ const HOLD_TEXT: Record<DriverHold, string> = {
   cap: 'reset the limits on messages and fix rounds'
 }
 
-/** What the owner did, in words. */
-export function actionText(action: OwnerAction, { tip }: ShownWork): string {
-  if (action.kind === 'accept') return `accepted the work at ${shortSha(tip ?? '')}`
+function mergeText(record: DriverRecord, { workKey }: ShownWork): string {
+  const merge = openMerges(record).find((m) => m.workKey === workKey)
+  return merge ? oneLine(`acknowledged that PR #${merge.pr} of ${merge.branch} was merged without ${merge.unverified.join(', ')}`, MAX_DETAIL_CHARS) : 'acknowledged a merge'
+}
+
+/** What the owner did, in words. `before`: the record it was done on. */
+export function actionText(action: OwnerAction, shown: ShownWork, before: DriverRecord): string {
+  if (action.kind === 'accept') return `accepted the work at ${shortSha(shown.tip ?? '')}`
+  if (action.kind === 'acknowledge') return mergeText(before, shown)
   if (action.kind === 'reset') return action.hold ? HOLD_TEXT[action.hold] : 'reset the work'
   const kinds = [...new Set(action.criteria.map((c): CriterionKind => c.kind))]
   const files = action.criteria.flatMap((c) => c.path ?? [])

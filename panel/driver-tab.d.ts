@@ -57,6 +57,7 @@ export interface DriverTabUi {
     | { kind: 'act'; projects: string[] }
     | { kind: 'approve'; sha256: string }
     | { kind: 'clear-hold'; key: string; workKey?: string; workRev?: number; hold: DriverHold }
+    | { kind: 'acknowledge-merge'; key: string; workKey?: string; workRev?: number; tip?: string }
     | null
   statesOpen?: boolean
 }

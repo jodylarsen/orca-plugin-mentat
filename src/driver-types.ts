@@ -85,7 +85,24 @@ export interface WorkItem {
   rev?: number
   /** The tip the exit routine was asked for. It is asked once for a work item and tip. */
   exitAskedTip?: string
+  /** The work was merged before its checks were met. */
+  uncheckedMerge?: UncheckedMerge
   createdAt: number
+}
+
+/**
+ * A merge that went ahead without some of the work's checks. It stays until the checks are seen to be
+ * met; until the owner acknowledged it, its session is not asked to close out and is listed.
+ */
+export interface UncheckedMerge {
+  /** Number of the pull request. */
+  pr: number
+  /** The branch tip it was found at. */
+  tip: string
+  kinds: CriterionKind[]
+  at: number
+  /** The checks the owner acknowledged as missing. Another one that turns out missing is open again. */
+  acknowledged?: { kinds: CriterionKind[]; at: number }
 }
 
 // ---------------------------------------------------------------------------
@@ -283,6 +300,8 @@ export interface SessionFacts {
   review: ReviewFact | 'none' | null
   reviewSource: FactSource
   gates: GatesFact | null
+  /** The session is gone and so is its worktree: nothing about its work can change any more. */
+  worktreeGone?: boolean
   /** `file-exists` criteria: path to "exists and is not empty". A path missing here was not looked at. */
   files: Record<string, boolean>
 }
@@ -459,6 +478,8 @@ export type RuleId =
   | 'undraft'
   | 'merge'
   | 'exit-routine'
+  /** Merged without a check it needed, and the owner has not acknowledged that. */
+  | 'merged-unverified'
   | 'done'
   | 'round-cap'
   | 'nudge-cap'
@@ -678,4 +699,4 @@ export interface JournalEntry {
   held?: boolean
 }
 
-export type { DriverSessionView, DriverGateView, DriverGateProjectView, DriverGatesView, DriverView } from './driver-view-types'
+export type { OpenMerge, DriverSessionView, DriverGateView, DriverGateProjectView, DriverGatesView, DriverView } from './driver-view-types'

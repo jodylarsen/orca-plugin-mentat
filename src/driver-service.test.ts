@@ -509,6 +509,22 @@ describe("the owner's actions", () => {
     assert.deepEqual(s.service.view()?.sessions[0].criteria.map((c) => c.status), ['unmet', 'unknown', 'met'])
   })
 
+  it('acknowledges a merge without its checks, and only then asks the session to close out', async () => {
+    const s = setup({}, [session('s1'), tree()])
+    s.world.pr = pullRequest({ merged: true, closed: true, ci: 'failure' })
+    await s.service.passNow()
+    const [merge] = s.service.view()?.escalations[0].openMerges ?? []
+    const request = { key: 'local:s1', workKey: merge.workKey, workRev: merge.workRev, tip: merge.tip }
+    assert.equal((await s.service.acknowledgeMerge({ ...request, tip: 'b'.repeat(40) })).ok, false)
+    assert.deepEqual([s.world.sent.length, owner(s)], [0, []])
+    assert.deepEqual(await s.service.acknowledgeMerge(request), { ok: true })
+    assert.deepEqual(owner(s).map((e) => e.detail), ['acknowledged that PR #7 of feat-x was merged without ci-green'])
+    assert.equal(s.service.view()?.sessions[0].openMerges, undefined)
+    await s.service.passNow()
+    assert.match(s.world.sent[0].body, /exit routine/)
+    assert.deepEqual(s.service.view()?.escalations, [])
+  })
+
   const refusedCriteria: Array<[string, Record<string, unknown>, RegExp]> = [
     ['an unknown session', { key: 'local:nobody' }, /not known/],
     ['a key with path characters', { key: 'local:../../s1' }, /not known/],

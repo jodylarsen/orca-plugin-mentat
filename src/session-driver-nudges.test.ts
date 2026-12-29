@@ -399,7 +399,7 @@ describe('any combination of facts', () => {
     'agent-blocked': true, working: true, stuck: true, interrupted: true, 'session-lost': true, 'facts-unknown': true, unverifiable: true,
     continue: true, commit: true, 'run-gates': true, 'gates-running': true, 'fix-gates': true, push: true, 'open-pr': true, 'pr-closed': true,
     'resolve-conflict': true, 'wait-ci': true, 'fix-ci': true, 'run-review': true, 'fix-review': true, undraft: true, merge: true,
-    'exit-routine': true, done: true, 'round-cap': true, 'nudge-cap': true, 'no-rule': true, 'send-refused': true, 'pr-base-mismatch': true
+    'exit-routine': true, done: true, 'round-cap': true, 'nudge-cap': true, 'no-rule': true, 'send-refused': true, 'pr-base-mismatch': true, 'merged-unverified': true
   }
   /** A small seeded generator (mulberry32), so a failure can be repeated. */
   const random = (seed: number) => (): number => {

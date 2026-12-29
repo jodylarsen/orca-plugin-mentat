@@ -40,7 +40,7 @@ test('driver tab: state order and criteria match their definitions in src', () =
 test('driver tab: every dynamic field is escaped', () => {
   const s = session({
     key: XSS, label: XSS, project: XSS, host: XSS, worktreePath: XSS, branch: XSS, agent: XSS, state: XSS, reason: XSS, next: XSS, held: XSS, prUrl: `https://x/${XSS}`,
-    workKey: XSS, workRev: XSS, tip: XSS, files: [XSS], unverified: [XSS], holds: [XSS, 'uncertain', 'cap'],
+    workKey: XSS, workRev: XSS, tip: XSS, files: [XSS], unverified: [XSS], holds: [XSS, 'uncertain', 'cap'], openMerges: [{ workKey: XSS, workRev: XSS, tip: XSS, branch: XSS, pr: XSS, unverified: [XSS] }],
     criteria: [{ id: XSS, kind: XSS, status: XSS, evidence: XSS }, { id: 'C2', kind: 'owner-accepted', status: 'unmet', evidence: XSS }]
   })
   const entry = { at: T0, key: XSS, label: XSS, from: XSS, to: XSS, rule: 'push', event: 'state', result: 'done', mode: 'act', detail: XSS }
@@ -56,7 +56,8 @@ test('driver tab: every dynamic field is escaped', () => {
   const uis = [
     {},
     { error: XSS, rowError: { key: XSS, text: XSS }, editor, confirm: { kind: 'act', projects: [XSS] } },
-    { confirm: { kind: 'clear-hold', key: XSS, workKey: XSS, workRev: XSS, hold: 'uncertain' } }
+    { confirm: { kind: 'clear-hold', key: XSS, workKey: XSS, workRev: XSS, hold: 'uncertain' } },
+    { confirm: { kind: 'acknowledge-merge', key: XSS, workKey: XSS, workRev: XSS, tip: XSS } }
   ]
   for (const ui of uis) {
     for (const gates of [v.gates, { ...v.gates, found: false }, { ...v.gates, approved: true }]) {
@@ -259,6 +260,20 @@ test('driver tab: holds are shown with a button that carries the work shown', ()
   assert.match(asked, /aria-label="Confirm"/)
   const names = [...asked.matchAll(/data-driver-focus="([^"]*)"/g)].map((m) => m[1])
   assert.equal(new Set(names).size, names.length)
+})
+
+test('driver tab: a merge without its checks has a button for the work it was of', () => {
+  const s = session({ workKey: 'w#main', workRev: 9, tip: 'fff', openMerges: [{ workKey: 'w#fix', workRev: 3, tip: 'abc', branch: 'fix', pr: 7, unverified: ['gates-pass'] }] })
+  const button = /data-driver-action="acknowledge-merge"[^>]* data-key="local:s1" data-work-key="w#fix" data-work-rev="3" data-tip="abc"/
+  for (const over of [{ sessions: [s] }, { escalations: [s] }, { sessions: [s], escalations: [s] }]) {
+    const html = render(view(over))
+    assert.match(html, button)
+    assert.equal(html.match(/data-driver-action="acknowledge-merge"/g).length, 1)
+    assert.match(html, /PR #7 of fix was merged before this was verified: the quality gates pass/)
+  }
+  const asked = render(view({ sessions: [s] }), { confirm: { kind: 'acknowledge-merge', key: s.key, workKey: 'w#fix', workRev: 3, tip: 'abc' } })
+  assert.match(asked, /aria-label="Confirm"/)
+  assert.doesNotMatch(render(view({ sessions: [session()] })), /acknowledge-merge/)
 })
 
 test('driver tab: a refusal is shown next to its row', () => {

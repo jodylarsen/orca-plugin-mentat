@@ -12,7 +12,7 @@ import type { GateDef, GateReceipt, JournalEntry, ProjectPolicy } from './driver
 import { DIFF_GUARDS_COMMAND, gateCommandHash } from './quality-gates'
 import { BASE_SHA, EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, terminalRow, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import type { FetchFn } from './pr-review'
-import { withIntent, withOwnerAccepted, withOwnerCriteria, withReceipts } from './session-driver'
+import { applyOwnerAction, sessionView, withIntent, withOwnerAccepted, withOwnerCriteria, withReceipts } from './session-driver'
 import { buildCriteria } from './work-item'
 
 const dirs: string[] = []
@@ -621,6 +621,41 @@ describe('which sessions are driven', () => {
     assert.throws(() => recordOf(dir, 's1'), /no record/)
     assert.equal(fs.readdirSync(driverPaths(dir).archiveDir).length, 1)
     assert.equal(later.view.escalations.length, 0)
+  })
+
+  it('keeps work that was merged without its checks until the owner acknowledged it, whatever became of its session', async () => {
+    const { dir, world, deps, pass, journal } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'failure' })
+    const res = await pass()
+    assert.deepEqual([res.sent, res.view.escalations.length, journal('nudge').length], [0, 1, 0])
+    world.sessions = []
+    world.trees.clear()
+    for (const wait of [2 * MINUTE, 25 * HOUR, 100 * HOUR]) {
+      world.now += wait
+      const { view, errors } = await pass()
+      assert.deepEqual([view.escalations.map((s) => [s.state, s.openMerges?.length]), errors], [[['done', 1]], []])
+    }
+    assert.equal(world.notes.length, 1, 'told once')
+    const record = recordOf(dir, 's1')
+    const [merge] = sessionView(record).openMerges ?? []
+    const done = applyOwnerAction(record, merge, { kind: 'acknowledge' }, world.now)
+    assert.ok(done.ok)
+    writeRecord(deps.paths, done.record, record.rev)
+    world.now += 2 * MINUTE
+    assert.equal((await pass()).view.escalations.length, 0)
+    assert.throws(() => recordOf(dir, 's1'), /no record/)
+  })
+
+  it('lists such a merge also after the session went to the base branch and closed', async () => {
+    const { world, pass } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'failure' })
+    await pass()
+    world.trees.set('/work/s1', tree({ branch: 'main', aheadOfBase: 0 }))
+    world.now += 2 * MINUTE
+    assert.deepEqual((await pass()).view.escalations.map((s) => s.openMerges?.[0].branch), ['feat-x'])
+    world.sessions = []
+    world.now += 48 * HOUR
+    assert.deepEqual((await pass()).view.escalations.map((s) => s.openMerges?.[0].branch), ['feat-x'])
   })
 
   it('gives a session that is gone no work it did not have', async () => {

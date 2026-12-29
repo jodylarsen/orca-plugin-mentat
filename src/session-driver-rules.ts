@@ -69,6 +69,8 @@ export interface Context {
   criteria: CriterionResult[]
   /** The checks the merge went ahead without. Nothing is due for them any more; they are reported. */
   unverified: CriterionKind[]
+  /** Of the checks the merge went ahead without, those the owner has not acknowledged. */
+  unacknowledged: CriterionKind[]
   interrupted: boolean
   failedGateTips: string[]
   failedCiHeads: string[]
@@ -136,6 +138,15 @@ const MAX_PROBLEM_CHARS = 400
 
 const gitUnknown = ({ gitProblem }: SessionFacts): Verdict => factsUnknown(gitProblem ? `Git was not read: ${oneLine(gitProblem, MAX_PROBLEM_CHARS)}.` : 'Git could not be read in the worktree.')
 
+/** The session and its worktree are gone: what was finished then stays as it was, and there is nothing left to read. */
+function goneForGood({ input: { record, facts }, unacknowledged }: Context): Verdict | null {
+  if (!facts.worktreeGone || facts.session.present) return null
+  if (record?.state === 'unmanaged') return { state: 'unmanaged', rule: 'no-work', reason: 'The session and its worktree are gone.' }
+  if (record?.state !== 'merged' && record?.state !== 'done') return null
+  const missing = unacknowledged.length > 0 ? `, and its work was merged without ${unacknowledged.join(', ')}` : ''
+  return { state: 'done', rule: 'done', reason: `The session and its worktree are gone${missing}.` }
+}
+
 /** Rules 1 to 5: sessions the driver leaves alone, and facts without which there is no work item. */
 function leaveAloneRules(ctx: Context): Verdict | null {
   const { role, holds, git } = ctx.input.facts
@@ -147,7 +158,7 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   if (holds.projectExcluded) return leave('role', 'The project is excluded.')
   const { shadowedBy } = ctx.input
   if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(shadowedBy, 80)}.`)
-  if (!git) return gitUnknown(ctx.input.facts)
+  if (!git) return goneForGood(ctx) ?? gitUnknown(ctx.input.facts)
   if (!ctx.work) return leave('no-work', `There is no work item: ${ctx.noWork}.`)
   if (holds.projectPaused) return { state: 'paused', rule: 'paused', reason: 'The project is paused.' }
   if (holds.agentPaused) return { state: 'paused', rule: 'paused', reason: 'The agent is paused.' }
@@ -159,6 +170,10 @@ function finishedRules(ctx: WorkContext): Verdict | null {
   if (ctx.criteria.length === 0 || openCriteria(ctx).length > 0) return null
   const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
   if (merged && ctx.input.facts.session.present) {
+    if (ctx.unacknowledged.length > 0) {
+      const reason = `The work was merged without ${ctx.unacknowledged.join(', ')}, and the owner has not acknowledged that.`
+      return { state: 'merged', rule: 'merged-unverified', reason, next: 'acknowledge the merge in the Driver tab' }
+    }
     return nudge('merged', 'exit-routine', `The work is merged${ctx.unverified.length > 0 ? ` without ${ctx.unverified.join(', ')}` : ''} and its session is still open.`, exitRoutineStep())
   }
   const reason = ctx.unverified.length > 0 ? `The work is merged, without ${ctx.unverified.join(', ')}.` : 'Every completion criterion is met.'
@@ -462,7 +477,7 @@ export function applyRules(ctx: Context): Judged {
   const withWork: WorkContext = { ...ctx, git, work: ctx.work }
   const finished = finishedRules(withWork)
   if (finished) {
-    const held = finished.due ? sessionRules(withWork, finished.rule) : null
+    const held = finished.state === 'merged' ? sessionRules(withWork, finished.rule) : null
     // Finished work stays finished while its session works on the exit routine.
     return { verdict: held && held.rule !== 'working' ? held : finished }
   }
