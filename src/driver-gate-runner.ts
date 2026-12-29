@@ -21,6 +21,7 @@ import { cleanText, errorText } from './driver-scrub'
 import { scriptsDiffer } from './gate-definitions'
 import { scrubSecrets, windowsBatchProblem, type Semaphore, type runTestCommand } from './pr-lifecycle-test'
 import { gateCommandHash, isDiffGuardsGate } from './quality-gates'
+import { fileIdentity, isInside, leadsInto, realPath, realPathOrSelf, type PathView } from './driver-worktree-paths'
 import { quoteName } from './work-item'
 
 export type GitRunner = (
@@ -133,13 +134,6 @@ function isAgentState(file: string): boolean {
   return segments.some((s) => AGENT_STATE_NAMES.anyDepth.includes(s)) || (segments.length > 1 && AGENT_STATE_NAMES.topLevel.includes(segments[0]))
 }
 
-/** Whether a file, or what it links to, is in the worktree. Throws when a path cannot be resolved. */
-function leadsInto(worktreePath: string, file: string): boolean {
-  const roots = [path.resolve(worktreePath), fs.realpathSync(worktreePath)]
-  const places = [file, path.join(fs.realpathSync(path.dirname(file)), path.basename(file)), fs.realpathSync(file)]
-  return roots.some((root) => places.some((place) => isInside(root, place, path)))
-}
-
 function fileExists(file: string): boolean {
   try {
     fs.statSync(file)
@@ -165,7 +159,7 @@ async function globalIgnoreFile(input: GateRunInput): Promise<string | undefined
   const home = envValue(env, 'HOME', platform) || os.homedir()
   const configHome = envValue(env, 'XDG_CONFIG_HOME', platform) || path.join(home, '.config')
   const file = code === 0 ? stdout.replace(/\r?\n$/, '') : path.join(configHome, 'git', 'ignore') // exit 1: not set
-  return path.isAbsolute(file) && fileExists(file) && !leadsInto(input.worktreePath, file) ? file : undefined
+  return path.isAbsolute(file) && fileExists(file) && !leadsInto(path.resolve(input.worktreePath), file, { pathApi: path, realPath, identity: fileIdentity }) ? file : undefined
 }
 
 /** Untracked files the owner has not agreed to: named by no `.gitignore`, not by the owner's global ignore file, and not agent state. */
@@ -218,18 +212,13 @@ async function treeProblem(run: GateRunInput): Promise<string | undefined> {
   }
 }
 
-function isInside(root: string, target: string, pathApi: path.PlatformPath): boolean {
-  const relative = pathApi.relative(root, target)
-  return relative !== '..' && !relative.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(relative)
-}
-
 /** The real paths of the worktree and the gate's folder, or why the gate cannot run there. */
 function gateFolder(worktreePath: string, cwd: string): { worktree: string; folder: string } | { problem: string } {
   const outside = { problem: `the folder ${cwd} is outside the worktree` }
   if (!isInside(path.resolve(worktreePath), path.resolve(worktreePath, cwd), path)) return outside
   try {
-    const worktree = fs.realpathSync(worktreePath)
-    const folder = fs.realpathSync(path.resolve(worktreePath, cwd))
+    const worktree = realPath(worktreePath)
+    const folder = realPath(path.resolve(worktreePath, cwd))
     return isInside(worktree, folder, path) ? { worktree, folder } : outside
   } catch (err) {
     return { problem: `the folder ${cwd} cannot be read: ${errorText(err)}` }
@@ -255,6 +244,8 @@ export interface CommandLookup {
   pathApi: path.PlatformPath
   /** Resolves links in a PATH entry before it is compared with the worktree. Default: the entry itself. */
   realPath?: (dir: string) => string
+  /** Knows a folder that has two names. Default: no folder is known. */
+  identity?: (place: string) => string | null
 }
 
 /** The file names Windows tries for a command: as written when it has a known extension, then with each extension. */
@@ -265,13 +256,18 @@ function commandNames(name: string, how: CommandLookup): string[] {
   return [...(hasExtension ? [name] : []), ...extensions.map((e) => name + e)]
 }
 
-/** The folders of PATH that may supply a command: absolute (with a drive or share on Windows) and outside the worktree. */
+const pathView = ({ pathApi, realPath: resolved = (p) => p, identity = () => null }: CommandLookup): PathView => ({ pathApi, realPath: resolved, identity })
+
+/**
+ * The folders of PATH that may supply a command: absolute and outside the worktree. On Windows with a
+ * drive or a share, and not `\\?\` or `\\.\`, which go round the rules by which paths are compared.
+ */
 function trustedPathEntries(how: CommandLookup): { trusted: string[]; allTrusted: boolean } {
   const { pathApi, platform } = how
   const entries = (how.pathEnv ?? '').split(pathApi.delimiter).map((e) => (platform === 'win32' ? e.replace(/^"(.*)"$/, '$1') : e))
-  const isAbsolute = (dir: string): boolean => (platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(dir) : pathApi.isAbsolute(dir))
+  const isAbsolute = (dir: string): boolean => (platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/]))/.test(dir) : pathApi.isAbsolute(dir))
   const { worktree } = how
-  const isOutside = (dir: string): boolean => worktree === null || (!isInside(worktree, dir, pathApi) && !isInside(worktree, how.realPath?.(dir) ?? dir, pathApi))
+  const isOutside = (dir: string): boolean => worktree === null || !leadsInto(worktree, dir, pathView(how))
   const trusted = entries.filter((dir) => isAbsolute(dir) && isOutside(dir))
   return { trusted, allTrusted: trusted.length === entries.length }
 }
@@ -310,14 +306,6 @@ function isRunnableFile(file: string): boolean {
   }
 }
 
-function realPathOrSelf(dir: string): string {
-  try {
-    return fs.realpathSync(dir)
-  } catch {
-    return dir // a folder that cannot be read supplies no command either
-  }
-}
-
 /** A variable's value; Windows names are matched without regard to case. */
 function envValue(env: Readonly<Record<string, string | undefined>>, name: string, platform: NodeJS.Platform): string | undefined {
   const key = platform === 'win32' ? Object.keys(env).find((k) => k.toUpperCase() === name) : name
@@ -335,7 +323,8 @@ export function machineLookup(env: Readonly<Record<string, string | undefined>> 
     pathExt: envValue(env, 'PATHEXT', platform),
     isFile: isRunnableFile,
     pathApi: path,
-    realPath: realPathOrSelf
+    realPath: realPathOrSelf,
+    identity: fileIdentity
   }
 }
 

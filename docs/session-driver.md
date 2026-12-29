@@ -660,7 +660,9 @@ not counted as given up. Results are stored only while the lock and the intent a
 Each gate goes
 through `runTestCommand` (no shell, allow-listed environment without tokens, timeout, process
 tree kill, scrubbed log). Its `PATH` has only the folders that are absolute and outside the worktree, so
-neither the gate's command nor a program it starts by name comes from the worktree (§10). When no such
+neither the gate's command nor a program it starts by name comes from the worktree (§10). A folder is
+compared as it is written, with its links resolved and, where the file system numbers its files, by identity, so that
+one that is mounted twice is known (`src/driver-worktree-paths.ts`); on Windows `\\?\` and `\\.\` paths are left out. When no such
 folder is left the gate is not run, and its receipt says why. After each gate the driver reads the tip and the tree again: if either
 changed, or a file under a git filter may have changed, the result is discarded and the run is given up. The panel shows why, and the same commit is
 not tried again for 30 minutes; a new commit is tried at once.

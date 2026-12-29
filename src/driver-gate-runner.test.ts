@@ -791,7 +791,8 @@ describe('gateEnvironment', () => {
     ['posix: no PATH, so the system decides', posix(undefined), { PATH: undefined, HOME: '/home/example' }],
     ['win32: the key keeps its spelling, whatever its case', win('C:\\tools;.;c:\\WORK\\repo\\bin;"C:\\Program Files\\x";\\bin;C:bin'), { Path: 'C:\\tools;C:\\Program Files\\x', SystemRoot: 'C:\\Windows', ...FLAG }],
     ['win32: a second spelling does not stay', win('C:\\tools', { PATH: '.' }), { Path: 'C:\\tools', SystemRoot: 'C:\\Windows', ...FLAG }],
-    ['win32: nothing trusted is left', win('.;C:\\work\\repo\\bin'), null]
+    ['win32: nothing trusted is left', win('.;C:\\work\\repo\\bin'), null],
+    ['win32: a path that names a device or skips the path rules goes', win('\\\\?\\C:\\work\\repo\\bin;\\\\.\\C:\\tools;//?/C:/tools;"\\\\?\\UNC\\host\\share";\\\\host\\share\\bin'), { Path: '\\\\host\\share\\bin', SystemRoot: 'C:\\Windows', ...FLAG }]
   ]
   for (const [name, { env, platform, worktree }, expected] of rows) {
     it(name, () => {
@@ -801,6 +802,28 @@ describe('gateEnvironment', () => {
       else assert.match('problem' in got ? got.problem : '', /PATH has no folder/)
     })
   }
+
+  describe('a folder that is the worktree under another name', () => {
+    // /mnt/copy is the same folder as /work/repo, as with a bind mount; no path rule can tell.
+    const ids: Record<string, string> = { '/work/repo': '1:7', '/mnt/copy': '1:7', '/mnt': '1:2', '/': '1:1', '/usr/bin': '1:9', '/usr': '1:8' }
+    const trusted = (PATH: string, identity: CommandLookup['identity']): unknown => {
+      const got = gateEnvironment({ PATH }, { ...machineLookup({ PATH }, 'linux'), pathApi: path.posix, realPath: (p) => p, identity, cwd: '/work/repo', worktree: '/work/repo' })
+      return 'env' in got ? got.env.PATH : null
+    }
+    it('is known by its identity, also from a folder below it', () => {
+      const identity = (p: string): string | null => ids[p] ?? null
+      assert.equal(trusted('/mnt/copy:/mnt/copy/tools/bin:/mnt:/usr/bin', identity), '/mnt:/usr/bin')
+    })
+    it('is not looked for where the file system gives no identity', () => assert.equal(trusted('/mnt/copy/bin:/usr/bin', () => null), '/mnt/copy/bin:/usr/bin'))
+    it('is known through links, whichever spelling the worktree has', () => {
+      const root = fs.realpathSync(tempDir())
+      fs.mkdirSync(path.join(root, 'repo', 'bin'), { recursive: true })
+      for (const name of ['one', 'two']) fs.symlinkSync(path.join(root, 'repo'), path.join(root, name), 'junction')
+      const PATH = [path.join(root, 'two', 'bin'), root].join(path.delimiter)
+      const got = gateEnvironment({ PATH }, { ...machineLookup({ PATH }), cwd: path.join(root, 'one'), worktree: path.join(root, 'one') })
+      assert.equal('env' in got ? got.env.PATH : null, root)
+    })
+  })
 
   describe('what a gate starts by name', { skip: process.platform === 'win32' && 'the programs are shell scripts' }, () => {
     const script = (file: string, text: string): void => {
