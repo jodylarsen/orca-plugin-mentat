@@ -7,7 +7,7 @@
 import type { AgentState } from './protocol'
 import type { DriverDecision, DriverRecord, DriverSettings, NoWorkCode, ProjectPolicy, SessionFacts, SessionIdentity, StopNote } from './driver-types'
 import { MAX_NO_WORK_STOPS } from './driver-limits'
-import { idleSince } from './session-driver-guards'
+import { idleSince, type CutMessage } from './session-driver-guards'
 import { classifyLastMessage, offeredStep } from './session-driver-messages'
 import { adoptWork, effectiveDefaultCriteria } from './work-item'
 
@@ -87,8 +87,9 @@ export function withStop(stops: readonly number[] | undefined, at: number, now: 
 
 export const recentStops = (stops: readonly number[] | undefined, now: number): number[] => (stops ?? []).filter((at) => now - at < STOP_WINDOW_MS)
 
-function readMessage({ lastMessage }: SessionFacts['session']): StopNote['message'] {
-  if (lastMessage.trim() === '') return 'not-read'
+function readMessage({ lastMessage, messageMayBeCut }: SessionFacts['session'] & CutMessage): StopNote['message'] {
+  // Of a message that is not known whole nobody can say what it asks.
+  if (messageMayBeCut || lastMessage.trim() === '') return 'not-read'
   const read = classifyLastMessage(lastMessage)
   return read === 'question' && offeredStep(lastMessage) ? 'offer' : read
 }

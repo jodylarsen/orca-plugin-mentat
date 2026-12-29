@@ -496,7 +496,7 @@ function drivesLine(settings: DriverRuntimeSettings, stuck: boolean): string {
   const { driveChats, disabledRules } = settings
   const driven = drivenNames(settings)
   if (driven.length === 0) return ''
-  const chats = driveChats ? ' It sends nothing to a chat whose last message Orca lists only in part.' : ' It sends nothing to chats.'
+  const chats = driveChats ? ' It sends nothing to a chat whose whole last message it could not read.' : ' It sends nothing to chats.'
   const off = disabledRules?.size ? ` It does not send these kinds of next step: ${[...disabledRules].join(', ')}.` : ''
   return `The driver sends the next step to the sessions of these projects itself, so you need not: ${projectNames(driven)}.${chats}${off} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
 }

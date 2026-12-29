@@ -6,6 +6,7 @@
  */
 import { createHash } from 'node:crypto'
 import type {
+  ChatReading,
   Criterion,
   CriterionKind,
   CriterionResult,
@@ -28,7 +29,7 @@ import type {
 } from './driver-types'
 import { DOUBLE_HOLD_TEXT, type DoubleHold, type SiblingListing } from './driver-listed-twice'
 import type { ForgePart, PinFact } from './driver-forge-types'
-import { isBlockedByText, isPaused, type Due } from './session-driver-guards'
+import { isBlockedByText, isPaused, type CutMessage, type Due } from './session-driver-guards'
 import type { BesideSupervisor } from './driver-supervisor'
 import type { WorktreeMerge } from './session-driver-merge'
 import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
@@ -328,9 +329,10 @@ export function offersDueStep(message: string, due: RuleId | null, { pr }: Sessi
 }
 
 /** Told of once for a tip, whatever its words: the session chooses them, and can choose others after every turn. */
-function agentBlocked({ work, git }: WorkContext, message: string): Verdict {
-  return { state: 'blocked', rule: 'agent-blocked', reason: blockerReason(message), escalate: true, newsKey: newsAbout('agent-blocked', work, git) }
-}
+const blockedFor = (work: WorkItem, git: GitFact, reason: string): Verdict => ({ state: 'blocked', rule: 'agent-blocked', reason, escalate: true, newsKey: newsAbout('agent-blocked', work, git) })
+const agentBlocked = ({ work, git }: WorkContext, message: string): Verdict => blockedFor(work, git, blockerReason(message))
+
+const ASKED_OWNER: Verdict = { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
 
 /** Rule 14, and the answer a nudge asks for ("BLOCKED: ..."), which does not make Orca report the status as blocked. */
 function lastMessageRules(ctx: WorkContext, pipeline: Verdict | null, isFinished: boolean): Verdict | null {
@@ -348,7 +350,42 @@ function lastMessageRules(ctx: WorkContext, pipeline: Verdict | null, isFinished
   if (kind === 'question' && due !== null && isAnswered(due) && offersDueStep(lastMessage, due, facts)) return null
   // Whether that step is due was not read, so it is neither answered nor made a question for the owner.
   if (kind === 'question' && pipeline?.unread && offeredStep(lastMessage)?.rules.some(isAnswered)) return null
-  return { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
+  return ASKED_OWNER
+}
+
+/**
+ * What this same message of a chat was read as when the driver had the whole of it, while it has only the start:
+ * null when it asked nothing and named no blocker. Undefined when nobody read this message whole: then the
+ * start is all there is, and it can hold the session. The guard `chat-cut` keeps every action back all the same.
+ */
+function readBefore({ input: { record, facts }, work, git }: WorkContext): Verdict | null | undefined {
+  const { messageMayBeCut, messageId }: SessionFact & CutMessage = facts.session
+  const kept = record?.chatReading
+  if (!messageMayBeCut || !kept || messageId === undefined || kept.message !== messageId || kept.work !== work.key) return undefined
+  if (kept.as === 'agent-blocked') return blockedFor(work, git, kept.reason ?? blockerReason(''))
+  return kept.as === 'asked-owner' ? ASKED_OWNER : null
+}
+
+/** What the words of the last message ask for, and Orca's own report of a blocker. */
+function wordRules(ctx: WorkContext, pipeline: Verdict | null, isFinished: boolean): Verdict | null {
+  const { session } = ctx.input.facts
+  const before = readBefore(ctx)
+  // Over finished work the words of the last message are judged below, by the line "BLOCKED: ..." alone.
+  if (session.status === 'blocked' && !((isFinished || before !== undefined) && isBlockedByText(session))) {
+    // The reason is quoted from the end of the message, which this pass may not have.
+    return before?.rule === 'agent-blocked' ? before : agentBlocked(ctx, session.quotable ?? session.lastMessage)
+  }
+  return before !== undefined ? before : lastMessageRules(ctx, pipeline, isFinished)
+}
+
+/** The reading to keep of a chat's message this pass has whole; undefined when it has not, or when the list has all of it. */
+function chatReading(ctx: WorkContext, pipeline: Verdict | null, isFinished: boolean): { chatReading?: ChatReading } {
+  const { messageMayBeCut, messageId }: SessionFact & CutMessage = ctx.input.facts.session
+  if (messageMayBeCut || messageId === undefined) return {}
+  const verdict = wordRules(ctx, pipeline, isFinished)
+  const read = { message: messageId, work: ctx.work.key }
+  if (verdict?.rule === 'agent-blocked') return { chatReading: { ...read, as: 'agent-blocked', reason: verdict.reason } }
+  return { chatReading: { ...read, as: verdict?.rule === 'asked-owner' ? 'asked-owner' : 'neither' } }
 }
 
 /** Nothing is left to do for any criterion. */
@@ -383,19 +420,15 @@ function lostRule(ctx: WorkContext): Verdict | null {
 
 /** Rules 9 to 12 and 14: what keeps every nudge back, whatever the work needs. `pipeline` is what the work itself needs. */
 function sessionRules(ctx: WorkContext, pipeline: Verdict | null, { isFinished = false } = {}): Verdict | null {
-  const { session, holds } = ctx.input.facts
+  const { holds, session } = ctx.input.facts
   if (session.permissionWait === true || session.status === 'waiting') {
     return { state: 'needs_owner', rule: 'permission-wait', reason: 'The session waits on a prompt only a person may answer.', next: 'answer the prompt in the session' }
   }
   if (holds.ownerQuestionOpen) {
     return { state: 'needs_owner', rule: 'owner-question', reason: 'An owner question from this session is open.', next: 'answer the open question' }
   }
-  // Over finished work the words of the last message are judged below, by the line "BLOCKED: ..." alone.
-  if (session.status === 'blocked' && !(isFinished && isBlockedByText(session))) {
-    return agentBlocked(ctx, session.quotable ?? session.lastMessage)
-  }
   if (session.status === 'working') return { state: 'working', rule: 'working', reason: 'The agent is in a turn.' }
-  return lastMessageRules(ctx, pipeline, isFinished)
+  return wordRules(ctx, pipeline, isFinished)
 }
 
 /**
@@ -710,6 +743,8 @@ export interface Judged {
   workStep?: RuleId
   /** The work is finished while something of the forge was not read: seen in this pass, or before and nothing says otherwise. */
   finished?: 'merged' | 'done'
+  /** What a chat's message was read as in this pass, which had the whole of it. */
+  chatReading?: ChatReading
 }
 
 export function applyRules(ctx: Context): Judged {
@@ -724,7 +759,7 @@ export function applyRules(ctx: Context): Judged {
     const { state } = finished
     // An outage that is not over must not lose that the work was finished.
     const isKept = ctx.input.record?.unread !== undefined && (state === 'merged' || state === 'done')
-    return { verdict: finishedSession(withWork, finished, state) ?? finished, ...(isKept ? { finished: state } : {}) }
+    return { verdict: finishedSession(withWork, finished, state) ?? finished, ...(isKept ? { finished: state } : {}), ...chatReading(withWork, finished, true) }
   }
   // The step the work needs comes first: a question may be answered only when it is about that step.
   const pipeline = cappedPipeline(withWork)
@@ -733,5 +768,5 @@ export function applyRules(ctx: Context): Judged {
   const wasFinished = pipeline.unread && ctx.input.record?.work?.key === ctx.work.key ? finishedBefore(ctx.input.record, git.tip) : null
   const bySession = wasFinished ? finishedSession(withWork, pipeline, wasFinished) : unsureAfterMerge(withWork, sessionRules(withWork, pipeline))
   const verdict = lostRule(withWork) ?? bySession ?? interruptedRule(withWork, pipeline) ?? pipeline
-  return { verdict, ...(due ? { workStep: due } : {}), ...(cap ? { roundCap: cap } : {}), ...(wasFinished ? { finished: wasFinished } : {}) }
+  return { verdict, ...(due ? { workStep: due } : {}), ...(cap ? { roundCap: cap } : {}), ...(wasFinished ? { finished: wasFinished } : {}), ...chatReading(withWork, pipeline, wasFinished !== null) }
 }

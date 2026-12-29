@@ -50,6 +50,7 @@ Per session, each pass (`SessionFacts`):
 | Fact | Source | Notes |
 |---|---|---|
 | Session status, last message, kind, reachability | `orca agent list`, `orca terminal list --limit 2000` | A truncated list ends the pass with no action. A session Orca reports as working is working, also when its main agent has ended its turn (background agents may still run); the one exception is a session in Orca's monitoring mode, where the main agent's state decides |
+| The whole last message of a chat | `orca agent read` | Only for a chat whose listed message may be cut, and only when the answer proves that it has the listed message (§4.3). Else the message counts as cut |
 | Permission wait | `orca worktree ps --agent-wait` | `null` when not looked at |
 | Role | The supervisor target with the pass's own lists (below), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
 | Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting. A pause holds whoever is under the terminal it was made for, and the session it was made for under any handle (§6) |
@@ -481,9 +482,9 @@ reason and, once per facts key, the journal gets a `would` entry.
     the facts say, and the next step in the panel and in the supervisor's check says that the tree has to be
     settled first.
 
-14. The last message of a chat is listed whole (`chat-cut`). Orca cuts it (§4.3), and a question at an end nobody
-    saw may be open, so such a chat gets no message, whatever the step and also with `driverDriveChats` on. The state
-    stays what the facts say. Like the other guards on the session it holds a gate run too, as a question that is
+14. The last message of a chat is known whole (`chat-cut`): it was listed whole, or read from the conversation (§4.3).
+    Else a question at an end nobody saw may be open, so the chat gets no message, whatever the step and also with
+    `driverDriveChats` on, and `held` says why the message is not known. The state stays what the facts say. Like the other guards on the session it holds a gate run too, as a question that is
     seen does.
 
 **Merges are off by default.** The kind `merge` has a setting of its own, `driverNudgeMerge`, off until
@@ -572,8 +573,36 @@ counts as one; with a paragraph of prose in it, it is a report.
 **A chat's message is cut from the other side.** Orca's agent list gives only about the first 200 characters of a
 chat's last message, with no mark that there was more; a terminal's is whole. The end, where an agent asks, is then
 missing. A chat whose listed message has 195 characters or more counts as cut (`messageMayBeCut`; the limit was observed and
-is not documented). What its start says is still read and can hold the session, but nothing it says leads to a message:
-the guard `chat-cut` holds every one (§4.2), an answer to an offer included.
+is not documented) until its conversation is read (`src/driver-chat-message.ts`).
+
+Before the sessions are judged, a pass calls `orca agent read` for each such chat, with the newest 20 entries. The
+newest assistant message is taken for the listed one only when all of this holds:
+
+- the answer is for the same session ID;
+- its `state` is `done`, or there is none, no prompt is pending, and every entry has a kind and a role the driver knows;
+- the newest message of the conversation is one of the agent, and nothing but tools that ended comes after it;
+- it has text, Orca did not mark it `shortened`, and it has at most 200,000 characters;
+- the redaction (§6) changes nothing in its last 2,000 characters: what it takes away may be the question;
+- what the list makes of a message, made of this one, is exactly the listed text (`listedForm`): each run of white space
+  becomes one space, the ends are trimmed, and the first 200 characters are kept, without a space at their end. This was
+  observed and is not documented. Should Orca change it, no long message is proven and these chats are held.
+
+Then the chat is judged on the end of that message like a terminal, status included, and `messageMayBeCut` is not set.
+In every other case, a failed call included, the message stays cut. What its start says is still read and can hold the
+session, but nothing it says leads to a message: the guard `chat-cut` holds every one (§4.2), an answer to an offer
+included. When a message is read whole, the record keeps what it was read as (`chatReading`: a question, a blocker with its
+redacted reason, or neither), the work it was judged for, and a sha256 over the parts of the list row that say which message
+it was, never its text. While that same message cannot be read, as after a restart, this reading stands in for it, so a read
+that fails is no news, also after a pause or a prompt. With any other row, `updatedAt` included, or for other work, it
+counts for nothing and the start is judged: a blocker or a question in the start of a new message is told.
+
+The driver reads in every mode but `off`, whatever `driverDriveChats` says, because the state it shows has to be right.
+Excluding or pausing the project stops it, and a pass that cannot tell who is paused reads no conversation. A pass reads at most 40 chats, three at a time, 5 seconds for each call. After three calls that failed it asks no more.
+The chats left over are held, and those that failed or were not proven come last in the next pass. What was read is kept
+in the process's memory while the list row stays the same (session ID, `updatedAt`, listed message, states), so a quiet chat
+is read once. Kept is the end of the one message, in which the redaction found nothing, and never on disk;
+the record has at most the words of a blocker (rule `agent-blocked`), as for a terminal. Chats the driver does
+not judge by their words are not read: those with a role, paused, excluded, in no repository, in a turn, or listed twice.
 
 Reading the last message is the first line of defence, and it misses some questions (§12, known limits). The second is in
 every message itself: an agent with an open question the step depends on answers `BLOCKED:` and repeats it, which
@@ -806,7 +835,7 @@ Under `<stateDir>/driver/`:
 ```
 sessions/<host>__<sessionId>.json   one DriverRecord per session, written atomically
 journal.jsonl                        append-only JournalEntry lines, rotated at 5 MB (one old file kept)
-heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId, notNotified, forges, noSender, standstill, folder }
+heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId, notNotified, forges, noSender, standstill, folder, chats }
 driver.lock                          held by the running loop
 gate-logs/<session>/<tip12>-<gate>.log
 deliveries.json                      when each message of the last 24 hours went out, or may have
@@ -954,7 +983,7 @@ A pass:
    record as it is. If the pauses or questions cannot be read, sessions are judged with what held them
    at the last pass, and nothing is sent or run.
 4. Group sessions by work item and pick the driven one.
-5. For each: resolve any `intent`; collect facts with bounded concurrency; `decideSession`.
+5. Read the long last messages of chats (§4.3). For each session: resolve any `intent`; collect facts with bounded concurrency; `decideSession`.
 6. Write the record; journal state changes.
 7. Carry out actions within the runner caps. Both modes take the same path: one plan, one second look,
    the same draft check, sender check, waits and caps. In `act` mode the driver writes the `intent`,
@@ -965,7 +994,8 @@ A pass:
 **The second look.** Before each message and each gate run everything is read again, with nothing kept
 from earlier in the pass: the session list, git, the forge past its cache, the review verdict, the
 roles, permission prompts, the owner's draft, pauses, exclusions and questions, the settings, the
-approved rules, and which session carries the worktree's work. The slow reads come first. The driver
+approved rules, and which session carries the worktree's work. The conversation of a chat with a long last message is read
+again too, past the memory of it, which then has what this read found; a chat that said something else since gets nothing. The slow reads come first. The driver
 decides again on these facts and acts only when the same step comes out for the same facts; otherwise
 the action is called off and the journal says why.
 
@@ -977,7 +1007,7 @@ A wait for time to pass is not written down in `observe` mode.
 written before anything is sent, in both modes (`src/driver-stops.ts`). It has the step that was due and
 its progress key, every guard that kept it back by its name (`idle-time`, `chat`, `dirty`, ...), or the
 rule that came before the step (a question, a prompt, a blocker), the idle time still to pass, and how
-the last message was read: `none`, `question`, `offer`, `waiting-owner`, `blocker` or `not-read`. It
+the last message was read: `none`, `question`, `offer`, `waiting-owner`, `blocker` or `not-read` (also when only the start of a chat's message is known). It
 quotes no message. A message that is due and has no session to be sent as names the guard `no-sender`. A restart, or a stop that only gets another name, writes no second line. The owner's
 draft and the caps per hour and per pass are looked at only right before sending, so they are not in
 it: the `would` or `nudge` line has them. A stop of paused work names the rule `paused` and no step, because
@@ -1039,7 +1069,7 @@ driver's folder: the owner is told of that at once and by itself (§6), and the 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `driverMode` | `observe` | `off`, `observe` or `act` |
+| `driverMode` | `observe` | `off`, `observe` or `act`. In every mode but `off` the long last messages of chats are read (§4.3) |
 | `driverIntervalSeconds` | 120 | Seconds between passes |
 | `driverActProjects` | empty | Comma-separated names of the projects the driver may act in (below) |
 | `driverDefaultCriteria` | `committed,pushed,pr-open,ci-green,pr-merged` | Criteria for work with none set; `gates-pass` is added for a project with approved required gates while `driverRunGates` is on |
@@ -1048,7 +1078,7 @@ driver's folder: the owner is told of that at once and by itself (§6), and the 
 | `driverRunGates` | false | The driver runs quality gates (act mode) |
 | `driverPolicyFile` | empty | Project rules file; empty is `<home>/.mentat/driver-projects.json` |
 | `driverAnswerNextStep` | true | Send the next-step nudge to a session that asked about or offered that same step |
-| `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10); not to one whose last message is cut (§4.2, guard 14) |
+| `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10); not to one whose whole last message could not be read (§4.2, guard 14) |
 | `driverDisabledRules` | empty | Comma-separated kinds of nudge that are not sent: `interrupted`, `continue`, `commit`, `fix-gates`, `push`, `open-pr`, `resolve-conflict`, `fix-ci`, `run-review`, `fix-review`, `undraft`, `merge`, `exit-routine` (§4.2) |
 | `driverNudgeMerge` | false | Ask a session to merge once every criterion before the merge is met, and say yes to its offer to. Off, because the default criteria do not check a review (§4.2) |
 
@@ -1083,7 +1113,7 @@ repository, and the names in the setting and the approved rules that no project 
 
 ## 9. Panel
 
-A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer and one for messages without a session to send them as (§7); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
+A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer and one for messages without a session to send them as (§7); how many long chat messages were read whole and how many chats are held (§4.3); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
 the sessions without a work item that stopped in the last day (§3); the escalation list, with
 **Acknowledge the merge** for a merge without its checks; the driven
 sessions with state, reason, next step, criteria marks and why an action is held (a session whose state
@@ -1203,9 +1233,11 @@ and from files in the state folder, and the worker runs as the same user as the 
   worktree.
 - It never nudges the supervisor, a question session or a briefing session, and does nothing
   while it cannot tell which sessions those are.
+- In every mode but `off` the driver reads the newest entries of a chat with a long last message, and keeps only the end of
+  that message, in memory (§4.3). Excluding or pausing the project stops it.
 - A chat's unsent text cannot be read. What is not read is unknown, and unknown never leads to a
   message, so chats are judged and never sent to unless `driverDriveChats` is on. With it on, a chat
-  whose last message is listed only in part still gets none, and a message can arrive while the owner is
+  whose whole last message is not proven to be known still gets none (§4.3), and a message can arrive while the owner is
   typing there. In a terminal the text is looked for before each message, and nothing is sent when the
   screen cannot be read.
 - A session is not sent to, and no gate runs in its worktree, while another session there is in a turn
@@ -1237,7 +1269,8 @@ reviews are read only when the forge is set up (`prReview*` settings, or `GH_TOK
    Merges are not asked for until `driverNudgeMerge` is on. Before that, add `review-clean` to the criteria
    of each project that wants a review before a merge.
    Chats get no message until `driverDriveChats` is on; look at how many `stop` lines name the guard
-   `chat` before deciding, and how many also name `chat-cut`: those chats get no message with it on either.
+   `chat` before deciding, and how many also name `chat-cut`: those chats get no message with it on either, and
+   `held` says why their last message could not be read whole.
 3. **Advisory gates in that project.** Write the project rules with every gate `"required": false` and
    no `gates-pass`, approve them in the panel, and set `driverRunGates` = on. The gates run on each tip and
    are shown, and no work waits for them. Watch how long they take, whether they fail on work that is
@@ -1383,9 +1416,10 @@ Sessions:
 - **What is held without need.** A yes/no question the agent answers itself, a wh-question answered in a list, "I'll
   hold off until ..." about a person other than the owner, and a cut message of nothing but list items. Such a session
   is listed as waiting for the owner until its next turn.
-- **Chats with long last messages.** A chat whose last message is about 200 characters or longer is never sent to, so with
-  `driverDriveChats` on only chats with short last messages are driven, until the driver reads the whole message (not
-  built). The state shown for such a chat can be wrong: one that waits for the owner can show as ready to merge.
+- **Chats with long last messages.** One whose conversation does not prove the listed message (§4.3) is not sent to. That
+  includes a chat where a slash command was typed after the message: it stays held until its next turn. When no pass read the
+  message whole, the state shown can be wrong: a chat that waits for the owner can show as ready to merge.
+- Whether another session of a worktree is blocked by its words (§4.2) goes by the listed start of a chat's message.
 - A session that is `blocked` only from its words still counts as busy for the others in its worktree.
 - Over finished work a refusal in plain words, without a line `BLOCKED: ...`, is no blocker: it does not hold the exit
   routine, and is not put on the list for it. The exit routine is asked for once for a tip, so a refusal that is the

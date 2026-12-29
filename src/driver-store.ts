@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { MAX_CRITERIA, MAX_FAILING_NAMES, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT, MAX_UNCHECKED_MERGES } from './driver-limits'
+import type { ChatReadCounts } from './driver-chat-types'
 import type { FolderHealth } from './driver-folder-health'
 import type { ForgeHealth } from './driver-forge-types'
 import type { SenderHealth, Stretch } from './driver-sender'
@@ -47,6 +48,8 @@ export interface DriverHeartbeat {
   standstill?: Stretch
   /** When the driver last closed its own folder, for the tab. Read it with `shownClosing`. */
   folder?: FolderHealth
+  /** How that pass learned the messages of the chats Orca lists only in part. No text of a conversation. */
+  chats?: ChatReadCounts
 }
 
 export const JOURNAL_MAX_BYTES = 5 * 1024 * 1024
@@ -233,6 +236,10 @@ const isWork = shape({
 const isCommands: Check = value => isObject(value) && Object.keys(value).length <= MAX_LIST && Object.values(value).every(isText)
 const isBinding = shape({ project: isText, worktreePath: isText, branch: isText, tip: isText, policySha256: isText, commands: isCommands })
 const isIntent = shape({ action: isText, rule: isText, factsKey: isText, requestKey: isText, startedAt: isNumber, binding: optional(isBinding) })
+/** Not part of the check of a record either: without it the chat is judged by what the list shows. */
+const isChatReading: Check = value =>
+  shape({ message: v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v), work: isText, as: oneOf(['asked-owner', 'agent-blocked', 'neither']), reason: optional(isText) })(value) &&
+  isObject(value) && (value.as === 'agent-blocked') === (value.reason !== undefined)
 /** For `failedReviewHeads` it is asked apart from the check of a record: a bad list is dropped alone (`withoutBadParts`). */
 const isTextList = listOf(isText, MAX_LIST)
 const isRoundCap = shape({ rule: oneOf(['fix-gates', 'fix-ci', 'fix-review']), tip: isText, reason: isText, at: isNumber })
@@ -330,10 +337,16 @@ function withGoodHeads<T extends Pick<DriverRecord, 'failedReviewHeads'>>(rounds
   return rest as T
 }
 
-/** The record without the remembered merges and review counts that cannot be used. The next pass that reads the forge sees them anew. */
+function withGoodReading(record: DriverRecord): DriverRecord {
+  if (record.chatReading === undefined || isChatReading(record.chatReading)) return record
+  const { chatReading: _bad, ...rest } = record
+  return rest
+}
+
+/** The record without the remembered merges, review counts and reading of a chat that cannot be used. The next pass that reads the forge or the chat sees them anew. */
 function withoutBadParts(record: DriverRecord): DriverRecord {
   const { work, pastWork } = record
-  return { ...withGoodHeads(record), work: work && withGoodRead(work), ...(pastWork ? { pastWork: pastWork.map(p => ({ ...withGoodHeads(p), work: withGoodRead(p.work) })) } : {}) }
+  return { ...withGoodHeads(withGoodReading(record)), work: work && withGoodRead(work), ...(pastWork ? { pastWork: pastWork.map(p => ({ ...withGoodHeads(p), work: withGoodRead(p.work) })) } : {}) }
 }
 
 function readRecordFile(file: string, now: number): RecordRead {

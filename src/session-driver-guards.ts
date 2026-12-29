@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto'
 import type { DriverRecord, DueStep, DriverSettings, GuardId, HoldFact, NudgeRecord, RuleId, SessionFact, SessionFacts, SessionIdentity, WorkState } from './driver-types'
 import type { AgentState } from './protocol'
+import { CHAT_PROBLEMS, type ChatProblem } from './driver-chat-types'
 import { siblingReason } from './driver-listed-twice'
 import type { NudgeStep } from './session-driver-nudges'
 import { entryMeaning, type ActSettings } from './driver-shared-names'
@@ -41,7 +42,12 @@ export interface OwnStatus {
 /** Part of a session's facts: only the start of its last message may be listed, so what the agent asks at its end is not known. */
 export interface CutMessage {
   messageMayBeCut?: true
+  /** sha256 of what says in Orca's list which message this is, for a chat whose message may be listed only in part; also when it was read whole. */
+  messageId?: string
+  /** Why its conversation did not give the whole message; absent when that was not looked for. */
+  messageProblem?: ChatProblem
 }
+const cutReason = ({ messageProblem }: CutMessage): string => `only the start of this chat's last message is known${messageProblem ? ` (${CHAT_PROBLEMS[messageProblem]})` : ''}, so a question at its end cannot be seen`
 export const isBlockedByText = ({ ownStatus }: SessionFact & OwnStatus): boolean => ownStatus !== undefined
 
 /** Something that keeps an action back. */
@@ -103,7 +109,7 @@ export function heldGuards({ settings, identity, facts, record, now }: GuardInpu
     ['earlier-action', Boolean(record?.intent) && 'an earlier action is not confirmed yet'],
     // Whether the owner is typing in a chat cannot be read, and what is not known holds.
     ['chat', session.kind === 'chat' && !settings.driveChats && 'chats are not driven (driverDriveChats is off)'],
-    ['chat-cut', session.messageMayBeCut === true && "Orca lists only the start of this chat's last message, so a question at its end cannot be seen"],
+    ['chat-cut', session.messageMayBeCut === true && cutReason(session)],
     ['dirty', due.kind === 'run-gates' && git !== null && git.dirty + git.untracked > 0 && 'the worktree is not clean']
   ]
   return [...observedBecause(settings, identity.project), ...findings(list)]
