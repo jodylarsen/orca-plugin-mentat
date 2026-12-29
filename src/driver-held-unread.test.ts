@@ -4,7 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { heldSessionsFile } from './driver-held-sessions'
+import { heldSessionsFile, noteAgentPause } from './driver-held-sessions'
 import { runDriverPass } from './driver-runner'
 import { readHolds, type DriverWiringDeps } from './driver-wiring'
 import { FakeWorld, MINUTE, passDeps, pluginSettings, pullRequest, recordOf, session, tree } from './fixtures/driver-fakes'
@@ -91,6 +91,29 @@ describe('a pass that cannot read the holds', () => {
     damage(paths.pausedPath)
     await pass()
     assert.equal(recordOf(home, 's1').rule, 'owner-question')
+  })
+})
+
+describe('a memory of holds that a click or the mind map began', () => {
+  it('is not taken for the whole', async () => {
+    const s = setup()
+    s.pause('project')
+    // Only the panel wrote: a pause of another session, before any pass.
+    noteAgentPause(s.home, 'term_x', true, [{ id: 'agent:local:p', terminalHandle: 'term_x', sessionId: 'x' }])
+    s.damage(s.paths.pausedPath)
+    assert.deepEqual((await s.pass()).slice(1), [0, false])
+  })
+})
+
+describe('a memory that a pass wrote', () => {
+  it('knows a pause of a session Orca did not list then', async () => {
+    const s = setup()
+    s.pause('agent')
+    const [asleep] = s.world.sessions.splice(0)
+    await s.pass().catch(() => undefined)
+    s.world.sessions.push(asleep)
+    s.damage(s.paths.pausedPath)
+    assert.deepEqual(await s.pass(), ['paused', 0, false])
   })
 })
 

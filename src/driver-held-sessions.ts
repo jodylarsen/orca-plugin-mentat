@@ -12,7 +12,6 @@
  * Being bound only ever adds sessions. One held too many is seen as paused and can be resumed; one
  * held too few gets a message the owner had stopped.
  */
-import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { questionHandle, questionProject, readTextIfPresent, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
@@ -21,7 +20,7 @@ import { driverPaths, writeJsonAtomic } from './driver-store'
 
 /** Who a hold is for. */
 export interface HeldEntry {
-  /** Everybody the hold is bound to: the first it was bound to, then the others, the last seen at the end. */
+  /** Everybody the hold is bound to: the first it was bound to, then the others, the last seen at the end. None while nobody was seen under it. */
   sessions: readonly string[]
   /** By session ID, the terminal handle it has, or had when it was last listed. Chats have none. */
   handles?: Readonly<Record<string, string>>
@@ -31,6 +30,16 @@ export interface HeldEntry {
 
 /** By `pauseHoldKey`, the key of an open owner question, or that of a paused project, which has no sessions of its own here. */
 export type HeldSessions = ReadonlyMap<string, HeldEntry>
+
+/** The memory as it is stored. */
+interface HeldMemory {
+  /**
+   * Every stored hold had an entry when a pass last wrote it. Only then does it stand in for holds that
+   * cannot be read: a file the panel or the mind map began knows the pauses it was told of and no others.
+   */
+  whole: boolean
+  holds: HeldSessions
+}
 
 type Json = Readonly<Record<string, unknown>>
 type StoredHold = readonly [key: string, name: string]
@@ -56,22 +65,25 @@ const text = (value: unknown): string | undefined => (typeof value === 'string' 
 function parseEntry(key: string, value: unknown): HeldEntry {
   if (key.startsWith(PROJECT_PREFIX)) return PROJECT_ENTRY
   const { sessions, handles, label } = isObject(value) ? value : {}
-  if (!Array.isArray(sessions) || sessions.length === 0 || !sessions.every(text)) throw new Error('a remembered hold names no session')
+  if (!Array.isArray(sessions) || !sessions.every(text)) throw new Error('a remembered hold has no list of sessions')
   if (handles !== undefined && !(isObject(handles) && Object.values(handles).every(text))) throw new Error('a remembered hold has a handle that is none')
   return { sessions, ...(handles ? { handles: handles as Record<string, string> } : {}), ...(text(label) ? { label: text(label) } : {}) }
 }
 
 /** Throws when the file is there and cannot be used: who is held is then not known. */
-export function readHeldSessions(stateDir: string): HeldSessions {
+function readMemory(stateDir: string): HeldMemory {
   const stored = readTextIfPresent(heldSessionsFile(stateDir))
-  if (stored === null) return new Map()
+  if (stored === null) return { whole: false, holds: new Map() }
   const raw: unknown = JSON.parse(stored)
   if (!isObject(raw) || raw.schema !== SCHEMA || !isObject(raw.holds)) throw new Error('the file held-sessions.json does not hold a list of holds')
-  return new Map(Object.entries(raw.holds).map(([key, value]) => [key, parseEntry(key, value)]))
+  return { whole: raw.whole === true, holds: new Map(Object.entries(raw.holds).map(([key, value]) => [key, parseEntry(key, value)])) }
 }
 
-function writeHeldSessions(stateDir: string, held: HeldSessions): void {
-  writeJsonAtomic(heldSessionsFile(stateDir), { schema: SCHEMA, holds: Object.fromEntries(held) })
+/** Throws like the reading of the memory does. */
+export const readHeldSessions = (stateDir: string): HeldSessions => readMemory(stateDir).holds
+
+function writeMemory(stateDir: string, { whole, holds }: HeldMemory): void {
+  writeJsonAtomic(heldSessionsFile(stateDir), { schema: SCHEMA, ...(whole ? { whole } : {}), holds: Object.fromEntries(holds) })
 }
 
 /** The node of the mind map a session is in. Two sessions of one pane have the same one. */
@@ -111,15 +123,15 @@ function withinCap([first, ...others]: readonly string[], isSeen: (id: string) =
   return [first, ...[...others.filter((id) => !isSeen(id)), ...others.filter(isSeen)].slice(1 - MAX_SESSIONS_PER_HOLD)]
 }
 
-/** The hold stored under `name` with everybody seen under it now; the very same entry when that changes nothing, null when it is for nobody yet. */
-function bind(entry: HeldEntry | undefined, name: string, seen: readonly SeenSession[]): HeldEntry | null {
+/** The hold stored under `name` with everybody seen under it now; the very same entry when that changes nothing. */
+function bind(entry: HeldEntry | undefined, name: string, seen: readonly SeenSession[]): HeldEntry {
   const present = new Map(seen.map((s) => [s.id, s]))
   const handleOf = (id: string): string | undefined => present.get(id)?.handle ?? entry?.handles?.[id]
   const ids = idsHeld(name, entry?.sessions ?? [], handleOf, seen)
-  if (ids.length === 0) return null
+  if (ids.length === 0) return entry ?? { sessions: [] }
   const sessions = withinCap(ids, (id) => present.has(id))
   const handles = Object.fromEntries(sessions.flatMap((id): Array<[string, string]> => { const handle = handleOf(id); return handle ? [[id, handle]] : [] }))
-  const label = entry ? entry.label : present.get(sessions[0])?.label
+  const label = entry && entry.sessions.length > 0 ? entry.label : present.get(sessions[0])?.label
   const next: HeldEntry = {
     sessions,
     ...(Object.keys(handles).length > 0 ? { handles } : {}),
@@ -140,19 +152,16 @@ const isUnreadQuestion = (key: string, excluded: HoldSources['excluded']): boole
 
 /** What is remembered, brought in line with the holds that are stored now. */
 function remember(stateDir: string, stored: readonly StoredHold[], lists: SessionLists, { excluded, pausedProjects }: HoldSources): HeldSessions {
-  const known = readHeldSessions(stateDir)
+  const { whole, holds: known } = readMemory(stateDir)
   const seen = seenIn(lists)
-  const bound = (key: string, name: string): Array<[string, HeldEntry]> => {
-    const entry = bind(known.get(key), name, seen)
-    return entry ? [[key, entry]] : []
-  }
+  const bound = (key: string, name: string): [string, HeldEntry] => [key, bind(known.get(key), name, seen)]
   // An unread question goes on through the handles of its sessions.
   const unread = [...known.keys()].filter((key) => isUnreadQuestion(key, excluded))
   const projects = [...pausedProjects].map((slug): [string, HeldEntry] => [PROJECT_PREFIX + slug, known.get(PROJECT_PREFIX + slug) ?? PROJECT_ENTRY])
-  const next = new Map([...projects, ...unread.flatMap((key) => bound(key, '')), ...stored.flatMap(([key, name]) => bound(key, name))])
+  const next = new Map([...projects, ...unread.map((key) => bound(key, '')), ...stored.map(([key, name]) => bound(key, name))])
   const isSame = next.size === known.size && [...next].every(([key, entry]) => known.get(key) === entry)
-  // Also when nothing is held: a file that is not there means that nobody knows.
-  if (!isSame || !fs.existsSync(heldSessionsFile(stateDir))) writeHeldSessions(stateDir, next)
+  // Also when nothing is held: a memory that is not whole means that nobody knows.
+  if (!isSame || !whole) writeMemory(stateDir, { whole: true, holds: next })
   return next
 }
 
@@ -177,12 +186,13 @@ export function withHeldSessions(stateDir: string, sources: HoldSources, lists?:
 /**
  * Who is held as far as the driver remembers, for a pass that cannot read the holds or bind them: the
  * paused projects, and everybody under a name, a handle or an ID it has. `read`: the holds, when only
- * the memory failed to be written. Null when it cannot be read or there is none: then it is not known.
+ * the memory failed to be written. Null when it cannot be read or is not whole: then it is not known.
  */
 export function rememberedHolds(stateDir: string, excluded: HoldSources['excluded'], read?: HoldSources): HoldSources | null {
   try {
-    if (!fs.existsSync(heldSessionsFile(stateDir))) return null
-    const held = [...readHeldSessions(stateDir)]
+    const memory = readMemory(stateDir)
+    if (!memory.whole) return null
+    const held = [...memory.holds]
     const under = (prefix: string): Array<[string, HeldEntry]> => held.flatMap(([key, entry]) => (key.startsWith(prefix) && !isUnreadQuestion(key, excluded) ? [[key.slice(prefix.length), entry]] : []))
     const [projects, pauses, questions] = [PROJECT_PREFIX, PAUSE_PREFIX, QUESTION_PREFIX].map(under)
     const sessionsOf = (holds: ReadonlyArray<[string, HeldEntry]>): Set<string> => new Set(holds.flatMap(([, entry]) => entry.sessions))
@@ -210,11 +220,10 @@ export function rememberedHolds(stateDir: string, excluded: HoldSources['exclude
  */
 export function noteAgentPause(stateDir: string, name: string, paused: boolean, shown: readonly PauseNode[] = []): void {
   const key = pauseHoldKey(name)
-  const known = readHeldSessions(stateDir)
+  const { whole, holds: known } = readMemory(stateDir)
   const others = [...known].filter(([k]) => k !== key)
-  const there = paused ? bind(undefined, name, seenOnMap(shown)) : null
-  const entry = there ? [[key, there] as const] : []
-  if (known.has(key) || entry.length > 0) writeHeldSessions(stateDir, new Map([...others, ...entry]))
+  const entry = paused ? [[key, bind(undefined, name, seenOnMap(shown))] as const] : []
+  if (known.has(key) || entry.length > 0) writeMemory(stateDir, { whole, holds: new Map([...others, ...entry]) })
 }
 
 // ---------------------------------------------------------------------------
@@ -249,16 +258,16 @@ function seenOnMap(nodes: readonly PauseNode[]): SeenSession[] {
  * does: while the driver is off only the map sees them. Written outside the lock, like `noteAgentPause`.
  */
 export function bindShownPauses(stateDir: string, paused: ReadonlySet<string>, nodes: readonly PauseNode[]): HeldSessions {
-  const known = readHeldSessions(stateDir)
+  const { whole, holds: known } = readMemory(stateDir)
   const shown = seenOnMap(nodes)
   const changed = [...paused].flatMap((name): Array<[string, HeldEntry]> => {
     const key = pauseHoldKey(name)
     const entry = bind(known.get(key), name, shown)
-    return entry && entry !== known.get(key) ? [[key, entry]] : []
+    return entry !== known.get(key) ? [[key, entry]] : []
   })
   if (changed.length === 0) return known
   const next = new Map([...known, ...changed])
-  writeHeldSessions(stateDir, next)
+  writeMemory(stateDir, { whole, holds: next })
   return next
 }
 
