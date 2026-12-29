@@ -386,13 +386,14 @@ function trackedElsewhere({ tracked }: GitFact, { base }: WorkItem): RemoteBranc
 /**
  * The branch of `origin` that counts for "pushed", the one reading of `upstream`, `ahead` and
  * `tracked`: the branch of the same name. One of another name that the branch tracks takes its place
- * only when it has the tip already. When it lacks commits it is never named: it can be a release
- * branch or the parent of a stack, and nobody may be sent to push there.
+ * only when `origin` has none of the work's own name and that one has the tip already. A pull request
+ * of the own branch does not have the commits that only a parent of the stack has. When the tracked one
+ * lacks commits it is never named: it can be a release branch, and nobody may be sent to push there.
  */
 export function remoteBranch(git: GitFact, work: WorkItem): RemoteBranch {
   const own: RemoteBranch = { name: git.upstream, ahead: git.ahead }
   const other = trackedElsewhere(git, work)
-  return own.ahead !== 0 && other?.ahead === 0 ? other : own
+  return own.ahead === null && other?.ahead === 0 ? other : own
 }
 
 /** The remote branch that is known to have been there and is gone, or null. */

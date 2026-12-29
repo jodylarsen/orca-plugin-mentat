@@ -86,7 +86,7 @@ goes up whenever its base, its criteria or its acceptance change. Criteria kinds
 | Kind | Met when |
 |---|---|
 | `committed` | No tracked file is modified and no untracked file exists outside the ignore rules |
-| `pushed` | `origin` has the tip on the branch of the same name, on a tracked branch of another name that is not the work's base, or in the work's base (see below) |
+| `pushed` | `origin` has the tip on the branch of the same name, or, when `origin` has none, on a tracked branch of another name that is not the work's base, or in the work's base (see below) |
 | `gates-pass` | Every required gate of the project has a passing receipt for the exact tip and its current command, and the tree is clean |
 | `pr-open` | The forge has a pull request from the branch into the work's base (open or merged) |
 | `ci-green` | CI succeeded on the pull request's exact head, and that head is the local tip. No CI, or CI that could not be read, is not success |
@@ -134,9 +134,12 @@ paths. Criteria that name `file-exists` without a usable path cannot be used, an
 tracks a branch of `origin` under another name, that one (`tracked`). `remoteBranch` in
 `src/work-item.ts` is the only place that says which of them counts:
 
-- the branch of the same name, when it has the tip;
+- the branch of the same name, when `origin` has one; the evidence says how many commits it lacks;
 - else the tracked one, when it is not the work's base and already has the tip;
-- else the branch of the same name, and the evidence says how many commits it lacks, or that there is none.
+- else none, and the evidence says so.
+
+So a branch that tracks its parent in a stack is not pushed while its own branch on `origin` lacks
+commits, also when the parent has them: its pull request does not have them.
 
 A tracked branch of another name counts for that one thing. `git switch -c fix origin/release-2.0` makes
 `fix` track the release branch, and a child in a stack tracks its parent, so such a branch is never what

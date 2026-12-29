@@ -283,6 +283,15 @@ describe('pushed, for the base of the work', () => {
     assert.equal(pushed('', onlyTracked('origin/release')).status, 'unmet')
   })
 
+  it('asks for the push of commits a parent of the stack has while origin has the branch without them', () => {
+    const behind = gitFact({ upstream: 'origin/fix-x', ahead: 2, tracked: { name: 'origin/parent', ahead: 0 } })
+    const { decision } = decide({ facts: facts({ git: behind, pr: pr({ head: 'c'.repeat(40), ci: 'success' }) }) })
+    assert.deepEqual([decision.state, decision.rule], ['needs_push', 'push'])
+    const [nudge] = decision.actions
+    assert.ok(nudge?.kind === 'nudge' && nudge.body.includes('push your commits to the branch "fix-x" on origin') && !nudge.body.includes('parent'))
+    assert.match(judge(behind).evidence, missing(2, 'origin/fix-x'))
+  })
+
   it('takes the tip in the base for pushed only when that is the base of the work, on origin', () => {
     const inBase = { upstream: null, ahead: null, mergedIntoBase: true }
     assert.equal(pushed('main', { ...inBase, baseRef: 'origin/main' }).status, 'met')
