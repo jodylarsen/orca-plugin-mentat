@@ -714,8 +714,9 @@ Each gate goes
 through `runTestCommand` (no shell, allow-listed environment without tokens, timeout, process
 tree kill, scrubbed log). Its `PATH` has only the folders that are absolute and outside the worktree, so
 neither the gate's command nor a program it starts by name comes from the worktree (§10). A folder is
-compared as it is written, at every link on its way, with its links resolved and, where the file system numbers its files, by identity, so that
-one that is mounted twice is known (`src/driver-worktree-paths.ts`); on Windows `\\?\` and `\\.\` paths are left out. An
+compared as it is written, at every link on its way, with its links resolved and, where the file system numbers its files, by the identity
+of the worktree's root (`src/driver-worktree-paths.ts`). So a second mount of that root, or of a folder above it, is known.
+A second mount of a folder inside the worktree is not, nor is a hard link to one of its files; on Windows `\\?\` and `\\.\` paths are left out. An
 entry that cannot be read, a missing folder among them, is left out too, because the agent could put it in place
 during the run. The gate gets each folder as the one its links lead to, not as the link. A gate whose program is found in a
 trusted folder but links to a file of the worktree, as after `npm link`, or through the worktree to a file elsewhere,
@@ -1260,6 +1261,9 @@ Work and criteria:
   missing, as after a push), green checks leave the CI state `unknown`, and it is read again. In every other state green checks meet `ci-green`, and the
   evidence says that the required ones could not be read. GitHub also answers
   404 for a base branch without protection, so the calm line is shown for such a branch too.
+- A check that only a GitHub repository ruleset requires is not read: the driver reads the branch protection only.
+  When that can be read and names no checks, green checks that reported meet `ci-green` even while GitHub calls the
+  pull request `blocked`. The message that asks for the merge is still withheld in that state.
 - Only a merge is remembered. Work whose criteria end at an open pull request is `unknown` in an outage, and is
   told of as unverifiable, or lost when its session is gone, once no forge is set up any more.
 - A conflict that was read and then turns into "not known" at the same tip no longer holds anything back, so a
