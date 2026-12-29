@@ -363,12 +363,17 @@ Mentat writes no owner-facing question text.
 The driver mails the supervisor nothing. Work in `blocked` and `session_lost`, work in any state that
 has stalled (§4), work merged without one of its checks (§3) and work held for a message that may or
 may not have arrived is on the **escalation list**: shown in the panel, raised once as an Orca
-notification (`act` mode only), and, for the projects the driver acts in, added to the next check as a
+notification, unless its session is only observed, and, for the projects the driver acts in, added to the next check as a
 computed block (`driverNote`), so the supervisor works from facts code gathered. The block also names
 those projects, so that the two do not both push a session. With the clock off the list still reaches
 the owner in the panel.
 
-**The check says nothing about a session the driver only observes.** In `observe` mode there is no block
+**An observed session** is one the driver judges and does not act for: the mode is `observe`, or its
+project is not in `driverActProjects`. `isObserved` in `src/session-driver-guards.ts` is the one
+definition. Such a session gets no message and no gate run, raises no notification and is not in the
+supervisor's check. It is judged, journalled and listed on the Driver tab like any other.
+
+**The check says nothing about an observed session.** In `observe` mode there is no block
 at all, and in `act` mode none of the sessions, states and counts of a project outside
 `driverActProjects` is in it. A supervisor that reads of a session may act on it, so a fault of the
 driver would reach the session after all.
@@ -767,7 +772,7 @@ reviews are read only when the forge is set up (`prReview*` settings, or `GH_TOK
    off with `driverDisabledRules`, for example `undraft,exit-routine`; take one out of the list at a time.
    Merges are not asked for until `driverNudgeMerge` is on. Before that, add `review-clean` to the criteria
    of each project that wants a review before a merge.
-   Chats are only observed until `driverDriveChats` is on; look at how many `stop` lines name the guard
+   Chats get no message until `driverDriveChats` is on; look at how many `stop` lines name the guard
    `chat` before deciding.
 3. **Advisory gates in that project.** Write the project rules with every gate `"required": false` and
    no `gates-pass`, approve them in the panel, and set `driverRunGates` = on. The gates run on each tip and
@@ -865,13 +870,16 @@ Forges and gates:
 - A gate's raw output is in its log file until the command ends and the log is redacted. When that
   rewriting fails the raw log stays there, readable by the owner only; no receipt or message quotes it.
 
+Observed sessions (§4.5), in observe mode and in projects the driver does not act in:
+
+- The supervisor's check says nothing about them, so their part of the list reaches the owner on the
+  Driver tab only.
+- They raise no notification. The heartbeat has how many had news at the last pass (`notNotified`); the
+  list on the Driver tab and the journal have them all. What was news while a session was observed is not
+  told again when the driver starts to act there.
+
 Observe mode:
 
-- The supervisor's check says nothing about the driver (§4.5), so the list reaches the owner on the Driver
-  tab only.
-- It raises no notification about a session. The heartbeat has the number act mode would have notified
-  about at the last pass (`notNotified`); the list on the Driver tab and the journal have them all. What
-  was news in observe mode is not told again when the mode changes to `act`.
 - The first pass writes a `stop` line for every session that is already stopped, however long ago (`since`
   says when), so counts per day go by `since`.
 - The messages it would have sent are counted in memory. After a reload some `would` lines can repeat.

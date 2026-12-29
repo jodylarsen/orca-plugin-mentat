@@ -12,6 +12,7 @@ import type { DriverRuntimeSettings } from './driver-settings'
 import { readRecord } from './driver-store'
 import type { DriverDecision, DriverRecord, NudgeRecord, SessionFacts, SessionIdentity } from './driver-types'
 import { decideSession, withIntent } from './session-driver'
+import { isObserved } from './session-driver-guards'
 import { workStateLabel } from './work-states'
 
 const MAX_SIMULATED = 200
@@ -54,7 +55,7 @@ export function rememberSimulated(run: PassRun, record: DriverRecord, nudge: Nud
 export function planFor(run: PassRun, o: Outcome): Plan {
   const { settings } = run.deps
   const { identity, shadowedBy } = o.target
-  const real = settings.mode === 'act' && settings.actProjects.has(identity.project)
+  const real = !isObserved(settings, identity.project)
   if (real) return { o, real, decision: o.decision, record: o.record }
   const record = withSimulated(run, o.record)
   const { decision } = decideSession({ record, identity, facts: o.facts, policy: o.remote.policy, settings: asIfAllowed(settings, identity.project), now: run.now, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })

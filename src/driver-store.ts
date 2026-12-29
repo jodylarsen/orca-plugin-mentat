@@ -35,7 +35,7 @@ export interface DriverHeartbeat {
   pid: number
   /** Orca's runtime at the last pass that judged the sessions, to notice a restart. */
   runtimeId?: string
-  /** Observe mode: the sessions with news at that pass that act mode would have notified about. */
+  /** Observed sessions with news at that pass: what the driver would have notified about, had it acted there. */
   notNotified?: number
   /** Per forge host, how the requests of that pass ended and what the owner was told. Read it with `storedForges`. */
   forges?: ForgeHealth[]

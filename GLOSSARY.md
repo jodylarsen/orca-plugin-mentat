@@ -104,6 +104,11 @@ terms, with these meanings, in new code, UI text and agent-facing text.
 : The driver's modes. In *observe* it judges every session and writes down what
   it would do. In *act* it also does it, in the projects the owner listed.
 
+**Observed session**
+: One the driver judges and does not act for: the mode is *observe*, or its project
+  is not one the owner listed. It gets no message, gate run or notification and is
+  not in the supervisor's check. The Driver tab and the journal have it.
+
 **Work item**
 : What one session is working on: a branch in a worktree, its pull request and
   its completion criteria. Its state (*work state*) says what is missing, and is
@@ -139,8 +144,8 @@ terms, with these meanings, in new code, UI text and agent-facing text.
 
 **Escalation list**
 : Work the driver has no further step for. It is shown on the Driver tab and, in
-  *act* mode, notified once. The supervisor's check has it for the projects the
-  driver acts in. The supervisor decides each entry.
+  *act* mode, notified once. Notifications and the supervisor's check leave out
+  observed sessions. The supervisor decides each entry.
 
 **Run**
 : Only an Orca orchestration Run. Do not call a wake, check or self-review a

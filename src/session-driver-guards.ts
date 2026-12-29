@@ -38,13 +38,26 @@ export interface Held {
 
 type Finding = [guard: GuardId, reason: string | false]
 
+const findings = (list: readonly Finding[]): Held[] => list.flatMap(([guard, reason]) => (reason === false ? [] : [{ guard, reason }]))
+
+/**
+ * Why the driver only observes the sessions of a project; empty when it acts there. The one definition:
+ * of an observed session nothing leaves the driver, that is no message, gate run or notification and
+ * nothing in the supervisor's check. It is judged, journalled and listed like any other.
+ */
+export const observedBecause = ({ mode, actProjects }: Pick<DriverSettings, 'mode' | 'actProjects'>, project: string): Held[] =>
+  findings([
+    ['mode', mode !== 'act' && (mode === 'off' ? 'the driver is off' : 'observe mode')],
+    ['project', !actProjects.has(project) && `the driver may not act in project ${quoteName(project, 80)}`]
+  ])
+
+export const isObserved = (settings: Pick<DriverSettings, 'mode' | 'actProjects'>, project: string): boolean => observedBecause(settings, project).length > 0
+
 /** Guards 1 to 4 and the gate run's own condition, in their order: everything that keeps the action back now. */
 export function heldGuards({ settings, identity, facts, record, now }: GuardInput, due: Due): Held[] {
   const { session, holds, git } = facts
   const idleMs = now - session.statusSince
   const list: Finding[] = [
-    ['mode', settings.mode !== 'act' && (settings.mode === 'off' ? 'the driver is off' : 'observe mode')],
-    ['project', !settings.actProjects.has(identity.project) && `the driver may not act in project ${quoteName(identity.project, 80)}`],
     ['unreachable', !session.reachable && 'the session cannot be reached'],
     ['prompt', session.permissionWait === true && 'the session waits on a prompt'],
     // A chat's status says when it waits; a terminal's prompt has to be looked at.
@@ -59,7 +72,7 @@ export function heldGuards({ settings, identity, facts, record, now }: GuardInpu
     ['chat', session.kind === 'chat' && !settings.driveChats && 'chats are not driven (driverDriveChats is off)'],
     ['dirty', due.kind === 'run-gates' && git !== null && git.dirty + git.untracked > 0 && 'the worktree is not clean']
   ]
-  return list.flatMap(([guard, reason]) => (reason === false ? [] : [{ guard, reason }]))
+  return [...observedBecause(settings, identity.project), ...findings(list)]
 }
 
 /** Why a due run of gates waits, once nothing about the session holds it: one slot serves the whole machine. */

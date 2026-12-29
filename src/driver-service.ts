@@ -25,6 +25,7 @@ import type { DriverGatesView, DriverMode, DriverRecord, DriverSessionView, Driv
 import { RECENT_ENTRIES, buildDriverView, freshForMs, observedLately, settingsPart } from './driver-view'
 import { LONG_PASS_MS, createPassWatchdog } from './driver-watchdog'
 import { MAX_NOTE_CHARS, applyOwnerAction, driverNote, sessionView, type OwnerAction } from './session-driver'
+import { isObserved, observedBecause } from './session-driver-guards'
 import { oneLine, shortSha } from './work-item'
 
 /** Also the time in which several reasons for an early pass become one pass. */
@@ -93,6 +94,13 @@ export interface DriverService {
 
 const refuse = (error: string): OwnerResult => ({ ok: false, error })
 
+/** What the owner switched since the driver began to act for a project, when it now only observes there. */
+function switchedToObserving(settings: DriverRuntimeSettings, project: string): string | null {
+  const [first] = observedBecause(settings, project)
+  if (!first) return null
+  return first.guard === 'mode' ? `the mode is now ${settings.mode}` : 'the driver may no longer act in this project'
+}
+
 export function createDriverService(deps: DriverServiceDeps): DriverService {
   const { paths } = deps
   const memory = createDriverMemory()
@@ -151,18 +159,15 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
 
   const mayAct = (project: string): string | null => {
     if (stopped) return 'the driver was stopped'
-    const { mode, actProjects } = deps.settings()
-    if (mode !== 'act') return `the mode is now ${mode}`
-    if (!actProjects.has(project)) return 'the driver may no longer act in this project'
-    return keeper.lost()
+    return switchedToObserving(deps.settings(), project) ?? keeper.lost()
   }
 
   /** Why the gates of a run that began may not go on: what the owner switched since. The lock is the job's to check. */
   const mayRunGates = ({ identity, policySha256 }: GateRunRequest): string | null => {
     const settings = deps.settings()
-    if (settings.mode !== 'act') return `the mode is now ${settings.mode}`
+    const observing = switchedToObserving(settings, identity.project)
+    if (observing) return observing
     if (!settings.runGates) return 'gate runs are off now'
-    if (!settings.actProjects.has(identity.project)) return 'the driver may no longer act in this project'
     const rules = policyState({ paths, policyFile: settings.policyFile })
     if (rules.approvedSha256 !== policySha256) return 'the approved project rules changed'
     const holds = deps.facts.holds()
@@ -407,7 +412,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       const now = deps.now()
       // What the driver only observes steers nobody: a supervisor that reads of it may act on it.
       if (!last || settings.mode !== 'act' || !observedLately(last, settings, now)) return ''
-      const list = driverNote(rows.filter((r) => settings.actProjects.has(r.project)), { now, stallMinutes: settings.stallMinutes })
+      const list = driverNote(rows.filter((r) => !isObserved(settings, r.project)), { now, stallMinutes: settings.stallMinutes })
       const drives = blocked || watchdog.problem() ? '' : drivesLine(settings, list !== '')
       return drives || list ? [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n') : ''
     },

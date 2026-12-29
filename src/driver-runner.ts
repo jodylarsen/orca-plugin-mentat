@@ -32,6 +32,7 @@ import type { PolicyState } from './driver-policy-store'
 import { archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, driverRows } from './driver-view'
+import { isObserved } from './session-driver-guards'
 import { openMerges } from './session-driver-merge'
 import { decideSession, initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
 import { workKey } from './work-item'
@@ -247,6 +248,9 @@ async function judgeSessions(run: PassRun): Promise<void> {
 
 const hasNews = ({ decision: { alarms, actions } }: Outcome): boolean => alarms.length > 0 || actions.some((a) => a.kind === 'escalate')
 
+const sessionsWithNews = (run: PassRun, { observed }: { observed: boolean }): Outcome[] =>
+  [...run.outcomes.values()].filter((o) => hasNews(o) && isObserved(run.deps.settings, o.target.identity.project) === observed)
+
 function tell(run: PassRun, body: string): void {
   try {
     run.deps.notify(NOTIFICATION_TITLE, body)
@@ -256,13 +260,11 @@ function tell(run: PassRun, body: string): void {
 }
 
 /**
- * One notification per session with news, at most five and one line for the rest. Observe mode only
- * measures: it notifies about no session, the heartbeat counts what was left out.
+ * One notification per session with news, at most five and one line for the rest. An observed session
+ * raises none; the heartbeat counts those that were left out.
  */
 function notifyNews(run: PassRun): void {
-  if (run.deps.settings.mode !== 'act') return
-  const lines = [...run.outcomes.values()]
-    .filter(hasNews)
+  const lines = sessionsWithNews(run, { observed: false })
     .map(({ target, decision }) => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`)
   const more = lines.length - MAX_NOTIFICATIONS
   const shown = more > 0 ? [...lines.slice(0, MAX_NOTIFICATIONS - 1), `and ${more + 1} more; see the Driver tab.`] : lines
@@ -336,7 +338,8 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   const lastBeat = readHeartbeat(deps.paths)
   const runtimeId = work.runtimeId ?? lastBeat?.runtimeId
   const forges = work.forges?.health ?? forgesNotAsked(lastBeat?.forges)
-  const notNotified = run && deps.settings.mode === 'observe' ? { notNotified: [...run.outcomes.values()].filter(hasNews).length } : {}
+  const leftOut = run ? sessionsWithNews(run, { observed: true }).length : 0
+  const notNotified = run && (leftOut > 0 || deps.settings.mode === 'observe') ? { notNotified: leftOut } : {}
   const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified, ...(forges.length > 0 ? { forges } : {}) }
   try {
     writeHeartbeat(deps.paths, beat)

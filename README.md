@@ -358,8 +358,8 @@ merge. To have it ask, turn `driverNudgeMerge` on. It checks a review only when
 `review-clean` is among a project's criteria, which it is not by default.
 
 Work the driver has no further step for is listed on the Driver tab. In
-`act` mode it is also notified once and, for the projects in
-`driverActProjects`, added to the supervisor's next check.
+`act` mode, for the projects in `driverActProjects`, it is also notified once
+and added to the supervisor's next check.
 
 ## Asking the owner
 
