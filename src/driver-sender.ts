@@ -39,7 +39,7 @@ export interface StandstillNews {
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 
 /** The stretch a stored heartbeat tells of. Losing it costs a repeated notification, nothing else. */
-function storedStretch(value: unknown): Stretch | undefined {
+export function storedStretch(value: unknown): Stretch | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const { passes, told } = value as Record<string, unknown>
   return isCount(passes) ? { passes, ...(told === true ? { told } : {}) } : undefined

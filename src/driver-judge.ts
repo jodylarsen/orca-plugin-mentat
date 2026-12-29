@@ -16,6 +16,8 @@ import { decideSession } from './session-driver'
 export interface Bench {
   ctx: FactContext
   world: World
+  /** Others may write in the driver's folder: nothing about a session is raised. */
+  unsafeFolder: boolean
 }
 
 export interface Case {
@@ -29,12 +31,13 @@ export interface Case {
 }
 
 /** `record` in the result is the one to store. */
-export function judge({ ctx, world }: Bench, { target, remote, record, records, gateJob, now }: Case): Pick<Outcome, 'facts' | 'decision' | 'record' | 'worktreeMerges'> {
+export function judge({ ctx, world, unsafeFolder }: Bench, { target, remote, record, records, gateJob, now }: Case): Pick<Outcome, 'facts' | 'decision' | 'record' | 'worktreeMerges'> {
   const { identity, shadowedBy } = target
   const facts = completeFacts({ ctx, world, target, remote, record, gateJob, now })
   const worktreeMerges = mergesOfOthers(identity, records)
   const judged = decideSession({ record, identity, facts, policy: remote.policy, settings: ctx.settings, now, worktreeMerges, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
-  return { facts, worktreeMerges, ...(knowsHolds(world) ? judged : withoutNews(record, judged)) }
+  const kept = unsafeFolder ? withoutNews(record, judged, null) : knowsHolds(world) ? judged : withoutNews(record, judged)
+  return { facts, worktreeMerges, ...kept }
 }
 
 /** What the last pass that judged the sessions knew. */

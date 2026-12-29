@@ -401,6 +401,62 @@ describe('the gate job', () => {
       assert.deepEqual(readHeartbeat(s.deps.paths)?.errors, [])
     })
 
+    it('raises nothing about a session while others may write there, and tells of the folder once', async (t) => {
+      const s = await opened(t, 0o777)
+      s.world.sessions[1].message = 'BLOCKED: no access'
+      await s.service.passNow()
+      await s.service.passNow()
+      assert.equal(s.service.view()?.escalations.length, 1, 'control: the panel lists it')
+      assert.equal(s.service.note(), '')
+      assert.equal(s.world.notes.length, 1, s.world.notes.join('\n'))
+      assert.match(s.world.notes[0], /the driver's folder .* can be changed by other users .* sends and runs nothing/)
+      assert.deepEqual(readJournalTail(s.deps.paths, 50).filter((e) => e.event === 'escalate'), [])
+      s.free()
+      await s.service.passNow()
+      assert.match(s.service.note(), /no access/)
+      assert.equal(s.world.notes.filter((n) => /no access/.test(n)).length, 1, 'what was kept back is told then')
+    })
+
+    it('is told of by itself, not also as a driver that can do nothing, however long it lasts', async (t) => {
+      const s = await opened(t, 0o777)
+      for (let pass = 0; pass < 5; pass++) await s.service.passNow()
+      assert.equal(s.world.notes.length, 1, s.world.notes.join('\n'))
+      assert.match(s.world.notes[0], /the driver's folder/)
+    })
+
+    it('neither ends nor lengthens a stretch in which the driver could do nothing for another reason', async (t) => {
+      const s = setup({}, [session('s1'), tree()])
+      const { dir } = s.deps.paths
+      s.world.holdError = 'the paused projects could not be read'
+      for (let pass = 0; pass < 2; pass++) await s.service.passNow()
+      fs.chmodSync(dir, 0o777)
+      const { free } = stuck(t, dir)
+      for (let pass = 0; pass < 3; pass++) await s.service.passNow()
+      assert.equal(readHeartbeat(s.deps.paths)?.standstill?.passes, 2)
+      assert.equal(s.world.notes.length, 1)
+      free()
+      fs.chmodSync(dir, 0o700)
+      await s.service.passNow()
+      assert.equal(s.world.notes.length, 2)
+      assert.match(s.world.notes[1], /sends and starts nothing: .*paused projects.* 3 passes in a row/)
+    })
+
+    it('is told of once also while the heartbeat cannot be written', async (t) => {
+      const s = await opened(t, 0o777)
+      fs.mkdirSync(path.join(s.deps.paths.heartbeatPath, 'in-the-way'), { recursive: true })
+      for (let pass = 0; pass < 4; pass++) await s.service.passNow()
+      assert.equal(s.world.notes.length, 1, s.world.notes.join('\n'))
+    })
+
+    it('gives the check nothing from the moment others may write there', async (t) => {
+      const s = setup({}, [session('s1', { message: 'BLOCKED: no access' }), tree()])
+      await s.service.passNow()
+      assert.match(s.service.note(), /no access/)
+      fs.chmodSync(s.deps.paths.dir, 0o777)
+      stuck(t, s.deps.paths.dir)
+      assert.equal(s.service.note(), '')
+    })
+
     it('only tells of a folder that others may read', async (t) => {
       const s = await opened(t, 0o755)
       await s.service.passNow()

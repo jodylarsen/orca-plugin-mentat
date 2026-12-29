@@ -3,6 +3,7 @@
  * who is who, what holds a session back, and the facts about one session's worktree, pull request and
  * review. Nothing is written or sent here. A read that fails is unknown, never "none".
  */
+import type { FolderHealth } from './driver-folder-health'
 import type { CoordinatorLinks } from './coordinator-links'
 import {
   agentWorktree,
@@ -80,6 +81,8 @@ export interface DriverMemory {
   repoNames: readonly string[] | null
   /** How long the driver could do nothing, only while the heartbeat cannot be written: then it goes before what the heartbeat says. */
   standstill?: Stretch | undefined
+  /** What the owner was told of the driver's folder, kept in the same way. */
+  folder?: FolderHealth | undefined
 }
 
 /** What stands in for a record's nudges in observe mode, where the record itself gets none. */

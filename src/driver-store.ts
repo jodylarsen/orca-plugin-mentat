@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { MAX_CRITERIA, MAX_FAILING_NAMES, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT, MAX_UNCHECKED_MERGES } from './driver-limits'
+import type { FolderHealth } from './driver-folder-health'
 import type { ForgeHealth } from './driver-forge-types'
 import type { SenderHealth, Stretch } from './driver-sender'
 import type { DriverRecord, JournalEntry, WorkItem } from './driver-types'
@@ -44,6 +45,8 @@ export interface DriverHeartbeat {
   noSender?: SenderHealth
   /** The driver may act and could do nothing, for a reason that is about no session. */
   standstill?: Stretch
+  /** What the owner was told about the driver's own folder. Read it with `storedFolder`. */
+  folder?: FolderHealth
 }
 
 export const JOURNAL_MAX_BYTES = 5 * 1024 * 1024

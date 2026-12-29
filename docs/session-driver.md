@@ -773,7 +773,7 @@ Under `<stateDir>/driver/`:
 ```
 sessions/<host>__<sessionId>.json   one DriverRecord per session, written atomically
 journal.jsonl                        append-only JournalEntry lines, rotated at 5 MB (one old file kept)
-heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId, notNotified, forges, noSender, standstill }
+heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId, notNotified, forges, noSender, standstill, folder }
 driver.lock                          held by the running loop
 gate-logs/<session>/<tip12>-<gate>.log
 deliveries.json                      when each message of the last 24 hours went out, or may have
@@ -806,7 +806,10 @@ policy-approved.json                 the approved copy of the project rules
   Whoever can write in the driver's folder can replace the approved rules and their hash. So while the folder
   belongs to another user, or stays writable by the group or by others because its mode cannot be changed (as on
   a file system without modes), a pass only observes: no message goes out and no gate command runs, and a run
-  that began is called off before its next gate. The reason is on the Driver tab, in the heartbeat's errors and in the journal. A folder that others can only read is
+  that began is called off before its next gate. Nothing about a session is raised either: no notification, and
+  the supervisor's check gets no block. What was kept back is told by the first pass after it. One notification goes out about
+  the folder, in both modes, because it is about the driver; the next needs a folder that was safe in between
+  (`src/driver-folder-health.ts`). The reason is on the Driver tab, in the heartbeat's errors and in the journal. A folder that others can only read is
   told of in the same places, and the driver acts (`src/driver-private-dir.ts`). Windows has no such modes: there the driver checks only that the folder can
   be made, not who may write in it; that follows from the permissions of the folder above, by default the
   user's own profile. Secrets are redacted where
@@ -984,7 +987,8 @@ written. The reason is on the Driver tab at once. After three such passes in a r
 that names it, redacted and cut to one line (`trackStandstill` in `src/driver-sender.ts`). Another reason
 goes on with the same stretch and is not told again; a pass that could act, or one that only observes, ends
 it. The stretch is kept in the heartbeat (`standstill`), and in memory while that cannot be written. A pass
-that another process's lock kept from running is not counted.
+that another process's lock kept from running is not counted, nor is one that did nothing because others may write in the
+driver's folder: the owner is told of that at once and by itself (§6), and the stretch goes on after it.
 
 ## 8. Settings
 

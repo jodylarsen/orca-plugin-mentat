@@ -8,7 +8,8 @@
 import { isDeepStrictEqual } from 'node:util'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
-import { storedSender, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
+import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
+import { storedFolder, trackFolder, type FolderHealth } from './driver-folder-health'
 import { bootTimeMs, orcaRuntimeId } from './driver-facts'
 import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
@@ -65,6 +66,8 @@ export interface DriverPassResult {
   look?: LastLook
   /** Why the pass sent and ran nothing, or null. */
   blocked?: string | null
+  /** Others may write in the driver's folder: the supervisor's check gets nothing. */
+  unsafeFolder?: boolean
   /** Another process holds the lock: nothing was read or written. */
   skipped?: string
   /** Why the pass ended before it judged the sessions. */
@@ -325,14 +328,24 @@ function noteSender(run: PassRun, stored: unknown): SenderHealth | undefined {
 }
 
 /** A pass that may act and could do nothing, for a reason that is about no session. While the heartbeat cannot be written the stretch is kept in memory. */
-function noteStandstill(deps: DriverPassDeps, { run, error }: Work, stored: unknown, errors: string[]): Stretch | undefined {
+function noteStandstill(deps: DriverPassDeps, { run, error, folder }: Work, stored: unknown, errors: string[]): Stretch | undefined {
   const { mode, actProjects } = deps.settings
   if (mode !== 'act' || actProjects.size === 0) return undefined
+  // The owner was told of that at once. The stretch goes on when the folder is safe again.
+  if (folder?.unsafe) return storedStretch(deps.memory.standstill ?? stored)
   const hasActed = run !== undefined && run.sent + run.started > 0
   const problem = hasActed ? null : (error ?? run?.blocked ?? null)
   const { standstill, notify } = trackStandstill(deps.memory.standstill ?? stored, problem)
   if (notify) tell({ deps, errors }, notify)
   return standstill
+}
+
+/** What the pass found of the driver's own folder. Told before the sessions are read, because that can fail. While the heartbeat cannot be written the answer is kept in memory. */
+function noteFolder(deps: DriverPassDeps, state: DirState): { health?: FolderHealth; errors: string[] } {
+  const { health, notify } = trackFolder(deps.memory.folder ?? readHeartbeat(deps.paths)?.folder, state)
+  const errors = state.problem ? [state.problem] : []
+  for (const text of notify) tell({ deps, errors }, text)
+  return { errors, ...(health ? { health } : {}) }
 }
 
 function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, restarted: boolean): FactContext {
@@ -350,6 +363,8 @@ function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, resta
 interface Work {
   run?: PassRun
   bench?: Bench
+  /** What the owner was told of the driver's folder; absent when the pass did not look at it. */
+  folder?: { health?: FolderHealth; unsafe: boolean }
   error?: string
   runtimeId?: string
   forges?: ReturnType<typeof noteForges>
@@ -377,14 +392,15 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, folder:
   const ctx = contextOf(deps, policy, now, restarted)
   const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems, ...world.warnings], blocked: (folder.unsafe ? folder.problem : null) ?? world.problems[0] ?? null, outcomes: new Map(), changed: false, sent: 0, refused: 0, started: 0, waitingForSender: 0, simulated: { sent: 0, refused: 0, started: 0 } }
   deps.onStep?.('reading and judging the work of each session')
-  await judgeSessions(run, { ctx, world })
+  const bench: Bench = { ctx, world, unsafeFolder: folder.unsafe }
+  await judgeSessions(run, bench)
   notifyNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
   const forges = noteForges(run, lastBeat?.forges)
   const projectProblems = projectNameProblems({ settings: deps.settings, rules: policy.config, repos: world.repos })
   const health = noteSender(run, lastBeat?.noSender)
-  return { run, bench: { ctx, world }, forges, projectProblems, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+  return { run, bench, forges, projectProblems, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
 }
 
 /** The pass's own report: heartbeat and view. Both are written also when the pass ended early. */
@@ -398,21 +414,24 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   const runtimeId = work.runtimeId ?? lastBeat?.runtimeId
   const forges = work.forges?.health ?? forgesNotAsked(lastBeat?.forges)
   const noSender = work.sending || off ? work.sending?.health : storedSender(lastBeat?.noSender)
+  const folder = work.folder ? work.folder.health : storedFolder(lastBeat?.folder)
   const standstill = noteStandstill(deps, work, lastBeat?.standstill, errors)
   const leftOut = run ? sessionsWithNews(run, { observed: true }).length : 0
   const notNotified = run && (leftOut > 0 || deps.settings.mode === 'observe') ? { notNotified: leftOut } : {}
-  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified, ...(forges.length > 0 ? { forges } : {}), ...(noSender ? { noSender } : {}), ...(standstill ? { standstill } : {}) }
+  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified, ...(forges.length > 0 ? { forges } : {}), ...(noSender ? { noSender } : {}), ...(standstill ? { standstill } : {}), ...(folder ? { folder } : {}) }
   try {
     writeHeartbeat(deps.paths, beat)
     deps.memory.standstill = undefined
+    deps.memory.folder = undefined
   } catch (err: unknown) {
     deps.memory.standstill = standstill ?? { passes: 0 }
+    deps.memory.folder = folder ?? {}
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
   const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
   const look = run && work.bench && { ...work.bench, settings: run.deps.settings, outcomes: [...run.outcomes.values()] }
   const rows = look ? checkRows(look, now) : off ? [] : undefined
-  return { view, ...(rows ? { rows } : {}), ...(look ? { look } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
+  return { view, ...(rows ? { rows } : {}), ...(look ? { look } : {}), blocked: run?.blocked ?? null, unsafeFolder: work.folder?.unsafe ?? false, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
 }
 
 function tail(deps: DriverPassDeps, errors: string[]): JournalEntry[] {
@@ -441,14 +460,15 @@ export async function runDriverPass(given: DriverPassDeps): Promise<DriverPassRe
   try {
     // While others may write there the pass only observes: the approved rules in it could be anybody's.
     const folder = given.folderState()
-    const deps: DriverPassDeps = folder.problem ? { ...given, carriedErrors: [...(given.carriedErrors ?? []), folder.problem] } : given
+    const { errors, health } = noteFolder(given, folder)
+    const deps: DriverPassDeps = errors.length > 0 ? { ...given, carriedErrors: [...(given.carriedErrors ?? []), ...errors] } : given
     let work: Work
     try {
       work = await passUnderLock(deps, policy, folder, now)
     } catch (err: unknown) {
       work = { error: errorText(err) }
     }
-    return finish(deps, policy, now, work)
+    return finish(deps, policy, now, { ...work, folder: { unsafe: folder.unsafe, ...(health ? { health } : {}) } })
   } finally {
     lock.release()
   }

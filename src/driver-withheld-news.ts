@@ -5,6 +5,8 @@
  * is held tells it, if it still is so. All news but one rests on the state and the marks of the record,
  * which that pass finds again. `reopened` rests on the step out of a finished state, so the record stays in
  * that state until a pass that may tell of it.
+ *
+ * The same goes for a pass whose folder others may write in: what the records say could be anybody's.
  */
 import type { DriverDecision, DriverRecord } from './driver-types'
 import { FINISHED } from './work-states'
@@ -21,7 +23,8 @@ function finishedBefore(before: DriverRecord | null, record: DriverRecord): Part
   return { state, stateSince, previous, rule, reason, next, criteria, lastProgressAt, unread }
 }
 
-export function withoutNews(before: DriverRecord | null, { record, decision }: { record: DriverRecord; decision: DriverDecision }): { record: DriverRecord; decision: DriverDecision } {
+/** `told`: the one kind of alarm that is raised all the same, if any. */
+export function withoutNews(before: DriverRecord | null, { record, decision }: { record: DriverRecord; decision: DriverDecision }, told: string | null = ALWAYS_TOLD): { record: DriverRecord; decision: DriverDecision } {
   const isEscalated = decision.actions.some((a) => a.kind === 'escalate')
   const { escalationOpen: _open, ...rest } = record
   const kept = withoutUndefined({ ...(isEscalated ? rest : record), ...finishedBefore(before, record) })
@@ -29,10 +32,10 @@ export function withoutNews(before: DriverRecord | null, { record, decision }: {
   return {
     record: {
       ...kept,
-      alarmsRaised: record.alarmsRaised.filter((key) => raised.includes(key) || key === ALWAYS_TOLD),
+      alarmsRaised: record.alarmsRaised.filter((key) => raised.includes(key) || key === told),
       // What this pass escalates is the last of the list.
       escalated: isEscalated ? record.escalated.slice(0, -1) : record.escalated
     },
-    decision: { ...decision, alarms: decision.alarms.filter((a) => a.kind === ALWAYS_TOLD), actions: decision.actions.filter((a) => a.kind !== 'escalate') }
+    decision: { ...decision, alarms: decision.alarms.filter((a) => a.kind === told), actions: decision.actions.filter((a) => a.kind !== 'escalate') }
   }
 }
