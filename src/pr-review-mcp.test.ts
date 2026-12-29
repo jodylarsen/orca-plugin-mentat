@@ -257,6 +257,7 @@ describe('mentat MCP server: review_work', () => {
       [{ repo_dir: dir, pr: { repo: 'o/r', number: '7' } }, /pr\.number must be/],
       [{ repo_dir: dir, pr: { repo: '--work', number: 7 } }, /pr\.repo must look like OWNER\/REPO/],
       [{ repo_dir: dir, pr: { repo: 'o/r/x', number: 7 } }, /pr\.repo must look like/],
+      [{ repo_dir: dir, pr: { repo: '--work/x', number: 7 } }, /pr\.repo must look like/],
       [{ repo_dir: dir, pr: { repo: 7, number: 7 } }, /pr\.repo must look like/],
       [{ repo_dir: dir, pr: { repo: 'o/r', number: 7, head: 'x' } }, /has no argument "head"/],
       [{ repo_dir: dir, pr: { repo: 'o/r', number: 7 }, base: 'main' }, /base does not apply with pr/],

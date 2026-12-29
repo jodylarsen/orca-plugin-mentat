@@ -168,7 +168,7 @@ export function checkReviewWork(args: Record<string, unknown>): ReviewWorkReques
     if (!isRecord(pr)) throw new Refused('pr must be an object { "repo": "OWNER/REPO", "number": N }')
     onlyKeys(pr, ['repo', 'number'], 'pr of review_work')
     try {
-      if (typeof pr.repo !== 'string') throw new Error('not text')
+      if (typeof pr.repo !== 'string' || pr.repo.startsWith('-')) throw new Error('not a repository name')
       repoPath(pr.repo)
     } catch {
       throw new Refused('pr.repo must look like OWNER/REPO')
