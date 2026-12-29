@@ -49,16 +49,20 @@ import {
   afterWake,
   countWake,
   decideWake,
+  endBusyRun,
   readWakeState,
+  resendNote,
   selfReviewInterval,
   wakesUntilSelfReview,
   selfReviewWaitsForCheck,
+  wakeLimits,
   writeWakeState,
   type SupervisorPresence,
   type WakeDecision,
   type WakeMode,
   type WakeState
 } from './wake'
+import { WAKE_LOG_FILE, appendWakeLog, readWakeLogTail } from './wake-log'
 import {
   BUILTIN_PROMPT_LABEL,
   BUILTIN_PROMPT_NAME,
@@ -76,7 +80,8 @@ import type {
   LedgerEvent,
   PlanCoverageSummary,
   PluginSettings,
-  ProjectBriefingStatus
+  ProjectBriefingStatus,
+  WakeLogEntry
 } from './protocol'
 
 const execFileAsync = promisify(execFile)
@@ -106,6 +111,8 @@ export interface SupervisorPaths {
   reviewedPath: string
   compactedPath: string
   wakeStatePath: string
+  /** One JSON line per wake, including those that sent nothing. */
+  wakeLogPath: string
   pausedPath: string
   plansDir: string
   promptDir: string
@@ -147,6 +154,7 @@ export function defaultPaths(homeDir = os.homedir(), options: { promptDir?: stri
     reviewedPath: path.join(stateDir, 'self-review-requested'),
     compactedPath: path.join(stateDir, 'compaction-requested'),
     wakeStatePath: path.join(stateDir, WAKE_STATE_FILE),
+    wakeLogPath: path.join(stateDir, WAKE_LOG_FILE),
     pausedPath: path.join(stateDir, 'paused.json'),
     plansDir: path.join(homeDir, 'reports/orca-plans'),
     promptDir,
@@ -1409,6 +1417,12 @@ export function readClockState(
   const wakeRead = readWakeState(paths.wakeStatePath, safeCount(paths.reviewedPath))
   if (wakeRead.error) stateErrors.push(wakeRead.error)
   const selfReviewEvery = selfReviewInterval(settings.selfReviewEveryWakes ?? Number.NaN)
+  let lastWakes: WakeLogEntry[] = []
+  try {
+    lastWakes = readWakeLogTail(paths.wakeLogPath, LAST_WAKES_SHOWN)
+  } catch (err: unknown) {
+    stateErrors.push(`Wake log unreadable: ${errorMessage(err)}`)
+  }
   const paused = readPausedState(paths)
   if (paused.error) stateErrors.push(paused.error)
   try {
@@ -1476,6 +1490,7 @@ export function readClockState(
     wakesUntilSelfReview: wakesUntilSelfReview(wakeRead.state, selfReviewEvery),
     compactPending: wakeRead.state.compactPending,
     selfReviewWaitsForCheck: selfReviewWaitsForCheck(wakeRead.state, completed),
+    lastWakes,
     intervalSeconds: settings.intervalSeconds,
     builtInClockRunning: runtime.builtInClockRunning,
     externalLockActive: runtime.externalLockActive,
@@ -1504,6 +1519,9 @@ export const PROMPT_PREVIEW_CHARS = 300
 function promptPreview(text: string): string {
   return text.length <= PROMPT_PREVIEW_CHARS ? text : `${text.slice(0, PROMPT_PREVIEW_CHARS - 1)}…`
 }
+
+/** How many entries of the wake log the clock status carries. */
+const LAST_WAKES_SHOWN = 20
 
 /** A counter's value, or 0 when it is missing or unreadable. */
 function safeCount(filePath: string): number {
@@ -1553,9 +1571,6 @@ export async function runSupervisorPrecheck(
     : undefined
   const [agentRes, runsRes] = await Promise.all([
     cli(['agent', 'list', '--environment', 'local']),
-    settings.supervisorTerminal
-      ? cli(['terminal', 'list', '--environment', 'local', '--limit', '2000']).catch(() => ({ terminals: [] }))
-      : Promise.resolve({ terminals: [] }),
     settings.automationId
       ? cli(['automations', 'runs', '--id', settings.automationId, '--environment', 'local']).catch(() => ({ runs: [] }))
       : Promise.resolve({ runs: [] })
@@ -1615,8 +1630,12 @@ export interface WakeResult {
   wake?: number
   /** Handle of the connected supervisor terminal this wake identified (by setting or title fallback). */
   supervisorHandle?: string
-  /** True when the wake could not proceed for a reason the owner must see. */
+  /** True when the owner must see the message: the wake could not proceed, or it found the supervisor stuck. */
   warning?: boolean
+  /** The warning alone, when `message` also says what was sent (message ids would make every one look new). */
+  warningText?: string
+  /** True for a warning the wake rules already space out in time: each one notifies, even with the same text. */
+  warningRepeats?: boolean
 }
 
 /** Owner items (active blockers and unsent decisions) whose brief is missing or incomplete. */
@@ -1961,11 +1980,54 @@ export interface WakeOptions {
   onSelfReviewFinished?: (check: number) => void | Promise<void>
 }
 
+/** What a wake reports while it runs, so its state and its log line can be written at the end. */
+interface WakeRecorder {
+  /** The supervisor as the wake found it. */
+  presence(presence: SupervisorPresence): void
+  /** A decision that was carried out. */
+  decision(decision: WakeDecision, completed: number): void
+}
+
+interface WakeStateRecorder extends WakeRecorder {
+  /** Counts a check that is about to be sent again and saves that; false when it could not be saved. */
+  countResend(decision: WakeDecision, completed: number): boolean
+}
+
+/** A counter for the wake log: null when it cannot be read, never a made-up 0. */
+function countOrNull(filePath: string): number | null {
+  try {
+    return readCount(filePath)
+  } catch {
+    return null
+  }
+}
+
+/** Add one wake to the wake log. A failure is reported and never fails the wake. */
+function logWake(
+  paths: SupervisorPaths,
+  entry: Omit<WakeLogEntry, 'completed' | 'requested'>,
+  logError: WakeOptions['logError']
+): void {
+  try {
+    appendWakeLog(paths.wakeLogPath, { ...entry, completed: countOrNull(paths.completedPath), requested: countOrNull(paths.requestedPath) })
+  } catch (err: unknown) {
+    logError?.('wake', `Could not write ${WAKE_LOG_FILE}: ${errorMessage(err)}`)
+  }
+}
+
+/** Log a wake that was skipped before `executeWake` ran: another clock holds the lock, or a wake is still running. */
+export function logSkippedWake(paths: SupervisorPaths, mode: WakeMode, message: string, logError?: WakeOptions['logError']): void {
+  logWake(paths, { at: new Date().toISOString(), mode, action: 'skipped', message, supervisor: 'unknown' }, logError)
+}
+
 /**
  * One Mentat wake (`auto`), or an action the owner forced from the panel.
  * `decideWake` (src/wake.ts) decides what to send; this gathers its facts,
  * sends it and saves the wake state. A wake is counted even when it sends
- * nothing, and the state only records an action once it was sent.
+ * nothing, and the state only records an action once it was sent. The one
+ * exception is a re-send, counted and saved before it goes out, so that
+ * nothing that fails later can lift the limit on re-sends. Every
+ * call, a failed one too, leaves one line in the wake log.
  */
 export async function executeWake(
   settings: PluginSettings,
@@ -1973,6 +2035,35 @@ export async function executeWake(
   opts: WakeOptions = {}
 ): Promise<WakeResult> {
   const paths = opts.paths ?? defaultPaths()
+  const at = new Date(opts.nowMs ?? Date.now()).toISOString()
+  let supervisor: WakeLogEntry['supervisor'] = 'unknown'
+  let sent: Pick<WakeLogEntry, 'cycle' | 'resend'> = {}
+  const observer: WakeRecorder = {
+    presence: (presence) => {
+      supervisor = presence
+    },
+    decision: (decision) => {
+      if (decision.action === 'check') sent = { cycle: decision.cycle, ...(decision.resend ? { resend: true } : {}) }
+    }
+  }
+  try {
+    const res = await runWake(settings, mode, { ...opts, paths }, observer)
+    logWake(paths, { at, mode, action: res.action, message: res.message, ...(res.warning ? { warning: true } : {}), ...sent, supervisor }, opts.logError)
+    return res
+  } catch (err: unknown) {
+    logWake(paths, { at, mode, action: 'error', message: errorMessage(err), ...sent, supervisor }, opts.logError)
+    throw err
+  }
+}
+
+/** The wake itself: counts it, carries it out and saves the wake state. */
+async function runWake(
+  settings: PluginSettings,
+  mode: WakeMode,
+  opts: WakeOptions & { paths: SupervisorPaths },
+  observer: WakeRecorder
+): Promise<WakeResult> {
+  const paths = opts.paths
   if (!opts.skipLockCheck && (await probeClockLock(paths))) {
     return { action: 'skipped', message: 'External clock holds clock.lock; skipping.' }
   }
@@ -1981,12 +2072,43 @@ export async function executeWake(
   const counted = mode === 'auto' ? countWake(read.state) : read.state
   let next = counted
   const nowMs = opts.nowMs ?? Date.now()
-  // Recorded once the send succeeded, so the /compact grace starts when the self-review went out.
-  const record = (decision: WakeDecision, completed: number) => {
-    next = afterWake(counted, decision, completed, opts.nowMs ?? Date.now())
+  let recorded = false
+  let saved = read.state
+  const save = (): boolean => {
+    if (next === saved) return true
+    try {
+      writeWakeState(paths.wakeStatePath, next)
+      saved = next
+      return true
+    } catch (err: unknown) {
+      opts.logError?.('wake', `Could not save ${WAKE_STATE_FILE}: ${errorMessage(err)}`)
+      return false
+    }
+  }
+  const recorder: WakeStateRecorder = {
+    presence: observer.presence,
+    countResend: (decision, completed) => {
+      // Not sent yet, so a /compact that a relaunch would settle is still owed.
+      next = { ...afterWake(counted, decision, completed, opts.nowMs ?? Date.now()), compactPending: counted.compactPending }
+      if (save()) return true
+      next = counted
+      return false
+    },
+    // Recorded once the send succeeded, so the /compact grace starts when the self-review went out.
+    decision: (decision, completed) => {
+      observer.decision(decision, completed)
+      // A forced action that sent nothing leaves the wake state alone.
+      if (mode !== 'auto' && decision.action === 'skipped') return
+      recorded = true
+      next = afterWake(counted, decision, completed, opts.nowMs ?? Date.now())
+      // Saved at once: the hand-out of questions that follows a check can take long or be cut off.
+      if (decision.action !== 'skipped') save()
+    }
   }
   try {
-    const res = await performWake(settings, mode, counted, record, { ...opts, paths, nowMs })
+    const res = await performWake(settings, mode, counted, recorder, { ...opts, nowMs })
+    // A wake that stopped for another reason than a busy supervisor ends the run of busy skips.
+    if (mode === 'auto' && !recorded) next = endBusyRun(counted)
     // The wake state says a review was owed a /compact and this wake settled that: the review is over.
     if (opts.onSelfReviewFinished && read.state.compactPending && !next.compactPending) {
       try {
@@ -1997,13 +2119,7 @@ export async function executeWake(
     }
     return mode === 'auto' ? { ...res, wake: counted.wakes } : res
   } finally {
-    if (next !== read.state) {
-      try {
-        writeWakeState(paths.wakeStatePath, next)
-      } catch (err: unknown) {
-        opts.logError?.('wake', `Could not save ${WAKE_STATE_FILE}: ${errorMessage(err)}`)
-      }
-    }
+    save()
   }
 }
 
@@ -2021,23 +2137,52 @@ async function performWake(
   settings: PluginSettings,
   mode: WakeMode,
   wake: WakeState,
-  record: (decision: WakeDecision, completed: number) => void,
+  recorder: WakeStateRecorder,
   opts: WakeOptions & { paths: SupervisorPaths }
 ): Promise<WakeResult> {
   const paths = opts.paths
   const cli = opts.cli ?? defaultCliRunner
   const nowMs = opts.nowMs ?? Date.now()
   const decide = (presence: SupervisorPresence, supervisorState?: string): { decision: WakeDecision; completed: number } => {
+    recorder.presence(presence)
     const completed = readCount(paths.completedPath)
     const requested = readCount(paths.requestedPath)
     const selfReviewEveryWakes = settings.selfReviewEveryWakes ?? Number.NaN
-    return { decision: decideWake({ mode, supervisor: presence, supervisorState, completed, requested, state: wake, selfReviewEveryWakes, nowMs }), completed }
+    const facts = { mode, supervisor: presence, supervisorState, completed, requested, state: wake, selfReviewEveryWakes, ...wakeLimits(settings), nowMs }
+    return { decision: decideWake(facts), completed }
+  }
+  /** Records a skip the rules decided and turns it into the wake's result; `reason` names the sessions that caused it. */
+  const skip = (decision: Extract<WakeDecision, { action: 'skipped' }>, completed: number, reason?: string): WakeResult => {
+    recorder.decision(decision, completed)
+    if (!decision.warning) return { action: 'skipped', message: reason ?? decision.message }
+    const message = reason ? `${decision.message} ${reason}.` : decision.message
+    return { action: 'skipped', message, warning: true, ...(decision.reason === 'busy' ? { warningRepeats: true } : {}) }
+  }
+  /** The result of a check that was sent, led by the warning when it was sent again. */
+  const checkResult = (decision: Extract<WakeDecision, { action: 'check' }>, message: string): WakeResult =>
+    decision.warning
+      ? { action: 'check', message: `${decision.warning} ${message}`, warning: true, warningText: decision.warning }
+      : { action: 'check', message }
+
+  /** Called right before a check goes out: a re-send that cannot be counted is refused, or it would have no limit. */
+  const refuseUncounted = (decision: Extract<WakeDecision, { action: 'check' }>, completed: number): WakeResult | undefined => {
+    if (!decision.resend || recorder.countResend(decision, completed)) return undefined
+    return {
+      action: 'skipped',
+      warning: true,
+      message: `Check ${decision.cycle} is still open, but it was not sent again: the wake state cannot be written (${paths.wakeStatePath}).`
+    }
   }
 
   const termList = await listAllTerminals(cli)
   const terminals = termList.terminals
   const precheck = await runSupervisorPrecheck(settings, paths, cli, terminals)
   if (!precheck.ok) {
+    if (precheck.active.length > 0) {
+      // A working supervisor stops the wake here, so its busy time is counted here too.
+      const { decision, completed } = decide('busy', 'working')
+      if (decision.action === 'skipped') return skip(decision, completed, precheck.reason)
+    }
     return { action: 'skipped', message: precheck.reason || 'Precheck blocked dispatch.' }
   }
 
@@ -2045,7 +2190,8 @@ async function performWake(
   let digestCarried: string | undefined
   let handoffPlan: HandoffPlan = emptyHandoffPlan()
   /** `supervisorWorktree`: the folder the supervisor session runs in, where the session for cross-task questions is started. */
-  const buildCheckBody = (cycle: number, supervisorWorktree?: string, sessions?: AskSessions): string => {
+  const buildCheckBody = (check: Extract<WakeDecision, { action: 'check' }>, supervisorWorktree?: string, sessions?: AskSessions): string => {
+    const cycle = check.cycle
     // Only the prompt the owner approved: an out-of-band change to current.txt is reported, not used.
     const activePrompt = resolveActivePrompt(paths)
     if (activePrompt.warning) opts.logError?.('prompt-approval', activePrompt.warning.message)
@@ -2085,7 +2231,7 @@ async function performWake(
       }
       body = `${body}\n\n${notes.join(' ')}`
     }
-    return body
+    return check.resend ? `${resendNote(wake, cycle, nowMs)}\n\n${body}` : body
   }
 
   const agentRes = await cli(['agent', 'list', '--environment', 'local'])
@@ -2130,7 +2276,9 @@ async function performWake(
   }
   if (!term || !term.connected || !term.writable) {
     const { decision, completed } = decide('offline')
-    if (decision.action === 'skipped') return { action: 'skipped', message: decision.message }
+    if (decision.action === 'skipped') return skip(decision, completed)
+    // An offline supervisor gets nothing but a check.
+    if (decision.action !== 'check') throw new Error(`Cannot send ${decision.action}: no supervisor is connected`)
     if (termList.truncated) {
       return { action: 'skipped', warning: true, message: 'Terminal list was truncated; skipping auto-launch.' }
     }
@@ -2162,10 +2310,12 @@ async function performWake(
       }
     }
 
-    const cycle = completed + 1
+    const cycle = decision.cycle
     const launchWorktree = targetWorktree.slice('path:'.length)
-    const body = buildCheckBody(cycle, launchWorktree, { live: liveAgentSessions(terminals, agents) })
+    const body = buildCheckBody(decision, launchWorktree, { live: liveAgentSessions(terminals, agents) })
     const args = await launchArgs(cli, readSelection(paths))
+    const refused = refuseUncounted(decision, completed)
+    if (refused) return refused
     const launched = await cli([
       'agent',
       'launch',
@@ -2180,9 +2330,9 @@ async function performWake(
       body
     ])
     const launchedHandle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
+    recorder.decision(decision, completed)
     writeCount(paths.requestedPath, cycle)
     markDigestSent(paths, digestCarried)
-    record(decision, completed)
     const handedOut = await runAskHandoff(handoffPlan, {
       cli,
       paths,
@@ -2191,9 +2341,8 @@ async function performWake(
       logError: opts.logError
     })
     return {
-      action: 'check',
-      launchedHandle: launchedHandle || undefined,
-      message: `Launched supervisor (${args[1] || 'default'}) in ${targetLabel} and dispatched check ${cycle}${handedOut}`
+      ...checkResult(decision, `Launched supervisor (${args[1] || 'default'}) in ${targetLabel} and dispatched check ${cycle}${handedOut}`),
+      launchedHandle: launchedHandle || undefined
     }
   }
   const activeHandle = String(term.handle)
@@ -2210,7 +2359,7 @@ async function performWake(
   }
   const idle = Boolean(agent) && (agent.state === 'done' || agent.state === 'idle')
   const { decision, completed } = decide(idle ? 'idle' : 'busy', agent?.state || 'unknown')
-  if (decision.action === 'skipped') return found({ action: 'skipped', message: decision.message })
+  if (decision.action === 'skipped') return found(skip(decision, completed))
 
   if (decision.action === 'self-review') {
     const fromCheck = Math.min(wake.lastReviewCheck + 1, completed)
@@ -2281,7 +2430,7 @@ async function performWake(
       ],
       { stdin: body }
     )
-    record(decision, completed)
+    recorder.decision(decision, completed)
     const every = selfReviewInterval(settings.selfReviewEveryWakes ?? Number.NaN)
     const why = mode === 'auto' ? `wake ${wake.wakes}, every ${every} wakes` : 'requested from the panel'
     return found({ action: 'self-review', message: `Requested self-review (${why}; ${res?.messageId || 'sent'})` })
@@ -2289,14 +2438,16 @@ async function performWake(
 
   if (decision.action === 'compact') {
     await cli(['terminal', 'send', '--environment', 'local', '--terminal', activeHandle, '--text', '/compact', '--enter'])
-    record(decision, completed)
+    recorder.decision(decision, completed)
     return found({ action: 'compact', message: `Sent /compact after the self-review (completed check ${completed})` })
   }
 
   const cycle = decision.cycle
   const supervisorWorktree = typeof term.worktreePath === 'string' && term.worktreePath ? term.worktreePath : undefined
-  const body = buildCheckBody(cycle, supervisorWorktree, { live: liveAgentSessions(terminals, agents), supervisorHandle: activeHandle })
+  const body = buildCheckBody(decision, supervisorWorktree, { live: liveAgentSessions(terminals, agents), supervisorHandle: activeHandle })
 
+  const refused = refuseUncounted(decision, completed)
+  if (refused) return found(refused)
   const res = await cli(
     [
       'orchestration',
@@ -2316,9 +2467,9 @@ async function performWake(
     ],
     { stdin: body }
   )
+  recorder.decision(decision, completed)
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)
-  record(decision, completed)
   const handedOut = await runAskHandoff(handoffPlan, { cli, paths, supervisorHandle: activeHandle, supervisorWorktree, logError: opts.logError })
-  return found({ action: 'check', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})${handedOut}` })
+  return found(checkResult(decision, `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})${handedOut}`))
 }

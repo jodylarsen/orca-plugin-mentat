@@ -751,6 +751,239 @@ describe('supervisor wake with more than 200 terminals (H2)', () => {
     assert.equal(res.ok, false)
     assert.deepEqual(res.active, ['Orca backlog supervisor'])
   })
+
+  it('precheck finds a working session of the supervisor automation by its run, whatever its title', async () => {
+    // Arrange
+    const paths = wakePaths()
+    const { cli, calls } = recordingCli((args) => {
+      if (args[0] === 'agent') return { agents: [{ paneKey: 't7:l7', state: 'working', title: 'Nightly work' }] }
+      if (args[0] === 'terminal') return { terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1' }] }
+      if (args[0] === 'automations') return { runs: [{ terminalPaneKey: 't7:l7' }] }
+      return {}
+    })
+
+    // Act
+    const withRuns = await runSupervisorPrecheck({ ...SETTINGS, automationId: 'auto_1' }, paths, cli)
+    const listed = calls.filter((c) => c.args[0] === 'terminal').length
+    const without = await runSupervisorPrecheck({ ...SETTINGS, automationId: '' }, paths, cli)
+
+    // Assert
+    assert.deepEqual(withRuns.active, ['Nightly work'])
+    assert.equal(withRuns.ok, false)
+    assert.equal(listed, 1, 'the terminal list is read once')
+    assert.equal(without.ok, true)
+  })
+})
+
+describe('a wake that would wait for ever', () => {
+  const NOW = 1_800_000_000_000
+  const MINUTE = 60_000
+
+  function setup(opts: { agentState?: string; title?: string; connected?: boolean; failSend?: boolean } = {}) {
+    const paths = makeTempPaths()
+    fs.mkdirSync(path.dirname(paths.backlogReportPath), { recursive: true })
+    fs.writeFileSync(paths.backlogReportPath, '# Backlog\n', 'utf8')
+    fs.writeFileSync(paths.completedPath, '10\n')
+    fs.writeFileSync(paths.requestedPath, '11\n')
+    const supervisor = { state: opts.agentState ?? 'done' }
+    const recorded = recordingCli((args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return { terminals: opts.connected === false ? [] : [{ handle: 'term_sup', tabId: 't1', leafId: 'l1', connected: true, writable: true }] }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return { agents: opts.connected === false ? [] : [{ paneKey: 't1:l1', state: supervisor.state, title: opts.title ?? 'Session' }] }
+      }
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }] }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        sendHook()
+        return { outcome: { handle: 'term_new' } }
+      }
+      if (args[0] === 'orchestration' && args[1] === 'send') {
+        sendHook()
+        if (opts.failSend) throw new Error('send failed')
+        return { messageId: 'msg_1' }
+      }
+      return {}
+    })
+    let sendHook = (): void => {}
+    const errors: string[] = []
+    const wake = (minute: number, mode: 'auto' | 'check' = 'auto') =>
+      executeWake(SETTINGS, mode, {
+        paths,
+        cli: recorded.cli,
+        skipLockCheck: true,
+        nowMs: NOW + minute * MINUTE,
+        logError: (source, message) => errors.push(`${source}: ${message}`)
+      })
+    const log = () => fs.readFileSync(paths.wakeLogPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const state = () => JSON.parse(fs.readFileSync(paths.wakeStatePath, 'utf8'))
+    /** Runs when a check is mailed or a supervisor launched; a throw is a failed send. */
+    const onSend = (hook: () => void): void => {
+      sendHook = hook
+    }
+    return { paths, supervisor, calls: recorded.calls, errors, wake, log, state, onSend }
+  }
+
+  it('sends an open check again after 30 minutes and says so in the mail, the result and the log', async () => {
+    const t = setup()
+    assert.equal((await t.wake(0)).action, 'skipped')
+    assert.equal((await t.wake(29)).warning, undefined)
+    const res = await t.wake(30)
+
+    assert.equal(res.action, 'check')
+    assert.equal(res.warning, true)
+    assert.match(res.message, /re-send 1 of 3.*Dispatched backlog check 11 \(msg_1\)/)
+    assert.doesNotMatch(res.warningText ?? '', /msg_1/)
+    const mail = t.calls.filter((c) => c.args[1] === 'send')
+    assert.equal(mail.length, 1)
+    assert.match(mail[0].stdin ?? '', /^Check 11 was sent 30 minutes ago .*\(Re-send 1 of 3\.\)\n\n/)
+    assert.ok(mail[0].stdin?.includes(t.paths.completedPath))
+    assert.equal(fs.readFileSync(t.paths.requestedPath, 'utf8').trim(), '11')
+    assert.deepEqual(t.log().map((e) => [e.action, e.supervisor]), [['skipped', 'idle'], ['skipped', 'idle'], ['check', 'idle']])
+    assert.deepEqual(t.log()[2], {
+      at: new Date(NOW + 30 * MINUTE).toISOString(), mode: 'auto', action: 'check', message: res.message, warning: true,
+      cycle: 11, resend: true, supervisor: 'idle', completed: 10, requested: 11
+    })
+  })
+
+  it('launches a new supervisor for a check left open by one that is gone', async () => {
+    const t = setup({ connected: false })
+    assert.equal((await t.wake(0)).action, 'skipped')
+    const res = await t.wake(30)
+    assert.equal(res.action, 'check')
+    assert.equal(res.launchedHandle, 'term_new')
+    assert.equal(res.warning, true)
+    const launch = t.calls.find((c) => c.args[1] === 'launch')
+    assert.match(launch?.args[launch.args.indexOf('--prompt') + 1] ?? '', /^Check 11 was sent 30 minutes ago/)
+    assert.equal(t.log()[1].supervisor, 'offline')
+  })
+
+  it('gives up after three re-sends with a warning, until the owner forces a check', async () => {
+    const t = setup()
+    for (const m of [0, 30, 60, 90]) await t.wake(m)
+    const stuck = await t.wake(120)
+    assert.equal(stuck.action, 'skipped')
+    assert.equal(stuck.warning, true)
+    assert.match(stuck.message, /does not complete checks/)
+    assert.equal(t.calls.filter((c) => c.args[1] === 'send').length, 3)
+
+    const forced = await t.wake(121, 'check')
+    assert.equal(forced.action, 'check')
+    assert.equal(forced.warning, undefined)
+    assert.equal((await t.wake(122)).warning, undefined)
+  })
+
+  // A working supervisor is stopped by the precheck, the other states by the wake rules: both must count.
+  for (const agentState of ['working', 'waiting', 'blocked']) {
+    it(`warns when the supervisor is ${agentState} at every wake for an hour`, async () => {
+      const t = setup({ agentState })
+      for (const m of [0, 10, 20, 30, 40, 50, 59]) assert.equal((await t.wake(m)).warning, undefined)
+      const res = await t.wake(60)
+      assert.equal(res.action, 'skipped')
+      assert.equal(res.warning, true)
+      assert.match(res.message, new RegExp(`has been ${agentState} at every wake for 60 minutes`))
+      for (const m of [70, 80, 90, 100, 110]) assert.equal((await t.wake(m)).warning, undefined)
+      assert.equal((await t.wake(120)).warning, true)
+      assert.ok(t.log().every((e) => e.supervisor === 'busy'))
+    })
+  }
+
+  it('names the working sessions in the busy warning and its log line', async () => {
+    const t = setup({ agentState: 'working', title: 'Orca backlog supervisor' })
+    for (const m of [0, 20, 40]) await t.wake(m)
+    const res = await t.wake(60)
+    assert.equal(res.warning, true)
+    assert.match(res.message, /working at every wake for 60 minutes.*Supervisor already active: Orca backlog supervisor/)
+    assert.equal(t.log().at(-1).message, res.message)
+  })
+
+  /** Runs `body` while the wake state file can be read but not replaced. */
+  async function withUnwritableState<T>(file: string, body: () => Promise<T>): Promise<T> {
+    const cjsFs = process.getBuiltinModule('node:fs') as typeof fs
+    const realRename = cjsFs.renameSync
+    cjsFs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === file) throw Object.assign(new Error('EIO: no replace'), { code: 'EIO' })
+      realRename(from, to)
+    }) as typeof fs.renameSync
+    syncBuiltinESMExports()
+    try {
+      return await body()
+    } finally {
+      cjsFs.renameSync = realRename
+      syncBuiltinESMExports()
+    }
+  }
+
+  for (const connected of [true, false]) {
+    it(`sends nothing again when the wake state cannot be written (supervisor ${connected ? 'idle' : 'offline'})`, async () => {
+      const t = setup({ connected })
+      await t.wake(0)
+      const res = await withUnwritableState(t.paths.wakeStatePath, () => t.wake(30))
+      assert.equal(res.action, 'skipped')
+      assert.equal(res.warning, true)
+      assert.match(res.message, /wake state cannot be written/)
+      assert.equal(t.calls.filter((c) => ['send', 'launch'].includes(c.args[1])).length, 0)
+      assert.equal(t.log().at(-1).resend, undefined)
+      const next = await t.wake(40)
+      assert.match(next.message, /re-send 1 of 3/, 'the refused one was not counted')
+    })
+  }
+
+  it('has the new count on disk when the re-send starts, and keeps it when the send fails', async () => {
+    for (const connected of [true, false]) {
+      const t = setup({ connected })
+      await t.wake(0)
+      let onDisk: { checkResends?: number } = {}
+      t.onSend(() => {
+        onDisk = t.state()
+        throw new Error('send failed')
+      })
+      for (const [i, m] of [30, 60, 90].entries()) {
+        await assert.rejects(t.wake(m), /send failed/)
+        assert.equal(onDisk.checkResends, i + 1)
+        assert.equal(t.state().checkResends, i + 1)
+      }
+      assert.match((await t.wake(120)).message, /does not complete checks/)
+    }
+  })
+
+  it('still owes the /compact when a relaunch for an open check fails', async () => {
+    const t = setup({ connected: false })
+    await t.wake(0)
+    fs.writeFileSync(t.paths.wakeStatePath, JSON.stringify({ ...t.state(), compactPending: true }))
+    t.onSend(() => {
+      throw new Error('launch failed')
+    })
+    await assert.rejects(t.wake(30), /launch failed/)
+    assert.equal(t.state().compactPending, true)
+    t.onSend(() => {})
+    await t.wake(60)
+    assert.equal(t.state().compactPending, false)
+  })
+
+  it('starts the busy time over when a wake stops for another reason, not for a forced action', async () => {
+    const t = setup({ agentState: 'waiting' })
+    await t.wake(0)
+    await t.wake(10, 'check')
+    assert.equal(t.state().skippedSinceMs, NOW)
+    fs.writeFileSync(path.join(t.paths.plansDir, 'projects'), 'alpha\n')
+    fs.rmSync(t.paths.backlogReportPath)
+    assert.match((await t.wake(20)).message, /Backlog report missing/)
+    assert.equal(t.state().skippedSinceMs, 0)
+    assert.equal(t.log()[2].supervisor, 'unknown')
+  })
+
+  it('logs a failed wake, and an unwritable log is reported without failing the wake', async () => {
+    const failing = setup({ failSend: true })
+    fs.writeFileSync(failing.paths.requestedPath, '10\n')
+    await assert.rejects(failing.wake(0), /send failed/)
+    assert.deepEqual([failing.log()[0].action, failing.log()[0].message], ['error', 'send failed'])
+
+    const t = setup()
+    fs.mkdirSync(t.paths.wakeLogPath)
+    assert.equal((await t.wake(0)).action, 'skipped')
+    assert.ok(t.errors.some((e) => /Could not write wakes\.jsonl/.test(e)), t.errors.join('\n'))
+  })
 })
 
 describe('new prompt versions (M9)', () => {
