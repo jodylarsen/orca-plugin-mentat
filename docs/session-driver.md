@@ -1,0 +1,366 @@
+# Session driver
+
+Status: design and first implementation, 2026-12-28. Types are in `src/driver-types.ts`.
+
+## 1. Why
+
+Mentat shows each session's status but nothing in the plugin acts on it. Driving sessions to a
+finished result has been left to the supervisor model, which is started by a clock, reads a long
+prompt and decides what to do. A review of two weeks of use on one installation found:
+
+- the supervisor almost never pushed an idle session (a handful of several hundred mails asked a
+  session to resume or continue), and most checks took no action;
+- sessions that stopped with work left waited hours or days until the owner typed "continue",
+  "merge it" or "clean up"; about four in five of those owner messages matched a pattern a
+  program can detect from git, the forge and the session's status;
+- most sessions were started with no statement of what finished means, so "idle" could not be
+  told from "done";
+- no code ran lint, static analysis or tests between an agent saying "done" and a pull request;
+- the clock was off most of the time, and with it everything else stopped.
+
+The driver moves those decisions into code. The supervisor model stays for what code cannot
+decide: diagnosing a failure, judging disputed review findings, choosing new work and writing
+owner briefs.
+
+Principles:
+
+1. **Facts decide, claims do not.** A state is derived from git, the forge, review verdict files,
+   gate receipts and Orca. An agent's "done" or "tests pass" changes nothing.
+2. **Every unit of driven work has completion criteria** that code can check. Work with none is
+   listed as such and is not driven.
+3. **A check at every step.** Each state has an entry condition on facts, and the driver takes at
+   most one action per session per pass.
+4. **Fail closed.** A fact that was not read is unknown, and unknown never counts as met, as
+   "none" or as passed. A gate that times out, cannot start or runs on a tree that changed has
+   not passed.
+5. **Bounded.** Nudges and fix rounds are capped. At a cap the work goes on the list for the
+   supervisor and the owner and the driver stops acting on it.
+6. **Observe first.** In `observe` mode the driver reads and journals what it would do. It acts
+   only in `act` mode and only in projects the owner listed.
+
+Terms (also in `GLOSSARY.md`): a **pass** is one run of the driver's loop; a **nudge** is a fixed
+message the driver sends a session; a **gate** is a command the driver runs itself on an exact
+commit; a **receipt** is the record of one gate run; a **work item** is the unit the criteria
+belong to (one branch in one worktree).
+
+## 2. What it reads
+
+Per session, each pass (`SessionFacts`):
+
+| Fact | Source | Notes |
+|---|---|---|
+| Session status, last message, kind, reachability | `orca agent list`, `orca terminal list --limit 2000` | A truncated list ends the pass with no action |
+| Permission wait | `orca worktree ps --agent-wait` | `null` when not looked at |
+| Role | Supervisor handle (resolved and configured), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
+| Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting |
+| Open owner question | Ledger and decisions files | Holds the session |
+| Git | `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree |
+| Pull request and CI | The forge API, for the branch | Only for work already pushed; cached for a short time |
+| Review verdict | The review tool's `verdict.json` for the pull request's exact head | |
+| Gates | The driver's own receipts for the exact tip | §5 |
+| Boot time, Orca start time | The operating system, Orca | To recognise a turn cut off by a restart |
+
+Text from sessions, logs and the forge is data. A nudge quotes it line by line and never adopts it.
+
+## 3. Work items and completion criteria
+
+A work item is `{ host, worktree, branch, base, project, criteria[] }`. Criteria kinds:
+
+| Kind | Met when |
+|---|---|
+| `committed` | No tracked file is modified and no untracked file exists outside the ignore rules |
+| `pushed` | HEAD has an upstream and is not ahead of it |
+| `gates-pass` | Every required gate of the project has a passing receipt for the exact tip and its current command |
+| `pr-open` | The forge has a pull request for the branch (open or merged) |
+| `ci-green` | CI succeeded on the pull request's exact head, and that head is the local tip |
+| `review-clean` | The review verdict for the pull request's exact head is `clean` |
+| `pr-merged` | The pull request is merged |
+| `merged-to-base` | The tip is contained in the base branch |
+| `file-exists` | The named file exists in the worktree and is not empty |
+| `owner-accepted` | The owner pressed Accept for this work in Mentat |
+
+Where criteria come from, first match:
+
+1. the owner set them for this work in the panel (`source: owner`);
+2. the project's entry in the project rules file (§5.1) lists `criteria`;
+3. the `driverDefaultCriteria` setting (default `committed, pushed, gates-pass, pr-open, ci-green, pr-merged`).
+
+**Adoption.** A session gets a work item when all of these hold: it has none of the roles in §2,
+its project is not excluded, HEAD is on a branch other than the base, the worktree is not the
+main checkout sitting on the base branch, and the branch has a commit the base lacks or the tree
+is dirty. Otherwise the session is `unmanaged`, and it is counted under "without completion
+criteria" when it has uncommitted or unmerged work.
+
+When several sessions share one work item (a terminal and chats in the same worktree), the driver
+drives one: the reachable session with the most recent activity, kept until it is gone.
+
+A criterion whose fact source is not set up (no forge for the repository's host, no review tool,
+no gates defined, gate runs turned off) is `unknown` for good. The work then reaches `blocked`
+with rule `unverifiable`, so the owner either sets the source up or removes the criterion for
+that project. It is never passed quietly.
+
+## 4. States and rules
+
+`deriveWorkState` checks these in order; the first that holds gives the state. "Nudge" means the
+action is due, subject to the guards in §4.2.
+
+| # | Condition | State | Rule | Action |
+|---|---|---|---|---|
+| 1 | Role unknown, or supervisor, question or briefing session | `unmanaged` | `role` | none |
+| 2 | Project excluded | `unmanaged` | `role` | none |
+| 3 | Git facts not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
+| 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
+| 5 | Project or agent paused | `paused` | `paused` | none |
+| 6 | Every criterion met, merge criterion among them, session still open | `merged` | `exit-routine` | nudge once: run the exit routine |
+| 7 | Every criterion met | `done` | `done` | none |
+| 8 | Session not listed or not reachable | `session_lost` | `session-lost` | escalate |
+| 9 | Permission wait, or status `waiting` | `needs_owner` | `permission-wait` | none; stall alarm |
+| 10 | Owner question from this session open | `needs_owner` | `owner-question` | none; stall alarm |
+| 11 | Status `blocked` | `blocked` | `agent-blocked` | escalate |
+| 12 | Status `working` | `working` | `working` | none; `stuck` alarm after `stuckMinutes` without a new commit |
+| 13 | Turn cut off (§4.1) | `interrupted` | `interrupted` | nudge: resume, with the next step |
+| 14 | Last message asks the owner something (§4.3) | `needs_owner` | `asked-owner` | none, unless `driverAnswerNextStep` |
+| 15 | Tree dirty or untracked files | `needs_commit` | `commit` | nudge |
+| 16 | `gates-pass` wanted, gates not defined, not approved, or gate runs off | `blocked` | `unverifiable` | escalate |
+| 17 | A gate run in progress | `gates_running` | `gates-running` | none |
+| 18 | A required gate failed on this tip | `gates_failed`, or `blocked` past `maxGateRounds` | `fix-gates` / `round-cap` | nudge with the failures / escalate |
+| 19 | A required gate has no receipt for this tip | `gates_due` | `run-gates` | run the gates |
+| 20 | `pushed` wanted, no upstream or ahead of it | `needs_push` | `push` | nudge |
+| 21 | A pull-request criterion wanted, forge not set up | `blocked` | `unverifiable` | escalate |
+| 22 | Forge read failed | `unknown` | `facts-unknown` | none |
+| 23 | No pull request | `needs_pr` | `open-pr` | nudge |
+| 24 | Pull request closed, not merged | `blocked` | `pr-closed` | escalate |
+| 25 | Pull request head is not the local tip | `ci_pending` | `wait-ci` | none |
+| 26 | Forge reports a conflict with the base | `conflict` | `resolve-conflict` | nudge |
+| 27 | CI pending | `ci_pending` | `wait-ci` | none; stall alarm |
+| 28 | CI failed | `ci_failed`, or `blocked` past `maxCiRounds` | `fix-ci` / `round-cap` | nudge with the failed checks / escalate |
+| 29 | `ci-green` wanted and the head has no CI | `blocked` | `unverifiable` | escalate |
+| 30 | `review-clean` wanted, review tool not set up | `blocked` | `unverifiable` | escalate |
+| 31 | No verdict for the head, or the last run errored | `review_due` | `run-review` | nudge |
+| 32 | Verdict has findings | `review_findings`, or `blocked` at `maxReviewRounds` | `fix-review` / `round-cap` | nudge / escalate |
+| 33 | Pull request is a draft | `pr_draft` | `undraft` | nudge |
+| 34 | `pr-merged` or `merged-to-base` unmet, all before it met | `merge_ready` | `merge` | nudge: merge under the session's standing rules; stall alarm |
+| 35 | A `file-exists` criterion unmet | `unfinished` | `continue` | nudge |
+| 36 | Only `owner-accepted` unmet | `needs_owner` | `owner-accept` | none |
+| 37 | Nothing above | `blocked` | `no-rule` | escalate |
+
+Rules 16 to 19 apply only when the criteria include `gates-pass`; 20 only with `pushed`; 21 to 34
+only with a pull-request criterion (`pr-open`, `ci-green`, `review-clean`, `pr-merged`) or
+`merged-to-base`. A criterion the work does not have is skipped.
+
+Fix rounds are counted from facts: one round per distinct tip whose required gates failed, per
+distinct head whose CI failed, and the review tool's own round number. Defaults: gates 3, CI 2,
+review 3. At the review cap the owner's round rule needs judgement, so the work goes to the list.
+
+### 4.1 Interrupted turns
+
+A session is `interrupted` when its last turn did not end by itself: Orca reported the turn's
+outcome as `failure` or `interruption`, its status is `error`, or the record shows it `working`
+at the last pass and the machine or Orca started after that pass. The flag is cleared when the
+session works again. A turn the owner cancelled is not an interruption.
+
+### 4.2 Guards on a nudge
+
+A due nudge is sent only when every guard passes. Otherwise the decision carries `held` with the
+reason and, once per facts key, the journal gets a `would` entry.
+
+1. Mode is `act` and the project is in `driverActProjects`.
+2. The session has been idle for `driverIdleMinutes` (default 10).
+3. The owner has no unsent text in the session, and did not type there in the last 30 minutes.
+4. No earlier action for this session is unconfirmed (`intent`).
+5. Fewer than `maxNudgesPerFacts` (2) nudges went out for this facts key, and the last was more
+   than `renudgeMinutes` (60) ago.
+6. Fewer than `driverMaxNudgesPerDay` (8) nudges went to this session in 24 hours.
+7. Runner caps: at most 3 nudges per pass and 12 per hour over all sessions, oldest idle first.
+8. Just before sending, the session is read again: still idle, still reachable, not paused.
+
+At a cap in 5 or 6 the state becomes `blocked` with rule `nudge-cap`.
+
+The **facts key** is a hash of the state and the facts behind it (tip, dirty flags, upstream
+distance, pull request number, head, CI state, draft and conflict flags, verdict and round, gate
+failures and due gates). Time and session status are not in it, so a session that ignores a nudge
+keeps its key and runs into the cap, and any progress gives a new key.
+
+### 4.3 Reading the last message
+
+`classifyLastMessage` gives `question`, `waiting-owner`, `blocker` or `none` from fixed patterns.
+It is used only to hold a nudge back (rule 14), never to count anything as done. With
+`driverAnswerNextStep` on, a session that stopped on a question that names the step code would
+send anyway (commit, push, pull request, review, merge, cleanup) gets that nudge; every other
+question stays with the owner.
+
+### 4.4 Nudge text
+
+Fixed templates in `src/session-driver.ts`. Every nudge has: who sends it ("Mentat driver"), the
+branch and worktree, the state and why, the criteria with a mark for each, exactly one step to
+take, any quoted data (failed gate log tail, failed CI checks, verdict path), the count ("nudge 1
+of 2"), and two standing lines: do not ask the owner for a step your standing rules already
+allow; if you cannot do the step, answer with one line starting `BLOCKED:` and the reason.
+Mentat writes no owner-facing question text.
+
+### 4.5 The supervisor's part
+
+The driver mails the supervisor nothing. Work in `blocked`, `session_lost` and lasting `unknown`
+is on the **escalation list**: shown in the panel, raised once as an Orca notification, and added
+to the next check as a computed block (`driverNote`), so the supervisor works from facts code
+gathered. With the clock off the list still reaches the owner in the panel.
+
+## 5. Quality gates
+
+### 5.1 Project rules file
+
+One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, default
+`<home>/.mentat/driver-projects.json`):
+
+```json
+{
+  "schema": 1,
+  "projects": {
+    "example": {
+      "base": "main",
+      "criteria": ["committed", "pushed", "gates-pass", "pr-open", "ci-green", "pr-merged"],
+      "gates": [
+        { "id": "fmt", "kind": "format", "argv": ["cargo", "fmt", "--all", "--", "--check"], "timeoutSeconds": 300 },
+        { "id": "lint", "kind": "lint", "argv": ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"], "timeoutSeconds": 1800 },
+        { "id": "test", "kind": "test", "argv": ["cargo", "test", "--workspace"], "timeoutSeconds": 3600 },
+        { "id": "guards", "kind": "guard", "argv": ["mentat:diff-guards"], "required": false }
+      ]
+    }
+  }
+}
+```
+
+- `argv` is an array and never goes through a shell. `cwd` is relative to the worktree.
+- `required` defaults to true. A failing advisory gate is reported and does not block.
+- **Approval.** Gates run code, so the file is used only as the exact bytes the owner approved:
+  the panel shows every command, the owner presses Approve, and Mentat stores the sha256. A file
+  whose hash differs is not used: no gate runs, `gates-pass` is unknown, and one alarm says the
+  rules changed. A worker cannot change its own gates by editing its worktree.
+- **Coverage check.** For every project the driver reports which of the kinds `lint`, `test` and
+  one of `typecheck` or `static-analysis` are missing. Missing kinds are shown; they do not block.
+
+### 5.2 Running
+
+The driver runs a project's due gates in the session's worktree when: mode is `act`,
+`driverRunGates` is on, the rules are approved, the session is idle, the tree is clean and the
+tip is the one the plan was made for. One gate run at a time on the machine. Each gate goes
+through `runTestCommand` (no shell, allow-listed environment without tokens, timeout, process
+tree kill, scrubbed log). After each gate the driver reads the tip and the tree again: if either
+changed, the result is discarded.
+
+A receipt is `{ gateId, kind, tip, commandHash, exit, timedOut, passed, durationMs, logPath,
+logTail, at }`. It counts only for that tip and that command.
+
+### 5.3 Built-in diff guards
+
+`mentat:diff-guards` is a gate the driver runs in-process on `git diff <merge-base>..<tip>`. It
+reports, with file and line: deleted test files; added skip or ignore markers; added lint or
+type-check suppressions; and changes to CI workflow and linter configuration files. It exits
+non-zero when it finds any. It is advisory unless the owner marks it required.
+
+### 5.4 Not in this version
+
+Per-task acceptance commands, coverage of changed lines, mutation testing and a baseline for
+existing findings. A separate analysis server is not needed for a gate: linters with machine
+output, run on the exact commit, do that job.
+
+## 6. Records, journal, lock
+
+Under `<stateDir>/driver/`:
+
+```
+sessions/<host>__<sessionId>.json   one DriverRecord per session, written atomically
+journal.jsonl                        append-only JournalEntry lines, rotated at 5 MB (one old file kept)
+heartbeat.json                       { at, durationMs, sessions, errors }
+driver.lock                          held by the running loop
+gate-logs/<session>/<tip12>-<gate>.log
+archive/                             records of sessions gone for 24 hours
+```
+
+- **Lock.** A lock file created with exclusive create, holding the process ID and refreshed with
+  the heartbeat. A lock whose process is gone or whose heartbeat is older than three intervals is
+  stale and is replaced. Node only, so it works on Windows, macOS and Linux.
+- **Writes.** Temporary file then rename, with the rename retried on Windows. A record write
+  checks `rev`. No CLI, git or network call runs between reading and writing a record.
+- **Crash safety.** Before an action the record gets an `intent` with a request key. After a
+  crash the next pass sees it: a nudge is replayed with `--retry-request` (Orca then never sends
+  twice) or, when the request ID was never learned, recorded as `unknown`, which counts as sent
+  for the caps; a gate run with no receipt is void and is due again.
+- Everything in a record except the nudge history, the round lists and the owner's criteria can
+  be rebuilt from facts.
+
+## 7. The loop
+
+Its own timer in the worker (`driverIntervalSeconds`, default 120), one pass at a time, next pass
+scheduled after the last finished. It does not depend on the supervisor clock: `driverMode` is its
+switch. An `agent.status.changed` event brings the next pass forward (debounced).
+
+A pass:
+
+1. Read settings; mode `off` ends it. Take or refresh the lock.
+2. List sessions and terminals; stop on a truncated list or a failed read.
+3. Read roles, pauses and open questions; stop if a role source cannot be read.
+4. Group sessions by work item and pick the driven one.
+5. For each: resolve any `intent`; collect facts with bounded concurrency; `decideSession`.
+6. Write the record; journal state changes.
+7. Carry out actions in `act` mode within the runner caps: write `intent`, re-read the session,
+   act, record the result. In `observe` mode journal `would` once per facts key.
+8. Write the heartbeat; post `supervisor.changed` when anything changed.
+
+## 8. Settings
+
+| Key | Default | Meaning |
+|---|---|---|
+| `driverMode` | `observe` | `off`, `observe` or `act` |
+| `driverIntervalSeconds` | 120 | Seconds between passes |
+| `driverActProjects` | empty | Comma-separated project slugs the driver may act in |
+| `driverDefaultCriteria` | `committed,pushed,gates-pass,pr-open,ci-green,pr-merged` | Criteria for work with none set |
+| `driverIdleMinutes` | 10 | Idle time before a nudge |
+| `driverMaxNudgesPerDay` | 8 | Per session |
+| `driverRunGates` | false | The driver runs quality gates (act mode) |
+| `driverPolicyFile` | empty | Project rules file; empty is `<home>/.mentat/driver-projects.json` |
+| `driverAnswerNextStep` | false | Send the next-step nudge to a session that asked about that step |
+
+## 9. Panel
+
+A **Driver** tab: mode switch; heartbeat; counts per state; the escalation list; the driven
+sessions with state, reason, next step, criteria marks and why an action is held; the state
+diagram (from `workStateMachineView()`); the project rules with every gate command and an
+Approve button bound to the hash shown; the last journal entries. Handlers: `driver.setMode`,
+`driver.passNow`, `driver.approvePolicy { sha256 }`, `driver.setCriteria { key, criteria }`,
+`driver.accept { key }`.
+
+## 10. Safety
+
+- The driver never sends keys to a terminal, never answers a permission prompt, never interrupts
+  a turn, never launches or closes a session, never merges, approves, pushes or edits a file in a
+  worktree. Its only outward acts are a mail to a session and a gate command in that session's
+  worktree.
+- It never nudges the supervisor, a question session or a briefing session, and does nothing
+  while it cannot tell which sessions those are.
+- Paused and excluded projects are never acted on.
+- Local sessions only in this version; paired hosts are observed, not acted on.
+- Tokens are read from the files the existing settings name and are never logged or stored.
+
+## 11. Rollout
+
+1. `observe`: compare the journal's `would` entries with what the owner types for a few days.
+2. `act` in one project with `driverRunGates` off: nudges only.
+3. Approve the project rules and turn `driverRunGates` on for that project.
+4. Add projects.
+
+Measure the driver by owner messages that add no requirement ("continue", "merge it", "clean
+up") per day, not by merges.
+
+## 12. Open decisions
+
+1. The pull-request lifecycle design (`docs/pr-lifecycle-engine.md`) records a decision that its
+   engine runs only while the supervisor clock is on. The driver has its own switch instead,
+   because the clock also starts the supervisor model and was off most of the time. One switch
+   for both is a possible alternative.
+2. Whether the driver may answer a session's question about a step its rules already allow
+   (`driverAnswerNextStep`, off).
+3. Whether to resume or relaunch a lost session from code. Not in this version.
+4. Per-task acceptance commands need a place in the launch path where the launcher declares them.
+5. When the lifecycle engine is built, its record is the work item and the driver's record is
+   "who is working on it"; the two share states for an open pull request.

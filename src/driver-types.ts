@@ -1,0 +1,598 @@
+/**
+ * Shared types of the session driver (docs/session-driver.md).
+ *
+ * The driver is Mentat's deterministic loop for worker sessions. Each pass it reads facts about
+ * every session (Orca, git, the forge, the review tool, its own gate runs), derives the state of
+ * the session's work from those facts, and takes the one next step code can take: a fixed nudge,
+ * a gate run, or an entry in the list the supervisor and the owner see. No model is called.
+ *
+ * Only types live here, so every driver module can import this file without a cycle.
+ */
+import type { AgentState } from './protocol'
+
+/** `off`: no passes. `observe`: passes read and journal what they would do. `act`: passes also do it. */
+export type DriverMode = 'off' | 'observe' | 'act'
+
+// ---------------------------------------------------------------------------
+// Work items and completion criteria
+// ---------------------------------------------------------------------------
+
+/**
+ * One condition code can check from facts. A work item is finished when every criterion is `met`.
+ * Nothing an agent says ("done", "tests pass") meets a criterion.
+ */
+export type CriterionKind =
+  /** No uncommitted change in the worktree. */
+  | 'committed'
+  /** The branch tip is on its remote branch. */
+  | 'pushed'
+  /** Every required quality gate has a passing receipt from a driver run on the exact tip. */
+  | 'gates-pass'
+  /** A pull request exists for the branch. */
+  | 'pr-open'
+  /** CI succeeded on the pull request's exact head. */
+  | 'ci-green'
+  /** The review tool's verdict for the pull request's exact head is clean. */
+  | 'review-clean'
+  /** The pull request is merged. */
+  | 'pr-merged'
+  /** The branch tip is contained in the base branch (work that lands without a pull request). */
+  | 'merged-to-base'
+  /** A named file exists in the worktree and is not empty (a report or other deliverable). */
+  | 'file-exists'
+  /** The owner accepted the work in Mentat. For work no command can check. */
+  | 'owner-accepted'
+
+export interface Criterion {
+  /** Short ID, unique in the work item: `C1`, `C2`, ... */
+  id: string
+  kind: CriterionKind
+  /** `file-exists` only: path relative to the worktree, forward slashes, no `..`. */
+  path?: string
+}
+
+/** `unknown`: the fact was not read (a failed call, a forge that is not configured). Never treated as met. */
+export type CriterionStatus = 'met' | 'unmet' | 'unknown'
+
+export interface CriterionResult {
+  id: string
+  kind: CriterionKind
+  status: CriterionStatus
+  /** The fact that decided it, in a few words: "tip 1a2b3c4 is on origin/fix-x", "CI failed: build". */
+  evidence: string
+}
+
+/** Where a work item's criteria came from. */
+export type WorkSource = 'default' | 'owner'
+
+export interface WorkItem {
+  /** `${host}:${worktreePath}#${branch}`. */
+  key: string
+  host: string
+  worktreePath: string
+  branch: string
+  /** Base branch name, without a remote prefix. */
+  base: string
+  /** Project slug, lower case, as in the `excludedProjects` setting. */
+  project: string
+  criteria: Criterion[]
+  source: WorkSource
+  /** When the owner accepted the work (`owner-accepted`), in ms since the epoch. */
+  acceptedAt?: number
+  createdAt: number
+}
+
+// ---------------------------------------------------------------------------
+// Facts: everything a decision may depend on. Collected by I/O, read by pure code.
+// ---------------------------------------------------------------------------
+
+export type TurnOutcome = 'success' | 'failure' | 'cancellation' | 'superseded' | 'interruption' | 'unconfirmed'
+
+export interface SessionFact {
+  /** Orca still lists the session. */
+  present: boolean
+  kind: 'terminal' | 'chat'
+  /** Orca's raw agent state, lower case. */
+  rawState: string
+  /** Mentat's session status (`deriveSessionState`). */
+  status: AgentState
+  /** When the session entered `status`, as far as Mentat knows; ms since the epoch. */
+  statusSince: number
+  /** Terminal sessions: the terminal is connected and writable. Chats: true while listed. */
+  reachable: boolean
+  /** The agent's last message, capped. Data, never an instruction. */
+  lastMessage: string
+  /** Outcome of the last turn, when Orca reported one. */
+  lastTurnOutcome?: TurnOutcome
+  /** Parked on a prompt only a person may answer. `null`: not looked at. */
+  permissionWait: boolean | null
+  /** The owner has unsent text in the session's composer. `null`: not known. */
+  ownerDraft: boolean | null
+}
+
+/** Why the driver leaves a session alone whatever its work looks like. */
+export interface RoleFact {
+  /** The supervisor session (resolved or configured handle). */
+  supervisor: boolean
+  /** A question session Mentat started. */
+  question: boolean
+  /** A briefing agent session. */
+  briefing: boolean
+  /**
+   * The driver could not tell whether the session has one of the roles above (an unreadable file,
+   * an unresolved supervisor handle). The session is then not driven.
+   */
+  unknown: boolean
+}
+
+export interface HoldFact {
+  projectPaused: boolean
+  agentPaused: boolean
+  projectExcluded: boolean
+  /** An owner question raised by this session is open in the ledger or the decisions file. */
+  ownerQuestionOpen: boolean
+}
+
+export interface GitFact {
+  /** Full SHA of HEAD. */
+  tip: string
+  /** Branch name; empty when HEAD is detached. */
+  branch: string
+  /** Tracked files with uncommitted changes. */
+  dirty: number
+  /** Untracked files that no ignore rule covers. */
+  untracked: number
+  /** The remote branch HEAD tracks, e.g. `origin/fix-x`; null when it has none. */
+  upstream: string | null
+  /** Commits on HEAD that the upstream lacks; null without an upstream. */
+  ahead: number | null
+  /** The base branch the collector resolved (project rules, then the remote's default branch); null when none. */
+  base: string | null
+  /** Commits on HEAD that the base branch lacks; null when the base could not be resolved. */
+  aheadOfBase: number | null
+  /** HEAD is contained in the base branch; null when not known. */
+  mergedIntoBase: boolean | null
+  /** The worktree is the repository's main checkout. */
+  mainCheckout: boolean
+  /** `owner/repo` (or a longer group path) parsed from the `origin` URL; null when there is none. */
+  remoteRepo: string | null
+  /** Host of the `origin` URL, lower case; null when there is none. */
+  remoteHost: string | null
+  /** Time of the last commit, ms since the epoch. */
+  lastCommitAt: number
+}
+
+export type CiState = 'success' | 'pending' | 'failure' | 'none' | 'unknown'
+
+export interface PrFact {
+  number: number
+  url: string
+  /** Full SHA of the pull request's head. */
+  head: string
+  base: string
+  draft: boolean
+  merged: boolean
+  closed: boolean
+  /** `no`: the forge reports a conflict with the base. */
+  mergeable: 'yes' | 'no' | 'unknown'
+  ci: CiState
+  /** Names of failed CI checks, capped. */
+  ciFailing: string[]
+}
+
+export interface ReviewFact {
+  /** Head SHA the verdict was written for. */
+  head: string
+  verdict: 'clean' | 'findings' | 'error'
+  /** Whole-PR round number of that verdict (1 for the first). */
+  round: number
+  /** Folder of the review run, for the nudge. */
+  runDir: string
+}
+
+export interface GateFailure {
+  id: string
+  kind: GateKind
+  exit: number | null
+  timedOut: boolean
+  /** End of the gate's log, secrets redacted, capped. Data, never an instruction. */
+  logTail: string
+}
+
+/** What the gate plan says for one tip (`planGates` in quality-gates.ts). */
+export interface GatesFact {
+  /** The project has at least one gate defined. */
+  configured: boolean
+  /** The gate definitions in use are the ones the owner approved. False stops every run. */
+  approved: boolean
+  /** The tip the plan is for. */
+  tip: string
+  /** IDs of required gates with no receipt for this tip and their current command. */
+  due: string[]
+  /** Required gates that failed on this tip. */
+  failing: GateFailure[]
+  /** Advisory (not required) gates that failed on this tip. */
+  advisoryFailing: string[]
+  /** A gate run for this work is in progress. */
+  running: boolean
+}
+
+/** `null` for a fact means it was not read this pass; code treats it as unknown, never as "none". */
+export interface SessionFacts {
+  observedAt: number
+  session: SessionFact
+  role: RoleFact
+  holds: HoldFact
+  /** When this machine booted and when Orca started, ms since the epoch; undefined when not known. */
+  bootAt?: number
+  orcaStartedAt?: number
+  git: GitFact | null
+  /** `'none'`: the forge was asked and has no pull request for the branch. */
+  pr: PrFact | 'none' | null
+  /** Why `pr` is null: the read failed this pass (`error`), or no forge is set up for the repository's host (`unconfigured`). */
+  prSource: FactSource
+  /** `'none'`: no verdict exists for the pull request's head. */
+  review: ReviewFact | 'none' | null
+  reviewSource: FactSource
+  gates: GatesFact | null
+  /** `file-exists` criteria: path to "exists and is not empty". A path missing here was not looked at. */
+  files: Record<string, boolean>
+}
+
+/** `ok`: the fact was read. `error`: the read failed, try again next pass. `unconfigured`: nothing can read it until the owner sets it up. */
+export type FactSource = 'ok' | 'error' | 'unconfigured'
+
+/** How the driver reads an agent's last message. It only ever holds a nudge back; it never proves anything. */
+export type MessageClass = 'question' | 'waiting-owner' | 'blocker' | 'none'
+
+/** Who a session is, from Orca. */
+export interface SessionIdentity {
+  /** `${host}:${sessionId}`. */
+  key: string
+  host: string
+  sessionId: string
+  handle?: string
+  kind: 'terminal' | 'chat'
+  agent?: string
+  label?: string
+  /** Project slug, lower case. */
+  project: string
+  worktreePath: string
+}
+
+// ---------------------------------------------------------------------------
+// Quality gates
+// ---------------------------------------------------------------------------
+
+export type GateKind = 'format' | 'lint' | 'typecheck' | 'static-analysis' | 'security' | 'test' | 'build' | 'guard' | 'custom'
+
+export interface GateDef {
+  /** Unique in the project: letters, digits, `-`, `_`, `.`; at most 40 characters. */
+  id: string
+  kind: GateKind
+  /** The command and its arguments. Never run through a shell. */
+  argv: string[]
+  /** Folder to run in, relative to the worktree, forward slashes, no `..`. Default `.`. */
+  cwd: string
+  timeoutSeconds: number
+  /** A required gate must pass for `gates-pass`; a failing advisory gate is only reported. */
+  required: boolean
+}
+
+/** One project's rules: what finished means there and which gates the driver runs. */
+export interface ProjectPolicy {
+  /** Base branch for the project; empty: taken from the repository. */
+  base: string
+  /** Completion criteria for work in this project; absent: the `driverDefaultCriteria` setting. */
+  criteria?: CriterionKind[]
+  gates: GateDef[]
+}
+
+/** The owner's project rules file. Approved by the owner as exact bytes before any gate in it runs. */
+export interface DriverPolicyConfig {
+  /** Keyed by project slug, lower case. */
+  projects: Record<string, ProjectPolicy>
+}
+
+/** The record of one gate run by the driver. A receipt proves nothing for another tip or command. */
+export interface GateReceipt {
+  gateId: string
+  kind: GateKind
+  /** Full SHA the gate ran on. */
+  tip: string
+  /** `commandHash` of the gate's argv, so a changed command voids the receipt. */
+  commandHash: string
+  exit: number | null
+  timedOut: boolean
+  /** Exit 0, not timed out, started, and the tip and tree were unchanged when it ended. */
+  passed: boolean
+  durationMs: number
+  logPath: string
+  logTail: string
+  at: number
+}
+
+// ---------------------------------------------------------------------------
+// The work state machine
+// ---------------------------------------------------------------------------
+
+export type WorkState =
+  /** Not driven: no work item, or a session with a role of its own. */
+  | 'unmanaged'
+  /** The project or the agent is paused. */
+  | 'paused'
+  /** Waiting on the owner: a permission prompt, an open question, or the agent asked something. */
+  | 'needs_owner'
+  /** The agent is in a turn. */
+  | 'working'
+  /** The last turn was cut off: a restart, an error, a usage limit. */
+  | 'interrupted'
+  /** The session cannot be reached and its work is unfinished. */
+  | 'session_lost'
+  /** Idle with an unmet criterion that is the agent's own work (a missing deliverable). */
+  | 'unfinished'
+  | 'needs_commit'
+  | 'gates_due'
+  | 'gates_running'
+  | 'gates_failed'
+  | 'needs_push'
+  | 'needs_pr'
+  | 'conflict'
+  | 'ci_pending'
+  | 'ci_failed'
+  | 'review_due'
+  | 'review_findings'
+  | 'pr_draft'
+  | 'merge_ready'
+  /** Merged; the session and worktree are still open. */
+  | 'merged'
+  /** Every criterion is met. */
+  | 'done'
+  /** A round cap or nudge cap was reached. Code has no further step: the supervisor or the owner decides. */
+  | 'blocked'
+  /** A fact the state depends on could not be read. */
+  | 'unknown'
+
+/** The rule that produced a decision; also the journal's `rule` field. */
+export type RuleId =
+  | 'role'
+  | 'no-work'
+  | 'paused'
+  | 'permission-wait'
+  | 'owner-question'
+  | 'asked-owner'
+  | 'owner-accept'
+  | 'agent-blocked'
+  | 'working'
+  | 'stuck'
+  | 'interrupted'
+  | 'session-lost'
+  | 'facts-unknown'
+  | 'unverifiable'
+  | 'continue'
+  | 'commit'
+  | 'run-gates'
+  | 'gates-running'
+  | 'fix-gates'
+  | 'push'
+  | 'open-pr'
+  | 'pr-closed'
+  | 'resolve-conflict'
+  | 'wait-ci'
+  | 'fix-ci'
+  | 'run-review'
+  | 'fix-review'
+  | 'undraft'
+  | 'merge'
+  | 'exit-routine'
+  | 'done'
+  | 'round-cap'
+  | 'nudge-cap'
+  | 'no-rule'
+
+export interface DriverSettings {
+  mode: DriverMode
+  /** Project slugs (lower case) the driver may act in. Empty: it acts nowhere, whatever the mode. */
+  actProjects: ReadonlySet<string>
+  /** Criteria given to a session's work when nobody set any. Empty: such work is not driven. */
+  defaultCriteria: readonly CriterionKind[]
+  /** Minutes a session must have been idle before the driver nudges it. */
+  idleMinutes: number
+  /** Minutes before a second nudge for the same facts. */
+  renudgeMinutes: number
+  maxNudgesPerFacts: number
+  /** Per session, in any 24 hours. */
+  maxNudgesPerDay: number
+  maxGateRounds: number
+  maxCiRounds: number
+  maxReviewRounds: number
+  /** Minutes in `working` with no new commit before a stuck alarm. */
+  stuckMinutes: number
+  /** Minutes a waiting state (`ci_pending`, `merge_ready`, `merged`, `needs_owner`) may last before a stall alarm. */
+  stallMinutes: number
+  /** The driver may run quality gates itself (act mode only). */
+  runGates: boolean
+  /** Send the next-step nudge to a session that stopped on a question about that same step. */
+  answerNextStep: boolean
+}
+
+export type DriverAction =
+  /** A fixed message to the session. */
+  | { kind: 'nudge'; rule: RuleId; subject: string; body: string }
+  /** Run these gates on `tip` in the session's worktree. */
+  | { kind: 'run-gates'; rule: RuleId; gates: string[]; tip: string }
+  /** Put the session on the list for the supervisor and the owner. Sent to nobody by the driver. */
+  | { kind: 'escalate'; rule: RuleId; summary: string }
+
+export interface DriverAlarm {
+  /** `stuck`, `stall`, `nudge-cap`, `round-cap`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `reopened`. */
+  kind: string
+  detail: string
+}
+
+export interface DriverDecision {
+  state: WorkState
+  rule: RuleId
+  /** One plain sentence: why the work is in this state. */
+  reason: string
+  criteria: CriterionResult[]
+  /** The single next step the work needs, in a few words; null when there is none. */
+  next: string | null
+  /** At most one action. Empty when nothing is due or a guard held it back. */
+  actions: DriverAction[]
+  /** Why a due action was not taken this pass ("idle for 3 of 10 minutes", "observe mode"). */
+  held?: string
+  alarms: DriverAlarm[]
+  /** Hash of the facts the decision rests on. The same key is never nudged more than `maxNudgesPerFacts` times. */
+  factsKey: string
+}
+
+// ---------------------------------------------------------------------------
+// The persisted record of one session
+// ---------------------------------------------------------------------------
+
+export interface NudgeRecord {
+  at: number
+  rule: RuleId
+  factsKey: string
+  /** Orca's request ID, for `--retry-request`. */
+  requestId?: string
+  /** `unknown`: the call failed in a way that may still have delivered the message. */
+  result: 'sent' | 'failed' | 'unknown'
+}
+
+/** Written before an action is carried out, cleared after its result is recorded (crash safety). */
+export interface DriverIntent {
+  action: DriverAction['kind']
+  rule: RuleId
+  factsKey: string
+  /** Stable key for the request, so a retry after a crash replays instead of repeating. */
+  requestKey: string
+  startedAt: number
+}
+
+export interface DriverRecord {
+  schema: 1
+  /** `${host}:${sessionId}`. */
+  key: string
+  host: string
+  sessionId: string
+  /** Last seen terminal handle; handles change, the session ID does not. */
+  handle?: string
+  kind: 'terminal' | 'chat'
+  agent?: string
+  label?: string
+  work: WorkItem | null
+  state: WorkState
+  stateSince: number
+  previous?: WorkState
+  rule: RuleId
+  reason: string
+  next: string | null
+  criteria: CriterionResult[]
+  held?: string
+  /** Session status and tip at the last pass, to notice an interruption or progress. */
+  lastStatus?: AgentState
+  lastTip?: string
+  /** Set when a turn was cut off (restart, error, limit); cleared when the session works again. */
+  interruptedAt?: number
+  /** Tips whose required gates failed, heads whose CI failed: one fix round each. Newest last, capped. */
+  failedGateTips: string[]
+  failedCiHeads: string[]
+  nudges: NudgeRecord[]
+  intent: DriverIntent | null
+  receipts: GateReceipt[]
+  /** Alarms already raised, as `${kind}:${state}:${factsKey}`, so none repeats. Capped. */
+  alarmsRaised: string[]
+  /** Facts keys already put on the escalation list. Capped. */
+  escalated: string[]
+  lastProgressAt: number
+  lastSeenAt: number
+  /** Increases on every write; a writer that read an older `rev` does not overwrite. */
+  rev: number
+}
+
+export interface JournalEntry {
+  at: number
+  key: string
+  label?: string
+  from?: WorkState
+  to: WorkState
+  rule: RuleId
+  /** `state`: a state change. Otherwise the action kind or `alarm`. */
+  event: 'state' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result'
+  /** `would`: observe mode, or an action a guard held back. */
+  result: 'done' | 'would' | 'failed' | 'unknown'
+  mode: DriverMode
+  factsKey?: string
+  detail?: string
+}
+
+// ---------------------------------------------------------------------------
+// What the panel shows
+// ---------------------------------------------------------------------------
+
+export interface DriverSessionView {
+  key: string
+  label: string
+  project: string
+  host: string
+  worktreePath: string
+  branch: string
+  agent?: string
+  handle?: string
+  state: WorkState
+  since: number
+  rule: RuleId
+  reason: string
+  next: string | null
+  held?: string
+  criteria: CriterionResult[]
+  criteriaSource?: WorkSource
+  nudges: number
+  lastNudgeAt?: number
+  prUrl?: string
+}
+
+export interface DriverGateProjectView {
+  project: string
+  base: string
+  /** The project's own completion criteria; absent: the default applies. */
+  criteria?: CriterionKind[]
+  gates: Array<{ id: string; kind: GateKind; command: string; cwd: string; timeoutSeconds: number; required: boolean }>
+  /** Gate kinds the project should have and lacks (lint, test, ...). */
+  missingKinds: GateKind[]
+}
+
+export interface DriverGatesView {
+  /** The project rules file. */
+  file: string
+  found: boolean
+  /** sha256 of the file's bytes; empty when it is missing. */
+  sha256: string
+  /** The owner approved exactly these bytes. */
+  approved: boolean
+  problems: string[]
+  projects: DriverGateProjectView[]
+}
+
+export interface DriverView {
+  mode: DriverMode
+  /** The driver's loop holds its lock and is scheduled. */
+  running: boolean
+  lastPassAt: number | null
+  lastPassMs: number | null
+  error?: string
+  actProjects: string[]
+  /** Sessions per state, every state present. */
+  counts: Record<string, number>
+  /** Sessions with unfinished-looking work and no completion criteria. */
+  withoutCriteria: number
+  /** Driven sessions, most urgent first, capped. */
+  sessions: DriverSessionView[]
+  /** Sessions code has no further step for (`blocked`, `session_lost`, `unknown` that lasts). */
+  escalations: DriverSessionView[]
+  gates: DriverGatesView
+  /** Newest first, capped. */
+  recent: JournalEntry[]
+}
