@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { BRIEFING_RUN_TIMEOUT_MS, briefingFiles, briefingPaths, patchBriefingRun, readBriefingState, readBriefingThread } from './briefing-agent'
 import { supervisorTaskMail } from './briefing-prompt'
 import { createBriefingRunner } from './briefing-runner'
@@ -24,7 +25,8 @@ const SETTINGS: PluginSettings = {
   includePairedHosts: false,
   refreshSeconds: 15,
   excludedProjects: 'gamma',
-  briefingEveryHours: 0
+  briefingEveryHours: 0,
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 type Call = { args: string[]; stdin?: string }

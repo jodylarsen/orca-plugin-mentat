@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
 import { renderMindMap } from '../panel/mindmap.js'
+import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { collectOrcaMindMap, resetGateFromCache } from './orca-collector'
 import type { MindMapNode, PluginSettings, SupervisorSnapshot } from './protocol'
 
@@ -11,7 +12,8 @@ const SETTINGS: PluginSettings = {
   intervalSeconds: 600,
   includePairedHosts: false,
   refreshSeconds: 15,
-  excludedProjects: ''
+  excludedProjects: '',
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 type Row = Record<string, any>

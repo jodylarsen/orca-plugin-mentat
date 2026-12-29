@@ -1,3 +1,4 @@
+import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { ASK_POLICY_MARKER } from './ask-policy'
 import { launchArgs, launchNote, readSelection, saveSelection } from './launch'
 import assert from 'node:assert/strict'
@@ -60,7 +61,8 @@ const TEST_SETTINGS: PluginSettings = {
   intervalSeconds: 600,
   includePairedHosts: false,
   refreshSeconds: 15,
-  excludedProjects: 'itmc'
+  excludedProjects: 'itmc',
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 afterEach(() => {

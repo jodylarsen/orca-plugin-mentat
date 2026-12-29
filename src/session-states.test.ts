@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { after, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
+import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { collectOrcaMindMap } from './orca-collector'
 import type { AgentState, MindMapNode, PluginSettings } from './protocol'
 import {
@@ -106,7 +107,8 @@ const TEST_SETTINGS: PluginSettings = {
   intervalSeconds: 600,
   includePairedHosts: false,
   refreshSeconds: 15,
-  excludedProjects: ''
+  excludedProjects: '',
+  ...DRIVER_SETTING_DEFAULTS
 }
 
 describe('session state definition', () => {

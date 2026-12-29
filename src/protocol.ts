@@ -1,3 +1,4 @@
+import type { DriverMode, DriverView } from './driver-types'
 import type { SupervisorTargetProject } from './supervisor-target'
 export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | 'error' | 'unknown'
 
@@ -322,6 +323,10 @@ export interface SupervisorSnapshot {
   sessionStateMachine?: StateMachineView
   /** The owner briefing shown at the top of the Briefings tab. */
   ownerBriefing?: OwnerBriefingView
+  /** The session driver, for the Driver tab. Absent until the driver has reported. */
+  driver?: DriverView
+  /** States and transitions of a session's work (`workStateMachineView()`): the Driver tab's labels and diagram. */
+  workStateMachine?: StateMachineView
   summary: {
     totalAgents: number
     working: number
@@ -366,6 +371,24 @@ export interface PluginSettings {
   briefingEveryHours?: number
   /** Folder of the supervisor prompt files: absolute, or starting with `~/`; empty is `<home>/prompts/orca-supervisor`. */
   supervisorPromptDir?: string
+  /** The session driver's switch; an unknown value is read as `observe`. */
+  driverMode: DriverMode
+  /** Seconds between the driver's passes (30-3600). */
+  driverIntervalSeconds: number
+  /** Project slugs the driver may act in, separated by commas; empty: none. */
+  driverActProjects: string
+  /** Completion criteria for work nobody set any for, separated by commas. */
+  driverDefaultCriteria: string
+  /** Minutes a session must have been idle before a nudge (2-1440). */
+  driverIdleMinutes: number
+  /** Most nudges to one session in 24 hours (1-50). */
+  driverMaxNudgesPerDay: number
+  /** The driver runs the approved quality gates itself (in `act` mode). */
+  driverRunGates: boolean
+  /** The project rules file: absolute, or starting with `~/`; empty is `<home>/.mentat/driver-projects.json`. */
+  driverPolicyFile: string
+  /** Send the next-step nudge to a session that asked about that same step. */
+  driverAnswerNextStep: boolean
 }
 
 export type BriefingRunStatus = 'running' | 'completed' | 'failed' | 'timed-out'
