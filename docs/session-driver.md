@@ -403,8 +403,20 @@ and from files in the state folder, and the worker runs as the same user as the 
   `ci-green` and `pr-merged` come from the forge and do not depend on them.
 - A review verdict is a file the review tool wrote. `review-clean` is as trustworthy as that file.
 - The driver never runs a program that a worktree's git configuration names: it reads git with
-  filters, hooks, replacement objects and fetches turned off, and reads no git facts at all from a
-  repository whose own configuration defines a filter program.
+  hooks, replacement objects and fetches turned off, and reads no git facts at all from a
+  repository whose own configuration defines a filter program. The one exception is a filter
+  whose every setting in the repository equals the owner's own global setting of the same name
+  (the lines `git lfs install --local` writes), because that program is the one the owner
+  already runs. Uncommitted changes inside a submodule are not counted.
+- The gate runner's tree check refuses a tree with files marked to hide changes, and a file
+  hidden by a private ignore rule (`.git/info/exclude`, or an ignore file the repository's own
+  configuration names). Two kinds of hidden file do not stop a run: files the owner's global
+  ignore file hides, and the state of agent tools (anything under a `.claude` folder, and a
+  top-level `.mentat` folder). A test runner that walks into such a folder is the project's
+  concern, not the driver's.
+- Known gap: a tracked file swapped in the same second as `git add`, with the same size and its
+  modification time restored, passes `git status` and so passes the tree check. Closing it means
+  hashing every tracked file before and after each gate, which this version does not do.
 
 - The driver never sends keys to a terminal, never answers a permission prompt, never interrupts
   a turn, never launches or closes a session, never merges, approves, pushes or edits a file in a

@@ -275,6 +275,12 @@ describe('gatesView', () => {
       }
     ])
   })
+  it('shows the repository pin of a project that has one', () => {
+    const [view] = gatesView({ file, text: fileWithProject({ repo: 'owner/repo', host: 'git.example.com' }), approvedSha256: '' }).projects
+    assert.deepEqual([view.repo, view.host], ['owner/repo', 'git.example.com'])
+    const [plain] = gatesView({ file, text, approvedSha256: '' }).projects
+    assert.deepEqual([Object.hasOwn(plain, 'repo'), Object.hasOwn(plain, 'host')], [false, false])
+  })
   it('makes invisible characters in a command visible', () => {
     const view = gatesView({ file, text: fileWithGate({ argv: ['run', 'a\u202eb'] }), approvedSha256: '' })
     assert.equal(view.projects[0].gates[0].command, 'run "a\\u202eb"')

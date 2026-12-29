@@ -9,11 +9,13 @@
  * is in section 10 of the design. Every dependency is injected.
  */
 import * as fs from 'node:fs'
+import * as os from 'node:os'
 import * as path from 'node:path'
 import { formatGuardFindings, scanDiff } from './diff-guards'
 import type { GateDef, GateReceipt } from './driver-types'
 import { scrubSecrets, type Semaphore, type runTestCommand } from './pr-lifecycle-test'
 import { gateCommandHash, isDiffGuardsGate } from './quality-gates'
+import { quoteName } from './work-item'
 
 export type GitRunner = (
   cwd: string,
@@ -26,6 +28,7 @@ export const GATE_TAIL_BYTES = 4 * 1024
 export const MAX_RECEIPT_TAIL_CHARS = 4000
 const GIT_TIMEOUT_MS = 60_000
 const MAX_GIT_ERROR_CHARS = 300
+const MAX_NAMED_FILES = 3
 const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD'
 /**
  * Set for every read that compares files, over the repository's own configuration: no replacement
@@ -35,6 +38,17 @@ const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD'
 const TREE_READ: readonly string[] = [
   '--no-replace-objects', '--no-optional-locks', '--work-tree=.', '-c', 'core.fsmonitor=false', '-c', 'core.trustctime=true', '-c', 'core.checkStat=default'
 ]
+
+/**
+ * Untracked files that do not void a run although no `.gitignore` names them. Agent tools keep their
+ * own state in these places (settings, locks, nested worktrees, Mentat's briefing) and hide it with
+ * private ignore rules, so it is there in ordinary worktrees and says nothing about the work.
+ * `anyDepth` names count anywhere in the path, `topLevel` names only as its first folder.
+ */
+export const AGENT_STATE_NAMES: Readonly<{ anyDepth: readonly string[]; topLevel: readonly string[] }> = {
+  anyDepth: ['.claude'],
+  topLevel: ['.mentat']
+}
 
 export interface GateRunDeps {
   runCommand: typeof runTestCommand
@@ -83,20 +97,61 @@ async function readGit(input: GateRunInput, args: readonly string[]): Promise<st
   return stdout
 }
 
-/** The first path of a NUL-separated list, on one line. */
-const firstPath = (list: string): string => list.split('\0')[0].replace(/\p{Cc}/gu, ' ')
+function isAgentState(file: string): boolean {
+  const segments = file.split('/')
+  return segments.some((s) => AGENT_STATE_NAMES.anyDepth.includes(s)) || (segments.length > 1 && AGENT_STATE_NAMES.topLevel.includes(segments[0]))
+}
+
+function fileExists(file: string): boolean {
+  try {
+    fs.statSync(file)
+    return true
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false
+    throw err
+  }
+}
+
+/**
+ * The owner's own ignore file, or undefined when there is none. Read at global scope only: the
+ * repository's `core.excludesFile` is the worker's to set. A relative path is not used, because git
+ * would look for it in the worktree.
+ */
+async function globalIgnoreFile(input: GateRunInput): Promise<string | undefined> {
+  const { env = process.env, platform = process.platform, git } = input.deps
+  const args = ['config', '--global', '--includes', '--type=path', '--get', 'core.excludesFile']
+  const { code, stdout, stderr } = await git(input.worktreePath, args, { timeoutMs: GIT_TIMEOUT_MS })
+  if (code !== 0 && code !== 1) throw new Error(`git config failed (exit ${code}): ${stderr.trim().slice(0, MAX_GIT_ERROR_CHARS)}`)
+  const home = envValue(env, 'HOME', platform) || os.homedir()
+  const configHome = envValue(env, 'XDG_CONFIG_HOME', platform) || path.join(home, '.config')
+  const file = code === 0 ? stdout.replace(/\r?\n$/, '') : path.join(configHome, 'git', 'ignore') // exit 1: not set
+  return path.isAbsolute(file) && fileExists(file) ? file : undefined
+}
+
+/** Untracked files the owner has not agreed to: named by no `.gitignore`, not by the owner's global ignore file, and not agent state. */
+async function unexplainedFiles(input: GateRunInput): Promise<string[]> {
+  const ignoreFile = await globalIgnoreFile(input)
+  const patterns = ['--exclude-per-directory=.gitignore', ...(ignoreFile === undefined ? [] : [`--exclude-from=${ignoreFile}`])]
+  const listed = await readGit(input, [...TREE_READ, 'ls-files', '--others', ...patterns, '-z'])
+  return listed.split('\0').filter((file) => file !== '' && !isAgentState(file))
+}
 
 /** Why the files on disk are not the ones of the tip, as far as git can tell. */
 async function fileProblem(input: GateRunInput): Promise<string | undefined> {
   // Tags: a lower-case letter is assume-unchanged, S is skip-worktree. Git skips such files in every comparison.
   const hidden = (await readGit(input, [...TREE_READ, 'ls-files', '-v', '-z'])).split('\0').find((entry) => /^[a-zS] /.test(entry))
-  if (hidden !== undefined) return `the index hides changes to ${firstPath(hidden.slice(2))}`
-  // The option overrides a user's status.showUntrackedFiles, which could hide new files.
-  const status = await readGit(input, [...TREE_READ, 'status', '--porcelain', '--untracked-files=normal'])
-  if (status.trim() !== '') return 'the worktree has uncommitted or untracked files'
-  // Only .gitignore files may hide a file here: .git/info/exclude and core.excludesFile are not in the commit.
-  const others = await readGit(input, [...TREE_READ, 'ls-files', '--others', '--exclude-per-directory=.gitignore', '-z'])
-  return others === '' ? undefined : `the worktree has an untracked file that no .gitignore names: ${firstPath(others)}`
+  if (hidden !== undefined) return `the index hides changes to ${quoteName(hidden.slice(2))}`
+  // Tracked files only. Without the submodule flag git would run inside a submodule, where that
+  // repository's own filter programs count; the git runner cannot add it behind the options of TREE_READ.
+  const status = await readGit(input, [...TREE_READ, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=dirty'])
+  if (status.trim() !== '') return 'the worktree has uncommitted changes'
+  // .git/info/exclude and the repository's core.excludesFile are not in the commit, so they hide nothing here.
+  const files = await unexplainedFiles(input)
+  if (files.length === 0) return undefined
+  const names = files.slice(0, MAX_NAMED_FILES).map((f) => quoteName(f)).join(', ')
+  const more = files.length > MAX_NAMED_FILES ? ` and ${files.length - MAX_NAMED_FILES} more` : ''
+  return `the worktree has untracked files that no .gitignore names: ${names}${more}; list them in .gitignore or remove them`
 }
 
 /** Why the worktree is not what the run was planned for, or undefined. A read that fails is a reason too. */
@@ -299,7 +354,7 @@ async function runInSlot(input: GateRunInput): Promise<GateRunOutcome> {
 /**
  * Run the gates one after another, all of them also after a failure, so one fix round sees every
  * failure. The tip and the tree are read before the first gate and after each one; a moved tip, a
- * tracked change, a new untracked file that is not ignored, or a failed read voids the run from
+ * tracked change, an untracked file that is not explained, or a failed read voids the run from
  * that point.
  */
 export async function runGates(input: GateRunInput): Promise<GateRunOutcome> {
