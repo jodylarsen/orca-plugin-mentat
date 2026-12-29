@@ -227,11 +227,22 @@ function lastMessageRules(ctx: WorkContext, due: RuleId | null): Verdict | null 
   return { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
 }
 
-/** Rule 8. */
+/** Why the fact behind an open criterion was not read, or null when it was, or when nobody can ever read it (no forge set up, no CI). */
+function unreadFact(ctx: WorkContext): string | null {
+  // The pipeline for one criterion says whether it waits for a fact.
+  const verdicts = openCriteria(ctx).map((c) => pipelineRules({ ...ctx, criteria: [c] }))
+  return verdicts.find((v) => v.rule === 'facts-unknown')?.reason ?? null
+}
+
+/** Rules 8 and 8a. Work is called unfinished only when something is known to be missing. */
 function lostRule(ctx: WorkContext): Verdict | null {
   const { session } = ctx.input.facts
   if (session.present && session.reachable) return null
-  const reason = session.present ? 'The session cannot be reached and its work is unfinished.' : 'Orca no longer lists the session and its work is unfinished.'
+  const gone = session.present ? 'The session cannot be reached' : 'Orca no longer lists the session'
+  const isUnfinished = openCriteria(ctx).some((c) => c.status === 'unmet')
+  const unread = isUnfinished ? null : unreadFact(ctx)
+  if (unread !== null) return factsUnknown(`${gone}, and it is not known whether its work is finished. ${unread}`)
+  const reason = isUnfinished ? `${gone} and its work is unfinished.` : `${gone}, and it is not known whether its work is finished.`
   return { state: 'session_lost', rule: 'session-lost', reason, next: 'resume or replace the session', escalate: true, newsKey: newsAbout('session-lost', ctx.work, ctx.git) }
 }
 

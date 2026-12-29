@@ -121,3 +121,51 @@ describe('one forge outage', () => {
     assert.equal(lost({ ...back, session: gone }).escalations, 1, 'the work changed')
   })
 })
+
+describe('a session that is gone, with a forge that does not answer', () => {
+  const silent = (f: SessionFacts): SessionFacts => ({ ...f, ...NOTHING_READ })
+  const merged = facts({ pr: pr({ merged: true, closed: true }) })
+  const unreachable = session({ reachable: false })
+
+  it('is not called lost when its work was merged, and is merged again after the outage', () => {
+    for (const session of [unreachable, gone]) {
+      const seen = { ...merged, session }
+      const pass = player({ facts: seen }, seen)
+      const first = pass()
+      const state = session.present ? 'merged' : 'done'
+      assert.equal(first.record.state, state)
+      const { record, ...raised } = pass(silent(seen))
+      assert.deepEqual([record.state, record.rule, raised], ['unknown', 'facts-unknown', { alarms: [], escalations: 0 }])
+      assert.match(record.reason, session.present ? /^The session cannot be reached/ : /^Orca no longer lists the session/)
+      assert.match(record.reason, /not known whether its work is finished.*the forge did not answer/)
+      const back = pass()
+      assert.deepEqual([back.record.state, back.alarms, back.escalations], [state, [], 0])
+      assert.deepEqual([back.record.escalated, back.record.alarmsRaised], [first.record.escalated, first.record.alarmsRaised])
+    }
+  })
+
+  const noForge = { pr: null, prSource: 'unconfigured', review: null, reviewSource: 'unconfigured' } as const
+  const unsure = git({ dirty: 1, treeUnknown: '"big.bin" may have changed' })
+  const cases: Array<[string, SessionFacts, Partial<DecideInput>, string, RegExp]> = [
+    ['commits not pushed, no forge set up', facts({ session: gone, git: ahead, ...noForge }), {}, 'session_lost', /its work is unfinished/],
+    ['commits not pushed, no answer', silent(facts({ session: gone, git: ahead })), {}, 'session_lost', /its work is unfinished/],
+    ['a dirty tree, no answer', silent(facts({ session: gone, git: git({ dirty: 1 }) })), {}, 'session_lost', /its work is unfinished/],
+    ['a gate that failed, no answer', silent(facts({ session: gone, gates: gates({ failing: [failure] }) })), {}, 'session_lost', /its work is unfinished/],
+    ['the pull request is open', facts({ session: gone }), {}, 'session_lost', /its work is unfinished/],
+    ['nothing missing locally, no answer', silent(facts({ session: gone })), {}, 'unknown', /the forge did not answer/],
+    ['a remote branch that is gone, no answer', silent(facts({ session: gone, git: git({ ahead: null }) })), {}, 'unknown', /remote branch is gone/],
+    ['a tree that may have changed', facts({ session: gone, git: unsure }), withKinds(['committed', 'pushed']), 'unknown', /whether the worktree is clean/],
+    ['no gates and no answer', silent(facts({ session: gone, gates: gates({ configured: false }) })), {}, 'unknown', /the forge did not answer/],
+    // Nobody will ever read these, so the session is not left as unknown.
+    ['nothing missing locally, no forge set up', facts({ session: gone, ...noForge }), {}, 'session_lost', /not known whether its work is finished/],
+    ['the pull request has no CI', facts({ session: gone, pr: pr({ ci: 'none' }) }), withKinds(['ci-green']), 'session_lost', /not known whether its work is finished/]
+  ]
+  for (const [name, f, input, state, reason] of cases) {
+    it(`${state}: ${name}`, () => {
+      const { decision } = decide({ ...input, facts: f })
+      assert.equal(decision.state, state, decision.reason)
+      assert.match(decision.reason, reason)
+      assert.deepEqual(decision.actions.map((a) => a.kind), state === 'unknown' ? [] : ['escalate'])
+    })
+  }
+})

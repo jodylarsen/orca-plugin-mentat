@@ -217,7 +217,8 @@ action is due, subject to the guards in §4.2.
 | 5a | As 6, but this work or work on an earlier branch of the session was merged without a check, and the owner has not acknowledged that | `merged` | `merged-unverified` | none; on the list |
 | 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 hold it |
 | 7 | Every criterion met or merged without it | `done` | `done` | none |
-| 8 | Session not listed or not reachable | `session_lost` | `session-lost` | escalate |
+| 8 | Session not listed or not reachable, and a criterion is known to be unmet, or what is not known can never be read (no forge set up, no CI) | `session_lost` | `session-lost` | escalate |
+| 8a | As 8, no criterion is known to be unmet, and one is not known because its fact was not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 9 | Permission wait, or status `waiting` | `needs_owner` | `permission-wait` | none; stall alarm |
 | 10 | Owner question from this session open | `needs_owner` | `owner-question` | none; stall alarm |
 | 11 | Status `blocked` | `blocked` | `agent-blocked` | escalate |
@@ -256,6 +257,11 @@ action is due, subject to the guards in §4.2.
 Rules 16 to 19 apply only when the criteria include `gates-pass`; 20 only with `pushed` (19a too); 21 to 34
 only with a pull-request criterion (`pr-open`, `ci-green`, `review-clean`, `pr-merged`) or
 `merged-to-base`. A criterion the work does not have is skipped.
+
+A session that is gone is called lost, with work that is "unfinished", only when something is known to be
+missing. When the forge does not answer and everything that was read is met, the work may be merged:
+rule 8a then gives the state a session that is there would get, and the reason names both the session
+and the fact that was not read.
 
 Fix rounds are counted from facts: one round per distinct tip whose required gates failed, per
 distinct head whose CI failed, and the review tool's own round number. Defaults: gates 3, CI 2,
@@ -869,6 +875,10 @@ Work and criteria:
 - When the tip moves after a merge that had all its checks and the base still has it, `gates-pass` is
   judged at the new tip and can be listed as unverified although it passed before the merge.
 - A state that changes to `unknown` and back starts the stall time again.
+- An outage of a forge changes the state of nearly every session whose pull request is there twice, to `unknown`
+  and back, and each change is a journal line. A forge that comes and goes fills the journal faster.
+- While a forge does not answer, work that was merged there without `gates-pass` is judged by its gates
+  again: they can be run, asked for or escalated, and a `reopened` alarm can go out.
 - When the base branch cannot be resolved, a clean branch stays `unmanaged`; only the reason says so.
 
 Pushed (§3):
