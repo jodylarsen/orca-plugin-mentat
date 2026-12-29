@@ -154,7 +154,8 @@ describe('many passes over changing facts', () => {
   it('leaves no unfinished work quiet for longer than the limit without an action, an alarm or an entry in the list', () => {
     each(({ decision, record, now }, where) => {
       const quietSince = record.unread?.held ? record.unread.since : Math.max(record.stateSince, record.lastProgressAt)
-      const quiet = now - quietSince >= 120 * MIN
+      const waitSince = record.unread?.held ? quietSince : Math.max(quietSince, record.wait?.since ?? 0)
+      const quiet = now - waitSince >= 120 * MIN || now - quietSince >= 240 * MIN
       if (!quiet || NOT_OVERDUE.has(decision.state)) return
       assert.ok(needsDecision(sessionView(record), { now, stallMinutes: 120 }), `${where}: not listed`)
       if (['unknown', 'blocked', 'session_lost'].includes(decision.state)) assert.ok(record.escalated.length > 0, `${where}: not escalated`)

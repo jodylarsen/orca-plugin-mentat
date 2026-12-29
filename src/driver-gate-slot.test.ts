@@ -72,7 +72,8 @@ describe('a session that waits for the gate slot', () => {
   it('starts the stall time when the wait is over', () => {
     const { record, now } = wait(decide({ facts: waiting() }).record, waiting(), NOW, 60)
     const guard = facts({ gates: gates({ due: ['guards'], noMergeBase: ['guards'] }) })
-    const quiet = decide({ record, facts: guard, now: now + 119 * MIN })
+    const over = decide({ record, facts: guard, now })
+    const quiet = decide({ record: over.record, facts: guard, now: now + 119 * MIN })
     assert.deepEqual(quiet.decision.alarms, [])
     assert.deepEqual(decide({ record: quiet.record, facts: guard, now: now + 120 * MIN }).decision.alarms.map((a) => a.kind), ['stall'])
   })

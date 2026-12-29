@@ -49,6 +49,8 @@ export interface DriverSessionView {
   openMerges?: OpenMerge[]
   /** Since when nothing moved: the later of `since` and the last progress. What a stall is counted from. */
   quietSince?: number
+  /** Since when it waits for what it waits for now, when that is known. */
+  waitSince?: number
   /** What the owner can lift with `driver.clearHold`; absent when nothing. */
   holds?: DriverHold[]
   nudges: number

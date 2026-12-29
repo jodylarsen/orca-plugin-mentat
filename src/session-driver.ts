@@ -17,7 +17,8 @@ import { openMergesOf, shownUnverified, unlistedMerge, withKnownMerge, withMerge
 import { applyRules, capIsPast, newsAbout, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
-import { STALL_STATES, hasStalled, transitionKind } from './work-states'
+import { stallKey, stallText, trackWait, type StallClock } from './session-driver-stall'
+import { transitionKind } from './work-states'
 
 export { classifyLastMessage } from './session-driver-messages'
 export { MAX_NOTE_CHARS, NUDGE_RULES, driverNote, needsDecision, sessionView } from './session-driver-nudges'
@@ -304,14 +305,12 @@ function trackReviewRounds(list: readonly string[], work: WorkItem | null, { fac
 // Alarms and escalation
 // ---------------------------------------------------------------------------
 
-interface Timing {
-  /** Since when nothing moved: neither the state nor the tip. */
-  quietSince: number
+interface Timing extends StallClock {
   lastProgressAt: number
   /** The gates of this tip wait for the slot. */
   slotWait?: DriverRecord['slotWait']
-  /** Minutes after which this work counts as stalled. */
-  stallMinutes: number
+  /** What the work waits for, by name. */
+  waitsOn: string
   waitsForMerge?: boolean
   /** The state before this pass, when it is about the same work. */
   from?: WorkState
@@ -323,8 +322,8 @@ interface News {
   key: string
 }
 
-/** Every alarm the state calls for; the caller drops those already raised. */
-function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, criteria }: Context, { facts, settings, now, shadowedBy }: DecideInput): News[] {
+/** Every alarm the state calls for; the caller drops those `raised` already. */
+function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, raised: readonly string[], { work, criteria }: Context, { facts, settings, now, shadowedBy }: DecideInput): News[] {
   const news: News[] = []
   const minutes = (since: number): number => Math.floor((now - since) / MINUTE_MS)
   const tell = (kind: string, detail: string, about = factsKey): void => void news.push({ alarm: { kind, detail }, key: `${kind}:${verdict.state}:${about}` })
@@ -341,10 +340,8 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, c
     if (now - since > settings.stuckMinutes * MINUTE_MS) tell('stuck', `working for ${minutes(since)} minutes with no new commit`, newsAbout('stuck', work, facts.git))
   }
   // A new commit starts the time again: CI on a new head is not a stall. An unknown state is only listed.
-  if (verdict.state !== 'unknown' && STALL_STATES.has(verdict.state) && hasStalled(timing.quietSince, { now, stallMinutes: timing.stallMinutes })) {
-    const still = timing.waitsForMerge ? `waiting for a merge for ${Math.floor(minutes(timing.quietSince) / 60)} hours` : `no change for ${minutes(timing.quietSince)} minutes`
-    tell('stall', `${still}: ${verdict.reason}${siblingNote(facts.session)}`, String(timing.quietSince))
-  }
+  const stall = verdict.state === 'unknown' ? null : stallKey(verdict.state, timing, timing.waitsOn, { now, told: raised })
+  if (stall !== null) news.push({ alarm: { kind: 'stall', detail: `${stallText(timing, now, timing.waitsForMerge === true)}: ${verdict.reason}${siblingNote(facts.session)}` }, key: stall })
   const { slotWait } = timing
   if (slotWait && now - slotWait.since >= GATE_SLOT_WAIT_ALARM_MINUTES * MINUTE_MS && facts.gates?.slotHeldBy !== undefined) {
     const detail = `waited ${minutes(slotWait.since)} minutes for the gate slot, held by ${quoteName(facts.gates.slotHeldBy, 80)}`
@@ -367,12 +364,13 @@ function trackSlotWait({ slotWait, actions }: Guarded, before: DriverRecord['slo
 }
 
 /**
- * What an escalation is about, or null when none is due. A stall is one episode, whatever other facts
- * change meanwhile. Work whose state is not known for an unread fact is told of once for its tip.
+ * What an escalation is about, or null when none is due. A stall is told of by `stallKey`, whatever other
+ * facts change meanwhile. Work whose state is not known for an unread fact is told of once for its tip.
  */
-function escalationKey(verdict: Verdict, factsKey: string, { quietSince, stallMinutes }: Timing, { work, input: { facts, now } }: Context): string | null {
+function escalationKey(verdict: Verdict, factsKey: string, timing: Timing, told: readonly string[], { work, input: { facts, now } }: Context): string | null {
   if (verdict.escalate) return verdict.newsKey ?? factsKey
-  return STALL_STATES.has(verdict.state) && hasStalled(quietSince, { now, stallMinutes }) ? (verdict.unread ? newsAbout('not-read', work, facts.git) : `stall:${verdict.state}:${quietSince}`) : null
+  const stall = stallKey(verdict.state, timing, timing.waitsOn, { now, told })
+  return stall !== null && verdict.unread ? newsAbout('not-read', work, facts.git) : stall
 }
 
 /**
@@ -437,6 +435,7 @@ interface Outcome {
   slotWait?: DriverRecord['slotWait']
   excusedUntil?: number
   unread?: UnreadStretch
+  wait?: DriverRecord['wait']
   escalationOpen: boolean
   tip?: string
   step?: DueStep
@@ -449,7 +448,7 @@ interface Outcome {
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, notedStop, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, wait: _wait, notedStop, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -474,6 +473,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     ...(outcome.slotWait ? { slotWait: outcome.slotWait } : {}),
     ...(outcome.excusedUntil !== undefined ? { excusedUntil: outcome.excusedUntil } : {}),
     ...(outcome.unread ? { unread: outcome.unread } : {}),
+    ...(outcome.wait ? { wait: outcome.wait } : {}),
     ...(outcome.escalationOpen ? { escalationOpen: true as const } : {}),
     ...(outcome.step ? { step: outcome.step } : {}),
     ...(outcome.roundCap ? { roundCap: outcome.roundCap } : {}),
@@ -524,12 +524,13 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
   const excused = guards.slotWait === true || facts.gates?.advisoryRunning === true
   const excusedUntil = excused ? now : base.excusedUntil
   const quietSince = isHeld && unread ? unread.since : quietSinceOf({ stateSince, lastProgressAt, excusedUntil })
+  const wait = trackWait(verdict, base.wait, now)
   const waiting = { state: verdict.state, ...(held ? { held } : {}) }
-  const timing: Timing = { quietSince, lastProgressAt, ...(slotWait && !isHeld ? { slotWait } : {}), stallMinutes: stallMinutesOf(waiting, input.settings.stallMinutes), waitsForMerge: waitsForMerge(waiting), from }
-  const news = dueAlarms(verdict, factsKey, timing, ctx, input).filter((n) => !base.alarmsRaised.includes(n.key))
+  const timing: Timing = { quietSince, ...(wait && !isHeld ? { waitSince: wait.since } : {}), waitsOn: wait?.on ?? verdict.rule, lastProgressAt, ...(slotWait && !isHeld ? { slotWait } : {}), stallMinutes: stallMinutesOf(waiting, input.settings.stallMinutes), waitsForMerge: waitsForMerge(waiting), from }
+  const news = dueAlarms(verdict, factsKey, timing, base.alarmsRaised, ctx, input).filter((n) => !base.alarmsRaised.includes(n.key))
 
   const escalatedBefore = resolved.changed || resolved.newCriteria ? [] : base.escalated
-  const about = escalationKey(verdict, factsKey, timing, ctx)
+  const about = escalationKey(verdict, factsKey, timing, escalatedBefore, ctx)
   // A stall must not take the place of the step that is due.
   const escalate = about !== null && !escalatedBefore.includes(about) && (verdict.escalate || guarded.length === 0)
   const escalated = escalate ? addCapped(escalatedBefore, about, MAX_ESCALATED) : [...escalatedBefore]
@@ -564,6 +565,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
     ...(slotWait ? { slotWait } : {}),
     ...(excusedUntil !== undefined ? { excusedUntil } : {}),
     ...(unread ? { unread } : {}),
+    ...(wait ? { wait } : {}),
     escalationOpen: isOpen,
     tip,
     step,

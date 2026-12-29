@@ -345,8 +345,13 @@ a CI rerun, a draft flag) starts nudges again, and at a new tip none goes out un
 failed is met there. It also ends when the work no longer has that criterion, or the owner resets it.
 
 **Stalls.** Every state in which something is due, or waited for, raises one `stall` alarm when
-neither the state nor the tip has changed for `stallMinutes` (120), and the session goes on the
-escalation list. Work that waits for a merge the driver does not ask for (§4.2, 11) is no stall for a
+neither the state, nor the tip, nor what is waited for has changed for `stallMinutes` (120), and the session
+goes on the escalation list. What is waited for is the rule and, for a rule with several reasons, which of
+them (`wait` in the record): the head of the pull request, then CI, then the forge's word on whether it can
+be merged; a review, then one of the whole pull request; the merge base, then the gates. Another one starts
+the time again, and is told of once itself, so the alarm names the present wait and how long that one lasted.
+Reasons that alternate do not put it off for ever: a state that lasts twice `stallMinutes` at one tip
+(`STALL_TIMES_AT_MOST`) is told of, unless it was before. `src/session-driver-stall.ts` has these rules. Work that waits for a merge the driver does not ask for (§4.2, 11) is no stall for a
 day (`MERGE_WAIT_LONG_MINUTES`, or `stallMinutes` when that is longer); then it is told of once as
 "waiting for a merge for 24 hours" and listed. An `unknown` that lasts is told of once and listed. `hasStalled` in `src/work-states.ts` is the
 one comparison and `needsDecision` the one definition of the list, for alarm, panel and check.

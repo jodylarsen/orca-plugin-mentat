@@ -66,6 +66,8 @@ export interface Verdict {
    * answering, or answers again, is no news about it. Without one it is all the facts.
    */
   newsKey?: string
+  /** Which of the rule's reasons this is, when it has several: the stall time starts again with another one. */
+  wait?: 'head' | 'ci' | 'mergeable' | 'whole-review' | 'merge-base'
   /** The state is `unknown` because this was not read from the forge. */
   unread?: ForgePart
 }
@@ -361,7 +363,7 @@ function runGatesRule(gates: GatesFact, ids: readonly string[]): Verdict {
   const state = { state: 'gates_due', rule: 'run-gates' } as const
   if (ids.length === 0) {
     const names = quotedNames(gates.noMergeBase ?? [])
-    return { ...state, reason: `Gate ${names} waits: the merge base with the base branch is not known.`, next: 'make the base branch readable in the worktree' }
+    return { ...state, reason: `Gate ${names} waits: the merge base with the base branch is not known.`, next: 'make the base branch readable in the worktree', wait: 'merge-base' }
   }
   return {
     ...state,
@@ -447,7 +449,7 @@ function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (!lacks(ctx, 'ci-green')) return null
   const { maxCiRounds } = ctx.input.settings
   const where = `PR #${pr.number} at ${shortSha(pr.head)}`
-  if (pr.ci === 'pending') return { state: 'ci_pending', rule: 'wait-ci', reason: `CI is running on ${where}.` }
+  if (pr.ci === 'pending') return { state: 'ci_pending', rule: 'wait-ci', reason: `CI is running on ${where}.`, wait: 'ci' }
   if (pr.ci === 'failure') {
     const rounds = ctx.failedCiHeads.length
     if (rounds > maxCiRounds) return roundCap(ctx, 'fix-ci', `CI failed on ${rounds} heads of PR #${pr.number} (limit ${maxCiRounds}).`)
@@ -471,7 +473,7 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
     return nudge('review_due', 'run-review', `${where} has no finished review.`, runReviewStep(pr))
   }
   if (review.verdict === 'clean') {
-    return nudge('review_due', 'run-review', `The clean review of ${where} covers only a delta that no whole-PR review leads up to.`, runReviewStep(pr, true))
+    return { ...nudge('review_due', 'run-review', `The clean review of ${where} covers only a delta that no whole-PR review leads up to.`, runReviewStep(pr, true)), wait: 'whole-review' }
   }
   const { maxReviewRounds } = settings
   if (review.round >= maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${maxReviewRounds} on PR #${pr.number} still has findings.`)
@@ -504,7 +506,7 @@ function pullRules(ctx: WorkContext): Verdict | null {
     return { state: 'blocked', rule: 'pr-closed', reason: `PR #${pr.number} was closed without a merge.`, next: 'decide whether the work goes on', escalate: true, newsKey: newsAbout('pr-closed', ctx.work, ctx.git, pr.number) }
   }
   if (pr.head !== ctx.git.tip) {
-    return { state: 'ci_pending', rule: 'wait-ci', reason: `PR #${pr.number} is at ${shortSha(pr.head)}, not at the local tip ${shortSha(ctx.git.tip)}.` }
+    return { state: 'ci_pending', rule: 'wait-ci', reason: `PR #${pr.number} is at ${shortSha(pr.head)}, not at the local tip ${shortSha(ctx.git.tip)}.`, wait: 'head' }
   }
   if (pr.mergeable === 'no') return nudge('conflict', 'resolve-conflict', `PR #${pr.number} conflicts with its base.`, resolveConflictStep(pr))
   return null
@@ -524,7 +526,7 @@ function mergeableUnknown(pr: PrFact): Verdict {
   const reason = pr.conflictSuspected
     ? `The forge reported a conflict on PR #${pr.number} once and it is not confirmed yet.`
     : `The forge has not said whether PR #${pr.number} can be merged.`
-  return { state: 'ci_pending', rule: 'wait-ci', reason }
+  return { state: 'ci_pending', rule: 'wait-ci', reason, wait: 'mergeable' }
 }
 
 /** Rule 34. Null while anything before the merge is missing, a file and the acceptance (rules 35 and 36) among them. */

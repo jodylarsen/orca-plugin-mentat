@@ -18,6 +18,7 @@ import type {
   WorkState
 } from './driver-types'
 import { openMerges } from './session-driver-merge'
+import { stallCountedFrom } from './session-driver-stall'
 import { countedNudges, heldSince, objectsIn, quietSince, stallMinutesOf, waitsForMerge } from './session-driver-guards'
 import { oneLine, quoteName, shortSha } from './work-item'
 import { STALL_STATES, WORK_STATES, hasStalled, workStateLabel, workStateUrgency } from './work-states'
@@ -281,7 +282,8 @@ export function nudgeText(input: NudgeInput): { subject: string; body: string } 
 export function needsDecision(row: DriverSessionView, timing: { now: number; stallMinutes: number }): boolean {
   if (row.state === 'blocked' || row.state === 'session_lost') return true
   if ((row.openMerges?.length ?? 0) > 0 || row.holds?.includes('uncertain')) return true
-  return STALL_STATES.has(row.state) && hasStalled(Math.max(row.since, row.quietSince ?? row.since), { now: timing.now, stallMinutes: stallMinutesOf(row, timing.stallMinutes) })
+  const stallMinutes = stallMinutesOf(row, timing.stallMinutes)
+  return STALL_STATES.has(row.state) && hasStalled(stallCountedFrom({ quietSince: Math.max(row.since, row.quietSince ?? row.since), waitSince: row.waitSince, stallMinutes }), { now: timing.now, stallMinutes })
 }
 
 function noteEntry(view: DriverSessionView, index: number): string {
@@ -379,6 +381,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     ...(record.unverified?.length ? { unverified: [...record.unverified] } : {}),
     ...(merges.length > 0 ? { openMerges: merges } : {}),
     quietSince: heldSince(record) ?? quietSince(record),
+    ...(record.wait && !record.unread?.held ? { waitSince: record.wait.since } : {}),
     ...(work && record.holds?.length ? { holds: [...record.holds] } : {}),
     nudges: counted.length,
     ...(lastNudgeAt !== undefined ? { lastNudgeAt } : {}),

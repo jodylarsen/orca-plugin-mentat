@@ -127,6 +127,8 @@ export interface DriverRecord {
   step?: DueStep
   roundCap?: RoundCap // The fix-round cap the work is held at.
   unread?: UnreadStretch
+  /** What the work waits for in its state (the rule, and which of its reasons) and since when. Only in a state that can stall. */
+  wait?: { on: string; since: number }
   /** Criteria the merge went ahead without (`DriverDecision.unverified`). */
   unverified?: CriterionKind[]
   /** The gates of this tip are due and wait for the one gate slot of the machine. */

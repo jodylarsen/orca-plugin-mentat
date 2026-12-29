@@ -162,7 +162,7 @@ const decisionEssence = ({ criteria, reason: _reason, actions, ...rest }: Driver
   actions: actions.map((a) => (a.kind === 'run-gates' ? a : [a.kind, a.rule])),
   criteria: criteria.map(({ kind, status }) => [kind, status])
 })
-const clocksOf = ({ stateSince, lastProgressAt, excusedUntil, slotWait }: DriverRecord) => [stateSince, lastProgressAt, excusedUntil, slotWait]
+const clocksOf = ({ stateSince, lastProgressAt, excusedUntil, slotWait, wait }: DriverRecord) => [stateSince, lastProgressAt, excusedUntil, slotWait, wait]
 
 interface Pass {
   way: Way

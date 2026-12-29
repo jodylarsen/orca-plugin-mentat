@@ -254,6 +254,7 @@ const RECORD_CHECKS: Record<string, Check> = {
   lastStatus: optional(isText),
   lastTip: optional(isText),
   unread: optional(shape({ tip: isText, since: isNumber, finished: optional(oneOf(['merged', 'done'])), held: optional(shape({ part: oneOf(['pr', 'ci', 'review']), from: oneOf(WORK_STATES), fromTip: optional(isText) })) })),
+  wait: optional(shape({ on: isText, since: isNumber })),
   escalationOpen: optional(oneOf([true])),
   interruptedAt: optional(isNumber),
   criteria: listOf(isResult, MAX_CRITERIA),
