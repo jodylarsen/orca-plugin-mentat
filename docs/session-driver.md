@@ -582,6 +582,7 @@ newest assistant message is taken for the listed one only when all of this holds
 - no turn runs: its `state` is not `working`, no prompt is pending, and no tool runs after the newest message;
 - the newest message of the conversation is one of the agent, so nobody wrote anything after it;
 - it has text, Orca did not mark it `shortened`, and it has at most 200,000 characters;
+- the redaction (§6) changes nothing in its last 2,000 characters: what it takes away may be the question;
 - what the list makes of a message, made of this one, is exactly the listed text (`listedForm`): each run of white space
   becomes one space, the ends are trimmed, and the first 200 characters are kept, without a space at their end. This was
   observed and is not documented. Should Orca change it, no long message is proven and these chats are held.
@@ -596,7 +597,7 @@ sees, or with other work.
 A pass reads at most 40 chats, three at a time, 5 seconds for each call. After three calls that failed it asks no more.
 The chats left over are held, and those that failed or were not proven come last in the next pass. What was read is kept
 in the process's memory while the list row stays the same (session ID, `updatedAt`, listed message, states), so a quiet chat
-is read once. Kept is the end of the one message, redacted whole before it is cut, and never on disk. Chats the driver does
+is read once. Kept is the end of the one message, in which the redaction found nothing, and never on disk. Chats the driver does
 not judge by their words are not read: those with a role, paused, excluded, in no repository, in a turn, or listed twice.
 
 Reading the last message is the first line of defence, and it misses some questions (§12, known limits). The second is in

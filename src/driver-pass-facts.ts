@@ -552,7 +552,7 @@ function presentSession(entry: SessionEntry, world: World, memory: DriverMemory,
   const read = sessionFact(agent, terminal, { statusSince: now, permissionWait, ownerDraft, ...(chat ? { chat } : {}) })
   const { paneKey } = identity
   const message = field(agent, 'lastAssistantMessage')
-  // Redacted whole and then cut: half a secret would no longer be recognised. What was read of a chat is redacted already.
+  // Redacted whole and then cut: half a secret would no longer be recognised. What was kept of a chat has nothing to redact.
   const quotable = chat && 'message' in chat ? read.lastMessage : typeof message === 'string' ? cleanText(message).slice(-LAST_MESSAGE_MAX_CHARS) : ''
   // The outcome is of the turn before the one that runs now.
   if (paneKey && read.status === 'working') memory.turnOutcomes.delete(paneKey)

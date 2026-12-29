@@ -170,6 +170,38 @@ describe('a chat whose whole message was read', () => {
   })
 })
 
+describe('a message whose end looks like a secret', () => {
+  const ENDINGS: Array<[string, string]> = [
+    ['a header', 'Authorization: should I use OAuth or JWT?'],
+    ['a key without an end', '-----BEGIN PRIVATE KEY-----\nis how the file starts. Which format do you want?'],
+    ['a line that is left out', `${'x'.repeat(17_000)} Which of the two do you want?`]
+  ]
+  for (const [name, end] of ENDINGS) {
+    it(`holds a chat, and a terminal is judged by its words: ${name}`, async () => {
+      const message = `${FILLER}\n\n${end}`
+      for (const settings of [CHATS_ON, actSettings({ driverMode: 'observe', driverDriveChats: true })]) {
+        const { world, pass, nudges } = setup(listed(message))
+        world.conversations.set('s1', conversation('s1', message))
+        await pass(settings)
+        assert.equal(world.sent.length, 0)
+        assert.equal(nudges()[0].held, true)
+        assert.match(nudges()[0].detail ?? '', /only the start .*looks like a secret/)
+      }
+      const terminal = setup(message, { kind: 'terminal' })
+      await terminal.pass()
+      assert.deepEqual([recordOf(terminal.dir, 's1').rule, terminal.world.sent.length], ['asked-owner', 0])
+    })
+  }
+
+  it('does not hold a chat when the secret is before the end', async () => {
+    const message = `${FILLER}\ntoken ghp_${'a1B2'.repeat(9)}\n\n${FILLER.repeat(6)}`
+    const { world, pass } = setup(listed(message))
+    world.conversations.set('s1', conversation('s1', message))
+    await pass()
+    assert.equal(world.sent.length, 1)
+  })
+})
+
 describe('which conversations are read', () => {
   const [, message] = ENDS[5]
   const asked = async (change: (world: FakeWorld) => void, settings = actSettings()): Promise<number> => {

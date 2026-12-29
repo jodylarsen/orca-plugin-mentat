@@ -2,7 +2,8 @@
  * The whole last message of a chat (docs/session-driver.md section 4.3). Orca's list has only its start, so
  * the driver reads the conversation (`orca agent read`) and takes the newest assistant message for the listed
  * one only when that is proven. Everything else leaves the message cut (`messageMayBeCut`), with one of the
- * fixed reasons below. Of a conversation only the redacted end of that one message is kept, in memory.
+ * fixed reasons below. Of a conversation only the end of that one message is kept, in memory, and only
+ * when the redaction finds nothing in it.
  *
  * Fields read, as Orca CLI 1.4.324 returns them: orcaSessionId, state (`working`, `done`, or absent when that
  * is not known) and entries, oldest first: `{ kind: 'message', role, text }`, `{ kind: 'tool', state }`,
@@ -29,7 +30,7 @@ const LISTED_CHARS = 200
 const ID_PREFIX = 'orca_session_id:'
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF]$/
 
-/** What is kept of a message that was read whole: its end, redacted, and the status its words give the session. */
+/** What is kept of a message that was read whole: its end as it is, in which the redaction found nothing, and the status its words give the session. */
 export interface ChatMessage extends AgentStatus {
   tail: string
 }
@@ -68,6 +69,9 @@ export function wholeMessage(answer: unknown, { sessionId, listed }: { sessionId
   return listed !== '' && listedForm(newest.text) === listed ? { text: newest.text } : { problem: 'other-message' }
 }
 
+/** The same characters in a string of its own: a part of a long string can keep all of that string in memory. */
+const ownCopy = (part: string): string => Buffer.from(part, 'utf16le').toString('utf16le')
+
 const sessionIdOf = (agent: unknown): string => text(rec(agent).orcaSessionId)
 
 /** Ask Orca for the conversation of a listed chat. `failure`: why the call gave no answer, redacted. */
@@ -81,8 +85,12 @@ export async function readChat(cli: CliRunner, agent: unknown): Promise<{ read: 
   }
   const whole = wholeMessage(answer, { sessionId, listed: text(rec(agent).lastAssistantMessage) })
   if ('problem' in whole) return { read: whole }
-  // Redacted whole and then cut: half a secret would no longer be recognised.
-  return { read: { message: { tail: cleanText(whole.text).slice(-LAST_MESSAGE_MAX_CHARS), ...statusFrom(agent, whole.text) } } }
+  const end = whole.text.slice(-LAST_MESSAGE_MAX_CHARS)
+  // Redacted whole and then cut: half a secret would no longer be recognised. What the redaction takes away may be
+  // the question, so the readers never get a redacted end, and one that would need it is not kept at all.
+  if (cleanText(whole.text).slice(-LAST_MESSAGE_MAX_CHARS) !== end) return { read: { problem: 'redacted' } }
+  // The status is a word of our own, made of the whole text as it is, as for a terminal.
+  return { read: { message: { tail: ownCopy(end), ...statusFrom(agent, whole.text) } } }
 }
 
 /** Whether there is a conversation worth reading: the listed message may be cut and no turn runs. */

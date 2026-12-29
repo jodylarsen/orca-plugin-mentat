@@ -10,6 +10,7 @@ export const CHAT_PROBLEMS = {
   'newer-message': 'something was written to the chat after that message',
   shortened: 'Orca gives the message only in part in the conversation too',
   'too-long': 'the message is too long to be read',
+  redacted: 'its end holds something that looks like a secret, which is not kept',
   'other-message': 'the newest message of the conversation is not the listed one',
   left: 'the conversation has not been read yet, a later pass does'
 } as const

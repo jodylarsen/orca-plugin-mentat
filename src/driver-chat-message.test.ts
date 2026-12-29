@@ -1,6 +1,8 @@
 /** Reading a chat's whole last message, and when it counts as the listed one (docs/session-driver.md section 4.3). Every text here is invented. */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import {
   CHAT_MESSAGE_MAX_CHARS,
   CHAT_READ_CONCURRENCY,
@@ -97,15 +99,29 @@ describe('one read', () => {
     assert.deepEqual(calls, [[['agent', 'read', 'orca_session_id:s1', '--environment', 'local', '--limit', '20'], { timeoutMs: CHAT_READ_TIMEOUT_MS }]])
   })
 
-  it('keeps the redacted end and the status, and nothing else', async () => {
+  it('keeps the end and the status, and nothing else, also with a secret before the end', async () => {
     const secret = `ghp_${'a1B2'.repeat(9)}`
-    // Across the place where the end is cut off.
-    const message = `Cannot proceed without a key. ${'x '.repeat(300)}${secret}${' y'.repeat((LAST_MESSAGE_MAX_CHARS - 20) / 2)}`
+    const message = `Cannot proceed without a key. ${'x '.repeat(100)}token ${secret}\n\n${'It goes on here. '.repeat(200)}`
     const { read } = await readChat(async () => conversation('s1', message), row('s1', message))
     assert.ok('message' in read)
     assert.deepEqual(Object.keys(read.message).sort(), ['ownStatus', 'status', 'tail'])
-    assert.deepEqual([read.message.status, read.message.ownStatus, read.message.tail.length], ['blocked', 'done', LAST_MESSAGE_MAX_CHARS])
+    assert.deepEqual([read.message.status, read.message.ownStatus], ['blocked', 'done'])
+    assert.equal(read.message.tail, message.slice(-LAST_MESSAGE_MAX_CHARS), 'as it was written, like that of a terminal')
     assert.doesNotMatch(read.message.tail, /a1B2/)
+  })
+
+  it('refuses a message whose end the redaction would change, as the question may be in that part', async () => {
+    const start = 'The change is in and the tests pass. '.repeat(12)
+    const ends = {
+      'a header': 'Authorization: should I use OAuth or JWT?',
+      'a key without an end': '-----BEGIN PRIVATE KEY-----\nis what the file starts with. Which format do you want?',
+      'a line that is left out': `${'x'.repeat(17_000)} Which of the two do you want?`,
+      'half a secret at the cut': `ghp_${'a1B2'.repeat(9)}${' y'.repeat((LAST_MESSAGE_MAX_CHARS - 20) / 2)}`
+    }
+    for (const [name, end] of Object.entries(ends)) {
+      const message = `${start}\n\n${end}`
+      assert.deepEqual((await readChat(async () => conversation('s1', message), row('s1', message))).read, { problem: 'redacted' }, name)
+    }
   })
 
   it('says that a call failed, with its error redacted', async () => {
@@ -198,6 +214,26 @@ describe('the reads of a pass', () => {
     assert.ok(!memory.known.has('c0'))
     pruneChats(memory, new Set(['c100']))
     assert.deepEqual([...memory.known.keys()], ['c100'])
+  })
+})
+
+describe('the memory of the chats', () => {
+  it('does not keep the whole messages alive with their ends', async () => {
+    setFlagsFromString('--expose-gc')
+    const collect = runInNewContext('gc') as () => void
+    const used = (): number => (collect(), process.memoryUsage().heapUsed)
+    const memory = createChatMemory()
+    const long = (id: string): string => `${id} ${'The next file is read.\n'.repeat(8_000)}`
+    const cli: CliRunner = async (args) => {
+      const id = args[2].replace('orca_session_id:', '')
+      return JSON.parse(JSON.stringify(conversation(id, long(id))))
+    }
+    const before = used()
+    for (let i = 0; i < 4; i++) await readChats(cli, Array.from({ length: 30 }, (_, k) => row(`c${i}-${k}`, long(`c${i}-${k}`))), memory, 1)
+    assert.equal(memory.known.size, 120)
+    // The messages have 22 million characters together, the ends 240,000.
+    const grown = used() - before
+    assert.ok(grown < 5_000_000, `${grown} bytes for ${memory.known.size} chats`)
   })
 })
 
