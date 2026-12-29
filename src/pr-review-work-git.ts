@@ -1,0 +1,228 @@
+/**
+ * Work mode, part 1: what a work review reads from the repository besides the diff. The
+ * repository is written by the agent whose work is under review, so every call goes through
+ * `runGit` of pr-review-git.ts (no filter, hook, text conversion, external diff, file system
+ * monitor or pager, and no configuration that redirects it), and a ref the caller names is
+ * checked with `workBaseProblem` before git sees it.
+ *
+ * Rules of the pr-review files: erasable TypeScript, `.ts` relative imports, `node:` imports otherwise.
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import { runGit, type GitResult } from './pr-review-git.ts'
+import { WORK_DETACHED_BRANCH, branchNameProblem, workBaseProblem } from './pr-review.ts'
+
+export type GitRunner = typeof runGit
+
+const COMMIT_RE = /^[0-9a-f]{40,64}$/
+const STDERR_CHARS = 300
+const MAX_CONFIG_BYTES = 1024 * 1024
+
+/** A reason the review cannot run that is the caller's to fix. Its message is printed as it is. */
+export class WorkError extends Error {}
+
+const lastLines = (r: GitResult) => r.stderr.trim().split('\n').slice(-3).join(' ').slice(0, STDERR_CHARS)
+
+/** The commit `rev` names, or null. `rev` is a ref name checked by the caller, or a fixed one. */
+async function commitOf(run: GitRunner, root: string, rev: string): Promise<string | null> {
+  const r = await run(root, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${rev}^{commit}`])
+  const sha = r.stdout.trim()
+  return r.code === 0 && COMMIT_RE.test(sha) ? sha : null
+}
+
+export interface WorkHead {
+  head: string
+  /** The checked-out branch, or `WORK_DETACHED_BRANCH` when HEAD is detached. */
+  branch: string
+}
+
+/** The commit that is checked out, and the branch it is on. */
+export async function readWorkHead(run: GitRunner, root: string): Promise<WorkHead> {
+  const head = await commitOf(run, root, 'HEAD')
+  if (!head) throw new WorkError(`${root} has no commit checked out, so there is no work to review`)
+  const r = await run(root, ['rev-parse', '--symbolic-full-name', 'HEAD'])
+  const full = r.stdout.trim()
+  if (r.code !== 0 || !full) throw new WorkError(`git could not name the branch of ${root}${lastLines(r) ? `: ${lastLines(r)}` : ''}`)
+  if (full === 'HEAD') return { head, branch: WORK_DETACHED_BRANCH }
+  const prefix = 'refs/heads/'
+  if (!full.startsWith(prefix)) throw new WorkError(`HEAD of ${root} is ${JSON.stringify(full.slice(0, 80))}, which is not a branch`)
+  const branch = full.slice(prefix.length)
+  const problem = branchNameProblem(branch)
+  if (problem) throw new WorkError(`the checked-out branch cannot be reviewed under its name (${problem}); rename it`)
+  return { head, branch }
+}
+
+export interface WorkBase {
+  /** The ref the work is measured against, as it is recorded: what the caller named, or `origin/<branch>`. */
+  ref: string
+  sha: string
+}
+
+const ORIGIN = 'refs/remotes/origin/'
+
+/**
+ * The base of the review. A base the caller names must pass `workBaseProblem` and name a commit.
+ * Without one: the default branch of `origin` (`origin/HEAD`), else `origin/main`, else `origin/master`.
+ */
+export async function resolveWorkBase(run: GitRunner, root: string, named: string | undefined): Promise<WorkBase> {
+  if (named !== undefined) {
+    const problem = workBaseProblem(named)
+    if (problem) throw new WorkError(`--base ${JSON.stringify(String(named).slice(0, 80))}: ${problem}`)
+    const sha = await commitOf(run, root, named)
+    if (!sha) throw new WorkError(`--base ${named} names no commit in ${root}; fetch it, or name another branch, tag or commit`)
+    return { ref: named, sha }
+  }
+  const head = await commitOf(run, root, `${ORIGIN}HEAD`)
+  if (head) {
+    const target = (await run(root, ['rev-parse', '--symbolic-full-name', `${ORIGIN}HEAD`])).stdout.trim()
+    const name = target.startsWith(ORIGIN) ? `origin/${target.slice(ORIGIN.length)}` : 'origin/HEAD'
+    return { ref: workBaseProblem(name) ? 'origin/HEAD' : name, sha: head }
+  }
+  for (const name of ['main', 'master']) {
+    const sha = await commitOf(run, root, `${ORIGIN}${name}`)
+    if (sha) return { ref: `origin/${name}`, sha }
+  }
+  throw new WorkError(`${root} has no default branch of origin (no origin/HEAD, origin/main or origin/master), so the base of the work is not known: name it with --base REF`)
+}
+
+/** The commit the work left the base at. */
+export async function mergeBaseOf(run: GitRunner, root: string, base: WorkBase, head: string): Promise<string> {
+  const r = await run(root, ['merge-base', base.sha, head])
+  const sha = r.stdout.trim().split('\n')[0] ?? ''
+  if (r.code === 0 && COMMIT_RE.test(sha)) return sha
+  if (r.code === 1) throw new WorkError(`${base.ref} and HEAD have no commit in common, so there is no diff to review; name another base with --base REF`)
+  throw new WorkError(`git merge-base failed (exit ${r.code})${lastLines(r) ? `: ${lastLines(r)}` : ''}`)
+}
+
+/** Whether `earlier` is an ancestor of `head`. False also when the repository lacks either commit or git cannot say. */
+export async function isAncestor(run: GitRunner, root: string, earlier: string, head: string): Promise<boolean> {
+  if (!COMMIT_RE.test(earlier) || !COMMIT_RE.test(head)) return false
+  try {
+    if (!(await commitOf(run, root, earlier)) || !(await commitOf(run, root, head))) return false
+    return (await run(root, ['merge-base', '--is-ancestor', earlier, head])).code === 0
+  } catch {
+    return false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The repository key
+// ---------------------------------------------------------------------------
+
+const KEY_PART = '[A-Za-z0-9_.-]{1,100}'
+const SCP_URL_RE = new RegExp(`^(?:[^@/\\s]+@)?[A-Za-z0-9][A-Za-z0-9.-]+:(${KEY_PART})/(${KEY_PART})$`)
+const PATH_RE = new RegExp(`^/(${KEY_PART})/(${KEY_PART})$`)
+const URL_PROTOCOLS: ReadonlySet<string> = new Set(['https:', 'http:', 'ssh:', 'git:'])
+
+/** `OWNER/REPO` when a remote URL is a host followed by exactly those two names, else null. */
+export function ownerRepoOf(url: string): string | null {
+  const clean = url.trim().replace(/\/+$/, '').replace(/\.git$/, '')
+  let parts: RegExpExecArray | null = null
+  if (clean.includes('://')) {
+    try {
+      const parsed = new URL(clean)
+      if (URL_PROTOCOLS.has(parsed.protocol) && parsed.hostname) parts = PATH_RE.exec(parsed.pathname)
+    } catch {
+      return null
+    }
+  } else {
+    parts = SCP_URL_RE.exec(clean)
+  }
+  if (!parts) return null
+  const [, owner, repo] = parts
+  return [owner, repo].some((p) => p === '.' || p === '..') ? null : `${owner}/${repo}`
+}
+
+/** The `url` of `[remote "origin"]` in the text of a git config file, or null. Reads no include. */
+export function originUrlIn(configText: string): string | null {
+  let inOrigin = false
+  let url: string | null = null
+  for (const raw of configText.split(/\r?\n/)) {
+    const line = raw.trim()
+    const section = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]/.exec(line)
+    if (section) {
+      inOrigin = section[1].toLowerCase() === 'remote' && section[2] === 'origin'
+      continue
+    }
+    const entry = inOrigin ? /^url\s*=\s*(.*)$/i.exec(line) : null
+    if (entry) url = entry[1].replace(/^"(.*)"$/, '$1').trim()
+  }
+  return url
+}
+
+/** A folder name as the second half of a repository key. */
+export function localKey(folder: string): string {
+  const name = path.basename(folder).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[.-]+/, '').slice(0, 100)
+  return `local/${name || 'repository'}`
+}
+
+/**
+ * `OWNER/REPO` from the URL of `origin`, when it has that shape, else null. The configuration
+ * file is read as text, so nothing in it is followed or run.
+ */
+export async function originKey(run: GitRunner, root: string): Promise<string | null> {
+  try {
+    const r = await run(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+    const file = path.join(r.stdout.trim(), 'config')
+    if (r.code === 0 && r.stdout.trim() && fs.statSync(file).size <= MAX_CONFIG_BYTES) return ownerRepoOf(originUrlIn(fs.readFileSync(file, 'utf8')) ?? '')
+  } catch {
+    // No readable configuration.
+  }
+  return null
+}
+
+/** The key a work review's rounds are counted under: `originKey`, else `local/<folder name>`. */
+export async function repositoryKey(run: GitRunner, root: string): Promise<string> {
+  return (await originKey(run, root)) ?? localKey(root)
+}
+
+// ---------------------------------------------------------------------------
+// Uncommitted changes
+// ---------------------------------------------------------------------------
+
+/** A filter is named by a key with a part between `filter.` and the last dot. */
+const FILTER_KEY_RE = /^filter\.([^]*)\.[^.]*$/i
+/** `-c` ends a key at the first `=`; U+FFFD stands for bytes that are no text. Such a filter cannot be switched off. */
+const UNSAFE_FILTER_NAME_RE = /[=\uFFFD\p{Cc}]/u
+const MAX_FILTER_OPTION_CHARS = 16_000
+
+/** The options that switch off every filter program the listed configuration names, or null when one cannot be. */
+export function filterOffOptions(configList: string): { names: string[]; options: string[] } | null {
+  const names = new Set<string>()
+  for (const entry of configList.split('\0')) {
+    const name = FILTER_KEY_RE.exec(entry.split('\n', 1)[0])?.[1]
+    if (name === undefined) continue
+    if (UNSAFE_FILTER_NAME_RE.test(name)) return null
+    names.add(name)
+  }
+  const options = [...names].flatMap((name) => ['clean=', 'smudge=', 'process=', 'required=false'].flatMap((setting) => ['-c', `filter.${name}.${setting}`]))
+  return options.join(' ').length > MAX_FILTER_OPTION_CHARS ? null : { names: [...names].sort(), options }
+}
+
+export type TreeState = 'clean' | 'dirty' | 'maybe-dirty' | 'unknown'
+
+/**
+ * Whether the work tree holds changes that are not committed. `git status` reads files of the
+ * work tree and would run a filter program the repository names, so every filter the
+ * configuration lists is switched off for the call, and the configuration is listed again
+ * afterwards: other filters than before, or one that cannot be switched off, give `unknown`. A
+ * file under a switched-off filter can look changed when it is not, hence `maybe-dirty`.
+ * Submodules are not entered. Never throws.
+ */
+export async function readTreeState(run: GitRunner, root: string): Promise<TreeState> {
+  try {
+    const list = async () => {
+      const r = await run(root, ['config', '--list', '-z'], { allowUnsafeSubcommand: true })
+      return r.code === 0 ? filterOffOptions(r.stdout) : null
+    }
+    const off = await list()
+    if (!off) return 'unknown'
+    const status = await run(root, [...off.options, '-c', 'status.submoduleSummary=false', 'status', '--porcelain=v2', '-z', '--untracked-files=normal', '--ignore-submodules=all'], { allowUnsafeSubcommand: true })
+    const after = await list()
+    if (status.code !== 0 || !after || after.names.join('\0') !== off.names.join('\0')) return 'unknown'
+    if (!status.stdout.split('\0').some((entry) => /^[12u?] /.test(entry))) return 'clean'
+    return off.names.length ? 'maybe-dirty' : 'dirty'
+  } catch {
+    return 'unknown'
+  }
+}

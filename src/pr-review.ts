@@ -36,6 +36,8 @@ export interface ReviewerSpec {
 export interface PrReviewConfig {
   forgeApiUrl: string
   tokenFile: string
+  /** True when `prReviewTokenFile` is set to something that is no usable path: `tokenFile` is then empty, but a token is meant to be configured. */
+  tokenFileInvalid?: boolean
   reviewers: ReviewerSpec[]
   slots: number
   ciWaitMinutes: number
@@ -161,9 +163,11 @@ export function parsePrReviewSettings(raw: Record<string, unknown>, platform: No
     }
     reviewers.push({ name, command, model })
   }
+  const tokenFile = parsePathSetting('prReviewTokenFile', str(raw, 'prReviewTokenFile'), errors, platform)
   const config: PrReviewConfig = {
     forgeApiUrl: parseForgeUrl(str(raw, 'prReviewForgeApiUrl'), errors),
-    tokenFile: parsePathSetting('prReviewTokenFile', str(raw, 'prReviewTokenFile'), errors, platform),
+    tokenFile,
+    ...(!tokenFile && str(raw, 'prReviewTokenFile') ? { tokenFileInvalid: true } : {}),
     reviewers,
     slots: 0,
     ciWaitMinutes: 0,
@@ -632,8 +636,36 @@ export interface BranchVerdictFile {
   finishedAt: string
 }
 
+/**
+ * The verdict of a work review (`--work`): committed work on a local branch, with no pull request
+ * and no forge. `repo` is the repository key (`OWNER/REPO` of `origin`, else `local/<folder>`),
+ * `branch` the checked-out branch, or `HEAD` when none is. `base` is the merge base of `baseRef`
+ * and `head`, the commit the diff starts at. `fromHead` is null for a review of the whole diff
+ * `base..head` and the head reviewed last for a delta review of `fromHead..head`. `diffHash` is
+ * the SHA-256 of the diff the reviewers were sent, null only when none was built (`git`,
+ * `too-large`). `round` is non-null exactly when a reviewer ran. It has no `number` and no `ci`.
+ */
+export interface WorkVerdictFile {
+  schema: typeof VERDICT_SCHEMA
+  kind: 'work'
+  repo: string
+  branch: string
+  head: string
+  base: string
+  baseRef: string
+  fromHead: string | null
+  diffHash: string | null
+  round: number | null
+  verdict: ReviewVerdict
+  /** Non-null exactly when `verdict` is 'error'. Never 'ci'. */
+  errorKind: VerdictErrorKind | null
+  providers: ProviderVerdict[]
+  startedAt: string
+  finishedAt: string
+}
+
 /** Every kind of verdict.json a reader may meet. Narrow on `kind`. */
-export type AnyVerdictFile = VerdictFile | BranchVerdictFile
+export type AnyVerdictFile = VerdictFile | BranchVerdictFile | WorkVerdictFile
 
 export function sha256Hex(text: string): string {
   return createHash('sha256').update(text).digest('hex')
@@ -844,13 +876,87 @@ function validateBranchVerdict(raw: Record<string, unknown>): { ok: true; verdic
   }
 }
 
+const WORK_FIELDS: ReadonlySet<string> = new Set(['schema', 'kind', 'repo', 'branch', 'head', 'base', 'baseRef', 'fromHead', 'diffHash', 'round', 'verdict', 'errorKind', 'providers', 'startedAt', 'finishedAt'])
+const WORK_RUN_ERROR_KINDS: ReadonlySet<string> = new Set(['secrets', 'too-large', 'empty-diff', 'git', 'coverage'])
+const WORK_NO_DIFF_ERROR_KINDS: ReadonlySet<string> = new Set(['git', 'too-large'])
+/** What a work verdict's `branch` is when no branch is checked out. `branchNameProblem` refuses it as a name, so it cannot be one. */
+export const WORK_DETACHED_BRANCH = 'HEAD'
+
+/**
+ * Why `ref` cannot be the base of a work review, or null. Only what a branch, tag or commit id
+ * is spelled with: it starts with a letter or digit, so it is never an option, and it has no
+ * `:`, `@{`, `..`, `^`, `~`, space or control character, so git can read it as a ref and as nothing else.
+ */
+export function workBaseProblem(ref: string): string | null {
+  if (typeof ref !== 'string' || !ref) return 'the base is empty'
+  if (ref.length > 255) return 'the base is longer than 255 characters'
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(ref)) return 'the base must be a branch, tag or commit id: letters, digits, ".", "_", "/" and "-" only, starting with a letter or digit'
+  if (ref.includes('..') || ref.includes('//') || ref.endsWith('/') || ref.endsWith('.') || ref.endsWith('.lock')) return 'the base is not a valid git ref name'
+  return null
+}
+
+function validateWorkVerdict(raw: Record<string, unknown>): { ok: true; verdict: WorkVerdictFile } | { ok: false; error: string } {
+  const bad = (error: string) => ({ ok: false as const, error })
+  for (const f of Object.keys(raw)) if (!WORK_FIELDS.has(f)) return bad(`${f} does not belong to a work verdict`)
+  if (typeof raw.repo !== 'string') return bad('repo must be OWNER/REPO or local/NAME')
+  try {
+    repoPath(raw.repo)
+  } catch {
+    return bad('repo must be OWNER/REPO or local/NAME')
+  }
+  if (typeof raw.branch !== 'string') return bad('branch must be a branch name')
+  const branchProblem = raw.branch === WORK_DETACHED_BRANCH ? null : branchNameProblem(raw.branch)
+  if (branchProblem) return bad(`branch must be a branch name or ${WORK_DETACHED_BRANCH}: ${branchProblem}`)
+  if (typeof raw.head !== 'string' || !SHA_RE.test(raw.head)) return bad('head must be a commit SHA')
+  if (typeof raw.base !== 'string' || !SHA_RE.test(raw.base)) return bad('base must be a commit SHA')
+  if (typeof raw.baseRef !== 'string') return bad('baseRef must be a ref name')
+  const baseProblem = workBaseProblem(raw.baseRef)
+  if (baseProblem) return bad(`baseRef must be a ref name: ${baseProblem}`)
+  if (raw.fromHead !== null && (typeof raw.fromHead !== 'string' || !SHA_RE.test(raw.fromHead))) return bad('fromHead must be a commit SHA or null')
+  const outcome = validateOutcome(raw, WORK_RUN_ERROR_KINDS)
+  if (!outcome.ok) return bad(outcome.error)
+  const { verdict, errorKind, providers } = outcome.value
+  if (raw.diffHash === null) {
+    if (typeof errorKind !== 'string' || !WORK_NO_DIFF_ERROR_KINDS.has(errorKind)) return bad('diffHash may be null only for an error of kind git or too-large')
+  } else if (typeof raw.diffHash !== 'string' || !SHA256_RE.test(raw.diffHash)) {
+    return bad('diffHash must be a SHA-256 hex digest')
+  }
+  if (providers.length > 0 ? !Number.isInteger(raw.round) || (raw.round as number) <= 0 : raw.round !== null) {
+    return bad('round must be a positive integer exactly when a reviewer ran, and null otherwise')
+  }
+  if (!isTimestamp(raw.startedAt)) return bad('startedAt must be a timestamp')
+  if (!isTimestamp(raw.finishedAt)) return bad('finishedAt must be a timestamp')
+  if (Date.parse(raw.finishedAt) < Date.parse(raw.startedAt)) return bad('finishedAt must not be before startedAt')
+  return {
+    ok: true,
+    verdict: {
+      schema: VERDICT_SCHEMA,
+      kind: 'work',
+      repo: raw.repo,
+      branch: raw.branch,
+      head: raw.head,
+      base: raw.base,
+      baseRef: raw.baseRef,
+      fromHead: raw.fromHead as string | null,
+      diffHash: raw.diffHash as string | null,
+      round: raw.round as number | null,
+      verdict,
+      errorKind,
+      providers,
+      startedAt: raw.startedAt,
+      finishedAt: raw.finishedAt
+    }
+  }
+}
+
 /** Check a parsed verdict.json. Each message names the field at fault. */
 export function validateVerdict(raw: unknown): { ok: true; verdict: AnyVerdictFile } | { ok: false; error: string } {
   const bad = (error: string) => ({ ok: false as const, error })
   if (!isObject(raw)) return bad('verdict must be a JSON object')
   if (raw.schema !== VERDICT_SCHEMA) return bad(`schema must be ${VERDICT_SCHEMA}, got ${JSON.stringify(raw.schema)}`)
   if (raw.kind === 'branch') return validateBranchVerdict(raw)
-  if (raw.kind !== 'whole' && raw.kind !== 'delta') return bad(`kind must be "whole", "delta" or "branch", got ${JSON.stringify(raw.kind)}`)
+  if (raw.kind === 'work') return validateWorkVerdict(raw)
+  if (raw.kind !== 'whole' && raw.kind !== 'delta') return bad(`kind must be "whole", "delta", "branch" or "work", got ${JSON.stringify(raw.kind)}`)
   const isDelta = raw.kind === 'delta'
   for (const f of BRANCH_ONLY_FIELDS) if (f in raw) return bad(`${f} belongs to a branch verdict, not a whole-PR verdict`)
   if (typeof raw.repo !== 'string') return bad('repo must be OWNER/REPO')
