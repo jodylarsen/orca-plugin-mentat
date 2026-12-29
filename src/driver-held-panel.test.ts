@@ -91,6 +91,21 @@ describe('a pause made in the panel', () => {
     assert.deepEqual(world.sent.map((n) => n.identity.sessionId).sort(), ['c1', 'c2'])
   })
 
+  it('holds and shows a session the map alone saw under the paused handle', async () => {
+    const { world, pass, paused, click } = await setup([session('s1', { handle: 'term_1', pane: PANE }), DIRTY])
+    await click('s1')
+    // No pass runs in between, as while the driver is off.
+    world.sessions[0].id = 's9'
+    assert.deepEqual(await paused(), [['s9', true]])
+    world.sessions[0].handle = 'term_2'
+    assert.deepEqual(await paused(), [['s9', true]])
+    await pass()
+    assert.equal(world.sent.length, 0)
+    await click('s9')
+    await pass()
+    assert.equal(world.sent.length, 1)
+  })
+
   it('never does the opposite of what the button said when the map was old', async () => {
     const { paths, w } = await setup([session('s1', { handle: 'term_1' }), DIRTY])
     const press = (paused: boolean) => w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1', paused })

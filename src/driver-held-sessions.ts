@@ -3,8 +3,9 @@
  * handle (or a node of the mind map) and an owner question names the terminal that raised it, and a
  * session gets another handle when it reconnects. A hold is for both:
  * - every session under the handle or node it is stored under, whoever is there now;
- * - the sessions that were there when it was bound, under whatever handle they have now. The driver
- *   remembers their Orca session IDs for as long as the hold is stored.
+ * - every session that was seen there while the hold was stored, under whatever handle it has now. Their
+ *   Orca session IDs are remembered, the newest `MAX_SESSIONS_PER_HOLD` of them, until the hold is lifted.
+ *   So a terminal stays held after `/clear`, which gives its agent another ID, and then another handle.
  *
  * Being bound only ever adds sessions. One held too many is seen as paused and can be resumed; one
  * held too few gets a message the owner had stopped.
@@ -16,7 +17,7 @@ import { driverPaths, writeJsonAtomic } from './driver-store'
 
 /** Who a hold is for. */
 export interface HeldEntry {
-  /** More than one when several sessions had the handle at once: all of them are held. */
+  /** Everybody seen under the hold's name, the last seen there at the end. All of them are held. */
   sessions: readonly string[]
   /** What the session was called, for the owner's list. */
   label?: string
@@ -31,6 +32,8 @@ type StoredHold = readonly [key: string, name: string]
 const SCHEMA = 1
 const LOCAL_HOST = 'local'
 const MAX_LABEL_CHARS = 120
+/** The newest seen under a hold's name. Older ones are held only while they are under that name. */
+export const MAX_SESSIONS_PER_HOLD = 32
 const QUESTION_PREFIX = 'question:'
 
 export const heldSessionsFile = (stateDir: string): string => path.join(driverPaths(stateDir).dir, 'held-sessions.json')
@@ -72,7 +75,17 @@ function namesOfAgent(agent: Json, terminals: readonly unknown[]): string[] {
 
 const entryOf = (sessions: readonly string[], label: unknown): HeldEntry => {
   const name = text(label)
-  return { sessions: [...new Set(sessions)], ...(name ? { label: cleanText(name).slice(0, MAX_LABEL_CHARS) } : {}) }
+  return { sessions: [...new Set(sessions)].slice(-MAX_SESSIONS_PER_HOLD), ...(name ? { label: cleanText(name).slice(0, MAX_LABEL_CHARS) } : {}) }
+}
+
+/** `entry` with the sessions `there` now as its newest; the very same entry when that changes nothing. */
+function withSeen(entry: HeldEntry | undefined, there: HeldEntry | null): HeldEntry | null {
+  if (!entry || !there) return entry ?? there
+  const isThere = (id: string): boolean => there.sessions.includes(id)
+  const all = [...entry.sessions.filter((id) => !isThere(id)), ...entry.sessions.filter(isThere), ...there.sessions]
+  const sessions = [...new Set(all)].slice(-MAX_SESSIONS_PER_HOLD)
+  const isSame = sessions.length === entry.sessions.length && sessions.every((id, i) => id === entry.sessions[i])
+  return isSame ? entry : { ...entry, sessions }
 }
 
 /** The sessions listed under `name`; null when none with an ID is. */
@@ -95,7 +108,7 @@ const isUnreadQuestion = (key: string, excluded: HoldSources['excluded']): boole
 function remember(stateDir: string, stored: readonly StoredHold[], lists: SessionLists, excluded: HoldSources['excluded']): HeldSessions {
   const known = readHeldSessions(stateDir)
   const found = stored.flatMap(([key, name]): Array<[string, HeldEntry]> => {
-    const entry = known.get(key) ?? sessionsUnder(name, lists)
+    const entry = withSeen(known.get(key), sessionsUnder(name, lists))
     return entry ? [[key, entry]] : []
   })
   const next = new Map([...[...known].filter(([key]) => isUnreadQuestion(key, excluded)), ...found])
@@ -105,9 +118,9 @@ function remember(stateDir: string, stored: readonly StoredHold[], lists: Sessio
 }
 
 /**
- * The holds, with the sessions they were bound to beside the names they are stored under. With `lists`,
- * a complete listing, new holds are bound and those the owner lifted are forgotten; without it what is
- * remembered is used. Throws when the memory cannot be read or written.
+ * The holds, with the sessions bound to them beside the names they are stored under. With `lists`, a
+ * complete listing, everybody under a hold's name is bound to it, and holds that were lifted are
+ * forgotten; without it what is remembered is used. Throws when the memory cannot be read or written.
  */
 export function withHeldSessions(stateDir: string, sources: HoldSources, lists?: SessionLists): HoldSources {
   const [pauses, questions] = [storedPauses(sources), storedQuestions(sources)]
@@ -120,16 +133,16 @@ export function withHeldSessions(stateDir: string, sources: HoldSources, lists?:
  * The owner paused or resumed `name` in the panel. A new pause is bound at once to the sessions `shown`
  * under it, so that a handle that changes before the next pass, or while the driver is off, loses nothing.
  *
- * Read and written in one step, but outside the driver's lock, which a pass may hold for minutes. A pass
- * of another Orca process at the same moment can lose the entry; the pause then still holds by its name,
- * and the next pass binds it again.
+ * Read and written in one step, but outside the driver's lock, which a pass may hold for minutes. Another
+ * Orca process that writes at the same moment can lose what was added here; the pause then still holds by
+ * its name, and whoever is under that is bound again by the next pass or map.
  */
 export function noteAgentPause(stateDir: string, name: string, paused: boolean, shown: readonly PauseNode[] = []): void {
   const key = pauseHoldKey(name)
   const known = readHeldSessions(stateDir)
   const others = [...known].filter(([k]) => k !== key)
-  const there = shown.filter((n) => n.sessionId && (n.host ?? LOCAL_HOST) === LOCAL_HOST && pauseNamesOf(n).includes(name))
-  const entry = paused && there.length > 0 ? [[key, entryOf(there.flatMap((n) => n.sessionId ?? []), there[0].label)] as const] : []
+  const there = paused ? sessionsShown(name, shown) : null
+  const entry = there ? [[key, there] as const] : []
   if (known.has(key) || entry.length > 0) writeHeldSessions(stateDir, new Map([...others, ...entry]))
 }
 
@@ -154,6 +167,29 @@ export interface PauseNode {
 function pauseNamesOf(node: PauseNode): string[] {
   const place = node.paneKey ?? node.sessionId
   return [node.terminalHandle, place ? paneNode(node.host ?? LOCAL_HOST, place) : undefined, node.id].filter((name): name is string => Boolean(name))
+}
+
+/** The sessions the map shows under `name`; null when none with an ID is. */
+function sessionsShown(name: string, nodes: readonly PauseNode[]): HeldEntry | null {
+  const there = nodes.filter((n) => n.sessionId && (n.host ?? LOCAL_HOST) === LOCAL_HOST && pauseNamesOf(n).includes(name))
+  return there.length > 0 ? entryOf(there.flatMap((n) => n.sessionId ?? []), there[0].label) : null
+}
+
+/**
+ * What is remembered, with the sessions the map shows under a paused name bound to that pause, as a pass
+ * does: while the driver is off only the map sees them. Written outside the lock, like `noteAgentPause`.
+ */
+export function bindShownPauses(stateDir: string, paused: ReadonlySet<string>, nodes: readonly PauseNode[]): HeldSessions {
+  const known = readHeldSessions(stateDir)
+  const seen = [...paused].flatMap((name): Array<[string, HeldEntry]> => {
+    const key = pauseHoldKey(name)
+    const entry = withSeen(known.get(key), sessionsShown(name, nodes))
+    return entry && entry !== known.get(key) ? [[key, entry]] : []
+  })
+  if (seen.length === 0) return known
+  const next = new Map([...known, ...seen])
+  writeHeldSessions(stateDir, next)
+  return next
 }
 
 /**
