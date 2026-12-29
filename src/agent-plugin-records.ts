@@ -45,33 +45,48 @@ export function claudeRecordState(text: string): 'present' | 'absent' {
   return Array.isArray(entry) ? (entry.length ? 'present' : 'absent') : entry ? 'present' : 'absent'
 }
 
+/** A TOML key as Codex writes it, or quoted either way. */
+const word = (name: string): string => `(?:${name}|"${name}"|'${name}')`
 const KEY = `(?:"${PLUGIN_ID}"|'${PLUGIN_ID}')`
-const TABLE = new RegExp(`^\\[\\s*plugins\\s*\\.\\s*${KEY}\\s*\\]$`)
+const PLUGINS = word('plugins')
+const ENABLED = word('enabled')
+const TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\.\\s*${KEY}\\s*\\]$`)
+const PLUGINS_TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\]$`)
 const IN_PLUGINS = new RegExp(`^${KEY}\\s*[.=]`)
-const AT_ROOT = new RegExp(`^plugins\\s*\\.\\s*${KEY}\\s*[.=]`)
-const OFF = /(^|[\s{,.])enabled\s*=\s*false\b/
+const AT_ROOT = new RegExp(`^${PLUGINS}\\s*\\.\\s*${KEY}\\s*[.=]`)
+const OFF_LINE = new RegExp(`^${ENABLED}\\s*=\\s*false\\b`)
+const OFF_INLINE = new RegExp(`(^|[\\s{,.])${ENABLED}\\s*=\\s*false\\b`)
+/** The plugin's id as a whole word: `mentat@mentat-old` is another plugin. */
+const NAMED = new RegExp(`(?<![\\w@-])${PLUGIN_ID}(?![\\w@.-])`)
 
 /**
  * Codex's `config.toml`, read by line: the table `[plugins."mentat@mentat"]` (as Codex writes it),
- * or the same as a dotted key or an inline table. `enabled = false` in it means disabled.
+ * or the same as a dotted key or an inline table. `enabled = false` in it means disabled. A file
+ * that names the plugin outside a comment line in any other form is `unreadable`, never `absent`:
+ * this is no TOML parser, and what it does not understand must not read as "the owner removed it".
  */
-export function codexRecordState(text: string): 'present' | 'absent' | 'disabled' {
+export function codexRecordState(text: string): 'present' | 'absent' | 'disabled' | 'unreadable' {
   let table = ''
   let present = false
   let off = false
-  for (const raw of text.split(/\r?\n/)) {
+  let unknownForm = false
+  for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const line = raw.trim()
     if (!line || line.startsWith('#')) continue
     if (line.startsWith('[')) {
-      table = line.replace(/\s+#.*$/, '').trim()
+      // The header ends at its bracket; a comment may follow at once.
+      table = line.replace(/\]\s*#.*$/, ']').trim()
       if (TABLE.test(table)) present = true
+      else if (NAMED.test(line)) unknownForm = true
       continue
     }
     const mine = TABLE.test(table)
-    const named = (/^\[\s*plugins\s*\]$/.test(table) && IN_PLUGINS.test(line)) || (table === '' && AT_ROOT.test(line))
+    const named = (PLUGINS_TABLE.test(table) && IN_PLUGINS.test(line)) || (table === '' && AT_ROOT.test(line))
     if (named) present = true
-    if ((mine && /^enabled\s*=\s*false\b/.test(line)) || (named && OFF.test(line))) off = true
+    else if (NAMED.test(line)) unknownForm = true
+    if ((mine && OFF_LINE.test(line)) || (named && OFF_INLINE.test(line))) off = true
   }
+  if (unknownForm) return 'unreadable'
   return !present ? 'absent' : off ? 'disabled' : 'present'
 }
 
@@ -105,7 +120,8 @@ export function readToolRecord(id: ToolRecordAgent, place: ToolRecordPlace): Too
     if (!stat.isFile()) return { state: 'unreadable', path: file, reason: 'it is not a regular file' }
     if (stat.size > MAX_RECORD_BYTES) return { state: 'unreadable', path: file, reason: 'it is too large' }
     const text = fs.readFileSync(file, 'utf8')
-    return { state: id === 'claude' ? claudeRecordState(text) : codexRecordState(text), path: file }
+    const state = id === 'claude' ? claudeRecordState(text) : codexRecordState(text)
+    return state === 'unreadable' ? { state, path: file, reason: `it names ${PLUGIN_ID} in a form Mentat does not know` } : { state, path: file }
   } catch (err: unknown) {
     // No record at all: the tool has no plugin. Anything else says nothing about the plugin.
     return isMissing(err) ? { state: 'absent', path: file } : { state: 'unreadable', path: file, reason: reasonOf(err) }

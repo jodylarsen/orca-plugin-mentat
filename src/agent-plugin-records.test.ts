@@ -64,6 +64,35 @@ describe('agent tool records: Codex', () => {
     assert.equal(codexRecordState('[plugins]\n"mentat@mentat".enabled = true\n'), 'present')
   })
 
+  it('reads a comment right after the header, quoted keys and a byte order mark', () => {
+    assert.equal(codexRecordState('[plugins."mentat@mentat"]# mine\nenabled = true\n'), 'present')
+    assert.equal(codexRecordState('[plugins."mentat@mentat"]#mine\nenabled = false#off\n'), 'disabled')
+    assert.equal(codexRecordState('["plugins"."mentat@mentat"]\n"enabled" = false\n'), 'disabled')
+    assert.equal(codexRecordState("['plugins'.'mentat@mentat']\n'enabled' = true\n"), 'present')
+    assert.equal(codexRecordState('[plugins]\n"mentat@mentat" = { "enabled" = false }\n'), 'disabled')
+    assert.equal(codexRecordState('"plugins"."mentat@mentat"."enabled" = false\n'), 'disabled')
+    assert.equal(codexRecordState('\uFEFF[plugins."mentat@mentat"]\nenabled = true\n'), 'present')
+    assert.equal(codexRecordState('\uFEFF[plugins."mentat@mentat"]\nenabled = false\n'), 'disabled')
+  })
+
+  it('says unreadable, never absent, when the plugin is named in a form it does not know', () => {
+    for (const odd of [
+      'plugins = { "mentat@mentat" = { enabled = true } }\n',
+      '[[plugins."mentat@mentat"]]\nenabled = true\n',
+      '[plugins]\nlist = [\n  "mentat@mentat",\n]\n',
+      'model = "x" # ok\nnote = "mentat@mentat"\n',
+      '[plugins.mentat@mentat]\nenabled = true\n'
+    ]) assert.equal(codexRecordState(odd), 'unreadable', odd)
+    // Only in a comment of its own line: that names nothing.
+    assert.equal(codexRecordState('  # [plugins."mentat@mentat"]\nmodel = "x"\n'), 'absent')
+  })
+
+  it('reports that form as an unreadable record with the reason', () => {
+    const home = tempDir()
+    put(path.join(home, '.codex', 'config.toml'), 'plugins = { "mentat@mentat" = { enabled = true } }\n')
+    assert.deepEqual(readToolRecord('codex', { env: {}, home }), { state: 'unreadable', path: path.join(home, '.codex', 'config.toml'), reason: 'it names mentat@mentat in a form Mentat does not know' })
+  })
+
   it('reads enabled only from the plugin\'s own table', () => {
     assert.equal(codexRecordState('[plugins."other@x"]\nenabled = false\n\n[plugins."mentat@mentat"]\nenabled = true\n\n[features]\nenabled = false\n'), 'present')
   })
