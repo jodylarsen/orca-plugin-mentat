@@ -24,11 +24,14 @@ delta review a finding blocks only when it is in the changed lines.
 ## What the tool does with it
 
 1. **Before the review.** It leaves out reviewers that are switched off and stops if fewer
-   remain than the process needs. For a whole-PR review it counts the round (`reviewRound`:
-   the distinct heads of the pull request that reached the reviewers, plus this one). Past
-   the cap it stops and names the delta review to run, with the head reviewed last as
-   `--delta-from`. `--whole-after-cap` reviews the whole pull request all the same, for a
-   pull request whose history was rewritten so that no delta can be built.
+   remain than the process needs. For a whole-PR review it counts the whole-PR round
+   (`wholeRound`: the distinct heads of the pull request with a whole-PR review in which the
+   reviewers gave a review, plus this one). A delta review and a run that ended in an error
+   are no whole-PR round. Past the cap it stops, leaves any earlier verdict of this head
+   standing, and names the delta review to run: `--delta-from` the head reviewed last, whole
+   or delta, so that the chain of reviews has no gap. `--whole-after-cap` reviews the whole
+   pull request all the same, for a pull request whose history was rewritten so that no
+   delta can be built.
 2. **The prompt.** The stance section comes first, before the paragraph that declares
    everything after it data. It asks for a severity in square brackets at the start of each
    finding. The rest of the prompt is unchanged.
@@ -47,14 +50,25 @@ merge must not rest on parsing them: the session that asked reads the findings a
 the `NEXT` line. A design review (`--branch`) gets the stances and the reviewer rules but
 has its own round count and no `NEXT` line.
 
+## The session driver
+
+The driver lets a clean delta review stand for a whole one only after enough whole-PR
+rounds and an unbroken chain of delta reviews back to the last of them (`basisOf` in
+`src/driver-forge.ts`). "Enough" is the process's round cap, passed in by
+`src/driver-wiring.ts`, and both sides count the same rounds. So the tool never sends a
+pull request to delta reviews that the driver would then not accept.
+
 ## Storage and trust
 
 The process is stored as `<state dir>/review-process.json`, beside `pr-review.json`,
 readable by the owner only and written atomically. The panel saves it whole: a process with
-any invalid part is refused. A file edited by hand is read part by part, each invalid part
-falls back to its default (the stricter rule) and is reported in the panel and on the
-tool's stderr. Text with control or invisible characters is refused, since the owner could
-not see in the panel what the reviewers would be told.
+any invalid part is refused, and so is a save from a form drawn from an older stored state
+(each view carries a revision of the file, and the save names it). A file edited by hand is
+read part by part. With any invalid part the review tool does not run (exit 4): the part
+that cannot be read may be a rule the owner set, and the defaults could be looser. The panel
+shows a default for each bad part and names the problems; saving the form repairs the file.
+Text with control or invisible characters is refused, since the owner could not see in the
+panel what the reviewers would be told.
 
 The file has the same protection as the review tool's settings: any program running as the
 owner can write it. A session that weakens it is not stopped by the tool; the panel shows

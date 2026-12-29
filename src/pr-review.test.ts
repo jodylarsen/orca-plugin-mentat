@@ -610,6 +610,32 @@ describe('pr-review run', () => {
       }
     })
 
+    it('does not count a run whose reviewers all failed, nor a delta review, as a whole-PR round', async () => {
+      const s = setup(allClean)
+      for (const n of ['1', '2']) earlier(s, n.repeat(40), `2026-01-0${n}T00:00:00.000Z`)
+      const failedHead = '3'.repeat(40)
+      prReview.writeVerdictFile(path.join(s.stateDir, 'pr-review', `o__r-7-${failedHead.slice(0, 12)}`), {
+        schema: prReview.VERDICT_SCHEMA, kind: 'whole', repo: 'o/r', number: 7, head: failedHead, base: BASE, diffHash: 'd'.repeat(64), round: 3, ci: 'success',
+        verdict: 'error', errorKind: 'timeout', providers: [{ name: 'codex', verdict: 'error', errorKind: 'timeout' }], startedAt: '2026-01-03T00:00:00.000Z', finishedAt: '2026-01-03T00:00:00.000Z'
+      })
+      const r = await runPrReview(args, withProcess(s))
+      assert.equal(r.exitCode, EXIT.clean, 'this is the third whole-PR round, not the fourth')
+      assert.equal(s.invoked.length, 3)
+    })
+
+    it('a refused run leaves the verdict this head already has', async () => {
+      const s = setup(allClean)
+      for (const n of ['1', '2']) earlier(s, n.repeat(40), `2026-01-0${n}T00:00:00.000Z`)
+      const first = await runPrReview(args, withProcess(s))
+      assert.equal(first.exitCode, EXIT.clean)
+      const verdictFile = path.join(first.outDir!, prReview.VERDICT_FILE)
+      const before = fs.readFileSync(verdictFile, 'utf8')
+      const refused = await runPrReview(args, withProcess(s, { wholeRoundCap: 2 }))
+      assert.equal(refused.exitCode, EXIT.cannotRun)
+      assert.match(s.printed.at(-1)!, /stop at round 2, and this would be round 3/)
+      assert.equal(fs.readFileSync(verdictFile, 'utf8'), before)
+    })
+
     it('a rerun on a head already counted is not a new round', async () => {
       const s = setup(allClean)
       for (const n of ['1', '2']) earlier(s, n.repeat(40), `2026-01-0${n}T00:00:00.000Z`)

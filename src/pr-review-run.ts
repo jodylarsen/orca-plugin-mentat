@@ -62,7 +62,7 @@ import {
 import { duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, type ArtifactSpec } from './pr-review-branch.ts'
 import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFlags, renderTdd, tddHeader, type TddArgs, type TddChecked, type TddFlags } from './pr-review-tdd.ts'
 
-import { lastReviewedHead, nextStep, reviewerShortfall, wholeRoundRefusal, withStance } from './pr-review-process.ts'
+import { lastReviewedHead, nextStep, reviewerShortfall, wholeRound, wholeRoundRefusal, withStance } from './pr-review-process.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
 
@@ -411,11 +411,12 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   }
   const deltaSuffix = deltaFrom ? `-delta-${deltaFrom.slice(0, 12)}` : ''
   const outDir = args.outDir ?? path.join(runsDir, `${args.repo.replace('/', '__')}-${args.number}-${head.slice(0, 12)}${deltaSuffix}`)
-  if (!args.outDir && !args.ciOnly) clearOldVerdict(deps, outDir)
+  // Before this head's earlier verdict is cleared: a refused run reviews nothing and must leave that result standing.
   if (config.process && !deltaFrom && !args.ciOnly && !args.wholeAfterCap) {
-    const refusal = wholeRoundRefusal(config.process, reviewRound(runsDir, args.repo, args.number, head), lastReviewedHead(runsDir, args.repo, args.number, head))
+    const refusal = wholeRoundRefusal(config.process, wholeRound(runsDir, args.repo, args.number, head), lastReviewedHead(runsDir, args.repo, args.number, head))
     if (refusal) throw new CannotRun(refusal)
   }
+  if (!args.outDir && !args.ciOnly) clearOldVerdict(deps, outDir)
   const identity = (ciOutcome: CiOutcome | null): VerdictIdentity => ({ repo: args.repo, number: args.number, head, base, startedAt, ci: ciOutcome })
   const capBytes = config.maxDiffKb * 1024
 
@@ -501,7 +502,7 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     ...(tddRed ? { tddRed } : {})
   }, deltaFields)
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
-  const next = config.process ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round, head }) : undefined
+  const next = config.process ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round: wholeRound(runsDir, args.repo, args.number, head), head }) : undefined
   if (next) print(`NEXT: ${next}`)
   const exitCode = verdict === 'clean' ? EXIT.clean : verdict === 'findings' ? EXIT.findings : EXIT.reviewerError
   return { exitCode, verdict, outDir, results, ...(next ? { next } : {}) }

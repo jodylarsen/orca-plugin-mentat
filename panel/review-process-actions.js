@@ -1,15 +1,20 @@
 // The Review tab's state and what its controls send to the worker. The HTML is built in
 // review-process.js; app.js creates one controller.
 import { reportError } from './report-error.js'
-import { applyField } from './review-process.js'
+import { applyField, statusParts } from './review-process.js'
 
 const CONFIRM_MS = 5000
 
 /** `deps`: `api`, `getSnapshot`/`setSnapshot`, `render(force)` (app.js's renderAll) and `showToast(msg, isError)`. */
 export function createReviewProcessController(deps) {
   const { api, getSnapshot, setSnapshot, render, showToast } = deps
-  /** `draft`: the process as edited, null while the form shows what is stored; `busy`: 'save' during a request; `confirmDefaults`: Restore defaults was pressed once. */
-  const ui = { draft: null, busy: '', confirmDefaults: false }
+  /**
+   * `draft`: the process as edited, null while the form shows what is stored; `baseRevision`: the
+   * stored state the draft was started from, which a save names so that a change made elsewhere
+   * meanwhile is not overwritten; `busy`: 'save' during a request; `confirmDefaults`: Restore
+   * defaults was pressed once.
+   */
+  const ui = { draft: null, baseRevision: '', busy: '', confirmDefaults: false }
   let confirmTimer = null
 
   const view = () => getSnapshot()?.review
@@ -21,37 +26,53 @@ export function createReviewProcessController(deps) {
     ui.confirmDefaults = false
   }
 
-  /** Change one field of the draft. Typing does not redraw the form, so the caret stays where it is. */
+  /**
+   * Change one field of the draft. Only adding or removing a stance redraws the form; every other
+   * edit refreshes just the parts that depend on the whole draft, so the caret, the focus and a
+   * click that is on its way to another control are left alone.
+   */
   function change(changeSpec, redraw) {
     const process = current()
     if (!process || ui.busy) return
     const next = applyField(process, changeSpec)
     if (next === process) return
+    if (!ui.draft) ui.baseRevision = view().revision
     ui.draft = next
     disarm()
     if (redraw) render(true)
-    else syncButtons()
+    else refreshStatus()
   }
 
-  /** Enable Save and Discard after the first keystroke without redrawing the form under the caret. */
-  function syncButtons() {
+  function refreshStatus() {
     const root = document.querySelector('.review-process')
-    if (!root) return
-    for (const name of ['save', 'discard']) {
-      const button = root.querySelector(`[data-review-action="${name}"]`)
-      if (button) button.disabled = false
-    }
+    const v = view()
+    if (!root || !v) return
+    const parts = statusParts(v, ui)
+    const part = (name) => root.querySelector(`[data-review-part="${name}"]`)
+    const action = (name) => root.querySelector(`[data-review-action="${name}"]`)
+    if (part('state')) part('state').textContent = parts.state
+    if (part('reviewerCount')) part('reviewerCount').innerHTML = parts.reviewerCount
+    if (part('problems')) part('problems').innerHTML = parts.problems
+    if (action('save')) action('save').disabled = !parts.canSave
+    if (action('discard')) action('discard').disabled = !parts.canDiscard
+    const defaults = action('defaults')
+    if (defaults && !ui.confirmDefaults) defaults.textContent = 'Restore defaults'
   }
 
-  async function save(process, message) {
+  function dropDraft() {
+    ui.draft = null
+    ui.baseRevision = ''
+  }
+
+  async function save(process, revision, message) {
     if (ui.busy) return
     ui.busy = 'save'
     disarm()
     render(true)
     try {
-      const snap = await api.plugin.request('review.saveProcess', { process })
+      const snap = await api.plugin.request('review.saveProcess', { process, revision })
       if (snap) setSnapshot(snap)
-      ui.draft = null
+      dropDraft()
       showToast(message)
     } catch (err) {
       reportError('panel:review-save-process', err)
@@ -74,7 +95,8 @@ export function createReviewProcessController(deps) {
       render(true)
       return
     }
-    void save(defaults, 'Review process restored to the defaults')
+    dropDraft()
+    void save(defaults, view().revision, 'Review process restored to the defaults')
   }
 
   function onFieldEvent(ev) {
@@ -82,11 +104,10 @@ export function createReviewProcessController(deps) {
     const field = el?.dataset?.reviewField
     if (!field) return
     const isBox = el.type === 'checkbox'
-    // A text box reports on every keystroke (`input`); a tick box and a number box on `change`.
-    if (ev.type === 'input' && (isBox || el.type === 'number')) return
-    if (ev.type === 'change' && !isBox && el.type !== 'number') return
+    // A tick box reports on `change`; a text or number box on every keystroke (`input`).
+    if ((ev.type === 'change') !== isBox) return
     const index = el.dataset.index === undefined ? undefined : Number(el.dataset.index)
-    change({ field, index, key: el.dataset.key, severity: el.dataset.severity, value: isBox ? el.checked : el.value }, isBox || el.type === 'number')
+    change({ field, index, key: el.dataset.key, severity: el.dataset.severity, value: isBox ? el.checked : el.value }, false)
   }
 
   function onClick(ev) {
@@ -95,9 +116,9 @@ export function createReviewProcessController(deps) {
     const action = button.dataset.reviewAction
     if (action === 'add-lens') change({ field: 'lens-add' }, true)
     else if (action === 'remove-lens') change({ field: 'lens-remove', index: Number(button.dataset.index) }, true)
-    else if (action === 'save' && ui.draft) void save(ui.draft, 'Review process saved')
+    else if (action === 'save' && ui.draft) void save(ui.draft, ui.baseRevision, 'Review process saved')
     else if (action === 'discard') {
-      ui.draft = null
+      dropDraft()
       disarm()
       render(true)
     } else if (action === 'defaults') restoreDefaults()

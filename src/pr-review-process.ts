@@ -14,7 +14,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { VERDICT_FILE, readVerdictFile, type PrReviewConfig, type ReviewVerdict, type ReviewerName } from './pr-review.ts'
+import { VERDICT_FILE, readVerdictFile, renameWithRetry, sha256Hex, type PrReviewConfig, type ReviewVerdict, type ReviewerName } from './pr-review.ts'
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low'
 export const SEVERITIES: readonly Severity[] = ['critical', 'high', 'medium', 'low']
@@ -60,9 +60,14 @@ export const MAX_LENS_INSTRUCTION_CHARS = 1200
 export const MAX_EXTRA_INSTRUCTION_CHARS = 2000
 export const MAX_WHOLE_ROUND_CAP = 10
 const LENS_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/
-/** Control and invisible characters the owner could not see in the panel. Newline and tab are allowed in multi-line text. */
-const HIDDEN_CHAR_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff\ufff9-\ufffb]/
-const LINE_BREAK_RE = /[\r\n\t]/
+/**
+ * Characters the owner could not see in the panel: controls, format characters (zero-width,
+ * direction marks, the tag block), unassigned and private-use code points, lone surrogates, line
+ * and paragraph separators, variation selectors and the fillers that draw as nothing. Newline and
+ * tab are allowed in multi-line text.
+ */
+const HIDDEN_CHAR_RE = /[\p{Cf}\p{Cn}\p{Co}\p{Cs}\p{Zl}\p{Zp}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\uffa0\ufe00-\ufe0f\u{e0100}-\u{e01ef}]|[^\P{Cc}\n\t]/u
+const LINE_BREAK_RE = /[\n\t]/
 
 const DEFAULT_LENSES: readonly ReviewLens[] = [
   {
@@ -234,36 +239,57 @@ export function parseReviewProcess(raw: unknown): { process: ReviewProcess; erro
 // Storage
 // ---------------------------------------------------------------------------
 
-/** Read `<stateDir>/review-process.json`. No file is the default process; an unreadable or invalid one is the defaults plus an error. */
-export function readReviewProcessFile(stateDir: string): { process: ReviewProcess; errors: string[]; stored: boolean } {
+/** What identifies one stored state of the process: a hash of the file's text, or of nothing when there is no file. */
+function revisionOf(text: string | null): string {
+  return sha256Hex(text === null ? 'none' : `file:${text}`)
+}
+
+export interface StoredReviewProcess {
+  process: ReviewProcess
+  /** Problems of the stored file. With any, the review tool does not run: a rule the owner set may be the part that was lost. */
+  errors: string[]
+  stored: boolean
+  /** Changes whenever the stored file does. A save names the revision its form was drawn from. */
+  revision: string
+}
+
+/** Read `<stateDir>/review-process.json`. No file is the default process; an unreadable or invalid one is the defaults for the bad parts, plus an error for each. */
+export function readReviewProcessFile(stateDir: string): StoredReviewProcess {
   const file = path.join(stateDir, REVIEW_PROCESS_FILE)
   let text: string
   try {
     text = fs.readFileSync(file, 'utf8')
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException)?.code
-    if (code === 'ENOENT') return { process: defaultReviewProcess(), errors: [], stored: false }
-    return { process: defaultReviewProcess(), errors: [`cannot read ${file} (${code ?? 'error'}); using the default review process`], stored: true }
+    if (code === 'ENOENT') return { process: defaultReviewProcess(), errors: [], stored: false, revision: revisionOf(null) }
+    return { process: defaultReviewProcess(), errors: [`cannot read ${file} (${code ?? 'error'})`], stored: true, revision: revisionOf(`unreadable:${code}`) }
   }
   let raw: unknown
   try {
     raw = JSON.parse(text)
   } catch {
-    return { process: defaultReviewProcess(), errors: [`${file} is not valid JSON; using the default review process`], stored: true }
+    return { process: defaultReviewProcess(), errors: [`${file} is not valid JSON`], stored: true, revision: revisionOf(text) }
   }
-  return { ...parseReviewProcess(raw), stored: true }
+  return { ...parseReviewProcess(raw), stored: true, revision: revisionOf(text) }
 }
 
-/** Store a review process atomically, readable by the owner only. It is validated first: a process with any error is refused, never stored in part. */
-export function writeReviewProcessFile(stateDir: string, raw: unknown): { process: ReviewProcess; file: string } {
+/**
+ * Store a review process atomically, readable by the owner only. It is validated first: a
+ * process with any error is refused, never stored in part. With `baseRevision`, the save is
+ * refused when the stored file is no longer the one the caller's form was drawn from.
+ */
+export function writeReviewProcessFile(stateDir: string, raw: unknown, baseRevision?: string): { process: ReviewProcess; file: string } {
   const { process: checked, errors } = parseReviewProcess(raw)
   if (errors.length) throw new Error(`review process not saved: ${errors.join('; ')}`)
+  if (baseRevision !== undefined && readReviewProcessFile(stateDir).revision !== baseRevision) {
+    throw new Error('review process not saved: it was changed elsewhere since this form was opened. Discard your changes to see what is stored now, then edit again.')
+  }
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const file = path.join(stateDir, REVIEW_PROCESS_FILE)
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
   try {
     fs.writeFileSync(tmp, JSON.stringify(checked, null, 2) + '\n', { mode: 0o600 })
-    fs.renameSync(tmp, file)
+    renameWithRetry(tmp, file)
   } catch (err) {
     fs.rmSync(tmp, { force: true })
     throw err
@@ -277,6 +303,7 @@ export function reviewProcessView(stateDir: string, config: PrReviewConfig): {
   defaults: ReviewProcess
   errors: string[]
   stored: boolean
+  revision: string
   reviewers: { name: ReviewerName; label: string; configured: boolean }[]
   limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; reviewers: number }
 } {
@@ -342,41 +369,63 @@ export function withStance(prompt: string, config: PrReviewConfig): string {
 // Rounds and the next step
 // ---------------------------------------------------------------------------
 
-/**
- * The head of this pull request that was reviewed last, other than `head`: the one whose
- * verdict that reached the reviewers finished latest. A delta review starts there. Null
- * when no other head was reviewed.
- */
-export function lastReviewedHead(runsDir: string, repo: string, number: number, head: string): string | null {
+interface ReviewedRun {
+  head: string
+  whole: boolean
+  finishedAt: number
+}
+
+/** The runs of this pull request in which every reviewer gave a review. A run that ended in an error reviewed nothing. */
+function reviewedRuns(runsDir: string, repo: string, number: number): ReviewedRun[] {
   const prefix = `${repo.replace('/', '__')}-${number}-`
   let entries: string[]
   try {
     entries = fs.readdirSync(runsDir)
   } catch {
-    return null
+    return []
   }
-  let best: { head: string; finishedAt: number } | null = null
+  const runs: ReviewedRun[] = []
   for (const entry of entries) {
     if (!entry.startsWith(prefix)) continue
     const read = readVerdictFile(path.join(runsDir, entry, VERDICT_FILE))
     if (!read.ok) continue
     const v = read.verdict
-    if (v.kind === 'branch' || v.repo !== repo || v.number !== number || v.head === head || v.providers.length === 0) continue
-    const finishedAt = Date.parse(v.finishedAt)
-    if (!best || finishedAt > best.finishedAt) best = { head: v.head, finishedAt }
+    if (v.kind === 'branch' || v.repo !== repo || v.number !== number || v.verdict === 'error') continue
+    runs.push({ head: v.head, whole: v.kind === 'whole', finishedAt: Date.parse(v.finishedAt) })
   }
-  return best ? best.head : null
+  return runs
 }
 
-function severityWords(list: readonly Severity[]): string {
+/**
+ * The whole-PR round a review of `head` is: the distinct heads of this pull request with a
+ * whole-PR review, counting `head`. A delta review is no whole-PR round and neither is a run
+ * that ended in an error, as the session driver counts them (`basisOf` in driver-forge.ts).
+ */
+export function wholeRound(runsDir: string, repo: string, number: number, head: string): number {
+  const heads = new Set([head])
+  for (const run of reviewedRuns(runsDir, repo, number)) if (run.whole) heads.add(run.head)
+  return heads.size
+}
+
+/**
+ * The head of this pull request that was reviewed last, other than `head`: whole or delta,
+ * the one whose review finished latest. A delta review starts there, so that the chain of
+ * reviews has no gap. Null when no other head was reviewed.
+ */
+export function lastReviewedHead(runsDir: string, repo: string, number: number, head: string): string | null {
+  const others = reviewedRuns(runsDir, repo, number).filter((r) => r.head !== head)
+  return others.reduce<ReviewedRun | null>((best, r) => (!best || r.finishedAt > best.finishedAt ? r : best), null)?.head ?? null
+}
+
+function severityWords(list: readonly Severity[], joiner: 'and' | 'or'): string {
   const names = list.map((s) => s[0].toUpperCase() + s.slice(1))
   if (names.length <= 1) return names.join('')
-  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+  return `${names.slice(0, -1).join(', ')} ${joiner} ${names[names.length - 1]}`
 }
 
 function followUpWords(blocking: readonly Severity[]): string {
   const rest = SEVERITIES.filter((s) => !blocking.includes(s))
-  return rest.length ? ` File each ${severityWords(rest).replace(/ and /, ' or ')} finding as a follow-up issue linked from the pull request; it then counts as resolved.` : ''
+  return rest.length ? ` File each ${severityWords(rest, 'or')} finding as a follow-up issue linked from the pull request; it then counts as resolved.` : ''
 }
 
 /** Why a whole-PR review of this round is refused, or null. `lastHead` is where the delta review it asks for starts. */
@@ -393,8 +442,8 @@ export function wholeRoundRefusal(process: ReviewProcess, round: number, lastHea
 export interface NextStepInput {
   kind: 'whole' | 'delta'
   verdict: ReviewVerdict
-  /** Null for a run that did not reach the reviewers. */
-  round: number | null
+  /** The whole-PR round of this run (`wholeRound`). Not read for a delta run. */
+  round: number
   head: string
 }
 
@@ -405,6 +454,7 @@ export interface NextStepInput {
 export function nextStep(process: ReviewProcess, input: NextStepInput): string {
   const { kind, verdict, round, head } = input
   const short = head.slice(0, 12)
+  const delta = `--delta-from ${short} --repo-dir DIR`
   if (verdict === 'error') return 'A reviewer gave no review, so this run is neither clean nor a round. Run the same review again; if it errors again, report the reviewer error and do not merge on this result.'
   if (verdict === 'clean') {
     return kind === 'delta'
@@ -414,17 +464,13 @@ export function nextStep(process: ReviewProcess, input: NextStepInput): string {
   const cap = process.wholeRoundCap
   if (kind === 'delta') {
     return (
-      `Only ${severityWords(process.blocking.delta)} findings in the changed lines block. Fix each of those, push, and review the new changes with --delta-from ${short}.` +
-      ` File every other finding, also a ${severityWords(process.blocking.delta).replace(/ and /, ' or ')} one on unchanged code, as a follow-up issue linked from the pull request; it then counts as resolved.`
+      `Only ${severityWords(process.blocking.delta, 'and')} findings in the changed lines block. Fix each of those, push, and review the new changes with ${delta}.` +
+      ` File every other finding, also a ${severityWords(process.blocking.delta, 'or')} one on unchanged code, as a follow-up issue linked from the pull request; it then counts as resolved.`
     )
   }
-  if (round !== null && round >= cap) {
-    return (
-      `This was the last whole-PR round (${round} of ${cap}). Fix every ${severityWords(process.blocking.atCap).replace(/ and /, ' or ')} finding.` +
-      followUpWords(process.blocking.atCap) +
-      ` Then push and review only the changes with --delta-from ${short} --repo-dir DIR.`
-    )
+  if (round >= cap) {
+    const which = round === cap ? `This was the last whole-PR round (${round} of ${cap}).` : `This whole-PR review was past the round cap (round ${round}, cap ${cap}); the rules of the last round apply.`
+    return `${which} Fix every ${severityWords(process.blocking.atCap, 'or')} finding.` + followUpWords(process.blocking.atCap) + ` Then push and review only the changes with ${delta}.`
   }
-  const roundWords = round === null ? '' : ` (this was round ${round} of ${cap})`
-  return `Fix every ${severityWords(process.blocking.beforeCap).replace(/ and /, ' or ')} finding${roundWords}.` + followUpWords(process.blocking.beforeCap) + ' Then push and review the new head.'
+  return `Fix every ${severityWords(process.blocking.beforeCap, 'or')} finding (this was round ${round} of ${cap}).` + followUpWords(process.blocking.beforeCap) + ' Then push and review the new head.'
 }

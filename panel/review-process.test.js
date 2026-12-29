@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyField, draftProblems, newLensId, reviewProcessHtml } from './review-process.js'
+import { applyField, draftProblems, newLensId, reviewProcessHtml, statusParts } from './review-process.js'
 
 const XSS = '<img src=x onerror="alert(1)">'
 const LIMITS = { lenses: 8, lensTitleChars: 80, lensInstructionChars: 1200, extraInstructionChars: 2000, wholeRoundCap: 10, reviewers: 3 }
@@ -22,6 +22,7 @@ const view = (over = {}) => ({
   defaults: process(),
   errors: [],
   stored: true,
+  revision: 'r1',
   reviewers: [
     { name: 'codex', label: 'Codex', configured: true },
     { name: 'claude', label: 'Claude', configured: true },
@@ -70,12 +71,35 @@ test('review process: says when the process is in force by default, and shows th
   const html = reviewProcessHtml(view({ errors: [`bad ${XSS}`] }), {})
   assert.ok(!html.includes(XSS))
   assert.match(html, /c-error">bad &lt;img/)
+  assert.match(html, /so no review runs/)
+  assert.ok(!reviewProcessHtml(view(), {}).includes('so no review runs'))
 })
 
 test('review process: warns when fewer reviewers are on than the process needs', () => {
   assert.match(reviewProcessHtml(view(), {}), /2 configured and on</)
   const draft = applyField(process(), { field: 'reviewer', key: 'claude', value: false })
   assert.match(reviewProcessHtml(view(), { draft }), /c-error">1 configured and on: a review will not run/)
+})
+
+test('statusParts: what is redrawn after an edit agrees with the whole form', () => {
+  const clean = statusParts(view(), {})
+  assert.deepEqual({ state: clean.state, canSave: clean.canSave, canDiscard: clean.canDiscard, canAddLens: clean.canAddLens, problems: clean.problems }, { state: 'Saved', canSave: false, canDiscard: false, canAddLens: true, problems: '' })
+  const draft = applyField(process(), { field: 'lens-add' })
+  const edited = statusParts(view(), { draft })
+  assert.equal(edited.state, 'Edited, not saved')
+  assert.equal(edited.canSave, false, 'a stance without a name cannot be saved')
+  assert.equal(edited.canDiscard, true)
+  assert.match(edited.problems, /Stance 3 needs a name\./)
+  const html = reviewProcessHtml(view(), { draft })
+  assert.ok(html.includes(`<div data-review-part="problems">${edited.problems}</div>`))
+  assert.ok(html.includes(`<span data-review-part="reviewerCount">${edited.reviewerCount}</span>`))
+  assert.ok(html.includes(`data-review-part="state">${edited.state}<`))
+  const named = applyField(applyField(draft, { field: 'lens-title', index: 2, value: 'N' }), { field: 'lens-instructions', index: 2, value: 'I' })
+  assert.equal(statusParts(view(), { draft: named }).canSave, true)
+  assert.equal(statusParts(view(), { draft: named, busy: 'save' }).canSave, false)
+  const full = process({ lenses: Array.from({ length: 8 }, (_, i) => ({ id: `l${i}`, title: 'T', instructions: 'I', enabled: true })) })
+  assert.equal(statusParts(view({ process: full }), {}).canAddLens, false)
+  assert.match(reviewProcessHtml(view({ process: full }), {}), /data-review-action="add-lens" disabled/)
 })
 
 test('review process: escapes every text the owner or a file supplied', () => {

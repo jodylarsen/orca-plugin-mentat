@@ -33,7 +33,12 @@ async function main(argv: string[]): Promise<number> {
   for (const e of loaded.errors) process.stderr.write(`setting: ${e}\n`)
   const stateDir = path.dirname(configPath)
   const stored = readReviewProcessFile(stateDir)
-  for (const e of stored.errors) process.stderr.write(`review process: ${e}\n`)
+  if (stored.errors.length) {
+    // A rule the owner set may be the part that cannot be read: reviewing under the defaults could be looser than what they chose.
+    for (const e of stored.errors) process.stderr.write(`review process: ${e}\n`)
+    process.stderr.write('cannot review: the stored review process has the problems above. Open the Review tab in Mentat, check it and save it.\n')
+    return EXIT.cannotRun
+  }
   const config = applyReviewProcess(loaded.config, stored.process)
   const result = await runPrReview(args, {
     config,

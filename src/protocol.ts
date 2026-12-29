@@ -529,10 +529,12 @@ export interface OwnerBriefingView {
 export interface ReviewProcessView {
   process: import('./pr-review-process').ReviewProcess
   defaults: import('./pr-review-process').ReviewProcess
-  /** Problems of the stored file; each bad part is shown, and used, as its default. */
+  /** Problems of the stored file; each bad part is shown as its default, and the review tool does not run until the process is saved again. */
   errors: string[]
   /** False while no process was ever saved and the defaults are in force. */
   stored: boolean
+  /** Identifies the stored state this view shows; `review.saveProcess` takes it back and refuses when the stored state has changed since. */
+  revision: string
   reviewers: { name: string; label: string; configured: boolean }[]
   limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; reviewers: number }
 }

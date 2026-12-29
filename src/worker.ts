@@ -1681,11 +1681,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return { message: res.message, snapshot: await buildSnapshot(true) } as any
   })
 
-  // The whole process as the Review tab's form holds it. It is validated as a whole and stored only without any error.
+  // The whole process as the Review tab's form holds it. It is validated as a whole and stored only without any error,
+  // and only while the stored process is still the one that form was drawn from.
   orca.panels.handle('review.saveProcess', async (input: unknown) => {
     lastPanelPing = Date.now()
-    const { process: submitted } = inputRecord(input, 'review.saveProcess')
-    writeReviewProcessFile(paths.stateDir, submitted)
+    const { process: submitted, revision } = inputRecord(input, 'review.saveProcess')
+    if (typeof revision !== 'string' || !revision) throw new Error('review.saveProcess needs the revision of the process the form was drawn from')
+    writeReviewProcessFile(paths.stateDir, submitted, revision)
     return (await buildSnapshot(true)) as any
   })
 

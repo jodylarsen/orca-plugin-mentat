@@ -5,6 +5,7 @@
  * Forge tokens are read when a request needs one and go nowhere else: not into a record, the
  * journal, the view, a log line or an error.
  */
+import { readReviewProcessFile } from './pr-review-process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -273,7 +274,8 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       git: nodeGitRunner,
       prLookup: createForgeLookup(deps, forgeMeter),
       forgeMeter,
-      reviewLookup: (repo, number, head) => reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now()),
+      // The round cap of the owner's review process is also the number of whole-PR rounds a delta review needs before it.
+      reviewLookup: (repo, number, head) => reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now(), readReviewProcessFile(stateDir).process.wholeRoundCap),
       roles: supervisor.roles,
       coordinators: () => readCoordinators(deps),
       holds: (lists, repoNames) => readHolds(deps, lists, repoNames),

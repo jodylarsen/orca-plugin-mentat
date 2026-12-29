@@ -519,8 +519,12 @@ function decidingRun(runs: readonly FoundVerdict[]): FoundVerdict | undefined {
   return runs.filter(counts).reduce<FoundVerdict | undefined>((a, b) => (!a || finishedMs(b) > finishedMs(a) ? b : a), undefined)
 }
 
-/** Whole-PR rounds a pull request needs before a delta review may stand for a whole one. */
-const MIN_WHOLE_ROUNDS = 3
+/**
+ * Whole-PR rounds a pull request needs before a delta review may stand for a whole one, when the caller
+ * names no other number. The caller passes the round cap of the owner's review process, which is also
+ * where the review tool stops reviewing whole pull requests, so that the two never disagree.
+ */
+export const DEFAULT_MIN_WHOLE_ROUNDS = 3
 
 const isWholeReview = (run: FoundVerdict): boolean => run.verdict.kind === 'whole' && run.verdict.verdict !== 'error'
 const notAfter = (run: FoundVerdict): ((other: FoundVerdict) => boolean) => (other) => finishedMs(other) <= finishedMs(run)
@@ -539,24 +543,24 @@ function reachesAnchor(run: FoundVerdict, anchor: string, all: readonly FoundVer
 }
 
 /**
- * What a verdict rests on (`ReviewFact.basis`). A delta run counts with three whole-PR rounds before
+ * What a verdict rests on (`ReviewFact.basis`). A delta run counts with `minWhole` whole-PR rounds before
  * it and an unbroken chain of delta runs back to the head of the last of them.
  */
-function basisOf(run: FoundVerdict, all: readonly FoundVerdict[]): NonNullable<ReviewFact['basis']> {
+function basisOf(run: FoundVerdict, all: readonly FoundVerdict[], minWhole: number): NonNullable<ReviewFact['basis']> {
   if (run.verdict.kind === 'whole') return 'whole'
   const wholes = all.filter(isWholeReview).filter(notAfter(run)).sort((a, b) => finishedMs(b) - finishedMs(a))
-  const enough = new Set(wholes.map((w) => w.verdict.head)).size >= MIN_WHOLE_ROUNDS
+  const enough = new Set(wholes.map((w) => w.verdict.head)).size >= minWhole
   return enough && reachesAnchor(run, wholes[0].verdict.head, all) ? 'delta-chain' : 'delta-unanchored'
 }
 
 const BASIS_ORDER: ReadonlyArray<ReviewFact['basis']> = ['whole', 'delta-chain']
 
 /** Among the clean runs of a head without findings after them, the one that rests on most; else `last`. */
-function strongestRun(last: FoundVerdict, onHead: readonly FoundVerdict[], all: readonly FoundVerdict[]): FoundVerdict {
+function strongestRun(last: FoundVerdict, onHead: readonly FoundVerdict[], all: readonly FoundVerdict[], minWhole: number): FoundVerdict {
   if (last.verdict.verdict !== 'clean' || last.verdict.kind === 'whole') return last
   // A clean delta run decides only when the head has no findings at all, so any clean run on it may.
   const clean = onHead.filter((r) => r.verdict.verdict === 'clean')
-  return BASIS_ORDER.map((basis) => clean.find((r) => basisOf(r, all) === basis)).find((r) => r !== undefined) ?? last
+  return BASIS_ORDER.map((basis) => clean.find((r) => basisOf(r, all, minWhole) === basis)).find((r) => r !== undefined) ?? last
 }
 
 /** Characters of the head SHA in a run folder's name (`runReview` in pr-review-run.ts). */
@@ -591,7 +595,7 @@ function wholeRound(verdict: VerdictFile, all: readonly VerdictFile[]): number {
  * The round is counted here, as the tool's own number includes delta runs. A run on a head replaces
  * the earlier run of the same kind and start in its folder, so a chain is judged by what is left.
  */
-export function reviewFactFor(runsDir: string | null, repo: string, number: number, head: string, now: number = Date.now()): ReviewLookup {
+export function reviewFactFor(runsDir: string | null, repo: string, number: number, head: string, now: number = Date.now(), minWhole: number = DEFAULT_MIN_WHOLE_ROUNDS): ReviewLookup {
   if (runsDir === null) return { review: null, source: 'unconfigured' }
   const folders = runFolders(runsDir)
   if (!folders) return { review: null, source: 'error' }
@@ -613,14 +617,14 @@ export function reviewFactFor(runsDir: string | null, repo: string, number: numb
   if (onHead.some((f) => finishedMs(f) > now + MAX_CLOCK_SKEW_MS)) return { review: null, source: 'error' }
   const last = decidingRun(onHead)
   if (!last) return { review: 'none', source: 'ok' }
-  const run = strongestRun(last, onHead, all)
+  const run = strongestRun(last, onHead, all, minWhole)
   const review: ReviewFact = {
     head,
     verdict: run.verdict.verdict,
     round: wholeRound(run.verdict, all.map((f) => f.verdict)),
     scope: run.verdict.kind,
     ...(run.verdict.kind === 'delta' ? { fromHead: run.verdict.fromHead } : {}),
-    basis: basisOf(run, all),
+    basis: basisOf(run, all, minWhole),
     runDir: run.runDir
   }
   return { review, source: 'ok' }

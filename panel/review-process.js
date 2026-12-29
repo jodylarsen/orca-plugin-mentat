@@ -102,6 +102,27 @@ function blockingRows(process, disabled) {
 }
 
 /**
+ * The parts of the form that depend on the whole draft: the state label, the reviewer count,
+ * the problems and whether Save and Discard are on. The controller redraws only these after an
+ * edit, so the control in use is never replaced under the owner's hand.
+ */
+export function statusParts(view, ui = {}) {
+  const process = ui.draft || view.process
+  const edited = Boolean(ui.draft)
+  const problems = edited ? draftProblems(process, view.limits) : []
+  const on = view.reviewers.filter((r) => r.configured && process.reviewers[r.name]).length
+  const short = on < process.minReviewers
+  return {
+    state: edited ? 'Edited, not saved' : view.stored ? 'Saved' : 'Defaults',
+    reviewerCount: `<span class="ins-k${short ? ' c-error' : ''}">${on} configured and on${short ? ': a review will not run' : ''}</span>`,
+    problems: problems.map((p) => `<div class="ins-k c-error">${esc(p)}</div>`).join(''),
+    canSave: edited && !problems.length && !ui.busy,
+    canDiscard: edited && !ui.busy,
+    canAddLens: process.lenses.length < view.limits.lenses && !ui.busy
+  }
+}
+
+/**
  * The Review tab. `view` is the snapshot's `review` (stored process, its problems, the reviewers
  * and limits); `ui` is the controller's state: `draft` (the edited process, or null), `busy`, and
  * `confirmDefaults` while Restore defaults waits for its second press.
@@ -111,26 +132,24 @@ export function reviewProcessHtml(view, ui = {}) {
   const process = ui.draft || view.process
   const { limits } = view
   const disabled = ui.busy ? ' disabled' : ''
-  const edited = Boolean(ui.draft)
-  const problems = edited ? draftProblems(process, limits) : []
-  const on = view.reviewers.filter((r) => r.configured && process.reviewers[r.name]).length
-  const short = on < process.minReviewers
+  const parts = statusParts(view, ui)
   const stored = (view.errors || []).map((e) => `<div class="ins-k c-error">${esc(e)}</div>`).join('')
+  const broken = stored ? '<div class="ins-k c-error">The stored process has the problems above, so no review runs. The form shows a default for each bad part: check it and press Save.</div>' : ''
   return `
     <div class="card review-process">
-      <div class="card-title"><span>Review process</span><span class="ins-k">${edited ? 'Edited, not saved' : view.stored ? 'Saved' : 'Defaults'}</span></div>
+      <div class="card-title"><span>Review process</span><span class="ins-k" data-review-part="state">${parts.state}</span></div>
       <div class="ins-k">How an adversarial review is run and what its result means. The review tool reads this at every run and tells the session what to do next, so the rules need not be in any agent's instructions.</div>
-      ${stored}
+      ${stored}${broken}
       <div class="review-section">
         <div class="review-h">Reviewers</div>
         ${reviewerRows(process, view.reviewers, disabled)}
-        <label class="review-row">Reviewers needed <input type="number" class="theme-input num-input" data-review-field="min-reviewers" min="1" max="${limits.reviewers}" step="1" value="${esc(String(process.minReviewers))}"${disabled}> <span class="ins-k${short ? ' c-error' : ''}">${on} configured and on${short ? ': a review will not run' : ''}</span></label>
+        <label class="review-row">Reviewers needed <input type="number" class="theme-input num-input" data-review-field="min-reviewers" min="1" max="${limits.reviewers}" step="1" value="${esc(String(process.minReviewers))}"${disabled}> <span data-review-part="reviewerCount">${parts.reviewerCount}</span></label>
       </div>
       <div class="review-section">
         <div class="review-h">Stances</div>
         <div class="ins-k">Each stance that is on is put in front of the reviewers' prompt as an instruction.</div>
         ${lensCards(process, limits, disabled)}
-        <div class="review-row"><button type="button" class="mm-btn" data-review-action="add-lens"${process.lenses.length >= limits.lenses ? ' disabled' : disabled}>Add a stance</button></div>
+        <div class="review-row"><button type="button" class="mm-btn" data-review-action="add-lens"${parts.canAddLens ? '' : ' disabled'}>Add a stance</button></div>
         <label class="review-col">Extra instructions for every reviewer
           <textarea class="theme-input review-text" rows="2" data-review-field="extra" maxlength="${limits.extraInstructionChars}"${disabled}>${esc(process.extraInstructions)}</textarea>
         </label>
@@ -143,10 +162,10 @@ export function reviewProcessHtml(view, ui = {}) {
         <div class="review-h">What blocks</div>
         ${blockingRows(process, disabled)}
       </div>
-      ${problems.map((p) => `<div class="ins-k c-error">${esc(p)}</div>`).join('')}
+      <div data-review-part="problems">${parts.problems}</div>
       <div class="review-row">
-        <button type="button" class="mm-btn" data-review-action="save"${!edited || problems.length ? ' disabled' : disabled}>${ui.busy === 'save' ? '<span class="mm-spinner" aria-hidden="true"></span> Saving' : 'Save'}</button>
-        <button type="button" class="mm-btn" data-review-action="discard"${!edited ? ' disabled' : disabled}>Discard changes</button>
+        <button type="button" class="mm-btn" data-review-action="save"${parts.canSave ? '' : ' disabled'}>${ui.busy === 'save' ? '<span class="mm-spinner" aria-hidden="true"></span> Saving' : 'Save'}</button>
+        <button type="button" class="mm-btn" data-review-action="discard"${parts.canDiscard ? '' : ' disabled'}>Discard changes</button>
         <button type="button" class="mm-btn" data-review-action="defaults"${disabled}>${ui.confirmDefaults ? 'Press again to restore the defaults' : 'Restore defaults'}</button>
       </div>
     </div>`

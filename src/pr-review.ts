@@ -930,7 +930,7 @@ const RENAME_ATTEMPTS = 6
 const RENAME_BACKOFF_MS = 20
 
 /** Windows refuses a rename while a scanner or reader holds either file, so retry briefly there. */
-function renameWithRetry(from: string, to: string): void {
+export function renameWithRetry(from: string, to: string): void {
   for (let attempt = 1; ; attempt++) {
     try {
       fs.renameSync(from, to)
