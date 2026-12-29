@@ -23,6 +23,7 @@ import {
   type ReviewerInvocation
 } from './pr-review'
 import * as prReview from './pr-review'
+import { applyReviewProcess, defaultReviewProcess, stanceSection, type ReviewProcess } from './pr-review-process'
 import { EXIT, buildPrompt, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
 import { prReviewCliPath } from './worker'
 
@@ -539,6 +540,91 @@ describe('pr-review run', () => {
     assert.equal(s.invoked.filter((i) => i.command === 'claude').length, 1)
   })
 
+  describe('under a review process', () => {
+    const withProcess = (s: ReturnType<typeof setup>, over: Partial<ReviewProcess> = {}): RunDeps => ({ ...s.deps, config: applyReviewProcess(s.deps.config, { ...defaultReviewProcess(), ...over }) })
+    const earlier = (s: ReturnType<typeof setup>, head: string, finishedAt: string) =>
+      prReview.writeVerdictFile(path.join(s.stateDir, 'pr-review', `o__r-7-${head.slice(0, 12)}`), {
+        schema: prReview.VERDICT_SCHEMA, kind: 'whole', repo: 'o/r', number: 7, head, base: BASE, diffHash: 'd'.repeat(64), round: 1, ci: 'success',
+        verdict: 'findings', errorKind: null, providers: [{ name: 'codex', verdict: 'findings', errorKind: null }], startedAt: finishedAt, finishedAt
+      })
+
+    it('sends the stance in front of the same prompt, and says what to do next', async () => {
+      const plain = setup(allClean)
+      await runPrReview(args, plain.deps)
+      const s = setup(allClean)
+      const r = await runPrReview(args, withProcess(s))
+      assert.equal(r.exitCode, EXIT.clean)
+      const stance = stanceSection(defaultReviewProcess())
+      assert.equal(s.invoked[0].stdin, `${stance}\n${plain.invoked[0].stdin}`)
+      assert.equal(plain.printed.some((l) => l.startsWith('NEXT: ')), false)
+      assert.match(s.printed.at(-1)!, /^NEXT: The review is clean for head a{12} only/)
+      assert.equal(r.next, s.printed.at(-1)!.slice('NEXT: '.length))
+    })
+
+    it('leaves a switched-off reviewer out', async () => {
+      const s = setup(allClean)
+      const r = await runPrReview(args, withProcess(s, { reviewers: { codex: true, claude: false, google: true } }))
+      assert.equal(r.exitCode, EXIT.clean)
+      assert.deepEqual(s.invoked.map((i) => i.command).sort(), ['agy', 'codex'])
+    })
+
+    it('does not run with fewer reviewers than the process needs, before any forge call', async () => {
+      const s = setup(allClean)
+      const r = await runPrReview(args, withProcess(s, { minReviewers: 3, reviewers: { codex: true, claude: true, google: false } }))
+      assert.equal(r.exitCode, EXIT.cannotRun)
+      assert.match(s.printed.at(-1)!, /needs 3 reviewers and only 2 are/)
+      assert.equal(s.world.calls.length, 0)
+      assert.equal(s.invoked.length, 0)
+    })
+
+    it('counts the rounds and, at the cap, asks for a delta review from this head', async () => {
+      const s = setup({ ...allClean, agy: googleOut('[High] src/x.ts: bug') })
+      earlier(s, '1'.repeat(40), '2026-01-01T00:00:00.000Z')
+      earlier(s, '2'.repeat(40), '2026-01-02T00:00:00.000Z')
+      const r = await runPrReview(args, withProcess(s))
+      assert.equal(r.exitCode, EXIT.findings)
+      assert.match(r.next!, /last whole-PR round \(3 of 3\)/)
+      assert.ok(r.next!.includes(`--delta-from ${HEAD.slice(0, 12)}`))
+    })
+
+    it('refuses a whole-PR review past the cap, before the CI wait and the reviewers, and names the last reviewed head', async () => {
+      const s = setup(allClean, { ciStates: ['pending', 'success'] })
+      earlier(s, '1'.repeat(40), '2026-01-01T00:00:00.000Z')
+      earlier(s, '3'.repeat(40), '2026-01-03T00:00:00.000Z')
+      earlier(s, '2'.repeat(40), '2026-01-02T00:00:00.000Z')
+      const r = await runPrReview(args, withProcess(s))
+      assert.equal(r.exitCode, EXIT.cannotRun)
+      assert.match(s.printed.at(-1)!, /whole-PR rounds stop at round 3, and this would be round 4/)
+      assert.ok(s.printed.at(-1)!.includes(`--delta-from ${'3'.repeat(40)} --repo-dir DIR`))
+      assert.equal(s.invoked.length, 0)
+      assert.equal(s.world.calls.some((c) => c.includes('/status')), false)
+    })
+
+    it('reviews the whole pull request past the cap with --whole-after-cap, and without a process', async () => {
+      for (const run of [(s: ReturnType<typeof setup>) => runPrReview({ ...args, wholeAfterCap: true }, withProcess(s)), (s: ReturnType<typeof setup>) => runPrReview(args, s.deps)]) {
+        const s = setup(allClean)
+        for (const n of ['1', '2', '3']) earlier(s, n.repeat(40), `2026-01-0${n}T00:00:00.000Z`)
+        const r = await run(s)
+        assert.equal(r.exitCode, EXIT.clean)
+        assert.equal(s.invoked.length, 3)
+      }
+    })
+
+    it('a rerun on a head already counted is not a new round', async () => {
+      const s = setup(allClean)
+      for (const n of ['1', '2']) earlier(s, n.repeat(40), `2026-01-0${n}T00:00:00.000Z`)
+      assert.equal((await runPrReview(args, withProcess(s))).exitCode, EXIT.clean)
+      assert.equal((await runPrReview(args, withProcess(s))).exitCode, EXIT.clean)
+    })
+
+    it('still checks CI alone past the cap and with too few reviewers', async () => {
+      const s = setup(allClean)
+      for (const n of ['1', '2', '3']) earlier(s, n.repeat(40), `2026-01-0${n}T00:00:00.000Z`)
+      const r = await runPrReview({ ...args, ciOnly: true }, withProcess(s, { minReviewers: 3, reviewers: { codex: true, claude: false, google: false } }))
+      assert.equal(r.exitCode, EXIT.clean)
+    })
+  })
+
   it('stops after CI with --ci-only', async () => {
     const s = setup(allClean)
     assert.equal((await runPrReview({ ...args, ciOnly: true }, s.deps)).exitCode, EXIT.clean)
@@ -572,6 +658,8 @@ describe('pr-review run', () => {
 
   it('parses command-line arguments strictly', () => {
     assert.deepEqual(parseRunArgs(['o/r', '7', '--ci-only', '--context', 'c.md']), { repo: 'o/r', number: 7, ciOnly: true, contextFile: 'c.md' })
+    assert.equal(parseRunArgs(['o/r', '7', '--whole-after-cap']).wholeAfterCap, true)
+    assert.equal(parseRunArgs(['o/r', '7']).wholeAfterCap, undefined)
     assert.throws(() => parseRunArgs(['o/r']))
     assert.throws(() => parseRunArgs(['o/r', '0']))
     assert.throws(() => parseRunArgs(['../r', '1']))

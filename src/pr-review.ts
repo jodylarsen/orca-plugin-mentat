@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type { ReviewProcess } from './pr-review-process.ts'
 import { DELTA_NO_INPUT_ERROR_KINDS, DELTA_RUN_ERROR_KINDS, validateDeltaFields, type DeltaRunErrorKind, type DeltaVerdictFields } from './pr-review-delta.ts'
 
 // ---------------------------------------------------------------------------
@@ -42,6 +43,8 @@ export interface PrReviewConfig {
   ciPollSeconds: number
   reviewerTimeoutMinutes: number
   maxDiffKb: number
+  /** The owner's review process (`pr-review-process.ts`). The shell entry always sets it; without one a run uses the plain prompt and has no round cap. */
+  process?: ReviewProcess
 }
 
 interface IntSetting {
