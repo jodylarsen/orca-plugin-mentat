@@ -275,7 +275,7 @@ action is due, subject to the guards in §4.2.
 | 2 | Project excluded | `unmanaged` | `role` | none |
 | 3 | Git facts not read, and neither the project nor the agent paused | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 3a | As 3, and the session and its worktree are both gone: work that was finished at the last pass that could tell | `done` | `done` | none |
-| 3b | The session is gone, and its worktree is on another branch than its work, or on none | `session_lost` with a reason that says so; `done` when the work was finished; `paused` as in 5 | `session-lost` / `done` / `paused` | escalate, once for the tip |
+| 3b | The session is gone, and its worktree is on another branch than its work, or on none | `session_lost` with a reason that says so; `done` when the work was finished, or its last tip was merged since; `unknown` when only the forge can tell and it did not answer; `paused` as in 5 | `session-lost` / `done` / `facts-unknown` / `paused` | escalate, once for the tip |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused; comes before 3, not before 3a or 4 | `paused` | `paused` | none; never in the supervisor's check (§4.5) |
 | 5a | Every criterion met or merged without it (§3), session still open, and this work, work on an earlier branch of the session or work of another session in the same worktree was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list |
@@ -330,6 +330,12 @@ A session that is gone is called lost, with work that is "unfinished", only when
 missing. When the forge does not answer and everything that was read is met, the work may be merged:
 rule 8a then gives the state a session that is there would get, and the reason names both the session
 and the fact that was not read.
+
+When the worktree of such a session is on another branch (3b), the pull request of the work's own branch is
+still asked for at the last tip the driver saw, once in a pass and under the same check of the repository (§5.1).
+A merge that carried that tip ends the work, with its mark (§3) when a check was missing. The tree, the files
+and the remote branch count as the last pass on the branch found them met (`src/driver-moved-worktree.ts`);
+what was not met then is not known now, and no merge accounts for changes that were not committed.
 
 Finished work whose session waits for a person is not shown as `done`: a prompt, an open owner question, a
 reported blocker and a running turn come first. A closing "Want me to do more?" does not, or finished work
@@ -801,7 +807,7 @@ policy-approved.json                 the approved copy of the project rules
   the worktree is removed. A worktree that could not be looked at counts as there. When the worktree is on another
   branch, the record keeps its own work and never takes that branch's; what it was kept for can no longer be told, so it
   goes 24 hours after the worktree was first seen there (`leftBranchAt`). Back on the branch of the work, the 14 days
-  go on as if it had not been away. On no branch, as in the middle of a rebase, it is kept as before. The cost: each such record is
+  go on as if it had not been away. A pass in which the forge did not say whether the work was merged archives none of these. On no branch, as in the middle of a rebase, it is kept as before. The cost: each such record is
   one more worktree read by git (12 to 14 processes, §10) and one more branch asked of the forge in every pass,
   also when nobody means to go on with it; removing the worktree ends that. Finished work that is kept for the next
   session is not read any more after a day. Work the owner shaped whose worktree is on another branch is after
@@ -1301,6 +1307,9 @@ Pushed (§3):
 
 Base and merges (§3):
 
+- Of a session that is gone and whose worktree is on another branch, only a merge of a pull request whose head
+  is the last tip the driver saw is known. Commits made on the branch after that, and a base that has the tip by
+  another way, are not seen: such work stays listed as lost until the day is over.
 - Work whose pull request was closed without a merge, and which reached the base under another pull
   request or as a squashed commit, shows as `blocked` with `pr-closed`. The driver does not compare
   content, so it cannot tell that the work is in.

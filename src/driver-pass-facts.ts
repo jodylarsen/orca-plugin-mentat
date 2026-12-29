@@ -47,10 +47,12 @@ import type {
   SessionFact,
   SessionFacts,
   SessionIdentity,
-  TurnOutcome
+  TurnOutcome,
+  WorkItem
 } from './driver-types'
 import { cleanPr, cleanText } from './driver-scrub'
 import type { Stretch } from './driver-sender'
+import { lastMergeBase, lastSeenFiles, lastSeenGit } from './driver-moved-worktree'
 import type { AgentState } from './protocol'
 import { planGates, projectPolicy, runnableAdvisoryGates } from './quality-gates'
 import type { CliRunner } from './supervisor-state'
@@ -469,6 +471,34 @@ async function elsewhere(ctx: FactContext, target: Target, record: DriverRecord 
   return facts.pinProblem === undefined ? facts : { ...facts, prSource: 'not-asked', problem: facts.pinProblem }
 }
 
+/** The facts with what the forge and the review tool say about the branch and its tip. */
+async function readForge(ctx: FactContext, identity: SessionIdentity, record: DriverRecord | null, { git, mergeBase, policy }: { git: GitFact; mergeBase: string | null; policy: ProjectPolicy | null }, fresh: boolean): Promise<RemoteFacts> {
+  const { pr: found, source: prSource, failure: prFailure } = await readPullRequest(ctx, git, fresh)
+  const pr = found && found !== 'none' ? cleanPr(found) : found
+  // The verdicts are files of this machine: those of a merge that was read before can be read without the forge.
+  const known = pr === null && record ? knownMerge(record, identity, git) : null
+  const pull = known?.pr ?? pr
+  const repo = known ? known.repo : git.remoteRepo
+  const asked = pull && pull !== 'none' && repo && wantedKinds(record, policy, ctx.settings).includes('review-clean')
+  const { review, source: reviewSource } = asked ? ctx.deps.reviewLookup(repo, pull.number, pull.head) : { review: null, source: 'error' as const }
+  return { git, mergeBase, policy, pr, prSource, ...(prFailure ? { prFailure } : {}), review, reviewSource }
+}
+
+/**
+ * The facts of a session that is gone and whose worktree is on another branch: `git` as it is there. What
+ * somebody does in it is not the session's work, but the pull request of its own branch may be merged by now.
+ */
+async function movedAway(ctx: FactContext, identity: SessionIdentity, record: DriverRecord, work: WorkItem, { git, policy, isNameKnown }: { git: GitFact; policy: ProjectPolicy | null; isNameKnown: boolean }, fresh: boolean): Promise<RemoteFacts> {
+  const where = { git: null, worktreeOn: git.branch, mergeBase: null, ...NOT_READ }
+  const { lastTip: tip } = record
+  if (tip === undefined || excludedNow(ctx.deps, identity.project)) return { ...where, policy, prSource: 'not-asked' }
+  if (!isNameKnown) return { ...where, policy }
+  const isElsewhere = pinProblemOf(policy, git)
+  if (isElsewhere) return { ...where, policy: null, prSource: 'not-asked', problem: isElsewhere }
+  const own = lastSeenGit(record, work, tip, git)
+  return { ...(await readForge(ctx, identity, record, { git: own, mergeBase: lastMergeBase(record, tip), policy }, fresh)), worktreeOn: git.branch }
+}
+
 /** `fresh`: the forge is asked now, past the memory of its answers, as before an action. */
 export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null, fresh = false): Promise<RemoteFacts> {
   const { identity } = target
@@ -483,21 +513,13 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   }
   const { fact: git, mergeBase } = read
   // What somebody does in its worktree later is not the work of a session that is gone.
-  if (!target.entry && record?.work && git.branch !== record.work.branch) return { git: null, worktreeOn: git.branch, mergeBase: null, policy, ...NOT_READ }
+  if (!target.entry && record?.work && git.branch !== record.work.branch) return movedAway(ctx, identity, record, record.work, { git, policy, isNameKnown }, fresh)
   if (!isNameKnown) return withoutRules(ctx, target, record, git, 'the repositories could not be read, so whether the rules under this name are for this one is not known')
   // Before the rules are used or a forge is asked: another repository's CI proves nothing.
   const isElsewhere = pinProblemOf(policy, git)
   if (isElsewhere) return elsewhere(ctx, target, record, isElsewhere)
   if (!mayHaveWork(target, record, git, policy, ctx)) return { git, mergeBase, policy, ...NOT_READ }
-  const { pr: found, source: prSource, failure: prFailure } = await readPullRequest(ctx, git, fresh)
-  const pr = found && found !== 'none' ? cleanPr(found) : found
-  // The verdicts are files of this machine: those of a merge that was read before can be read without the forge.
-  const known = pr === null && record ? knownMerge(record, identity, git) : null
-  const pull = known?.pr ?? pr
-  const repo = known ? known.repo : git.remoteRepo
-  const asked = pull && pull !== 'none' && repo && wantedKinds(record, policy, ctx.settings).includes('review-clean')
-  const { review, source: reviewSource } = asked ? ctx.deps.reviewLookup(repo, pull.number, pull.head) : { review: null, source: 'error' as const }
-  return { git, mergeBase, policy, pr, prSource, ...(prFailure ? { prFailure } : {}), review, reviewSource }
+  return readForge(ctx, identity, record, { git, mergeBase, policy }, fresh)
 }
 
 /**
@@ -640,7 +662,7 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
     ...(target.worktreeGone ? { worktreeGone: true } : {}),
     ...(remote.worktreeOn !== undefined ? { worktreeOn: remote.worktreeOn } : {}),
     ...(target.noRepository ? { noRepository: true } : {}),
-    files: files.length > 0 ? (ctx.deps.readFiles ?? readFileFacts)(identity.worktreePath, files) : {}
+    files: record && remote.worktreeOn !== undefined ? lastSeenFiles(record) : files.length > 0 ? (ctx.deps.readFiles ?? readFileFacts)(identity.worktreePath, files) : {}
   }
 }
 

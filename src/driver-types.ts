@@ -189,6 +189,8 @@ export interface GitFact {
   tracked?: { name: string; ahead: number | null }
   /** The remote this branch is set to track when that is not `origin`, the only one the driver reads. */
   otherRemote?: string
+  /** Why it is not known what `origin` has of the branch: `upstream` and `ahead` were not read. */
+  remoteUnread?: string
   /** The base branch the collector resolved (project rules, then the remote's default branch); null when none. */
   base: string | null
   /**
@@ -330,7 +332,7 @@ export interface SessionFacts {
   gates: GatesFact | null
   /** The session is gone and so is its worktree: nothing about its work can change any more. */
   worktreeGone?: boolean
-  /** The session is gone and its worktree is on this branch now, not on that of the work; empty: on none. `git` is then null. */
+  /** The session is gone and its worktree is on this branch now, not on that of the work; empty: on none. `git` then says what was last seen of the work's own branch, or is null. */
   worktreeOn?: string
   /** `file-exists` criteria: path to "exists and is not empty". A path missing here was not looked at. */
   files: Record<string, boolean>

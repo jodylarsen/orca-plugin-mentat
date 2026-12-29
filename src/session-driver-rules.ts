@@ -121,7 +121,8 @@ export interface DecideInput {
  * The label of the session that carries this one's work, or undefined. A session that is gone gives its
  * work up only to one that is on the same branch; when git was not read on it, that is not known.
  */
-export const carriedBy = ({ shadowedBy, facts: { session, git } }: DecideInput): string | undefined => (session.present || git ? shadowedBy : undefined)
+export const carriedBy = ({ shadowedBy, facts: { session, git, worktreeOn } }: DecideInput): string | undefined =>
+  session.present || (git && worktreeOn === undefined) ? shadowedBy : undefined
 
 const PR_KINDS: readonly CriterionKind[] = ['pr-open', 'ci-green', 'review-clean', 'pr-merged']
 const MERGE_KINDS: readonly CriterionKind[] = ['pr-merged', 'merged-to-base']
@@ -227,13 +228,32 @@ function goneForGood({ input: { record, facts }, unacknowledged }: Context): Ver
   return { state: 'done', rule: 'done', reason: `The session and its worktree are gone${missing}.` }
 }
 
+/** What no pull request can account for once the worktree is on another branch. */
+const NOT_BY_MERGE: readonly CriterionKind[] = ['committed', 'file-exists', 'owner-accepted']
+
+/** What the forge did not say about the work of a session whose worktree moved, when that decides whether the work is finished; else null. */
+function mergeUnread(ctx: Context, work: WorkItem): Verdict | null {
+  const { facts } = ctx.input
+  const { git, pr, prSource } = facts
+  if (!git) return prSource === 'error' ? pullNotKnown(facts) : null
+  const isKnownOpen = pr !== null && (pr === 'none' || !pr.merged)
+  if (isKnownOpen || NOT_BY_MERGE.some((kind) => lacks(ctx, kind))) return null
+  const unread = unreadFact({ ...ctx, git, work })
+  return unread?.unread ? unread : null
+}
+
 /** Rules 3a and 3b, for a session that is gone and whose worktree somebody took to another branch: its work stays what it was. */
-function worktreeMoved({ input: { record, facts }, work, unacknowledged }: Context): Verdict | null {
+function worktreeMoved(ctx: Context): Verdict | null {
+  const { input: { record, facts }, work, unacknowledged } = ctx
   const { worktreeOn: on } = facts
   if (on === undefined || !work) return null
   const where = `The session is gone, and the worktree is now on ${on === '' ? 'no branch' : `another branch (${quoteName(on)})`}`
   if (finishedBefore(record, record?.lastTip)) return { state: 'done', rule: 'done', reason: `${where}${unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''}.` }
   if (isPaused(facts.holds)) return null
+  const finished = facts.git && finishedRules({ ...ctx, git: facts.git, work })
+  if (finished) return { ...finished, reason: `${where}. ${finished.reason}` }
+  const unread = mergeUnread(ctx, work)
+  if (unread) return factsUnknown(`${where}, and it is not known whether its work on ${quoteName(work.branch)} is finished. ${unread.reason}`, unread.unread)
   const tip = record?.lastTip
   return {
     state: 'session_lost',

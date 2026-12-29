@@ -38,10 +38,10 @@ import { appendJournal, archiveRecord, listRecords, readHeartbeat, readJournalTa
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, checkRows } from './driver-view'
 import { isObserved } from './session-driver-guards'
-import { openMerges } from './session-driver-merge'
+import { mergeReadAt, openMerges } from './session-driver-merge'
 import { initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
 import { hasOwnersSay } from './session-driver-work'
-import { workKey } from './work-item'
+import { isForgeRead, workKey } from './work-item'
 import { workStateLabel } from './work-states'
 
 export type { DriverPassDeps, GateRunRequest, NudgeRequest, NudgeSendResult } from './driver-pass-run'
@@ -189,8 +189,15 @@ function decideOne(run: PassRun, bench: Bench, target: Target, remote: RemoteFac
 const isLost = ({ work, state, rule }: DriverRecord): boolean => work !== null && (!FINISHED.has(state) || rule === 'no-work')
 
 /** The worktree of a session that is gone has been on another branch for a day, so the changes the record was kept for cannot be told any more. On no branch it may be in the middle of a rebase. */
-const isLeftBehind = (record: DriverRecord, { worktreeOn }: RemoteFacts, now: number): boolean =>
-  Boolean(worktreeOn) && now - (record.leftBranchAt ?? now) >= ARCHIVE_AFTER_MS && openMerges(record).length === 0
+const isLeftBehind = (record: DriverRecord, remote: RemoteFacts, now: number): boolean =>
+  Boolean(remote.worktreeOn) && now - (record.leftBranchAt ?? now) >= ARCHIVE_AFTER_MS && openMerges(record).length === 0 && !mayBeMerged(record, remote)
+
+/** The pull request of such work was not read in this pass, or is merged and no pass has judged that yet. */
+function mayBeMerged({ work }: DriverRecord, remote: RemoteFacts): boolean {
+  const { git, pr, prSource } = remote
+  if (!work || !git || pr === null) return prSource === 'error'
+  return pr !== 'none' && pr.merged && (!isForgeRead(work, remote) || mergeReadAt(work, git) === null)
+}
 
 /** How long after its session was last seen a record is kept. In a worktree that is there, unfinished work can still be lost, and the next session goes on with what the owner said. */
 const keptForMs = (record: DriverRecord, worktreeGone: boolean): number => (!worktreeGone && (isLost(record) || hasOwnersSay(record)) ? LOST_WORK_KEPT_MS : ARCHIVE_AFTER_MS)

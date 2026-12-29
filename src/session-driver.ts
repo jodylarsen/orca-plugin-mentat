@@ -450,7 +450,7 @@ const withoutUndefined = <T extends object>(value: T): T => Object.fromEntries(O
 
 /** Since when the worktree of a session that is gone is on another branch than its work. A pass that finds it on no branch, or cannot read it, changes nothing. */
 function trackLeftBranch({ leftBranchAt }: DriverRecord, kept: WorkItem | null, { session, git, worktreeOn }: SessionFacts, now: number): number | undefined {
-  if (session.present || git || !kept) return undefined
+  if (session.present || !kept || (git && worktreeOn === undefined)) return undefined
   return leftBranchAt ?? (worktreeOn ? now : undefined)
 }
 

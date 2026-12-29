@@ -425,14 +425,17 @@ export function maybeDeletedAtMerge(facts: SessionFacts, work: WorkItem): boolea
   return goneBranch(git, work) !== null && pr === null && prSource !== 'unconfigured'
 }
 
+/** What a pass got from the forge and the review tool. */
+type ForgeAnswers = Pick<SessionFacts, 'pr' | 'prSource' | 'review' | 'reviewSource'>
+
 /** A check the forge or the review tool was asked for and gave no answer about. Nobody can say then that it is missing. */
-export function checkUnread(kind: CriterionKind, { pr, review, reviewSource }: SessionFacts): boolean {
+export function checkUnread(kind: CriterionKind, { pr, review, reviewSource }: ForgeAnswers): boolean {
   if (kind === 'ci-green') return pr !== null && pr !== 'none' && (pr.ciSource === 'error' || pr.requiredUnread === 'undecided')
   return kind === 'review-clean' && review === null && reviewSource === 'error'
 }
 
 /** Nothing the work may need of the forge is missing from this pass. What nobody can read, because no forge is set up, is not missing. */
-export function isForgeRead({ criteria }: WorkItem, facts: SessionFacts): boolean {
+export function isForgeRead({ criteria }: WorkItem, facts: ForgeAnswers): boolean {
   const { pr, prSource } = facts
   if (pr === null) return prSource === 'unconfigured'
   return pr === 'none' || (!checkUnread('ci-green', facts) && !(checkUnread('review-clean', facts) && criteria.some((c) => c.kind === 'review-clean')))
@@ -467,6 +470,7 @@ function pushed(facts: SessionFacts, work: WorkItem): Finding {
   if (!git) return NO_GIT
   const closed = closedByMerge(facts, work)
   if (closed) return closed
+  if (git.remoteUnread !== undefined) return ['unknown', git.remoteUnread]
   const { name, ahead } = remoteBranch(git, work)
   const remote = quoteName(name ?? '')
   if (ahead === 0) return ['met', `tip ${shortSha(git.tip)} is on ${remote}`]

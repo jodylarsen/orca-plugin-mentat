@@ -8,8 +8,8 @@ import { runDriverPass } from './driver-runner'
 import { driverPaths } from './driver-store'
 import type { PluginSettings } from './protocol'
 import { isFolderGone } from './driver-wiring'
-import { FakeWorld, HOUR, MINUTE, actSettings, passDeps, pullRequest, recordFiles, recordOf, session, tree, type FakeTree } from './fixtures/driver-fakes'
-import { serviceFake } from './fixtures/driver-service-fake'
+import { FakeWorld, HOUR, MINUTE, actSettings, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, tree, type FakeTree } from './fixtures/driver-fakes'
+import { acknowledge, serviceFake, type ServiceFake } from './fixtures/driver-service-fake'
 
 const DAY = 24 * HOUR
 const dirs: string[] = []
@@ -100,10 +100,11 @@ describe('lost work whose worktree is on another branch now', () => {
       const { world, after, dir } = await lost(tree({ dirty: 6 }))
       assert.deepEqual(await after(2 * MINUTE), LISTED)
       world.trees.set('/work/s1', tree(change))
-      const asked = world.prAsked.length
+      world.prAsked.length = 0
       assert.deepEqual(await after(2 * MINUTE), LISTED)
       const { work, reason, pastWork } = recordOf(dir, 's1')
-      assert.deepEqual([work?.branch, pastWork, world.prAsked.length, world.notes.length], ['feat-x', undefined, asked, 1], 'and it is told of once')
+      assert.deepEqual([work?.branch, pastWork, world.notes.length], ['feat-x', undefined, 1], 'and it is told of once')
+      assert.deepEqual(world.prAsked.map((q) => q.split(' ')[2]), ['feat-x'], 'its own pull request is asked for, once')
       assert.match(reason, what === 'no branch' ? /the worktree is now on no branch/ : /the worktree is now on another branch/)
     })
   }
@@ -178,6 +179,103 @@ describe('lost work whose worktree is on another branch now', () => {
     world.paused.add('example')
     world.trees.set('/work/s1', tree({ branch: 'feat-b' }))
     assert.deepEqual([await after(2 * MINUTE), recordOf(dir, 's1').state], [[], 'paused'])
+  })
+})
+
+describe('a pull request merged after the session went and its worktree moved', () => {
+  const moved = tree({ branch: 'feat-b', tip: 'b'.repeat(40), dirty: 1 })
+  const MERGED = pullRequest({ merged: true, closed: true, ci: 'success' })
+  const REVIEWED = { driverDefaultCriteria: 'committed,pushed,pr-open,ci-green,review-clean,pr-merged' }
+  /** The session had pushed `t` with an open pull request, and is gone; the worktree moved. */
+  async function movedAway(t: FakeTree = tree(), plugin: Partial<PluginSettings> = REVIEWED) {
+    const s = serviceFake(dirs, plugin, [session('s1'), t])
+    s.world.pr = pullRequest({ ci: 'pending' })
+    await s.pass()
+    s.world.sessions = []
+    s.world.trees.set('/work/s1', moved)
+    await s.pass(2 * MINUTE)
+    assert.deepEqual([s.listed(), s.record('s1').state], [['s1'], 'session_lost'])
+    return s
+  }
+  const archived = (s: ServiceFake): number => (fs.existsSync(s.deps.paths.archiveDir) ? fs.readdirSync(s.deps.paths.archiveDir).length : 0)
+
+  it('ends the work, with a mark for the review it lacks that waits for the owner', async () => {
+    const s = await movedAway()
+    s.world.pr = MERGED
+    s.world.prAsked.length = 0
+    await s.pass(2 * MINUTE)
+    const { state, work, reason } = s.record('s1')
+    assert.deepEqual([state, work?.uncheckedMerges?.map((m) => [m.pr, m.kinds])], ['done', [[MERGED.number, ['review-clean']]]])
+    assert.match(reason, /now on another branch \("feat-b"\)\. The work is merged, without review-clean\./)
+    assert.equal(s.world.prAsked.length, 1)
+    await s.pass(3 * DAY)
+    assert.deepEqual([s.listed(), archived(s)], [['s1'], 0], 'the merge waits for the owner')
+    assert.deepEqual(await acknowledge(s, 's1'), { ok: true })
+    await s.pass(2 * MINUTE)
+    assert.deepEqual([s.listed(), archived(s)], [[], 1])
+  })
+
+  it('ends the work without a mark when nothing was missing', async () => {
+    const s = await movedAway(tree(), {})
+    s.world.pr = MERGED
+    await s.pass(2 * MINUTE)
+    assert.deepEqual([s.record('s1').state, s.record('s1').work?.uncheckedMerges, s.listed()], ['done', undefined, []])
+  })
+
+  it('is seen in the very pass in which the day is over', async () => {
+    const s = await movedAway()
+    s.world.pr = MERGED
+    await s.pass(2 * DAY)
+    assert.deepEqual([s.record('s1').state, s.listed(), archived(s)], ['done', ['s1'], 0])
+  })
+
+  it('is not known while the forge does not answer: nothing is archived as unfinished then', async () => {
+    const s = await movedAway()
+    s.world.pr = null
+    await s.pass(2 * DAY)
+    assert.deepEqual([s.record('s1').state, archived(s)], ['unknown', 0])
+    assert.match(s.record('s1').reason, /not known whether its work on "feat-x" is finished\. The pull request is not known/)
+    s.world.pr = MERGED
+    await s.pass(2 * MINUTE)
+    assert.deepEqual([s.record('s1').state, s.listed()], ['done', ['s1']])
+  })
+
+  it('is no news when the forge answers again and it is still open', async () => {
+    const s = await movedAway()
+    const { pr } = s.world
+    const told = s.world.notes.length
+    s.world.pr = null
+    await s.pass(2 * MINUTE)
+    s.world.pr = pr
+    await s.pass(2 * MINUTE)
+    assert.deepEqual([s.record('s1').state, s.world.notes.length], ['session_lost', told])
+  })
+
+  it('does not account for changes that were never committed', async () => {
+    const s = await movedAway(tree({ dirty: 6 }))
+    for (const answer of [null, MERGED]) {
+      s.world.pr = answer
+      await s.pass(2 * MINUTE)
+      assert.equal(s.record('s1').state, 'session_lost')
+    }
+    assert.equal(s.record('s1').work?.uncheckedMerges?.length, 1, 'and the merge is marked all the same')
+  })
+
+  it('does not count for commits it lacks', async () => {
+    const s = await movedAway()
+    s.world.pr = { ...MERGED, head: 'e'.repeat(40) }
+    await s.pass(2 * MINUTE)
+    assert.deepEqual([s.record('s1').state, s.record('s1').work?.uncheckedMerges], ['session_lost', undefined])
+  })
+
+  it('is not asked for at a repository the rules do not name', async () => {
+    const { world, after, dir } = await lost(tree(), {}, (w) => void (w.pr = pullRequest({ ci: 'pending' })))
+    world.policy = policyWith({ example: { base: 'main', repo: 'owner/other', gates: [] } })
+    world.trees.set('/work/s1', moved)
+    world.pr = MERGED
+    world.prAsked.length = 0
+    await assert.rejects(after(2 * MINUTE), /the project's rules name/)
+    assert.deepEqual([world.prAsked, recordOf(dir, 's1').state], [[], 'session_lost'])
   })
 })
 
