@@ -47,7 +47,7 @@ describe('a question that is not answered on the spot', () => {
     'options, then a recommendation': 'Which one?\n1. Copy\n2. In place\n\nI recommend the first.',
     'a closing line': 'Which name is right? Let me know.',
     'a closing line of its own': 'Which name is right?\n\nPlease tell me the one to keep.',
-    'your call': 'Which name is right?\n\nYour call.',
+    'your call': 'Which name is right?\n\nYour pick.',
     'the agent waits': 'Which name is right?\nI will wait for a word from you.',
     'the agent waits for a word': "Which name is right? I'll continue once you have picked one.",
     'a line in brackets': 'Which name is right?\n(The old one is used in two places.)',
@@ -168,7 +168,7 @@ describe('a question that is not answered on the spot', () => {
     'a recommendation in a later paragraph': 'What happens to duplicates? They are kept today.\n\nThe tests pass.\n\nI\u2019d go with skipping them.',
     'a recommendation on the same line': 'What happens to duplicates? They are kept today. I lean to skipping them.',
     'a closing request in a later paragraph': 'What happens to duplicates? They are kept today.\n\nLet me know.',
-    'a call for the owner at the end': '## What happens to duplicates?\n\nThey are kept today. Up to you, though.',
+    'a call for the owner at the end': `## What happens to duplicates?\n\nThey are kept today. Up to you, though.\n\n${REPORT}`,
     'a recommendation after a heading for each option': '## What happens to duplicates?\n\n### Option A\nSkip them.\n\n### Option B\nMerge them.',
     'numbered options under a heading': '## What happens to duplicates?\n1. Skip them\n2. Merge them',
     'lettered options under a heading': '**What happens to duplicates?**\na) Skip them\nb) Merge them',
@@ -243,7 +243,7 @@ describe('a question that is not answered on the spot', () => {
   })
 
   it('takes no longer than the length of the message', () => {
-    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ', 'why? a\n\n', 'BLOCKED:\n', 'BLOCKED: none\n', '* ', '?: x ', 'a ?? b ', 'before a, ', 'there are ', '# why?\n\n1. a\n\n']) {
+    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ', 'why? a\n\n', 'BLOCKED:\n', 'BLOCKED: none\n', '* ', '?: x ', 'a ?? b ', 'before a, ', 'there are ', 'I wait ', 'waiting for the ', 'until ', 'tell me ', '# why?\n\n1. a\n\n']) {
       const started = process.hrtime.bigint()
       classifyLastMessage(part.repeat(200_000))
       offeredStep(`${part.repeat(200_000)}Shall I commit?`)
@@ -302,7 +302,38 @@ describe('a wait for the owner without a question mark', () => {
     'Let me know how you see it.',
     'I need a decision on the schema.',
     'I need your input on the name.',
-    'I still need an answer on the schema.'
+    'I still need an answer on the schema.',
+    // The noun with "the", "your" or nothing before it.
+    'Waiting for approval before I merge.',
+    'Awaiting confirmation before I push.',
+    'Waiting on review.',
+    'Awaiting your feedback.',
+    'I am now waiting for further instructions.',
+    'The PR is open, awaiting sign-off.',
+    '- Status: waiting for guidance.',
+    "I'll wait for your review before merging.",
+    "I'll wait for you to confirm.",
+    'Waiting for you to pick a name.',
+    'Let me know how to proceed.',
+    'Tell me what to do next.',
+    'Please tell me where to put it.',
+    'Let me know if I should push.',
+    'Let me know whether I should push.',
+    'Let me know if you want a shorter version.',
+    "Let me know if you'd like another name.",
+    "Let me know and I'll merge it.",
+    'Just let me know and I will merge it.',
+    'Let me know your preference.',
+    'Tell me your decision.',
+    'The PR is ready. Your call.',
+    'Up to you.',
+    'I would merge it \u2014 your call.',
+    'Ready to merge when you are.',
+    "I'd like your approval before merging.",
+    'I would like your sign-off.',
+    'PR #12 is open and waiting for the approval.',
+    'PR #12 stays a draft until you approve.',
+    "I'll hold off until CI is done and you confirm."
   ]
   for (const text of waits) {
     it(`holds: ${JSON.stringify(text)}`, () => {
@@ -311,7 +342,32 @@ describe('a wait for the owner without a question mark', () => {
     })
   }
 
+  for (const text of ['I can open a PR if you like.', 'I can push it if you want.', 'I could rename it if you prefer.', 'I can split it if you wish.']) {
+    it(`is an offer that stays with the owner: ${JSON.stringify(text)}`, () => staysWithOwner(`The change is in. ${text}`))
+  }
+
   const others = [
+    // Reports about code and machines: neither the agent nor the owner is who waits.
+    'The test helper can now wait for the reply.',
+    'Requests wait for the lock.',
+    'The job holds off retries until the timer fires.',
+    'The CLI lets you pick a profile until you confirm.',
+    'The dialog stays open until you confirm.',
+    'It polls in a loop, waiting for the reply.',
+    'The server is waiting for input at startup.',
+    '- Wait for the reply before the next request',
+    "I'll hold off until CI is done.",
+    'Holding off until the build is green.',
+    "I'll hold off until all checks pass.",
+    "I'll hold off until the deploy job ends.",
+    "I'm waiting for the review run to end.",
+    "I'll wait for the review to finish.",
+    'The log would tell me which test failed.',
+    'PR #12 is open and awaiting review.',
+    'Let me know if you have any feedback.',
+    'Let me know if you have concerns.',
+    'The script can push it if you set the flag.',
+    'The page is ready when the data is.',
     'Let me know if you have questions.',
     "I'll wait for CI.",
     'Waiting for the build.',
@@ -324,6 +380,9 @@ describe('a wait for the owner without a question mark', () => {
   for (const text of others) it(`holds nothing: ${JSON.stringify(text)}`, () => assert.equal(classifyLastMessage(text), 'none'))
 
   it('leaves an offer an offer', () => {
+    assert.deepEqual(dirty('Should I commit? Let me know if I should drop the table too.', true).actions, [], 'that is more than the offer')
+    assert.equal(dirty('Should I commit? Let me know if so.', true).actions[0]?.kind, 'nudge')
+    assert.equal(dirty('Let me know if you want me to commit.', true).actions[0]?.kind, 'nudge')
     assert.equal(dirty("Let me know whether you'd like me to commit.", true).actions[0]?.kind, 'nudge')
     assert.equal(dirty('Let me know whether you want me to commit.', true).actions[0]?.kind, 'nudge')
   })
@@ -362,7 +421,6 @@ describe('an offer that is more than the step that is due', () => {
     // What follows the offer belongs to it, unless it only says how the checks stand.
     'Should I commit? That drops the failing test.',
     'Should I commit? (This drops the failing test.)',
-    'Should I commit? Let me know if I should drop the table too.',
     'Should I commit the changes?\n1. As one commit\n2. As three commits'
   ]
   for (const text of risky) it(`stays with the owner: ${JSON.stringify(text)}`, () => staysWithOwner(text))

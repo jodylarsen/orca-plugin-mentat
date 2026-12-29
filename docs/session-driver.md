@@ -492,8 +492,8 @@ nudge back (rule 14), never to count anything as done.
 | Class | Examples | Effect |
 |---|---|---|
 | `blocker` | a line starting `BLOCKED:` or `Blocker:` with a reason | `blocked`, on the list |
-| `waiting-owner` | "waiting for your approval", "this is your call", "once you confirm", "until you decide", "waiting for the go-ahead", "holding off until ...", "tell me which ...", "I need a decision" | `needs_owner` |
-| `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", a question mark that is not answered on the spot, or "Pick one:" and a list (below) | `needs_owner`, unless the one step it offers is the very step that is due and `driverAnswerNextStep` is on (the default): then that nudge goes, unless its kind is off, as `merge` is by default (§4.2) |
+| `waiting-owner` | "waiting for your approval", "this is your call", "once you confirm", "until you decide", "waiting for the go-ahead", "holding off until ...", "tell me which ...", "I need a decision", "let me know how to proceed", "your call", "ready when you are" (`src/session-driver-waits.ts`; in each the agent waits or the owner is addressed, so "the helper can wait for the reply" is none) | `needs_owner` |
+| `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", "I can open a PR if you like", a question mark that is not answered on the spot, or "Pick one:" and a list (below) | `needs_owner`, unless the one step it offers is the very step that is due and `driverAnswerNextStep` is on (the default): then that nudge goes, unless its kind is off, as `merge` is by default (§4.2) |
 | `none` | everything else, a closing courtesy included ("let me know if you have questions") | the pipeline rules decide |
 
 **Questions** (`src/session-driver-question.ts`). A question mark is a question, whatever comes after it:

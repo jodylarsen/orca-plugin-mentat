@@ -5,6 +5,7 @@
  */
 import type { MessageClass, RuleId } from './driver-types'
 import { HAS_WORD_RE, LINE_BREAK_RE, QUESTION_WINDOW_CHARS, asksForChoice, asksOwner, codeLines, endsInQuestion, isItem, plain, withoutInlineCode } from './session-driver-question'
+import { waitsForOwner } from './session-driver-waits'
 import { isExplicitAgentBlocker } from './session-states'
 import { oneLine } from './work-item'
 
@@ -13,25 +14,6 @@ const MESSAGE_TAIL_CHARS = 600
 /** The line a nudge asks for (or "Blocker: ..."), with any Markdown around it, and an answer that says there is none. */
 const BLOCKED_LINE_RE = /^([\s*_`#-]*)(BLOCKE[DR])[*_`]*:(.*)$/i
 const NOTHING_RE = /^[\s*_`]*(?:none|nothing|no|n\/a|no blockers?|nothing (?:is )?blocked)?[\s*_`.!]*$/i
-/** The agent says it waits for the owner. */
-const WAITING_OWNER_RE = new RegExp(
-  [
-    '\\bwaiting (?:for|on) your\\b',
-    '\\bawaiting your\\b',
-    '\\bneeds? your (?:approval|decision|confirmation|go-ahead|input|answer)\\b',
-    "(?:\\bis|'s) your call\\b",
-    "(?:\\bis|'s) up to you\\b",
-    '\\bonce you (?:approve|confirm|decide)\\b',
-    '\\bplease (?:confirm|approve|decide|advise)\\b',
-    "\\buntil you(?:'ve| have)? (?:confirm|decide|answer|repl(?:y|ied)|approve|sa(?:y|id)|tell|told|cho(?:ose|sen)|pick)",
-    '\\bwait(?:ing)? (?:for|on) (?:the|your) (?:final |explicit )?(?:go[- ]ahead|approval|confirmation|answer|decision|input|reply|ok|okay|call)\\b',
-    '\\bhold(?:ing)? off\\b[^.?!\\n]{0,80}\\buntil\\b',
-    // "Let me know whether you want me to push" is an offer.
-    "\\b(?:tell me|let me know) (?:which|what you|how you|whether(?! you(?:(?:'d| would) like| want) me to))\\b",
-    '\\bi(?: still| just| now)? need (?:an?|your) (?:decision|answer|approval|confirmation|input)\\b'
-  ].join('|'),
-  'i'
-)
 /** A direct question, or an offer that waits for a yes. A bare courtesy ("let me know if you have questions") is neither. */
 const ASKING_RE = new RegExp(
   [
@@ -39,6 +21,7 @@ const ASKING_RE = new RegExp(
     '\\bsay the word\\b',
     "\\blet me know (?:if|when|whether) you(?:(?:'d| would) like| want) me to\\b",
     "\\bif you(?:'d like| want),? i(?:'ll| can| will| could)\\b",
+    "\\bi (?:can|could)\\b[^.?!\\n]{1,160}\\bif you(?:'d| would)? (?:like|want|prefer|wish)\\b",
     '\\bhappy to\\b(?=[^.?!\\n]{1,160}\\bif you\\b(?! (?:have|need|run|hit|see)\\b))'
   ].join('|'),
   'i'
@@ -92,7 +75,7 @@ export function classifyLastMessage(text: string, { onlyBlockedLine = false } = 
   if (!tail) return 'none'
   const lines = blockedLines(text)
   if (onlyBlockedLine ? lines.some(({ word }) => word.toUpperCase() === 'BLOCKED') : lines.length > 0 || isExplicitAgentBlocker(tail)) return 'blocker'
-  if (WAITING_OWNER_RE.test(tail)) return 'waiting-owner'
+  if (waitsForOwner(tail)) return 'waiting-owner'
   return ASKING_RE.test(tail) || asksOwner(text) ? 'question' : 'none'
 }
 
