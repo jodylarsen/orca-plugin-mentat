@@ -8,10 +8,11 @@ import { createPrFactCache } from './driver-forge'
 import type { DriverPassDeps } from './driver-pass-run'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readHeartbeat, readJournalTail, writeRecord } from './driver-store'
-import type { GateDef, JournalEntry, ProjectPolicy } from './driver-types'
+import type { GateDef, GateReceipt, JournalEntry, ProjectPolicy } from './driver-types'
+import { DIFF_GUARDS_COMMAND, gateCommandHash } from './quality-gates'
 import { BASE_SHA, EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import type { FetchFn } from './pr-review'
-import { withIntent, withOwnerCriteria } from './session-driver'
+import { withIntent, withOwnerCriteria, withReceipts } from './session-driver'
 import { buildCriteria } from './work-item'
 
 const dirs: string[] = []
@@ -523,6 +524,88 @@ describe('gate runs', () => {
     assert.deepEqual([asked, world.started.length, recordOf(dir, 's1').intent ?? null], [3, 0, null])
     assert.match(journal('run-gates')[0].detail ?? '', /filter program \(filter\.x\.clean\)/)
     assert.match(res.view.error ?? '', /Session s1: the gates were not started: .*filter\.x\.clean/)
+  })
+
+  const REQUIRED_GUARD: GateDef = { ...LINT, id: 'diff', kind: 'guard', argv: [DIFF_GUARDS_COMMAND] }
+  const passedOn = (gate: GateDef, mergeBase: string): GateReceipt => ({ gateId: gate.id, kind: gate.kind, tip: TIP, commandHash: gateCommandHash(gate, mergeBase), mergeBase, exit: 0, timedOut: false, passed: true, durationMs: 1, logPath: '', logTail: '', at: T0 })
+
+  it('does not run a diff guard again that passed for the tip and the merge base, and does for another merge base', async () => {
+    const { dir, world, deps, pass } = setup([session('s1'), tree()])
+    world.policy = policyWith({ example: { base: 'main', gates: [REQUIRED_GUARD] } })
+    await pass({ settings: gateSettings })
+    assert.deepEqual([world.started.length, world.started[0].mergeBase], [1, BASE_SHA])
+    world.job = null
+    const record = recordOf(dir, 's1')
+    writeRecord(deps.paths, withReceipts(withIntent(record, null), [passedOn(REQUIRED_GUARD, BASE_SHA)]), record.rev)
+    world.now += 2 * MINUTE
+    await pass({ settings: gateSettings })
+    assert.equal(world.started.length, 1)
+    assert.notEqual(recordOf(dir, 's1').state, 'gates_due')
+    world.trees.set('/work/s1', tree({ mergeBase: 'f'.repeat(40) }))
+    world.now += 2 * MINUTE
+    await pass({ settings: gateSettings })
+    assert.equal(world.started.length, 2)
+  })
+
+  it('starts no diff guard while the merge base is not known, and runs the other gates', async () => {
+    const { dir, world, pass } = setup([session('s1'), tree({ mergeBase: null })])
+    world.policy = policyWith({ example: { base: 'main', gates: [REQUIRED_GUARD] } })
+    await pass({ settings: gateSettings })
+    assert.deepEqual([world.started.length, recordOf(dir, 's1').state], [0, 'gates_due'])
+    world.policy = policyWith({ example: { base: 'main', gates: [LINT, REQUIRED_GUARD, { ...REQUIRED_GUARD, id: 'advice', required: false }] } })
+    world.now += 2 * MINUTE
+    await pass({ settings: gateSettings })
+    assert.deepEqual(world.started.map((r) => r.gates.map((g) => g.id)), [['lint']])
+  })
+
+  it('binds the run to what was decided', async () => {
+    const { dir, world, pass } = setup([session('s1'), tree()])
+    world.policy = WITH_GATES
+    await pass({ settings: gateSettings })
+    const intent = recordOf(dir, 's1').intent
+    assert.equal(intent?.requestKey, world.started[0].requestKey)
+    assert.deepEqual(intent?.binding, {
+      project: 'example',
+      worktreePath: path.resolve('/work/s1'),
+      branch: 'feat-x',
+      tip: TIP,
+      policySha256: WITH_GATES.approvedSha256,
+      commands: { lint: gateCommandHash(LINT), guards: gateCommandHash(GUARDS) }
+    })
+  })
+
+  const TWO_PROJECTS = policyWith({ example: { base: 'main', gates: [LINT] }, other: { base: 'main', gates: [{ ...LINT, argv: ['lint-other'] }] } })
+  const rebound: Array<[string, (w: FakeWorld) => void, RegExp]> = [
+    ['the session moved to another project at the same commit', (w) => void Object.assign(w.sessions[0], { project: 'other', worktree: '/work/other' }), /another project or worktree/],
+    ['the worktree is on another branch at the same commit', (w) => void w.trees.set('/work/s1', tree({ branch: 'feat-y', upstream: 'origin/feat-y' })), /branch/],
+    ['the tip moved', (w) => void w.trees.set('/work/s1', tree({ tip: 'd'.repeat(40) })), /tip|commit/],
+    ['other rules were approved', (w) => void (w.policy = { ...TWO_PROJECTS, approvedSha256: 'e'.repeat(64) }), /rules/],
+    ['a command changed', (w) => void (w.policy = policyWith({ example: { base: 'main', gates: [{ ...LINT, argv: ['lint', '--all'] }] } })), /command/],
+    ['gate runs were switched off', (w) => void (w.settingsNow = actSettings()), /./]
+  ]
+  for (const [name, change, why] of rebound) {
+    it(`calls the run off when ${name} in between`, async () => {
+      const { dir, world, pass, journal } = setup([session('s1'), tree()])
+      world.trees.set('/work/other', tree())
+      world.policy = TWO_PROJECTS
+      let lists = 0
+      world.onCli = (args) => {
+        if (args[0] === 'agent' && ++lists === 2) change(world)
+      }
+      await pass({ settings: actSettings({ driverRunGates: true, driverActProjects: 'example,other' }) })
+      assert.deepEqual([world.started.length, recordOf(dir, 's1').intent], [0, null])
+      assert.match(journal('run-gates')[0].detail ?? '', why)
+    })
+  }
+
+  it('clears the intent of a run that is not the job in flight', async () => {
+    const { dir, world, pass } = setup([session('s1'), tree()])
+    world.policy = WITH_GATES
+    await pass({ settings: gateSettings })
+    world.job = { ...world.job!, requestKey: 'another run' }
+    world.now += 2 * MINUTE
+    await pass({ settings: gateSettings })
+    assert.equal(recordOf(dir, 's1').intent, null)
   })
 
   it('takes a run as due again when its job is gone', async () => {

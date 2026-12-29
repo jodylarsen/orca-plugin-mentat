@@ -7,8 +7,8 @@ import path from 'node:path'
 import { runGates, type GateRunDeps, type GateRunOutcome } from './driver-gate-runner'
 import type { Hold } from './driver-lock-keeper'
 import { GATE_RETRY_MS } from './driver-pass-facts'
-import { changeRecord, errorText, type GateRunRequest } from './driver-pass-run'
-import { appendJournal, recordFileName, type DriverPaths } from './driver-store'
+import { changeRecord, errorText, type GateJobInFlight, type GateRunRequest } from './driver-pass-run'
+import { appendJournal, readRecord, recordFileName, type DriverPaths } from './driver-store'
 import type { DriverMode, DriverRecord, GateReceipt, JournalEntry } from './driver-types'
 import { createSemaphore } from './pr-lifecycle-test'
 import { withIntent, withReceipts } from './session-driver'
@@ -20,13 +20,15 @@ export interface GateJobDeps {
   runCommand: GateRunDeps['runCommand']
   git: GateRunDeps['git']
   hold: () => Hold
+  /** Why gates may not run now for this request (switched off, paused, other rules), or null. Asked before every gate. */
+  mayRun: (request: GateRunRequest) => string | null
   onError: (what: string) => void
   /** The receipts are stored. */
   onDone: () => void
 }
 
 export interface GateJob {
-  current(): Pick<GateRunRequest, 'key' | 'tip'> | null
+  current(): GateJobInFlight | null
   start(request: GateRunRequest): boolean
   /** Why the gates are not run again yet at this commit: the last run was given up a short time ago. */
   gaveUp(key: string, tip: string): string | null
@@ -48,13 +50,18 @@ function resultEntries(record: DriverRecord, outcome: GateRunOutcome, at: number
   const base = { at, key: record.key, ...(record.label ? { label: record.label } : {}), to: record.state, rule: 'run-gates' as const, event: 'gate-result' as const, mode }
   return [
     ...outcome.receipts.map((r): JournalEntry => ({ ...base, ...receiptText(r) })),
+    ...(outcome.calledOff ? [{ ...base, result: 'unknown' as const, detail: `the gate run was called off: ${outcome.calledOff}` }] : []),
     ...(outcome.voided ? [{ ...base, result: 'unknown' as const, detail: `the gate run was given up: ${outcome.voided}` }] : [])
   ]
 }
 
+type Held = Extract<Hold, { ok: true }>
+const REPLACED = 'another action took the place of this gate run'
+const isOurs = (record: DriverRecord, { requestKey }: GateRunRequest): boolean => record.intent?.action === 'run-gates' && record.intent.requestKey === requestKey
+
 export function createGateJob(deps: GateJobDeps): GateJob {
   const slot = createSemaphore(1)
-  let job: Pick<GateRunRequest, 'key' | 'tip'> | null = null
+  let job: GateJobInFlight | null = null
   let ending: Promise<void> = Promise.resolve()
   let stopped = false
   /** Per session, its last run that was given up. Without the wait it would start again at once, for ever. */
@@ -70,11 +77,20 @@ export function createGateJob(deps: GateJobDeps): GateJob {
     return deps.runCommand(opts)
   }
 
+  /** Why the run must not go on: the lock, the owner's switches, or another action in place of this one. */
+  const stopReason = (request: GateRunRequest, held: Held): string | null => {
+    const why = stopped ? 'the driver was stopped' : (held.lost() ?? deps.mayRun(request))
+    if (why) return why
+    const { record, error } = readRecord(deps.paths, request.key, deps.now())
+    if (!record) return error ?? 'the record is gone'
+    return isOurs(record, request) ? null : REPLACED
+  }
+
   const storeResult = (request: GateRunRequest, outcome: GateRunOutcome): void => {
     const now = deps.now()
     const res = changeRecord(deps.paths, request.key, now, (record) => {
-      const mine = record.intent?.action === 'run-gates'
-      return withReceipts(mine ? withIntent(record, null) : record, outcome.receipts)
+      if (!isOurs(record, request)) throw new Error(REPLACED)
+      return withReceipts(withIntent(record, null), outcome.receipts, request.currentHashes)
     })
     if ('error' in res) {
       deps.onError(`the gate results of ${request.key} could not be stored: ${res.error}`)
@@ -83,19 +99,21 @@ export function createGateJob(deps: GateJobDeps): GateJob {
     appendJournal(deps.paths, resultEntries(res.record, outcome, now, deps.mode()))
   }
 
-  const run = async (request: GateRunRequest, release: () => void): Promise<void> => {
+  const run = async (request: GateRunRequest, held: Held): Promise<void> => {
     try {
       const logDir = path.join(deps.paths.gateLogsDir, recordFileName(request.key).replace(/\.json$/, ''))
       const { worktreePath, tip, mergeBase, gates } = request
-      const outcome = await runGates({ worktreePath, tip, ...(mergeBase ? { mergeBase } : {}), gates, deps: { runCommand, git: deps.git, now: deps.now, logDir, slot } })
+      const outcome = await runGates({ worktreePath, tip, ...(mergeBase ? { mergeBase } : {}), gates, mayContinue: () => stopReason(request, held), deps: { runCommand, git: deps.git, now: deps.now, logDir, slot } })
       noteEnd(request, outcome.voided)
-      if (!stopped) storeResult(request, outcome)
+      const lost = held.lost()
+      if (lost) deps.onError(`the gate results of ${request.key} were dropped: ${lost}`)
+      else if (!stopped) storeResult(request, outcome)
     } catch (err: unknown) {
       noteEnd(request, errorText(err))
       deps.onError(`the gate run of ${request.key} broke off: ${errorText(err)}`)
     } finally {
       job = null
-      release()
+      held.release()
     }
     if (!stopped) deps.onDone()
   }
@@ -106,8 +124,8 @@ export function createGateJob(deps: GateJobDeps): GateJob {
       if (job || stopped) return false
       const held = deps.hold()
       if (!held.ok) return false
-      job = { key: request.key, tip: request.tip }
-      ending = run(request, held.release)
+      job = { key: request.key, tip: request.tip, requestKey: request.requestKey }
+      ending = run(request, held)
       return true
     },
     gaveUp(key, tip): string | null {

@@ -5,13 +5,14 @@
  * Every action has the same order: the intent goes to disk, everything is read again and decided
  * again, and only the same decision on fresh facts is carried out. Escalations send nothing.
  */
+import { isDeepStrictEqual } from 'node:util'
 import { listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
 import { gitFactProblem } from './driver-git'
-import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, readWorld, sessionLabel, usableReceipts, type FactContext, type Target, type World } from './driver-pass-facts'
-import { entryFor, errorText, journal, updateOutcome, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
+import { LOCAL_HOST, collectRemoteFacts, completeFacts, canonicalPath, createGitReader, readWorld, sessionLabel, type RemoteFacts, type FactContext, type Target, type World } from './driver-pass-facts'
+import { entryFor, errorText, journal, updateOutcome, type GateRunRequest, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
 import { readRecord } from './driver-store'
-import type { DriverAction, DriverDecision, DriverRecord, SessionFacts, SessionIdentity } from './driver-types'
-import { dueAdvisoryGates } from './quality-gates'
+import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, SessionFacts, SessionIdentity } from './driver-types'
+import { dueAdvisoryGates, gateCommandHash, isDiffGuardsGate } from './quality-gates'
 import { decideSession, recordNudge, withIntent } from './session-driver'
 import { workStateLabel } from './work-states'
 
@@ -71,7 +72,8 @@ interface SecondLook {
   facts: SessionFacts
   decision: DriverDecision
   record: DriverRecord
-  mergeBase: string | null
+  remote: RemoteFacts
+  policySha256: string
 }
 
 async function draftProblem(run: PassRun, { kind, handle = '' }: SessionIdentity): Promise<string | null> {
@@ -141,7 +143,7 @@ async function lookAgain(run: PassRun, o: Outcome): Promise<SecondLook | string>
   const job = deps.gateJob()
   const facts = completeFacts({ ctx: { ...context.ctx, settings }, world, target, remote, record, gatesRunning: job?.key === judged.key && job.tip === remote.git?.tip, now })
   const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings, now })
-  return deps.mayAct(target.identity.project) ?? { target, facts, decision, record, mergeBase: remote.mergeBase }
+  return deps.mayAct(target.identity.project) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }
 }
 
 const changedReason = (d: DriverDecision): string => d.held ?? `the work is now ${workStateLabel(d.state)}`
@@ -155,10 +157,10 @@ async function secondLook(run: PassRun, o: Outcome): Promise<SecondLook | string
   }
 }
 
-function writeIntent(run: PassRun, o: Outcome, action: 'nudge' | 'run-gates'): string | null {
+function writeIntent(run: PassRun, o: Outcome, action: 'nudge' | 'run-gates', binding?: GateBinding): string | null {
   const requestKey = run.deps.requestKey()
   const { rule, factsKey } = o.decision
-  const ok = updateOutcome(run, o, (r) => withIntent(r, { action, rule, factsKey, requestKey, startedAt: run.deps.now() }))
+  const ok = updateOutcome(run, o, (r) => withIntent(r, { action, rule, factsKey, requestKey, startedAt: run.deps.now(), ...(binding ? { binding } : {}) }))
   return ok ? requestKey : null
 }
 
@@ -228,34 +230,66 @@ export async function sendNudges(run: PassRun): Promise<void> {
 // Gate runs
 // ---------------------------------------------------------------------------
 
-/** Start the gate job; false when it was called off. */
-async function startOne(run: PassRun, o: Outcome, planned: GateRun): Promise<boolean> {
-  if (!writeIntent(run, o, 'run-gates')) return false
-  const look = await secondLook(run, o)
-  const action = typeof look === 'string' ? undefined : gateRunOf(look.decision)
-  if (typeof look === 'string' || !action || action.tip !== planned.tip) {
-    cancel(run, o, 'run-gates', typeof look === 'string' ? look : changedReason(look.decision))
-    return false
-  }
-  const { policy } = o.remote
-  const wanted = new Set([...action.gates, ...dueAdvisoryGates(policy, action.tip, usableReceipts(look.record.receipts, run.deps.now()))])
-  const gates = (policy?.gates ?? []).filter((g) => wanted.has(g.id))
-  const { key, worktreePath } = look.target.identity
+/** What a decision to run gates comes down to: the gates, and everything they were decided on. */
+interface GatePlan {
+  gates: GateDef[]
+  binding: GateBinding
+}
+
+function gatePlan({ identity }: Target, action: GateRun, remote: RemoteFacts, record: DriverRecord, policySha256: string, now: number): GatePlan {
+  const { policy, mergeBase, git } = remote
+  const wanted = new Set([...action.gates, ...dueAdvisoryGates(policy, action.tip, record.receipts, { mergeBase, now })])
+  // Without a merge base a diff guard settles nothing.
+  const gates = (policy?.gates ?? []).filter((g) => wanted.has(g.id) && (mergeBase || !isDiffGuardsGate(g)))
+  const commands = Object.fromEntries(gates.map((g) => [g.id, gateCommandHash(g, mergeBase)]))
+  return { gates, binding: { project: identity.project, worktreePath: canonicalPath(identity.worktreePath), branch: git?.branch ?? '', tip: action.tip, policySha256, commands } }
+}
+
+const BOUND_TO: ReadonlyArray<[keyof GateBinding, string]> = [
+  ['project', 'project'],
+  ['worktreePath', 'worktree'],
+  ['branch', 'branch'],
+  ['tip', 'tip'],
+  ['policySha256', 'approved project rules'],
+  ['commands', 'commands']
+]
+
+/** What of the decision no longer holds, or null. */
+function bindingProblem(before: GateBinding, now: GateBinding): string | null {
+  const changed = BOUND_TO.find(([field]) => !isDeepStrictEqual(before[field], now[field]))
+  return changed ? `the ${changed[1]} changed` : null
+}
+
+/** The request, made from the second look only, or why the run is off. */
+async function gateRequest(run: PassRun, look: SecondLook | string, planned: GatePlan, requestKey: string): Promise<GateRunRequest | string> {
+  if (typeof look === 'string') return look
+  const action = gateRunOf(look.decision)
+  const { identity } = look.target
+  if (!action) return changedReason(look.decision)
+  const { gates, binding } = gatePlan(look.target, action, look.remote, look.record, look.policySha256, run.deps.now())
+  const changed = bindingProblem(planned.binding, binding)
+  if (changed) return changed
   // The gate runner runs `git status` itself, which would start a program the worktree's configuration names.
-  const problem = await gitFactProblem(run.deps.git, worktreePath)
+  const problem = await gitFactProblem(run.deps.git, identity.worktreePath)
   if (problem) {
-    run.errors.push(`${sessionLabel(look.target.identity)}: the gates were not started: ${problem}`)
-    cancel(run, o, 'run-gates', problem)
-    return false
+    run.errors.push(`${sessionLabel(identity)}: the gates were not started: ${problem}`)
+    return problem
   }
-  const started = run.deps.startGateRun({ key, worktreePath, tip: action.tip, ...(look.mergeBase ? { mergeBase: look.mergeBase } : {}), gates })
-  if (!started) {
-    cancel(run, o, 'run-gates', 'another gate run is in progress')
-    return false
-  }
+  const { mergeBase, policy } = look.remote
+  const currentHashes = new Set((policy?.gates ?? []).map((g) => gateCommandHash(g, mergeBase)))
+  return { key: identity.key, requestKey, identity, policySha256: look.policySha256, worktreePath: binding.worktreePath, tip: action.tip, ...(mergeBase ? { mergeBase } : {}), gates, currentHashes }
+}
+
+/** Start the gate job; it asks again before each gate whether it may go on. */
+async function startOne(run: PassRun, o: Outcome, action: GateRun): Promise<void> {
+  const planned = gatePlan(o.target, action, o.remote, o.record, run.policySha256, run.now)
+  const requestKey = writeIntent(run, o, 'run-gates', planned.binding)
+  if (!requestKey) return
+  const request = await gateRequest(run, await secondLook(run, o), planned, requestKey)
+  if (typeof request === 'string') return cancel(run, o, 'run-gates', request)
+  if (!run.deps.startGateRun(request)) return cancel(run, o, 'run-gates', 'another gate run is in progress')
   run.started += 1
-  journal(run, [entryFor(run, o, { event: 'run-gates', result: 'done', detail: gates.map((g) => g.id).join(', ') })])
-  return true
+  journal(run, [entryFor(run, o, { event: 'run-gates', result: 'done', detail: request.gates.map((g) => g.id).join(', ') })])
 }
 
 /** Start one gate job, for the session idle longest. The others wait: one runs on the machine at a time. */

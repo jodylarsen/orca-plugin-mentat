@@ -73,7 +73,7 @@ function lastRuntimeId(deps: DriverPassDeps): string | undefined {
 function recoverIntent(run: PassRun, record: DriverRecord | null): { record: DriverRecord | null; recovered: boolean } {
   const intent = record?.intent
   if (!record || !intent) return { record, recovered: false }
-  if (intent.action === 'run-gates' && run.deps.gateJob()?.key === record.key) return { record, recovered: false }
+  if (intent.action === 'run-gates' && run.deps.gateJob()?.requestKey === intent.requestKey) return { record, recovered: false }
   const cleared = withIntent(record, null)
   if (intent.action !== 'nudge') return { record: cleared, recovered: false }
   return { record: recordNudge(cleared, { at: intent.startedAt, rule: intent.rule, factsKey: intent.factsKey, result: 'unknown' }), recovered: true }

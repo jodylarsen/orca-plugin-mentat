@@ -9,7 +9,7 @@ import { createLockKeeper, LOCK_REFRESH_MS } from './driver-lock-keeper'
 import { MAX_POLICY_BYTES, readApprovedPolicy } from './driver-policy-store'
 import { EVENT_GAP_MS, NOTE_HEADING, POKE_DELAY_MS, createDriverService, type DriverService, type DriverServiceDeps } from './driver-service'
 import { driverSettingsFrom } from './driver-settings'
-import { appendJournal, driverPaths, readHeartbeat, readJournalTail, type DriverPaths } from './driver-store'
+import { appendJournal, driverPaths, readHeartbeat, readJournalTail, writeRecord, type DriverPaths } from './driver-store'
 import type { PluginSettings } from './protocol'
 import type { TestRunResult } from './pr-lifecycle-test'
 import { policySha256 } from './quality-gates'
@@ -312,6 +312,66 @@ describe('the gate job', () => {
     assert.match(s.service.view()?.error ?? '', /Session s1: the last gate run was given up: after gate lint: the worktree has uncommitted/)
     await s.timers.advance(20 * MINUTE)
     assert.equal(s.gateCalls.length, 2)
+  })
+
+  const whileRunning: Array<[string, (s: Awaited<ReturnType<typeof started>>) => void, RegExp]> = [
+    ['the driver is switched off', (s) => void (s.state.plugin = { ...s.state.plugin, driverMode: 'off' }), /the mode is now off/],
+    ['gate runs are switched off', (s) => void (s.state.plugin = { ...s.state.plugin, driverRunGates: false }), /gate runs are off/],
+    ['the project is taken off the list', (s) => void (s.state.plugin = { ...s.state.plugin, driverActProjects: '' }), /no longer act/],
+    ['the project is paused', (s) => void s.world.paused.add('example'), /paused/],
+    ['the pauses cannot be read', (s) => void (s.world.holdError = 'damaged'), /damaged/],
+    ['other rules are approved', (s) => approveOther(s), /rules/]
+  ]
+  const approveOther = (s: Awaited<ReturnType<typeof started>>): void => {
+    const text = RULES.replace('"test"]', '"test","--all"]')
+    fs.writeFileSync(s.policyFile, text)
+    void s.service.approvePolicy(policySha256(text))
+  }
+  for (const [name, change, why] of whileRunning) {
+    it(`starts no further command once ${name}, and keeps the result it has`, async () => {
+      const s = await started()
+      change(s)
+      s.gateCalls[0].finish()
+      await s.timers.settle()
+      assert.equal(s.gateCalls.length, 1)
+      const record = recordOf(s.dir, 's1')
+      assert.deepEqual([record.intent, record.receipts.map((r) => r.gateId)], [null, ['lint']])
+      assert.match(readJournalTail(s.deps.paths, 5).find((e) => e.event === 'gate-result' && e.result === 'unknown')?.detail ?? '', why)
+    })
+  }
+
+  it('goes on without a wait after a run that was called off', async () => {
+    const s = await started()
+    s.world.paused.add('example')
+    s.gateCalls[0].finish()
+    await s.timers.settle()
+    s.world.paused.clear()
+    await s.timers.advance(INTERVAL)
+    assert.deepEqual(s.gateCalls.map((c) => c.argv), [['lint'], ['test']])
+  })
+
+  it('stores nothing and starts nothing once another process has the lock, and leaves its intent alone', async () => {
+    const s = await started()
+    fs.rmSync(s.deps.paths.lockPath)
+    otherProcess(s.deps.paths, s.world.now)
+    const record = recordOf(s.dir, 's1')
+    writeRecord(s.deps.paths, { ...record, intent: { ...record.intent!, requestKey: 'theirs' } }, record.rev)
+    s.gateCalls[0].finish()
+    await s.timers.settle()
+    const after = recordOf(s.dir, 's1')
+    assert.deepEqual([s.gateCalls.length, after.receipts, after.intent?.requestKey], [1, [], 'theirs'])
+  })
+
+  it('stops when the lock was lost and taken again by a pass of this process', async () => {
+    const s = await started()
+    fs.rmSync(s.deps.paths.lockPath)
+    const lock = otherProcess(s.deps.paths, s.world.now)
+    await s.timers.advance(LOCK_REFRESH_MS)
+    lock.release()
+    await s.service.passNow()
+    s.gateCalls[0].finish()
+    await s.timers.settle()
+    assert.deepEqual([s.gateCalls.map((c) => c.argv).filter(([name]) => name === 'test').length, recordOf(s.dir, 's1').receipts], [0, []])
   })
 
   it('drops the result after stop and starts no further command', async () => {

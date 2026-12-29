@@ -16,7 +16,8 @@ export interface LockKeeperDeps {
   onError: (what: string) => void
 }
 
-export type Hold = { ok: true; release: () => void } | { ok: false; reason: string }
+/** `lost`: why this very hold no longer protects its user, looked up on disk; null while it does. */
+export type Hold = { ok: true; release: () => void; lost: () => string | null } | { ok: false; reason: string }
 
 export interface LockKeeper {
   hold(): Hold
@@ -39,15 +40,22 @@ export function createLockKeeper(deps: LockKeeperDeps): LockKeeper {
     if (timer !== null) deps.clearTimer(timer)
     timer = null
   }
-  const refresh = (): void => {
-    timer = null
-    if (!lock || lostWhy) return
+  /** Whether the lock file is still this process's, looked up now. */
+  const verify = (): string | null => {
+    if (!lock) return 'the driver lock is not held'
+    if (lostWhy) return lostWhy
     try {
       if (!lock.refresh()) lostWhy = 'another process took the driver lock over'
     } catch (err: unknown) {
       lostWhy = 'the driver lock could not be refreshed'
       report(lostWhy, err)
     }
+    return lostWhy
+  }
+  const refresh = (): void => {
+    timer = null
+    if (!lock || lostWhy) return
+    verify()
     schedule()
   }
   const schedule = (): void => {
@@ -79,9 +87,12 @@ export function createLockKeeper(deps: LockKeeperDeps): LockKeeper {
       const refused = acquire()
       if (refused) return { ok: false, reason: refused }
       users += 1
+      const mine = lock
       let released = false
       return {
         ok: true,
+        // A lock taken again after a loss does not give back what may have happened in between.
+        lost: () => (lock !== mine ? 'the driver lock was lost meanwhile' : verify()),
         release: () => {
           if (released) return
           released = true

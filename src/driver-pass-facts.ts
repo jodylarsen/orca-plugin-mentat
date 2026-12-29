@@ -3,6 +3,8 @@
  * who is who, what holds a session back, and the facts about one session's worktree, pull request and
  * review. Nothing is written or sent here. A read that fails is unknown, never "none".
  */
+import fs from 'node:fs'
+import path from 'node:path'
 import {
   holdFact,
   listSessions,
@@ -25,7 +27,6 @@ import type {
   DriverPolicyConfig,
   DriverRecord,
   DriverSettings,
-  GateReceipt,
   GitFact,
   HoldFact,
   ProjectPolicy,
@@ -41,7 +42,7 @@ import { adoptWork, effectiveDefaultCriteria } from './work-item'
 
 /** Only sessions of this machine's Orca are driven in this version. */
 export const LOCAL_HOST = 'local'
-/** A gate that could not be started is tried again after this long. */
+/** A gate run that was given up is tried again after this long. */
 export const GATE_RETRY_MS = 30 * 60_000
 
 /** What the driver remembers between passes. Losing it costs a repeated journal line or a longer idle wait, nothing else. */
@@ -304,11 +305,6 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   return { git, mergeBase, policy, pr, prSource, review, reviewSource, ...(problem ? { problem } : {}) }
 }
 
-/** Receipts that still count: a gate that could not be started is tried again after a while. */
-export function usableReceipts(receipts: readonly GateReceipt[], now: number): GateReceipt[] {
-  return receipts.filter((r) => r.exit !== null || r.timedOut || now - r.at < GATE_RETRY_MS)
-}
-
 /**
  * Since when the session has its status. Orca's own update time moves with every turn, so a turn
  * that began and ended between two passes starts the idle time again.
@@ -386,9 +382,19 @@ export function completeFacts(input: {
     review,
     reviewSource,
     gates: git
-      ? planGates({ policy, approved: ctx.rulesApproved, tip: git.tip, receipts: usableReceipts(record?.receipts ?? [], now), running: gatesRunning })
+      ? planGates({ policy, approved: ctx.rulesApproved, tip: git.tip, mergeBase: remote.mergeBase, now, receipts: record?.receipts ?? [], running: gatesRunning })
       : null,
     files: files.length > 0 ? (ctx.deps.readFiles ?? readFileFacts)(identity.worktreePath, files) : {}
+  }
+}
+
+/** The folder a path stands for, links resolved, so that two spellings of one worktree are the same. */
+export function canonicalPath(folder: string): string {
+  try {
+    return fs.realpathSync.native(folder)
+  } catch {
+    // Not there, or not to be read: compared as it is written.
+    return path.resolve(folder)
   }
 }
 

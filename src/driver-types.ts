@@ -572,6 +572,19 @@ export interface PastWork {
   leftAt: number
 }
 
+/** What a gate run was decided on. The run is called off when any of it differs right before the start. */
+export interface GateBinding {
+  project: string
+  /** With links resolved. */
+  worktreePath: string
+  branch: string
+  tip: string
+  /** sha256 of the approved rules the commands come from. */
+  policySha256: string
+  /** Command hash of every gate of the run, by gate ID. */
+  commands: Record<string, string>
+}
+
 /** Written before an action is carried out, cleared after its result is recorded (crash safety). */
 export interface DriverIntent {
   action: DriverAction['kind']
@@ -580,6 +593,8 @@ export interface DriverIntent {
   /** Stable key for the request, so a retry after a crash replays instead of repeating. */
   requestKey: string
   startedAt: number
+  /** `run-gates` only. */
+  binding?: GateBinding
 }
 
 export interface DriverRecord {

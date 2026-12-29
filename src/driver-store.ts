@@ -187,7 +187,9 @@ const isWork = shape({
   rev: optional(isCount),
   exitAskedTip: optional(isText)
 })
-const isIntent = shape({ action: isText, rule: isText, factsKey: isText, requestKey: isText, startedAt: isNumber })
+const isCommands: Check = value => isObject(value) && Object.keys(value).length <= MAX_LIST && Object.values(value).every(isText)
+const isBinding = shape({ project: isText, worktreePath: isText, branch: isText, tip: isText, policySha256: isText, commands: isCommands })
+const isIntent = shape({ action: isText, rule: isText, factsKey: isText, requestKey: isText, startedAt: isNumber, binding: optional(isBinding) })
 const isTextList = listOf(isText, MAX_LIST)
 const isRoundCap = shape({ rule: oneOf(['fix-gates', 'fix-ci', 'fix-review']), tip: isText, reason: isText, at: isNumber })
 const isPastWork = shape({ work: isWork, failedGateTips: isTextList, failedCiHeads: isTextList, roundCap: optional(isRoundCap), leftAt: isNumber })

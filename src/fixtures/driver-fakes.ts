@@ -4,7 +4,7 @@ import * as path from 'node:path'
 import type { HoldSources, RoleSources } from '../driver-facts'
 import type { GitRunner } from '../driver-git'
 import { createDriverMemory } from '../driver-pass-facts'
-import type { DriverPassDeps, GateRunRequest, NudgeRequest, NudgeSendResult } from '../driver-pass-run'
+import type { DriverPassDeps, GateJobInFlight, GateRunRequest, NudgeRequest, NudgeSendResult } from '../driver-pass-run'
 import type { PolicyState } from '../driver-policy-store'
 import { driverSettingsFrom, DRIVER_SETTING_DEFAULTS, type DriverRuntimeSettings } from '../driver-settings'
 import { driverPaths, readRecord } from '../driver-store'
@@ -26,6 +26,8 @@ export interface FakeTree {
   upstream: string | null
   ahead: number | null
   aheadOfBase: number
+  /** Null when git finds no merge base. */
+  mergeBase: string | null
   merged: boolean
   origin: string
   fails?: boolean
@@ -57,6 +59,7 @@ export const tree = (over: Partial<FakeTree> = {}): FakeTree => ({
   upstream: 'origin/feat-x',
   ahead: 0,
   aheadOfBase: 1,
+  mergeBase: BASE_SHA,
   merged: false,
   origin: 'https://forge.example/owner/repo.git',
   ...over
@@ -140,7 +143,7 @@ export class FakeWorld {
   questions = new Set<string>()
   holdError = ''
   policy: PolicyState = EMPTY_POLICY
-  job: Pick<GateRunRequest, 'key' | 'tip'> | null = null
+  job: GateJobInFlight | null = null
   lockHeld = false
   stopReason: string | null = null
   /** The settings from now on, when they changed during a pass. */
@@ -238,7 +241,7 @@ function gitAnswer(t: FakeTree, command: string): { code: number; stdout: string
   if (command.startsWith('show-ref')) return { code: command.endsWith('refs/remotes/origin/main') ? 0 : 1, stdout: '' }
   if (command.startsWith('rev-list')) return ok(`${t.aheadOfBase}\n`)
   if (command.startsWith('merge-base --is-ancestor')) return { code: t.merged ? 0 : 1, stdout: '' }
-  if (command.startsWith('merge-base')) return ok(`${BASE_SHA}\n`)
+  if (command.startsWith('merge-base')) return t.mergeBase === null ? { code: 1, stdout: '' } : ok(`${t.mergeBase}\n`)
   if (command.startsWith('for-each-ref')) return ok(t.upstream ? `origin refs/remotes/${t.upstream}\n` : ' \n')
   if (command.includes('ls-files')) return ok('')
   if (command.startsWith('log')) return ok(`${Math.floor((T0 - HOUR) / 1000)}\n`)
@@ -288,7 +291,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     startGateRun: (request) => {
       if (world.job) return false
       world.started.push(request)
-      world.job = { key: request.key, tip: request.tip }
+      world.job = request
       return true
     },
     notify: (_title, body) => void world.notes.push(body),

@@ -5,14 +5,14 @@
  * Passes, the end of a gate job and the owner's actions all change records in one synchronous step
  * (`changeRecord`), so none can lose another's change and the owner never waits for a pass.
  */
-import { turnOutcomeFromEvent } from './driver-facts'
+import { holdFact, turnOutcomeFromEvent } from './driver-facts'
 import { cleanUpDriverFiles, type CleanupFs } from './driver-cleanup'
 import { createGateJob, type GateJobDeps } from './driver-gate-job'
 import type { LockDeps } from './driver-lock'
 import { createLockKeeper } from './driver-lock-keeper'
 import { HOUR_MS } from './driver-pass-actions'
 import { createDriverMemory, type FactDeps } from './driver-pass-facts'
-import { changeRecord, errorText } from './driver-pass-run'
+import { changeRecord, errorText, type GateRunRequest } from './driver-pass-run'
 import { approvePolicy, policyState } from './driver-policy-store'
 import { runDriverPass, type DriverPassDeps, type DriverPassResult } from './driver-runner'
 import type { DriverRuntimeSettings } from './driver-settings'
@@ -131,6 +131,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     runCommand: deps.runCommand,
     git: deps.facts.git,
     hold: () => keeper.hold(),
+    mayRun: (request) => mayRunGates(request),
     onError: report,
     onDone: () => {
       deps.onView(true)
@@ -157,6 +158,21 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     if (mode !== 'act') return `the mode is now ${mode}`
     if (!actProjects.has(project)) return 'the driver may no longer act in this project'
     return keeper.lost()
+  }
+
+  /** Why the gates of a run that began may not go on: what the owner switched since. The lock is the job's to check. */
+  const mayRunGates = ({ identity, policySha256 }: GateRunRequest): string | null => {
+    const settings = deps.settings()
+    if (settings.mode !== 'act') return `the mode is now ${settings.mode}`
+    if (!settings.runGates) return 'gate runs are off now'
+    if (!settings.actProjects.has(identity.project)) return 'the driver may no longer act in this project'
+    const rules = policyState({ paths, policyFile: settings.policyFile })
+    if (rules.approvedSha256 !== policySha256) return 'the approved project rules changed'
+    const holds = deps.facts.holds()
+    if ('error' in holds) return `what holds sessions back could not be read (${holds.error})`
+    const { projectPaused, agentPaused, projectExcluded } = holdFact(identity, holds.sources)
+    if (projectPaused || agentPaused) return `the ${projectPaused ? 'project' : 'session'} is paused`
+    return projectExcluded ? 'the project is excluded' : null
   }
 
   const passDeps = (settings: DriverRuntimeSettings, carriedErrors: string[]): DriverPassDeps => ({

@@ -26,11 +26,21 @@ export interface NudgeSendResult {
 
 export interface GateRunRequest {
   key: string
+  /** The intent this run carries out. */
+  requestKey: string
+  identity: SessionIdentity
+  /** sha256 of the approved rules the gates come from. */
+  policySha256: string
   worktreePath: string
   tip: string
   mergeBase?: string
   gates: GateDef[]
+  /** Command hashes of all the project's gates as they are now. */
+  currentHashes: ReadonlySet<string>
 }
+
+/** The gate job in flight, as the passes see it. */
+export type GateJobInFlight = Pick<GateRunRequest, 'key' | 'tip' | 'requestKey'>
 
 export interface DriverPassDeps extends FactDeps {
   paths: DriverPaths
@@ -51,7 +61,7 @@ export interface DriverPassDeps extends FactDeps {
   nudgeTimes: () => readonly number[]
   noteNudge: (at: number) => void
   /** The gate job in flight, if any. */
-  gateJob: () => Pick<GateRunRequest, 'key' | 'tip'> | null
+  gateJob: () => GateJobInFlight | null
   /** Why the gates of this session are not run again yet at this commit, or null. */
   gatesGivenUp: (key: string, tip: string) => string | null
   /** Starts a gate job outside the pass; false when one is already in flight. */
