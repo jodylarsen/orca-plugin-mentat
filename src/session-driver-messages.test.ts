@@ -130,6 +130,11 @@ describe('a question that is not answered on the spot', () => {
     'choices': 'Choices:\n- old\n- new',
     'which one, with a colon': 'I do not know which one is right:\n- old\n- new',
     'which option, with a colon': `Tell me which option to take:\n${LONG_OPTIONS}`,
+    'a mark before a colon in a question for the owner': 'Which column goes?: the old one is unused.',
+    'a mark before a colon at the end': 'Drop the column?:\n- old\n- new',
+    'two marks at the end': 'Drop the column?? The old one is unused.',
+    'two marks with a space before them': 'Drop the column ?? The old one is unused.',
+    'a conditional in prose': 'It is now x ? y : z in the code.',
     'a heading that asks the owner': '## Which name do you prefer?\n- old\n- new',
     'a heading with nothing after it': 'The change is in.\n\n## Two names?',
     'a heading with only a closing line after it': '## Two names?\n\nLet me know.',
@@ -205,6 +210,14 @@ describe('a question that is not answered on the spot', () => {
     'a summary of decisions': 'Summary of decisions:\n- old stays',
     'verbs in a list of what was done': 'Fixed join, select and where:\n- a.ts\n- b.ts',
     'things there are': 'There are three new files:\n- a.ts\n- b.ts\n- c.ts',
+    'an optional member': 'The type foo?: string was added.',
+    'an optional member in brackets': 'The type { foo?: string } was added.',
+    'an optional member without a space': 'The type foo?:string was added.',
+    'optional access': 'It reads a?.b now.',
+    'an optional call': 'It calls done?.(x) now.',
+    'a fallback': 'It reads a ?? b now.',
+    'a mark before a bracket and a letter': 'The pattern (ab?)c was added.',
+    'a mark inside a word': 'The pattern colou?r was added.',
     'options that were removed': 'The change is in. These options were removed:\n- a\n- b',
     'a decision that was recorded': 'The decision is recorded:\n- old stays',
     'files that were selected': 'I picked the files that changed:\n- a.ts\n- b.ts',
@@ -230,7 +243,7 @@ describe('a question that is not answered on the spot', () => {
   })
 
   it('takes no longer than the length of the message', () => {
-    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ', 'why? a\n\n', 'BLOCKED:\n', 'BLOCKED: none\n', '* ', 'before a, ', 'there are ', '# why?\n\n1. a\n\n']) {
+    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ', '`', '` ', '`` `', '?-', 'a: ', 'pick a. ', 'why? a\n\n', 'BLOCKED:\n', 'BLOCKED: none\n', '* ', '?: x ', 'a ?? b ', 'before a, ', 'there are ', '# why?\n\n1. a\n\n']) {
       const started = process.hrtime.bigint()
       classifyLastMessage(part.repeat(200_000))
       offeredStep(`${part.repeat(200_000)}Shall I commit?`)

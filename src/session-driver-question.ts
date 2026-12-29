@@ -186,6 +186,16 @@ function endOfQuestion(run: string, isLast: boolean): boolean {
   return run.includes('?') && (isLast || /(?<!\()\?[^?]*(?:[(<\u2013\u2014]|--)/.test(run))
 }
 
+/**
+ * A question mark that is code in prose: "foo?: string", "done?.(x)", "a ?? b". `before` is the sentence up to it.
+ * In a question that begins like one or addresses the owner a mark before a colon still ends it.
+ */
+function isCodeMark(run: string, before: string, after: string): boolean {
+  if (run === '?:') return /^\s*\S/.test(after) && !WH_QUESTION_RE.test(undecorated(before)) && !ADDRESSES_OWNER_RE.test(before)
+  if (run === '??') return /\s$/.test(before) && /^\s+[\p{Ll}\p{N}]/u.test(after)
+  return run === '?.('
+}
+
 function endsStatement(run: string, isLast: boolean, before: string, next: string): boolean {
   if (run.includes('\u3002')) return true
   // A small letter after it goes on with the sentence.
@@ -199,7 +209,7 @@ function sentencesOf(text: string): Sentence[] {
   for (const { 0: run, index } of text.matchAll(/[^\p{L}\p{N}\s]+/gu)) {
     const end = index + run.length
     const isLast = end === text.length || /\s/.test(text[end])
-    const asks = endOfQuestion(run, isLast)
+    const asks = endOfQuestion(run, isLast) && !isCodeMark(run, text.slice(start, index), text.slice(end, end + 8))
     if (!asks && !endsStatement(run, isLast, text.slice(Math.max(start, index - 8), index), text.slice(end).trimStart().slice(0, 1))) continue
     sentences.push({ text: text.slice(start, end).trim(), asks })
     start = end

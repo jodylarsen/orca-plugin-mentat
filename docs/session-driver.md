@@ -519,7 +519,8 @@ asks for a choice and only list items, code and closing paragraphs follow it: it
 "choose", "select" or "decide" ("please" or a clause such as "Before I continue," may come before it), it is only a
 label ("Options:", "The options are:"), it says that there is a choice ("I see two options:", "There are two ways:"),
 or it has "which one", "which option" or "tell me which". "Added two new config options:" is a statement. A question mark inside
-inline code asks nothing, unless a backtick of its line is left over.
+inline code asks nothing, unless a backtick of its line is left over, and neither does one that is code in prose
+("foo?: string", "a?.b", "a ?? b"; "x ? y : z" does).
 
 Code is skipped only when it is certain where it is: the message was not cut and every fence is closed. Else
 its lines are read like any text. A fence is a line that, after at most three spaces, begins with three or more
@@ -1257,6 +1258,11 @@ Sessions:
   - an offer or a wait without a question mark in another language than English.
 - A question mark in a report (a yes/no question the agent answers itself, a wh-question with its answer in a
   list) can hold a session that asks nothing. It is then listed as waiting for the owner until its next turn.
+- A cut message of which only list items are left is held, also when they are dashes of a long report: that the
+  question over them was cut off cannot be ruled out.
+- Over finished work a refusal in plain words, without a line `BLOCKED: ...`, is no blocker: it does not hold the exit
+  routine, and is not put on the list for it. The exit routine is asked for once for a tip, so a refusal that is the
+  reply to that message brings no second one.
 - A session left waiting or blocked holds its worktree until it moves.
 - Repositories of Orca whose names differ only in case or in characters such as `_`, `.` and `é` are not driven until one is
   renamed or the others are excluded (§8). Of a group in which one has the canonical name, only that one can be left by exclusions.
