@@ -6,7 +6,7 @@ import { describe, it } from 'node:test'
 import {
   LAST_MESSAGE_MAX_CHARS,
   bootTimeMs,
-  collectHoldSources,
+
   collectRoleSources,
   createProtectedMemory,
   holdFact,
@@ -25,10 +25,10 @@ import {
   terminalOf,
   turnOutcomeFromEvent,
   type FileReader,
-  type HoldSourceDeps,
   type ProtectedMemory,
   type RoleSourceDeps
 } from './driver-facts'
+import { collectHoldSources, type HoldSourceDeps } from './driver-hold-sources'
 import { supervisorIs } from './fixtures/driver-fakes'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
 import { defaultPaths, getBriefingStatuses, isProjectExcluded, type CliRunner } from './supervisor-state'

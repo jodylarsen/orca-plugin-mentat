@@ -22,7 +22,7 @@ import type { OwnStatus } from './session-driver-guards'
 import { errorText } from './driver-scrub'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
 import { findProjectName, slugProject } from './project-name'
-import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
+import type { DecisionDraft } from './protocol'
 import { deriveSessionState } from './session-states'
 import type { SupervisorFound, SupervisorUnknown } from './driver-supervisor'
 import {
@@ -249,10 +249,15 @@ export interface HoldSources {
   heldSessions?: { paused: ReadonlySet<string>; asked: ReadonlySet<string> }
   /** The open questions behind `openQuestionHandles`, each by itself: one terminal can have several. */
   openQuestions?: readonly OpenQuestion[]
+  /** What could not be read, so that the sets above say nothing of it. Absent when everything was. */
+  unread?: { pauses: boolean; /** The projects whose questions are not known. */ questions: ReadonlySet<string> | 'all' }
 }
 
-/** `remembered`: what the driver knows of the holds when they cannot be read. Absent: that is not known either. */
-export type HoldsRead = { sources: HoldSources } | { error: string; remembered?: HoldSources }
+/**
+ * `remembered`: when a part of the holds cannot be read, what was read, and for the rest what the driver
+ * remembers. `partly`: it does not remember that whole, so a session that is not in it may be held.
+ */
+export type HoldsRead = { sources: HoldSources } | { error: string; remembered?: HoldSources; partly?: true }
 
 export interface OpenQuestion {
   /** Names the question, whatever session has its handle now. */
@@ -287,7 +292,7 @@ export function openQuestionHandles(open: readonly OpenDrafts[]): Set<string> {
   return new Set(openQuestions(open).map((q) => q.handle))
 }
 
-const openQuestions = (open: readonly OpenDrafts[]): OpenQuestion[] =>
+export const openQuestions = (open: readonly OpenDrafts[]): OpenQuestion[] =>
   open.flatMap(({ project, drafts }) => drafts.flatMap(({ id, terminal }) => (str(terminal) ? [{ key: JSON.stringify([project, String(id), terminal]), handle: String(terminal) }] : [])))
 
 /** A part of the key of an `OpenQuestion`; undefined for any other text. */
@@ -356,7 +361,7 @@ export function bootTimeMs(now: number, uptimeSeconds: number): number {
 // Collectors
 // ---------------------------------------------------------------------------
 
-function reasonOf(what: string, err: unknown): string {
+export function reasonOf(what: string, err: unknown): string {
   // Redacted before it is cut to length.
   return `${what}: ${errorText(err).replace(/\s+/g, ' ').trim()}`.slice(0, REASON_MAX_CHARS)
 }
@@ -639,49 +644,6 @@ export function createProtectedMemory(store: ProtectedStore, limit: number = PRO
       if (!entries.some(isStale)) return
       save(entries.flatMap((entry) => (!isStale(entry) ? [entry] : sessionIds.has(entry[0]) ? [[entry[0], { ...entry[1], seenAt: now }] as const] : [])))
     }
-  }
-}
-
-export interface HoldSourceDeps {
-  /** `readPausedState`. */
-  readPaused: () => { projects: string[]; agents: string[]; error?: string }
-  excluded: HoldSources['excluded']
-  /** `getBriefingStatuses`. */
-  readBriefingStatuses: () => ProjectBriefingStatus[]
-  /** `readOpenDrafts`. Without it, holds are an error as soon as any question was ever handed out: it may still be open. */
-  readOpenDrafts?: () => OpenDrafts[]
-}
-
-/** The open questions as far as the briefing statuses show them, which is up to the first hand-out. */
-function pendingAsOpen(statuses: readonly ProjectBriefingStatus[]): OpenDrafts[] {
-  return statuses.map(({ project, pendingDrafts, cooldownUntil }) => ({
-    project,
-    drafts: pendingDrafts,
-    // Set by the first question handed out, and never cleared.
-    ...(cooldownUntil > 0 ? { error: 'questions were handed out, and whether they are answered was not read' } : {})
-  }))
-}
-
-/** Everything that can hold a session back, or why it could not all be read: the pass then drives nothing. */
-export function collectHoldSources(deps: HoldSourceDeps): { sources: HoldSources } | { error: string } {
-  try {
-    const paused = deps.readPaused()
-    if (paused.error) return { error: reasonOf('paused list', paused.error) }
-    const statuses = deps.readBriefingStatuses()
-    const open = deps.readOpenDrafts ? deps.readOpenDrafts() : pendingAsOpen(statuses)
-    const unread = [...statuses, ...open].find((s) => s.error)
-    if (unread) return { error: reasonOf(`owner questions of ${unread.project}`, unread.error) }
-    return {
-      sources: {
-        pausedProjects: new Set(paused.projects),
-        pausedAgents: new Set(paused.agents),
-        excluded: deps.excluded,
-        openQuestionHandles: openQuestionHandles(open),
-        openQuestions: openQuestions(open)
-      }
-    }
-  } catch (err: unknown) {
-    return { error: reasonOf('holds', err) }
   }
 }
 

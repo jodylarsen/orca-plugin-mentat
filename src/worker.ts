@@ -63,7 +63,7 @@ import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { PluginSettings, SupervisorSnapshot } from './protocol'
 import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } from './session-states'
-import { bindShownPauses, noteAgentPause, pausesOf, readHeldSessions, unseenPauses, type HeldSessions } from './driver-held-sessions'
+import { bindShownPauses, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses, type HeldSessions } from './driver-held-sessions'
 import { registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
@@ -1484,9 +1484,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const wasPaused = kind === 'agent' && readPausedState(paths).agents.includes(id)
     const res = togglePausedItem(kind, id, paths, typeof input.paused === 'boolean' ? input.paused : undefined)
     // A pause that was there already keeps the sessions it was made for.
-    if (kind === 'agent' && res.paused !== wasPaused) {
+    if (kind === 'project' || res.paused !== wasPaused) {
       try {
-        noteAgentPause(paths.stateDir, id, res.paused, Object.values(latestSnapshot?.nodes ?? {}).filter((n) => n.kind === 'agent'))
+        if (kind === 'project') noteProjectPause(paths.stateDir, id, res.paused)
+        else noteAgentPause(paths.stateDir, id, res.paused, Object.values(latestSnapshot?.nodes ?? {}).filter((n) => n.kind === 'agent'))
       } catch (err: unknown) {
         logError('driver', `Whose pause this is could not be stored: ${errorMessage(err)}`)
       }

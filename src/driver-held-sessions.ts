@@ -144,69 +144,85 @@ const storedPauses = (sources: HoldSources): StoredHold[] => [...sources.pausedA
 const storedQuestions = ({ openQuestionHandles, openQuestions }: HoldSources): StoredHold[] =>
   (openQuestions ?? [...openQuestionHandles].map((handle) => ({ key: handle, handle }))).map(({ key, handle }) => [QUESTION_PREFIX + key, handle])
 
-/** An excluded project's questions are not read, so whether one is still open is not known: what is remembered of it is kept. */
-const isUnreadQuestion = (key: string, excluded: HoldSources['excluded']): boolean => {
-  const project = key.startsWith(QUESTION_PREFIX) ? questionProject(key.slice(QUESTION_PREFIX.length)) : undefined
+const projectOfQuestion = (key: string): string | undefined => (key.startsWith(QUESTION_PREFIX) ? questionProject(key.slice(QUESTION_PREFIX.length)) : undefined)
+
+/** An excluded project's questions are not read, so whether one is still open is not known: what is remembered of it is kept, and holds nobody meanwhile. */
+const isOfExcluded = (key: string, { excluded }: HoldSources): boolean => {
+  const project = projectOfQuestion(key)
   return project !== undefined && excluded(project)
 }
 
+/** Whether the source a remembered hold is from could not be read, so that it goes on as it is remembered. */
+function isUnread(key: string, { unread }: HoldSources): boolean {
+  if (!unread) return false
+  if (!key.startsWith(QUESTION_PREFIX)) return unread.pauses
+  const project = projectOfQuestion(key)
+  return unread.questions === 'all' || (project !== undefined && unread.questions.has(project))
+}
+
 /** What is remembered, brought in line with the holds that are stored now. */
-function remember(stateDir: string, stored: readonly StoredHold[], lists: SessionLists, { excluded, pausedProjects }: HoldSources): HeldSessions {
+function remember(stateDir: string, sources: HoldSources, lists: SessionLists): HeldMemory {
   const { whole, holds: known } = readMemory(stateDir)
   const seen = seenIn(lists)
   const bound = (key: string, name: string): [string, HeldEntry] => [key, bind(known.get(key), name, seen)]
-  // An unread question goes on through the handles of its sessions.
-  const unread = [...known.keys()].filter((key) => isUnreadQuestion(key, excluded))
-  const projects = [...pausedProjects].map((slug): [string, HeldEntry] => [PROJECT_PREFIX + slug, known.get(PROJECT_PREFIX + slug) ?? PROJECT_ENTRY])
-  const next = new Map([...projects, ...unread.map((key) => bound(key, '')), ...stored.map(([key, name]) => bound(key, name))])
-  const isSame = next.size === known.size && [...next].every(([key, entry]) => known.get(key) === entry)
+  const unread = [...known].filter(([key]) => isUnread(key, sources))
+  // A question of an excluded project goes on through the handles of its sessions.
+  const ofExcluded = [...known.keys()].filter((key) => isOfExcluded(key, sources))
+  const projects = [...sources.pausedProjects].map((slug): [string, HeldEntry] => [PROJECT_PREFIX + slug, PROJECT_ENTRY])
+  const stored = [...storedPauses(sources), ...storedQuestions(sources)]
+  const next = new Map([...unread, ...projects, ...ofExcluded.map((key) => bound(key, '')), ...stored.map(([key, name]) => bound(key, name))])
+  const isSame = next.size === known.size && [...next].every(([key, entry]) => isDeepStrictEqual(known.get(key), entry))
   // Also when nothing is held: a memory that is not whole means that nobody knows.
-  if (!isSame || !whole) writeMemory(stateDir, { whole: true, holds: next })
-  return next
+  const memory = { whole: whole || !sources.unread, holds: next }
+  if (!isSame || memory.whole !== whole) writeMemory(stateDir, memory)
+  return memory
 }
 
-/**
- * The holds, with the sessions bound to them and the handles of those beside the names they are stored under. With `lists`, a
- * complete listing, everybody under a hold's name is bound to it, and holds that were lifted are
- * forgotten; without it what is remembered is used. Throws when the memory cannot be read or written.
- */
-export function withHeldSessions(stateDir: string, sources: HoldSources, lists?: SessionLists): HoldSources {
-  const [pauses, questions] = [storedPauses(sources), storedQuestions(sources)]
-  const held = lists ? remember(stateDir, [...pauses, ...questions], lists, sources) : readHeldSessions(stateDir)
-  const sessionsOf = (holds: readonly StoredHold[]): Set<string> => new Set(holds.flatMap(([key]) => held.get(key)?.sessions ?? []))
-  const withHandles = (names: ReadonlySet<string>, holds: readonly StoredHold[]): Set<string> => new Set([...names, ...holds.flatMap(([key]) => laterHandles(held.get(key)))])
+/** The holds as they were read, with what is remembered of those that were not, and the sessions and handles bound to them. */
+function joined(sources: HoldSources, { holds }: HeldMemory): HoldSources {
+  const remembered = [...holds.keys()].filter((key) => isUnread(key, sources) && !isOfExcluded(key, sources))
+  const rest = (prefix: string): string[] => remembered.filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length))
+  const pauses = [...storedPauses(sources), ...rest(PAUSE_PREFIX).map((name): StoredHold => [pauseHoldKey(name), name])]
+  const questions = [...storedQuestions(sources), ...rest(QUESTION_PREFIX).map((key): StoredHold => [QUESTION_PREFIX + key, questionHandle(key) ?? key])]
+  const sessionsOf = (stored: readonly StoredHold[]): Set<string> => new Set(stored.flatMap(([key]) => holds.get(key)?.sessions ?? []))
+  const namesOf = (stored: readonly StoredHold[]): Set<string> => new Set(stored.flatMap(([key, name]) => [name, ...laterHandles(holds.get(key))]))
   return {
     ...sources,
-    pausedAgents: withHandles(sources.pausedAgents, pauses),
-    openQuestionHandles: withHandles(sources.openQuestionHandles, questions),
+    pausedProjects: new Set([...sources.pausedProjects, ...rest(PROJECT_PREFIX)]),
+    pausedAgents: namesOf(pauses),
+    openQuestionHandles: namesOf(questions),
     heldSessions: { paused: sessionsOf(pauses), asked: sessionsOf(questions) }
   }
 }
 
+export interface HeldNow {
+  sources: HoldSources
+  /** Whoever is held is in `sources`: every source was read, or the memory stands in for all of the others. */
+  whole: boolean
+}
+
 /**
- * Who is held as far as the driver remembers, for a pass that cannot read the holds or bind them: the
- * paused projects, and everybody under a name, a handle or an ID it has. `read`: the holds, when only
- * the memory failed to be written. Null when it cannot be read or is not whole: then it is not known.
+ * The holds, with the sessions bound to them and the handles of those beside the names they are stored
+ * under. With `lists`, a complete listing, everybody under a hold's name is bound to it, and holds that
+ * were lifted are forgotten; without it what is remembered is used. A source that was not read counts as
+ * it is remembered. Throws when the memory cannot be read or written.
  */
-export function rememberedHolds(stateDir: string, excluded: HoldSources['excluded'], read?: HoldSources): HoldSources | null {
+export function withHeldSessions(stateDir: string, sources: HoldSources, lists?: SessionLists): HeldNow {
+  const memory = lists ? remember(stateDir, sources, lists) : readMemory(stateDir)
+  return { sources: joined(sources, memory), whole: memory.whole || !sources.unread }
+}
+
+/**
+ * Who is held as far as that is known after `withHeldSessions` threw. When only writing failed, that is
+ * what was read with what was remembered before; when the memory cannot be read, it is not whole.
+ */
+export function heldWithoutMemory(stateDir: string, sources: HoldSources): HeldNow {
   try {
     const memory = readMemory(stateDir)
-    if (!memory.whole) return null
-    const held = [...memory.holds]
-    const under = (prefix: string): Array<[string, HeldEntry]> => held.flatMap(([key, entry]) => (key.startsWith(prefix) && !isUnreadQuestion(key, excluded) ? [[key.slice(prefix.length), entry]] : []))
-    const [projects, pauses, questions] = [PROJECT_PREFIX, PAUSE_PREFIX, QUESTION_PREFIX].map(under)
-    const sessionsOf = (holds: ReadonlyArray<[string, HeldEntry]>): Set<string> => new Set(holds.flatMap(([, entry]) => entry.sessions))
-    const handlesOf = (holds: ReadonlyArray<[string, HeldEntry]>): string[] => holds.flatMap(([, entry]) => laterHandles(entry))
-    return {
-      excluded,
-      pausedProjects: new Set([...(read?.pausedProjects ?? []), ...projects.map(([slug]) => slug)]),
-      pausedAgents: new Set([...(read?.pausedAgents ?? []), ...pauses.map(([name]) => name), ...handlesOf(pauses)]),
-      openQuestionHandles: new Set([...(read?.openQuestionHandles ?? []), ...questions.flatMap(([key]) => questionHandle(key) ?? []), ...handlesOf(questions)]),
-      heldSessions: { paused: sessionsOf(pauses), asked: sessionsOf(questions) }
-    }
+    return { sources: joined(sources, memory), whole: memory.whole }
   } catch {
-    // The caller already reports why the holds are not known; this only says that nothing else is known of them.
-    return null
+    // The caller already reports why the memory cannot be used; whom the holds are bound to is then not known.
+    return { sources, whole: false }
   }
 }
 
@@ -224,6 +240,15 @@ export function noteAgentPause(stateDir: string, name: string, paused: boolean, 
   const others = [...known].filter(([k]) => k !== key)
   const entry = paused ? [[key, bind(undefined, name, seenOnMap(shown))] as const] : []
   if (known.has(key) || entry.length > 0) writeMemory(stateDir, { whole, holds: new Map([...others, ...entry]) })
+}
+
+/** The owner paused or resumed a project in the panel: noted at once, like the pause of a session. `name`: as it is stored. */
+export function noteProjectPause(stateDir: string, name: string, paused: boolean): void {
+  const key = PROJECT_PREFIX + name
+  const { whole, holds: known } = readMemory(stateDir)
+  if (known.has(key) === paused) return
+  const others = [...known].filter(([k]) => k !== key)
+  writeMemory(stateDir, { whole, holds: new Map(paused ? [...others, [key, PROJECT_ENTRY]] : others) })
 }
 
 // ---------------------------------------------------------------------------

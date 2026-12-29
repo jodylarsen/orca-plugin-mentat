@@ -137,8 +137,10 @@ export interface World {
   roles: RoleSources
   /** Null when they could not be read. */
   holds: HoldSources | null
-  /** Then: who is held as far as the driver remembers. Absent when that is not known either. */
+  /** Then: who is held as far as that was read or is remembered. */
   rememberedHolds?: HoldSources
+  /** `rememberedHolds` leaves out holds nobody knows of. */
+  holdsPartly?: true
   /** Why nothing may be sent or run on what was read here. */
   problems: string[]
   repos: RepoNamesRead
@@ -255,7 +257,7 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
     ...(repos.ok ? [] : [`the repositories could not be read, so which one a name means is not known (${repos.reason})`]),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
-  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: busyAgents(listing, waits), doubles: doubleSessions(listing.doubles ?? [], listing.terminals), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}) } : { holds: holds.sources }), problems, warnings: doubleListingProblems(listing.doubles?.length ?? 0) } }
+  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: busyAgents(listing, waits), doubles: doubleSessions(listing.doubles ?? [], listing.terminals), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}), ...(holds.partly ? { holdsPartly: true as const } : {}) } : { holds: holds.sources }), problems, warnings: doubleListingProblems(listing.doubles?.length ?? 0) } }
 }
 
 // ---------------------------------------------------------------------------
@@ -521,17 +523,20 @@ function goneSession(identity: SessionIdentity, record: DriverRecord | null, now
 }
 
 /**
- * When the pauses and questions could not be read, those the driver remembers count, and what held the
- * session at the last pass still does. Nothing is sent then.
+ * When a part of the holds could not be read, those the driver remembers count for it, and what held the
+ * session at the last pass still does, unless that source was read and says otherwise. Nothing is sent then.
  */
-function carriedHolds(identity: SessionIdentity, record: DriverRecord | null, { rememberedHolds }: World, deps: FactDeps): HoldFact {
+function carriedHolds(identity: SessionIdentity, record: DriverRecord | null, { rememberedHolds, holdsPartly }: World, deps: FactDeps): HoldFact {
   const remembered = rememberedHolds && holdFact(identity, rememberedHolds)
   const isPaused = remembered?.projectPaused || remembered?.agentPaused
+  const unread = rememberedHolds && !holdsPartly ? rememberedHolds.unread : undefined
+  const pausesRead = unread?.pauses === false
+  const questionsRead = unread !== undefined && unread.questions !== 'all' && unread.questions.size === 0
   return {
-    projectPaused: remembered?.projectPaused || (!isPaused && record?.state === 'paused'),
+    projectPaused: remembered?.projectPaused || (!isPaused && !pausesRead && record?.state === 'paused'),
     agentPaused: remembered?.agentPaused ?? false,
     projectExcluded: excludedNow(deps, identity.project),
-    ownerQuestionOpen: remembered?.ownerQuestionOpen || record?.rule === 'owner-question'
+    ownerQuestionOpen: remembered?.ownerQuestionOpen || (!questionsRead && record?.rule === 'owner-question')
   }
 }
 
@@ -543,7 +548,7 @@ const withDoubleHold = (holds: HoldFact, held: DoubleHold | undefined): HoldFact
 })
 
 /** Whether a pass can tell who is held. When it cannot, any session may be a paused one. */
-export const knowsHolds = ({ holds, rememberedHolds }: World): boolean => holds !== null || rememberedHolds !== undefined
+export const knowsHolds = ({ holds, rememberedHolds, holdsPartly }: World): boolean => holds !== null || (rememberedHolds !== undefined && !holdsPartly)
 
 /** The gate plan of the tip, with the advisory gates a run can settle now. */
 function gatesFact({ ctx, target: { identity }, remote: { git, policy, mergeBase }, record, gateJob, now }: FactInput): GatesFact | null {

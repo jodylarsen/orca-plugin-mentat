@@ -4,7 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { heldSessionsFile, noteAgentPause } from './driver-held-sessions'
+import { heldSessionsFile, noteAgentPause, noteProjectPause } from './driver-held-sessions'
 import { runDriverPass } from './driver-runner'
 import { readHolds, type DriverWiringDeps } from './driver-wiring'
 import { FakeWorld, MINUTE, passDeps, pluginSettings, pullRequest, recordOf, session, tree } from './fixtures/driver-fakes'
@@ -37,6 +37,17 @@ function setup() {
   const pause = (kind: 'agent' | 'project') => togglePausedItem(kind, kind === 'agent' ? 'term_1' : 'example', paths)
   const damage = (...files: string[]) => files.forEach((f) => fs.writeFileSync(f, '{'))
   return { home, paths, world, work, pass, pause, damage, memory: heldSessionsFile(home) }
+}
+
+/** The files of owner questions: one open question of `term_1`. */
+function ask(paths: SupervisorPaths): { corrupt: () => void; repair: () => void } {
+  const file = path.join(paths.plansDir, 'decisions', 'example.json')
+  const text = JSON.stringify([{ id: 'EX-1', tasks: 'T1', evidence: 'e', question: 'Go on?', options: ['yes', 'no'], recommendation: 'yes', impact: 'i', parallel: 'p', terminal: 'term_1' }])
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'example\n')
+  const repair = () => fs.writeFileSync(file, text)
+  repair()
+  return { corrupt: () => fs.writeFileSync(file, '{'), repair }
 }
 
 const CASES = [
@@ -94,6 +105,39 @@ describe('a pass that cannot read the holds', () => {
   })
 })
 
+describe('passes that cannot read one of the sources', () => {
+  it('go by the pauses as they read them when only the questions are damaged', async () => {
+    for (const kind of ['agent', 'project'] as const) {
+      const { paths, pass, pause } = setup()
+      const questions = ask(paths)
+      questions.corrupt()
+      fs.rmSync(heldSessionsFile(path.dirname(paths.pausedPath)), { force: true })
+      pause(kind)
+      for (let i = 0; i < 2; i++) assert.deepEqual(await pass(), ['paused', 0, false], kind)
+    }
+  })
+
+  it('no longer count a pause that was lifted while the questions are damaged', async () => {
+    const { paths, pass, pause } = setup()
+    pause('project')
+    await pass()
+    ask(paths).corrupt()
+    pause('project')
+    assert.equal((await pass())[0], 'blocked')
+  })
+})
+
+describe('the questions of one project that cannot be read', () => {
+  it('leave those of the others as they were read', async () => {
+    const { home, paths, pass } = setup()
+    ask(paths)
+    fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'example other\n')
+    fs.writeFileSync(path.join(paths.plansDir, 'decisions', 'other.json'), '{')
+    assert.deepEqual((await pass()).slice(1), [0, false])
+    assert.equal(recordOf(home, 's1').rule, 'owner-question')
+  })
+})
+
 describe('a memory of holds that a click or the mind map began', () => {
   it('is not taken for the whole', async () => {
     const s = setup()
@@ -102,6 +146,16 @@ describe('a memory of holds that a click or the mind map began', () => {
     noteAgentPause(s.home, 'term_x', true, [{ id: 'agent:local:p', terminalHandle: 'term_x', sessionId: 'x' }])
     s.damage(s.paths.pausedPath)
     assert.deepEqual((await s.pass()).slice(1), [0, false])
+  })
+
+  it('knows a project from the click that paused it', async () => {
+    const s = setup()
+    await s.pass()
+    s.world.notes.length = 0
+    s.pause('project')
+    noteProjectPause(s.home, 'example', true)
+    s.damage(s.paths.pausedPath)
+    assert.equal((await s.pass())[0], 'paused')
   })
 })
 

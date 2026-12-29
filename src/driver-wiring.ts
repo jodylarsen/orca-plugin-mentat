@@ -10,11 +10,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
-import { collectHoldSources, collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
+import { collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
 import { createPrFactCache, reviewFactFor, type CachedPrLookup } from './driver-forge'
 import { createForgeMeter, type ForgeMeter } from './driver-forge-reads'
 import { nodeGitRunner } from './driver-git'
-import { rememberedHolds, withHeldSessions } from './driver-held-sessions'
+import { heldWithoutMemory, withHeldSessions, type HeldNow } from './driver-held-sessions'
+import { collectHoldSources } from './driver-hold-sources'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import { isRepoExcluded } from './driver-project-names'
 import { splitExclusions } from './driver-shared-names'
@@ -119,16 +120,13 @@ function checkProjectList(paths: SupervisorPaths): void {
   if (fs.existsSync(decisions) && fs.readdirSync(decisions).some((f) => f.endsWith('.json'))) throw new Error('there are owner questions, but the project list is missing')
 }
 
-/**
- * Every hold, bound to the sessions it is for. `lists`: a complete listing, from which holds learn that.
- * `repoNames`: of a group with one left, that one's questions are read, though its name is like an excluded one's.
- */
-export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, lists?: SessionLists, repoNames?: readonly string[]): HoldsRead {
+/** The holds as they are stored now, each source by itself. `repoNames` as for `readHolds`. */
+function readStoredHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, repoNames?: readonly string[]): ReturnType<typeof collectHoldSources> {
   const paths = deps.paths()
   const repos = { repoNames, excludedProjects: deps.settings().excludedProjects }
   const excludedProjects = splitExclusions(repos).wide
   const excluded = (project: string): boolean => isRepoExcluded(project, repos)
-  const read = collectHoldSources({
+  return collectHoldSources({
     readPaused: () => readPausedStrictly(paths),
     excluded,
     readBriefingStatuses: () => {
@@ -137,16 +135,24 @@ export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, li
     },
     readOpenDrafts: () => readOpenDrafts(paths, excludedProjects)
   })
-  const notKnown = (error: string, sources?: HoldSources): HoldsRead => {
-    const remembered = rememberedHolds(paths.stateDir, excluded, sources)
-    return { error, ...(remembered ? { remembered } : {}) }
-  }
-  if ('error' in read) return notKnown(read.error)
+}
+
+/**
+ * Every hold, bound to the sessions it is for. `lists`: a complete listing, from which holds learn that.
+ * `repoNames`: of a group with one left, that one's questions are read, though its name is like an excluded one's.
+ */
+export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, lists?: SessionLists, repoNames?: readonly string[]): HoldsRead {
+  const { stateDir } = deps.paths()
+  const stored = readStoredHolds(deps, repoNames)
+  const problem = 'error' in stored ? stored.error : undefined
+  const found = 'error' in stored ? stored.read : stored.sources
+  const notKnown = (error: string, { sources, whole }: HeldNow): HoldsRead => ({ error, remembered: sources, ...(whole ? {} : { partly: true as const }) })
   try {
-    return { sources: withHeldSessions(paths.stateDir, read.sources, lists) }
+    const held = withHeldSessions(stateDir, found, lists)
+    return problem === undefined ? { sources: held.sources } : notKnown(problem, held)
   } catch (err: unknown) {
     // Whose the holds are is not known, so nothing may be sent.
-    return notKnown(`the memory of held sessions: ${shortText(err)}`, read.sources)
+    return notKnown(problem ?? `the memory of held sessions: ${shortText(err)}`, heldWithoutMemory(stateDir, found))
   }
 }
 

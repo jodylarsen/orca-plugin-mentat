@@ -198,8 +198,12 @@ export class FakeWorld {
     }
   }
 
+  /** What `orchestration` commands answer. */
+  orchestration: (args: readonly string[]) => unknown = () => ({})
+
   readonly cli: CliRunner = async (args) => {
     this.onCli(args)
+    if (args[0] === 'orchestration') return this.orchestration(args) ?? {}
     const call = args.slice(0, 2).join(' ')
     if (call === 'agent list') return { agents: [...this.sessions.map((s) => agentRow(s)), ...this.extraAgents], truncated: this.truncated }
     if (call === 'terminal list') return { terminals: [...this.sessions.filter((s) => s.kind === 'terminal').map(terminalRow), ...this.extraTerminals] }

@@ -5,6 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
+import { readHeldSessions } from './driver-held-sessions'
 import { runDriverPass } from './driver-runner'
 import { readHolds, type DriverWiringDeps } from './driver-wiring'
 import { actSettings, FakeWorld, MINUTE, passDeps, pluginSettings, policyWith, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
@@ -117,6 +118,15 @@ describe('a pause made in the panel', () => {
     assert.deepEqual(world.sent.map((n) => n.identity.sessionId), ['n1'])
     await click('s9')
     assert.deepEqual(await paused(), [['n1', false], ['s9', false]])
+  })
+
+  it('of a project is remembered at once, and so is its end', async () => {
+    const { paths, w } = await setup([session('s1', { handle: 'term_1' }), DIRTY])
+    const remembered = () => readHeldSessions(paths.stateDir).has('project:example')
+    for (const paused of [true, false]) {
+      await w.request('supervisor.togglePause', { kind: 'project', id: 'example', paused })
+      assert.equal(remembered(), paused)
+    }
   })
 
   it('never does the opposite of what the button said when the map was old', async () => {
