@@ -1,4 +1,4 @@
-import { esc, renderMindMap } from './mindmap.js'
+import { esc, pauseToast, renderMindMap } from './mindmap.js'
 import { reportError } from './report-error.js'
 import { reloadLaunchCard } from './launch.js'
 import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
@@ -383,10 +383,12 @@ document.addEventListener('click', async (ev) => {
         kind: target.dataset.pauseKind,
         id: target.dataset.pauseId,
         // What the button said, so that an old page never does the opposite.
-        paused: target.dataset.pauseTo === 'paused'
+        paused: target.dataset.pauseTo === 'paused',
+        // Its terminal handle may be another by now; the session is the one that was clicked.
+        ...(target.dataset.pauseSession ? { sessionId: target.dataset.pauseSession } : {})
       })
       if (res?.snapshot) snapshot = res.snapshot
-      showToast(`${res?.paused ? 'Paused' : 'Resumed'} supervision for ${target.dataset.pauseId}`)
+      showToast(pauseToast(res, target.dataset.pauseId), Boolean(res?.notListed))
       renderAll(true)
     } catch (err) {
       reportError('panel:toggle-pause', err)

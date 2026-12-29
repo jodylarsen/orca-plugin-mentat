@@ -319,7 +319,13 @@ export function pauseButtonHtml(n, snapshot) {
     ? '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><polygon points="2,1 9,5 2,9" fill="currentColor"/></svg>'
     : '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.5" height="8" fill="currentColor"/><rect x="6" y="1" width="2.5" height="8" fill="currentColor"/></svg>'
   const title = unknownReason || inheritedReason || (isPaused ? 'Resume supervision' : 'Pause supervision')
-  return `<button type="button" class="mm-pause-btn ${isPaused ? 'is-paused' : ''}" data-pause-kind="${esc(n.kind)}" data-pause-id="${esc(targetId)}" data-pause-to="${isPaused ? 'resumed' : 'paused'}" title="${esc(title)}" ${disabledAttr}>${iconSvg}</button>`
+  return `<button type="button" class="mm-pause-btn ${isPaused ? 'is-paused' : ''}" data-pause-kind="${esc(n.kind)}" data-pause-id="${esc(targetId)}" data-pause-to="${isPaused ? 'resumed' : 'paused'}"${n.kind === 'agent' && n.sessionId ? ` data-pause-session="${esc(n.sessionId)}"` : ''} title="${esc(title)}" ${disabledAttr}>${iconSvg}</button>`
+}
+
+/** What a click on a pause button came to. */
+export function pauseToast(res, id) {
+  if (res?.notListed) return `Stored the pause for ${id}, but Orca no longer lists that session: it holds the session once it is back, and you can lift it under "Other paused sessions".`
+  return `${res?.paused ? 'Paused' : 'Resumed'} supervision for ${id}`
 }
 
 // Without this the tree would show nothing as paused, which is not what is known.

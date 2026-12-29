@@ -241,17 +241,36 @@ export function heldWithoutMemory(stateDir: string, sources: HoldSources): HeldN
 /**
  * The owner paused or resumed `name` in the panel. A new pause is bound at once to the sessions `shown`
  * under it, so that a handle that changes before the next pass, or while the driver is off, loses nothing.
+ * `click`: the session the button was drawn for. The pause is for it whatever is under `name` by now: on an
+ * old page that can be a handle the session no longer has.
  *
  * Read and written in one step, but outside the driver's lock, which a pass may hold for minutes. Another
  * Orca process that writes at the same moment can lose what was added here; the pause then still holds by
  * its name, and whoever is under that is bound again by the next pass or map.
  */
-export function noteAgentPause(stateDir: string, name: string, paused: boolean, shown: readonly PauseNode[] = []): void {
+export function noteAgentPause(stateDir: string, name: string, paused: boolean, shown: readonly PauseNode[] = [], click?: PauseClick): void {
   const key = pauseHoldKey(name)
   const { whole, holds: known } = readMemory(stateDir)
   const others = [...known].filter(([k]) => k !== key)
-  const entry = paused ? [[key, bind(undefined, name, seenOnMap(shown))] as const] : []
+  // What is remembered of a pause that was lifted meanwhile is not carried into a new one.
+  const before = click?.wasPaused ? known.get(key) : undefined
+  const entry = paused ? [[key, bind(click?.sessionId ? withClicked(before, click.sessionId, shown) : before, name, seenOnMap(shown))] as const] : []
   if (known.has(key) || entry.length > 0) writeMemory(stateDir, { whole, holds: new Map([...others, ...entry]) })
+}
+
+export interface PauseClick {
+  /** Empty when the page did not say. */
+  sessionId: string
+  /** The pause was stored already. */
+  wasPaused: boolean
+}
+
+/** The hold with the clicked session in it: the first of a new one, an addition to one that was there. */
+function withClicked(entry: HeldEntry | undefined, clicked: string, shown: readonly PauseNode[]): HeldEntry {
+  if (entry?.sessions.includes(clicked)) return entry
+  if (entry && entry.sessions.length > 0) return { ...entry, sessions: [...entry.sessions, clicked] }
+  const label = shown.find((n) => n.sessionId === clicked)?.label
+  return { sessions: [clicked], ...(label ? { label: cleanText(label).slice(0, MAX_LABEL_CHARS) } : {}) }
 }
 
 /** The owner paused or resumed a project in the panel: noted at once, like the pause of a session. `name`: as it is stored. */

@@ -334,6 +334,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   let settings: PluginSettings = { ...DEFAULT_SETTINGS }
   let latestSnapshot: SupervisorSnapshot | null = null
+  /** The handles, node and session IDs of the last snapshot's listing; null when a list was missing. */
+  let listedNow: ReadonlySet<string> | null = null
   let inFlight: Promise<SupervisorSnapshot> | null = null
   let rebuildQueued = false
   let lastPanelPing = 0
@@ -852,6 +854,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     }
 
+    listedNow = collected.listedSessions
     const unseen = unseenPauses(pausedState.agents, shownPauses, heldSessions, collected.listedSessions)
 
     const eligibleBriefingProjects = briefings.filter(
@@ -1481,19 +1484,22 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const id = String(input?.id || '').trim()
     if (!kind || !id) throw new Error('Valid kind (project|agent) and id are required')
     if (kind === 'project') await refuseExcludedProject(slugProject(id))
+    const clicked = kind === 'agent' && typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
     const wasPaused = kind === 'agent' && readPausedState(paths).agents.includes(id)
     const res = togglePausedItem(kind, id, paths, typeof input.paused === 'boolean' ? input.paused : undefined)
-    // A pause that was there already keeps the sessions it was made for.
-    if (kind === 'project' || res.paused !== wasPaused) {
+    // A pause that was there already keeps the sessions it was made for, and gets the clicked one.
+    if (kind === 'project' || res.paused !== wasPaused || (res.paused && clicked)) {
       try {
         if (kind === 'project') noteProjectPause(paths.stateDir, id, res.paused)
-        else noteAgentPause(paths.stateDir, id, res.paused, Object.values(latestSnapshot?.nodes ?? {}).filter((n) => n.kind === 'agent'))
+        else noteAgentPause(paths.stateDir, id, res.paused, Object.values(latestSnapshot?.nodes ?? {}).filter((n) => n.kind === 'agent'), { sessionId: clicked, wasPaused })
       } catch (err: unknown) {
         logError('driver', `Whose pause this is could not be stored: ${errorMessage(err)}`)
       }
     }
     const snap = await buildSnapshot(true)
-    return { ...res, snapshot: snap } as any
+    // The session may have gone, or have become another one, since the page was drawn.
+    const notListed = res.paused && clicked !== '' && listedNow !== null && !listedNow.has(clicked) && !listedNow.has(id)
+    return { ...res, ...(notListed ? { notListed } : {}), snapshot: snap } as any
   })
 
   orca.panels.handle('supervisor.toggleClock', async (input: any) => {

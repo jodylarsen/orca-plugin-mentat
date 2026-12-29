@@ -145,6 +145,37 @@ describe('a pause made in the panel', () => {
     assert.deepEqual(readPausedState(paths).agents, ['term_1'])
   })
 
+  it('holds the session whose node was clicked, whatever handle it has by then', async () => {
+    const { world, w, pass, paused } = await setup([session('s1', { handle: 'term_1', pane: PANE }), DIRTY], [session('n1', { handle: 'term_n' }), DIRTY])
+    await paused()
+    world.sessions[0].handle = 'term_2'
+    // The worker has seen the new handle, the page has not.
+    await paused()
+    const res = (await w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1', sessionId: 's1', paused: true })) as { paused: boolean; notListed?: boolean }
+    assert.deepEqual([res.paused, res.notListed], [true, undefined])
+    assert.deepEqual(await paused(), [['n1', false], ['s1', true]])
+    await pass()
+    assert.deepEqual(world.sent.map((n) => n.identity.sessionId), ['n1'])
+  })
+
+  it('holds the clicked session also when its old handle is paused already for another', async () => {
+    const { world, w, paused } = await setup([session('s1', { handle: 'term_1', pane: PANE }), DIRTY])
+    await paused()
+    await w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1', paused: true })
+    world.sessions[0].handle = 'term_2'
+    world.add([session('s2', { handle: 'term_3' }), DIRTY])
+    await w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1', sessionId: 's2', paused: true })
+    assert.deepEqual(await paused(), [['s1', true], ['s2', true]])
+  })
+
+  it('says when Orca no longer lists the clicked session', async () => {
+    const { paths, world, w, paused } = await setup([session('s1', { handle: 'term_1' }), DIRTY])
+    await paused()
+    world.sessions.length = 0
+    const res = (await w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1', sessionId: 's1', paused: true })) as { notListed?: boolean }
+    assert.deepEqual([res.notListed, readPausedState(paths).agents], [true, ['term_1']])
+  })
+
   it('is refused while the stored pauses cannot be read, and changes nothing', async () => {
     for (const text of ['{broken', '[]', '{"agents":"term_9"}']) {
       const { paths, w } = await setup([session('s1', { handle: 'term_1' }), DIRTY])
