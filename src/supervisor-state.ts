@@ -1553,9 +1553,6 @@ export async function runSupervisorPrecheck(
     : undefined
   const [agentRes, runsRes] = await Promise.all([
     cli(['agent', 'list', '--environment', 'local']),
-    settings.supervisorTerminal
-      ? cli(['terminal', 'list', '--environment', 'local', '--limit', '2000']).catch(() => ({ terminals: [] }))
-      : Promise.resolve({ terminals: [] }),
     settings.automationId
       ? cli(['automations', 'runs', '--id', settings.automationId, '--environment', 'local']).catch(() => ({ runs: [] }))
       : Promise.resolve({ runs: [] })

@@ -751,6 +751,28 @@ describe('supervisor wake with more than 200 terminals (H2)', () => {
     assert.equal(res.ok, false)
     assert.deepEqual(res.active, ['Orca backlog supervisor'])
   })
+
+  it('precheck finds a working session of the supervisor automation by its run, whatever its title', async () => {
+    // Arrange
+    const paths = wakePaths()
+    const { cli, calls } = recordingCli((args) => {
+      if (args[0] === 'agent') return { agents: [{ paneKey: 't7:l7', state: 'working', title: 'Nightly work' }] }
+      if (args[0] === 'terminal') return { terminals: [{ handle: 'term_sup', tabId: 't1', leafId: 'l1' }] }
+      if (args[0] === 'automations') return { runs: [{ terminalPaneKey: 't7:l7' }] }
+      return {}
+    })
+
+    // Act
+    const withRuns = await runSupervisorPrecheck({ ...SETTINGS, automationId: 'auto_1' }, paths, cli)
+    const listed = calls.filter((c) => c.args[0] === 'terminal').length
+    const without = await runSupervisorPrecheck({ ...SETTINGS, automationId: '' }, paths, cli)
+
+    // Assert
+    assert.deepEqual(withRuns.active, ['Nightly work'])
+    assert.equal(withRuns.ok, false)
+    assert.equal(listed, 1, 'the terminal list is read once')
+    assert.equal(without.ok, true)
+  })
 })
 
 describe('new prompt versions (M9)', () => {
