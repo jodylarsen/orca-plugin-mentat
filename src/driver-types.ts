@@ -638,6 +638,10 @@ export interface DriverGateProjectView {
   host?: string
   /** The project's own completion criteria; absent: the default applies. */
   criteria?: CriterionKind[]
+  /** Paths of the project's `file-exists` criteria; absent when it has none. */
+  files?: string[]
+  /** The project's required gates are left out of its criteria on purpose. */
+  gatesWaived?: boolean
   gates: Array<{ id: string; kind: GateKind; command: string; cwd: string; timeoutSeconds: number; required: boolean }>
   /** Gate kinds the project should have and lacks (lint, test, ...). */
   missingKinds: GateKind[]

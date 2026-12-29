@@ -17,6 +17,13 @@ export const POLICY_SCHEMA = 1
 export const DIFF_GUARDS_COMMAND = 'mentat:diff-guards'
 export const DEFAULT_GATE_TIMEOUT_SECONDS = 900
 export const MAX_GATE_TIMEOUT_SECONDS = 4 * 3600
+/**
+ * A record holds at most 500 receipts (`driver-store.ts`) and keeps those of two tips, so 20 gates
+ * leave room for the receipts of twelve versions of every command.
+ */
+export const MAX_GATES_PER_PROJECT = 20
+export const MAX_POLICY_FILES = 20
+export const MAX_POLICY_PATH_CHARS = 200
 
 // Records, so the type-checker fails when a kind is added to the contract and not here.
 const GATE_KIND_SET: Record<GateKind, true> = {
@@ -45,7 +52,7 @@ const CRITERION_KIND_SET: Record<CriterionKind, true> = {
 export const GATE_KINDS: readonly GateKind[] = Object.keys(GATE_KIND_SET) as GateKind[]
 
 const FILE_KEYS = ['schema', 'projects']
-const PROJECT_KEYS = ['base', 'criteria', 'repo', 'host', 'gates']
+const PROJECT_KEYS = ['base', 'criteria', 'files', 'gatesWaived', 'repo', 'host', 'gates']
 const GATE_KEYS = ['id', 'kind', 'argv', 'cwd', 'timeoutSeconds', 'required']
 const SLUG_RE = /^[a-z0-9._-]{1,80}$/
 const GATE_ID_RE = /^[A-Za-z0-9._-]{1,40}$/
@@ -80,9 +87,9 @@ function readArgv(value: unknown, report: Report): string[] {
   return []
 }
 
-function readCwd(value: unknown, report: Report): string {
-  if (value === undefined) return '.'
-  const safe =
+/** A path that stays below the folder it is relative to, on every system. */
+function isRelativePath(value: unknown): value is string {
+  return (
     typeof value === 'string' &&
     value !== '' &&
     !value.includes('\\') &&
@@ -90,7 +97,12 @@ function readCwd(value: unknown, report: Report): string {
     !/^[A-Za-z]:/.test(value) &&
     !value.split('/').includes('..') &&
     !INVISIBLE_RE.test(value)
-  if (safe) return value
+  )
+}
+
+function readCwd(value: unknown, report: Report): string {
+  if (value === undefined) return '.'
+  if (isRelativePath(value)) return value
   report('cwd must be a folder relative to the worktree, with forward slashes and without ".."')
   return '.'
 }
@@ -132,6 +144,7 @@ function readGates(value: unknown, report: Report): GateDef[] {
     report('gates must be a list')
     return []
   }
+  if (value.length > MAX_GATES_PER_PROJECT) report(`a project may have at most ${MAX_GATES_PER_PROJECT} gates, this one has ${value.length}`)
   const gates = value.map((g: unknown, i) => readGate(g, i, report)).filter((g): g is GateDef => g !== null)
   // Compared without case, because the ID names the log file and some file systems ignore case.
   const seen = new Set<string>()
@@ -152,6 +165,42 @@ function readCriteria(value: unknown, report: Report): CriterionKind[] | undefin
   const isKnown = (c: unknown): c is CriterionKind => typeof c === 'string' && Object.hasOwn(CRITERION_KIND_SET, c)
   for (const c of value as unknown[]) if (!isKnown(c)) report(`unknown criterion ${JSON.stringify(c)}`)
   return (value as unknown[]).filter(isKnown)
+}
+
+/** A path that names a file: no empty or `.` part, so one file has one spelling. */
+const isFilePath = (value: unknown): value is string =>
+  isRelativePath(value) && value.length <= MAX_POLICY_PATH_CHARS && !value.split('/').some((part) => part === '' || part === '.')
+
+function readFiles(value: unknown, report: Report): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length === 0) {
+    report('files must be a list with at least one path')
+    return undefined
+  }
+  if (value.length > MAX_POLICY_FILES) report(`files may list at most ${MAX_POLICY_FILES} paths, this one lists ${value.length}`)
+  for (const file of value as unknown[]) {
+    if (!isFilePath(file)) report(`files: ${JSON.stringify(file)} must be a file relative to the worktree, with forward slashes, without "." or ".." parts, at most ${MAX_POLICY_PATH_CHARS} characters`)
+  }
+  return (value as unknown[]).filter(isFilePath)
+}
+
+function readWaiver(value: unknown, report: Report): boolean | undefined {
+  if (value === undefined || typeof value === 'boolean') return value
+  report('gatesWaived must be true or false')
+  return undefined
+}
+
+/** Rules that are valid one by one and cannot hold together: something nothing waits for, or a wait for what cannot come. */
+function reportContradictions({ criteria, files, gatesWaived, gates }: ProjectPolicy, report: Report): void {
+  const hasRequired = gates.some((g) => g.required)
+  const waitsForGates = criteria?.includes('gates-pass') ?? false
+  const waitsForFiles = criteria?.includes('file-exists') ?? false
+  if (criteria && hasRequired && !waitsForGates && !gatesWaived) {
+    report('it has required gates, but its criteria leave out "gates-pass"; add it, or set "gatesWaived": true to leave it out on purpose')
+  }
+  if (waitsForGates && !hasRequired) report('its criteria name "gates-pass", but it has no required gate')
+  if (waitsForFiles && !files) report('its criteria name "file-exists", but "files" lists no path')
+  if (files && !waitsForFiles) report('it lists files, but its criteria do not name "file-exists"')
 }
 
 function readBase(value: unknown, report: Report): string {
@@ -178,7 +227,11 @@ function readHost(value: unknown, report: Report): string | undefined {
 }
 
 function readProject(slug: string, value: unknown, reportFile: Report): ProjectPolicy {
-  const report: Report = (problem) => reportFile(`project ${JSON.stringify(slug)}: ${problem}`)
+  let sound = true
+  const report: Report = (problem) => {
+    sound = false
+    reportFile(`project ${JSON.stringify(slug)}: ${problem}`)
+  }
   if (!SLUG_RE.test(slug)) report('the slug must be 1 to 80 lower-case letters, digits, ".", "_" or "-"')
   if (!isObject(value)) {
     report('must be an object')
@@ -186,9 +239,22 @@ function readProject(slug: string, value: unknown, reportFile: Report): ProjectP
   }
   reportUnknownKeys(value, PROJECT_KEYS, report)
   const criteria = readCriteria(value.criteria, report)
+  const files = readFiles(value.files, report)
+  const gatesWaived = readWaiver(value.gatesWaived, report)
   const repo = readRepo(value.repo, report)
   const host = readHost(value.host, report)
-  return { base: readBase(value.base, report), ...(criteria ? { criteria } : {}), ...(repo ? { repo } : {}), ...(host ? { host } : {}), gates: readGates(value.gates, report) }
+  const policy: ProjectPolicy = {
+    base: readBase(value.base, report),
+    ...(criteria ? { criteria } : {}),
+    ...(files ? { files } : {}),
+    ...(gatesWaived === undefined ? {} : { gatesWaived }),
+    ...(repo ? { repo } : {}),
+    ...(host ? { host } : {}),
+    gates: readGates(value.gates, report)
+  }
+  // Only once every part was read: a part that was dropped would look like one that is missing.
+  if (sound) reportContradictions(policy, report)
+  return policy
 }
 
 function parseJson(text: string): { value: unknown } | { error: string } {
@@ -338,6 +404,8 @@ function projectView(project: string, policy: ProjectPolicy): DriverGateProjectV
     ...(policy.repo ? { repo: policy.repo } : {}),
     ...(policy.host ? { host: policy.host } : {}),
     ...(policy.criteria ? { criteria: policy.criteria } : {}),
+    ...(policy.files ? { files: policy.files.map(displayArg) } : {}),
+    ...(policy.gatesWaived ? { gatesWaived: true } : {}),
     gates: policy.gates.map(({ id, kind, argv, cwd, timeoutSeconds, required }) => ({ id, kind, command: argv.map(displayArg).join(' '), cwd: displayText(cwd), timeoutSeconds, required })),
     missingKinds: missingGateKinds(policy)
   }

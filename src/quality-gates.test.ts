@@ -2,10 +2,12 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { describe, it } from 'node:test'
 import { DIFF_GUARDS_VERSION } from './diff-guards'
-import type { GateDef, GateReceipt, ProjectPolicy } from './driver-types'
+import { recordProblem } from './driver-store'
+import type { GateDef, GateReceipt, ProjectPolicy, SessionIdentity } from './driver-types'
 import {
   DEFAULT_GATE_TIMEOUT_SECONDS,
   DIFF_GUARDS_COMMAND,
+  MAX_GATES_PER_PROJECT,
   MAX_GATE_TIMEOUT_SECONDS,
   dueAdvisoryGates,
   gateCommandHash,
@@ -16,6 +18,7 @@ import {
   policySha256,
   projectPolicy
 } from './quality-gates'
+import { initialRecord, withReceipts } from './session-driver'
 
 const TIP = 'a'.repeat(40)
 const OTHER_TIP = 'b'.repeat(40)
@@ -150,6 +153,79 @@ describe('parsePolicy', () => {
       assert.match(problems[0], message)
     })
   }
+
+  describe('rules that can hold', () => {
+    const optional = gate({ required: false })
+    const manyGates = (count: number): GateDef[] => Array.from({ length: count }, (_, i) => gate({ id: `g${i}` }))
+    const files = (...paths: unknown[]): Record<string, unknown> => ({ criteria: ['file-exists'], files: paths })
+    const refused: Array<[string, Record<string, unknown>, RegExp]> = [
+      ['required gates that no criterion waits for', { criteria: ['committed'], gates: [gate()] }, /gates-pass.*gatesWaived/],
+      ['the same with a waiver that says false', { criteria: ['committed'], gates: [gate()], gatesWaived: false }, /gates-pass/],
+      ['gates-pass without a gate', { criteria: ['gates-pass'] }, /no required gate/],
+      ['gates-pass with advisory gates only', { criteria: ['gates-pass'], gates: [optional] }, /no required gate/],
+      ['gates-pass without a required gate, waived', { criteria: ['gates-pass'], gates: [optional], gatesWaived: true }, /no required gate/],
+      ['a waiver that is not a boolean', { gatesWaived: 'yes' }, /gatesWaived/],
+      ['file-exists without files', { criteria: ['file-exists'] }, /file-exists.*files/],
+      ['file-exists with an empty list', files(), /files/],
+      ['files without file-exists', { criteria: ['committed'], files: ['out/report.md'] }, /file-exists/],
+      ['files without criteria', { files: ['out/report.md'] }, /file-exists/],
+      ['files that are not a list', { criteria: ['file-exists'], files: 'out/report.md' }, /files/],
+      ['more than 20 files', files(...Array.from({ length: 21 }, (_, i) => `f${i}`)), /at most 20/],
+      ['more than 20 gates', { gates: manyGates(21) }, /at most 20/]
+    ]
+    for (const [name, project, message] of refused) {
+      it(`reports ${name}`, () => {
+        const { config, problems } = parsePolicy(fileWithProject(project))
+        assert.deepEqual(config, { projects: {} })
+        assert.equal(problems.length, 1, problems.join('; '))
+        assert.match(problems[0], message)
+        assert.match(problems[0], /"example"/)
+      })
+    }
+
+    const badPaths: unknown[] = ['', '/etc/x', '../x', 'a/../b', 'a/..', '..', '.', './a', 'a//b', 'a/', 'a\\b', 'C:/x', 'c:x', 'a\0b', 'a\u202eb', 'x'.repeat(201), 3, null]
+    for (const bad of badPaths) {
+      it(`reports the path ${JSON.stringify(bad).slice(0, 30)}`, () => {
+        const { problems } = parsePolicy(fileWithProject(files('ok.md', bad)))
+        assert.equal(problems.length, 1, problems.join('; '))
+        assert.match(problems[0], /files/)
+      })
+    }
+
+    const accepted: Array<[string, Record<string, unknown>]> = [
+      ['required gates with gates-pass', { criteria: ['committed', 'gates-pass'], gates: [gate()] }],
+      ['required gates left out on purpose', { criteria: ['committed'], gates: [gate()], gatesWaived: true }],
+      ['advisory gates without gates-pass', { criteria: ['committed'], gates: [optional] }],
+      ['required gates without criteria of its own', { gates: [gate()] }],
+      ['files at the limits', files('x'.repeat(200), ...Array.from({ length: 19 }, (_, i) => `docs/f ${i}..md`))],
+      ['20 gates', { gates: manyGates(20) }]
+    ]
+    for (const [name, project] of accepted) {
+      it(`accepts ${name}`, () => {
+        const { config, problems } = parsePolicy(fileWithProject(project))
+        assert.deepEqual(problems, [])
+        assert.deepEqual(config.projects.example, { base: '', gates: [], ...project })
+      })
+    }
+
+    it('names a bad gate, not a missing one, when the only required gate has a problem', () => {
+      const { problems } = parsePolicy(fileWithProject({ criteria: ['gates-pass'], gates: [gate({ id: 'a b' })] }))
+      assert.equal(problems.length, 1, problems.join('; '))
+      assert.match(problems[0], /id must/)
+    })
+
+    it('keeps the receipts of the largest project inside what a record may hold', () => {
+      const gates = manyGates(MAX_GATES_PER_PROJECT)
+      const COMMAND_VERSIONS = 5
+      const receipts = [TIP, OTHER_TIP, BASE].flatMap((tip, t) =>
+        Array.from({ length: COMMAND_VERSIONS }, (_, v) => gates.map((g) => receipt(g, { tip, commandHash: `h${v}`, at: t * 100 + v }))).flat()
+      )
+      const identity: SessionIdentity = { key: 'local:s1', host: 'local', sessionId: 's1', kind: 'terminal', project: 'example', worktreePath: '/work/repo' }
+      const record = withReceipts(initialRecord(identity, 1), receipts)
+      assert.equal(recordProblem(record), null)
+      for (const g of gates) assert.ok(record.receipts.some((r) => r.gateId === g.id && r.tip === BASE), 'the newest tip keeps every gate')
+    })
+  })
 
   it('reads the repository pin, with the host in lower case', () => {
     const { config, problems } = parsePolicy(fileWithProject({ repo: 'Owner/repo.js', host: 'Git.Example.com:3000' }))
@@ -346,6 +422,13 @@ describe('gatesView', () => {
     assert.deepEqual([view.repo, view.host], ['owner/repo', 'git.example.com'])
     const [plain] = gatesView({ file, text, approvedSha256: '' }).projects
     assert.deepEqual([Object.hasOwn(plain, 'repo'), Object.hasOwn(plain, 'host')], [false, false])
+  })
+  it('shows the files and the waiver of a project that has them', () => {
+    const project = { criteria: ['committed', 'file-exists'], files: ['docs/report.md', 'r\u0435port.md'], gatesWaived: true, gates: [gate()] }
+    const [view] = gatesView({ file, text: fileWithProject(project), approvedSha256: '' }).projects
+    assert.deepEqual([view.files, view.gatesWaived], [['docs/report.md', '"r\\u0435port.md"'], true])
+    const [plain] = gatesView({ file, text, approvedSha256: '' }).projects
+    assert.deepEqual([Object.hasOwn(plain, 'files'), Object.hasOwn(plain, 'gatesWaived')], [false, false])
   })
   it('makes invisible characters in a command visible', () => {
     const view = gatesView({ file, text: fileWithGate({ argv: ['run', 'a\u202eb'] }), approvedSha256: '' })
