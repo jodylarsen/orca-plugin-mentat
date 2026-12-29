@@ -54,7 +54,7 @@ Per session, each pass (`SessionFacts`):
 | Role | Supervisor handle (resolved and configured), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
 | Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting |
 | Open owner question | Ledger and decisions files | Holds the session |
-| Git | `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree |
+| Git | `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
 | Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked and the pull request counts as not read |
 | Review verdict | The review tool's `verdict.json` for the pull request's exact head | |
 | Gates | The driver's own receipts for the exact tip | §5 |
@@ -143,7 +143,7 @@ criteria" when it has uncommitted or unmerged work.
 counted, because the owner may be moving them along by hand. Each stop gets one journal line (§7) with
 how the last message was read and why there is no work item, as one of these codes: `no-repository`
 (Orca names no repository for the session, so git is not asked), `git-unread`, `main-checkout`,
-`base-branch`, `no-change`, `distance-unknown`, `no-branch`, `no-base`, `no-criteria`,
+`base-branch`, `no-change`, `distance-unknown`, `tree-unknown` (only a git filter could tell, §10), `no-branch`, `no-base`, `no-criteria`,
 `other-session` (another session in the worktree carries the work). When the worktree itself has no
 work, its own reason is given for every session in it. The view lists the sessions that stopped so in
 the last 24 hours, with the reason and the number of stops (`withoutWork`); `withoutCriteria` still
@@ -337,7 +337,7 @@ Mentat writes no owner-facing question text.
 The driver mails the supervisor nothing. Work in `blocked` and `session_lost`, work in any state that
 has stalled (§4), work merged without one of its checks (§3) and work held for a message that may or
 may not have arrived is on the **escalation list**: shown in the panel, raised once as an Orca
-notification, and added to the next check as a computed block (`driverNote`), so the supervisor works
+notification (`act` mode only), and added to the next check as a computed block (`driverNote`), so the supervisor works
 from facts code gathered. In `act` mode the block also names the projects whose sessions the driver
 moves on itself, so that the two do not both push a session. With the clock off the list still reaches the owner in the panel.
 
@@ -399,8 +399,8 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
 The driver runs a project's due gates in the session's worktree when: mode is `act`,
 `driverRunGates` is on, the rules are approved, the session is idle, the tree is clean and the
 tip is the one the plan was made for. One gate run at a time on the machine, outside the passes, which go on meanwhile. All due gates run,
-also after a failure. Right before the start the worktree's git configuration is checked once more, and
-nothing starts when it names a program git would run.
+also after a failure. Each look the run takes at the tree reads the git configuration anew, because a
+gate can change it, and switches off every filter it defines (§10).
 
 **Advisory gates** are due when the tip has no receipt for them and no other action goes out for the
 session. They run under the same conditions, with the required gates when those are due, else in a run
@@ -424,7 +424,7 @@ not counted as given up. Results are stored only while the lock and the intent a
 Each gate goes
 through `runTestCommand` (no shell, allow-listed environment without tokens, timeout, process
 tree kill, scrubbed log). After each gate the driver reads the tip and the tree again: if either
-changed, the result is discarded and the run is given up. The panel shows why, and the same commit is
+changed, or a file under a git filter may have changed, the result is discarded and the run is given up. The panel shows why, and the same commit is
 not tried again for 30 minutes; a new commit is tried at once.
 
 When the plugin is reloaded or stopped while a gate runs, no further gate starts and the result is
@@ -569,7 +569,8 @@ taken, keeps the rows of the last look for three intervals, at least 10 minutes.
 longer shown, and the supervisor's check gets no block from the driver.
 
 **A pass that does not end** is reported after 10 minutes (`src/driver-watchdog.ts`): in the view with
-its age and the step it is in, and once as a notification. Nothing is ended by force, so the pass keeps
+its age and the step it is in, and as a notification, which is not repeated until a pass has ended in
+time. Nothing is ended by force, so the pass keeps
 the lock and no other starts until it ends or the plugin is reloaded; "run a pass now" is refused with
 that reason meanwhile.
 
@@ -639,13 +640,24 @@ and from files in the state folder, and the worker runs as the same user as the 
 - `merged-to-base` and `pushed` are judged from the worktree's own git references. `pr-open`,
   `ci-green` and `pr-merged` come from the forge and do not depend on them.
 - A review verdict is a file the review tool wrote. `review-clean` is as trustworthy as that file.
-- The driver never runs a program that a worktree's git configuration names: it reads git with
-  hooks, replacement objects and fetches turned off, and reads no git facts at all from a
-  repository whose own configuration defines a filter program. The one exception is a filter
-  whose every setting in the repository equals the owner's own global setting of the same name
-  (the lines `git lfs install --local` writes), because that program is the one the owner
-  already runs. Uncommitted changes inside a submodule are not counted.
-- The gate runner's tree check refuses a tree with files marked to hide changes, and a file
+- The driver never runs a program that a git configuration names: it reads git with hooks,
+  replacement objects and fetches turned off. **No filter program is run**, neither one the
+  repository defines nor the owner's own (`src/driver-git-filters.ts`). `git status` would run the
+  filter of a file the index is out of date about, and git-lfs then writes under `.git`. So for
+  every call of the fact reader and of the gate runner, each filter that any configuration scope
+  defines is switched off with `-c` options. A filter whose name cannot be passed that way (with
+  a `=`, a control character or bytes that are no text) means no git facts, with the reason.
+- **A changed file under a filter is unknown, not dirty.** Without its filter git compares the file
+  as it is on disk with what is stored, so a file that was only touched looks changed too. When
+  git reports a change on disk to a file under a filter that is defined, the tree is neither
+  clean nor dirty (`treeUnknown`), and so is `committed`. Staged changes, deletions, conflicts and
+  untracked files need no filter and count as ever; so does a file whose filter nobody defines.
+  The cost: a worktree with such a change gets no message and no gate run until the file is
+  committed or restored. The state is `unknown` and the reason names the file.
+- Uncommitted changes inside a submodule are not counted, and git does not look for them: it would
+  run there, where the options above do not count.
+- The gate runner's tree check stops the run when a file under a filter may have changed, by the same
+  rule. It refuses a tree with files marked to hide changes, and a file
   hidden by a private ignore rule (`.git/info/exclude`, or an ignore file the repository's own
   configuration names). Two kinds of hidden file do not stop a run: files the owner's global
   ignore file hides, and the state of agent tools (anything under a `.claude` folder, and a
@@ -654,6 +666,8 @@ and from files in the state folder, and the worker runs as the same user as the 
 - Known gap: a tracked file swapped in the same second as `git add`, with the same size and its
   modification time restored, passes `git status` and so passes the tree check. Closing it means
   hashing every tracked file before and after each gate, which this version does not do.
+- Known gap: a filter that is added between the reading of the configuration and the `git status`
+  right after it is not switched off for that one call.
 
 - The driver never sends keys to a terminal, never answers a permission prompt, never interrupts
   a turn, never launches or closes a session, never merges, approves, pushes or edits a file in a
@@ -754,6 +768,15 @@ Sessions:
 - When a session takes over work while that work's gates run, the results are stored with the old
   session and the gates run once more.
 
+Git filters (§10):
+
+- A file under a filter that was written in the same second as the index, as after a fresh clone or
+  `git worktree add`, looks changed until something refreshes the index. The driver never does; a
+  `git status` by the agent or the owner is enough.
+- A file under a filter that holds exactly what git stores for it (a git-lfs pointer that was never
+  fetched) looks clean. For git-lfs that is right; another filter might say otherwise.
+- With more than 10,000 changed files and any filter defined, the tree is unknown.
+
 Forges and gates:
 
 - On a forge that ignores the filter by branch, a branch without a pull request in a repository with
@@ -769,6 +792,9 @@ Forges and gates:
 
 Observe mode:
 
+- It raises no notification about a session. The heartbeat has the number act mode would have notified
+  about at the last pass (`notNotified`); the list on the Driver tab and the journal have them all. What
+  was news in observe mode is not told again when the mode changes to `act`.
 - The first pass writes a `stop` line for every session that is already stopped, however long ago (`since`
   says when), so counts per day go by `since`.
 - The messages it would have sent are counted in memory. After a reload some `would` lines can repeat.
