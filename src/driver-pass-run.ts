@@ -1,0 +1,147 @@
+/**
+ * What the parts of one driver pass share (docs/session-driver.md section 7): the pass's
+ * dependencies, its running state, and the only two ways it writes: a journal line, and a change to
+ * one record made in a single synchronous step, so that no other write can come in between.
+ */
+import type { DriverPolicyConfig, DriverDecision, DriverRecord, DriverView, GateDef, JournalEntry, NudgeRecord, SessionFacts, SessionIdentity } from './driver-types'
+import type { FactContext, FactDeps, RemoteFacts, Target, World } from './driver-pass-facts'
+import { sessionLabel } from './driver-pass-facts'
+import type { PolicyState } from './driver-policy-store'
+import type { DriverRuntimeSettings } from './driver-settings'
+import { appendJournal, readRecord, writeRecord, type DriverPaths } from './driver-store'
+
+export interface NudgeRequest {
+  identity: SessionIdentity
+  subject: string
+  body: string
+  requestKey: string
+}
+
+/** `failed`: Orca refused it and delivered nothing. `unknown`: it may have been delivered. */
+export interface NudgeSendResult {
+  result: NudgeRecord['result']
+  requestId?: string
+  detail?: string
+}
+
+export interface GateRunRequest {
+  key: string
+  worktreePath: string
+  tip: string
+  mergeBase?: string
+  gates: GateDef[]
+}
+
+export interface DriverPassDeps extends FactDeps {
+  paths: DriverPaths
+  settings: DriverRuntimeSettings
+  now: () => number
+  /** Seconds since this machine booted. */
+  uptime: () => number
+  pid: number
+  /** The driver lock, one loop per machine. */
+  takeLock: () => { ok: true; release: () => void } | { ok: false; reason: string }
+  readPolicy: () => PolicyState
+  worktreeExists: (worktreePath: string) => boolean
+  sendNudge: (request: NudgeRequest) => Promise<NudgeSendResult>
+  /** Times of the messages sent lately, over all sessions. */
+  nudgeTimes: () => readonly number[]
+  noteNudge: (at: number) => void
+  /** The gate job in flight, if any. */
+  gateJob: () => Pick<GateRunRequest, 'key' | 'tip'> | null
+  /** Starts a gate job outside the pass; false when one is already in flight. */
+  startGateRun: (request: GateRunRequest) => boolean
+  notify: (title: string, body: string) => void
+  /** Why nothing may be sent or run in this project any more (stopped, lock lost, switched off meanwhile), or null. */
+  mayAct: (project: string) => string | null
+  requestKey: () => string
+  previousView?: DriverView
+  /** Errors to report with this pass, such as a previous one that took too long. */
+  carriedErrors?: readonly string[]
+}
+
+/** One session once it was decided on. */
+export interface Outcome {
+  target: Target
+  remote: RemoteFacts
+  facts: SessionFacts
+  decision: DriverDecision
+  record: DriverRecord
+  /** An earlier message to this session may or may not have left: none is sent in this pass. */
+  recovered: boolean
+}
+
+export interface PassRun {
+  readonly deps: DriverPassDeps
+  readonly ctx: FactContext
+  readonly rules: DriverPolicyConfig
+  readonly now: number
+  /** The latest lists read; replaced by the re-read before an action. */
+  world: World
+  readonly errors: string[]
+  /** Why this pass sends and runs nothing, or null. */
+  blocked: string | null
+  readonly outcomes: Map<string, Outcome>
+  changed: boolean
+  sent: number
+  started: number
+}
+
+export const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+
+/** Decisions rest on a record store that works: when it does not, nothing is sent or run. */
+export function storeFailed(run: PassRun, why: string): void {
+  const text = `the driver's records: ${why}`
+  run.errors.push(text)
+  run.blocked ??= text
+}
+
+export function journal(run: PassRun, entries: readonly JournalEntry[]): void {
+  if (entries.length === 0) return
+  run.changed = true
+  try {
+    appendJournal(run.deps.paths, entries)
+  } catch (err: unknown) {
+    run.errors.push(`the journal: ${errorText(err)}`)
+  }
+}
+
+type EntryPart = Pick<JournalEntry, 'event' | 'result'> & Partial<JournalEntry>
+
+export function entryFor(run: PassRun, o: Pick<Outcome, 'target' | 'decision'>, part: EntryPart): JournalEntry {
+  const { target, decision } = o
+  return {
+    at: run.deps.now(),
+    key: target.identity.key,
+    label: sessionLabel(target.identity),
+    to: decision.state,
+    rule: decision.rule,
+    mode: run.deps.settings.mode,
+    factsKey: decision.factsKey,
+    ...part
+  }
+}
+
+/** Read one record, change it and write it, with nothing in between. Null when that failed. */
+export function changeRecord(paths: DriverPaths, key: string, now: number, change: (record: DriverRecord) => DriverRecord): { record: DriverRecord } | { error: string } {
+  try {
+    const { record, error } = readRecord(paths, key, now)
+    if (!record) return { error: error ?? 'the record is gone' }
+    const written = writeRecord(paths, change(record), record.rev)
+    return written.ok ? { record: written.record } : { error: 'another process changed the record' }
+  } catch (err: unknown) {
+    return { error: errorText(err) }
+  }
+}
+
+/** `changeRecord` for a session of this pass; false, and no more actions, when it failed. */
+export function updateOutcome(run: PassRun, o: Outcome, change: (record: DriverRecord) => DriverRecord): boolean {
+  const res = changeRecord(run.deps.paths, o.target.identity.key, run.deps.now(), change)
+  if ('error' in res) {
+    storeFailed(run, res.error)
+    return false
+  }
+  o.record = res.record
+  run.changed = true
+  return true
+}

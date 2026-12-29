@@ -1,0 +1,431 @@
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { remoteMatchesPin } from './driver-pass-facts'
+import type { DriverPassDeps } from './driver-pass-run'
+import { runDriverPass, type DriverPassResult } from './driver-runner'
+import { driverPaths, readHeartbeat, readJournalTail, writeRecord } from './driver-store'
+import type { GateDef, JournalEntry, ProjectPolicy } from './driver-types'
+import { EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { withIntent, withOwnerCriteria } from './session-driver'
+import { buildCriteria } from './work-item'
+
+const dirs: string[] = []
+afterEach(() => {
+  while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+const DIRTY = tree({ dirty: 2 })
+const LINT: GateDef = { id: 'lint', kind: 'lint', argv: ['lint'], cwd: '.', timeoutSeconds: 60, required: true }
+const GUARDS: GateDef = { ...LINT, id: 'guards', kind: 'guard', argv: ['guards'], required: false }
+const WITH_GATES = policyWith({ example: { base: 'main', gates: [LINT, GUARDS] } })
+const gateSettings = actSettings({ driverRunGates: true })
+
+function setup(...list: Array<[FakeSession, FakeTree]>) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pass-'))
+  dirs.push(dir)
+  const world = new FakeWorld()
+  world.add(...list)
+  const deps = passDeps(world, dir)
+  const pass = (over: Partial<DriverPassDeps> = {}): Promise<DriverPassResult> => runDriverPass({ ...deps, ...over })
+  const journal = (event?: JournalEntry['event']): JournalEntry[] => readJournalTail(driverPaths(dir), 500).reverse().filter((e) => !event || e.event === event)
+  return { dir, world, deps, pass, journal }
+}
+
+describe('what a pass sends', () => {
+  it('sends the next step to an idle session with uncommitted work, once', async () => {
+    const { dir, world, pass, journal } = setup([session('s1'), DIRTY])
+    const res = await pass()
+    assert.deepEqual([res.sent, res.errors, res.view.error], [1, [], undefined])
+    assert.equal(world.sent[0].identity.handle, 'term_s1')
+    assert.match(world.sent[0].body, /[Cc]ommit/)
+    const record = recordOf(dir, 's1')
+    assert.equal(record.intent, null)
+    assert.deepEqual(record.nudges.map((n) => [n.result, n.requestId, n.rule]), [['sent', 'req-1', 'commit']])
+    assert.deepEqual(journal('nudge').map((e) => e.result), ['done'])
+    world.now += 2 * MINUTE
+    assert.equal((await pass()).sent, 0)
+  })
+
+  it('sends nothing in observe mode and journals the step once', async () => {
+    const { world, pass, journal } = setup([session('s1'), DIRTY])
+    const settings = actSettings({ driverMode: 'observe' })
+    await pass({ settings })
+    world.now += 2 * MINUTE
+    await pass({ settings })
+    assert.equal(world.sent.length, 0)
+    const would = journal('nudge')
+    assert.deepEqual(would.map((e) => [e.result, e.mode]), [['would', 'observe']])
+    assert.match(would[0].detail ?? '', /observe mode; next: .*commit/)
+  })
+
+  it('does not say in observe mode that it would push a session that only just stopped', async () => {
+    const { world, pass, journal } = setup([session('s1', { updatedAt: T0 - MINUTE }), DIRTY])
+    const settings = actSettings({ driverMode: 'observe' })
+    await pass({ settings })
+    assert.equal(journal('nudge').length, 0)
+    world.now += 15 * MINUTE
+    await pass({ settings })
+    assert.equal(journal('nudge').length, 1)
+  })
+
+  it('sends nothing in a project the owner did not list', async () => {
+    const { world, pass, journal } = setup([session('s1', { project: 'other' }), DIRTY])
+    await pass()
+    assert.equal(world.sent.length, 0)
+    assert.match(journal('nudge')[0].detail ?? '', /may not act in project "other"/)
+  })
+
+  it('starts the idle time again when a turn ran between two passes', async () => {
+    const { world, pass } = setup([session('s1', { updatedAt: T0 - MINUTE }), DIRTY])
+    await pass()
+    world.now += 12 * MINUTE
+    world.sessions[0].updatedAt = world.now - MINUTE
+    assert.equal((await pass()).sent, 0)
+  })
+
+  const calledOff: Array<[string, (w: FakeWorld) => void, RegExp]> = [
+    ['the session started working', (w) => void (w.sessions[0].state = 'working'), /not idle|now working/],
+    ['the owner has a draft', (w) => void (w.sessions[0].draft = 'wait'), /unsent text/],
+    ['the draft could not be read', (w) => void (w.sessions[0].screen = 'none'), /could not tell/],
+    ['the project was paused', (w) => void w.paused.add('example'), /paused/],
+    ['the pauses cannot be read any more', (w) => void (w.holdError = 'damaged'), /damaged/],
+    ['a prompt opened', (w) => void (w.sessions[0].waiting = true), /prompt|owner/],
+    ['the work was committed', (w) => void w.trees.set('/work/s1', tree()), /now/],
+    ['the session is gone', (w) => void (w.sessions = []), /no longer lists/],
+    ['the driver was stopped', (w) => void (w.stopReason = 'the driver was stopped'), /stopped/]
+  ]
+  for (const [name, change, why] of calledOff) {
+    it(`calls the message off when ${name} in between`, async () => {
+      const { dir, world, pass, journal } = setup([session('s1'), DIRTY])
+      let lists = 0
+      world.onCli = (args) => {
+        if (args[0] === 'agent' && ++lists === 2) change(world)
+      }
+      const res = await pass()
+      assert.deepEqual([res.sent, world.sent.length], [0, 0])
+      assert.equal(recordOf(dir, 's1').intent, null)
+      assert.deepEqual(recordOf(dir, 's1').nudges, [])
+      assert.match(journal('nudge')[0].detail ?? '', why)
+      assert.equal(journal('nudge')[0].result, 'would')
+    })
+  }
+
+  it('sends at most 3 messages a pass, longest idle first, and 12 an hour', async () => {
+    const list = Array.from({ length: 16 }, (_, i): [FakeSession, FakeTree] => [session(`s${i}`, { updatedAt: T0 - HOUR - i * MINUTE }), DIRTY])
+    const { world, pass } = setup(...list)
+    await pass()
+    assert.deepEqual(world.sent.map((s) => s.identity.sessionId), ['s15', 's14', 's13'])
+    for (let i = 0; i < 6; i++) {
+      world.now += 2 * MINUTE
+      await pass()
+    }
+    assert.equal(world.sent.length, 12)
+    world.now += HOUR - 10 * MINUTE
+    await pass()
+    assert.equal(world.sent.length, 15)
+  })
+
+  it('records a send that broke as unknown, and one Orca refused as failed without repeating it at once', async () => {
+    const broken = setup([session('s1'), DIRTY])
+    broken.world.sendResult = new Error('timed out')
+    await broken.pass()
+    assert.deepEqual(recordOf(broken.dir, 's1').nudges.map((n) => n.result), ['unknown'])
+    assert.equal(broken.world.nudgeTimes.length, 1)
+
+    const refused = setup([session('s1'), DIRTY])
+    refused.world.sendResult = { result: 'failed', detail: 'terminal_handle_stale' }
+    await refused.pass()
+    refused.world.now += 2 * MINUTE
+    await refused.pass()
+    assert.equal(refused.world.sent.length, 1)
+    assert.deepEqual([recordOf(refused.dir, 's1').nudges.length, refused.world.nudgeTimes.length], [1, 0])
+    refused.world.now += HOUR
+    await refused.pass()
+    assert.equal(refused.world.sent.length, 2)
+  })
+
+  it('counts a message an earlier process may have sent and sends none in its place', async () => {
+    const { dir, world, deps, pass, journal } = setup([session('s1'), DIRTY])
+    await pass({ settings: actSettings({ driverMode: 'observe' }) })
+    const record = recordOf(dir, 's1')
+    const intent = { action: 'nudge' as const, rule: 'commit' as const, factsKey: 'another-key', requestKey: 'k', startedAt: T0 }
+    writeRecord(deps.paths, withIntent(record, intent), record.rev)
+    world.now += 2 * MINUTE
+    assert.equal((await pass()).sent, 0)
+    const after = recordOf(dir, 's1')
+    assert.deepEqual([after.intent, after.nudges.map((n) => n.result)], [null, ['unknown']])
+    assert.equal(journal('nudge').at(-1)?.result, 'unknown')
+  })
+})
+
+describe('when a pass sends nothing at all', () => {
+  const ended: Array<[string, (w: FakeWorld) => void, RegExp]> = [
+    ['a truncated list', (w) => void (w.truncated = true), /truncated/],
+    ['an unknown supervisor', (w) => void (w.roles = { ...w.roles, supervisorHandles: null }), /supervisor/],
+    ['unreadable question sessions', (w) => void (w.roles = { ...w.roles, askSessions: null }), /question sessions/],
+    ['a damaged approved copy of the rules', (w) => void (w.policy = { ...EMPTY_POLICY, error: 'the approved copy is damaged' }), /damaged/]
+  ]
+  for (const [name, change, why] of ended) {
+    it(`ends early on ${name}, with no record touched`, async () => {
+      const { dir, world, pass } = setup([session('s1'), DIRTY])
+      change(world)
+      const res = await pass()
+      assert.match(res.error ?? '', why)
+      assert.match(res.view.error ?? '', why)
+      assert.deepEqual([world.sent.length, recordFiles(dir).size], [0, 0])
+      assert.match(readHeartbeat(driverPaths(dir))?.errors[0] ?? '', why)
+    })
+  }
+
+  for (const [name, change] of [
+    ['the holds', (w: FakeWorld) => void (w.holdError = 'paused list: damaged')],
+    ['the permission prompts', (w: FakeWorld) => void (w.waitsFail = true)]
+  ] as const) {
+    it(`still decides when ${name} cannot be read`, async () => {
+      const { dir, world, pass } = setup([session('s1'), DIRTY])
+      change(world)
+      const res = await pass()
+      assert.equal(recordOf(dir, 's1').state, 'needs_commit')
+      assert.equal(world.sent.length, 0)
+      assert.ok(res.view.error)
+    })
+  }
+
+  it('leaves everything alone while another process holds the lock', async () => {
+    const { dir, world, pass } = setup([session('s1'), DIRTY])
+    world.lockHeld = true
+    const res = await pass()
+    assert.match(res.skipped ?? '', /another process holds the driver lock/)
+    assert.deepEqual([res.view.running, world.sent.length, recordFiles(dir).size, readHeartbeat(driverPaths(dir))], [false, 0, 0, null])
+  })
+
+  it('reads nothing when it is off', async () => {
+    const { world, pass } = setup([session('s1'), DIRTY])
+    world.onCli = () => assert.fail('no call expected')
+    const res = await pass({ settings: actSettings({ driverMode: 'off' }) })
+    assert.deepEqual([res.view.mode, res.view.sessions, res.error], ['off', [], undefined])
+  })
+
+  it('never throws when git, the forge or the store fails', async () => {
+    const { dir, world, pass } = setup([session('s1'), tree({ fails: true })], [session('s2'), tree()])
+    const res = await pass({ prLookup: () => Promise.reject(new Error('secret answer')) })
+    assert.deepEqual([recordOf(dir, 's1').state, recordOf(dir, 's2').state], ['unknown', 'unknown'])
+    assert.doesNotMatch(JSON.stringify(res), /secret answer/)
+    world.trees.set('/work/s1', DIRTY)
+    fs.rmSync(driverPaths(dir).dir, { recursive: true })
+    fs.writeFileSync(driverPaths(dir).dir, 'a file where the folder should be')
+    const broken = await pass()
+    assert.equal(world.sent.length, 0)
+    assert.ok(broken.errors.length > 0)
+  })
+})
+
+describe('restarts', () => {
+  const working = (): [FakeSession, FakeTree] => [session('s1', { state: 'working' }), tree()]
+
+  it('takes a turn that ended with Orca as cut off', async () => {
+    const { dir, world, pass } = setup(working())
+    await pass()
+    world.now += 2 * MINUTE
+    world.runtimeId = 'runtime-2'
+    world.sessions[0].state = 'done'
+    await pass()
+    assert.equal(recordOf(dir, 's1').state, 'interrupted')
+  })
+
+  it('notices the restart also after a pass that could not judge the sessions', async () => {
+    const { dir, world, pass } = setup(working())
+    await pass()
+    world.now += 2 * MINUTE
+    world.runtimeId = 'runtime-2'
+    world.sessions[0].state = 'done'
+    world.truncated = true
+    await pass()
+    world.truncated = false
+    world.now += 2 * MINUTE
+    await pass()
+    assert.equal(recordOf(dir, 's1').state, 'interrupted')
+  })
+
+  it('does not take a reload of the plugin, or an unreadable ID, as a restart', async () => {
+    for (const id of ['runtime-1', null]) {
+      const { dir, world, deps, pass } = setup(working())
+      await pass()
+      world.now += 2 * MINUTE
+      world.runtimeId = id
+      world.sessions[0].state = 'done'
+      await runDriverPass(passDeps(world, dir, { settings: deps.settings }))
+      assert.notEqual(recordOf(dir, 's1').state, 'interrupted')
+    }
+  })
+})
+
+describe('which sessions are driven', () => {
+  it('drives one session of a worktree and keeps to it', async () => {
+    const shared = '/work/shared'
+    const { dir, world, pass } = setup([session('s1', { worktree: shared, updatedAt: T0 - HOUR }), DIRTY], [session('s2', { worktree: shared, updatedAt: T0 - 2 * HOUR }), DIRTY])
+    const res = await pass()
+    assert.deepEqual([recordOf(dir, 's1').work?.branch, recordOf(dir, 's2').state], ['feat-x', 'unmanaged'])
+    assert.match(recordOf(dir, 's2').reason, /Session s1/)
+    assert.deepEqual(res.view.sessions.map((s) => s.key), ['local:s1'])
+    world.now += 2 * MINUTE
+    world.sessions[1].updatedAt = world.now
+    await pass()
+    assert.ok(recordOf(dir, 's1').work, 'newer activity in the other session does not move the work')
+  })
+
+  it("hands the owner's criteria on when another session takes the work over", async () => {
+    const shared = '/work/shared'
+    const { dir, world, deps, pass } = setup([session('s1', { worktree: shared }), DIRTY], [session('s2', { worktree: shared, updatedAt: T0 - 2 * HOUR }), DIRTY])
+    await pass()
+    const record = recordOf(dir, 's1')
+    writeRecord(deps.paths, withOwnerCriteria(record, buildCriteria(['committed', 'owner-accepted']), T0), record.rev)
+    world.sessions[0].connected = false
+    world.now += 2 * MINUTE
+    await pass()
+    const { work } = recordOf(dir, 's2')
+    assert.deepEqual([work?.source, work?.criteria.map((c) => c.kind)], ['owner', ['committed', 'owner-accepted']])
+    assert.equal(recordOf(dir, 's1').work, null)
+  })
+
+  it('leaves sessions with a role, and sessions of another host, alone', async () => {
+    const { dir, world, pass } = setup([session('sup'), DIRTY], [session('far', { host: 'paired' }), DIRTY])
+    await pass()
+    assert.equal(recordOf(dir, 'sup').rule, 'role')
+    assert.throws(() => recordOf(dir, 'far'), /no record/)
+    assert.equal(world.sent.length, 0)
+  })
+
+  it('reports lost work, and archives the record a day after the session was seen', async () => {
+    const { dir, world, pass, journal } = setup([session('s1'), DIRTY])
+    await pass({ settings: actSettings({ driverMode: 'observe' }) })
+    world.sessions = []
+    world.now += 2 * MINUTE
+    const res = await pass()
+    assert.equal(recordOf(dir, 's1').state, 'session_lost')
+    assert.deepEqual([res.view.escalations.length, world.notes.length, journal('escalate').length], [1, 1, 1])
+    world.now += 2 * MINUTE
+    await pass()
+    assert.equal(world.notes.length, 1, 'told once')
+    world.now += 24 * HOUR
+    const later = await pass()
+    assert.throws(() => recordOf(dir, 's1'), /no record/)
+    assert.equal(fs.readdirSync(driverPaths(dir).archiveDir).length, 1)
+    assert.equal(later.view.escalations.length, 0)
+  })
+
+  it('gives a session that is gone no work it did not have', async () => {
+    const { dir, world, pass } = setup([session('s1'), tree({ aheadOfBase: 0 })])
+    await pass()
+    world.sessions = []
+    world.trees.set('/work/s1', DIRTY)
+    world.now += 2 * MINUTE
+    await pass()
+    assert.equal(recordOf(dir, 's1').state, 'unmanaged')
+  })
+})
+
+describe('the pull request', () => {
+  it('is looked up when the branch was deleted at the merge', async () => {
+    const { dir, world, pass } = setup([session('s1'), tree({ ahead: null })])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    const res = await pass()
+    assert.deepEqual(world.prAsked.slice(0, 1), ['forge.example owner/repo feat-x'])
+    assert.equal(recordOf(dir, 's1').state, 'merged')
+    assert.equal(res.view.sessions[0].prUrl, world.pr.url)
+  })
+
+  it('is not asked for when the origin is not the repository the rules name', async () => {
+    const { dir, world, pass } = setup([session('s1'), tree()])
+    const pinned: ProjectPolicy & { repo: string } = { base: 'main', gates: [], repo: 'owner/other' }
+    world.policy = policyWith({ example: pinned })
+    const res = await pass()
+    assert.deepEqual([world.prAsked, recordOf(dir, 's1').state], [[], 'unknown'])
+    assert.match(res.view.error ?? '', /Session s1: the worktree's origin is not the project's repository/)
+  })
+
+  it('compares the pin without regard to case and a trailing .git', () => {
+    const pin = { repo: 'Owner/Repo.git', host: 'Forge.example' }
+    assert.equal(remoteMatchesPin(pin, 'forge.example', 'owner/repo'), true)
+    assert.equal(remoteMatchesPin({}, null, null), true)
+    assert.equal(remoteMatchesPin(pin, 'elsewhere.example', 'owner/repo'), false)
+    assert.equal(remoteMatchesPin({ repo: 'owner/repo' }, 'any.example', 'owner/repo.git'), true)
+    assert.equal(remoteMatchesPin({ repo: 'owner/repo' }, 'forge.example', 'owner/repo2'), false)
+    assert.equal(remoteMatchesPin({ repo: 'owner/repo' }, null, null), false)
+  })
+
+  it('takes no rules from a project with the name of a built-in property', async () => {
+    const { dir, pass } = setup([session('s1', { project: 'constructor' }), DIRTY])
+    await pass()
+    assert.equal(recordOf(dir, 's1').state, 'needs_commit')
+  })
+})
+
+describe('gate runs', () => {
+  it('starts one job, with the advisory gates that are due, and lets the second session wait', async () => {
+    const { dir, world, pass, journal } = setup([session('s1', { updatedAt: T0 - 2 * HOUR }), tree()], [session('s2'), tree()])
+    world.policy = WITH_GATES
+    const res = await pass({ settings: gateSettings })
+    assert.deepEqual([res.started, world.started.length], [1, 1])
+    const [job] = world.started
+    assert.deepEqual([job.key, job.tip, job.gates.map((g) => g.id)], ['local:s1', TIP, ['lint', 'guards']])
+    assert.equal(recordOf(dir, 's1').intent?.action, 'run-gates')
+    assert.deepEqual(journal('run-gates').map((e) => [e.key, e.result]), [['local:s1', 'done'], ['local:s2', 'would']])
+    world.now += 2 * MINUTE
+    await pass({ settings: gateSettings })
+    assert.deepEqual([recordOf(dir, 's1').state, world.started.length], ['gates_running', 1])
+    assert.ok(recordOf(dir, 's1').intent, 'the intent stays while the job runs')
+  })
+
+  it('takes a run as due again when its job is gone', async () => {
+    const { world, pass } = setup([session('s1'), tree()])
+    world.policy = WITH_GATES
+    await pass({ settings: gateSettings })
+    world.job = null
+    world.now += 2 * MINUTE
+    await pass({ settings: gateSettings })
+    assert.equal(world.started.length, 2)
+  })
+})
+
+describe('what a pass writes', () => {
+  it('leaves the records alone when nothing changed', async () => {
+    const { dir, world, pass, journal } = setup([session('s1', { updatedAt: T0 - MINUTE }), DIRTY], [session('s2'), tree({ aheadOfBase: 0 })])
+    await pass({ settings: actSettings({ driverMode: 'observe' }) })
+    const before = recordFiles(dir)
+    const lines = journal().length
+    world.now += 2 * MINUTE
+    const res = await pass({ settings: actSettings({ driverMode: 'observe' }) })
+    assert.deepEqual([recordFiles(dir), res.changed, journal().length], [before, false, lines])
+    world.now += 10 * MINUTE
+    await pass({ settings: actSettings({ driverMode: 'observe' }) })
+    assert.equal(recordOf(dir, 's2').lastSeenAt, world.now)
+  })
+
+  it('folds many notifications into five', async () => {
+    const list = Array.from({ length: 8 }, (_, i): [FakeSession, FakeTree] => [session(`s${i}`, { message: 'BLOCKED: no access' }), tree()])
+    const { world, pass } = setup(...list)
+    await pass()
+    assert.equal(world.notes.length, 5)
+    assert.match(world.notes[4], /and 4 more/)
+  })
+
+  it('counts every state and lists the driven sessions by urgency', async () => {
+    const { pass } = setup([session('s1'), DIRTY], [session('s2', { message: 'BLOCKED: no access' }), tree()], [session('s3', { project: 'none' }), tree({ branch: 'main', dirty: 1 })])
+    const { view } = await pass()
+    assert.deepEqual([view.counts.blocked, view.counts.needs_commit, view.counts.unmanaged, view.counts.done], [1, 1, 1, 0])
+    assert.deepEqual(view.sessions.map((s) => s.state), ['blocked', 'needs_commit'])
+    assert.deepEqual([view.escalations.map((s) => s.key), view.withoutCriteria], [['local:s2'], 1])
+    assert.ok(view.recent.length > 0 && view.recent[0].at >= view.recent.at(-1)!.at)
+    assert.deepEqual([view.intervalSeconds, view.settingsProblems, view.actProjects], [120, [], ['example']])
+  })
+
+  it('says when the rules file is not the approved one', async () => {
+    const { world, pass } = setup()
+    world.policy = { ...WITH_GATES, changed: true }
+    assert.match((await pass()).view.error ?? '', /differs from the approved copy; the approved copy is in use/)
+  })
+})
