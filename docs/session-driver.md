@@ -690,7 +690,7 @@ passes in a row (`SILENT_PASSES_TO_NOTIFY`), one notification goes out, in both 
 the driver and not about a session; the next needs an answer first. It also goes out for a forge that has
 never answered, as when its certificate is not trusted or its address is wrong, and then says that there was
 no answer since the driver first asked. A pass served from the cache is not counted, and a host that is not set
-up is no outage. The count of silent passes is kept in the heartbeat, so a reload does not repeat what was told. The evidence of a session's criteria says "the forge did not answer". The
+up is no outage. The count of silent passes and whether the owner was told are kept in the heartbeat, so a reload does not repeat what was told. The evidence of a session's criteria says "the forge did not answer". The
 decision is the same as before: the pull request is unknown, and nothing is sent.
 
 ## 8. Settings

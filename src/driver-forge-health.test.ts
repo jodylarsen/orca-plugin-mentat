@@ -61,6 +61,15 @@ describe('how a request to a forge ended', () => {
     }
   }
 
+  it('says that a forge answers again only when it had answered before', () => {
+    const reads = (over: Partial<ForgeHostReads>): ForgeHostReads => ({ host: 'forge.example', answered: 0, unreachable: 0, refused: 0, limited: 0, notUnderstood: 0, notSetUp: 0, ...over })
+    const first = trackForges([], [reads({ unreachable: 2 })])
+    const heard = trackForges(first.forges, [reads({ answered: 2 })])
+    assert.equal(heard.journal[0].text, 'The forge at forge.example answers (2 requests).')
+    const down = trackForges(heard.forges, [reads({ unreachable: 2 })])
+    assert.equal(trackForges(down.forges, [reads({ answered: 3 })]).journal[0].text, 'The forge at forge.example answers again (3 requests).')
+  })
+
   it('counts an answer, and a host without a forge', async () => {
     assert.deepEqual((await counted(async () => reply(200, []))).taken, [reads({ answered: 2 })])
     const { lookup, taken } = await counted(async () => reply(200, []), 'other.example')
@@ -163,6 +172,19 @@ describe('what is told of a forge', () => {
       assert.deepEqual(play([silent, cached, silent, cached, cached, silent, cached, silent]).at, [6])
     })
 
+    it('goes out for a stored count that is past three and was never told of', () => {
+      for (const stored of [{ silentPasses: 3 }, { silentPasses: 40, heard: true }, { silentPasses: 2 }]) {
+        const before = { ...silent, condition: 'unreachable', ...stored }
+        const first = trackForges([before], [silent])
+        assert.equal(first.notify.length, 1, JSON.stringify(stored))
+        const cached = trackForges(JSON.parse(JSON.stringify(first.forges)), [])
+        const again = trackForges(cached.forges, [silent])
+        assert.deepEqual(again.notify, [])
+        const later = play([answers, silent, silent, silent])
+        assert.deepEqual(later.at, [4])
+      }
+    })
+
     it('never goes out about a host without a forge', () => {
       assert.deepEqual(play(times(6, reads({ notSetUp: 3 }))).at, [])
     })
@@ -235,7 +257,7 @@ describe('a pass with a forge that does not answer', () => {
     const { view } = await pass()
     await pass()
     assert.equal(view.forges?.[0].problem, undefined)
-    assert.deepEqual(lines().map((e) => /could not be reached|refused|answers again/.exec(e.detail ?? '')?.[0]), ['could not be reached', 'refused', 'answers again'])
+    assert.deepEqual(lines().map((e) => /could not be reached|refused|answers/.exec(e.detail ?? '')?.[0]), ['could not be reached', 'refused', 'answers'])
   })
 
   for (const mode of ['act', 'observe'] as const) {

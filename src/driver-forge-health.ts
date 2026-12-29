@@ -6,7 +6,7 @@
 import { FORGE_FAILURES, MAX_FORGE_HOSTS, mainFailure } from './driver-forge-reads'
 import type { ForgeFailure, ForgeHealth, ForgeHostReads, ForgeHostView } from './driver-forge-types'
 
-/** Passes in a row without any answer after which the owner is notified, once: the next notification needs an answer first. */
+/** Passes in a row without any answer after which the owner is notified, once (`told`): the next notification needs an answer first. */
 export const SILENT_PASSES_TO_NOTIFY = 3
 
 const NO_COUNTS = { answered: 0, unreachable: 0, refused: 0, limited: 0, notUnderstood: 0, notSetUp: 0 } as const
@@ -60,8 +60,8 @@ export function storedForges(value: unknown): ForgeHealth[] {
 }
 
 /** A forge that was not asked in this pass: nothing is known anew. */
-function notAsked({ host, condition, silentPasses, heard }: ForgeHealth): ForgeHealth {
-  return { host, ...NO_COUNTS, silentPasses, ...(condition ? { condition } : {}), ...(heard ? { heard } : {}) }
+function notAsked({ host, condition, silentPasses, heard, told }: ForgeHealth): ForgeHealth {
+  return { host, ...NO_COUNTS, silentPasses, ...(condition ? { condition } : {}), ...(heard ? { heard } : {}), ...(told ? { told } : {}) }
 }
 
 export const forgesNotAsked = (stored: unknown): ForgeHealth[] => storedForges(stored).map(notAsked)
@@ -78,18 +78,18 @@ interface Tracked {
 }
 
 function trackOne(reads: ForgeHostReads, before: ForgeHealth | undefined): Tracked {
-  const { condition: was, silentPasses = 0, heard = false } = before ?? {}
+  const { condition: was, silentPasses = 0, heard = false, told = false } = before ?? {}
   // Without a request, as when every answer was still in the cache, nothing was learned.
-  if (requestsOf(reads) === 0) return { health: { ...reads, silentPasses, ...(was ? { condition: was } : {}), ...(heard ? { heard } : {}) } }
+  if (requestsOf(reads) === 0) return { health: { ...reads, silentPasses, ...(was ? { condition: was } : {}), ...(heard ? { heard } : {}), ...(told ? { told } : {}) } }
   const condition = mainFailure(reads)
   const silent = reads.answered === 0 ? silentPasses + 1 : 0
   const problem = forgeProblem(reads)
-  // At this one count, which the heartbeat keeps, so neither a longer outage nor a restart repeats it.
-  const isDue = silent === SILENT_PASSES_TO_NOTIFY
+  // The heartbeat keeps that it was told, so neither a longer outage nor a restart repeats it.
+  const isDue = silent >= SILENT_PASSES_TO_NOTIFY && !told && problem !== null
   const since = heard ? `No answer for ${silent} passes in a row.` : `No answer since the driver first asked (${silent} passes in a row).`
-  const health: ForgeHealth = { ...reads, silentPasses: silent, ...(condition ? { condition } : {}), ...(heard || reads.answered > 0 ? { heard: true } : {}) }
-  const line = condition === was ? undefined : (problem ?? `The forge at ${reads.host} answers again (${reads.answered} requests).`)
-  return { health, ...(line ? { journal: line } : {}), ...(isDue && problem ? { notify: `${since} ${problem}` } : {}) }
+  const health: ForgeHealth = { ...reads, silentPasses: silent, ...(condition ? { condition } : {}), ...(heard || reads.answered > 0 ? { heard: true } : {}), ...(isDue || (told && silent > 0) ? { told: true } : {}) }
+  const line = condition === was ? undefined : (problem ?? `The forge at ${reads.host} ${heard ? 'answers again' : 'answers'} (${reads.answered} requests).`)
+  return { health, ...(line ? { journal: line } : {}), ...(isDue ? { notify: `${since} ${problem}` } : {}) }
 }
 
 /** The state after a pass, and what is news about it. `stored` is the state the last heartbeat has. */

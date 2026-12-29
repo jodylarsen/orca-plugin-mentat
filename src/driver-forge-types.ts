@@ -32,6 +32,8 @@ export interface ForgeHealth extends ForgeHostReads {
   silentPasses: number
   /** The forge has answered the driver at least once. */
   heard?: boolean
+  /** The owner was notified of the outage that lasts. */
+  told?: boolean
 }
 
 /** One forge host on the Driver tab. */
