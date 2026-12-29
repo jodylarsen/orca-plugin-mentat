@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import type { CriterionKind, DriverRecord, PrFact, SessionFacts, UncheckedMerge } from './driver-types'
+import type { CriterionKind, DriverRecord, PrFact, SessionFact, SessionFacts, UncheckedMerge } from './driver-types'
 import { DEFAULT_DRIVER_SETTINGS, driverNote, needsDecision, sessionView, transferWork, type DecideInput } from './session-driver'
 import { MIN, NOW, OTHER, POLICY, REVIEWED, TIP, decide, facts, failure, gates, git, holds, pr, review, session, settings, withKinds } from './session-driver-fixtures'
 
@@ -518,6 +518,19 @@ describe('marks of a merge without its checks', () => {
   })
 })
 
+describe('a conflict that was read, in a pass that could not read the forge', () => {
+  it('sends nothing, and is asked about again without other news', () => {
+    for (const verdict of ['none' as const, review({ verdict: 'findings', round: 3 })]) {
+      const f = facts({ pr: pr({ mergeable: 'no' }), review: verdict })
+      const pass = player(withKinds(REVIEWED))
+      assert.equal(pass(0, f).rule, 'resolve-conflict')
+      const out = pass(2, silent(f))
+      assert.deepEqual([out.state, out.act, out.alarms], ['unknown', [], []])
+      assert.deepEqual([pass(4, f).rule, pass(6, f).alarms], ['resolve-conflict', []])
+    }
+  })
+})
+
 describe('a turn that was cut off, while the state of the work is not known', () => {
   const cut = session({ lastTurnOutcome: 'failure' })
   const stops: Array<[string, Partial<PrFact>, string]> = [
@@ -562,5 +575,66 @@ describe('an offer of the next step, while nobody knows which step is due', () =
     assert.equal(pass(4, offer).record.stateSince, NOW)
     const other = player()
     assert.equal(other(0, silent(facts({ session: session({ lastMessage: 'Which one do you prefer?' }) }))).rule, 'asked-owner')
+  })
+})
+
+describe('work that is not merged, judged by the facts of the pass', () => {
+  const next = (record: DriverRecord, f: SessionFacts, input: Partial<DecideInput> = {}) => decide({ ...input, record, facts: f, now: NOW + 2 * MIN })
+
+  it('judges new commits on a closed pull request from the facts of the pass', () => {
+    const { record } = decide({ facts: facts({ pr: pr({ closed: true }) }) })
+    const late = facts({ git: git({ tip: OTHER, ahead: 1 }), gates: gates({ tip: OTHER }), pr: null, prSource: 'error', prFailure: 'unreachable' })
+    assert.deepEqual(next(record, late).decision.actions.map((a) => [a.kind, a.rule]), [['nudge', 'push']])
+  })
+
+  it('judges work with other criteria from the facts of the pass', () => {
+    const { record } = decide({ facts: facts({ pr: pr({ closed: true }) }) })
+    assert.equal(record.work?.source, 'default')
+    const now = next(record, silent(facts()), { policy: { ...POLICY, criteria: ['committed', 'pushed'] } })
+    assert.equal(now.decision.state, 'done')
+  })
+
+  it('holds nothing back for a forge that is not set up or never answered', () => {
+    for (const none of [{ ...NO_ANSWER }, { ...NO_ANSWER, prSource: 'unconfigured' as const, prFailure: undefined }]) {
+      const first = decide({ facts: facts({ ...none, gates: gates({ due: ['lint'] }) }) })
+      assert.equal(first.decision.rule, 'run-gates')
+      const failed = next(first.record, facts({ ...none, gates: gates({ failing: [failure] }) }))
+      assert.deepEqual(failed.decision.actions.map((a) => a.rule), ['fix-gates'])
+    }
+  })
+
+  it('lets a new pull request be looked at before the forge has judged it', () => {
+    const { record } = decide({ facts: facts({ pr: 'none' }) })
+    const fresh = next(record, facts({ pr: pr({ mergeable: 'unknown' }) }))
+    assert.deepEqual([fresh.decision.state, fresh.decision.rule], ['ci_pending', 'wait-ci'])
+    // The checks it had for the head before the push say nothing about this one.
+    const stale = decide({ facts: facts({ git: git({ ahead: 1 }), pr: pr({ head: OTHER }) }) }).record
+    assert.equal(next(stale, facts({ pr: pr({ mergeable: 'unknown' }) })).decision.rule, 'wait-ci')
+  })
+
+  it('sees a merge although the forge no longer says whether the pull request can be merged', () => {
+    const { record } = decide()
+    assert.equal(next(record, facts({ pr: pr({ ...merged, mergeable: 'unknown' }) })).decision.rule, 'exit-routine')
+    const half = next(record, facts({ pr: pr({ ...merged, mergeable: 'unknown', ci: 'unknown', ciSource: 'error' }) }))
+    assert.deepEqual([half.decision.rule, half.decision.alarms, half.record.work?.uncheckedMerges], ['facts-unknown', [], undefined], 'the merge is new, and its CI state was not read')
+  })
+
+  it('still shows what the session itself reports during the outage', () => {
+    const { record } = decide({ facts: facts({ pr: pr({ closed: true }) }) })
+    const seen = (over: Partial<SessionFact>) => next(record, silent(facts({ session: session(over) }))).decision
+    assert.equal(seen({ status: 'waiting' }).rule, 'permission-wait')
+    assert.equal(seen({ status: 'working' }).rule, 'working')
+    assert.deepEqual([seen({ lastMessage: 'BLOCKED: no access' }).rule, seen({ lastMessage: 'BLOCKED: no access' }).actions[0]?.kind], ['agent-blocked', 'escalate'])
+    const lost = next(record, silent(facts({ git: git({ ahead: 1 }), session: gone }))).decision
+    assert.equal(lost.state, 'session_lost')
+  })
+
+  it('keeps the fix rounds and the wait for the gate slot through the outage', () => {
+    const waits = facts({ gates: gates({ due: ['lint'], slotHeldBy: 'another' }) })
+    const slot = decide({ facts: waits }).record
+    const held = next(slot, silent(facts()))
+    assert.deepEqual([held.decision.rule, held.record.failedGateTips, held.record.slotWait], ['facts-unknown', [], slot.slotWait])
+    const capped = { ...slot, failedGateTips: ['1', '2', '3'].map((d) => d.repeat(40)) }
+    assert.deepEqual(next(capped, silent(facts())).record.failedGateTips, capped.failedGateTips)
   })
 })
