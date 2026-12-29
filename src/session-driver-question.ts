@@ -1,0 +1,206 @@
+/**
+ * Whether an agent's last message holds a question the owner has not answered (docs/session-driver.md,
+ * section 4.3). It fails closed: a question mark is a question unless it is plainly answered on the spot,
+ * so a form nobody thought of holds a message back and never sends one. Fixed patterns only, and pure.
+ */
+
+/** How much of the end of a message is read: all the driver keeps of one (`LAST_MESSAGE_MAX_CHARS` in `driver-facts.ts`). */
+export const QUESTION_WINDOW_CHARS = 2_000
+
+/** A question with one of these addresses the owner, offers an act or asks for a choice: a statement after it is no answer. */
+const ADDRESSES_OWNER_RE = new RegExp(
+  `\\b(?:${[
+    'you|your|yours|shall|should|let me|want me|like me',
+    '(?:may|can|could|do|would|will|must|might|am) i',
+    'which|prefer|preferences?|choose|pick|select|decide',
+    'ok|okay|proceed|go ahead|confirm|approve|approval|permission|allowed|agreed?|objections?|thoughts|opinions?|feedback',
+    'sounds? (?:good|right|ok)|makes? sense|good to go'
+  ].join('|')})\\b`,
+  'i'
+)
+/** "Delete the old table?": an act that is offered without a word for the owner. */
+const OFFERS_ACT_RE = /(?:^|[:;,\u2013\u2014-]\s)(?:(?:and|or|so|then|also|now) ){0,3}(?:commit|push|merge|rebase|delete|remove|drop|deploy|release|publish|keep|rename|change|use|add|run|open|close|start|stop|continue|go|ready|fine)\b/i
+/** The driver knows these words in English only. A question in another script counts as one to the owner. */
+const OTHER_SCRIPT_RE = /(?!\p{Script=Latin})\p{L}/u
+/** A line that asks for a choice when it ends in a colon. */
+const CHOICE_RE = /\b(?:pick|choose|select|options?|choices?|alternatives?|which|decide|decision|prefer|preference|confirm|approve)\b/i
+/** A sentence that only asks for the choice, recommends one, or says that the agent waits: no answer. */
+const CLOSING_RE = new RegExp(
+  `^(?:${[
+    '(?:(?:please|just|so) ){0,2}(?:let me know|tell me|pick|choose|select|advise|say|reply|answer|respond|type|send)\\b',
+    "(?:(?:it|this|that)(?:'s| is) )?(?:your (?:call|choice|decision|pick)|up to you)\\b",
+    "(?:i(?:'ll| will| am|'m) )?(?:wait(?:ing)?|hold(?:ing)?|stand(?:ing)? by)\\b",
+    "i(?:'ll| will| won't| can|'ve| have)? [^.!?]{0,80}\\b(?:until|once|after|when|as soon as) you\\b",
+    '(?:once|when|after|as soon as) you\\b',
+    "(?:i(?:'d| would)? (?:recommend|suggest|prefer|lean)|(?:my )?(?:recommend(?:ation|ed)|suggestion|preference))\\b",
+    '(?:thanks|thank you)\\b'
+  ].join('|')})`,
+  'i'
+)
+/** An answer names one thing. */
+const ALTERNATIVES_RE = /\bor\b/i
+
+const BULLET_RE = /^(?:[-*+\u2022\u2023\u25e6\u2013]\s|\|)/
+/** "1.", "(b)", "Option C". */
+const ORDERED_ITEM_RE = /^(?:\(?(?:\d{1,3}|[a-z])[.):](?=\s|[*_`]|$)|(?:option|choice|alternative|variant|approach|plan) (?:[a-z]|\d{1,3})\b)/i
+const ITEM_NUMBER_RE = /^\(?(?:\d{1,3}|[a-z])[.):]\s/i
+/** Markdown before the first word of a line. */
+const LINE_DECORATION_RE = /^[#>*_`~\s]+/
+const QUOTE_PREFIX_RE = /^\s*(?:>\s?)+/
+/** A line that is nothing but one bold or emphasised phrase. */
+const EMPHASISED_LINE_RE = /^(?:\*{1,3}[^*]+\*{1,3}|_{1,3}[^_]+_{1,3})$/
+/** Nothing but backticks or tildes and at most the language. */
+const FENCE_RE = /^(`{3,}|~{3,})\s*([\w+#.-]*)$/
+const LINE_BREAK_RE = /\r\n|[\r\n\v\f\u2028\u2029]/
+const HAS_WORD_RE = /[\p{L}\p{N}]/u
+const QUESTION_MARK_RE = /[?\uff1f\u061f]/
+/** Before the full stop of an abbreviation, which ends no sentence. */
+const ABBREVIATION_RE = /(?:^|[\s(])(?:e\.g|i\.e|etc|vs|cf|no|approx|incl)$/i
+
+/** Typographic apostrophes made plain for the patterns. */
+export const plain = (text: string): string => text.replace(/\u2019/g, "'")
+
+const undecorated = (line: string): string => line.replace(LINE_DECORATION_RE, '')
+export const isItem = (line: string): boolean => BULLET_RE.test(line) || ORDERED_ITEM_RE.test(undecorated(line))
+
+/** What comes after the last word: quotes, brackets, emphasis, emoji and the marks themselves. */
+function endMarks(text: string): string {
+  const marks = [...text].reverse()
+  const words = marks.findIndex((c) => HAS_WORD_RE.test(c))
+  return (words === -1 ? marks : marks.slice(0, words)).reverse().join('')
+}
+export const endsInQuestion = (text: string): boolean => QUESTION_MARK_RE.test(endMarks(text))
+const endsInColon = (text: string): boolean => /[:\uff1a]/.test(endMarks(text))
+/** "Pick one:", "The options are:". */
+export const asksForChoice = (line: string): boolean => endsInColon(line) && CHOICE_RE.test(line)
+
+interface Block {
+  kind: 'text' | 'heading' | 'item' | 'code'
+  /** Its lines, joined. */
+  text: string
+  /** One of its lines asks for a choice and ends in a colon, and it is the last one. */
+  choice: boolean
+}
+
+/** Which lines are code, fences included. Null when that is not certain: the message is cut, or a fence is not closed. */
+function codeLines(lines: readonly string[], isCut: boolean): ReadonlySet<number> | null {
+  if (isCut) return null
+  const code = new Set<number>()
+  let open: string | null = null
+  for (const [i, line] of lines.entries()) {
+    const fence = FENCE_RE.exec(line.trim())
+    if (open !== null || fence) code.add(i)
+    if (!fence) continue
+    if (open === null) open = fence[1]
+    else if (fence[2] === '' && fence[1].startsWith(open)) open = null
+  }
+  return open === null ? code : null
+}
+
+const kindOf = (line: string): Block['kind'] => {
+  if (line.startsWith('#') || EMPHASISED_LINE_RE.test(line)) return 'heading'
+  return isItem(line) ? 'item' : 'text'
+}
+
+/** The message in paragraphs. A heading, an item of a list and a row of a table are paragraphs of their own. */
+function blocksOf(lines: readonly string[], code: ReadonlySet<number> | null): Block[] {
+  const blocks: Block[] = []
+  // Nothing goes on after an empty line, a heading or code.
+  let isClosed = true
+  for (const [i, raw] of lines.entries()) {
+    const unquoted = raw.replace(QUOTE_PREFIX_RE, '')
+    const line = unquoted.trim()
+    const last = blocks.at(-1)
+    if (code?.has(i)) {
+      if (last?.kind !== 'code') blocks.push({ kind: 'code', text: '', choice: false })
+      isClosed = true
+    } else if ((!HAS_WORD_RE.test(line) && !QUESTION_MARK_RE.test(line)) || FENCE_RE.test(line)) {
+      isClosed = true
+    } else {
+      const kind = kindOf(line)
+      const choice = asksForChoice(line)
+      if (kind === 'text' && last && !isClosed) blocks[blocks.length - 1] = { ...last, text: `${last.text} ${line}`, choice }
+      // An indented paragraph belongs to the item above it.
+      else blocks.push({ kind: kind === 'text' && last?.kind === 'item' && /^\s/.test(unquoted) ? 'item' : kind, text: line, choice })
+      isClosed = kind === 'heading' || line.startsWith('|')
+    }
+  }
+  return blocks
+}
+
+interface Sentence {
+  text: string
+  asks: boolean
+}
+
+/** Where a run of marks ends a question: before white space, before a bracket or a tag, or anywhere when the script needs no space. */
+function endOfQuestion(run: string, isLast: boolean): boolean {
+  if (/[\uff1f\u061f]/.test(run)) return true
+  return run.includes('?') && (isLast || /(?<!\()\?[^?]*[(<]/.test(run))
+}
+
+function endsStatement(run: string, isLast: boolean, before: string, next: string): boolean {
+  if (run.includes('\u3002')) return true
+  // A small letter after it goes on with the sentence.
+  return isLast && /[.!\u2026]/.test(run) && !/\p{Ll}/u.test(next) && !ABBREVIATION_RE.test(before)
+}
+
+/** The sentences of a paragraph, in one pass over its marks. */
+function sentencesOf(text: string): Sentence[] {
+  const sentences: Sentence[] = []
+  let start = 0
+  for (const { 0: run, index } of text.matchAll(/[^\p{L}\p{N}\s]+/gu)) {
+    const end = index + run.length
+    const isLast = end === text.length || /\s/.test(text[end])
+    const asks = endOfQuestion(run, isLast)
+    if (!asks && !endsStatement(run, isLast, text.slice(Math.max(start, index - 8), index), text.slice(end).trimStart().slice(0, 1))) continue
+    sentences.push({ text: text.slice(start, end).trim(), asks })
+    start = end
+  }
+  const rest = text.slice(start).trim()
+  return HAS_WORD_RE.test(rest) ? [...sentences, { text: rest, asks: false }] : sentences
+}
+
+const isClosing = (text: string): boolean => CLOSING_RE.test(undecorated(text))
+
+/** A sentence that says something: it can be the answer to the question before it. Text in brackets, an option and "Let me know." are none. */
+function isStatement({ text, asks }: Sentence): boolean {
+  const words = undecorated(text)
+  return !asks && HAS_WORD_RE.test(words) && !/^[([\uff08]/.test(words) && !isItem(text) && !isClosing(text) && !endsInColon(text) && !ALTERNATIVES_RE.test(words)
+}
+
+function addressesOwner(question: string): boolean {
+  const words = undecorated(undecorated(question.replace(BULLET_RE, '')).replace(ITEM_NUMBER_RE, ''))
+  return ADDRESSES_OWNER_RE.test(words) || OFFERS_ACT_RE.test(words) || OTHER_SCRIPT_RE.test(words)
+}
+
+/** There is text under the heading that is more than a closing line. */
+const hasContent = (after: readonly Block[]): boolean => after.some(({ kind, text }) => kind === 'code' || (kind !== 'heading' && !isClosing(text)))
+
+/** Whether a paragraph has a question that is not answered in place. `isPart`: its first sentence is cut, and may have said more. */
+function hasOpenQuestion({ kind, text }: Block, after: readonly Block[], isPart: boolean): boolean {
+  let isAnswered = kind === 'heading' && hasContent(after)
+  // From the end, so that every question knows the first sentence after it that is none.
+  for (const [i, sentence] of [...sentencesOf(text).entries()].reverse()) {
+    if (!sentence.asks) isAnswered = isStatement(sentence)
+    else if (!isAnswered || (isPart && i === 0) || addressesOwner(sentence.text)) return true
+  }
+  return false
+}
+
+/** Whether the message ends on a line that asks for a choice, with only the options and closing lines after it. */
+function endsOnChoice(blocks: readonly Block[]): boolean {
+  for (const { kind, text, choice } of [...blocks].reverse()) {
+    if (choice) return true
+    if (kind !== 'item' && kind !== 'code' && !isClosing(text)) return false
+  }
+  return false
+}
+
+/** Whether something in the message is still asked of the owner. */
+export function asksOwner(message: string): boolean {
+  const isCut = message.length >= QUESTION_WINDOW_CHARS
+  const lines = plain(message.trimEnd().slice(-QUESTION_WINDOW_CHARS)).split(LINE_BREAK_RE)
+  const blocks = blocksOf(lines, codeLines(lines, isCut))
+  return endsOnChoice(blocks) || blocks.some((block, i) => hasOpenQuestion(block, block.kind === 'heading' ? blocks.slice(i + 1) : [], isCut && i === 0))
+}

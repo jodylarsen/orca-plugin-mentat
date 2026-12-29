@@ -4,17 +4,12 @@
  * message only ever holds a step back; it proves nothing.
  */
 import type { MessageClass, RuleId } from './driver-types'
+import { QUESTION_WINDOW_CHARS, asksForChoice, asksOwner, endsInQuestion, isItem, plain } from './session-driver-question'
 import { isExplicitAgentBlocker } from './session-states'
 import { oneLine } from './work-item'
 
 /** How much of the end of a message is read for a blocker, a wait for the owner and an offer. */
 const MESSAGE_TAIL_CHARS = 600
-/**
- * How much of it is read for a question that only its options follow: they can be long. It is all the
- * driver keeps of a message (`LAST_MESSAGE_MAX_CHARS` in `driver-facts.ts`).
- */
-export const QUESTION_WINDOW_CHARS = 2_000
-
 /** The line a nudge asks for (or "Blocker: ..."), with any Markdown around it, and an answer that says there is none. */
 const BLOCKED_LINE_RE = /^[\s*_`#-]*BLOCKE[DR][*_`]*:(.*)$/gim
 const NOTHING_RE = /^[\s*_`]*(?:none|nothing|no|n\/a|no blockers?|nothing (?:is )?blocked)?[\s*_`.!]*$/i
@@ -42,132 +37,12 @@ const ASKING_RE = new RegExp(
   ].join('|'),
   'i'
 )
-/** A sentence that ends in a question mark, with any Markdown after it. */
-const ENDS_IN_QUESTION_RE = /\?[\s*_`"')\]]*$/
-
 /** Between two sentences of one line. */
 const SENTENCE_END_RE = /(?<=[.!?][*_`"')\]]*)\s+/
-/** Markdown before the first word of a line. */
-const LINE_DECORATION_RE = /^[#>*_`~\s]+/
-const BULLET_RE = /^(?:[-*+\u2022\u2023\u25e6\u2013]\s|\|)/
-/** "1.", "(b)", "Option C": the options that have an order. */
-const ORDERED_ITEM_RES: ReadonlyArray<readonly [kind: string, words: RegExp]> = [
-  ['number', /^\(?(\d{1,3})[.):](?=\s|[*_`]|$)/],
-  ['letter', /^\(?([a-z])[.):](?=\s|[*_`]|$)/i],
-  ['named', /^(?:option|choice|alternative|variant|approach|plan) ([a-z]|\d{1,3})\b/i]
-]
-/** "The options are:", or a heading that says so. */
-const OPTIONS_INTRO_RE = /\b(?:options?|choices?|alternatives?|candidates?|possibilit(?:y|ies))\b/i
-/** A sentence that only asks for the choice, recommends one, or says that the agent waits. */
-const CLOSING_RE = new RegExp(
-  `^(?:${[
-    "(?:(?:please|just|so) ){0,2}(?:let me know|tell me|pick|choose|select|advise|say which|(?:reply|answer|respond) with)\\b",
-    "(?:(?:it|this|that)(?:'s| is) )?(?:your (?:call|choice|decision|pick)|up to you)\\b",
-    "(?:i(?:'ll| will| am|'m) )?(?:wait(?:ing)?|hold(?:ing)?|stand(?:ing)? by)\\b",
-    "i(?:'ll| will| won't| can|'ve| have)? [^.!?]{0,80}\\b(?:until|once|after|when|as soon as) you\\b",
-    '(?:once|when|after|as soon as) you\\b',
-    "(?:i(?:'d| would)? (?:recommend|suggest|prefer|lean)|my (?:recommendation|suggestion|preference))\\b",
-    '(?:thanks|thank you)\\b'
-  ].join('|')})`,
-  'i'
-)
-
-const plain = (text: string): string => text.replace(/\u2019/g, "'")
 
 /** The end of a message, with typographic apostrophes made plain for the patterns. */
 function messageTail(text: string): string {
   return plain(text.trimEnd().slice(-MESSAGE_TAIL_CHARS))
-}
-
-/** What an item of a list is called, or null when the line is none. A bullet has no place in an order. */
-function itemOf(line: string): { kind: string; place: number } | null {
-  if (BULLET_RE.test(line)) return { kind: 'bullet', place: Number.NaN }
-  const words = line.replace(LINE_DECORATION_RE, '')
-  for (const [kind, re] of ORDERED_ITEM_RES) {
-    const label = re.exec(words)?.[1]
-    if (label !== undefined) return { kind, place: /\d/.test(label) ? Number(label) : label.toLowerCase().charCodeAt(0) }
-  }
-  return null
-}
-
-/** Where the reading of the lines after a question stands. */
-interface Reading {
-  /** A question, and since then nothing but its options and closing words. */
-  open: boolean
-  /**
-   * Text that is no option came after the options of an open question: the next option of that list opens
-   * it again. Without an `item` the message is cut, and what comes first may be the rest of an option.
-   */
-  paused: boolean
-  item: ReturnType<typeof itemOf>
-  /** The line belongs to the item above it as long as no empty line comes between them, or it is indented. */
-  inItem: boolean
-  inBrackets: boolean
-}
-
-/** The question after one sentence of a line that is no item. Words that report something end it. */
-function afterSentence(open: boolean, sentence: string): boolean {
-  const words = sentence.replace(LINE_DECORATION_RE, '')
-  if (ENDS_IN_QUESTION_RE.test(sentence)) return true
-  return open && (!/[\p{L}\p{N}]/u.test(words) || CLOSING_RE.test(words) || /^[([].*[)\]][.*_`]*$/.test(words))
-}
-
-function afterItem(before: Reading, item: NonNullable<Reading['item']>, line: string): Reading {
-  const isNext = before.paused && (before.item === null || (before.item.kind === item.kind && item.place === before.item.place + 1))
-  return { ...before, open: before.open || isNext || ENDS_IN_QUESTION_RE.test(line), paused: false, item, inItem: true }
-}
-
-/** One line of text that is no item of a list and does not belong to one. */
-function afterText(before: Reading, line: string): Reading {
-  const isIntro = OPTIONS_INTRO_RE.test(line) && (line.startsWith('#') || /:[*_`]*$/.test(line))
-  if (before.open && isIntro) return { ...before, inItem: false }
-  let { open } = before
-  const sentences = line.split(SENTENCE_END_RE)
-  for (const [i, sentence] of sentences.entries()) {
-    const item = open ? itemOf(sentence) : null
-    // The rest of the line belongs to the options on it.
-    if (item) return afterItem({ ...before, open }, item, line)
-    // Text in brackets can have several sentences and lines.
-    if (open && /^[([]/.test(sentence)) {
-      const rest = sentences.slice(i).join(' ')
-      if (!/[)\]]/.test(rest)) return { ...before, open, inItem: false, inBrackets: true }
-      if (/[)\]][.*_`]*$/.test(rest)) return { ...before, open, inItem: false }
-    }
-    open = afterSentence(open, sentence)
-  }
-  const paused = !open && before.item !== null && (before.paused || before.open)
-  return { ...before, open, paused, item: paused || before.open ? before.item : null, inItem: false }
-}
-
-/**
- * Whether the message ends on a question: nothing follows it but its options, text in brackets and
- * closing words. Where that cannot be told, as in a message that is cut inside a list, it does. What is
- * in a code block counts neither as a question nor as a report.
- */
-function endsOnQuestion(text: string): boolean {
-  const window = text.trimEnd().slice(-QUESTION_WINDOW_CHARS)
-  const isCut = text.length >= QUESTION_WINDOW_CHARS
-  let reading: Reading = { open: false, paused: isCut, item: null, inItem: isCut, inBrackets: false }
-  let inCode = false
-  let wasEmpty = false
-  for (const raw of plain(window).split(/\r?\n/)) {
-    const line = raw.trim()
-    if (line.startsWith('```')) inCode = !inCode
-    else if (line === '') wasEmpty = true
-    else if (!inCode) {
-      reading = afterLine(reading, line, reading.inItem && (!wasEmpty || /^\s/.test(raw)))
-      wasEmpty = false
-    }
-  }
-  return reading.open
-}
-
-function afterLine(before: Reading, line: string, isContinued: boolean): Reading {
-  if (before.inBrackets) return { ...before, inBrackets: !/[)\]]/.test(line) }
-  const item = itemOf(line)
-  if (item) return afterItem(before, item, line)
-  if (isContinued) return { ...before, open: before.open || ENDS_IN_QUESTION_RE.test(line) }
-  return afterText(before, line)
 }
 
 /**
@@ -180,7 +55,7 @@ export function classifyLastMessage(text: string): MessageClass {
   if ([...tail.matchAll(BLOCKED_LINE_RE)].some((m) => !NOTHING_RE.test(m[1]))) return 'blocker'
   if (isExplicitAgentBlocker(tail)) return 'blocker'
   if (WAITING_OWNER_RE.test(tail)) return 'waiting-owner'
-  return ASKING_RE.test(tail) || endsOnQuestion(text) ? 'question' : 'none'
+  return ASKING_RE.test(tail) || asksOwner(text) ? 'question' : 'none'
 }
 
 /**
@@ -274,7 +149,7 @@ function sentencesOf(message: string): string[] {
   return lines
     .reduce<string[]>((blocks, line, i) => {
       const before = lines[i - 1] ?? ''
-      const goesOn = before !== '' && line !== '' && !/[.!?:)\]][*_`"']*$/.test(before) && !before.startsWith('#') && itemOf(before) === null && itemOf(line) === null
+      const goesOn = before !== '' && line !== '' && !/[.!?:)\]][*_`"']*$/.test(before) && !before.startsWith('#') && !isItem(before) && !isItem(line)
       return goesOn ? [...blocks.slice(0, -1), `${blocks.at(-1)} ${line}`] : [...blocks, line]
     }, [])
     .flatMap((block) => (/^[([][^)\]]*[)\]]$/.test(block) ? [block] : block.split(SENTENCE_END_RE)))
@@ -287,7 +162,7 @@ function sentencesOf(message: string): string[] {
  */
 export function offeredStep(message: string): OfferedStep | null {
   const sentences = sentencesOf(message)
-  const isAsking = (s: string): boolean => ASKING_RE.test(s) || ENDS_IN_QUESTION_RE.test(s)
+  const isAsking = (s: string): boolean => ASKING_RE.test(s) || endsInQuestion(s) || asksForChoice(s)
   const first = sentences.findIndex(isAsking)
   // The start of a sentence that is cut may have said more.
   if (first === -1 || (first === 0 && message.length >= QUESTION_WINDOW_CHARS)) return null

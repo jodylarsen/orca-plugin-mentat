@@ -222,7 +222,8 @@ describe('classifyLastMessage', () => {
       "If you'd like, I can open the PR.",
       "If you want I'll clean up the worktree.",
       'Happy to open the PR if you want.',
-      'Want me to merge it? Let me know if so.'
+      'Want me to merge it? Let me know if so.',
+      `Shall I start?\n${'Work log line.\n'.repeat(60)}Done.`
     ],
     'waiting-owner': [
       'It needs your review like any other PR; merging is your call',
@@ -257,7 +258,6 @@ describe('classifyLastMessage', () => {
       'Blocker: none',
       'The work is not blocked on anything.',
       'Is it fast? Yes: 3 ms.\nThe change is in.',
-      `Shall I start?\n${'Work log line.\n'.repeat(60)}Done.`,
       'The PR is open. Let me know if you have questions.',
       'Let me know if you have any questions or want changes.',
       'Let me know if anything looks off.',

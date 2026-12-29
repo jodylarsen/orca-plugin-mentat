@@ -478,17 +478,27 @@ nudge back (rule 14), never to count anything as done.
 |---|---|---|
 | `blocker` | a line starting `BLOCKED:` or `Blocker:` with a reason | `blocked`, on the list |
 | `waiting-owner` | "waiting for your approval", "this is your call", "once you confirm" | `needs_owner` |
-| `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", a sentence ending in `?` with nothing after it but its options and closing words (below) | `needs_owner`, unless the one step it offers is the very step that is due and `driverAnswerNextStep` is on (the default): then that nudge goes, unless its kind is off, as `merge` is by default (§4.2) |
+| `question` | "Should I merge?", "Want me to open the PR?", "Say the word and I'll push", "Let me know if you'd like me to clean up", a question mark that is not answered on the spot, or "Pick one:" and a list (below) | `needs_owner`, unless the one step it offers is the very step that is due and `driverAnswerNextStep` is on (the default): then that nudge goes, unless its kind is off, as `merge` is by default (§4.2) |
 | `none` | everything else, a closing courtesy included ("let me know if you have questions") | the pipeline rules decide |
 
-**A question and its options.** A sentence that ends in `?` is a question when nothing follows it but list
-items (numbered, lettered, bulleted, "Option A", a table) with their further lines, text in brackets, a code
-block, or closing words that only ask for the choice, recommend one or say that the agent waits ("Let me
-know.", "Your call.", "I will wait for your answer."). Words that report something end it: "Why did it fail?
-The path was wrong. Fixed." is `none`. Where that cannot be told it is a question: doubt holds a message
-back. The driver keeps the last 2,000 characters of a message (`LAST_MESSAGE_MAX_CHARS`). All of them are read
-for such a question, and the last 600 for the other patterns. A message that is cut inside a list and has
-nothing after the list counts as a question.
+**Questions** (`src/session-driver-question.ts`). A question mark is a question unless it is plainly answered
+on the spot, whatever comes after it: options, a recommendation, a table or a long report. So a form nobody
+thought of holds a message back, which is the cheap mistake. A question is answered on the spot only when both
+hold:
+
+- It has no word that addresses the owner, offers an act or asks for a choice (`you`, `should`, `which`, `ok`,
+  "Delete ...?"; the lists are constants there), and is written in the Latin script.
+- A statement follows it in the same paragraph, or it is a heading or a bold line with content under it. "Let me
+  know.", "I recommend the first.", text in brackets, an item of a list and a sentence with "or" are no
+  statement.
+
+"Why did it fail? The path was wrong. Fixed." and "## What changed?" over a list are therefore `none`, and "What
+should we do next? I will start on X." is a question. A line that ends in a colon and has a word of choice
+("Pick one:", "Options:") is one too when only list items, code and closing paragraphs follow it.
+
+Code is skipped only when it is certain where it is: the message was not cut and every fence is closed. Else
+its lines are read like any text. The driver keeps the last 2,000 characters of a message
+(`LAST_MESSAGE_MAX_CHARS`). All of them are read for a question, and the last 600 for the other patterns.
 
 Sessions stop on an offer of the next step more often than on anything else, and the owner's
 answer is nearly always yes. The driver works out the due step first and then reads the offer
@@ -1162,8 +1172,13 @@ Sessions:
   like any other. Nothing is sent or run meanwhile.
 - Two Orca processes that store this memory at the very same moment can lose a binding. The hold still goes
   by handle, and whoever is under it then is bound again; one that had moved on by then is not.
-- A choice that is asked for without a question mark or one of the known phrases ("Pick one:" and a list) is
-  not seen as a question, nor is a question whose options are described in plain sentences after it.
+- A question that stands more than 2,000 characters before the end of the message is not seen, and an offer
+  without a question mark more than 600. A choice without a question mark is seen only as a line that ends in a
+  colon, with a list after it.
+- The words that address the owner are known in English only. In another language of the Latin script, a
+  question with a statement right after it counts as answered.
+- A question mark in a report ("id = ?", a question with its answer in a list) can hold a session that asks
+  nothing. It is then listed as waiting for the owner until its next turn.
 - A session left waiting or blocked holds its worktree until it moves.
 - Projects of Orca whose names differ only in case or in characters such as `_` and `.` are one project for the driver:
   what is set for one holds for the others. The Driver tab says so (§8).

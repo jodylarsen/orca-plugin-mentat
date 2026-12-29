@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { LAST_MESSAGE_MAX_CHARS } from './driver-facts'
 import { decide, facts, failure, gates, git, session, settings } from './session-driver-fixtures'
-import { QUESTION_WINDOW_CHARS, classifyLastMessage, offeredStep } from './session-driver-messages'
+import { classifyLastMessage, offeredStep } from './session-driver-messages'
+import { QUESTION_WINDOW_CHARS } from './session-driver-question'
 
 const dirty = (lastMessage: string, answerNextStep: boolean) =>
   decide({ facts: facts({ git: git({ dirty: 1 }), session: session({ lastMessage }) }), settings: settings({ answerNextStep }) }).decision
@@ -19,7 +20,11 @@ function staysWithOwner(text: string): void {
 
 const LONG_OPTIONS = Array.from({ length: 8 }, (_, i) => `${i + 1}. Strategy ${i + 1}: ${'the tables are copied one by one and checked. '.repeat(3)}`).join('\n')
 
-describe('a question with only its options or a closing line after it', () => {
+/** Longer than what is read, so that the message is cut inside it. */
+const LONG_LOG = 'step passed\n'.repeat(220)
+const REPORT = Array.from({ length: 15 }, (_, i) => `File ${i} was changed. The old name is gone there, and the tests for it pass now as before.`).join('\n\n')
+
+describe('a question that is not answered on the spot', () => {
   const questions: Record<string, string> = {
     'numbered options': 'The table is large.\n\nWhich migration strategy do you prefer?\n1. Copy the table.\n2. Change it in place.',
     'numbered options with brackets': 'Which one?\n\n1) Copy it\n2) Change it',
@@ -48,22 +53,61 @@ describe('a question with only its options or a closing line after it', () => {
     'brackets on the same line': 'Which name is right? (The old one is used in two places.)',
     'two questions': 'Which name is right? And what should the timeout be?',
     'two questions, options after the second': 'Why two names? They clashed.\nWhich one stays?\n- old\n- new',
+    // The review of the first version of this rule.
+    'a cut window that starts inside a code block': `\`\`\`\n${LONG_LOG}\`\`\`\n\nWhich of the two behaviours is right?`,
+    'a cut window with a whole code block': `${LONG_LOG}\`\`\`\nnpm test\n\`\`\`\n\nWhich of the two behaviours is right?`,
+    'an odd number of fences': 'The log:\n```\nstep passed\n\nWhich of the two behaviours is right?',
+    'three fences': 'The log:\n```\nstep passed\n```\n\nWhich one is right?\n\n```\nold_name',
+    'code that opens and closes on one line': '```npm test``` passes now. Which name should the script have?',
+    'code on a line of its own': '```npm test```\nWhich name should the script have?',
+    'a recommendation of two sentences': 'Which approach do you prefer?\n1. Copy\n2. In place\n\nI recommend option 1. It is safer.',
+    'a recommendation with a label': 'Which approach do you prefer?\n1. Copy\n2. In place\n\n**Recommendation:** option 1.',
+    'a reply that is asked for': 'Which approach is right?\n1. Copy\n2. In place\n\nReply 1 or 2.',
+    'a closing line and a report': 'Which one should we keep?\n\nLet me know. Nothing is changed yet.',
+    'a full-width question mark': 'Rename it\uff1f',
+    'a question without spaces after it': '\u8868\u3092\u524a\u9664\u3057\u307e\u3059\u304b\uff1f\u30c6\u30b9\u30c8\u306f\u6210\u529f\u3057\u307e\u3057\u305f\u3002',
+    'an Arabic question mark': 'Rename it\u061f',
+    'a curly closing quote': 'The label says \u201cWhich name?\u201d',
+    'a guillemet': '\u00abRename it ?\u00bb',
+    'an emoji': 'Rename it?\u{1f642}',
+    'an emoji after a space': 'Rename it? \u{1f447}',
+    'pick one': 'Pick one:\n- old\n- new',
+    'options without a question': 'There are two names.\n\n**Options:**\n1. old\n   It is short.\n2. new\n\nLet me know.',
+    'options with a recommendation': 'Options:\n1. old\n2. new\n\nI recommend the first. It is short.',
+    // What comes after it says nothing about whether the owner has answered.
+    'an offer, then a report in a new paragraph': 'Should I also update the docs?\n\nThe tests pass.',
+    'an offer, then a report on the same line': 'Should I also update the docs? The tests pass.',
+    'a long report after it': `Which name is right?\n\n${REPORT}`,
+    'a plan after it': 'What should we do next? I will start on X.',
+    'a question without such words, and nothing after it': 'Two names?',
+    'a question without such words, and a report in a new paragraph': 'Two names?\n\nThe tests pass.',
+    'the answer in a list': 'Why did it fail?\n- the path was wrong\n\nBoth tests pass now.',
+    'the answer in a numbered list': 'What was wrong?\n1. The path\n2. The name\n\nBoth are fixed. Changed files:\n- a.ts\n- b.ts',
+    'a choice after it': 'What timeout? 5 or 10 seconds.',
+    'a line with options after it': 'What timeout? The values are:\n- 5\n- 10',
+    'an act without a word for the owner': 'Delete the old table? It is unused.',
+    'an act in a numbered list': 'Left to do:\n1) Delete the old table? It is unused.',
+    'an act after a label': 'Cleanup: delete the old table? It is unused.',
+    'the rest of a question that is cut': `Which of the names ${'is a very '.repeat(220)}good one? The tests pass.`.slice(-2_000),
+    'a heading that asks the owner': '## Which name do you prefer?\n- old\n- new',
+    'a heading with nothing after it': 'The change is in.\n\n## Two names?',
+    'a heading with only a closing line after it': '## Two names?\n\nLet me know.',
     'a question as the last option': 'I see two ways.\n- Copy it\n- Or change it in place?'
   }
   for (const [name, text] of Object.entries(questions)) it(`stays with the owner: ${name}`, () => staysWithOwner(text))
-
-  it('stays with the owner when the message is cut inside the options', () => {
-    const list = Array.from({ length: 40 }, (_, i) => `${i + 1}. ${'Copy the table, then check it. '.repeat(3)}`).join('\n')
-    staysWithOwner(`Which one?\n${list}`.slice(-LAST_MESSAGE_MAX_CHARS))
-  })
 
   it('reads as much as the driver keeps of a message', () => assert.equal(QUESTION_WINDOW_CHARS, LAST_MESSAGE_MAX_CHARS))
 
   const reports: Record<string, string> = {
     'on the same line': 'Why did it fail? The path was wrong. Fixed.',
     'on the next line': 'Why did it fail?\nThe path was wrong.\nFixed.',
-    'after a list': 'Why did it fail?\n- the path was wrong\n\nBoth tests pass now.',
-    'after a list, with another list': 'What was wrong?\n1. The path\n2. The name\n\nBoth are fixed. Changed files:\n- a.ts\n- b.ts',
+    'with an answer that uses no word for the owner': 'How do we know it works? The tests cover it.',
+    'after two questions': 'Why now? Why here? The path was wrong.',
+    'under a heading': '## What changed?\n- a.ts\n- b.ts',
+    'under a bold line': 'The change is in.\n\n**What changed?**\n\nThe path.',
+    'in a cut message that ends in a file list': `${'The tables are copied one by one and checked. '.repeat(60)}\n\n${LONG_OPTIONS}\n${LONG_OPTIONS}`,
+    'in a cut message of nothing but a list': `${LONG_OPTIONS}\n${LONG_OPTIONS}`,
+    'with a web address': 'The page is https://forge.example/pulls?state=open now.',
     'after a code block with a question': 'The prompt text is now:\n```\nWhich one do you prefer?\n```\nThe tests pass.',
     'a code block with a question at the end': 'The query is now:\n```\nselect * from a where id = ?\n```',
     'a closing line without a question': 'The change is in.\n- a.ts\n- b.ts\n\nLet me know how it goes.',
@@ -72,14 +116,14 @@ describe('a question with only its options or a closing line after it', () => {
     'a long list without a question': `The change is in.\n${LONG_OPTIONS}`
   }
   for (const [name, text] of Object.entries(reports)) {
-    it(`is none when a report follows: ${name}`, () => {
+    it(`is none when it is answered, or none is there: ${name}`, () => {
       assert.equal(classifyLastMessage(text), 'none')
       assert.equal(dirty(text, true).actions[0]?.kind, 'nudge')
     })
   }
 
   it('takes no longer than the length of the message', () => {
-    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ']) {
+    for (const part of ['? ', '\n', '- ', '(', '1. a\n', '*_`', '?)', '```\n', 'a) ', '. ', ' ', '| ', '??x', '?!', 'e.g. ', '# a?\n', '**a?**\n', 'pick:\n', 'why? ']) {
       const started = process.hrtime.bigint()
       classifyLastMessage(part.repeat(200_000))
       offeredStep(`${part.repeat(200_000)}Shall I commit?`)
