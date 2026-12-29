@@ -323,11 +323,21 @@ off:
   interval); a batch no check reached in time is skipped, not sent late. The
   check that carries a batch records it in
   `~/.local/state/orca-supervisor/ask-digest`.
-- **The supervisor never asks.** A question about one task is asked in the
-  session working on that task; the supervisor mails it the question. A question
-  across tasks or projects is asked in a new session that the supervisor starts
-  in its own project and worktree (each check names that worktree). The asking
-  session reports the owner's answer and the supervisor records it.
+- **The supervisor never asks, and Mentat hands the questions out.** When a
+  batch is due (or at every check with the digest off), Mentat itself gives each
+  open question that has a complete brief to the session that asks it: a
+  question raised by a session that is still connected is mailed to that
+  session; every other one (across tasks or projects, or its session is gone)
+  goes to one new session that Mentat starts in the supervisor's own project and
+  worktree. Mentat quotes the supervisor's brief and records the question as
+  sent only after the hand-out succeeded, so a failed one goes out with the next
+  batch. A question is held back, and the check says why, while its brief is
+  incomplete, its project has no plan file, its project or agent is paused, you
+  put it on hold, or it names the same PR or ticket as an item you already
+  answered (the supervisor reads that answer first). With the digest off, a
+  project also waits one hour after its last hand-out. The asking session reports the
+  owner's answer to the supervisor, which records it. The supervisor hands a
+  question out itself only when it is urgent.
 
 Each check also lists **possible earlier answers**: pending decisions that name
 the same PR (`owner/repo#N` or a PR URL) or ticket (`OP123`, `ABC-12`) as an

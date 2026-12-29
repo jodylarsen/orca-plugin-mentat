@@ -11,6 +11,7 @@ import {
   askPolicyInstructions,
   findPriorAnswers,
   formatAskNote,
+  oneLine,
   digestStatus,
   digestWindow,
   readDigestSlot,
@@ -21,6 +22,16 @@ import {
   type StandingDefaultsRead
 } from './ask-policy'
 import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
+import {
+  crossTaskPrompt,
+  emptyHandoffPlan,
+  handoffCount,
+  handoffNote,
+  planAskHandoff,
+  taskSessionMail,
+  type HandoffPlan,
+  type HandoffQuestion
+} from './ask-handoff'
 import {
   agentBlockerGaps,
   BRIEF_RULES_MARKER,
@@ -105,6 +116,8 @@ export interface SupervisorPaths {
   evaluatorWorktreePath: string
   /** Key ("YYYY-MM-DD HH:MM", local) of the last ask batch a dispatched check carried. */
   askDigestPath: string
+  /** Handles of the question sessions Mentat started in the supervisor's worktree; never taken for the supervisor. */
+  askSessionsPath: string
 }
 
 /** `paths` with the supervisor prompt folder (and `current.txt` inside it) moved to `promptDir`. */
@@ -142,7 +155,8 @@ export function defaultPaths(homeDir = os.homedir(), options: { promptDir?: stri
     backlogReportPath: path.join(homeDir, 'reports/orca-backlog.md'),
     opScriptPath: path.join(homeDir, '.claude/skills/openproject/scripts/op'),
     evaluatorWorktreePath: process.env.MENTAT_EVALUATOR_WORKTREE || '',
-    askDigestPath: path.join(stateDir, 'ask-digest')
+    askDigestPath: path.join(stateDir, 'ask-digest'),
+    askSessionsPath: path.join(stateDir, 'ask-sessions.json')
   }
 }
 
@@ -1636,6 +1650,14 @@ export interface AskNote {
   note: string
   /** Key of the ask batch this check carries, when one is due. */
   digestSlot?: string
+  /** The questions Mentat hands out with this check; empty when none go out or no sessions were given. */
+  handoff: HandoffPlan
+}
+
+/** The sessions a hand-out can use: connected agent sessions, and the supervisor, which never asks. */
+export interface AskSessions {
+  live: ReadonlySet<string>
+  supervisorHandle?: string
 }
 
 /**
@@ -1643,7 +1665,13 @@ export interface AskNote {
  * PR or ticket as an item about to be asked, and each project's standing
  * defaults. Unreadable briefs or ledger give an empty lookup, never a failed wake.
  */
-export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings, nowMs: number, supervisorWorktree?: string): AskNote {
+export function collectAskNote(
+  paths: SupervisorPaths,
+  settings: PluginSettings,
+  nowMs: number,
+  supervisorWorktree?: string,
+  sessions?: AskSessions
+): AskNote {
   const digestEnabled = settings.askDigestEnabled !== false
   const window = digestWindow(settings.askDigestStart, settings.askDigestEnd, settings.askDigestIntervalMinutes)
   const status = digestStatus(nowMs, window, readDigestSlot(paths.askDigestPath), settings.intervalSeconds)
@@ -1657,8 +1685,37 @@ export function collectAskNote(paths: SupervisorPaths, settings: PluginSettings,
   const ledger = readLedgerDetailed(paths).events
   const pending = statuses.flatMap((st) => st.pendingDrafts.map((draft) => ({ project: st.project, draft })))
   const defaults = statuses.map((st) => ({ project: st.project, ...readStandingDefaults(defaultsDir(paths), st.project) }))
-  const note = formatAskNote({ supervisorWorktree, digestEnabled, window, status, priorAnswers: findPriorAnswers(pending, ledger), defaults })
-  return { note, digestSlot: digestEnabled && status.due ? status.slotKey : undefined }
+  // Mentat hands the questions out itself when a batch is due, or at every check with the digest off.
+  const handsOut = Boolean(sessions) && (!digestEnabled || status.due)
+  const priorAnswers = findPriorAnswers(pending, ledger)
+  let handoff = emptyHandoffPlan()
+  if (handsOut && sessions) {
+    const paused = readPausedState(paths)
+    const prior = new Map(priorAnswers.map((p) => [`${p.project}/${p.id}`, oneLine(`${p.answeredProject}/${p.answeredId}`)]))
+    handoff = planAskHandoff({
+      statuses,
+      briefPath: (project) => path.join(decisionsDir(paths), `${project}.json`),
+      liveSessions: sessions.live,
+      supervisorHandle: sessions.supervisorHandle,
+      pausedProjects: new Set(paused.projects),
+      pausedAgents: new Set(paused.agents),
+      // The owner's "hold" is a "reported" event whose detail recordAnswer starts with "Held: "; a delivered audit is "reported" too.
+      onHold: (project, id) =>
+        ledger.some(
+          (e) => e.kind === 'reported' && e.project === project && /^Held: /.test(String(e.detail ?? '')) && (e.ids || []).map(String).includes(id)
+        ),
+      priorAnswer: (project, id) => prior.get(`${project}/${id}`),
+      // Batches already pace the hand-outs; without them the one-hour cooldown per project does.
+      respectCooldown: !digestEnabled
+    })
+  }
+  const askNote = formatAskNote({ supervisorWorktree, digestEnabled, window, status, priorAnswers, defaults, handoffByMentat: handsOut })
+  const handed = handoffNote(handoff, Boolean(supervisorWorktree))
+  return {
+    note: handed ? `${askNote}\n\n${handed}` : askNote,
+    digestSlot: digestEnabled && status.due ? status.slotKey : undefined,
+    handoff
+  }
 }
 
 export interface BriefingAskSections {
@@ -1694,6 +1751,112 @@ export function blockedAgentRefs(agents: any[], terminals: any[], supervisorHand
       message: String(a.lastAssistantMessage || '')
     }))
     .filter((a) => a.handle && a.handle !== supervisorHandle)
+}
+
+const MAX_ASK_SESSIONS = 50
+/** A launch that timed out may still have started a session, which would ask twice: wait longer than for other calls. */
+const ASK_LAUNCH_TIMEOUT_MS = 60_000
+
+/** Handles of the question sessions Mentat started. Unreadable is none. */
+export function readAskSessions(paths: SupervisorPaths): string[] {
+  try {
+    const raw = JSON.parse(fs.readFileSync(paths.askSessionsPath, 'utf8'))
+    return Array.isArray(raw) ? raw.filter((h): h is string => typeof h === 'string' && h.length > 0) : []
+  } catch {
+    // No question session started yet.
+    return []
+  }
+}
+
+function noteAskSession(paths: SupervisorPaths, handle: string): void {
+  const next = [...readAskSessions(paths).filter((h) => h !== handle), handle].slice(-MAX_ASK_SESSIONS)
+  const tmp = `${paths.askSessionsPath}.${process.pid}.tmp`
+  fs.mkdirSync(path.dirname(paths.askSessionsPath), { recursive: true })
+  fs.writeFileSync(tmp, `${JSON.stringify(next)}\n`, 'utf8')
+  fs.renameSync(tmp, paths.askSessionsPath)
+}
+
+/** Record handed-out questions as sent, skipping any the ledger settled meanwhile. Takes the ledger lock; no CLI call inside. */
+async function recordHandedOut(paths: SupervisorPaths, questions: HandoffQuestion[], where: string): Promise<void> {
+  await withFlock(paths.ledgerLockPath, () => {
+    const ledger = readLedger(paths)
+    for (const project of new Set(questions.map((q) => q.project))) {
+      const es = ledger.filter((e) => e.project === project)
+      const settled = new Set([...seenIds(es, 'sent'), ...seenIds(es, 'answer')])
+      const ids = questions.filter((q) => q.project === project && !settled.has(q.id)).map((q) => q.id)
+      if (ids.length > 0) appendLedger(paths, 'sent', project, ids, `Handed to ${where} by Mentat to ask the owner`)
+    }
+  })
+}
+
+interface HandoffRun {
+  cli: CliRunner
+  paths: SupervisorPaths
+  supervisorHandle?: string
+  supervisorWorktree?: string
+  logError?: (source: string, message: string) => void
+}
+
+/**
+ * Hand the planned questions out: one mail per task session, one new session in the supervisor's
+ * worktree for the rest. A question is recorded as sent only after its hand-out succeeded, so a
+ * failed one goes out again with the next batch. Never throws; returns a short summary for the wake message.
+ */
+async function runAskHandoff(plan: HandoffPlan, run: HandoffRun): Promise<string> {
+  if (handoffCount(plan) === 0) return ''
+  const { cli, paths, supervisorHandle, supervisorWorktree } = run
+  let handed = 0
+  let failed = 0
+  const attempt = async (questions: HandoffQuestion[], where: string, send: () => Promise<void>): Promise<void> => {
+    try {
+      await send()
+    } catch (err: unknown) {
+      failed += questions.length
+      run.logError?.('ask-handoff', `Could not hand ${questions.map((q) => `${q.project}/${q.id}`).join(', ')} to ${where}: ${errorMessage(err)}`)
+      return
+    }
+    handed += questions.length
+    try {
+      await recordHandedOut(paths, questions, where)
+    } catch (err: unknown) {
+      run.logError?.('ask-handoff', `Handed ${questions.length} question(s) to ${where} but could not record them as sent: ${errorMessage(err)}`)
+    }
+  }
+  for (const { handle, questions } of plan.bySession) {
+    await attempt(questions, `session ${handle}`, async () => {
+      if (!supervisorHandle) throw new Error('the supervisor session has no handle yet')
+      const mail = taskSessionMail(questions)
+      await cli(
+        ['orchestration', 'send', '--environment', 'local', '--from', supervisorHandle, '--to', handle, '--type', 'question', '--subject', mail.subject, '--body-file', '-'],
+        { stdin: mail.body }
+      )
+    })
+  }
+  if (plan.crossTask.length > 0) {
+    await attempt(plan.crossTask, 'a new question session in the supervisor worktree', async () => {
+      if (!supervisorWorktree) throw new Error('the supervisor worktree is not known')
+      const args = await launchArgs(cli, readSelection(paths))
+      const launched = await cli(
+        [
+          'agent',
+          'launch',
+          '--environment',
+          'local',
+          '--worktree',
+          `path:${supervisorWorktree}`,
+          '--surface',
+          'terminal',
+          ...args,
+          '--prompt',
+          crossTaskPrompt(plan.crossTask, supervisorHandle)
+        ],
+        { timeoutMs: ASK_LAUNCH_TIMEOUT_MS }
+      )
+      const handle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
+      if (handle) noteAskSession(paths, handle)
+    })
+  }
+  return `; handed out ${handed} owner question(s)${failed ? `, ${failed} failed and wait for the next batch` : ''}`
 }
 
 /** Record that an ask batch went out with a dispatched check. A failed write only means it is due again. */
@@ -1844,6 +2007,16 @@ export async function executeWake(
   }
 }
 
+/** Handles of connected, writable local terminals with an agent running: the sessions that can be mailed a question. */
+function liveAgentSessions(terminals: any[], agents: any[]): Set<string> {
+  const panes = new Set(agents.map((a) => String(a.paneKey || '')).filter(Boolean))
+  return new Set(
+    terminals
+      .filter((t) => t.connected && t.writable && t.handle && panes.has(`${t.tabId}:${t.leafId}`))
+      .map((t) => String(t.handle))
+  )
+}
+
 async function performWake(
   settings: PluginSettings,
   mode: WakeMode,
@@ -1870,8 +2043,9 @@ async function performWake(
 
   let blockedAgents: AgentRef[] = []
   let digestCarried: string | undefined
-  /** `supervisorWorktree`: the folder the supervisor session runs in, where it starts a session for cross-task questions. */
-  const buildCheckBody = (cycle: number, supervisorWorktree?: string): string => {
+  let handoffPlan: HandoffPlan = emptyHandoffPlan()
+  /** `supervisorWorktree`: the folder the supervisor session runs in, where the session for cross-task questions is started. */
+  const buildCheckBody = (cycle: number, supervisorWorktree?: string, sessions?: AskSessions): string => {
     // Only the prompt the owner approved: an out-of-band change to current.txt is reported, not used.
     const activePrompt = resolveActivePrompt(paths)
     if (activePrompt.warning) opts.logError?.('prompt-approval', activePrompt.warning.message)
@@ -1887,8 +2061,9 @@ async function performWake(
     if (!template.includes(ASK_POLICY_MARKER) && settings.askPolicyForCustomPrompts !== false) {
       body = `${body}\n\n${askPolicyInstructions(defaultsDir(paths))}`
     }
-    const ask = collectAskNote(paths, settings, nowMs, supervisorWorktree)
+    const ask = collectAskNote(paths, settings, nowMs, supervisorWorktree, sessions)
     digestCarried = ask.digestSlot
+    handoffPlan = ask.handoff
     body = `${body}\n\n${ask.note}`
     const gapNote = formatBriefGapNote(collectBriefGaps(paths, settings.excludedProjects, blockedAgents))
     if (gapNote) body = `${body}\n\n${gapNote}`
@@ -1924,13 +2099,18 @@ async function performWake(
     const resolved = await resolveProjectTarget(cli, target.project)
     if ('skip' in resolved) return { action: 'skipped', warning: true, message: resolved.skip }
     projectTarget = resolved
-    term = resolved.worktree ? pickWorktreeSession(resolved.worktree, terminals, agents, settings.supervisorTerminal) : undefined
+    // A question session Mentat started shares this worktree; it is never taken for the supervisor.
+    const askSessions = new Set(readAskSessions(paths))
+    const candidates = terminals.filter((t) => !askSessions.has(String(t.handle)))
+    term = resolved.worktree ? pickWorktreeSession(resolved.worktree, candidates, agents, settings.supervisorTerminal) : undefined
     supervisor = String(term?.handle || '')
     if (!term && agentRes?.truncated) {
       return { action: 'skipped', warning: true, message: 'Agent list was truncated; not choosing or launching a supervisor session from part of it.' }
     }
   }
-  blockedAgents = blockedAgentRefs(agents, terminals, supervisor)
+  // A question session waiting on the owner is not a blocked agent that needs a brief.
+  const questionSessions = new Set(readAskSessions(paths))
+  blockedAgents = blockedAgentRefs(agents, terminals, supervisor).filter((a) => !questionSessions.has(a.handle))
   if (!term && target.kind === 'home') {
     const fallbackAgent = agents.find((a) =>
       /\b(?:orca backlog supervisor|supervise existing orca agents)\b/i.test(String(a.title || ''))
@@ -1983,7 +2163,8 @@ async function performWake(
     }
 
     const cycle = completed + 1
-    const body = buildCheckBody(cycle, targetWorktree.slice('path:'.length))
+    const launchWorktree = targetWorktree.slice('path:'.length)
+    const body = buildCheckBody(cycle, launchWorktree, { live: liveAgentSessions(terminals, agents) })
     const args = await launchArgs(cli, readSelection(paths))
     const launched = await cli([
       'agent',
@@ -2002,10 +2183,17 @@ async function performWake(
     writeCount(paths.requestedPath, cycle)
     markDigestSent(paths, digestCarried)
     record(decision, completed)
+    const handedOut = await runAskHandoff(handoffPlan, {
+      cli,
+      paths,
+      supervisorHandle: launchedHandle || undefined,
+      supervisorWorktree: launchWorktree,
+      logError: opts.logError
+    })
     return {
       action: 'check',
       launchedHandle: launchedHandle || undefined,
-      message: `Launched supervisor (${args[1] || 'default'}) in ${targetLabel} and dispatched check ${cycle}`
+      message: `Launched supervisor (${args[1] || 'default'}) in ${targetLabel} and dispatched check ${cycle}${handedOut}`
     }
   }
   const activeHandle = String(term.handle)
@@ -2106,7 +2294,8 @@ async function performWake(
   }
 
   const cycle = decision.cycle
-  const body = buildCheckBody(cycle, typeof term.worktreePath === 'string' && term.worktreePath ? term.worktreePath : undefined)
+  const supervisorWorktree = typeof term.worktreePath === 'string' && term.worktreePath ? term.worktreePath : undefined
+  const body = buildCheckBody(cycle, supervisorWorktree, { live: liveAgentSessions(terminals, agents), supervisorHandle: activeHandle })
 
   const res = await cli(
     [
@@ -2130,5 +2319,6 @@ async function performWake(
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)
   record(decision, completed)
-  return found({ action: 'check', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})` })
+  const handedOut = await runAskHandoff(handoffPlan, { cli, paths, supervisorHandle: activeHandle, supervisorWorktree, logError: opts.logError })
+  return found({ action: 'check', message: `Dispatched backlog check ${cycle} (${res?.messageId || 'sent'})${handedOut}` })
 }

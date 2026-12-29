@@ -23,6 +23,7 @@ export const ASK_POLICY_MARKER = 'Asking the owner (Mentat ask policy)'
 
 export function askPolicyInstructions(defaultsDir: string): string {
   return `${ASK_POLICY_MARKER}: these rules exist to ask the owner less. They never widen what you may do: anything the guardrails reserve for the owner (approving or merging outside a rule the owner wrote, deploying, spending, credentials, permissions, deleting or closing anything, destructive or production changes) still needs the owner's explicit answer.
+- A brief is a question. Mentat hands out every open item in the decisions file that has a complete brief, so do the lookup and apply the standing defaults before you write one, and record the answer for an item that turns out to be settled.
 - Look up before you ask. Search the whole decision ledger and every project's briefs for the item's ID and for each PR, branch, commit and ticket the question names, including answers given in other sessions. If the owner already answered it, act on that answer after re-checking live state, and do not ask again. If a question on the same item is still open, add to it instead of opening another. Re-ask only when a fact the answer rested on has changed: say what changed and use a new ID (<ID>-R2).
 - Read the standing defaults. Each project may have owner-written defaults in ${defaultsDir}/<project>.json; Mentat lists them, and any it refused, in each check. A default settles routine choices of the kind it describes and nothing else. Never write or edit a standing default yourself: propose one in a brief and let the owner add it.
 - Decide and report. When an existing rule, an earlier answer or a standing default settles the choice, or the only sensible option is to wait or do nothing, do not ask: act within that authority, name the rule or answer you relied on in the ledger detail and in your report, and move on.
@@ -30,7 +31,7 @@ export function askPolicyInstructions(defaultsDir: string): string {
   - A question about one task is asked by the session working on that task. Mail that session the item's ID, the path of its brief, the options and your recommendation, and tell it to ask the owner there and mail you the owner's answer in the owner's words under that ID.
   - A question that spans tasks or projects, or whose session is gone, is asked by a new session started in your own project and worktree, never in another one. Mentat gives the command in each check. Give it the same material and the same instruction, and put all such questions of one batch into one new session.
   - A question another session wants answered stays with that session: it asks the owner itself, at the time the ask digest allows, and reports the answer to you. Record each answer in the ledger when the asking session reports it.
-- Batch the rest. Follow the ask-digest line Mentat adds to each check. While no batch is due, record the blocker and write the brief as usual but hand no question out. When a batch is due, hand out every open question, each labelled with its ID, with reminders whose date has come: one message per task session carrying all of its questions, and one new session for all the cross-task ones. Outside the batch window nothing non-urgent is handed out; it waits for the first batch of the next window. Hand one out at once, at any hour and inside or outside the window, only for an urgent item: a security exposure, a risk of data loss, a live outage, or a deadline today.
+- Batch the rest. Follow the ask-digest line Mentat adds to each check. While no batch is due, record the blocker and write the brief as usual but hand no question out. When a batch is due, hand out every open question, each labelled with its ID, with reminders whose date has come: one message per task session carrying all of its questions, and one new session for all the cross-task ones. When Mentat's note in a check says it hands the batch out itself, leave those questions to it and hand out only what it does not cover. Outside the batch window nothing non-urgent is handed out; it waits for the first batch of the next window. Hand one out at once, at any hour and inside or outside the window, only for an urgent item: a security exposure, a risk of data loss, a live outage, or a deadline today.
 - Recommend what the owner is likely to choose. For hardening or safety scope, lead with the thorough option. When the only cost of fixing a reviewer's finding is another review round, fix it instead of asking whether to decline it.`
 }
 
@@ -346,6 +347,8 @@ export interface AskNoteInput {
   status: DigestStatus
   priorAnswers: PriorAnswer[]
   defaults: Array<{ project: string } & StandingDefaultsRead>
+  /** True when Mentat itself hands the open questions out with this check; the supervisor then hands out urgent ones only. */
+  handoffByMentat?: boolean
 }
 
 const NOTE_LIST_LIMIT = 20
@@ -361,13 +364,22 @@ function scheduleText(w: DigestWindow): string {
 }
 
 const URGENT_TEXT =
-  'Urgent items (a security exposure, a risk of data loss, a live outage, a deadline today) are handed to the session that asks them at once, at any hour.'
+  'Urgent items (a security exposure, a risk of data loss, a live outage, a deadline today) are handed to the session that asks them at once, at any hour; record each as sent in the ledger under its ID in the same step, so it is not handed out again.'
+
+const URGENT_BY_YOU =
+  'Only an urgent item (a security exposure, a risk of data loss, a live outage, a deadline today) do you hand to the session that asks it yourself, at once; record it as sent in the ledger under its ID in the same step, so Mentat does not hand it out again.'
 
 function digestLine(input: AskNoteInput): string {
   if (!input.digestEnabled) {
-    return 'Ask digest: off. Hand an open question to the session that asks it when it arises, after the lookup step.'
+    return input.handoffByMentat
+      ? `Ask digest: off. Mentat hands every open question with a complete brief to the session that asks it, at each check: after the lookup step write the brief and leave the hand-out to Mentat. ${URGENT_BY_YOU}`
+      : 'Ask digest: off. Hand an open question to the session that asks it when it arises, after the lookup step.'
   }
   const { status } = input
+  if (status.due && input.handoffByMentat) {
+    const at = status.slotKey ? status.slotKey.slice(11) : ''
+    return `Ask digest: the ${at} batch is due in this check, and Mentat hands it out itself: every open question with a complete brief goes to the session that asks it, as listed below. Hand out nothing of that batch yourself. A question you write up during this check waits for the next batch. ${URGENT_BY_YOU} Batches go out ${scheduleText(input.window)}.`
+  }
   if (status.due) {
     const at = status.slotKey ? status.slotKey.slice(11) : ''
     return `Ask digest: the ${at} batch is due in this check. Hand out every open owner question, each labelled with its ID, plus any reminders whose time has come: one message per task session with all of its questions, and one new session for all the cross-task ones. Batches go out ${scheduleText(input.window)}.`
@@ -378,13 +390,30 @@ function digestLine(input: AskNoteInput): string {
   return `Ask digest: ${hold} Record the blocker and write the brief, but hand no question out yet. ${URGENT_TEXT}`
 }
 
+const SHOWN_FIELD_CHARS = 120
+
+/** A ledger or brief field for Mentat's own text: one line, no control characters, bounded. Agents write these fields. */
+export function oneLine(v: unknown): string {
+  return String(v ?? '')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, SHOWN_FIELD_CHARS)
+}
+
 function answeredAt(ms: number): string {
   return Number.isFinite(ms) && ms > 0 && !Number.isNaN(new Date(ms).getTime()) ? new Date(ms).toISOString() : 'at an unknown time'
 }
 
-/** Quoted for a POSIX shell or PowerShell alike: single quotes, with an inner one doubled or closed and reopened. */
+/**
+ * Quoted for the shell the agent runs it in. POSIX: single quotes, an inner one closed and reopened.
+ * Windows: the agent's shell may be PowerShell or Git Bash, which disagree about an apostrophe inside
+ * single quotes, so a path without `"`, `$` or a backtick, and not ending in a backslash, goes in
+ * double quotes, which both read the same way; any other path keeps the PowerShell form.
+ */
 function quotedPath(p: string, windows: boolean): string {
-  return windows ? `'${p.replace(/'/g, "''")}'` : `'${p.replace(/'/g, `'\\''`)}'`
+  if (!windows) return `'${p.replace(/'/g, `'\\''`)}'`
+  return /["$`]/.test(p) || p.endsWith('\\') ? `'${p.replace(/'/g, "''")}'` : `"${p}"`
 }
 
 /**
@@ -393,12 +422,13 @@ function quotedPath(p: string, windows: boolean): string {
  */
 export function askDelegationLine(supervisorWorktree?: string, windows = process.platform === 'win32'): string {
   const where = supervisorWorktree
-    ? `\`orca agent launch --environment local --worktree path:${quotedPath(supervisorWorktree, windows)} --surface terminal --prompt <the questions>\`, with the agent, model and effort from the Mentat launch preferences`
+    ? `\`orca agent launch --environment local --worktree path:${quotedPath(supervisorWorktree, windows)} --surface terminal --prompt <one line naming the file>\`, with the agent, model and effort from the Mentat launch preferences`
     : '`orca agent launch` with `--worktree` set to the worktree of your own session (`orca worktree current`), with the agent, model and effort from the Mentat launch preferences'
   return (
     'Who asks (this replaces any rule above that makes you the one who asks the owner): never ask the owner in this session. ' +
     'A question about one task goes by mail to the session working on that task, which asks the owner there. ' +
-    `A question across tasks or projects goes to a new session in your own project and worktree: ${where}. ` +
+    `A question across tasks or projects, or about a task whose session is gone, goes to a new session in your own project and worktree: ${where}. ` +
+    'Write the questions to a file and name that file in the prompt; never put question text on the command line, where the shell would read quotes and `$` in it. ' +
     'Each asking session mails you the answer in the owner\'s words; you record it.'
   )
 }
@@ -409,7 +439,7 @@ export function formatAskNote(input: AskNoteInput): string {
   if (input.priorAnswers.length > 0) {
     const lines = input.priorAnswers.map(
       (p) =>
-        `- ${p.project}/${p.id}: ${p.answeredProject}/${p.answeredId} was answered ${answeredAt(p.at)} and also names ${p.sharedRef}: ${p.detail}`
+        `- ${oneLine(p.project)}/${oneLine(p.id)}: ${oneLine(p.answeredProject)}/${oneLine(p.answeredId)} was answered ${answeredAt(p.at)} and also names ${oneLine(p.sharedRef)}: ${oneLine(p.detail).slice(0, PRIOR_DETAIL_CHARS)}`
     )
     parts.push(
       `Possible earlier answers. Each item below names the same PR or ticket as an item the owner already answered; read that answer before asking:\n${limited(lines).join('\n')}`
