@@ -127,10 +127,15 @@ describe('buildGitArgs', () => {
 /** git as a plain caller would run it: the control that shows a planted program does run without the driver's settings. */
 const plainGit = (dir: string, ...args: string[]) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' })
 
-/** The driver's runner with the owner's global configuration taken from `globalConfig`. */
-const runnerWithGlobal = (globalConfig: string): GitRunner => (cwd, args) =>
+/**
+ * The driver's runner with the owner's global configuration taken from `globalConfig`, and the
+ * machine's from `systemConfig`. Without one the machine's own is not read: a build machine with
+ * git-lfs installed for every user would otherwise decide these tests.
+ */
+const runnerWithGlobal = (globalConfig: string, systemConfig?: string): GitRunner => (cwd, args) =>
   new Promise((resolve) => {
-    execFile('git', buildGitArgs(cwd, args), { env: { ...buildGitEnv(process.env), GIT_CONFIG_GLOBAL: globalConfig } }, (err, stdout, stderr) =>
+    const machine = systemConfig ? { GIT_CONFIG_SYSTEM: systemConfig } : { GIT_CONFIG_NOSYSTEM: '1' }
+    execFile('git', buildGitArgs(cwd, args), { env: { ...buildGitEnv(process.env), GIT_CONFIG_GLOBAL: globalConfig, ...machine } }, (err, stdout, stderr) =>
       resolve({ code: err ? (typeof err.code === 'number' ? err.code : null) : 0, stdout, stderr })
     )
   })
@@ -214,6 +219,17 @@ describe('collectGitFact on a hostile repository', { skip: hasGit ? false : 'git
       const { process: _process, ...noProcess } = LFS
       assert.match((await problem(LFS, noProcess)) ?? '', /\(filter\.lfs\.process\)/)
       assert.match((await problem(LFS, null)) ?? '', /\(filter\.lfs\./)
+    })
+    it('is accepted when it is identical to the filter the machine sets for every user', async () => {
+      const { dir, git } = makeRepo()
+      const base = path.dirname(dir)
+      const [globalConfig, systemConfig] = [path.join(base, 'global'), path.join(base, 'system')]
+      fs.writeFileSync(globalConfig, '')
+      fs.writeFileSync(systemConfig, `[filter "lfs"]\n${Object.entries(LFS).map(([k, v]) => `\t${k} = ${v}\n`).join('')}`)
+      for (const [key, value] of Object.entries(LFS)) git('config', `filter.lfs.${key}`, value)
+      assert.equal(await gitFactProblem(runnerWithGlobal(globalConfig, systemConfig), dir), null)
+      // The control: with the machine's configuration left out, the same repository is refused.
+      assert.match((await gitFactProblem(runnerWithGlobal(globalConfig), dir)) ?? '', /\(filter\.lfs\./)
     })
     it('is compared with the value in force, not an overridden one', async () => {
       assert.match((await problem({ clean: 'old' }, LFS, { clean: 'old' })) ?? '', /\(filter\.lfs\.clean\)/)
