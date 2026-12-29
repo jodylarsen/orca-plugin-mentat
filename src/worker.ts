@@ -2453,6 +2453,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   const settingRequests = createSettingRequests({
     manifest: deps.settingsManifest === undefined ? manifestFile() : deps.settingsManifest,
     context: async () => {
+      await settingsReady
       const stored: Record<string, unknown> = await readRawSettings()
       return { stored, settings, home: basePaths.home, promptDirProblem: (value) => judgePromptDirSetting(value).error }
     },
@@ -2471,14 +2472,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     logError
   })
   const settingQueue = createSerialQueue()
-  orca.panels.handle('mentat.getSettings', async () => {
-    await settingsReady
-    return (await settingRequests.get()) as any
-  })
-  orca.panels.handle('mentat.setSetting', async (input: unknown) => {
-    await settingsReady
-    return (await settingQueue(() => settingRequests.set(input))) as any
-  })
+  // Panels and the editor can call these as well, so both refuse any caller but the command line.
+  orca.panels.handle('mentat.getSettings', async (_input: unknown, context: unknown) => (await settingRequests.get(context)) as any)
+  orca.panels.handle('mentat.setSetting', async (input: unknown, context: unknown) => (await settingQueue(() => settingRequests.set(input, context))) as any)
 
   orca.commands.register('show', async () => {
     try {

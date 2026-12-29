@@ -6,7 +6,7 @@ import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import type { PluginSettings } from './protocol'
 import { PR_REVIEW_SETTING_KEYS } from './pr-review'
 import { resolvePromptDirSetting } from './prompt-dir'
-import { judgeSettingChange, loggedSetting, parseSettingDefinitions, settingReport, shownSetting, type SettingContext } from './setting-change'
+import { callerProblem, judgeSettingChange, loggedSetting, parseSettingDefinitions, settingReport, shownSetting, type SettingContext } from './setting-change'
 
 const HOME = '/home/example'
 const manifest = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'orca-plugin.json'), 'utf8')) as {
@@ -41,6 +41,42 @@ const refusal = (key: unknown, value: unknown, stored: Record<string, unknown> =
 const accepted = (key: string, value: unknown, stored: Record<string, unknown> = {}): void => {
   assert.deepEqual(judgeSettingChange(definitions, key, value, context(stored)), { ok: true, key, value })
 }
+
+describe('callerProblem', () => {
+  const cli = { id: 'orca-cli', surface: 'panel', contributionId: 'main' }
+
+  it('accepts the command line', () => {
+    assert.equal(callerProblem({ panel: cli, signal: new AbortController().signal }), null)
+  })
+
+  it('refuses everybody else with one sentence that says how to ask', () => {
+    const others: unknown[] = [
+      undefined,
+      null,
+      'orca-cli',
+      {},
+      { id: 'orca-cli', surface: 'panel' },
+      { panel: undefined },
+      { panel: null },
+      { panel: 'orca-cli' },
+      { panel: {} },
+      { panel: { ...cli, id: 'test-panel' } },
+      { panel: { ...cli, id: 'main', contributionId: 'orca-cli' } },
+      { panel: { ...cli, surface: 'editor' } },
+      { panel: { id: 'orca-cli' } },
+      { panel: { ...cli, id: 'Orca-CLI' } },
+      { panel: { ...cli, id: ' orca-cli' } },
+      { panel: { ...cli, id: 'orca-cli ' } },
+      { panel: { ...cli, id: '' } },
+      { panel: { ...cli, id: 7 } },
+      { panel: { ...cli, id: ['orca-cli'] } },
+      { panel: { ...cli, id: { toString: () => 'orca-cli' } } }
+    ]
+    const answers = others.map((context) => callerProblem(context))
+    assert.equal(new Set(answers).size, 1)
+    assert.match(String(answers[0]), /orca plugin dev request/)
+  })
+})
 
 describe('setting definitions', () => {
   it('has every setting of the manifest', () => {

@@ -45,11 +45,16 @@ async function mount({ settings = {}, deps = {}, results = {}, storage = {} }: M
   const host = mockHost({ settings, results, storage })
   let api: OrcaWorkerApi | null = null
   const lock = { held: 0 }
+  const handlers = new Map<string, (input: any, context: any) => unknown>()
   const w = await mountWorker(
     {
       default: (orca) => {
         api = orca
-        activate(orca, {
+        const handle = (name: string, handler: (input: any, context: any) => unknown) => {
+          handlers.set(name, handler)
+          return orca.panels.handle(name, handler)
+        }
+        activate({ ...orca, panels: { ...orca.panels, handle: handle as typeof orca.panels.handle } }, {
           paths,
           cli: quietCli,
           probeLock: async () => false,
@@ -71,19 +76,48 @@ async function mount({ settings = {}, deps = {}, results = {}, storage = {} }: M
   )
   /** What Orca's settings screen does: the value is stored and the worker's listener hears it. */
   const changeInSettingsScreen = (key: string, value: any) => api!.settings.set(key, value)
-  const set = (key: unknown, value: unknown): Promise<any> => w.request('mentat.setSetting', { key, value } as any) as Promise<any>
+  /**
+   * A request as `orca plugin dev request` makes it. The test kit always calls as its own panel
+   * (`test-panel`) and cannot send this caller, so the handler is called with the context Orca's CLI
+   * sends. The tests of a refused caller use the kit's own path, `w.request`.
+   */
+  const fromCli = async (name: string, input: unknown = null): Promise<any> =>
+    handlers.get(name)!(input, { panel: { id: 'orca-cli', surface: 'panel', contributionId: manifest.contributes.panels[0].id }, signal: new AbortController().signal })
+  const set = (key: unknown, value: unknown): Promise<any> => fromCli('mentat.setSetting', { key, value })
   const errors = () => (fs.existsSync(path.join(paths.stateDir, ERROR_LOG_FILE)) ? fs.readFileSync(path.join(paths.stateDir, ERROR_LOG_FILE), 'utf8') : '')
-  return { w, host, paths, lock, set, changeInSettingsScreen, errors }
+  return { w, host, paths, lock, fromCli, set, changeInSettingsScreen, errors }
 }
 
 const flush = async (turns = 60) => {
   for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r))
 }
 
+describe('a panel that asks for the settings', () => {
+  for (const [name, input] of [['mentat.getSettings', null], ['mentat.setSetting', { key: 'excludedProjects', value: 'alpha' }]] as const) {
+    it(`${name} is refused, reads nothing and stores nothing`, async () => {
+      const { w, host, errors } = await mount({ settings: { excludedProjects: 'secret-project' } })
+      for (const caller of [undefined, { panel: manifest.contributes.panels[0].id }, { panel: 'orca-cli' }]) {
+        const res: any = await w.request(name, input as any, caller)
+        assert.deepEqual(Object.keys(res).sort(), ['error', 'ok'])
+        assert.equal(res.ok, false)
+        assert.match(res.error, /orca plugin dev request/)
+        assert.doesNotMatch(JSON.stringify(res), /secret-project|alpha/)
+      }
+      assert.deepEqual(host.callsOf('settings.get'), [])
+      assert.deepEqual(host.callsOf('settings.set'), [])
+      assert.deepEqual(host.data().settings, { excludedProjects: 'secret-project' })
+      assert.match(errors(), /orca plugin dev request/)
+      // The worker still uses the old value: `alpha` is not excluded.
+      await w.request('supervisor.togglePause', { kind: 'project', id: 'alpha' })
+      await assert.rejects(w.request('supervisor.togglePause', { kind: 'project', id: 'secret-project' }), /excluded project/)
+    })
+  }
+})
+
 describe('mentat.getSettings', () => {
   it('lists exactly the settings of orca-plugin.json and marks a bad stored value', async () => {
-    const { w } = await mount({ settings: { driverMode: 'bad', prReviewForgeApiUrl: URL_WITH_PASSWORD } })
-    const res: any = await w.request('mentat.getSettings')
+    const { fromCli } = await mount({ settings: { driverMode: 'bad', prReviewForgeApiUrl: URL_WITH_PASSWORD } })
+    const res = await fromCli('mentat.getSettings')
     assert.equal(res.ok, true)
     assert.deepEqual(res.settings.map((s: any) => s.key), manifest.contributes.settings.map((s: any) => s.key))
     assert.equal(res.settings.length, 46)
@@ -95,8 +129,8 @@ describe('mentat.getSettings', () => {
   })
 
   it('changes nothing', async () => {
-    const { w, host } = await mount()
-    await w.request('mentat.getSettings')
+    const { fromCli, host } = await mount()
+    await fromCli('mentat.getSettings')
     assert.deepEqual(host.callsOf('settings.set'), [])
   })
 })
@@ -116,22 +150,22 @@ describe('mentat.setSetting', () => {
   })
 
   it('stores nothing when it refuses, and logs the refusal', async () => {
-    const { w, host, set, errors } = await mount({ settings: { refreshSeconds: 20 } })
+    const { fromCli, host, set, errors } = await mount({ settings: { refreshSeconds: 20 } })
     for (const [key, value] of [['refreshSeconds', 4], ['refreshSeconds', '30'], ['__proto__', { a: 1 }], ['driverMode', 'ACT'], ['supervisorPromptDir', '~/.ssh']] as const) {
       const res = await set(key, value)
       assert.equal(res.ok, false)
       assert.equal(typeof res.error, 'string')
       assert.deepEqual(Object.keys(res).sort(), ['error', 'ok'])
     }
-    for (const input of [null, 'x', [], {}]) assert.equal(((await w.request('mentat.setSetting', input as any)) as any).ok, false)
+    for (const input of [null, 'x', [], {}]) assert.equal((await fromCli('mentat.setSetting', input)).ok, false)
     assert.deepEqual(host.callsOf('settings.set'), [])
     assert.deepEqual(host.data().settings, { refreshSeconds: 20 })
     assert.match(errors(), /refreshSeconds/)
   })
 
   it('ignores anything else in the input', async () => {
-    const { w, host } = await mount()
-    await w.request('mentat.setSetting', { key: 'refreshSeconds', value: 30, clockEnabled: true, settings: { driverMode: 'act' } } as any)
+    const { fromCli, host } = await mount()
+    await fromCli('mentat.setSetting', { key: 'refreshSeconds', value: 30, clockEnabled: true, settings: { driverMode: 'act' } })
     assert.deepEqual(host.data().settings, { refreshSeconds: 30 })
   })
 
@@ -201,8 +235,8 @@ describe('mentat.setSetting', () => {
     const broken = path.join(tempPaths().home, 'broken.json')
     fs.writeFileSync(broken, '{', 'utf8')
     for (const settingsManifest of [path.join(path.dirname(broken), 'none.json'), broken, null]) {
-      const { w, host, set } = await mount({ deps: { settingsManifest } })
-      for (const res of [await set('refreshSeconds', 30), (await w.request('mentat.getSettings')) as any]) {
+      const { fromCli, host, set } = await mount({ deps: { settingsManifest } })
+      for (const res of [await set('refreshSeconds', 30), await fromCli('mentat.getSettings')]) {
         assert.equal(res.ok, false)
         assert.match(res.error, /orca-plugin\.json/)
       }

@@ -430,15 +430,20 @@ told never to write or edit defaults itself, only to propose them in a brief.
 
 ## Settings from the command line
 
-Mentat's settings can be read and changed without Orca's settings screen, while
-Mentat runs as a development plugin (Orca refuses these requests for an
-installed one):
+Mentat's settings can be read and changed without Orca's settings screen:
 
 ```sh
 orca plugin dev request <plugin-key> mentat.getSettings --json
 orca plugin dev request <plugin-key> mentat.setSetting --data '{"key":"prReviewForgeApiUrl","value":"https://forge.example/api/v1"}' --json
 orca plugin dev request <plugin-key> mentat.setSetting --data '{"key":"prReviewTokenFile","value":"~/.config/example/token"}' --json
 ```
+
+Both requests answer only the command line. Mentat's own panel and editor are
+refused, so that a script that got into one of them cannot send the forge token
+to another host or choose the programs Mentat starts. Do not pass `--panel`: it
+makes the request look like one from a panel. The requests exist in every copy
+of Mentat, but Orca's command sends requests only to a plugin loaded with
+`orca plugin dev load`, not to an installed one.
 
 `mentat.getSettings` lists every setting with its type, default, stored value
 and whether that value is valid, and the `problems` found. Orca may report the

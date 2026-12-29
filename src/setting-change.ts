@@ -59,6 +59,23 @@ const UNSEEN_RE = /[\u0000-\u001f\u007f\u2028\u2029]/
 
 const isRecord = (raw: unknown): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null && !Array.isArray(raw)
 
+/**
+ * The caller id Orca gives a request from `orca plugin dev request`, unless `--panel` names another
+ * (see that command's `--help`). A panel or editor that is open gets its id from Orca and cannot choose
+ * it, so the check keeps this plugin's own webviews out: a script in one of them must not send the forge
+ * token elsewhere or choose the programs Mentat starts. It does not prove who is at the command line: any
+ * process with a shell can call the CLI, and has the owner's rights without it.
+ */
+export const CLI_CALLER_ID = 'orca-cli'
+const CLI_ONLY =
+  'Mentat reads and changes its settings by name only for the command line: orca plugin dev request <plugin-key> mentat.getSettings, or mentat.setSetting --data \'{"key":"<key>","value":<value>}\', without --panel.'
+
+/** Why the caller in the context of a request may not see or change the settings, or null for the command line. */
+export function callerProblem(context: unknown): string | null {
+  const panel = isRecord(context) ? context.panel : undefined
+  return isRecord(panel) && panel.id === CLI_CALLER_ID && panel.surface === 'panel' ? null : CLI_ONLY
+}
+
 function readDefinition(raw: unknown): SettingDefinition | null {
   if (!isRecord(raw) || typeof raw.key !== 'string' || raw.key === '') return null
   const { key, type, default: fallback, minimum, maximum, maxLength } = raw

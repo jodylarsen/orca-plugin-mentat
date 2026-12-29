@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { cleanText, errorText } from './driver-scrub'
 import {
+  callerProblem,
   judgeSettingChange,
   loggedSetting,
   parseSettingDefinitions,
@@ -56,8 +57,9 @@ export interface SettingRequestDeps {
 }
 
 export interface SettingRequests {
-  get: () => Promise<GetSettingsAnswer>
-  set: (input: unknown) => Promise<SetSettingAnswer>
+  /** `caller` is the context Orca passes to the handler; anybody but the command line is refused before anything is read. */
+  get: (caller: unknown) => Promise<GetSettingsAnswer>
+  set: (input: unknown, caller: unknown) => Promise<SetSettingAnswer>
 }
 
 /** orca-plugin.json next to `src/`, or null when Orca loads the worker from a non-file URL. */
@@ -128,14 +130,18 @@ export function createSettingRequests(deps: SettingRequestDeps): SettingRequests
   }
 
   return {
-    async get() {
+    async get(caller) {
+      const stranger = callerProblem(caller)
+      if (stranger) return refuse(stranger)
       try {
         return { ok: true, ...settingReport(readDefinitions(deps.manifest), await deps.context()) }
       } catch (err: unknown) {
         return refuse(errorText(err))
       }
     },
-    async set(input) {
+    async set(input, caller) {
+      const stranger = callerProblem(caller)
+      if (stranger) return refuse(stranger)
       try {
         return await change(input)
       } catch (err: unknown) {
