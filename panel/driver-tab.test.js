@@ -94,6 +94,20 @@ test('driver tab: the rules say which repository a project is pinned to', () => 
   assert.ok(shown({ host: 'forge.example' }).includes('any repository on forge.example'))
 })
 
+test('driver tab: the rules show the files a project has to deliver and a waiver of its gates', () => {
+  const shown = (project) => render(view({ gates: rules({ projects: [{ project: 'example', base: 'main', gates: [gate()], missingKinds: [], ...project }] }) }))
+  assert.doesNotMatch(shown({}), /Files it has to deliver|left out of/)
+  assert.doesNotMatch(shown({ files: [] }), /Files it has to deliver/)
+  const html = shown({ files: ['docs/a.md', '<b>x</b>'], gatesWaived: true })
+  assert.match(html, /Files it has to deliver:<\/span> <code>docs\/a\.md<\/code>, <code>&lt;b&gt;x&lt;\/b&gt;<\/code>/)
+  assert.match(html, /left out of &quot;finished&quot; on purpose|left out of "finished" on purpose/)
+})
+
+test('driver tab: a problem the view carries is not called a failed pass', () => {
+  const { warning } = heartbeat(view({ error: 'the project rules file differs from the approved copy' }), T0)
+  assert.equal(warning, 'The driver reports a problem: the project rules file differs from the approved copy')
+})
+
 test('driver tab: only an https pull request is a link', () => {
   assert.match(render(view({ sessions: [session({ prUrl: 'https://forge.example/owner/repo/pulls/1' })] })), /data-open-url="https:\/\/forge\.example/)
   for (const prUrl of ['javascript:alert(1)', 'http://forge.example/1', 'https://', ' https://forge.example']) {

@@ -60,7 +60,7 @@ export function heartbeat(view, nowMs) {
   const ran = Number.isFinite(view.lastPassAt)
   const took = ran && Number.isFinite(view.lastPassMs) ? `, took ${(view.lastPassMs / 1000).toFixed(1)} s` : ''
   const text = ran ? `last pass ${fmtAge(nowMs - view.lastPassAt)}${took}` : 'has not run yet'
-  if (view.error) return { text, warning: `The last pass failed: ${view.error}` }
+  if (view.error) return { text, warning: `The driver reports a problem: ${view.error}` }
   if (view.mode === 'off') return { text, warning: '' }
   if (ran && nowMs - view.lastPassAt > LATE_AFTER_INTERVALS * intervalMs) return { text, warning: 'The last pass is older than it should be.' }
   return { text, warning: view.running ? '' : 'The driver is switched on, but its loop is not running.' }

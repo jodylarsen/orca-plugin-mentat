@@ -57,6 +57,8 @@ function projectHtml(p, criterionLabel) {
       <div><span class="ins-k">Base branch:</span> ${esc(p.base || 'taken from the repository')}</div>
       <div><span class="ins-k">Repository:</span> ${esc(pinText(p))}</div>
       <div><span class="ins-k">Finished when:</span> ${esc(criteria)}</div>
+      ${p.files?.length ? `<div><span class="ins-k">Files it has to deliver:</span> ${p.files.map((f) => `<code>${esc(f)}</code>`).join(', ')}</div>` : ''}
+      ${p.gatesWaived ? '<div class="ins-k">Its required gates are left out of "finished" on purpose: they are run and shown, and work can finish without them.</div>' : ''}
       ${p.gates.length ? `<ul class="driver-list">${p.gates.map(gateHtml).join('')}</ul>` : '<div class="ins-k">No quality gates.</div>'}
       ${p.missingKinds.length ? `<div class="ins-k">Note: ${esc(missingText(p.missingKinds))}</div>` : ''}
     </div>`
