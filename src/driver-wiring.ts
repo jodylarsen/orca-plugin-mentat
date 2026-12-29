@@ -230,6 +230,16 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
 // The service
 // ---------------------------------------------------------------------------
 
+/** The system says that the folder is not there. One that could not be looked at may still have work in it. */
+export function isFolderGone(folder: string, stat: (folder: string) => unknown = fs.statSync): boolean {
+  try {
+    stat(folder)
+    return false
+  } catch (err: unknown) {
+    return typeof err === 'object' && err !== null && 'code' in err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')
+  }
+}
+
 /** The driver on this machine's Orca, git, forges and clock. It does nothing until `start`. */
 export function setupDriver(deps: DriverWiringDeps): DriverService {
   const { stateDir } = deps.paths()
@@ -253,7 +263,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
     },
     sendNudge: (request) => sendDriverNudge({ cli: deps.cli, supervisorHandle: supervisor.sender }, request),
     senderProblem: () => (supervisor.sender() ? null : NO_SENDER),
-    worktreeExists: (worktreePath) => fs.existsSync(worktreePath),
+    worktreeExists: (worktreePath) => !isFolderGone(worktreePath),
     runCommand: runTestCommand,
     notify: deps.notify,
     requestKey: randomUUID,

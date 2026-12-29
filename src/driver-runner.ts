@@ -48,6 +48,8 @@ const CONCURRENCY = 4
 /** A record that only has a new `lastSeenAt` is written this often. */
 const SEEN_WRITE_MS = 10 * 60_000
 export const ARCHIVE_AFTER_MS = 24 * 60 * 60_000
+/** Unfinished work whose session is gone is looked at, and listed, this long while its worktree is there. */
+export const LOST_WORK_KEPT_MS = 14 * 24 * 60 * 60_000
 const MAX_NOTIFICATIONS = 5
 const NOTIFICATION_TITLE = 'Mentat driver'
 /** Work in these states loses nothing when its worktree is removed. */
@@ -183,6 +185,9 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
 // The pass
 // ---------------------------------------------------------------------------
 
+/** How long after its session was last seen a record is kept. Unfinished work in a worktree that is there can still be lost. */
+const keptForMs = ({ work, state }: DriverRecord, worktreeGone: boolean): number => (work && !worktreeGone && !FINISHED.has(state) ? LOST_WORK_KEPT_MS : ARCHIVE_AFTER_MS)
+
 /** Sessions Orca no longer lists whose work is still looked at. The others are archived in time, but never before the owner acknowledged a merge without its checks. */
 function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, SessionIdentity>): Target[] {
   const { deps, now, world } = run
@@ -193,7 +198,7 @@ function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: Rea
       const worktreeGone = !deps.worktreeExists(identity.worktreePath)
       const settled = FINISHED.has(record.state) && worktreeGone
       const waitsForOwner = openMerges(record).length > 0
-      if (!waitsForOwner && (settled || now - record.lastSeenAt >= ARCHIVE_AFTER_MS)) {
+      if (!waitsForOwner && (settled || now - record.lastSeenAt >= keptForMs(record, worktreeGone))) {
         try {
           archiveRecord(deps.paths, record.key, now)
           run.changed = true

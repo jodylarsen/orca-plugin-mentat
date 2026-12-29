@@ -614,7 +614,7 @@ describe('which sessions are driven', () => {
     assert.equal(world.sent.length, 0)
   })
 
-  it('reports lost work, and archives the record a day after the session was seen', async () => {
+  it('reports lost work, and archives the record a day after the session was seen when the worktree is gone', async () => {
     const { dir, world, pass, journal } = setup([session('s1'), DIRTY])
     await pass({ settings: actSettings({ driverMode: 'observe' }) })
     world.sessions = []
@@ -625,6 +625,7 @@ describe('which sessions are driven', () => {
     world.now += 2 * MINUTE
     await pass()
     assert.equal(world.notes.length, 1, 'told once')
+    world.trees.clear()
     world.now += 24 * HOUR
     const later = await pass()
     assert.throws(() => recordOf(dir, 's1'), /no record/)

@@ -674,10 +674,18 @@ gate-logs/<session>/<tip12>-<gate>.log
 deliveries.json                      when each message of the last 24 hours went out, or may have
 protected-sessions.json              the IDs of sessions that had a role of their own
 held-sessions.json                   the IDs of the sessions that stored holds were made for
-archive/                             records of sessions gone for 24 hours, or finished and with their worktree gone
+archive/                             records of sessions that are gone (when: see below)
 policy-approved.json                 the approved copy of the project rules
 ```
 
+- **When a record is archived.** Orca no longer lists the session, and: its work was finished, or it had none, and the
+  worktree is gone, at once; its work is unfinished and the worktree is there, 14 days after the session was last seen
+  (`LOST_WORK_KEPT_MS`); everything else, unfinished work without a worktree included, after 24 hours. So lost
+  work stays on the escalation list until it is finished, another session of the worktree takes it over or
+  the worktree is removed. A worktree that could not be looked at counts as there. The cost: each such record is
+  one more worktree read by git (12 to 14 processes, §10) and one more branch asked of the forge in every pass,
+  also when nobody means to go on with it; removing the worktree ends that. A merge that waits for the
+  owner keeps its record as long as it waits (§3).
 - **Clean-up.** Once a day, gate logs older than 14 days and archived records older than 30 days are
   deleted.
 - **Private to the owner.** These files quote sessions and forges, so they are written readable by the

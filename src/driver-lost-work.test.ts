@@ -1,0 +1,101 @@
+/** How long work whose session is gone stays on the owner's list (docs/session-driver.md section 6). */
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { runDriverPass } from './driver-runner'
+import { driverPaths } from './driver-store'
+import type { PluginSettings } from './protocol'
+import { isFolderGone } from './driver-wiring'
+import { FakeWorld, HOUR, MINUTE, actSettings, passDeps, pullRequest, recordFiles, recordOf, session, tree, type FakeTree } from './fixtures/driver-fakes'
+
+const DAY = 24 * HOUR
+const dirs: string[] = []
+afterEach(() => {
+  while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+/** A session with this worktree that was judged once and is gone since. */
+async function lost(t: FakeTree, over: Partial<PluginSettings> = {}, prepare: (world: FakeWorld) => void = () => {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-lost-'))
+  dirs.push(dir)
+  const world = new FakeWorld()
+  world.add([session('s1'), t])
+  prepare(world)
+  const deps = passDeps(world, dir, { settings: actSettings(over) })
+  await runDriverPass(deps)
+  world.sessions = []
+  const after = async (wait: number) => {
+    world.now += wait
+    const { view, errors } = await runDriverPass(deps)
+    assert.deepEqual(errors, [])
+    return view.escalations.map((s) => [s.key, s.state])
+  }
+  const archived = (): number => (fs.existsSync(driverPaths(dir).archiveDir) ? fs.readdirSync(driverPaths(dir).archiveDir).length : 0)
+  return { dir, world, after, archived }
+}
+const LISTED = [['local:s1', 'session_lost']]
+
+describe('lost work', () => {
+  for (const driverMode of ['act', 'observe'] as const) {
+    it(`stays on the list while its worktree has it, for 14 days at most, and is told of once: ${driverMode}`, async () => {
+      const { world, after, archived } = await lost(tree({ dirty: 6 }), { driverMode })
+      for (const wait of [2 * MINUTE, 2 * DAY, 11 * DAY]) assert.deepEqual(await after(wait), LISTED)
+      assert.equal(world.notes.length, driverMode === 'act' ? 1 : 0)
+      assert.deepEqual([await after(DAY), archived()], [[], 1])
+    })
+  }
+
+  it('is archived a day after its session was seen once the worktree is gone', async () => {
+    const { world, after, archived } = await lost(tree({ dirty: 6 }))
+    assert.deepEqual(await after(2 * MINUTE), LISTED)
+    world.trees.clear()
+    await after(22 * HOUR)
+    assert.equal(archived(), 0)
+    assert.deepEqual([await after(3 * HOUR), archived()], [[], 1])
+  })
+
+  it('is archived when the worktree goes later', async () => {
+    const { world, after, archived } = await lost(tree({ dirty: 6 }))
+    assert.deepEqual(await after(5 * DAY), LISTED)
+    world.trees.clear()
+    assert.deepEqual([await after(2 * MINUTE), archived()], [[], 1])
+  })
+
+  it('stays while git cannot read a worktree that is there', async () => {
+    const { world, after, archived, dir } = await lost(tree({ dirty: 6 }))
+    await after(2 * MINUTE)
+    world.trees.set('/work/s1', tree({ dirty: 6, fails: true }))
+    await after(2 * DAY)
+    assert.deepEqual([archived(), recordOf(dir, 's1').state], [0, 'unknown'])
+  })
+
+  it('leaves the list when another session takes it over, and its old record goes after the day', async () => {
+    const { dir, world, after } = await lost(tree({ dirty: 6 }))
+    assert.deepEqual(await after(2 * DAY), LISTED)
+    world.add([session('s2', { worktree: '/work/s1', updatedAt: world.now }), tree({ dirty: 6 })])
+    assert.deepEqual(await after(2 * MINUTE), [])
+    await after(2 * MINUTE)
+    assert.deepEqual([recordFiles(dir).size, recordOf(dir, 's2').work?.branch], [1, 'feat-x'])
+  })
+
+  it('is not finished work: that is archived after a day, also with its worktree there', async () => {
+    const { after, archived } = await lost(tree(), {}, (world) => void (world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })))
+    assert.deepEqual([await after(2 * MINUTE), archived()], [[], 0])
+    await after(25 * HOUR)
+    assert.equal(archived(), 1)
+  })
+})
+
+describe('isFolderGone', () => {
+  const failing = (code: string) => (): never => {
+    throw Object.assign(new Error(code), { code })
+  }
+  it('is true only when the system says that there is no such folder', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-lost-'))
+    dirs.push(dir)
+    assert.deepEqual([isFolderGone(dir), isFolderGone(path.join(dir, 'x')), isFolderGone('')], [false, true, true])
+    assert.deepEqual(['ENOENT', 'ENOTDIR', 'EACCES', 'EIO', 'ENAMETOOLONG'].map((code) => isFolderGone(dir, failing(code))), [true, true, false, false, false])
+  })
+})
