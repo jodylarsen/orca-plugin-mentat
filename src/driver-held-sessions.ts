@@ -1,6 +1,6 @@
 /**
  * Which session a stored hold was made for (docs/session-driver.md section 6). A pause is stored under
- * a terminal handle (or a node of the mind map), and a session gets another handle when it reconnects.
+ * a terminal handle (or a node of the mind map) and an owner question names the terminal that raised it, and a session gets another handle when it reconnects.
  * The driver remembers the Orca session ID behind each stored hold for as long as the hold is stored:
  * the hold then follows that session, and no other one that gets its handle.
  *
@@ -20,7 +20,7 @@ export interface HeldEntry {
   label?: string
 }
 
-/** By `pauseHoldKey`. */
+/** By `pauseHoldKey`, or the key of an open owner question. */
 export type HeldSessions = ReadonlyMap<string, HeldEntry>
 
 type Json = Readonly<Record<string, unknown>>
@@ -76,7 +76,9 @@ function sessionsUnder(name: string, { agents, terminals }: SessionLists): HeldE
   return ids.length > 0 && ids.length === found.length ? entryOf(ids, found[0].title) : null
 }
 
-const storedHolds = (sources: HoldSources): StoredHold[] => [...sources.pausedAgents].map((name) => [pauseHoldKey(name), name])
+const storedPauses = (sources: HoldSources): StoredHold[] => [...sources.pausedAgents].map((name) => [pauseHoldKey(name), name])
+const storedQuestions = ({ openQuestionHandles, openQuestions }: HoldSources): StoredHold[] =>
+  (openQuestions ?? [...openQuestionHandles].map((handle) => ({ key: handle, handle }))).map(({ key, handle }) => [`question:${key}`, handle])
 
 /** What is remembered, brought in line with the holds that are stored now. */
 function remember(stateDir: string, stored: readonly StoredHold[], lists: SessionLists): HeldSessions {
@@ -97,11 +99,11 @@ function remember(stateDir: string, stored: readonly StoredHold[], lists: Sessio
  * Throws when the memory cannot be read or written.
  */
 export function withHeldSessions(stateDir: string, sources: HoldSources, lists?: SessionLists): HoldSources {
-  const stored = storedHolds(sources)
-  const held = lists ? remember(stateDir, stored, lists) : readHeldSessions(stateDir)
+  const [pauses, questions] = [storedPauses(sources), storedQuestions(sources)]
+  const held = lists ? remember(stateDir, [...pauses, ...questions], lists) : readHeldSessions(stateDir)
   const sessionsOf = (holds: readonly StoredHold[]): Set<string> => new Set(holds.flatMap(([key]) => held.get(key)?.sessions ?? []))
   const unbound = (holds: readonly StoredHold[]): Set<string> => new Set(holds.filter(([key]) => !held.has(key)).map(([, name]) => name))
-  return { ...sources, pausedAgents: unbound(stored), heldSessions: { paused: sessionsOf(stored) } }
+  return { ...sources, pausedAgents: unbound(pauses), openQuestionHandles: unbound(questions), heldSessions: { paused: sessionsOf(pauses), asked: sessionsOf(questions) } }
 }
 
 /**

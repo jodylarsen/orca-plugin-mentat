@@ -235,7 +235,15 @@ export interface HoldSources {
   excluded: (project: string) => boolean
   openQuestionHandles: ReadonlySet<string>
   /** Orca session IDs that holds were made for; `withHeldSessions` then leaves only the other holds in the sets above. */
-  heldSessions?: { paused: ReadonlySet<string> }
+  heldSessions?: { paused: ReadonlySet<string>; asked: ReadonlySet<string> }
+  /** The open questions behind `openQuestionHandles`, each by itself: one terminal can have several. */
+  openQuestions?: readonly OpenQuestion[]
+}
+
+export interface OpenQuestion {
+  /** Names the question, whatever session has its handle now. */
+  key: string
+  handle: string
 }
 
 /**
@@ -250,7 +258,7 @@ export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldF
     projectPaused: names.some((n) => sources.pausedProjects.has(n)),
     agentPaused: sources.heldSessions?.paused.has(identity.sessionId) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)),
     projectExcluded: names.some((n) => sources.excluded(n)),
-    ownerQuestionOpen: identity.handle !== undefined && sources.openQuestionHandles.has(identity.handle)
+    ownerQuestionOpen: sources.heldSessions?.asked.has(identity.sessionId) === true || (identity.handle !== undefined && sources.openQuestionHandles.has(identity.handle))
   }
 }
 
@@ -263,8 +271,11 @@ export interface OpenDrafts {
 
 /** The terminals of the sessions that raised these questions. The caller must check for an `error` first. */
 export function openQuestionHandles(open: readonly OpenDrafts[]): Set<string> {
-  return new Set(open.flatMap((p) => p.drafts.flatMap((d) => str(d.terminal) ?? [])))
+  return new Set(openQuestions(open).map((q) => q.handle))
 }
+
+const openQuestions = (open: readonly OpenDrafts[]): OpenQuestion[] =>
+  open.flatMap(({ project, drafts }) => drafts.flatMap(({ id, terminal }) => (str(terminal) ? [{ key: JSON.stringify([project, String(id), terminal]), handle: String(terminal) }] : [])))
 
 /**
  * Every decision draft the owner has not answered. One that was handed to a session (`sent`) is
@@ -642,7 +653,8 @@ export function collectHoldSources(deps: HoldSourceDeps): { sources: HoldSources
         pausedProjects: new Set(paused.projects),
         pausedAgents: new Set(paused.agents),
         excluded: (project) => isProjectExcluded(project, deps.excludedProjects),
-        openQuestionHandles: openQuestionHandles(open)
+        openQuestionHandles: openQuestionHandles(open),
+        openQuestions: openQuestions(open)
       }
     }
   } catch (err: unknown) {

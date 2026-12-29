@@ -116,3 +116,38 @@ describe('a paused session', () => {
     assert.match(res.errors.join(), /what holds sessions back could not be read/)
   })
 })
+
+describe('a session with an open owner question', () => {
+  const DRAFT = { id: 'EX-1', tasks: 'T1', evidence: 'e', question: 'Go on?', options: ['yes', 'no'], recommendation: 'yes', impact: 'i', parallel: 'p' }
+  const decisions = ({ paths }: ReturnType<typeof setup>, ...terminals: string[]): void => {
+    fs.mkdirSync(path.join(paths.plansDir, 'decisions'), { recursive: true })
+    fs.writeFileSync(path.join(paths.plansDir, 'projects'), 'example\n')
+    fs.writeFileSync(path.join(paths.plansDir, 'decisions', 'example.json'), JSON.stringify(terminals.map((terminal, i) => ({ ...DRAFT, id: `EX-${i + 1}`, terminal }))))
+  }
+  const answer = ({ paths }: ReturnType<typeof setup>, id: string): void =>
+    fs.appendFileSync(paths.ledgerPath, `${JSON.stringify({ kind: 'answer', project: 'example', ids: [id], detail: 'd', at: 1 })}\n`)
+
+  it('is held under another handle until the question is answered', async () => {
+    const s = setup([session('s1', { handle: 'term_1' }), DIRTY])
+    decisions(s, 'term_1')
+    assert.equal((await s.pass()).sent, 0)
+    s.world.sessions[0].handle = 'term_2'
+    assert.equal((await s.pass()).sent, 0)
+    assert.equal(recordOf(s.home, 's1').rule, 'owner-question')
+    answer(s, 'EX-1')
+    assert.equal((await s.pass()).sent, 1)
+  })
+
+  it('does not hold the next session with its handle, which is held for its own question', async () => {
+    const s = setup([session('s1', { handle: 'term_1' }), DIRTY])
+    decisions(s, 'term_1')
+    await s.pass()
+    s.world.sessions[0].handle = 'term_2'
+    s.world.add([session('s2', { handle: 'term_1' }), DIRTY])
+    decisions(s, 'term_1', 'term_1')
+    assert.equal((await s.pass()).sent, 0)
+    answer(s, 'EX-2')
+    await s.pass()
+    assert.deepEqual(s.world.sent.map((n) => n.identity.sessionId), ['s2'])
+  })
+})

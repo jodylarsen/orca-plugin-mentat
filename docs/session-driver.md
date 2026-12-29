@@ -53,7 +53,7 @@ Per session, each pass (`SessionFacts`):
 | Permission wait | `orca worktree ps --agent-wait` | `null` when not looked at |
 | Role | Supervisor handle (resolved and configured), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
 | Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting. A pause follows the session it was made for, not its terminal handle (§6) |
-| Open owner question | Ledger and decisions files | Holds the session |
+| Open owner question | Ledger and decisions files | Holds the session that raised it, under any handle (§6) |
 | Git | `git config --list` before and after `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `show-ref`, `for-each-ref`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
 | Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked and the pull request counts as not read. How each request ended is counted (§7) |
 | Review verdict | The review tool's `verdict.json` for the pull request's exact head | |
@@ -610,9 +610,9 @@ policy-approved.json                 the approved copy of the project rules
   remembered by its ID, because its handle changes when it reconnects. It is forgotten 30 days after
   Orca last listed it.
 - **Held sessions.** A pause is stored under a terminal handle, or under a node of the mind map for a
-  session without one. `held-sessions.json` has the session ID behind each stored hold: bound when the
+  session without one, and an open owner question names the terminal that raised it. `held-sessions.json` has the session ID behind each stored hold: bound when the
   owner pauses in the panel, else by the first pass that lists the handle, and dropped by the first pass
-  after the hold is lifted (`src/driver-held-sessions.ts`). A bound hold follows that session under any
+  after the hold is lifted or the question is answered (`src/driver-held-sessions.ts`). A bound hold follows that session under any
   handle, and another session that gets the handle is not held by it. When two sessions have the handle at
   that moment, both are held. When none is listed under it, or one has no session ID yet, the hold goes by
   handle as it is stored. When the file cannot be read or written, nothing is sent or run. The mind map
@@ -976,7 +976,6 @@ Sessions:
   list as a project but git cannot read counts as `git-unread`, whether or not it is a repository.
 - A session is protected only once its role was seen while its handle was registered. A former
   supervisor stays protected until 30 days after Orca stops listing it.
-- The hold for an open owner question goes by handle, so a session that reconnects loses it.
 - A hold that was stored while no pass ran and nobody used the panel, and whose session got another handle
   before the next pass, goes by its old handle: whose it was cannot be learned any more.
 - A hold is for one Orca session. A new session started by hand in a paused terminal is not held, and the
