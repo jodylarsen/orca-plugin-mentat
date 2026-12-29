@@ -15,6 +15,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { CONFIG_LIST, FILTER_QUESTION, filtersOff, isSameFilters, uncertainChange, withGitOptions } from './driver-git-filters'
 import { cleanText } from './driver-scrub'
+import { machinePaths, noTrustedFolder, trustedEnvironment, type Environment, type PathLookup } from './driver-trusted-path'
 import type { GitFact } from './driver-types'
 import { buildTestEnv } from './pr-lifecycle-test'
 
@@ -23,6 +24,8 @@ export interface GitResult {
   code: number | null
   stdout: string
   stderr: string
+  /** Why git was not started at all, in the driver's own words. */
+  notRun?: string
 }
 
 export interface GitCallOptions {
@@ -43,9 +46,9 @@ const OUTPUT_LIMIT_ERROR = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
  * variable and nothing that looks like a secret: a repository can make git start a program, and
  * that program would see all of it. The rest keeps git off the network and off forged history.
  */
-export function buildGitEnv(source: Readonly<Record<string, string | undefined>> = process.env): Record<string, string> {
+export function buildGitEnv(source: Environment = process.env, platform: NodeJS.Platform = process.platform): Record<string, string> {
   return {
-    ...buildTestEnv(source).env,
+    ...buildTestEnv(source, [], platform).env,
     LC_ALL: 'C',
     GIT_TERMINAL_PROMPT: '0',
     GIT_OPTIONAL_LOCKS: '0',
@@ -55,6 +58,16 @@ export function buildGitEnv(source: Readonly<Record<string, string | undefined>>
     GIT_ALLOW_PROTOCOL: '',
     GIT_ASKPASS: ''
   }
+}
+
+/**
+ * The environment of one git call in `cwd`: git starts programs by name, and with a relative entry in
+ * PATH, or one that leads into the worktree, an agent's own `git` could be one of them. Null when PATH
+ * has no folder left; git is not started then.
+ */
+export function gitEnvironment(cwd: string, source: Environment = process.env, machine: Partial<PathLookup> = {}): Environment | null {
+  const { platform = process.platform, pathApi = path } = machine
+  return trustedEnvironment(buildGitEnv(source, platform), { ...machinePaths(source, platform), ...machine, worktree: pathApi.resolve(cwd) })
 }
 
 /** Settings that win over the repository's own, so none of the programs it can name is started. */
@@ -163,7 +176,13 @@ function feed(child: ChildProcess | void, input: string): void {
 /** `nodeGitRunner` with an output limit of its own. Output over the limit is dropped whole, never cut. */
 export function createGitRunner(maxOutputBytes: number = GIT_MAX_OUTPUT_BYTES, exec: GitExec = execFile): GitRunner {
   const run = (cwd: string, args: readonly string[], { timeoutMs: timeout = GIT_TIMEOUT_MS, input }: GitCallOptions): Promise<GitResult> => new Promise((resolve) => {
-    const options = { env: buildGitEnv(), timeout, maxBuffer: maxOutputBytes, encoding: 'utf8' as const, windowsHide: true }
+    const env = gitEnvironment(cwd)
+    if (!env) {
+      const notRun = `git is not run: ${noTrustedFolder('it')}`
+      resolve({ code: null, stdout: '', stderr: notRun, notRun })
+      return
+    }
+    const options = { env: { ...env }, timeout, maxBuffer: maxOutputBytes, encoding: 'utf8' as const, windowsHide: true }
     try {
       const child = exec('git', buildGitArgs(cwd, args), options, (err, stdout, stderr) => {
         if (!err) resolve({ code: 0, stdout, stderr })
@@ -354,7 +373,7 @@ export function readTreeStatus(read: GitOutput, status: readonly string[], quest
  */
 export async function gitFactProblem(git: GitRunner, worktreePath: string): Promise<string | null> {
   const res = await git(worktreePath, CONFIG_LIST)
-  if (res.code !== 0) return 'the git configuration could not be read'
+  if (res.code !== 0) return res.notRun ?? 'the git configuration could not be read'
   const off = filtersOff(res.stdout)
   return 'problem' in off ? off.problem : null
 }

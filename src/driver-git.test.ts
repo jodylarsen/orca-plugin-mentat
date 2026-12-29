@@ -4,7 +4,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
-import { GIT_MAX_CONCURRENT, GIT_MAX_OUTPUT_BYTES, buildGitArgs, buildGitEnv, collectGitFact, createGitRunner, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitExec, type GitRunner } from './driver-git'
+import { GIT_MAX_CONCURRENT, GIT_MAX_OUTPUT_BYTES, buildGitArgs, buildGitEnv, collectGitFact, createGitRunner, gitEnvironment, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitExec, type GitRunner } from './driver-git'
+import { runDriverPass } from './driver-runner'
+import { FakeWorld, passDeps, recordOf, session, tree } from './fixtures/driver-fakes'
 
 const OID = 'a'.repeat(40)
 /** As `git status -z` prints it: every line and every old name ends in a NUL. */
@@ -108,6 +110,25 @@ describe('buildGitEnv', () => {
   })
 })
 
+describe('gitEnvironment', () => {
+  const win = { platform: 'win32' as const, pathApi: path.win32, realPath: (p: string) => p, identity: () => null }
+  const posix = { platform: 'linux' as const, pathApi: path.posix, realPath: (p: string) => p, identity: () => null }
+
+  it('keeps the trusted folders of PATH and nothing else, on each platform', () => {
+    const linux = gitEnvironment('/work/repo', { PATH: '.::bin:/work/repo/bin:/usr/bin' }, posix)
+    assert.deepEqual([linux?.PATH, linux?.NoDefaultCurrentDirectoryInExePath, linux?.GIT_TERMINAL_PROMPT], ['/usr/bin', undefined, '0'])
+    assert.equal(gitEnvironment('/work/repo', { PATH: '/alias/bin:/usr/bin' }, { ...posix, platform: 'darwin', realPath: (p) => p.replace('/alias', '/work/repo') })?.PATH, '/usr/bin')
+    const windows = gitEnvironment('C:\\work\\repo', { Path: '.;;bin;c:\\WORK\\repo\\bin;C:\\Git\\cmd' }, win)
+    assert.deepEqual([windows?.Path ?? windows?.PATH, windows?.NoDefaultCurrentDirectoryInExePath], ['C:\\Git\\cmd', '1'])
+  })
+
+  it('is null when no trusted folder is left, and leaves it to the system without a PATH', () => {
+    assert.equal(gitEnvironment('/work/repo', { PATH: '.' }, posix), null)
+    assert.equal(gitEnvironment('C:\\work\\repo', { Path: '.;C:\\work\\repo' }, win), null)
+    assert.deepEqual([gitEnvironment('/work/repo', {}, posix)?.PATH, gitEnvironment('/work/repo', {}, posix)?.GIT_ASKPASS], [undefined, ''])
+  })
+})
+
 describe('buildGitArgs', () => {
   it('adds the flags that keep status and diffs from running programs, right after the command', () => {
     const tail = (args: string[], n: number) => buildGitArgs('/work/repo', args).slice(-n)
@@ -148,6 +169,47 @@ describe('createGitRunner', () => {
     assert.ok((await Promise.all(calls)).every((r) => r.code === 0 && r.stdout === 'out'))
     assert.deepEqual([GIT_MAX_CONCURRENT, peak], [4, 4])
   })
+  describe('the PATH git gets', () => {
+    const before = process.env.PATH
+    after(() => void (process.env.PATH = before))
+    const worktree = path.join(os.tmpdir(), 'driver-git-path', 'repo')
+    const tools = path.resolve(os.tmpdir(), 'driver-git-path', 'tools')
+    /** What git is started with; null when it is not started. */
+    async function started(entries: string[]): Promise<{ env: Record<string, string | undefined> | null; result: Awaited<ReturnType<GitRunner>>; problem: string | null }> {
+      let env: Record<string, string | undefined> | null = null
+      const run = createGitRunner(1000, (_file, _args, options, done) => {
+        env = { ...options.env }
+        done(null, '', '')
+      })
+      process.env.PATH = entries.join(path.delimiter)
+      const result = await run(worktree, ['status'])
+      return { env, result, problem: await gitFactProblem(run, worktree) }
+    }
+
+    it('has no relative or empty entry and none in the worktree', async () => {
+      const { env } = await started(['bin', '.', '', path.join(worktree, 'bin'), worktree, tools])
+      assert.equal(env?.PATH ?? env?.Path, tools)
+    })
+
+    it('without a trusted folder git is not started, and the reason says so', async () => {
+      const { env, result, problem } = await started(['.', path.join(worktree, 'bin')])
+      assert.deepEqual([env, result.code], [null, null])
+      assert.match(problem ?? '', /^git is not run: PATH has no folder/)
+    })
+
+    it('without a trusted folder the session is unknown in a pass, with that reason and no message', async () => {
+      const state = fs.mkdtempSync(path.join(os.tmpdir(), 'driver-git-'))
+      tmpDirs.push(state)
+      const world = new FakeWorld()
+      world.add([session('s1', { worktree }), tree({ dirty: 1 })])
+      process.env.PATH = '.'
+      await runDriverPass(passDeps(world, state, { git: createGitRunner(1000, () => assert.fail('git was started')) }))
+      const { state: is, reason } = recordOf(state, 's1')
+      assert.deepEqual([is, world.sent], ['unknown', []])
+      assert.match(reason, /git is not run: PATH has no folder/)
+    })
+  })
+
   it('reads the configuration, the status and the configuration again in one place, with nothing let in between', async () => {
     const waiting: Array<{ name: string; end: (code: number) => void }> = []
     const exec: GitExec = (_file, args, _options, done) => {

@@ -1079,6 +1079,9 @@ and from files in the state folder, and the worker runs as the same user as the 
   them, and tools read their settings there; a trusted `PATH` folder outside the worktree can be one an agent may write to; only the gate's own program is checked for a link into
   the worktree, not the programs it starts by name further down;
   and a tool can add folders of the worktree itself, as `npm run` does with `node_modules/.bin`.
+- The driver's own git calls get their `PATH` by the same rule (`src/driver-trusted-path.ts`): a relative or
+  empty entry, or one inside the worktree, would let an agent supply the `git` that is run. With no trusted
+  folder left git is not run, the facts are not read, and the reason says so.
 - `merged-to-base` and `pushed` are judged from the worktree's own git references, which are as of the
   last fetch or push. `pr-open`,
   `ci-green` and `pr-merged` come from the forge and do not depend on them.

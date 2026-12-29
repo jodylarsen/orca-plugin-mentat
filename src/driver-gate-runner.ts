@@ -21,7 +21,8 @@ import { cleanText, errorText } from './driver-scrub'
 import { scriptsDiffer } from './gate-definitions'
 import { scrubSecrets, windowsBatchProblem, type Semaphore, type runTestCommand } from './pr-lifecycle-test'
 import { gateCommandHash, isDiffGuardsGate } from './quality-gates'
-import { fileIdentity, isInside, leadsInto, realPath, realPathOrSelf, type PathView } from './driver-worktree-paths'
+import { envValue, hasNoTrustedFolder, machinePaths, noTrustedFolder, pathView, trustedEnvironment, trustedPathEntries, type Environment, type PathLookup } from './driver-trusted-path'
+import { fileIdentity, isInside, leadsInto, realPath } from './driver-worktree-paths'
 import { quoteName } from './work-item'
 
 export type GitRunner = (
@@ -229,23 +230,13 @@ function gateFolder(worktreePath: string, cwd: string): { worktree: string; fold
 // Which program a command names
 // ---------------------------------------------------------------------------
 
-export interface CommandLookup {
-  platform: NodeJS.Platform
-  /** The PATH the gate gets; undefined when it has none. */
-  pathEnv: string | undefined
+export interface CommandLookup extends PathLookup {
   /** PATHEXT, used on Windows only. */
   pathExt: string | undefined
   /** The gate's folder, absolute. */
   cwd: string
-  /** The worktree, absolute, with links resolved; null when the question is not about one worktree. */
-  worktree: string | null
   /** The file exists and can be run. */
   isFile: (file: string) => boolean
-  pathApi: path.PlatformPath
-  /** Resolves links in a PATH entry before it is compared with the worktree. Default: the entry itself. */
-  realPath?: (dir: string) => string
-  /** Knows a folder that has two names. Default: no folder is known. */
-  identity?: (place: string) => string | null
 }
 
 /** The file names Windows tries for a command: as written when it has a known extension, then with each extension. */
@@ -254,22 +245,6 @@ function commandNames(name: string, how: CommandLookup): string[] {
   const extensions = (how.pathExt || DEFAULT_PATHEXT).split(';').filter((e) => e.startsWith('.'))
   const hasExtension = extensions.some((e) => name.toLowerCase().endsWith(e.toLowerCase()))
   return [...(hasExtension ? [name] : []), ...extensions.map((e) => name + e)]
-}
-
-const pathView = ({ pathApi, realPath: resolved = (p) => p, identity = () => null }: CommandLookup): PathView => ({ pathApi, realPath: resolved, identity })
-
-/**
- * The folders of PATH that may supply a command: absolute and outside the worktree. On Windows with a
- * drive or a share, and not `\\?\` or `\\.\`, which go round the rules by which paths are compared.
- */
-function trustedPathEntries(how: CommandLookup): { trusted: string[]; allTrusted: boolean } {
-  const { pathApi, platform } = how
-  const entries = (how.pathEnv ?? '').split(pathApi.delimiter).map((e) => (platform === 'win32' ? e.replace(/^"(.*)"$/, '$1') : e))
-  const isAbsolute = (dir: string): boolean => (platform === 'win32' ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/]))/.test(dir) : pathApi.isAbsolute(dir))
-  const { worktree } = how
-  const isOutside = (dir: string): boolean => worktree === null || !leadsInto(worktree, dir, pathView(how))
-  const trusted = entries.filter((dir) => isAbsolute(dir) && isOutside(dir))
-  return { trusted, allTrusted: trusted.length === entries.length }
 }
 
 const hasFolder = (argv0: string, platform: NodeJS.Platform): boolean => argv0.includes('/') || (platform === 'win32' && argv0.includes('\\'))
@@ -306,36 +281,19 @@ function isRunnableFile(file: string): boolean {
   }
 }
 
-/** A variable's value; Windows names are matched without regard to case. */
-function envValue(env: Readonly<Record<string, string | undefined>>, name: string, platform: NodeJS.Platform): string | undefined {
-  const key = platform === 'win32' ? Object.keys(env).find((k) => k.toUpperCase() === name) : name
-  return key === undefined ? undefined : env[key]
-}
-
 /** What a command lookup needs to know of the machine, whatever the gate and the worktree. */
 export type MachineLookup = Omit<CommandLookup, 'cwd' | 'worktree'>
 
 /** The lookup every gate run uses, on this machine. */
 export function machineLookup(env: Readonly<Record<string, string | undefined>> = process.env, platform: NodeJS.Platform = process.platform): MachineLookup {
   return {
-    platform,
-    pathEnv: envValue(env, 'PATH', platform),
+    ...machinePaths(env, platform),
     pathExt: envValue(env, 'PATHEXT', platform),
-    isFile: isRunnableFile,
-    pathApi: path,
-    realPath: realPathOrSelf,
-    identity: fileIdentity
+    isFile: isRunnableFile
   }
 }
 
-type Environment = Readonly<Record<string, string | undefined>>
-
-const NO_TRUSTED_FOLDER = 'PATH has no folder a gate may take programs from: every entry is relative, empty or inside the worktree'
-/** Windows looks in the current folder before PATH, unless this is set. */
-const NO_CURRENT_FOLDER = 'NoDefaultCurrentDirectoryInExePath'
-
-/** Whether PATH is set and leaves nothing to look in. Without a PATH the system uses its own folders, which is no danger. */
-const hasNoTrustedFolder = (how: CommandLookup): boolean => how.pathEnv !== undefined && trustedPathEntries(how).trusted.length === 0
+const NO_TRUSTED_FOLDER = noTrustedFolder('a gate')
 
 /**
  * The environment a gate's process gets: PATH has only the folders that may supply a command, so what
@@ -343,13 +301,8 @@ const hasNoTrustedFolder = (how: CommandLookup): boolean => how.pathEnv !== unde
  * left the gate must not run, because an empty PATH means the current folder.
  */
 export function gateEnvironment(env: Environment, how: CommandLookup): { env: Environment } | { problem: string } {
-  if (hasNoTrustedFolder(how)) return { problem: NO_TRUSTED_FOLDER }
-  const isWindows = how.platform === 'win32'
-  const isPath = (name: string): boolean => (isWindows ? name.toUpperCase() === 'PATH' : name === 'PATH')
-  const key = Object.keys(env).find(isPath)
-  const others = Object.fromEntries(Object.entries(env).filter(([name]) => !isPath(name)))
-  const pathEnv = how.pathEnv === undefined ? undefined : trustedPathEntries(how).trusted.join(how.pathApi.delimiter)
-  return { env: { ...others, ...(key === undefined ? {} : { [key]: pathEnv }), ...(isWindows ? { [NO_CURRENT_FOLDER]: '1' } : {}) } }
+  const trusted = trustedEnvironment(env, how)
+  return trusted ? { env: trusted } : { problem: NO_TRUSTED_FOLDER }
 }
 
 /** The file a command starts, as far as the driver can tell; null when it is not found or the system decides. */
