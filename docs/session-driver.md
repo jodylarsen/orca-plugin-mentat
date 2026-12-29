@@ -740,12 +740,12 @@ Every request of a pass is counted by how it ended (`src/driver-forge-reads.ts`)
 | `refused` | HTTP 401, 403 or 404. Forges answer 404 for a repository the token may not see |
 | `limited` | HTTP 429, or a rate limit GitHub sends as 403 |
 | `notUnderstood` | Another HTTP status, no JSON, or JSON of another form |
-| `notSetUp` | No request: the host has no forge or no token |
+| `notSetUp` | No request: the host has no forge or no token, or its token file cannot be read |
 
 The heartbeat (`forges`) and the view have the counts of the last pass. When one of the four failures is
 not zero, the Driver tab has one line with the host, the numbers and a short reason, which is made from the
 connection's error or the HTTP status, never from a header or a body. A host that is not set up gets a calm
-line. The journal gets an entry with the event `forge` when a failure starts, when it becomes another one
+line, which says so when the reason is a token file that cannot be read. The journal gets an entry with the event `forge` when a failure starts, when it becomes another one
 and when it ends, and none in between. When a forge gives no answer at all for three
 passes in a row (`SILENT_PASSES_TO_NOTIFY`), one notification goes out, in both modes, because it is about
 the driver and not about a session; the next needs an answer first. It also goes out for a forge that has

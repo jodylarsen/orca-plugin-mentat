@@ -197,7 +197,7 @@ describe('what is told of a forge', () => {
   })
 })
 
-function setup(mode: 'act' | 'observe' = 'act') {
+function setup(mode: 'act' | 'observe' = 'act', token: () => string = () => TOKEN) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-forge-'))
   dirs.push(dir)
   const world = new FakeWorld()
@@ -205,7 +205,7 @@ function setup(mode: 'act' | 'observe' = 'act') {
   world.add([session('s1', { updatedAt: world.now }), tree()], [session('s2', { updatedAt: world.now }), tree({ branch: 'feat-y', upstream: 'origin/feat-y' })])
   const forge = { answer: (): Promise<Answer> => Promise.reject(tlsError()) }
   const meter = createForgeMeter()
-  const prLookup = createPrFactCache({ fetchFn: () => forge.answer(), gitea: { apiUrl: API, token: () => TOKEN }, now: () => world.now, meter })
+  const prLookup = createPrFactCache({ fetchFn: () => forge.answer(), gitea: { apiUrl: API, token }, now: () => world.now, meter })
   const settings = actSettings({ driverMode: mode })
   let previousView: Awaited<ReturnType<typeof runDriverPass>>['view'] | undefined
   const pass = async () => {
@@ -218,6 +218,26 @@ function setup(mode: 'act' | 'observe' = 'act') {
   const lines = () => readJournalTail(driverPaths(dir), 200).filter((e) => e.event === 'forge').reverse()
   return { dir, world, forge, pass, lines }
 }
+
+describe('a pass with a token file that cannot be read', () => {
+  it('takes the forge as not set up: told at once, with the reason, and never with the path or an answer', async () => {
+    const { dir, world, forge, pass, lines } = setup('act', () => {
+      throw new Error('token file /work/private/MARKERPATH does not exist')
+    })
+    let asked = 0
+    forge.answer = async () => (asked++, reply(200, []))
+    const { view } = await pass()
+    assert.deepEqual(view.sessions.map((s) => [s.state, s.rule]), [['blocked', 'unverifiable'], ['blocked', 'unverifiable']])
+    assert.equal(world.notes.filter((n) => /No forge is set up/.test(n)).length, 2)
+    const note = `No forge is set up for ${HOST} (the token file cannot be read); pull requests there are not read.`
+    assert.deepEqual([view.forges?.[0].note, view.forges?.[0].problem, view.forges?.[0].notSetUp], [note, undefined, 2])
+    const stored = readHeartbeat(driverPaths(dir))?.forges?.[0]
+    assert.deepEqual([stored?.host, stored?.notSetUp, stored?.reason], [HOST, 2, 'the token file cannot be read'])
+    await pass()
+    assert.deepEqual([asked, lines().length, world.notes.length], [0, 0, 2], 'told once')
+    assert.doesNotMatch(JSON.stringify([view, stored, world.notes]), /MARKER/)
+  })
+})
 
 describe('a pass with a forge that does not answer', () => {
   const cases: Array<[string, () => Promise<Answer>, ForgeOutcome, RegExp]> = [

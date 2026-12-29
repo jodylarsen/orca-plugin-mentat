@@ -223,7 +223,7 @@ describe('findPrFact on GitHub', () => {
     assert.deepEqual(await findGh(f, { githubToken: undefined }), { pr: null, source: 'unconfigured' })
     assert.equal(f.urls.length, 0)
     const throws = () => { throw new Error(TOKEN) }
-    assert.deepEqual(await findGh(f, { githubToken: throws }), { pr: null, source: 'error' })
+    assert.deepEqual(await findGh(f, { githubToken: throws }), { pr: null, source: 'unconfigured' })
   })
 })
 

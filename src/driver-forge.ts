@@ -375,9 +375,9 @@ async function lookOnce(sources: ForgeSources, ...[remoteHost, ...args]: LookupA
   try {
     forge = forgeAt(sources, remoteHost)
   } catch {
-    // The error names the token file; the owner knows which one it is.
-    meter.note(remoteHost, { outcome: 'notSetUp', reason: 'its token could not be read' })
-    return FAILED
+    // Asking again does not help, so this is not a failed read. The error names the token file; the owner knows which one it is.
+    meter.note(remoteHost, { outcome: 'notSetUp', reason: 'the token file cannot be read' })
+    return UNCONFIGURED
   }
   if (!forge) {
     meter.note(remoteHost, { outcome: 'notSetUp' })

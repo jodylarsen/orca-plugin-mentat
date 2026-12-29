@@ -262,7 +262,7 @@ describe('the forges', () => {
     const { asked, deps, lookup } = recorded()
     const tokenFile = path.join(deps.paths().home, 'token')
     writeConfig(deps, { prReviewForgeApiUrl: 'https://forge.example/api/v1', prReviewTokenFile: tokenFile })
-    assert.deepEqual(await lookup('forge.example', 'owner/repo', 'topic'), { pr: null, source: 'error' }, 'an unreadable token file is an error')
+    assert.deepEqual(await lookup('forge.example', 'owner/repo', 'topic'), { pr: null, source: 'unconfigured' }, 'without its token file the forge is not set up')
     assert.equal(asked.length, 0)
     fs.writeFileSync(tokenFile, `${TOKEN}\n`)
     writeConfig(deps, { prReviewForgeApiUrl: 'https://other.example/api/v1', prReviewTokenFile: tokenFile })
