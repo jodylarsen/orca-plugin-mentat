@@ -30,6 +30,11 @@ export interface SupervisorFound {
   sender: string
 }
 
+/** Part of a session's role: it has the supervisor's only because it is in the supervisor's worktree. */
+export interface BesideSupervisor {
+  besideSupervisor?: true
+}
+
 /** Why the supervisor cannot be told, for the owner. */
 export interface SupervisorUnknown {
   problem: string

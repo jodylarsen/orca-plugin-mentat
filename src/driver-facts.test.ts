@@ -155,6 +155,13 @@ describe('roleFact', () => {
     assert.deepEqual(roleFact(ident(), { ...sources, briefingHandles: ['term_1'] }), { ...none, briefing: true })
     assert.deepEqual(roleFact(chatIdent(), { ...sources, supervisorSessionIds: ['c1'] }), { ...none, supervisor: true })
   })
+  it('tells the supervisor from the others in its worktree', () => {
+    const id = ident()
+    const beside = { ...sources, besideSupervisor: new Set([id.sessionId]) }
+    assert.deepEqual(roleFact(id, beside), { ...none, supervisor: true, besideSupervisor: true })
+    assert.deepEqual(roleFact(id, { ...beside, supervisorHandles: ['term_1'] }), { ...none, supervisor: true })
+    assert.deepEqual(roleFact(id, { ...beside, protectedSessions: new Map([[id.sessionId, 'supervisor' as const]]) }), { ...none, supervisor: true })
+  })
   it('is unknown when a source was not read, or a needed supervisor is not known', () => {
     for (const key of ['supervisorHandles', 'askSessions', 'briefingHandles']) assert.equal(roleFact(ident(), { ...sources, [key]: null }).unknown, true, key)
     assert.equal(roleFact(ident(), { ...sources, supervisorHandles: [] }).unknown, false)

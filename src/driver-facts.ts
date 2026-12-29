@@ -25,7 +25,7 @@ import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } fr
 import { findProjectName, slugProject } from './project-name'
 import type { DecisionDraft } from './protocol'
 import { deriveSessionState } from './session-states'
-import type { SupervisorFound, SupervisorUnknown } from './driver-supervisor'
+import type { BesideSupervisor, SupervisorFound, SupervisorUnknown } from './driver-supervisor'
 import {
   TERMINAL_LIST_LIMIT,
   isProjectExcluded,
@@ -227,14 +227,17 @@ export interface RoleSources {
   supervisorProblem?: string
 }
 
-export function roleFact(identity: SessionIdentity, sources: RoleSources): RoleFact {
+export function roleFact(identity: SessionIdentity, sources: RoleSources): RoleFact & BesideSupervisor {
   const { supervisorHandles, supervisorSessionIds = [], askSessions, briefingHandles, requireSupervisor = false, protectedSessions } = sources
   const holdsHandle = (handles: readonly string[] | null): boolean => identity.handle !== undefined && (handles ?? []).includes(identity.handle)
   const remembered = protectedSessions?.get(identity.sessionId)
   const noSupervisorKnown = (supervisorHandles ?? []).length === 0 && supervisorSessionIds.length === 0
   const unread = [supervisorHandles, askSessions, briefingHandles, protectedSessions].includes(null) || sources.ambiguousSessions?.has(identity.sessionId) === true
+  const isSupervisor = holdsHandle(supervisorHandles) || supervisorSessionIds.includes(identity.sessionId) || remembered === 'supervisor'
+  const isBeside = !isSupervisor && sources.besideSupervisor?.has(identity.sessionId) === true
   return {
-    supervisor: holdsHandle(supervisorHandles) || supervisorSessionIds.includes(identity.sessionId) || remembered === 'supervisor' || sources.besideSupervisor?.has(identity.sessionId) === true,
+    supervisor: isSupervisor || isBeside,
+    ...(isBeside ? { besideSupervisor: true as const } : {}),
     question: holdsHandle(askSessions) || remembered === 'question',
     briefing: holdsHandle(briefingHandles) || remembered === 'briefing',
     unknown: unread || (requireSupervisor && noSupervisorKnown)

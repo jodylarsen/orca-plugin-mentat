@@ -731,6 +731,16 @@ describe('guards', () => {
     assert.ok(!('held' in decision) && !('held' in record))
   })
 
+  it('says of the supervisor that it is one, and of the others in its worktree that they are there', () => {
+    const reason = (over: object) => {
+      const { state, rule, reason: text } = decide({ facts: facts({ role: { ...role({ supervisor: true }), ...over } }) }).decision
+      assert.deepEqual([state, rule], ['unmanaged', 'role'])
+      return text
+    }
+    assert.equal(reason({}), 'This is the supervisor session.')
+    assert.equal(reason({ besideSupervisor: true }), "This session is in the supervisor's worktree, where the driver leaves every session alone.")
+  })
+
   it('does not hold on a draft nobody could read', () => {
     assert.equal(decide({ facts: dirty({ ownerDraft: null }) }).decision.actions.length, 1)
   })

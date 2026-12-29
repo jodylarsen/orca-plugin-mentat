@@ -72,7 +72,8 @@ its session, also with the clock off:
   The one in use wins, else the only one there with an agent; question and briefing sessions are not
   counted. A handle of an earlier target protects nobody.
 
-Every session in the supervisor's worktree has the supervisor's role, whichever of them it is. When the
+Every session in the supervisor's worktree has the supervisor's role, whichever of them it is; the reason in its row
+says which of the two it is, the supervisor or a session beside it. When the
 target changes, a question session of the target before is known only by the list in `ask-sessions.json`: it
 holds the newest 50 and every older one whose terminal Orca still lists. When a project
 is picked and its supervisor cannot be told (the project or its worktree is not listed, a list could not be

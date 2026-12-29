@@ -19,6 +19,7 @@ import type {
   RoundCap,
   ProjectPolicy,
   RuleId,
+  RoleFact,
   SessionFact,
   SessionFacts,
   SessionIdentity,
@@ -28,6 +29,7 @@ import type {
 import { DOUBLE_HOLD_TEXT, type DoubleHold, type SiblingListing } from './driver-listed-twice'
 import type { ForgePart, PinFact } from './driver-forge-types'
 import { isBlockedByText, isPaused, type Due } from './session-driver-guards'
+import type { BesideSupervisor } from './driver-supervisor'
 import type { WorktreeMerge } from './session-driver-merge'
 import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
 import {
@@ -281,10 +283,11 @@ function pausedRule({ input: { facts: { holds } } }: Context): Verdict | null {
 
 /** Rules 1 to 5: sessions the driver leaves alone, and facts without which there is no work item. */
 function leaveAloneRules(ctx: Context): Verdict | null {
-  const { role, holds, git } = ctx.input.facts
+  const { holds, git } = ctx.input.facts
+  const role: RoleFact & BesideSupervisor = ctx.input.facts.role
   const leave = (rule: RuleId, reason: string): Verdict => ({ state: 'unmanaged', rule, reason })
   if (role.unknown) return leave('role', 'Mentat could not tell whether this session has a role of its own.')
-  if (role.supervisor) return leave('role', 'This is the supervisor session.')
+  if (role.supervisor) return leave('role', role.besideSupervisor ? "This session is in the supervisor's worktree, where the driver leaves every session alone." : 'This is the supervisor session.')
   if (role.question) return leave('role', 'This is a question session Mentat started.')
   if (role.briefing) return leave('role', 'This is a briefing agent session.')
   if (holds.projectExcluded) return leave('role', 'The project is excluded.')
