@@ -4,10 +4,16 @@
  *
  * A worktree whose required reads do not all succeed gives no fact at all, so a half-read tree
  * can never look clean, pushed or merged.
+ *
+ * The worktree and its repository's own configuration belong to the agent, so nothing they name is
+ * run. Settings that name a program are overridden, and a repository that defines a filter program,
+ * which `git status` would run and no setting turns off, is not read at all.
  */
 import { execFile } from 'node:child_process'
+import os from 'node:os'
 import path from 'node:path'
 import type { GitFact } from './driver-types'
+import { buildTestEnv } from './pr-lifecycle-test'
 
 export interface GitResult {
   /** Exit code; null when git could not be started, was stopped at the time limit or wrote too much. */
@@ -21,36 +27,74 @@ export type GitRunner = (cwd: string, args: readonly string[], opts?: { timeoutM
 const GIT_TIMEOUT_MS = 15_000
 const GIT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 
-/** Variables that would point git at another repository. Compared in upper case, as Windows ignores case. */
-const DROPPED_ENV: ReadonlySet<string> = new Set([
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_INDEX_FILE',
-  'GIT_COMMON_DIR',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_NAMESPACE'
-])
-
-function gitEnv(): NodeJS.ProcessEnv {
-  const kept = Object.entries(process.env).filter(([key]) => !DROPPED_ENV.has(key.toUpperCase()))
-  return { ...Object.fromEntries(kept), GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' }
+/**
+ * The environment git runs in. `source` is cut down to the allowlist gates use, which has no `GIT_`
+ * variable and nothing that looks like a secret: a repository can make git start a program, and
+ * that program would see all of it. The rest keeps git off the network and off forged history.
+ */
+export function buildGitEnv(source: Readonly<Record<string, string | undefined>> = process.env): Record<string, string> {
+  return {
+    ...buildTestEnv(source).env,
+    LC_ALL: 'C',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_GRAFT_FILE: os.devNull,
+    GIT_ALLOW_PROTOCOL: '',
+    GIT_ASKPASS: ''
+  }
 }
 
-/** Runs git with an argument list and no shell. Never throws: a failure to run is `code: null`. */
+/** Settings that win over the repository's own, so none of the programs it can name is started. */
+const SAFE_CONFIG: readonly string[] = [
+  'core.fsmonitor=false',
+  `core.hooksPath=${os.devNull}`,
+  'protocol.allow=never',
+  'core.pager=cat',
+  'credential.helper=',
+  'diff.external=',
+  'core.sshCommand=false',
+  // The long forms run a git inside the submodule, where the submodule's own configuration counts.
+  'diff.submodule=short',
+  // A commit-graph file is only a cache, and a forged one can change what is an ancestor of what.
+  'core.commitGraph=false',
+  // GIT_GRAFT_FILE is set, and git prints a hint about it on every call.
+  'advice.graftFileDeprecated=false'
+]
+const DIFF_COMMANDS: ReadonlySet<string> = new Set(['diff', 'diff-tree', 'diff-index', 'diff-files', 'log', 'show'])
+/** Needed besides the settings: git tries to run an empty `diff.external`, and drivers have names of their own. */
+const DIFF_FLAGS: readonly string[] = ['--no-ext-diff', '--no-textconv']
+/** Git looks for changes inside a submodule by running there, where the submodule's own filters count. */
+const SUBMODULE_FLAG = '--ignore-submodules=dirty'
+
+function safetyFlags(command: string | undefined): readonly string[] {
+  if (command === 'status') return [SUBMODULE_FLAG]
+  return command !== undefined && DIFF_COMMANDS.has(command) ? [...DIFF_FLAGS, SUBMODULE_FLAG] : []
+}
+
+/** The full argument list for one git call in `cwd`. */
+export function buildGitArgs(cwd: string, args: readonly string[]): string[] {
+  const at = args.findIndex((a) => !a.startsWith('-'))
+  return ['-C', cwd, ...SAFE_CONFIG.flatMap((c) => ['-c', c]), ...args.slice(0, at + 1), ...safetyFlags(args[at]), ...args.slice(at + 1)]
+}
+
+/**
+ * Runs git with an argument list and no shell. Never throws: a failure to run is `code: null`.
+ * A command that reads tracked files of the worktree (`status`, `diff` against it) can still run a
+ * filter program: ask `gitFactProblem` first.
+ */
 export const nodeGitRunner: GitRunner = (cwd, args, opts = {}) =>
   new Promise((resolve) => {
-    // fsmonitor off: a repository's config can name a program there, and `status` would start it.
-    const argv = ['-C', cwd, '-c', 'core.fsmonitor=false', ...args]
     const options = {
-      env: gitEnv(),
+      env: buildGitEnv(),
       timeout: opts.timeoutMs ?? GIT_TIMEOUT_MS,
       maxBuffer: GIT_MAX_OUTPUT_BYTES,
       encoding: 'utf8' as const,
       windowsHide: true
     }
     try {
-      execFile('git', argv, options, (err, stdout, stderr) => {
+      execFile('git', buildGitArgs(cwd, args), options, (err, stdout, stderr) => {
         if (!err) resolve({ code: 0, stdout, stderr })
         else if (typeof err.code === 'number') resolve({ code: err.code, stdout, stderr })
         else resolve({ code: null, stdout, stderr: stderr || err.message })
@@ -153,6 +197,27 @@ async function optional(git: Git, ...args: string[]): Promise<string | null> {
   throw new GitReadError(`git ${args[0]} failed`)
 }
 
+/** Scopes the owner controls. Every other scope, or one git does not name, counts as the repository's. */
+const OWNER_SCOPES: ReadonlySet<string> = new Set(['system', 'global'])
+/** Programs git runs over file contents, and the ones git-lfs runs inside its own filter. */
+const FILTER_KEY_RE = /^(?:filter|lfs\.extension)\.[^]*\.(?:clean|smudge|process)$/i
+const MAX_KEY_CHARS = 80
+
+/**
+ * Why the driver does not read this repository, as one line; null when it may. It reads
+ * configuration only, by name and scope, so it is safe on any repository. Filters from the owner's
+ * own global or system configuration, such as git-lfs, are no problem.
+ */
+export async function gitFactProblem(git: GitRunner, worktreePath: string): Promise<string | null> {
+  const res = await git(worktreePath, ['config', '--list', '--show-scope', '--name-only', '-z'])
+  if (res.code !== 0) return "the repository's git configuration could not be read"
+  const fields = res.stdout.split('\0')
+  const at = fields.findIndex((key, i) => i % 2 === 1 && FILTER_KEY_RE.test(key) && !OWNER_SCOPES.has(fields[i - 1]))
+  if (at < 0) return null
+  const key = fields[at].replace(/[\p{C}\p{Z}]+/gu, ' ').slice(0, MAX_KEY_CHARS)
+  return `the repository's own git configuration defines a filter program (${key}); the driver does not run it`
+}
+
 /** The worktree's own git folders. Fails unless `cwd` is the top of a work tree. */
 async function readLayout(git: Git, cwd: string): Promise<{ mainCheckout: boolean }> {
   const res = await git('rev-parse', '--is-inside-work-tree', '--show-prefix', '--git-dir', '--git-common-dir')
@@ -189,19 +254,24 @@ interface BaseComparison {
 }
 
 const NO_COMPARISON: BaseComparison = { aheadOfBase: null, mergedIntoBase: null, mergeBase: null }
-const EXIT_TO_BOOLEAN: Readonly<Record<string, boolean>> = { '0': true, '1': false }
+const EXIT_TO_BOOLEAN: Readonly<Record<string, boolean | undefined>> = { '0': true, '1': false }
 
-/** How `tip` relates to the base. Each part is null when it could not be read. */
+/**
+ * How `tip` relates to the base. Each part is null when it could not be read. All are when the
+ * ancestor check fails, as with a missing commit: `rev-list` then still gives a number, a wrong one.
+ */
 async function compareWithBase(git: Git, tip: string, base: BaseRef): Promise<BaseComparison> {
   const [count, ancestor, common] = await Promise.all([
     git('rev-list', '--count', `${base.ref}..${tip}`),
     git('merge-base', '--is-ancestor', tip, base.ref),
     git('merge-base', tip, base.ref)
   ])
+  const mergedIntoBase = EXIT_TO_BOOLEAN[String(ancestor.code)]
+  if (mergedIntoBase === undefined) return NO_COMPARISON
   const ahead = count.stdout.trim()
   return {
     aheadOfBase: count.code === 0 && /^\d+$/.test(ahead) ? Number(ahead) : null,
-    mergedIntoBase: EXIT_TO_BOOLEAN[String(ancestor.code)] ?? null,
+    mergedIntoBase,
     mergeBase: common.code === 0 ? common.stdout.trim() || null : null
   }
 }
@@ -209,6 +279,20 @@ async function compareWithBase(git: Git, tip: string, base: BaseRef): Promise<Ba
 /** Fails when HEAD moved between reading the tip and the status: the two would describe different commits. */
 function checkSameCommit(tip: string, statusText: string): void {
   if (/^# branch\.oid (\S+)/m.exec(statusText)?.[1] !== tip) throw new GitReadError('HEAD moved during the read')
+}
+
+const NO_UPSTREAM: Pick<GitFact, 'upstream' | 'ahead'> = { upstream: null, ahead: null }
+
+/**
+ * The remote branch HEAD tracks. Only a branch of `origin` is one: `status` shortens names, so a
+ * local branch called `origin/x`, or another remote's, would look the same there.
+ */
+async function readUpstream(git: Git, status: StatusV2): Promise<Pick<GitFact, 'upstream' | 'ahead'>> {
+  if (status.detached || !status.upstream) return NO_UPSTREAM
+  const line = await required(git, 'for-each-ref', '--format=%(upstream:remotename) %(upstream)', `refs/heads/${status.branch}`)
+  const [remote, ref = ''] = line.split(' ')
+  if (remote !== 'origin' || !ref.startsWith(REMOTE_REF_PREFIX)) return NO_UPSTREAM
+  return { upstream: `origin/${ref.slice(REMOTE_REF_PREFIX.length)}`, ahead: status.ahead }
 }
 
 async function readFact(git: Git, cwd: string, baseHint: string): Promise<{ fact: GitFact; mergeBase: string | null }> {
@@ -220,20 +304,21 @@ async function readFact(git: Git, cwd: string, baseHint: string): Promise<{ fact
     resolveBase(git, baseHint)
   ])
   checkSameCommit(tip, statusText)
-  const [compared, commitSeconds] = await Promise.all([
+  const status = parseStatusV2(statusText)
+  const [compared, tracked, commitSeconds] = await Promise.all([
     base ? compareWithBase(git, tip, base) : NO_COMPARISON,
+    readUpstream(git, status),
     required(git, 'log', '-1', '--no-show-signature', '--format=%ct', tip)
   ])
   if (!/^\d+$/.test(commitSeconds)) throw new GitReadError('git log gave no commit time')
-  const status = parseStatusV2(statusText)
   const remote = remoteUrl ? parseRemoteUrl(remoteUrl) : null
   const fact: GitFact = {
     tip,
     branch: status.branch,
     dirty: status.dirty,
     untracked: status.untracked,
-    upstream: status.upstream,
-    ahead: status.ahead,
+    upstream: tracked.upstream,
+    ahead: tracked.ahead,
     base: base?.name ?? null,
     aheadOfBase: compared.aheadOfBase,
     mergedIntoBase: compared.mergedIntoBase,
@@ -247,10 +332,12 @@ async function readFact(git: Git, cwd: string, baseHint: string): Promise<{ fact
 
 /**
  * The git facts of one worktree, and the merge base with its base branch. Null when the folder is
- * missing, is not the top of a work tree, has no commit, or a required read failed. The upstream
- * and base are as of the last fetch: this reads no network.
+ * missing, is not the top of a work tree, has no commit, defines a filter program (see
+ * `gitFactProblem`), or a required read failed. The upstream and base are as of the last fetch: this
+ * reads no network. Changes inside a submodule are not counted, only a changed submodule commit is.
  */
 export async function collectGitFact(git: GitRunner, worktreePath: string, baseHint: string): Promise<{ fact: GitFact; mergeBase: string | null } | null> {
+  if ((await gitFactProblem(git, worktreePath)) !== null) return null
   try {
     return await readFact((...args) => git(worktreePath, args), worktreePath, baseHint)
   } catch (err: unknown) {
