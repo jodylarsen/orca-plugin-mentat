@@ -183,39 +183,64 @@ export function classifyLastMessage(text: string): MessageClass {
   return ASKING_RE.test(tail) || endsOnQuestion(text) ? 'question' : 'none'
 }
 
-/** How far after the question or offer the step has to be named. */
-const STEP_WINDOW_CHARS = 80
-/** A choice between alternatives. "or not" and "or wait" are none, but waiting for the owner is. */
-const CHOICE_RE = /\bor\b(?! not\b| wait\b(?! (?:for|on) you))|\bvs\b|\bversus\b/i
-/** Words that make the question about something other than the plain step. */
-const NOT_THE_PLAIN_STEP_RE = /\b(?:force|bypass|skip|without|hold|revert|reset|yourself|directly|despite|anyway|instead|deploy|production)\b/i
+/**
+ * What may stand beside a step in an offer. An offer is answered only when nothing else is left of it, so
+ * a word that is not listed here, whatever it is, leaves the question with the owner.
+ */
+const PULL_WORDS = '(?:the |this |that |my )?(?:pull request|pr)(?: ?#?\\d{1,9})?'
+const CHANGES = '(?:(?:the|these|this|my) (?:changes?|commits?)|it|this|these|them)'
+const BRANCH = '(?:the|this|my) branch'
+const WORKTREE = '(?:the |this |my )?worktree'
+/** A step into any other branch is not the one the driver asks for. */
+const BASE = '(?:(?:origin/)?(?:main|master|develop|trunk)|the (?:base|target)(?: branch)?)'
+const BROKEN = '(?:failing|failed|broken|remaining)'
 
 /**
- * The words for each step the driver may ask for, and the rules that ask for it: "fix the tests" can
- * mean the gates or CI. Checked in this order, and what one matched is not read again: "merge main
- * into my branch" is no merge of the work. Look-aheads keep out other uses ("commit to the API").
+ * The words for each step the driver may ask for with the step's own object, and the rules that ask for
+ * it: "fix the tests" can mean the gates or CI. Checked in this order, and what one matched is not read
+ * again: "merge main into my branch" is no merge of the work.
  */
 const STEPS: ReadonlyArray<readonly [words: RegExp, rules: readonly RuleId[]]> = (
   [
-    ['merge (?:[^\\s,]+ ){1,4}into (?:my|this|our|the (?:feature|working)) (?:[\\w-]+ )?branch', ['resolve-conflict']],
-    ['rebase|resolve (?:[\\w-]+ ){0,2}conflicts?', ['resolve-conflict']],
-    ['commit(?! to\\b)', ['commit']],
-    ['push(?! back\\b)', ['push']],
-    ['(?:open|create|raise|file) (?:(?:a|the|another|new|draft) ){0,3}(?:pull request|pr)', ['open-pr']],
-    ['merge(?! (?:the |these |those )?(?:two|three|both|functions?|modules?|configs?|files?|class|classes|logic|tables?|helpers?)\\b)', ['merge']],
-    ['(?:re-?)?run (?:[\\w-]+ ){0,2}review', ['run-review']],
-    ['(?:re-?)?run (?:[\\w-]+ ){0,2}(?:tests|gates|checks)', ['run-gates']],
-    ['fix (?:the )?(?:[\\w-]+ )?ci', ['fix-ci']],
-    ['fix (?:the )?(?:[\\w-]+ )?(?:checks?|tests?|lint(?: (?:findings?|errors?))?|gates?)', ['fix-gates', 'fix-ci']],
-    ['fix (?:the )?(?:[\\w-]+ )?findings?', ['fix-review']],
-    ['mark\\b[^.?!]{0,40}\\bready', ['undraft']],
-    ['clean-? ?up', ['exit-routine']],
-    ['close(?! (?:the |this |that |your )?(?:ticket|issue|pr|pull request|work package|milestone)\\b)', ['exit-routine']],
-    ['remove (?:the |this )?worktree', ['exit-routine']]
+    [`merge ${BASE} into (?:my|this|our|the)(?: (?:feature|working))? branch`, ['resolve-conflict']],
+    [`rebase(?: (?:it|this|${BRANCH}|${PULL_WORDS}))?(?: on(?:to)? ${BASE})?`, ['resolve-conflict']],
+    [`resolve (?:the |this |these )?(?:remaining )?(?:merge )?conflicts?(?: (?:on|in) ${PULL_WORDS})?`, ['resolve-conflict']],
+    [`commit(?: ${CHANGES})?`, ['commit']],
+    [`push(?: (?:${CHANGES}|${BRANCH}))?`, ['push']],
+    [`(?:open|create|raise|file) (?:(?:a|the|another|new|draft) ){0,3}(?:pull request|pr)(?: for (?:it|this|${BRANCH}|${CHANGES}))?`, ['open-pr']],
+    [`merge(?: (?:${PULL_WORDS}|${BRANCH}|${CHANGES}))?`, ['merge']],
+    [`(?:re-?)?run (?:(?:the|a|another|new|next|full|whole|final|review|three-provider|multi-provider) ){0,3}review(?: (?:on|of|for) (?:it|(?:this|the) (?:head|branch)|${PULL_WORDS}))?`, ['run-review']],
+    ['(?:re-?)?run (?:(?:the|all|required|quality) ){0,3}(?:tests|gates|checks)', ['run-gates']],
+    [`fix (?:the )?(?:${BROKEN} )?ci(?: (?:checks?|failures?|errors?))?(?: (?:on|of) ${PULL_WORDS})?`, ['fix-ci']],
+    [`fix (?:the |these )?(?:${BROKEN} )?(?:lint(?: (?:findings?|errors?|checks?|gates?))?|(?:quality )?(?:checks?|tests?|gates?))`, ['fix-gates', 'fix-ci']],
+    ['fix (?:the |these )?(?:remaining |open )?(?:review )?findings?', ['fix-review']],
+    [`mark (?:it|this|${PULL_WORDS}) (?:as )?ready(?: for review)?`, ['undraft']],
+    [`clean-? ?up(?: (?:it|this|${WORKTREE}))?`, ['exit-routine']],
+    ['close (?:out|(?:the|this|my) session)', ['exit-routine']],
+    [`remove ${WORKTREE}`, ['exit-routine']]
   ] as Array<[string, RuleId[]]>
-).map(([words, rules]) => [new RegExp(`\\b(?:${words})\\b`, 'i'), rules] as const)
-/** "Go ahead and merge": the first part names no step of its own. */
-const GO_ON_RE = /^\s*(?:proceed|continue|go ahead|carry on|move on)\s*$/i
+).map(([words, rules]) => [new RegExp(`(?<![\\w-])(?:${words})(?![\\w-])`, 'i'), rules] as const)
+
+/** The words that make it an offer of the agent. */
+const OFFER_RE = new RegExp(
+  `\\b(?:${[
+    '(?:do you )?want me to',
+    'would you like me to',
+    '(?:shall|should|may) i',
+    "say the word,?(?: and i(?:'ll| will| can))?",
+    "let me know (?:if|when|whether) you(?:(?:'d| would) like| want) me to",
+    "if you(?:'d like| want),? i(?:'ll| can| will| could)",
+    "(?:i(?:'m| am) )?happy to"
+  ].join('|')})\\b`,
+  'i'
+)
+/** What may close it: the offer is still for the one step, now or not at all. */
+const OFFER_END_RE = /,? (?:if you(?:'d like| want| like| agree)|or not|or wait(?: for (?:ci|the checks|the tests))?)$/i
+const FILLER_RE = /\b(?:go ahead|carry on|move on|proceed|continue|please|now|just|so|and|then|again|ok|okay)\b/gi
+/** Text after an offer that adds nothing to it. */
+const OFFER_CLOSING_RE = /^(?:(?:please )?let me know(?: if so)?|thanks|thank you)$/i
+/** A line in brackets that only says how the checks stand. */
+const CHECKS_STAND_RE = /^[([](?:(?:all|the|is|are|and|ci|review|reviews|tests?|checks?|gates?|lint|green|clean|pass|passes|passed|passing|ready|met|done)(?:[\s,;.]+|(?=[)\]])))+[)\]]$/i
 const PR_NUMBER_RE = /\b(?:pr|pull request) ?#?(\d{1,9})\b/gi
 
 /** The one step an agent offers or asks about. */
@@ -226,39 +251,53 @@ export interface OfferedStep {
   prs: number[]
 }
 
-/** The steps one part of a sentence names, as entries of `STEPS`. */
-function stepsIn(part: string): number[] {
-  let rest = part
-  return STEPS.flatMap(([words], i) => {
-    if (!words.test(rest)) return []
-    rest = rest.replace(words, ' ')
+/** A sentence without its Markdown and the marks at its end. */
+const bare = (sentence: string): string => sentence.replace(/[*_`"]/g, '').trim().replace(/[.!?\s]+$/, '')
+
+/** The steps a question or offer names, as entries of `STEPS`; null when it names none, or says anything besides them. */
+function stepsOffered(sentence: string): number[] | null {
+  const words = bare(sentence)
+  if (!OFFER_RE.test(words)) return null
+  let rest = words.replace(OFFER_END_RE, '').replace(OFFER_RE, ' ')
+  const steps = STEPS.flatMap(([step], i) => {
+    if (!step.test(rest)) return []
+    // A mark stands in for it, so that the words around it do not become a phrase.
+    rest = rest.replace(step, ' , ')
     return [i]
   })
+  return steps.length > 0 && !/[^\s,]/.test(rest.replace(FILLER_RE, ' ')) ? steps : null
 }
 
-/** The steps a question or offer names; null when it asks for anything besides them. */
-function stepsOffered(sentence: string): number[] | null {
-  const asking = ASKING_RE.exec(sentence)
-  if (!asking || CHOICE_RE.test(sentence) || NOT_THE_PLAIN_STEP_RE.test(sentence)) return null
-  const after = sentence.slice(asking.index + asking[0].length)
-  if (stepsIn(after.slice(0, STEP_WINDOW_CHARS)).length === 0) return null
-  const parts = after.split(/\b(?:and|then|also|plus)\b/i).filter((part) => /\w/.test(part) && !GO_ON_RE.test(part))
-  const steps = parts.map(stepsIn)
-  return steps.every((found) => found.length > 0) ? steps.flat() : null
+/** The sentences of the part that is read. A line that ends without a mark goes on in the next one, unless that is an item of a list. */
+function sentencesOf(message: string): string[] {
+  const lines = plain(message.trimEnd().slice(-QUESTION_WINDOW_CHARS)).split(/\r?\n/).map((line) => line.trim())
+  return lines
+    .reduce<string[]>((blocks, line, i) => {
+      const before = lines[i - 1] ?? ''
+      const goesOn = before !== '' && line !== '' && !/[.!?:)\]][*_`"']*$/.test(before) && !before.startsWith('#') && itemOf(before) === null && itemOf(line) === null
+      return goesOn ? [...blocks.slice(0, -1), `${blocks.at(-1)} ${line}`] : [...blocks, line]
+    }, [])
+    .flatMap((block) => (/^[([][^)\]]*[)\]]$/.test(block) ? [block] : block.split(SENTENCE_END_RE)))
+    .filter((sentence) => sentence !== '')
 }
 
 /**
  * The one step the message asks about or offers (setting `driverAnswerNextStep`). Null when it names
- * none, several, or anything else besides: such a message stays with the owner.
+ * none or several, or says anything besides in the offer or after it: such a message stays with the owner.
  */
 export function offeredStep(message: string): OfferedStep | null {
-  const sentences = messageTail(message).split(/(?<=[.!?][*_`"')\]]*)\s+|\n+/)
-  const asking = sentences.filter((s) => ASKING_RE.test(s) || ENDS_IN_QUESTION_RE.test(s))
-  const offers = asking.map(stepsOffered)
+  const sentences = sentencesOf(message)
+  const isAsking = (s: string): boolean => ASKING_RE.test(s) || ENDS_IN_QUESTION_RE.test(s)
+  const first = sentences.findIndex(isAsking)
+  // The start of a sentence that is cut may have said more.
+  if (first === -1 || (first === 0 && message.length >= QUESTION_WINDOW_CHARS)) return null
+  const rest = sentences.slice(first).filter((s) => !OFFER_CLOSING_RE.test(bare(s)) && !CHECKS_STAND_RE.test(s))
+  // Anything else after the offer may be a condition of it.
+  const offers = rest.map((s) => (isAsking(s) ? stepsOffered(s) : null))
   if (offers.some((steps) => steps === null)) return null
   const rules = [...new Set(offers.flatMap((steps) => steps ?? []).map((i) => STEPS[i][1].join()))]
   if (rules.length !== 1) return null
-  const prs = asking.flatMap((s) => [...s.matchAll(PR_NUMBER_RE)].map((m) => Number(m[1])))
+  const prs = rest.flatMap((s) => [...s.matchAll(PR_NUMBER_RE)].map((m) => Number(m[1])))
   return { rules: rules[0].split(',') as RuleId[], prs: [...new Set(prs)] }
 }
 

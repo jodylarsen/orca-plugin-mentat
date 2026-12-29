@@ -444,7 +444,14 @@ answer is nearly always yes. The driver works out the due step first and then re
 (`offeredStep`): commit, run the checks, push, open the pull request, fix CI, fix the review
 findings, merge or the exit routine. With `driverAnswerNextStep` on it answers only when that is the
 due step, for the pull request that is there, and that kind of nudge is not off (§4.2). A question about another step, about several, or about
-none stays with the owner. A question, a wait for the owner and a blocker hold every nudge, the exit
+none stays with the owner.
+
+An offer is answered only when nothing is left of it once the offer words, the step, the step's own object
+("the branch", "PR #7", "these changes", "it") and polite filler are taken out. The words that may be there
+are listed (`src/session-driver-messages.ts`); any other verb, noun or side clause leaves the question with
+the owner, such as "Should I commit with the failing test removed?" or "Should I delete the snapshots before
+I commit?". The same holds for what comes after the offer, unless it is "let me know" or a line in brackets
+that only says how the checks stand. What comes before the offer in sentences of its own is not looked at. A question, a wait for the owner and a blocker hold every nudge, the exit
 routine and the resume nudge included.
 
 ### 4.4 Nudge text
