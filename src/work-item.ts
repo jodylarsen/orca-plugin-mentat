@@ -20,6 +20,7 @@ import type {
   SessionIdentity,
   WorkItem
 } from './driver-types'
+import type { ForgeFailure } from './driver-forge-types'
 import { MAX_FILES, MAX_FILE_PATH } from './driver-limits'
 
 // Keyed by kind so the compiler rejects a missing or an invented one.
@@ -362,6 +363,16 @@ export function maybeDeletedAtMerge(facts: SessionFacts, work: WorkItem): boolea
   return remote.name !== null && pr === null && prSource !== 'unconfigured'
 }
 
+const FORGE_SILENT: Record<ForgeFailure, string> = {
+  unreachable: 'the forge did not answer',
+  refused: 'the forge did not answer: it refused the request',
+  limited: 'the forge did not answer: it limits the number of requests',
+  notUnderstood: 'the forge did not answer in a form the driver can read'
+}
+
+/** Why there is no pull request fact although a forge is set up. */
+export const forgeSilence = ({ prFailure }: SessionFacts): string => (prFailure ? FORGE_SILENT[prFailure] : 'the forge was not read')
+
 function committed({ git }: SessionFacts): Finding {
   if (!git) return NO_GIT
   if (git.treeUnknown !== undefined) return ['unknown', git.treeUnknown]
@@ -382,7 +393,7 @@ function pushed(facts: SessionFacts, work: WorkItem): Finding {
   const gone = maybeDeletedAtMerge(facts, work)
   if (name === null) return gone ? ['unknown', 'the remote branch may have been deleted at the merge'] : ['unmet', `origin has no branch ${quoteName(git.branch)}`]
   if (!gone) return ['unmet', `${remote} no longer exists`]
-  return ['unknown', facts.pr === null ? `${remote} is gone and the forge was not read` : `${remote} is gone and may have been deleted at the merge`]
+  return ['unknown', facts.pr === null ? `${remote} is gone and ${forgeSilence(facts)}` : `${remote} is gone and may have been deleted at the merge`]
 }
 
 function gateFinding(gates: GatesFact, runGates: boolean): Finding {
@@ -416,7 +427,7 @@ function gatesPass(facts: SessionFacts, work: WorkItem, runGates: boolean): Find
 function noPr(facts: SessionFacts, work: WorkItem): Finding | null {
   const { pr } = facts
   if (pr === 'none') return ['unmet', 'the branch has no pull request']
-  if (!pr) return ['unknown', facts.prSource === 'unconfigured' ? 'no forge is set up for this repository' : 'the forge was not read']
+  if (!pr) return ['unknown', facts.prSource === 'unconfigured' ? 'no forge is set up for this repository' : forgeSilence(facts)]
   if (targetsOtherBase(pr, work)) return ['unmet', `PR #${pr.number} targets ${quoteName(pr.base)}, not ${quoteName(work.base)}`]
   return pr.merged && !facts.git ? NO_GIT : leftBehind(facts, work)
 }

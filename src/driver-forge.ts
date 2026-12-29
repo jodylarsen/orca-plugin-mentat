@@ -2,8 +2,8 @@
  * Pull request, CI and review facts of the session driver (docs/session-driver.md §2). It only
  * reads: GET requests to the forge, and the review tool's verdict files.
  *
- * Every failure ends as `source: 'error'` with no text, so neither a token nor a forge's answer can
- * leave through an error message. "None" is said only when the forge was asked and answered.
+ * Every failure ends as `source: 'error'` with its class and no text, so neither a token nor a forge's
+ * answer can leave through an error message. How many requests ended how is counted (`driver-forge-reads.ts`). "None" is said only when the forge was asked and answered.
  *
  * Forgejo and Gitea, checked against the Forgejo OpenAPI document (https://codeberg.org/swagger.v1.json)
  * and `services/convert/pull.go` of both projects:
@@ -21,8 +21,10 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { createForgeMeter, meteredReads, type ForgeMeter, type ForgeReader, type LookupReads } from './driver-forge-reads'
+import type { FactSource, ForgeFailure } from './driver-forge-types'
 import { cleanText } from './driver-scrub'
-import type { CiState, FactSource, PrFact, ReviewFact } from './driver-types'
+import type { CiState, PrFact, ReviewFact } from './driver-types'
 import { GITHUB_API_URL, collectGithubPrFacts, githubClient, type CiFacts, type CiRollup, type PrFacts } from './pr-lifecycle-forge'
 import {
   VERDICT_FILE,
@@ -41,11 +43,15 @@ export interface ForgeSources {
   /** A Forgejo or Gitea forge: API base URL (as in the `prReviewForgeApiUrl` setting) and a token reader. */
   gitea?: { apiUrl: string; token: () => string | null }
   now: () => number
+  /** Counts how the requests ended, for what the owner is told about the forge. */
+  meter?: ForgeMeter
 }
 
 export interface PrLookup {
   pr: PrFact | 'none' | null
   source: FactSource
+  /** `error` because a request failed: how. Absent when the answers did not settle it. */
+  failure?: ForgeFailure
 }
 
 const GITHUB_HOST = 'github.com'
@@ -142,11 +148,11 @@ function githubMergeable(facts: PrFacts): PrFact['mergeable'] {
   return facts.mergeable === 'no' && HELD_STATES.has(facts.mergeableState ?? '') ? 'unknown' : facts.mergeable
 }
 
-async function findOnGithub(client: ForgeClient, repo: string, branch: string, tip?: string): Promise<PrLookup> {
+async function findOnGithub(client: ForgeReader, repo: string, branch: string, tip?: string): Promise<PrLookup> {
   const [owner] = repo.split('/')
   const query = new URLSearchParams({ head: `${owner}:${branch}`, state: 'all', sort: 'updated', direction: 'desc', per_page: String(GITHUB_PER_PAGE) })
   const body: unknown = await client.json(`${repoPath(repo)}/pulls?${query}`)
-  if (!Array.isArray(body)) return FAILED
+  if (!Array.isArray(body)) throw new Error('the pull request list is not a list')
   // The filter goes by owner, so another repository of the same owner can be in the answer.
   const matches = body.map(rec).filter((p) => {
     const head = rec(p.head)
@@ -227,10 +233,13 @@ const PASSED_STATUSES: ReadonlySet<string> = new Set(['success', 'skipped'])
  * does not know, or a list shorter than the forge's count is not success: it is unknown. So is an
  * answer without a list, unless it counts zero statuses: an empty list is written as null there.
  */
-async function giteaCi(client: ForgeClient, repo: string, sha: string): Promise<{ ci: CiState; failing: string[] }> {
+async function giteaCi(client: ForgeReader, repo: string, sha: string): Promise<{ ci: CiState; failing: string[] }> {
   const body = rec(await client.json(`${repoPath(repo)}/commits/${encodeURIComponent(sha)}/status`))
   const isEmpty = body.statuses === null && body.total_count === 0
-  if (!Array.isArray(body.statuses) && !isEmpty) return { ci: 'unknown', failing: [] }
+  if (!Array.isArray(body.statuses) && !isEmpty) {
+    client.misread()
+    return { ci: 'unknown', failing: [] }
+  }
   const statuses = (Array.isArray(body.statuses) ? body.statuses : []).map(rec)
   const states = statuses.map((s) => text(s.status))
   const failing = statuses.filter((s) => FAILED_STATUSES.has(text(s.status))).map((s) => text(s.context))
@@ -252,13 +261,13 @@ async function pickOnGitea(client: ForgeClient, repo: string, branch: string, ti
   return closedAnswer(closed.pulls, tip, closed.readable && !closed.cutOff)
 }
 
-async function findOnGitea(client: ForgeClient, repo: string, branch: string, tip?: string): Promise<PrLookup> {
+async function findOnGitea(client: ForgeReader, repo: string, branch: string, tip?: string): Promise<PrLookup> {
   const pull = await pickOnGitea(client, repo, branch, tip)
   if (pull === 'error') return FAILED
   if (!pull) return NONE
   const head = text(rec(pull.head).sha)
   const base = text(rec(pull.base).ref)
-  if (!SHA_RE.test(head) || !base || !Number.isSafeInteger(pull.number)) return FAILED
+  if (!SHA_RE.test(head) || !base || !Number.isSafeInteger(pull.number)) throw new Error('the pull request has no usable head, base or number')
   const { ci, failing } = await giteaCi(client, repo, head)
   // A draft is always reported as not mergeable, which says nothing about a conflict.
   const maybeConflict = pull.mergeable === false && pull.draft !== true && pull.state !== 'closed'
@@ -293,17 +302,26 @@ function giteaBase(apiUrl: string): URL | null {
   }
 }
 
-/** The search for the forge at `remoteHost`, or null when that host has no forge or no token. */
-function searchFor(sources: ForgeSources, remoteHost: string): ((repo: string, branch: string, tip?: string) => Promise<PrLookup>) | null {
+type Search = (client: ForgeReader, repo: string, branch: string, tip?: string) => Promise<PrLookup>
+
+/** The forge at a host: how to ask it, with a client on the `fetch` it is given. */
+interface Forge {
+  token: string
+  clientOn: (fetchFn: FetchFn) => ForgeClient
+  search: Search
+}
+
+/** The forge at `remoteHost`, or null when that host has no forge or no token. */
+function forgeAt(sources: ForgeSources, remoteHost: string): Forge | null {
   const host = remoteHost.toLowerCase()
   if (host === GITHUB_HOST) {
     const token = sources.githubToken?.()
-    return token ? (...args) => findOnGithub(githubClient(GITHUB_API_URL, token, sources.fetchFn, REQUEST_TIMEOUT_MS), ...args) : null
+    return token ? { token, clientOn: (fetchFn) => githubClient(GITHUB_API_URL, token, fetchFn, REQUEST_TIMEOUT_MS), search: findOnGithub } : null
   }
   const base = sources.gitea ? giteaBase(sources.gitea.apiUrl) : null
   if (!base || base.hostname !== host) return null
   const token = sources.gitea?.token()
-  return token ? (...args) => findOnGitea(createForgeClient(base.toString(), token, sources.fetchFn, REQUEST_TIMEOUT_MS), ...args) : null
+  return token ? { token, clientOn: (fetchFn) => createForgeClient(base.toString(), token, fetchFn, REQUEST_TIMEOUT_MS), search: findOnGitea } : null
 }
 
 const plainRepo = (repo: string): string => repo.toLowerCase().replace(/\.git$/, '')
@@ -319,14 +337,35 @@ export function remoteMatchesPin(pin: { repo?: string; host?: string } | null | 
 
 type LookupArgs = [remoteHost: string, repo: string, branch: string, tip?: string]
 
-async function lookOnce(sources: ForgeSources, ...[remoteHost, repo, branch, tip]: LookupArgs): Promise<PrLookup> {
+const failedWith = (failure: ForgeFailure | undefined): PrLookup => (failure ? { ...FAILED, failure } : FAILED)
+
+async function runSearch({ client, allAnswered, end }: LookupReads, search: Search, args: [repo: string, branch: string, tip?: string]): Promise<PrLookup> {
   try {
-    const search = searchFor(sources, remoteHost)
-    return search ? await search(repo, branch, tip) : UNCONFIGURED
+    const found = await search(client, ...args)
+    const failure = end()
+    return found.source === 'error' ? failedWith(failure) : found
   } catch {
-    // `error` is the report. The text stays here: it could quote the forge or a token.
+    // The text stays here: it could quote the forge or a token. With every request answered, an answer was of no use.
+    if (allAnswered()) client.misread()
+    return failedWith(end())
+  }
+}
+
+async function lookOnce(sources: ForgeSources, ...[remoteHost, ...args]: LookupArgs): Promise<PrLookup> {
+  const meter = sources.meter ?? createForgeMeter()
+  let forge: Forge | null
+  try {
+    forge = forgeAt(sources, remoteHost)
+  } catch {
+    // The error names the token file; the owner knows which one it is.
+    meter.note(remoteHost, { outcome: 'notSetUp', reason: 'its token could not be read' })
     return FAILED
   }
+  if (!forge) {
+    meter.note(remoteHost, { outcome: 'notSetUp' })
+    return UNCONFIGURED
+  }
+  return runSearch(meteredReads(meter, remoteHost, forge.token, sources.fetchFn, forge.clientOn), forge.search, args)
 }
 
 /**

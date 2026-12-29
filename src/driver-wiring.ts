@@ -13,6 +13,7 @@ import { slugProject } from './blocker-document'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
 import { collectHoldSources, collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type RoleSources, type SessionLists } from './driver-facts'
 import { createPrFactCache, reviewFactFor, type CachedPrLookup } from './driver-forge'
+import { createForgeMeter, type ForgeMeter } from './driver-forge-reads'
 import { nodeGitRunner } from './driver-git'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
@@ -119,7 +120,7 @@ function reviewConfig(stateDir: string): PrReviewConfig | null {
 }
 
 /** The pull request reader. Its cache starts anew when the forge address or the token file changes. */
-export function createForgeLookup(deps: DriverWiringDeps): CachedPrLookup {
+export function createForgeLookup(deps: DriverWiringDeps, meter: ForgeMeter = createForgeMeter()): CachedPrLookup {
   const env = deps.env ?? process.env
   const fetchFn: FetchFn = deps.fetchFn ?? ((url, init) => fetch(url, init))
   const githubToken = (): string | null => env.GH_TOKEN || env.GITHUB_TOKEN || null
@@ -129,7 +130,7 @@ export function createForgeLookup(deps: DriverWiringDeps): CachedPrLookup {
     const id = JSON.stringify([forgeApiUrl, tokenFile])
     if (cached?.id !== id) {
       const gitea = { apiUrl: forgeApiUrl, token: () => (tokenFile ? readTokenFile(tokenFile) : null) }
-      cached = { id, lookup: createPrFactCache({ fetchFn, githubToken, ...(forgeApiUrl ? { gitea } : {}), now: Date.now }) }
+      cached = { id, lookup: createPrFactCache({ fetchFn, githubToken, ...(forgeApiUrl ? { gitea } : {}), now: Date.now, meter }) }
     }
     return cached.lookup(...args)
   }
@@ -193,6 +194,7 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
 /** The driver on this machine's Orca, git, forges and clock. It does nothing until `start`. */
 export function setupDriver(deps: DriverWiringDeps): DriverService {
   const { stateDir } = deps.paths()
+  const forgeMeter = createForgeMeter()
   return createDriverService({
     paths: driverPaths(stateDir),
     settings: () => driverSettingsFrom(deps.settings(), deps.paths().home),
@@ -202,7 +204,8 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
     facts: {
       cli: deps.cli,
       git: nodeGitRunner,
-      prLookup: createForgeLookup(deps),
+      prLookup: createForgeLookup(deps, forgeMeter),
+      forgeMeter,
       reviewLookup: (repo, number, head) => reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now()),
       roles: (lists) => readRoles(deps, lists),
       holds: () => readHolds(deps),

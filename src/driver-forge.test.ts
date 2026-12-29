@@ -146,7 +146,7 @@ describe('findPrFact on GitHub', () => {
         assert.deepEqual([pr.ci, pr.ciFailing], [state, failing], JSON.stringify([protection, runs]))
       }
     }
-    assert.deepEqual(await findGh(github({ protection: { status: 500 } })), { pr: null, source: 'error' })
+    assert.deepEqual(await findGh(github({ protection: { status: 500 } })), { pr: null, source: 'error', failure: 'unreachable' })
   })
   it('never says a pull request does not exist, or is the branch\'s last one, from a full page that lacks it', async () => {
     const other = ghPull({ head: { sha: OTHER, ref: 'other', repo: { full_name: 'owner/repo' } } })
@@ -164,7 +164,7 @@ describe('findPrFact on GitHub', () => {
       const res = await f.fetchFn(url, init)
       return url.includes('/check-runs') ? { ...res, json: async () => ({ message: 'odd' }) } : res
     }
-    assert.deepEqual(await findGh({ ...f, fetchFn: odd }), { pr: null, source: 'error' })
+    assert.deepEqual(await findGh({ ...f, fetchFn: odd }), { pr: null, source: 'error', failure: 'notUnderstood' })
   })
   it('takes the merged pull request whose head is the tip when a branch name was reused', async () => {
     const merged = (number: number, sha: string, day: string) =>
@@ -177,9 +177,9 @@ describe('findPrFact on GitHub', () => {
     assert.equal(await number(HEAD, [...pulls, ghPull({ number: 7, head: { sha: BASE, ref: 'fix-x', repo: { full_name: 'owner/repo' } } })]), 7, 'an open one wins')
   })
   it('is an error on 404, a rate limit, a network failure and an odd answer, and never shows the token', async () => {
-    for (const a of [{ status: 404 }, { status: 403, body: 'API rate limit exceeded' }, new Error(`refused ${TOKEN}`), { odd: true }]) {
+    for (const [a, failure] of [[{ status: 404 }, 'refused'], [{ status: 403, body: 'API rate limit exceeded' }, 'limited'], [new Error(`refused ${TOKEN}`), 'unreachable'], [{ odd: true }, 'notUnderstood']] as const) {
       const got = await findGh(fake(() => a))
-      assert.deepEqual(got, { pr: null, source: 'error' })
+      assert.deepEqual(got, { pr: null, source: 'error', failure })
       assert.ok(!JSON.stringify(got).includes(TOKEN))
     }
   })
@@ -301,8 +301,8 @@ describe('findPrFact on Forgejo or Gitea', () => {
     assert.deepEqual(await ci({ ...of('success'), total_count: 40 }), ['unknown', []])
   })
   it('is an error when a list or the CI read fails', async () => {
-    assert.deepEqual(await findGt(fake(() => ({ status: 500 }))), { pr: null, source: 'error' })
-    assert.deepEqual(await findGt(gitea({ open: [[gtPull('fix-x')]], status: { status: 404 } })), { pr: null, source: 'error' })
+    assert.deepEqual(await findGt(fake(() => ({ status: 500 }))), { pr: null, source: 'error', failure: 'unreachable' })
+    assert.deepEqual(await findGt(gitea({ open: [[gtPull('fix-x')]], status: { status: 404 } })), { pr: null, source: 'error', failure: 'refused' })
   })
   it('is unconfigured for another host, no token, and an API URL that is not https', async () => {
     const f = gitea({})

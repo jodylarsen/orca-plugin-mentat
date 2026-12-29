@@ -24,6 +24,7 @@ import {
   type SessionLists
 } from './driver-facts'
 import { remoteMatchesPin, type CachedPrLookup, type PrLookup, type ReviewLookup } from './driver-forge'
+import type { ForgeMeter } from './driver-forge-reads'
 import { collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
 import type {
   CriterionKind,
@@ -81,6 +82,8 @@ export interface FactDeps {
   cli: CliRunner
   git: GitRunner
   prLookup: CachedPrLookup
+  /** Where `prLookup` counts how its requests end. */
+  forgeMeter: ForgeMeter
   reviewLookup: (repo: string, number: number, head: string) => ReviewLookup
   /** Who has a role of its own, among the sessions of one complete listing. */
   roles: (lists: SessionLists) => Promise<RoleSources>
@@ -308,6 +311,7 @@ export interface RemoteFacts {
   policy: ProjectPolicy | null
   pr: SessionFacts['pr']
   prSource: SessionFacts['prSource']
+  prFailure?: SessionFacts['prFailure']
   review: SessionFacts['review']
   reviewSource: SessionFacts['reviewSource']
   /** Why the forge was not asked, for the pass's error. */
@@ -366,11 +370,11 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   }
   const { fact: git, mergeBase } = read
   if (!mayHaveWork(target, record, git, policy, ctx)) return { git, mergeBase, policy, ...NOT_READ }
-  const { pr: found, source: prSource, problem } = await readPullRequest(ctx, git, policy, fresh)
+  const { pr: found, source: prSource, failure: prFailure, problem } = await readPullRequest(ctx, git, policy, fresh)
   const pr = found && found !== 'none' ? cleanPr(found) : found
   const asked = pr && pr !== 'none' && git.remoteRepo && wantedKinds(record, policy, ctx.settings).includes('review-clean')
   const { review, source: reviewSource } = asked ? ctx.deps.reviewLookup(git.remoteRepo!, pr.number, pr.head) : { review: null, source: 'error' as const }
-  return { git, mergeBase, policy, pr, prSource, review, reviewSource, ...(problem ? { problem } : {}) }
+  return { git, mergeBase, policy, pr, prSource, ...(prFailure ? { prFailure } : {}), review, reviewSource, ...(problem ? { problem } : {}) }
 }
 
 /**
@@ -467,7 +471,7 @@ function runningGates(job: GateJobLike | null, key: string, tip: string | undefi
 export function completeFacts(input: FactInput): SessionFacts {
   const { ctx, world, target, remote, record, ownerDraft = null, now } = input
   const { identity, entry } = target
-  const { git, pr, prSource, review, reviewSource } = remote
+  const { git, pr, prSource, prFailure, review, reviewSource } = remote
   const files = (record?.work?.criteria ?? []).flatMap((c) => (c.kind === 'file-exists' && c.path ? [c.path] : []))
   return {
     observedAt: now,
@@ -480,6 +484,7 @@ export function completeFacts(input: FactInput): SessionFacts {
     ...(remote.gitProblem ? { gitProblem: remote.gitProblem } : {}),
     pr,
     prSource,
+    ...(prFailure ? { prFailure } : {}),
     review,
     reviewSource,
     gates: gatesFact(input),

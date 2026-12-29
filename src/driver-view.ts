@@ -1,6 +1,8 @@
 /** What the panel shows of the session driver (docs/session-driver.md section 9), built after each pass. Pure. */
 import { sessionLabel } from './driver-pass-facts'
 import type { Outcome } from './driver-pass-run'
+import { forgeViews } from './driver-forge-health'
+import type { ForgeHostReads } from './driver-forge-types'
 import type { PolicyState } from './driver-policy-store'
 import type { DriverRuntimeSettings } from './driver-settings'
 import { NO_WORK_TEXT, noWorkCode, recentStops } from './driver-stops'
@@ -29,6 +31,8 @@ export interface ViewInput {
   /** The driver is off: no session was looked at, and none is listed. */
   off?: boolean
   previous?: DriverView
+  /** How the pass's requests to the forges ended; absent when it did not get that far. */
+  forges?: readonly ForgeHostReads[]
 }
 
 const zeroCounts = (): Record<string, number> => Object.fromEntries(WORK_STATES.map((s) => [s, 0]))
@@ -105,6 +109,12 @@ function sessionPart(input: ViewInput): SessionPart {
   }
 }
 
+/** The forges as the last pass that read them found them, for as long as what it saw of the sessions is shown. */
+function forgePart({ forges, off, previous, settings, now }: ViewInput): Pick<DriverView, 'forges'> {
+  if (forges) return { forges: forgeViews(forges) }
+  return !off && previous?.forges && observedLately(previous, settings, now) ? { forges: previous.forges } : {}
+}
+
 /** The part of the view that follows the settings and the rules file at once, without a pass. */
 export function settingsPart(settings: DriverRuntimeSettings): Pick<DriverView, 'mode' | 'intervalSeconds' | 'settingsProblems' | 'actProjects' | 'driveChats' | 'disabledRules'> {
   return { mode: settings.mode, intervalSeconds: settings.intervalSeconds, settingsProblems: [...settings.problems], actProjects: [...settings.actProjects].sort(), driveChats: settings.driveChats === true, disabledRules: [...(settings.disabledRules ?? [])] }
@@ -120,6 +130,7 @@ export function buildDriverView(input: ViewInput): DriverView {
     lastPassMs: durationMs,
     ...(problems.length > 0 ? { error: problems.join('; ') } : {}),
     ...sessionPart(input),
+    ...forgePart(input),
     gates: policy.view,
     recent: [...recent]
   }

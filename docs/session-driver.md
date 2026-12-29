@@ -55,7 +55,7 @@ Per session, each pass (`SessionFacts`):
 | Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting |
 | Open owner question | Ledger and decisions files | Holds the session |
 | Git | `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `show-ref`, `for-each-ref`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
-| Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked and the pull request counts as not read |
+| Pull request and CI | The forge API, for the branch | Also for a branch with no remote branch, which a merge may have deleted; cached for a short time. When the rules name a repository (`repo`) and the worktree's `origin` is another one, the forge is not asked and the pull request counts as not read. How each request ended is counted (§7) |
 | Review verdict | The review tool's `verdict.json` for the pull request's exact head | |
 | Gates | The driver's own receipts for the exact tip | §5 |
 | Boot time, Orca restart | The operating system; Orca's runtime ID, which changes when the app starts | To recognise a turn cut off by a restart |
@@ -494,7 +494,7 @@ Under `<stateDir>/driver/`:
 ```
 sessions/<host>__<sessionId>.json   one DriverRecord per session, written atomically
 journal.jsonl                        append-only JournalEntry lines, rotated at 5 MB (one old file kept)
-heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId }
+heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId, notNotified, forges }
 driver.lock                          held by the running loop
 gate-logs/<session>/<tip12>-<gate>.log
 deliveries.json                      when each message of the last 24 hours went out, or may have
@@ -599,6 +599,28 @@ time. Nothing is ended by force, so the pass keeps
 the lock and no other starts until it ends or the plugin is reloaded; "run a pass now" is refused with
 that reason meanwhile.
 
+**A forge that does not answer** is told of, so that it is not taken for many sessions that cannot be read.
+Every request of a pass is counted by how it ended (`src/driver-forge-reads.ts`), per forge host:
+
+| Class | When |
+|---|---|
+| `answered` | The answer could be read. Also a GitHub branch protection or review list the token may not read: no fact needs them |
+| `unreachable` | Network, TLS, a timeout, a server error (HTTP 5xx) |
+| `refused` | HTTP 401, 403 or 404. Forges answer 404 for a repository the token may not see |
+| `limited` | HTTP 429, or a rate limit GitHub sends as 403 |
+| `notUnderstood` | Another HTTP status, no JSON, or JSON of another form |
+| `notSetUp` | No request: the host has no forge or no token |
+
+The heartbeat (`forges`) and the view have the counts of the last pass. When one of the four failures is
+not zero, the Driver tab has one line with the host, the numbers and a short reason, which is made from the
+connection's error or the HTTP status, never from a header or a body. A host that is not set up gets a calm
+line. The journal gets an entry with the event `forge` when a failure starts, when it becomes another one
+and when it ends, and none in between. When a forge that has answered gives no answer at all for three
+passes in a row (`SILENT_PASSES_TO_NOTIFY`), one notification goes out, in both modes, because it is about
+the driver and not about a session; the next needs an answer first. What was told is kept in the heartbeat,
+so a reload does not repeat it. The evidence of a session's criteria says "the forge did not answer". The
+decision is the same as before: the pull request is unknown, and nothing is sent.
+
 ## 8. Settings
 
 | Key | Default | Meaning |
@@ -621,7 +643,7 @@ rounded or moved into range without a word.
 
 ## 9. Panel
 
-A **Driver** tab: mode switch; heartbeat; the kinds of nudge that are switched off; counts per state;
+A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer (§7); the kinds of nudge that are switched off; counts per state;
 the sessions without a work item that stopped in the last day (§3); the escalation list, with
 **Acknowledge the merge** for a merge without its checks; the driven
 sessions with state, reason, next step, criteria marks and why an action is held; the state

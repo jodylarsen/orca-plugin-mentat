@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { MAX_CRITERIA, MAX_NO_WORK_STOPS, MAX_PAST_WORK, MAX_RECEIPTS, MAX_TEXT, MAX_UNCHECKED_MERGES } from './driver-limits'
+import type { ForgeHealth } from './driver-forge-types'
 import type { DriverRecord, JournalEntry } from './driver-types'
 import { CRITERION_KINDS } from './work-item'
 import { WORK_STATES } from './work-states'
@@ -36,6 +37,8 @@ export interface DriverHeartbeat {
   runtimeId?: string
   /** Observe mode: the sessions with news at that pass that act mode would have notified about. */
   notNotified?: number
+  /** Per forge host, how the requests of that pass ended and what the owner was told. Read it with `storedForges`. */
+  forges?: ForgeHealth[]
 }
 
 export const JOURNAL_MAX_BYTES = 5 * 1024 * 1024

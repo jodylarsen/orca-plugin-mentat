@@ -6,6 +6,8 @@
  * job can come at any time without being lost.
  */
 import { isDeepStrictEqual } from 'node:util'
+import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
+import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
 import { bootTimeMs, orcaRuntimeId } from './driver-facts'
 import { carryOut } from './driver-pass-actions'
 import {
@@ -245,6 +247,14 @@ async function judgeSessions(run: PassRun): Promise<void> {
 
 const hasNews = ({ decision: { alarms, actions } }: Outcome): boolean => alarms.length > 0 || actions.some((a) => a.kind === 'escalate')
 
+function tell(run: PassRun, body: string): void {
+  try {
+    run.deps.notify(NOTIFICATION_TITLE, body)
+  } catch (err: unknown) {
+    run.errors.push(`a notification: ${errorText(err)}`)
+  }
+}
+
 /**
  * One notification per session with news, at most five and one line for the rest. Observe mode only
  * measures: it notifies about no session, the heartbeat counts what was left out.
@@ -256,13 +266,21 @@ function notifyNews(run: PassRun): void {
     .map(({ target, decision }) => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`)
   const more = lines.length - MAX_NOTIFICATIONS
   const shown = more > 0 ? [...lines.slice(0, MAX_NOTIFICATIONS - 1), `and ${more + 1} more; see the Driver tab.`] : lines
-  for (const body of shown) {
-    try {
-      run.deps.notify(NOTIFICATION_TITLE, body)
-    } catch (err: unknown) {
-      run.errors.push(`a notification: ${errorText(err)}`)
-    }
-  }
+  for (const body of shown) tell(run, body)
+}
+
+/** A line about a forge, which is about no session. */
+const forgeEntry = (run: PassRun, { host, text }: ForgeNews): JournalEntry => ({
+  at: run.deps.now(), key: `forge:${host}`, label: `Forge ${host}`, to: 'unmanaged', rule: 'facts-unknown', event: 'forge', result: 'done', mode: run.deps.settings.mode, detail: text
+})
+
+/** What the pass learned about the forges. A notification about them is about the driver itself, so it goes out in observe mode too. */
+function noteForges(run: PassRun, stored: unknown): { reads: ForgeHostReads[]; health: ForgeHealth[] } {
+  const reads = run.deps.forgeMeter.take()
+  const { forges: health, journal: lines, notify } = trackForges(stored, reads)
+  journal(run, lines.map((news) => forgeEntry(run, news)))
+  for (const { text } of notify) tell(run, text)
+  return { reads, health }
 }
 
 function contextOf(deps: DriverPassDeps, policy: PolicyState, now: number, restarted: boolean): FactContext {
@@ -281,16 +299,20 @@ interface Work {
   run?: PassRun
   error?: string
   runtimeId?: string
+  forges?: ReturnType<typeof noteForges>
 }
 
 async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: number): Promise<Work> {
   // With the approved copy unreadable, no project's rules are known: criteria that came from them would be rebuilt wrongly.
   if (policy.error) return { error: policy.error }
+  // What a pass that broke off left behind is not this one's.
+  deps.forgeMeter.take()
   deps.onStep?.('reading the sessions')
   const read = await readWorld(deps, now)
   if (!read.ok) return { error: read.reason }
   const { world } = read
-  const before = readHeartbeat(deps.paths)?.runtimeId
+  const lastBeat = readHeartbeat(deps.paths)
+  const before = lastBeat?.runtimeId
   const runtimeId = (await orcaRuntimeId(deps.cli)) ?? before
   const restarted = before !== undefined && runtimeId !== before
   const ctx = contextOf(deps, policy, now, restarted)
@@ -300,7 +322,8 @@ async function passUnderLock(deps: DriverPassDeps, policy: PolicyState, now: num
   notifyNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
-  return { run, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+  const forges = noteForges(run, lastBeat?.forges)
+  return { run, forges, ...(runtimeId !== undefined ? { runtimeId } : {}) }
 }
 
 /** The pass's own report: heartbeat and view. Both are written also when the pass ended early. */
@@ -310,15 +333,17 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   const durationMs = deps.now() - now
   const recent = tail(deps, errors)
   const outcomes = off ? [] : run ? [...run.outcomes.values()] : null
-  const runtimeId = work.runtimeId ?? readHeartbeat(deps.paths)?.runtimeId
+  const lastBeat = readHeartbeat(deps.paths)
+  const runtimeId = work.runtimeId ?? lastBeat?.runtimeId
+  const forges = work.forges?.health ?? forgesNotAsked(lastBeat?.forges)
   const notNotified = run && deps.settings.mode === 'observe' ? { notNotified: [...run.outcomes.values()].filter(hasNews).length } : {}
-  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified }
+  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified, ...(forges.length > 0 ? { forges } : {}) }
   try {
     writeHeartbeat(deps.paths, beat)
   } catch (err: unknown) {
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
-  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(deps.previousView ? { previous: deps.previousView } : {}) })
+  const view = buildDriverView({ settings: deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, ...(work.forges ? { forges: work.forges.reads } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
   const rows = outcomes && driverRows(outcomes, { now, stallMinutes: deps.settings.stallMinutes })
   return { view, ...(rows ? { rows } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: run?.changed ?? false, sent: run?.sent ?? 0, started: run?.started ?? 0, errors }
 }

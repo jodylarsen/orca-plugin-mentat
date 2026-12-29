@@ -48,9 +48,9 @@ test('driver tab: every dynamic field is escaped', () => {
   const project = { project: XSS, base: XSS, repo: XSS, host: XSS, criteria: [XSS], gates: [gate({ id: XSS, kind: XSS, command: XSS, cwd: XSS, timeoutSeconds: XSS, available: XSS, last: run })], missingKinds: [XSS] }
   const v = view({
     mode: XSS, error: XSS, watchdog: XSS, driveChats: XSS, disabledRules: [XSS], actProjects: [XSS], settingsProblems: [XSS], sessions: [s, { ...s, prUrl: XSS }], escalations: [s, { ...s, key: `${XSS}2` }], counts: { blocked: XSS },
-    sessionTotal: XSS, escalationTotal: XSS, lastObservedAt: XSS,
+    sessionTotal: XSS, escalationTotal: XSS, lastObservedAt: XSS, forges: [{ host: XSS, problem: XSS, note: XSS }],
     gates: rules({ file: XSS, sha256: XSS, problems: [XSS], projects: [project], active: [project] }),
-    recent: [entry, { ...entry, event: XSS, result: XSS }, { ...entry, event: 'alarm' }, { ...entry, event: 'stop' }, { ...entry, event: 'owner' }]
+    recent: [entry, { ...entry, event: XSS, result: XSS }, { ...entry, event: 'alarm' }, { ...entry, event: 'stop' }, { ...entry, event: 'owner' }, { ...entry, event: 'forge' }]
   })
   const editor = { key: XSS, workKey: XSS, workRev: XSS, kinds: ['file-exists'], files: [XSS], draft: XSS, problem: XSS, pathsUnknown: true }
   const uis = [
@@ -329,4 +329,12 @@ test('driver tab: the diagram shows the path by label with boxes that do not tou
     }
   }
   assert.match(render(view()), /From any state, work can also become: working \(turn starts\)/)
+})
+
+test('driver tab: a forge that does not answer is a problem line, one that is not set up a calm one', () => {
+  const html = render(view({ forges: [{ host: 'a.example', problem: 'The forge at a.example could not be reached.' }, { host: 'b.example', note: 'No forge is set up for b.example.' }, { host: 'c.example' }] }))
+  assert.match(html, /role="status">Warning: The forge at a\.example could not be reached\./)
+  assert.match(html, /<div class="ins-k">No forge is set up for b\.example\.<\/div>/)
+  assert.equal(html.includes('c.example'), false)
+  assert.equal(journalText({ event: 'forge', to: 'unmanaged', detail: 'The forge answers again.' }, machine), 'The forge answers again.')
 })

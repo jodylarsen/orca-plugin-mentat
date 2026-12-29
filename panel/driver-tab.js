@@ -90,6 +90,10 @@ function chatsHtml(driveChats) {
 const disabledHtml = (rules) =>
   rules?.length ? `<span class="ins-k">Switched off</span><span class="ins-v">${esc(`nudges of the kind ${rules.join(', ')} (driverDisabledRules)`)}</span>` : ''
 
+/** One line per forge that did not answer, and a calm one per host without a forge. */
+const forgesHtml = (forges = []) =>
+  forges.map((f) => `${warningHtml(f.problem)}${f.note ? `<div class="ins-k">${esc(f.note)}</div>` : ''}`).join('')
+
 function statusHtml(view, nowMs) {
   const beat = heartbeat(view, nowMs)
   const seen = judged(view, nowMs)
@@ -104,7 +108,8 @@ function statusHtml(view, nowMs) {
     </div>
     ${warningHtml(beat.warning)}
     ${warningHtml(seen?.warning)}
-    ${warningHtml(view.watchdog)}`
+    ${warningHtml(view.watchdog)}
+    ${forgesHtml(view.forges)}`
 }
 
 function headerHtml(view, ui, nowMs) {
@@ -205,6 +210,7 @@ export function journalText(entry, machine) {
   const to = workStateText(machine, entry.to)
   const detail = entry.detail ? `: ${entry.detail}` : ''
   if (entry.event === 'alarm') return `alarm${detail || ` while ${to}`}`
+  if (entry.event === 'forge') return entry.detail || 'a forge changed'
   if (entry.event === 'stop') return `stopped (${to})${detail}`
   if (entry.event === 'state') return `${entry.from ? `${workStateText(machine, entry.from)} → ${to}` : `now ${to}`}${detail}`
   const texts = own(EVENT_TEXT, entry.event, null)

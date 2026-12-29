@@ -41,7 +41,7 @@ import {
   undraftStep,
   type NudgeStep
 } from './session-driver-nudges'
-import { couldNotRun, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, oneLine } from './work-item'
+import { couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, oneLine } from './work-item'
 
 /** What one rule says, before the guards. */
 export interface Verdict {
@@ -384,7 +384,7 @@ function pullRequestRules(ctx: WorkContext): Verdict | null {
   const { pr, prSource } = ctx.input.facts
   if (!pr) {
     if (prSource === 'unconfigured') return unverifiable('No forge is set up for this repository, so its pull request cannot be checked.', 'set up the forge or drop the criteria')
-    return factsUnknown('The pull request could not be read from the forge.')
+    return factsUnknown(ctx.input.facts.prFailure ? `The pull request is not known: ${forgeSilence(ctx.input.facts)}.` : 'The pull request could not be read from the forge.')
   }
   if (pr === 'none') return nudge('needs_pr', 'open-pr', 'The branch has no pull request.', openPrStep(ctx.work.base))
   if (targetsOtherBase(pr, ctx.work) && (pr.merged || !pr.closed)) return baseMismatch(pr, ctx.work)

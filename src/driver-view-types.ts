@@ -2,6 +2,7 @@
  * What the panel shows of the session driver (docs/session-driver.md section 9): the shape of the
  * view the worker sends. Types only; import them from `driver-types.ts`.
  */
+import type { ForgeHostView } from './driver-forge-types'
 import type { CriterionKind, CriterionResult, DriverHold, DriverMode, GateKind, JournalEntry, RuleId, WorkSource, WorkState } from './driver-types'
 
 /** A merge without all its checks that the owner has not acknowledged: what `driver.acknowledgeMerge` sends back, and what to show of it. */
@@ -165,6 +166,8 @@ export interface DriverView {
   escalations: DriverSessionView[]
   /** How many there are when `escalations` was capped. */
   escalationTotal?: number
+  /** The forge hosts the last pass read pull requests from, or would have. */
+  forges?: ForgeHostView[]
   gates: DriverGatesView
   /** Newest first, capped. */
   recent: JournalEntry[]

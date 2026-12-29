@@ -2,6 +2,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { HoldSources, RoleSources } from '../driver-facts'
+import { createForgeMeter } from '../driver-forge-reads'
 import type { GitRunner } from '../driver-git'
 import { createDriverMemory } from '../driver-pass-facts'
 import type { DriverPassDeps, GateJobInFlight, GateRunRequest, NudgeRequest, NudgeSendResult } from '../driver-pass-run'
@@ -301,6 +302,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
       world.prAsked.push(`${host} ${repo} ${branch}`)
       return { pr: world.pr, source: world.pr === null ? 'error' : 'ok' }
     },
+    forgeMeter: createForgeMeter(),
     reviewLookup: () => ({ review: null, source: 'unconfigured' }),
     roles: async (lists) => ({ ...world.roles, ...(lists.ambiguous ? { ambiguousSessions: lists.ambiguous } : {}) }),
     holds: () => holdSources(world),

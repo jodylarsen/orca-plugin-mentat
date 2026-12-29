@@ -71,14 +71,14 @@ function setup(plugin: Partial<PluginSettings> = {}, ...list: Array<[FakeSession
   const errors: string[] = []
   const views: boolean[] = []
   const gateCalls: Array<{ argv: readonly string[]; finish: (r?: Partial<TestRunResult>) => void }> = []
-  const { cli, git, prLookup, reviewLookup, roles, holds, excluded, sendNudge, senderProblem, worktreeExists, notify, requestKey } = passDeps(world, dir)
+  const { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, excluded, sendNudge, senderProblem, worktreeExists, notify, requestKey } = passDeps(world, dir)
   const deps: DriverServiceDeps = {
     paths: driverPaths(dir),
     settings: () => driverSettingsFrom(state.plugin, dir),
     now: () => world.now,
     uptime: () => 30 * 24 * 3600,
     pid: process.pid,
-    facts: { cli, git, prLookup, reviewLookup, roles, holds, excluded },
+    facts: { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, excluded },
     sendNudge,
     senderProblem,
     worktreeExists,
