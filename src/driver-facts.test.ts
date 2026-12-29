@@ -13,6 +13,7 @@ import {
   listSessions,
   openQuestionHandles,
   orcaRuntimeId,
+  pruneSessionTimes,
   readFileFacts,
   readOpenDrafts,
   readOwnerDraft,
@@ -179,6 +180,14 @@ describe('statusSinceFor', () => {
     assert.equal(statusSinceFor(undefined, 'done', NOW - 1000, NOW), NOW - 1000)
     for (const bad of [undefined, Number.NaN, 0, NOW / 1000, NOW + 1]) assert.equal(statusSinceFor(undefined, 'done', bad, NOW), NOW, String(bad))
   })
+})
+
+it('pruneSessionTimes drops sessions that are gone, then the oldest above the limit', () => {
+  const times = new Map(['a', 'b', 'gone', 'c', 'd'].map((id, i) => [`local:${id}`, i]))
+  pruneSessionTimes(times, new Set(['local:a', 'local:b', 'local:c', 'local:d']))
+  assert.deepEqual([...times.keys()], ['local:a', 'local:b', 'local:c', 'local:d'])
+  pruneSessionTimes(times, new Set(times.keys()), 2)
+  assert.deepEqual([...times.keys()], ['local:c', 'local:d'])
 })
 
 it('openQuestionHandles collects the terminals of open drafts', () => {

@@ -338,19 +338,36 @@ export async function findPrFact(sources: ForgeSources, remoteHost: string, repo
   return lookOnce(sources, remoteHost, repo, branch, tip)
 }
 
-/** Says when a "not mergeable" answer has stood long enough, at one head, to be a conflict. */
-function createConflictMemory(): (pullKey: string, head: string, maybeConflict: boolean, now: number) => boolean {
-  const first = new Map<string, { head: string; at: number }>()
-  return (pullKey, head, maybeConflict, now) => {
-    if (!maybeConflict) {
-      first.delete(pullKey)
-      return false
-    }
-    const seen = first.get(pullKey)
-    if (seen?.head === head) return now - seen.at >= CONFLICT_CONFIRM_MS
-    first.set(pullKey, { head, at: now })
-    return false
+/** Answers, and suspected conflicts, kept at most. The oldest make room. */
+export const MAX_KEPT_ANSWERS = 500
+/** A pull request nobody looked at for this long is gone, or its worktree is. */
+const CONFLICT_KEEP_MS = 24 * 60 * 60_000
+
+/** Drops the entries that were set first until `limit` are left. */
+function dropOldest(map: Map<string, unknown>, limit: number): void {
+  for (const key of [...map.keys()].slice(0, Math.max(0, map.size - limit))) map.delete(key)
+}
+
+export interface ConflictMemory {
+  /** Whether a "not mergeable" answer has stood long enough, at one head, to be a conflict. */
+  (pullKey: string, head: string, maybeConflict: boolean, now: number): boolean
+  size: () => number
+}
+
+export function createConflictMemory(limit: number = MAX_KEPT_ANSWERS): ConflictMemory {
+  const suspected = new Map<string, { head: string; since: number; lookedAt: number }>()
+  const look = (pullKey: string, head: string, maybeConflict: boolean, now: number): boolean => {
+    for (const [key, entry] of suspected) if (now - entry.lookedAt > CONFLICT_KEEP_MS) suspected.delete(key)
+    const seen = suspected.get(pullKey)
+    // Set anew each time, so the entry looked at longest ago comes first.
+    suspected.delete(pullKey)
+    if (!maybeConflict) return false
+    const since = seen?.head === head ? seen.since : now
+    suspected.set(pullKey, { head, since, lookedAt: now })
+    dropOldest(suspected, limit)
+    return now - since >= CONFLICT_CONFIRM_MS
   }
+  return Object.assign(look, { size: () => suspected.size })
 }
 
 export interface PrLookupOptions {
@@ -384,6 +401,7 @@ export function createPrFactCache(sources: ForgeSources, ttlMs: number = DEFAULT
       if (running.get(key) !== answer) return value
       running.delete(key)
       if (value.source === 'ok') kept.set(key, { at: sources.now(), value })
+      dropOldest(kept, MAX_KEPT_ANSWERS)
       return value
     })
     running.set(key, answer)

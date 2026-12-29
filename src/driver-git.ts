@@ -10,7 +10,7 @@
  * which `git status` would run and no setting turns off, is not read at all, unless it is an exact
  * copy of the owner's own.
  */
-import { execFile } from 'node:child_process'
+import { execFile, type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import type { GitFact } from './driver-types'
@@ -94,6 +94,25 @@ export function buildGitArgs(cwd: string, args: readonly string[]): string[] {
   return ['-C', cwd, ...SAFE_CONFIG.flatMap((c) => ['-c', c]), ...args.slice(0, at + 1), ...safetyFlags(args[at]), ...args.slice(at + 1)]
 }
 
+/** Git processes at a time, over every runner and worktree. The time limit of a call starts when its process does. */
+export const GIT_MAX_CONCURRENT = 4
+let gitRunning = 0
+const gitQueue: Array<() => void> = []
+
+/** Runs `task` when a place is free, first come first served. `task` must not wait for another place. */
+async function withGitSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (gitRunning < GIT_MAX_CONCURRENT) gitRunning += 1
+  else await new Promise<void>((resolve) => gitQueue.push(resolve))
+  try {
+    return await task()
+  } finally {
+    // The place goes straight to the next call in line, so no later one can take it first.
+    const next = gitQueue.shift()
+    if (next) next()
+    else gitRunning -= 1
+  }
+}
+
 /**
  * Runs git with an argument list and no shell. Never throws: a failure to run is `code: null`.
  * A command that reads tracked files of the worktree (`status`, `diff` against it) can still run a
@@ -101,18 +120,20 @@ export function buildGitArgs(cwd: string, args: readonly string[]): string[] {
  */
 export const nodeGitRunner: GitRunner = createGitRunner()
 
+/** `execFile` as this file uses it; a test puts its own in place. */
+export type GitExec = (
+  file: string,
+  args: readonly string[],
+  options: ExecFileOptionsWithStringEncoding,
+  done: (err: ExecFileException | null, stdout: string, stderr: string) => void
+) => void
+
 /** `nodeGitRunner` with an output limit of its own. Output over the limit is dropped whole, never cut. */
-export function createGitRunner(maxOutputBytes: number = GIT_MAX_OUTPUT_BYTES): GitRunner {
-  return (cwd, args, opts = {}) => new Promise((resolve) => {
-    const options = {
-      env: buildGitEnv(),
-      timeout: opts.timeoutMs ?? GIT_TIMEOUT_MS,
-      maxBuffer: maxOutputBytes,
-      encoding: 'utf8' as const,
-      windowsHide: true
-    }
+export function createGitRunner(maxOutputBytes: number = GIT_MAX_OUTPUT_BYTES, exec: GitExec = execFile): GitRunner {
+  const run = (cwd: string, args: readonly string[], timeout: number): Promise<GitResult> => new Promise((resolve) => {
+    const options = { env: buildGitEnv(), timeout, maxBuffer: maxOutputBytes, encoding: 'utf8' as const, windowsHide: true }
     try {
-      execFile('git', buildGitArgs(cwd, args), options, (err, stdout, stderr) => {
+      exec('git', buildGitArgs(cwd, args), options, (err, stdout, stderr) => {
         if (!err) resolve({ code: 0, stdout, stderr })
         else if ((err as NodeJS.ErrnoException).code === OUTPUT_LIMIT_ERROR) resolve({ code: null, stdout: '', stderr: `git wrote more than ${maxOutputBytes} bytes` })
         else if (typeof err.code === 'number') resolve({ code: err.code, stdout, stderr })
@@ -123,6 +144,7 @@ export function createGitRunner(maxOutputBytes: number = GIT_MAX_OUTPUT_BYTES): 
       resolve({ code: null, stdout: '', stderr: err instanceof Error ? err.message : String(err) })
     }
   })
+  return (cwd, args, opts = {}) => withGitSlot(() => run(cwd, args, opts.timeoutMs ?? GIT_TIMEOUT_MS))
 }
 
 export interface StatusV2 {

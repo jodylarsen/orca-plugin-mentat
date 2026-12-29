@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
-import { GIT_MAX_OUTPUT_BYTES, buildGitArgs, buildGitEnv, collectGitFact, createGitRunner, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitRunner } from './driver-git'
+import { GIT_MAX_CONCURRENT, GIT_MAX_OUTPUT_BYTES, buildGitArgs, buildGitEnv, collectGitFact, createGitRunner, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitExec, type GitRunner } from './driver-git'
 
 const OID = 'a'.repeat(40)
 const header = (...extra: string[]): string => [`# branch.oid ${OID}`, '# branch.head fix-x', ...extra].join('\n')
@@ -121,6 +121,39 @@ describe('buildGitArgs', () => {
     assert.deepEqual(tail(['--no-replace-objects', '--work-tree=.', 'status'], 2), ['status', '--ignore-submodules=dirty'])
     // No command at all: the arguments pass through unchanged.
     assert.deepEqual(tail(['-c', 'a=b'], 2), ['-c', 'a=b'])
+  })
+})
+
+describe('createGitRunner', () => {
+  it('runs at most four git processes at a time over all runners, and every call in the end', async () => {
+    const waiting: Array<() => void> = []
+    let peak = 0
+    const exec: GitExec = (_file, _args, _options, done) => {
+      waiting.push(() => done(null, 'out', ''))
+      peak = Math.max(peak, waiting.length)
+    }
+    const runners = [createGitRunner(1000, exec), createGitRunner(2000, exec)]
+    const calls = Array.from({ length: 11 }, (_, i) => runners[i % 2]('/work/repo', ['status']))
+    let ended = 0
+    while (ended < calls.length) {
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.ok(waiting.length > 0, 'the next call starts when one ends')
+      waiting.shift()!()
+      ended += 1
+    }
+    assert.ok((await Promise.all(calls)).every((r) => r.code === 0 && r.stdout === 'out'))
+    assert.deepEqual([GIT_MAX_CONCURRENT, peak], [4, 4])
+  })
+  it('gives the place back when git fails or cannot be started', async () => {
+    const failed: GitExec = (_file, _args, _options, done) => done(Object.assign(new Error('no'), { code: 'ENOENT' }), '', '')
+    const throws: GitExec = () => {
+      throw new Error('bad argument')
+    }
+    for (const exec of [failed, throws]) {
+      const run = createGitRunner(1000, exec)
+      const got = await Promise.all(Array.from({ length: 9 }, () => run('/work/repo', ['status'])))
+      assert.ok(got.every((r) => r.code === null && r.stderr !== ''))
+    }
   })
 })
 

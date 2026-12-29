@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
-import { createPrFactCache, findPrFact, remoteMatchesPin, reviewFactFor, type ForgeSources } from './driver-forge'
+import { MAX_KEPT_ANSWERS, createConflictMemory, createPrFactCache, findPrFact, remoteMatchesPin, reviewFactFor, type ForgeSources } from './driver-forge'
 import { writeVerdictFile, type FetchFn, type ProviderVerdict } from './pr-review'
 
 const TOKEN = 'MARKERTOKEN0123456789'
@@ -11,6 +11,8 @@ const HEAD = 'a'.repeat(40)
 const OTHER = 'b'.repeat(40)
 const BASE = 'c'.repeat(40)
 const API = 'https://forge.example/api/v1/'
+const MINUTE = 60_000
+const DAY = 24 * 60 * MINUTE
 
 type Answer = unknown | { status: number; body?: unknown }
 interface Fake {
@@ -419,6 +421,28 @@ describe('createPrFactCache', () => {
     assert.equal(await at(160_000), 'yes')
     extra = { ...extra, mergeable: false }
     assert.equal(await at(230_000), 'unknown', 'a clean look starts again')
+  })
+  it('forgets a conflict nobody looked at for a day, and the oldest above the limit', async () => {
+    const memory = createConflictMemory(3)
+    assert.equal(memory('a', HEAD, true, 0), false)
+    assert.equal(memory('a', HEAD, true, MINUTE), true, 'control: confirmed')
+    assert.equal(memory('a', HEAD, true, 2 * DAY), false, 'starts again after a day without a look')
+    for (const key of ['b', 'c', 'd']) memory(key, HEAD, true, 2 * DAY + 1)
+    assert.equal(memory.size(), 3)
+    assert.equal(memory('d', HEAD, true, 2 * DAY + 2 * MINUTE), true)
+    assert.equal(memory('a', HEAD, true, 2 * DAY + 2 * MINUTE), false, 'dropped for d')
+  })
+  it('keeps a limited number of answers', async () => {
+    const f = gitea({ open: [[gtPull('fix-x')]] })
+    const find = createPrFactCache(sources(f))
+    const ask = (branch: string) => find('forge.example', 'owner/repo', branch)
+    await ask('first')
+    for (let i = 0; i < MAX_KEPT_ANSWERS; i++) await ask(`b${i}`)
+    const used = f.urls.length
+    await ask(`b${MAX_KEPT_ANSWERS - 1}`)
+    assert.equal(f.urls.length, used)
+    await ask('first')
+    assert.ok(f.urls.length > used, 'the oldest made room')
   })
   it('does not keep an error', async () => {
     let down = true

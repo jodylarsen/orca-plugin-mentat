@@ -273,6 +273,18 @@ export function statusSinceFor(previous: { status: string; since: number } | und
   return updatedAt !== undefined && updatedAt >= EARLIEST_SANE_MS && updatedAt <= now ? updatedAt : now
 }
 
+const MAX_SESSION_TIMES = 2_000
+
+/**
+ * Keeps a memory of session times (or anything else by session or pane key) from growing without
+ * end: drops the keys not in `present`, which must come from a complete list, then those set first.
+ * Changes `memory` itself, which lives as long as the driver.
+ */
+export function pruneSessionTimes(memory: Map<string, unknown>, present: ReadonlySet<string>, limit: number = MAX_SESSION_TIMES): void {
+  for (const key of [...memory.keys()]) if (!present.has(key)) memory.delete(key)
+  for (const key of [...memory.keys()].slice(0, Math.max(0, memory.size - limit))) memory.delete(key)
+}
+
 /** When this machine booted, from the current time and `os.uptime()`. */
 export function bootTimeMs(now: number, uptimeSeconds: number): number {
   return now - uptimeSeconds * 1000
