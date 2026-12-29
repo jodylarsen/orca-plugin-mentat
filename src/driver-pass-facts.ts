@@ -343,6 +343,8 @@ export interface RemoteFacts {
   /** Why `git` is null. */
   gitProblem?: string
   gitConfigChanged?: true
+  /** As in `SessionFacts`. */
+  worktreeOn?: string
   mergeBase: string | null
   policy: ProjectPolicy | null
   pr: SessionFacts['pr']
@@ -412,6 +414,8 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
     return { git: null, ...(gitProblem ? { gitProblem: cleanText(gitProblem) } : {}), mergeBase: null, policy, ...NOT_READ }
   }
   const { fact: git, mergeBase } = read
+  // What somebody does in its worktree later is not the work of a session that is gone.
+  if (!target.entry && record?.work && git.branch !== record.work.branch) return { git: null, worktreeOn: git.branch, mergeBase: null, policy, ...NOT_READ }
   if (!mayHaveWork(target, record, git, policy, ctx)) return { git, mergeBase, policy, ...NOT_READ }
   const { pr: found, source: prSource, failure: prFailure, problem } = await readPullRequest(ctx, git, policy, fresh)
   const pr = found && found !== 'none' ? cleanPr(found) : found
@@ -547,6 +551,7 @@ export function completeFacts(input: FactInput): SessionFacts {
     reviewSource,
     gates: gatesFact(input),
     ...(target.worktreeGone ? { worktreeGone: true } : {}),
+    ...(remote.worktreeOn !== undefined ? { worktreeOn: remote.worktreeOn } : {}),
     ...(target.noRepository ? { noRepository: true } : {}),
     files: files.length > 0 ? (ctx.deps.readFiles ?? readFileFacts)(identity.worktreePath, files) : {}
   }

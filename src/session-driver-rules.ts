@@ -128,7 +128,7 @@ const nudge = (state: WorkState, rule: RuleId, reason: string, step: NudgeStep):
 })
 
 /** The key of news about one tip of one work item. `read`: the facts the verdict rests on besides these two. */
-export function newsAbout(what: string, work: WorkItem | null, git: GitFact | null, ...read: readonly unknown[]): string {
+export function newsAbout(what: string, work: WorkItem | null, git: Pick<GitFact, 'tip'> | null, ...read: readonly unknown[]): string {
   return `${what}:${createHash('sha256').update(JSON.stringify([work?.key, git?.tip, ...read])).digest('hex').slice(0, 16)}`
 }
 const factsUnknown = (reason: string, unread?: ForgePart): Verdict => ({ state: 'unknown', rule: 'facts-unknown', reason, ...(unread ? { unread } : {}) })
@@ -198,6 +198,24 @@ function goneForGood({ input: { record, facts }, unacknowledged }: Context): Ver
   return { state: 'done', rule: 'done', reason: `The session and its worktree are gone${missing}.` }
 }
 
+/** Rules 3a and 3b, for a session that is gone and whose worktree somebody took to another branch: its work stays what it was. */
+function worktreeMoved({ input: { record, facts }, work, unacknowledged }: Context): Verdict | null {
+  const { worktreeOn: on } = facts
+  if (on === undefined || !work) return null
+  const where = `The session is gone, and the worktree is now on ${on === '' ? 'no branch' : `another branch (${quoteName(on)})`}`
+  if (finishedBefore(record, record?.lastTip)) return { state: 'done', rule: 'done', reason: `${where}${unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''}.` }
+  if (facts.holds.projectPaused || facts.holds.agentPaused) return null
+  const tip = record?.lastTip
+  return {
+    state: 'session_lost',
+    rule: 'session-lost',
+    reason: `${where}. Its work on ${quoteName(work.branch)} was not finished, and what became of changes that were not committed cannot be told.`,
+    next: 'look for its changes in the worktree',
+    escalate: true,
+    newsKey: newsAbout('session-lost', work, tip === undefined ? null : { tip })
+  }
+}
+
 /** Rules 1 to 5: sessions the driver leaves alone, and facts without which there is no work item. */
 function leaveAloneRules(ctx: Context): Verdict | null {
   const { role, holds, git } = ctx.input.facts
@@ -210,7 +228,9 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   if (ctx.input.facts.noRepository) return leave('no-work', 'There is no work item: Orca names no repository for this session.')
   const { shadowedBy } = ctx.input
   if (shadowedBy !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(shadowedBy, 80)}.`)
-  if (!git) return goneForGood(ctx) ?? gitUnknown(ctx.input.facts)
+  const moved = worktreeMoved(ctx)
+  if (moved) return moved
+  if (!git && ctx.input.facts.worktreeOn === undefined) return goneForGood(ctx) ?? gitUnknown(ctx.input.facts)
   if (!ctx.work) return leave('no-work', `There is no work item: ${ctx.noWork}.`)
   if (holds.projectPaused) return { state: 'paused', rule: 'paused', reason: 'The project is paused.' }
   if (holds.agentPaused) return { state: 'paused', rule: 'paused', reason: 'The agent is paused.' }

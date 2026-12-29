@@ -188,6 +188,19 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
 /** How long after its session was last seen a record is kept. Unfinished work in a worktree that is there can still be lost. */
 const keptForMs = ({ work, state }: DriverRecord, worktreeGone: boolean): number => (work && !worktreeGone && !FINISHED.has(state) ? LOST_WORK_KEPT_MS : ARCHIVE_AFTER_MS)
 
+function archive(run: PassRun, { key }: DriverRecord): void {
+  try {
+    archiveRecord(run.deps.paths, key, run.now)
+    run.changed = true
+  } catch (err: unknown) {
+    storeFailed(run, errorText(err))
+  }
+}
+
+/** The worktree of a session that is gone went to another branch, so the changes the record was kept for cannot be told any more. On no branch it may be in the middle of a rebase. */
+const isLeftBehind = (record: DriverRecord, { worktreeOn }: RemoteFacts, now: number): boolean =>
+  Boolean(worktreeOn) && now - record.lastSeenAt >= ARCHIVE_AFTER_MS && openMerges(record).length === 0
+
 /** Sessions Orca no longer lists whose work is still looked at. The others are archived in time, but never before the owner acknowledged a merge without its checks. */
 function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, SessionIdentity>): Target[] {
   const { deps, now, world } = run
@@ -199,12 +212,7 @@ function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: Rea
       const settled = FINISHED.has(record.state) && worktreeGone
       const waitsForOwner = openMerges(record).length > 0
       if (!waitsForOwner && (settled || now - record.lastSeenAt >= keptForMs(record, worktreeGone))) {
-        try {
-          archiveRecord(deps.paths, record.key, now)
-          run.changed = true
-        } catch (err: unknown) {
-          storeFailed(run, errorText(err))
-        }
+        archive(run, record)
         return []
       }
       // Without a work item nothing is lost, and a session that is gone is given no new one.
@@ -247,7 +255,9 @@ async function judgeSessions(run: PassRun): Promise<void> {
   const targets = [...liveTargets(world, driven, records), ...goneTargets(run, listed.records, driven)]
   await eachLimited(targets, CONCURRENCY, async (target) => {
     try {
-      const remote = await collectRemoteFacts(run.ctx, target, records.get(target.identity.key) ?? null)
+      const record = records.get(target.identity.key) ?? null
+      const remote = await collectRemoteFacts(run.ctx, target, record)
+      if (record && isLeftBehind(record, remote, run.now)) return archive(run, record)
       if (remote.problem) run.errors.push(`${sessionLabel(target.identity)}: ${remote.problem}`)
       decideOne(run, target, remote, records)
     } catch (err: unknown) {

@@ -258,6 +258,7 @@ action is due, subject to the guards in §4.2.
 | 2 | Project excluded | `unmanaged` | `role` | none |
 | 3 | Git facts not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 3a | As 3, and the session and its worktree are both gone: work that was finished at the last pass that could tell | `done` | `done` | none |
+| 3b | The session is gone, and its worktree is on another branch than its work, or on none | `session_lost` with a reason that says so; `done` when the work was finished; `paused` as in 5 | `session-lost` / `done` / `paused` | escalate, once for the tip |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused | `paused` | `paused` | none |
 | 5a | Every criterion met or merged without it (§3), session still open, and this work or work on an earlier branch of the session was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list |
@@ -334,7 +335,8 @@ exactly the state, the steps and the marks it would get with the forge answering
 was merged when the forge last answered", with the time. What a pass reads is always believed: it replaces the
 remembered merge, or removes it when the pull request is another one or there is none. Another tip, base or
 work item ends it. A merge that lacks commits of the branch does not stand in, because another pull request may
-have them by now. Records from earlier versions need no migration, as the driver has not run outside tests.
+have them by now. Records from earlier versions need no migration, as the driver has not run outside tests; that also
+goes for the keys of stalls told of before, whose form changed.
 
 Nothing else is remembered. Other work is judged by the facts of the pass:
 
@@ -725,7 +727,9 @@ policy-approved.json                 the approved copy of the project rules
   worktree is gone, at once; its work is unfinished and the worktree is there, 14 days after the session was last seen
   (`LOST_WORK_KEPT_MS`); everything else, unfinished work without a worktree included, after 24 hours. So lost
   work stays on the escalation list until it is finished, another session of the worktree takes it over or
-  the worktree is removed. A worktree that could not be looked at counts as there. The cost: each such record is
+  the worktree is removed. A worktree that could not be looked at counts as there. When the worktree is on another
+  branch, the record keeps its own work and never takes that branch's; what it was kept for can no longer be told, so it
+  goes after 24 hours too. On no branch, as in the middle of a rebase, it is kept as before. The cost: each such record is
   one more worktree read by git (12 to 14 processes, §10) and one more branch asked of the forge in every pass,
   also when nobody means to go on with it; removing the worktree ends that. A merge that waits for the
   owner keeps its record as long as it waits (§3).

@@ -330,6 +330,8 @@ export interface SessionFacts {
   gates: GatesFact | null
   /** The session is gone and so is its worktree: nothing about its work can change any more. */
   worktreeGone?: boolean
+  /** The session is gone and its worktree is on this branch now, not on that of the work; empty: on none. `git` is then null. */
+  worktreeOn?: string
   /** `file-exists` criteria: path to "exists and is not empty". A path missing here was not looked at. */
   files: Record<string, boolean>
 }

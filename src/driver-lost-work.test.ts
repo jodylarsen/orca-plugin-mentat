@@ -88,6 +88,64 @@ describe('lost work', () => {
   })
 })
 
+describe('lost work whose worktree is on another branch now', () => {
+  const switches: Array<[string, Partial<FakeTree>]> = [
+    ['another branch with edits of its own', { branch: 'feat-b', tip: 'b'.repeat(40), dirty: 1 }],
+    ['the base branch', { branch: 'main', tip: 'c'.repeat(40), aheadOfBase: 0 }],
+    ['no branch', { branch: '', tip: 'd'.repeat(40) }]
+  ]
+  for (const [what, change] of switches) {
+    it(`stays the work of the branch it was on, and the reason says so: ${what}`, async () => {
+      const { world, after, dir } = await lost(tree({ dirty: 6 }))
+      assert.deepEqual(await after(2 * MINUTE), LISTED)
+      world.trees.set('/work/s1', tree(change))
+      const asked = world.prAsked.length
+      assert.deepEqual(await after(2 * MINUTE), LISTED)
+      const { work, reason, pastWork } = recordOf(dir, 's1')
+      assert.deepEqual([work?.branch, pastWork, world.prAsked.length, world.notes.length], ['feat-x', undefined, asked, 1], 'and it is told of once')
+      assert.match(reason, what === 'no branch' ? /the worktree is now on no branch/ : /the worktree is now on another branch/)
+    })
+  }
+
+  it('goes on when the worktree comes back', async () => {
+    const { world, after, dir } = await lost(tree({ dirty: 6 }))
+    await after(2 * MINUTE)
+    world.trees.set('/work/s1', tree({ branch: 'feat-b' }))
+    await after(2 * MINUTE)
+    world.trees.set('/work/s1', tree({ dirty: 6 }))
+    assert.deepEqual(await after(2 * DAY), LISTED)
+    assert.doesNotMatch(recordOf(dir, 's1').reason, /another branch/)
+  })
+
+  it('is archived a day after its session was seen', async () => {
+    const { world, after, archived } = await lost(tree({ dirty: 6 }))
+    world.trees.set('/work/s1', tree({ branch: 'feat-b' }))
+    assert.deepEqual([await after(23 * HOUR), archived()], [LISTED, 0])
+    assert.deepEqual([await after(2 * HOUR), archived()], [[], 1])
+  })
+
+  it('is not archived for a moment without a branch, as in a rebase', async () => {
+    const { world, after, archived } = await lost(tree({ dirty: 6 }))
+    world.trees.set('/work/s1', tree({ branch: '' }))
+    assert.deepEqual([await after(2 * DAY), archived()], [LISTED, 0])
+  })
+
+  it('is no lost work when it was finished', async () => {
+    const { world, after, dir } = await lost(tree(), {}, (w) => void (w.pr = pullRequest({ merged: true, closed: true, ci: 'success' })))
+    await after(2 * MINUTE)
+    world.trees.set('/work/s1', tree({ branch: 'feat-b', dirty: 1 }))
+    assert.deepEqual(await after(2 * MINUTE), [])
+    assert.deepEqual([recordOf(dir, 's1').state, recordOf(dir, 's1').work?.branch], ['done', 'feat-x'])
+  })
+
+  it('is not listed while its project is paused', async () => {
+    const { world, after, dir } = await lost(tree({ dirty: 6 }))
+    world.paused.add('example')
+    world.trees.set('/work/s1', tree({ branch: 'feat-b' }))
+    assert.deepEqual([await after(2 * MINUTE), recordOf(dir, 's1').state], [[], 'paused'])
+  })
+})
+
 describe('isFolderGone', () => {
   const failing = (code: string) => (): never => {
     throw Object.assign(new Error(code), { code })
