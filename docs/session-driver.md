@@ -295,9 +295,11 @@ Mentat writes no owner-facing question text.
 ### 4.5 The supervisor's part
 
 The driver mails the supervisor nothing. Work in `blocked` and `session_lost`, work in any state that
-has stalled (§4) and work merged without one of its checks (§3) is on the **escalation list**: shown in the panel, raised once as an Orca notification, and added
-to the next check as a computed block (`driverNote`), so the supervisor works from facts code
-gathered. With the clock off the list still reaches the owner in the panel.
+has stalled (§4), work merged without one of its checks (§3) and work held for a message that may or
+may not have arrived is on the **escalation list**: shown in the panel, raised once as an Orca
+notification, and added to the next check as a computed block (`driverNote`), so the supervisor works
+from facts code gathered. In `act` mode the block also names the projects whose sessions the driver
+moves on itself, so that the two do not both push a session. With the clock off the list still reaches the owner in the panel.
 
 ## 5. Quality gates
 
@@ -325,12 +327,21 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
 ```
 
 - `argv` is an array and never goes through a shell. `cwd` is relative to the worktree.
+- `files` lists the paths a project's `file-exists` criterion asks for: relative to the worktree,
+  forward slashes, no `.` or `..` part, at most 20. The two go together: `file-exists` without
+  `files`, or `files` without the criterion, is a problem.
+- `"gatesWaived": true` says that the project's required gates are left out of its `criteria` on
+  purpose. Without it, criteria that leave out `gates-pass` beside a required gate are a problem, and
+  so is `gates-pass` without a required gate.
+- A project has at most 20 gates. A file with a problem cannot be approved. An approved copy that
+  breaks a check added later cannot be used until the file is fixed and approved again; the pass then
+  judges nothing, and the view names the problem.
 - `required` defaults to true. A failing advisory gate is reported and does not block.
 - **Approval.** Gates run code, so the driver uses only the exact bytes the owner approved: the
   panel shows every command, the owner presses Approve, and Mentat checks that the file still has
   the hash that was shown and stores a copy of those bytes in its state folder. Every pass reads
   that copy, never the file. When the file later differs from the copy, the driver goes on with
-  the approved copy and one alarm says the rules file changed and waits for approval. So a worker
+  the approved copy, and the panel shows both and says which one is in use. So a worker
   can neither weaken nor remove a gate by editing the file, and none of its worktree's files
   decide what runs.
 - **Which repository.** `repo` (`owner/name`) and optionally `host` name the project's repository
@@ -347,18 +358,34 @@ The driver runs a project's due gates in the session's worktree when: mode is `a
 `driverRunGates` is on, the rules are approved, the session is idle, the tree is clean and the
 tip is the one the plan was made for. One gate run at a time on the machine, outside the passes, which go on meanwhile. All due gates run,
 also after a failure. Right before the start the worktree's git configuration is checked once more, and
-nothing starts when it names a program git would run. Each gate goes
+nothing starts when it names a program git would run.
+
+**A run is bound to what was decided.** The intent records the project, the worktree with links
+resolved, the branch, the tip, the sha256 of the approved rules and the hash of each command. The
+request is built from the second look alone, and is off when any of these differs from the decision.
+Before every gate, and once after the last, the runner asks whether it may go on: the driver was not
+stopped, it still holds the lock, the mode is still `act`, gate runs are on, the project is still
+listed and neither paused nor excluded, the approved rules are the same, and the record still carries
+this run's intent. If not, the run is called off between two gates, the journal says why, and it is
+not counted as given up. Results are stored only while the lock and the intent are still this run's.
+
+Each gate goes
 through `runTestCommand` (no shell, allow-listed environment without tokens, timeout, process
 tree kill, scrubbed log). After each gate the driver reads the tip and the tree again: if either
 changed, the result is discarded and the run is given up. The panel shows why, and the same commit is
 not tried again for 30 minutes; a new commit is tried at once.
 
 When the plugin is reloaded or stopped while a gate runs, no further gate starts and the result is
-dropped. The command itself is not ended: it runs to its end on its own, and the gates are due again
+dropped. The command itself is not ended, because the function that runs it cannot be told to stop: it runs to its end on its own, and the gates are due again
 after the restart, so for a short time two may run in one worktree.
 
-A receipt is `{ gateId, kind, tip, commandHash, exit, timedOut, passed, durationMs, logPath,
-logTail, at }`. It counts only for that tip and that command.
+A receipt is `{ gateId, kind, tip, commandHash, mergeBase?, exit, timedOut, passed, durationMs,
+logPath, logTail, at }`. It counts only for that tip and that command. The hash covers the folder too,
+and for the diff guards the merge base and the version of the guards, so the same tip against another
+base is checked again. Without a merge base a diff guard is not started.
+
+A gate that **could not be run** (command or folder not found) has not failed. Its receipt holds for 30
+minutes; then the gate is due again on the same tip.
 
 ### 5.3 Built-in diff guards
 
@@ -383,12 +410,28 @@ journal.jsonl                        append-only JournalEntry lines, rotated at 
 heartbeat.json                       { at, durationMs, sessions, errors, pid, runtimeId }
 driver.lock                          held by the running loop
 gate-logs/<session>/<tip12>-<gate>.log
+deliveries.json                      when each message of the last 24 hours went out, or may have
+protected-sessions.json              the IDs of sessions that had a role of their own
 archive/                             records of sessions gone for 24 hours, or finished and with their worktree gone
 policy-approved.json                 the approved copy of the project rules
 ```
 
 - **Clean-up.** Once a day, gate logs older than 14 days and archived records older than 30 days are
   deleted.
+- **Private to the owner.** These files quote sessions and forges, so they are written readable by the
+  owner only (mode `0600`, new folders `0700`); a journal that was open to others is closed at the next
+  line. Windows has no such modes and relies on the folder's own permissions. Secrets are redacted where
+  text comes in, with the scrubber gate logs go through: a session's title and last message, a pull
+  request's URL, base and check names, and the text of errors (`src/driver-scrub.ts`). The redaction
+  goes by known shapes and by names such as `token:`; it does not find every secret. The names of
+  branches, worktrees and files are stored as they are.
+- **Delivery ledger.** `deliveries.json` holds the messages of all sessions and is read and written
+  under the lock. A message is entered before it is sent, as `unknown`, and settled afterwards; one that
+  was refused is taken out. The hourly cap counts from it, so a reload, a second window or a rotated
+  journal does not lift the cap. When the file is damaged, the hour counts as full.
+- **Protected sessions.** A session seen in the role of supervisor, question or briefing session is
+  remembered by its ID, because its handle changes when it reconnects. It is forgotten 30 days after
+  Orca last listed it.
 - **Lock.** A pass, a gate run and an owner action share it, and it is kept while any of them needs
   it. A lock file created with exclusive create, holding the process ID and refreshed with
   the heartbeat. A lock whose process is gone or whose heartbeat is older than three intervals is
@@ -430,9 +473,32 @@ A pass:
 4. Group sessions by work item and pick the driven one.
 5. For each: resolve any `intent`; collect facts with bounded concurrency; `decideSession`.
 6. Write the record; journal state changes.
-7. Carry out actions in `act` mode within the runner caps: write `intent`, re-read the session,
-   act, record the result. In `observe` mode journal `would` once per facts key.
+7. Carry out actions within the runner caps. Both modes take the same path: one plan, one second look,
+   the same draft check, sender check, waits and caps. In `act` mode the driver writes the `intent`,
+   looks again, acts and records the result. Where it may not act, a journal line stands in for the
+   message or the gate run.
 8. Write the heartbeat; post `supervisor.changed` when anything changed.
+
+**The second look.** Before each message and each gate run everything is read again, with nothing kept
+from earlier in the pass: the session list, git, the forge past its cache, the review verdict, the
+roles, permission prompts, the owner's draft, pauses, exclusions and questions, the settings, the
+approved rules, and which session carries the worktree's work. The slow reads come first. The driver
+decides again on these facts and acts only when the same step comes out for the same facts; otherwise
+the action is called off and the journal says why.
+
+**`would` lines.** One without a mark means that the driver would have acted at that moment, had the
+project been switched on. One marked `held` was due and something kept it back, which the line names.
+A wait for time to pass is not written down in `observe` mode.
+
+**The last look and the last attempt.** The view has `lastObservedAt`, when sessions were last judged,
+apart from `lastPassAt`, the last attempt. A pass that fails before it judges, or that finds the lock
+taken, keeps the rows of the last look for three intervals, at least 10 minutes. After that they are no
+longer shown, and the supervisor's check gets no block from the driver.
+
+**A pass that does not end** is reported after 10 minutes (`src/driver-watchdog.ts`): in the view with
+its age and the step it is in, and once as a notification. Nothing is ended by force, so the pass keeps
+the lock and no other starts until it ends or the plugin is reloaded; "run a pass now" is refused with
+that reason meanwhile.
 
 ## 8. Settings
 
@@ -447,15 +513,41 @@ A pass:
 | `driverRunGates` | false | The driver runs quality gates (act mode) |
 | `driverPolicyFile` | empty | Project rules file; empty is `<home>/.mentat/driver-projects.json` |
 | `driverAnswerNextStep` | true | Send the next-step nudge to a session that asked about or offered that same step |
+| `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10) |
+
+`driverSettingsFrom` is the only place that judges them. A value it cannot use (another type, a
+fraction, a number out of range, an unknown name) gives the default and a line in the view; nothing is
+rounded or moved into range without a word.
 
 ## 9. Panel
 
 A **Driver** tab: mode switch; heartbeat; counts per state; the escalation list; the driven
 sessions with state, reason, next step, criteria marks and why an action is held; the state
 diagram (from `workStateMachineView()`); the project rules with every gate command and an
-Approve button bound to the hash shown; the last journal entries. Handlers: `driver.setMode`,
-`driver.passNow`, `driver.approvePolicy { sha256 }`, `driver.setCriteria { key, criteria }`,
-`driver.accept { key }`.
+Approve button bound to the hash shown; the last journal entries. For each gate the view says whether
+its command is on this machine (a script inside the repository cannot be told), and its newest run
+with why that no longer counts. When the file differs from the approved copy the rules in force are
+shown beside it. Lists show at most 100 sessions and give the full number.
+
+Handlers:
+
+| Request | Fields |
+|---|---|
+| `driver.setMode` | `mode` |
+| `driver.passNow` | |
+| `driver.approvePolicy` | `sha256` |
+| `driver.setCriteria` | `key, workKey, workRev, criteria`, and `files` with `file-exists` |
+| `driver.accept` | `key, workKey, workRev, tip` |
+| `driver.clearHold` | `key, workKey, workRev, hold`: `uncertain` or `cap` |
+
+The last three carry the work the owner was looking at. When its key, its revision or, for an
+acceptance, its tip is no longer the current one, the request is refused with the reason, and the view
+shows the work as it is now. The worker checks criteria and paths again.
+
+`uncertain` lifts the hold for messages that may have arrived; the step may then be sent again. `cap`
+lifts the limit on messages for a step and on fix rounds. Neither touches the daily limit. A review cap
+cannot be lifted at the tip it was reached on, because the review tool counts those rounds. Every owner
+action is a journal entry with the event `owner`; a mode set in Orca's own settings page is not.
 
 ## 10. Safety
 
@@ -492,6 +584,12 @@ and from files in the state folder, and the worker runs as the same user as the 
   worktree.
 - It never nudges the supervisor, a question session or a briefing session, and does nothing
   while it cannot tell which sessions those are.
+- A chat's unsent text cannot be read. What is not read is unknown, and unknown never leads to a
+  message, so chats are judged and never sent to unless `driverDriveChats` is on. With it on, a message
+  can arrive while the owner is typing there. In a terminal the text is looked for before each message,
+  and nothing is sent when the screen cannot be read.
+- A session is not sent to, and no gate runs in its worktree, while another session there is in a turn
+  or waits for input.
 - Paused and excluded projects are never acted on.
 - Local sessions only. Sessions on paired hosts are not listed and not judged.
 - A nudge is sent as the supervisor session, as every mail from Mentat is. With no supervisor session
@@ -531,3 +629,37 @@ up") per day, not by merges.
    pull request as a fact.
 7. A fix-round cap holds at the same tip also when a rerun of CI is green. Counting that as progress
    would let a flaky check start the rounds again.
+
+### Known limits
+
+Work and criteria:
+
+- Work that was merged without one of its checks stays on the list until its session closes or takes
+  other work, or the owner sets its criteria without that check. There is no button to dismiss it.
+- When the tip moves after a merge and the base still has it, `gates-pass` is judged at the new tip and
+  can be listed as unverified although it passed before the merge.
+- A state that changes to `unknown` and back starts the stall time again.
+- When the base branch cannot be resolved, a clean branch stays `unmanaged`; only the reason says so.
+
+Sessions:
+
+- A session is protected only once its role was seen while its handle was registered. A former
+  supervisor stays protected until 30 days after Orca stops listing it.
+- The hold for an open owner question goes by handle, so a session that reconnects loses it.
+- A session left waiting or blocked holds its worktree until it moves.
+- When a session takes over work while that work's gates run, the results are stored with the old
+  session and the gates run once more.
+
+Forges and gates:
+
+- On a forge that ignores the filter by branch, a branch without a pull request in a repository with
+  100 or more closed ones stays "not read", never "none".
+- A gate command that runs when the plugin is reloaded is not ended (§5.2).
+
+Observe mode:
+
+- The messages it would have sent are counted in memory. After a reload some `would` lines can repeat.
+- It gets no gate results, so after the first gate run its lines can differ from what `act` mode does.
+
+Cost: each action, and each action noted in observe mode, takes two more session listings and a full
+read of git and the forge. A session held by the owner's draft takes one terminal read per pass.
