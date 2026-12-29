@@ -1,0 +1,14 @@
+{
+  "name": "mentat",
+  "version": "0.1.0",
+  "description": "Engineering skills for agents that work unattended under Mentat: completion criteria first, test-driven changes, self-review, and an independent review of committed work before a pull request.",
+  "license": "MIT",
+  "skills": "./skills",
+  "interface": {
+    "displayName": "Mentat",
+    "shortDescription": "Finish work unattended, then get it reviewed",
+    "developerName": "Mentat",
+    "category": "Developer Tools",
+    "capabilities": []
+  }
+}

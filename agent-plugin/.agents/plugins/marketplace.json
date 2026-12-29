@@ -1,0 +1,19 @@
+{
+  "name": "mentat",
+  "interface": {
+    "displayName": "Mentat"
+  },
+  "plugins": [
+    {
+      "name": "mentat",
+      "source": {
+        "source": "local",
+        "path": "./mentat"
+      },
+      "policy": {
+        "installation": "AVAILABLE"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
