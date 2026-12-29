@@ -3,7 +3,7 @@
  * guards on the session and the settings, and the budgets that keep nudges bounded. Pure.
  */
 import { createHash } from 'node:crypto'
-import type { DriverRecord, DueStep, DriverSettings, GuardId, NudgeRecord, RuleId, SessionFacts, SessionIdentity, WorkState } from './driver-types'
+import type { DriverRecord, DueStep, DriverSettings, GuardId, NudgeRecord, RuleId, SessionFact, SessionFacts, SessionIdentity, WorkState } from './driver-types'
 import type { NudgeStep } from './session-driver-nudges'
 import { quoteName } from './work-item'
 import { MERGE_WAIT_LONG_MINUTES } from './work-states'
@@ -53,10 +53,13 @@ export const observedBecause = ({ mode, actProjects }: Pick<DriverSettings, 'mod
 
 export const isObserved = (settings: Pick<DriverSettings, 'mode' | 'actProjects'>, project: string): boolean => observedBecause(settings, project).length > 0
 
+/** Since when the session is idle. A turn between two passes can leave the status and its time as they were. */
+export const idleSince = ({ statusSince, lastTurnEndedAt = 0 }: SessionFact): number => Math.max(statusSince, lastTurnEndedAt)
+
 /** Guards 1 to 4 and the gate run's own condition, in their order: everything that keeps the action back now. */
 export function heldGuards({ settings, identity, facts, record, now }: GuardInput, due: Due): Held[] {
   const { session, holds, git } = facts
-  const idleMs = now - session.statusSince
+  const idleMs = now - idleSince(session)
   const list: Finding[] = [
     ['unreachable', !session.reachable && 'the session cannot be reached'],
     ['prompt', session.permissionWait === true && 'the session waits on a prompt'],
@@ -122,22 +125,24 @@ export function countedNudges(record: DriverRecord | null): NudgeRecord[] {
 }
 
 /** The facts each step exists to change. Only when one of them moves is the step's budget fresh. */
-function stepFacts(rule: RuleId, { git, pr, files }: SessionFacts): unknown[] {
+function stepFacts(rule: RuleId, { git, pr, review, files }: SessionFacts): unknown[] {
   const tip = git?.tip
   const pull = pr && pr !== 'none' ? pr : null
   switch (rule) {
-    case 'commit':
-      return [tip, (git?.dirty ?? 0) > 0, (git?.untracked ?? 0) > 0]
     case 'push':
       return [tip, git?.upstream]
     case 'open-pr':
       return [tip, pull?.number]
     case 'resolve-conflict':
     case 'fix-ci':
-    case 'run-review':
     case 'fix-review':
     case 'undraft':
       return [pull?.number, pull?.head]
+    case 'run-review': {
+      // After a clean review of only a part, the whole pull request is asked for: another request than the first.
+      const asksForWhole = review !== null && review !== 'none' && review.head === pull?.head && review.verdict === 'clean'
+      return [pull?.number, pull?.head, ...(asksForWhole ? ['whole'] : [])]
+    }
     case 'continue':
       return [tip, Object.keys(files).filter((path) => !files[path]).sort()]
     default:

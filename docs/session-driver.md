@@ -364,7 +364,8 @@ reason and, once per facts key, the journal gets a `would` entry.
 
 1. Mode is `act` and the project is in `driverActProjects`.
 2. The session has been idle for `driverIdleMinutes` (default 10). Every turn starts the time
-   again, a turn the owner started included. No other session in the worktree is in a turn or waits
+   again, a turn the owner started included: the time counts from the later of the status and the end of the
+   last turn. No other session in the worktree is in a turn or waits
    for input.
 3. The owner has no unsent text in the session.
 4. No earlier action for this session is unconfirmed (`intent`).
@@ -428,8 +429,9 @@ remote is told of once whatever is committed later; a cap has the key of its ste
 stall that of its start.
 
 The **progress key** is what nudges are counted by: the rule, the work item and only the facts that
-step exists to change (the tip and dirty flags for a commit, the tip and the branch of the same name on `origin` for a push, the
-pull request's head for CI and review fixes). A change in any other fact gives the same step no new
+step exists to change (the tip alone for a commit, whichever files come and go, the tip and the branch of the same name on `origin` for a push, the
+pull request's head for CI and review fixes; the request for a whole review after a clean delta has a key of
+its own). A change in any other fact gives the same step no new
 allowance.
 
 ### 4.3 Reading the last message

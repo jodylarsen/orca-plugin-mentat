@@ -609,6 +609,38 @@ describe('guards', () => {
     assert.equal(run({ dirty: 1, ahead: 1 }, { session: session({ lastMessage: 'Shall I merge?' }) }).decision.actions.length, 0)
   })
 
+  /** Passes that send what is due: the rules of the messages and what each asked for. */
+  const sendAll = (passes: readonly SessionFacts[], minutes: number, input: Partial<DecideInput>) =>
+    passes.reduce<{ record: DriverRecord | null; sent: string[]; rule?: RuleId }>(({ record, sent }, f, i) => {
+      const now = NOW + i * minutes * MIN
+      const { decision, record: next } = decide({ record, facts: f, now, ...(record ? {} : input), settings: settings({ maxNudgesPerDay: 100 }) })
+      const [action] = decision.actions
+      if (action?.kind !== 'nudge') return { record: next, sent, rule: decision.rule }
+      return { record: recordNudge(next, { at: now, rule: action.rule, factsKey: decision.factsKey, progressKey: decision.progressKey, result: 'sent' }), sent: [...sent, action.body], rule: decision.rule }
+    }, { record: null, sent: [] })
+
+  it('counts the request for a whole review apart from the ones for the first review', () => {
+    const none = facts({ review: 'none' })
+    const delta = facts({ review: review({ scope: 'delta', basis: 'delta-unanchored', round: 0 }) })
+    const { sent, rule } = sendAll([none, none, none, delta, delta, delta, delta], 61, withKinds(REVIEWED))
+    assert.deepEqual(sent.map((body) => body.includes('Review the whole pull request')), [false, false, true, true])
+    assert.equal(rule, 'nudge-cap')
+  })
+
+  it('counts the commit step by the tip, whichever files come and go', () => {
+    const trees: Array<Partial<GitFact>> = [{ dirty: 1 }, { untracked: 1 }, { dirty: 1, untracked: 2 }]
+    const { sent, rule } = sendAll(Array.from({ length: 60 }, (_, i) => facts({ git: git(trees[i % 3]) })), 20, {})
+    assert.deepEqual([sent.length, rule], [2, 'nudge-cap'])
+  })
+
+  it('counts the idle time from the end of the last turn when that is later than the status', () => {
+    const ended = (minutes: number) => decide({ facts: dirty({ statusSince: NOW - 30 * MIN, lastTurnEndedAt: NOW - minutes * MIN }) }).decision
+    assert.deepEqual([ended(3).guards, ended(3).held], [['idle-time'], 'idle for 3 of 10 minutes'])
+    assert.equal(ended(10).actions.length, 1)
+    const older = decide({ facts: dirty({ statusSince: NOW - 3 * MIN, lastTurnEndedAt: NOW - 30 * MIN }) }).decision
+    assert.deepEqual(older.guards, ['idle-time'])
+  })
+
   it('still sends every other message over a tree that is not clean', () => {
     const { decision } = decide({ facts: facts({ git: git({ dirty: 1 }), pr: pr({ ci: 'failure' }) }), ...withKinds(['ci-green', 'pr-merged']) })
     assert.deepEqual([decision.rule, decision.actions[0]?.kind], ['fix-ci', 'nudge'])

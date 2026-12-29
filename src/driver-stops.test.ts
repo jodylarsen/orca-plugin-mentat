@@ -7,8 +7,10 @@ import { afterEach, describe, it } from 'node:test'
 import type { DriverPassDeps } from './driver-pass-run'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { appendJournal, driverPaths, readJournalTail } from './driver-store'
-import type { JournalEntry } from './driver-types'
+import { stopNote } from './driver-stops'
+import type { JournalEntry, SessionFact } from './driver-types'
 import { FakeWorld, HOUR, MINUTE, T0, actSettings, passDeps, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { NOW, decide, facts, git, session as sessionFact, settings } from './session-driver-fixtures'
 import { progressKey } from './session-driver-guards'
 
 const dirs: string[] = []
@@ -32,6 +34,16 @@ function setup(...list: Array<[FakeSession, FakeTree]>) {
 
 /** The session ran a turn and stopped again just now. */
 const newTurn = (world: FakeWorld, over: Partial<FakeSession> = {}): void => void Object.assign(world.sessions[0], { updatedAt: world.now, state: 'done', ...over })
+
+describe('the idle time that is left', () => {
+  it('counts from the end of the last turn when that is later than the status', () => {
+    const left = (over: Partial<SessionFact>): number => {
+      const f = facts({ git: git({ dirty: 1 }), session: sessionFact({ statusSince: NOW - HOUR, ...over }) })
+      return stopNote(decide({ facts: f }).decision, f, { status: 'done', at: NOW }, settings(), NOW).idleLeftSeconds
+    }
+    assert.deepEqual([left({}), left({ lastTurnEndedAt: NOW - 4 * MINUTE })], [0, 6 * 60])
+  })
+})
 
 describe('the line about a stop', () => {
   for (const [name, settings] of [['act', actSettings()], ['observe', observing]] as const) {

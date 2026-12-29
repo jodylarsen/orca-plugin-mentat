@@ -7,6 +7,7 @@
 import type { AgentState } from './protocol'
 import type { DriverDecision, DriverRecord, DriverSettings, NoWorkCode, ProjectPolicy, SessionFacts, SessionIdentity, StopNote } from './driver-types'
 import { MAX_NO_WORK_STOPS } from './driver-limits'
+import { idleSince } from './session-driver-guards'
 import { classifyLastMessage, offeredStep } from './session-driver-messages'
 import { adoptWork, effectiveDefaultCriteria } from './work-item'
 
@@ -99,7 +100,7 @@ const isHidden = ({ workStep, rule, guards }: DriverDecision): boolean => workSt
 
 export function stopNote(decision: DriverDecision, { session }: SessionFacts, stop: NotedStop, settings: DriverSettings, now: number): StopNote {
   const { workStep, guards = [] } = decision
-  const idleLeft = settings.idleMinutes * MINUTE_MS - (now - session.statusSince)
+  const idleLeft = settings.idleMinutes * MINUTE_MS - (now - idleSince(session))
   return {
     since: stop.at,
     ...(workStep ? { step: workStep.rule, progressKey: decision.progressKey ?? workStep.progressKey } : {}),
