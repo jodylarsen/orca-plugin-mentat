@@ -448,6 +448,20 @@ describe('the gate job', () => {
     assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), /called off: the driver may no longer act in this project/)
   })
 
+  it('starts no further gate once something holds the session back, an owner question like a pause', async () => {
+    for (const [hold, why] of [
+      [(w: FakeWorld) => w.questions.add('term_s1'), /called off: an owner question from this session is open/],
+      [(w: FakeWorld) => w.paused.add('example'), /called off: the project is paused/]
+    ] as const) {
+      const s = await started()
+      hold(s.world)
+      s.gateCalls[0].finish()
+      await s.timers.settle()
+      assert.equal(s.gateCalls.length, 1)
+      assert.match(readJournalTail(s.deps.paths, 50).map((e) => e.detail).join('\n'), why)
+    }
+  })
+
   describe('with a secret in what a gate or git printed', () => {
     const SECRET = 'ghp_' + 'a'.repeat(36)
     /** The secret is in no file of the driver, view, note, message, notification or logged error. */

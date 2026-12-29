@@ -280,6 +280,13 @@ export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldF
   }
 }
 
+/** Why the owner's holds keep a session back; null when none does. Every hold of `HoldFact` is in it, for a check that has no other rules. */
+export function holdReason({ projectPaused, agentPaused, projectExcluded, ownerQuestionOpen }: HoldFact): string | null {
+  if (projectPaused || agentPaused) return `the ${projectPaused ? 'project' : 'session'} is paused`
+  if (projectExcluded) return 'the project is excluded'
+  return ownerQuestionOpen ? 'an owner question from this session is open' : null
+}
+
 /** A project's owner questions without an answer. `error`: they could not be read, and `drafts` says nothing. */
 export interface OpenDrafts {
   project: string

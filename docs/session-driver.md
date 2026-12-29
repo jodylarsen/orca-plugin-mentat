@@ -684,8 +684,9 @@ resolved, the branch, the tip, the sha256 of the approved rules and the hash of 
 request is built from the second look alone, and is off when any of these differs from the decision.
 Before every gate, and once after the last, the runner asks whether it may go on: the driver was not
 stopped, it still holds the lock, the mode is still `act`, gate runs are on, the project is still
-listed and neither paused nor excluded, the approved rules are the same, and the record still carries
-this run's intent. If not, the run is called off between two gates, the journal says why, and it is
+listed, no hold of the owner keeps the session back (a pause, an exclusion or an open owner question, by
+the same test as in a pass; holds that cannot be read count as one), the approved rules are the same, and
+the record still carries this run's intent. If not, the run is called off between two gates, the journal says why, and it is
 not counted as given up. Results are stored only while the lock and the intent are still this run's.
 
 Each gate goes

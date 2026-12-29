@@ -5,7 +5,7 @@
  * Passes, the end of a gate job and the owner's actions all change records in one synchronous step
  * (`changeRecord`), so none can lose another's change and the owner never waits for a pass.
  */
-import { holdFact, turnOutcomeFromEvent } from './driver-facts'
+import { holdFact, holdReason, turnOutcomeFromEvent } from './driver-facts'
 import { cleanUpDriverFiles, type CleanupFs } from './driver-cleanup'
 import { createDeliveryLedger } from './driver-deliveries'
 import { createGateJob, type GateJobDeps } from './driver-gate-job'
@@ -179,9 +179,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     if (rules.refused) return rules.refused
     const holds = deps.facts.holds(undefined, memory.repoNames ?? undefined)
     if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`
-    const { projectPaused, agentPaused, projectExcluded } = holdFact(identity, holds.sources)
-    if (projectPaused || agentPaused) return `the ${projectPaused ? 'project' : 'session'} is paused`
-    return projectExcluded ? 'the project is excluded' : null
+    return holdReason(holdFact(identity, holds.sources))
   }
 
   /** The view before any pass has ended. */
