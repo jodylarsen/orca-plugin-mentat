@@ -23,8 +23,11 @@ export interface FakeTree {
   branch: string
   dirty: number
   untracked: number
+  /** The branch of the same name on origin; with `ahead` null it is gone. */
   upstream: string | null
   ahead: number | null
+  /** What the branch is set to track; `upstream` when left out. Null: it was pushed without `-u`. */
+  tracks?: string | null
   aheadOfBase: number
   /** Null when git finds no merge base. */
   mergeBase: string | null
@@ -234,12 +237,13 @@ export function terminalRow(s: FakeSession): Record<string, unknown> {
   return { handle: s.handle, tabId: `tab-${s.id}`, leafId: `leaf-${s.id}`, worktreePath: s.worktree, connected: s.connected, writable: s.connected }
 }
 
+const tracksOf = (t: FakeTree): string | null => (t.tracks === undefined ? t.upstream : t.tracks)
+
 function statusText(t: FakeTree): string {
   return [
     `# branch.oid ${t.tip}`,
     `# branch.head ${t.branch || '(detached)'}`,
-    ...(t.upstream ? [`# branch.upstream ${t.upstream}`] : []),
-    ...(t.upstream && t.ahead !== null ? [`# branch.ab +${t.ahead} -0`] : []),
+    ...(tracksOf(t) ? [`# branch.upstream ${tracksOf(t)}`] : []),
     ...Array.from({ length: t.dirty }, (_, i) => `1 .M N... 100644 100644 100644 0 0 file${i}`),
     ...Array.from({ length: t.untracked }, (_, i) => `? new${i}`)
   ].map((line) => `${line}\0`).join('')
@@ -247,8 +251,19 @@ function statusText(t: FakeTree): string {
 
 const filterAnswer = (t: FakeTree, paths: string): string => paths.split('\0').filter(Boolean).map((p) => `${p}\0filter\0${t.filtered ? 'lfs' : 'unspecified'}\0`).join('')
 
+/** What git says about the branch of the same name on origin; null when the command is about something else. */
+function remoteAnswer(t: FakeTree, command: string): { code: number; stdout: string } | null {
+  const ref = `refs/remotes/${t.upstream}`
+  if (!t.upstream || t.ahead === null) return null
+  if (command === `show-ref --verify --quiet ${ref}`) return { code: 0, stdout: '' }
+  if (command === `merge-base --is-ancestor ${t.tip} ${ref}`) return { code: t.ahead === 0 ? 0 : 1, stdout: '' }
+  return command === `rev-list --count ${ref}..${t.tip}` ? { code: 0, stdout: `${t.ahead}\n` } : null
+}
+
 function gitAnswer(t: FakeTree, command: string): { code: number; stdout: string } {
   const ok = (stdout: string): { code: number; stdout: string } => ({ code: 0, stdout })
+  const remote = remoteAnswer(t, command)
+  if (remote) return remote
   if (command.startsWith('rev-parse --is-inside')) return ok('true\n\n/repo/.git/worktrees/x\n/repo/.git\n')
   if (command.startsWith('rev-parse')) return ok(`${t.tip}\n`)
   if (command.includes('--branch')) return ok(statusText(t))
@@ -256,9 +271,9 @@ function gitAnswer(t: FakeTree, command: string): { code: number; stdout: string
   if (command.startsWith('config')) return t.origin ? ok(`${t.origin}\n`) : { code: 1, stdout: '' }
   if (command.startsWith('show-ref')) return { code: command.endsWith('refs/remotes/origin/main') ? 0 : 1, stdout: '' }
   if (command.startsWith('rev-list')) return ok(`${t.aheadOfBase}\n`)
-  if (command.startsWith('merge-base --is-ancestor')) return { code: t.merged ? 0 : 1, stdout: '' }
+  if (command.startsWith('merge-base --is-ancestor')) return { code: t.merged || t.aheadOfBase === 0 ? 0 : 1, stdout: '' }
   if (command.startsWith('merge-base')) return t.mergeBase === null ? { code: 1, stdout: '' } : ok(`${t.mergeBase}\n`)
-  if (command.startsWith('for-each-ref')) return ok(t.upstream ? `origin refs/remotes/${t.upstream}\n` : ' \n')
+  if (command.startsWith('for-each-ref')) return ok(tracksOf(t) ? `origin refs/remotes/${tracksOf(t)}\n` : ' \n')
   if (command.includes('ls-files')) return ok('')
   if (command.startsWith('log')) return ok(`${Math.floor((T0 - HOUR) / 1000)}\n`)
   return { code: 1, stdout: '' }

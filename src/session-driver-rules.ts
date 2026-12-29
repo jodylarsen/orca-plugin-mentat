@@ -41,7 +41,7 @@ import {
   undraftStep,
   type NudgeStep
 } from './session-driver-nudges'
-import { couldNotRun, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, shortSha, targetsOtherBase, tipInBase, oneLine } from './work-item'
+import { couldNotRun, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, oneLine } from './work-item'
 
 /** What one rule says, before the guards. */
 export interface Verdict {
@@ -333,13 +333,14 @@ function mergedElsewhere(ctx: WorkContext): Verdict | null {
 /** Rule 20. */
 function pushRule(ctx: WorkContext): Verdict | null {
   if (!lacks(ctx, 'pushed')) return null
-  const { upstream, ahead } = ctx.git
+  const { name, ahead } = remoteBranch(ctx.git, ctx.work)
   if (maybeDeletedAtMerge(ctx.input.facts, ctx.work)) {
     const { pr } = ctx.input.facts
     return pr && pr !== 'none' ? coverageUnknown(pr) : factsUnknown('The remote branch is gone and the forge could not be read.')
   }
-  const reason = !upstream ? 'The branch has no remote branch.' : ahead === null ? 'The remote branch no longer exists.' : `${ahead} commits are not on the remote branch.`
-  return nudge('needs_push', 'push', reason, pushStep())
+  const target = name?.replace(/^origin\//, '') ?? ctx.git.branch
+  const lacking = name === null ? `The branch ${quoteName(target)} is not on origin.` : `The remote branch ${quoteName(name)} no longer exists.`
+  return nudge('needs_push', 'push', ahead === null ? lacking : `${ahead} commits are not on ${quoteName(name ?? '')}.`, pushStep(target))
 }
 
 /** Rules 27 to 29. */

@@ -379,18 +379,45 @@ function checkSameCommit(tip: string, { oid }: StatusV2): void {
   if (oid !== tip) throw new GitReadError('HEAD moved during the read')
 }
 
-const NO_UPSTREAM: Pick<GitFact, 'upstream' | 'ahead'> = { upstream: null, ahead: null }
+type RemoteBranches = Pick<GitFact, 'upstream' | 'ahead' | 'tracked'>
+
+/** What HEAD is set to track, by its remote and full ref, whether or not that still exists; null when it is nothing. */
+async function trackedRef(git: Git, status: StatusV2): Promise<{ remote: string; ref: string } | null> {
+  if (!status.upstream) return null
+  // `status` shortens names, so a local branch called `origin/x`, or another remote's, would look the same there.
+  const line = await required(git, 'for-each-ref', '--format=%(upstream:remotename) %(upstream)', `${LOCAL_REF_PREFIX}${status.branch}`)
+  const [remote, ref = ''] = line.split(' ')
+  return { remote, ref }
+}
+
+/** Commits on `tip` that `ref` lacks; null when there is no such ref. One that is there and cannot be compared is a failed read. */
+async function commitsMissing(git: Git, tip: string, ref: string): Promise<number | null> {
+  if ((await optional(git, 'show-ref', '--verify', '--quiet', ref)) === null) return null
+  if ((await optional(git, 'merge-base', '--is-ancestor', tip, ref)) !== null) return 0
+  const count = await required(git, 'rev-list', '--count', `${ref}..${tip}`)
+  if (!/^[1-9]\d*$/.test(count)) throw new GitReadError('git rev-list gave no usable count')
+  return Number(count)
+}
 
 /**
- * The remote branch HEAD tracks. Only a branch of `origin` is one: `status` shortens names, so a
- * local branch called `origin/x`, or another remote's, would look the same there.
+ * The branches of `origin` that can hold HEAD's work: the one of the same name, which a push updates
+ * with or without `-u`, and the one HEAD is set to track when that has another name. Which of them
+ * counts is for `remoteBranch` in src/work-item.ts: a branch made from the base tracks the base.
  */
-async function readUpstream(git: Git, status: StatusV2): Promise<Pick<GitFact, 'upstream' | 'ahead'>> {
-  if (status.detached || !status.upstream) return NO_UPSTREAM
-  const line = await required(git, 'for-each-ref', '--format=%(upstream:remotename) %(upstream)', `refs/heads/${status.branch}`)
-  const [remote, ref = ''] = line.split(' ')
-  if (remote !== 'origin' || !ref.startsWith(REMOTE_REF_PREFIX)) return NO_UPSTREAM
-  return { upstream: `origin/${ref.slice(REMOTE_REF_PREFIX.length)}`, ahead: status.ahead }
+async function readRemoteBranches(git: Git, status: StatusV2, tip: string): Promise<RemoteBranches> {
+  if (status.detached) return { upstream: null, ahead: null }
+  const own = `${REMOTE_REF_PREFIX}${status.branch}`
+  const tracked = await trackedRef(git, status)
+  const ofOrigin = tracked?.remote === 'origin' && tracked.ref.startsWith(REMOTE_REF_PREFIX)
+  // Another remote is set up to write there, so the reference says nothing about `origin`.
+  if (tracked?.ref === own && !ofOrigin) return { upstream: null, ahead: null }
+  const other = ofOrigin && tracked.ref !== own ? tracked.ref : null
+  const [ahead, otherAhead] = await Promise.all([commitsMissing(git, tip, own), other ? commitsMissing(git, tip, other) : null])
+  return {
+    upstream: ahead !== null || tracked?.ref === own ? shortRef(own) : null,
+    ahead,
+    ...(other ? { tracked: { name: shortRef(other), ahead: otherAhead } } : {})
+  }
 }
 
 /** What `readFact` needs besides git: the filters that are switched off, and who asks which files are under them. */
@@ -409,9 +436,9 @@ async function readFact(git: Git, cwd: string, baseHint: string, filters: Filter
   ])
   const status = parseStatusV2(statusText)
   checkSameCommit(tip, status)
-  const [compared, tracked, commitSeconds, treeUnknown] = await Promise.all([
+  const [compared, remotes, commitSeconds, treeUnknown] = await Promise.all([
     base?.ref ? compareWithBase(git, tip, base.ref) : NO_COMPARISON,
-    readUpstream(git, status),
+    readRemoteBranches(git, status, tip),
     required(git, 'log', '-1', '--no-show-signature', '--format=%ct', tip),
     uncertainChange(status.worktreeChanges, filters.names, filters.ask)
   ])
@@ -423,8 +450,7 @@ async function readFact(git: Git, cwd: string, baseHint: string, filters: Filter
     dirty: status.dirty,
     untracked: status.untracked,
     ...(treeUnknown !== null ? { treeUnknown } : {}),
-    upstream: tracked.upstream,
-    ahead: tracked.ahead,
+    ...remotes,
     base: base?.name ?? null,
     baseRef: base?.ref ? shortRef(base.ref) : null,
     aheadOfBase: compared.aheadOfBase,
@@ -440,8 +466,8 @@ async function readFact(git: Git, cwd: string, baseHint: string, filters: Filter
 /**
  * The git facts of one worktree, and the merge base with its base branch. Null when the folder is
  * missing, is not the top of a work tree, has no commit, has a filter that cannot be switched off (see
- * `gitFactProblem`), or a required read failed. The upstream and base are as of the last fetch: this
- * reads no network. Changes inside a submodule are not counted, only a changed submodule commit is.
+ * `gitFactProblem`), or a required read failed. The branches of `origin` are as of the last fetch or
+ * push: this reads no network. Changes inside a submodule are not counted, only a changed submodule commit is.
  */
 export async function collectGitFact(git: GitRunner, worktreePath: string, baseHint: string): Promise<{ fact: GitFact; mergeBase: string | null } | null> {
   const off = await withoutFilters(git, worktreePath)

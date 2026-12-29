@@ -256,6 +256,7 @@ describe('collectGitFact on a hostile repository', { skip: hasGit ? false : 'git
     const { dir, git } = makeRepo()
     const upstream = async () => {
       const got = await collectGitFact(nodeGitRunner, dir, 'main')
+      assert.equal(got?.fact.tracked, undefined)
       return got && [got.fact.upstream, got.fact.ahead]
     }
     git('remote', 'add', 'origin', 'https://forge.example/owner/repo.git')
@@ -271,9 +272,15 @@ describe('collectGitFact on a hostile repository', { skip: hasGit ? false : 'git
     const noRefs: GitRunner = (cwd, args, opts) => (args.includes('for-each-ref') ? Promise.resolve({ code: null, stdout: '', stderr: '' }) : nodeGitRunner(cwd, args, opts))
     assert.equal(await collectGitFact(noRefs, dir, 'main'), null, 'an upstream that could not be checked')
     track('.', 'origin/local')
-    assert.deepEqual(await upstream(), [null, null], 'a local branch named like a remote one')
+    assert.deepEqual(await upstream(), ['origin/fix-x', 1], 'a local branch named like a remote one: the branch of its own name is compared')
     track('other', 'fix-x')
-    assert.deepEqual(await upstream(), [null, null])
+    assert.deepEqual(await upstream(), ['origin/fix-x', 1], 'nor does another remote count')
+    git('update-ref', '-d', 'refs/remotes/origin/fix-x')
+    for (const [remote, branch] of [['.', 'origin/local'], ['other', 'fix-x']]) {
+      track(remote, branch)
+      assert.deepEqual(await upstream(), [null, null], `${remote}: origin has no branch of this name`)
+    }
+    git('update-ref', 'refs/remotes/origin/fix-x', 'main')
     git('config', 'remote.other.fetch', '+refs/heads/*:refs/remotes/origin/*')
     assert.deepEqual(await upstream(), [null, null], 'another remote that writes under origin')
     track('origin', 'fix-x')

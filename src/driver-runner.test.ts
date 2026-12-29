@@ -38,6 +38,15 @@ function setup(...list: Array<[FakeSession, FakeTree]>) {
 }
 
 describe('what a pass sends', () => {
+  for (const tracks of [null, 'origin/main']) {
+    it(`asks for no push of a branch that origin has at the tip, and for one that it lacks: tracks ${tracks ?? 'nothing'}`, async () => {
+      const { dir, world, pass } = setup([session('s1'), tree({ tracks })], [session('s2'), tree({ tracks, upstream: null, ahead: null })])
+      await pass()
+      assert.deepEqual([recordOf(dir, 's1').state, recordOf(dir, 's2').state], ['needs_pr', 'needs_push'])
+      assert.deepEqual(world.sent.map((n) => [n.identity.sessionId, /push your commits to the branch "feat-x" on origin/.test(n.body)]).sort(), [['s1', false], ['s2', true]])
+    })
+  }
+
   it('sends the next step to an idle session with uncommitted work, once', async () => {
     const { dir, world, pass, journal } = setup([session('s1'), DIRTY])
     const res = await pass()

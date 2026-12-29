@@ -345,7 +345,7 @@ async function readPullRequest(ctx: FactContext, git: GitFact, pin: ProjectPolic
   if (pin && !remoteMatchesPin(pin, git.remoteHost ?? '', git.remoteRepo ?? '')) return { pr: null, source: 'error', problem: wrongRepository(pin, git) }
   if (!git.branch || git.branch === git.base) return { pr: null, source: 'error' }
   if (!git.remoteHost || !git.remoteRepo) return { pr: null, source: 'unconfigured' }
-  // Also without an upstream: a branch deleted at the merge must still find its merged pull request.
+  // Also without a remote branch: a branch deleted at the merge must still find its merged pull request.
   try {
     return await ctx.deps.prLookup(git.remoteHost, git.remoteRepo, git.branch, git.tip, ...(fresh ? [{ fresh }] : []))
   } catch {

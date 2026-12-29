@@ -42,7 +42,7 @@ const STATES: Record<WorkState, WorkStateDef> = {
   needs_push: {
     label: 'needs a push',
     meaning: 'The commits exist only in the worktree.',
-    enterWhen: 'The branch has no remote branch, or is ahead of it.'
+    enterWhen: 'No branch of origin that belongs to the work has the latest commit.'
   },
   needs_pr: {
     label: 'needs a pull request',

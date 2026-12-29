@@ -79,8 +79,9 @@ export function fixGatesStep(failing: readonly GateFailure[]): NudgeStep {
   }
 }
 
-export function pushStep(): NudgeStep {
-  return { short: 'push the branch', instruction: 'push your branch to its remote and set the upstream if it has none' }
+/** Names the target: a branch made from the base tracks the base, and a bare `git push` may go there. */
+export function pushStep(branch: string): NudgeStep {
+  return { short: 'push the branch', instruction: `push your commits to the branch ${quoteName(branch)} on origin` }
 }
 
 /** `merged`: an earlier pull request of this branch that is merged and lacks its newer commits. */

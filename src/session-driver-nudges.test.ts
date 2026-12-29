@@ -31,7 +31,7 @@ const input = (over: Partial<NudgeInput> = {}): NudgeInput => ({
   state: 'needs_push',
   reason: 'The branch is ahead of its remote.',
   criteria,
-  step: pushStep(),
+  step: pushStep('fix-x'),
   count: 1,
   max: 2,
   ...over
@@ -106,7 +106,7 @@ describe('nudge text', () => {
 
   it('continues an interrupted turn, with the pipeline step when there is one', () => {
     assert.match(interruptedStep(null).instruction, /cut off \(restart, error or limit\)\. Continue from where you stopped$/)
-    assert.match(interruptedStep(pushStep()).instruction, /After that: push/)
+    assert.match(interruptedStep(pushStep('fix-x')).instruction, /After that: push/)
     assert.match(exitRoutineStep().instruction, /exit routine/)
   })
 })

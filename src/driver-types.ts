@@ -181,10 +181,16 @@ export interface GitFact {
    * they are what git reports without the filter.
    */
   treeUnknown?: string
-  /** The remote branch HEAD tracks, e.g. `origin/fix-x`; null when it has none. */
+  /**
+   * The branch of `origin` with the name of this one, e.g. `origin/fix-x`, whether or not git tracks
+   * it: a push without `-u` updates it too. Null when there is none. Read it, `ahead` and `tracked`
+   * through `remoteBranch` in src/work-item.ts, which knows the base of the work.
+   */
   upstream: string | null
-  /** Commits on HEAD that the upstream lacks; null without an upstream. */
+  /** Commits on HEAD that `upstream` lacks; null without one, or when git tracks it and it no longer exists. */
   ahead: number | null
+  /** The branch of `origin` under another name that this one is set to track, which may be the base. `ahead` as above. */
+  tracked?: { name: string; ahead: number | null }
   /** The base branch the collector resolved (project rules, then the remote's default branch); null when none. */
   base: string | null
   /**

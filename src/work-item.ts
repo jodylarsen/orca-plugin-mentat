@@ -324,15 +324,42 @@ export function couldNotRun(failure: GateFailure): boolean {
   return failure.exit === null && !failure.timedOut
 }
 
+/** A branch of `origin` and the commits on the tip it lacks. `ahead` null with a name: it no longer exists. */
+export interface RemoteBranch {
+  name: string | null
+  ahead: number | null
+}
+
+/**
+ * The branch of `origin` that counts for "pushed", the one reading of `upstream`, `ahead` and
+ * `tracked`: the branch of the same name, or the one the branch tracks under another name when that
+ * has the tip or is the only one there. The base of the work never counts: a branch made from it
+ * tracks it before anything is pushed.
+ */
+export function remoteBranch(git: GitFact, work: WorkItem): RemoteBranch {
+  const own: RemoteBranch = { name: git.upstream, ahead: git.ahead }
+  const { tracked } = git
+  if (!tracked || !work.base || tracked.name === `origin/${work.base}` || own.ahead === 0) return own
+  return tracked.ahead === 0 || own.name === null ? tracked : own
+}
+
+/** The work's base on `origin` has the tip, so there is nothing left to push, whatever became of the branch. */
+function landedOnOrigin(git: GitFact, work: WorkItem): boolean {
+  // A local base has a `baseRef` without `origin/`, or a `base` that is named like it.
+  return git.baseRef === `origin/${git.base}` && tipInBase(git, work.base).merged === true
+}
+
 /**
  * The remote branch is gone and may have been deleted at a merge, so nobody may be asked to push it
  * again: the forge was not read, or it reports a merge that may or may not have carried the tip.
  */
 export function maybeDeletedAtMerge(facts: SessionFacts, work: WorkItem): boolean {
   const { git, pr, prSource } = facts
-  if (!git || (git.upstream && git.ahead !== null)) return false
+  if (!git) return false
+  const remote = remoteBranch(git, work)
+  if (remote.ahead !== null) return false
   if (mergeCoverage(facts, work)?.state === 'unknown') return true
-  return Boolean(git.upstream) && pr === null && prSource !== 'unconfigured'
+  return remote.name !== null && pr === null && prSource !== 'unconfigured'
 }
 
 function committed({ git }: SessionFacts): Finding {
@@ -347,16 +374,15 @@ function pushed(facts: SessionFacts, work: WorkItem): Finding {
   if (!git) return NO_GIT
   const closed = closedByMerge(facts, work)
   if (closed) return closed
+  const { name, ahead } = remoteBranch(git, work)
+  const remote = quoteName(name ?? '')
+  if (ahead === 0) return ['met', `tip ${shortSha(git.tip)} is on ${remote}`]
+  if (landedOnOrigin(git, work)) return ['met', `tip ${shortSha(git.tip)} is in ${quoteName(`origin/${work.base}`)}`]
+  if (ahead !== null) return ['unmet', `${ahead} commits are not on ${remote}`]
   const gone = maybeDeletedAtMerge(facts, work)
-  if (!git.upstream) return gone ? ['unknown', 'the remote branch may have been deleted at the merge'] : ['unmet', 'the branch has no remote branch']
-  const upstream = quoteName(git.upstream)
-  // Git gives no distance when the remote branch no longer exists.
-  if (git.ahead === null) {
-    if (!gone) return ['unmet', `${upstream} no longer exists`]
-    return ['unknown', facts.pr === null ? `${upstream} is gone and the forge was not read` : `${upstream} is gone and may have been deleted at the merge`]
-  }
-  if (git.ahead > 0) return ['unmet', `${git.ahead} commits are not on ${upstream}`]
-  return ['met', `tip ${shortSha(git.tip)} is on ${upstream}`]
+  if (name === null) return gone ? ['unknown', 'the remote branch may have been deleted at the merge'] : ['unmet', `origin has no branch ${quoteName(git.branch)}`]
+  if (!gone) return ['unmet', `${remote} no longer exists`]
+  return ['unknown', facts.pr === null ? `${remote} is gone and the forge was not read` : `${remote} is gone and may have been deleted at the merge`]
 }
 
 function gateFinding(gates: GatesFact, runGates: boolean): Finding {
