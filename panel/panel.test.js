@@ -706,6 +706,13 @@ test('pauses that could not be read are not shown as nothing paused', () => {
   assert.doesNotMatch(pauseButtonHtml(node, { paused: { projects: [], agents: [] }, nodes: unread.nodes }), / disabled/)
 })
 
+test('a session paused with something else says with what, and offers no resume of its own', () => {
+  const node = { id: 'agent:1', kind: 'agent', label: 'A', paused: true }
+  assert.match(pauseButtonHtml({ ...node, pausedBy: 'coordinator' }, {}), /title="Paused with its coordinator" disabled/)
+  assert.match(pauseButtonHtml({ ...node, pausedBy: 'project' }, {}), /title="Paused by parent project" disabled/)
+  assert.match(pauseButtonHtml(node, {}), /title="Resume supervision" >/)
+})
+
 test('a pause button names the session its node showed', () => {
   const snap = { paused: { projects: [], agents: [] }, nodes: {} }
   assert.match(pauseButtonHtml({ id: 'agent:1', kind: 'agent', label: 'A', terminalHandle: 'term_1', sessionId: 's"1' }, snap), / data-pause-session="s&quot;1"/)

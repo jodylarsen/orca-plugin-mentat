@@ -3,6 +3,7 @@
  * who is who, what holds a session back, and the facts about one session's worktree, pull request and
  * review. Nothing is written or sent here. A read that fails is unknown, never "none".
  */
+import type { CoordinatorLinks } from './coordinator-links'
 import {
   agentWorktree,
   folderSessionIdentity,
@@ -97,6 +98,8 @@ export interface FactDeps {
   reviewLookup: (repo: string, number: number, head: string) => ReviewLookup
   /** Who has a role of its own, among the sessions of one complete listing. */
   roles: (lists: SessionLists) => Promise<RoleSources>
+  /** Whose workers there are, for the holds; see `SessionLists.coordinators`. */
+  coordinators?: () => Promise<CoordinatorLinks | null | undefined>
   /** `lists`: the same listing, from which holds learn whose they are. Without it, what they learned before counts. `repoNames`: see `RepoNames`. */
   holds: (lists?: SessionLists, repoNames?: readonly string[]) => HoldsRead
   /** The `excludedProjects` setting, which needs no file. */
@@ -240,7 +243,7 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
   const listing = await listSessions(deps.cli)
   if (!listing.ok) return { ok: false, reason: cleanText(listing.reason) }
   pruneMemory(deps.memory, listing.agents, known)
-  const [roles, waits] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals)])
+  const [roles, waits, links] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals), deps.coordinators?.()])
   const unread = unreadRoles(roles)
   if (unread.length > 0) {
     const why = roles.supervisorHandles === null && roles.supervisorProblem ? `: ${cleanText(roles.supervisorProblem)}` : ''
@@ -250,7 +253,10 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
   const entries = read(sessionIdentity)
   const repos = await readRepoNames(deps.cli, entries.map((e) => e.identity.project))
   if (repos.ok) deps.memory.repoNames = repos.names
-  const holds = deps.holds(listing, deps.memory.repoNames ?? undefined)
+  // The supervisor's workers are not paused with it: its own pause is the clock's, not a session's.
+  const supervisor = new Set(roles.supervisorHandles)
+  const coordinators = links && new Map([...links].filter(([, handle]) => !supervisor.has(handle)))
+  const holds = deps.holds({ ...listing, ...(coordinators !== undefined ? { coordinators } : {}) }, deps.memory.repoNames ?? undefined)
   const listed = new Set(listing.agents.map((a) => field(a, 'orcaSessionId')).filter((id): id is string => typeof id === 'string'))
   const problems = [
     ...('error' in holds ? [`what holds sessions back could not be read (${cleanText(holds.error)})`] : []),

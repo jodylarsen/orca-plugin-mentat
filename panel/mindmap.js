@@ -266,19 +266,9 @@ function remoteHostPills(node) {
     .join('')
 }
 
-// Pausing is independent of the supervisor clock (an external clock may be running),
-// so only a paused ancestor project counts as an inherited pause.
-function isInheritedPause(n, snapshot) {
-  const nodes = snapshot?.nodes || {}
-  let cur = n.parentId ? nodes[n.parentId] : null
-  const seen = new Set([n.id])
-  while (cur && !seen.has(cur.id)) {
-    seen.add(cur.id)
-    if (cur.paused) return 'Paused by parent project'
-    cur = cur.parentId ? nodes[cur.parentId] : null
-  }
-  return ''
-}
+// Pausing is independent of the supervisor clock (an external clock may be running). The worker says what
+// a session is paused with, by the rule the driver holds it by; the tree alone does not decide it.
+const PAUSED_BY = { project: 'Paused by parent project', coordinator: 'Paused with its coordinator' }
 
 // Text marking for a project in the excludedProjects setting, so the state is not shown by styling alone.
 function excludedBadgeHtml(n) {
@@ -310,7 +300,7 @@ export function pauseButtonHtml(n, snapshot) {
     n.kind === 'project'
       ? (n.label || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-')
       : n.pauseKey || n.terminalHandle || n.id
-  const inheritedReason = isInheritedPause(n, snapshot)
+  const inheritedReason = PAUSED_BY[n.pausedBy] || ''
   const isPaused = Boolean(n.paused) || Boolean(inheritedReason)
   // While the stored pauses cannot be read the worker refuses a click, and "Pause" would say that it is not paused.
   const unknownReason = snapshot?.paused?.error ? 'Whether this is paused is not known: the stored pauses could not be read' : ''

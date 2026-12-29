@@ -17,6 +17,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { isPausedWithCoordinator, type CoordinatorLinks, type Coordinators } from './coordinator-links'
 import type { DoubleListing } from './driver-listed-twice'
 import type { OwnStatus } from './session-driver-guards'
 import { errorText } from './driver-scrub'
@@ -249,6 +250,8 @@ export interface HoldSources {
   heldSessions?: { paused: ReadonlySet<string>; asked: ReadonlySet<string> }
   /** The open questions behind `openQuestionHandles`, each by itself: one terminal can have several. */
   openQuestions?: readonly OpenQuestion[]
+  /** Whose workers there are, as Orca or the memory has it: a worker is paused with its coordinator. */
+  coordinators?: Coordinators
   /** What could not be read, so that the sets above say nothing of it. Absent when everything was. */
   unread?: { pauses: boolean; /** The projects whose questions are not known. */ questions: ReadonlySet<string> | 'all' }
 }
@@ -265,17 +268,27 @@ export interface OpenQuestion {
   handle: string
 }
 
+const isExcludedProject = (project: string, { excluded }: HoldSources): boolean => [project, slugProject(project)].some((name) => excluded(name))
+
+/** Whether the session at `handle` is paused with its coordinator. The mind map goes by this too. */
+export function isPausedAsWorker(handle: string | undefined, sources: HoldSources): boolean {
+  if (handle === undefined || !sources.coordinators) return false
+  // An excluded project is not supervised, so a pause of it says nothing.
+  const isPausedProject = (project: string): boolean => findProjectName(sources.pausedProjects, project) !== undefined && !isExcludedProject(project, sources)
+  return isPausedWithCoordinator(handle, sources.coordinators, (c) => sources.pausedAgents.has(c.handle) || c.projects.some(isPausedProject))
+}
+
 /**
  * What holds a session back. A project is paused or excluded under any spelling of its name. The panel pauses a session by its terminal handle, or
  * by its node ID (`agent:<host>:<pane>`) when it has none. Either that name or the session's ID is
- * enough: a session is never let go because the hold is also known to be another's.
+ * enough: a session is never let go because the hold is also known to be another's. A worker is paused with its coordinator.
  */
 export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldFact {
   const pauseKeys = [identity.handle, `agent:${identity.host}:${identity.paneKey ?? identity.sessionId}`]
   return {
     projectPaused: findProjectName(sources.pausedProjects, identity.project) !== undefined,
-    agentPaused: sources.heldSessions?.paused.has(identity.sessionId) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)),
-    projectExcluded: [identity.project, slugProject(identity.project)].some((n) => sources.excluded(n)),
+    agentPaused: sources.heldSessions?.paused.has(identity.sessionId) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)) || isPausedAsWorker(identity.handle, sources),
+    projectExcluded: isExcludedProject(identity.project, sources),
     ownerQuestionOpen: sources.heldSessions?.asked.has(identity.sessionId) === true || (identity.handle !== undefined && sources.openQuestionHandles.has(identity.handle))
   }
 }
@@ -537,6 +550,8 @@ export interface SessionLists {
   agents: readonly unknown[]
   terminals: readonly unknown[]
   ambiguous?: ReadonlySet<string>
+  /** Whose workers there are; null when Orca did not say. Absent when nobody asked, because nothing is paused. */
+  coordinators?: CoordinatorLinks | null
 }
 
 /** The sessions the handles in `sources` belong to now, with their role. */

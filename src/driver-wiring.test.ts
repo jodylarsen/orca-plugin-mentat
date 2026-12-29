@@ -334,6 +334,18 @@ describe('the driver as wired', () => {
     }
   })
 
+  it('asks Orca whose workers there are when a session is paused, and holds them', async () => {
+    const world = new FakeWorld()
+    world.add([session('c'), tree()], [session('w', { worktree: realWorktree() }), tree()])
+    world.orchestration = () => ({ runs: [], workers: [{ terminal: 'term_w', coordinatedFrom: 'term_c' }] })
+    const deps = wiring({ cli: world.cli })
+    fs.writeFileSync(deps.paths().pausedPath, JSON.stringify({ projects: [], agents: ['term_c'] }))
+    const driver = setupDriver(deps)
+    await driver.passNow()
+    driver.stop()
+    assert.equal(driver.view()?.sessions.find((s) => s.key === 'local:w')?.state, 'paused')
+  })
+
   it('judges the sessions of a pass with real git facts', async () => {
     const world = new FakeWorld()
     world.add([session('s1', { worktree: realWorktree() }), tree()])

@@ -806,7 +806,10 @@ policy-approved.json                 the approved copy of the project rules
   every session under that handle or node, whoever is there now, and also for every session bound to it,
   under any handle that session has now. `held-sessions.json` has the session IDs behind each stored hold
   and the last known handle of each (`src/driver-held-sessions.ts`): while a hold is stored, every session
-  that a pass sees under its name is bound to it, and for a pause also every one the panel shows there.
+  that a pass sees under its name is bound to it, and so is every one the mind map shows there. A pass
+  that cannot read the stored holds does that too, for those it remembers. A pause made in the panel is
+  also for the session whose button was clicked, whatever is under the name by then; when Orca no longer
+  lists that session, the answer says so.
   The hold is also for the handle that each bound session has now, or had when it was last listed, and
   whoever is seen there is bound as well. So a terminal stays held through `/clear`, which gives its agent
   another ID, and through a reconnect, which gives it another handle, in any order. At most 32 sessions
@@ -814,17 +817,27 @@ policy-approved.json                 the approved copy of the project rules
   bound only adds sessions to a hold: one held too many can be resumed, one held too few gets a message
   the owner had stopped. The first pass after the hold is lifted or the question is answered drops the
   entry, and all its sessions are free again. While a project is excluded its questions are not read, and
-  what is remembered of them is kept. When the file cannot be read or written, or the pauses and questions
-  themselves cannot be read, nothing is sent or run. The file also names the paused projects, so that a
-  pass that cannot read the holds still knows who is held: everybody it names or binds counts as held
-  then, whatever the state before was. When the file cannot be read either, or is not there, any session
-  may be a paused one: that pass raises nothing about a session, except that a repository's git settings
-  changed, and gives the supervisor's check no sessions. The first pass that knows the holds again raises
-  what is still so (`src/driver-withheld-news.ts`). The mind map shows a session as paused by the same
+  what is remembered of them is kept. When the file cannot be read or written, or a part of the pauses and
+  questions themselves cannot be read, nothing is sent or run. The pauses, and the questions of each
+  project, are sources of their own (`src/driver-hold-sources.ts`): what was read counts as it was read,
+  and only for the rest does the file stand in. It also names the paused projects, from the click on, and
+  says whether it is `whole`: that a pass which read every stored hold has written it. When the file cannot
+  be read either, or is not whole, any session may be a paused one: that pass raises nothing about a
+  session, except that a repository's git settings changed, and gives the supervisor's check no sessions.
+  The first pass that knows the holds again raises what is still so (`src/driver-withheld-news.ts`); for
+  that, the record of finished work stays in its finished state until such a pass. The mind map shows a session as paused by the same
   rule, and its button lifts the pause that holds it, for everybody under that pause. A button sends what
   it said, Pause or Resume, so an old page never does the opposite. A session held by two pauses needs two
   Resumes. The map also lists the pauses that hold no session it has a node for ("terminal gone" when Orca
-  no longer lists them), so that every stored pause can be lifted.
+  no longer lists them), so that every stored pause can be lifted. While `paused.json` cannot be read, the
+  Agents tab says that the pauses are not known, and a click is refused and writes nothing.
+- **Workers of a paused session.** A session is paused with the one that coordinates it, or with that
+  one's project, at any distance: one rule (`isPausedAsWorker`) for the driver and the mind map, whose
+  button then says what it is paused with. The links come from Orca's `run-list` and `worker-list`
+  (`src/coordinator-links.ts`). A pass asks for them only when something is paused; when Orca does not
+  answer, the holds are not known. The map reads them too, and both store them in `held-sessions.json`, so
+  that a pause also stops the gates that are left of a worker's run. The supervisor's own workers are not
+  paused with it. An open owner question holds only the session that raised it.
 - **Lock.** A pass, a gate run and an owner action share it, and it is kept while any of them needs
   it. A lock file created with exclusive create, holding the process ID and refreshed with
   the heartbeat. A lock whose process is gone or whose heartbeat is older than three intervals is
@@ -1242,9 +1255,13 @@ Sessions:
   session has next, until the hold is lifted. The mind map shows all of them as paused.
 - A session that got another ID and another handle between two looks at Orca's lists, by a pass or by the
   mind map, is not known as the same one. It is held only when its pane is what the hold was stored under.
-- What was paused since the last pass that could read the pauses is not remembered when they become
-  unreadable, except a session paused in the panel. Until they can be read again such a session is told of
-  like any other. Nothing is sent or run meanwhile.
+- A question asked, or a pause written by something else than the panel, since the last pass that could
+  read it is not remembered when it becomes unreadable. Until it can be read again such a session is told
+  of like any other. Nothing is sent or run meanwhile.
+- Whose workers there are is read from the newest pages of Orca's lists only (five each), and by terminal
+  handle: a coordinator or worker that reconnected is one of these links again only when Orca lists it
+  under the new handle. The mind map shows no more than that either. Links that are known only on a paired
+  host are not seen.
 - Two Orca processes that store this memory at the very same moment can lose a binding. The hold still goes
   by handle, and whoever is under it then is bound again; one that had moved on by then is not.
 - Reading the last message misses some questions. The sentence about an open question in every message (§4.3) is

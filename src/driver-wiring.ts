@@ -10,6 +10,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
+import { coordinatorLinks, readPages, RUN_LIST_ARGS, WORKER_LIST_ARGS, type CoordinatorLinks } from './coordinator-links'
 import { collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
 import { createPrFactCache, reviewFactFor, type CachedPrLookup } from './driver-forge'
 import { createForgeMeter, type ForgeMeter } from './driver-forge-reads'
@@ -124,6 +125,15 @@ function readStoredHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, rep
   })
 }
 
+/** Whose workers there are, or null when Orca does not say. Not asked while nothing is paused: undefined. */
+export async function readCoordinators({ paths, cli }: Pick<DriverWiringDeps, 'paths' | 'cli'>): Promise<CoordinatorLinks | null | undefined> {
+  const paused = readPausedState(paths())
+  if (!paused.error && paused.projects.length + paused.agents.length === 0) return undefined
+  const read = (args: string[]): Promise<unknown> => cli(args).catch(() => null)
+  const [runs, workers] = await Promise.all([readPages(read, RUN_LIST_ARGS, 'runs'), readPages(read, WORKER_LIST_ARGS, 'workers')])
+  return runs.failed || workers.failed ? null : coordinatorLinks(runs.rows, workers.rows, new Set())
+}
+
 /** The stored holds as far as they can be read, for the mind map. */
 export function holdsAsStored(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>): HoldSources {
   const stored = readStoredHolds(deps)
@@ -142,6 +152,8 @@ export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, li
   const notKnown = (error: string, { sources, whole }: HeldNow): HoldsRead => ({ error, remembered: sources, ...(whole ? {} : { partly: true as const }) })
   try {
     const held = withHeldSessions(stateDir, found, lists)
+    // A paused session may have workers nobody knows of: they are held too.
+    if (lists?.coordinators === null) return notKnown(problem ?? 'whose workers the paused sessions have: Orca did not say', { ...held, whole: false })
     return problem === undefined ? { sources: held.sources } : notKnown(problem, held)
   } catch (err: unknown) {
     // Whose the holds are is not known, so nothing may be sent.
@@ -263,6 +275,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       forgeMeter,
       reviewLookup: (repo, number, head) => reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now()),
       roles: supervisor.roles,
+      coordinators: () => readCoordinators(deps),
       holds: (lists, repoNames) => readHolds(deps, lists, repoNames),
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },

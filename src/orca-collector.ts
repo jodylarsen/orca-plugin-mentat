@@ -8,6 +8,17 @@ import type {
   RelationshipEdge,
   UnmappedAgent
 } from './protocol'
+import {
+  coordinatorLinks,
+  FOLDER_AGENTS_LABEL,
+  HIDDEN_FOLDER_AGENTS_LABEL,
+  LIST_EXTRA_PAGES,
+  readPages,
+  RUN_LIST_ARGS,
+  WORKER_LIST_ARGS,
+  workerHandle,
+  type CoordinatorLinks
+} from './coordinator-links'
 import { deriveSessionState, isExplicitAgentBlocker, normalizeAgentState } from './session-states'
 import { parseSupervisorTarget, supervisorTargetProjects, type SupervisorTargetProject } from './supervisor-target'
 import { defaultCliRunner, mergeExcludedProjects, type CliRunner } from './supervisor-state'
@@ -121,6 +132,8 @@ export interface CollectedOrcaData {
   ignoredFolderAgents: number
   /** The handles, node IDs and session IDs of every listed session, shown in the tree or not; null when a list is missing or incomplete. */
   listedSessions: ReadonlySet<string> | null
+  /** Whose workers there are; null when Orca did not say. */
+  coordinators: CoordinatorLinks | null
   terminalConnected: boolean
   terminalWritable: boolean
   supervisorHandle: string
@@ -135,8 +148,6 @@ export interface CollectedOrcaData {
 }
 
 const GATE_RUN_LIMIT = 5
-/** Further run-list pages read after the first before the list is reported as cut short. */
-const RUN_LIST_EXTRA_PAGES = 4
 /** How long a `gate-list --from <handle>` that Orca fenced is not tried again for that handle. */
 export const GATE_FROM_FENCED_TTL_MS = 10 * 60_000
 const FINISHED_RUN_RE = /^(?:completed?|done|failed|cancell?ed|closed|aborted)$/i
@@ -285,9 +296,9 @@ export async function collectOrcaMindMap(
     return [...byId.values()]
   }
 
-  const [runRes, workerRes, autoRes, runsRes] = await Promise.all([
-    tryCall(['orchestration', 'run-list', '--environment', 'local', '--full'], 'run-list'),
-    tryCall(['orchestration', 'worker-list', '--environment', 'local', '--include-remote', '--full'], 'worker-list'),
+  const [runsRead, workersRead, autoRes, runsRes] = await Promise.all([
+    readPages((args) => tryCall(args, 'run-list'), RUN_LIST_ARGS, 'runs'),
+    readPages((args) => tryCall(args, 'worker-list'), WORKER_LIST_ARGS, 'workers'),
     settings.automationId
       ? tryCall(['automations', 'list', '--environment', 'local'], 'automations list')
       : Promise.resolve(null),
@@ -296,24 +307,11 @@ export async function collectOrcaMindMap(
       : Promise.resolve(null)
   ])
 
-  // Follow the run-list cursor for a few more pages, then say so if rows are still missing.
-  const runs = [...safeArray(runRes?.runs)]
-  let runCursor = runRes?.nextCursor
-  for (let page = 0; page < RUN_LIST_EXTRA_PAGES && runCursor; page++) {
-    const nextRunRes = await tryCall(
-      ['orchestration', 'run-list', '--environment', 'local', '--full', '--cursor', String(runCursor)],
-      'run-list'
-    )
-    runs.push(...safeArray(nextRunRes?.runs))
-    runCursor = nextRunRes?.nextCursor
+  const runs: any[] = runsRead.rows
+  const workers: any[] = workersRead.rows
+  for (const [label, { hasMore }] of [['run-list', runsRead], ['worker-list', workersRead]] as const) {
+    if (hasMore) errors.push(`${label} has more pages; showing the first ${LIST_EXTRA_PAGES + 1} only`)
   }
-  if (runCursor) errors.push(`run-list has more pages; showing the first ${RUN_LIST_EXTRA_PAGES + 1} only`)
-  const workerPage = workerRes?.page
-  if (workerPage?.nextCursor || workerPage?.hasMore === true) {
-    errors.push('worker-list was paged; showing first page only')
-  }
-
-  const workers = safeArray(workerRes?.workers)
   const gates = await collectGates(runs, supervisorHandle)
   const automations = safeArray(autoRes?.automations)
   const autoRuns = safeArray(runsRes?.runs)
@@ -415,12 +413,13 @@ export async function collectOrcaMindMap(
   const workerByTerminal = new Map<string, any>()
   const terminalByDispatch = new Map<string, string>()
   for (const w of workers) {
-    const termHandle = String(w.terminal || w.agentTerminalHandle || w.resource?.terminalHandle || '')
+    const termHandle = workerHandle(w)
     const dispatchId = String(w.dispatchId || w.projection?.dispatchId || '')
-    if (termHandle) workerByTerminal.set(termHandle, { ...w, _termHandle: termHandle })
+    if (termHandle && !workerByTerminal.has(termHandle)) workerByTerminal.set(termHandle, { ...w, _termHandle: termHandle })
     if (dispatchId && termHandle) terminalByDispatch.set(dispatchId, termHandle)
   }
 
+  const links = coordinatorLinks(runs, workers, new Set(supervisorHandle ? [supervisorHandle] : []))
   const coordinatorByRun = new Map<string, string>()
   for (const r of runs) {
     if (r.id && r.coordinator_handle) {
@@ -541,13 +540,8 @@ export async function collectOrcaMindMap(
     if (a.orcaSessionId) agentNodeByHostSession.set(`${a._host}:${a.orcaSessionId}`, nodeId)
     if (a.paneKey) agentNodeByHostPane.set(`${a._host}:${a.paneKey}`, nodeId)
 
-    const coordHandle =
-      wInfo?.coordinatedFrom ||
-      wInfo?.projection?.parent ||
-      (wInfo?.runId ? coordinatorByRun.get(String(wInfo.runId)) : undefined)
-    if (coordHandle) {
-      pendingParentLinks.push({ nodeId, projNodeId, parentTermHandle: String(coordHandle) })
-    }
+    const coordHandle = links.get(handle)
+    if (coordHandle) pendingParentLinks.push({ nodeId, projNodeId, parentTermHandle: coordHandle })
 
     return nodeId
   }
@@ -710,8 +704,8 @@ export async function collectOrcaMindMap(
       nodes[folderId].childrenIds.push(nid)
     })
   }
-  addFolderNode('project:folder-agents', 'Workspace & Folder Agents', folderAgents)
-  addFolderNode('project:hidden-folder-agents', 'Hidden Folder Agents', hiddenFolderAgents, true)
+  addFolderNode('project:folder-agents', FOLDER_AGENTS_LABEL, folderAgents)
+  addFolderNode('project:hidden-folder-agents', HIDDEN_FOLDER_AGENTS_LABEL, hiddenFolderAgents, true)
 
   // Post-pass: nest supervised workers under their coordinator with cycle guard
   const createsCycle = (childId: string, candidateParentId: string): boolean => {
@@ -857,6 +851,7 @@ export async function collectOrcaMindMap(
     listedSessions: sessionsComplete
       ? new Set([...allTerminals.map((t) => t.handle), ...allAgents.flatMap((a) => [a.terminalHandle, a.orcaSessionId, `agent:${a._host}:${a.paneKey || a.orcaSessionId}`])].filter(Boolean).map(String))
       : null,
+    coordinators: runsRead.failed || workersRead.failed ? null : links,
     terminalConnected,
     terminalWritable,
     supervisorHandle,

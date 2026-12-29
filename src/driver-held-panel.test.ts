@@ -6,8 +6,9 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import { readHeldSessions } from './driver-held-sessions'
+import { holdFact } from './driver-facts'
 import { runDriverPass } from './driver-runner'
-import { readHolds, type DriverWiringDeps } from './driver-wiring'
+import { readCoordinators, readHolds, type DriverWiringDeps } from './driver-wiring'
 import { actSettings, FakeWorld, MINUTE, passDeps, pluginSettings, policyWith, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import type { MindMapNode, SupervisorSnapshot } from './protocol'
 import type { GateDef } from './driver-types'
@@ -36,14 +37,14 @@ async function setup(...list: Array<[FakeSession, FakeTree]>) {
   world.add(...list)
   world.projects = [{ id: 'p1', displayName: 'Example', kind: 'git', sourceRepoIds: ['/repos/example'] }]
   const known = new Set(['agent list', 'terminal list', 'project list', 'worktree list'])
-  const cli = async (args: string[]): Promise<unknown> => (known.has(args.slice(0, 2).join(' ')) ? world.cli(args) : {})
+  const cli = async (args: string[]): Promise<unknown> => (known.has(args.slice(0, 2).join(' ')) || args[0] === 'orchestration' ? world.cli(args) : {})
   const w = await mountWorker(
     { default: (orca) => activate(orca, { paths, cli: cli as never, probeLock: async () => false, disableTimers: true }), deactivate },
     { host: mockHost({ settings: { supervisorTerminal: '', clockEnabled: false } }) }
   )
   const wiring = { settings: () => pluginSettings(), paths: () => paths } as DriverWiringDeps
   const pass = async (): Promise<void> => {
-    await runDriverPass(passDeps(world, stateDir, { settings: actSettings({ driverRunGates: true, driverDriveChats: true }), holds: (lists) => readHolds(wiring, lists) }))
+    await runDriverPass(passDeps(world, stateDir, { settings: actSettings({ driverRunGates: true, driverDriveChats: true, driverActProjects: 'example,other' }), coordinators: () => readCoordinators({ paths: () => paths, cli: cli as never }), holds: (lists) => readHolds(wiring, lists) }))
     world.now += 2 * MINUTE
   }
   const nodes = async (): Promise<MindMapNode[]> => Object.values(((await w.request('supervisor.refresh')) as SupervisorSnapshot).nodes).filter((n) => n.kind === 'agent')
@@ -215,3 +216,78 @@ describe('a pause made in the panel', () => {
     assert.deepEqual(world.sent, [])
   })
 })
+
+describe('the workers of a paused coordinator', () => {
+  const orchestration = (rows: Record<string, unknown>) => (args: readonly string[]) => (args[0] === 'orchestration' ? rows[args[1]] : undefined)
+  const WORKERS = { 'worker-list': { workers: [{ terminal: 'term_w', projection: { parent: 'term_c' } }, { terminal: 'term_v', runId: 'r1' }] }, 'run-list': { runs: [{ id: 'r1', coordinator_handle: 'term_w' }] } }
+  const sessions = (): Array<[FakeSession, FakeTree]> => ['c', 'w', 'v', 'n'].map((id) => [session(id, { handle: `term_${id}` }), DIRTY])
+
+  for (const kind of ['agent', 'project'] as const) {
+    it(`are held by the driver as the map shows them: paused by ${kind}`, async () => {
+      const { world, w, pass, paused, click } = await setup(...sessions())
+      world.orchestration = orchestration(WORKERS)
+      // The workers are in another project than their coordinator.
+      for (const s of world.sessions.slice(1)) s.project = 'other'
+      world.projects.push({ id: 'p2', displayName: 'other', kind: 'git', sourceRepoIds: ['/repos/other'] })
+      if (kind === 'agent') await click('c')
+      else await w.request('supervisor.togglePause', { kind, id: 'example' })
+      assert.deepEqual(await paused(), [['c', true], ['n', false], ['v', true], ['w', true]])
+      await pass()
+      assert.deepEqual(world.sent.map((n) => n.identity.sessionId), ['n'])
+      if (kind === 'agent') await click('c')
+      else await w.request('supervisor.togglePause', { kind, id: 'example' })
+      world.now += 60 * MINUTE
+      await pass()
+      assert.deepEqual([...new Set(world.sent.map((n) => n.identity.sessionId))].sort(), ['c', 'n', 'v', 'w'])
+    })
+  }
+
+  it('are held as soon as the coordinator is paused, before a pass sees them, and also when their own list is on a later page', async () => {
+    const { paths, world, click, w } = await setup(...sessions())
+    world.orchestration = (args) => {
+      if (args[1] !== 'worker-list') return { runs: [] }
+      return args.includes('--cursor') ? { workers: [{ terminal: 'term_w', coordinatedFrom: 'term_c' }] } : { workers: [], nextCursor: 'p2' }
+    }
+    await click('c')
+    const held = readHolds({ settings: () => pluginSettings(), paths: () => paths })
+    assert.ok('sources' in held)
+    const isHeld = (id: string) => holdFact({ key: `local:${id}`, host: 'local', sessionId: id, kind: 'terminal', project: 'example', worktreePath: `/work/${id}`, handle: `term_${id}` }, held.sources).agentPaused
+    assert.deepEqual(['c', 'w', 'n'].map(isHeld), [true, true, false])
+    const nodes = Object.values(((await w.request('supervisor.refresh')) as SupervisorSnapshot).nodes)
+    assert.deepEqual(['c', 'w', 'n'].map((id) => nodes.find((n) => n.sessionId === id)?.pausedBy), [undefined, 'coordinator', undefined])
+  })
+
+  it('show the pause of their own project too, when they are drawn under a coordinator of another', async () => {
+    const { world, w, pass, paused } = await setup(...sessions().slice(0, 2))
+    world.orchestration = orchestration(WORKERS)
+    world.sessions[1].project = 'other'
+    world.projects.push({ id: 'p2', displayName: 'other', kind: 'git', sourceRepoIds: ['/repos/other'] })
+    await w.request('supervisor.togglePause', { kind: 'project', id: 'other' })
+    assert.deepEqual(await paused(), [['c', false], ['w', true]])
+    await pass()
+    assert.deepEqual(world.sent.map((n) => n.identity.sessionId), ['c'])
+  })
+
+  it('are not known when Orca does not say whose workers there are: nothing is sent', async () => {
+    const { world, pass, click } = await setup(...sessions())
+    await click('c')
+    world.orchestration = () => {
+      throw new Error('no answer')
+    }
+    await pass()
+    assert.equal(world.sent.length, 0)
+    await click('c')
+    await pass()
+    assert.ok(world.sent.length > 0, 'without a pause nobody asks')
+  })
+
+  it('stay free when the supervisor is their coordinator and its project is paused', async () => {
+    const { world, w, pass } = await setup([session('sup', { handle: 'term_sup' }), DIRTY], [session('w', { handle: 'term_w', project: 'other' }), DIRTY])
+    world.projects.push({ id: 'p2', displayName: 'other', kind: 'git', sourceRepoIds: ['/repos/other'] })
+    world.orchestration = orchestration({ 'worker-list': { workers: [{ terminal: 'term_w', projection: { parent: 'term_sup' } }] }, 'run-list': { runs: [] } })
+    await w.request('supervisor.togglePause', { kind: 'project', id: 'example' })
+    await pass()
+    assert.deepEqual(world.sent.map((n) => n.identity.sessionId), ['w'])
+  })
+})
+

@@ -198,8 +198,8 @@ export class FakeWorld {
     }
   }
 
-  /** What `orchestration` commands answer. */
-  orchestration: (args: readonly string[]) => unknown = () => ({})
+  /** What an `orchestration` command answers. */
+  orchestration: (args: readonly string[]) => unknown = () => ({ runs: [], workers: [] })
 
   readonly cli: CliRunner = async (args) => {
     this.onCli(args)

@@ -25,6 +25,8 @@ export interface MindMapNode {
   updatedAt?: number
   badge?: string
   paused?: boolean
+  /** Session nodes only. It is paused with its project or with the session that coordinates it, so its own button does nothing. */
+  pausedBy?: 'project' | 'coordinator'
   /** Session nodes only. The stored pause its button lifts, or the name a new pause gets, when that is not its present terminal handle (or node ID). */
   pauseKey?: string
   /**

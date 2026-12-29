@@ -61,9 +61,11 @@ import {
 } from './supervisor-home'
 import { writePrReviewConfig } from './pr-review'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
-import type { PluginSettings, SupervisorSnapshot } from './protocol'
+import type { MindMapNode, PluginSettings, SupervisorSnapshot } from './protocol'
 import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } from './session-states'
-import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses, type HeldSessions } from './driver-held-sessions'
+import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses } from './driver-held-sessions'
+import { isPausedAsWorker } from './driver-facts'
+import { withProjects } from './coordinator-links'
 import { holdsAsStored, registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
@@ -818,40 +820,34 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     if (pausedState.error) snapshotErrors.push(pausedState.error)
     const pausedProjectSet = new Set(pausedState.projects)
     const pausedAgentSet = new Set(pausedState.agents)
-    let heldSessions: HeldSessions = new Map()
+    const stored = holdsAsStored({ settings: () => settings, paths: () => paths })
+    let holds: ReturnType<typeof bindShownHolds> = { held: new Map(), sources: stored }
     try {
-      heldSessions = readHeldSessions(paths.stateDir)
-      heldSessions = bindShownHolds(paths.stateDir, holdsAsStored({ settings: () => settings, paths: () => paths }), Object.values(collected.nodes).filter((n) => n.kind === 'agent'))
+      holds = { ...holds, held: readHeldSessions(paths.stateDir) }
+      const projectsAt = (handle: string): string[] => agentNodes.filter((n) => n.terminalHandle === handle).flatMap((n) => collected.nodes[n.projectId ?? '']?.label ?? [])
+      holds = bindShownHolds(paths.stateDir, stored, agentNodes, collected.coordinators && withProjects(collected.coordinators, projectsAt))
     } catch (err: unknown) {
       snapshotErrors.push(`Whose the pauses are could not be read or stored, so some may be shown by terminal only: ${errorMessage(err)}`)
     }
+    const { held: heldSessions } = holds
     const shownPauses = new Set<string>()
 
-    const markDescendantsPaused = (nodeId: string, visited = new Set<string>()) => {
-      if (visited.has(nodeId)) return
-      visited.add(nodeId)
-      const node = collected.nodes[nodeId]
-      if (!node) return
+    const showPaused = (node: MindMapNode, by?: MindMapNode['pausedBy']): void => {
       node.paused = true
       node.badge = 'paused'
-      for (const cid of node.childrenIds || []) {
-        markDescendantsPaused(cid, visited)
-      }
+      if (by) node.pausedBy = by
     }
-
-    for (const node of Object.values(collected.nodes)) {
-      if (node.kind === 'project') {
-        // An excluded project is not supervised, so it is never shown as paused.
-        if (!node.excluded && pausedProjectSet.has(slugProject(node.label))) {
-          markDescendantsPaused(node.id)
-        }
-      } else if (node.kind === 'agent') {
-        // Held as in the driver: under its present handle or node, and by a pause made for it under another.
-        const { keys, button } = pausesOf(node, pausedAgentSet, heldSessions)
-        if (button !== (node.terminalHandle || node.id)) node.pauseKey = button
-        for (const key of keys) shownPauses.add(key)
-        if (keys.length > 0) markDescendantsPaused(node.id)
-      }
+    // An excluded project is not supervised, so it is never shown as paused.
+    const isPausedProject = (node: MindMapNode | undefined): boolean => node?.kind === 'project' && !node.excluded && pausedProjectSet.has(slugProject(node.label))
+    for (const node of Object.values(collected.nodes)) if (isPausedProject(node)) showPaused(node)
+    for (const node of agentNodes) {
+      // Held as in the driver: under its present handle or node, by a pause made for it under another, with its project or with its coordinator.
+      const { keys, button } = pausesOf(node, pausedAgentSet, heldSessions)
+      if (button !== (node.terminalHandle || node.id)) node.pauseKey = button
+      for (const key of keys) shownPauses.add(key)
+      const isWorkerOfPaused = !pausedState.error && isPausedAsWorker(node.terminalHandle, holds.sources)
+      const by = isPausedProject(collected.nodes[node.projectId ?? '']) ? 'project' : isWorkerOfPaused ? 'coordinator' : undefined
+      if (keys.length > 0 || by) showPaused(node, by)
     }
 
     listedNow = collected.listedSessions

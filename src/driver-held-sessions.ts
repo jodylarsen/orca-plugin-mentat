@@ -8,13 +8,15 @@
  * - every session under the handle such a session has now, or had last: whoever is seen there is bound too.
  *   So a terminal stays held through `/clear`, which gives its agent another ID, and through a reconnect,
  *   which gives it another handle, in any order.
+ * A pause is also for the workers of a session it holds: whose they are is kept here too.
  *
  * Being bound only ever adds sessions. One held too many is seen as paused and can be resumed; one
  * held too few gets a message the owner had stopped.
  */
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { questionHandle, questionProject, readTextIfPresent, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
+import { FOLDER_AGENTS_LABEL, HIDDEN_FOLDER_AGENTS_LABEL, withProjects, type Coordinators } from './coordinator-links'
+import { folderSessionIdentity, questionHandle, questionProject, readTextIfPresent, sessionIdentity, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
 import { cleanText } from './driver-scrub'
 import { driverPaths, writeJsonAtomic } from './driver-store'
 
@@ -39,6 +41,8 @@ interface HeldMemory {
    */
   whole: boolean
   holds: HeldSessions
+  /** Whose workers there were when a pass or the mind map last read that. */
+  coordinators: Coordinators
 }
 
 type Json = Readonly<Record<string, unknown>>
@@ -70,20 +74,32 @@ function parseEntry(key: string, value: unknown): HeldEntry {
   return { sessions, ...(handles ? { handles: handles as Record<string, string> } : {}), ...(text(label) ? { label: text(label) } : {}) }
 }
 
+function parseCoordinators(value: unknown): Coordinators {
+  if (value === undefined) return new Map()
+  if (!isObject(value)) throw new Error('the remembered coordinators are no list')
+  return new Map(
+    Object.entries(value).map(([worker, raw]) => {
+      const { handle, projects } = isObject(raw) ? raw : {}
+      if (!text(handle) || !Array.isArray(projects) || !projects.every(text)) throw new Error('a remembered coordinator has no handle or projects')
+      return [worker, { handle: handle as string, projects }]
+    })
+  )
+}
+
 /** Throws when the file is there and cannot be used: who is held is then not known. */
 function readMemory(stateDir: string): HeldMemory {
   const stored = readTextIfPresent(heldSessionsFile(stateDir))
-  if (stored === null) return { whole: false, holds: new Map() }
+  if (stored === null) return { whole: false, holds: new Map(), coordinators: new Map() }
   const raw: unknown = JSON.parse(stored)
   if (!isObject(raw) || raw.schema !== SCHEMA || !isObject(raw.holds)) throw new Error('the file held-sessions.json does not hold a list of holds')
-  return { whole: raw.whole === true, holds: new Map(Object.entries(raw.holds).map(([key, value]) => [key, parseEntry(key, value)])) }
+  return { whole: raw.whole === true, holds: new Map(Object.entries(raw.holds).map(([key, value]) => [key, parseEntry(key, value)])), coordinators: parseCoordinators(raw.coordinators) }
 }
 
 /** Throws like the reading of the memory does. */
 export const readHeldSessions = (stateDir: string): HeldSessions => readMemory(stateDir).holds
 
-function writeMemory(stateDir: string, { whole, holds }: HeldMemory): void {
-  writeJsonAtomic(heldSessionsFile(stateDir), { schema: SCHEMA, ...(whole ? { whole } : {}), holds: Object.fromEntries(holds) })
+function writeMemory(stateDir: string, { whole, holds, coordinators }: HeldMemory): void {
+  writeJsonAtomic(heldSessionsFile(stateDir), { schema: SCHEMA, ...(whole ? { whole } : {}), holds: Object.fromEntries(holds), ...(coordinators.size > 0 ? { coordinators: Object.fromEntries(coordinators) } : {}) })
 }
 
 /** The node of the mind map a session is in. Two sessions of one pane have the same one. */
@@ -178,20 +194,36 @@ function boundHolds(sources: HoldSources, known: HeldSessions, seen: readonly Se
     .map(([key, name]) => [key, key.startsWith(PROJECT_PREFIX) ? PROJECT_ENTRY : bind(known.get(key), name, seen)])
 }
 
+/** The project of the session at a handle, as a pause of it is stored. One in no repository is under a node the mind map made up. */
+function projectsByHandle({ agents, terminals }: SessionLists): (handle: string) => string[] {
+  const listed = new Map(
+    agents.flatMap((agent): Array<[string, string[]]> => {
+      const terminal = terminalOf(agent, terminals)
+      const identity = sessionIdentity(agent, terminal, LOCAL_HOST)
+      if (identity?.handle) return [[identity.handle, [identity.project]]]
+      const inFolder = folderSessionIdentity(agent, terminal, LOCAL_HOST)?.handle
+      return inFolder ? [[inFolder, [FOLDER_AGENTS_LABEL, HIDDEN_FOLDER_AGENTS_LABEL]]] : []
+    })
+  )
+  return (handle) => listed.get(handle) ?? []
+}
+
 /** What is remembered, brought in line with the holds that are stored now. */
 function remember(stateDir: string, sources: HoldSources, lists: SessionLists): HeldMemory {
-  const { whole, holds: known } = readMemory(stateDir)
+  const before = readMemory(stateDir)
+  const { whole, holds: known } = before
   const projects = [...sources.pausedProjects].map((slug): [string, HeldEntry] => [PROJECT_PREFIX + slug, PROJECT_ENTRY])
   const next = new Map([...projects, ...boundHolds(sources, known, seenIn(lists))])
   const isSame = next.size === known.size && [...next].every(([key, entry]) => isDeepStrictEqual(known.get(key), entry))
   // Also when nothing is held: a memory that is not whole means that nobody knows.
-  const memory = { whole: whole || !sources.unread, holds: next }
-  if (!isSame || memory.whole !== whole) writeMemory(stateDir, memory)
+  const coordinators = lists.coordinators ? withProjects(lists.coordinators, projectsByHandle(lists)) : before.coordinators
+  const memory = { whole: whole || !sources.unread, holds: next, coordinators }
+  if (!isSame || memory.whole !== whole || !isDeepStrictEqual(coordinators, before.coordinators)) writeMemory(stateDir, memory)
   return memory
 }
 
 /** The holds as they were read, with what is remembered of those that were not, and the sessions and handles bound to them. */
-function joined(sources: HoldSources, { holds }: HeldMemory): HoldSources {
+function joined(sources: HoldSources, { holds, coordinators }: HeldMemory): HoldSources {
   const remembered = [...holds.keys()].filter((key) => isUnread(key, sources) && !isOfExcluded(key, sources))
   const rest = (prefix: string): StoredHold[] => remembered.filter((key) => key.startsWith(prefix)).map((key) => [key, nameOf(key)])
   const pauses = [...storedPauses(sources), ...rest(PAUSE_PREFIX)]
@@ -203,6 +235,7 @@ function joined(sources: HoldSources, { holds }: HeldMemory): HoldSources {
     pausedProjects: new Set([...sources.pausedProjects, ...rest(PROJECT_PREFIX).map(([, slug]) => slug)]),
     pausedAgents: namesOf(pauses),
     openQuestionHandles: namesOf(questions),
+    coordinators,
     heldSessions: { paused: sessionsOf(pauses), asked: sessionsOf(questions) }
   }
 }
@@ -250,12 +283,13 @@ export function heldWithoutMemory(stateDir: string, sources: HoldSources): HeldN
  */
 export function noteAgentPause(stateDir: string, name: string, paused: boolean, shown: readonly PauseNode[] = [], click?: PauseClick): void {
   const key = pauseHoldKey(name)
-  const { whole, holds: known } = readMemory(stateDir)
+  const memory = readMemory(stateDir)
+  const known = memory.holds
   const others = [...known].filter(([k]) => k !== key)
   // What is remembered of a pause that was lifted meanwhile is not carried into a new one.
   const before = click?.wasPaused ? known.get(key) : undefined
   const entry = paused ? [[key, bind(click?.sessionId ? withClicked(before, click.sessionId, shown) : before, name, seenOnMap(shown))] as const] : []
-  if (known.has(key) || entry.length > 0) writeMemory(stateDir, { whole, holds: new Map([...others, ...entry]) })
+  if (known.has(key) || entry.length > 0) writeMemory(stateDir, { ...memory, holds: new Map([...others, ...entry]) })
 }
 
 export interface PauseClick {
@@ -276,10 +310,11 @@ function withClicked(entry: HeldEntry | undefined, clicked: string, shown: reado
 /** The owner paused or resumed a project in the panel: noted at once, like the pause of a session. `name`: as it is stored. */
 export function noteProjectPause(stateDir: string, name: string, paused: boolean): void {
   const key = PROJECT_PREFIX + name
-  const { whole, holds: known } = readMemory(stateDir)
+  const memory = readMemory(stateDir)
+  const known = memory.holds
   if (known.has(key) === paused) return
   const others = [...known].filter(([k]) => k !== key)
-  writeMemory(stateDir, { whole, holds: new Map(paused ? [...others, [key, PROJECT_ENTRY]] : others) })
+  writeMemory(stateDir, { ...memory, holds: new Map(paused ? [...others, [key, PROJECT_ENTRY]] : others) })
 }
 
 // ---------------------------------------------------------------------------
@@ -312,15 +347,16 @@ function seenOnMap(nodes: readonly PauseNode[]): SeenSession[] {
 /**
  * What is remembered, with the sessions the map shows under the name of a hold, a pause or an open
  * question, bound to it, as a pass does: while the driver is off only the map sees them. Written outside
- * the lock, like `noteAgentPause`.
+ * the lock, like `noteAgentPause`. `coordinators`: whose workers the map read; null when it could not.
+ * `sources`: the holds with what is bound to them.
  */
-export function bindShownHolds(stateDir: string, sources: HoldSources, nodes: readonly PauseNode[]): HeldSessions {
-  const { whole, holds: known } = readMemory(stateDir)
+export function bindShownHolds(stateDir: string, sources: HoldSources, nodes: readonly PauseNode[], coordinators: Coordinators | null): { held: HeldSessions; sources: HoldSources } {
+  const memory = readMemory(stateDir)
+  const known = memory.holds
   const changed = boundHolds(sources, known, seenOnMap(nodes)).filter(([key, entry]) => entry !== known.get(key) && !key.startsWith(PROJECT_PREFIX))
-  if (changed.length === 0) return known
-  const next = new Map([...known, ...changed])
-  writeMemory(stateDir, { whole, holds: next })
-  return next
+  const next = { ...memory, holds: new Map([...known, ...changed]), coordinators: coordinators ?? memory.coordinators }
+  if (changed.length > 0 || !isDeepStrictEqual(next.coordinators, memory.coordinators)) writeMemory(stateDir, next)
+  return { held: next.holds, sources: joined(sources, next) }
 }
 
 /**
