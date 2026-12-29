@@ -6,6 +6,8 @@
  * job can come at any time without being lost.
  */
 import { isDeepStrictEqual } from 'node:util'
+import { chatReadsText } from './driver-chat-message'
+import type { ChatReadCounts } from './driver-chat-types'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
@@ -21,6 +23,7 @@ import {
   eachLimited,
   goneIdentity,
   heldDoubleOf,
+  readChatMessages,
   readWorld,
   sessionLabel,
   shadowOf,
@@ -266,7 +269,7 @@ function enterLostMessages(run: PassRun, records: readonly DriverRecord[]): void
   }
 }
 
-async function judgeSessions(run: PassRun, bench: Bench): Promise<void> {
+async function judgeSessions(run: PassRun, bench: Bench): Promise<ChatReadCounts> {
   const { deps, world } = run
   const listed = listRecords(deps.paths, run.now)
   for (const error of listed.errors) storeFailed(run, error)
@@ -276,7 +279,9 @@ async function judgeSessions(run: PassRun, bench: Bench): Promise<void> {
   const gone = goneTargets(run, listed.records, driven)
   // A record whose time is over hands nothing on, also when no pass came to archive it in time.
   const inTime = new Map([...records].filter(([, record]) => !gone.over.includes(record)))
-  await eachLimited([...liveTargets(world, driven, records), ...gone.targets], CONCURRENCY, async (target) => {
+  const live = liveTargets(world, driven, records)
+  const chats = await readChatMessages(deps, world, live, run.now)
+  await eachLimited([...live, ...gone.targets], CONCURRENCY, async (target) => {
     try {
       const record = records.get(target.identity.key) ?? null
       const remote = await collectRemoteFacts(run.ctx, target, record)
@@ -292,6 +297,7 @@ async function judgeSessions(run: PassRun, bench: Bench): Promise<void> {
     }
   })
   archiveAll(run, gone.over)
+  return chats
 }
 
 const hasNews = ({ decision: { alarms, actions } }: Outcome): boolean => alarms.length > 0 || actions.some((a) => a.kind === 'escalate')
@@ -434,6 +440,7 @@ interface Work {
   projectProblems?: string[]
   /** Set when the pass got as far as sending. */
   sending?: { health?: SenderHealth }
+  chats?: ChatReadCounts
 }
 
 async function passUnderLock(given: DriverPassDeps, policy: PolicyState, first: FolderNote, now: number): Promise<Work> {
@@ -456,7 +463,7 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, first: 
   const run: PassRun = { deps, ctx, rules: policy.config, policySha256: policy.approvedSha256, now, world, errors: [...world.problems, ...world.warnings], blocked: (first.unsafe ? first.problem : null) ?? world.problems[0] ?? null, outcomes: new Map(), judgedWith: new Map(), changed: false, sent: 0, refused: 0, started: 0, waitingForSender: 0, simulated: { sent: 0, refused: 0, started: 0 } }
   deps.onStep?.('reading and judging the work of each session')
   const bench: Bench = { ctx, world, unsafeFolder: first.unsafe }
-  await judgeSessions(run, bench)
+  const chats = await judgeSessions(run, bench)
   const folder = lookAgain(run, first)
   notifyNews(run)
   deps.onStep?.('sending messages and starting gate runs')
@@ -464,7 +471,7 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, first: 
   const forges = noteForges(run, lastBeat?.forges)
   const projectProblems = projectNameProblems({ settings: deps.settings, rules: policy.config, repos: world.repos })
   const health = noteSender(run, lastBeat?.noSender)
-  return { run, bench: { ...bench, unsafeFolder: folder.unsafe }, folder, forges, projectProblems, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
+  return { run, chats, bench: { ...bench, unsafeFolder: folder.unsafe }, folder, forges, projectProblems, sending: { ...(health ? { health } : {}) }, ...(runtimeId !== undefined ? { runtimeId } : {}) }
 }
 
 /** The pass's own report: heartbeat and view. Both are written also when the pass ended early. */
@@ -482,7 +489,7 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
   const standstill = noteStandstill(deps, work, lastBeat?.standstill, errors)
   const leftOut = run ? sessionsWithNews(run, { observed: true }).length : 0
   const notNotified = run && (leftOut > 0 || deps.settings.mode === 'observe') ? { notNotified: leftOut } : {}
-  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified, ...(forges.length > 0 ? { forges } : {}), ...(noSender ? { noSender } : {}), ...(standstill ? { standstill } : {}), ...(folder ? { folder } : {}) }
+  const beat: DriverHeartbeat = { at: now, durationMs, sessions: outcomes?.length ?? 0, errors, pid: deps.pid, ...(runtimeId !== undefined ? { runtimeId } : {}), ...notNotified, ...(forges.length > 0 ? { forges } : {}), ...(noSender ? { noSender } : {}), ...(standstill ? { standstill } : {}), ...(folder ? { folder } : {}), ...(work.chats ? { chats: work.chats } : {}) }
   try {
     writeHeartbeat(deps.paths, beat)
     deps.memory.standstill = undefined
@@ -490,7 +497,7 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
     deps.memory.standstill = standstill ?? { passes: 0 }
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
-  const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, folder: folder?.text ?? '', ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
+  const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, folder: folder?.text ?? '', ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.chats ? { chats: chatReadsText(work.chats) } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
   const look = run && work.bench && { ...work.bench, settings: run.deps.settings, outcomes: [...run.outcomes.values()] }
   const rows = look ? checkRows(look, now) : off ? [] : undefined
   return { view, ...(rows ? { rows } : {}), ...(look ? { look } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: (run?.changed ?? false) || (work.folder?.isNews ?? false), sent: run?.sent ?? 0, started: run?.started ?? 0, errors }

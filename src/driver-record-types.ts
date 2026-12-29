@@ -87,6 +87,18 @@ export interface DriverIntent {
   binding?: GateBinding
 }
 
+/** What the driver read a chat's last message as, when it had the whole of it. */
+export interface ChatReading {
+  /** sha256 of the parts of Orca's list row that say which message it was. */
+  message: string
+  /** Key of the work it was judged for. */
+  work: string
+  /** By the rule it gave, or `neither`. */
+  as: 'asked-owner' | 'agent-blocked' | 'neither'
+  /** The blocker as it is shown, redacted: only for `agent-blocked`. */
+  reason?: string
+}
+
 export interface DriverRecord {
   schema: 1
   /** `${host}:${sessionId}`. */
@@ -144,6 +156,8 @@ export interface DriverRecord {
   step?: DueStep
   roundCap?: RoundCap // The fix-round cap the work is held at.
   unread?: UnreadStretch
+  /** Chats: the last whole reading. It stands in while that same message cannot be read. */
+  chatReading?: ChatReading
   /** What the work waits for in its state (the rule, and which of its reasons) and since when. Only in a state that can stall. */
   wait?: { on: string; since: number }
   /** Criteria the merge went ahead without (`DriverDecision.unverified`). */

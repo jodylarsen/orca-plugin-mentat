@@ -175,6 +175,10 @@ export class FakeWorld {
   /** Called when a message goes out: a test can change the world before the next one. */
   onSend: (request: NudgeRequest) => void = () => {}
   sendResult: NudgeSendResult | Error = { result: 'sent', requestId: 'req-1' }
+  /** What `agent read` gives, by session ID: an answer, or a failure. A session without one cannot be read. */
+  conversations = new Map<string, unknown>()
+  /** The sessions `agent read` was asked about. */
+  readonly chatsAsked: string[] = []
   /** What `git config --list -z` prints, in every worktree. */
   gitConfig: () => string = () => ''
   /** Called with each CLI call before it is answered: a test can change the world half way. */
@@ -206,6 +210,13 @@ export class FakeWorld {
     if (args[0] === 'orchestration') return this.orchestration(args) ?? {}
     const call = args.slice(0, 2).join(' ')
     if (call === 'agent list') return { agents: [...this.sessions.map((s) => agentRow(s)), ...this.extraAgents], truncated: this.truncated }
+    if (call === 'agent read') {
+      const id = String(args[2]).replace(/^orca_session_id:/, '')
+      this.chatsAsked.push(id)
+      const answer = this.conversations.get(id) ?? new Error('no conversation')
+      if (answer instanceof Error) throw answer
+      return answer
+    }
     if (call === 'terminal list') return { terminals: [...this.sessions.filter((s) => s.kind === 'terminal').map(terminalRow), ...this.extraTerminals] }
     if (call === 'worktree ps') {
       if (this.waitsFail) throw new Error('no answer')
@@ -233,6 +244,21 @@ export class FakeWorld {
     return { stderr: '', ...gitAnswer(t, args.join(' ')) }
   }
 }
+
+/** What `agent read` gives of a chat that ended its turn with this message. */
+export const conversation = (id: string, message: string, over: Record<string, unknown> = {}): Record<string, unknown> => ({
+  orcaSessionId: id,
+  kind: 'chat',
+  agent: 'claude',
+  source: 'chat',
+  entries: [{ kind: 'message', role: 'user', text: 'Please go on.' }, { kind: 'tool', name: 'Bash', state: 'completed' }, { kind: 'message', role: 'assistant', text: message }],
+  limited: true,
+  state: 'done',
+  ...over
+})
+
+/** The start of a chat's message as `agent list` gives it. */
+export const listed = (message: string): string => message.split(/\s+/).filter(Boolean).join(' ').slice(0, 200).trimEnd()
 
 const paneKey = (s: FakeSession): string => s.pane ?? `tab-${s.id}:leaf-${s.id}`
 

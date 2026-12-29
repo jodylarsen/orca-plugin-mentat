@@ -8,7 +8,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { UnreadStretch } from './driver-forge-types'
-import type { DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import type { ChatReading, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { siblingNote } from './driver-listed-twice'
 import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
@@ -444,6 +444,7 @@ interface Outcome {
   holds: DriverHold[]
   alarmKeys: string[]
   escalated: string[]
+  chatReading?: ChatReading
 }
 
 const withoutUndefined = <T extends object>(value: T): T => Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T
@@ -485,6 +486,8 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     ...(outcome.slotWait ? { slotWait: outcome.slotWait } : {}),
     ...(outcome.excusedUntil !== undefined ? { excusedUntil: outcome.excusedUntil } : {}),
     ...(outcome.unread ? { unread: outcome.unread } : {}),
+    // A pass that has not the whole message leaves the last reading, which names its message, as it is.
+    ...(outcome.chatReading ? { chatReading: outcome.chatReading } : {}),
     ...(outcome.wait ? { wait: outcome.wait } : {}),
     ...(outcome.escalationOpen ? { escalationOpen: true as const } : {}),
     ...(outcome.step ? { step: outcome.step } : {}),
@@ -515,7 +518,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
   const facts = known ? withKnownMerge(given.facts, known) : given.facts
   const input: DecideInput = { ...given, facts }
   const ctx = buildContext(input, base, resolved)
-  const { verdict: ruled, roundCap, workStep, finished } = withBaseNote(applyRules(ctx), ctx)
+  const { verdict: ruled, roundCap, workStep, finished, chatReading } = withBaseNote(applyRules(ctx), ctx)
   // The key of the state the rules gave: at a nudge cap it stays the key the nudges were counted for.
   const factsKey = computeFactsKey(ruled.state, facts, {
     asksForGates: ctx.criteria.some((c) => c.kind === 'gates-pass'),
@@ -585,6 +588,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
     ...(slotWait ? { slotWait } : {}),
     ...(excusedUntil !== undefined ? { excusedUntil } : {}),
     ...(unread ? { unread } : {}),
+    ...(chatReading ? { chatReading } : {}),
     ...(wait ? { wait } : {}),
     escalationOpen: isOpen,
     tip,

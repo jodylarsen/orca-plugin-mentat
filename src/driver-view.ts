@@ -36,6 +36,8 @@ export interface ViewInput {
   previous?: DriverView
   /** How the pass's requests to the forges ended; absent when it did not get that far. */
   forges?: readonly ForgeHostReads[]
+  /** The line about the chats Orca lists only in part, or ''; absent when the pass did not get that far. */
+  chats?: string
   /** Why messages wait for a sender, or '' when none does; absent when the pass did not get that far. */
   noSender?: string
   /** That the driver closed its folder, or '' when it did not of late; absent when the pass was skipped. */
@@ -151,6 +153,12 @@ function senderPart({ noSender, off, previous, settings, now }: ViewInput): Pick
   return text ? { noSender: text } : {}
 }
 
+/** The line about the chats, kept in the same way. */
+function chatsPart({ chats, off, previous, settings, now }: ViewInput): Pick<DriverView, 'chats'> {
+  const text = chats ?? (!off && previous && observedLately(previous, settings, now) ? previous.chats : '')
+  return text ? { chats: text } : {}
+}
+
 /** The line about the driver's folder. It is about no session, so it also stays while the driver is off. */
 function folderPart({ folder, previous }: ViewInput): Pick<DriverView, 'folder'> {
   const text = folder ?? previous?.folder
@@ -180,6 +188,7 @@ export function buildDriverView(input: ViewInput): DriverView {
     ...sessionPart(input),
     ...forgePart(input),
     ...senderPart(input),
+    ...chatsPart(input),
     ...folderPart(input),
     ...namesPart(input),
     gates: policy.view,

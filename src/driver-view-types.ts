@@ -180,6 +180,8 @@ export interface DriverView {
   escalationTotal?: number
   /** The forge hosts the last pass read pull requests from, or would have. */
   forges?: ForgeHostView[]
+  /** How the last pass learned the messages of the chats Orca lists only in part, and why some are held: the line that says so. */
+  chats?: string
   /** Messages of the last pass wait because there is no supervisor session to send them as: the line that says so. */
   noSender?: string
   /** The driver closed its own folder, which others could write in, in the last days: the line that says so. */

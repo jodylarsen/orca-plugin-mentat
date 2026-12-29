@@ -349,7 +349,7 @@
       {
         "key": "driverMode",
         "title": "Session driver: mode",
-        "description": "off, observe or act. off: the driver does not run. observe: it reads every session's work and records what it would do, and sends nothing. act: it also sends messages to idle sessions, only in the projects listed in \"projects it may act in\" (driverActProjects). Any other value is read as observe.",
+        "description": "off, observe or act. off: the driver does not run. observe: it reads every session's work and records what it would do, and sends nothing. act: it also sends messages to idle sessions, only in the projects listed in \"projects it may act in\" (driverActProjects). Any other value is read as observe. In every mode but off the driver reads the newest entries of the conversation of a chat with a long last message, because Orca lists only its start. It keeps only the end of that message, in memory, and in its records at most the words of a blocker the agent reports. Excluding or pausing the project stops the reading.",
         "type": "string",
         "default": "observe",
         "maxLength": 20
@@ -422,7 +422,7 @@
       {
         "key": "driverDriveChats",
         "title": "Session driver: act on chats",
-        "description": "Off: chats are only observed. The driver shows the state of their work, sends them nothing and runs no gates for them, because it cannot see whether you have unsent text in a chat. On: chats are treated like terminals, except that one whose last message Orca lists only in part (about 200 characters or longer) still gets no message and no gate run. A message can arrive while you are typing there.",
+        "description": "Off: chats are only observed. The driver shows the state of their work, sends them nothing and runs no gates for them, because it cannot see whether you have unsent text in a chat. On: chats are treated like terminals, but a chat whose whole last message could not be read gets no message and no gate run. A message can arrive while you are typing there. This setting does not decide what is read. In every mode but off the driver reads the newest entries of the conversation of a chat with a long last message, because Orca lists only its start. It keeps only the end of that message, in memory, and in its records at most the words of a blocker the agent reports. Excluding or pausing the project stops the reading.",
         "type": "boolean",
         "default": false
       },

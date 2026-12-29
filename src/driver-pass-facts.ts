@@ -3,6 +3,9 @@
  * who is who, what holds a session back, and the facts about one session's worktree, pull request and
  * review. Nothing is written or sent here. A read that fails is unknown, never "none".
  */
+import { createChatMemory, messageIdOf, needsReading, pruneChats, readChatAgain, readChats, type ChatMemory, type ChatRead } from './driver-chat-message'
+import type { ChatReadCounts } from './driver-chat-types'
+import type { CutMessage } from './session-driver-guards'
 import type { FolderTold } from './driver-folder-health'
 import type { CoordinatorLinks } from './coordinator-links'
 import {
@@ -86,6 +89,8 @@ export interface DriverMemory {
   folder: FolderTold
   /** Per session key: takes the marks of news that was withheld out of its record, while that could not be done in the store. */
   untold: Map<string, (record: DriverRecord) => DriverRecord>
+  /** The ends of the chats' messages that were read whole. */
+  chats: ChatMemory
 }
 
 /** What stands in for a record's nudges in observe mode, where the record itself gets none. */
@@ -96,7 +101,7 @@ export interface SimulatedNudges {
 }
 
 export function createDriverMemory(): DriverMemory {
-  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set(), repoNames: null, folder: {}, untold: new Map() }
+  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set(), repoNames: null, folder: {}, untold: new Map(), chats: createChatMemory() }
 }
 
 /** A copy that can be written to with no effect on the memory the passes and the events of the sessions share. */
@@ -165,6 +170,8 @@ export interface World {
   repos: RepoNamesRead
   /** What else is wrong with the lists, for the pass's error. */
   warnings: string[]
+  /** What was read of the chats whose message the list may cut, by session ID. Absent until that was done. */
+  chats?: ReadonlyMap<string, ChatRead>
 }
 
 function field(value: unknown, key: string): unknown {
@@ -248,6 +255,7 @@ function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { 
   keep(memory.statusSince, known.sessions, sessions)
   keep(memory.simulated, known.sessions, sessions)
   keep(memory.turnOutcomes, known.panes, listed('paneKey'))
+  pruneChats(memory.chats, new Set(listed('orcaSessionId')))
 }
 
 /**
@@ -538,20 +546,46 @@ function statusSince(memory: DriverMemory, key: string, status: AgentState, upda
 /** What holds a session of this one's worktree that Orca lists twice, or undefined. */
 export const heldDoubleOf = ({ doubles, holds, rememberedHolds }: World, { place }: SessionEntry): DoubleHold | undefined => doubleHold(doubles, place, holds, rememberedHolds)
 
-function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing {
+function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing & CutMessage {
   const { identity, agent, terminal, updatedAt } = entry
   const permissionWait = identity.handle ? (world.waits?.get(identity.handle) ?? null) : null
-  const read = sessionFact(agent, terminal, { statusSince: now, permissionWait, ownerDraft })
+  const chat = world.chats?.get(identity.sessionId)
+  const read = sessionFact(agent, terminal, { statusSince: now, permissionWait, ownerDraft, ...(chat ? { chat } : {}) })
   const { paneKey } = identity
   const message = field(agent, 'lastAssistantMessage')
-  // Redacted whole and then cut: half a secret would no longer be recognised.
-  const quotable = typeof message === 'string' ? cleanText(message).slice(-LAST_MESSAGE_MAX_CHARS) : ''
+  // Redacted whole and then cut: half a secret would no longer be recognised. What was kept of a chat has nothing to redact.
+  const quotable = chat && 'message' in chat ? read.lastMessage : typeof message === 'string' ? cleanText(message).slice(-LAST_MESSAGE_MAX_CHARS) : ''
   // The outcome is of the turn before the one that runs now.
   if (paneKey && read.status === 'working') memory.turnOutcomes.delete(paneKey)
   const ended = paneKey ? memory.turnOutcomes.get(paneKey) : undefined
   const doubleHeld = heldDoubleOf(world, entry)
   const holding = world.busy.filter((b) => b.place === entry.place && b.agent !== agent)
-  return { ...read, quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(holding.length > 0 ? { siblingBusy: true } : {}), ...(holding.some((b) => b.listedTwice) ? { siblingListedTwice: true as const } : {}), ...(doubleHeld ? { doubleHeld } : {}) }
+  return { ...read, ...(chat ? { messageId: messageIdOf(agent) } : {}), quotable, statusSince: statusSince(memory, identity.key, read.status, updatedAt, now), ...(ended ? { lastTurnOutcome: ended.outcome, lastTurnEndedAt: ended.at } : {}), ...(holding.length > 0 ? { siblingBusy: true } : {}), ...(holding.some((b) => b.listedTwice) ? { siblingListedTwice: true as const } : {}), ...(doubleHeld ? { doubleHeld } : {}) }
+}
+
+/**
+ * Whether the words of this session decide anything in this pass, and the list may have only the first of them. The conversation
+ * of a project or session the owner keeps the driver out of is not read, and none is while nobody knows whom that is.
+ */
+function isChatToRead({ identity, entry, shadowedBy, noRepository }: Target, world: World, deps: FactDeps): boolean {
+  if (!entry || !needsReading(entry.agent) || entry.hasRole || shadowedBy !== undefined || noRepository || excludedNow(deps, identity.project)) return false
+  if (!knowsHolds(world)) return false
+  const holds = world.holds ?? world.rememberedHolds
+  const held = holds && holdFact(identity, holds)
+  return !held?.projectPaused && !held?.agentPaused
+}
+
+/** Read the whole messages of the chats among the targets into `world`, before any of them is judged. */
+export async function readChatMessages(deps: FactDeps, world: World, targets: readonly Target[], now: number): Promise<ChatReadCounts> {
+  const agents = targets.flatMap((target) => (isChatToRead(target, world, deps) ? [target.entry?.agent] : []))
+  const { chats, counts } = await readChats(deps.cli, agents, deps.memory.chats, now)
+  world.chats = chats
+  return counts
+}
+
+/** The conversation of this one chat as Orca has it now, as before an action. */
+export async function readChatNow({ cli, memory }: FactDeps, { identity, agent }: SessionEntry): Promise<World['chats']> {
+  return needsReading(agent) ? new Map([[identity.sessionId, await readChatAgain(cli, agent, memory.chats)]]) : undefined
 }
 
 /** What `completeFacts` puts together. */

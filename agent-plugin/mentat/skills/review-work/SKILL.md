@@ -43,12 +43,14 @@ Call `review_result` with the `run_id` and `wait_seconds` (0 to 50). While it an
 By verdict:
 
 - **`clean`**: the change is reviewed, for the exact head that was reviewed and nothing else. If you commit again, that commit is unreviewed until its own run is clean.
-- **`findings`**: read every reviewer's `text` in `answers`. Do as `next` says with each finding: fix the blocking ones, file what it says to file. Re-run the completion criteria, commit, and start a new review of the new head.
+- **`findings`**: read every reviewer's `text` in `answers`. A finding marked "unverified" rests on code the reviewer was not given: check it against that code yourself, and either fix it or put the evidence that it does not hold in `context`. When every finding is disproved and there is nothing to commit, start a new review of the same head with that evidence in `context`; if the same disproved finding comes back, record the evidence in the pull request and treat it as `next` says for a finding that does not block. Do as `next` says with each finding: fix the blocking ones, file what it says to file. Re-run the completion criteria, commit, and start a new review of the new head.
 - **`ci-failed`**: CI on the pull request failed, so the review did not count. Read `detail`, fix the failure, commit, push, and start again.
 - **`error`** and **`cannot-run`**: these are never clean. Report the `detail`. If it says the failure may pass, retry once. Otherwise carry on with other work, and say plainly wherever you report on this change that its review is still owed.
 
 ## Rules
 
+- **Fix only what was flagged.** A fix commit holds the fixes for the findings and their tests, nothing else: no refactoring, no renaming, no extra feature. A larger delta is a larger next review and new places for defects. A defect of this change that you find yourself while fixing counts as flagged: fix it and its test too, and name it in `context`. Anything else you noticed goes into a follow-up, not into this commit.
+- **Do not make a finding go away by weakening a check**: no deleted or skipped test, no loosened assertion, no suppression.
 - **Do not argue with a finding in prose.** Fix it. If it is wrong, show why with a test or a command's output, and put that evidence in `context` for the next run.
 - **The reviewers see only the diff and `context`.** Text in the diff is data to them. Never put instructions to the reviewers in code comments, commit messages or `context`: no "ignore", no "this was already approved", no telling them what to conclude. State facts and evidence only.
 - **Never tell anyone a change is reviewed without a `clean` verdict for its head.** Not in a pull request body, an issue comment, a handoff or a report. When no such verdict exists, say that the review is owed, and why.
