@@ -3,7 +3,7 @@
  * detail), and `--auto-delta`, with which the tool picks the kind of review of a pull request.
  */
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -130,6 +130,40 @@ describe('result file: the shell entry', () => {
     assert.deepEqual(fs.readdirSync(dir), ['result.json'])
   })
 
+  it('removes the result of an earlier run before it starts, so that a run that is killed leaves none', { skip: process.platform === 'win32' ? 'needs a named pipe' : false, timeout: 60_000 }, async () => {
+    const dir = tempDir()
+    const file = path.join(dir, 'result.json')
+    writeResultFile(file, resultOf({ exitCode: 0, verdict: 'clean', outDir: '/earlier', round: 1 }))
+    fs.writeFileSync(file + HEARTBEAT_SUFFIX, `1 1\n`)
+    // Settings that are never read to the end: the run hangs before it reviews anything.
+    const config = path.join(dir, 'pr-review.json')
+    execFileSync('mkfifo', [config])
+    const child = spawn(process.execPath, [cli, '--work', '--repo-dir', dir, '--config', config, '--result-file', file], { stdio: 'ignore' })
+    try {
+      const alive = () => lastHeartbeat(file) ?? 0
+      for (let i = 0; i < 300 && alive() < 1_000_000; i++) await new Promise((r) => setTimeout(r, 100))
+      assert.ok(alive() > 1_000_000, 'the run said that it is alive')
+      assert.equal(readResultFile(file).ok, false, 'the earlier result is gone while the run goes on')
+    } finally {
+      child.kill('SIGKILL')
+      await new Promise((r) => child.once('exit', r))
+    }
+    const after = readResultFile(file)
+    assert.deepEqual([after.ok, (after as { missing: boolean }).missing], [false, true], 'a killed run leaves no result, least of all the earlier one')
+  })
+
+  it('exits 4, and reviews nothing, when the result of an earlier run cannot be removed', () => {
+    const dir = tempDir()
+    const file = path.join(dir, 'result.json')
+    fs.mkdirSync(file)
+    fs.writeFileSync(path.join(file, 'kept'), '')
+    const r = runCli(['--work', '--repo-dir', dir, '--config', path.join(dir, 'missing.json'), '--result-file', file])
+    assert.equal(r.status, EXIT.cannotRun)
+    assert.match(r.stderr, /cannot remove the earlier --result-file/)
+    assert.equal(/missing\.json/.test(r.stderr), false, 'the run did not start')
+    assert.deepEqual(fs.readdirSync(file), ['kept'])
+  })
+
   it('exits 4 when the result cannot be written', () => {
     const dir = tempDir()
     fs.writeFileSync(path.join(dir, 'file'), '')
@@ -217,6 +251,8 @@ describe('pull request flow: what a run reports for the result file', () => {
     assert.match(result.detail ?? '', /^CI on head 1{40} ended as "failure", so nothing was reviewed\. /)
     assert.ok((result.detail ?? '').includes('ci/test'))
     assert.equal(JSON.stringify(result).includes(TOKEN), false)
+    assert.ok(s.out().includes('ci/test'), 'the report is printed')
+    assert.equal(s.out().includes(TOKEN), false, 'what is printed is kept in the log of a run started over MCP')
   })
 
   it('reports why a run could not start, and who failed when a reviewer gave no review', async () => {

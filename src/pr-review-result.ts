@@ -62,6 +62,30 @@ export function writeResultFile(file: string, result: RunResultFile): void {
   }
 }
 
+/**
+ * Remove what an earlier run left at `file`: its result and its sign of life. Called before a run
+ * starts, so that a run that is killed leaves no result, never the earlier one to be read as its
+ * own. Throws when either cannot be removed.
+ */
+export function clearResultFile(file: string): void {
+  for (const f of [file, file + HEARTBEAT_SUFFIX]) {
+    let why = ''
+    try {
+      fs.rmSync(f, { force: true })
+    } catch (err: any) {
+      why = ` (${err?.code || err})`
+    }
+    // Nothing there is all that is asked for, however the removal ended (a path below a file is no file).
+    let there = true
+    try {
+      fs.lstatSync(f)
+    } catch {
+      there = false
+    }
+    if (there) throw new Error(`${f} is still there${why}`)
+  }
+}
+
 const isText = (x: unknown): x is string => typeof x === 'string'
 
 /** Check a parsed result file. Every field is required and typed, and the verdict must be the exit code's. */

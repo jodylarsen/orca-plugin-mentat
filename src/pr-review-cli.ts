@@ -9,7 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { applyReviewProcess, readReviewProcessFile } from './pr-review-process.ts'
-import { HEARTBEAT_SUFFIX, resultFileArg, resultOf, startHeartbeat, writeResultFile } from './pr-review-result.ts'
+import { HEARTBEAT_SUFFIX, clearResultFile, resultFileArg, resultOf, startHeartbeat, writeResultFile } from './pr-review-result.ts'
 import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
 
 /** How a run ended, for the exit code and the result file. */
@@ -67,6 +67,15 @@ async function main(argv: string[]): Promise<number> {
     return EXIT.clean
   }
   const resultFile = resultFileArg(argv)
+  if (resultFile) {
+    // Before anything else: whoever reads the file while this run goes on, or after it was killed, must not find an earlier run's result.
+    try {
+      clearResultFile(resultFile)
+    } catch (err) {
+      process.stderr.write(`cannot remove the earlier --result-file ${resultFile}, so this run could not be told from that one: ${describeError(err)}\n`)
+      return EXIT.cannotRun
+    }
+  }
   const stopHeartbeat = resultFile ? startHeartbeat(resultFile) : () => {}
   let outcome: Outcome
   try {
