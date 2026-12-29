@@ -790,6 +790,92 @@ describe("agent plugins: the plugin in the tool's own record", () => {
     assert.match(stored(w).codex?.detail ?? '', /switched off in Codex .* would switch it on again\. Press Reinstall to do both/)
   })
 
+  /** Codex installed, then a refresh that fails: the record is `failed`, and the next start would run the whole install. */
+  async function refreshFailed(): Promise<World> {
+    const w = await installedThenChanged(['codex'])
+    w.answer.fn = () => fail('Error: network down')
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([stored(w).codex?.status, w.calls], ['failed', ['codex plugin add mentat@mentat --json']])
+    w.answer.fn = () => undefined
+    w.calls.length = 0
+    return w
+  }
+
+  it('remembers where the plugin was seen through a failed refresh', async () => {
+    const w = await refreshFailed()
+    assert.equal(stored(w).codex?.toolRecord, recordPath(w.home, 'codex'))
+  })
+
+  it("does not install again after a failed refresh when the owner then removed the plugin with the tool's own command", async () => {
+    const w = await refreshFailed()
+    w.records.codex = { state: 'absent', path: recordPath(w.home, 'codex') }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.removedByOwner], ['removed', true])
+  })
+
+  it('does not install again after a failed refresh when the owner then switched the plugin off in Codex', async () => {
+    const w = await refreshFailed()
+    w.records.codex = { state: 'disabled', path: recordPath(w.home, 'codex') }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.toolRecord], ['failed', recordPath(w.home, 'codex')])
+    assert.match(stored(w).codex?.detail ?? '', /switched off in Codex/)
+    // Switched on again: the install that failed is tried again.
+    delete w.records.codex
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([w.calls.length, stored(w).codex?.status], [2, 'installed'])
+  })
+
+  it('asks the record before it gives up on a copy that cannot be made, and after one', async () => {
+    const w = await installedThenChanged(['codex', 'agy'])
+    const stable = stableCopyDir(w.stateDir)
+    fs.rmSync(stable, { recursive: true })
+    fs.writeFileSync(stable, 'a file where the folder should be')
+    w.records.antigravity = { state: 'absent', path: recordPath(w.home, 'antigravity') }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual([stored(w).antigravity?.status, stored(w).antigravity?.removedByOwner], ['removed', true], 'removed in the tool: that is said, not the copy')
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.toolRecord], ['failed', recordPath(w.home, 'codex')], 'the copy failed, and where the plugin was seen is kept')
+    // The copy can be made again, and meanwhile the owner took the plugin out of Codex.
+    fs.rmSync(stable)
+    w.records.codex = { state: 'absent', path: recordPath(w.home, 'codex') }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.removedByOwner], ['removed', true])
+  })
+
+  it('remembers where the plugin was seen when the tree cannot be read', async () => {
+    const w = await installedThenChanged(['codex'])
+    fs.rmSync(w.sourceDir, { recursive: true })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.toolRecord], ['failed', recordPath(w.home, 'codex')])
+  })
+
+  it("remembers where the plugin was seen through the owner's Reinstall that fails", async () => {
+    const w = world({ found: ['agy'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.answer.fn = () => fail('Error: disk full')
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual([stored(w).antigravity?.status, stored(w).antigravity?.toolRecord], ['failed', recordPath(w.home, 'antigravity')])
+    w.answer.fn = () => undefined
+    w.calls.length = 0
+    w.records.antigravity = { state: 'absent', path: recordPath(w.home, 'antigravity') }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([w.calls, stored(w).antigravity?.status], [[], 'removed'])
+  })
+
+  it('forgets where the plugin was seen when a later install is not seen there', async () => {
+    const w = await refreshFailed()
+    w.records.codex = { state: 'present', path: recordPath(w.home, 'codex') }
+    w.setup.io.pluginRecord = (() => {
+      let reads = 0
+      return (id) => (reads++ === 0 ? { state: 'present', path: recordPath(w.home, id) } : { state: 'absent', path: recordPath(w.home, id) })
+    })()
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.toolRecord], ['installed', undefined])
+  })
+
   it('does not ask the record when no refresh is due', async () => {
     const w = world()
     await syncAgentPlugins(w.setup, { autoInstall: true })

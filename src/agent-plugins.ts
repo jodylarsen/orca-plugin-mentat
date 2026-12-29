@@ -430,8 +430,16 @@ function decideAtStart(prev: AgentPluginRecord | undefined, executable: string |
   if (prev?.status === 'installed' && prev.treeHash === tree.treeHash) return { record: { ...prev, found: true, executable } }
   const refresh = prev?.status === 'installed'
   const steps = refresh ? refreshSteps(id, stableDir) : installSteps(id, stableDir)
-  const record: AgentPluginRecord = { found: true, executable, status: 'installed', treeHash: tree.treeHash, pluginVersion: tree.version, hasTools: tree.hasTools, detail: '', at }
+  // Where the plugin was seen stays known through a run that fails: the next start asks there before it installs.
+  const seen = prev?.toolRecord ? { toolRecord: prev.toolRecord } : {}
+  const record: AgentPluginRecord = { found: true, executable, status: 'installed', treeHash: tree.treeHash, pluginVersion: tree.version, hasTools: tree.hasTools, detail: '', at, ...seen }
   return { record, steps, executable, refresh }
+}
+
+/** A record after commands that went well: where the plugin is seen now, and nowhere when it is not seen. */
+function withSeen(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord): AgentPluginRecord {
+  const { toolRecord: _before, ...rest } = record
+  return { ...rest, ...seenIn(setup, id) }
 }
 
 function toolRecordOf(setup: AgentPluginSetup, id: AgentPluginAgentId): ToolRecord {
@@ -449,8 +457,9 @@ function seenIn(setup: AgentPluginSetup, id: AgentPluginAgentId): { toolRecord?:
 }
 
 /**
- * Before a refresh: is the plugin still in the agent tool? A refresh is an install for Codex and
- * Antigravity, so it would bring back what the owner took out with the tool's own command. Returns
+ * Before any start-up command for a tool that had the plugin: is it still in the agent tool? A
+ * refresh is an install for Codex and Antigravity, and what follows a failed run is the whole
+ * install, so either would bring back what the owner took out with the tool's own command. Returns
  * null to go on, or the record to keep with no command run. Only the absence from the record the
  * plugin was seen in says the owner removed it: a tool whose account wrapper keeps its
  * configuration elsewhere has no plugin in the folder Mentat can see, and that says nothing.
@@ -515,22 +524,24 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
     const results = new Map<AgentPluginAgentId, AgentPluginRecord>()
     for (const agent of AGENT_PLUGIN_AGENTS) {
       const decision = decisions.get(agent.id)!
-      if (!decision.steps || !decision.executable) results.set(agent.id, decision.record)
+      if (!decision.steps || !decision.executable) {
+        results.set(agent.id, decision.record)
+        continue
+      }
+      if (halted(setup)) break
+      // The commands before this one took time: what is stored now decides, not what was read at the start.
+      const live = load(setup)
+      if (live.problem || live.state[agent.id]?.removedByOwner) continue
+      // A tool that had the plugin is asked first, whatever is due and whatever went wrong since:
+      // a refresh, the install after a failed run, and a copy that cannot be made.
+      const prev = before[agent.id]
+      const held = prev && (decision.refresh || prev.toolRecord) ? heldBack(setup, agent, prev, decision.executable, at) : null
+      if (held) results.set(agent.id, held)
       else if (copied.problem) results.set(agent.id, failed(decision.record, copied.problem))
       else {
-        if (halted(setup)) break
-        // The commands before this one took time: what is stored now decides, not what was read at the start.
-        const live = load(setup)
-        if (live.problem || live.state[agent.id]?.removedByOwner) continue
-        const prev = before[agent.id]
-        const held = decision.refresh && prev ? heldBack(setup, agent, prev, decision.executable, at) : null
-        if (held) {
-          results.set(agent.id, held)
-          continue
-        }
         for (const step of decision.steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
         const problem = await runSteps(setup, agent, decision.executable, decision.steps)
-        results.set(agent.id, problem ? failed(decision.record, problem) : { ...decision.record, ...seenIn(setup, agent.id) })
+        results.set(agent.id, problem ? failed(decision.record, problem) : withSeen(setup, agent.id, decision.record))
       }
     }
     // The commands took time: write only the agent tools this run looked at, over whatever is stored
@@ -579,14 +590,17 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
       return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
     }
     const { copy, problem: copyProblem } = copyTree(setup)
+    // Where the plugin was seen before stays known when this install fails.
+    const before = load(setup).state[id]?.toolRecord
+    const seen = before ? { toolRecord: before } : {}
     let record: AgentPluginRecord
-    if (!copy) record = { ...blank, found: true, executable, status: 'failed', detail: copyProblem, at }
+    if (!copy) record = { ...blank, found: true, executable, status: 'failed', detail: copyProblem, at, ...seen }
     else {
       const steps = installSteps(id, stableCopyDir(setup.stateDir))
       for (const step of steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
       const problem = await runSteps(setup, agent, executable, steps)
       record = problem
-        ? { ...blank, found: true, executable, status: 'failed', detail: problem, at }
+        ? { ...blank, found: true, executable, status: 'failed', detail: problem, at, ...seen }
         : { found: true, executable, status: 'installed', treeHash: copy.treeHash, pluginVersion: copy.version, hasTools: copy.hasTools, detail: '', at, ...seenIn(setup, id) }
     }
     // Pressing Install takes back an earlier Remove, also when the install failed: the next start tries again.
