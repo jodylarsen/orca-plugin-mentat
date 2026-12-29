@@ -635,7 +635,8 @@ policy-approved.json                 the approved copy of the project rules
   (`src/driver-held-sessions.ts`): all that are under the name when the owner pauses in the panel, else by
   the first pass that lists one there. Being bound only adds sessions to a hold: one held too many can be
   resumed, one held too few gets a message the owner had stopped. The first pass after the hold is lifted
-  or the question is answered drops the entry, and all its sessions are free again. When the file cannot be
+  or the question is answered drops the entry, and all its sessions are free again. While a project is
+  excluded its questions are not read, and what is remembered of them is kept. When the file cannot be
   read or written, nothing is sent or run. The mind map shows a session as paused by the same rule, and
   its button lifts the pause that holds it, for everybody under that pause.  A session held by two pauses needs two Resumes.
   The map also lists the pauses that hold no session it has a node for ("terminal gone" when Orca no

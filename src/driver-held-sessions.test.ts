@@ -183,4 +183,18 @@ describe('a session with an open owner question', () => {
     answer(s, 'EX-1')
     assert.equal((await s.pass()).sent, 1)
   })
+
+  it('is held under another handle also after its project was excluded for a while', async () => {
+    const s = setup([session('s1', { handle: 'term_1' }), DIRTY])
+    decisions(s, 'term_1')
+    await s.pass()
+    s.owner.excludedProjects = 'example'
+    s.world.sessions[0].handle = 'term_2'
+    assert.equal((await s.pass()).sent, 0)
+    s.owner.excludedProjects = ''
+    assert.equal((await s.pass()).sent, 0)
+    answer(s, 'EX-1')
+    assert.equal((await s.pass()).sent, 1)
+    assert.equal(fs.readFileSync(path.join(driverPaths(s.home).dir, 'held-sessions.json'), 'utf8').includes('question:'), false)
+  })
 })

@@ -283,6 +283,17 @@ export function openQuestionHandles(open: readonly OpenDrafts[]): Set<string> {
 const openQuestions = (open: readonly OpenDrafts[]): OpenQuestion[] =>
   open.flatMap(({ project, drafts }) => drafts.flatMap(({ id, terminal }) => (str(terminal) ? [{ key: JSON.stringify([project, String(id), terminal]), handle: String(terminal) }] : [])))
 
+/** The project in the key of an `OpenQuestion`; undefined for any other text. */
+export function questionProject(key: string): string | undefined {
+  try {
+    const parts: unknown = JSON.parse(key)
+    return Array.isArray(parts) ? str(parts[0]) : undefined
+  } catch {
+    // Not a key made above: it names no project.
+    return undefined
+  }
+}
+
 /**
  * Every decision draft the owner has not answered. One that was handed to a session (`sent`) is
  * still open: that only says who asks. `getBriefingStatuses` leaves those out of `pendingDrafts`.

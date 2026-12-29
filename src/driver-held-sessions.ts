@@ -10,7 +10,7 @@
  * held too few gets a message the owner had stopped.
  */
 import path from 'node:path'
-import { readTextIfPresent, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
+import { questionProject, readTextIfPresent, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
 import { cleanText } from './driver-scrub'
 import { driverPaths, writeJsonAtomic } from './driver-store'
 
@@ -85,14 +85,20 @@ const storedPauses = (sources: HoldSources): StoredHold[] => [...sources.pausedA
 const storedQuestions = ({ openQuestionHandles, openQuestions }: HoldSources): StoredHold[] =>
   (openQuestions ?? [...openQuestionHandles].map((handle) => ({ key: handle, handle }))).map(({ key, handle }) => [QUESTION_PREFIX + key, handle])
 
+/** An excluded project's questions are not read, so whether one is still open is not known: what is remembered of it is kept. */
+const isUnreadQuestion = (key: string, excluded: HoldSources['excluded']): boolean => {
+  const project = key.startsWith(QUESTION_PREFIX) ? questionProject(key.slice(QUESTION_PREFIX.length)) : undefined
+  return project !== undefined && excluded(project)
+}
+
 /** What is remembered, brought in line with the holds that are stored now. */
-function remember(stateDir: string, stored: readonly StoredHold[], lists: SessionLists): HeldSessions {
+function remember(stateDir: string, stored: readonly StoredHold[], lists: SessionLists, excluded: HoldSources['excluded']): HeldSessions {
   const known = readHeldSessions(stateDir)
   const found = stored.flatMap(([key, name]): Array<[string, HeldEntry]> => {
     const entry = known.get(key) ?? sessionsUnder(name, lists)
     return entry ? [[key, entry]] : []
   })
-  const next = new Map(found)
+  const next = new Map([...[...known].filter(([key]) => isUnreadQuestion(key, excluded)), ...found])
   const isSame = next.size === known.size && [...next].every(([key, entry]) => known.get(key) === entry)
   if (!isSame) writeHeldSessions(stateDir, next)
   return next
@@ -105,7 +111,7 @@ function remember(stateDir: string, stored: readonly StoredHold[], lists: Sessio
  */
 export function withHeldSessions(stateDir: string, sources: HoldSources, lists?: SessionLists): HoldSources {
   const [pauses, questions] = [storedPauses(sources), storedQuestions(sources)]
-  const held = lists ? remember(stateDir, [...pauses, ...questions], lists) : readHeldSessions(stateDir)
+  const held = lists ? remember(stateDir, [...pauses, ...questions], lists, sources.excluded) : readHeldSessions(stateDir)
   const sessionsOf = (holds: readonly StoredHold[]): Set<string> => new Set(holds.flatMap(([key]) => held.get(key)?.sessions ?? []))
   return { ...sources, heldSessions: { paused: sessionsOf(pauses), asked: sessionsOf(questions) } }
 }
