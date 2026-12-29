@@ -143,6 +143,9 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   if (movedNow || !entry) return movedNow ?? 'Orca no longer lists the session'
   const settings = real ? deps.settingsNow() : asIfAllowed(deps.settingsNow(), judged.project)
   if (deps.readPolicy().approvedSha256 !== context.policySha256) return 'the approved project rules changed'
+  // The facts were read by the rules that the names before this look gave.
+  const { rules, settings: before } = context.ctx
+  if (rulesFor(rules, judged.project, before) !== rulesFor(rules, judged.project, deps.settingsNow())) return "other rules are for this repository since Orca's list of repositories or the exclusions changed"
   const now = deps.now()
   const { record: stored, error } = readRecord(deps.paths, judged.key, now)
   if (!stored) return error ?? 'the record is gone'

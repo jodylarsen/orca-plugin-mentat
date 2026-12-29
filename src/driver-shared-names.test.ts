@@ -131,6 +131,20 @@ describe('two repositories with one name for the driver', () => {
     assert.deepEqual(acts(), [[], []])
   })
 
+  it('does not act by rules that mean the excluded repository since the plan', async () => {
+    const { world, pass, acts } = setup(['app-web'], { driverActProjects: 'app-web' }, { 'app.web': RULES })
+    // Alone, so that no message before it reads the list again.
+    world.sessions = world.sessions.filter((x) => x.id === 'app-web/gate')
+    let lists = 0
+    world.onCli = (args) => {
+      if (args[0] !== 'agent' || args[1] !== 'list' || ++lists !== 2) return
+      world.repos = PAIR
+      world.settingsNow = actSettings({ driverRunGates: true, driverActProjects: 'app-web', excludedProjects: 'app.web' })
+    }
+    await pass()
+    assert.deepEqual(acts(), [[], []])
+  })
+
   it('leaves a single repository as it was, under any spelling', async () => {
     const { pass, acts } = setup(['app.web'], { driverActProjects: 'app-web' }, { app_web: RULES })
     const { view } = await pass()

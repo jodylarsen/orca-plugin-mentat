@@ -310,7 +310,7 @@ function holdSources(world: FakeWorld, excluded: HoldSources['excluded']): { sou
 export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPassDeps> = {}): DriverPassDeps {
   let requests = 0
   const settings = over.settings ?? actSettings()
-  const { excludedProjects } = settings
+  const isExcluded = (project: string, repoNames?: readonly string[]): boolean => isRepoExcluded(project, { repoNames, excludedProjects: (world.settingsNow ?? settings).excludedProjects })
   return {
     paths: driverPaths(dir),
     settings,
@@ -327,8 +327,8 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     forgeMeter: createForgeMeter(),
     reviewLookup: () => ({ review: null, source: 'unconfigured' }),
     roles: async (lists) => ({ ...world.roles, ...(lists.ambiguous ? { ambiguousSessions: lists.ambiguous } : {}) }),
-    holds: (_lists, repoNames) => holdSources(world, (project) => isRepoExcluded(project, { repoNames, excludedProjects })),
-    excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects }),
+    holds: (_lists, repoNames) => holdSources(world, (project) => isExcluded(project, repoNames)),
+    excluded: isExcluded,
     memory: createDriverMemory(),
     folderState: () => ({ problem: null, unsafe: false }),
     takeLock: () => (world.lockHeld ? { ok: false, reason: 'the lock is held' } : { ok: true, release: () => {} }),
