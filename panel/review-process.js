@@ -1,0 +1,153 @@
+// The Review tab: the owner's review process as a form. Pure: builds HTML strings and new
+// process objects, never touches the DOM. review-process-actions.js holds the draft and sends it.
+import { esc } from './mindmap.js'
+
+export const SEVERITIES = ['critical', 'high', 'medium', 'low']
+const SEVERITY_LABEL = { critical: 'Critical', high: 'High', medium: 'Medium', low: 'Low' }
+const STAGES = [
+  { key: 'beforeCap', label: 'Whole-PR rounds before the last', hint: 'A finding of a ticked severity must be fixed before the next round.' },
+  { key: 'atCap', label: 'The last whole-PR round', hint: 'The rest are filed as follow-up issues linked from the pull request.' },
+  { key: 'delta', label: 'Delta reviews', hint: 'Only for findings in the changed lines. Everything else is filed as a follow-up.' }
+]
+
+const clone = (process) => ({
+  ...process,
+  lenses: process.lenses.map((l) => ({ ...l })),
+  reviewers: { ...process.reviewers },
+  blocking: { beforeCap: [...process.blocking.beforeCap], atCap: [...process.blocking.atCap], delta: [...process.blocking.delta] }
+})
+
+/** An id no lens of `lenses` has yet. */
+export function newLensId(lenses) {
+  const used = new Set(lenses.map((l) => l.id))
+  for (let n = lenses.length + 1; ; n++) if (!used.has(`lens-${n}`)) return `lens-${n}`
+}
+
+/**
+ * A copy of `process` with one form field changed. `change`: `{ field, index?, key?, value }`.
+ * An unknown field, an index with no lens, or Critical being unticked returns the process unchanged.
+ */
+export function applyField(process, change) {
+  const next = clone(process)
+  const { field, value } = change
+  const lens = Number.isInteger(change.index) ? next.lenses[change.index] : undefined
+  if (field === 'lens-enabled' && lens) lens.enabled = Boolean(value)
+  else if (field === 'lens-title' && lens) lens.title = String(value)
+  else if (field === 'lens-instructions' && lens) lens.instructions = String(value)
+  else if (field === 'lens-remove' && lens) next.lenses.splice(change.index, 1)
+  else if (field === 'lens-add') next.lenses.push({ id: newLensId(next.lenses), title: '', instructions: '', enabled: true })
+  else if (field === 'reviewer' && Object.hasOwn(next.reviewers, change.key ?? '')) next.reviewers[change.key] = Boolean(value)
+  else if (field === 'min-reviewers') next.minReviewers = Number(value)
+  else if (field === 'round-cap') next.wholeRoundCap = Number(value)
+  else if (field === 'extra') next.extraInstructions = String(value)
+  else if (field === 'blocking' && Object.hasOwn(next.blocking, change.key ?? '') && SEVERITIES.includes(change.severity) && change.severity !== 'critical') {
+    const set = new Set(next.blocking[change.key])
+    if (value) set.add(change.severity)
+    else set.delete(change.severity)
+    next.blocking[change.key] = SEVERITIES.filter((s) => set.has(s))
+  } else return process
+  return next
+}
+
+/** What the form cannot save as it stands, in the owner's words. The worker checks again. */
+export function draftProblems(process, limits) {
+  const problems = []
+  process.lenses.forEach((l, i) => {
+    const n = `Stance ${i + 1}`
+    if (!l.title.trim()) problems.push(`${n} needs a name.`)
+    else if (l.title.length > limits.lensTitleChars) problems.push(`${n}: the name is longer than ${limits.lensTitleChars} characters.`)
+    if (!l.instructions.trim()) problems.push(`${n} needs instructions.`)
+    else if (l.instructions.length > limits.lensInstructionChars) problems.push(`${n}: the instructions are longer than ${limits.lensInstructionChars} characters.`)
+  })
+  if (process.extraInstructions.length > limits.extraInstructionChars) problems.push(`The extra instructions are longer than ${limits.extraInstructionChars} characters.`)
+  if (!Number.isInteger(process.wholeRoundCap) || process.wholeRoundCap < 1 || process.wholeRoundCap > limits.wholeRoundCap) problems.push(`Whole-PR rounds must be a whole number from 1 to ${limits.wholeRoundCap}.`)
+  if (!Number.isInteger(process.minReviewers) || process.minReviewers < 1 || process.minReviewers > limits.reviewers) problems.push(`Reviewers needed must be a whole number from 1 to ${limits.reviewers}.`)
+  return problems
+}
+
+function reviewerRows(process, reviewers, disabled) {
+  return reviewers
+    .map((r) => {
+      const state = !r.configured ? 'no command set in the plugin settings' : process.reviewers[r.name] ? 'takes part' : 'switched off'
+      return `<label class="review-row"><input type="checkbox" data-review-field="reviewer" data-key="${esc(r.name)}" ${process.reviewers[r.name] ? 'checked' : ''}${disabled}> <b>${esc(r.label)}</b> <span class="ins-k${r.configured ? '' : ' c-waiting'}">${esc(state)}</span></label>`
+    })
+    .join('')
+}
+
+function lensCards(process, limits, disabled) {
+  if (!process.lenses.length) return '<div class="ins-k">No stances: the reviewers get the plain review prompt.</div>'
+  return process.lenses
+    .map(
+      (l, i) => `
+      <div class="review-lens" data-lens-id="${esc(l.id)}">
+        <div class="review-row">
+          <label><input type="checkbox" data-review-field="lens-enabled" data-index="${i}" ${l.enabled ? 'checked' : ''}${disabled}> On</label>
+          <input type="text" class="theme-input review-lens-title" data-review-field="lens-title" data-index="${i}" maxlength="${limits.lensTitleChars}" value="${esc(l.title)}" placeholder="Name of the stance" aria-label="Name of stance ${i + 1}"${disabled}>
+          <button type="button" class="mm-btn" data-review-action="remove-lens" data-index="${i}" title="Remove this stance"${disabled}>Remove</button>
+        </div>
+        <textarea class="theme-input review-text" rows="3" data-review-field="lens-instructions" data-index="${i}" maxlength="${limits.lensInstructionChars}" placeholder="What the reviewers look for from this stance" aria-label="Instructions of stance ${i + 1}"${disabled}>${esc(l.instructions)}</textarea>
+      </div>`
+    )
+    .join('')
+}
+
+function blockingRows(process, disabled) {
+  return STAGES.map((stage) => {
+    const boxes = SEVERITIES.map((s) => {
+      const locked = s === 'critical'
+      return `<label><input type="checkbox" data-review-field="blocking" data-key="${stage.key}" data-severity="${s}" ${process.blocking[stage.key].includes(s) ? 'checked' : ''}${locked ? ' disabled title="A Critical finding always blocks"' : disabled}> ${SEVERITY_LABEL[s]}</label>`
+    }).join(' ')
+    return `<div class="review-stage"><div><b>${esc(stage.label)}</b></div><div class="review-row">${boxes}</div><div class="ins-k">${esc(stage.hint)}</div></div>`
+  }).join('')
+}
+
+/**
+ * The Review tab. `view` is the snapshot's `review` (stored process, its problems, the reviewers
+ * and limits); `ui` is the controller's state: `draft` (the edited process, or null), `busy`, and
+ * `confirmDefaults` while Restore defaults waits for its second press.
+ */
+export function reviewProcessHtml(view, ui = {}) {
+  if (!view) return '<div class="card"><div class="card-title">Review process</div><div class="ins-k">Not loaded yet.</div></div>'
+  const process = ui.draft || view.process
+  const { limits } = view
+  const disabled = ui.busy ? ' disabled' : ''
+  const edited = Boolean(ui.draft)
+  const problems = edited ? draftProblems(process, limits) : []
+  const on = view.reviewers.filter((r) => r.configured && process.reviewers[r.name]).length
+  const short = on < process.minReviewers
+  const stored = (view.errors || []).map((e) => `<div class="ins-k c-error">${esc(e)}</div>`).join('')
+  return `
+    <div class="card review-process">
+      <div class="card-title"><span>Review process</span><span class="ins-k">${edited ? 'Edited, not saved' : view.stored ? 'Saved' : 'Defaults'}</span></div>
+      <div class="ins-k">How an adversarial review is run and what its result means. The review tool reads this at every run and tells the session what to do next, so the rules need not be in any agent's instructions.</div>
+      ${stored}
+      <div class="review-section">
+        <div class="review-h">Reviewers</div>
+        ${reviewerRows(process, view.reviewers, disabled)}
+        <label class="review-row">Reviewers needed <input type="number" class="theme-input num-input" data-review-field="min-reviewers" min="1" max="${limits.reviewers}" step="1" value="${esc(String(process.minReviewers))}"${disabled}> <span class="ins-k${short ? ' c-error' : ''}">${on} configured and on${short ? ': a review will not run' : ''}</span></label>
+      </div>
+      <div class="review-section">
+        <div class="review-h">Stances</div>
+        <div class="ins-k">Each stance that is on is put in front of the reviewers' prompt as an instruction.</div>
+        ${lensCards(process, limits, disabled)}
+        <div class="review-row"><button type="button" class="mm-btn" data-review-action="add-lens"${process.lenses.length >= limits.lenses ? ' disabled' : disabled}>Add a stance</button></div>
+        <label class="review-col">Extra instructions for every reviewer
+          <textarea class="theme-input review-text" rows="2" data-review-field="extra" maxlength="${limits.extraInstructionChars}"${disabled}>${esc(process.extraInstructions)}</textarea>
+        </label>
+      </div>
+      <div class="review-section">
+        <div class="review-h">Rounds</div>
+        <label class="review-row">Whole-PR rounds <input type="number" class="theme-input num-input" data-review-field="round-cap" min="1" max="${limits.wholeRoundCap}" step="1" value="${esc(String(process.wholeRoundCap))}"${disabled}> <span class="ins-k">then every new head gets a delta review of only the changes</span></label>
+      </div>
+      <div class="review-section">
+        <div class="review-h">What blocks</div>
+        ${blockingRows(process, disabled)}
+      </div>
+      ${problems.map((p) => `<div class="ins-k c-error">${esc(p)}</div>`).join('')}
+      <div class="review-row">
+        <button type="button" class="mm-btn" data-review-action="save"${!edited || problems.length ? ' disabled' : disabled}>${ui.busy === 'save' ? '<span class="mm-spinner" aria-hidden="true"></span> Saving' : 'Save'}</button>
+        <button type="button" class="mm-btn" data-review-action="discard"${!edited ? ' disabled' : disabled}>Discard changes</button>
+        <button type="button" class="mm-btn" data-review-action="defaults"${disabled}>${ui.confirmDefaults ? 'Press again to restore the defaults' : 'Restore defaults'}</button>
+      </div>
+    </div>`
+}

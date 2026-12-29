@@ -59,7 +59,8 @@ import {
   registerSupervisorHome,
   type SupervisorHomeIo
 } from './supervisor-home'
-import { writePrReviewConfig } from './pr-review'
+import { parsePrReviewSettings, writePrReviewConfig, type PrReviewConfig } from './pr-review'
+import { reviewProcessView, writeReviewProcessFile } from './pr-review-process'
 import { blockerCountLine, describeBlocker, droppedSince, reconcileMentatFile, topBlockedLine, type MentatPayload } from './reconcile'
 import type { MindMapNode, PluginSettings, SupervisorSnapshot } from './protocol'
 import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } from './session-states'
@@ -516,7 +517,11 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     paths = next
   }
 
+  /** The review tool's settings as last read, for the Review tab: which reviewers have a command. */
+  let prReviewConfig: PrReviewConfig = parsePrReviewSettings({}).config
+
   const syncPrReviewConfig = (raw: Record<string, unknown>) => {
+    prReviewConfig = parsePrReviewSettings(raw).config
     try {
       const res = writePrReviewConfig(paths.stateDir, raw, prReviewCliPath())
       for (const e of res.errors) logError('pr-review', `PR review setting: ${e}`)
@@ -686,6 +691,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       briefings = getBriefingStatuses(settings.excludedProjects, paths)
     } catch (err: any) {
       snapshotErrors.push(`Briefings unavailable: ${err?.message || err}`)
+    }
+
+    let review: SupervisorSnapshot['review']
+    try {
+      review = reviewProcessView(paths.stateDir, prReviewConfig)
+      for (const e of review.errors) snapshotErrors.push(`Review process: ${e}`)
+    } catch (err: unknown) {
+      snapshotErrors.push(`Review process unavailable: ${errorMessage(err)}`)
     }
 
     // Take in what the briefing agent wrote (a briefing, an answer, a task for the supervisor) before showing it.
@@ -923,6 +936,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       driver: driver.view(),
       workStateMachine: workStateMachineView(),
       ownerBriefing,
+      review,
       summary: {
         totalAgents: agentNodes.length,
         working,
@@ -1665,6 +1679,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     await loadSettings()
     const res = await briefing.runNow('manual')
     return { message: res.message, snapshot: await buildSnapshot(true) } as any
+  })
+
+  // The whole process as the Review tab's form holds it. It is validated as a whole and stored only without any error.
+  orca.panels.handle('review.saveProcess', async (input: unknown) => {
+    lastPanelPing = Date.now()
+    const { process: submitted } = inputRecord(input, 'review.saveProcess')
+    writeReviewProcessFile(paths.stateDir, submitted)
+    return (await buildSnapshot(true)) as any
   })
 
   orca.panels.handle('briefing.setEveryHours', async (input: unknown) => {

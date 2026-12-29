@@ -352,3 +352,13 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 .sd-table td:first-child { white-space: nowrap; }
 .sd-row-current td { background: var(--sopra); }
 .sd-here { font-size: 9.5px; font-weight: 700; text-transform: uppercase; border: 1px solid var(--testo); border-radius: 2px; padding: 0 3px; color: var(--testo); }
+.review-process { max-width: 760px; }
+.review-section { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--riga2); }
+.review-h { font-weight: 700; font-size: 11px; color: var(--testo2); text-transform: uppercase; letter-spacing: 0.04em; }
+.review-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 11px; }
+.review-col { display: flex; flex-direction: column; gap: 4px; font-size: 11px; }
+.review-lens { display: flex; flex-direction: column; gap: 4px; padding: 6px; border: 1px solid var(--riga2); border-radius: 3px; }
+.review-lens-title { flex: 1 1 12em; min-width: 8em; background: var(--pan2); border: 1px solid var(--riga2); border-radius: 3px; color: var(--testo); font-size: 11px; padding: 2px 5px; }
+.review-text { width: 100%; box-sizing: border-box; resize: vertical; background: var(--pan2); border: 1px solid var(--riga2); border-radius: 3px; color: var(--testo); font: inherit; font-size: 11px; padding: 4px 5px; }
+.review-stage { display: flex; flex-direction: column; gap: 3px; font-size: 11px; }
+.review-process .c-error { color: var(--rosso); }

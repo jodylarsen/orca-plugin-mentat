@@ -352,6 +352,8 @@ export interface SupervisorSnapshot {
   tickets?: TicketItem[]
   /** States and transitions of a session's status, for the session state diagram. */
   sessionStateMachine?: StateMachineView
+  /** The review process, for the Review tab. */
+  review?: ReviewProcessView
   /** The owner briefing shown at the top of the Briefings tab. */
   ownerBriefing?: OwnerBriefingView
   /** The session driver, for the Driver tab. Absent until the driver has reported. */
@@ -521,4 +523,16 @@ export interface OwnerBriefingView {
   shown: BriefingDetail | null
   prompt: { custom: boolean; problems: string[] }
   error?: string
+}
+
+/** The Review tab: the stored review process, what was wrong with the stored file, and what the form needs to draw itself. */
+export interface ReviewProcessView {
+  process: import('./pr-review-process').ReviewProcess
+  defaults: import('./pr-review-process').ReviewProcess
+  /** Problems of the stored file; each bad part is shown, and used, as its default. */
+  errors: string[]
+  /** False while no process was ever saved and the defaults are in force. */
+  stored: boolean
+  reviewers: { name: string; label: string; configured: boolean }[]
+  limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; reviewers: number }
 }
