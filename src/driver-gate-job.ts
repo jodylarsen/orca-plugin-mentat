@@ -132,7 +132,7 @@ export function createGateJob(deps: GateJobDeps): GateJob {
       if (job || stopped) return false
       const held = deps.hold()
       if (!held.ok) return false
-      job = { key: request.key, tip: request.tip, requestKey: request.requestKey, ...(request.advisory ? { advisory: true } : {}) }
+      job = { key: request.key, identity: request.identity, tip: request.tip, requestKey: request.requestKey, ...(request.advisory ? { advisory: true } : {}) }
       ending = run(request, held)
       return true
     },

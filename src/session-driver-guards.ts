@@ -54,6 +54,14 @@ export function heldReason(input: GuardInput, due: Due): string | null {
   return null
 }
 
+/** Why a due run of gates waits, once nothing about the session holds it: one slot serves the whole machine. */
+export function slotReason({ gates }: SessionFacts): string | null {
+  return gates?.slotHeldBy === undefined ? null : `waiting for the gate slot, held by ${quoteName(gates.slotHeldBy, 80)}`
+}
+
+/** Since when nothing moved: neither the state nor the tip, and no wait that is not the work's own. What a stall is counted from. */
+export const quietSince = ({ stateSince, lastProgressAt, excusedUntil = 0 }: Pick<DriverRecord, 'stateSince' | 'lastProgressAt' | 'excusedUntil'>): number => Math.max(stateSince, lastProgressAt, excusedUntil)
+
 /** Whether a hold only is time that has to pass (the idle time, the wait after a message), which is no news. */
 export function isTimeWait(held: string): boolean {
   return /^(idle for|last nudge) \d/.test(held)

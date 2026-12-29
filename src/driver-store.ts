@@ -234,6 +234,8 @@ const RECORD_CHECKS: Record<string, Check> = {
   receipts: listOf(isReceipt, MAX_RECEIPTS),
   intent: nullable(isIntent),
   advisoryRun: optional(isIntent),
+  slotWait: optional(shape({ since: isNumber, tip: isText })),
+  excusedUntil: optional(isNumber),
   lastProgressAt: isNumber,
   lastSeenAt: isNumber,
   step: optional(shape({ rule: isText, factsKey: isText, progressKey: isText })),

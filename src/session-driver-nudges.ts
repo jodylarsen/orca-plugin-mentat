@@ -17,7 +17,7 @@ import type {
   WorkState
 } from './driver-types'
 import { openMerges } from './session-driver-merge'
-import { countedNudges, objectsIn } from './session-driver-guards'
+import { countedNudges, objectsIn, quietSince } from './session-driver-guards'
 import { oneLine, quoteName, shortSha } from './work-item'
 import { STALL_STATES, WORK_STATES, hasStalled, workStateLabel, workStateUrgency } from './work-states'
 
@@ -326,7 +326,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     ...(work ? shownWork(work, record.lastTip) : {}),
     ...(record.unverified?.length ? { unverified: [...record.unverified] } : {}),
     ...(merges.length > 0 ? { openMerges: merges } : {}),
-    quietSince: Math.max(record.stateSince, record.lastProgressAt),
+    quietSince: quietSince(record),
     ...(work && record.holds?.length ? { holds: [...record.holds] } : {}),
     nudges: counted.length,
     ...(lastNudgeAt !== undefined ? { lastNudgeAt } : {}),

@@ -282,6 +282,8 @@ export interface GatesFact {
   advisoryDue?: string[]
   /** A run of advisory gates alone is in progress for this session. The work does not wait for it. */
   advisoryRunning?: boolean
+  /** Whose gate job takes the one slot of this machine: the label of that session. Absent when the slot is free or a run of this session's required gates has it. */
+  slotHeldBy?: string
 }
 
 /** `null` for a fact means it was not read this pass; code treats it as unknown, never as "none". */
@@ -537,7 +539,7 @@ export type DriverAction =
   | { kind: 'escalate'; rule: RuleId; summary: string }
 
 export interface DriverAlarm {
-  /** `stuck`, `stall`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `reopened`. */
+  /** `stuck`, `stall`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `gate-slot`, `reopened`. */
   kind: string
   detail: string
 }
@@ -686,6 +688,10 @@ export interface DriverRecord {
   roundCap?: RoundCap
   /** Criteria the merge went ahead without (`DriverDecision.unverified`). */
   unverified?: CriterionKind[]
+  /** The gates of this tip are due and wait for the one gate slot of the machine. */
+  slotWait?: { since: number; tip: string }
+  /** Until when time passed that does not count towards a stall: a wait for the gate slot, or a run of the work's own gates. */
+  excusedUntil?: number
   /** What the owner can lift, as of the last decision; absent when nothing. */
   holds?: DriverHold[]
   /** Newest last, capped. */

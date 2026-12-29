@@ -44,7 +44,7 @@ export interface GateRunRequest {
 }
 
 /** The gate job in flight, as the passes see it. */
-export type GateJobInFlight = Pick<GateRunRequest, 'key' | 'tip' | 'requestKey' | 'advisory'>
+export type GateJobInFlight = Pick<GateRunRequest, 'key' | 'tip' | 'requestKey' | 'advisory' | 'identity'>
 
 export interface DriverPassDeps extends FactDeps {
   paths: DriverPaths

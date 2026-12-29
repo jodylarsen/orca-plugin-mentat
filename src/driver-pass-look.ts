@@ -5,7 +5,7 @@
  * the messages act mode would have sent.
  */
 import { listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
-import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, readWorld, runningGates, shadowOf, type FactContext, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
+import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, readWorld, shadowOf, type FactContext, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
 import { errorText, type Outcome, type PassRun } from './driver-pass-run'
 import { cleanText } from './driver-scrub'
 import type { DriverRuntimeSettings } from './driver-settings'
@@ -146,8 +146,7 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   const record = real ? withIntent(stored, null) : withSimulated(run, stored)
   const shadowedBy = shadowNow(run, entry, now)
   const target: Target = { identity: entry.identity, entry, ...(shadowedBy !== undefined ? { shadowedBy } : {}) }
-  const job = deps.gateJob()
-  const facts = completeFacts({ ctx: { ...context.ctx, settings }, world, target, remote, record, gatesRunning: runningGates(job, judged.key, remote.git?.tip), now })
+  const facts = completeFacts({ ctx: { ...context.ctx, settings }, world, target, remote, record, gateJob: deps.gateJob(), now })
   const { decision } = decideSession({ record, identity: target.identity, facts, policy: remote.policy, settings, now, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
   if (shadowedBy !== undefined) return `the work is carried by another session now: ${shadowedBy}`
   return (real ? deps.mayAct(target.identity.project) : null) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }

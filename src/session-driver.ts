@@ -8,7 +8,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { CriterionKind, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
-import { heldReason, nudgeBudget, objectsIn, progressKey, type BudgetStep, type NudgeBudget } from './session-driver-guards'
+import { heldReason, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, type BudgetStep, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { openChecks, withMergeMark } from './session-driver-merge'
 import { applyRules, capIsPast, type Context, type DecideInput, type Verdict } from './session-driver-rules'
@@ -27,6 +27,8 @@ const MINUTE_MS = 60_000
 const MAX_ROUND_ENTRIES = 10
 const MAX_ESCALATED = 20
 const MAX_ALARMS_RAISED = 50
+/** Gates that waited this long for the slot of the machine are told of, once. */
+export const GATE_SLOT_WAIT_ALARM_MINUTES = 120
 
 export const DEFAULT_DRIVER_SETTINGS: DriverSettings = {
   mode: 'observe',
@@ -87,6 +89,8 @@ interface Guarded {
   held?: string
   /** The nudge that is due, whether it goes out or not. */
   step?: DueStep
+  /** Only the gate slot of the machine keeps the due run back. */
+  slotWait?: boolean
   /** What about its messages the owner can lift. */
   hold?: DriverHold
 }
@@ -122,6 +126,8 @@ function applyGuards(ctx: Context, verdict: Verdict, factsKey: string): Guarded 
   if (!due) return { verdict, actions: [] }
   const held = heldReason(ctx.input, due)
   if (due.kind === 'run-gates') {
+    const slot = held ? null : slotReason(ctx.input.facts)
+    if (slot) return { verdict, actions: [], held: slot, slotWait: true }
     return held ? { verdict, actions: [], held } : { verdict, actions: [{ kind: 'run-gates', rule: verdict.rule, gates: due.gates, tip: due.tip }] }
   }
   const step = dueStep(ctx, verdict.rule, factsKey)
@@ -154,7 +160,7 @@ function advisoryRun({ input, work }: Context, { rule }: Verdict): DriverAction[
   const { gates, git } = facts
   const ids = gates?.advisoryDue ?? []
   if (!work || !git || !gates || ids.length === 0 || !settings.runGates || !gates.approved || NO_ADVISORY.has(rule)) return []
-  if (gates.running || gates.advisoryRunning || gates.tip !== git.tip) return []
+  if (gates.running || gates.slotHeldBy !== undefined || gates.advisoryRunning || gates.tip !== git.tip) return []
   if (mergeCoverage(facts, work)?.state === 'covered' || tipInBase(git, work.base).merged === true) return []
   if (heldReason(input, { kind: 'run-gates', gates: ids, tip: gates.tip })) return []
   return [{ kind: 'run-gates', rule: 'run-gates', gates: [...ids], tip: gates.tip, advisory: true }]
@@ -259,6 +265,8 @@ interface Timing {
   /** Since when nothing moved: neither the state nor the tip. */
   quietSince: number
   lastProgressAt: number
+  /** The gates of this tip wait for the slot. */
+  slotWait?: DriverRecord['slotWait']
   /** The state before this pass, when it is about the same work. */
   from?: WorkState
 }
@@ -288,8 +296,24 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, work: Wor
   if (verdict.state !== 'unknown' && STALL_STATES.has(verdict.state) && hasStalled(timing.quietSince, { now, stallMinutes: settings.stallMinutes })) {
     tell('stall', `no change for ${minutes(timing.quietSince)} minutes: ${verdict.reason}`, String(timing.quietSince))
   }
+  const { slotWait } = timing
+  if (slotWait && now - slotWait.since >= GATE_SLOT_WAIT_ALARM_MINUTES * MINUTE_MS && facts.gates?.slotHeldBy !== undefined) {
+    const detail = `waited ${minutes(slotWait.since)} minutes for the gate slot, held by ${quoteName(facts.gates.slotHeldBy, 80)}`
+    news.push({ alarm: { kind: 'gate-slot', detail }, key: `gate-slot:${slotWait.tip}:${slotWait.since}` })
+  }
   if (transitionKind(timing.from, verdict.state) === 'reopen') tell('reopened', `the work was finished and has a step to do again: ${verdict.reason}`)
   return news
+}
+
+/**
+ * The wait for the gate slot, from the first pass that found it taken. It goes on while the same gates
+ * are due, also in a pass that found the slot free: another session may get it first.
+ */
+function trackSlotWait({ slotWait, actions }: Guarded, before: DriverRecord['slotWait'], { facts, now }: DecideInput): DriverRecord['slotWait'] {
+  const tip = facts.gates?.tip
+  const known = before && before.tip === tip ? before : undefined
+  if (slotWait && tip !== undefined) return known ?? { since: now, tip }
+  return known && actions.some((a) => a.kind === 'run-gates' && !a.advisory) ? known : undefined
 }
 
 /** What an escalation is about, or null when none is due. A stall is one episode, whatever other facts change meanwhile. */
@@ -340,6 +364,8 @@ interface Outcome {
   decision: DriverDecision
   stateSince: number
   lastProgressAt: number
+  slotWait?: DriverRecord['slotWait']
+  excusedUntil?: number
   tip?: string
   step?: DueStep
   roundCap?: RoundCap
@@ -351,7 +377,7 @@ interface Outcome {
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -370,6 +396,8 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     ...(ctx.interruptedAt !== undefined ? { interruptedAt: ctx.interruptedAt } : {}),
     failedGateTips: ctx.failedGateTips,
     failedCiHeads: ctx.failedCiHeads,
+    ...(outcome.slotWait ? { slotWait: outcome.slotWait } : {}),
+    ...(outcome.excusedUntil !== undefined ? { excusedUntil: outcome.excusedUntil } : {}),
     ...(outcome.step ? { step: outcome.step } : {}),
     ...(outcome.roundCap ? { roundCap: outcome.roundCap } : {}),
     ...(decision.unverified ? { unverified: decision.unverified } : {}),
@@ -400,8 +428,12 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const lastProgressAt = stateChanged || tipChanged ? now : base.lastProgressAt
 
   const from = input.record && !resolved.changed ? base.state : undefined
-  const quietSince = Math.max(stateSince, lastProgressAt)
-  const news = dueAlarms(verdict, factsKey, { quietSince, lastProgressAt, from }, ctx.work, input).filter((n) => !base.alarmsRaised.includes(n.key))
+  const slotWait = trackSlotWait(guards, resolved.changed ? undefined : base.slotWait, input)
+  // A run of the required gates has a state of its own, which is no stall.
+  const excused = slotWait !== undefined || facts.gates?.advisoryRunning === true
+  const excusedUntil = excused ? now : base.excusedUntil
+  const quietSince = quietSinceOf({ stateSince, lastProgressAt, excusedUntil })
+  const news = dueAlarms(verdict, factsKey, { quietSince, lastProgressAt, ...(slotWait ? { slotWait } : {}), from }, ctx.work, input).filter((n) => !base.alarmsRaised.includes(n.key))
 
   const escalatedBefore = resolved.changed || resolved.newCriteria ? [] : base.escalated
   const about = escalationKey(verdict, factsKey, quietSince, input)
@@ -431,6 +463,8 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
     decision,
     stateSince,
     lastProgressAt,
+    ...(slotWait ? { slotWait } : {}),
+    ...(excusedUntil !== undefined ? { excusedUntil } : {}),
     tip,
     step,
     roundCap,

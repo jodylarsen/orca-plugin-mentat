@@ -18,7 +18,6 @@ import {
   eachLimited,
   goneIdentity,
   readWorld,
-  runningGates,
   sessionLabel,
   shadowOf,
   type FactContext,
@@ -155,8 +154,7 @@ function decideOne(run: PassRun, target: Target, remote: RemoteFacts, records: R
   if (read.error) storeFailed(run, read.error)
   const before = takeOverWork(run, target, remote, read.record, records)
   const { record, recovered } = recoverIntent(run, before)
-  const job = deps.gateJob()
-  const facts = completeFacts({ ctx, world, target, remote, record, gatesRunning: runningGates(job, key, remote.git?.tip), now })
+  const facts = completeFacts({ ctx, world, target, remote, record, gateJob: deps.gateJob(), now })
   const decided = decideSession({
     record,
     identity: target.identity,

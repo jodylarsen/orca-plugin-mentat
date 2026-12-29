@@ -400,7 +400,7 @@ interface FactInput {
   target: Target
   remote: RemoteFacts
   record: DriverRecord | null
-  gatesRunning: ReturnType<typeof runningGates>
+  gateJob: GateJobLike | null
   ownerDraft?: boolean | null
   now: number
 }
@@ -410,6 +410,7 @@ interface GateJobLike {
   key: string
   tip: string
   advisory?: boolean
+  identity: SessionIdentity
 }
 
 function goneSession(identity: SessionIdentity, record: DriverRecord | null, now: number): SessionFact {
@@ -437,16 +438,17 @@ function carriedHolds(identity: SessionIdentity, record: DriverRecord | null, ex
 }
 
 /** The gate plan of the tip, with the advisory gates a run can settle now. */
-function gatesFact({ ctx, remote: { git, policy, mergeBase }, record, gatesRunning, now }: FactInput): GatesFact | null {
+function gatesFact({ ctx, target: { identity }, remote: { git, policy, mergeBase }, record, gateJob, now }: FactInput): GatesFact | null {
   if (!git) return null
+  const gatesRunning = runningGates(gateJob, identity.key, git.tip)
   const receipts = record?.receipts ?? []
   const plan = planGates({ policy, approved: ctx.rulesApproved, tip: git.tip, mergeBase, now, receipts, running: gatesRunning === 'required' })
   const advisoryDue = ctx.rulesApproved ? runnableAdvisoryGates(policy, git.tip, receipts, { mergeBase, now }) : []
-  return { ...plan, ...(advisoryDue.length > 0 ? { advisoryDue } : {}), ...(gatesRunning === 'advisory' ? { advisoryRunning: true } : {}) }
+  return { ...plan, ...(advisoryDue.length > 0 ? { advisoryDue } : {}), ...(gatesRunning === 'advisory' ? { advisoryRunning: true } : {}), ...(gateJob && gatesRunning !== 'required' ? { slotHeldBy: sessionLabel(gateJob.identity) } : {}) }
 }
 
 /** What the gate job in flight is to this session: a run of its required gates on this tip, of its advisory ones, or nothing. */
-export function runningGates(job: GateJobLike | null, key: string, tip: string | undefined): 'required' | 'advisory' | null {
+function runningGates(job: GateJobLike | null, key: string, tip: string | undefined): 'required' | 'advisory' | null {
   if (job?.key !== key) return null
   if (job.advisory) return 'advisory'
   return job.tip === tip ? 'required' : null
