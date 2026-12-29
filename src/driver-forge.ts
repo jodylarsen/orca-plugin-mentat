@@ -62,16 +62,9 @@ const DEFAULT_CACHE_TTL_MS = 60_000
 /** Two looks this far apart must both say "not mergeable" before a Forgejo or Gitea conflict is believed. */
 const CONFLICT_CONFIRM_MS = 60_000
 
-/** One look at the forge. `maybeConflict`: it says "not mergeable", which can also mean "still checking". */
-interface RawLookup {
-  lookup: PrLookup
-  maybeConflict: boolean
-}
-
-const answer = (lookup: PrLookup, maybeConflict = false): RawLookup => ({ lookup, maybeConflict })
-const UNCONFIGURED = answer({ pr: null, source: 'unconfigured' })
-const FAILED = answer({ pr: null, source: 'error' })
-const NONE = answer({ pr: 'none', source: 'ok' })
+const UNCONFIGURED: PrLookup = { pr: null, source: 'unconfigured' }
+const FAILED: PrLookup = { pr: null, source: 'error' }
+const NONE: PrLookup = { pr: 'none', source: 'ok' }
 
 type Json = Readonly<Record<string, unknown>>
 
@@ -106,6 +99,16 @@ function bestClosed(pulls: readonly Json[], tip: string | undefined): Json | und
   return latest(pulls.filter((p) => hasHead(p, tip))) ?? latest(pulls)
 }
 
+/**
+ * What closed pull requests say about the branch: the best one, or null for none. `error` when the
+ * search was not `complete` and did not find the one with the tip: it may be among the unseen.
+ */
+function closedAnswer(pulls: readonly Json[], tip: string | undefined, complete: boolean): Json | null | 'error' {
+  const best = bestClosed(pulls, tip)
+  if (best && (tip === undefined || hasHead(best, tip))) return best
+  return complete ? best ?? null : 'error'
+}
+
 // ---------------------------------------------------------------------------
 // GitHub
 // ---------------------------------------------------------------------------
@@ -122,12 +125,13 @@ const CI_OF_ROLLUP: Readonly<Record<CiRollup, CiState>> = {
 /**
  * Without a list of required checks (the branch has none, or the token may not read them), every
  * check on the head counts. That asks for more than the required ones would. Failed and pending
- * checks already decide the rollup, so only checks that all passed, or none at all, are left.
+ * checks already decide the rollup. Of the rest one must have succeeded: skipped and neutral checks
+ * checked nothing.
  */
 function githubCi(ci: CiFacts): CiState {
   const undecided = ci.state === 'unknown' || ci.state === 'none'
   if (!undecided || (ci.required ?? []).length > 0) return CI_OF_ROLLUP[ci.state]
-  return ci.contexts.length > 0 ? 'success' : 'none'
+  return ci.contexts.some((c) => c.state === 'success') ? 'success' : 'none'
 }
 
 /** GitHub states in which a pull request cannot merge for a reason other than a conflict. */
@@ -137,7 +141,7 @@ function githubMergeable(facts: PrFacts): PrFact['mergeable'] {
   return facts.mergeable === 'no' && HELD_STATES.has(facts.mergeableState ?? '') ? 'unknown' : facts.mergeable
 }
 
-async function findOnGithub(client: ForgeClient, repo: string, branch: string, tip?: string): Promise<RawLookup> {
+async function findOnGithub(client: ForgeClient, repo: string, branch: string, tip?: string): Promise<PrLookup> {
   const [owner] = repo.split('/')
   const query = new URLSearchParams({ head: `${owner}:${branch}`, state: 'all', sort: 'updated', direction: 'desc', per_page: String(GITHUB_PER_PAGE) })
   const body: unknown = await client.json(`${repoPath(repo)}/pulls?${query}`)
@@ -147,7 +151,9 @@ async function findOnGithub(client: ForgeClient, repo: string, branch: string, t
     const head = rec(p.head)
     return head.ref === branch && text(rec(head.repo).full_name).toLowerCase() === repo.toLowerCase()
   })
-  const pull = latest(matches.filter((p) => p.state === 'open')) ?? bestClosed(matches, tip)
+  const open = latest(matches.filter((p) => p.state === 'open'))
+  const pull = open ?? closedAnswer(matches, tip, body.length < GITHUB_PER_PAGE)
+  if (pull === 'error') return FAILED
   if (!pull) return NONE
   const facts = await collectGithubPrFacts(client, repo, Number(pull.number))
   const pr: PrFact = {
@@ -162,7 +168,7 @@ async function findOnGithub(client: ForgeClient, repo: string, branch: string, t
     ci: githubCi(facts.ci),
     ciFailing: failingNames(facts.ci.failing)
   }
-  return answer({ pr, source: 'ok' })
+  return { pr, source: 'ok' }
 }
 
 // ---------------------------------------------------------------------------
@@ -217,10 +223,13 @@ const PASSED_STATUSES: ReadonlySet<string> = new Set(['success', 'skipped'])
 /**
  * CI of one commit. `fetchCiStatus` gives only the combined state, which has no names and puts
  * `warning` before `pending`, so the separate statuses are read here. A warning, a state this code
- * does not know, or a list shorter than the forge's count is not success: it is unknown.
+ * does not know, or a list shorter than the forge's count is not success: it is unknown. So is an
+ * answer without a list, unless it counts zero statuses: an empty list is written as null there.
  */
 async function giteaCi(client: ForgeClient, repo: string, sha: string): Promise<{ ci: CiState; failing: string[] }> {
   const body = rec(await client.json(`${repoPath(repo)}/commits/${encodeURIComponent(sha)}/status`))
+  const isEmpty = body.statuses === null && body.total_count === 0
+  if (!Array.isArray(body.statuses) && !isEmpty) return { ci: 'unknown', failing: [] }
   const statuses = (Array.isArray(body.statuses) ? body.statuses : []).map(rec)
   const states = statuses.map((s) => text(s.status))
   const failing = statuses.filter((s) => FAILED_STATUSES.has(text(s.status))).map((s) => text(s.context))
@@ -237,12 +246,12 @@ async function pickOnGitea(client: ForgeClient, repo: string, branch: string, ti
   const openPull = latest(open.pulls)
   if (openPull) return openPull
   if (!open.readable || open.cutOff) return 'error'
-  // On a server that ignores `head`, closed ones go back only two pages: an older one is not found.
+  // A server that ignores `head` lists every closed one, and only two pages are read: then nothing is known.
   const closed = await searchGitea(client, repo, branch, { state: 'closed', maxPages: GITEA_CLOSED_PAGES, tip })
-  return bestClosed(closed.pulls, tip) ?? (closed.readable ? null : 'error')
+  return closedAnswer(closed.pulls, tip, closed.readable && !closed.cutOff)
 }
 
-async function findOnGitea(client: ForgeClient, repo: string, branch: string, tip?: string): Promise<RawLookup> {
+async function findOnGitea(client: ForgeClient, repo: string, branch: string, tip?: string): Promise<PrLookup> {
   const pull = await pickOnGitea(client, repo, branch, tip)
   if (pull === 'error') return FAILED
   if (!pull) return NONE
@@ -250,6 +259,8 @@ async function findOnGitea(client: ForgeClient, repo: string, branch: string, ti
   const base = text(rec(pull.base).ref)
   if (!SHA_RE.test(head) || !base || !Number.isSafeInteger(pull.number)) return FAILED
   const { ci, failing } = await giteaCi(client, repo, head)
+  // A draft is always reported as not mergeable, which says nothing about a conflict.
+  const maybeConflict = pull.mergeable === false && pull.draft !== true && pull.state !== 'closed'
   const pr: PrFact = {
     number: Number(pull.number),
     url: webUrl(pull.html_url),
@@ -259,11 +270,11 @@ async function findOnGitea(client: ForgeClient, repo: string, branch: string, ti
     merged: pull.merged === true,
     closed: pull.state === 'closed',
     mergeable: pull.mergeable === true ? 'yes' : 'unknown',
+    ...(maybeConflict ? { conflictSuspected: true } : {}),
     ci,
     ciFailing: failingNames(failing)
   }
-  // A draft is always reported as not mergeable, which says nothing about a conflict.
-  return answer({ pr, source: 'ok' }, pull.mergeable === false && !pr.draft && !pr.closed)
+  return { pr, source: 'ok' }
 }
 
 // ---------------------------------------------------------------------------
@@ -282,7 +293,7 @@ function giteaBase(apiUrl: string): URL | null {
 }
 
 /** The search for the forge at `remoteHost`, or null when that host has no forge or no token. */
-function searchFor(sources: ForgeSources, remoteHost: string): ((repo: string, branch: string, tip?: string) => Promise<RawLookup>) | null {
+function searchFor(sources: ForgeSources, remoteHost: string): ((repo: string, branch: string, tip?: string) => Promise<PrLookup>) | null {
   const host = remoteHost.toLowerCase()
   if (host === GITHUB_HOST) {
     const token = sources.githubToken?.()
@@ -307,7 +318,7 @@ export function remoteMatchesPin(pin: { repo?: string; host?: string } | null | 
 
 type LookupArgs = [remoteHost: string, repo: string, branch: string, tip?: string]
 
-async function lookOnce(sources: ForgeSources, ...[remoteHost, repo, branch, tip]: LookupArgs): Promise<RawLookup> {
+async function lookOnce(sources: ForgeSources, ...[remoteHost, repo, branch, tip]: LookupArgs): Promise<PrLookup> {
   try {
     const search = searchFor(sources, remoteHost)
     return search ? await search(repo, branch, tip) : UNCONFIGURED
@@ -321,10 +332,10 @@ async function lookOnce(sources: ForgeSources, ...[remoteHost, repo, branch, tip
  * The pull request for `branch` of `repo`, by branch name, so also after the remote branch is gone:
  * the open one; else the closed or merged one whose head is `tip`; else the most recently updated.
  * A pull request from a fork's branch of the same name is not a match. One look cannot confirm a
- * Forgejo or Gitea conflict, so there `mergeable` is never `no`; the cached lookup can say it.
+ * Forgejo or Gitea conflict: it gives `conflictSuspected`, and only the cached lookup can say `no`.
  */
 export async function findPrFact(sources: ForgeSources, remoteHost: string, repo: string, branch: string, tip?: string): Promise<PrLookup> {
-  return (await lookOnce(sources, remoteHost, repo, branch, tip)).lookup
+  return lookOnce(sources, remoteHost, repo, branch, tip)
 }
 
 /** Says when a "not mergeable" answer has stood long enough, at one head, to be a conflict. */
@@ -352,10 +363,10 @@ export function createPrFactCache(sources: ForgeSources, ttlMs: number = DEFAULT
   const running = new Map<string, Promise<PrLookup>>()
   const isConflict = createConflictMemory()
 
-  const confirmed = ({ lookup, maybeConflict }: RawLookup, [host, repo]: LookupArgs): PrLookup => {
-    const { pr } = lookup
-    if (!pr || pr === 'none') return lookup
-    const conflict = isConflict(JSON.stringify([host, repo, pr.number]), pr.head, maybeConflict, sources.now())
+  const confirmed = (lookup: PrLookup, [host, repo]: LookupArgs): PrLookup => {
+    if (!lookup.pr || lookup.pr === 'none') return lookup
+    const { conflictSuspected = false, ...pr } = lookup.pr
+    const conflict = isConflict(JSON.stringify([host, repo, pr.number]), pr.head, conflictSuspected, sources.now())
     return conflict ? { ...lookup, pr: { ...pr, mergeable: 'no' } } : lookup
   }
   const read = async (key: string, args: LookupArgs): Promise<PrLookup> => {

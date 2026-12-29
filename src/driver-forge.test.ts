@@ -130,7 +130,8 @@ describe('findPrFact on GitHub', () => {
     const table: Array<[unknown[], string, string[]]> = [
       [[ok], 'success', []],
       [[ok, check('n', 'completed', 'neutral'), check('s', 'completed', 'skipped')], 'success', []],
-      [[check('s', 'completed', 'skipped')], 'success', []],
+      [[check('s', 'completed', 'skipped')], 'none', []],
+      [[check('n', 'completed', 'neutral'), check('s', 'completed', 'skipped')], 'none', []],
       [[ok, check('q', 'queued')], 'pending', []],
       [[ok, check('p', 'in_progress')], 'pending', []],
       ...['failure', 'cancelled', 'timed_out', 'action_required'].map((c): [unknown[], string, string[]] => [[ok, check('q', 'queued'), check('bad', 'completed', c)], 'failure', ['bad']]),
@@ -144,6 +145,24 @@ describe('findPrFact on GitHub', () => {
       }
     }
     assert.deepEqual(await findGh(github({ protection: { status: 500 } })), { pr: null, source: 'error' })
+  })
+  it('never says a pull request does not exist, or is the branch\'s last one, from a full page that lacks it', async () => {
+    const other = ghPull({ head: { sha: OTHER, ref: 'other', repo: { full_name: 'owner/repo' } } })
+    const old = ghPull({ number: 9, state: 'closed', head: { sha: OTHER, ref: 'fix-x', repo: { full_name: 'owner/repo' } } })
+    const find = (pulls: Record<string, any>[], tip?: string) => findPrFact(sources(github({ pulls })), 'github.com', 'owner/repo', 'fix-x', tip)
+    const failed = { pr: null, source: 'error' }
+    assert.deepEqual(await find(Array(100).fill(other)), failed)
+    assert.deepEqual(await find([old, ...Array(99).fill(other)], HEAD), failed)
+    assert.equal((await find([old, ...Array(98).fill(other)], HEAD)).source, 'ok')
+    assert.equal((await find([ghPull(), ...Array(99).fill(other)], HEAD)).source, 'ok')
+  })
+  it('does not take a CI answer of another shape for an empty one', async () => {
+    const f = github({})
+    const odd: FetchFn = async (url, init) => {
+      const res = await f.fetchFn(url, init)
+      return url.includes('/check-runs') ? { ...res, json: async () => ({ message: 'odd' }) } : res
+    }
+    assert.deepEqual(await findGh({ ...f, fetchFn: odd }), { pr: null, source: 'error' })
   })
   it('takes the merged pull request whose head is the tip when a branch name was reused', async () => {
     const merged = (number: number, sha: string, day: string) =>
@@ -237,16 +256,28 @@ describe('findPrFact on Forgejo or Gitea', () => {
     assert.equal(await number(world), 9)
     assert.equal(await number(world, BASE), 9)
   })
-  it('stops after two pages of closed ones', async () => {
-    const f = gitea({ closed: Array(9).fill(fullPage) })
-    assert.deepEqual(await findGt(f), { pr: 'none', source: 'ok' })
+  it('does not say none, or name an older one, when the search of closed ones stops at its page limit', async () => {
+    const closed = (sha: string) => gtPull('fix-x', { number: 9, state: 'closed', merged: true, head: { label: 'fix-x', ref: 'refs/pull/9/head', sha, repo_id: 1 } })
+    const find = (f: Fake) => findPrFact(sources(f), 'forge.example', 'owner/repo', 'fix-x', HEAD)
+    const failed = { pr: null, source: 'error' }
+    const f = gitea({ closed: [fullPage, fullPage, [closed(HEAD)]] })
+    assert.deepEqual(await find(f), failed, 'the merged one is on page three')
     assert.equal(f.urls.filter((u) => u.searchParams.get('state') === 'closed').length, 2)
+    assert.deepEqual(await findGt(gitea({ closed: Array(9).fill(fullPage) })), failed)
+    assert.deepEqual(await find(gitea({ closed: [[closed(OTHER), ...fullPage.slice(1)], fullPage] })), failed)
+    assert.deepEqual(await find(gitea({ closed: [[closed(OTHER), null]] })), failed, 'the unreadable entry may be the one')
+    assert.equal((await find(gitea({ closed: [[closed(OTHER)]] }))).source, 'ok')
   })
   it('does not call a draft conflicted: the forge reports every draft as not mergeable', async () => {
     const mergeable = async (extra: Record<string, unknown>) => ((await findGt(gitea({ open: [[gtPull('fix-x', extra)]] }))).pr as { mergeable: string }).mergeable
     assert.equal(await mergeable({ mergeable: false }), 'unknown', 'one look cannot tell a conflict from a check in progress')
     assert.equal(await mergeable({ mergeable: false, draft: true }), 'unknown')
     assert.equal(await mergeable({ mergeable: undefined }), 'unknown')
+  })
+  it('says that a conflict is suspected after one look, and only then', async () => {
+    const suspected = async (extra: Record<string, unknown>) => ((await findGt(gitea({ open: [[gtPull('fix-x', extra)]] }))).pr as { conflictSuspected?: boolean }).conflictSuspected
+    assert.equal(await suspected({ mergeable: false }), true)
+    for (const extra of [{}, { mergeable: undefined }, { mergeable: false, draft: true }]) assert.equal(await suspected(extra), undefined, JSON.stringify(extra))
   })
   it('maps the commit statuses', async () => {
     const ci = async (status: Answer) => {
@@ -260,7 +291,11 @@ describe('findPrFact on Forgejo or Gitea', () => {
     assert.deepEqual(await ci(of('success', 'pending', 'warning')), ['pending', []])
     assert.deepEqual(await ci(of('success', 'warning')), ['unknown', []])
     assert.deepEqual(await ci(of('skipped')), ['none', []])
-    assert.deepEqual(await ci(null), ['none', []])
+    assert.deepEqual(await ci(of()), ['none', []])
+    assert.deepEqual(await ci({ state: '', total_count: 0, statuses: null }), ['none', []], 'how these forges write an empty list')
+    for (const odd of [null, [], 'x', {}, { message: 'odd' }, { statuses: null }, { total_count: 1, statuses: null }, { statuses: {} }, { statuses: [null] }]) {
+      assert.deepEqual(await ci(odd), ['unknown', []], JSON.stringify(odd))
+    }
     assert.deepEqual(await ci({ ...of('success'), total_count: 40 }), ['unknown', []])
   })
   it('is an error when a list or the CI read fails', async () => {
@@ -320,7 +355,9 @@ describe('createPrFactCache', () => {
     const find = createPrFactCache(sources(f, { now: () => now }), 10_000)
     const at = async (ms: number): Promise<string> => {
       now = ms
-      return ((await find('forge.example', 'owner/repo', 'fix-x')).pr as { mergeable: string }).mergeable
+      const { mergeable, conflictSuspected } = (await find('forge.example', 'owner/repo', 'fix-x')).pr as { mergeable: string; conflictSuspected?: boolean }
+      assert.equal(conflictSuspected, mergeable === 'unknown' ? true : undefined)
+      return mergeable
     }
     assert.equal(await at(0), 'unknown')
     assert.equal(await at(30_000), 'unknown')
