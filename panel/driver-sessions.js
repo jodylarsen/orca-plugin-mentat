@@ -1,6 +1,8 @@
-// The sessions of the Driver tab as HTML strings (pure): the escalation list and the driven sessions.
+// The sessions of the Driver tab as HTML strings (pure): the escalation list and the driven sessions,
+// each with its criteria, holds and the owner's buttons. A button carries the work it was drawn for,
+// so an owner action names what the owner was shown.
 import { criteriaEditorHtml, criterionLabel } from './driver-criteria.js'
-import { driverButton, fmtWhen, own, plural, statePill } from './driver-html.js'
+import { confirmHtml, driverButton, fmtWhen, own, plural, statePill } from './driver-html.js'
 import { esc } from './mindmap.js'
 
 const STATUS_MARKS = {
@@ -8,6 +10,30 @@ const STATUS_MARKS = {
   unmet: { icon: '✗', text: 'not met', tone: 'c-waiting' },
   unknown: { icon: '?', text: 'not known', tone: 'c-unknown' }
 }
+const NOT_VERIFIED = { icon: '!', text: 'not verified', tone: 'c-waiting' }
+const HOLDS = {
+  uncertain: {
+    text: 'Held: the delivery of a message is uncertain, so the driver sends nothing more.',
+    label: 'Clear uncertain delivery',
+    question: 'A message to this session may or may not have arrived. Check the session first. Clear the hold so the driver may send again?'
+  },
+  cap: {
+    text: 'Held: a cap was reached, so the driver has stopped.',
+    label: 'Reset the cap',
+    question: 'A cap on messages or fix rounds was reached for this work. Reset it so the driver may try again?'
+  }
+}
+
+/** The `data-*` attributes that name the work a row shows; what the view does not say is left out. */
+function boundData(s, withTip = false) {
+  return {
+    key: s.key,
+    ...(s.workKey === undefined ? {} : { 'work-key': s.workKey }),
+    ...(s.workRev === undefined ? {} : { 'work-rev': s.workRev }),
+    ...(withTip && s.tip !== undefined ? { tip: s.tip } : {})
+  }
+}
+
 function sessionHeadHtml(s, machine) {
   const where = [s.project, s.branch, s.host && s.host !== 'local' ? s.host : '', s.agent].filter(Boolean).join(' · ')
   return `
@@ -17,25 +43,60 @@ function sessionHeadHtml(s, machine) {
     <div><span class="ins-k">Next step:</span> ${esc(s.next || 'none')}</div>`
 }
 
-export function escalationsHtml(view, machine) {
-  const items = view.escalations.map((s) => `<div class="brief-draft driver-item">${sessionHeadHtml(s, machine)}</div>`).join('')
+function holdHtml(s, hold, ui) {
+  const known = own(HOLDS, hold, null)
+  if (!known) return `<div class="avviso driver-note">Held: ${esc(hold)}</div>`
+  const asked = ui.confirm?.kind === 'clear-hold' && ui.confirm.key === s.key && ui.confirm.hold === hold
+  const button = driverButton({
+    action: 'clear-hold', label: known.label, focus: `clear-${hold}:${s.key}`, aria: `${known.label} for ${s.label || s.key}`,
+    disabled: ui.busy, data: { ...boundData(s), hold }
+  })
+  return `
+    <div class="avviso driver-note">${esc(known.text)} ${button}</div>
+    ${asked ? confirmHtml({ message: known.question, action: 'confirm', label: known.label, busy: ui.busy }) : ''}`
+}
+
+const holdsHtml = (s, ui) => (s.holds ?? []).map((hold) => holdHtml(s, hold, ui)).join('')
+
+function rowErrorHtml(s, ui) {
+  return ui.rowError?.key === s.key ? `<div class="avviso driver-note c-error" role="alert">${esc(ui.rowError.text)}</div>` : ''
+}
+
+/** "Showing 100 of 105" when the worker capped a list; no total means it was not capped. */
+function cappedHtml(shown, total) {
+  return total !== undefined && total !== shown ? `<div class="ins-k">Showing ${shown} of ${esc(total)}.</div>` : ''
+}
+
+export function escalationsHtml(view, ui, machine) {
+  // Holds and refusals belong to the row in the driven list; a row only listed here shows them itself.
+  const driven = new Set(view.sessions.map((s) => s.key))
+  const items = view.escalations
+    .map((s) => `<div class="brief-draft driver-item">${sessionHeadHtml(s, machine)}${driven.has(s.key) ? '' : holdsHtml(s, ui) + rowErrorHtml(s, ui)}</div>`)
+    .join('')
+  const total = view.escalationTotal ?? view.escalations.length
   return `
     <section class="card" aria-label="Needs a decision">
-      <div class="card-title"><span>Needs a Decision</span><span class="pill ${view.escalations.length ? 'c-waiting' : 'c-done'}">${view.escalations.length}</span></div>
+      <div class="card-title"><span>Needs a Decision</span><span class="pill ${view.escalations.length ? 'c-waiting' : 'c-done'}">${esc(total)}</span></div>
+      ${cappedHtml(view.escalations.length, view.escalationTotal)}
       ${items ? `<div class="ins-k">The driver has no further step for this work.</div>${items}` : '<div class="ins-k">Nothing needs a decision.</div>'}
     </section>`
 }
 
 function criteriaHtml(s) {
-  if (!s.criteria.length) return '<div class="ins-k">No completion criteria.</div>'
+  const unverified = s.unverified ?? []
+  const filesLine = s.files?.length ? `<div><span class="ins-k">Files to deliver:</span> ${esc(s.files.join(', '))}</div>` : ''
+  const merged = unverified.length
+    ? `<div class="avviso driver-note">Merged without being verified: ${esc(unverified.map(criterionLabel).join(', '))}</div>`
+    : ''
+  if (!s.criteria.length) return `<div class="ins-k">No completion criteria.</div>${filesLine}${merged}`
   const rows = s.criteria
     .map((c) => {
-      const mark = own(STATUS_MARKS, c.status, STATUS_MARKS.unknown)
+      const mark = unverified.includes(c.kind) ? NOT_VERIFIED : own(STATUS_MARKS, c.status, STATUS_MARKS.unknown)
       return `<li><span class="driver-mark ${mark.tone}"><span aria-hidden="true">${mark.icon}</span> ${mark.text}</span> ${esc(criterionLabel(c.kind))} <span class="ins-k">· ${esc(c.evidence)}</span></li>`
     })
     .join('')
   const source = s.criteriaSource === 'owner' ? ' (set by you)' : s.criteriaSource === 'default' ? ' (the default)' : ''
-  return `<div class="ins-k">Finished when${source}:</div><ul class="driver-list">${rows}</ul>`
+  return `<div class="ins-k">Finished when${source}:</div><ul class="driver-list">${rows}</ul>${filesLine}${merged}`
 }
 
 /** The pull request: a link for an https address, otherwise plain text. The worker checks the host before it opens it. */
@@ -51,25 +112,32 @@ function prHtml(url) {
   return `<div><span class="ins-k">Pull request:</span> ${text}</div>`
 }
 
-function sessionHtml(s, ui, machine) {
+function ownerButtonsHtml(s, ui) {
   const name = s.label || s.key
   const canAccept = s.criteria.some((c) => c.kind === 'owner-accepted' && c.status !== 'met')
-  const last = s.nudges > 0 && s.lastNudgeAt ? `, last ${fmtWhen(s.lastNudgeAt)}` : ''
   const accept = canAccept
-    ? driverButton({ action: 'accept', label: 'Accept', focus: `accept:${s.key}`, title: 'Record that you accept this work', aria: `Accept the work of ${name}`, disabled: ui.busy, data: { key: s.key } })
+    ? driverButton({ action: 'accept', label: 'Accept', focus: `accept:${s.key}`, title: 'Record that you accept this work', aria: `Accept the work of ${name}`, disabled: ui.busy, data: boundData(s, true) })
     : ''
+  return `
+    <div class="ins-actions">
+      ${driverButton({ action: 'edit-criteria', label: 'Set criteria', focus: `edit:${s.key}`, title: 'Choose what finished means for this work', aria: `Set criteria for ${name}`, disabled: ui.busy, expanded: ui.editor?.key === s.key, data: boundData(s) })}
+      ${accept}
+    </div>`
+}
+
+function sessionHtml(s, ui, machine) {
+  const last = s.nudges > 0 && s.lastNudgeAt ? `, last ${fmtWhen(s.lastNudgeAt)}` : ''
   return `
     <div class="brief-draft driver-item">
       ${sessionHeadHtml(s, machine)}
       ${s.held ? `<div><span class="ins-k">Held back:</span> ${esc(s.held)}</div>` : ''}
+      ${holdsHtml(s, ui)}
       <div class="ins-k">${esc(plural(s.nudges, 'message'))} sent${esc(last)}</div>
       ${prHtml(s.prUrl)}
       ${criteriaHtml(s)}
-      <div class="ins-actions">
-        ${driverButton({ action: 'edit-criteria', label: 'Set criteria', focus: `edit:${s.key}`, title: 'Choose what finished means for this work', aria: `Set criteria for ${name}`, disabled: ui.busy, expanded: ui.editor?.key === s.key, data: { key: s.key } })}
-        ${accept}
-      </div>
-      ${criteriaEditorHtml(s, ui)}
+      ${rowErrorHtml(s, ui)}
+      ${ownerButtonsHtml(s, ui)}
+      ${criteriaEditorHtml(s.key, ui)}
     </div>`
 }
 
@@ -77,6 +145,7 @@ export function sessionsHtml(view, ui, machine) {
   return `
     <section class="card" aria-label="Driven sessions">
       <div class="card-title"><span>Driven Sessions</span></div>
+      ${cappedHtml(view.sessions.length, view.sessionTotal)}
       ${view.sessions.map((s) => sessionHtml(s, ui, machine)).join('') || '<div class="ins-k">No session is driven now.</div>'}
     </section>`
 }

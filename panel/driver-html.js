@@ -5,6 +5,7 @@ const STATE_TONES = {
   blocked: 'c-error', session_lost: 'c-error', unknown: 'c-unknown', paused: 'c-unknown', unmanaged: 'c-unknown',
   working: 'c-working', gates_due: 'c-working', gates_running: 'c-working', ci_pending: 'c-working', merged: 'c-done', done: 'c-done'
 }
+
 // Own-property lookup: a value from the worker can never pick something this code did not define.
 export const own = (table, key, fallback) => (Object.hasOwn(table, key) ? table[key] : fallback)
 

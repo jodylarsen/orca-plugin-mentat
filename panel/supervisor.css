@@ -248,6 +248,10 @@ main#main-view { flex: 1; display: flex; flex-direction: column; min-height: 0; 
 .driver-editor { display: flex; flex-direction: column; gap: 4px; margin: 0; border: 1px solid var(--riga); border-radius: 3px; padding: 6px 8px; }
 .driver-check { display: flex; align-items: center; gap: 6px; }
 .driver-note { margin: 0; }
+.driver-files { display: flex; flex-direction: column; gap: 4px; }
+.driver-file { display: flex; align-items: center; gap: 6px; }
+.driver-path { flex: 1; min-width: 120px; padding: 3px 7px; background: var(--bg); border: 1px solid var(--riga2); border-radius: 3px; color: var(--testo); font-family: var(--mono); }
+.driver-problem { font-size: 11px; }
 .driver-confirm { display: flex; flex-direction: column; gap: 6px; }
 
 /* Footer */

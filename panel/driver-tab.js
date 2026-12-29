@@ -9,7 +9,7 @@ import { escalationsHtml, sessionsHtml } from './driver-sessions.js'
 import { esc } from './mindmap.js'
 import { buildDiagramModel, renderStateDiagramSvg } from './state-diagram.js'
 
-export { CRITERION_LABELS, criterionLabel, EDITABLE_CRITERIA } from './driver-criteria.js'
+export { CRITERION_LABELS, criterionLabel, EDITABLE_CRITERIA, filePathProblem } from './driver-criteria.js'
 export { workStateText } from './driver-html.js'
 export { canApproveRules } from './driver-rules.js'
 
@@ -29,6 +29,8 @@ const MODES = [
 /** Used when the view does not say how often the driver runs: the default of `driverIntervalSeconds`. */
 const DEFAULT_INTERVAL_SECONDS = 120
 const LATE_AFTER_INTERVALS = 3
+/** Intervals the last judgement may trail the last attempt before it is worth a warning. */
+const JUDGED_BEHIND_INTERVALS = 2
 /** Wide enough for the longest state name on the forward path. */
 const DIAGRAM_BOX_WIDTH = 124
 
@@ -40,9 +42,21 @@ function fmtAge(ms) {
   return plural(Math.floor(seconds / 86_400), 'day') + ' ago'
 }
 
+const intervalMsOf = (view) => (view.intervalSeconds > 0 ? view.intervalSeconds : DEFAULT_INTERVAL_SECONDS) * 1000
+
+/** When sessions were last judged, apart from the last attempt; null when the view does not say. */
+export function judged(view, nowMs) {
+  const at = view.lastObservedAt
+  if (at === undefined) return null
+  const attempted = view.mode !== 'off' && Number.isFinite(view.lastPassAt)
+  if (!Number.isFinite(at)) return { text: 'never', warning: attempted ? 'No pass has judged the sessions yet.' : '' }
+  const behind = attempted && view.lastPassAt - at > JUDGED_BEHIND_INTERVALS * intervalMsOf(view)
+  return { text: fmtAge(nowMs - at), warning: behind ? 'What is shown about the sessions is older than the last attempt: recent passes did not judge them.' : '' }
+}
+
 /** When the last pass ran, and what is wrong with that, if anything (plain text). */
 export function heartbeat(view, nowMs) {
-  const intervalMs = (view.intervalSeconds > 0 ? view.intervalSeconds : DEFAULT_INTERVAL_SECONDS) * 1000
+  const intervalMs = intervalMsOf(view)
   const ran = Number.isFinite(view.lastPassAt)
   const took = ran && Number.isFinite(view.lastPassMs) ? `, took ${(view.lastPassMs / 1000).toFixed(1)} s` : ''
   const text = ran ? `last pass ${fmtAge(nowMs - view.lastPassAt)}${took}` : 'has not run yet'
@@ -61,13 +75,38 @@ function actConfirmHtml(ui) {
   return confirmHtml({ message: where, action: 'confirm', label: 'Switch to Act', busy: ui.busy })
 }
 
+const warningHtml = (text) => (text ? `<div class="avviso driver-note" role="status">Warning: ${esc(text)}</div>` : '')
+
+/** Whether chats are sent to; nothing when the view does not say. */
+function chatsHtml(driveChats) {
+  if (driveChats === undefined) return ''
+  const text = driveChats === false
+    ? 'observed only, nothing is sent to them (driverDriveChats is off)'
+    : 'driven, though unsent text in a chat cannot be seen (driverDriveChats is on)'
+  return `<span class="ins-k">Chats</span><span class="ins-v">${esc(text)}</span>`
+}
+
+function statusHtml(view, nowMs) {
+  const beat = heartbeat(view, nowMs)
+  const seen = judged(view, nowMs)
+  const projects = view.actProjects.length ? view.actProjects.join(', ') : 'none: it acts nowhere'
+  return `
+    <div class="ins-kv">
+      <span class="ins-k">Heartbeat</span><span class="ins-v">${esc(beat.text)}</span>
+      ${seen ? `<span class="ins-k">Sessions judged</span><span class="ins-v">${esc(seen.text)}</span>` : ''}
+      <span class="ins-k">May act in</span><span class="ins-v">${esc(projects)}</span>
+      ${chatsHtml(view.driveChats)}
+    </div>
+    ${warningHtml(beat.warning)}
+    ${warningHtml(seen?.warning)}
+    ${warningHtml(view.watchdog)}`
+}
+
 function headerHtml(view, ui, nowMs) {
   const mode = MODES.find((m) => m.id === view.mode)
-  const beat = heartbeat(view, nowMs)
   const buttons = MODES.map((m) =>
     driverButton({ action: 'set-mode', label: m.label, focus: `mode-${m.id}`, title: m.text, pressed: m.id === view.mode, disabled: ui.busy, data: { mode: m.id } })
   ).join('')
-  const projects = view.actProjects.length ? view.actProjects.join(', ') : 'none: it acts nowhere'
   const passTitle = view.mode === 'off' ? 'The driver is off' : 'Look at every session now instead of waiting for the next pass'
   const passLabel = ui.busy === 'pass' ? 'Running…' : 'Run a pass now'
   return `
@@ -77,11 +116,7 @@ function headerHtml(view, ui, nowMs) {
       <div class="ins-actions" role="group" aria-label="Driver mode">${buttons}</div>
       <div>${esc(mode ? mode.text : 'The mode is not known.')}</div>
       ${actConfirmHtml(ui)}
-      <div class="ins-kv">
-        <span class="ins-k">Heartbeat</span><span class="ins-v">${esc(beat.text)}</span>
-        <span class="ins-k">May act in</span><span class="ins-v">${esc(projects)}</span>
-      </div>
-      ${beat.warning ? `<div class="avviso driver-note" role="status">Warning: ${esc(beat.warning)}</div>` : ''}
+      ${statusHtml(view, nowMs)}
       ${problemsHtml('Problems in the settings', view.settingsProblems)}
       <div class="ins-actions">${driverButton({ action: 'pass-now', label: passLabel, focus: 'pass-now', title: passTitle, disabled: ui.busy || view.mode === 'off' })}</div>
     </section>`
@@ -144,7 +179,8 @@ const EVENT_TEXT = {
   nudge: { done: 'sent a message', would: 'would send a message', held: 'held a message back', failed: 'could not send a message', unknown: 'may have sent a message' },
   'run-gates': { done: 'ran the quality gates', would: 'would run the quality gates', held: 'held a gate run back', failed: 'could not run the quality gates', unknown: 'may have run the quality gates' },
   escalate: { done: 'put on the decision list', would: 'would put it on the decision list', held: 'held back from the decision list', failed: 'could not put it on the decision list', unknown: 'may have put it on the decision list' },
-  'gate-result': { done: 'gate result', would: 'gate result', held: 'gate result', failed: 'gate failed', unknown: 'gate result not known' }
+  'gate-result': { done: 'gate result', would: 'gate result', held: 'gate result', failed: 'gate failed', unknown: 'gate result not known' },
+  owner: { done: 'recorded your action', would: 'would record your action', held: 'did not take your action', failed: 'could not record your action', unknown: 'may have recorded your action' }
 }
 
 /** What one journal entry says, in words (plain text). A `would` in act mode is an action a guard held back. */
@@ -176,7 +212,7 @@ export function driverTabHtml(view, ui = {}, { machine, nowMs = Date.now() } = {
   return [
     headerHtml(view, ui, nowMs),
     countsHtml(view, machine),
-    escalationsHtml(view, machine),
+    escalationsHtml(view, ui, machine),
     sessionsHtml(view, ui, machine),
     projectRulesHtml(view.gates, ui, criterionLabel),
     diagramHtml(machine, ui),
