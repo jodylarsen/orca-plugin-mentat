@@ -625,7 +625,7 @@ One JSON file owned by the owner, outside every worktree (`driverPolicyFile`, de
   so is `gates-pass` without a required gate.
 - `base` names a branch of `origin`; `release` and `origin/release` are the same one, unless origin has a branch
   that is really called `origin/release`. Only `release` is also looked for as a local branch. Of a base that is not found the
-  reason for having no work item gives the name. `HEAD` and `origin/HEAD` are refused: name the branch, or leave
+  reason for having no work item gives the name. `HEAD`, `@` and both after `origin/` are refused in any case: name the branch, or leave
   `base` out for the default branch.
 - A project has at most 20 gates. A file with a problem cannot be approved. An approved copy that
   breaks a check added later cannot be used until the file is fixed and approved again; the pass then

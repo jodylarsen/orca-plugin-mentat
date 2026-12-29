@@ -206,12 +206,15 @@ function reportContradictions({ criteria, files, gatesWaived, gates }: ProjectPo
   if (files && !waitsForFiles) report('it lists files, but its criteria do not name "file-exists"')
 }
 
-/** What follows the remote's or the worktree's current branch: a pull request against it would be one against a branch called `HEAD`. */
-const NO_BRANCH: readonly unknown[] = ['HEAD', 'origin/HEAD']
+/**
+ * What follows the remote's or the worktree's current branch: a pull request against it would be one
+ * against a branch called `HEAD`. In lower case: where file names ignore case, git finds `HEAD` under `head` too.
+ */
+const NO_BRANCH: readonly string[] = ['head', 'origin/head', '@', 'origin/@']
 
 function readBase(value: unknown, report: Report): string {
   if (value === undefined) return ''
-  if (NO_BRANCH.includes(value)) {
+  if (typeof value === 'string' && NO_BRANCH.includes(value.toLowerCase())) {
     report('base must be the name of a branch, not HEAD; name the branch, or leave the base out for the default branch')
     return ''
   }
