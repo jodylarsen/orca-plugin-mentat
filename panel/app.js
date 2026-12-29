@@ -381,7 +381,9 @@ document.addEventListener('click', async (ev) => {
     try {
       const res = await api.plugin.request('supervisor.togglePause', {
         kind: target.dataset.pauseKind,
-        id: target.dataset.pauseId
+        id: target.dataset.pauseId,
+        // What the button said, so that an old page never does the opposite.
+        paused: target.dataset.pauseTo === 'paused'
       })
       if (res?.snapshot) snapshot = res.snapshot
       showToast(`${res?.paused ? 'Paused' : 'Resumed'} supervision for ${target.dataset.pauseId}`)

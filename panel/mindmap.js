@@ -317,7 +317,7 @@ function pauseButtonHtml(n, snapshot) {
     ? '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><polygon points="2,1 9,5 2,9" fill="currentColor"/></svg>'
     : '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.5" height="8" fill="currentColor"/><rect x="6" y="1" width="2.5" height="8" fill="currentColor"/></svg>'
   const title = inheritedReason || (isPaused ? 'Resume supervision' : 'Pause supervision')
-  return `<button type="button" class="mm-pause-btn ${isPaused ? 'is-paused' : ''}" data-pause-kind="${esc(n.kind)}" data-pause-id="${esc(targetId)}" title="${esc(title)}" ${disabledAttr}>${iconSvg}</button>`
+  return `<button type="button" class="mm-pause-btn ${isPaused ? 'is-paused' : ''}" data-pause-kind="${esc(n.kind)}" data-pause-id="${esc(targetId)}" data-pause-to="${isPaused ? 'resumed' : 'paused'}" title="${esc(title)}" ${disabledAttr}>${iconSvg}</button>`
 }
 
 // Pauses of sessions the tree has no node for: without this list nobody could see or lift them.
@@ -327,7 +327,7 @@ export function unseenPausesHtml(pauses = []) {
       <div class="ins-actions">
         <span>${esc(p.label)}</span>
         <span class="mm-badge">${p.gone ? 'terminal gone' : 'not shown in the tree'}</span>
-        <button type="button" class="mm-btn" data-pause-kind="agent" data-pause-id="${esc(p.id)}" aria-label="Resume supervision of ${esc(p.label)}">Resume</button>
+        <button type="button" class="mm-btn" data-pause-kind="agent" data-pause-id="${esc(p.id)}" data-pause-to="resumed" aria-label="Resume supervision of ${esc(p.label)}">Resume</button>
       </div>`
   return `<section class="card" aria-label="Other paused sessions"><div class="card-title"><span>Other paused sessions</span></div>${pauses.map(row).join('')}</section>`
 }

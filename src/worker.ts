@@ -1480,8 +1480,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     const id = String(input?.id || '').trim()
     if (!kind || !id) throw new Error('Valid kind (project|agent) and id are required')
     if (kind === 'project') await refuseExcludedProject(slugProject(id))
-    const res = togglePausedItem(kind, id, paths)
-    if (kind === 'agent') {
+    const wasPaused = kind === 'agent' && readPausedState(paths).agents.includes(id)
+    const res = togglePausedItem(kind, id, paths, typeof input.paused === 'boolean' ? input.paused : undefined)
+    // A pause that was there already keeps the sessions it was made for.
+    if (kind === 'agent' && res.paused !== wasPaused) {
       try {
         noteAgentPause(paths.stateDir, id, res.paused, Object.values(latestSnapshot?.nodes ?? {}).filter((n) => n.kind === 'agent'))
       } catch (err: unknown) {

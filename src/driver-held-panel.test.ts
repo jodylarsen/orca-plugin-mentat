@@ -51,7 +51,7 @@ async function setup(...list: Array<[FakeSession, FakeTree]>) {
   const click = async (sessionId: string): Promise<void> => {
     const node = (await nodes()).find((n) => n.sessionId === sessionId)
     assert.ok(node)
-    await w.request('supervisor.togglePause', { kind: 'agent', id: node.pauseKey ?? node.terminalHandle ?? node.id })
+    await w.request('supervisor.togglePause', { kind: 'agent', id: node.pauseKey ?? node.terminalHandle ?? node.id, paused: node.paused !== true })
   }
   return { paths, world, w, pass, paused, click }
 }
@@ -89,6 +89,15 @@ describe('a pause made in the panel', () => {
     assert.deepEqual([readPausedState(paths).agents, await paused()], [[], [['c1', false], ['c2', false]]])
     await pass()
     assert.deepEqual(world.sent.map((n) => n.identity.sessionId).sort(), ['c1', 'c2'])
+  })
+
+  it('never does the opposite of what the button said when the map was old', async () => {
+    const { paths, w } = await setup([session('s1', { handle: 'term_1' }), DIRTY])
+    const press = (paused: boolean) => w.request('supervisor.togglePause', { kind: 'agent', id: 'term_1', paused })
+    for (const [wanted, stored] of [[true, ['term_1']], [true, ['term_1']], [false, []], [false, []]] as const) {
+      const res = (await press(wanted)) as { paused: boolean }
+      assert.deepEqual([res.paused, readPausedState(paths).agents], [wanted, stored])
+    }
   })
 
   it('pauses the pane, not a number in the list, when two chats show the same pane', async () => {

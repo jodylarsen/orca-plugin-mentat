@@ -279,21 +279,20 @@ export function readPausedState(paths: SupervisorPaths = defaultPaths()): {
   }
 }
 
+/** Turns the pause of `id` over, or to `wanted` when that is given: what a button said it would do, however old the page was. */
 export function togglePausedItem(
   kind: 'project' | 'agent',
   id: string,
-  paths: SupervisorPaths = defaultPaths()
+  paths: SupervisorPaths = defaultPaths(),
+  wanted?: boolean
 ): { projects: string[]; agents: string[]; paused: boolean } {
   const cur = readPausedState(paths)
   const key = kind === 'project' ? 'projects' : 'agents'
   const set = new Set(cur[key])
-  let paused = false
-  if (set.has(id)) {
-    set.delete(id)
-  } else {
-    set.add(id)
-    paused = true
-  }
+  const paused = wanted ?? !set.has(id)
+  if (paused === set.has(id)) return { ...cur, paused }
+  if (paused) set.add(id)
+  else set.delete(id)
   const next = {
     projects: kind === 'project' ? Array.from(set).sort() : cur.projects,
     agents: kind === 'agent' ? Array.from(set).sort() : cur.agents
