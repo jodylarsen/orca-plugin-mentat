@@ -62,7 +62,7 @@ test('agent plugins: every state in words', () => {
 })
 
 test('agent plugins: an agent tool that is not installed offers Install and no Remove', () => {
-  for (const status of ['off', 'removed', 'failed', 'unknown']) {
+  for (const status of ['off', 'removed', 'unknown']) {
     const html = row(agentPluginsHtml(view({ agents: [agent({ status, pluginVersion: '', hasTools: false })] }), {}), 'claude')
     assert.match(html, /data-agent-plugins-action="install" data-agent="claude">Install</, status)
     assert.doesNotMatch(html, /version/, status)
@@ -70,9 +70,25 @@ test('agent plugins: an agent tool that is not installed offers Install and no R
   }
   const off = row(agentPluginsHtml(view({ agents: [agent({ status: 'off' })] }), {}), 'claude')
   assert.match(off, /data-agent-plugins-action="remove" data-agent="claude" disabled/)
-  // A failed removal may be tried again.
-  const failedRemoval = row(agentPluginsHtml(view({ agents: [agent({ status: 'failed', removedByOwner: true, detail: 'Not removed: x' })] }), {}), 'claude')
-  assert.doesNotMatch(failedRemoval, /data-agent-plugins-action="remove" data-agent="claude" disabled/)
+  for (const status of ['removed', 'unknown']) {
+    assert.match(row(agentPluginsHtml(view({ agents: [agent({ status })] }), {}), 'claude'), /data-agent-plugins-action="remove" data-agent="claude" disabled/, status)
+  }
+})
+
+test('agent plugins: after any failure both Install and Remove are offered, since part of the plugin may be in the agent tool', () => {
+  for (const removedByOwner of [false, true]) {
+    const html = row(agentPluginsHtml(view({ agents: [agent({ status: 'failed', removedByOwner, pluginVersion: '', detail: 'x failed' })] }), {}), 'claude')
+    assert.match(html, /data-agent-plugins-action="install" data-agent="claude">Install</)
+    assert.match(html, /data-agent-plugins-action="remove" data-agent="claude">Remove</)
+    assert.doesNotMatch(html, /version/)
+  }
+})
+
+test('agent plugins: says when a known agent tool is not on PATH now', () => {
+  const html = row(agentPluginsHtml(view({ agents: [agent({ found: false, executable: '' })] }), {}), 'claude')
+  assert.match(html, /Installed/)
+  assert.match(html, /Its command is not on PATH now/)
+  assert.doesNotMatch(row(agentPluginsHtml(view(), {}), 'claude'), /not on PATH now/)
 })
 
 test('agent plugins: an agent tool that was not found can be looked for again with Install, and has no Remove', () => {

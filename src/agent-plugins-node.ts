@@ -14,6 +14,8 @@ import type { AgentPluginIo, RunResult } from './agent-plugins'
 const WINDOWS_EXTENSIONS = ['.exe', '.cmd', '.bat', '.com']
 /** How much of each output stream is kept. */
 export const MAX_OUTPUT_BYTES = 64 * 1024
+/** How long the output of a program that has ended is waited for, when something it started still holds the pipes. */
+const PIPE_GRACE_MS = 2000
 
 export interface ExecutableLookup {
   pathEnv: string | undefined
@@ -63,7 +65,8 @@ export function spawnPlan(executable: string, args: readonly string[], platform:
   const parts = [executable, ...args]
   const bad = parts.find((part) => /["%\r\n]/.test(part))
   if (bad !== undefined) return { problem: `"${bad}" cannot be passed to a .cmd launcher safely` }
-  return { file: comSpec || 'cmd.exe', args: ['/d', '/s', '/c', `"${parts.map((part) => `"${part}"`).join(' ')}"`], verbatim: true }
+  // /d: no AutoRun commands; /v:off: no `!NAME!` expansion, whatever the machine's default is.
+  return { file: comSpec || 'cmd.exe', args: ['/d', '/v:off', '/s', '/c', `"${parts.map((part) => `"${part}"`).join(' ')}"`], verbatim: true }
 }
 
 /** The environment an agent tool runs in: the worker's own, without colour and without a pager. */
@@ -83,13 +86,18 @@ export function runProcess(executable: string, args: string[], options: { timeou
     const out = { stdout: '', stderr: '' }
     let timedOut = false
     let settled = false
+    let grace: ReturnType<typeof setTimeout> | undefined
     const finish = (result: RunResult): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      clearTimeout(grace)
+      // Whatever still holds the pipes must not keep them open in the worker.
+      child?.stdout?.destroy()
+      child?.stderr?.destroy()
       resolve(result)
     }
-    let child: ReturnType<typeof spawn>
+    let child: ReturnType<typeof spawn> | undefined
     try {
       child = spawn(plan.file, plan.args, {
         cwd: options.cwd,
@@ -103,9 +111,10 @@ export function runProcess(executable: string, args: string[], options: { timeou
       resolve({ code: null, stdout: '', stderr: '', timedOut: false, error: err instanceof Error ? err.message : String(err) })
       return
     }
+    const running = child
     const timer = setTimeout(() => {
       timedOut = true
-      child.kill('SIGKILL')
+      running.kill('SIGKILL')
       // A child of the tool may keep the pipes open: do not wait for them.
       finish({ code: null, ...out, timedOut: true })
     }, options.timeoutMs)
@@ -113,10 +122,15 @@ export function runProcess(executable: string, args: string[], options: { timeou
     const collect = (name: 'stdout' | 'stderr') => (chunk: Buffer) => {
       if (out[name].length < MAX_OUTPUT_BYTES) out[name] = (out[name] + chunk.toString('utf8')).slice(0, MAX_OUTPUT_BYTES)
     }
-    child.stdout?.on('data', collect('stdout'))
-    child.stderr?.on('data', collect('stderr'))
-    child.on('error', (err) => finish({ code: null, ...out, timedOut, error: err.message }))
-    child.on('close', (code) => finish({ code, ...out, timedOut }))
+    running.stdout?.on('data', collect('stdout'))
+    running.stderr?.on('data', collect('stderr'))
+    running.on('error', (err) => finish({ code: null, ...out, timedOut, error: err.message }))
+    running.on('close', (code) => finish({ code, ...out, timedOut }))
+    // The program ended: its output normally ends with it. A helper it left behind may hold the pipes for ever.
+    running.on('exit', (code) => {
+      grace = setTimeout(() => finish({ code, ...out, timedOut }), PIPE_GRACE_MS)
+      grace.unref?.()
+    })
   })
 }
 

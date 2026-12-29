@@ -150,6 +150,29 @@ describe('agent plugin copy: the tree', () => {
     assert.deepEqual(fs.readdirSync(outside), [])
   })
 
+  it('does not write through a link planted where its temporary files go', { skip: process.platform === 'win32' }, () => {
+    const source = sourceTree()
+    const outside = tempDir()
+    const stable = path.join(tempDir(), 'agent-plugin')
+    // A folder nothing can be created in: a write that went through the link would fail.
+    fs.chmodSync(outside, 0o555)
+    fs.symlinkSync(outside, `${stable}.tmp`)
+    prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
+    fs.chmodSync(outside, 0o755)
+    assert.deepEqual(fs.readdirSync(outside), [])
+    assert.equal(has(stable, 'mentat/plugin.json'), true)
+    assert.equal(fs.existsSync(`${stable}.tmp`), false)
+  })
+
+  it('replaces a file through a temporary one and leaves only the file, with the mode asked for', { skip: process.platform === 'win32' }, () => {
+    const dir = tempDir()
+    nodeTreeFs.write(path.join(dir, 'a.json'), Buffer.from('1'), { tmpDir: dir, mode: 0o600 })
+    nodeTreeFs.write(path.join(dir, 'a.json'), Buffer.from('2'), { tmpDir: dir, mode: 0o600 })
+    assert.equal(fs.readFileSync(path.join(dir, 'a.json'), 'utf8'), '2')
+    assert.deepEqual(fs.readdirSync(dir), ['a.json'])
+    assert.equal(fs.statSync(path.join(dir, 'a.json')).mode & 0o777, 0o600)
+  })
+
   it('does not copy a link found in the source', { skip: process.platform === 'win32' }, () => {
     const source = sourceTree()
     const outside = tempDir()

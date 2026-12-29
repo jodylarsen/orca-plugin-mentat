@@ -5,6 +5,8 @@ import { reportError } from './report-error.js'
 import { agentStateText } from './agent-plugins.js'
 
 const CONFIRM_MS = 5000
+/** A press may wait behind the start-up run, and each command of an agent tool may take a minute. */
+const REQUEST_TIMEOUT_MS = 300000
 
 /** `deps`: `api`, `getSnapshot`/`setSnapshot`, `render(force)` (app.js's renderAll) and `showToast(msg, isError)`. */
 export function createAgentPluginsController(deps) {
@@ -27,7 +29,7 @@ export function createAgentPluginsController(deps) {
     disarm()
     render(true)
     try {
-      const snap = await api.plugin.request(handler, input)
+      const snap = await api.plugin.request(handler, input, { timeoutMs: REQUEST_TIMEOUT_MS })
       if (snap) setSnapshot(snap)
       onDone(snap)
     } catch (err) {

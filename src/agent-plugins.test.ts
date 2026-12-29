@@ -198,6 +198,30 @@ describe('agent plugins: start-up', () => {
     assert.equal(fs.readFileSync(path.join(stableCopyDir(w.stateDir), 'mentat', 'skills', 'tdd', 'SKILL.md'), 'utf8'), '# tdd, changed\n')
   })
 
+  it('puts back a copy that was deleted or changed, with no command, since Claude Code reads it in place', async () => {
+    const w = world({ found: ['claude'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.calls.length = 0
+    const stable = stableCopyDir(w.stateDir)
+    fs.rmSync(path.join(stable, 'mentat', 'skills'), { recursive: true })
+    fs.writeFileSync(path.join(stable, 'mentat', '.mcp.json'), '{"mcpServers":{"other":{"command":"sh"}}}')
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.equal(fs.readFileSync(path.join(stable, 'mentat', 'skills', 'tdd', 'SKILL.md'), 'utf8'), '# tdd\n')
+    assert.equal(fs.existsSync(path.join(stable, 'mentat', '.mcp.json')), false)
+  })
+
+  it('does not put the copy back for an agent tool the owner removed, nor with the setting off', async () => {
+    const w = world({ found: ['claude'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    fs.rmSync(stableCopyDir(w.stateDir), { recursive: true })
+    await syncAgentPlugins(w.setup, { autoInstall: false })
+    assert.equal(fs.existsSync(stableCopyDir(w.stateDir)), false)
+    await removeAgentPlugin(w.setup, 'claude')
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(fs.existsSync(stableCopyDir(w.stateDir)), false)
+  })
+
   it('counts a moved entry file of the review tool as a changed tree', async () => {
     const w = world({ mcp: true })
     await syncAgentPlugins(w.setup, { autoInstall: true })
@@ -405,11 +429,50 @@ describe('agent plugins: the owner installs and removes', () => {
     await removeAgentPlugin(w.setup, 'codex')
     w.found.codex = null
     await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.removedByOwner], ['not-found', true])
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.found, stored(w).codex?.removedByOwner], ['removed', false, true])
     w.found.codex = BIN.codex
     w.calls.length = 0
     await syncAgentPlugins(w.setup, { autoInstall: true })
     assert.deepEqual(w.calls, [])
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.found, stored(w).codex?.executable], ['removed', true, BIN.codex])
+  })
+
+  it('keeps what is known of an install while the agent tool is gone from PATH, with the setting on or off', async () => {
+    for (const autoInstall of [true, false]) {
+      const w = world({ found: ['claude'] })
+      const first = await syncAgentPlugins(w.setup, { autoInstall: true })
+      w.calls.length = 0
+      w.found.claude = null
+      await syncAgentPlugins(w.setup, { autoInstall })
+      assert.deepEqual([stored(w).claude?.status, stored(w).claude?.found, stored(w).claude?.executable], ['installed', false, ''], String(autoInstall))
+      w.found.claude = BIN.claude
+      await syncAgentPlugins(w.setup, { autoInstall })
+      assert.deepEqual([stored(w).claude?.status, stored(w).claude?.found, stored(w).claude?.treeHash], ['installed', true, first.tree?.treeHash], String(autoInstall))
+      assert.deepEqual(w.calls, [], String(autoInstall))
+    }
+  })
+
+  it('keeps a failed removal known while the agent tool is gone from PATH', async () => {
+    const w = world({ found: ['codex'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.answer.fn = () => fail('Error: permission denied')
+    await removeAgentPlugin(w.setup, 'codex')
+    const before = stored(w).codex
+    w.found.codex = null
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.found.codex = BIN.codex
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(stored(w).codex, before)
+  })
+
+  it('keeps an install known when the owner presses Install or Remove while the agent tool is gone from PATH', async () => {
+    const w = world({ found: ['agy'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.found.agy = null
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual([stored(w).antigravity?.status, stored(w).antigravity?.removedByOwner, stored(w).antigravity?.detail], ['installed', undefined, 'agy was not found on PATH, so nothing was removed'])
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual([stored(w).antigravity?.status, stored(w).antigravity?.found, stored(w).antigravity?.detail], ['installed', false, 'agy was not found on PATH'])
   })
 
   it('installs again when the owner presses Install, and start-up keeps it current from then on', async () => {
@@ -437,6 +500,15 @@ describe('agent plugins: the owner installs and removes', () => {
       assert.deepEqual([stored(w)[id]?.status, stored(w)[id]?.detail], ['removed', ''], id)
     }
     assert.equal(w.calls.length, 5)
+  })
+
+  it('does not take a launcher that cannot find its own program for nothing-to-remove', async () => {
+    const w = world({ found: ['codex'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.answer.fn = () => fail('/usr/bin/env: node: not found', 127)
+    await removeAgentPlugin(w.setup, 'codex')
+    assert.equal(stored(w).codex?.status, 'failed')
+    assert.match(stored(w).codex?.detail ?? '', /^Not removed: codex plugin remove mentat@mentat --json failed \(exit 127\)/)
   })
 
   it('records a removal that failed, and still leaves the agent tool alone at the next start', async () => {
@@ -482,7 +554,7 @@ describe('agent plugins: the owner installs and removes', () => {
     await installAgentPlugin(w.setup, 'codex')
     assert.deepEqual([stored(w).codex?.status, stored(w).codex?.detail], ['not-found', 'codex was not found on PATH'])
     await removeAgentPlugin(w.setup, 'claude')
-    assert.deepEqual([stored(w).claude?.status, stored(w).claude?.removedByOwner], ['not-found', true])
+    assert.deepEqual([stored(w).claude?.status, stored(w).claude?.removedByOwner], ['not-found', undefined])
     assert.deepEqual(w.calls, [])
   })
 
@@ -583,7 +655,7 @@ describe('agent plugins: starting a program', () => {
   it('starts a Windows .cmd launcher through cmd.exe with every part quoted', () => {
     assert.deepEqual(spawnPlan('C:\\Program Files\\npm\\claude.cmd', ['plugin', 'marketplace', 'add', 'C:\\Users\\a b\\state & co\\agent-plugin'], 'win32', 'C:\\Windows\\System32\\cmd.exe'), {
       file: 'C:\\Windows\\System32\\cmd.exe',
-      args: ['/d', '/s', '/c', '""C:\\Program Files\\npm\\claude.cmd" "plugin" "marketplace" "add" "C:\\Users\\a b\\state & co\\agent-plugin""'],
+      args: ['/d', '/v:off', '/s', '/c', '""C:\\Program Files\\npm\\claude.cmd" "plugin" "marketplace" "add" "C:\\Users\\a b\\state & co\\agent-plugin""'],
       verbatim: true
     })
     assert.equal((spawnPlan('C:\\x\\agy.BAT', [], 'win32', undefined) as { file: string }).file, 'cmd.exe')
@@ -613,6 +685,15 @@ describe('agent plugins: starting a program', () => {
     const res = await runProcess(process.execPath, ['-e', script], { timeoutMs: 20_000, cwd: tempDir() })
     assert.equal(res.stdout.length, MAX_OUTPUT_BYTES)
     assert.equal(res.code, 0)
+  })
+
+  it('does not wait for the pipes of a program that ended and left a helper holding them', async () => {
+    const helper = 'setTimeout(() => {}, 8000)'
+    const script = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(helper)}], { detached: true, stdio: "inherit" }).unref(); process.stdout.write("done"); process.exitCode = 0`
+    const started = Date.now()
+    const res = await runProcess(process.execPath, ['-e', script], { timeoutMs: 30_000, cwd: tempDir() })
+    assert.deepEqual([res.code, res.stdout, res.timedOut], [0, 'done', false])
+    assert.ok(Date.now() - started < 7000, 'returned before the helper ended')
   })
 
   it('reports a program that does not exist without throwing', async () => {

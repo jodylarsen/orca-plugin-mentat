@@ -25,7 +25,12 @@ tool.
    holds. The entry file's path changes when Mentat is updated, so the hash changes with it.
 4. **Each agent tool found on PATH** gets the plugin unless its record in
    `<state folder>/agent-plugins.json` says it already has this tree (then no command runs at all)
-   or the owner removed it in the card.
+   or the owner removed it in the card. The copy itself is checked at every start while any tool
+   has the plugin, and put back when it was deleted or changed: Claude Code reads it in place.
+
+When the settings cannot be read at start, nothing is installed or refreshed and the error log says
+so: the default of the setting would install, and an owner who switched it off must not get the
+plugin for that.
 
 With the setting **Install the Mentat plugin into agent tools** (`agentPluginsAutoInstall`,
 default on) switched off, nothing is copied, installed or refreshed at start. The card's buttons
@@ -65,7 +70,11 @@ agent tool: `found`, `executable`, `status` (`installed`, `failed`, `not-found`,
 is set by the card's Remove and cleared by its Install. A file that cannot be read is treated as
 empty: every tool is then installed again, which all three allow.
 
-- `failed` is tried again at every start, with the whole install.
+- `failed` is tried again at every start, with the whole install. The card offers Remove too,
+  since part of the plugin (a marketplace, an older copy) may be in the tool.
+- A tool that is gone from PATH keeps what is known of its plugin, with `found: false`; only a
+  tool nothing is known of is `not-found`. When it is back, an install with the same tree needs no
+  command.
 - `removed`, and a removal that failed, are left alone at every start until the owner presses
   Install.
 - `off`: found, never installed, and the setting is off.
@@ -81,8 +90,13 @@ a second press. Install on a tool that was not found looks for it on PATH again.
 ## Limits
 
 - Not run on Windows or macOS yet. On Windows a `.cmd` or `.bat` launcher is started through
-  `cmd.exe /d /s /c` with every part quoted, and refused when a part holds `"` or `%`; a time
-  limit there ends `cmd.exe` but may leave the tool it started.
+  `cmd.exe /d /v:off /s /c` with every part quoted, and refused when a part holds `"` or `%`; a
+  time limit there ends `cmd.exe` but may leave the tool it started.
+- A tool that ends and leaves a helper holding its output is waited for two more seconds, then
+  taken by its exit code.
+- The real agent tools run only in a worker that Orca activated itself. A worker given injected
+  dependencies (every test) has no installer unless the test injects a fake one, and inside Node's
+  test runner the real one cannot be built at all.
 - A plugin the owner removes with the agent tool's own command, outside the card, is not noticed:
   the record still says installed. Reinstall puts it back.
 - Mentat does not uninstall its plugin from the agent tools when Mentat itself is removed from

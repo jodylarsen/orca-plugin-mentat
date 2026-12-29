@@ -2459,7 +2459,11 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   if (agentPlugins.available && (deps.agentPlugins !== undefined || !deps.disableTimers)) {
     const settingsLoaded = deps.disableTimers ? loadSettings() : settingsReady
     void settingsLoaded
-      .then(() => agentPlugins.start())
+      .then((read) => {
+        // Unread settings would mean the default, which installs: an owner who switched it off must not get the plugin for that.
+        if (read === false) return logError('agent-plugins', 'The settings could not be read, so the agent plugin is not installed or refreshed at this start.')
+        return agentPlugins.start()
+      })
       .then(() => {
         if (!disposed && !deps.disableTimers) void buildSnapshot(true).catch(logFailure('Agent plugin snapshot failed'))
       })

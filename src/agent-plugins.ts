@@ -57,8 +57,13 @@ export interface CommandStep {
   removal?: boolean
 }
 
-/** A failed removal that only says there was nothing to remove. Seen: "not found", "not_installed", "not_configured", "is not configured or installed", "is not installed". */
-const ALREADY_GONE = /not[ _](found|installed|configured)/i
+/**
+ * A failed removal that only says there was nothing to remove, in the words each agent tool uses:
+ * Claude Code's `failureCode` (`not_installed`, `not_configured`) and messages, Codex's "is not
+ * configured or installed", Antigravity's "is not installed". Narrow on purpose: a launcher that
+ * fails with "node: not found" has removed nothing.
+ */
+const ALREADY_GONE = /not_installed|not_configured|is not installed|is not configured or installed|not found in installed plugins|marketplace '[^']*' not found/i
 
 /**
  * The commands of a first install, and of the owner's Install or Reinstall. Every one may be run
@@ -127,7 +132,7 @@ export interface AgentPluginIo {
   run(executable: string, args: string[], options: { timeoutMs: number; cwd: string }): Promise<RunResult>
   /** Milliseconds since the epoch. */
   now(): number
-  /** The user's home folder, taken out of every stored text. */
+  /** The user's home folder, taken out of every problem text that is stored or shown. */
   home: string
 }
 
@@ -143,7 +148,11 @@ export interface AgentPluginSetup {
 export type AgentPluginStatus = 'installed' | 'failed' | 'not-found' | 'removed' | 'off'
 
 export interface AgentPluginRecord {
-  /** The agent tool's command was on PATH when it was last looked for. */
+  /**
+   * The agent tool's command was on PATH when it was last looked for. A tool that is gone from
+   * PATH keeps what is known of its plugin (`installed`, `failed`, `removed`): only one nothing
+   * is known of becomes `not-found`.
+   */
   found: boolean
   executable: string
   status: AgentPluginStatus
@@ -339,15 +348,12 @@ type Decision = { record: AgentPluginRecord; steps?: CommandStep[]; executable?:
 /** What start-up does about one agent tool, before any command runs. */
 function decideAtStart(prev: AgentPluginRecord | undefined, executable: string | null, tree: CurrentTree, autoInstall: boolean, stableDir: string, at: string, id: AgentPluginAgentId): Decision {
   const none = { treeHash: '', pluginVersion: '', hasTools: false, detail: '' }
-  if (!executable) {
-    return { record: { ...none, found: false, executable: '', status: 'not-found', at, ...(prev?.removedByOwner ? { removedByOwner: true } : {}) } }
-  }
+  /** What is known of the plugin in this tool, which a tool gone from PATH for a while does not lose. */
+  const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
+  if (!executable) return { record: known ? { ...known, found: false, executable: '' } : { ...none, found: false, executable: '', status: 'not-found', at } }
   // The owner removed it: it stays as it is, whatever the setting says.
-  if (prev?.removedByOwner) return { record: { ...prev, found: true, executable } }
-  if (!autoInstall) {
-    const kept = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
-    return { record: kept ? { ...kept, found: true, executable } : { ...none, found: true, executable, status: 'off', at } }
-  }
+  if (known?.removedByOwner) return { record: { ...known, found: true, executable } }
+  if (!autoInstall) return { record: known ? { ...known, found: true, executable } : { ...none, found: true, executable, status: 'off', at } }
   if (prev?.status === 'installed' && prev.treeHash === tree.treeHash) return { record: { ...prev, found: true, executable } }
   const steps = prev?.status === 'installed' ? refreshSteps(id, stableDir) : installSteps(id, stableDir)
   return { record: { found: true, executable, status: 'installed', treeHash: tree.treeHash, pluginVersion: tree.version, hasTools: tree.hasTools, detail: '', at }, steps, executable }
@@ -384,7 +390,10 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
     }
     const tree = read.tree
     const decisions = new Map(AGENT_PLUGIN_AGENTS.map((agent) => [agent.id, decideAtStart(before[agent.id], found.get(agent.id) ?? null, tree, options.autoInstall, stableDir, at, agent.id)]))
-    const wantsCopy = options.autoInstall && [...decisions.values()].some((decision) => decision.steps)
+    // The copy is checked at every start for every tool that has the plugin, also when no command is
+    // due: Claude Code reads it in place, so a copy that was deleted or changed must come back. An
+    // intact copy costs only reads.
+    const wantsCopy = options.autoInstall && [...decisions.values()].some((decision) => decision.steps || (decision.record.status === 'installed' && !decision.record.removedByOwner))
     const copied = wantsCopy ? copyTree(setup) : { copy: null, problem: '' }
     const results = new Map<AgentPluginAgentId, AgentPluginRecord>()
     for (const agent of AGENT_PLUGIN_AGENTS) {
@@ -422,8 +431,13 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
     const at = stamp(setup.io)
     const blank = { treeHash: '', pluginVersion: '', hasTools: false }
     if (!executable) {
+      // Nothing was done, so what is known of the plugin in this tool stays.
       const detail = `${agent.command} was not found on PATH`
-      const state = changeState(setup, (state) => ({ ...state, [id]: { ...blank, found: false, executable: '', status: 'not-found', detail, at } }))
+      const state = changeState(setup, (state) => {
+        const prev = state[id]
+        const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
+        return { ...state, [id]: known ? { ...known, found: false, executable: '', detail, at } : { ...blank, found: false, executable: '', status: 'not-found', detail, at } }
+      })
       return { state, tree: currentTree(setup).tree, problem: '', ran }
     }
     const { copy, problem: copyProblem } = copyTree(setup)
@@ -453,14 +467,20 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
     const executable = lookUp(setup, agent)
     const at = stamp(setup.io)
     const blank = { treeHash: '', pluginVersion: '', hasTools: false, removedByOwner: true as const }
-    let record: AgentPluginRecord
-    if (!executable) record = { ...blank, found: false, executable: '', status: 'not-found', detail: `${agent.command} was not found on PATH, so nothing was removed`, at }
-    else {
-      const steps = removeSteps(id)
-      for (const step of steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
-      const problem = await runSteps(setup, agent, executable, steps)
-      record = { ...blank, found: true, executable, status: problem ? 'failed' : 'removed', detail: problem ? `Not removed: ${problem}`.slice(0, MAX_DETAIL_CHARS) : '', at }
+    if (!executable) {
+      // Nothing was removed, so what is known of the plugin in this tool stays, and so does who installs it.
+      const detail = `${agent.command} was not found on PATH, so nothing was removed`
+      const state = changeState(setup, (state) => {
+        const prev = state[id]
+        const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
+        return { ...state, [id]: known ? { ...known, found: false, executable: '', detail, at } : { treeHash: '', pluginVersion: '', hasTools: false, found: false, executable: '', status: 'not-found', detail, at } }
+      })
+      return { state, tree: currentTree(setup).tree, problem: '', ran }
     }
+    const steps = removeSteps(id)
+    for (const step of steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
+    const problem = await runSteps(setup, agent, executable, steps)
+    const record: AgentPluginRecord = { ...blank, found: true, executable, status: problem ? 'failed' : 'removed', detail: problem ? `Not removed: ${problem}`.slice(0, MAX_DETAIL_CHARS) : '', at }
     const state = changeState(setup, (state) => ({ ...state, [id]: record }))
     return { state, tree: currentTree(setup).tree, problem: '', ran }
   } catch (err: unknown) {

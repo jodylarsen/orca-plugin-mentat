@@ -21,13 +21,14 @@ function agentRow(agent, ui, off) {
   const busyInstall = ui.busy === `install:${agent.id}`
   const busyRemove = ui.busy === `remove:${agent.id}`
   const armed = ui.confirmRemove === agent.id
-  // Remove is for what is, or may still be, in the agent tool: an install, or a removal that failed.
-  const canRemove = installed || (agent.status === 'failed' && agent.removedByOwner)
+  // Remove is for what is, or may still be, in the agent tool: an install, or anything that failed half way.
+  const canRemove = installed || agent.status === 'failed'
   const facts = installed
     ? [agent.pluginVersion ? `version ${esc(agent.pluginVersion)}` : '', agent.hasTools ? 'with the review tools' : 'skills only, without the review tools'].filter(Boolean)
     : []
   const hints = []
   if (installed && agent.stale) hints.push('This Mentat has a newer plugin. Press Reinstall to bring it up to date.')
+  if (!agent.found && ['installed', 'failed', 'removed'].includes(agent.status)) hints.push('Its command is not on PATH now, so nothing can be changed here.')
   if (agent.status === 'not-found') hints.push('Mentat looks for it on PATH when it starts, and when you press Install.')
   if (agent.status === 'removed') hints.push('Mentat leaves it out at every start until you press Install.')
   const spinner = '<span class="mm-spinner" aria-hidden="true"></span> '

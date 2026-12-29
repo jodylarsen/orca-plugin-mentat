@@ -8,7 +8,7 @@
  *
  * Everything here goes through a `TreeFs`, so the tests can count the writes.
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { renameWithRetry } from './driver-store'
@@ -43,7 +43,7 @@ export interface TreeFs {
   /** The entries of a folder, sorted by name. */
   list(dir: string): TreeEntry[]
   read(file: string): Buffer
-  /** Writes through a temporary file in `how.tmpDir` and a rename; creates the folders. */
+  /** Writes through a new temporary file in `how.tmpDir` and a rename; creates the folders. Never writes through a file or link that is already there. */
   write(file: string, data: Buffer, how: { tmpDir: string; mode: number }): void
   /** Removes a file, a link, or a folder with all it holds. */
   remove(target: string): void
@@ -168,6 +168,8 @@ function syncTree(files: ReadonlyMap<string, Buffer>, stableDir: string, tfs: Tr
   if (root === 'dir') prune('')
   const written: string[] = []
   const tmpDir = `${stableDir}.tmp`
+  // Left by a run that was cut off, or put there by someone else: never write through it.
+  if (tfs.kind(tmpDir) !== 'missing') tfs.remove(tmpDir)
   for (const rel of [...files.keys()].sort()) {
     const target = onDisk(stableDir, rel)
     const data = files.get(rel)!
@@ -184,8 +186,6 @@ export function prepareStableCopy(options: { sourceDir: string; stableDir: strin
   const { files, ...wanted } = wantedTree(options.sourceDir, options.mcp, tfs)
   return { ...wanted, ...syncTree(files, options.stableDir, tfs) }
 }
-
-let tmpCounter = 0
 
 const kindOf = (stat: fs.Stats | fs.Dirent): TreeEntryKind => (stat.isSymbolicLink() ? 'other' : stat.isDirectory() ? 'dir' : stat.isFile() ? 'file' : 'other')
 
@@ -204,10 +204,10 @@ export const nodeTreeFs: TreeFs = {
   write: (file, data, how) => {
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.mkdirSync(how.tmpDir, { recursive: true, mode: 0o700 })
-    tmpCounter += 1
-    const tmp = path.join(how.tmpDir, `${process.pid}.${tmpCounter}.tmp`)
+    // A name nobody can guess, created exclusively: a link planted under that name is an error, not a way out of the folder.
+    const tmp = path.join(how.tmpDir, `${randomUUID()}.tmp`)
+    fs.writeFileSync(tmp, data, { mode: how.mode, flag: 'wx' })
     try {
-      fs.writeFileSync(tmp, data, { mode: how.mode })
       renameWithRetry(tmp, file)
     } catch (err: unknown) {
       fs.rmSync(tmp, { force: true })

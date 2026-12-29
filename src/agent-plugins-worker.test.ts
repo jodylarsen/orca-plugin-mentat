@@ -153,6 +153,27 @@ describe('worker: agent plugins at start-up', () => {
     await w.deactivate()
   })
 
+  it('installs nothing at start when the settings cannot be read: the default would install', async () => {
+    const paths = freshPaths()
+    const fake = fakeDeps(paths)
+    const host = mockHost({
+      settings: { supervisorTerminal: '', clockEnabled: false } as any,
+      results: {
+        'settings.get': () => {
+          throw new Error('settings are not ready')
+        }
+      }
+    })
+    const w = await mountWorker(
+      { default: (orca) => activate(orca, { paths, cli, probeLock: async () => false, acquireLock: async () => null as any, releaseLock: () => {}, disableTimers: true, supervisorHome: false, agentPlugins: fake.deps }), deactivate },
+      { host }
+    )
+    await waitFor(() => errorLog(paths).includes('The settings could not be read, so the agent plugin is not installed'), 'the reason in the error log')
+    assert.deepEqual(fake.calls, [])
+    assert.equal(fs.existsSync(path.join(paths.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
+    await w.deactivate()
+  })
+
   it('starts nothing and looks nothing up when mounted without the installer, as every other test is', async () => {
     const paths = freshPaths()
     const { w } = await mount(paths, undefined)
