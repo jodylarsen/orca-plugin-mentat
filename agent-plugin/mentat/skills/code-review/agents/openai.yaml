@@ -1,0 +1,5 @@
+interface:
+  display_name: "Code Review"
+  short_description: "Two-axis self-review: standards and spec"
+policy:
+  allow_implicit_invocation: true

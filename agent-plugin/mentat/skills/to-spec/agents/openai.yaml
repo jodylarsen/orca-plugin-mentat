@@ -1,0 +1,5 @@
+interface:
+  display_name: "To Spec"
+  short_description: "Turn what is known into a published spec"
+policy:
+  allow_implicit_invocation: true

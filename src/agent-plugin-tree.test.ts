@@ -1,0 +1,120 @@
+/**
+ * The agent plugin's file tree (`agent-plugin/`): the three manifests, the two marketplaces and
+ * the skills. An agent that works unattended must be able to invoke every skill itself, so a
+ * skill without frontmatter, without its Codex policy file or with model invocation switched
+ * off fails here, as does anything that ties the tree to one machine or to upstream's own setup.
+ */
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { dirname, join, relative, sep } from 'node:path'
+import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', 'agent-plugin')
+const PLUGIN = join(ROOT, 'mentat')
+const SKILLS = join(PLUGIN, 'skills')
+/** The one skill that is not adapted from upstream. */
+const OWN_SKILL = 'review-work'
+const FORBIDDEN = ['/home/', 'aihero.dev', 'setup-matt-pocock-skills']
+
+const read = (path: string): string => readFileSync(path, 'utf8')
+const json = (path: string): Record<string, any> => JSON.parse(read(path))
+const isFile = (path: string): boolean => statSync(path, { throwIfNoEntry: false })?.isFile() === true
+const skillNames = (): string[] => readdirSync(SKILLS, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
+const filesUnder = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)]))
+const shown = (path: string): string => relative(ROOT, path).split(sep).join('/')
+
+/** The top-level `key: value` lines of a SKILL.md's frontmatter, quotes removed; null without a frontmatter block. */
+function frontmatter(text: string): Map<string, string> | null {
+  const block = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text)
+  if (!block) return null
+  const fields = new Map<string, string>()
+  for (const line of block[1].split(/\r?\n/)) {
+    const field = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line)
+    if (field) fields.set(field[1], field[2].trim().replace(/^(["'])(.*)\1$/, '$2'))
+  }
+  return fields
+}
+
+describe('agent plugin tree: skills', () => {
+  it('has the review-work skill and the adapted ones', () => {
+    const names = skillNames()
+    assert.ok(names.includes(OWN_SKILL), `no ${OWN_SKILL} skill`)
+    assert.ok(names.length > 1, 'no adapted skill')
+  })
+
+  it('has a SKILL.md in every skill folder', () => {
+    const missing = skillNames().filter((name) => !isFile(join(SKILLS, name, 'SKILL.md')))
+    assert.deepEqual(missing, [])
+  })
+
+  it('gives every SKILL.md a name equal to its folder and a description', () => {
+    for (const name of skillNames()) {
+      const fields = frontmatter(read(join(SKILLS, name, 'SKILL.md')))
+      assert.ok(fields, `${name}: no frontmatter`)
+      assert.equal(fields.get('name'), name, `${name}: frontmatter name`)
+      assert.ok((fields.get('description') ?? '').length > 0, `${name}: no description`)
+    }
+  })
+
+  it('switches model invocation off in no SKILL.md', () => {
+    const off = skillNames().filter((name) => /^\s*disable-model-invocation\s*:\s*["']?true\b/im.test(read(join(SKILLS, name, 'SKILL.md'))))
+    assert.deepEqual(off, [])
+  })
+
+  it('has a Codex policy file in every skill folder, and none forbids implicit invocation', () => {
+    for (const name of skillNames()) {
+      const path = join(SKILLS, name, 'agents', 'openai.yaml')
+      assert.ok(isFile(path), `${name}: no agents/openai.yaml`)
+      assert.match(read(path), /^policy:\r?\n(?:[ \t]+.*\r?\n)*?[ \t]+allow_implicit_invocation:[ \t]*true[ \t]*$/m, `${name}: allow_implicit_invocation is not true`)
+    }
+  })
+})
+
+describe('agent plugin tree: manifests and marketplaces', () => {
+  const manifests = ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json', 'plugin.json']
+
+  it('has three manifests that are JSON, name the plugin mentat and agree on the version', () => {
+    const read3 = manifests.map((path) => json(join(PLUGIN, path)))
+    for (const [index, manifest] of read3.entries()) {
+      assert.equal(manifest.name, 'mentat', `${manifests[index]}: name`)
+      assert.match(String(manifest.version), /^\d+\.\d+\.\d+$/, `${manifests[index]}: version`)
+    }
+    assert.deepEqual(read3.map((manifest) => manifest.version), read3.map(() => read3[0].version))
+  })
+
+  it('lists plugin mentat at ./mentat in the Claude Code marketplace', () => {
+    const market = json(join(ROOT, '.claude-plugin', 'marketplace.json'))
+    assert.equal(market.name, 'mentat')
+    const plugin = (market.plugins as any[]).find((entry) => entry.name === 'mentat')
+    assert.equal(plugin?.source, './mentat')
+  })
+
+  it('lists plugin mentat at ./mentat in the Codex marketplace', () => {
+    const market = json(join(ROOT, '.agents', 'plugins', 'marketplace.json'))
+    assert.equal(market.name, 'mentat')
+    const plugin = (market.plugins as any[]).find((entry) => entry.name === 'mentat')
+    assert.deepEqual(plugin?.source, { source: 'local', path: './mentat' })
+  })
+
+  it('ships no MCP entry, bin folder or hooks: the installer generates the MCP entry', () => {
+    const extra = readdirSync(PLUGIN).filter((name) => ['.mcp.json', 'bin', 'hooks'].includes(name))
+    assert.deepEqual(extra, [])
+  })
+})
+
+describe('agent plugin tree: attribution and portability', () => {
+  it('names every adapted skill in NOTICE.md', () => {
+    const notice = read(join(PLUGIN, 'NOTICE.md'))
+    const unnamed = skillNames().filter((name) => name !== OWN_SKILL && !notice.includes(`\`${name}\``))
+    assert.deepEqual(unnamed, [])
+  })
+
+  it('has no home path, course link or upstream setup pointer in any file', () => {
+    const found = filesUnder(ROOT).flatMap((path) => {
+      const text = read(path)
+      return FORBIDDEN.filter((needle) => text.includes(needle)).map((needle) => `${shown(path)}: ${needle}`)
+    })
+    assert.deepEqual(found, [])
+  })
+})

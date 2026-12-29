@@ -1,0 +1,5 @@
+interface:
+  display_name: "Review Work"
+  short_description: "Independent review of committed work"
+policy:
+  allow_implicit_invocation: true
