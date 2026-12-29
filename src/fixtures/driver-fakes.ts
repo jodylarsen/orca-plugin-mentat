@@ -301,7 +301,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     git: (cwd, args, opts) => world.git(cwd, args, opts),
     prLookup: async (host, repo, branch) => {
       world.prAsked.push(`${host} ${repo} ${branch}`)
-      return { pr: world.pr, source: world.pr === null ? 'error' : 'ok' }
+      return world.pr === null ? { pr: null, source: 'error', failure: 'unreachable' } : { pr: world.pr, source: 'ok' }
     },
     forgeMeter: createForgeMeter(),
     reviewLookup: () => ({ review: null, source: 'unconfigured' }),

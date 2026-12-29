@@ -7,13 +7,13 @@
  * state. A fact that was not read is never taken as met, as "none" or as passed.
  */
 import { createHash } from 'node:crypto'
-import type { DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import type { DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GitFact, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { MAX_UNCHECKED_MERGES } from './driver-limits'
 import { MERGE_NOT_ASKED, heldGuards, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { openMergesOf, shownUnverified, unlistedMerge, withMergeMarks } from './session-driver-merge'
-import { lostReason, lostSince, withLastRead, type Lost } from './session-driver-reads'
-import { applyRules, capIsPast, newsAbout, undecided, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
+import { lostKey, lostReason, lostSince, standsWithout, trackLost, withLastRead, type Lost } from './session-driver-reads'
+import { applyRules, capIsPast, isFinished, newsAbout, undecided, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
 import { couldNotRun, evaluateCriteria, mergeCoverage, mergedWithout, tipInBase, oneLine, quoteName } from './work-item'
 import { STALL_STATES, hasStalled, transitionKind } from './work-states'
@@ -300,6 +300,8 @@ interface Timing {
   waitsForMerge?: boolean
   /** The state before this pass, when it is about the same work. */
   from?: WorkState
+  /** The work is held by a lost part: its own key, and `quietSince` is the first pass that lost it. */
+  lostKey?: string
 }
 
 /** Something to tell once: `key` says what it is about. */
@@ -335,7 +337,7 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, { work, c
     const detail = `waited ${minutes(slotWait.since)} minutes for the gate slot, held by ${quoteName(facts.gates.slotHeldBy, 80)}`
     news.push({ alarm: { kind: 'gate-slot', detail }, key: `gate-slot:${slotWait.tip}:${slotWait.since}` })
   }
-  if (transitionKind(timing.from, verdict.state) === 'reopen') tell('reopened', `the work was finished and has a step to do again: ${verdict.reason}`)
+  if (transitionKind(timing.from, verdict.state) === 'reopen') tell('reopened', `the work was finished and has a step to do again: ${verdict.reason}`, newsAbout('reopened', work, facts.git, verdict.rule))
   return news
 }
 
@@ -352,9 +354,9 @@ function trackSlotWait({ slotWait, actions }: Guarded, before: DriverRecord['slo
 }
 
 /** What an escalation is about, or null when none is due. A stall is one episode, whatever other facts change meanwhile. */
-function escalationKey(verdict: Verdict, factsKey: string, { quietSince, stallMinutes }: Timing, now: number): string | null {
+function escalationKey(verdict: Verdict, factsKey: string, { quietSince, stallMinutes, lostKey: held }: Timing, now: number): string | null {
   if (verdict.escalate) return verdict.newsKey ?? factsKey
-  return STALL_STATES.has(verdict.state) && hasStalled(quietSince, { now, stallMinutes }) ? `stall:${verdict.state}:${quietSince}` : null
+  return STALL_STATES.has(verdict.state) && hasStalled(quietSince, { now, stallMinutes }) ? (held ?? `stall:${verdict.state}:${quietSince}`) : null
 }
 
 // ---------------------------------------------------------------------------
@@ -363,7 +365,7 @@ function escalationKey(verdict: Verdict, factsKey: string, { quietSince, stallMi
 
 interface PassContext extends Context {
   interruptedAt?: number
-  /** A part of the forge's facts that the last decision about this work rests on and this pass did not read. */
+  /** A part of the forge's facts that the last decision about this work rests on and whose request failed in this pass. */
   lost?: Lost
 }
 
@@ -372,7 +374,7 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
   const interruptedAt = trackInterruption(changed ? undefined : base.interruptedAt, input)
   const criteria = found ? evaluateCriteria(found, input.facts, input.settings.runGates) : []
   const lost = found && lostSince(found, input.facts)
-  // A pass that reads less than the last decision rests on leaves the marks exactly as they are.
+  // A pass that lost a part leaves the marks exactly as they are.
   const work = found && (lost ? found : withMergeMarks(found, input.facts, criteria, input.now))
   const rounds: Rounds = changed ? (resolved.rounds ?? NO_ROUNDS) : base
   const cap = rounds.roundCap
@@ -396,15 +398,18 @@ function buildContext(input: DecideInput, base: DriverRecord, resolved: Resolved
 }
 
 /**
- * The rules, and then the one check over all of them: a pass that read less than the last decision rests
- * on makes no other decision, and the fix rounds and the cap stay as they were.
+ * The rules, and then the one check over all of them: a pass that lost a part the last decision rests on
+ * makes no other decision, and the fix rounds and the cap stay as they were.
  */
 function judge(ctx: PassContext, before: Rounds): Judged & { ctx: PassContext; isUndecided: boolean } {
   const judged = applyRules(ctx)
   const { work, lost, input } = ctx
   if (!work) return { ...judged, ctx, isUndecided: false }
-  if (!lost) return { ...judged, ctx: { ...ctx, work: withLastRead(work, input.facts, judged.verdict, ctx.unverified) }, isUndecided: false }
-  const why = lostReason(lost, input.facts, judged.verdict, ctx)
+  const ruled = { verdict: judged.verdict, unverified: ctx.unverified, isFinished: isFinished(ctx) }
+  if (!lost) return { ...judged, ctx: { ...ctx, work: withLastRead(work, input.facts, ruled) }, isUndecided: false }
+  const why = lostReason(lost, work, input.facts, ruled)
+  // The gates of a step that stands are read as ever, and their rounds count.
+  if (standsWithout(lost, judged.verdict)) return { ...judged, ctx, isUndecided: false }
   const { failedGateTips, failedCiHeads, roundCap } = before
   const kept = { ctx: { ...ctx, failedGateTips, failedCiHeads }, ...(roundCap ? { roundCap } : {}) }
   if (why !== null) return { ...kept, verdict: undecided(input.facts, why), isUndecided: true }
@@ -421,6 +426,7 @@ interface Outcome {
   lastProgressAt: number
   slotWait?: DriverRecord['slotWait']
   excusedUntil?: number
+  lost?: DriverRecord['lost']
   tip?: string
   step?: DueStep
   roundCap?: RoundCap
@@ -429,10 +435,15 @@ interface Outcome {
   escalated: string[]
 }
 
+function treeOf({ dirty, untracked, treeUnknown }: GitFact): NonNullable<DriverRecord['lastTree']> {
+  if (treeUnknown !== undefined) return 'unknown'
+  return dirty + untracked > 0 ? 'changed' : 'clean'
+}
+
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, notedStop, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, lost: _lost, notedStop, ...rest } = base
   return {
     ...rest,
     ...identityFields(identity),
@@ -448,6 +459,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     // A session Orca does not list was not seen: its last status still tells whether a turn was cut off.
     ...(facts.session.present ? { lastStatus: facts.session.status, lastSeenAt: now } : {}),
     ...(tip !== undefined ? { lastTip: tip } : {}),
+    ...(facts.git ? { lastTree: treeOf(facts.git) } : {}),
     ...(ctx.interruptedAt !== undefined ? { interruptedAt: ctx.interruptedAt } : {}),
     failedGateTips: ctx.failedGateTips,
     failedCiHeads: ctx.failedCiHeads,
@@ -455,6 +467,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     ...(notedStop && facts.session.status !== 'working' ? { notedStop } : {}),
     ...(outcome.slotWait ? { slotWait: outcome.slotWait } : {}),
     ...(outcome.excusedUntil !== undefined ? { excusedUntil: outcome.excusedUntil } : {}),
+    ...(outcome.lost ? { lost: outcome.lost } : {}),
     ...(outcome.step ? { step: outcome.step } : {}),
     ...(outcome.roundCap ? { roundCap: outcome.roundCap } : {}),
     ...(decision.unverified ? { unverified: decision.unverified } : {}),
@@ -480,22 +493,26 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
   const guards = applyGuards(ctx, ruled, factsKey)
   const { verdict, actions: guarded, held, step } = guards
 
-  const stateChanged = input.record !== null && base.state !== verdict.state
+  // A pass that only lost a part moves no clock: the state before it goes on through it and after it.
+  const was = base.lost?.from ?? base.state
+  const stateChanged = !isUndecided && input.record !== null && was !== verdict.state
   const tip = facts.git?.tip ?? base.lastTip
   const tipChanged = base.lastTip !== undefined && tip !== base.lastTip
   const stateSince = stateChanged ? now : base.stateSince
   const lastProgressAt = stateChanged || tipChanged ? now : base.lastProgressAt
 
-  const from = input.record && !resolved.changed ? base.state : undefined
+  const lost = trackLost(resolved.changed ? undefined : base.lost, { work: ctx.work, lost: ctx.lost, facts, now, ...(isUndecided ? { from: was } : {}) })
+  const from = input.record && !resolved.changed ? was : undefined
   const waited = resolved.changed ? undefined : base.slotWait
   const slotWait = isUndecided ? waited : trackSlotWait(guards, waited, input)
   // Only while another session is seen in the slot: a run that could start and does not is a standstill.
   // A run of the required gates has a state of its own, which is no stall.
-  const excused = guards.slotWait === true || facts.gates?.advisoryRunning === true
+  const waitsOn = isUndecided && waited !== undefined && facts.gates?.slotHeldBy !== undefined
+  const excused = guards.slotWait === true || waitsOn || facts.gates?.advisoryRunning === true
   const excusedUntil = excused ? now : base.excusedUntil
-  const quietSince = quietSinceOf({ stateSince, lastProgressAt, excusedUntil })
+  const quietSince = isUndecided && lost ? lost.since : quietSinceOf({ stateSince, lastProgressAt, excusedUntil })
   const waiting = { state: verdict.state, ...(held ? { held } : {}) }
-  const timing: Timing = { quietSince, lastProgressAt, ...(slotWait && !isUndecided ? { slotWait } : {}), stallMinutes: stallMinutesOf(waiting, input.settings.stallMinutes), waitsForMerge: waitsForMerge(waiting), from }
+  const timing: Timing = { quietSince, lastProgressAt, ...(slotWait && !isUndecided ? { slotWait } : {}), stallMinutes: stallMinutesOf(waiting, input.settings.stallMinutes), waitsForMerge: waitsForMerge(waiting), from, ...(isUndecided && ctx.lost ? { lostKey: lostKey(ctx.work, facts, ctx.lost) } : {}) }
   const news = dueAlarms(verdict, factsKey, timing, ctx, input).filter((n) => !base.alarmsRaised.includes(n.key))
 
   const escalatedBefore = resolved.changed || resolved.newCriteria ? [] : base.escalated
@@ -530,6 +547,7 @@ export function decideSession(input: DecideInput): { record: DriverRecord; decis
     lastProgressAt,
     ...(slotWait ? { slotWait } : {}),
     ...(excusedUntil !== undefined ? { excusedUntil } : {}),
+    ...(lost ? { lost } : {}),
     tip,
     step,
     roundCap,

@@ -18,7 +18,7 @@ import type {
   WorkState
 } from './driver-types'
 import { openMerges } from './session-driver-merge'
-import { countedNudges, objectsIn, quietSince, stallMinutesOf, waitsForMerge } from './session-driver-guards'
+import { countedNudges, heldSince, objectsIn, quietSince, stallMinutesOf, waitsForMerge } from './session-driver-guards'
 import { oneLine, quoteName, shortSha } from './work-item'
 import { STALL_STATES, WORK_STATES, hasStalled, workStateLabel, workStateUrgency } from './work-states'
 
@@ -361,7 +361,8 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     ...(record.agent ? { agent: record.agent } : {}),
     ...(record.handle ? { handle: record.handle } : {}),
     state: record.state,
-    since: record.stateSince,
+    // Work held by a lost part keeps the clock of its state; the row counts from the loss.
+    since: heldSince(record) ?? record.stateSince,
     rule: record.rule,
     reason: record.reason,
     next: record.next,
@@ -371,7 +372,7 @@ export function sessionView(record: DriverRecord, prUrl?: string): DriverSession
     ...(work ? shownWork(work, record.lastTip) : {}),
     ...(record.unverified?.length ? { unverified: [...record.unverified] } : {}),
     ...(merges.length > 0 ? { openMerges: merges } : {}),
-    quietSince: quietSince(record),
+    quietSince: heldSince(record) ?? quietSince(record),
     ...(work && record.holds?.length ? { holds: [...record.holds] } : {}),
     nudges: counted.length,
     ...(lastNudgeAt !== undefined ? { lastNudgeAt } : {}),

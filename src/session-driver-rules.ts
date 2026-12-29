@@ -42,7 +42,7 @@ import {
   undraftStep,
   type NudgeStep
 } from './session-driver-nudges'
-import { couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, oneLine, unreadRemote } from './work-item'
+import { couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, oneLine, unreadRemote } from './work-item'
 
 /** What one rule says, before the guards. */
 export interface Verdict {
@@ -65,6 +65,8 @@ export interface Verdict {
    * answering, or answers again, is no news about it. Without one it is all the facts.
    */
   newsKey?: string
+  /** What the step rests on of the forge's facts. Absent: on all that the criteria name. */
+  reads?: 'nothing' | 'pr'
 }
 
 export interface Context {
@@ -124,6 +126,7 @@ const nudge = (state: WorkState, rule: RuleId, reason: string, step: NudgeStep):
 export function newsAbout(what: string, work: WorkItem | null, git: GitFact | null, ...read: readonly unknown[]): string {
   return `${what}:${createHash('sha256').update(JSON.stringify([work?.key, git?.tip, ...read])).digest('hex').slice(0, 16)}`
 }
+const resting = (reads: NonNullable<Verdict['reads']>, verdict: Verdict | null): Verdict | null => verdict && { ...verdict, reads }
 const factsUnknown = (reason: string): Verdict => ({ state: 'unknown', rule: 'facts-unknown', reason })
 const unverifiable = (newsKey: string, reason: string, next: string, alarm = 'criterion-unverifiable'): Verdict => ({
   state: 'blocked',
@@ -159,13 +162,29 @@ function mergesText([first, ...more]: readonly OpenMerge[]): string {
   return `PR #${first.pr} of ${quoteName(first.branch)} was merged without ${first.unverified.join(', ')}${rest}`
 }
 
-/** The session and its worktree are gone: what was finished then stays as it was, and there is nothing left to read. */
+const isDoneState = (state: WorkState | undefined): boolean => state === 'merged' || state === 'done'
+
+/**
+ * What the last look at the worktree saw that the decision to finish the work did not cover, or null for
+ * nothing. Commits need no look: a pass at another tip replaces the remembered decision.
+ */
+function leftBehind({ lastTree }: DriverRecord): string | null {
+  if (lastTree === 'changed') return 'found changes that were not committed'
+  return lastTree === 'clean' ? null : 'could not tell whether everything was committed, so it may have had changes'
+}
+
+/** Rule 3a. The session and its worktree are gone: what was finished then stays as it was, and there is nothing left to read. */
 function goneForGood({ input: { record, facts }, unacknowledged }: Context): Verdict | null {
   if (!facts.worktreeGone || facts.session.present) return null
   if (record?.state === 'unmanaged') return { state: 'unmanaged', rule: 'no-work', reason: 'The session and its worktree are gone.' }
-  // After a pass that could not read the forge, what the last full read gave.
-  const state = record?.state === 'unknown' ? record.work?.lastRead?.state : record?.state
-  if (state !== 'merged' && state !== 'done') return null
+  // After a pass that could not read the forge, what was decided before it. `session_lost`: this rule said so before.
+  const last = record?.state === 'unknown' || record?.state === 'session_lost' ? record.work?.lastRead : undefined
+  if (!isDoneState(last ? last.state : record?.state)) return null
+  const left = record && last ? leftBehind(record) : null
+  if (left !== null) {
+    const reason = `The session and its worktree are gone, and the last look at the worktree ${left}.`
+    return { state: 'session_lost', rule: 'session-lost', reason, next: 'find out whether work was lost', escalate: true, newsKey: newsAbout('left-behind', record?.work ?? null, null, record?.lastTip) }
+  }
   const missing = unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''
   return { state: 'done', rule: 'done', reason: `The session and its worktree are gone${missing}.` }
 }
@@ -191,7 +210,7 @@ function leaveAloneRules(ctx: Context): Verdict | null {
 
 /** Rules 6 and 7, before the holds. */
 function finishedRules(ctx: WorkContext): Verdict | null {
-  if (ctx.criteria.length === 0 || openCriteria(ctx).length > 0) return null
+  if (!isFinished(ctx)) return null
   const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
   if (merged && ctx.input.facts.session.present) {
     if (ctx.unacknowledged.length > 0) {
@@ -229,11 +248,17 @@ function lastMessageRules(ctx: WorkContext, due: RuleId | null): Verdict | null 
   return { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
 }
 
+/** Nothing is left to do for any criterion. */
+export const isFinished = (ctx: Context): boolean => ctx.criteria.length > 0 && openCriteria(ctx).length === 0
+
 /** Why the fact behind an open criterion was not read, or null when it was, or when nobody can ever read it (no forge set up, no CI). */
 function unreadFact(ctx: WorkContext): string | null {
   // The pipeline for one criterion says whether it waits for a fact.
   const verdicts = openCriteria(ctx).map((c) => pipelineRules({ ...ctx, criteria: [c] }))
-  return verdicts.find((v) => v.rule === 'facts-unknown')?.reason ?? null
+  const unread = verdicts.find((v) => v.rule === 'facts-unknown')?.reason
+  if (unread !== undefined) return unread
+  // A session that is there gets the merge step all the same; of one that is gone nobody says that its work is not in.
+  return lacks(ctx, 'merged-to-base') && pullUnread(ctx.input.facts) ? pullNotKnown(ctx.input.facts) : null
 }
 
 /** How a session that is gone or cannot be reached is named, or null when it is there. */
@@ -281,7 +306,8 @@ function interruptedRule(ctx: WorkContext, pipeline: Verdict): Verdict | null {
   if (!ctx.interrupted || pipeline.escalate || ctx.git.treeUnknown !== undefined) return null
   const { due } = pipeline
   const step = due?.kind === 'nudge' ? due.step : null
-  return { ...nudge('interrupted', 'interrupted', "The agent's last turn was cut off.", interruptedStep(step)), ...(step ? { then: pipeline.rule } : {}) }
+  const { reads } = pipeline
+  return { ...nudge('interrupted', 'interrupted', "The agent's last turn was cut off.", interruptedStep(step)), ...(step ? { then: pipeline.rule } : {}), ...(reads ? { reads } : {}) }
 }
 
 /** Rule 18a: the worker cannot fix a gate that did not start, so it is no fix round. */
@@ -427,13 +453,15 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   return nudge('review_findings', 'fix-review', `The review of ${where} has findings.`, fixReviewStep(pr, review))
 }
 
-/** Rules 21 to 33: only for work with a pull-request criterion. */
-function pullRequestRules(ctx: WorkContext): Verdict | null {
+const pullNotKnown = (facts: SessionFacts): string => (facts.prFailure ? `The pull request is not known: ${forgeSilence(facts)}.` : 'The pull request could not be read from the forge.')
+
+/** Rules 21 to 26, which read the pull request itself, or null when it is open at the tip and has no conflict, or is not asked for. */
+function pullRules(ctx: WorkContext): Verdict | null {
   if (!PR_KINDS.some((kind) => wants(ctx, kind))) return null
   const { pr, prSource } = ctx.input.facts
   if (!pr) {
     if (prSource === 'unconfigured') return unverifiable(newsAbout('no-forge', ctx.work, ctx.git), 'No forge is set up for this repository, so its pull request cannot be checked.', 'set up the forge or drop the criteria')
-    return factsUnknown(ctx.input.facts.prFailure ? `The pull request is not known: ${forgeSilence(ctx.input.facts)}.` : 'The pull request could not be read from the forge.')
+    return factsUnknown(pullNotKnown(ctx.input.facts))
   }
   if (pr === 'none') return nudge('needs_pr', 'open-pr', 'The branch has no pull request.', openPrStep(ctx.work.base))
   if (targetsOtherBase(pr, ctx.work) && (pr.merged || !pr.closed)) return baseMismatch(pr, ctx)
@@ -451,6 +479,13 @@ function pullRequestRules(ctx: WorkContext): Verdict | null {
     return { state: 'ci_pending', rule: 'wait-ci', reason: `PR #${pr.number} is at ${shortSha(pr.head)}, not at the local tip ${shortSha(ctx.git.tip)}.` }
   }
   if (pr.mergeable === 'no') return nudge('conflict', 'resolve-conflict', `PR #${pr.number} conflicts with its base.`, resolveConflictStep(pr))
+  return null
+}
+
+/** Rules 27 to 33: what is read about the head of an open pull request. */
+function headRules(ctx: WorkContext): Verdict | null {
+  const { pr } = ctx.input.facts
+  if (!pr || pr === 'none' || pr.merged || !PR_KINDS.some((kind) => wants(ctx, kind))) return null
   const checks = ciRules(ctx, pr) ?? reviewRules(ctx, pr)
   if (checks) return checks
   return pr.draft ? nudge('pr_draft', 'undraft', `PR #${pr.number} is a draft.`, undraftStep(pr)) : null
@@ -518,14 +553,19 @@ function cappedPipeline(ctx: WorkContext): Verdict {
   const verdict = pipelineRules(ctx)
   const { roundCap: cap } = ctx
   if (!cap || verdict.escalate) return verdict
-  return ctx.git.tip === cap.tip || verdict.due?.kind === 'nudge' ? capped(cap) : verdict
+  return ctx.git.tip === cap.tip || verdict.due?.kind === 'nudge' ? { ...capped(cap), ...(verdict.reads ? { reads: verdict.reads } : {}) } : verdict
 }
 
 /** Rules 15 to 37: the next step the work itself needs. */
 function pipelineRules(ctx: WorkContext): Verdict {
   if (ctx.git.treeUnknown !== undefined) return treeUnknown(ctx.git.treeUnknown)
-  if (lacks(ctx, 'committed')) return commitVerdict(ctx.git)
-  return gateRules(ctx) ?? mergedElsewhere(ctx) ?? pushRule(ctx) ?? pullRequestRules(ctx) ?? mergeRule(ctx) ?? remainingRules(ctx)
+  return (
+    resting('nothing', lacks(ctx, 'committed') ? commitVerdict(ctx.git) : gateRules(ctx)) ??
+    resting('pr', mergedElsewhere(ctx) ?? pushRule(ctx) ?? pullRules(ctx)) ??
+    headRules(ctx) ??
+    mergeRule(ctx) ??
+    remainingRules(ctx)
+  )
 }
 
 /** The verdict, and the fix-round cap to remember, also while something else hides it. */

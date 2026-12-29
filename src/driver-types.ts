@@ -9,7 +9,7 @@
  * Only types live here, so every driver module can import this file without a cycle.
  */
 import type { AgentState } from './protocol'
-import type { FactSource, ForgeFailure, LastRead } from './driver-forge-types'
+import type { FactSource, ForgeFailure, LastRead, LostPart } from './driver-forge-types'
 import type { NoWorkCode } from './driver-view-types'
 
 /** `off`: no passes. `observe`: passes read and journal what they would do. `act`: passes also do it. */
@@ -90,7 +90,7 @@ export interface WorkItem {
   /** Merges of this work that went ahead before its checks were met, one for each pull request, oldest first, capped. */
   uncheckedMerges?: UncheckedMerge[]
   uncheckedMerge?: UncheckedMerge // The one the previous version stored: only read, the next pass moves it.
-  /** The decision made on the fullest read of the forge; a pass that reads less makes no other one. */
+  /** The last decision made without a loss; a pass that lost a part it read makes no other one. */
   lastRead?: LastRead
   createdAt: number
 }
@@ -319,9 +319,9 @@ export interface SessionFacts {
   noRepository?: true
   /** `'none'`: the forge was asked and has no pull request for the branch. */
   pr: PrFact | 'none' | null
-  /** Why `pr` is null: the read failed this pass (`error`), or no forge is set up for the repository's host (`unconfigured`). */
+  /** Why `pr` is null: it was not read (`error`), no forge is set up for the host (`unconfigured`), or the origin is not the pinned one (`not-asked`). */
   prSource: FactSource
-  /** `prSource` is `error` because a request to the forge failed: how. */
+  /** `prSource` is `error` because a request to the forge failed: how. Absent when the answers did not settle it. */
   prFailure?: ForgeFailure
   /** `'none'`: no verdict exists for the pull request's head. */
   review: ReviewFact | 'none' | null
@@ -720,6 +720,7 @@ export interface DriverRecord {
   /** Session status and tip at the last pass, to notice an interruption or progress. */
   lastStatus?: AgentState
   lastTip?: string
+  lastTree?: 'clean' | 'changed' | 'unknown' // The worktree at the last pass that read git.
   /** Set when a turn was cut off (restart, error, limit); cleared when the session works again. */
   interruptedAt?: number
   /** Tips whose required gates failed, heads whose CI failed: one fix round each. Newest last, capped. */
@@ -738,8 +739,8 @@ export interface DriverRecord {
   lastSeenAt: number
   /** The nudge the last decision called for, whether it went out or not. */
   step?: DueStep
-  /** The fix-round cap the work is held at. */
-  roundCap?: RoundCap
+  roundCap?: RoundCap // The fix-round cap the work is held at.
+  lost?: LostPart // What the remembered decision read and the driver cannot read now.
   /** Criteria the merge went ahead without (`DriverDecision.unverified`). */
   unverified?: CriterionKind[]
   /** The gates of this tip are due and wait for the one gate slot of the machine. */
@@ -750,10 +751,8 @@ export interface DriverRecord {
   notedStop?: { status: AgentState; at: number }
   /** When the session stopped without a work item, in the last day, oldest first, capped. */
   noWorkStops?: number[]
-  /** What the owner can lift, as of the last decision; absent when nothing. */
-  holds?: DriverHold[]
-  /** Newest last, capped. */
-  pastWork?: PastWork[]
+  holds?: DriverHold[] // What the owner can lift, as of the last decision; absent when nothing.
+  pastWork?: PastWork[] // Newest last, capped.
   /** Increases on every write; a writer that read an older `rev` does not overwrite. */
   rev: number
 }

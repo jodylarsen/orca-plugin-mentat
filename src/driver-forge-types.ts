@@ -4,8 +4,11 @@
  */
 import type { RuleId, WorkState } from './driver-types'
 
-/** `ok`: the fact was read. `error`: the read failed, try again next pass. `unconfigured`: nothing can read it until the owner sets it up. */
-export type FactSource = 'ok' | 'error' | 'unconfigured'
+/**
+ * `ok`: the fact was read. `error`: the read failed, try again next pass. `unconfigured`: nothing can read it
+ * until the owner sets it up. `not-asked`: the worktree's origin is not the repository the project's rules name.
+ */
+export type FactSource = 'ok' | 'error' | 'unconfigured' | 'not-asked'
 
 /**
  * Why a request brought no fact. `unreachable`: network, TLS, a timeout or a server error. `refused`:
@@ -44,10 +47,10 @@ export interface ForgeHostView extends ForgeHostReads {
   note?: string
 }
 
-/** What a forge can fail to say separately: the pull request itself, its CI, its review, and whether it can be merged. */
-export type ForgePart = 'pr' | 'ci' | 'review' | 'mergeable'
+/** What has a request of its own, so that it can fail alone: the pull request itself, its CI, its review. */
+export type ForgePart = 'pr' | 'ci' | 'review'
 
-/** The decision about a work item on the fullest read of the forge at its tip. A pass that reads less makes no other one. */
+/** The last decision about a work item made without a loss. A pass that lost a part it read makes no other one. */
 export interface LastRead {
   tip: string
   /** The base and the revision of the work it was made for. */
@@ -57,8 +60,20 @@ export interface LastRead {
   state: WorkState
   /** A hash of what makes it the same decision. */
   about: string
-  /** The parts that were read. One that did not apply, or was not read then either, is not among them. */
+  /** The parts the criteria rest on that were read. */
   read: ForgePart[]
+  /** Nothing was left to do for any criterion. */
+  finished?: true
   /** The pull request that had delivered the work. */
   mergedPr?: number
+}
+
+/** A part whose request fails now although the remembered decision read it. */
+export interface LostPart {
+  part: ForgePart
+  tip: string
+  /** The first pass that lost it. */
+  since: number
+  /** The state before that, while the state is `unknown` for this alone. The record's clocks are still those of this state. */
+  from?: WorkState
 }

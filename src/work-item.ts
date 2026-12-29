@@ -384,6 +384,9 @@ const FORGE_SILENT: Record<ForgeFailure, string> = {
   notUnderstood: 'the forge did not answer in a form the driver can read'
 }
 
+/** The pull request is not known although a forge is set up and the repository is the right one. */
+export const pullUnread = ({ pr, prSource }: SessionFacts): boolean => pr === null && prSource === 'error'
+
 /** Why there is no pull request fact although a forge is set up. */
 export const forgeSilence = ({ prFailure }: SessionFacts): string => (prFailure ? FORGE_SILENT[prFailure] : 'the forge was not read')
 
@@ -503,7 +506,9 @@ function mergedToBase(facts: SessionFacts, work: WorkItem): Finding {
   // After a squash or rebase merge the base never contains the tip itself.
   if (merge?.state === 'covered') return ['met', `PR #${merge.pr.number} merged the tip into ${base}`]
   if (!known) return ['unknown', `${base} was not compared with the tip`]
-  return merged === null ? ['unknown', `not known whether the tip is in ${base}`] : ['unmet', `the tip is not in ${base}`]
+  if (merged === null) return ['unknown', `not known whether the tip is in ${base}`]
+  if (pullUnread(facts)) return ['unknown', `the tip is not in ${base}, and a pull request may have merged it: ${forgeSilence(facts)}`]
+  return ['unmet', `the tip is not in ${base}`]
 }
 
 function fileExists({ files }: SessionFacts, path: string | undefined): Finding {

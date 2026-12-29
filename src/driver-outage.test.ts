@@ -71,7 +71,7 @@ describe('a pass in which the forge refuses every request', () => {
 const LINT: GateDef = { id: 'lint', kind: 'lint', argv: ['lint'], cwd: '.', timeoutSeconds: 60, required: true }
 const PARTS: Array<[string, PrFact | null]> = [
   ['every request', null],
-  ['the requests for CI', pullRequest({ merged: true, closed: true, ci: 'unknown' })]
+  ['the requests for CI', pullRequest({ merged: true, closed: true, ci: 'unknown', ciSource: 'error' })]
 ]
 
 describe('merged work in a pass in which the forge refuses', () => {
@@ -155,4 +155,27 @@ describe('work that code had stopped, in a pass in which the forge refuses every
     assert.deepEqual(rules(), ids.map(() => 'pr-base-mismatch'))
     assert.deepEqual([seen(), world.sent.length, world.started.length], [before, 0, 0])
   })
+})
+
+describe('a session that points its worktree at another repository', () => {
+  const pinned = { base: 'main', gates: [], repo: 'owner/repo', host: 'forge.example' }
+  const own = 'https://forge.example/owner/repo.git'
+  const cases: Array<[string, string, Partial<DriverPassDeps>, [string, string]]> = [
+    ['no forge there', 'https://other.example/owner/repo.git', { prLookup: async (host) => (host === 'forge.example' ? { pr: pullRequest({ closed: true }), source: 'ok' } : { pr: null, source: 'unconfigured' }) }, ['blocked', 'unverifiable']],
+    ['not the pinned one', 'https://forge.example/fork/repo.git', {}, ['unknown', 'facts-unknown']]
+  ]
+  for (const [name, origin, over, expected] of cases) {
+    it(name, async () => {
+      const { dir, world, pass } = setup([[session('s1'), tree({ origin: own })]], over)
+      world.pr = pullRequest({ closed: true })
+      if (name === 'not the pinned one') world.policy = policyWith({ example: pinned })
+      await pass()
+      assert.equal(recordOf(dir, 's1').rule, 'pr-closed')
+      world.trees.set('/work/s1', tree({ origin }))
+      await pass()
+      const { state, rule, lost, reason } = recordOf(dir, 's1')
+      assert.deepEqual([[state, rule], lost], [expected, undefined], reason)
+      assert.doesNotMatch(reason, /when it was last read/)
+    })
+  }
 })

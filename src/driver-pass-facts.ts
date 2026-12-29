@@ -350,7 +350,7 @@ function wrongRepository(pin: ProjectPolicy, git: GitFact): string {
 
 async function readPullRequest(ctx: FactContext, git: GitFact, pin: ProjectPolicy | null, fresh: boolean): Promise<PrLookup & { problem?: string }> {
   // Before anything is asked: an agent can change its worktree's origin, and another repository's CI proves nothing.
-  if (pin && !remoteMatchesPin(pin, git.remoteHost ?? '', git.remoteRepo ?? '')) return { pr: null, source: 'error', problem: wrongRepository(pin, git) }
+  if (pin && !remoteMatchesPin(pin, git.remoteHost ?? '', git.remoteRepo ?? '')) return { pr: null, source: 'not-asked', problem: wrongRepository(pin, git) }
   if (!git.branch || git.branch === git.base) return { pr: null, source: 'error' }
   if (!git.remoteHost || !git.remoteRepo) return { pr: null, source: 'unconfigured' }
   // Also without a remote branch: a branch deleted at the merge must still find its merged pull request.
@@ -358,7 +358,7 @@ async function readPullRequest(ctx: FactContext, git: GitFact, pin: ProjectPolic
     return await ctx.deps.prLookup(git.remoteHost, git.remoteRepo, git.branch, git.tip, ...(fresh ? [{ fresh }] : []))
   } catch {
     // Not known. The text is left out: it could quote the forge.
-    return { pr: null, source: 'error' }
+    return { pr: null, source: 'error', failure: 'notUnderstood' }
   }
 }
 

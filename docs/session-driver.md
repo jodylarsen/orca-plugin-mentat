@@ -212,6 +212,7 @@ action is due, subject to the guards in §4.2.
 | 1 | Role unknown, or supervisor, question or briefing session | `unmanaged` | `role` | none |
 | 2 | Project excluded | `unmanaged` | `role` | none |
 | 3 | Git facts not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
+| 3a | As 3, and the session and its worktree are both gone: work that was finished | `done`, or `session_lost` when the last look at the worktree does not show that all was committed | `done` / `session-lost` | none / escalate |
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused | `paused` | `paused` | none |
 | 5a | As 6, but this work or work on an earlier branch of the session was merged without a check, and the owner has not acknowledged that | `merged` | `merged-unverified` | none; on the list |
@@ -253,7 +254,7 @@ action is due, subject to the guards in §4.2.
 | 35 | A `file-exists` criterion unmet | `unfinished` | `continue` | nudge |
 | 36 | Only `owner-accepted` unmet | `needs_owner` | `owner-accept` | none |
 | 37 | Nothing above | `blocked` | `no-rule` | escalate |
-| 38 | Checked after the rules, over all of them: this pass did not read a part of the forge's facts that the last decision at this tip rests on, and its verdict is another one (below) | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
+| 38 | Checked after the rules, over all of them: a request failed for a part of the forge's facts that the last decision at this tip rests on, and the verdict of this pass is another one that rests on it too (below) | `unknown` | `facts-unknown` | none; on the list after `stallMinutes`, once for the tip and the part |
 
 Rules 16 to 19 apply only when the criteria include `gates-pass`; 20 only with `pushed` (19a too); 21 to 34
 only with a pull-request criterion (`pr-open`, `ci-green`, `review-clean`, `pr-merged`) or
@@ -264,26 +265,50 @@ missing. When the forge does not answer and everything that was read is met, the
 rule 8a then gives the state a session that is there would get, and the reason names both the session
 and the fact that was not read.
 
-**Losing a fact can make a decision unknown; it can never make it another decision.** The work item
-remembers the decision made on the fullest read of the forge at its tip (`lastRead`,
-`src/session-driver-reads.ts`): the rule, the state, and which parts were read (the pull request, its CI state,
-its review verdict, whether it can be merged). When a pass did not read one of those parts, its verdict stands
-only when it is the same decision; otherwise the state is `unknown` with rule `facts-unknown`, and the reason
-names the part and the state when it was last read. Then nothing is sent, run, raised or counted: the marks of
-merges, the nudge counts and the fix rounds stay as they are, and the first pass that reads as much again goes
-on from there. It is one check over all rules, so a new rule needs none of its own.
+**Losing a fact can make a decision unknown; it can never make it another decision.** A part of the
+forge's facts (the pull request, its CI state, its review verdict) is lost only when a request for it failed
+in this pass: the forge could not be reached, refused, limited the number of requests, or gave an answer the
+driver cannot read. The work item remembers the last decision made without a loss at its tip (`lastRead`,
+`src/session-driver-reads.ts`), and which parts it rests on. When one of those is lost, the verdict of the
+pass stands only when it is the same decision, or when it does not rest on the lost part. Otherwise the state
+is `unknown` with rule `facts-unknown`, and the reason names the part and what the work was when it was last
+read. The driver has never run outside its tests, so records without a remembered decision need no migration.
 
-- It holds for the same work, base and tip. A new tip is judged from the facts of its own pass: new commits on a
-  branch whose pull request was read as closed get the push message during an outage. So is work whose
-  criteria or acceptance changed, unless it was merged: a merge counts whatever the criteria are.
-- A part that was never read for this tip is no loss. A forge that is not set up or never answered holds
-  nothing back, and a new pull request may wait for its first CI state. Parts that do not apply are no loss
-  either: whether a merged pull request can be merged, or the CI of a closed one.
-- Rules about the session itself read nothing from the forge and still show: a prompt, an open question, a
-  blocker and, for unfinished work, a turn or a session that is gone. A question in the last message is
-  judged with the step that is due, so a new one shows once the forge answers.
-- Work whose criteria name no pull request and that needs nothing more from the forge is not touched.
-- A dirty tree on merged work gets no message: whether it is new work or leftovers depends on the merge.
+What is **not** lost:
+
+- An answer, also when it means "not known" or "does not apply". A forge that is still working out whether a
+  pull request can be merged, or that says "blocked", "behind" or "draft", has answered: the rules of the pass
+  decide, and rule 33a keeps the merge message back. This comes with the pull request itself, so it cannot be
+  lost alone.
+- What nobody can read: no forge or review tool is set up, the token is gone, or `origin` is not the
+  repository the project's rules name. The verdict of the pass stands, and the owner gets its escalation.
+- A part that was never read at this tip, or that the criteria do not need. `PARTS_OF` says which criteria
+  rest on which part. `merged-to-base` rests on the pull request only when one merged the work, or when git
+  does not show the merge and the session is gone. Work with neither is never held.
+
+What a lost part does: work that rests on it is held. Nothing is sent, run, raised or counted for it, and no
+clock moves: the marks of merges, the nudge counts, the fix rounds, the time of the last progress and the start
+of a stall stay as they are, so a stall that was told of before an outage is not told of again after it. Work
+that stays held for `stallMinutes` is put on the list once for its tip and part, however many outages follow;
+the time counts from the first pass that lost the part and ends when it is read again.
+
+What a lost part does not do:
+
+- It does not touch a step that comes before anything the forge says: to commit, or to run or fix the gates
+  or approve them. Such a step stands, whichever request failed. A push, a conflict or a closed pull request
+  stands when only the CI state or the review was lost. Of work that a pull request had merged no step
+  stands: whether a dirty tree is new work or leftovers depends on the merge.
+- It does not hide what the session itself reports: a prompt, an open question, a blocker and, for unfinished
+  work, a turn or a session that is gone. A session whose work was merged is not called lost. A
+  question in the last message is judged with the step that is due, so a new one may show only once the
+  forge answers.
+- It does not reach past the tip, the base and the work. A new tip is judged from the facts of its own pass:
+  new commits on a branch whose pull request was read as closed get the push message during an outage. So is
+  work whose criteria or acceptance changed, unless it was merged: a merge counts whatever the criteria are.
+
+When the session and its worktree go away during an outage, the remembered decision finishes the work only
+when the last look at the worktree found everything committed. Otherwise the work may be lost with the
+worktree: the state is `session_lost`, the reason says what was seen last, and it is escalated once.
 
 Fix rounds are counted from facts: one round per distinct tip whose required gates failed, per
 distinct head whose CI failed, and the review tool's own round number. Defaults: gates 3, CI 2,
@@ -690,9 +715,9 @@ passes in a row (`SILENT_PASSES_TO_NOTIFY`), one notification goes out, in both 
 the driver and not about a session; the next needs an answer first. It also goes out for a forge that has
 never answered, as when its certificate is not trusted or its address is wrong, and then says that there was
 no answer since the driver first asked. A pass served from the cache is not counted, and a host that is not set
-up is no outage. The count of silent passes and whether the owner was told are kept in the heartbeat, so a reload does not repeat what was told. The evidence of a session's criteria says "the forge did not answer". A failed
-request for the CI state takes nothing from the pull request that was read before it: only the CI state is unknown.
-The decision is the same as before: what was not read is unknown, and nothing is sent.
+up is no outage. The count of silent passes and whether the owner was told are kept in the heartbeat, so a reload does not repeat what was told. The evidence of a session's criteria says "the forge did not answer". What it
+does to a decision is in §4. A failed request for the CI state takes nothing from the pull request that was read
+before it: only the CI state is unknown.
 
 ## 8. Settings
 
@@ -899,13 +924,15 @@ Work and criteria:
   another pull request follows before the owner acknowledged one, it gets no mark.
 - When the tip moves after a merge that had all its checks and the base still has it, `gates-pass` is
   judged at the new tip and can be listed as unverified although it passed before the merge.
-- A state that changes to `unknown` and back starts the stall time again.
+- A state that changes to `unknown` because git could not be read, and back, starts the stall time again. A lost
+  part of the forge's facts does not (§4).
 - An outage of a forge changes the state of nearly every session whose pull request is there twice, to `unknown`
   and back, and each change is a journal line. A forge that comes and goes fills the journal faster.
 - A merge that no pass has read yet is not known during an outage, so the work is judged as if it were open.
   One that is first seen while its CI state cannot be read is listed as merged without it until it can.
-- A forge that turns "can be merged" into "not known" for good at the same tip leaves the work `unknown` until it
-  says so again or a commit follows, also when its CI has failed meanwhile. It is listed after `stallMinutes`.
+- A conflict that was read and then turns into "not known" at the same tip no longer holds anything back, so a
+  message about the review can go out before the one about the conflict. Holding it could last for ever: some
+  forges never say more than "blocked".
 - When the base branch cannot be resolved, a clean branch stays `unmanaged`; only the reason says so.
 
 Pushed (§3):

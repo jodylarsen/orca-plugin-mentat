@@ -12,7 +12,7 @@ const NOTHING_READ = { pr: null, prSource: 'error', prFailure: 'unreachable', re
 const OUTAGES: Array<[string, Outage]> = [
   ['gives no answer', (f) => ({ ...f, ...NOTHING_READ })],
   // The pull request itself was read, what comes after it was not.
-  ['answers in part', (f) => (f.pr && f.pr !== 'none' ? { ...f, pr: { ...f.pr, ci: 'unknown', mergeable: 'unknown' }, review: null, reviewSource: 'error' } : f)]
+  ['answers in part', (f) => (f.pr && f.pr !== 'none' ? { ...f, pr: { ...f.pr, ci: 'unknown', ciSource: 'error', mergeable: 'unknown' }, review: null, reviewSource: 'error' } : f)]
 ]
 
 /** The same facts one commit later. */
@@ -178,7 +178,7 @@ describe('work the driver has read as merged', () => {
   const FORGES: Array<[string, Outage, RegExp]> = [
     ['gives no answer', silent, /pull request was not read: the forge did not answer/],
     ['does not answer for the list of pull requests', (f) => ({ ...f, pr: null, prSource: 'error', prFailure: 'refused' }), /pull request was not read: .*refused/],
-    ['does not answer for CI', (f) => ({ ...f, pr: { ...mergedPr, ci: 'unknown' } }), /CI state of PR #7 was not read/]
+    ['does not answer for CI', (f) => ({ ...f, pr: { ...mergedPr, ci: 'unknown', ciSource: 'error' } }), /CI state of PR #7 was not read/]
   ]
   const CASES: Record<string, [SessionFacts, Partial<DecideInput>?]> = {
     'gates due': [facts({ pr: mergedPr, gates: gates({ due: ['lint'] }) })],

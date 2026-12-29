@@ -195,7 +195,8 @@ const isLastRead = shape({
   rule: isText,
   state: isText,
   about: isText,
-  read: listOf(oneOf(['pr', 'ci', 'review', 'mergeable']), 4),
+  read: listOf(oneOf(['pr', 'ci', 'review']), 3),
+  finished: optional(oneOf([true])),
   mergedPr: optional(isNumber)
 })
 const isWork = shape({
@@ -241,6 +242,8 @@ const RECORD_CHECKS: Record<string, Check> = {
   held: optional(isText),
   lastStatus: optional(isText),
   lastTip: optional(isText),
+  lastTree: optional(oneOf(['clean', 'changed', 'unknown'])),
+  lost: optional(shape({ part: oneOf(['pr', 'ci', 'review']), tip: isText, since: isNumber, from: optional(oneOf(WORK_STATES)) })),
   interruptedAt: optional(isNumber),
   criteria: listOf(isResult, MAX_CRITERIA),
   failedGateTips: isTextList,
