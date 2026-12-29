@@ -203,10 +203,22 @@ function endsOnChoice(blocks: readonly Block[]): boolean {
   return false
 }
 
+/**
+ * Whether a cut message has nothing left but the options of a question that stood before them. The first
+ * line is only a part of one, and indented lines after it belong to the item it was in.
+ */
+function isOnlyOptions(lines: readonly string[]): boolean {
+  const rest = lines.slice(1)
+  const start = rest.findIndex((line) => !/^\s+\S/.test(line))
+  const blocks = start === -1 ? [] : blocksOf(rest.slice(start), null)
+  return blocks.some(({ kind }) => kind === 'item') && blocks.every(({ kind, text }) => kind === 'item' || isItem(text) || isClosing(text))
+}
+
 /** Whether something in the message is still asked of the owner. */
 export function asksOwner(message: string): boolean {
   const isCut = message.length >= QUESTION_WINDOW_CHARS
   const lines = plain(message.trimEnd().slice(-QUESTION_WINDOW_CHARS)).split(LINE_BREAK_RE)
   const blocks = blocksOf(lines, codeLines(lines, isCut))
+  if (isCut && isOnlyOptions(lines)) return true
   return endsOnChoice(blocks) || blocks.some((block, i) => hasOpenQuestion(block, block.kind === 'heading' ? blocks.slice(i + 1) : [], isCut && i === 0))
 }

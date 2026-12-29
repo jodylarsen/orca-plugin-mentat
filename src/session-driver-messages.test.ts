@@ -20,6 +20,8 @@ function staysWithOwner(text: string): void {
 
 const LONG_OPTIONS = Array.from({ length: 8 }, (_, i) => `${i + 1}. Strategy ${i + 1}: ${'the tables are copied one by one and checked. '.repeat(3)}`).join('\n')
 
+const OPTIONS = Array.from({ length: 40 }, (_, i) => `${i + 1}. ${'Copy the table. Then check it. '.repeat(3)}`).join('\n')
+
 /** Longer than what is read, so that the message is cut inside it. */
 const LONG_LOG = 'step passed\n'.repeat(220)
 const REPORT = Array.from({ length: 15 }, (_, i) => `File ${i} was changed. The old name is gone there, and the tests for it pass now as before.`).join('\n\n')
@@ -97,6 +99,12 @@ describe('a question that is not answered on the spot', () => {
     'an act in a numbered list': 'Left to do:\n1) Delete the old table? It is unused.',
     'an act after a label': 'Cleanup: delete the old table? It is unused.',
     'the rest of a question that is cut': `Which of the names ${'is a very '.repeat(220)}good one? The tests pass.`.slice(-2_000),
+    'a cut message of nothing but options': `Which one?\n${OPTIONS}`.slice(-LAST_MESSAGE_MAX_CHARS),
+    'a cut message of options and a closing line': `Which one?\n${OPTIONS}\n\nLet me know.`.slice(-LAST_MESSAGE_MAX_CHARS),
+    'a cut message of options with second lines': `Which one?\n${OPTIONS.replaceAll('. Then', '.\n   Then')}\n\nI recommend the first.`.slice(-LAST_MESSAGE_MAX_CHARS),
+    'a cut message that starts in the second lines of an option': `Which one?\n1. Copy\n${'   It is copied one by one and checked.\n'.repeat(60)}2. In place`.slice(-LAST_MESSAGE_MAX_CHARS),
+    'a cut message of a list longer than what is read': `${LONG_OPTIONS}\n${LONG_OPTIONS}`,
+    'a cut message whose only paragraph before the list is the one it is cut in': `${'The tables are copied one by one and checked. '.repeat(60)}\n\n${LONG_OPTIONS}`,
     'a heading that asks the owner': '## Which name do you prefer?\n- old\n- new',
     'a heading with nothing after it': 'The change is in.\n\n## Two names?',
     'a heading with only a closing line after it': '## Two names?\n\nLet me know.',
@@ -134,8 +142,9 @@ describe('a question that is not answered on the spot', () => {
     'with a short form': "What's left? Nothing.",
     'under a heading': '## What changed?\n- a.ts\n- b.ts',
     'under a bold line': 'The change is in.\n\n**What changed?**\n\nThe path.',
-    'in a cut message that ends in a file list': `${'The tables are copied one by one and checked. '.repeat(60)}\n\n${LONG_OPTIONS}\n${LONG_OPTIONS}`,
-    'in a cut message of nothing but a list': `${LONG_OPTIONS}\n${LONG_OPTIONS}`,
+    'in a cut message that ends in a file list': `${'The tables are copied one by one and checked. '.repeat(60)}\n\nThe tests pass.\n\n${LONG_OPTIONS}`,
+    'in a cut message that starts in a paragraph of several lines': `${'The tables are copied one by one and checked.\n'.repeat(60)}${LONG_OPTIONS}`,
+    'in a cut message with a paragraph after its list': `${LONG_OPTIONS}\n${LONG_OPTIONS}\n\nThe tests pass.`,
     'with a web address': 'The page is https://forge.example/pulls?state=open now.',
     'after a code block with a question': 'The prompt text is now:\n```\nWhich one do you prefer?\n```\nThe tests pass.',
     'after a code block with a title': 'The prompt text is now:\n```ts title="a.ts"\n// Which one do you prefer?\n```\nThe tests pass.',
