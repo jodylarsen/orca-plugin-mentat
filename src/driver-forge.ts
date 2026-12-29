@@ -353,13 +353,22 @@ function createConflictMemory(): (pullKey: string, head: string, maybeConflict: 
   }
 }
 
+export interface PrLookupOptions {
+  /** Ask the forge now, whatever is kept or being read, and keep the new answer instead. For the look right before an action. */
+  fresh?: boolean
+}
+
+export type CachedPrLookup = (remoteHost: string, repo: string, branch: string, tip?: string, options?: PrLookupOptions) => Promise<PrLookup>
+
 /**
  * `findPrFact` with a memory, kept in the returned function. Answers are kept for `ttlMs`, errors
- * never, and reads in progress are shared. It also confirms Forgejo and Gitea conflicts: `mergeable`
- * is `no` once two looks at the same head, a minute or more apart, found it not mergeable.
+ * never, and reads in progress are shared, except with a `fresh` one. It also confirms Forgejo and
+ * Gitea conflicts: `mergeable` is `no` once two looks at the same head, a minute or more apart,
+ * found it not mergeable.
  */
-export function createPrFactCache(sources: ForgeSources, ttlMs: number = DEFAULT_CACHE_TTL_MS): (...args: LookupArgs) => Promise<PrLookup> {
+export function createPrFactCache(sources: ForgeSources, ttlMs: number = DEFAULT_CACHE_TTL_MS): CachedPrLookup {
   const kept = new Map<string, { at: number; value: PrLookup }>()
+  /** The newest read of each key. An older one that ends later is not kept. */
   const running = new Map<string, Promise<PrLookup>>()
   const isConflict = createConflictMemory()
 
@@ -369,27 +378,28 @@ export function createPrFactCache(sources: ForgeSources, ttlMs: number = DEFAULT
     const conflict = isConflict(JSON.stringify([host, repo, pr.number]), pr.head, conflictSuspected, sources.now())
     return conflict ? { ...lookup, pr: { ...pr, mergeable: 'no' } } : lookup
   }
-  const read = async (key: string, args: LookupArgs): Promise<PrLookup> => {
-    try {
-      const value = confirmed(await lookOnce(sources, ...args), args)
+  const start = (key: string, args: LookupArgs): Promise<PrLookup> => {
+    const answer = lookOnce(sources, ...args).then((lookup) => {
+      const value = confirmed(lookup, args)
+      if (running.get(key) !== answer) return value
+      running.delete(key)
       if (value.source === 'ok') kept.set(key, { at: sources.now(), value })
       return value
-    } finally {
-      running.delete(key)
-    }
+    })
+    running.set(key, answer)
+    return answer
   }
-  return (...args) => {
+  return async (remoteHost, repo, branch, tip, { fresh = false } = {}) => {
     const now = sources.now()
     for (const [key, entry] of kept) if (now - entry.at >= ttlMs) kept.delete(key)
+    const args: LookupArgs = [remoteHost, repo, branch, tip]
     const key = JSON.stringify(args)
-    const hit = kept.get(key)
-    if (hit) return Promise.resolve(hit.value)
-    const inProgress = running.get(key)
-    if (inProgress) return inProgress
-    // `read` always waits at least once before it ends, so this entry is set before it is removed.
-    const started = read(key, args)
-    running.set(key, started)
-    return started
+    if (fresh) kept.delete(key)
+    else {
+      const known = kept.get(key)?.value ?? running.get(key)
+      if (known) return known
+    }
+    return start(key, args)
   }
 }
 

@@ -348,6 +348,56 @@ describe('createPrFactCache', () => {
     await find('forge.example', 'owner/repo', 'fix-x', OTHER)
     assert.ok(f.urls.length > used)
   })
+  describe('with a fresh read', () => {
+    /** One open pull request whose CI is `ci.state`; answers wait for `gate` when it is set. */
+    const world = () => {
+      const ci = { state: 'success' as string, down: false, gate: null as Promise<void> | null }
+      const f = fake((u) => (ci.down ? { status: 500 } : u.pathname.endsWith('/status') ? { total_count: 1, statuses: [{ context: 'ci', status: ci.state }] } : [gtPull('fix-x')]))
+      const fetchFn: FetchFn = async (url, init) => {
+        const res = await f.fetchFn(url, init)
+        const body = await res.json()
+        if (ci.gate) await ci.gate
+        return { ...res, json: async () => body }
+      }
+      const find = createPrFactCache(sources({ ...f, fetchFn }))
+      const read = async (fresh?: boolean) => {
+        const { pr, source } = await find('forge.example', 'owner/repo', 'fix-x', HEAD, ...(fresh === undefined ? [] : [{ fresh }]))
+        return pr && pr !== 'none' ? pr.ci : source
+      }
+      return { ci, f, read }
+    }
+    it('sees a CI failure behind a green answer, and replaces that answer', async () => {
+      const { ci, f, read } = world()
+      assert.equal(await read(), 'success')
+      ci.state = 'failure'
+      assert.equal(await read(), 'success', 'from memory')
+      assert.equal(await read(false), 'success')
+      assert.equal(await read(true), 'failure')
+      const used = f.urls.length
+      assert.equal(await read(), 'failure')
+      assert.equal(f.urls.length, used)
+    })
+    it('drops the old answer when it fails', async () => {
+      const { ci, read } = world()
+      assert.equal(await read(), 'success')
+      ci.down = true
+      assert.equal(await read(true), 'error')
+      assert.equal(await read(), 'error')
+    })
+    it('does not join a read that began earlier, nor lets that one overwrite it', async () => {
+      const { ci, read } = world()
+      let open = (): void => {}
+      ci.gate = new Promise((resolve) => (open = resolve))
+      const old = read()
+      await new Promise((resolve) => setImmediate(resolve))
+      ci.gate = null
+      ci.state = 'failure'
+      assert.equal(await read(true), 'failure')
+      open()
+      await old
+      assert.equal(await read(), 'failure')
+    })
+  })
   it('reports a Forgejo conflict only after two looks a minute apart at the same head', async () => {
     let now = 0
     let extra: Record<string, unknown> = { mergeable: false }
