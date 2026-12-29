@@ -113,6 +113,15 @@ describe('buildGitArgs', () => {
     assert.deepEqual(tail(['rev-parse', 'HEAD'], 2), ['rev-parse', 'HEAD'])
     assert.deepEqual(buildGitArgs('/work/repo', ['status']).slice(0, 2), ['-C', '/work/repo'])
   })
+
+  it('finds the command past options a caller put before it, so their values are never taken for it', () => {
+    const tail = (args: string[], n: number) => buildGitArgs('/work/repo', args).slice(-n)
+    assert.deepEqual(tail(['-c', 'core.checkStat=default', 'status', '--porcelain'], 3), ['status', '--ignore-submodules=dirty', '--porcelain'])
+    assert.deepEqual(tail(['--work-tree', '.', '-c', 'a=b', 'diff', '--text'], 5), ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--text'])
+    assert.deepEqual(tail(['--no-replace-objects', '--work-tree=.', 'status'], 2), ['status', '--ignore-submodules=dirty'])
+    // No command at all: the arguments pass through unchanged.
+    assert.deepEqual(tail(['-c', 'a=b'], 2), ['-c', 'a=b'])
+  })
 })
 
 /** git as a plain caller would run it: the control that shows a planted program does run without the driver's settings. */

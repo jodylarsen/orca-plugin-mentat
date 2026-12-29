@@ -76,9 +76,21 @@ function safetyFlags(command: string | undefined): readonly string[] {
   return command !== undefined && DIFF_COMMANDS.has(command) ? [...DIFF_FLAGS, SUBMODULE_FLAG] : []
 }
 
+/** Options git takes before the subcommand whose value is the next argument. */
+const OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path'])
+
+/** Where the subcommand is in `args`, past any options a caller put before it; -1: there is none. */
+function subcommandIndex(args: readonly string[]): number {
+  for (let i = 0; i < args.length; i += 1) {
+    if (OPTIONS_WITH_VALUE.has(args[i])) i += 1
+    else if (!args[i].startsWith('-')) return i
+  }
+  return -1
+}
+
 /** The full argument list for one git call in `cwd`. */
 export function buildGitArgs(cwd: string, args: readonly string[]): string[] {
-  const at = args.findIndex((a) => !a.startsWith('-'))
+  const at = subcommandIndex(args)
   return ['-C', cwd, ...SAFE_CONFIG.flatMap((c) => ['-c', c]), ...args.slice(0, at + 1), ...safetyFlags(args[at]), ...args.slice(at + 1)]
 }
 
