@@ -3,7 +3,7 @@ import { describe, it } from 'node:test'
 import { recordProblem } from './driver-store'
 import type { CriterionKind, DriverRecord, GateReceipt, SessionFacts } from './driver-types'
 import { applyOwnerAction, initialRecord, needsDecision, recordNudge, sessionView, transferWork, withOwnerAccepted, withOwnerCriteria, withReceipts, type OwnerAction, type ShownWork } from './session-driver'
-import { MERGED, MIN, NOW, OTHER, POLICY, REVIEWED, termsOf, TIP, decide, facts, failure, gates, git, identity, pr, review, sha, withKinds } from './session-driver-fixtures'
+import { MERGED, MIN, NOW, OTHER, POLICY, REVIEWED, termsOf, TIP, decide, facts, failure, gates, git, identity, pr, review, settings, sha, withKinds } from './session-driver-fixtures'
 import { buildCriteria } from './work-item'
 
 const ASKS: CriterionKind[] = ['committed', 'owner-accepted']
@@ -99,22 +99,21 @@ describe('the holds the owner can lift', () => {
     assert.equal(decide({ record: reset.record, facts: f }).decision.rule, 'run-review')
   })
 
-  it('are lifted one at a time', () => {
-    const mixed = (() => {
-      const { record, decision } = decide({ facts: dirty })
-      const part = { rule: decision.rule, factsKey: decision.factsKey, progressKey: decision.progressKey }
-      const both = recordNudge(recordNudge(record, { ...part, at: NOW - 200 * MIN, result: 'sent' }), { ...part, at: NOW - 100 * MIN, result: 'unknown' })
-      return decide({ record: both, facts: dirty }).record
-    })()
-    assert.deepEqual(mixed.holds, ['cap'])
-    const first = lift(mixed, 'cap')
+  it('are lifted one at a time, the message that may have arrived first', () => {
+    const once = { facts: dirty, settings: settings({ maxNudgesPerFacts: 1 }) }
+    const { record, decision } = decide(once)
+    const part = { rule: decision.rule, factsKey: decision.factsKey, progressKey: decision.progressKey }
+    const both = recordNudge(recordNudge(record, { ...part, at: NOW - 200 * MIN, result: 'sent' }), { ...part, at: NOW - 100 * MIN, result: 'unknown' })
+    const mixed = decide({ record: both, ...once }).record
+    assert.deepEqual(mixed.holds, ['uncertain'])
+    const first = lift(mixed, 'uncertain')
     assert.ok(first.ok)
-    assert.deepEqual([first.record.holds, first.record.nudges.map((n) => n.clearedAt)], [undefined, [NOW, undefined]])
-    const after = decide({ record: first.record, facts: dirty }).record
-    assert.deepEqual(after.holds, ['uncertain'], 'the message that may have arrived is a question of its own')
-    const second = lift(after, 'uncertain')
+    assert.deepEqual([first.record.holds, first.record.nudges.map((n) => n.clearedAt)], [undefined, [undefined, NOW]])
+    const after = decide({ record: first.record, ...once }).record
+    assert.deepEqual(after.holds, ['cap'], 'the limit is a question of its own')
+    const second = lift(after, 'cap')
     assert.ok(second.ok)
-    assert.equal(decide({ record: second.record, facts: dirty }).decision.actions[0]?.kind, 'nudge')
+    assert.equal(decide({ record: second.record, ...once }).decision.actions[0]?.kind, 'nudge')
   })
 
   it('leave the limits alone when only the uncertain message is cleared', () => {

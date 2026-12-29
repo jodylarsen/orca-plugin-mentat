@@ -423,7 +423,8 @@ reason and, once per facts key, the journal gets a `would` entry.
 3. The owner has no unsent text in the session.
 4. No earlier action for this session is unconfirmed (`intent`).
 5. Fewer than `maxNudgesPerFacts` (2) nudges went out for this step (its progress key, below), and
-   the last was more than `renudgeMinutes` (60) ago. The exit routine is asked for once for a work
+   the last was more than `renudgeMinutes` (60) ago. A message to a cut-off turn also counts the ones about
+   the step it names: once both went out it is held, inside their waiting time too. The exit routine is asked for once for a work
    item and tip.
 6. Fewer than `driverMaxNudgesPerDay` (8) nudges went to this session in 24 hours.
 7. Runner caps: at most 3 nudges per pass and 12 per hour over all sessions, oldest idle first.
@@ -434,7 +435,8 @@ reason and, once per facts key, the journal gets a `would` entry.
    after 3 refusals in a row the state is `blocked` with rule `send-refused`, and one attempt a day is
    made until a message is delivered or the work moves.
 10. No earlier message about this step has an unknown delivery. Such a message may have arrived, so
-   the step is not sent again until its progress key changes or the owner resets the work.
+   the step is not sent again until its progress key changes or the owner resets the work. This comes before
+   the cap in 5, so it is on the list at once, whichever message it was.
 11. The owner has not switched this kind of nudge off (`driverDisabledRules`). The state, the step,
     the stall and every alarm and escalation stay as they are; `held` says "this kind of nudge is
     switched off". It is asked before the caps, so such work does not become `blocked` by a cap. A

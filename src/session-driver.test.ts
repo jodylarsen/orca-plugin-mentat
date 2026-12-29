@@ -761,7 +761,7 @@ describe('nudge caps', () => {
   })
 
   it('blocks instead of a third nudge, and escalates once', () => {
-    const first = run([sent(130), sent(61, { result: 'unknown' })])
+    const first = run([sent(130), sent(61)])
     assert.deepEqual([first.decision.state, first.decision.rule, first.decision.actions.map((a) => a.kind)], ['blocked', 'nudge-cap', ['escalate']])
     assert.equal(first.decision.factsKey, key)
     assert.deepEqual(first.decision.alarms.map((a) => a.kind), ['nudge-cap'])

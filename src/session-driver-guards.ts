@@ -225,7 +225,8 @@ export function nudgeBudget({ settings, now, record }: GuardInput, step: BudgetS
   const dayText = `${today} nudges went to this session in 24 hours (limit ${settings.maxNudgesPerDay})`
   const dayReached = today >= settings.maxNudgesPerDay
   if (step.rule === 'exit-routine') return { sent, max, ...(dayReached ? { held: { guard: 'daily-limit' as const, reason: dayText } } : {}) }
-  if (sent < max && same.some((n) => n.result === 'unknown')) {
+  // Whichever message it was: the owner is not told an hour later that the step brought no change.
+  if (same.some((n) => n.result === 'unknown')) {
     return { sent, max, uncertain: true, held: { guard: 'uncertain', reason: 'it is not known whether the last message about this step arrived, so it is not sent again until the work moves' } }
   }
   const sinceLast = now - Math.max(...same.map((n) => n.at), -Infinity)

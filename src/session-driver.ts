@@ -118,6 +118,8 @@ function budgetOf(ctx: Context, verdict: Verdict, step: DueStep): NudgeBudget {
   if (!verdict.then) return own
   const after = nudgeBudget(input, stepOf(dueStep(ctx, verdict.then, step.factsKey)))
   if (after.capped || (after.uncertain && !own.capped)) return after
+  // Every message about that step went out: this one would be another. Until their waiting time is over that is the reason.
+  if (after.held && after.sent >= after.max && !own.capped) return after
   return own
 }
 
