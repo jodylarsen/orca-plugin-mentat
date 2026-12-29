@@ -54,8 +54,8 @@ const LINE_DECORATION_RE = /^[#>*_`~\s]+/
 const QUOTE_PREFIX_RE = /^\s*(?:>\s?)+/
 /** A line that is nothing but one bold or emphasised phrase. */
 const EMPHASISED_LINE_RE = /^(?:\*{1,3}[^*]+\*{1,3}|_{1,3}[^_]+_{1,3})$/
-/** Nothing but backticks or tildes and at most the language. */
-const FENCE_RE = /^(`{3,}|~{3,})\s*([\w+#.-]*)$/
+/** Opens or closes a code block: after at most three spaces a run of backticks or tildes, and no backtick after it. One that closes has only the run. */
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})([^`]*)$/
 const LINE_BREAK_RE = /\r\n|[\r\n\v\f\u2028\u2029]/
 const HAS_WORD_RE = /[\p{L}\p{N}]/u
 const QUESTION_MARK_RE = /[?\uff1f\u061f]/
@@ -93,11 +93,11 @@ function codeLines(lines: readonly string[], isCut: boolean): ReadonlySet<number
   const code = new Set<number>()
   let open: string | null = null
   for (const [i, line] of lines.entries()) {
-    const fence = FENCE_RE.exec(line.trim())
+    const fence = FENCE_RE.exec(line)
     if (open !== null || fence) code.add(i)
     if (!fence) continue
     if (open === null) open = fence[1]
-    else if (fence[2] === '' && fence[1].startsWith(open)) open = null
+    else if (fence[2].trim() === '' && fence[1].startsWith(open)) open = null
   }
   return open === null ? code : null
 }
@@ -119,7 +119,7 @@ function blocksOf(lines: readonly string[], code: ReadonlySet<number> | null): B
     if (code?.has(i)) {
       if (last?.kind !== 'code') blocks.push({ kind: 'code', text: '', choice: false })
       isClosed = true
-    } else if ((!HAS_WORD_RE.test(line) && !QUESTION_MARK_RE.test(line)) || FENCE_RE.test(line)) {
+    } else if (!QUESTION_MARK_RE.test(line) && (!HAS_WORD_RE.test(line) || FENCE_RE.test(line))) {
       isClosed = true
     } else {
       const kind = kindOf(line)

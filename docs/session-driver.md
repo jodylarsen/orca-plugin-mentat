@@ -509,7 +509,9 @@ should we do next? I will start on X." is a question. A line that ends in a colo
 ("Pick one:", "Options:") is one too when only list items, code and closing paragraphs follow it.
 
 Code is skipped only when it is certain where it is: the message was not cut and every fence is closed. Else
-its lines are read like any text. The driver keeps the last 2,000 characters of a message
+its lines are read like any text. A fence is a line that, after at most three spaces, begins with three or more
+backticks or tildes and has no backtick after them; whatever else follows ("ts title=...") opens a block, and only
+a bare run closes one. The driver keeps the last 2,000 characters of a message
 (`LAST_MESSAGE_MAX_CHARS`). All of them are read for a question, and the last 600 for the other patterns.
 
 Sessions stop on an offer of the next step more often than on anything else, and the owner's
