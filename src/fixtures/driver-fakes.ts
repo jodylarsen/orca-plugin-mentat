@@ -1,7 +1,7 @@
 /** Fakes for the session driver's tests: an Orca with sessions, worktrees with git answers, and the dependencies of one pass. */
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import type { HoldSources, RoleSources } from '../driver-facts'
+import type { HoldSources, RoleSourceDeps, RoleSources } from '../driver-facts'
 import { createForgeMeter } from '../driver-forge-reads'
 import type { GitRunner } from '../driver-git'
 import { createDriverMemory } from '../driver-pass-facts'
@@ -344,6 +344,9 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     ...over
   }
 }
+
+/** A supervisor with these handles, wherever it runs. */
+export const supervisorIs = (...handles: string[]): RoleSourceDeps['findSupervisor'] => async () => ({ handles, sessionsThere: new Set<string>(), sender: handles[0] ?? '' })
 
 export function recordOf(dir: string, id: string): DriverRecord {
   const { record } = readRecord(driverPaths(dir), `local:${id}`, T0)

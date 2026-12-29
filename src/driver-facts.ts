@@ -22,6 +22,7 @@ import { errorText } from './driver-scrub'
 import type { HoldFact, RoleFact, SessionFact, SessionIdentity, TurnOutcome } from './driver-types'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
 import { deriveSessionState } from './session-states'
+import type { SupervisorFound, SupervisorUnknown } from './driver-supervisor'
 import {
   TERMINAL_LIST_LIMIT,
   isProjectExcluded,
@@ -213,6 +214,10 @@ export interface RoleSources {
   protectedSessions?: ReadonlyMap<string, ProtectedRole> | null
   /** Sessions Orca listed twice with different facts: which handle is theirs is not known, so neither is their role. */
   ambiguousSessions?: ReadonlySet<string>
+  /** Session IDs of everybody in the supervisor's worktree, whichever of them is the supervisor. */
+  besideSupervisor?: ReadonlySet<string>
+  /** Why `supervisorHandles` is null. */
+  supervisorProblem?: string
 }
 
 export function roleFact(identity: SessionIdentity, sources: RoleSources): RoleFact {
@@ -222,7 +227,7 @@ export function roleFact(identity: SessionIdentity, sources: RoleSources): RoleF
   const noSupervisorKnown = (supervisorHandles ?? []).length === 0 && supervisorSessionIds.length === 0
   const unread = [supervisorHandles, askSessions, briefingHandles, protectedSessions].includes(null) || sources.ambiguousSessions?.has(identity.sessionId) === true
   return {
-    supervisor: holdsHandle(supervisorHandles) || supervisorSessionIds.includes(identity.sessionId) || remembered === 'supervisor',
+    supervisor: holdsHandle(supervisorHandles) || supervisorSessionIds.includes(identity.sessionId) || remembered === 'supervisor' || sources.besideSupervisor?.has(identity.sessionId) === true,
     question: holdsHandle(askSessions) || remembered === 'question',
     briefing: holdsHandle(briefingHandles) || remembered === 'briefing',
     unknown: unread || (requireSupervisor && noSupervisorKnown)
@@ -335,7 +340,7 @@ function reasonOf(what: string, err: unknown): string {
 }
 
 /** One complete list from Orca, or why it cannot be used. */
-async function readList(cli: CliRunner, args: string[], key: string): Promise<{ ok: true; items: unknown[] } | { ok: false; reason: string }> {
+export async function readList(cli: CliRunner, args: string[], key: string): Promise<{ ok: true; items: unknown[] } | { ok: false; reason: string }> {
   const what = args.slice(0, 2).join(' ')
   try {
     const res = rec(await cli(args))
@@ -458,10 +463,8 @@ export function readTextIfPresent(file: string): string | null {
 }
 
 export interface RoleSourceDeps {
-  /** The resolved supervisor handle; '' when there is none, null when it could not be resolved. */
-  supervisorHandle: () => string | null
-  /** The `supervisorTerminal` setting. */
-  supervisorTerminal?: string
+  /** The supervisor among the listed sessions. `taken`: the handles of question and briefing sessions. */
+  findSupervisor: (lists: SessionLists, taken: ReadonlySet<string>) => Promise<SupervisorFound | SupervisorUnknown>
   /** Text of `ask-sessions.json`, or null when there is no such file: `() => readTextIfPresent(paths.askSessionsPath)`. */
   readAskSessions: () => string | null
   /** The briefing runner's record as stored (`briefing.ledger`); nothing when none was stored yet. */
@@ -534,13 +537,14 @@ function rememberRoles(memory: ProtectedMemory, lists: SessionLists, now: Readon
  * once seen with a role. A memory without the lists could miss a new session, so it counts as unread.
  */
 export async function collectRoleSources(deps: RoleSourceDeps, lists?: SessionLists): Promise<RoleSources> {
-  const [resolved, askSessions, briefingHandles] = await Promise.all([
-    orNull(deps.supervisorHandle),
+  const [askSessions, briefingHandles] = await Promise.all([
     orNull(() => parseAskSessions(deps.readAskSessions())),
     orNull(async () => parseBriefingHandles(await deps.readBriefingRecord()))
   ])
-  const supervisorHandles = resolved === null ? null : [...new Set([resolved, deps.supervisorTerminal ?? ''].filter(Boolean))]
-  const sources: RoleSources = { supervisorHandles, askSessions, briefingHandles }
+  const taken = new Set([...(askSessions ?? []), ...(briefingHandles ?? [])])
+  const supervisor = await deps.findSupervisor(lists ?? { agents: [], terminals: [] }, taken).catch((err: unknown) => ({ problem: errorText(err) }))
+  const who = 'problem' in supervisor ? { supervisorHandles: null, supervisorProblem: supervisor.problem } : { supervisorHandles: supervisor.handles, ...(supervisor.sessionsThere.size > 0 ? { besideSupervisor: supervisor.sessionsThere } : {}) }
+  const sources: RoleSources = { ...who, askSessions, briefingHandles }
   const seen = lists ? rolesByListing(lists, sources) : null
   const { protectedMemory: memory } = deps
   return {

@@ -22,9 +22,11 @@ import { driverSettingsFrom, isDriverMode } from './driver-settings'
 import { errorText } from './driver-scrub'
 import { driverPaths, writeJsonAtomic } from './driver-store'
 import type { DriverMode, SessionIdentity } from './driver-types'
+import { findSupervisor } from './driver-supervisor'
 import { runTestCommand } from './pr-lifecycle-test'
 import { configProblems, PR_REVIEW_CONFIG_FILE, readPrReviewConfig, readTokenFile, type FetchFn, type PrReviewConfig } from './pr-review'
 import type { PluginSettings } from './protocol'
+import { parseSupervisorTarget } from './supervisor-target'
 import { getBriefingStatuses, isProjectExcluded, OrcaCliError, readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
 
 /** Where `mentat-pr-review` writes its runs, inside the state folder. */
@@ -35,7 +37,7 @@ export interface DriverWiringDeps {
   settings: () => PluginSettings
   paths: () => SupervisorPaths
   cli: CliRunner
-  /** The supervisor's terminal; '' when there is none, null while that is not known. */
+  /** The supervisor's terminal as the last wake or snapshot found it; '' when there is none, null while that is not known. */
   supervisorHandle: () => string | null
   /** `orca.storage.get`. */
   readStored: (key: string) => Promise<unknown>
@@ -53,19 +55,43 @@ export interface DriverWiringDeps {
 /** Where the driver remembers which sessions have a role of their own, by session ID. */
 export const protectedSessionsFile = (stateDir: string): string => path.join(driverPaths(stateDir).dir, 'protected-sessions.json')
 
-/** Who has a role of its own among the sessions of `lists`, a complete listing. */
-export function readRoles(deps: DriverWiringDeps, lists: SessionLists): Promise<RoleSources> {
+/** Who has a role of its own among the sessions of `lists`, a complete listing. `onSupervisor` is told the terminal to send as. */
+export function readRoles(deps: DriverWiringDeps, lists: SessionLists, onSupervisor: (sender: string) => void = () => {}): Promise<RoleSources> {
   const file = protectedSessionsFile(deps.paths().stateDir)
   return collectRoleSources(
     {
-      supervisorHandle: deps.supervisorHandle,
-      supervisorTerminal: deps.settings().supervisorTerminal,
+      findSupervisor: async (listed, taken) => {
+        const { supervisorTarget: target, supervisorTerminal: configured } = deps.settings()
+        const found = await findSupervisor({ target, configured, resolved: deps.supervisorHandle(), home: deps.paths().supervisorHome, cli: deps.cli }, listed, taken)
+        onSupervisor('problem' in found ? '' : found.sender)
+        return found
+      },
       readAskSessions: () => readTextIfPresent(deps.paths().askSessionsPath),
       readBriefingRecord: () => deps.readStored(BRIEFING_LEDGER_KEY),
       protectedMemory: createProtectedMemory({ read: () => readTextIfPresent(file), write: (text) => writeJsonAtomic(file, JSON.parse(text)), now: Date.now })
     },
     lists
   )
+}
+
+/**
+ * The roles, and the supervisor to send as. A picked project or session is the sender only as the last
+ * reading of the roles found it for this very target; the supervisor home's session is the one the
+ * worker resolved.
+ */
+export function createSupervisorWatch(deps: DriverWiringDeps): { roles: (lists: SessionLists) => Promise<RoleSources>; sender: () => string | null } {
+  let last = { target: '', handle: '' }
+  const targetNow = (): string => deps.settings().supervisorTarget ?? ''
+  return {
+    roles: (lists) => {
+      const target = targetNow()
+      return readRoles(deps, lists, (handle) => void (last = { target, handle }))
+    },
+    sender: () => {
+      if (parseSupervisorTarget(targetNow()).kind === 'home') return deps.supervisorHandle()
+      return last.target === targetNow() ? last.handle : ''
+    }
+  }
 }
 
 const isListOrAbsent = (value: unknown): boolean => value === undefined || Array.isArray(value)
@@ -204,6 +230,7 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
 export function setupDriver(deps: DriverWiringDeps): DriverService {
   const { stateDir } = deps.paths()
   const forgeMeter = createForgeMeter()
+  const supervisor = createSupervisorWatch(deps)
   return createDriverService({
     paths: driverPaths(stateDir),
     settings: () => driverSettingsFrom(deps.settings(), deps.paths().home),
@@ -216,12 +243,12 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       prLookup: createForgeLookup(deps, forgeMeter),
       forgeMeter,
       reviewLookup: (repo, number, head) => reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now()),
-      roles: (lists) => readRoles(deps, lists),
+      roles: supervisor.roles,
       holds: (lists) => readHolds(deps, lists),
       excluded: (project) => [project, slugProject(project)].some((p) => isProjectExcluded(p, deps.settings().excludedProjects))
     },
-    sendNudge: (request) => sendDriverNudge(deps, request),
-    senderProblem: () => (deps.supervisorHandle() ? null : NO_SENDER),
+    sendNudge: (request) => sendDriverNudge({ cli: deps.cli, supervisorHandle: supervisor.sender }, request),
+    senderProblem: () => (supervisor.sender() ? null : NO_SENDER),
     worktreeExists: (worktreePath) => fs.existsSync(worktreePath),
     runCommand: runTestCommand,
     notify: deps.notify,

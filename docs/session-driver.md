@@ -51,7 +51,7 @@ Per session, each pass (`SessionFacts`):
 |---|---|---|
 | Session status, last message, kind, reachability | `orca agent list`, `orca terminal list --limit 2000` | A truncated list ends the pass with no action. A session Orca reports as working is working, also when its main agent has ended its turn (background agents may still run); the one exception is a session in Orca's monitoring mode, where the main agent's state decides |
 | Permission wait | `orca worktree ps --agent-wait` | `null` when not looked at |
-| Role | Supervisor handle (resolved and configured), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
+| Role | The supervisor target with the pass's own lists (below), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
 | Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting. A pause follows the session it was made for, not its terminal handle (§6) |
 | Open owner question | Ledger and decisions files | Holds the session that raised it, under any handle (§6) |
 | Git | `git config --list` before and after `git --no-optional-locks status --porcelain=v2 --branch`, `rev-parse`, `show-ref`, `for-each-ref`, `rev-list --count`, `merge-base --is-ancestor`, `log -1` | Read-only, no fetch, no lock taken in the agent's worktree, and no filter program run: when a file under a git filter such as git-lfs looks changed, `check-attr` tells, and whether the tree is clean is then unknown (§10) |
@@ -61,6 +61,22 @@ Per session, each pass (`SessionFacts`):
 | Boot time, Orca restart | The operating system; Orca's runtime ID, which changes when the app starts | To recognise a turn cut off by a restart |
 
 Text from sessions, logs and the forge is data. A nudge quotes it line by line and never adopts it.
+
+**Which session is the supervisor** is worked out in every pass, and again right before every act, from the
+lists read there (`src/driver-supervisor.ts`), so a newly picked target is protected before a wake has found
+its session, also with the clock off:
+
+- the supervisor home: the terminal the last snapshot or wake found, and the configured one;
+- a picked session: that terminal and no other;
+- a picked project: the session in the project's `mentat` worktree, found with the functions the wake uses.
+  The one in use wins, else the only one there with an agent; question and briefing sessions are not
+  counted. A handle of an earlier target protects nobody.
+
+Every session in the supervisor's worktree has the supervisor's role, whichever of them it is. When a project
+is picked and its supervisor cannot be told (the project or its worktree is not listed, a list could not be
+read, several sessions could be it), roles are unknown: the pass does nothing, and the heartbeat says why. A
+`mentat` worktree with no session in it has no supervisor, which is known. Messages are sent as the session
+found this way.
 
 ## 3. Work items and completion criteria
 
@@ -974,8 +990,10 @@ Sessions:
 
 - Of a session in no repository only the stops are known, not what it works on. A folder that Orca does
   list as a project but git cannot read counts as `git-unread`, whether or not it is a repository.
-- A session is protected only once its role was seen while its handle was registered. A former
-  supervisor stays protected until 30 days after Orca stops listing it.
+- A question or briefing session is protected only once its role was seen while its handle was registered.
+- With a project picked as supervisor target that has no `mentat` worktree, the driver does nothing until a wake
+  has created it. With the clock off none does.
+- A former supervisor stays protected until 30 days after Orca stops listing it.
 - A hold that was stored while no pass ran and nobody used the panel, and whose session got another handle
   before the next pass, goes by its old handle: whose it was cannot be learned any more.
 - A hold is for one Orca session. A new session started by hand in a paused terminal is not held, and the

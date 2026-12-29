@@ -10,7 +10,7 @@ import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readHeartbeat, readJournalTail, readRecord, writeRecord } from './driver-store'
 import type { GateDef, GateReceipt, JournalEntry, ProjectPolicy } from './driver-types'
 import { DIFF_GUARDS_COMMAND, gateCommandHash } from './quality-gates'
-import { BASE_SHA, EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, terminalRow, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { BASE_SHA, EMPTY_POLICY, FakeWorld, HOUR, MINUTE, T0, TIP, actSettings, agentRow, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, supervisorIs, terminalRow, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 import type { FetchFn } from './pr-review'
 import { applyOwnerAction, sessionView, withIntent, withOwnerAccepted, withOwnerCriteria, withReceipts } from './session-driver'
 import { buildCriteria } from './work-item'
@@ -544,7 +544,7 @@ describe('which sessions are driven', () => {
       const roles: DriverPassDeps['roles'] = (lists) =>
         collectRoleSources(
           {
-            supervisorHandle: () => world.roles.supervisorHandles?.[0] ?? '',
+            findSupervisor: supervisorIs(...(world.roles.supervisorHandles ?? [])),
             readAskSessions: () => JSON.stringify(world.roles.askSessions),
             readBriefingRecord: async () => ({ sessions: { b1: world.roles.briefingHandles } }),
             protectedMemory: createProtectedMemory({ read: () => readTextIfPresent(file), write: (text) => fs.writeFileSync(file, text), now: () => world.now })

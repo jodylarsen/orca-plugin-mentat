@@ -29,6 +29,7 @@ import {
   type ProtectedMemory,
   type RoleSourceDeps
 } from './driver-facts'
+import { supervisorIs } from './fixtures/driver-fakes'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
 import { defaultPaths, getBriefingStatuses, type CliRunner } from './supervisor-state'
 
@@ -251,7 +252,7 @@ describe('a session listed twice', () => {
       const fact = sessionFact(got.agents[0], TERMINAL, SIGNALS)
       assert.deepEqual([identity.key, fact.status, fact.lastMessage], ['local:s1', 'unknown', ''])
       assert.deepEqual([...got.ambiguous!], ['s1'])
-      const roles = await collectRoleSources({ supervisorHandle: () => 'sup', readAskSessions: () => null, readBriefingRecord: async () => null }, got)
+      const roles = await collectRoleSources({ findSupervisor: supervisorIs('sup'), readAskSessions: () => null, readBriefingRecord: async () => null }, got)
       assert.equal(roleFact(identity, roles).unknown, true)
       assert.equal(roleFact(chatIdent(), roles).unknown, false)
     }
@@ -311,8 +312,7 @@ describe('readOwnerDraft', () => {
 
 describe('collectRoleSources', () => {
   const deps: RoleSourceDeps = {
-    supervisorHandle: () => 'sup',
-    supervisorTerminal: 'configured',
+    findSupervisor: supervisorIs('sup', 'configured'),
     readAskSessions: () => '["ask"]',
     readBriefingRecord: async () => ({ sessions: { b1: ['brief1'], b2: ['brief2', 'brief1'] }, sent: {} })
   }
@@ -323,12 +323,12 @@ describe('collectRoleSources', () => {
     assert.deepEqual(await collectRoleSources(deps), { supervisorHandles: ['sup', 'configured'], askSessions: ['ask'], briefingHandles: ['brief1', 'brief2'] })
   })
   it('reads what does not exist yet as empty', async () => {
-    const got = await collectRoleSources({ ...deps, supervisorHandle: () => '', supervisorTerminal: undefined, readAskSessions: () => null, readBriefingRecord: async () => undefined })
+    const got = await collectRoleSources({ ...deps, findSupervisor: supervisorIs(), readAskSessions: () => null, readBriefingRecord: async () => undefined })
     assert.deepEqual(got, { supervisorHandles: [], askSessions: [], briefingHandles: [] })
   })
   it('gives null for a source that cannot be read, and still reads the others', async () => {
-    assert.equal((await collectRoleSources({ ...deps, supervisorHandle: () => null })).supervisorHandles, null)
-    assert.equal((await collectRoleSources({ ...deps, supervisorHandle: boom })).supervisorHandles, null)
+    assert.equal((await collectRoleSources({ ...deps, findSupervisor: async () => ({ problem: 'not looked for yet' }) })).supervisorHandles, null)
+    assert.equal((await collectRoleSources({ ...deps, findSupervisor: async () => boom() })).supervisorHandles, null)
     for (const text of ['', '{', '{}', '["a", 1]', 'null']) assert.equal((await collectRoleSources({ ...deps, readAskSessions: () => text })).askSessions, null, text)
     const got = await collectRoleSources({ ...deps, readAskSessions: boom, readBriefingRecord: async () => boom() })
     assert.deepEqual(got, { supervisorHandles: ['sup', 'configured'], askSessions: null, briefingHandles: null })
@@ -354,11 +354,11 @@ describe('sessions once seen with a role', () => {
   const joined = (...lists: Array<ReturnType<typeof listed>>) => ({ agents: lists.flatMap((l) => l.agents), terminals: lists.flatMap((l) => l.terminals) })
   const who = (list: ReturnType<typeof listed>, at = 0) => sessionIdentity(list.agents[at], terminalOf(list.agents[at], list.terminals), 'local')!
   const base = (memory: ProtectedMemory): RoleSourceDeps => ({
-    supervisorHandle: () => 'term_other', readAskSessions: () => null, readBriefingRecord: async () => undefined, protectedMemory: memory
+    findSupervisor: supervisorIs('term_other'), readAskSessions: () => null, readBriefingRecord: async () => undefined, protectedMemory: memory
   })
 
   const roles: Array<['supervisor' | 'question' | 'briefing', Partial<RoleSourceDeps>]> = [
-    ['supervisor', { supervisorHandle: () => 'term_a' }],
+    ['supervisor', { findSupervisor: supervisorIs('term_a') }],
     ['question', { readAskSessions: () => '["term_a"]' }],
     ['briefing', { readBriefingRecord: async () => ({ sessions: { b1: ['term_a'] } }) }]
   ]
@@ -391,10 +391,10 @@ describe('sessions once seen with a role', () => {
   })
   it('gives the session ID of the supervisor', async () => {
     const list = listed('s1', 'term_a')
-    const got = await collectRoleSources({ ...base(memoryFile().open()), supervisorHandle: () => 'term_a' }, list)
+    const got = await collectRoleSources({ ...base(memoryFile().open()), findSupervisor: supervisorIs('term_a') }, list)
     assert.deepEqual(got.supervisorSessionIds, ['s1'])
     const byAgent = { agents: [{ ...list.agents[0], terminalHandle: 'term_a' }], terminals: [] }
-    assert.deepEqual((await collectRoleSources({ ...base(memoryFile().open()), supervisorHandle: () => 'term_a' }, byAgent)).supervisorSessionIds, ['s1'])
+    assert.deepEqual((await collectRoleSources({ ...base(memoryFile().open()), findSupervisor: supervisorIs('term_a') }, byAgent)).supervisorSessionIds, ['s1'])
   })
   it('makes every role unknown when the memory cannot be read or written, or the sessions were not passed', async () => {
     const list = listed('s1', 'term_a')

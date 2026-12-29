@@ -208,7 +208,10 @@ export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true
   pruneMemory(deps.memory, listing.agents, known)
   const [roles, waits] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals)])
   const unread = unreadRoles(roles)
-  if (unread.length > 0) return { ok: false, reason: `it is not known which are ${unread.join(' and ')}` }
+  if (unread.length > 0) {
+    const why = roles.supervisorHandles === null && roles.supervisorProblem ? `: ${cleanText(roles.supervisorProblem)}` : ''
+    return { ok: false, reason: `it is not known which are ${unread.join(' and ')}${why}` }
+  }
   const holds = deps.holds(listing)
   const read = (identityOf: typeof sessionIdentity): SessionEntry[] => listing.agents.flatMap((agent) => readEntry(agent, listing.terminals, roles, identityOf) ?? [])
   const listed = new Set(listing.agents.map((a) => field(a, 'orcaSessionId')).filter((id): id is string => typeof id === 'string'))
