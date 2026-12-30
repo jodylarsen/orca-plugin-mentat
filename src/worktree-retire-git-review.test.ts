@@ -190,6 +190,64 @@ describe('readGitView of a detached review worktree', () => {
     assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
   })
 
+  it('finds a commit that is only the old value of the oldest entry of the HEAD reflog', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const gitDir = g(fresh, 'rev-parse', '--absolute-git-dir')
+    const file = path.join(gitDir, 'logs', 'HEAD')
+    const original = fs.readFileSync(file, 'utf8')
+    const made = g(fresh, 'commit-tree', g(fresh, 'rev-parse', 'HEAD^{tree}'), '-p', tip, '-m', 'old value of HEAD log')
+    fs.writeFileSync(file, `${made} ${tip} t <t@example.invalid> 1 +0000\tcheckout: moving\n${original}`)
+    try {
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+    } finally {
+      fs.writeFileSync(file, original)
+    }
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
+  })
+
+  it('does not trim the end of a ref name that ends in a space character', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const name = 'refs/worktree/late\u00a0'
+    const made = g(fresh, 'commit-tree', g(fresh, 'rev-parse', 'HEAD^{tree}'), '-p', tip, '-m', 'nbsp')
+    try {
+      execFileSync('git', ['-c', 'core.logAllRefUpdates=false', ...ID, 'update-ref', name, made], { cwd: fresh })
+    } catch {
+      return // this git refuses such a name: nothing to read
+    }
+    g(fresh, 'update-ref', '--create-reflog', name, tip)
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+    g(fresh, 'update-ref', '-d', name)
+  })
+
+  it('cannot tell for a reflog too large to read, and does not throw on one with many entries', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    g(fresh, 'update-ref', '--create-reflog', 'refs/worktree/big', tip)
+    const gitDir = g(fresh, 'rev-parse', '--absolute-git-dir')
+    const file = path.join(gitDir, 'logs', 'refs', 'worktree', 'big')
+    const line = (a: string, b: string): string => `${a} ${b} t <t@example.invalid> 1 +0000\tupdate\n`
+    fs.writeFileSync(file, Array.from({ length: 100_000 }, (_, i) => (i % 2 ? line(tip, commits.two) : line(commits.two, tip))).join(''))
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), null)
+    fs.writeFileSync(file, Array.from({ length: 3_000 }, (_, i) => (i % 2 ? line(tip, commits.two) : line(commits.two, tip))).join(''))
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
+    g(fresh, 'update-ref', '-d', 'refs/worktree/big')
+  })
+
+  it('cannot tell in a repository that does not keep its refs in files', async () => {
+    const repo = path.join(root, 'reftable')
+    try {
+      execFileSync('git', ['init', '-q', '--ref-format=reftable', repo])
+    } catch {
+      return // this git has no reftable
+    }
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n')
+    g(repo, 'add', '.')
+    g(repo, 'commit', '-m', 'a')
+    assert.equal(await unpreservedWork(nodeGitRunner, repo, g(repo, 'rev-parse', 'HEAD')), null)
+  })
+
   it('does not list an empty folder left where an ignored file was', async () => {
     fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '*.log\n')
     fs.mkdirSync(path.join(wt('d-local'), 'logs'))

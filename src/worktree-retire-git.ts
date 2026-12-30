@@ -103,24 +103,38 @@ const MAX_REFLOG = 300
 /** The refs git keeps for one worktree alone (gitrepository-layout, "Per-worktree refs"); they go when it does. */
 const PRIVATE_REF_NAMESPACES: readonly string[] = ['refs/worktree/', 'refs/bisect/', 'refs/rewritten/']
 
+const MAX_REFLOG_BYTES = 4 * 1024 * 1024
+
+/** Whether refs and their reflogs are plain files here (the `files` backend); anything else is read by no code of ours. */
+async function filesBackend(git: GitRunner, cwd: string): Promise<boolean> {
+  const r = await git(cwd, ['config', '--get', 'extensions.refStorage'], { timeoutMs: 30_000 })
+  // Unset (exit 1, no output) is the files backend; any other value or any other failure is not known to be.
+  return (r.code === 1 && r.stdout.trim() === '') || (r.code === 0 && r.stdout.trim() === 'files')
+}
+
 /**
  * Every commit a ref's own reflog names, as the old value or the new one of an entry (`git reflog show` gives the new ones only,
- * and an entry made when logging started late has an old value no other entry shows). Null when the file cannot be read.
+ * and an entry made when logging started late has an old value no other entry shows). Read from the log file, so only for the
+ * files backend. Null when it cannot be read whole, is too large, or names more than `MAX_REFLOG` commits.
  */
-async function refLogCommits(git: GitRunner, cwd: string, ref: string): Promise<string[] | null> {
-  const rel = ((await out(git, cwd, ['rev-parse', '--git-path', `logs/${ref}`])) ?? '').trim()
+async function refLogCommits(git: GitRunner, cwd: string, ref: string): Promise<Set<string> | null> {
+  const printed = (await out(git, cwd, ['rev-parse', '--git-path', `logs/${ref}`])) ?? ''
+  // Only git's line end comes off: a ref name may end in a space.
+  const rel = printed.replace(/\r?\n$/, '')
   if (rel === '') return null
-  let text: string
+  const found = new Set<string>()
   try {
-    text = fs.readFileSync(path.resolve(cwd, rel), 'utf8')
+    const file = path.resolve(cwd, rel)
+    if (fs.statSync(file).size > MAX_REFLOG_BYTES) return null
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      if (line === '') continue
+      const [oldSha, newSha] = line.split(' ')
+      if (!SHA_RE.test(oldSha ?? '') || !SHA_RE.test(newSha ?? '')) return null
+      for (const sha of [oldSha, newSha]) if (!/^0+$/.test(sha)) found.add(sha)
+      if (found.size > MAX_REFLOG) return null
+    }
   } catch (err: any) {
-    return err?.code === 'ENOENT' ? [] : null
-  }
-  const found: string[] = []
-  for (const line of text.split('\n').filter(Boolean)) {
-    const [oldSha, newSha] = line.split(' ')
-    if (!SHA_RE.test(oldSha ?? '') || !SHA_RE.test(newSha ?? '')) return null
-    for (const sha of [oldSha, newSha]) if (!/^0+$/.test(sha)) found.push(sha)
+    return err?.code === 'ENOENT' ? found : null
   }
   return found
 }
@@ -130,21 +144,23 @@ async function refLogCommits(git: GitRunner, cwd: string, ref: string): Promise<
  * HEAD does not either: removing the worktree deletes the reflog, and the commit would be lost. Null when it cannot be told.
  */
 export async function unpreservedWork(git: GitRunner, cwd: string, tip: string): Promise<boolean | null> {
-  const log = await out(git, cwd, ['reflog', 'show', '--format=%H', 'HEAD', '--'])
-  if (log === null) return null
+  if (!(await filesBackend(git, cwd))) return null
+  const head = await refLogCommits(git, cwd, 'HEAD')
+  if (head === null) return null
   // What this worktree alone keeps goes with it: its HEAD reflog, the commits its private refs point to (made without ever being
   // checked out) and the reflogs of those refs. Git's per-worktree namespaces are refs/worktree/, refs/bisect/ and refs/rewritten/.
   const own = await out(git, cwd, ['for-each-ref', '--format=%(refname)%09%(objectname)', ...PRIVATE_REF_NAMESPACES])
   if (own === null) return null
   const privateRefs = own.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => l.split('\t'))
   if (privateRefs.some(([name, sha]) => !name || !SHA_RE.test(sha ?? '')) || privateRefs.length > MAX_REFLOG) return null
-  const fromReflogs: string[] = []
+  const all = new Set<string>(head)
+  for (const [, sha] of privateRefs) all.add(sha)
   for (const [name] of privateRefs) {
     const rl = await refLogCommits(git, cwd, name)
     if (rl === null) return null
-    fromReflogs.push(...rl)
+    for (const sha of rl) all.add(sha)
   }
-  const shas = [...new Set([...log.split('\n'), ...privateRefs.map(([, sha]) => sha), ...fromReflogs].map((l) => l.trim()).filter(Boolean))]
+  const shas = [...all]
   if (shas.some((x) => !SHA_RE.test(x)) || shas.length > MAX_REFLOG) return null
   if (shas.length === 0) return false
   // Only what outlives this worktree keeps a commit: branches, tags, remote-tracking refs, and HEAD's own commit (on origin). Not `--all`,
