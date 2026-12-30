@@ -41,3 +41,53 @@ For each `RETIRE` verdict it reads the worktree again twice, once before closing
 3. One line in `~/reports/orca-backlog.md`. If that write fails after the removal, the result says `removed` with a warning, and what was closed is still listed.
 
 Orphaned terminals (no worktree) are closed too when their title is `user@host:<path>/workspaces/<repo>/<name>` and Orca lists no worktree there, after a fresh look at both lists. Any other title is left alone, and so is an orphan of a held or protected repository's folder. The answer's `ok` is false when any act failed; every per-worktree result is in `applied`.
+
+## Review worktrees (detached, no branch of work)
+
+A review leaves a detached worktree behind. None of the checks above can pass for it (`no-branch`, `not-merged`, `no-own-work`, then `untracked` files of the review's output). It has its own class, which replaces those checks and only those. Every other blocker above still applies: protected repository, hold, caller, archived, `live-agent`, `open-ask`, `contains-worktree`, `git-unread`.
+
+A detached worktree is a **review worktree** when either
+
+- a **review record** names it and the record's `head` is the worktree's HEAD (`record`), or
+- the request names it in `finished` (`named`, as for any worktree; never in a run that takes records only).
+
+The tool never goes by a worktree's name. A review worktree is retired only when all of these hold:
+
+| Code | Blocks when |
+|---|---|
+| `not-on-origin`, `origin-unknown` | `not-on-origin`: HEAD is not reachable from a branch or a pull request head (`refs/heads/*`, `refs/pull/*/head`) that `git ls-remote` of the URL `origin` resolves to lists now, with the commit known in this checkout (`git rev-list --ignore-missing`). `origin-unknown`: no answer, no refs, more than 6000 refs or an old git; it keeps the worktree too, and a scheduled run logs it. Whether the reviewed pull request was merged does not matter. This is what keeps a worktree on a local-only commit (`ocuio/secreview-ocuio-350`, `lucentworks-infra/lucentworks-infra` today). |
+| `unpreserved-work` | HEAD's reflog holds a commit that no ref and not HEAD reaches (a reviewer committed on the detached HEAD and moved on): removal deletes the reflog and the commit could be lost. The same for a private ref or a pseudoref of the worktree (`ORIG_HEAD`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `REBASE_HEAD`, `AUTO_MERGE`, `MERGE_AUTOSTASH`, `BISECT_HEAD`; and `FETCH_HEAD`, where an annotated tag counts through its commit and a commit a branch, tag or remote ref reaches counts for nothing) that names an object nothing else keeps. `unpreserved-unknown`: this could not be told |
+| `dirty`, `tree-unknown` | tracked changes, or a git filter makes the tree unknown |
+| `unmovable` | its untracked or ignored files could not be listed, or one cannot be moved safely (a symbolic link or special file anywhere in them, a path behind a link, a path that leaves the folder or reaches `.git`, more than 20000 paths) |
+| `not-quiet`, `quiet-unknown` | (a record, and not named in the request) it changed less than `retireReviewQuietHours` ago (default 24): the later of the record's time, the newest change of its HEAD file and of every file that would be moved; `quiet-unknown`: the time of the last change could not be read. A named worktree skips this: the owner decided. |
+| `not-review` | (record-only runs) it has no record that fits its HEAD and git folder |
+
+A connected `Setup` shell is closed as for a worktree named `finished`; any other connected terminal keeps a recorded worktree (`live-agent`), as does an agent that is not `done` or a terminal named in an open question.
+
+Untracked and ignored files (except build-output folders such as `node_modules/`, as before) are **moved before removal** to `~/reports/orca-review-queue/<repo>-<worktree>/files/` with a `manifest.json` (`src/worktree-review-move.ts`): owner-only folders, nothing overwritten (an existing queue folder is left alone and a numbered one, `-2`, `-3`, is made), nothing followed through a link, no move across file systems, no deletion or copy. A folder entry stands for what is in it (an ignored file inside an untracked folder is not moved twice). The manifest is written first; a move that fails halfway is put back, and what cannot be put back is named in the manifest and the answer. The plan lists how many paths will move and the plan hash covers them; the re-reads before the act refuse a changed list, and one more read after the move refuses the removal if a new untracked or ignored file appeared meanwhile (the answer says where the moved files are). These checks guard against links and clashes that are there, not against another process of the same user that rewrites the worktree during the move: there is no way to open a path relative to a verified directory from Node, and Orca itself refuses to remove a worktree it cannot prove idle.
+
+### The review record
+
+A file under `<stateDir>/review-worktrees/` per worktree (`<hash of its real path>.json`, owner-only, written whole): `purpose: "review"`, `repo`, `pr`, `head` (the commit reviewed), `outDir`, `worktreePath` (its real path, never resolved again, so a link put there later does not carry the record to another worktree), `gitDir` and `marker` (Mentat reads the worktree's git folder, `git rev-parse --absolute-git-dir`, and writes a random id into a file `mentat-review-id` inside it; git may give a new worktree the same folder name, but never that file, which is deleted with the worktree: a checkout put in the same place does not match), `recordedAtMs`. A file that is unreadable, of another version or does not fit its own name is no record, so the worktree stays a `KEEP`; the problem goes to `errors.jsonl` (once for each distinct trouble). It is dropped after the worktree is removed.
+
+It is written by `mentat.recordReviewWorktree` (command line only; same caller check as `mentat.retireWorktrees`), which launchers call right after they create the worktree:
+
+```
+orca plugin dev request <plugin-key> mentat.recordReviewWorktree --data '{"worktreePath":"/abs/path","repo":"ocuio","pr":"362","head":"<40-hex commit reviewed>","outDir":"/abs/folder/the/review/writes/to"}'
+```
+
+It refuses a path Orca does not list, a main checkout, a worktree with a branch, and a HEAD that is not `head`. A record is a claim, not a permission: nothing above is skipped for it.
+
+**Who must call it.** Nothing in this repository creates review worktrees: the PR review tool (`review_work`) reads the work tree it is given and creates none. The worktrees are made by the agents and skills that run reviews (`orca worktree create`, names like `review-ocuio-362-claude`), which live outside this repository. Their instructions must change in two ways, and this repository does not edit them: (1) call `mentat.recordReviewWorktree` after creating the worktree, and again if it is moved to another commit; (2) write the review's output to a folder outside the worktree (`outDir`, for example under `~/reports/`), not into it. Until then a review's files in the worktree are moved to the queue like any others.
+
+### Worktrees that exist now (no record)
+
+They are retired only when named: `"finished":["ocuio/review-ocuio-362-claude", ...]` in a dry run, read, then an apply with its `planHash`. The review-worktree checks above still apply to each (so one on a commit that is not on origin stays a keep, with `not-on-origin`).
+
+### The scheduled run
+
+`retireReviewEnabled` (off by default; the Settings tab asks to confirm turning it on) and `retireReviewQuietHours` (1 to 720, default 24). While on, once an hour the worker plans a **record-only** run (no caller, no `finished`, no `allowProtected`; `holds` and paused projects still stop it), and if anything would be retired it applies exactly that plan by its `planHash`; a plan that changed between the two is refused like any apply. It plans no orphan-terminal closing (that belongs to a run an owner asked for), shares the one-run-at-a-time guard with the command, never takes a worktree without a record, and logs each removal in `~/reports/orca-backlog.md` as above. Failures go to `errors.jsonl`.
+
+Reasons that mean the tool could not tell (`git-unread`, `origin-unknown`, `tree-unknown`, `unmovable`, `unpreserved-unknown`, `quiet-unknown`, `not-review` for a worktree that has a record) are logged once per distinct trouble by the scheduled run for a recorded worktree, instead of being counted as "not due". `unpreserved-work` is the answer yes: the HEAD reflog, a private ref (`refs/worktree/`, `refs/bisect/`, `refs/rewritten/`, any object type) or a pseudoref of that worktree (`MERGE_AUTOSTASH` among them) names an object nothing else keeps.
+
+A queue folder inside the worktree or inside its private git folder (which goes with it) is refused, also when a link on the way leads there, and also when there is nothing to move (`unmovable` while judging). Files are put back only when Orca refuses before removing (the re-read after the move); when the `worktree rm` call itself fails they stay in the queue, because Orca may still be removing the worktree, and the backlog says `NOT CONFIRMED` with the queue folder.

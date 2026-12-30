@@ -50,7 +50,7 @@ import { HANDLE_RE, isSupervisorTargetValue, parseSupervisorTarget, supervisorTa
 import { resolvePromptDirSetting, type PromptDirResolution } from './prompt-dir'
 import type { SettingValue } from './setting-change'
 import { createSettingRequests, manifestFile } from './setting-requests'
-import { createRetireService } from './worktree-retire-service'
+import { createRecordService, createRetireService } from './worktree-retire-service'
 import {
   LEGACY_PROMPTS_SUBDIR,
   commitSupervisorHome,
@@ -126,6 +126,9 @@ import {
   writeBuiltinPromptCopy
 } from './prompt-versions'
 
+/** How often the schedule looks for review worktrees to retire (only when the setting is on). */
+const REVIEW_RETIRE_INTERVAL_MS = 60 * 60 * 1000
+
 const DEFAULT_SETTINGS: PluginSettings = {
   supervisorTerminal: '',
   automationId: '',
@@ -134,6 +137,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   selfReviewEveryWakes: DEFAULT_SELF_REVIEW_EVERY_WAKES,
   checkTimeoutMinutes: DEFAULT_CHECK_TIMEOUT_MINUTES,
   supervisorBusyWarnMinutes: DEFAULT_BUSY_WARN_MINUTES,
+  retireReviewEnabled: false,
+  retireReviewQuietHours: 24,
   includePairedHosts: true,
   refreshSeconds: 15,
   excludedProjects: '',
@@ -408,9 +413,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   let eventDebounce: ReturnType<typeof setTimeout> | null = null
   let clockLockHolder: ChildProcess | null = null
   let disposed = false
+  let reviewRetireTimer: ReturnType<typeof setInterval> | null = null
 
   const cleanup = () => {
     disposed = true
+    if (reviewRetireTimer) {
+      clearInterval(reviewRetireTimer)
+      reviewRetireTimer = null
+    }
     agentPlugins.stop()
     if (refreshTimer) {
       clearTimeout(refreshTimer)
@@ -473,6 +483,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
         selfReviewEveryWakes: clampInt(raw.selfReviewEveryWakes, DEFAULT_SELF_REVIEW_EVERY_WAKES, 1, MAX_SELF_REVIEW_EVERY_WAKES),
         checkTimeoutMinutes: clampInt(raw.checkTimeoutMinutes, DEFAULT_CHECK_TIMEOUT_MINUTES, MIN_CHECK_TIMEOUT_MINUTES, MAX_WAKE_LIMIT_MINUTES),
         supervisorBusyWarnMinutes: clampInt(raw.supervisorBusyWarnMinutes, DEFAULT_BUSY_WARN_MINUTES, MIN_BUSY_WARN_MINUTES, MAX_WAKE_LIMIT_MINUTES),
+        retireReviewEnabled: typeof raw.retireReviewEnabled === 'boolean' ? raw.retireReviewEnabled : DEFAULT_SETTINGS.retireReviewEnabled,
+        retireReviewQuietHours: clampInt(raw.retireReviewQuietHours, 24, 1, 720),
         includePairedHosts:
           typeof raw.includePairedHosts === 'boolean' ? raw.includePairedHosts : DEFAULT_SETTINGS.includePairedHosts,
         refreshSeconds: clampInt(raw.refreshSeconds, DEFAULT_SETTINGS.refreshSeconds, 5, 120),
@@ -2544,8 +2556,24 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   })
 
   // Retiring finished worker worktrees (docs/worktree-retire.md): dry run unless the request says apply; the command line only.
-  const retireWorktrees = createRetireService({ cli, paths: basePaths, logError })
+  const retireWorktrees = createRetireService({ cli, paths: basePaths, logError, quietHours: () => settings.retireReviewQuietHours ?? 24 })
   orca.panels.handle('mentat.retireWorktrees', async (input: unknown, context: unknown) => (await retireWorktrees(input, context)) as any)
+  // What a launcher calls after it made a worktree for a review; the record is what lets the retirement take it later.
+  const recordReviewWorktree = createRecordService({ cli, paths: basePaths, logError })
+  orca.panels.handle('mentat.recordReviewWorktree', async (input: unknown, context: unknown) => (await recordReviewWorktree(input, context)) as any)
+  // The schedule: review worktrees only, behind a setting that is off by default; a timer of its own, never the clock's.
+  if (!deps.disableTimers) {
+    reviewRetireTimer = setInterval(() => {
+      if (disposed || !settings.retireReviewEnabled) return
+      void retireWorktrees
+        .runScheduled(() => !disposed && settings.retireReviewEnabled === true)
+        .then((res) => {
+          if (res.retired > 0 || res.failures > 0) orca.log(`Review worktrees retired: ${res.retired}, failed: ${res.failures}`)
+        })
+        .catch(logFailure('Review worktree retirement failed'))
+    }, REVIEW_RETIRE_INTERVAL_MS)
+    reviewRetireTimer.unref?.()
+  }
 
   orca.commands.register('show', async () => {
     try {

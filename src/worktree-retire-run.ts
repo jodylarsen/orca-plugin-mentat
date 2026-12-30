@@ -24,10 +24,12 @@ import {
   type GitView,
   type Plan,
   type RetireFacts,
+  type ReviewRecord,
   type Verdict,
   type TerminalRow,
   type WorktreeRow
 } from './worktree-retire'
+import { resolveThroughExisting } from './worktree-review-move'
 
 export interface RetireRequest {
   callerPath: string
@@ -37,6 +39,8 @@ export interface RetireRequest {
   finished: string[]
   holds: string[]
   allowProtected: string[]
+  /** Retire only a worktree with a review record (the scheduled run). Never a request for an owner's list. */
+  reviewOnly: boolean
 }
 
 export interface RetireDeps {
@@ -51,6 +55,16 @@ export interface RetireDeps {
   now: () => Date
   /** The folder a path really is, links resolved; throws when it cannot be. Default: the path as given. */
   realPath?: (p: string) => string
+  /** The review records, by worktree path. A source that cannot be read is no record: those worktrees stay keeps. */
+  readReviewRecords?: () => ReadonlyMap<string, ReviewRecord>
+  /** How long a review worktree must be unchanged. Default: `DEFAULT_QUIET_MS`. */
+  quietMs?: number
+  /** Moves a review worktree's untracked and ignored files into the review queue; throws, with nothing overwritten, on any doubt. Without it such a worktree is not removed. */
+  moveOut?: (move: { root: string; repo: string; name: string; entries: readonly string[]; note: string; adminDir: string }) => { queueDir: string; moved: number; undo: () => { ok: boolean; detail: string } }
+  /** Where review worktrees' files are moved to (the real path when it exists). Without it no review worktree is retired. */
+  queueRoot?: string
+  /** Drops the record of a worktree that is gone. A failure is only a warning. */
+  removeRecord?: (worktreePath: string) => void
 }
 
 export interface Applied {
@@ -76,7 +90,7 @@ export interface RetireOutcome {
   failures: number
 }
 
-const REQUEST_KEYS = ['callerPath', 'apply', 'planHash', 'finished', 'holds', 'allowProtected']
+const REQUEST_KEYS = ['callerPath', 'apply', 'planHash', 'finished', 'holds', 'allowProtected', 'reviewOnly']
 const LIST_LIMIT = 2000
 const INBOX_LIMIT = 500
 const GIT_PARALLEL = 4
@@ -97,6 +111,7 @@ export function checkRequest(input: unknown): RetireRequest {
   if (typeof callerPath !== 'string' || callerPath === '') throw new Error('callerPath is required: the absolute path of your own worktree, which is never retired')
   if (!path.isAbsolute(callerPath)) throw new Error('callerPath must be absolute')
   if (apply !== undefined && typeof apply !== 'boolean') throw new Error('apply must be true or false')
+  if (input.reviewOnly !== undefined && typeof input.reviewOnly !== 'boolean') throw new Error('reviewOnly must be true or false')
   if (planHash !== undefined && (typeof planHash !== 'string' || !/^[0-9a-f]{16}$/.test(planHash))) throw new Error('planHash must be the 16 hex characters a dry run printed')
   if (apply === true && planHash === undefined) throw new Error('apply needs the planHash of a dry run: run without apply first and read its plan')
   const finished = stringList(input.finished, 'finished')
@@ -105,7 +120,7 @@ export function checkRequest(input: unknown): RetireRequest {
   const allowProtected = stringList(input.allowProtected, 'allowProtected')
   const notProtected = allowProtected.find((r) => !PROTECTED_REPOS.some((p) => p.toLowerCase() === r.toLowerCase()))
   if (notProtected !== undefined) throw new Error(`allowProtected entry ${JSON.stringify(notProtected.slice(0, 60))} is not a protected repository (${PROTECTED_REPOS.join(', ')})`)
-  return { callerPath, apply: apply === true, planHash: typeof planHash === 'string' ? planHash : '', finished, holds: stringList(input.holds, 'holds'), allowProtected }
+  return { callerPath, apply: apply === true, planHash: typeof planHash === 'string' ? planHash : '', finished, holds: stringList(input.holds, 'holds'), allowProtected, reviewOnly: input.reviewOnly === true }
 }
 
 async function readAsks(deps: RetireDeps, terminals: readonly TerminalRow[]): Promise<{ read: boolean; handles: Set<string> }> {
@@ -191,7 +206,13 @@ async function collect(deps: RetireDeps, request: RetireRequest, only?: string):
     holds: new Set([...deps.readHolds(), ...request.holds].map(abs)),
     finished: new Set(request.finished.map(abs)),
     allowProtected: new Set(request.allowProtected),
-    callerPath: canon(request.callerPath)
+    callerPath: request.callerPath === '' ? '' : canon(request.callerPath),
+    // A record keeps the real path it was written for; it is never resolved again, so a link put in that place does not carry it to another worktree.
+    reviewRecords: new Map(deps.readReviewRecords?.() ?? []),
+    nowMs: deps.now().getTime(),
+    ...(deps.quietMs !== undefined ? { quietMs: deps.quietMs } : {}),
+    reviewOnly: request.reviewOnly,
+    ...(deps.queueRoot !== undefined ? { queueRoot: resolveThroughExisting(deps.queueRoot, deps.realPath) } : {})
   }
 }
 
@@ -206,7 +227,7 @@ function unmatchedEntries(facts: RetireFacts, request: RetireRequest, canon: (p:
     return n === 0 ? [`finished: ${e} (matches nothing)`] : n > 1 ? [`finished: ${e} (matches ${n} worktrees)`] : []
   })
   const insideListed = facts.worktrees.some((w) => facts.callerPath === w.path || facts.callerPath.startsWith(w.path + path.sep))
-  return [...holds, ...finished, ...(insideListed ? [] : ['callerPath: not inside any worktree Orca lists'])]
+  return [...holds, ...finished, ...(insideListed || request.callerPath === '' ? [] : ['callerPath: not inside any worktree Orca lists'])]
 }
 
 const rmCommand = (row: WorktreeRow): string[] => ['worktree', 'rm', '--worktree', `id:${row.id}`, '--delete-branch']
@@ -219,10 +240,11 @@ interface Planned {
   connected: string[]
   close: string[]
   closeConnected: string[]
+  moveEntries: string[]
 }
 
 /** Reads the worktree again and returns its verdict, or why it is no longer what was planned. */
-async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned, closed: readonly string[] = []): Promise<{ ok: true; verdict: Verdict; row: WorktreeRow; view: GitView } | { ok: false; error: string }> {
+async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned, closed: readonly string[] = [], afterMove = false): Promise<{ ok: true; verdict: Verdict; row: WorktreeRow; view: GitView } | { ok: false; error: string }> {
   const facts = await collect(deps, request, planned.row.path)
   const row = facts.worktrees.find((w) => w.path === planned.row.path)
   const view = facts.git.get(planned.row.path)
@@ -231,6 +253,8 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
   const verdict = judgeWorktree(facts, row)
   if (verdict.verdict !== 'retire') return { ok: false, error: `changed since the plan: ${verdict.reasons.map((r) => r.code).join(', ')}` }
   if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }
+  // After the move nothing may be left to move: a file that came meanwhile would be discarded with the worktree.
+  if (afterMove ? verdict.moveEntries.length > 0 : [...verdict.moveEntries].sort().join('\0') !== [...planned.moveEntries].sort().join('\0')) return { ok: false, error: afterMove ? `new files appeared while its files were moved (${verdict.moveEntries.slice(0, 3).join(', ')}); not removed` : 'changed since the plan: the files to move out changed' }
   if ([...verdict.connected].sort().join() !== [...planned.connected].sort().join()) return { ok: false, error: 'changed since the plan: its connected terminals differ' }
   // A terminal to close that was not in the plan is a new one: it is not closed unseen.
   // A shell this run closed that was connected when planned may be gone from the list or still shown for a moment: no change.
@@ -245,6 +269,8 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
 async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Planned): Promise<Applied> {
   const label = planned.row.path
   const closed: string[] = []
+  // Kept outside the try: whatever fails after the move, the answer says where the files are.
+  let moved: { queueDir: string; moved: number; undo: () => { ok: boolean; detail: string } } | undefined
   try {
     // Read again right before acting, and once more after the terminals are closed and right before the removal.
     const first = await reread(deps, request, planned)
@@ -255,16 +281,70 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
     }
     const last = await reread(deps, request, planned, closed)
     if (!last.ok) return { worktree: label, ok: false, closed, error: last.error }
-    await deps.cli(rmCommand(last.row))
-    try {
-      deps.appendBacklog(backlogLine({ at: deps.now(), verdict: last.verdict, row: last.row, git: last.view, closed, command: `orca ${rmCommand(last.row).join(' ')}` }))
-    } catch (err: unknown) {
-      return { worktree: label, ok: true, removed: true, closed, warning: `removed, but the backlog line could not be written: ${err instanceof Error ? err.message : String(err)}` }
+    // A review worktree's leftovers go to the review queue first; anything doubtful stops here, before the removal.
+    if (last.verdict.moveEntries.length > 0) {
+      if (deps.moveOut === undefined) return { worktree: label, ok: false, closed, error: 'not removed: there is nowhere to move its files to' }
+      try {
+        moved = deps.moveOut({ root: last.row.path, repo: last.row.repo, name: last.row.name, entries: last.verdict.moveEntries, adminDir: last.view?.gitDir ?? '', note: `moved out of ${last.row.path} by mentat.retireWorktrees at ${deps.now().toISOString()}` })
+      } catch (err: unknown) {
+        const stranded = err instanceof Error ? (err as Error & { strandedIn?: string }).strandedIn : undefined
+        if (stranded !== undefined) backlogNote(deps, `- ${deps.now().toISOString().slice(0, 16)}Z worktree-retire: NOT RETIRED ${label}; some of its files are in ${stranded}: ${err instanceof Error ? err.message : String(err)}`)
+        return { worktree: label, ok: false, closed, error: `not removed: ${err instanceof Error ? err.message : String(err)}` }
+      }
     }
-    return { worktree: label, ok: true, removed: true, closed }
+    if (moved) {
+      const after = await reread(deps, request, planned, closed, true)
+      if (!after.ok) return { worktree: label, ok: false, closed, error: `${after.error}${putBackNote(deps, label, moved)}` }
+    }
+    try {
+      await deps.cli(rmCommand(last.row))
+    } catch (err: unknown) {
+      // A failed call is not a refusal: Orca may still be removing the worktree (a timeout, a lost connection), so the files stay in the
+      // queue, where nothing can take them, and are named.
+      const where = moved ? `; its files were moved to ${moved.queueDir} and stay there, since the removal may still go on` : ''
+      if (moved) backlogNote(deps, `- ${deps.now().toISOString().slice(0, 16)}Z worktree-retire: NOT CONFIRMED ${label}; the removal failed (${err instanceof Error ? err.message : String(err)}) and its files are in ${moved.queueDir}`)
+      return { worktree: label, ok: false, closed, error: `${err instanceof Error ? err.message : String(err)}${where}` }
+    }
+    const warnings: string[] = []
+    try {
+      deps.appendBacklog(backlogLine({ at: deps.now(), verdict: last.verdict, row: last.row, git: last.view, closed, command: `orca ${rmCommand(last.row).join(' ')}`, ...(moved ? { moved } : {}) }))
+    } catch (err: unknown) {
+      warnings.push(`the backlog line could not be written: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    if (last.verdict.review === 'record') {
+      try {
+        deps.removeRecord?.(last.row.path)
+      } catch (err: unknown) {
+        warnings.push(`its review record could not be removed: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    return { worktree: label, ok: true, removed: true, closed, ...(warnings.length ? { warning: `removed, but ${warnings.join('; ')}` } : {}) }
   } catch (err: unknown) {
-    return { worktree: label, ok: false, closed, error: err instanceof Error ? err.message : String(err) }
+    return { worktree: label, ok: false, closed, error: `${err instanceof Error ? err.message : String(err)}${putBackNote(deps, label, moved)}` }
   }
+}
+
+/** A line in the backlog that must not fail the run: the answer says it too. */
+function backlogNote(deps: RetireDeps, line: string): void {
+  try {
+    deps.appendBacklog(line)
+  } catch {
+    // the answer carries it as well
+  }
+}
+
+/** The worktree stays: its files go back. What cannot go back is named, in the answer and in the backlog. Never throws. */
+function putBackNote(deps: RetireDeps, label: string, moved: { queueDir: string; undo: () => { ok: boolean; detail: string } } | undefined): string {
+  if (moved === undefined) return ''
+  let result: { ok: boolean; detail: string }
+  try {
+    result = moved.undo()
+  } catch (err: unknown) {
+    result = { ok: false, detail: `putting them back failed: ${err instanceof Error ? err.message : String(err)}` }
+  }
+  if (result.ok) return ' (its files were moved out and have been put back)'
+  backlogNote(deps, `- ${deps.now().toISOString().slice(0, 16)}Z worktree-retire: NOT RETIRED ${label}; its files were moved to ${moved.queueDir} and ${result.detail}`)
+  return ` (its files were moved to ${moved.queueDir}; ${result.detail})`
 }
 
 async function closeOrphan(deps: RetireDeps, handle: string, skip: (folder: string) => boolean): Promise<Applied> {
@@ -295,7 +375,7 @@ export async function runRetirement(deps: RetireDeps, request: RetireRequest): P
     for (const v of plan.verdicts) {
       if (v.verdict !== 'retire') continue
       const row = facts.worktrees.find((w) => w.path === v.path)!
-      applied.push(await retireOne(deps, request, { row, tip: tipOf(facts.git.get(v.path)), connected: v.connected, close: v.closeTerminals, closeConnected: v.closeConnected }))
+      applied.push(await retireOne(deps, request, { row, tip: tipOf(facts.git.get(v.path)), connected: v.connected, close: v.closeTerminals, closeConnected: v.closeConnected, moveEntries: v.moveEntries }))
     }
     const skip = orphanSkip(facts)
     for (const o of plan.orphans) applied.push(await closeOrphan(deps, o.handle, skip))
