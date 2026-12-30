@@ -80,7 +80,10 @@ first reviewed), whatever kind that review was. Without the second part a histor
 rewritten after every review (an amend, a squash, a force-push) would never use a delta
 review up: no reviewed head leads to the next one, so the tool picks a whole review each
 time. The whole reviews of the first heads do not count; they are the whole rounds. An entry
-that cannot be read counts as a delta review.
+that cannot be read counts as a delta review. A delta review that was given is also marked in
+a file of its own (`<head>.delta`) that is never removed, so that a whole review of the same
+head settled at the same time cannot take it back; and a head with a whole review counts as
+one with a delta review while a delta review of it is still running.
 
 **For what.** For a pull request the key is the repository (in any case) and the number.
 Earlier runs are found without regard to the case of the repository name as well, as the
@@ -140,7 +143,7 @@ on a review that does not count; its `detail` and `NEXT` line say so.
   (`verdict.json.held`) as soon as a run starts, so that a run that fails or is killed leaves
   none to be taken for its own; a run refused for a cap puts it back, every other end removes
   the copy.
-- **A head on record** is the same review again and is never refused: a second run with
+- **A head whose review was given** is the same review again and is never refused: a second run with
   evidence against a finding, a run after a reviewer error, a head the owner allowed, or an
   earlier head after the owner lowered the cap.
 - **The owner's "once more".** `--delta-after-cap` (the argument `delta_after_cap` of the
