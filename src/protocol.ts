@@ -1,4 +1,4 @@
-import type { AgentPluginsView } from './agent-plugins'
+import type { AgentPluginsView } from './agent-plugins-view'
 import type { DriverMode, DriverView } from './driver-types'
 import type { SupervisorTargetProject } from './supervisor-target'
 export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | 'error' | 'unknown'
