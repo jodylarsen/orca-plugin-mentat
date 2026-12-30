@@ -29,7 +29,7 @@ Call `review_work` of the `mentat` MCP server:
 
 It returns at once with `{ "run_id": "...", "status": "started" }`.
 
-**Do not create a worktree for a review.** The reviewers get no checkout and run nothing: they read the diff the tool builds from git, and CI runs the tests. Point `repo_dir` at the checkout that already holds the commit. To review a pull request head you do not have locally, use `pr`, which takes the head from the forge. A worktree made only for a review (`review-*`, `recheck-*`) is left behind for cleanup. If you create one anyway, write the review's output outside it, and remove it yourself when the review ends (the `cleanup-merged-worktree` skill, or `orca worktree rm` for one with nothing to keep).
+**Do not create a worktree for a review.** The reviewers get no checkout and run nothing: they read the diff the tool builds from git. The review runs no tests: CI does, and a commit that CI has not run on is not shown to pass by a review. Point `repo_dir` at the checkout that already holds the commit. To review a pull request head you do not have locally, use `pr`, which takes the head from the forge. A worktree made only for a review (`review-*`, `recheck-*`) is left behind for cleanup. If you create one anyway, write the review's output outside it, and remove it yourself when the review ends (the `cleanup-merged-worktree` skill, or `orca worktree rm` for one with nothing to keep).
 
 ## 3. Wait for the result
 
