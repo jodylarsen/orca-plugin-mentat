@@ -5,14 +5,18 @@
  * Node runs this without Orca's loader: `node:` builtins only and `.ts` suffixes.
  */
 import { publishTarget, type ForgeIo, type PublishTarget } from './forge-origin.ts'
-import { refuseOutward, type GhRunner } from './github-cli.ts'
+import path from 'node:path'
+import { fastFolder, fastWorkKey, publishMediums, refusedWrite } from './pr-review-fast.ts'
+import { githubTracker } from './ticket-github.ts'
+import { forgejoTracker } from './ticket-forgejo.ts'
+import { ghApi, httpStatus, reachedNobody, refuseOutward, type GhRunner } from './github-cli.ts'
 import { DOORS, MAX_CRITERIA, MAX_DECISIONS, MAX_LINE_CHARS, MAX_OUTPUT_CHARS, MAX_PROSE_CHARS, MAX_PR_BODY_CHARS, MAX_SUMMARY_CHARS, checkPrBody, parseNameStatus, renderPrBody, type FileChange } from './pr-body.ts'
 import { readBody, storeBody, type StoredBody } from './pr-body-store.ts'
 import type { OpenPr, PullForge, PullWork } from './pr-forge.ts'
 import { forgejoPulls } from './pr-forgejo.ts'
 import { githubPulls } from './pr-github.ts'
 import { GitError } from './pr-review-git.ts'
-import { WorkError, isAncestor, mergeBaseOf, readWorkHead, originRepository, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
+import { WorkError, continuesReview, isAncestor, mergeBaseOf, readWorkHead, originRepository, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
 import { WORK_DETACHED_BRANCH, workBaseProblem } from './pr-review.ts'
 import { publicText, refuseSecrets } from './public-text.ts'
 import { reviewOfHead } from './review-of-head.ts'
@@ -77,7 +81,7 @@ export const PR_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     title: 'Open the pull request',
     description:
       'Opens a pull request for the commit you have checked out, on github.com or on the Forgejo forge the owner has set, with the body pr_body built last for it. Refuses unless that commit has a clean review_work verdict made for this repository, the body was built for this repository and names that verdict, the branch on the forge is at that commit (push first, this tool never pushes) and the base there leaves the reviewed changes as they are. ' +
-      'Never merges. A pull request that is open already at that commit, with the same changes, is returned and not changed. Returns { url, number, already_open }.',
+      'Publishes any queued phase 1 Medium findings as issues and links them in a PR comment. Never merges. A pull request that is open already at that commit, with the same changes, is returned without editing its body. Returns { url, number, already_open }.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     inputSchema: { type: 'object', additionalProperties: false, required: ['title'], properties: { title: { type: 'string', maxLength: MAX_PR_TITLE_CHARS }, base: baseSchema, draft: { type: 'boolean', default: false } } }
   }
@@ -198,15 +202,46 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     refuseSecrets(`${title}\n${stored.body}`, 'The pull request', io.knownSecrets())
 
     const forge = forgeOf(target, work.root)
-    const answer = (pr: OpenPr, isOld: boolean): unknown => ({
-      url: pr.url,
-      number: pr.number,
-      base: work.base,
-      head: pr.head,
-      already_open: isOld,
-      ...(isOld ? { next: 'It was open already and was not changed. To give it the new body, edit it with the body_file pr_body returned.' } : {}),
-      ...(!isOld && draft && pr.isDraft === false ? { next: 'It is open, but the forge does not show it as a draft: it marks drafts by other words in the title than "WIP:". Change the title there.' } : {})
-    })
+    // Work reviews never contact a forge. Only pr_open, after verifying the PR and
+    // the account, has a destination for follow-ups from this repository and base.
+    const answer = async (pr: OpenPr, isOld: boolean) => {
+      const dir = fastFolder(path.join(io.stateDir, 'pr-review'), fastWorkKey(target.repository, work.branch))
+      const tracker = target.forge === 'github' ? githubTracker(target.repo, (args, ms) => io.gh(args, work.root, ms)) : forgejoTracker(target)
+      let issues: number[]
+      try {
+        issues = await publishMediums(dir, pr.number, io.knownSecrets(), {
+          head: work.head,
+          ancestor: (earlier, later) => isAncestor(io.git, work.root, earlier, later),
+          covers: head => continuesReview(io.git, work.root, head, work.head),
+          create: async (title, body) => {
+            const posted = await tracker.createIssue(title, body, 45000)
+            if (!posted.ok) return refusedWrite(posted.status, posted.madeNothing) ? 'refused' : 'unknown'
+            return posted.value?.number ?? 'unknown'
+          },
+          link: async (body) => {
+            const endpoint = 'repos/' + target.repo + '/issues/' + pr.number + '/comments'
+            if (target.forge === 'github') {
+              const res = await io.gh(ghApi(endpoint, '--method', 'POST', '-f', 'body=' + body), work.root, 45000)
+              return res.code === 0 ? 'linked' : refusedWrite(httpStatus(res), reachedNobody(res)) ? 'refused' : 'unknown'
+            }
+            const res = await target.api.call('POST', endpoint, 45000, { body })
+            return !res.problem ? 'linked' : refusedWrite(res.status, !res.sent) ? 'refused' : 'unknown'
+          }
+        })
+      } catch (err) {
+        throw new TaskRefused('PR #' + pr.number + ' is open. Phase 1 follow-ups are incomplete. ' + publicText((err as Error).message))
+      }
+      return {
+        ...(issues.length ? { medium_issues: issues } : {}),
+        url: pr.url,
+        number: pr.number,
+        base: work.base,
+        head: pr.head,
+        already_open: isOld,
+        ...(isOld ? { next: 'It was open already and was not changed. To give it the new body, edit it with the body_file pr_body returned.' } : {}),
+        ...(!isOld && draft && pr.isDraft === false ? { next: 'It is open, but the forge does not show it as a draft: it marks drafts by other words in the title than "WIP:". Change the title there.' } : {})
+      }
+    }
     await forge.requireAccount()
     const before = await forge.findOpen(work)
     if (!before.ok) throw new TaskRefused(`${NOT_OPENED}: the open ones could not be listed: ${before.problem}`)

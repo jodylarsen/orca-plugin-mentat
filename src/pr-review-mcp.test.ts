@@ -397,6 +397,25 @@ describe('mentat MCP server: review_work', () => {
     assert.equal(h.started[0].args.includes('--delta-after-cap'), false)
   })
 
+  it('only enables issue publication for a PR in the session worktree after outward checks', async () => {
+    const f = fake()
+    const own = tempDir()
+    const allowed: boolean[] = []
+    const start = f.io.startReview
+    f.io.startReview = (args, log, publish) => {
+      allowed.push(publish)
+      return start(args, log, publish)
+    }
+    f.io.mayPublish = async root => root === fs.realpathSync(own)
+    f.repo.origin = 'Owner/Repo'
+    const server = createMcpServer(f.io)
+    const pr = { repo: f.repo.origin, number: 7 }
+    await startWork(f, server, { pr }, own)
+    await startWork(f, server, { pr }, tempDir())
+    await startWork(f, server)
+    assert.deepEqual(allowed, [true, false, false])
+  })
+
   it('reviews a pull request only of the repository that origin of the folder names', async () => {
     const f = fake()
     const server = createMcpServer(f.io)

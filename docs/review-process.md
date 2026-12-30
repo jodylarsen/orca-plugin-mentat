@@ -6,6 +6,63 @@ result means. The definition is data (`ReviewProcess` in `src/pr-review-process.
 owner edits it in the panel's **Review** tab, and the review tool applies it at every run.
 No agent needs the rules in its own instructions: the tool states the next step.
 
+## Two phases
+
+```mermaid
+flowchart TD
+    A[Commit and test] --> B[Phase 1 · full diff]
+    B --> C{Critical or High?}
+    C -->|No| M[Record Medium findings]
+    C -->|Yes| D[Fix, test and commit]
+    D --> E{10 rounds used?}
+    E -->|No| B
+    E -->|Yes| M
+    M --> F[Phase 2 · whole review]
+    F --> G{Blockers?}
+    G -->|None| R[Verify head, base and merge requirements]
+    G -->|Rounds 1 and 2| H[Fix all findings and retest]
+    H --> F
+    G -->|Round 3| I[Fix Critical and High, file the rest]
+    I --> J[Delta review]
+    J --> K{Critical or High in changed lines?}
+    K -->|No| R
+    K -->|Yes, before delta 5| L[Fix and retest]
+    L --> J
+    K -->|Yes, delta 5| O[Owner decides]
+```
+
+The **Review** tab sets the phase 1 limit from 0 to 10 (default 10). Zero restores the
+single-phase process and all original model settings. The default first team uses Claude
+Sonnet, Codex GPT-6.2 Sol and Gemini Helium Low. Phase 2 uses Claude Opus and the Codex
+and Google models already configured in plugin settings. Both teams use the same enabled
+commands, reviewer minimum and stances. Design reviews and CI-only checks are unchanged.
+
+Phase 1 reviews the full diff. Its reply format is one severity-tagged finding per line or
+exactly `No findings.`. Every reviewer must return a valid reply. A malformed, missing or
+withheld reply stops the run without spending a round. Any reported Critical or High
+remains a blocker. A repeat is still a blocker. Retrying an unchanged blocked commit preserves the round and its blockers. The session fixes blockers and reruns tests before resubmitting.
+After round 10 with blockers, the tool waits for a new commit for phase 2. It cannot
+prove that the new commit fixed the defects. Phase 2 independently reviews the full diff.
+
+Phase 1 collects distinct Medium reports across rounds. Low reports stay out of the
+backlog. For an open PR, Mentat creates repository issues with checklists and links them
+in a PR comment before starting phase 2. The forge token needs issue and comment write
+access. The review server enables writes only in the matching Orca worktree. To
+publish from the standalone CLI, explicitly set `MENTAT_REVIEW_PUBLISH=yes`. Without
+permission a PR review with pending Mediums stops before phase 2. Local review contacts no forge. It queues the reports until `pr_open` verifies
+the open PR and posts them on GitHub or Forgejo. Call `pr_open` also for a PR opened by
+other means to publish that queue. The two kinds of review have separate histories.
+
+The record under `pr-review/phase-one/<key>/` holds the screen, answers and publication
+receipts for a PR or a repository and branch. It cannot award a clean verdict. Earlier queues remain separate when a branch name
+is reused. A local amend recorded in the branch reflog can carry the queue and count
+forward. A changed merge base restarts rounds and retains ancestor reports. A rewritten PR keeps both its queue and its original allowance.
+An existing phase 2 review continues with its own counters. The normal path goes straight
+from the last screen into whole round 1 in the same call. A failed comment can be retried
+without recreating the issue. If issue creation lost its response, look for the marker
+in the tracker before repairing the pending receipt. A killed run may leave an `active`
+reservation. Check the recorded process is gone before clearing it.
+
 ## What the owner sets
 
 | Part | Meaning | Default |
@@ -22,7 +79,7 @@ Critical blocks at every stage and cannot be switched off. A finding that does n
 filed as a follow-up issue linked from the pull request and then counts as resolved. In a
 delta review a finding blocks only when it is in the changed lines.
 
-## What the tool does with it
+## How phase 2 works
 
 1. **Before the review.** It leaves out reviewers that are switched off and stops if fewer
    remain than the process needs. For a whole-PR review it counts the whole-PR round
@@ -44,7 +101,7 @@ delta review a finding blocks only when it is in the changed lines.
    section ends by asking for a severity in square brackets at the start of each finding.
    The rest of the prompt is unchanged.
 3. **The verdict.** Unchanged: `clean` only when every reviewer answers "No findings.",
-   `findings` when any reports one, `error` when a reviewer gave no review. An error is
+   `findings` when any reports one (including alongside a reviewer error), `error` when a reviewer gave no review and none found a defect. An error is
    never clean and is not a round.
 4. **The next step.** After the verdict the tool prints one line starting `NEXT: `, built
    from the process's own numbers and severities: fix everything and review the new head;
@@ -54,7 +111,7 @@ delta review a finding blocks only when it is in the changed lines.
    verdict counts for the reviewed head only, and a clean delta review is to be named in
    the merge note.
 
-The tool does not sort findings by severity itself. The reviewers' answers are prose, and a
+In phase 2 the tool does not sort findings by severity itself. The reviewers' answers are prose, and a
 merge must not rest on parsing them: the session that asked reads the findings and follows
 the `NEXT` line. A design review (`--branch`) gets the stances and the reviewer rules but
 has its own round count and no `NEXT` line.

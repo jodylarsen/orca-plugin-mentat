@@ -13,6 +13,10 @@ Several reviewer models, none of them you, read your change and try to break it.
 - Before opening a pull request, and before merging one.
 - Again after every fix: a verdict is for one commit and does not carry over to the next.
 
+Phase 1 can return blockers or continue straight to phase 2. Mentat files Medium findings
+and links the issues during PR review, or when Mentat opens the PR for local work. Only phase 2 can
+return a clean verdict.
+
 ## 1. Commit first
 
 Only committed work is reviewed. Commit everything that belongs to the change, check that `git status` shows nothing left out, and note the head commit (`git rev-parse HEAD`): the verdict will be for that commit only.

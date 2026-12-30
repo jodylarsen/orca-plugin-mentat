@@ -409,7 +409,7 @@ function prSetup(opts: { cap?: number; deltaCap?: number; ci?: string; reply?: (
   const prompts: string[] = []
   const stateDir = opts.stateDir ?? tempDir()
   const parsed = prReview.parsePrReviewSettings({ prReviewForgeApiUrl: 'https://forge.example/api/v1', prReviewTokenFile: '/unused', prReviewClaudeCommand: 'claude', prReviewCiWaitMinutes: 1 })
-  const config = applyReviewProcess(parsed.config, { ...defaultReviewProcess(), wholeRoundCap: opts.cap ?? 3, ...(opts.deltaCap ? { deltaReviewCap: opts.deltaCap } : {}) })
+  const config = applyReviewProcess(parsed.config, { ...defaultReviewProcess(), fastRounds: 0, wholeRoundCap: opts.cap ?? 3, ...(opts.deltaCap ? { deltaReviewCap: opts.deltaCap } : {}) })
   const state = { head: '' }
   let t = 1_700_000_000_000
   const fetch: FetchFn = async (url) => {

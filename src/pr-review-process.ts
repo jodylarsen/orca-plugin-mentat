@@ -16,7 +16,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { deltaCapStep } from './pr-review-delta-cap.ts'
-import { VERDICT_FILE, readVerdictFile, renameWithRetry, sha256Hex, type PrReviewConfig, type ReviewVerdict, type ReviewerName } from './pr-review.ts'
+import { MODEL_RE, VERDICT_FILE, readVerdictFile, renameWithRetry, sha256Hex, type PrReviewConfig, type ReviewVerdict, type ReviewerName } from './pr-review.ts'
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low'
 export const SEVERITIES: readonly Severity[] = ['critical', 'high', 'medium', 'low']
@@ -47,6 +47,10 @@ export interface ReviewProcess {
   reviewers: Record<ReviewerName, boolean>
   /** A review with fewer reviewers than this does not run. */
   minReviewers: number
+  /** First pass over the full change. Zero keeps the single-phase process. */
+  fastRounds: number
+  fastModels: Record<ReviewerName, string>
+  phaseTwoClaude: string
   /** Whole-PR rounds on one pull request. Every later head gets a delta review. */
   wholeRoundCap: number
   /**
@@ -147,6 +151,9 @@ export function defaultReviewProcess(): ReviewProcess {
     lenses: DEFAULT_LENSES.map((l) => ({ ...l })),
     reviewers: { codex: true, claude: true, google: true },
     minReviewers: 1,
+    fastRounds: 10,
+    fastModels: { codex: 'gpt-6.2-sol', claude: 'sonnet', google: 'gemini-helium-low' },
+    phaseTwoClaude: 'opus',
     wholeRoundCap: 3,
     deltaReviewCap: 5,
     blocking: { beforeCap: [...SEVERITIES], atCap: ['critical', 'high'], delta: ['critical', 'high'] },
@@ -265,7 +272,21 @@ export function parseReviewProcess(raw: unknown): { process: ReviewProcess; erro
     if (problem) errors.push(`extraInstructions ${problem}; left out`)
     else extraInstructions = (raw.extraInstructions as string).trim()
   }
+  const model = (value: unknown, fallback: string, key: string) => {
+    if (value === undefined) return fallback
+    if (typeof value === 'string' && MODEL_RE.test(value) && !value.startsWith('-')) return value
+    errors.push(key + ' must be a model name of 1 to 100 characters')
+    return fallback
+  }
+  const fastModels = { ...d.fastModels }
+  if (raw.fastModels !== undefined) {
+    if (!isObject(raw.fastModels)) errors.push('fastModels must be an object')
+    else for (const name of REVIEWERS) fastModels[name] = model(raw.fastModels[name], fastModels[name], 'fastModels.' + name)
+  }
   const process: ReviewProcess = {
+    fastRounds: parseWhole(raw.fastRounds, 'fastRounds', 0, 10, d.fastRounds, errors),
+    fastModels,
+    phaseTwoClaude: model(raw.phaseTwoClaude, d.phaseTwoClaude, 'phaseTwoClaude'),
     schema: REVIEW_PROCESS_SCHEMA,
     lenses: parseLenses(raw.lenses, d.lenses, errors),
     reviewers,
@@ -492,6 +513,16 @@ function reachesAnchor(run: ReviewedRun, anchor: string, all: readonly ReviewedR
 export function deltaCounts(run: ReviewedRun, all: readonly ReviewedRun[], minWhole: number): boolean {
   const wholes = all.filter((r) => r.fromHead === null && r.finishedAt <= run.finishedAt).sort((a, b) => b.finishedAt - a.finishedAt)
   return new Set(wholes.map((r) => r.head)).size >= minWhole && wholes.length > 0 && reachesAnchor(run, wholes[0].head, all)
+}
+
+export const fastBlocks = (label: string): boolean => label === 'High' || label === 'Critical'
+
+export function fastNext(policy: ReviewProcess, round: number, pr: boolean, fresh: boolean, outDir: string): string {
+  const last = round >= policy.fastRounds
+  return 'Phase 1 round ' + round + ' of ' + policy.fastRounds + '. Fix all Critical and High findings, retest, commit' +
+    (pr ? ' and push' : '') + ', then review the new head. ' +
+    (last ? 'The next commit starts phase 2. ' : '') + 'Medium findings are queued for repository issues.' +
+    (fresh ? '' : ' The last review is in ' + outDir)
 }
 
 function severityWords(list: readonly Severity[], joiner: 'and' | 'or'): string {

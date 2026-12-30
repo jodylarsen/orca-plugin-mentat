@@ -94,7 +94,29 @@ export async function mergeBaseOf(run: GitRunner, root: string, base: WorkBase, 
   throw new WorkError(`git merge-base failed (exit ${r.code})${lastLines(r) ? `: ${lastLines(r)}` : ''}`)
 }
 
-/** Whether `earlier` is an ancestor of `head`. False also when the repository lacks either commit or git cannot say. */
+/** Screening history can also follow amended commits. This never establishes phase-two coverage. */
+export async function continuesReview(run: GitRunner, root: string, earlier: string, head: string): Promise<boolean> {
+  if (earlier === head || await isAncestor(run, root, earlier, head)) return true
+  // A branch reflog also spans time spent on another checkout. Verify each
+  // first-parent step (including merges), or equal parent lists for an amend.
+  const branch = (await readWorkHead(run, root)).branch
+  const ref = branch === WORK_DETACHED_BRANCH ? 'HEAD' : 'refs/heads/' + branch
+  const log = await run(root, ['log', '-g', '-n', '64', '--format=%H%x09%P%x09%gs', ref, '--'])
+  if (log.code !== 0) return false
+  const entries = log.stdout.trimEnd().split('\n').map(line => line.split('\t'))
+  if (entries[0]?.[0] !== head) return false
+  for (let i = 0; i + 1 < entries.length; i++) {
+    const [, parents, action] = entries[i]
+    const [prior, priorParents] = entries[i + 1]
+    if (!action || !parents || !COMMIT_RE.test(prior)) return false
+    if (action.startsWith('commit (amend):')) {
+      if (parents !== priorParents) return false
+    } else if (parents.split(' ')[0] !== prior) return false
+    if (prior === earlier) return true
+  }
+  return false
+}
+
 export async function isAncestor(run: GitRunner, root: string, earlier: string, head: string): Promise<boolean> {
   if (!COMMIT_RE.test(earlier) || !COMMIT_RE.test(head)) return false
   try {
