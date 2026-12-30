@@ -537,14 +537,15 @@ before a thin closing line ("Notes saved."). So a session is judged by the agent
 - **Which one decides** (`decidingMessage` in `src/session-driver-messages.ts`): the newest of them whose class is
   not `none`. The last message decides whenever it asks, waits or names a blocker, exactly as it did alone. Only when
   it says none of these do the earlier ones count, newest first. When every message is `none`, the pipeline rules
-  decide. The message that decides is judged as the last one is: the offer that may be answered, the quoted reason
-  of a blocker and the journal's note are all about that one message. Over finished work only the line `BLOCKED: ...`
-  counts as a blocker, in each of them.
+  decide. The message that decides is judged as the last one is: the offer that holds nothing back when its step is
+  due, the quoted reason of a blocker and the journal's note are all about that one message. Over finished work only
+  the line `BLOCKED: ...` counts as a blocker, in each of them.
 - **The invariant.** A message before the last one only ever holds a session back or leaves the decision as it is.
   With earlier messages a session gets either the same nudge, by the same rule, that its last message alone would
-  give it, or none. It never gets a message it would not have got, and never another rule's message. One thing
-  differs in the message that goes out: when the message that decides offers the very step that is due, the nudge
-  says that it answers the offer, as it does for an offer in the last message.
+  give it, or none. It never gets a message it would not have got, and never another rule's message. The words of
+  the message are the same too: only an offer in the last message is said to be answered. An earlier message that
+  offers the very step that is due holds nothing back, but a message after it may have put a condition on the offer
+  that nobody read as one, so the nudge does not claim to answer it.
 - **The window never crosses what the owner wrote.** The earlier messages are collected by walking back through the
   conversation from the last message. Tools in any state, questions and approvals that were answered, errors and the
   owner's quiet commands (`QUIET_COMMANDS`, below) are passed over. The walk ends at the first entry of the owner
@@ -633,9 +634,11 @@ counts for nothing and the start is judged: a blocker or a question in the start
 
 **A session whose last message the list has whole** (a terminal, or a chat with a short message) is read too, for the
 messages before the last one alone. Its last message stays the listed one. The earlier messages are taken only when
-the conversation passes the same proof as above with one difference: the newest message of the agent must be exactly
-the listed text, character for character, since the list has all of it; whether its end looks like a secret is not
-asked, because the list has it anyway. Measured on one machine, the two were equal for 22 of 24 terminals that list a
+the conversation passes the same proof as above with these differences. A terminal's newest message must be exactly
+the listed text, character for character, since the list has it as it is. A chat's short message is compared in the
+form the list gives it (`listedForm`), as a long one is, because the list folds its white space too; under the
+length at which the list cuts, that form still says which message it is. Whether the end of the message looks like
+a secret is not asked, because the list has it anyway. Measured on one machine, the two were equal for 22 of 24 terminals that list a
 message and for 3 of 3 chats with a short one. When the call fails, the answer is not understood or the two differ,
 the session is judged by its listed last message alone, as before: it is not held, no guard names it and no problem
 is shown for it. After three answers that did not fit one list row (`MAX_EARLIER_TRIES`) such a session is not asked
@@ -1474,8 +1477,8 @@ Sessions:
 - **What is held without need.** A yes/no question the agent answers itself, a wh-question answered in a list, "I'll
   hold off until ..." about a person other than the owner, and a cut message of nothing but list items. Such a session
   is listed as waiting for the owner until its next turn.
-- **Messages before the last one.** They count only when the conversation was read and ends with exactly the listed
-  message. A session of which Orca gives no conversation, or one that Orca lists otherwise than its conversation has
+- **Messages before the last one.** They count only when the conversation was read and ends with the listed
+  message (a terminal's exactly, a chat's in its listed form). A session of which Orca gives no conversation, or one that Orca lists otherwise than its conversation has
   it, is judged by its last message alone, as before this was built, and the Driver tab counts these. At most three
   earlier messages are read, none from before the owner last wrote, and none behind a message that cannot be read:
   a question further back is not seen. A terminal that lists no message gets no words from its conversation.

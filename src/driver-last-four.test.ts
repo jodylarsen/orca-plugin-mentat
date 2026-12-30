@@ -33,11 +33,12 @@ const TOOL = { kind: 'tool', name: 'Bash', state: 'completed' }
 /** What `agent read` gives of a session that ended its turn with `last`, after these entries, oldest first. */
 const talk = (last: string, ...before: object[]): Record<string, unknown> => conversation('s1', last, { entries: [wrote('Please go on.'), ...before, TOOL, said(last)] })
 
-/** The three kinds of session: Orca lists the whole message of the first two, and the start of the third one's. */
+/** The kinds of session: Orca lists the whole message of the first two and of the last, that one with its white space folded, and the start of the third one's. */
 const KINDS: Array<[name: string, kind: FakeSession['kind'], last: string]> = [
   ['a terminal', 'terminal', SHORT],
   ['a chat with a short message', 'chat', SHORT],
-  ['a chat with a long message', 'chat', LONG]
+  ['a chat with a long message', 'chat', LONG],
+  ['a chat with a short message of several lines', 'chat', 'Notes saved.\n\nAll  tests pass.']
 ]
 
 function setup(kind: FakeSession['kind'], last: string, where: FakeTree = tree({ dirty: 2 }), over: Partial<FakeSession> = {}) {
@@ -86,12 +87,17 @@ describe('a session whose agent asked something before its last message', () => 
       }
     })
 
-    it(`gets the due step when the message before the last one offers it, with the answer to the offer: ${name}`, async () => {
+    it(`gets the due step when the message before the last one offers it, in the words it would get without that offer: ${name}`, async () => {
+      const plain = setup(kind, last)
+      plain.says()
+      await plain.pass()
       const { world, says, pass, sentRules } = setup(kind, last)
       says(said('Shall I commit?'))
       await pass()
       assert.deepEqual(sentRules(), ['commit'])
-      assert.match(world.sent[0].body, /You asked whether to do this step/)
+      // A later message may have put a condition on the offer, so the driver does not say that it answers it.
+      assert.doesNotMatch(world.sent[0].body, /You asked whether to do this step/)
+      assert.equal(world.sent[0].body, plain.world.sent[0].body)
       const other = setup(kind, last)
       other.says(said('Shall I push?'))
       await other.pass()
@@ -156,17 +162,20 @@ describe('a session whose agent asked something before its last message', () => 
 })
 
 describe('a session whose conversation does not give the messages before the last one', () => {
-  const cases: Array<[name: string, answer: unknown]> = [
+  const SPACED = conversation('s1', `${SHORT}\n`, { entries: [said(QUESTION), said(`${SHORT}\n`)] })
+  const BOTH: ReadonlyArray<'terminal' | 'chat'> = ['terminal', 'chat']
+  const cases: Array<[name: string, answer: unknown, kinds?: ReadonlyArray<'terminal' | 'chat'>]> = [
     ['Orca gives no conversation', new Error('no answer')],
     ['the answer is not understood', 'no JSON object'],
     ['its newest message is not the listed one', conversation('s1', 'Another one.', { entries: [said(QUESTION), said('Another one.')] })],
-    ['its newest message is the listed one but for the white space', conversation('s1', `${SHORT}\n`, { entries: [said(QUESTION), said(`${SHORT}\n`)] })],
+    // The list has a terminal's message as it is; a chat's it folds, so there the white space says nothing (below).
+    ['its newest message is the listed one but for the white space', SPACED, ['terminal']],
     ['it shows a turn that is not finished', conversation('s1', SHORT, { state: 'working', entries: [said(QUESTION), said(SHORT)] })],
     ['the owner wrote after that message', conversation('s1', SHORT, { entries: [said(QUESTION), said(SHORT), wrote('Go on.')] })],
     ['it is about another session', conversation('s2', SHORT, { entries: [said(QUESTION), said(SHORT)] })]
   ]
-  for (const [name, answer] of cases) {
-    for (const kind of ['terminal', 'chat'] as const) {
+  for (const [name, answer, kinds = BOTH] of cases) {
+    for (const kind of kinds) {
       it(`is judged by its last message as before, and nothing holds it: ${name}, ${kind}`, async () => {
         const { dir, world, pass, journal } = setup(kind, SHORT)
         world.conversations.set('s1', answer)
@@ -180,6 +189,13 @@ describe('a session whose conversation does not give the messages before the las
       })
     }
   }
+
+  it('is read all the same when it is a chat whose newest message is the listed one but for the white space', async () => {
+    const { dir, world, pass } = setup('chat', SHORT)
+    world.conversations.set('s1', SPACED)
+    await pass()
+    assert.deepEqual([recordOf(dir, 's1').rule, world.sent.length], ['asked-owner', 0])
+  })
 
   it('is counted apart from the chats that are held, in the heartbeat and on the tab', async () => {
     const { dir, world, pass } = setup('terminal', SHORT)
@@ -280,7 +296,7 @@ describe('earlier messages and the step that is due, over whole passes', () => {
           if (pull) s.world.pr = pullRequest(pull)
           if (before) s.says(...before)
           await s.pass()
-          return { sent: s.sentRules(), messages: s.world.sent.length }
+          return { sent: s.sentRules(), messages: s.world.sent.length, bodies: s.world.sent.map((m) => m.body) }
         }
         const lasts = [report, report === LONG ? `${FILLER}\n\n${offer}` : offer, report === LONG ? `${FILLER}\n\n${QUESTION}` : QUESTION]
         const seen = { same: 0, held: 0 }
@@ -291,7 +307,7 @@ describe('earlier messages and the step that is due, over whole passes', () => {
           for (const [what, before] of EARLIER) {
             const both = await run(last, before(offer))
             assert.equal(both.messages, both.sent.length)
-            if (both.sent.length > 0) assert.deepEqual(both.sent, alone.sent, `${what} before ${JSON.stringify(last.slice(-30))}`)
+            if (both.sent.length > 0) assert.deepEqual([both.sent, both.bodies], [alone.sent, alone.bodies], `${what} before ${JSON.stringify(last.slice(-30))}`)
             seen[both.sent.length > 0 ? 'same' : 'held'] += 1
           }
         }

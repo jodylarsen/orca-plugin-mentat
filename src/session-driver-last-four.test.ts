@@ -114,6 +114,7 @@ describe('messages before the last one', () => {
             const both = decideWith(last, earlier)
             if (sends(both).length > 0) {
               assert.deepEqual(sends(both), sends(alone), `another step, or one where there was none: ${name}`)
+              assert.equal(body(both), body(alone), `other words in the message: ${name}`)
               seen.same += 1
             } else if (sends(alone).length > 0) seen.held += 1
             if (classifyLastMessage(last, { onlyBlockedLine: isFinished }) === 'none') continue
@@ -157,13 +158,17 @@ describe('messages before the last one', () => {
     assert.equal(reason, 'The agent reports a blocker: "no access to the package index.".')
   })
 
-  it('have an offer of the due step answered as one in the last message is', () => {
+  it('leave the due step its words when one of them offers it: only an offer in the last message is said to be answered', () => {
     const dirty = (lastMessage: string, earlierMessages?: string[]): DriverDecision => decide({ facts: facts({ git: git({ dirty: 1 }), session: session({ lastMessage, ...(earlierMessages ? { earlierMessages } : {}) }) }) }).decision
     const answered = dirty('Shall I commit?')
     assert.deepEqual(sends(answered), ['nudge:commit'], 'control')
-    assert.equal(body(dirty(NOTHING, ['Shall I commit?'])), body(answered), 'the message says that it answers the offer')
-    assert.notEqual(body(dirty(NOTHING)), body(answered), 'control: one that answers no offer does not say so')
-    assert.equal(body(dirty(NOTHING, [NOTHING])), body(dirty(NOTHING)))
+    assert.notEqual(body(dirty(NOTHING)), body(answered), 'control: the answer to an offer in the last message says that it is one')
+    // A message after the offer may have put a condition on it, which nobody read as one.
+    for (const earlier of [['Shall I commit?'], [NOTHING, 'Shall I commit?'], ['The migration in this commit drops a table.', 'Shall I commit?']]) {
+      const offered = dirty(NOTHING, earlier)
+      assert.deepEqual(sends(offered), ['nudge:commit'], JSON.stringify(earlier))
+      assert.equal(body(offered), body(dirty(NOTHING)), JSON.stringify(earlier))
+    }
   })
 
   it('leave merged work that asks nothing new as it is, and hold its exit routine with a question', () => {

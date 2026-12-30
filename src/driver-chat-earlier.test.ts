@@ -178,6 +178,16 @@ describe('one read of a session whose message the list has whole', () => {
     assert.deepEqual(await read(terminal('s1', LONG), talk('s1', LONG, assistant('One.'))), { earlier: ['One.'] }, 'a long message of a terminal')
   })
 
+  it('takes a short message of a chat in the form the list gives it, in which white space is folded', async () => {
+    const lines = 'Notes saved.\n\nAll  tests pass.'
+    const before = [assistant('Which of the two do you want?'), tool()]
+    assert.deepEqual(await read(chat('s1', lines), talk('s1', lines, ...before)), { earlier: ['Which of the two do you want?'] })
+    assert.deepEqual(await read(chat('s1', lines), talk('s1', 'Notes saved.\n\nAll tests fail.', ...before)), { problem: 'other-message' }, 'another text')
+    assert.deepEqual(await read(chat('s1', lines), talk('s1', `${lines}\n\nAnd one more thing.`, ...before)), { problem: 'other-message' }, 'more text than is listed')
+    // A terminal is listed as it is, so its text must be the very same.
+    assert.deepEqual(await read(terminal('s1', listed(lines)), talk('s1', lines, ...before)), { problem: 'other-message' })
+  })
+
   it('gives none when the newest message of the conversation is not exactly the listed one', async () => {
     const problems: Array<[unknown, ChatProblem]> = [
       [talk('s1', `${SHORT} `, assistant('One.')), 'other-message'],

@@ -5,7 +5,8 @@
  * when that is proven. Everything else leaves the message cut (`messageMayBeCut`), with one of the fixed
  * reasons below. The same read gives up to three messages of the agent before that one, back to what the owner
  * last wrote. A session whose last message the list has whole is read for those alone, and only when its
- * conversation ends with exactly the listed message; otherwise it is judged by that message, as before.
+ * conversation ends with the listed message (a terminal's character for character, a chat's short one in the form
+ * the list gives it); otherwise it is judged by that message, as before.
  * Of a conversation only the ends of those messages are kept, at most four, in memory, and of each only when
  * the redaction finds nothing in it.
  *
@@ -17,7 +18,7 @@
  */
 import { createHash } from 'node:crypto'
 import { MESSAGES_REVIEWED, type ChatProblem, type ChatReadCounts, type EarlierReadCounts } from './driver-chat-types'
-import { LAST_MESSAGE_MAX_CHARS, chatMayBeCut, ownStateOf, reasonOf, statusFrom, type AgentStatus } from './driver-facts'
+import { LAST_MESSAGE_MAX_CHARS, chatMayBeCut, isChat, ownStateOf, reasonOf, statusFrom, type AgentStatus } from './driver-facts'
 import { cleanText } from './driver-scrub'
 import type { CliRunner } from './supervisor-state'
 
@@ -110,7 +111,7 @@ function afterProblem(after: readonly Json[]): ChatProblem | null {
 /** Where the newest message that says something stands: a quiet command of the owner after it is passed over. -1: there is none. */
 const newestMessageAt = (entries: readonly unknown[]): number => entries.map((e) => isKnownEntry(e) && isMessage(e) && !isQuietCommand(e)).lastIndexOf(true)
 
-/** What is asked of the listed message. `exact`: the list has the whole of it, so the conversation must have that very text. */
+/** What is asked of the listed message. `exact`: the list has it as it is (a terminal's), so the conversation must have that very text. */
 export interface ListedMessage {
   sessionId: string
   listed: string
@@ -197,7 +198,8 @@ export async function readChat(cli: CliRunner, agent: unknown): Promise<{ read: 
     return { read: { problem: 'call-failed' }, failure: reasonOf('agent read', err) }
   }
   const isCut = chatMayBeCut(agent)
-  const whole = wholeMessage(answer, { sessionId, listed: text(rec(agent).lastAssistantMessage), exact: !isCut })
+  // The list folds the white space of a chat's message, also of a short one: under the length at which it is cut, the listed form says which message it is.
+  const whole = wholeMessage(answer, { sessionId, listed: text(rec(agent).lastAssistantMessage), exact: !isChat(rec(agent)) })
   if ('problem' in whole) return { read: whole }
   const earlier = earlierMessages(answer)
   // The list has the whole of this message, and the session is judged by it as listed: only what came before it is taken.

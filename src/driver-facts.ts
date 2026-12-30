@@ -70,7 +70,7 @@ function list(v: unknown): readonly unknown[] | null {
 // Identity
 // ---------------------------------------------------------------------------
 
-function isChat(agent: Json): boolean {
+export function isChat(agent: Json): boolean {
   return agent.kind === 'chat'
 }
 
