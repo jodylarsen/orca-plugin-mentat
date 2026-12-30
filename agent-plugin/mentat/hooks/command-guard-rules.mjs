@@ -43,7 +43,8 @@ const NOT_AS_A_SHELL = /`|(^|[^\w.-])case($|[^\w.-])/
  * would take off can split a name. It skips nothing, and so cannot be led past a name. Coarse on purpose.
  */
 function namesRefused(source) {
-  const text = source.replace(/\\\n/g, '').replace(/['"\\`]/g, '')
+  // A `$` that opens a quote goes with it: left behind it would stand in front of an option.
+  const text = source.replace(/\\\n/g, '').replace(/\\/g, '').replace(/\$(?=['"])/g, '').replace(/['"`]/g, '')
   const option = (letters) => new RegExp(`(^|[\\s"=])-[A-Za-z]*[${letters}]`).test(text)
   const word = (name) => new RegExp(`(^|[^\\w.-])${name}($|[^\\w.-])`).test(text)
   if (word('rm') && (option('rR') || /--rec/.test(text)) && (option('f') || /--f/.test(text))) return true
@@ -267,7 +268,7 @@ function judgeText(text, place, depth, firstJoin = '') {
     }
     if (place.ledger.cds === cds) place.ledger.leading = false
   }
-  return (read.unread || NOT_AS_A_SHELL.test(text)) && namesRefused(text) ? unread : null
+  return (read.unread || NOT_AS_A_SHELL.test(text.replace(/\\\n/g, ''))) && namesRefused(text) ? unread : null
 }
 
 /** At most `MAX_EXCERPT_CHARS` printable characters of the command that was refused. */

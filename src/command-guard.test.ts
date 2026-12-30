@@ -1352,12 +1352,21 @@ describe('the command guard hook as Claude Code runs it', () => {
         "echo `true #`; git pu's'h --for'ce'",
         'git pu``sh origin main --fo``rce',
         'echo `true #`; git push --fo\\\nrce',
+        // A line continuation inside the word `case` does not hide it, nor a `$` in front of a quote an option.
+        'echo "$(ca\\\nse a in a) git push --force;; esac)"',
+        'echo "$(ca\\\nse a in a) rm -rf /tmp/x;; esac)"',
+        "echo `git push origin main \\$'-f'`",
+        "echo `rm \\$'-rf' /home/u/work`",
+        'echo `true #`; git push origin main $"-f"',
+        // Brackets that balance let the reader finish: the word `case` alone makes it unread.
+        "case x in (x) echo 'git stash';; esac",
         // What only mentions a name is refused too, in a command with a backtick or `case`.
         'echo `date` # then git push --force',
         "echo `date`; echo 'git stash'",
         "case $x in a) echo 'use --hard';; esac",
         "cat <<'EOF'\ngit push --force\nEOF\necho `date`",
-        'git commit -m "fix `rm -rf` handling"'
+        'git commit -m "fix `rm -rf` handling"',
+        "git commit -m 'fix `rm -rf` handling'"
       ],
       'not-read'
     )
@@ -1383,6 +1392,7 @@ describe('the command guard hook as Claude Code runs it', () => {
 
   it('compares with the git folder without case', () => {
     const place = { cwd: WORKTREE, roots: [WORKTREE], home: null, gitFolder: '/work/Store/Git' } as Parameters<Judge>[1]
-    expectAll(['rm -rf /work/store/git/objects', 'rm -rf /work/STORE', 'rm -rf /work/store/GIT'], 'rm-outside', { ...place, worktreeAt: () => '/work' } as Parameters<Judge>[1])
+    expectAll(['rm -rf /work/other/*'], null, { ...place, worktreeAt: () => '/work' } as Parameters<Judge>[1])
+    expectAll(['rm -rf /work/store/git/objects', 'rm -rf /work/STORE', 'rm -rf /work/store/GIT', 'rm -rf /work/store/*', 'rm -rf /work/store/g?t', 'rm -rf /work/STO*'], 'rm-outside', { ...place, worktreeAt: () => '/work' } as Parameters<Judge>[1])
   })
 })

@@ -594,7 +594,7 @@ The opposite also happens: a refusal of a harmless command. Known cases:
 - `rm -rf` of a path that a link leads to another repository, to `.git` or out of the worktree, also
   when the session reached its own worktree that way, and of a path that cannot be resolved.
 - A command with a backtick or `case`, or one not read to its end, whose quoted text, comment or
-  here-document only mentions a refused name: ``git commit -m "fix `rm -rf` handling"``, a commit
+  here-document only mentions a refused name: ``git commit -m 'fix `rm -rf` handling'``, a commit
   message in a here-document that holds a backtick and the words `git push --force`,
   ``echo `date` # then git stash``, `case $x in a) echo "use --hard";; esac`. Write `$( )` in place
   of backticks, run the parts apart, or put the text into a file with the Write tool and pass the
