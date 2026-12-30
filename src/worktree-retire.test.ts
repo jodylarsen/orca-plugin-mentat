@@ -249,6 +249,22 @@ describe('judgeWorktree', () => {
     assert.deepEqual(reasonsOf(named), [])
   })
 
+  it('matches a hold by the folder\'s name as well as Orca\'s display name', () => {
+    const rows = [wt({ name: 'Display Name', path: '/w/agentic-dev/folder-name' })]
+    for (const entry of ['agentic-dev/Display Name', 'agentic-dev/folder-name']) {
+      const f = facts({ holds: new Set([entry]) }, rows)
+      f.git.set('/w/agentic-dev/folder-name', git())
+      assert.ok(judgeWorktree(f, rows[0]).reasons.some((r) => r.code === 'hold'), entry)
+    }
+  })
+
+  it('binds a closing Setup shell\'s connection to the plan', () => {
+    const f = facts({ terminals: [term({ handle: 'setup', title: 'Setup', connected: true })], finished: new Set(['agentic-dev/done-one']) })
+    assert.deepEqual(judgeWorktree(f, f.worktrees[0]).closeConnected, ['setup'])
+    const g = facts({ terminals: [term({ handle: 'setup', title: 'Setup', connected: false })] })
+    assert.deepEqual(judgeWorktree(g, g.worktrees[0]).closeConnected, [])
+  })
+
   it('refuses when Orca and git disagree about the branch', () => {
     const f = facts()
     f.git.set('/w/agentic-dev/done-one', git({ branch: 'other' }))

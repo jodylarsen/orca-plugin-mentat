@@ -95,6 +95,8 @@ export interface Verdict {
   reasons: Reason[]
   /** Terminals this tool may close: disconnected, orphaned, or a finished Setup shell. Empty for a keep. */
   closeTerminals: string[]
+  /** The part of `closeTerminals` that is connected (a finished Setup shell): bound to the plan like the rest. */
+  closeConnected: string[]
   /** Connected terminals left alone; Orca stops them with the worktree. */
   connected: string[]
 }
@@ -115,7 +117,9 @@ export const namesOneWorktree = (entry: string): boolean => path.isAbsolute(entr
 
 /** Whether `entry` names this worktree exactly: `repo/name`, or its path. */
 function namesWorktree(entry: string, w: WorktreeRow): boolean {
-  return path.isAbsolute(entry) ? path.resolve(entry) === path.resolve(w.path) : lower(entry) === lower(keyOf(w))
+  if (path.isAbsolute(entry)) return path.resolve(entry) === path.resolve(w.path)
+  // By Orca's display name or by the folder's name: a hold must not stop matching when the two differ.
+  return lower(entry) === lower(keyOf(w)) || lower(entry) === lower(`${w.repo}/${path.basename(w.path)}`)
 }
 
 /** Holds also take a whole repository, by its name or by the slug a paused project has. */
@@ -170,6 +174,7 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
   if ([...facts.holds].some((h) => holdsWorktree(h, w))) add('hold', 'under a documented hold')
   if (w.kind !== 'git') add('not-git', `a ${w.kind}, not a git worktree`)
   if (w.isArchived) add('archived', 'already archived')
+  if (facts.worktrees.some((o) => o !== w && path.resolve(o.path).startsWith(path.resolve(w.path) + path.sep))) add('contains-worktree', 'another worktree lies inside this folder; removing it would destroy that one')
 
   const finished = [...facts.finished].some((f) => namesWorktree(f, w))
   const g = facts.git.get(w.path)
@@ -181,6 +186,7 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
   const mine = facts.terminals.filter((t) => sameFolder(t.worktreePath || '/\0', w.path))
   if (w.agents.some(isLiveAgent)) add('live-agent', 'an agent that is not done (working, waiting, blocked or unknown)')
   const close: string[] = []
+  const closeConnected: string[] = []
   const connected: string[] = []
   for (const t of mine) {
     if (!t.connected) {
@@ -192,11 +198,14 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
     else if (!facts.asksRead) add('asks-unread', 'open asks could not be read')
     else if (facts.pendingAskHandles.has(t.handle)) add('open-ask', `terminal ${t.handle} has an open ask`)
     // A finished Setup shell is closed here; a connected agent is only reported, and Orca stops it with the worktree.
-    if (t.title === SETUP_TITLE && finished && !w.agents.some(isLiveAgent)) close.push(t.handle)
+    if (t.title === SETUP_TITLE && finished && !w.agents.some(isLiveAgent)) {
+      close.push(t.handle)
+      closeConnected.push(t.handle)
+    }
     else connected.push(t.handle)
   }
   const keep = reasons.length > 0
-  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, connected }
+  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, closeConnected: keep ? [] : closeConnected, connected }
 }
 
 /** The folder a terminal title names when it is a workspace folder (`user@host:~/…/workspaces/<repo>/<name>`), as `<repo>/<name>`; null for any other title. */
@@ -206,17 +215,27 @@ export function titleWorkspace(title: string): string | null {
 }
 
 /** Disconnected orphaned terminals whose title names a workspace folder that no worktree of Orca's is. */
-export function orphanTerminals(worktrees: readonly WorktreeRow[], terminals: readonly TerminalRow[]): TerminalRow[] {
+export function orphanTerminals(worktrees: readonly WorktreeRow[], terminals: readonly TerminalRow[], skip: (repoAndName: string) => boolean = () => false): TerminalRow[] {
   return terminals.filter((t) => {
     if (!t.orphaned || t.connected || t.worktreePath !== '') return false
     const folder = titleWorkspace(t.title)
-    return folder !== null && !worktrees.some((w) => w.path.endsWith(`/${folder}`))
+    return folder !== null && !skip(folder) && !worktrees.some((w) => w.path.endsWith(`/${folder}`))
   })
+}
+
+/** An orphan of a held or protected repository's folder is left alone, like its worktrees. */
+export function orphanSkip(facts: Pick<RetireFacts, 'holds' | 'allowProtected'>): (repoAndName: string) => boolean {
+  const allowed = new Set([...facts.allowProtected].map(lower))
+  return (folder) => {
+    const [repo, name] = folder.split('/')
+    const stub = { repo, name, path: `/${folder}` } as WorktreeRow
+    return [...facts.holds].some((h) => holdsWorktree(h, stub)) || (PROTECTED_REPOS.some((p) => lower(p) === lower(repo)) && !allowed.has(lower(repo)))
+  }
 }
 
 /** Judges every worktree and finds the orphaned terminals whose worktree is gone. */
 export function planRetirement(facts: RetireFacts): Plan {
-  return { verdicts: facts.worktrees.map((w) => judgeWorktree(facts, w)), orphans: orphanTerminals(facts.worktrees, facts.terminals) }
+  return { verdicts: facts.worktrees.map((w) => judgeWorktree(facts, w)), orphans: orphanTerminals(facts.worktrees, facts.terminals, orphanSkip(facts)) }
 }
 
 /** What a retirement is bound to besides the verdict: the exact worktree, its branch and the commit. */
@@ -233,7 +252,7 @@ export function planFingerprint(plan: Plan, who: ReadonlyMap<string, PlannedIden
       .filter((v) => v.verdict === 'retire')
       .map((v) => {
         const i = who.get(v.path)
-        return `retire ${v.path} ${i?.id ?? ''} ${i?.branch ?? ''} ${i?.tip ?? ''} ${[...v.closeTerminals].sort().join(',')}|${[...v.connected].sort().join(',')}`
+        return `retire ${v.path} ${i?.id ?? ''} ${i?.branch ?? ''} ${i?.tip ?? ''} ${[...v.closeTerminals].sort().join(',')}|${[...v.closeConnected].sort().join(',')}|${[...v.connected].sort().join(',')}`
       }),
     ...plan.orphans.map((o) => `orphan ${o.handle}`)
   ].sort()

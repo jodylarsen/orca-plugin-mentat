@@ -73,7 +73,9 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
   }
   // The branch's own log: a worker's commit, merge or rebase. A branch only created has none.
   const log = f.branch === '' ? null : await out(git, worktreePath, ['reflog', 'show', '--format=%gs', `refs/heads/${f.branch}`, '--'])
-  const ownWork = log === null ? null : /^(commit|merge|rebase|cherry-pick|revert|pull|am)\b/m.test(log)
+  // Only entries that make work count: a commit, a cherry-pick, a revert, a patch, a merge that is not a fast-forward.
+  // Bringing a branch up to date (fast-forward, pull, rebase) is no work: the worker's own commits are in the log already.
+  const ownWork = log === null ? null : log.split('\n').some((l) => /^(commit|cherry-pick|revert|am)\b/.test(l) || (/^merge\b/.test(l) && !/fast-forward/i.test(l)))
   const live = base === null ? null : await liveTip(git, ask, worktreePath, base)
   const after = await refTip()
   return {

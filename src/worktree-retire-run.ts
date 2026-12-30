@@ -14,6 +14,7 @@ import {
   entryMatches,
   judgeWorktree,
   namesOneWorktree,
+  orphanSkip,
   orphanTerminals,
   planFingerprint,
   parseTerminals,
@@ -112,7 +113,8 @@ async function readAsks(deps: RetireDeps, terminals: readonly TerminalRow[]): Pr
     const inbox = await deps.cli(['orchestration', 'inbox', '--pending-questions', '--limit', String(INBOX_LIMIT)])
     // A list that is not an array, or is as long as the limit, may be cut: then it is not read.
     if (!isRecord(inbox) || !Array.isArray(inbox.messages) || inbox.messages.length >= INBOX_LIMIT || inbox.truncated === true) return { read: false, handles: new Set() }
-    if (inbox.messages.some((m) => !isRecord(m))) return { read: false, handles: new Set() }
+    // Every message must say who it is from and to: a handle in either marks the terminal as asked.
+    if (inbox.messages.some((m) => !isRecord(m) || typeof m.id !== 'string' || typeof m.from !== 'string' || typeof m.to !== 'string')) return { read: false, handles: new Set() }
     // Handles named in any open owner question; over-matching only keeps more worktrees.
     const text = JSON.stringify(inbox)
     return { read: true, handles: new Set(terminals.map((t) => t.handle).filter((h) => text.includes(h))) }
@@ -151,21 +153,39 @@ function makeCanon(deps: RetireDeps): (p: string) => string {
 /** An entry as the judgement sees it: an absolute path with its links resolved. */
 const canonEntry = (canon: (p: string) => string, entry: string): string => (path.isAbsolute(entry) ? canon(entry) : entry)
 
+/** Orca's two lists, whole: a list at its limit may be cut, and every row must carry its safety fields. */
+async function readLists(deps: RetireDeps): Promise<{ worktrees: WorktreeRow[]; terminals: TerminalRow[] }> {
+  const canon = makeCanon(deps)
+  const worktreeRows = parseWorktrees(await deps.cli(['worktree', 'ps', '--limit', String(LIST_LIMIT)]))
+  if (worktreeRows.length >= LIST_LIMIT) throw new Error('the worktree list may be cut at its limit: nothing is judged on part of it')
+  const worktrees = worktreeRows.map((w) => ({ ...w, path: canon(w.path) }))
+  const paths = new Set<string>()
+  for (const w of worktrees) {
+    if (paths.has(w.path)) throw new Error(`two worktree rows are the same folder (${w.path}): nothing is judged on an ambiguous list`)
+    paths.add(w.path)
+  }
+  const terminalRows = parseTerminals(await deps.cli(['terminal', 'list', '--limit', String(LIST_LIMIT)]))
+  if (terminalRows.length >= LIST_LIMIT) throw new Error('the terminal list may be cut at its limit: nothing is judged on part of it')
+  return { worktrees, terminals: terminalRows.map((t) => ({ ...t, worktreePath: canon(t.worktreePath) })) }
+}
+
 /** Reads every fact; `only` limits the git reads to one worktree (the re-read before an act). Throws when Orca's lists cannot be read. */
 async function collect(deps: RetireDeps, request: RetireRequest, only?: string): Promise<RetireFacts> {
   const canon = makeCanon(deps)
-  const worktrees = parseWorktrees(await deps.cli(['worktree', 'ps', '--limit', String(LIST_LIMIT)])).map((w) => ({ ...w, path: canon(w.path) }))
-  const terminalRows = parseTerminals(await deps.cli(['terminal', 'list', '--limit', String(LIST_LIMIT)]))
-  if (terminalRows.length >= LIST_LIMIT) throw new Error('the terminal list may be cut at its limit: nothing is judged on part of it')
-  const terminals = terminalRows.map((t) => ({ ...t, worktreePath: canon(t.worktreePath) }))
+  // For the re-read, git (slow, and it asks the remote) comes first and Orca's volatile lists after, so what
+  // an agent or terminal did meanwhile is seen and not the other way round.
+  const early = only === undefined ? undefined : await deps.gitView(deps.git, canon(only)).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))
+  const { worktrees, terminals } = await readLists(deps)
   const asks = await readAsks(deps, terminals)
-  const wanted = worktrees.filter((w) => w.kind === 'git' && (only === undefined || w.path === canon(only)))
+  const wanted = only === undefined ? worktrees.filter((w) => w.kind === 'git') : []
   const views = await inPool(wanted, GIT_PARALLEL, async (w) => [w.path, await deps.gitView(deps.git, w.path).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))] as const)
+  const git = new Map(views)
+  if (only !== undefined && early !== undefined) git.set(canon(only), early)
   const abs = (entry: string): string => canonEntry(canon, entry)
   return {
     worktrees,
     terminals,
-    git: new Map(views),
+    git,
     pendingAskHandles: asks.handles,
     asksRead: asks.read,
     holds: new Set([...deps.readHolds(), ...request.holds].map(abs)),
@@ -198,6 +218,7 @@ interface Planned {
   /** The connected terminals and the terminals to close, as planned: nothing else is closed or left. */
   connected: string[]
   close: string[]
+  closeConnected: string[]
 }
 
 /** Reads the worktree again and returns its verdict, or why it is no longer what was planned. */
@@ -212,6 +233,7 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
   if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }
   if ([...verdict.connected].sort().join() !== [...planned.connected].sort().join()) return { ok: false, error: 'changed since the plan: its connected terminals differ' }
   // A terminal to close that was not in the plan is a new one: it is not closed unseen.
+  if ([...verdict.closeConnected].sort().join() !== [...planned.closeConnected].sort().join()) return { ok: false, error: 'changed since the plan: a terminal to close changed its connection' }
   if (verdict.closeTerminals.some((h) => !planned.close.includes(h))) return { ok: false, error: 'changed since the plan: a terminal appeared that the plan did not list' }
   return { ok: true, verdict, row, view }
 }
@@ -241,13 +263,12 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
   }
 }
 
-async function closeOrphan(deps: RetireDeps, handle: string): Promise<Applied> {
+async function closeOrphan(deps: RetireDeps, handle: string, skip: (folder: string) => boolean): Promise<Applied> {
   const label = `orphan ${handle}`
   try {
     // Look again, at the worktrees too: it may have reconnected, or its folder may be a worktree now.
-    const worktrees = parseWorktrees(await deps.cli(['worktree', 'ps', '--limit', String(LIST_LIMIT)])).map((w) => ({ ...w, path: makeCanon(deps)(w.path) }))
-    const terminals = parseTerminals(await deps.cli(['terminal', 'list', '--limit', String(LIST_LIMIT)]))
-    if (!orphanTerminals(worktrees, terminals).some((t) => t.handle === handle)) return { worktree: label, ok: false, closed: [], error: 'changed since the plan: no longer an orphaned, disconnected terminal of a folder that is no worktree' }
+    const { worktrees, terminals } = await readLists(deps)
+    if (!orphanTerminals(worktrees, terminals, skip).some((t) => t.handle === handle)) return { worktree: label, ok: false, closed: [], error: 'changed since the plan: no longer an orphaned, disconnected terminal of a folder that is no worktree' }
     await deps.cli(['terminal', 'close', '--terminal', handle])
     return { worktree: label, ok: true, closed: [handle] }
   } catch (err: unknown) {
@@ -266,13 +287,14 @@ export async function runRetirement(deps: RetireDeps, request: RetireRequest): P
   const staleHolds = deps.readHolds().filter((h) => !entryMatches('holds', canonEntry(canon, h), facts.worktrees))
   const applied: Applied[] = []
   if (request.apply) {
-    if (request.planHash !== planHash) throw new Error(`the plan is not the one you were shown (now ${planHash}, you gave ${request.planHash}): run a dry run again and read it`)
+    if (request.planHash !== planHash) throw new Error('the plan is not the one you were shown: run a dry run again and read it')
     for (const v of plan.verdicts) {
       if (v.verdict !== 'retire') continue
       const row = facts.worktrees.find((w) => w.path === v.path)!
-      applied.push(await retireOne(deps, request, { row, tip: tipOf(facts.git.get(v.path)), connected: v.connected, close: v.closeTerminals }))
+      applied.push(await retireOne(deps, request, { row, tip: tipOf(facts.git.get(v.path)), connected: v.connected, close: v.closeTerminals, closeConnected: v.closeConnected }))
     }
-    for (const o of plan.orphans) applied.push(await closeOrphan(deps, o.handle))
+    const skip = orphanSkip(facts)
+    for (const o of plan.orphans) applied.push(await closeOrphan(deps, o.handle, skip))
   }
   const results = applied.map((a) => `${a.ok ? 'DONE  ' : 'FAILED'} ${a.worktree}${a.error ? ` — ${a.error}` : ''}${a.warning ? ` — WARNING ${a.warning}` : ''}${!a.ok && a.closed.length ? ` (already closed: ${a.closed.join(', ')})` : ''}`)
   const header = renderPlan(plan, { apply: request.apply })

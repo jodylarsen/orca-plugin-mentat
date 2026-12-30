@@ -132,6 +132,14 @@ describe('readGitView on real repositories', () => {
     assert.equal(fresh.hasOwnWork, false, 'created from main, never committed to')
   })
 
+  it('does not take a branch that was only brought up to date for finished work', async () => {
+    g(main, 'worktree', 'add', '-b', 'idle', wt('idle'), 'HEAD~1')
+    g(wt('idle'), 'merge', '--ff-only', 'main')
+    const v = await readGitView(nodeGitRunner, wt('idle'))
+    assert.ok(!('error' in v))
+    assert.equal(v.hasOwnWork, false, 'a fast-forward is synchronization, not work')
+  })
+
   it('asks an origin given as a relative path without a leading dot from the checkout', async () => {
     const rel = path.join(root, 'relclone2')
     g(root, 'clone', path.join(root, 'origin.git'), rel)
