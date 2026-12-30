@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  # The version-bump workflow runs the required check on its bump commit this way.
+  workflow_dispatch:
   push:
     branches: [main]
 
