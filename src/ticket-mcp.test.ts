@@ -86,6 +86,13 @@ function setup(options: Parameters<typeof fakeGithub>[0] & { origin?: string; ti
   return { root, github, tools, publish, clock, recordFile, record: () => JSON.parse(fs.readFileSync(recordFile, 'utf8')) }
 }
 
+/** The lock files of the breakdown `export`. */
+const locksOf = (root: string): string[] => {
+  const folder = path.join(root, '.scratch', 'export')
+  return fs.readdirSync(folder).filter((name) => name.startsWith('publish.lock')).map((name) => path.join(folder, name))
+}
+const lockOf = (root: string, pid: number): string => path.join(root, '.scratch', 'export', `publish.lock.${pid}.${'a'.repeat(16)}`)
+
 const ticket = (key: string, blockedBy: string[] = []) => ({ key, title: `Ticket ${key}`, whatToBuild: `Build ${key}`, acceptance: [`check ${key}`, 'npm test'], blockedBy })
 const tickets = [ticket('ui', ['api', 'db']), ticket('db'), ticket('api', ['db'])]
 
@@ -372,21 +379,19 @@ describe('tickets_publish to GitHub', () => {
     await publish()
     assert.ok(second.refused)
     assert.equal(github.creates(), 3)
-    const lock = path.join(root, '.scratch', 'export', 'publish.lock')
-    fs.writeFileSync(lock, `${2 ** 30} 1000000`)
+    fs.writeFileSync(lockOf(root, 2 ** 30), '')
     assert.equal((await publish()).status, 'published')
-    assert.equal(fs.existsSync(lock), false)
+    assert.deepEqual(locksOf(root), [])
   })
 
-  it('keeps the lock of a publisher that is alive however long it takes, and of one that has not written its name yet', async () => {
+  it('keeps the lock of a publisher that is alive however long it takes', async () => {
     let refused = 0
     const s: ReturnType<typeof setup> = setup({
       before: async () => {
         if (refused > 0) return
         refused += 1
-        const lock = path.join(s.root, '.scratch', 'export', 'publish.lock')
         const then = new Date(Date.now() - 45_000)
-        fs.utimesSync(lock, then, then)
+        fs.utimesSync(locksOf(s.root)[0], then, then)
         s.clock.now += 11 * 60_000
         await assert.rejects(s.publish(), /being published by another call right now/)
         s.clock.now -= 11 * 60_000
@@ -395,25 +400,23 @@ describe('tickets_publish to GitHub', () => {
     await s.publish()
     assert.equal(refused, 1)
     assert.equal(s.github.creates(), 3)
-    const lock = path.join(s.root, '.scratch', 'export', 'publish.lock')
-    fs.writeFileSync(lock, '')
-    await assert.rejects(s.publish(), /being published by another call right now/)
-    const then = new Date(Date.now() - 15_000)
-    fs.utimesSync(lock, then, then)
-    assert.equal((await s.publish()).status, 'published')
   })
 
   it("stops when it has lost its lock, and leaves the new holder's where it is", async () => {
-    const other = `${process.pid}:another holder`
+    let other = ''
     const s: ReturnType<typeof setup> = setup({
       intercept: (args) => {
-        if (args[1] === 'create' && s.github.creates() === 2) fs.writeFileSync(path.join(s.root, '.scratch', 'export', 'publish.lock'), other)
+        if (args[1] === 'create' && s.github.creates() === 2) {
+          for (const lock of locksOf(s.root)) fs.rmSync(lock)
+          other = lockOf(s.root, process.pid)
+          fs.writeFileSync(other, '')
+        }
         return null
       }
     })
     await assert.rejects(s.publish(), /another call has taken over/)
     assert.equal(s.github.creates(), 2)
-    assert.equal(fs.readFileSync(path.join(s.root, '.scratch', 'export', 'publish.lock'), 'utf8'), other)
+    assert.deepEqual(locksOf(s.root), [other])
     assert.deepEqual(s.record().tickets.map((t: any) => [t.key, t.state]), [['db', 'created'], ['api', 'unknown']], 'the new holder looks for the second issue and does not make it again')
   })
 })

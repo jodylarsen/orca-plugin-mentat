@@ -6,7 +6,8 @@
  */
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { lockHolderText, tryLock, type HeldLock } from './lock-file.ts'
+import { lockHolderText, sleepSync, tryLock, type HeldLock } from './lock-file.ts'
+import { taskFileProblem } from './task-file-check.ts'
 import { renameWithRetry } from './pr-review.ts'
 
 export const TASK_STATUSES = ['pending', 'in_progress', 'completed', 'deleted'] as const
@@ -73,7 +74,8 @@ export const MAX_EXPLANATION_CHARS = 2_000
 export const MAX_OPEN_TASKS = 500
 export const MAX_PLAN_STEPS = 100
 
-const MAX_ID_CHARS = 10
+/** Numbers of tasks have at most ten digits. */
+const MAX_TASK_NUMBER = 9_999_999_999
 const LOCK_WAIT_MS = 5_000
 const FILE_MODE = 0o600
 const DIR_MODE = 0o700
@@ -104,23 +106,23 @@ function text(value: unknown, name: string, max: number, required: boolean): str
   return value
 }
 
-function metadataOf(value: unknown): Record<string, unknown> | undefined {
+function metadataOf(value: unknown, name = 'metadata'): Record<string, unknown> | undefined {
   if (value === undefined) return undefined
   if (!isRecord(value)) throw new TaskRefused('metadata must be an object')
-  if (JSON.stringify(value).length > MAX_METADATA_CHARS) throw new TaskRefused(`metadata is longer than ${MAX_METADATA_CHARS} characters`)
+  if (JSON.stringify(value).length > MAX_METADATA_CHARS) throw new TaskRefused(`${name} is longer than ${MAX_METADATA_CHARS} characters`)
   return value
 }
 
-function statusOf(value: unknown, allowDone = false): TaskStatus {
+function statusOf(value: unknown, name = 'status', allowDone = false): TaskStatus {
   const status = allowDone && value === 'done' ? 'completed' : value
   if (typeof status !== 'string' || !(TASK_STATUSES as readonly string[]).includes(status)) {
-    throw new TaskRefused(`status must be one of ${TASK_STATUSES.join(', ')}${allowDone ? ' (or done)' : ''}`)
+    throw new TaskRefused(`${name} must be one of ${TASK_STATUSES.join(', ')}${allowDone ? ' (or done)' : ''}`)
   }
   return status as TaskStatus
 }
 
 function idOf(value: unknown, name = 'taskId'): string {
-  if (typeof value !== 'string' || !/^[0-9]{1,10}$/.test(value) || value.length > MAX_ID_CHARS) throw new TaskRefused(`${name} must be a task number as text`)
+  if (typeof value !== 'string' || !/^[0-9]{1,10}$/.test(value)) throw new TaskRefused(`${name} must be a task number as text`)
   return value
 }
 
@@ -147,8 +149,15 @@ function find(file: TaskFile, id: string): Task {
 // Operations: each returns a new file and leaves the one it was given as it was
 // ---------------------------------------------------------------------------
 
-function newTask(number: number, scope: TaskScope, subject: string, createdBy: string, now: number): Task {
-  return { id: String(number), subject, description: '', status: 'pending', blocks: [], blockedBy: [], scope, workKey: workKeyOf(scope), createdBy, createdAt: now, updatedAt: now }
+/** The file's next number, never one a task has already. */
+function nextIdOf(file: TaskFile): string {
+  const id = String(file.nextId)
+  if (!Number.isSafeInteger(file.nextId) || file.nextId < 1 || file.nextId > MAX_TASK_NUMBER || file.tasks.some((t) => t.id === id)) throw new TaskRefused(`no task was made: the next task number, ${id}, cannot be used`)
+  return id
+}
+
+function newTask(file: TaskFile, scope: TaskScope, subject: string, createdBy: string, now: number): Task {
+  return { id: nextIdOf(file), subject, description: '', status: 'pending', blocks: [], blockedBy: [], scope, workKey: workKeyOf(scope), createdBy, createdAt: now, updatedAt: now }
 }
 
 export function createTask(
@@ -164,7 +173,7 @@ export function createTask(
   const description = text(input.description, 'description', MAX_DESCRIPTION_CHARS, false) ?? ''
   const activeForm = text(input.activeForm, 'activeForm', MAX_ACTIVE_FORM_CHARS, false)
   const metadata = metadataOf(input.metadata)
-  const task: Task = { ...newTask(file.nextId, scope, subject, createdBy, now), description, ...(activeForm === undefined ? {} : { activeForm }), ...(metadata === undefined ? {} : { metadata }) }
+  const task: Task = { ...newTask(file, scope, subject, createdBy, now), description, ...(activeForm === undefined ? {} : { activeForm }), ...(metadata === undefined ? {} : { metadata }) }
   const next = { ...file, nextId: file.nextId + 1, tasks: [...file.tasks, task] }
   checkCapacity(file, next)
   return { file: next, task }
@@ -247,9 +256,8 @@ export function updateTask(file: TaskFile, input: unknown, now: number): { file:
   // Metadata keys are merged, as the agent tools do; a key set to null is removed.
   const metadata = metadataOf(input.metadata)
   if (metadata !== undefined) {
-    const merged = { ...(current.metadata ?? {}), ...metadata }
-    for (const key of Object.keys(merged)) if (merged[key] === null) delete merged[key]
-    set('metadata', merged)
+    const merged = Object.fromEntries(Object.entries({ ...current.metadata, ...metadata }).filter(([, value]) => value !== null))
+    set('metadata', metadataOf(merged, 'metadata with the keys the task has already'))
   }
   const blocks = input.addBlocks === undefined ? [] : idList(input.addBlocks, 'addBlocks')
   const blockedBy = input.addBlockedBy === undefined ? [] : idList(input.addBlockedBy, 'addBlockedBy')
@@ -275,7 +283,7 @@ interface PlanStep {
 function planStep(raw: unknown, at: string): PlanStep {
   if (!isRecord(raw)) throw new TaskRefused(`${at} must be an object`)
   onlyKeys(raw, ['subject', 'status', 'description', 'activeForm'], at)
-  const status = statusOf(raw.status ?? 'pending', true)
+  const status = statusOf(raw.status, `${at} status`, true)
   if (status === 'deleted') throw new TaskRefused(`${at} cannot be deleted: leave a step out of the plan to delete it`)
   const description = text(raw.description, `${at} description`, MAX_DESCRIPTION_CHARS, false)
   const activeForm = text(raw.activeForm, `${at} activeForm`, MAX_ACTIVE_FORM_CHARS, false)
@@ -301,6 +309,8 @@ export function replacePlan(file: TaskFile, scope: TaskScope, input: unknown, cr
   const explanation = text(input.explanation, 'explanation', MAX_EXPLANATION_CHARS, false)
   const steps = input.steps.map((raw, index) => planStep(raw, `step ${index + 1}`))
   const key = workKeyOf(scope)
+  // Tasks are told apart by number from here on.
+  if (new Set(file.tasks.map((t) => t.id)).size < file.tasks.length) throw new TaskRefused('no plan was stored: two tasks have the same number')
   const mine = file.tasks.filter((t) => t.workKey === key && t.status !== 'deleted')
   const taken = new Set<string>()
   const kept = steps.map((step) => {
@@ -317,7 +327,7 @@ export function replacePlan(file: TaskFile, scope: TaskScope, input: unknown, cr
     const same = kept[i]
     if (same) planned.push({ ...find(next, same.id), ...change })
     else {
-      const task = { ...newTask(next.nextId, scope, step.subject, createdBy, now), ...change }
+      const task = { ...newTask(next, scope, step.subject, createdBy, now), ...change }
       next = { ...next, nextId: next.nextId + 1 }
       planned.push(task)
     }
@@ -343,10 +353,6 @@ const safeName = (project: string): string => {
 export const tasksDir = (stateDir: string): string => path.join(stateDir, 'tasks')
 export const taskFilePath = (stateDir: string, project: string): string => path.join(tasksDir(stateDir), `${safeName(project)}.json`)
 
-function isTaskFile(raw: unknown): raw is TaskFile {
-  return isRecord(raw) && raw.schema === 1 && typeof raw.project === 'string' && typeof raw.nextId === 'number' && isRecord(raw.explanations) && Array.isArray(raw.tasks)
-}
-
 /** The text of the project's file, or null when there is none. */
 function readText(file: string): string | null {
   try {
@@ -365,20 +371,17 @@ function parseTaskFile(text: string | null, file: string, project: string): Task
   try {
     parsed = JSON.parse(text)
   } catch {
-    // refused below
+    // undefined, which no JSON text gives
   }
-  if (isTaskFile(parsed)) return parsed
-  throw new TaskRefused(`the task file for this project is damaged (${parsed === undefined ? 'it is not JSON' : 'it has an unknown shape'}), and no task was read or changed. Every task call is refused until the owner repairs ${file} or moves it away; without it the list starts again from task 1.`)
+  const problem = parsed === undefined ? 'it is not JSON' : taskFileProblem(parsed, project)
+  if (problem === null) return parsed as TaskFile
+  throw new TaskRefused(`the task file for this project is damaged (${problem}), and no task was read or changed. Every task call is refused until the owner repairs ${file} or moves it away; without it the list starts again from task 1.`)
 }
 
 /** The project's file, or an empty list when there is none. A file that cannot be read or is damaged is refused. */
 export const readTaskFile = (file: string, project: string): TaskFile => parseTaskFile(readText(file), file, project)
 
-const sleepSync = (ms: number): void => {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-}
-
-/** Runs `fn` holding the project's lock. Waits for a holder that is alive, never longer than `waitMs`. */
+/** Runs `fn` holding the lock. Waits for a holder that is alive, never longer than `waitMs`. */
 function withLock<T>(lockFile: string, waitMs: number, fn: (lock: HeldLock) => T): T {
   const deadline = Date.now() + waitMs
   let lock: HeldLock | null = null
@@ -403,14 +406,20 @@ function withLock<T>(lockFile: string, waitMs: number, fn: (lock: HeldLock) => T
 
 let tmpCounter = 0
 
-/** Replaces the file in one step, when `mayCommit` still holds right before it. */
-function writeAtomic(file: string, value: unknown, mayCommit: () => boolean): void {
+/**
+ * Replaces the file in one step, when it still has the text this change was made from (`before`; null for
+ * no file). The look and the rename are one step under a lock of their own: a writer whose first lock was
+ * removed by hand can then not get between them, and whoever comes second finds another text and is refused.
+ */
+function commit(file: string, before: string | null, value: TaskFile, waitMs: number, isMine: () => boolean): void {
   tmpCounter += 1
   const tmp = `${file}.tmp.${process.pid}.${tmpCounter}`
   try {
     fs.writeFileSync(tmp, `${JSON.stringify(value, null, 1)}\n`, { encoding: 'utf8', mode: FILE_MODE })
-    if (!mayCommit()) throw new TaskRefused('another session changed the tasks at the same time, so this change was not stored; call again')
-    renameWithRetry(tmp, file)
+    withLock(`${file}.commit`, waitMs, (step) => {
+      if (!isMine() || !step.isMine() || readText(file) !== before) throw new TaskRefused('another session changed the tasks at the same time, so this change was not stored; call again')
+      renameWithRetry(tmp, file)
+    })
   } catch (err) {
     fs.rmSync(tmp, { force: true })
     throw err
@@ -420,8 +429,8 @@ function writeAtomic(file: string, value: unknown, mayCommit: () => boolean): vo
 /**
  * Reads the project's file inside its lock, lets `fn` change it, and writes the result when it is another
  * file than the one read. Every change of a task file goes through here: several sessions write one file.
- * A writer that lost its lock, or whose file was changed under it, stores nothing and is refused.
- * `fn` must not call out to anything slow.
+ * A writer that lost its lock, or whose file was changed under it, stores nothing and is refused, and so
+ * is a result that the next call would refuse to read. `fn` must not call out to anything slow.
  */
 export function changeTaskFile<T>(stateDir: string, project: string, fn: (file: TaskFile) => { file: TaskFile; result: T }, waitMs: number = LOCK_WAIT_MS): T {
   fs.mkdirSync(tasksDir(stateDir), { recursive: true, mode: DIR_MODE })
@@ -430,7 +439,10 @@ export function changeTaskFile<T>(stateDir: string, project: string, fn: (file: 
     const text = readText(file)
     const before = parseTaskFile(text, file, project)
     const { file: after, result } = fn(before)
-    if (after !== before) writeAtomic(file, after, () => lock.isMine() && readText(file) === text)
+    if (after === before) return result
+    const problem = taskFileProblem(after, project)
+    if (problem) throw new TaskRefused(`this change was not stored, because it would damage the task file: ${problem}`)
+    commit(file, text, after, waitMs, lock.isMine)
     return result
   })
 }

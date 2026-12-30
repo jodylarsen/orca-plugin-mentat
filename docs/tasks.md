@@ -98,17 +98,32 @@ case the register alone could not detect.
   out (`tickets_publish` to GitHub, `pr_open`) refuse (`outwardProblem`). Tasks go to the session's repository.
 - The store (`src/task-store.ts`) is plain Node (`node:` imports only, `.ts` suffixes), like the
   `pr-review*` files, because Node runs it without Orca's loader.
-- Writes take a lock file created exclusively (`src/lock-file.ts`), read the file inside the lock,
-  change it and write it by temporary file and rename. Processes of several sessions write the same
-  project's file, so every change is a read-modify-write inside the lock. A lock is taken over only when
-  its process has ended or the machine was started since, never for its age: a suspended writer goes on
-  where it stopped. Right before the rename a writer checks that the lock is still its own and the file is
-  the one it read; if not, it stores nothing and says to call again. A call waits at most 5 seconds and
-  then names the process and the lock file. When that process id now belongs to another program, the owner
-  removes the lock file.
+- Processes of several sessions write the same project's file, so every change is a read-modify-write inside a
+  lock (`src/lock-file.ts`): read the file, change it, write it by temporary file and rename.
+  - **The lock.** Each process that wants it puts down a claim, a file of its own named
+    `<file>.lock.<process id>.<random>`, and then looks for other claims. It has the lock only when no other
+    process that is alive has one; else it takes its claim back. No name is used twice, so clearing the claim of a
+    process that has ended can never remove a claim made since: a late takeover removes nothing that is live. A claim
+    counts as abandoned only when its process has ended or the machine was started since, never for its age: a
+    suspended writer goes on where it stopped.
+  - **The commit.** The last look (the claim is still there, the file has the very text this change was made from)
+    and the rename are one step under a second lock of the same kind, `<file>.commit`. So also a writer whose first
+    claim was removed by hand cannot overwrite a newer file: it stores nothing and says to call again. The
+    text is compared and not a revision number, since that notices every change, also one made by hand.
+  - **What is left.** Two processes could still write at once when one is taken for dead while it lives: when they
+    share the state folder but do not see each other's processes (two containers, two machines), or when the clock is
+    set forward by more than a minute in the milliseconds a claim is held; or when somebody removes both claims by
+    hand in the middle of a commit. A program that edits the file without the lock is outside all of this.
+  - A call waits at most 5 seconds for each lock and then names the process and its claim file. When that process id
+    now belongs to another program, the owner removes the file.
+- Every step of `task_plan` needs a status; a plan with one missing is refused whole. Metadata may have 8000
+  characters with the keys the task has already.
 - A project may have 500 open tasks (`pending` or `in_progress`). Completed and deleted ones do not count.
-- A file that cannot be read or is damaged is never replaced by an empty list. It stays where it is, and
-  **every task call of that project is refused**, with the path in the refusal, until the owner acts:
+- The whole file is checked at every read and before every write (`src/task-file-check.ts`): the form of each task,
+  each number there once, `nextId` above all of them, each dependency on both of its tasks and none in a circle or
+  on a deleted task. With one of these broken, a plan could take the place of another session's tasks.
+- A file that cannot be read or is damaged by these rules is never replaced by an empty list. It stays where it is, and
+  **every task call of that project is refused**, with the path and what is wrong in the refusal, until the owner acts:
   repair the JSON, or restore the file from a backup. Moving the file away also ends the refusals, but the
   list then starts again from task 1, so numbers used before come back.
 - The leader's digest is code: `src/task-join.ts` (pure) takes the project's tasks and the driver's

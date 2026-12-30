@@ -1,31 +1,41 @@
 /**
- * A lock between processes: a file created exclusively that names its holder. A holder that is alive keeps
- * its lock however old it is, because a process that was suspended goes on where it stopped. So that no
- * takeover can lose work, a holder asks `isMine` right before it commits anything.
+ * A lock between processes. Whoever wants it puts down a claim, a file of its own beside the locked one
+ * (`<lock>.<process id>.<random>`), and then looks: it has the lock only when no other claim of a live
+ * process is there. Of two that come at once at least one sees the other, and gives way.
+ *
+ * No name is ever used twice, so clearing the claim of a process that has ended can never hit a claim that
+ * was made since: a takeover removes nothing that is live. A holder that is alive keeps the lock however
+ * old it is, because a process that was suspended goes on where it stopped. A holder asks `isMine` before
+ * it commits anything, for the case that somebody removed its claim by hand.
  * Node runs this without Orca's loader: `node:` builtins only and `.ts` suffixes.
  */
 import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 
 export interface HeldLock {
-  /** Whether the file still names this holder. False after somebody removed it or took it over. */
+  /** Whether this holder's claim is still there. False after somebody removed it. */
   isMine: () => boolean
-  /** Removes the file when it is still this holder's, and nothing else. */
+  /** Removes this holder's claim, and nothing else. */
   release: () => void
 }
 
-/** How long a lock that names no process is left alone: its holder has created it and not written it yet. */
-export const UNNAMED_GRACE_MS = 10_000
 /** Room for a clock that was set after the start of the machine. */
 const BOOT_MARGIN_MS = 60_000
 const FILE_MODE = 0o600
+/** How often two that gave way to each other try again before the lock counts as taken. */
+const MAX_TRIES = 5
+const CLAIM_RE = /^\.([1-9]\d{0,9})\.[0-9a-f]{16}$/
 
-interface Holder {
-  text: string
-  /** Null when the file names no process. */
+interface Claim {
+  file: string
+  /** Null when the name is none this module gives: whose it is cannot be told, so it holds the lock. */
   pid: number | null
-  changedAt: number
+}
+
+export const sleepSync = (ms: number): void => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
 function processAlive(pid: number): boolean {
@@ -37,77 +47,61 @@ function processAlive(pid: number): boolean {
   }
 }
 
-/** Who holds the lock, or null when nobody does. Throws when the file is there and cannot be read. */
-function holderOf(file: string): Holder | null {
-  try {
-    const text = fs.readFileSync(file, 'utf8')
-    const pid = Number(/^(\d{1,10})\b/.exec(text)?.[1] ?? 0)
-    return { text, pid: pid > 0 ? pid : null, changedAt: fs.statSync(file).mtimeMs }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw err
-  }
+function claimsOn(lock: string): Claim[] {
+  const dir = path.dirname(lock)
+  const name = path.basename(lock)
+  return fs
+    .readdirSync(dir)
+    .filter((entry) => entry === name || entry.startsWith(`${name}.`))
+    .map((entry) => ({ file: path.join(dir, entry), pid: Number(CLAIM_RE.exec(entry.slice(name.length))?.[1] ?? 0) || null }))
 }
 
-/** Whether the holder is certainly gone: its process has ended, or the machine was started after it took the lock. */
-function isAbandoned(holder: Holder): boolean {
-  if (holder.pid === null) return Date.now() - holder.changedAt > UNNAMED_GRACE_MS
-  const bootedAt = Date.now() - os.uptime() * 1000
-  return !processAlive(holder.pid) || holder.changedAt < bootedAt - BOOT_MARGIN_MS
+/** Whether the claim's process is certainly gone: it has ended, or the machine was started after the claim was made. */
+function isAbandoned({ file, pid }: Claim): boolean {
+  if (pid === null) return false
+  if (!processAlive(pid)) return true
+  const madeAt = fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs
+  // A claim that is gone by now was released.
+  return madeAt === undefined || madeAt < Date.now() - os.uptime() * 1000 - BOOT_MARGIN_MS
 }
 
-/** Takes an abandoned lock away. True when the name may be free now. */
-function clearAbandoned(file: string): boolean {
-  const holder = holderOf(file)
-  if (!holder) return true
-  if (!isAbandoned(holder)) return false
-  // Renamed, not removed: of two that find it abandoned only one can move it, and a lock taken in between is put back.
-  const aside = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.stale`
-  try {
-    fs.renameSync(file, aside)
-    if (fs.readFileSync(aside, 'utf8') !== holder.text) fs.linkSync(aside, file)
-  } catch {
-    // Another process moved it first, or took the lock: whoever lost it learns so from `isMine`.
-  }
-  fs.rmSync(aside, { force: true })
-  return true
+/** The claims that hold the lock, without `mine`. Those of processes that are gone are cleared away. */
+function liveClaims(lock: string, mine?: string): Claim[] {
+  return claimsOn(lock).filter((claim) => {
+    if (claim.file === mine) return false
+    if (!isAbandoned(claim)) return true
+    fs.rmSync(claim.file, { force: true })
+    return false
+  })
 }
 
-function create(file: string): HeldLock | null {
-  const token = `${process.pid}:${randomBytes(8).toString('hex')}`
-  try {
-    fs.writeFileSync(file, token, { flag: 'wx', mode: FILE_MODE })
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return null
-    throw err
-  }
-  const isMine = (): boolean => {
+/** Takes the lock, or returns null when another process holds it. Throws when the claim cannot be made or the folder not be read. */
+export function tryLock(lock: string): HeldLock | null {
+  for (let i = 0; i < MAX_TRIES; i++) {
+    if (liveClaims(lock).length > 0) return null
+    const file = `${lock}.${process.pid}.${randomBytes(8).toString('hex')}`
+    const release = (): void => fs.rmSync(file, { force: true })
+    fs.writeFileSync(file, '', { flag: 'wx', mode: FILE_MODE })
+    let isTaken = true
     try {
-      return fs.readFileSync(file, 'utf8') === token
-    } catch {
-      return false
+      isTaken = liveClaims(lock, file).length > 0
+    } finally {
+      if (isTaken) release()
     }
+    const isMine = (): boolean => fs.existsSync(file)
+    if (!isTaken && isMine()) return { isMine, release }
+    sleepSync(1 + Math.floor(Math.random() * 10))
   }
-  return {
-    isMine,
-    release: () => {
-      if (isMine()) fs.rmSync(file, { force: true })
-    }
-  }
-}
-
-/** Takes the lock, or returns null when another process holds it. Throws when the file cannot be made or read. */
-export function tryLock(file: string): HeldLock | null {
-  return create(file) ?? (clearAbandoned(file) ? create(file) : null)
+  return null
 }
 
 /** The holder of a lock as a refusal names it, with what the owner can do when that process is no Mentat server. */
-export function lockHolderText(file: string): string {
-  let pid: number | null = null
+export function lockHolderText(lock: string): string {
+  let holder: Claim | undefined
   try {
-    pid = holderOf(file)?.pid ?? null
+    holder = claimsOn(lock).find((claim) => !isAbandoned(claim))
   } catch {
     // named as unknown
   }
-  return `${pid === null ? 'an unknown process' : `process ${pid}`} holds ${file}; if that is no Mentat server any more, the owner removes the file`
+  return `${holder?.pid ? `process ${holder.pid}` : 'an unknown process'} holds ${holder?.file ?? lock}; if that is no Mentat server any more, the owner removes the file`
 }

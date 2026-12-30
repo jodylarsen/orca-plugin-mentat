@@ -134,6 +134,20 @@ describe('task store: updating', () => {
   })
 })
 
+describe('task store: the size of metadata', () => {
+  it('counts what the task has already, so that no number of updates makes it grow past the limit', () => {
+    let file = made(emptyTaskFile('acme/app'), 'a')
+    const add = (key: string, value: unknown): void => {
+      file = updateTask(file, { taskId: '1', metadata: { [key]: value } }, now).file
+    }
+    add('a', 'x'.repeat(5_000))
+    assert.throws(() => add('b', 'x'.repeat(5_000)), (err: Error) => err instanceof TaskRefused && /metadata with the keys the task has already is longer than 8000/.test(err.message))
+    assert.deepEqual(Object.keys(getTask(file, '1').metadata ?? {}), ['a'])
+    file = updateTask(file, { taskId: '1', metadata: { a: null, b: 'x'.repeat(5_000) } }, now).file
+    assert.deepEqual(Object.keys(getTask(file, '1').metadata ?? {}), ['b'], 'a key removed in the same call makes room')
+  })
+})
+
 describe('task store: replacing the whole list', () => {
   const plan = (file: TaskFile, steps: Array<{ subject: string; status: string; activeForm?: string }>, who: TaskScope = scope): TaskFile =>
     replacePlan(file, who, { steps, explanation: 'why' }, 'codex', now).file
@@ -193,6 +207,26 @@ describe('task store: replacing the whole list', () => {
     assert.throws(() => plan(file, [{ subject: '', status: 'pending' }]), TaskRefused)
     assert.throws(() => plan(file, [{ subject: 'x', status: 'finished' }]), /status must be one of/)
   })
+
+  it('takes no step without a status, which would open completed work again, and then changes no step', () => {
+    const dir = tmp()
+    const send = (list: unknown[]): unknown => changeTaskFile(dir, 'acme/app', (file) => ({ file: replacePlan(file, scope, { steps: list }, 'codex', now).file, result: null }))
+    send([{ subject: 'a', status: 'completed' }, { subject: 'b', status: 'pending' }])
+    const before = fs.readFileSync(taskFilePath(dir, 'acme/app'), 'utf8')
+    for (const step of [{ subject: 'a' }, { subject: 'a', status: null }, { subject: 'a', status: undefined }, { subject: 'a', status: '' }]) {
+      assert.throws(() => send([{ subject: 'b', status: 'completed' }, step]), /step 2 status must be one of/)
+      assert.equal(fs.readFileSync(taskFilePath(dir, 'acme/app'), 'utf8'), before)
+    }
+  })
+
+  it('refuses a step whose number a task has already, and never drops that task', () => {
+    const file = { ...made(emptyTaskFile('acme/app'), 'theirs', other), nextId: 1 }
+    assert.throws(() => plan(file, steps('mine')), /next task number, 1, cannot be used/)
+    assert.throws(() => made(file, 'mine'), /next task number, 1, cannot be used/)
+    const twice: TaskFile = { ...file, nextId: 2, tasks: [...file.tasks, ...made(emptyTaskFile('acme/app'), 'mine').tasks] }
+    assert.throws(() => plan(twice, steps('mine')), /two tasks have the same number/)
+    assert.throws(() => made({ ...file, nextId: 10_000_000_000 }, 'x'), /cannot be used/)
+  })
 })
 
 describe('task store: the file', () => {
@@ -221,22 +255,79 @@ describe('task store: the file', () => {
     assert.equal(readTaskFile(file, 'acme/app').tasks.length, 1, 'the owner has moved it away')
   })
 
+  /** Three tasks of two sessions, the first of which blocks the second, and a deleted one. */
+  const sound = (): TaskFile => {
+    let file = made(made(made(made(emptyTaskFile('acme/app'), 'theirs', other), 'b'), 'c'), 'gone')
+    file = updateTask(file, { taskId: '1', addBlocks: ['2'] }, now).file
+    return updateTask(file, { taskId: '4', status: 'deleted' }, now).file
+  }
+  const damages: Array<[string, (file: any) => void, RegExp]> = [
+    ['nextId set back', (f) => (f.nextId = 1), /its nextId is 1, and task 1 is there already/],
+    ['nextId equal to the highest number', (f) => (f.nextId = 4), /its nextId is 4, and task 4/],
+    ['nextId that is no safe integer', (f) => (f.nextId = 2 ** 53), /nextId is no task number/],
+    ['nextId with a fraction', (f) => (f.nextId = 7.5), /nextId is no task number/],
+    ['a number twice', (f) => (f.tasks[2].id = '1'), /task number 1 is there twice/],
+    ['a number of another form', (f) => (f.tasks[2].id = '03'), /entry 3 of its tasks has no task number/],
+    ['a task that is none', (f) => (f.tasks[2] = null), /entry 3/],
+    ['a dependency on one side only', (f) => (f.tasks[1].blockedBy = []), /task 1 names task 2 in blocks, which does not name it in blockedBy/],
+    ['the other side only', (f) => (f.tasks[0].blocks = []), /task 2 names task 1 in blockedBy, which does not name it in blocks/],
+    ['a dependency on no task', (f) => (f.tasks[2].blocks = ['9']), /task 3 names task 9 in blocks, which is not there/],
+    ['a dependency twice', (f) => (f.tasks[0].blocks = ['2', '2']), /task 1 has no valid blocks/],
+    ['a circle', (f) => ((f.tasks[0].blockedBy = ['2']), (f.tasks[1].blocks = ['1'])), /in a circle/],
+    ['a deleted task with a dependency', (f) => (f.tasks[0].status = 'deleted'), /task 1 is deleted and still has dependencies/],
+    ['another project', (f) => (f.project = 'acme/other'), /names another project/],
+    ['explanations that are no text', (f) => (f.explanations = { a: 1 }), /explanations/],
+    ['another branch than the work key', (f) => (f.tasks[1].scope.branch = 'x'), /task 2 has no valid workKey/],
+    ...(['subject', 'description', 'status', 'blocks', 'blockedBy', 'scope', 'workKey', 'createdBy', 'createdAt', 'updatedAt'] as const).map((name): [string, (file: any) => void, RegExp] => [`no ${name}`, (f) => delete f.tasks[1][name], new RegExp(`task 2 has no valid ${name}`)]),
+    ...(['activeForm', 'owner', 'metadata'] as const).map((name): [string, (file: any) => void, RegExp] => [`${name} of another type`, (f) => (f.tasks[1][name] = null), new RegExp(`task 2 has no valid ${name}`)])
+  ]
+
+  it('refuses a file whose tasks do not fit together, keeps it as it is and names what is wrong', () => {
+    const dir = tmp()
+    const file = taskFilePath(dir, 'acme/app')
+    changeTaskFile(dir, 'acme/app', () => ({ file: sound(), result: null }))
+    assert.equal(readTaskFile(file, 'acme/app').tasks.length, 4)
+    for (const [name, damage, what] of damages) {
+      const broken = structuredClone(sound())
+      damage(broken)
+      const text = JSON.stringify(broken)
+      fs.writeFileSync(file, text)
+      const refusal = (err: Error): boolean => err instanceof TaskRefused && what.test(err.message) && err.message.includes(file)
+      assert.throws(() => readTaskFile(file, 'acme/app'), refusal, name)
+      assert.throws(() => changeTaskFile(dir, 'acme/app', (f) => ({ file: replacePlan(f, scope, { steps: steps('new') }, 'codex', now).file, result: null })), refusal, name)
+      assert.equal(fs.readFileSync(file, 'utf8'), text, name)
+    }
+  })
+
+  const steps = (...names: string[]) => names.map((subject) => ({ subject, status: 'pending' }))
+
+  it('stores no change that it would refuse to read', () => {
+    const dir = tmp()
+    assert.throws(() => changeTaskFile(dir, 'acme/app', (f) => ({ file: { ...made(f, 'a'), nextId: 1 }, result: null })), /was not stored, because it would damage/)
+    assert.deepEqual(fs.readdirSync(path.dirname(taskFilePath(dir, 'acme/app'))), [])
+  })
+
   it('does not write when nothing changed', () => {
     const dir = tmp()
     changeTaskFile(dir, 'acme/app', (file) => ({ file, result: null }))
     assert.equal(fs.existsSync(taskFilePath(dir, 'acme/app')), false)
   })
 
-  it('gives every task of two processes writing at once its own number', () => {
+  it('gives every task of processes writing at once its own number, while dead locks are taken over', () => {
     const dir = tmp()
+    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
+    fs.mkdirSync(path.dirname(lock), { recursive: true })
     const store = fileURLToPath(new URL('./task-store.ts', import.meta.url))
     const script = `
+      import { writeFileSync } from 'node:fs'
+      import { randomBytes } from 'node:crypto'
       import { changeTaskFile, createTask } from ${JSON.stringify(store)}
       const scope = { host: 'local', project: 'acme/app', worktreePath: '/w/' + process.argv[1], branch: 'b' }
       for (let i = 0; i < 25; i++) {
+        writeFileSync(${JSON.stringify(lock)} + '.${2 ** 30}.' + randomBytes(8).toString('hex'), '')
         changeTaskFile(${JSON.stringify(dir)}, 'acme/app', (file) => ({ file: createTask(file, scope, { subject: process.argv[1] + i, description: 'x' }, 'claude', Date.now()).file, result: null }))
       }`
-    const children = ['a', 'b'].map((name) => {
+    const children = ['a', 'b', 'c'].map((name) => {
       const done = new Promise<void>((resolve, reject) => {
         const child = spawn(process.execPath, ['--input-type=module', '-e', script, name], { stdio: 'inherit' })
         child.on('error', reject)
@@ -246,8 +337,8 @@ describe('task store: the file', () => {
     })
     return Promise.all(children).then(() => {
       const file = readTaskFile(taskFilePath(dir, 'acme/app'), 'acme/app')
-      assert.equal(file.tasks.length, 50)
-      assert.equal(new Set(file.tasks.map((t) => t.id)).size, 50)
+      assert.equal(file.tasks.length, 75)
+      assert.equal(new Set(file.tasks.map((t) => t.id)).size, 75)
     })
   })
 })
@@ -290,72 +381,167 @@ describe('task store: the lock', () => {
     fs.utimesSync(file, then, then)
   }
 
+  const lockOf = (dir: string): string => `${taskFilePath(dir, 'acme/app')}.lock`
+  const claims = (dir: string): string[] => fs.readdirSync(path.dirname(lockOf(dir))).filter((n) => /\.(?:lock|commit)\b/.test(n)).map((n) => path.join(path.dirname(lockOf(dir)), n))
+  /** The claim of a process, as `tryLock` leaves it. */
+  const plant = (dir: string, pid: number, name = 'a'): string => {
+    const file = `${lockOf(dir)}.${pid}.${name.repeat(16)}`
+    fs.writeFileSync(file, '')
+    return file
+  }
+  const GONE = 2 ** 30
+
   it('waits for a writer that is alive however old its lock is, and never takes its place', () => {
     const dir = tmp()
-    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
     changeTaskFile(dir, 'acme/app', (file) => {
-      age(lock, 45_000)
-      assert.throws(() => add(dir, 'B', 100), /busy; try again/)
+      age(claims(dir)[0], 45_000)
+      assert.throws(() => add(dir, 'B', 100), new RegExp(`busy; try again \\(process ${process.pid} holds `))
       return { file: made(file, 'A'), result: null }
     })
     assert.deepEqual(stored(dir), [['1', 'A']])
     add(dir, 'B')
     assert.deepEqual(stored(dir), [['1', 'A'], ['2', 'B']])
+    assert.deepEqual(claims(dir), [])
   })
 
-  it('stores nothing for a writer that lost its lock while it was suspended', () => {
+  it('stores nothing for a writer whose lock was removed while it was suspended', () => {
     const dir = tmp()
-    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
     const suspended = (): null =>
       changeTaskFile(dir, 'acme/app', (file) => {
-        fs.rmSync(lock)
+        for (const claim of claims(dir)) fs.rmSync(claim)
         add(dir, 'B')
         return { file: made(file, 'A'), result: null }
       })
     assert.throws(suspended, (err: Error) => err instanceof TaskRefused && /not stored; call again/.test(err.message))
     assert.deepEqual(stored(dir), [['1', 'B']])
-    assert.deepEqual(fs.readdirSync(path.dirname(lock)).filter((n) => n.includes('.tmp.')), [])
+    assert.deepEqual(fs.readdirSync(path.dirname(lockOf(dir))).filter((n) => n.includes('.tmp.')), [])
+  })
+
+  /** Runs `use` with `at` called before every step on a file that the lock and the store take. */
+  const interleaved = (at: (step: 'rename' | 'rm', file: string, go: () => void) => void, use: () => void): void => {
+    const { renameSync, rmSync } = nodeFs
+    nodeFs.renameSync = (from, to) => at('rename', String(to), () => renameSync(from, to))
+    nodeFs.rmSync = (file, options) => at('rm', String(file), () => rmSync(file, options))
+    try {
+      use()
+    } finally {
+      Object.assign(nodeFs, { renameSync, rmSync })
+    }
+  }
+
+  it('lets no late takeover of a dead lock remove the lock of a writer that is about to store', () => {
+    const dir = tmp()
+    add(dir, 'first')
+    const dead = plant(dir, GONE)
+    const target = taskFilePath(dir, 'acme/app')
+    let takeover: (() => void) | null = null
+    const happened: string[] = []
+    interleaved(
+      (step, file, go) => {
+        if (file === dead && !takeover) {
+          // B has seen the dead lock and is about to clear it. A runs first, from the same observation.
+          takeover = go
+          add(dir, 'A')
+          happened.push('A stored')
+          return
+        }
+        if (step === 'rename' && file === target && happened.length === 0) {
+          // A has passed its last look. Now B's step goes on, and C comes.
+          happened.push('A at its rename')
+          takeover?.()
+          assert.throws(() => add(dir, 'C', 60), /busy/)
+          happened.push('C refused')
+        }
+        go()
+      },
+      () => add(dir, 'B')
+    )
+    assert.deepEqual(happened, ['A at its rename', 'C refused', 'A stored'])
+    assert.deepEqual(stored(dir).map(([, subject]) => subject), ['first', 'A', 'B'], 'whoever was told that its task is stored has it stored')
+  })
+
+  it('lets no writer between the last look and the rename of another, even when the lock was removed by hand', () => {
+    const dir = tmp()
+    add(dir, 'first')
+    let isFirst = true
+    interleaved(
+      (step, file, go) => {
+        if (step === 'rename' && isFirst) {
+          isFirst = false
+          for (const claim of claims(dir).filter((c) => c.includes('.lock.'))) fs.unlinkSync(claim)
+          assert.throws(() => add(dir, 'C', 60), /busy; .*\.commit\./)
+        }
+        go()
+      },
+      () => add(dir, 'A')
+    )
+    add(dir, 'C')
+    assert.deepEqual(stored(dir).map(([, subject]) => subject), ['first', 'A', 'C'])
+  })
+
+  it('gives way when another claim appears between its look and its own claim', () => {
+    const dir = tmp()
+    add(dir, 'first')
+    const { writeFileSync } = nodeFs
+    let rival = ''
+    nodeFs.writeFileSync = (...args) => {
+      if (!rival && String(args[0]).includes('.lock.')) rival = plant(dir, process.pid, 'b')
+      return writeFileSync(...args)
+    }
+    try {
+      assert.throws(() => add(dir, 'x', 50), /busy/)
+    } finally {
+      nodeFs.writeFileSync = writeFileSync
+    }
+    assert.deepEqual(claims(dir), [rival], 'it took its own claim back and left the other')
   })
 
   it("leaves another writer's lock where it is when it has lost its own", () => {
     const dir = tmp()
-    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
+    let another = ''
     changeTaskFile(dir, 'acme/app', (file) => {
-      fs.writeFileSync(lock, `${process.pid}:another`)
+      for (const claim of claims(dir)) fs.rmSync(claim)
+      another = plant(dir, process.pid)
       return { file, result: null }
     })
-    assert.equal(fs.readFileSync(lock, 'utf8'), `${process.pid}:another`)
+    assert.deepEqual(claims(dir), [another])
   })
 
   it('takes over the lock of a process that is gone, and one from before the machine was started', () => {
     const dir = tmp()
     add(dir, 'a')
-    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
-    fs.writeFileSync(lock, `${2 ** 30}:gone`)
+    plant(dir, GONE)
+    plant(dir, GONE, 'b')
     add(dir, 'b')
-    fs.writeFileSync(lock, `${process.pid}:reused id`)
-    age(lock, (os.uptime() + 3600) * 1000)
+    age(plant(dir, process.pid), (os.uptime() + 3600) * 1000)
     add(dir, 'c')
     assert.deepEqual(stored(dir).map(([, subject]) => subject), ['a', 'b', 'c'])
-    assert.equal(fs.existsSync(lock), false)
+    assert.deepEqual(claims(dir), [])
   })
 
-  it('gives a lock that is not written yet some time, then takes it over', () => {
+  it('takes a lock file whose holder it cannot tell for held, and names it', () => {
     const dir = tmp()
     add(dir, 'a')
-    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
-    fs.writeFileSync(lock, '')
-    assert.throws(() => add(dir, 'b', 50), /busy/)
-    age(lock, 15_000)
-    add(dir, 'b')
-    assert.equal(stored(dir).length, 2)
+    for (const name of ['', '.x', '.0.aaaaaaaaaaaaaaaa', `.${process.pid}`]) {
+      const file = `${lockOf(dir)}${name}`
+      fs.writeFileSync(file, `${GONE}:gone`)
+      assert.throws(() => add(dir, 'b', 30), (err: Error) => /busy; try again \(an unknown process holds /.test(err.message) && err.message.includes(`${file};`))
+      assert.equal(fs.existsSync(file), true)
+      fs.rmSync(file)
+    }
   })
 
-  it('gives up on a lock it cannot read, with the reason, instead of trying for ever', () => {
+  it('gives up on a lock it cannot make, with the reason, instead of trying for ever', () => {
     const dir = tmp()
-    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
-    fs.mkdirSync(lock, { recursive: true })
-    assert.throws(() => add(dir, 'a', 100), (err: Error) => err instanceof TaskRefused && /could not be locked \(EISDIR/.test(err.message))
+    const { writeFileSync } = nodeFs
+    nodeFs.writeFileSync = () => {
+      throw Object.assign(new Error('no'), { code: 'EACCES' })
+    }
+    try {
+      assert.throws(() => add(dir, 'a', 100), (err: Error) => err instanceof TaskRefused && /could not be locked \(EACCES/.test(err.message))
+    } finally {
+      nodeFs.writeFileSync = writeFileSync
+    }
   })
 
   it('tries the last step again when Windows refuses it for a moment', () => {
