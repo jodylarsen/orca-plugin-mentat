@@ -7,7 +7,8 @@ import { execFile } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { collectGitFact, gitEnvironment, type GitRunner } from './driver-git'
-import type { GitView } from './worktree-retire'
+import { keptIgnoredEntries, type GitView } from './worktree-retire'
+import { moveProblem, newestChangeMs } from './worktree-review-move'
 
 const SHA_RE = /^[0-9a-f]{40}$/
 
@@ -25,30 +26,89 @@ export type RemoteAsk = (worktreePath: string, url: string, ref: string) => Prom
  * only the protocols a user may use (the user's own credential helper stays). It runs in the temp folder, outside any repository, so no
  * configuration of the worktree applies, and it names the URL, never the remote. Nothing is fetched or written.
  */
-export const askRemote: RemoteAsk = (worktreePath, url, ref) =>
-  new Promise((resolve) => {
+function lsRemote(worktreePath: string, url: string, refs: string[], exitCode: boolean): Promise<string | null> {
+  return new Promise((resolve) => {
     const env = gitEnvironment(worktreePath)
     if (!env) return resolve(null)
     const extra: Record<string, string | undefined> = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK }
     const merged: Record<string, string> = { GIT_ALLOW_PROTOCOL: 'file:https:ssh:git' }
     for (const [k, v] of Object.entries({ ...env, ...extra })) if (typeof v === 'string' && k !== 'GIT_ALLOW_PROTOCOL') merged[k] = v
-    execFile('git', ['-c', 'core.sshCommand=ssh', 'ls-remote', '--exit-code', '--refs', '--', url, ref], { cwd: os.tmpdir(), env: merged, timeout: 30_000, maxBuffer: 1024 * 1024, encoding: 'utf8', windowsHide: true }, (err, stdout) => resolve(err ? null : stdout))
+    execFile('git', ['-c', 'core.sshCommand=ssh', 'ls-remote', ...(exitCode ? ['--exit-code'] : []), '--refs', '--', url, ...refs], { cwd: os.tmpdir(), env: merged, timeout: 30_000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', windowsHide: true }, (err, stdout) => resolve(err ? null : stdout))
   })
+}
+
+export const askRemote: RemoteAsk = (worktreePath, url, ref) => lsRemote(worktreePath, url, [ref], true)
+
+/** Asks `url` for every ref matching `patterns`: the text `ls-remote` printed, or null. */
+export type RemoteListAsk = (worktreePath: string, url: string, patterns: string[]) => Promise<string | null>
+export const askRemoteRefs: RemoteListAsk = (worktreePath, url, patterns) => lsRemote(worktreePath, url, patterns, false)
+
+/** The refs a review's HEAD may be on: branches, and the heads of pull requests (GitHub and Forgejo both keep `refs/pull/<n>/head`). */
+export const ORIGIN_REF_PATTERNS: readonly string[] = ['refs/heads/*', 'refs/pull/*/head']
+const MAX_ORIGIN_REFS = 6000
+const REACH_CHUNK = 300
 
 /** The base tip on origin; null when it cannot be asked or does not answer with one clear tip. */
-export async function liveTip(git: GitRunner, ask: RemoteAsk, cwd: string, base: string): Promise<string | null> {
+async function originUrl(git: GitRunner, cwd: string): Promise<string | null> {
   const url = ((await out(git, cwd, ['remote', 'get-url', 'origin'])) ?? '').trim()
   if (url === '' || url.startsWith('-') || /^ext:/i.test(url)) return null
   // A relative path is relative to the checkout, and the ask runs elsewhere.
   const isUrl = /^[a-z][a-z0-9+.-]*:/i.test(url) // https://, ssh://, file:// and also host:path (scp style)
-  const where = !isUrl && !/^[^/\s]+:/.test(url) && !path.isAbsolute(url) ? path.resolve(cwd, url) : url
+  return !isUrl && !/^[^/\s]+:/.test(url) && !path.isAbsolute(url) ? path.resolve(cwd, url) : url
+}
+
+export async function liveTip(git: GitRunner, ask: RemoteAsk, cwd: string, base: string): Promise<string | null> {
+  const where = await originUrl(git, cwd)
+  if (where === null) return null
   const lines = ((await ask(cwd, where, `refs/heads/${base}`)) ?? '').split('\n').filter(Boolean)
   if (lines.length !== 1) return null
   const [sha, ref] = lines[0].split('\t')
   return SHA_RE.test(sha) && ref === `refs/heads/${base}` ? sha : null
 }
 
-export async function readGitView(git: GitRunner, worktreePath: string, ask: RemoteAsk = askRemote): Promise<GitView | { error: string }> {
+/**
+ * Whether `tip` is reachable from a branch or a pull request head that origin has now (asked just now,
+ * as the base tip is). True only when a ref origin has leads to it and this checkout has that commit;
+ * null when it could not be told (no answer, no refs, too many refs, an old git); false when none does.
+ */
+export async function headOnOrigin(git: GitRunner, list: RemoteListAsk, cwd: string, tip: string): Promise<boolean | null> {
+  const where = await originUrl(git, cwd)
+  if (where === null) return null
+  const text = await list(cwd, where, [...ORIGIN_REF_PATTERNS])
+  if (text === null) return null
+  const shas = new Set<string>()
+  for (const line of text.split('\n').filter(Boolean)) {
+    const [sha] = line.split('\t')
+    if (!SHA_RE.test(sha ?? '')) return null
+    shas.add(sha)
+  }
+  if (shas.size === 0 || shas.size > MAX_ORIGIN_REFS) return null
+  if (shas.has(tip)) return true
+  const all = [...shas]
+  for (let i = 0; i < all.length; i += REACH_CHUNK) {
+    // `tip` is reachable from one of these when nothing of it is left after taking away everything they reach.
+    const r = await git(cwd, ['rev-list', '-n', '1', '--ignore-missing', tip, '--not', ...all.slice(i, i + REACH_CHUNK)], { timeoutMs: 30_000 })
+    if (r.code !== 0) return null
+    if (r.stdout.trim() === '') return true
+  }
+  return false
+}
+
+async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: string, tip: string, ignored: string[]): Promise<Pick<GitView, 'headOnOrigin' | 'untrackedEntries' | 'lastChangeMs' | 'moveProblem'>> {
+  const untracked = await out(git, worktreePath, ['ls-files', '-z', '--others', '--exclude-standard', '--directory'])
+  const untrackedEntries = untracked === null ? undefined : untracked.split('\0').filter(Boolean)
+  const gitHead = ((await out(git, worktreePath, ['rev-parse', '--git-path', 'HEAD'])) ?? '').trim()
+  const entries = [...(untrackedEntries ?? []), ...ignored]
+  const headFile = gitHead === '' ? null : path.resolve(worktreePath, gitHead)
+  return {
+    headOnOrigin: await headOnOrigin(git, list, worktreePath, tip),
+    ...(untrackedEntries !== undefined ? { untrackedEntries } : {}),
+    lastChangeMs: headFile === null ? null : newestChangeMs(worktreePath, entries, headFile),
+    moveProblem: untrackedEntries === undefined ? 'the untracked files could not be listed' : moveProblem(worktreePath, entries)
+  }
+}
+
+export async function readGitView(git: GitRunner, worktreePath: string, ask: RemoteAsk = askRemote, list: RemoteListAsk = askRemoteRefs): Promise<GitView | { error: string }> {
   const found = await collectGitFact(git, worktreePath, '')
   if (found === null) return { error: 'the worktree could not be read (not a work tree, no commit, or a git filter that cannot be switched off)' }
   const f = found.fact
@@ -91,6 +151,8 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
     liveBaseTip: live,
     baseRefTip: before !== null && before === after ? before : null,
     ignoredEntries: ignored.split('\0').filter(Boolean),
-    hasOwnWork: ownWork
+    hasOwnWork: ownWork,
+    // A review worktree is detached; only its facts are read for it, and the move is judged on the paths the plan would move.
+    ...(f.branch === '' ? await reviewFacts(git, list, worktreePath, f.tip, keptIgnoredEntries(ignored.split('\0').filter(Boolean))) : {})
   }
 }

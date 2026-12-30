@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { after, before, describe, it } from 'node:test'
+import { nodeGitRunner } from './driver-git'
+import { headOnOrigin, readGitView } from './worktree-retire-git'
+
+const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false']
+const g = (cwd: string, ...args: string[]): string => execFileSync('git', [...ID, ...args], { cwd, encoding: 'utf8' }).trim()
+
+let root = ''
+let main = ''
+let origin = ''
+const wt = (n: string): string => path.join(root, n)
+const commits: Record<string, string> = {}
+
+before(() => {
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'retire-review-git-')))
+  origin = path.join(root, 'origin.git')
+  fs.mkdirSync(origin)
+  g(origin, 'init', '--bare', '-b', 'main')
+  main = path.join(root, 'main')
+  g(root, 'clone', origin, main)
+  g(main, 'checkout', '-b', 'main')
+  for (const n of ['one', 'two', 'three']) {
+    fs.writeFileSync(path.join(main, `${n}.txt`), `${n}\n`)
+    g(main, 'add', '.')
+    g(main, 'commit', '-m', n)
+    commits[n] = g(main, 'rev-parse', 'HEAD')
+  }
+  // origin has main at "two" first, then moves on to "three" after the review looked at "two"
+  g(main, 'push', 'origin', `${commits.two}:refs/heads/main`)
+  g(main, 'push', 'origin', 'main')
+  // a pull request head that is on no branch
+  g(main, 'checkout', '-q', '-b', 'pr', commits.three)
+  fs.writeFileSync(path.join(main, 'pr.txt'), 'pr\n')
+  g(main, 'add', '.')
+  g(main, 'commit', '-m', 'pr')
+  commits.pr = g(main, 'rev-parse', 'HEAD')
+  g(main, 'push', 'origin', `${commits.pr}:refs/pull/5/head`)
+  // a commit that only this checkout has
+  fs.writeFileSync(path.join(main, 'local.txt'), 'local\n')
+  g(main, 'add', '.')
+  g(main, 'commit', '-m', 'local only')
+  commits.local = g(main, 'rev-parse', 'HEAD')
+  g(main, 'checkout', '-q', 'main')
+  for (const n of ['two', 'pr', 'local']) g(main, 'worktree', 'add', '--detach', wt(`d-${n}`), commits[n])
+  g(main, 'worktree', 'add', '-b', 'branchy', wt('branchy'), 'main')
+})
+after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+describe('readGitView of a detached review worktree', () => {
+  it('finds HEAD on origin when origin has moved on past it', async () => {
+    const v = await readGitView(nodeGitRunner, wt('d-two'))
+    assert.ok(!('error' in v), JSON.stringify(v))
+    assert.equal(v.branch, '')
+    assert.equal(v.headOnOrigin, true)
+  })
+
+  it('finds HEAD on the head of a pull request that no branch has', async () => {
+    const v = await readGitView(nodeGitRunner, wt('d-pr'))
+    assert.ok(!('error' in v))
+    assert.equal(v.headOnOrigin, true)
+  })
+
+  it('does not find a commit only this checkout has', async () => {
+    const v = await readGitView(nodeGitRunner, wt('d-local'))
+    assert.ok(!('error' in v))
+    assert.equal(v.headOnOrigin, false)
+  })
+
+  it('cannot tell when origin cannot be asked, or gives no refs or a garbled answer', async () => {
+    const tip = commits.two
+    assert.equal(await headOnOrigin(nodeGitRunner, async () => null, wt('d-two'), tip), null)
+    assert.equal(await headOnOrigin(nodeGitRunner, async () => '', wt('d-two'), tip), null)
+    assert.equal(await headOnOrigin(nodeGitRunner, async () => 'not a sha\trefs/heads/x\n', wt('d-two'), tip), null)
+  })
+
+  it('does not take a commit that is unknown here for one that leads to HEAD', async () => {
+    const unknown = `${'1'.repeat(40)}\trefs/heads/elsewhere\n`
+    assert.equal(await headOnOrigin(nodeGitRunner, async () => unknown, wt('d-local'), commits.local), false)
+  })
+
+  it('lists the untracked files and the time it last changed, and judges whether they move safely', async () => {
+    fs.mkdirSync(path.join(wt('d-two'), 'out'))
+    fs.writeFileSync(path.join(wt('d-two'), 'out', 'r.json'), '{}')
+    fs.writeFileSync(path.join(wt('d-two'), 'notes.md'), 'n')
+    const v = await readGitView(nodeGitRunner, wt('d-two'))
+    assert.ok(!('error' in v))
+    assert.deepEqual([...(v.untrackedEntries ?? [])].sort(), ['notes.md', 'out/'])
+    assert.equal(v.moveProblem, null)
+    assert.ok(typeof v.lastChangeMs === 'number' && Math.abs(v.lastChangeMs - Date.now()) < 60_000)
+    fs.symlinkSync('/etc/hostname', path.join(wt('d-two'), 'out', 'link'))
+    const w = await readGitView(nodeGitRunner, wt('d-two'))
+    assert.ok(!('error' in w))
+    assert.match(w.moveProblem ?? '', /symbolic link/)
+  })
+
+  it('reads none of this for a worktree with a branch', async () => {
+    const v = await readGitView(nodeGitRunner, wt('branchy'))
+    assert.ok(!('error' in v))
+    assert.equal(v.headOnOrigin, undefined)
+    assert.equal(v.untrackedEntries, undefined)
+  })
+})

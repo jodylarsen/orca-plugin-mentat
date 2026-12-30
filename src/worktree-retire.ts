@@ -172,7 +172,9 @@ function lastSegment(entry: string): string {
   return parts[parts.length - 1] ?? ''
 }
 
-const keptIgnored = (g: GitView): string[] => g.ignoredEntries.filter((e) => !(e.endsWith('/') && DISPOSABLE_IGNORED.has(lastSegment(e))))
+/** The ignored paths that are not regenerated build output: what removal would discard. */
+export const keptIgnoredEntries = (entries: readonly string[]): string[] => entries.filter((e) => !(e.endsWith('/') && DISPOSABLE_IGNORED.has(lastSegment(e))))
+const keptIgnored = (g: GitView): string[] => keptIgnoredEntries(g.ignoredEntries)
 
 /** A detached worktree is review work when its record still fits its HEAD, or the request names it. */
 export function reviewKind(facts: RetireFacts, w: WorktreeRow, g: GitView, finished: boolean): 'record' | 'named' | null {

@@ -111,3 +111,30 @@ export function moveToQueue(options: { root: string; queueRoot: string; repo: st
   fs.writeFileSync(path.join(queueDir, 'manifest.json'), `${JSON.stringify({ note: options.note, from: root, moved: done }, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
   return { queueDir, moved }
 }
+
+/**
+ * When the worktree last changed: the newest modification time of its HEAD file and of everything that would
+ * be moved (a folder is walked, with `lstat`, and a link is not followed). Null when something could not be
+ * read or there is too much to look at: then nothing is known and the worktree is not called quiet.
+ */
+export function newestChangeMs(root: string, entries: readonly string[], headFile: string): number | null {
+  let newest = 0
+  let n = 0
+  const look = (file: string): boolean => {
+    if (++n > MAX_PATHS) return false
+    const st = fs.lstatSync(file)
+    newest = Math.max(newest, st.mtimeMs, st.ctimeMs)
+    if (st.isDirectory() && !st.isSymbolicLink()) return fs.readdirSync(file).every((c) => look(path.join(file, c)))
+    return true
+  }
+  try {
+    if (!look(headFile)) return null
+    for (const entry of entries) {
+      const rel = relativeOf(entry)
+      if (typeof rel !== 'string' || !look(path.join(root, rel))) return null
+    }
+  } catch {
+    return null
+  }
+  return newest
+}
