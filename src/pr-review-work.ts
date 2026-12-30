@@ -236,10 +236,11 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
   if (reasons.length) return stop(scanErrorKind(reasons), built.diffHash, `not sending this work to reviewers: ${reasons.join('; ')}.`)
 
   deps.onReview?.(head)
-  if (config.process?.fastRounds && !fromHead && !runs.some(r => r.base === base && r.reviewed)) {
+  if (config.process?.fastRounds && !fromHead && history.lastHead === null && !runs.some(r => r.head === head && r.base === base && r.reviewed)) {
     const repository = await originRepository(run, root, () => config.forgeApiUrl) ?? root
     const stop = await screenChange({
       config, runsDir, key: fastWorkKey(repository, branch, base), head, secrets, print,
+      continues: earlier => isAncestor(run, root, earlier, head),
       review: (fast, dir) => deps.review(buildWorkPrompt({ repo, branch, base, baseRef: baseRef.ref, head, context, diff: built.diff, fence, fast: true }), runsDir, dir, fast)
     })
     if (stop) return { ...stop, head, base, baseRef: baseRef.ref, fromHead }

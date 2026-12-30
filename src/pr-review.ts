@@ -1210,7 +1210,7 @@ export function runProcess(
 // Forge client (Forgejo / Gitea API v1)
 // ---------------------------------------------------------------------------
 
-export type FetchFn = (url: string, init: { headers: Record<string, string>; method?: 'POST'; body?: string; signal?: AbortSignal; redirect?: 'error' }) => Promise<{
+export type FetchFn = (url: string, init: { headers: Record<string, string>; signal?: AbortSignal; redirect?: 'error' }) => Promise<{
   ok: boolean
   status: number
   json(): Promise<any>

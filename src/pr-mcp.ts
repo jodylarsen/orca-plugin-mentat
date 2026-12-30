@@ -210,6 +210,7 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
       let issues: number[]
       try {
         issues = await publishMediums(dir, pr.number, io.knownSecrets(), {
+          covers: head => isAncestor(io.git, work.root, head, work.head),
           create: async (title, body) => {
             const posted = await tracker.createIssue(title, body, 45000)
             if (!posted.ok || !posted.value) throw new Error('Issue creation was not confirmed')
@@ -220,7 +221,7 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
             const failed = target.forge === 'github'
               ? (await io.gh(ghApi(endpoint, '--method', 'POST', '-f', 'body=' + body), work.root, 45000)).code !== 0
               : (await target.api.call('POST', endpoint, 45000, { body })).problem
-            if (failed) throw new Error('Linking the issues failed')
+            return failed ? 'unknown' : 'linked'
           }
         })
       } catch (err) {

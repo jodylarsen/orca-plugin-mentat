@@ -82,7 +82,8 @@ export interface McpIo {
   /** 128 random bits in lowercase hex. */
   newRunId: () => string
   /** Start the review tool with these arguments, detached, its output appended to `logFile`. Returns its process id; throws when it cannot start. */
-  startReview: (args: string[], logFile: string) => number
+  startReview: (args: string[], logFile: string, mayPublish: boolean) => number
+  mayPublish?: (root: string) => Promise<boolean>
   isProcessAlive: (pid: number) => boolean
   /**
    * The top folder of the work tree `dir` lies in, and `OWNER/REPO` of its `origin` (null when the
@@ -360,6 +361,7 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
   }
   // From here to the written run record nothing is awaited, so two calls on one server cannot both pass the check.
   const repoDir = realPath(seen.top)
+  const mayPublish = !!request.pr && !!io.mayPublish && await io.mayPublish(repoDir)
   const busy = runningFor(io, repoDir)
   if (busy) throw new Refused(`a review of this work tree is already running (run_id ${busy}). Call review_result with that run_id; start no second one.`)
   const root = runsRoot(io.stateDir)
@@ -386,7 +388,7 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
   args.push('--config', io.configPath, '--result-file', resultFile)
   let pid: number
   try {
-    pid = io.startReview(args, path.join(runDir, LOG_FILE))
+    pid = io.startReview(args, path.join(runDir, LOG_FILE), mayPublish)
   } catch (err) {
     fs.rmSync(runDir, { recursive: true, force: true })
     throw new Refused(`the review could not be started: ${(err as Error).message}`)
@@ -701,10 +703,10 @@ export function isProcessAlive(pid: number): boolean {
  * argument list, standard input closed and its output appended to the log file. It runs from the
  * temp folder, never from the folder under review.
  */
-export function startDetachedReview(cliPath: string, args: readonly string[], logFile: string): number {
+export function startDetachedReview(cliPath: string, args: readonly string[], logFile: string, mayPublish = false): number {
   const log = fs.openSync(logFile, 'a', 0o600)
   try {
-    const child = spawn(process.execPath, ['--use-system-ca', cliPath, ...args], { cwd: os.tmpdir(), detached: true, stdio: ['ignore', log, log], windowsHide: true })
+    const child = spawn(process.execPath, ['--use-system-ca', cliPath, ...args], { env: { ...process.env, MENTAT_REVIEW_PUBLISH: mayPublish ? 'yes' : 'no' }, cwd: os.tmpdir(), detached: true, stdio: ['ignore', log, log], windowsHide: true })
     child.on('error', () => {}) // a start that fails has no pid and is reported below; a later error is the child's own
     child.unref()
     if (!child.pid) throw new Error('the review process did not start')

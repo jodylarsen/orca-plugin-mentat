@@ -113,6 +113,8 @@ export interface RunDeps {
   config: PrReviewConfig
   readToken: () => string
   fetch: FetchFn
+  /** Only the CLI or a server that checked the session can enable outward writes. */
+  followUpApi?: (url: string, token: string) => { call: (method: 'GET' | 'POST', path: string, timeout?: number, body?: unknown) => Promise<{ json: unknown; problem: string; status: number | null; sent: boolean }> }
   now: () => number
   sleep: (ms: number) => Promise<void>
   print: (line: string) => void
@@ -622,20 +624,22 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
         if (args.repoDir && await originRepository(deps.git ?? runGit, args.repoDir, () => config.forgeApiUrl) !== repository) {
           throw new CannotRun('The local origin does not match the PR forge and repository. No follow-ups were sent.')
         }
-        const login = (await forge.json('user'))?.login
-        if (typeof login !== 'string' || !login || (config.prOpen.forgeUser && login !== config.prOpen.forgeUser)) throw new CannotRun('Unexpected forge account for phase 1 follow-ups')
+        if (!deps.followUpApi) throw new CannotRun('Run the review in the matching Orca worktree to publish phase 1 follow-ups')
+        const api = deps.followUpApi(config.forgeApiUrl, token)
+        const account = await api.call('GET', 'user')
+        const login = (account.json as { login?: unknown } | null)?.login
+        if (account.problem || typeof login !== 'string' || !login || (config.prOpen.forgeUser && login !== config.prOpen.forgeUser)) throw new CannotRun('Unexpected forge account for phase 1 follow-ups')
         const issuesPath = repoPath(args.repo) + '/issues'
-        const post = async (apiPath: string, body: Record<string, string>) => {
-          const res = await deps.fetch(new URL(apiPath, config.forgeApiUrl).toString(), {
-            method: 'POST', headers: { Authorization: 'token ' + token, 'Content-Type': 'application/json' },
-            body: JSON.stringify(body), signal: AbortSignal.timeout(45000), redirect: 'error'
-          })
-          if (!res.ok) throw new CannotRun('Phase 1 follow-up failed, HTTP ' + res.status)
-          return res
-        }
         const ids = await publishMediums(dir, args.number, [token], {
-          create: async (title, body) => (await (await post(issuesPath, { title, body })).json()).number,
-          link: async body => { await post(issuesPath + '/' + args.number + '/comments', { body }) }
+          create: async (title, body) => {
+            const posted = await api.call('POST', issuesPath, undefined, { title, body })
+            if (posted.problem) throw new CannotRun(posted.problem)
+            return (posted.json as { number: number }).number
+          },
+          link: async body => {
+            const posted = await api.call('POST', issuesPath + '/' + args.number + '/comments', undefined, { body })
+            return posted.problem ? (!posted.sent || (posted.status === 403) ? 'refused' : 'unknown') : 'linked'
+          }
         })
         print('Phase 1 Medium issues: ' + ids.join(', '))
       }

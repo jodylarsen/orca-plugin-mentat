@@ -39,7 +39,7 @@ it('stops at ten, requires a different head after the tenth blocker and carries 
     publish: async dir => {
       await publishMediums(dir, 9, [], {
         create: async (_, body) => { bodies.push(body); return 35 },
-        link: async comment => { assert.match(comment, /#35/) }
+        link: async comment => { assert.match(comment, /#35/); return 'linked' }
       })
     }
   }

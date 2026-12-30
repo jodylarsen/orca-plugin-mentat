@@ -515,6 +515,16 @@ export function deltaCounts(run: ReviewedRun, all: readonly ReviewedRun[], minWh
   return new Set(wholes.map((r) => r.head)).size >= minWhole && wholes.length > 0 && reachesAnchor(run, wholes[0].head, all)
 }
 
+export const fastBlocks = (label: string): boolean => label === 'High' || label === 'Critical'
+
+export function fastNext(policy: ReviewProcess, round: number, pr: boolean, fresh: boolean, outDir: string): string {
+  const last = round >= policy.fastRounds
+  return 'Phase 1 round ' + round + ' of ' + policy.fastRounds + '. Fix all Critical and High findings, retest, commit' +
+    (pr ? ' and push' : '') + ', then review the new head. ' +
+    (last ? 'The next commit starts phase 2. ' : '') + 'Medium findings are queued for repository issues.' +
+    (fresh ? '' : ' The last review is in ' + outDir)
+}
+
 function severityWords(list: readonly Severity[], joiner: 'and' | 'or'): string {
   const names = list.map((s) => s[0].toUpperCase() + s.slice(1))
   if (names.length <= 1) return names.join('')

@@ -218,6 +218,22 @@ describe('work mode: filters of the repository', () => {
 })
 
 describe('work mode: one review', () => {
+  it('never spends another fast round on the same blocked commit or carries Mediums to a reused branch', async () => {
+    const repo = makeRepo()
+    const s = setup({ reply: () => answer('[High] startup fails\n[Medium] old code') })
+    s.deps.config.process!.fastRounds = 2
+    repo.put('a.ts', 'old work')
+    repo.commitAll('original work')
+    assert.equal((await s.review(repo)).round, 1)
+    assert.equal((await s.review(repo)).round, 1)
+    assert.equal(s.prompts.length, 1)
+    repo.git('checkout', '-q', '-B', 'feat/x', 'origin/main')
+    repo.put('b.ts', 'independent work')
+    repo.commitAll('other work')
+    assert.equal((await s.review(repo)).round, 1)
+    assert.equal(s.prompts.length, 2)
+  })
+
   it('keeps fast blockers out of whole history and starts phase two after the last fix', async () => {
     const repo = makeRepo()
     const s = setup({ reply: prompt => answer(prompt.includes('Phase 1 format') ? '[High] a.ts breaks startup' : 'No findings.') })

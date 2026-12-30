@@ -25,6 +25,7 @@ import {
 import * as prReview from './pr-review'
 import { applyReviewProcess, defaultReviewProcess, stanceSection, type ReviewProcess } from './pr-review-process'
 import { EXIT, buildPrompt, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
+import { createForgeApi } from './forge-api'
 import { prReviewCliPath } from './worker'
 
 const PSEUDO_TOOL_FIXTURE = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'claude-pseudo-tool-calls.md'), 'utf8')
@@ -580,21 +581,20 @@ describe('pr-review run', () => {
       const s = setup({ ...allClean, claude: claudeOut('No findings.') })
       const deps = withProcess(s, { fastRounds: 10 })
       const calls: string[] = []
-      const json = (body: unknown, status = 200) => ({ ok: status === 200, status, json: async () => body, text: async () => JSON.stringify(body) })
-      deps.fetch = async (url, init) => {
-        if (url.endsWith('/user')) return json({ login: 'bot' })
-        if (init.method !== 'POST') return s.deps.fetch(url, init)
+      deps.followUpApi = (base, token) => createForgeApi(base, token, async (url, init) => {
+        if (url.endsWith('/user')) return Response.json({ login: 'bot' })
+        assert.equal(init.method, 'POST')
         calls.push(url)
         if (url.endsWith('/issues')) {
-          const { body } = JSON.parse(init.body!)
+          const { body } = JSON.parse(String(init.body))
           assert.match(body, /edge case/)
           assert.doesNotMatch(body, /cosmetic/)
-          return json({ number: 31 })
+          return Response.json({ number: 31 })
         }
         assert.match(url, /issues\/7\/comments$/)
-        assert.match(init.body!, /#31/)
-        return json({}, calls.length === 2 ? 503 : 200)
-      }
+        assert.match(String(init.body), /#31/)
+        return Response.json({}, { status: calls.length === 2 ? 403 : 200 })
+      })
       deps.runReviewer = async (inv, cwd, timeout) => inv.command === 'claude' && inv.args.includes('sonnet')
         ? claudeOut('[Medium] edge case\n[Low] cosmetic') : s.deps.runReviewer!(inv, cwd, timeout)
       assert.equal((await runPrReview(args, deps)).exitCode, EXIT.cannotRun)

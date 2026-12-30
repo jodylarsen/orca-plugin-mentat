@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { renameWithRetry, sha256Hex, type PrReviewConfig, type ReviewerResult } from './pr-review.ts'
+import { fastBlocks, fastNext } from './pr-review-process.ts'
+import { publicText } from './pr-review-public-text.ts'
 import { secretReason } from './pr-review-result.ts'
 import { workCapKey, prCapKey } from './pr-review-delta-cap.ts'
 
@@ -59,7 +61,7 @@ export function fastFindings(results: ReviewerResult[], secrets: readonly string
       if (r.verdict !== 'findings' || !m || !validLine(m[2]) || /\[(Critical|High|Medium|Low)\]/i.test(m[2])) {
         throw new Error('Invalid phase 1 answer from ' + r.name + '. Expected one severity-tagged finding per line or exactly "No findings."')
       }
-      if (m[1] === 'High' || m[1] === 'Critical') blocked = true
+      if (fastBlocks(m[1])) blocked = true
       if (m[1] === 'Medium') medium.add(m[2].trim())
     }
   }
@@ -82,6 +84,7 @@ export interface FastRequest {
   head: string
   secrets: readonly string[]
   print: (s: string) => void
+  continues?: (head: string) => Promise<boolean>
   review: (config: PrReviewConfig, outDir: string) => Promise<ReviewerResult[]>
   /** Open PRs file pending Mediums now. Work mode has no forge and uses pr_open. */
   publish?: (dir: string) => Promise<void>
@@ -102,11 +105,12 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
     throw err
   }
   try {
-    const prev = readScreen(dir)
+    const saved = readScreen(dir)
+    const prev = saved && req.continues && saved.head !== head && !(await req.continues(saved.head)) ? null : saved
     const outDir = path.join(dir, 'answers')
     let current = prev
     let results: ReviewerResult[] = []
-    if (!prev || (prev.blocked && prev.rounds < policy.fastRounds)) {
+    if (!prev || (prev.blocked && prev.head !== head && prev.rounds < policy.fastRounds)) {
       const round = (prev?.rounds ?? 0) + 1
       print('Phase 1 · whole review ' + round + ' of ' + policy.fastRounds)
       const reviewers = config.reviewers.map(r => ({ ...r, model: policy.fastModels[r.name] }))
@@ -124,11 +128,7 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
     }
     if (!current) throw new Error('Missing phase 1 record')
     if (current.blocked && current.head === head) {
-      const last = current.rounds >= policy.fastRounds
-      const next = 'Phase 1 round ' + current.rounds + ' of ' + policy.fastRounds + '. Fix all Critical and High findings, retest, commit' +
-        (req.publish ? ' and push' : '') + ', then review the new head. ' +
-        (last ? 'The next commit starts phase 2. ' : '') + 'Medium findings are queued for repository issues.' +
-        (results.length ? '' : ' The last review is in ' + outDir)
+      const next = fastNext(policy, current.rounds, !!req.publish, !!results.length, outDir)
       print('NEXT: ' + next)
       return { verdict: 'findings', results, next, outDir, round: current.rounds }
     }
@@ -152,7 +152,8 @@ export function phaseTwo(config: PrReviewConfig): PrReviewConfig {
 
 export interface FollowUpWriter {
   create: (title: string, body: string) => Promise<number>
-  link: (comment: string) => Promise<void>
+  link: (comment: string) => Promise<'linked' | 'refused' | 'unknown'>
+  covers?: (head: string) => Promise<boolean>
 }
 
 /** One checklist per batch, a receipt for each write. A lost reply needs reconciliation,
@@ -160,11 +161,12 @@ export interface FollowUpWriter {
 export async function publishMediums(dir: string, number: number, secrets: readonly string[], writer: FollowUpWriter): Promise<number[]> {
   const screen = readScreen(dir)
   if (!screen || screen.blocked || !screen.medium.length) return []
+  if (writer.covers && !(await writer.covers(screen.head))) throw new Error('The phase 1 findings belong to another line of work')
   const issues: number[] = []
   for (let i = 0; i < screen.medium.length;) {
     let body = 'Medium findings from phase 1 review for #' + number + '. Verify each report before acting.\n'
     do {
-      body += '\n- [ ] Medium\n\n      ' + screen.medium[i++] + '\n'
+      body += '\n- [ ] Medium\n\n      ' + publicText(screen.medium[i++]) + '\n'
     } while (i < screen.medium.length && body.length + screen.medium[i].length < 12000)
     if (secretReason(body, secrets)) throw new Error('Phase 1 follow-up withheld because it may contain a secret')
     const key = sha256Hex(body)
@@ -184,8 +186,13 @@ export async function publishMediums(dir: string, number: number, secrets: reado
   const comment = 'Phase 1 Medium follow-ups: ' + issues.map(n => '#' + n).join(', ')
   const linked = path.join(dir, sha256Hex(comment + '/' + number) + '.linked')
   if (!fs.existsSync(linked)) {
-    await writer.link(comment)
+    fs.writeFileSync(linked, 'false', { mode: 0o600, flag: 'wx' })
+    const outcome = await writer.link(comment)
+    if (outcome === 'refused') fs.unlinkSync(linked)
+    if (outcome !== 'linked') throw new Error('Phase 1 PR comment was not confirmed')
     save(linked, true)
+  } else if (fs.readFileSync(linked, 'utf8') !== 'true') {
+    throw new Error('Check PR #' + number + ' for the follow-up comment before reconciling ' + linked)
   }
   return issues
 }

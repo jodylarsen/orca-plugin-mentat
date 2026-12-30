@@ -4,6 +4,7 @@
  * Node (22.18+ / 23.6+, which strips types natively) with --use-system-ca, so
  * forges behind an internal CA in the OS trust store work, and passes --config.
  */
+import { createForgeApi } from './forge-api.ts'
 import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
@@ -43,6 +44,7 @@ async function run(argv: string[], resultFile: string | undefined): Promise<Outc
   const config = applyReviewProcess(loaded.config, stored.process)
   return runPrReview(args, {
     config,
+    followUpApi: process.env.MENTAT_REVIEW_PUBLISH === 'no' ? undefined : createForgeApi,
     readToken: () => readTokenFile(config.tokenFile),
     fetch: (url, init) => fetch(url, init),
     now: Date.now,

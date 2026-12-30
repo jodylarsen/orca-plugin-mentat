@@ -40,8 +40,7 @@ commands, reviewer minimum and stances. Design reviews and CI-only checks are un
 Phase 1 reviews the full diff. Its reply format is one severity-tagged finding per line or
 exactly `No findings.`. Every reviewer must return a valid reply. A malformed, missing or
 withheld reply stops the run without spending a round. Any reported Critical or High
-remains a blocker. A repeat is still a blocker. A completed fast round counts even on
-the same commit. The session fixes blockers and reruns tests before resubmitting.
+remains a blocker. A repeat is still a blocker. Retrying an unchanged blocked commit preserves the round and its blockers. The session fixes blockers and reruns tests before resubmitting.
 After round 10 with blockers, the tool waits for a new commit for phase 2. It cannot
 prove that the new commit fixed the defects. Phase 2 independently reviews the full diff.
 

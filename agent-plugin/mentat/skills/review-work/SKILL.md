@@ -14,7 +14,7 @@ Several reviewer models, none of them you, read your change and try to break it.
 - Again after every fix: a verdict is for one commit and does not carry over to the next.
 
 Phase 1 can return blockers or continue straight to phase 2. Mentat files Medium findings
-and links the issues during PR review, or at `pr_open` for local work. Only phase 2 can
+and links the issues during PR review, or when Mentat opens the PR for local work. Only phase 2 can
 return a clean verdict.
 
 ## 1. Commit first
