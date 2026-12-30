@@ -13,6 +13,7 @@ import { RECORD_FILE, readRecord, recordProblem, writeRecord } from './ticket-fo
 import type { Breakdown, Ticket } from './ticket-graph.ts'
 import { RECORD_SCHEMA, edgesIn, isIssueNumber, issueOf, keptReason, recordFrom, storedRecord, type CreatedTicket, type EdgeOutcome, type PublishRecord, type RecordTicket } from './ticket-record.ts'
 import { issueBody, ticketMarker, ticketMarkerStart } from './ticket-text.ts'
+import { readVerified, writeVerified, type Verified } from './ticket-verified.ts'
 
 /** GitHub's own limit for the body of an issue. */
 const MAX_BODY_CHARS = 65_000
@@ -24,6 +25,8 @@ const MIN_CALL_MS = 1_000
 const LOOKUP_LIMIT = 100
 
 export interface GithubPublishIo {
+  /** The state folder of Mentat, where what was verified is kept between calls. */
+  stateDir: string
   /** Runs `gh` for at most `timeoutMs`. */
   gh: (args: readonly string[], timeoutMs: number) => Promise<GhOutcome>
   /** Whether this call still holds the lock of the breakdown. */
@@ -113,10 +116,21 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
   const bodyOf = (ticket: Ticket, blockers: readonly number[]): string => issueBody(ticket, blockers, ticketMarker(record.run, ticket.key, hashOf(ticket, parent)), parent)
 
   let isLimited = false
+  let verified = readVerified(io.stateDir, repo, record.run, io.now())
+  /** Keeps what was just verified, so that no later call has to spend its time on reading it again. */
+  const remember = (more: Partial<Verified>): void => {
+    verified = { ...verified, ...more }
+    try {
+      writeVerified(io.stateDir, repo, record.run, verified)
+    } catch (err) {
+      throw new TaskRefused(`Mentat's state folder cannot be written (${(err as NodeJS.ErrnoException).code ?? 'unknown error'}), so publishing stopped. What was published is on record: call again with the same arguments when that is put right.`)
+    }
+  }
 
   checkBeforeSending()
   try {
-    await checkRepository()
+    const isAllMade = tickets.every((t) => createdOf(t.key))
+    if (!isAllMade || verified.repositoryAt === null) await checkRepository()
     for (const ticket of tickets) if (entryOf(ticket.key)?.state === 'unknown') await settle(ticket)
     for (const ticket of tickets) if (!createdOf(ticket.key)) await create(ticket)
     await setEdges()
@@ -158,6 +172,7 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
     if (!isRecord(facts)) throw new TaskRefused(`${repo} could not be read on GitHub, so nothing was published: ${ghProblem(answer)}`)
     if (typeof facts.full_name !== 'string' || facts.full_name.toLowerCase() !== repo.toLowerCase()) throw new TaskRefused(`origin names ${repo}, and GitHub answers for another repository name. It was renamed or moved: correct origin first. Nothing was published.`)
     if (facts.has_issues !== true || facts.archived !== false) throw new TaskRefused(`${repo} takes no issues (they are switched off, or it is archived). Nothing was published: use target "files".`)
+    remember({ repositoryAt: io.now() })
   }
 
   /** Looks for the issue of a ticket that may have been made. Finding none proves nothing, so it stays unknown. */
@@ -196,9 +211,8 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
 
   /** Sets GitHub's own edges where the repository has them. The body names the blockers either way. One edge that fails holds up no other; only GitHub's rate limit ends it. */
   async function setEdges(): Promise<void> {
-    const ids = new Map<string, number>()
     for (const { key } of tickets) {
-      await setEdgesOf(key, ids)
+      await setEdgesOf(key)
       if (isLimited) return
     }
   }
@@ -222,10 +236,10 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
     mark(key, blockers, { state: kind === 'permanent' ? 'failed' : 'pending', reason })
   }
 
-  async function setEdgesOf(key: string, ids: Map<string, number>): Promise<void> {
+  async function setEdgesOf(key: string): Promise<void> {
     if (pendingOf(key).length === 0) return
     const entry = createdOf(key) as CreatedTicket
-    const own = await identify(entry, ids)
+    const own = await identify(entry)
     if (typeof own !== 'number') return markFailed(key, pendingOf(key), own)
     const endpoint = `repos/${repo}/issues/${entry.number}/dependencies/blocked_by`
     const answer = await gh(ghApi(`${endpoint}?per_page=100`))
@@ -240,7 +254,7 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
     mark(key, pendingOf(key).filter((blocker) => there.has(createdOf(blocker)?.number)), { state: 'done' })
     const missing = pendingOf(key)
     for (const [i, blocker] of missing.entries()) {
-      const refused = await addEdge(endpoint, createdOf(blocker) as CreatedTicket, ids)
+      const refused = await addEdge(endpoint, createdOf(blocker) as CreatedTicket)
       if (!refused) mark(key, [blocker], { state: 'done' })
       else markFailed(key, ghFailure(refused) === 'rate-limit' ? missing.slice(i) : [blocker], refused)
       if (isLimited) return
@@ -250,11 +264,13 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
   /**
    * GitHub's id of the issue a ticket is recorded as, or the answer that gave none. The issue is read back
    * first, and one that does not carry the marker of this publishing, this ticket and this text is refused:
-   * the record lies in the work tree, where anybody can write another number into it.
+   * the record lies in the work tree, where anybody can write another number into it. One that was verified
+   * under exactly this ticket, text and number within `VERIFIED_MS` is not read again.
    */
-  async function identify(entry: CreatedTicket, ids: Map<string, number>): Promise<number | GhOutcome> {
-    const known = ids.get(entry.key)
-    if (known !== undefined) return known
+  async function identify(entry: CreatedTicket): Promise<number | GhOutcome> {
+    const { key, hash, number } = entry
+    const known = verified.issues.find((i) => i.key === key && i.hash === hash && i.number === number)
+    if (known) return known.id
     const answer = await gh(ghApi(`repos/${repo}/issues/${entry.number}`))
     const issue = ghJson(answer)
     if (!isRecord(issue) || !isIssueNumber(issue.id)) return answer
@@ -267,13 +283,13 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
           `Correct the number and the url of ticket ${entry.key} in the file, or restore the file; if that line was taken out of the issue's text, put it back.`
       )
     }
-    ids.set(entry.key, issue.id)
+    remember({ issues: [...verified.issues.filter((i) => i.key !== key), { key, hash, number, id: issue.id, at: io.now() }] })
     return issue.id
   }
 
   /** Sets one edge. Returns the answer that failed, or null. */
-  async function addEdge(endpoint: string, blocker: CreatedTicket, ids: Map<string, number>): Promise<GhOutcome | null> {
-    const id = await identify(blocker, ids)
+  async function addEdge(endpoint: string, blocker: CreatedTicket): Promise<GhOutcome | null> {
+    const id = await identify(blocker)
     if (typeof id !== 'number') return id
     const made = await gh(ghApi(endpoint, '--method', 'POST', '-F', `issue_id=${id}`))
     return made.code === 0 ? null : made

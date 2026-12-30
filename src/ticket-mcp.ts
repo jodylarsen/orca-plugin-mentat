@@ -15,6 +15,8 @@ import { localTickets } from './ticket-text.ts'
 import type { ToolDefinition, ToolGroup } from './tool-group.ts'
 
 export interface TicketToolsIo {
+  /** The state folder of Mentat. */
+  stateDir: string
   /** Where the calling session works. Worked out by the server, never taken from the call. */
   scope: () => Promise<TaskScope>
   now: () => number
@@ -97,7 +99,7 @@ export function createTicketTools(io: TicketToolsIo): ToolGroup {
     await refuseOutward(io.outwardProblem, 'tickets_publish')
     const repo = await githubOrigin(io.git, root, 'tickets_publish')
     const folder = ticketFolder(root, slug)
-    return withFolderLock(folder, (lock) => publishToGithub({ gh: (args, timeoutMs) => io.gh(args, root, timeoutMs), now: io.now, knownSecrets: io.knownSecrets, isMine: lock.isMine }, folder, repo, breakdown))
+    return withFolderLock(folder, (lock) => publishToGithub({ stateDir: io.stateDir, gh: (args, timeoutMs) => io.gh(args, root, timeoutMs), now: io.now, knownSecrets: io.knownSecrets, isMine: lock.isMine }, folder, repo, breakdown))
   }
 
   async function call(name: string, args: Record<string, unknown>): Promise<unknown> {

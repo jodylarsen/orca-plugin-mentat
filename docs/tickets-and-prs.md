@@ -53,10 +53,15 @@ criterion, control characters and sizes over the limits. The order is blockers f
        an end: calling again changes nothing.
      **Before an existing issue is changed or named as a blocker in an edge, it is read back.** It must be an issue of this repository whose text
      holds the marker of this breakdown, this ticket and this text. If not, the record is refused with the file, the
-     ticket and the number, and nothing more is sent. The edges are the only change this tool makes to an existing issue.
+     ticket and the number, and nothing more is sent. An issue that passed is not read again for an hour (`VERIFIED_MS`), nor is the
+     repository once every issue is made: GitHub's id of it is kept with the ticket, the text and the number it was verified for
+     in `<state folder>/ticket-issues/` (`src/ticket-verified.ts`), not in the record. So a change of the issue within that hour, such as a move to
+     another repository, is not noticed before the edge is set. The edges are the only change this tool makes to an existing issue.
   5. A call takes at most 45 seconds. The time left is checked before every call to GitHub and is the limit of that
      call, and no issue is started with less than 15 seconds left. Then it answers `incomplete`, with the
-     edges still to be set in `pending_edges`; the next call with the same arguments goes on.
+     edges still to be set in `pending_edges`; the next call with the same arguments goes on. What a call has verified the next one does not
+     read again, so once the issues are known an edge needs two answers: the list of the ticket's edges and the edge itself. When GitHub is so slow that
+     two answers do not fit into one call, no edge is set.
   6. One call at a time publishes a slug (`publish.lock`, `src/lock-file.ts`). A publisher that is alive keeps the lock
      however long it takes; the claim of a process that has ended is cleared away ([tasks.md](tasks.md)). A publisher whose lock was removed
      stops before its next step. When the process id in the lock belongs to another program by now, the owner removes

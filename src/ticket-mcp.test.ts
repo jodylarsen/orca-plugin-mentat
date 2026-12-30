@@ -10,15 +10,21 @@ import { MAX_RECORD_BYTES, readRecord, ticketFolder, writeRecord } from './ticke
 import { createTicketTools } from './ticket-mcp'
 import { PUBLISH_BUDGET_MS } from './ticket-publish'
 import { RECORD_SCHEMA, recordFrom, storedRecord } from './ticket-record'
+import { VERIFIED_MS } from './ticket-verified'
 
 const dirs: string[] = []
 afterEach(() => {
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
 })
 
-function repo(origin = 'git@github.com:Acme/app.git'): string {
+function tempDir(): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-tickets-')))
   dirs.push(dir)
+  return dir
+}
+
+function repo(origin = 'git@github.com:Acme/app.git'): string {
+  const dir = tempDir()
   execFileSync('git', ['init', '-q', '-b', 'main', dir])
   execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', origin])
   return dir
@@ -75,7 +81,9 @@ function setup(options: Parameters<typeof fakeGithub>[0] & { origin?: string; ti
   const root = repo(options.origin)
   const github = fakeGithub(options)
   const clock = { now: 1_000_000 }
+  const stateDir = tempDir()
   const tools = createTicketTools({
+    stateDir,
     scope: async () => ({ host: 'local', project: 'acme/app', worktreePath: root, branch: 'main' }),
     now: () => (clock.now += options.tick ?? 1),
     git: runGit,
@@ -85,7 +93,7 @@ function setup(options: Parameters<typeof fakeGithub>[0] & { origin?: string; ti
   })
   const publish = (more: Record<string, unknown> = {}): Promise<any> => tools.call('tickets_publish', { target: 'github', slug: 'export', tickets, ...more })
   const recordFile = path.join(root, '.scratch', 'export', 'published.json')
-  return { root, github, tools, publish, clock, recordFile, record: () => JSON.parse(fs.readFileSync(recordFile, 'utf8')) }
+  return { root, stateDir, github, tools, publish, clock, recordFile, record: () => JSON.parse(fs.readFileSync(recordFile, 'utf8')) }
 }
 
 /** The lock files of the breakdown `export`. */
@@ -334,8 +342,9 @@ describe('tickets_publish to GitHub', () => {
     }
     assert.equal(posts(s.github).length, before)
     assert.deepEqual(stranger.blockedBy, [])
-    // An issue that was moved to another repository is answered from there.
+    // An issue that was moved to another repository is answered from there, once it is read again.
     fs.writeFileSync(s.recordFile, JSON.stringify(whole))
+    s.clock.now += VERIFIED_MS
     const api = s.github.issues.find((i) => i.number === 11) as Issue
     api.url = 'https://github.com/Acme/other/issues/11'
     await assert.rejects(s.publish(), names('api', 11))
@@ -538,6 +547,84 @@ describe('tickets_publish to GitHub', () => {
       assert.equal(s.github.calls.length, 0)
       assert.equal(fs.readFileSync(s.recordFile, 'utf8'), text)
     }
+  })
+
+  /** Two issues that are made, an edge that is not set, nothing known of either issue, and a GitHub that takes `ms` for every answer. */
+  async function slow(ms: number) {
+    const two = [ticket('db'), ticket('api', ['db'])]
+    const mode = { isSlow: false, limit: Infinity }
+    const s: ReturnType<typeof setup> = setup({
+      onCall: (_, limitMs = Infinity) => {
+        mode.limit = limitMs
+        if (mode.isSlow) s.clock.now += Math.min(ms, limitMs)
+      },
+      intercept: (args) => (mode.isSlow ? (mode.limit < ms ? failed(`gh ran over ${mode.limit} ms`, null) : null) : args.includes('POST') ? failed('gh: Bad Gateway (HTTP 502)') : null)
+    })
+    assert.equal((await s.publish({ tickets: two })).status, 'incomplete')
+    s.clock.now += VERIFIED_MS + 1
+    s.github.calls.length = 0
+    mode.isSlow = true
+    return { ...s, again: (): Promise<any> => s.publish({ tickets: two }) }
+  }
+  const reads = (github: { calls: string[][] }): string[] => github.calls.map((c) => `${c.includes('POST') ? 'POST ' : ''}${c[3].replace(/^repos\/Acme\/app\/?/, '')}`)
+
+  it('sets an edge in the second call when every answer takes 11.2 seconds, because it reads no issue again', async () => {
+    const s = await slow(11_200)
+    assert.equal((await s.again()).status, 'incomplete')
+    assert.deepEqual(reads(s.github), ['', 'issues/11', 'issues/11/dependencies/blocked_by?per_page=100', 'issues/10'])
+    s.github.calls.length = 0
+    assert.equal((await s.again()).status, 'published')
+    assert.deepEqual(reads(s.github), ['issues/11/dependencies/blocked_by?per_page=100', 'POST issues/11/dependencies/blocked_by'])
+    assert.deepEqual(s.github.issues.map((i) => i.blockedBy), [[], [10]])
+  })
+
+  it('comes to an end whenever a call has the time for the list and the edge', async () => {
+    for (const ms of [14_000, 18_000, 22_000]) {
+      const s = await slow(ms)
+      let calls = 1
+      while ((await s.again()).status === 'incomplete' && calls < 6) calls += 1
+      assert.ok(calls <= 3, `${calls} calls at ${ms} ms`)
+      assert.deepEqual(s.github.issues.map((i) => i.blockedBy), [[], [10]])
+    }
+  })
+
+  it('keeps what it verified outside the work tree, for one hour, and reads again when it is lost, old, damaged or about another number', async () => {
+    const down = (args: readonly string[]): GhOutcome | null => (args.includes('POST') ? failed('gh: Bad Gateway (HTTP 502)') : null)
+    const s = setup({ intercept: down })
+    await s.publish()
+    const again = async (): Promise<string[]> => {
+      s.github.calls.length = 0
+      await s.publish()
+      return reads(s.github).filter((r) => !r.includes('dependencies'))
+    }
+    const everything = ['', 'issues/11', 'issues/10', 'issues/12']
+    assert.deepEqual(await again(), [])
+    const folder = path.join(s.stateDir, 'ticket-issues')
+    const file = path.join(folder, fs.readdirSync(folder)[0])
+    assert.equal(fs.readdirSync(folder).length, 1)
+    assert.equal(fs.readFileSync(s.recordFile, 'utf8').includes('9011'), false, 'the record in the work tree has no id to believe')
+    if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+    const kept = JSON.parse(fs.readFileSync(file, 'utf8'))
+    for (const damaged of ['null', '{', JSON.stringify({ ...kept, repo: 'Acme/other' }), JSON.stringify({ ...kept, issues: 5, repositoryAt: 'x' })]) {
+      fs.writeFileSync(file, damaged)
+      assert.deepEqual(await again(), everything, damaged)
+    }
+    fs.writeFileSync(file, JSON.stringify({ ...kept, issues: kept.issues.map((i: any) => (i.key === 'db' ? { ...i, number: 99 } : i)) }))
+    assert.deepEqual(await again(), ['issues/10'])
+    fs.rmSync(folder, { recursive: true })
+    assert.deepEqual(await again(), everything)
+    s.clock.now += VERIFIED_MS + 1
+    assert.deepEqual(await again(), everything)
+    s.clock.now -= VERIFIED_MS
+    assert.deepEqual(await again(), everything, 'a time to come proves nothing')
+  })
+
+  it('looks at the repository again before it makes another issue', async () => {
+    const s = setup()
+    await s.publish()
+    s.github.calls.length = 0
+    await s.publish({ tickets: [...tickets, ticket('more')] })
+    assert.equal(reads(s.github)[0], '')
   })
 
   it('starts no call to GitHub it has no time for, and gives none more than is left', async () => {
