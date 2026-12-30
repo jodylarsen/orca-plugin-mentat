@@ -13,6 +13,7 @@ import {
   DELTA_CAP_FOLDER,
   admitReview,
   capRefusal,
+  capWouldRefuse,
   capState,
   importReviews,
   pendingMaxAgeMs,
@@ -67,7 +68,7 @@ describe('delta cap: the record of reviews', () => {
     // A second review of a head is the same entry: the later result, the first time, and a delta review stays one.
     done(runs, '2', 'whole', 9, 'findings')
     assert.deepEqual(read(runs).find((e) => e.head === sha('2')), { head: sha('2'), kind: 'delta', findings: true, firstAt: at(2), finishedAt: at(9), pending: false })
-    assert.deepEqual(fs.readdirSync(folder(runs)).sort(), [`${sha('1')}.json`, `${sha('2')}.json`], 'no temporary file is left')
+    assert.deepEqual(fs.readdirSync(folder(runs)).sort(), [`${sha('1')}.json`, `${sha('2')}.delta`, `${sha('2')}.json`], 'no temporary file is left')
     if (process.platform !== 'win32') {
       assert.equal(fs.statSync(folder(runs)).mode & 0o777, 0o700)
       assert.equal(fs.statSync(path.join(folder(runs), `${sha('1')}.json`)).mode & 0o777, 0o600)
@@ -256,6 +257,54 @@ describe('delta cap: taking a place before the reviewers are asked', () => {
     assert.deepEqual([c.admitted, !c.admitted && c.busy], [false, true])
     releaseReview(runs, KEY, sha('3'), 'run-b')
     assert.equal(admit(runs, '4', 'delta', 5).admitted, true)
+  })
+
+  it('does not lose a head whose review is put on record while the record is read', () => {
+    const runs = tempDir()
+    done(runs, '1', 'whole', 1)
+    admit(runs, '2', 'delta', 2)
+    // A settling run writes the entry first and removes its place second: a reader between its two looks must find one of them.
+    const settles = () => {
+      done(runs, '2', 'delta', 3)
+      releaseReview(runs, KEY, sha('2'), 'token-2')
+    }
+    assert.equal(heads(readRecord(runs, KEY, at(3), AGE, settles)), '12')
+  })
+
+  it('keeps a delta review a delta review when a whole review of the same head is settled at the same time or after it', () => {
+    const whole = (runs: string, minute: number, read?: () => void) => settleReview(runs, KEY, { head: sha('2'), kind: 'whole', verdict: 'clean', now: at(minute), ...(read ? { read } : {}) })
+    const delta = (runs: string, minute: number, read?: () => void) => settleReview(runs, KEY, { head: sha('2'), kind: 'delta', verdict: 'findings', now: at(minute), ...(read ? { read } : {}) })
+    const kindOf = (runs: string, minute = 1000) => read(runs, minute).find((e) => e.head === sha('2'))?.kind
+    // Both runs read no entry; the delta review is written first, the whole one over it.
+    const first = tempDir()
+    whole(first, 3, () => delta(first, 3))
+    assert.equal(kindOf(first), 'delta')
+    // The other order: the whole review is written first.
+    const second = tempDir()
+    delta(second, 3, () => whole(second, 3))
+    assert.equal(kindOf(second), 'delta')
+    // A whole review is on record while a delta review of the same head is still going: the head counts as that would.
+    const third = tempDir()
+    admit(third, '2', 'whole', 1, { token: 'run-whole' })
+    admit(third, '2', 'delta', 1, { token: 'run-delta' })
+    whole(third, 2)
+    releaseReview(third, KEY, sha('2'), 'run-whole')
+    assert.equal(kindOf(third, 3), 'delta')
+    releaseReview(third, KEY, sha('2'), 'run-delta')
+    assert.equal(kindOf(third, 4), 'whole', 'the delta run ended without a review')
+  })
+
+  it('says beforehand what taking a place would say: only a head whose review was given is let past the cap', () => {
+    const runs = tempDir()
+    done(runs, '1', 'whole', 1)
+    done(runs, '2', 'delta', 2)
+    done(runs, '3', 'delta', 3)
+    admit(runs, '4', 'delta', 4, { allowed: true })
+    const ask = (c: string, allowed = false) => capWouldRefuse(runs, KEY, [], { head: sha(c), kind: 'delta', limits: LIMITS, allowed, flow: 'pr', now: at(5), maxAgeMs: AGE })
+    assert.match(ask('4') ?? '', /delta reviews stop at 2/, 'a run that is still going on the head is no review of it')
+    assert.equal(ask('4', true), null)
+    assert.equal(ask('3'), null)
+    assert.match(ask('5') ?? '', /delta reviews stop at 2/)
   })
 
   it('never writes over an entry or another run\'s place, so that a run that fails takes nothing but its own place away', () => {

@@ -4,7 +4,9 @@
  * refusal and of the next step once the cap is reached.
  *
  * Every review that was given is kept in a record of its own,
- * `<runsDir>/delta-cap/<key>/<head>.json`, one file for each head, with the kind of review. The
+ * `<runsDir>/delta-cap/<key>/<head>.json`, one file for each head, with the kind of review (and
+ * `<head>.delta` beside it once a delta review of the head was given, which no later entry takes
+ * back). The
  * run folders are no good for this count: a second run on a head replaces the verdict in its
  * folder, also with an error, and `--out` puts the verdict somewhere else. Against the cap count
  * every head with a delta review, and every head reviewed after the first `wholeRoundCap` heads
@@ -35,6 +37,8 @@ const HEAD_CHARS = 12
 const HEAD_RE = /^[0-9a-f]{7,64}$/
 const ENTRY_RE = /^([0-9a-f]{7,64})\.json$/
 const TOKEN_RE = /^[A-Za-z0-9-]{1,64}$/
+/** Says that a delta review of the head was given. Created once and never removed, so that no later entry can take that back. */
+const DELTA_RE = /^([0-9a-f]{7,64})\.delta$/
 const CLAIM_RE = /^([0-9a-f]{7,64})\.([A-Za-z0-9-]{1,64})\.pending$/
 const MINUTE_MS = 60_000
 /** Reviewers a run can have, each asked at most twice, and time for the forge, git and a wait for a free slot. */
@@ -176,24 +180,32 @@ function readClaims(runsDir: string, key: string, now: number): StoredEntry[] {
   return claims
 }
 
-function readStored(runsDir: string, key: string, now: number, maxAgeMs: number): StoredEntry[] {
+function readStored(runsDir: string, key: string, now: number, maxAgeMs: number, between?: () => void): StoredEntry[] {
   const folder = folderOf(runsDir, key)
+  // The places first, the entries after them: a run that settles writes its entry before it removes
+  // its place, so a head that is settled meanwhile is found in one of the two.
+  const places = new Map<string, StoredEntry>()
+  for (const claim of readClaims(runsDir, key, now)) {
+    // The place of a run that never ended is not counted for ever.
+    if (now - claim.startedAt > maxAgeMs) continue
+    const other = places.get(claim.head)
+    places.set(claim.head, other ? joined(other, claim) : claim)
+  }
+  between?.()
   const names = namesIn(folder)
+  const deltas = new Set(names.map((name) => DELTA_RE.exec(name)?.[1]))
   const entries = new Map<string, StoredEntry>()
   for (const name of names) {
     const match = ENTRY_RE.exec(name)
     const entry = match ? readEntry(path.join(folder, name), match[1]) : null
-    // The place of a run that never ended is not counted for ever.
-    if (entry && !(entry.pending && now - entry.startedAt > maxAgeMs)) entries.set(entry.head, entry)
+    if (!entry || (entry.pending && now - entry.startedAt > maxAgeMs)) continue
+    // A delta review that was given, or that a run may still be giving, is never hidden by a whole review of the head.
+    const place = places.get(entry.head)
+    const delta = entry.kind === 'whole' && (deltas.has(entry.head) || (place !== undefined && place.kind !== 'whole'))
+    entries.set(entry.head, delta ? { ...entry, kind: 'delta' } : entry)
   }
   // A head counts while it has an entry or the place of any run that may still be going.
-  const places = new Map<string, StoredEntry>()
-  for (const claim of readClaims(runsDir, key, now)) {
-    if (entries.has(claim.head) || now - claim.startedAt > maxAgeMs) continue
-    const other = places.get(claim.head)
-    places.set(claim.head, other ? joined(other, claim) : claim)
-  }
-  return [...entries.values(), ...places.values()]
+  return [...entries.values(), ...[...places.values()].filter((place) => !entries.has(place.head))]
 }
 
 const shown = ({ head, kind, findings, firstAt, finishedAt, pending }: StoredEntry): RecordedHead => ({ head, kind, findings, firstAt, finishedAt, pending })
@@ -203,8 +215,8 @@ const shown = ({ head, kind, findings, firstAt, finishedAt, pending }: StoredEnt
  * not ended and are not older than `maxAgeMs`. No record is an empty one; a record that is there
  * and cannot be listed throws, since taking it for empty would let a review past the cap.
  */
-export function readRecord(runsDir: string, key: string, now: number, maxAgeMs: number): RecordedHead[] {
-  return readStored(runsDir, key, now, maxAgeMs).map(shown)
+export function readRecord(runsDir: string, key: string, now: number, maxAgeMs: number, between?: () => void): RecordedHead[] {
+  return readStored(runsDir, key, now, maxAgeMs, between).map(shown)
 }
 
 const iso = (ms: number): string => new Date(ms).toISOString()
@@ -240,6 +252,15 @@ function createEntry(runsDir: string, key: string, head: string, body: Record<st
   } catch (err) {
     if (codeOf(err) === 'EEXIST') return false
     throw cannotWrite(runsDir, key, err)
+  }
+}
+
+function markDelta(runsDir: string, key: string, head: string): void {
+  try {
+    fs.mkdirSync(folderOf(runsDir, key), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(folderOf(runsDir, key), `${head}.delta`), '', { mode: 0o600, flag: 'wx' })
+  } catch (err) {
+    if (codeOf(err) !== 'EEXIST') throw cannotWrite(runsDir, key, err)
   }
 }
 
@@ -392,10 +413,11 @@ export function releaseReview(runsDir: string, key: string, head: string, token:
  * run took on it, and a head that had a delta review stays one. Throws when the entry cannot be written: the review then does not count
  * and the run must not end with a verdict.
  */
-export function settleReview(runsDir: string, key: string, review: { head: string; kind: ReviewKind; verdict: 'clean' | 'findings'; now: number }): void {
+export function settleReview(runsDir: string, key: string, review: { head: string; kind: ReviewKind; verdict: 'clean' | 'findings'; now: number; /** Called after the head's entry was read and before it is written (tests). */ read?: () => void }): void {
   checkHead(review.head)
   const earlier = readEntry(fileOf(runsDir, key, review.head), review.head)
   const kind: ReviewKind = review.kind === 'delta' || (earlier !== null && earlier.kind !== 'whole') ? 'delta' : 'whole'
+  review.read?.()
   let places: StoredEntry[] = []
   try {
     places = readClaims(runsDir, key, review.now).filter((claim) => claim.head === review.head)
@@ -403,6 +425,8 @@ export function settleReview(runsDir: string, key: string, review: { head: strin
     // A folder that cannot be listed cannot be written either: the write below says so.
   }
   const firstAt = earlier && earlier.firstAt > 0 ? earlier.firstAt : Math.min(review.now, ...places.map((claim) => claim.firstAt))
+  // Another run may write a whole review of this head over the entry: the delta review is marked in a file of its own first.
+  if (kind === 'delta') markDelta(runsDir, key, review.head)
   replaceEntry(runsDir, key, review.head, { kind, verdict: review.verdict, firstAt: iso(firstAt), finishedAt: iso(review.now) })
 }
 
@@ -460,8 +484,11 @@ export function takePlace(runsDir: string, key: string, found: readonly FoundRev
 export function capWouldRefuse(runsDir: string, key: string, found: readonly FoundReview[], req: PlaceRequest): string | null {
   importReviews(runsDir, key, found)
   const record = readRecord(runsDir, key, req.now, req.maxAgeMs)
-  if (req.allowed || record.some((e) => e.head === req.head) || !overCap(record, req.kind, req.limits)) return null
-  const state = capState(record, req.head, req.limits)
+  // As `admitReview` judges: only a head whose review was given is let in whatever the count, and a head is not one of its own others.
+  if (req.allowed || record.some((e) => e.head === req.head && !e.pending)) return null
+  const others = record.filter((e) => e.head !== req.head)
+  if (!overCap(others, req.kind, req.limits)) return null
+  const state = capState(others, req.head, req.limits)
   return capRefusal(req.limits.cap, state, req.head, req.flow, state.settled < req.limits.cap)
 }
 

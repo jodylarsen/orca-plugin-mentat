@@ -763,8 +763,8 @@ does any review of a head after the first whole rounds, so a history rewritten a
 reaches the cap too. When the cap is reached and a review has findings, the "NEXT: " line says to
 put the decision to the owner and not to fix and review again. A review of a further head, whole or
 delta, stops with exit 4 in every flow and says that the head is not reviewed. --delta-after-cap
-lets one head through: pass it only when the owner allowed one more review. A head on record can be
-reviewed again without it. A run takes its place in the record before the reviewers are asked: when
+lets one head through: pass it only when the owner allowed one more review. A head whose review was given can
+be reviewed again without it. A run takes its place in the record before the reviewers are asked: when
 the record cannot be read or written the run stops with exit 4, and when the review cannot be put
 on record after the reviewers answered the run ends with exit 3 and stores no verdict.
 
