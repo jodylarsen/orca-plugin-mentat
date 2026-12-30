@@ -176,6 +176,11 @@ describe('judgeSettingChange', () => {
       assert.match(refusal(`prReview${name}Model`, 'a b'), /unsupported/)
       assert.match(refusal(`prReview${name}Model`, 'a b', { [`prReview${name}Command`]: 'x y' }), /unsupported/)
     }
+    accepted('prOpenForgeUser', 'some-bot')
+    accepted('prOpenForgeUser', '')
+    accepted('prOpenMaxOpenPrs', 60)
+    for (const value of ['a b', 'Bot@forge.example', ' bot']) assert.match(refusal('prOpenForgeUser', value), /login of an account/)
+    assert.match(refusal('prOpenMaxOpenPrs', -1), /whole number from 0 to 1000/)
     for (const key of PR_REVIEW_SETTING_KEYS) assert.ok(definitions.has(key), key)
   })
 

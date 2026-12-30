@@ -223,6 +223,17 @@ describe('pr-review settings', () => {
     assert.equal(r.errors.length, 3)
   })
 
+  it('keeps a limit on opening pull requests that cannot be used as a problem, never as "off", also through the config file', () => {
+    assert.deepEqual(parsePrReviewSettings({}).config.prOpen, { forgeUser: '', maxOpenPrs: 0, problems: [] })
+    assert.deepEqual(parsePrReviewSettings({ prOpenForgeUser: 'some-bot', prOpenMaxOpenPrs: 60 }).config.prOpen, { forgeUser: 'some-bot', maxOpenPrs: 60, problems: [] })
+    for (const bad of [{ prOpenForgeUser: 'a b' }, { prOpenForgeUser: ' ' }, { prOpenForgeUser: 5 }, { prOpenForgeUser: false }, { prOpenMaxOpenPrs: '60' }, { prOpenMaxOpenPrs: 1.5 }, { prOpenMaxOpenPrs: -1 }, { prOpenMaxOpenPrs: 1001 }, { prOpenMaxOpenPrs: true }]) {
+      const { configPath, errors } = writePrReviewConfig(tempDir(), bad, null)
+      const { config } = readPrReviewConfig(configPath)
+      assert.equal(config.prOpen.problems.length, 1, JSON.stringify(bad))
+      assert.deepEqual(errors, config.prOpen.problems)
+    }
+  })
+
   it('writes a secret-free 0600 config and an executable shim that round-trip', () => {
     const dir = tempDir()
     const tokenFile = path.join(dir, 'token')
@@ -433,6 +444,17 @@ describe('pr-review run', () => {
     assert.match(s.printed.at(-1)!, /^\nVERDICT CLEAN o\/r#7/)
     assert.ok(s.world.authHeaders.every((h) => h === `token ${TOKEN}`))
     assert.ok(!s.printed.join('\n').includes(TOKEN))
+  })
+
+  it('names the commit before the first reviewer starts, and reviews nothing when that fails', async () => {
+    const s = setup(allClean)
+    const seen: Array<[string, number]> = []
+    const r = await runPrReview(args, { ...s.deps, onReview: (head) => seen.push([head, s.invoked.length]) })
+    assert.deepEqual(seen, [[r.reviewed!.head, 0]])
+    const t = setup(allClean)
+    const stopped = await runPrReview(args, { ...t.deps, onReview: () => { throw new Error('disk full') } })
+    assert.equal(stopped.exitCode, EXIT.cannotRun)
+    assert.equal(t.invoked.length, 0)
   })
 
   it('exits 3 on the #353 pattern instead of reporting findings', async () => {

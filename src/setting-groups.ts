@@ -33,9 +33,9 @@ const RUNS_PROGRAM = 'This is a program Mentat will run.'
 const READS_PATH = 'Mentat will read from this place.'
 // The text does not say "more": the lookup sees only the key, so it cannot tell a change that narrows what the driver does from one that widens it.
 const CHANGES_DRIVER = 'This changes what the driver may do.'
-
 // Neutral: the lookup sees only the key, so the text is shown whichever way the toggle goes.
 const REMOVES_WORKTREES = 'This is whether Mentat removes finished review worktrees by itself, every hour.'
+const SENDS_OUT = 'This changes when agents may open pull requests and issues on the forge.'
 
 const plain = (...keys: string[]): SettingEntry[] => keys.map((key) => ({ key }))
 
@@ -118,10 +118,12 @@ export const SETTING_GROUPS: readonly SettingGroup[] = [
   {
     id: 'review',
     title: 'Pull request review',
-    about: 'The forge, the reviewers and the limits of mentat-pr-review. Which reviewers take part and what blocks a merge is set on the Review tab.',
+    about: 'The forge, the reviewers and the limits of mentat-pr-review, and what holds back opening pull requests and issues there. Which reviewers take part and what blocks a merge is set on the Review tab.',
     entries: [
       { key: 'prReviewForgeApiUrl', guard: 'Mentat will send the diff and the token to this address.' },
       { key: 'prReviewTokenFile', control: { kind: 'path' }, guard: READS_PATH },
+      { key: 'prOpenForgeUser', guard: SENDS_OUT },
+      { key: 'prOpenMaxOpenPrs', guard: SENDS_OUT },
       { key: 'prReviewCodexCommand', guard: RUNS_PROGRAM },
       { key: 'prReviewCodexModel' },
       { key: 'prReviewClaudeCommand', guard: RUNS_PROGRAM },
@@ -162,5 +164,5 @@ export const guardFor = (key: string): string | null => entries.get(key)?.guard 
 // Types of the toggles and numbers, so that `controlFor` needs no type from the caller. Checked against each setting's manifest type by the test.
 const BY_NAME_TYPE: ReadonlyMap<string, Control> = new Map<string, Control>([
   ...['clockEnabled', 'askDigestEnabled', 'askPolicyForCustomPrompts', 'agentPluginsAutoInstall', 'includePairedHosts', 'driverRunGates', 'driverAnswerNextStep', 'driverDriveChats', 'driverNudgeMerge', 'retireReviewEnabled'].map((key): [string, Control] => [key, { kind: 'toggle' }]),
-  ...['intervalSeconds', 'selfReviewEveryWakes', 'checkTimeoutMinutes', 'supervisorBusyWarnMinutes', 'askDigestIntervalMinutes', 'promptMaxChars', 'briefingEveryHours', 'refreshSeconds', 'driverIntervalSeconds', 'driverIdleMinutes', 'driverMaxNudgesPerDay', 'prReviewSlots', 'prReviewCiWaitMinutes', 'prReviewNoCiGraceMinutes', 'prReviewCiPollSeconds', 'prReviewReviewerTimeoutMinutes', 'prReviewMaxDiffKb', 'retireReviewQuietHours'].map((key): [string, Control] => [key, { kind: 'number' }])
+  ...['intervalSeconds', 'selfReviewEveryWakes', 'checkTimeoutMinutes', 'supervisorBusyWarnMinutes', 'askDigestIntervalMinutes', 'promptMaxChars', 'briefingEveryHours', 'refreshSeconds', 'driverIntervalSeconds', 'driverIdleMinutes', 'driverMaxNudgesPerDay', 'prReviewSlots', 'prReviewCiWaitMinutes', 'prReviewNoCiGraceMinutes', 'prReviewCiPollSeconds', 'prReviewReviewerTimeoutMinutes', 'prReviewMaxDiffKb', 'prOpenMaxOpenPrs'].map((key): [string, Control] => [key, { kind: 'number' }])
 ])

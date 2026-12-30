@@ -18,6 +18,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { ReviewProcess } from './pr-review-process.ts'
+import { PR_OPEN_SETTING_KEYS, parsePrOpenSettings, type PrOpenSettings } from './pr-review-open-settings.ts'
 import { DELTA_NO_INPUT_ERROR_KINDS, DELTA_RUN_ERROR_KINDS, validateDeltaFields, type DeltaRunErrorKind, type DeltaVerdictFields } from './pr-review-delta.ts'
 
 // ---------------------------------------------------------------------------
@@ -45,6 +46,8 @@ export interface PrReviewConfig {
   ciPollSeconds: number
   reviewerTimeoutMinutes: number
   maxDiffKb: number
+  /** What holds back the tools that open pull requests and issues (`pr-review-open-settings.ts`). The review itself does not use it. */
+  prOpen: PrOpenSettings
   /** The owner's review process (`pr-review-process.ts`). The shell entry always sets it; without one a run uses the plain prompt and has no round cap. */
   process?: ReviewProcess
 }
@@ -76,7 +79,8 @@ export const PR_REVIEW_SETTING_KEYS: readonly string[] = [
   'prReviewForgeApiUrl',
   'prReviewTokenFile',
   ...REVIEWER_NAMES.flatMap((n) => [REVIEWER_KEYS[n].command, REVIEWER_KEYS[n].model]),
-  ...INT_SETTINGS.map((s) => s.key)
+  ...INT_SETTINGS.map((s) => s.key),
+  ...PR_OPEN_SETTING_KEYS
 ]
 
 /** A bare executable name, an absolute path, or a `~/` path. No spaces or shell syntax. */
@@ -164,6 +168,8 @@ export function parsePrReviewSettings(raw: Record<string, unknown>, platform: No
     reviewers.push({ name, command, model })
   }
   const tokenFile = parsePathSetting('prReviewTokenFile', str(raw, 'prReviewTokenFile'), errors, platform)
+  const prOpen = parsePrOpenSettings(raw)
+  errors.push(...prOpen.problems)
   const config: PrReviewConfig = {
     forgeApiUrl: parseForgeUrl(str(raw, 'prReviewForgeApiUrl'), errors),
     tokenFile,
@@ -174,7 +180,8 @@ export function parsePrReviewSettings(raw: Record<string, unknown>, platform: No
     noCiGraceMinutes: 0,
     ciPollSeconds: 0,
     reviewerTimeoutMinutes: 0,
-    maxDiffKb: 0
+    maxDiffKb: 0,
+    prOpen
   }
   for (const s of INT_SETTINGS) config[s.field] = readIntSetting(raw, s, errors)
   return { config, errors }
@@ -231,10 +238,11 @@ export function writePrReviewConfig(
   rawSettings: Record<string, unknown>,
   cliPath: string | null
 ): { configPath: string; shimPath: string | null; errors: string[] } {
-  const settings: Record<string, string | number> = {}
+  const settings: Record<string, unknown> = {}
   for (const key of PR_REVIEW_SETTING_KEYS) {
     const v = rawSettings[key]
-    if (typeof v === 'string' || typeof v === 'number') settings[key] = v
+    // A limit of the wrong type is passed on, so that the tools refuse: left out it would look like "off".
+    if (typeof v === 'string' || typeof v === 'number' || (PR_OPEN_SETTING_KEYS.includes(key) && v !== undefined)) settings[key] = v
   }
   const { errors } = parsePrReviewSettings(settings)
   const configPath = path.join(stateDir, PR_REVIEW_CONFIG_FILE)

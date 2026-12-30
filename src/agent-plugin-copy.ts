@@ -17,6 +17,13 @@ import { renameWithRetry } from './driver-store'
 export const AGENT_PLUGIN_NAME = 'mentat'
 /** The name of the MCP server in the plugin. */
 export const MCP_SERVER_NAME = 'mentat'
+/**
+ * The variables the server needs to see that it runs in an Orca session and where (docs/tasks.md). Claude
+ * Code and Antigravity pass the whole environment; Codex passes only what `env_vars` names (checked with
+ * Codex 0.180 and Antigravity 1.6.5; Claude Code 2.1 accepts and ignores the key).
+ */
+export const MCP_ENV_VARS = ['ORCA_CLI_COMMAND', 'ORCA_USER_DATA_PATH', 'ORCA_WORKTREE_ID'] as const
+
 /** Where the MCP entry goes: `.mcp.json` is read by Claude Code and Codex, `mcp_config.json` by Antigravity. */
 export const MCP_FILES = [`${AGENT_PLUGIN_NAME}/.mcp.json`, `${AGENT_PLUGIN_NAME}/mcp_config.json`] as const
 /** The manifest the plugin's version is read from. */
@@ -179,7 +186,7 @@ export function wantedTree(sourceDir: string, mcp: McpEntry | null, tfs: TreeFs)
   if (!files.has(VERSION_MANIFEST)) throw new Error(`the plugin tree ${sourceDir} has no ${VERSION_MANIFEST}: no plugin to install`)
   for (const rel of MCP_FILES) files.delete(rel)
   if (mcp) {
-    const text = Buffer.from(`${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: { command: mcp.command, args: mcp.args } } }, null, 2)}\n`)
+    const text = Buffer.from(`${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: { command: mcp.command, args: mcp.args, env_vars: [...MCP_ENV_VARS] } } }, null, 2)}\n`)
     for (const rel of MCP_FILES) files.set(rel, text)
   }
   stampVersions(files)

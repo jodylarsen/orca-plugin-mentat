@@ -405,14 +405,16 @@ export function withStance(prompt: string, config: PrReviewConfig): string {
 // Rounds and the next step
 // ---------------------------------------------------------------------------
 
-interface ReviewedRun {
+/** A run in which every reviewer gave a review: what the rules about rounds need of it. */
+export interface ReviewedRun {
   head: string
-  whole: boolean
+  /** Null for a whole review; for a delta review, the head it started from. */
+  fromHead: string | null
   finishedAt: number
 }
 
 /** The runs of this pull request in which every reviewer gave a review. A run that ended in an error reviewed nothing. */
-function reviewedRuns(runsDir: string, repo: string, number: number): ReviewedRun[] {
+export function reviewedRuns(runsDir: string, repo: string, number: number): ReviewedRun[] {
   const prefix = `${repo.replace('/', '__')}-${number}-`
   let entries: string[]
   try {
@@ -427,7 +429,7 @@ function reviewedRuns(runsDir: string, repo: string, number: number): ReviewedRu
     if (!read.ok) continue
     const v = read.verdict
     if ((v.kind !== 'whole' && v.kind !== 'delta') || v.repo !== repo || v.number !== number || v.verdict === 'error') continue
-    runs.push({ head: v.head, whole: v.kind === 'whole', finishedAt: Date.parse(v.finishedAt) })
+    runs.push({ head: v.head, fromHead: v.kind === 'delta' ? v.fromHead : null, finishedAt: Date.parse(v.finishedAt) })
   }
   return runs
 }
@@ -439,7 +441,7 @@ function reviewedRuns(runsDir: string, repo: string, number: number): ReviewedRu
  */
 export function wholeRound(runsDir: string, repo: string, number: number, head: string): number {
   const heads = new Set([head])
-  for (const run of reviewedRuns(runsDir, repo, number)) if (run.whole) heads.add(run.head)
+  for (const run of reviewedRuns(runsDir, repo, number)) if (run.fromHead === null) heads.add(run.head)
   return heads.size
 }
 
@@ -451,6 +453,25 @@ export function wholeRound(runsDir: string, repo: string, number: number, head: 
 export function lastReviewedHead(runsDir: string, repo: string, number: number, head: string): string | null {
   const others = reviewedRuns(runsDir, repo, number).filter((r) => r.head !== head)
   return others.reduce<ReviewedRun | null>((best, r) => (!best || r.finishedAt > best.finishedAt ? r : best), null)?.head ?? null
+}
+
+/** Whether `run` covers everything since `anchor`: it starts there, or at the head of an earlier delta run that does. */
+function reachesAnchor(run: ReviewedRun, anchor: string, all: readonly ReviewedRun[], visited: ReadonlySet<ReviewedRun> = new Set()): boolean {
+  if (run.fromHead === null) return false
+  if (run.fromHead === anchor) return true
+  const seen = new Set([...visited, run])
+  return all.some((r) => r.head === run.fromHead && r.fromHead !== null && r.finishedAt <= run.finishedAt && !seen.has(r) && reachesAnchor(r, anchor, all, seen))
+}
+
+/**
+ * Whether a delta review may stand for a whole one: `minWhole` heads had a whole review before it, and an
+ * unbroken chain of delta reviews leads back to the last of them. `all` holds only runs in which every
+ * reviewer gave a review. The one definition of this rule: the session driver (`basisOf` in
+ * driver-forge.ts) and `pr_open` (review-of-head.ts) both ask here.
+ */
+export function deltaCounts(run: ReviewedRun, all: readonly ReviewedRun[], minWhole: number): boolean {
+  const wholes = all.filter((r) => r.fromHead === null && r.finishedAt <= run.finishedAt).sort((a, b) => b.finishedAt - a.finishedAt)
+  return new Set(wholes.map((r) => r.head)).size >= minWhole && wholes.length > 0 && reachesAnchor(run, wholes[0].head, all)
 }
 
 function severityWords(list: readonly Severity[], joiner: 'and' | 'or'): string {

@@ -67,6 +67,8 @@ export interface WorkRunDeps {
    * is configured. Read for the scan and for redaction only.
    */
   knownSecrets?: readonly string[]
+  /** Told the commit under review right before the reviewers start. */
+  onReview?: (head: string) => void
   /** Runs the reviewers on the prompt and writes their answers into `outDir`. */
   review: (prompt: string, runsDir: string, outDir: string) => Promise<ReviewerResult[]>
 }
@@ -185,6 +187,7 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   ]
   if (reasons.length) return stop(scanErrorKind(reasons), built.diffHash, `not sending this work to reviewers: ${reasons.join('; ')}.`)
 
+  deps.onReview?.(head)
   const results = await deps.review(prompt, runsDir, outDir)
   const verdict = overallVerdict(results)
   const round = history.round

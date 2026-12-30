@@ -11,7 +11,14 @@
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { forgeSettingsOf } from './forge-origin.ts'
+import { createGhRunner } from './github-cli.ts'
+import { createPrTools } from './pr-mcp.ts'
+import { runGit } from './pr-review-git.ts'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
+import { forgeTokenOf } from './public-text.ts'
+import { createTaskTools, inOrca, outwardProblem, pluginCopyFolders, scopeFor, sessionDir } from './task-mcp.ts'
+import { createTicketTools } from './ticket-mcp.ts'
 import { MAX_LINE_BYTES, createLineReader, createMcpServer, inspectRepo, isProcessAlive, randomRunId, startDetachedReview } from './pr-review-mcp.ts'
 
 function configPathOf(argv: readonly string[]): string {
@@ -26,7 +33,31 @@ const log = (line: string): void => {
 
 const configPath = configPathOf(process.argv.slice(2))
 const cliPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pr-review-cli.ts')
+// The agent tool names itself at `initialize`; the task tools record it for the owner's audit.
+let clientName = ''
+const agentName = (): string => clientName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 40) || 'agent'
+const place = { env: process.env, cwd: process.cwd(), pluginFolders: pluginCopyFolders(path.dirname(configPath), os.homedir()) }
+const scope = () => scopeFor(sessionDir(place), inspectRepo)
+/** The forge in the settings, for the repository a review is made for. Without it a review over SSH counts for no forge. */
+const forgeApiUrl = (): string => {
+  try {
+    return forgeSettingsOf(configPath).apiUrl
+  } catch (err) {
+    log((err as Error).message)
+    return ''
+  }
+}
+const knownSecrets = () => forgeTokenOf(configPath)
+// These tools are offered only inside an Orca session (docs/tasks.md); elsewhere they are not listed.
+const shared = { stateDir: path.dirname(configPath), scope, now: Date.now, git: runGit, gh: createGhRunner(), forge: { settings: () => forgeSettingsOf(configPath) }, knownSecrets, outwardProblem: () => outwardProblem(place, inspectRepo) }
+const groups = inOrca(process.env)
+  ? [createTaskTools({ stateDir: shared.stateDir, scope, now: Date.now, agent: agentName }), createTicketTools(shared), createPrTools(shared)]
+  : []
 const server = createMcpServer({
+  groups,
+  onClient: (name) => {
+    clientName = name
+  },
   stateDir: path.dirname(configPath),
   configPath,
   now: Date.now,
@@ -34,7 +65,7 @@ const server = createMcpServer({
   newRunId: randomRunId,
   startReview: (args, logFile) => startDetachedReview(cliPath, args, logFile),
   isProcessAlive,
-  inspectRepo,
+  inspectRepo: (dir) => inspectRepo(dir, forgeApiUrl),
   log
 })
 

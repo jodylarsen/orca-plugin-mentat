@@ -4,18 +4,17 @@
  * Node (22.18+ / 23.6+, which strips types natively) with --use-system-ca, so
  * forges behind an internal CA in the OS trust store work, and passes --config.
  */
-import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { applyReviewProcess, readReviewProcessFile } from './pr-review-process.ts'
-import { HEARTBEAT_SUFFIX, clearResultFile, resultFileArg, resultOf, startHeartbeat, writeResultFile, type FinishedRun } from './pr-review-result.ts'
+import { clearResultFile, finishResult, resultFileArg, resultOf, startHeartbeat, writeReviewedHead, type FinishedRun } from './pr-review-result.ts'
 import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
 
 /** How a run ended, for the exit code and the result file. */
 type Outcome = FinishedRun
 
-async function run(argv: string[]): Promise<Outcome> {
+async function run(argv: string[], resultFile: string | undefined): Promise<Outcome> {
   const stop = (text: string, usage = false): Outcome => {
     process.stderr.write(usage ? `${text}\n\n${USAGE}\n` : `cannot review: ${text}\n`)
     return { exitCode: EXIT.cannotRun, detail: text }
@@ -49,7 +48,10 @@ async function run(argv: string[]): Promise<Outcome> {
     now: Date.now,
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     print: (line) => process.stdout.write(line + '\n'),
-    stateDir
+    stateDir,
+    onReview: (head) => {
+      if (resultFile) writeReviewedHead(resultFile, head)
+    }
   })
 }
 
@@ -72,7 +74,7 @@ async function main(argv: string[]): Promise<number> {
   const stopHeartbeat = resultFile ? startHeartbeat(resultFile) : () => {}
   let outcome: Outcome
   try {
-    outcome = await run(argv)
+    outcome = await run(argv, resultFile)
   } catch (err) {
     process.stderr.write(`cannot review: ${describeError(err)}\n`)
     outcome = { exitCode: EXIT.cannotRun, detail: describeError(err) }
@@ -80,8 +82,7 @@ async function main(argv: string[]): Promise<number> {
   stopHeartbeat()
   if (!resultFile) return outcome.exitCode
   try {
-    writeResultFile(resultFile, resultOf(outcome))
-    fs.rmSync(resultFile + HEARTBEAT_SUFFIX, { force: true })
+    finishResult(resultFile, resultOf(outcome), Date.now(), (text) => process.stderr.write(`${text}\n`))
     return outcome.exitCode
   } catch (err) {
     process.stderr.write(`cannot write --result-file ${resultFile}: ${describeError(err)}\n`)

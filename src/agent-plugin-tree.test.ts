@@ -13,8 +13,8 @@ import { fileURLToPath } from 'node:url'
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', 'agent-plugin')
 const PLUGIN = join(ROOT, 'mentat')
 const SKILLS = join(PLUGIN, 'skills')
-/** The one skill that is not adapted from upstream. */
-const OWN_SKILL = 'review-work'
+/** The skills that are original to this plugin, as NOTICE.md names them; every other one is adapted from upstream. */
+const OWN_SKILLS = ['review-work', 'ask-question', 'cleanup-merged-worktree', 'tasks']
 const FORBIDDEN = ['/home/', 'aihero.dev', 'setup-matt-pocock-skills']
 
 const read = (path: string): string => readFileSync(path, 'utf8')
@@ -37,10 +37,17 @@ function frontmatter(text: string): Map<string, string> | null {
 }
 
 describe('agent plugin tree: skills', () => {
-  it('has the review-work skill and the adapted ones', () => {
+  it('has the original skills and adapted ones', () => {
     const names = skillNames()
-    assert.ok(names.includes(OWN_SKILL), `no ${OWN_SKILL} skill`)
-    assert.ok(names.length > 1, 'no adapted skill')
+    for (const own of OWN_SKILLS) assert.ok(names.includes(own), `no ${own} skill`)
+    assert.ok(names.some((name) => !OWN_SKILLS.includes(name)), 'no adapted skill')
+    const named = /except ([^]*?), are adapted from/.exec(read(join(PLUGIN, 'NOTICE.md')))?.[1] ?? ''
+    assert.deepEqual([...named.matchAll(/`([\w-]+)`/g)].map((m) => m[1]), OWN_SKILLS)
+  })
+
+  it('tells an implementing agent to keep its completion criteria with the tasks skill, and the tasks skill to name every task tool', () => {
+    assert.match(read(join(SKILLS, 'implement', 'SKILL.md')), /use the `tasks` skill to record them/)
+    for (const tool of ['task_create', 'task_get', 'task_list', 'task_update', 'task_plan']) assert.match(read(join(SKILLS, 'tasks', 'SKILL.md')), new RegExp(tool))
   })
 
   it('has a SKILL.md in every skill folder', () => {
@@ -104,9 +111,10 @@ describe('agent plugin tree: rules for unattended work', () => {
     assert.match(notice, /affaan-m\/ECC/)
     assert.match(notice, /Copyright \(c\) 2026 Affaan Mustafa/)
     // ECC is made of agents, hooks, commands and rules beside its skills: none of those folders is here.
+    // The one `hooks` folder is Mentat's own and is held to its two files in the test on manifests below.
     const top = readdirSync(PLUGIN).filter((name) => !name.startsWith('.')).sort()
-    assert.deepEqual(top.filter((name) => ['agents', 'hooks', 'commands', 'rules', 'contexts', 'scripts'].includes(name)), [])
-    assert.deepEqual(filesUnder(PLUGIN).filter((path) => /hooks?\.json$/.test(path)).map(shown), [])
+    assert.deepEqual(top.filter((name) => ['agents', 'commands', 'rules', 'contexts', 'scripts'].includes(name)), [])
+    assert.deepEqual(filesUnder(PLUGIN).filter((path) => /hooks?\.json$/.test(path)).map(shown), ['mentat/hooks/hooks.json'])
     // Every skill is one the notice accounts for, by name in backticks.
     assert.deepEqual(skillNames().filter((name) => !notice.includes(`\`${name}\``)), [])
   })
@@ -143,16 +151,23 @@ describe('agent plugin tree: manifests and marketplaces', () => {
     assert.deepEqual(plugin?.source, { source: 'local', path: './mentat' })
   })
 
-  it('ships no MCP entry, bin folder or hooks: the installer generates the MCP entry', () => {
-    const extra = readdirSync(PLUGIN).filter((name) => ['.mcp.json', 'bin', 'hooks'].includes(name))
+  it('ships no MCP entry or bin folder: the installer generates the MCP entry', () => {
+    const extra = readdirSync(PLUGIN).filter((name) => ['.mcp.json', 'bin'].includes(name))
     assert.deepEqual(extra, [])
+  })
+
+  it('ships one hook and nothing else of the kind: the one that switches off the built-in task tools (docs/tasks.md)', () => {
+    assert.deepEqual(readdirSync(join(PLUGIN, 'hooks')).sort(), ['block-builtin-tasks.mjs', 'hooks.json'])
+    const registered = json(join(PLUGIN, 'hooks', 'hooks.json')).hooks
+    assert.deepEqual(Object.keys(registered), ['PreToolUse'])
+    assert.equal(registered.PreToolUse.length, 1)
   })
 })
 
 describe('agent plugin tree: attribution and portability', () => {
   it('names every adapted skill in NOTICE.md', () => {
     const notice = read(join(PLUGIN, 'NOTICE.md'))
-    const unnamed = skillNames().filter((name) => name !== OWN_SKILL && !notice.includes(`\`${name}\``))
+    const unnamed = skillNames().filter((name) => !OWN_SKILLS.includes(name) && !notice.includes(`\`${name}\``))
     assert.deepEqual(unnamed, [])
   })
 

@@ -4,6 +4,10 @@
  * reviewed anything. It is what another program reads (the MCP server of pr-review-mcp.ts), so
  * that nothing has to parse the printed text. While the run goes on, `FILE.alive` is rewritten
  * every few seconds: a reader that finds no result tells a run that still works from one that died.
+ * It says only that the run was alive then, never when it ended. That is said by `FILE.done`, written once, right
+ * before the result, and staying: a run that left neither has no known end, so its result may be lost.
+ * `FILE.head` is written once, before the first reviewer starts, and stays: it names the commit under
+ * review, so that a result that is lost or damaged can still be told to be about that commit.
  *
  * Rules of the pr-review files: erasable TypeScript, `.ts` relative imports, `node:` imports otherwise.
  */
@@ -16,6 +20,10 @@ export const RESULT_VERDICTS: readonly ResultVerdict[] = ['clean', 'findings', '
 
 export type ReviewScopeKind = 'whole' | 'delta'
 
+/** What was put under review: committed work of a folder, with no forge read, or a pull request read from a forge. */
+export type ReviewMode = 'work' | 'pr'
+export const isReviewMode = (x: unknown): x is ReviewMode => x === 'work' || x === 'pr'
+
 /** What a run that reached the reviewers showed them. */
 export interface ReviewedRange {
   /** The commit that was reviewed. In work mode the HEAD of the folder; for a pull request the head the forge named. */
@@ -27,6 +35,9 @@ export interface ReviewedRange {
   /** For a delta review, the earlier reviewed head the changes are counted from; null for a whole review. */
   fromHead: string | null
   scope: ReviewScopeKind
+  mode: ReviewMode
+  /** For a pull request, the repository it was read from, with its forge (`forgeRepositoryId`). Work mode reads no forge and gives none. */
+  repository?: string
 }
 
 /** One reviewer's answer, as the run that got it leaves it: it belongs to this run, whatever a later run writes into the shared run folder. */
@@ -55,14 +66,24 @@ export interface RunResultFile {
   baseRef: string | null
   fromHead: string | null
   scope: ReviewScopeKind | null
+  /** `ReviewedRange.mode`. Missing when the run did not reach the reviewers, and in the results of older versions. */
+  mode?: ReviewMode
+  /** `ReviewedRange.repository`. */
+  repository?: string
   /** The reviewers' answers of this run; empty when none ran. */
   answers: ResultAnswer[]
+  /** When the run ended, in ms since the epoch. Missing in the results of older versions. */
+  finishedAt?: number
 }
 
 const EXIT_VERDICTS: Record<number, ResultVerdict> = { 0: 'clean', 1: 'findings', 2: 'ci-failed', 3: 'error', 4: 'cannot-run' }
 const DETAIL_MAX_CHARS = 4000
 export const HEARTBEAT_SUFFIX = '.alive'
+/** The file beside the result that names the commit under review. */
+export const HEAD_SUFFIX = '.head'
 export const HEARTBEAT_MS = 5000
+/** The file beside the result that says that the run ended, and when. */
+export const DONE_SUFFIX = '.done'
 
 const SECRET_REASON_RE = /-shaped string|forge token/
 /** Characters of one answer kept in the result file. */
@@ -120,6 +141,8 @@ export function resultOf(run: FinishedRun): RunResultFile {
     baseRef: range?.baseRef ?? null,
     fromHead: range?.fromHead ?? null,
     scope: range?.scope ?? null,
+    ...(range ? { mode: range.mode } : {}),
+    ...(range?.repository ? { repository: range.repository } : {}),
     answers: (run.answers ?? []).map((a) => ({ ...a }))
   }
 }
@@ -131,12 +154,12 @@ export function cannotRunResult(detail: string): RunResultFile {
 
 let tmpCounter = 0
 
-/** Write the result file atomically (a temp file beside it, then a rename), readable by the owner only. */
-export function writeResultFile(file: string, result: RunResultFile): void {
+/** Write `text` to `file` atomically (a temp file beside it, then a rename), readable by the owner only. */
+function writeOwnerOnly(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   const tmp = `${file}.${process.pid}.${++tmpCounter}.tmp`
   try {
-    fs.writeFileSync(tmp, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 })
+    fs.writeFileSync(tmp, text, { mode: 0o600 })
     fs.chmodSync(tmp, 0o600)
     renameWithRetry(tmp, file)
   } catch (err) {
@@ -145,13 +168,116 @@ export function writeResultFile(file: string, result: RunResultFile): void {
   }
 }
 
+export const writeResultFile = (file: string, result: RunResultFile): void => writeOwnerOnly(file, JSON.stringify(result, null, 2) + '\n')
+
 /**
- * Remove what an earlier run left at `file`: its result and its sign of life. Called before a run
+ * Leave the result of a run that ended at `finishedAt`, and before it the mark of that end (`FILE.done`): a
+ * result that cannot be written, or is lost later, can then still be told to be of that time. A mark that
+ * cannot be written is told to `warn` and does not stop the result, which has the time itself. Throws when
+ * the result cannot be written.
+ */
+export function finishResult(file: string, result: RunResultFile, finishedAt: number, warn: (text: string) => void): void {
+  try {
+    writeOwnerOnly(file + DONE_SUFFIX, `${process.pid} ${finishedAt}\n`)
+  } catch (err) {
+    warn(`cannot write ${file + DONE_SUFFIX}: ${(err as Error)?.message || err}`)
+  }
+  writeResultFile(file, { ...result, finishedAt })
+}
+
+const DONE_RE = /^\d+ ([1-9]\d{0,15})\n$/
+
+/** When the run ended by its own mark (ms since the epoch), or null when it left none that is whole: then nothing says that it ended. */
+export function readEnd(file: string): number | null {
+  try {
+    const at = DONE_RE.exec(fs.readFileSync(file + DONE_SUFFIX, 'utf8'))?.[1]
+    return at === undefined ? null : Number(at)
+  } catch {
+    return null
+  }
+}
+
+/** Names the commit a run is about to show its reviewers. Throws when it cannot: without it, a result that is lost later could not be told to be about this commit. */
+export const writeReviewedHead = (file: string, head: string): void => writeOwnerOnly(file + HEAD_SUFFIX, `${head}\n`)
+
+/** The commit a run showed its reviewers, whatever became of its result. `missing` when the run reached no reviewer, or is of an older version. Never throws. */
+export function readReviewedHead(file: string): { ok: true; head: string } | { ok: false; missing: boolean } {
+  try {
+    const head = fs.readFileSync(file + HEAD_SUFFIX, 'utf8').trim()
+    return COMMIT_RE.test(head) ? { ok: true, head } : { ok: false, missing: false }
+  } catch (err) {
+    return { ok: false, missing: (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' }
+  }
+}
+
+/** What is at the completion mark's name: nothing, a mark of this tool, something else, or something that cannot be looked at. */
+export type MarkState = { kind: 'absent' | 'ours' | 'foreign' } | { kind: 'unreadable'; code: string }
+
+/**
+ * Look at `f`. A link is foreign on every platform (`lstat` first, since `O_NOFOLLOW` does not exist on
+ * Windows), the file is opened once and read to its end through that descriptor (never more than a few
+ * bytes, and a short read is read on), so that what is judged is what was read. Only "not there" is
+ * absent: any other failure to look is `unreadable`, never absent.
+ */
+export function markState(f: string): MarkState {
+  try {
+    const st = fs.lstatSync(f)
+    if (st.isSymbolicLink() || !st.isFile()) return { kind: 'foreign' }
+  } catch (err: any) {
+    return err?.code === 'ENOENT' || err?.code === 'ENOTDIR' ? { kind: 'absent' } : { kind: 'unreadable', code: String(err?.code || err) }
+  }
+  let fd: number
+  try {
+    fd = fs.openSync(f, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
+  } catch (err: any) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return { kind: 'absent' }
+    return err?.code === 'ELOOP' ? { kind: 'foreign' } : { kind: 'unreadable', code: String(err?.code || err) }
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) return { kind: 'foreign' }
+    const buf = Buffer.alloc(65)
+    let n = 0
+    while (n < buf.length) {
+      const got = fs.readSync(fd, buf, n, buf.length - n, n)
+      if (got === 0) break // the end of the file
+      n += got
+    }
+    return n <= 64 && DONE_RE.test(buf.toString('utf8', 0, n)) ? { kind: 'ours' } : { kind: 'foreign' }
+  } catch (err: any) {
+    return { kind: 'unreadable', code: String(err?.code || err) }
+  } finally {
+    try {
+      fs.closeSync(fd)
+    } catch {
+      // a failed close after the read says nothing more about the file
+    }
+  }
+}
+
+/** Throws unless nothing, or a mark of this tool, is at `f`. */
+function requireOurMark(f: string): void {
+  const state = markState(f)
+  if (state.kind === 'absent' || state.kind === 'ours') return
+  if (state.kind === 'unreadable') throw new Error(`cannot check ${f} (${state.code}), so nothing was removed: name another --result-file`)
+  throw new Error(`${f} is there and is not a completion mark of a review, so nothing was removed: name another --result-file`)
+}
+
+/**
+ * Remove what an earlier run left at `file`: its result, its commit, its sign of life and the mark of its end. Called before a run
  * starts, so that a run that is killed leaves no result, never the earlier one to be read as its
- * own. Throws when either cannot be removed.
+ * own. Throws when one cannot be removed.
  */
 export function clearResultFile(file: string): void {
-  for (const f of [file, file + HEARTBEAT_SUFFIX]) {
+  // The completion marker's name is only reserved by this tool, so a file there that is not one of its
+  // marks (a configuration file named `<result>.done`, say) is someone else's: refuse BEFORE removing
+  // anything, so that a refusal leaves the earlier result and everything else as it was.
+  // The mark goes FIRST, and is looked at twice before it does (once here, once right before its removal), so that every
+  // refusal comes before anything else is touched. (Another process of the same user that swaps a file in that moment cannot
+  // be told from the owner's own edit: this narrows the window and removes no boundary; nothing outside the result file's own
+  // folder is ever touched.)
+  requireOurMark(file + DONE_SUFFIX)
+  for (const f of [file + DONE_SUFFIX, file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX]) {
+    if (f === file + DONE_SUFFIX) requireOurMark(f)
     let why = ''
     try {
       fs.rmSync(f, { force: true })
@@ -189,6 +315,9 @@ export function validateResult(raw: unknown): { ok: true; result: RunResultFile 
   if ((r.scope === null) !== (r.head === null) || (r.scope === null) !== (r.base === null)) return bad('head, base and scope are given together or not at all')
   if ((r.scope === 'delta') !== (r.fromHead !== null)) return bad('fromHead is given for a delta review and for no other')
   if (r.scope === null && r.baseRef !== null) return bad('baseRef needs a reviewed range')
+  if (r.mode !== undefined && !isReviewMode(r.mode)) return bad('mode must be work or pr')
+  if (r.repository !== undefined && (!isText(r.repository) || !r.repository)) return bad('repository must be text')
+  if (r.finishedAt !== undefined && (!Number.isSafeInteger(r.finishedAt) || (r.finishedAt as number) <= 0)) return bad('finishedAt must be a time in milliseconds')
   if (!Array.isArray(r.answers)) return bad('answers must be a list')
   const answers: ResultAnswer[] = []
   for (const raw of r.answers as unknown[]) {
@@ -214,7 +343,10 @@ export function validateResult(raw: unknown): { ok: true; result: RunResultFile 
       baseRef: r.baseRef as string | null,
       fromHead: r.fromHead as string | null,
       scope: r.scope as ReviewScopeKind | null,
-      answers
+      ...(r.mode === undefined ? {} : { mode: r.mode as ReviewMode }),
+      ...(r.repository === undefined ? {} : { repository: r.repository as string }),
+      answers,
+      ...(r.finishedAt === undefined ? {} : { finishedAt: r.finishedAt as number })
     }
   }
 }
@@ -244,7 +376,11 @@ export function resultFileArg(argv: readonly string[]): string | undefined {
   return value !== undefined && value !== '' && !value.startsWith('--') ? value : undefined
 }
 
-/** Rewrite `<file>.alive` now and every `HEARTBEAT_MS` until the returned function is called. Failures are ignored: the file is a hint. */
+/**
+ * Rewrite `<file>.alive` now and every `HEARTBEAT_MS` until the returned function is called.
+ * Failures are ignored: it is a sign of life and nothing else. That it stops, for whatever reason, is no
+ * proof that the run ended; only `finishResult` leaves one.
+ */
 export function startHeartbeat(file: string, now: () => number = Date.now): () => void {
   const alive = file + HEARTBEAT_SUFFIX
   const beat = () => {
