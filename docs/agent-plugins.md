@@ -507,15 +507,18 @@ here-document (the shape Claude Code writes a commit message in).
 not read when the reader meets a quote, a bracket, a `${` or a here-document without its end; a
 bracket that closes nothing or the wrong thing; a bracket written onto a word (`!(x)`, `@(a|b)`); an
 escape in `$'...'` it does not know; or shells nested deeper than it follows. It also counts as not
-read, whatever the reader made of it, when its text holds a backtick or the word `case` anywhere:
-those two are decided on the raw text, so that no path of the reader can miss them.
+read, whatever the reader made of it, when its text holds a backtick or the word `case` anywhere, or
+the end of a substitution written onto what follows (`$(x)-f`, `$(x)stash`, also with a quote or a
+backslash between, which a shell takes off): the shell makes one word of the two, which the reader
+does not. These are decided on the text, so that no path of the reader can miss them.
 
 What the reader did read is judged by the rules as usual, and a refusal there stands. If none comes
 of that, the whole text is searched for the names the rules refuse: `rm` with recursive and force
 letters, `push` with `-f`, `--for...` or a `+`, `commit` or `am` with `-n`, `--ha...`, `--no-veri...`,
 `stash`, `hooksPath`, `GIT_CONFIG`. The search skips nothing: quoted text, comments and the text of
-here-documents are searched too, and every quote, backslash and backtick is taken out first, so that
-nothing a shell would take off can split a name. A backslash at the end of a line is taken both ways,
+here-documents are searched too, and every quote and backslash is taken out first, so that nothing a
+shell would take off can split a name. A backtick ends the name in front of it and may stand inside
+one, so that `` `true`-f `` is found as `-f`. A backslash at the end of a line is taken both ways,
 since only a shell knows which it is: as joining the two lines, and, as in a comment, as the end of
 the line. An option counts after anything that is not part of a word. It replaced, after delta review 2, a search that
 tried to leave out what cannot run and was led past a name three times. With a name the command is
@@ -571,8 +574,10 @@ is at most 60 characters of the refused part of the command, with everything unp
 - A worktree that the repository's own list does not name (moved by hand) inside a folder that is
   removed, and a link put in place between the hook's look and the command's run.
 - Names that the search of an unread command cannot see because a shell puts them together from
-  parts when it runs: a variable that holds the name, a substitution inside a name (`sta$()sh`,
-  `--$()hard`, `core.hooks$()Path`), an escape in `$'...'` inside a part that was not read. The search
+  parts when it runs: a variable that holds the name, a variable that is empty in front of an option
+  (`git push origin main $X-f`, `${X}-f`), a substitution inside a name (`sta$()sh`, `--$()hard`,
+  `core.hooks$()Path`). A substitution in front of a name or an option is found (`$(x)-f`,
+  `` `x`stash ``); one inside it is not. Likewise an escape in `$'...'` inside a part that was not read. The search
   looks at the text as it is written, and this is the same class as a variable that holds the
   name. Also names in shells nested deeper than the eight levels that are read. Such a command is no
   mistake.
@@ -604,6 +609,10 @@ The opposite also happens: a refusal of a harmless command. Known cases:
   ``echo `date` # then git stash``, `case $x in a) echo "use --hard";; esac`. Write `$( )` in place
   of backticks, run the parts apart, or put the text into a file with the Write tool and pass the
   file (`git commit -F <file>`). The same message without a backtick goes on.
+- A command in which a substitution is written onto what follows and that names something a rule
+  refuses anywhere: `git stash push -u -m "$(date +%s)-wip"`, `echo "$(date)-backup" && git stash
+  list`, a commit message in a here-document with `f(x)dx` and the words `git push --force`. Put the
+  substitution last (`-m "wip-$(date +%s)"`), or run the parts apart.
 - `bash -c '...' name "<text that names a refused command>"`: every word after `-c` is judged.
 - Every `rm -rf` of a session that was started outside a repository, every one in another repository
   than the session's own (a clone under `vendor/` or a submodule of the session's repository

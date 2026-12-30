@@ -44,17 +44,25 @@ const withJoins = (text) => text.replace(/\\\n/g, JOIN)
 /** A name as a pattern in which a line may be joined between any two characters. */
 const spelled = (name) => [...name].map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join(`${JOIN}*`)
 
-/** What makes a text unread whatever the reader made of it: a backtick, or the word `case`. Tested on `withJoins`. */
-const NOT_AS_A_SHELL = new RegExp(`\`|(^|[^\\w.-])${spelled('case')}($|[^\\w.-])`)
+/**
+ * A text without what a shell takes off: backslashes and quotes, and a `$` that opens a quote (left behind
+ * it would stand in front of an option). A backslash and new line becomes the mark.
+ */
+const bare = (source) => withJoins(source).replace(/\\/g, '').replace(new RegExp(`\\$(?=${JOIN}*['"])`, 'g'), '').replace(/['"]/g, '')
+
+/**
+ * What makes a text unread whatever the reader made of it: a backtick, the word `case`, or the end of a
+ * substitution written onto what follows (`$(x)-f`, `$(x)stash`), which makes one word of the two. Tested on `bare`.
+ */
+const NOT_AS_A_SHELL = new RegExp(`\`|\\)${JOIN}*[-+\\w]|(^|[^\\w.-])${spelled('case')}($|[^\\w.-])`)
 
 /**
  * Whether a text names something a rule refuses, anywhere in it: quoted text, comments and here-documents
- * are looked at too, and quotes, backslashes and backticks are taken out first, so that nothing a shell
- * would take off can split a name. It skips nothing, and so cannot be led past a name. Coarse on purpose.
+ * are looked at too, and quotes and backslashes are taken out first, so that nothing a shell would take
+ * off can split a name; a backtick becomes the mark, which ends the name in front of it as well. It skips nothing, and so cannot be led past a name. Coarse on purpose.
  */
 function namesRefused(source) {
-  // A `$` that opens a quote goes with it: left behind it would stand in front of an option.
-  const text = withJoins(source).replace(/\\/g, '').replace(new RegExp(`\\$(?=${JOIN}*['"])`, 'g'), '').replace(/['"`]/g, '')
+  const text = bare(source).replace(/`/g, JOIN)
   const has = (name, flags = '') => new RegExp(spelled(name), flags).test(text)
   // An option or a `+` counts after anything that is not part of a word (`)-f` of an empty substitution), not inside one (`clean-ff`).
   const option = (letters) => new RegExp(`(^|[^\\w-])-[A-Za-z${JOIN}]*[${letters}]`).test(text)
@@ -280,7 +288,7 @@ function judgeText(text, place, depth, firstJoin = '') {
     }
     if (place.ledger.cds === cds) place.ledger.leading = false
   }
-  return (read.unread || NOT_AS_A_SHELL.test(withJoins(text))) && namesRefused(text) ? unread : null
+  return (read.unread || NOT_AS_A_SHELL.test(bare(text))) && namesRefused(text) ? unread : null
 }
 
 /** At most `MAX_EXCERPT_CHARS` printable characters of the command that was refused. */

@@ -1365,6 +1365,28 @@ describe('the command guard hook as Claude Code runs it', () => {
         'echo "$(case a in a) # x\\\nrm \'#\' -r\\\nf /tmp/y;; esac)"',
         "echo `true #`; git pu$'s'h --force",
         "echo `true #`; git pu$\\\n's'h --force",
+        // A substitution whose end is written onto what follows does not hide it.
+        'echo "$(case a in a) git push origin main `true`-f;; esac)"',
+        'echo "$(case a in a) rm `true`-rf /tmp/x;; esac)"',
+        'echo "$(case a in a) git push origin `true`+main:main;; esac)"',
+        'echo "$(case a in a) git commit `true`-n -m msg;; esac)"',
+        'echo "$(case a in a) git `true`stash;; esac)"',
+        'echo `git push origin main \\`true\\`-f`',
+        'echo `rm \\`true\\`-rf /tmp/x`',
+        // Also in a command that is otherwise read to its end.
+        'git push origin main $(true)-f',
+        'git push origin main `true`-f',
+        'rm `true`-rf /tmp/x',
+        'rm $(true)-rf /tmp/x',
+        'git `true`stash',
+        'git $(true)stash',
+        'git push origin $(true)+main',
+        'git push origin main $(true)\\\n-f',
+        // A quote or a backslash between the two is taken off by a shell and does not part them.
+        'git push origin main $(true)""-f',
+        "git push origin main $(true)''-f",
+        'git push origin main $(true)\\-f',
+        "git $(true)$'stash'",
         // An empty substitution in front of an option or a + does not hide it.
         'echo `git push origin main $()-f`',
         'echo `rm $()-rf /tmp/x`',
@@ -1387,8 +1409,12 @@ describe('the command guard hook as Claude Code runs it', () => {
   })
 
   it('leaves a command it reads to its end alone, whatever its message mentions', () => {
+    expectAll(['rm -rf "$(pwd)/build"', 'rm -rf $(pwd)/build'], 'rm-unjudged')
     expectAll(
       [
+        'echo "$(date) git push --force"',
+        'echo "$(git rev-parse HEAD).txt" && git stash list',
+        '(cd sub && make) && echo "do not git stash"',
         `git commit -m "$(cat <<'EOF'\nfix: do not git push --force, and leave the stash alone\n\nrm -rf is refused; --hard and --no-verify too.\nEOF\n)"`,
         'git commit -m "never git push --force or git stash"',
         "echo 'git reset --hard' # git push --force",
@@ -1409,6 +1435,13 @@ describe('the command guard hook as Claude Code runs it', () => {
     // The small letters of İ are two characters, which ?? matches: a wrong match only refuses.
     expectAll(['rm -rf /work/repo/sub/??'], 'rm-outside', place)
     expectAll(['rm -rf /work/repo/sub/???', 'rm -rf /work/repo/build/?'], null, place)
+  })
+
+  it('matches a pattern against a kept folder of Windows written with either slash', () => {
+    const place = { cwd: 'C:\\work\\repo', roots: ['C:/work/repo'], home: null, worktrees: ['C:/work/repo', 'C:/work/repo/wt', 'C:/work/repo/.worktrees/x'], worktreeAt: () => 'C:\\' } as Parameters<Judge>[1]
+    expectAll(['rm -rf C:/work/repo/.worktr*', "rm -rf 'C:\\work\\repo\\'*", 'rm -rf C:/work/repo/w?', "rm -rf 'C:\\work\\'*"], 'rm-outside', place)
+    expectAll(['rm -rf C:/work/repo/.git-s*', "rm -rf 'C:\\work\\repo\\'.git-?????"], 'rm-outside', { ...place, worktrees: [], gitFolder: 'C:/work/repo/.git-store' } as Parameters<Judge>[1])
+    expectAll(['rm -rf C:/work/repo/build/*', 'rm -rf C:/work/repo/b*'], null, place)
   })
 
   it('compares with the git folder without case', () => {

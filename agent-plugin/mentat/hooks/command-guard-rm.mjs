@@ -117,7 +117,7 @@ function judgePath(word, place) {
   if (!isInsideWorktree(paths.join(folder, SOME_MATCH), place) || matches('.git')) return 'outside'
   // Which kept folders lie below is decided without case, since a wrong match only refuses. The pattern is
   // then matched against the name on the way to each, as it is written and in small letters.
-  const parts = (path) => path.split(paths.sep).filter((part) => part !== '')
+  const parts = (path) => paths.normalize(path).split(paths.sep).filter((part) => part !== '')
   const depth = parts(folder).length
   const isBelow = (root) => isAtOrBelow(root.toLowerCase(), folder.toLowerCase(), paths) && parts(root).length > depth
   if (keptFolders(place).some((root) => isBelow(root) && (matches(parts(root)[depth]) || matches(parts(root.toLowerCase())[depth])))) return 'outside'
