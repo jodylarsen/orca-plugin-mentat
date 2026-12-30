@@ -62,10 +62,18 @@ jobs:
             git switch -q --detach origin/main
             base="$(git rev-parse HEAD)"
             # One step for every commit that landed on main since the last bump, so that merges which
-            # land together, or whose own run was replaced in the queue, still count one each. None
-            # since the last bump (a rerun, or a run whose merge an earlier run covered): nothing to do.
-            last_bump="$(git log --first-parent -1 --format=%H --author=github-actions --grep='^chore: bump version to ' "$base")"
-            if [ -n "$last_bump" ]; then steps="$(git rev-list --first-parent --count "$last_bump..$base")"; else steps=1; fi
+            # land together, or whose own run was replaced in the queue, still count one each. Before
+            # the first bump, the count starts at the commit just before the one that added this
+            # workflow, so that the merges made before it existed are not counted. None since the last
+            # bump (a rerun, or a run whose merge an earlier run covered): nothing to do. A bump
+            # commit is told by its exact author and the start of its subject, never by a search.
+            last_bump="$(git log --first-parent --format='%H%x09%an%x09%s' "$base" | awk -F'\t' '$2 == "github-actions[bot]" && index($3, "chore: bump version to ") == 1 { print $1; exit }')"
+            if [ -z "$last_bump" ]; then
+              introduced="$(git log --first-parent --diff-filter=A --format=%H "$base" -- .github/workflows/version-bump.yml | tail -n 1)"
+              [ -n "$introduced" ] || { echo "::error::cannot tell where counting starts: no commit added this workflow"; exit 1; }
+              last_bump="$(git rev-parse "$introduced^")"
+            fi
+            steps="$(git rev-list --first-parent --count "$last_bump..$base")"
             if [ "$steps" -eq 0 ]; then echo "main already carries the bump for every commit on it"; exit 0; fi
             version="$(node src/version-bump-cli.ts --part "$BUMP_PART" --steps "$steps")"
             if [ -n "$(git tag -l "v$version")" ]; then echo "::error::tag v$version already exists"; exit 1; fi
@@ -78,7 +86,7 @@ jobs:
             gh workflow run ci.yml --ref "$branch"
             run_id=''
             for _ in $(seq 1 30); do
-              run_id="$(gh run list --workflow ci.yml --branch "$branch" --event workflow_dispatch --json databaseId,headSha --jq "map(select(.headSha == \"$sha\")) | .[0].databaseId // empty")"
+              run_id="$(gh run list --workflow ci.yml --branch "$branch" --event workflow_dispatch --json databaseId,headSha --jq "map(select(.headSha == \"$sha\")) | .[0].databaseId // empty")" || run_id=''
               [ -n "$run_id" ] && break
               sleep 10
             done
