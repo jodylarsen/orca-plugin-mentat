@@ -108,6 +108,31 @@ describe('pull request body: refusals', () => {
     for (const text of ['\\`<details>\\`', 'a ` b\nc ` <details> ` d', '`` ` <details> `', '<https://x.example/`> <details> `', '`a\n<details>\n`']) refuses({ summary: `${VISUAL}\n\n${text}` }, html)
   })
 
+  it('refuses a tag beside a backtick that may belong to a link, an address or a table cell and then starts no code', () => {
+    const html = /HTML tag or comment/
+    const lines = ['[a](`) <details> `', '![a](`) <details> `', '[a]( `) <details> `', '[a](<`>) <details> `', '[a](/u "`") <details> `', "[a](/u '`') <!-- `", '[a][`] <details> `', 'https://x.example/` <details> `', 'www.x.example/` <details> `', '[`b`](`) <details> `', '` <details>', 'a ` b <details>', '`` a ` <details>', '[a](x) [b](`) <details> `']
+    for (const text of lines) {
+      refuses({ summary: `${VISUAL}\n\n${text}` }, html)
+      refuses({ criteria: [{ criterion: text, output: 'ok' }] }, html)
+      refuses({ decisions: [{ decision: text, reason: 'b' }] }, html)
+      refuses({ decisions: [{ decision: 'a', reason: text }] }, html)
+      refuses({ mergeDanger: { door: 'two-way', blastRadius: 'small', doorDescription: text } }, html)
+      refuses({ mergeDanger: { door: 'two-way', blastRadius: 'small', ramifications: text } }, html)
+    }
+    for (const text of ['[a](\n`) <details> `', '| a | b |\n|---|---|\n| `x | <details> ` |', 'x `\n\u00a0\n` <details> `']) refuses({ summary: `${VISUAL}\n\n${text}` }, html)
+    refuses({ summary: `${VISUAL}\n\nEvidence\n\u00a0\n---` }, /heading of level 1 or 2/)
+  })
+
+  it('reads a decision and its reason as the one line they become', () => {
+    refuses({ decisions: [{ decision: 'a `', reason: '` <details> `' }] }, /decision and reason together has an HTML tag/)
+    refuses({ decisions: [{ decision: '[a](', reason: '`) `<details>`' }] }, /HTML tag or comment/)
+  })
+
+  it('still takes code beside plain links, addresses in code and union types', () => {
+    checked(input({ summary: `${VISUAL}\n\nSee [the doc](https://x.example/a#b), [here][ref] and https://x.example/c: \`<details>\`, \`curl https://x.example <url>\` and \`Array<string | null>\`.\n\n[plain](x)` }))
+    checked(input({ decisions: [{ decision: 'Took `Map<string | null, X>`', reason: 'see [it](docs/a.md), `<b>` stays' }] }))
+  })
+
   it('takes tags in code, links and comparisons for what they are', () => {
     checked(input({ summary: `${VISUAL}\n\nThe \`<details>\` tag and \`\`Map<string> \` x\`\` stay, a < b, x <3, <https://x.example/a> and Map<string, X>.\n\n\`\`\`html\n<details>\n\`\`\`` }))
     checked(input({ decisions: [{ decision: 'Kept `Array<string>`', reason: 'a <= b' }] }))

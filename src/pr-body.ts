@@ -84,26 +84,44 @@ function outsideFences(text: string): { lines: string[]; blocks: number; isOpen:
 const INNER_FENCE_RE = /^(?:\s|>|[-*+]\s|\d{1,9}[.)]\s)+(?:`{3,}[^`]*$|~{3,})/
 /** What can start HTML: a tag, a comment, a declaration or an instruction. A link in angle brackets is none of them. */
 const HTML_RE = /<(?:[!?]|\/?[A-Za-z][A-Za-z0-9-]*(?:[\s/>]|$))/
-const CODE_SPAN_RE = /(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)/g
+/**
+ * The parts of a line that decide what a backtick is, the leftmost first as markdown reads it: inline code
+ * (groups 1 and 2); a link target or label that is plain; and what may take a backtick into itself (group 3), so
+ * that it starts no code: any other link target or label, and a bare address.
+ */
+const INLINE_RE = /(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)|\](?:\([^\s()<>"'`\\]*\)|\[[^[\]`\\]*\])|(\][([]|(?::\/\/|www\.|mailto:|xmpp:)[^\s<]*`)/gi
+/** The row under the head of a table. In a table a `|` ends a cell also inside backticks. */
+const TABLE_ROW_RE = /^(?=.*-)(?=.*\|)[\s>|:*+\d.)-]*$/
+
+/** An empty line as markdown has it: other spaces, such as a no-break one, are text. */
+const isBlank = (line: string): boolean => /^[ \t]*$/.test(line)
 
 /**
  * The lines without their inline code, as far as it is certain what is code: a line keeps it all when a
- * backtick is left without a partner, is escaped or follows a `<`, and so does the rest of that paragraph.
+ * backtick is left without a partner, is escaped, follows a `<` or may belong to a link or a table cell, and
+ * so does the rest of that paragraph.
  */
 function withoutCodeSpans(lines: readonly string[]): string[] {
+  const hasTable = lines.some((line) => TABLE_ROW_RE.test(line))
   let isCertain = true
   return lines.map((line) => {
-    if (line.trim() === '') isCertain = true
-    const rest = line.replace(CODE_SPAN_RE, ' ')
-    isCertain = isCertain && !rest.includes('`') && !line.includes('\\`') && !/<[^\s>]*`/.test(line)
+    if (isBlank(line)) isCertain = true
+    let isPlain = true
+    const rest = line.replace(INLINE_RE, (all: string, ticks?: string, code = '', taker?: string) => {
+      if (taker || (hasTable && code.includes('|'))) isPlain = false
+      return ticks ? ' ' : all
+    })
+    isCertain = isCertain && isPlain && !rest.includes('`') && !line.includes('\\`') && !/<[^\s>]*`/.test(line)
     return isCertain ? rest : line
   })
 }
 
+const decisionLine = (decision: string, reason: string): string => `${decision.trim()}: ${reason.trim()}`
+
 /** Prose must not end, hide or imitate a section that this module writes. */
 function markupProblems(text: string, name: string): string[] {
   const { lines, isOpen } = outsideFences(text)
-  const isHeading = (line: string, i: number): boolean => /^ {0,3}#{1,2}(\s|$)/.test(line) || (/^ {0,3}(=+|-+)\s*$/.test(line) && (lines[i - 1] ?? '').trim() !== '')
+  const isHeading = (line: string, i: number): boolean => /^ {0,3}#{1,2}(\s|$)/.test(line) || (/^ {0,3}(=+|-+)\s*$/.test(line) && !isBlank(lines[i - 1] ?? ''))
   return [
     ...(isOpen ? [`${name} has a code block that is not closed`] : []),
     ...(lines.some((line) => INNER_FENCE_RE.test(line)) ? [`${name} has a code block that does not start at the beginning of its line`] : []),
@@ -140,6 +158,12 @@ function listProblems(value: unknown, name: string, max: number, fields: readonl
   })
 }
 
+function decisionProblems({ decision, reason }: Record<string, unknown>, at: string): string[] {
+  const problems = [...lineProblems(decision, `${at}: decision`), ...lineProblems(reason, `${at}: reason`)]
+  // They stand on one line of the body, where a backtick of the one can find its partner in the other.
+  return problems.length > 0 ? problems : markupProblems(decisionLine(decision as string, reason as string), `${at}: decision and reason together`)
+}
+
 function summaryProblems(value: unknown): string[] {
   const problems = proseProblems(value, 'summary', MAX_SUMMARY_CHARS)
   if (problems.length > 0) return problems
@@ -174,7 +198,7 @@ export function checkPrBody(input: unknown): { ok: true; input: PrBodyInput } | 
     ...evidenceProblems(input.evidence),
     ...listProblems(input.criteria, 'criteria', MAX_CRITERIA, ['criterion', 'output'], (item, at) => [...lineProblems(item.criterion, `${at}: criterion`), ...outputProblems(item.output, `${at}: output`)]),
     ...(Array.isArray(input.criteria) && input.criteria.length === 0 ? ['criteria needs at least one completion criterion with the output that shows it passing'] : []),
-    ...listProblems(input.decisions, 'decisions', MAX_DECISIONS, ['decision', 'reason'], (item, at) => [...lineProblems(item.decision, `${at}: decision`), ...lineProblems(item.reason, `${at}: reason`)]),
+    ...listProblems(input.decisions, 'decisions', MAX_DECISIONS, ['decision', 'reason'], decisionProblems),
     ...dangerProblems(input.mergeDanger)
   ]
   return problems.length > 0 ? { ok: false, problems } : { ok: true, input: input as unknown as PrBodyInput }
@@ -268,7 +292,7 @@ export function renderPrBody(input: PrBodyInput, facts: PrFacts): string {
   const sections = [
     `## Summary\n\n${input.summary.trim()}\n\nChanged files (${files}) from ${facts.mergeBase.slice(0, 12)} to ${facts.head.slice(0, 12)}, for ${code(facts.base)}:\n\n${block(changedTree(facts.changes))}`,
     `## Evidence\n\n${items.join('\n')}`,
-    ...(input.decisions.length ? [`## Decisions\n\n${input.decisions.map((d) => `- ${d.decision.trim()}: ${d.reason.trim()}`).join('\n')}`] : []),
+    ...(input.decisions.length ? [`## Decisions\n\n${input.decisions.map((d) => `- ${decisionLine(d.decision, d.reason)}`).join('\n')}`] : []),
     ['## Merge Danger', `**Door:** ${mergeDanger.door}`, mergeDanger.doorDescription?.trim(), `**Blast Radius:** ${mergeDanger.blastRadius}`, mergeDanger.ramifications?.trim()].filter(Boolean).join('\n\n')
   ]
   return `${sections.join('\n\n')}\n`

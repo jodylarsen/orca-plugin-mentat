@@ -68,8 +68,10 @@ criterion, control characters and sizes over the limits. The order is blockers f
 
 The agent gives `summary`, `evidence`, `criteria`, `decisions` and `mergeDanger`. `src/pr-body.ts` (pure) refuses a
 missing required section, a summary without a visual, and prose that could end, hide or imitate a section (a heading
-of level 1 or 2, an open code block or one inside a list or quote, any HTML tag or comment that is not in code). Code reads
-the rest:
+of level 1 or 2, an open code block or one inside a list or quote, any HTML tag or comment that is not in code). What is
+inline code is taken for certain only where markdown leaves no doubt: beside a backtick that may belong to a link target,
+an address or a table cell, a tag is refused also when it looks like code. A decision and its reason are checked as the
+one line they become. Code reads the rest:
 
 - the changed files from the merge base with `origin/<base>` to `HEAD`, by the read-only git of the review tool;
 - the tasks of this work key from the task store, shown as the session's own record;
