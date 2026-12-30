@@ -31,7 +31,7 @@ import {
   type AgentPluginSetup,
   type RunResult
 } from './agent-plugins'
-import { ANTIGRAVITY_RULE, CODEX_RULE_LINE, CODEX_RULE_TABLE, nodeSettingsFiles } from './agent-plugin-allow-rule'
+import { ANTIGRAVITY_RULE, CODEX_RULE_LINE, CODEX_RULE_TABLE, SettingsReplaceError, nodeSettingsFiles } from './agent-plugin-allow-rule'
 import type { ToolRecord } from './agent-plugin-records'
 import { agentPluginsView } from './agent-plugins-view'
 import { MAX_OUTPUT_BYTES, findExecutable, nodeAgentPluginIo, runProcess, spawnPlan } from './agent-plugins-node'
@@ -1651,6 +1651,44 @@ describe('agent plugins, review round 2: Mentat does not lose track of the rule 
     assert.deepEqual(seen.state.antigravity?.headless, { allowed: true, detail: '' })
     await removeAgentPlugin(w.setup, 'antigravity')
     assert.equal(readText(agyFile(w)), byHand)
+  })
+
+  it('an intent that could not be taken back is stored as unsure: the rule the owner adds stays through a restart and Remove', async () => {
+    const w = ruleWorld()
+    const realWrite = w.setup.io.fs.write
+    w.setup.io.fs = { ...w.setup.io.fs }
+    w.setup.io.allowRule!.files.replace = () => {
+      // The settings write fails, and so does the next write of Mentat's record: the one that takes the intent back.
+      w.setup.io.fs.write = () => {
+        w.setup.io.fs.write = realWrite
+        throw new Error('ENOSPC: no space left on device')
+      }
+      throw new Error('EACCES: permission denied')
+    }
+    const failed = await installAgentPlugin(w.setup, 'antigravity')
+    assert.doesNotMatch(failed.state.antigravity?.headless?.detail ?? '', /To allow it yourself/)
+    assert.deepEqual(stored(w).antigravity?.headless?.wrote, [{ file: agyFile(w), made: AGY_MADE, pending: true, unsure: true }])
+    const byHand = `{\n  "model": "Gemini (Medium)",\n  "permissions": {\n    "allow": [\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`
+    write(agyFile(w), byHand)
+    w.setup.io.allowRule = { files: { ...nodeSettingsFiles }, place: { env: {}, home: w.home } }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(agyFile(w)), byHand)
+  })
+
+  it('the row names a file kept beside the settings so that it can be found', async () => {
+    const w = ruleWorld()
+    const kept = path.join(path.dirname(agyFile(w)), '.settings.json.mentat-0b1c2d3e-0000-4000-8000-123456789abc.bak')
+    w.setup.io.allowRule!.files.replace = (file, data, how) => {
+      nodeSettingsFiles.replace(file, data, how)
+      throw new SettingsReplaceError(`the look at what was replaced failed (${'EIO '.repeat(200)})`, kept)
+    }
+    const out = await installAgentPlugin(w.setup, 'antigravity')
+    const headless = stored(w).antigravity?.headless
+    assert.equal(headless?.allowed, true)
+    assert.deepEqual(headless?.wrote, [{ file: agyFile(w), made: AGY_MADE }])
+    assert.ok(headless?.detail.includes('~/.gemini/antigravity-cli/.settings.json.mentat-0b1c2d3e-0000-4000-8000-123456789abc.bak'), headless?.detail)
+    assert.equal(out.state.antigravity?.headless?.detail, headless?.detail)
   })
 
   it('a stop between the settings write and the state write still leaves the rule known as Mentat\'s', async () => {

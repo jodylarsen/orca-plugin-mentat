@@ -31,6 +31,7 @@ import {
   removeAllowRule,
   settleAllowRule,
   MAX_OWNED_RULES,
+  SettingsReplaceError,
   type AllowRuleIo,
   type HeadlessReview,
   type OwnedRule,
@@ -1158,16 +1159,132 @@ describe('allow rule, review round 3', () => {
       }) as typeof fs.lstatSync
     })
     let message = ''
+    let kept = ''
     try {
       files.replace(file, Buffer.from('{}\n'), { mode: 0o600, was: Buffer.from(AGY_SETTINGS) })
     } catch (err: unknown) {
       message = (err as Error).message
+      kept = err instanceof SettingsReplaceError ? err.kept : ''
     }
     const backup = fs.readdirSync(dir).find((name) => name.endsWith('.bak'))
     assert.ok(backup, 'the backup is kept')
     assert.equal(fs.readFileSync(path.join(dir, backup), 'utf8'), theirs)
     assert.match(message, /could not be put back/)
     assert.match(message, /Mentat's content is in place/)
-    assert.ok(message.includes(path.join(dir, backup)), message)
+    assert.equal(kept, path.join(dir, backup))
+  })
+})
+
+describe('allow rule, delta review 1: the backup after the rename', { skip: process.platform === 'win32' }, () => {
+  const OURS = '{}\n'
+  const start = (): { dir: string; file: string; was: Buffer } => {
+    const dir = tempDir()
+    const file = path.join(dir, 'settings.json')
+    fs.writeFileSync(file, AGY_SETTINGS)
+    return { dir, file, was: Buffer.from(AGY_SETTINGS) }
+  }
+  const isBackup = (target: unknown): boolean => String(target).endsWith('.bak')
+  /** The error of a replace that renamed, and the one file left beside the settings. */
+  const keptAfter = (files: SettingsFiles, at: { dir: string; file: string; was: Buffer }): { error: SettingsReplaceError; backup: string } => {
+    let error: unknown
+    try {
+      files.replace(at.file, Buffer.from(OURS), { mode: 0o600, was: at.was })
+    } catch (err: unknown) {
+      error = err
+    }
+    assert.ok(error instanceof SettingsReplaceError, String(error))
+    const beside = fs.readdirSync(at.dir).filter((name) => name !== 'settings.json')
+    assert.equal(beside.length, 1, beside.join(' '))
+    assert.equal(error.kept, path.join(at.dir, beside[0]))
+    assert.equal(fs.readFileSync(at.file, 'utf8'), OURS)
+    return { error, backup: error.kept }
+  }
+
+  it('keeps the backup when the look at it fails', () => {
+    const at = start()
+    let looks = 0
+    const { backup } = keptAfter(makeSettingsFiles({
+      ...fs,
+      lstatSync: ((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+        if (isBackup(target) && ++looks === 2) throw new Error('EIO: i/o error, lstat')
+        return fs.lstatSync(target, options)
+      }) as typeof fs.lstatSync
+    }), at)
+    assert.equal(fs.readFileSync(backup, 'utf8'), AGY_SETTINGS)
+  })
+
+  it('keeps the backup when it cannot be read', () => {
+    const at = start()
+    const { backup } = keptAfter(makeSettingsFiles({
+      ...fs,
+      openSync: ((target: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+        if (isBackup(target)) throw new Error('EIO: i/o error, open')
+        return fs.openSync(target, flags, mode)
+      }) as typeof fs.openSync
+    }), at)
+    assert.equal(fs.readFileSync(backup, 'utf8'), AGY_SETTINGS)
+  })
+
+  it('says that the rename happened when only the backup could not be removed', () => {
+    const at = start()
+    const { error } = keptAfter(makeSettingsFiles({
+      ...fs,
+      rmSync: ((target: fs.PathLike, options?: fs.RmOptions) => {
+        if (isBackup(target)) throw new Error('EPERM: operation not permitted, unlink')
+        fs.rmSync(target, options)
+      }) as typeof fs.rmSync
+    }), at)
+    assert.match(error.message, /EPERM/)
+  })
+
+  it('a write that went in with a kept file is Mentat\'s rule, and the row names the kept file within its length', () => {
+    const kept = path.join(path.dirname(CODEX_FILE), '.config.toml.mentat-0b1c2d3e-0000-4000-8000-123456789abc.bak')
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    const replace = f.view.replace
+    f.view.replace = (file, data, how) => {
+      replace(file, data, how)
+      throw new SettingsReplaceError(`the look at what was replaced failed (${'EIO '.repeat(200)})`, kept)
+    }
+    const out = ensureAllowRule('codex', ioOf(f.view), PRESENT)
+    assert.equal(out.allowed, true)
+    assert.deepEqual(out.wrote, MINE.wrote)
+    assert.ok(out.detail.includes(kept), out.detail)
+    assert.ok(out.detail.length <= 400, String(out.detail.length))
+    assert.match(out.detail, /EIO/)
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED + CODEX_RULE)
+    const gone = removeAllowRule('codex', ioOf(f.view), out)
+    assert.equal(gone.wrote, undefined)
+    assert.ok(gone.detail.includes(kept), gone.detail)
+    assert.ok(gone.detail.length <= 400, String(gone.detail.length))
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED)
+  })
+})
+
+describe('allow rule, delta review 1: an intent that could not be taken back', () => {
+  it('says so without advice to add the rule by hand, and is never confirmed', () => {
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    f.fail.replace = 'EACCES: permission denied'
+    let notes = 0
+    const io = ioOf(f.view)
+    const out = ensureAllowRule('codex', io, PRESENT, undefined, {
+      note: () => {
+        if (++notes === 2) throw new Error('ENOSPC: no space left on device')
+      }
+    })
+    const unsure = [{ file: CODEX_FILE, pending: true, unsure: true }]
+    assert.equal(out.allowed, false)
+    assert.match(out.detail, /EACCES/)
+    assert.match(out.detail, /ENOSPC/)
+    assert.doesNotMatch(out.detail, /To allow it yourself/)
+    assert.deepEqual(out.wrote, unsure)
+    // What is stored is still the plain intent. The owner adds the rule; this worker does not take it for its own.
+    f.fail.replace = ''
+    f.set(CODEX_FILE, CODEX_INSTALLED + CODEX_RULE)
+    const stale: HeadlessReview = { allowed: false, detail: '', wrote: [{ file: CODEX_FILE, pending: true }] }
+    assert.equal(settleAllowRule('codex', io, stale), stale)
+    assert.deepEqual(ensureAllowRule('codex', io, PRESENT, stale).wrote, unsure)
+    assert.deepEqual(removeAllowRule('codex', io, stale).wrote, unsure)
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED + CODEX_RULE)
+    assert.equal(f.writes.length, 0)
   })
 })

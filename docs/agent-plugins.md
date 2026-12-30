@@ -219,9 +219,10 @@ for Codex's file):
   `pending` is settled at the next look at the file, and at every start: the rule is there, so it
   is Mentat's; it is not, so the entry goes. A write that **failed** is another matter, since the
   row then tells the owner how to add the rule by hand: the file is read again at once, and when
-  it is without the rule the intent is taken back, so a rule added later is the owner's. Only when
-  the file cannot be read then does the entry stay, marked `unsure`: a rule found there later is
-  never confirmed as Mentat's and never taken out; Remove says that it is still there and may be
+  it is without the rule the intent is taken back, so a rule added later is the owner's. Otherwise
+  (the file cannot be read then, or the rule is in it) the entry stays, marked `unsure`: a rule
+  found there later is never confirmed as Mentat's and never taken out; so too when taking the
+  intent back could not be stored, and then the row gives no advice to add the rule by hand; Remove says that it is still there and may be
   the owner's. No rule is written or taken out while Mentat's own
   record cannot be read. A Remove pressed while the owner's Install runs stays stored when the
   Install ends, whether it went well or failed, so the next start leaves the tool alone.
@@ -261,8 +262,11 @@ for Codex's file):
   the second name still a name of it), renames, and then checks through the second name that
   what it replaced is still what it read. A save made **in place** in that last moment shows there:
   the other program's version is put back under the file's name, Mentat's change is not made, and
-  the row says so. When it cannot be put back, the second name is kept: it holds the other
-  program's save, Mentat's content is in the file, and the row names the kept file. A save found at either look stops the write. **Not found, and so a known
+  the row says so. After Mentat's rename the second name is removed only when that check passed.
+  When the check itself fails, the other save cannot be put back, or the name cannot be removed,
+  the file is kept and the row begins with its path; the rule then counts as written (or taken
+  out), since Mentat's content is in the file. The next look at the settings clears that message;
+  the kept file stays until the owner deletes it. A save found at either look stops the write. **Not found, and so a known
   limit:** a program that saves by putting a new file in the place (write and rename, as
   many programs do) in the moment between the last look and Mentat's rename, a few system
   calls long, loses that save; and where the file system makes no hard links (FAT, some network

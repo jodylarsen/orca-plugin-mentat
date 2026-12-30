@@ -162,10 +162,25 @@ export interface SettingsFiles {
   replace(file: string, data: Buffer, how: { mode: number; was: Buffer }): void
 }
 
+/**
+ * Thrown by `replace` when the new content is in the file's place and nothing was put back, but a
+ * second name for what was replaced had to be left beside it (`kept`): it could not be checked or
+ * removed, or it holds another program's save that could not be put back.
+ */
+export class SettingsReplaceError extends Error {
+  readonly kept: string
+  constructor(message: string, kept: string) {
+    super(message)
+    this.kept = kept
+  }
+}
+
 export interface AllowRuleIo {
   files: SettingsFiles
   /** The environment and home folder the agent tools run with: `CODEX_HOME` moves Codex's configuration. */
   place: ToolRecordPlace
+  /** This worker's memory of files whose stored intent it could not take back after a failed write: such an intent is never confirmed. */
+  stale?: Set<string>
 }
 
 /** A rule Mentat wrote, by the settings file it is in. */
@@ -208,10 +223,19 @@ const MAX_PATH_CHARS = 4096
 const withWrote = (wrote: readonly OwnedRule[]): Pick<HeadlessReview, 'wrote'> => (wrote.length ? { wrote: [...wrote] } : {})
 const confirmed = (entry: OwnedRule): OwnedRule => ({ file: entry.file, ...(entry.made?.length ? { made: entry.made } : {}) })
 /** What is on record for `file`, and for every other file. Paths are compared as written: an entry is never taken for another file's. */
-const split = (wrote: readonly OwnedRule[], file: string): { mine: OwnedRule | undefined; rest: OwnedRule[] } => ({
-  mine: file ? wrote.find((entry) => entry.file === file) : undefined,
-  rest: wrote.filter((entry) => !file || entry.file !== file)
-})
+const split = (wrote: readonly OwnedRule[], file: string, stale?: Set<string>): { mine: OwnedRule | undefined; rest: OwnedRule[] } => {
+  const found = file ? wrote.find((entry) => entry.file === file) : undefined
+  // Only a plain intent can be the one that was not taken back.
+  if (!found?.pending || found.unsure) stale?.delete(file)
+  return { mine: found && stale?.has(file) ? { ...found, unsure: true } : found, rest: wrote.filter((entry) => !file || entry.file !== file) }
+}
+
+/** For the row: the file `replace` left beside the settings, named first so that it survives the cut, and why. */
+function keptText(id: AllowRuleAgent, err: SettingsReplaceError, did: string): string {
+  const head = `Kept file ${err.kept}: Mentat ${did} in ${LABEL[id]}'s settings beside it and left this file there (`
+  const tail = '). Compare it with the settings, then delete it.'
+  return head + err.message.slice(0, Math.max(0, MAX_HEADLESS_DETAIL - head.length - tail.length)) + tail
+}
 
 /** Where the rule of an agent tool lives; '' when the environment names a folder that is not absolute. */
 export function allowRulePath(id: AllowRuleAgent, place: ToolRecordPlace): string {
@@ -308,7 +332,7 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
     const read = readRule(id, opened.text)
     if (read.state === 'unreadable' || read.state === 'foreign') return cannotTell(id, `${opened.file} ${read.reason ?? 'cannot be read'}`, all, read.ownSetting !== true)
     // The file was read: what is on record for it is settled. A rule that is there is Mentat's when Mentat wrote one here; one that is not there is nobody's.
-    const { mine, rest } = split(all, opened.file)
+    const { mine, rest } = split(all, opened.file, io.stale)
     const kept = read.state === 'present' && mine ? [...rest, mine.unsure ? mine : confirmed(mine)] : rest
     // The owner's rule against the tool decides, with an allow entry beside it or without.
     if (read.against) return cannot(id, `${opened.file} has ${ANTIGRAVITY_RULE} under permissions.${read.against}`, kept, false)
@@ -340,14 +364,27 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
     try {
       replaceWith(io, opened, next)
     } catch (err: unknown) {
+      if (err instanceof SettingsReplaceError) {
+        // The rule is in the file, by Mentat's write.
+        const wrote = [...kept, entry]
+        try {
+          ledger?.note(wrote, true)
+        } catch {
+          // What is stored still says `pending`, which the next look confirms against the file.
+        }
+        return { allowed: true, detail: keptText(id, err, 'wrote its rule'), wrote }
+      }
       const why = `the settings could not be changed (${errorText(err).slice(0, 240)})`
       // The file read again without the rule: nothing was written, and no intent stays that a rule the owner adds by hand could be taken for.
       const unseen = ruleAfterFailure(id, io) !== 'absent'
-      const after = unseen ? [...kept, { ...entry, pending: true as const, unsure: true as const }] : kept
+      const unsure = [...kept, { ...entry, pending: true as const, unsure: true as const }]
+      const after = unseen ? unsure : kept
       try {
         ledger?.note(after, false)
-      } catch {
-        // What is stored still says `pending`.
+      } catch (noteErr: unknown) {
+        // What is stored still says `pending`, which a rule added by hand would confirm: this worker remembers, the answer says `unsure`, and no advice to add the rule is given.
+        ;(io.stale ??= new Set()).add(opened.file)
+        if (!unseen) return cannot(id, `${why}, and Mentat could not take back its record that it was about to write the rule (${errorText(noteErr).slice(0, 160)})`, unsure, false)
       }
       if (!unseen) return cannot(id, why, kept)
       return { allowed: 'unknown', detail: `Mentat cannot tell whether headless ${LABEL[id]} sessions may start a review: ${why}, and Mentat could not see afterwards that ${opened.file} is without the rule.`, wrote: after }
@@ -382,7 +419,7 @@ export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: Head
   } catch {
     // Told below, by the look at the file.
   }
-  const { mine, rest } = split(all, file)
+  const { mine, rest } = split(all, file, io.stale)
   const elsewhere = rest.length && unknownIsNews ? `A rule Mentat wrote may remain in ${rest.map((entry) => entry.file).join(', ')}: Mentat changes only the settings file ${LABEL[id]} uses now. If ${rule} is still there, take it out by hand.` : ''
   const answer = (wrote: readonly OwnedRule[], detail = ''): HeadlessReview => ({ allowed: false, detail: [detail, elsewhere].filter(Boolean).join(' '), ...withWrote(wrote) })
   const left = (why: string): HeadlessReview => answer(all, `Mentat could not look for its allow rule for headless ${LABEL[id]} reviews: ${why}. If ${rule} is still there, take it out by hand.`)
@@ -401,17 +438,23 @@ export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: Head
       const unknown = !prev && unknownIsNews
       return answer(rest, unknown ? `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: Mentat has no record that it wrote it, so it left it. Take it out by hand if you do not want it.` : '')
     }
-    if (mine.unsure) return answer(all, `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: a write of Mentat's failed there and Mentat cannot tell whether it wrote this rule, so it may be yours and Mentat left it. Take it out by hand if you do not want it.`)
+    if (mine.unsure) return answer([...rest, mine], `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: a write of Mentat's failed there and Mentat cannot tell whether it wrote this rule, so it may be yours and Mentat left it. Take it out by hand if you do not want it.`)
     const next = id === 'codex' ? dropCodexRule(opened.text) : dropAntigravityRule(opened.text, mine.made ?? [])
     const unsafe = editProblem(id, opened, next, 'absent')
     if (unsafe) return left(unsafe)
-    replaceWith(io, opened, next)
+    let keptFile = ''
+    try {
+      replaceWith(io, opened, next)
+    } catch (err: unknown) {
+      if (!(err instanceof SettingsReplaceError)) throw err
+      keptFile = keptText(id, err, 'took its rule out')
+    }
     try {
       ledger?.note(rest, false)
     } catch {
       // What is stored still names the file; the next look finds the rule gone and drops the entry.
     }
-    return answer(rest)
+    return answer(rest, keptFile)
   } catch (err: unknown) {
     return left(errorText(err).slice(0, 240))
   }
@@ -426,7 +469,7 @@ export function settleAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev: Headl
   try {
     const opened = open(id, io)
     if (!('text' in opened)) return prev
-    const { mine, rest } = split(prev.wrote ?? [], opened.file)
+    const { mine, rest } = split(prev.wrote ?? [], opened.file, io.stale)
     if (!mine?.pending) return prev
     const state = readRule(id, opened.text).state
     if ((state !== 'present' || mine.unsure) && state !== 'absent') return prev
@@ -550,7 +593,8 @@ export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
      * No rename can be made to depend on what it replaces, and the other program takes no lock of
      * Mentat's. So the file is compared, looked at once more in the last moment, replaced, and what
      * was replaced is checked through a second name for it (a hard link) taken before: a save made
-     * in place meanwhile is found there and put back. What is not found: a program that puts a new
+     * in place meanwhile is found there and put back. After the rename the second name is removed
+     * only when that check passed; otherwise it stays and a `SettingsReplaceError` names it. What is not found: a program that puts a new
      * file in the place between the last look and the rename, and any save in that moment where
      * the file system makes no hard links (`docs/agent-plugins.md`).
      */
@@ -587,15 +631,29 @@ export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
         const last = api.lstatSync(file, { throwIfNoEntry: false })
         if (!last || !sameFile(first, last) || (linked && api.lstatSync(backup).ino !== first.ino)) throw changed()
         renameWithRetry(tmp, file)
-        if (linked && (!sameFile(first, api.lstatSync(backup)) || !view.read(backup).equals(how.was))) {
-          // Written in place after the last look: the second name has the other program's save.
+        if (linked) {
+          // From here the second name may be the only copy of another program's save: it goes only once what was replaced is known to be what was read.
           linked = false
+          let same: boolean
           try {
-            renameWithRetry(backup, file)
+            same = sameFile(first, api.lstatSync(backup)) && view.read(backup).equals(how.was)
           } catch (err: unknown) {
-            throw new Error(`${file} was saved by another program while Mentat was writing it, and that version could not be put back (${errorText(err).slice(0, 160)}): Mentat's content is in place, and the other program's save is kept in ${backup}`)
+            throw new SettingsReplaceError(`Mentat's content is in place, but what it replaced could not be checked: ${errorText(err)}`, backup)
           }
-          throw new Error(`${file} was saved by another program while Mentat was writing it; that version was put back and Mentat's change was not made`)
+          if (!same) {
+            // Written in place after the last look: the second name has the other program's save.
+            try {
+              renameWithRetry(backup, file)
+            } catch (err: unknown) {
+              throw new SettingsReplaceError(`another program saved the settings while Mentat was writing them and that save could not be put back, so Mentat's content is in place and the other save is in this file: ${errorText(err)}`, backup)
+            }
+            throw new Error(`${file} was saved by another program while Mentat was writing it; that version was put back and Mentat's change was not made`)
+          }
+          try {
+            api.rmSync(backup, { force: true })
+          } catch (err: unknown) {
+            throw new SettingsReplaceError(`Mentat's content is in place and no other save was found, but the second name of the old file could not be removed: ${errorText(err)}`, backup)
+          }
         }
       } catch (err: unknown) {
         api.rmSync(tmp, { force: true })
