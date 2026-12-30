@@ -387,7 +387,7 @@ describe('pr-review run', () => {
         return json({ state: 'open', title: 'T', body: 'B', base: { sha: BASE, ref: 'main' }, head: { sha: head } })
       }
       if (p === 'repos/o/r/pulls/7.diff') return { ok: true, status: 200, json: async () => ({}), text: async () => w.diff ?? DIFF }
-      if (p === `repos/o/r/commits/${HEAD}/status`) {
+      if ((w.heads ?? [HEAD]).some(head => p === `repos/o/r/commits/${head}/status`)) {
         const state = w.ciStates[Math.min(ciCall++, w.ciStates.length - 1)]
         return json({ state, statuses: [{ context: 'ci/test', status: state, target_url: 'https://forge.example/run/1' }] })
       }
@@ -579,6 +579,24 @@ describe('pr-review run', () => {
       assert.deepEqual(models(), ['gpt-6.2-sol', 'sonnet', 'gemini-helium-low', '', 'opus', ''])
       await runPrReview(args, deps)
       assert.equal(s.invoked.length, 9)
+    })
+
+    it('runs only the remaining phase 1 model on the third PR head and restores the whole phase 2 team', async () => {
+      const answers = { ...allClean, claude: claudeOut('[High] crash') }
+      const s = setup(answers)
+      const deps = withProcess(s, { fastRounds: 10 })
+      assert.equal((await runPrReview(args, deps)).verdict, 'findings')
+      s.world.heads = ['c'.repeat(40)]
+      answers.claude = claudeOut('[Critical] lost edits')
+      assert.match((await runPrReview(args, deps)).next!, /The next phase 1 review will use claude\./)
+      s.world.heads = ['d'.repeat(40)]
+      answers.claude = claudeOut('No findings.')
+      const r = await runPrReview(args, deps)
+      assert.equal(r.verdict, 'clean', s.printed.join('\n'))
+      assert.deepEqual(s.invoked.map(i => i.command), ['codex', 'claude', 'agy', 'codex', 'claude', 'agy', 'claude', 'codex', 'claude', 'agy'])
+      assert.equal(s.invoked[6].args.includes('sonnet'), true)
+      assert.equal(s.invoked[8].args.includes('opus'), true)
+      assert.equal(r.round, 1)
     })
 
     it('files Mediums before phase two, recovers a failed comment and never double-posts the issue', async () => {

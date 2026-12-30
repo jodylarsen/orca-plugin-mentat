@@ -175,6 +175,7 @@ export function reviewProcessHtml(view, ui = {}) {
         <div class="review-h">Phase 1 · Fast whole reviews</div>
         <label class="review-row">Maximum rounds <input type="number" class="theme-input num-input" data-review-field="fast-rounds" min="0" max="10" step="1" value="${esc(String(process.fastRounds ?? 0))}"${disabled}> <span class="ins-k">0 turns off phase 1</span></label>
         ${view.reviewers.map(r => `<label class="review-row">${esc(r.label)} <input class="theme-input" type="text" maxlength="100" data-review-field="fast-model" data-key="${esc(r.name)}" value="${esc(process.fastModels?.[r.name] ?? '')}"${disabled}></label>`).join('')}
+        <div class="ins-k">A model sits out the rest of phase 1 after two consecutive rounds without a new Critical or High. Phase 2 restores all enabled reviewers.</div>
         <div class="ins-k">Fix Critical and High findings. Medium findings go to repository issues linked from the PR. After the last fix or a round without blockers, phase 2 starts with a fresh count.</div>
       </div>
       <div class="review-section">
