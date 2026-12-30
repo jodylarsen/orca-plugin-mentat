@@ -16,7 +16,7 @@ interface Refusal {
   rule: string
   reason: string
 }
-type Judge = (command: string, place: { cwd?: string | null; roots?: string[]; home?: string | null; worktrees?: string[]; worktreeAt?: (path: string) => string | null }) => Refusal | null
+type Judge = (command: string, place: { cwd?: string | null; roots?: string[]; home?: string | null; worktrees?: string[]; worktreeAt?: (path: string) => string | null; nestedIn?: (folder: string) => string[] | null }) => Refusal | null
 
 const HOOK_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'agent-plugin', 'mentat', 'hooks')
 const SCRIPT = path.join(HOOK_DIR, 'command-guard.mjs')
@@ -195,6 +195,11 @@ describe('command guard rules: the shared stash', () => {
     expectAll(['git stash push -m "$TAG"', 'git stash push --message="$TAG"', 'git stash push -m "session 1"'], null)
   })
 
+  it('judges the last message of a push, which is the one git takes', () => {
+    expectAll(["git stash push -m tag --message=''", 'git stash push --message=tag -m ""', 'git stash push -m tag -m " "', 'git stash push -m tag --message', 'git stash push -um tag -m'], 'stash')
+    expectAll(['git stash push --message="" -m tag', "git stash push -m '' -m tag", 'git stash push -m a -m b'], null)
+  })
+
   it('lets the tagged recipe through: push with a message, list, show, apply by commit', () => {
     expectAll(
       [
@@ -233,7 +238,6 @@ describe('command guard rules: rm -rf outside the worktree', () => {
         'rm /tmp/x -rf',
         'rm -rf ..',
         'rm -rf ../sibling',
-        'rm -rf build/../../sibling',
         'rm -rf .',
         'rm -rf ./',
         'rm -rf /work/tree',
@@ -280,12 +284,10 @@ describe('command guard rules: rm -rf outside the worktree', () => {
         'rm -rf ./build dist',
         'rm -rf build/*',
         'rm -rf /work/tree/node_modules',
-        'rm -rf src/../build',
         'rm -rf -- -odd-name',
         'rm -rf "dir with spaces"',
         'cd sub && rm -rf build',
-        'cd /work/tree/sub && rm -rf ../build',
-        '(cd /tmp && ls); rm -rf build',
+        'cd /work/tree/sub && rm -rf build',
         'rm -r /tmp/x',
         'rm -f /tmp/x',
         'rm /tmp/x',
@@ -342,16 +344,73 @@ describe('command guard rules: rm -rf outside the worktree', () => {
         'cd sub || exit 1; rm -rf x',
         'cd build; cd ../..; rm -rf x',
         'pushd sub; rm -rf x',
+        'pushd sub && rm -rf x',
+        'cd sub && popd && rm -rf x',
         'cd sub && (true); rm -rf x'
       ],
       'rm-unjudged'
     )
-    expectAll(['cd sub && rm -rf build', 'cd sub && make && rm -rf build', 'cd sub &&\n  rm -rf build', 'cd sub && (rm -rf build)', 'cd sub && { rm -rf build; }', 'cd .; rm -rf build', 'cd /work/tree; rm -rf build', 'cd sub; rm -rf /work/tree/build', 'cd sub; cd /work/tree/sub && rm -rf build'], null)
+    expectAll(['cd sub && rm -rf build', 'cd sub && make && rm -rf build', 'cd sub &&\n  rm -rf build', 'cd sub && (rm -rf build)', 'cd sub && { rm -rf build; }', 'cd sub; rm -rf /work/tree/build', 'true; cd sub && rm -rf build', 'true && cd sub && rm -rf build', 'make || true; cd sub && rm -rf build', '(cd sub && rm -rf build)', 'cd sub && cd deeper && rm -rf build', 'cd sub && x=$(ls) && rm -rf build'], null)
+  })
+
+  it('takes the folder of an rm -rf for certain only after plain cds joined to it by an unbroken chain of &&', () => {
+    expectAll(
+      [
+        'true | cd sub && rm -rf build',
+        'echo | cd a/b && rm -rf x',
+        'true || cd sub && rm -rf build',
+        'true |& cd sub && rm -rf build',
+        'true & cd sub && rm -rf build',
+        'cd /tmp && cd /work/tree; rm -rf build',
+        'cd /tmp && cd /work/tree\nrm -rf build',
+        'cd .; rm -rf build',
+        'cd /work/tree; rm -rf build',
+        'cd sub; cd /work/tree/sub && rm -rf build',
+        '(cd /tmp && ls); rm -rf build',
+        '(cd sub) && rm -rf build',
+        'x=$(cd /tmp && ls); rm -rf build',
+        'cd sub && x=$(cd /tmp && ls) && rm -rf build',
+        'echo `cd sub` && rm -rf build',
+        'if true; then cd sub && rm -rf build; fi',
+        'for d in a b; do cd sub && rm -rf build; done',
+        'while true; do rm -rf build; cd ..; done',
+        'until false; do rm -rf build && cd ..; done',
+        '{ cd sub && rm -rf build; }',
+        'f() { cd ..; }; f; rm -rf build',
+        'function f { cd ..; }; f && rm -rf build',
+        'source env.sh && rm -rf build',
+        '. ./env.sh; rm -rf build',
+        'cd sub && source env.sh && rm -rf build',
+        'cd sub && rm -rf ../build',
+        'cd /work/tree/sub && rm -rf ../build',
+        'rm -rf sub/../build',
+        'rm -rf src/../build',
+        'rm -rf build/../../sibling',
+        'rm -rf /work/tree/sub/../build',
+        'CDPATH=/tmp cd sub && rm -rf build',
+        'export CDPATH=/tmp; cd sub && rm -rf build',
+        'cd s* && rm -rf build',
+        'cd sub? && rm -rf build',
+        'cd {a,b} && rm -rf build',
+        'true || eval "cd sub" && rm -rf build',
+        'cd sub | cat && rm -rf build'
+      ],
+      'rm-unjudged'
+    )
+    expectAll(['for f in a b; do rm -rf build; done', 'if true; then rm -rf build; fi', 'while read f; do rm -rf build; done', '{ rm -rf build; }', '(ls); rm -rf build', 'echo $(ls) && rm -rf build', 'ls | cat; rm -rf build', 'rm -rf ./build', 'rm -rf sub/./build', 'bash -c "cd /tmp; true"; rm -rf build'], null)
+    expectAll(['rm -rf ../sibling', 'rm -rf ../../x', 'cd .. && rm -rf x', 'cd ../.. && rm -rf x'], 'rm-outside')
+    const atHome = { cwd: '/users/me/work', roots: ['/users/me/work'], home: '/users/me' }
+    expectAll(['HOME=/tmp; rm -rf ~/work/build', 'export HOME=/tmp && rm -rf ~/work/build', 'env HOME=/tmp rm -rf ~/work/build'], 'rm-unjudged', atHome)
+    expectAll(['rm -rf ~/work/build', 'cd ~/work/sub && rm -rf build'], null, atHome)
+  })
+
+  it('carries an unknown folder into the shell that find starts beside each match', () => {
+    expectAll(["find /tmp/example -execdir sh -c 'rm -rf build' \\;", 'find . -okdir rm -rf build \\;', "find . -execdir bash -c 'cd sub && rm -rf build' \\;", 'find . -execdir rm -rf build +'], 'rm-unjudged')
+    expectAll(["find . -exec sh -c 'rm -rf build' \\;", "find . -execdir sh -c 'rm -rf /work/tree/build' \\;"], null)
   })
 
   it('keeps the folder unknown through a subshell or a substitution that moves by itself', () => {
     expectAll(['cd "$DIR" && x=$(cd /work/tree && ls) && rm -rf build', 'cd "$DIR" && (cd /work/tree && ls) && rm -rf build', 'cd "$DIR" && echo `cd /work/tree` && rm -rf build'], 'rm-unjudged')
-    expectAll(['cd sub && x=$(cd /tmp && ls) && rm -rf build'], null)
   })
 
   it('leaves the shell where it is after a program was started in another folder', () => {
@@ -374,15 +433,14 @@ describe('command guard rules: rm -rf outside the worktree', () => {
 
   it('takes a path inside another worktree of the session\'s repository, which it is told by a look-up', () => {
     const others = ['/work/other', '/work/tree/.worktrees/a']
-    const worktreeAt = (target: string): string | null => others.find((root) => target === root || target.startsWith(`${root}/`)) ?? (target.startsWith('/work/lying/') ? '/work/elsewhere' : null)
+    const worktreeAt = (target: string): string | null => [...others, '/work/tree'].reverse().find((root) => target === root || target.startsWith(`${root}/`)) ?? (target.startsWith('/work/lying/') ? '/work/elsewhere' : null)
     const place = { cwd: '/work/tree', roots: ['/work/tree'], home: null, worktrees: ['/work/tree', ...others], worktreeAt }
-    expectAll(['rm -rf /work/other/build', 'cd /work/other && rm -rf build', 'cd /work/other/sub && rm -rf ../build x', 'rm -rf .worktrees/a/build', 'rm -rf /work/tree/.worktrees/a/build', 'rm -rf .github', 'rm -rf sub/.gitx'], null, place)
+    expectAll(['rm -rf /work/other/build', 'cd /work/other && rm -rf build', 'cd /work/other/sub && rm -rf build x', 'rm -rf .worktrees/a/build', 'rm -rf /work/tree/.worktrees/a/build', 'rm -rf .github', 'rm -rf sub/.gitx'], null, place)
     expectAll(
       [
         'rm -rf /work/other',
         'rm -rf /work/other/',
         'cd /work/other && rm -rf .',
-        'cd /work/other/sub && rm -rf ..',
         'rm -rf /work/tree/.worktrees',
         'rm -rf .worktrees',
         'rm -rf .worktrees/a',
@@ -409,6 +467,63 @@ describe('command guard rules: rm -rf outside the worktree', () => {
     const windows = { cwd: 'C:\\work\\tree', roots: ['C:\\work\\tree'], home: null, worktrees: ['C:\\work\\tree', 'C:\\work\\other'], worktreeAt: (target: string) => (target.toLowerCase().startsWith('c:\\work\\other') ? 'C:\\work\\other' : null) }
     expectAll(['rm -rf /c/work/other/build', 'rm -rf "C:\\work\\other\\build"', 'cd /c/work/other && rm -rf build'], null, windows)
     expectAll(['rm -rf /c/work/other', 'rm -rf "C:\\WORK\\OTHER"', 'rm -rf .GIT', 'rm -rf /c/work/other/.Git/x', 'rm -rf /c/work/third/build'], 'rm-outside', windows)
+  })
+
+  it('judges a pattern by what it can match: a worktree, a folder that holds one, a repository, .git', () => {
+    const worktrees = ['/work/tree', '/work/tree/.worktrees/a', '/work/tree/deep/x/wt']
+    const worktreeAt = (target: string): string | null => [...worktrees].reverse().find((root) => target === root || target.startsWith(`${root}/`)) ?? null
+    const nestedIn = (parent: string): string[] | null => (parent === '/work/tree/vendor' ? ['clone'] : parent === '/work/tree/unreadable' ? null : [])
+    const place = { cwd: '/work/tree', roots: ['/work/tree'], home: null, worktrees, worktreeAt, nestedIn }
+    expectAll(
+      [
+        'rm -rf .worktrees/*',
+        'rm -rf .worktrees/a*',
+        'rm -rf .worktrees/?',
+        'rm -rf .worktrees/[a-c]',
+        'rm -rf .worktrees/[!b]',
+        'rm -rf /work/tree/.worktrees/*',
+        'cd .worktrees && rm -rf *',
+        'rm -rf .*',
+        'rm -rf .g*',
+        'rm -rf .gi?',
+        'rm -rf .[a-z]it',
+        'rm -rf .G*',
+        'rm -rf sub/.g*',
+        'rm -rf sub/.*',
+        'rm -rf d*',
+        'rm -rf *',
+        'rm -rf ./*',
+        'rm -rf dee[p]',
+        'rm -rf vendor/*',
+        'rm -rf vendor/c*',
+        'rm -rf vendor/clon?',
+        'rm -rf ../*',
+        'rm -rf /tmp/*',
+        'rm -rf /work/tr*',
+        'rm -rf build *'
+      ],
+      'rm-outside',
+      place
+    )
+    expectAll(['rm -rf */build', 'rm -rf .worktrees/*/build', 'rm -rf sub*/x', 'rm -rf unreadable/*', 'rm -rf build/[[:alpha:]]*', 'rm -rf build/{a,b}', 'shopt -s dotglob; rm -rf build/*', 'shopt -s dotglob && rm -rf build/*', 'GLOBIGNORE=x; rm -rf build/*', 'cd sub && rm -rf ../b*'], 'rm-unjudged', place)
+    expectAll(
+      ['rm -rf build/*', 'rm -rf *.log', 'rm -rf build/*.o dist/?', 'rm -rf "build/*"', "rm -rf '.g*'", 'rm -rf \\*', 'rm -rf vendor/x*', 'rm -rf vendor/[a-b]*', 'rm -rf .worktrees/a/*', 'rm -rf .worktrees/b*', 'rm -rf b[a-z]ild', 'rm -rf build/[', 'cd sub && rm -rf *', 'rm -rf deep/x/wt/*', 'rm -rf g*', 'rm -rf *git'],
+      null,
+      place
+    )
+    expectAll(['rm -rf *', 'rm -rf build/*', 'rm -rf .worktrees/*'], null, { ...place, worktrees: ['/work/tree'], nestedIn: () => [] })
+    expectAll(['rm -rf build/*', 'rm -rf *'], 'rm-unjudged', { ...place, worktrees: ['/work/tree'], nestedIn: () => { throw new Error('unreadable') } })
+    expectAll(['rm -rf *', 'rm -rf build/*'], null, PLACE)
+    expectAll(['rm -rf .*', 'rm -rf .g*', 'rm -rf ../*'], 'rm-outside', PLACE)
+    const windows = { cwd: 'C:\\work\\tree', roots: ['C:\\work\\tree'], home: null, worktrees: ['C:\\work\\tree', 'C:\\work\\tree\\Trees\\A'] }
+    expectAll(['rm -rf trees/*', 'rm -rf TREES/a*', 'rm -rf t*', 'rm -rf .GI*'], 'rm-outside', windows)
+    expectAll(['rm -rf build/*', 'rm -rf trees/b*'], null, windows)
+  })
+
+  it('does not put a path without a drive onto a drive when the folder is unknown', () => {
+    const place = { cwd: 'C:\\work\\tree', roots: ['C:\\work\\tree'], home: null }
+    expectAll(['cd "$X" && rm -rf /work/tree/build', 'cd sub; rm -rf /work/tree/build', 'cd "$X" && rm -rf "\\work\\tree\\build"'], 'rm-unjudged', place)
+    expectAll(['rm -rf /work/tree/build', 'cd "$X" && rm -rf /c/work/tree/build', 'cd "$X" && rm -rf "C:\\work\\tree\\build"', 'cd sub && rm -rf /work/tree/build'], null, place)
   })
 
   it('reads a bare drive of Git Bash as the drive, from a subfolder too', () => {
@@ -596,6 +711,82 @@ describe('command guard rules: text that only mentions a refused command', () =>
     assert.doesNotThrow(() => rules.judgeCommand(`${'bash -c "'.repeat(40)}git status`, PLACE))
     assert.doesNotThrow(() => rules.judgeCommand('('.repeat(20_000), PLACE))
   })
+
+  it('reads ${ } with its quotes, and judges what it runs', () => {
+    assert.equal(ruleOf('echo "${X:-$(git reset --hard)}"'), 'reset-hard')
+    assert.equal(ruleOf('echo ${X:-`git push --force`}'), 'force-push')
+    assert.equal(ruleOf('echo "${X:+"$(git stash)"}"'), 'stash')
+    expectAll(['echo "${x:-"}"}"; git push --force', 'echo "${x:-\\}}"; git push --force', "echo ${x:-'}'}; git push --force", 'echo ${x:-"a}b"} && git push --force', 'echo ${a[@]} ${#b} ${c//x/y}; git push --force', 'echo "${x:-${y:-}}"; git push --force'], 'force-push')
+    expectAll(['echo "${x:-git push --force}"', 'echo ${#arr[@]} ${x//a/b} ${x:0:3} "${y%%.*}"', 'echo "${x:-"}"}"; git push', "echo ${x:-'git reset --hard'}"], null)
+  })
+
+  it('ends a here-document at the bracket that closes the substitution it is in', () => {
+    assert.equal(ruleOf('echo $(cat <<EOF\ntext\nEOF) && git push --force'), 'force-push')
+    assert.equal(ruleOf('x=$(cat <<EOF\ntext\nEOF)\ngit reset --hard'), 'reset-hard')
+    assert.equal(ruleOf('x=`cat <<EOF\ntext\nEOF`; git stash'), 'stash')
+    assert.equal(ruleOf('x=$(cat <<EOF\ngit push --force\nEOF)\necho done'), null)
+  })
+})
+
+describe('command guard rules: a command that could not be read to its end', () => {
+  it('refuses one that names what a rule refuses, and says to run that part alone', () => {
+    expectAll(
+      [
+        'echo "unfinished; git push --force',
+        'echo ${x; git push --force',
+        'echo $(ls; echo "a) ; git stash pop',
+        'rm -rf build/!(keep)',
+        'ls @(a|b) "&& git commit --no-verify -m x',
+        "git push $'\\cM--force'",
+        "echo $'\\cA'; echo \"rm -rf /tmp/x",
+        'case $x in a) echo "git config core.hooksPath $y;; esac',
+        'echo $(case x in x) git push --force ;; esac)',
+        'echo "git push --force" $(ls',
+        'echo "git stash" `ls',
+        'x=`case a in a) echo 1;; esac`; echo "rm -rf /tmp/x"',
+        'cat <<EOF\ntext\nGIT_CONFIG_COUNT=1 git commit',
+        `${'('.repeat(300)}echo "rm -rf /tmp/x"`,
+        Array.from({ length: 12 }).reduce<string>((inner) => `bash -c ${JSON.stringify(inner)}`, 'git push --force')
+      ],
+      'not-read'
+    )
+    assert.equal(ruleOf(Array.from({ length: 6 }).reduce<string>((inner) => `bash -c ${JSON.stringify(inner)}`, 'git push --force')), 'force-push')
+    assert.match(rules.judgeCommand('echo "unfinished; git push --force', PLACE)?.reason ?? '', /rule not-read\b.*plain command of its own/s)
+  })
+
+  it('still refuses by the rule itself what it did read', () => {
+    assert.equal(ruleOf('git push --force; echo "unfinished'), 'force-push')
+    assert.equal(ruleOf('case x in a) git push --force;; esac'), 'force-push')
+    assert.equal(ruleOf('echo $(git stash'), 'stash')
+    assert.equal(ruleOf('echo `ls; git reset --hard'), 'reset-hard')
+    assert.equal(ruleOf('x=`case a in a) echo 1;; esac` && git push --force'), 'force-push')
+    assert.equal(ruleOf("git push $'\\x2d\\x2dforce'"), 'force-push')
+    assert.equal(ruleOf("rm $'\\x2drf' $'\\057tmp\\u002fx'"), 'rm-outside')
+  })
+
+  it('lets one through that names nothing a rule refuses, or names it only inside single quotes or a quoted here-document', () => {
+    expectAll(
+      [
+        'echo "unfinished',
+        'case x in a) echo hi;; esac',
+        "echo $'\\cA'",
+        'ls build/!(keep)',
+        "echo 'git push --force' \"unfinished",
+        "echo 'rm -rf /' $(ls",
+        "cat <<'EOF'\ngit push --force\nEOF\necho \"unfinished",
+        'git commit -m "unfinished',
+        'git push origin main "unfinished',
+        'rm build "unfinished'
+      ],
+      null
+    )
+  })
+
+  it('reads the escapes it knows in $\'...\' and does not call the command unread for them', () => {
+    assert.equal(ruleOf("git commit -m $'line one\\nline two\\t--no-verify'"), null)
+    assert.equal(ruleOf("git push $'--force'"), 'force-push')
+    assert.equal(ruleOf("echo $'it\\'s' && git push --force"), 'force-push')
+  })
 })
 
 describe('command guard rules: what a refusal says', () => {
@@ -606,7 +797,8 @@ describe('command guard rules: what a refusal says', () => {
     'reset-hard': 'git reset --hard',
     stash: 'git stash',
     'rm-outside': 'rm -rf /tmp/x',
-    'rm-unjudged': 'rm -rf $DIR'
+    'rm-unjudged': 'rm -rf $DIR',
+    'not-read': 'echo "unfinished; git push --force'
   }
 
   it('names the rule and a safe way to go on, for every rule', () => {
@@ -616,8 +808,9 @@ describe('command guard rules: what a refusal says', () => {
       'force-push': /Push normally.*ask the owner/s,
       'reset-hard': /Commit.*git restore.*ask the owner/s,
       stash: /git stash push -u -m "<unique-tag>".*git stash list --format='%H %gs'.*git stash apply <sha>/s,
-      'rm-outside': /inside the worktree.*ask the owner/s,
-      'rm-unjudged': /literal path/
+      'rm-outside': /inside a worktree.*ask the owner/s,
+      'rm-unjudged': /literal path/,
+      'not-read': /plain command of its own/
     }
     for (const [rule, command] of Object.entries(REFUSED)) {
       const refusal = rules.judgeCommand(command, PLACE)
@@ -676,6 +869,7 @@ describe('the command guard hook as Claude Code runs it', () => {
     const name = path.basename(root)
     const gitDir = path.join(main, '.git', 'worktrees', name)
     if (how !== 'no-gitdir') fs.mkdirSync(gitDir, { recursive: true })
+    if (how !== 'no-gitdir') fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/topic\n')
     if (how === 'whole' || how === 'relative') fs.writeFileSync(path.join(gitDir, 'commondir'), '../..\n')
     if (how !== 'no-gitdir') fs.writeFileSync(path.join(gitDir, 'gitdir'), `${how === 'relative' ? path.relative(gitDir, path.join(root, '.git')) : path.join(root, '.git')}\n`)
     fs.writeFileSync(path.join(root, '.git'), `gitdir: ${how === 'relative' ? path.relative(root, gitDir) : gitDir}\n`)
@@ -720,7 +914,7 @@ describe('the command guard hook as Claude Code runs it', () => {
   it('tells inside from outside Orca exactly as the task hook does', () => {
     const test = (file: string): string[] => fs.readFileSync(path.join(HOOK_DIR, file), 'utf8').split('\n').filter((line) => /^const (ORCA_VARIABLES|inOrca) = /.test(line))
     assert.equal(test('block-builtin-tasks.mjs').length, 2)
-    assert.deepEqual(test('command-guard.mjs'), test('block-builtin-tasks.mjs'))
+    assert.deepEqual(test('command-guard-place.mjs'), test('block-builtin-tasks.mjs'))
   })
 
   it('finds the worktree from the folder the session works in, and judges rm -rf by it', () => {
@@ -758,7 +952,7 @@ describe('the command guard hook as Claude Code runs it', () => {
     const allowed = [
       `cd ${other} && rm -rf build`,
       `rm -rf ${path.join(other, 'build')}`,
-      `cd ${path.join(other, 'sub')} && rm -rf ../build`,
+      `cd ${path.join(other, 'sub')} && rm -rf build`,
       `rm -rf ${path.join(other, 'not', 'there', 'yet')}`,
       `cd ${main} && rm -rf build`,
       `rm -rf ${path.join(main, 'sub')}`,
@@ -805,6 +999,9 @@ describe('the command guard hook as Claude Code runs it', () => {
     const main = worktree()
     const started = { ...ORCA, CLAUDE_PROJECT_DIR: main }
     for (const how of ['no-commondir', 'no-gitdir'] as const) assert.match(run(bash('rm -rf build', linked(main, how)), started).stdout, /rule rm-outside/, how)
+    const damaged = linked(main, 'no-commondir')
+    assert.match(run(bash('rm -rf build', damaged), { ...ORCA, CLAUDE_PROJECT_DIR: damaged }).stdout, /rule rm-outside/, 'started in a linked worktree that lost its commondir')
+    assert.match(run(bash('rm -rf build', damaged), ORCA).stdout, /rule rm-outside/, 'the shell in it, without a start folder')
     const odd = folder()
     fs.writeFileSync(path.join(odd, '.git'), 'not a git file\n')
     assert.match(run(bash('rm -rf build', odd), started).stdout, /rule rm-outside/, 'a .git file of another form')
@@ -855,11 +1052,26 @@ describe('the command guard hook as Claude Code runs it', () => {
     }
   })
 
-  it('still refuses the git rules when the input names no folder, and has no rule about removal then', () => {
+  it('still refuses by the rules about git when the input names no folder, and then refuses every rm -rf', () => {
     const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git push --force' } }
     assert.match(run(input, ORCA).stdout, /rule force-push/)
-    assert.equal(run({ ...input, tool_input: { command: 'rm -rf /tmp/x' } }, ORCA).stdout, '')
-    assert.equal(run({ ...input, cwd: 'relative/folder', tool_input: { command: 'rm -rf /tmp/x' } }, ORCA).stdout, '')
+    assert.match(run({ ...input, tool_input: { command: 'rm -rf /tmp/x' } }, ORCA).stdout, /rule rm-outside/)
+    assert.match(run({ ...input, cwd: 'relative/folder', tool_input: { command: 'rm -rf /tmp/x' } }, ORCA).stdout, /rule rm-outside/)
+    assert.match(run({ ...input, cwd: 7, tool_input: { command: 'rm -rf build' } }, ORCA).stdout, /rule rm-unjudged/)
+    assert.equal(run({ ...input, tool_input: { command: 'rm -r build && ls' } }, ORCA).stdout, '')
+  })
+
+  it('does not follow a link out of the worktree', { skip: process.platform === 'win32' }, () => {
+    const main = worktree()
+    const outside = folder()
+    fs.mkdirSync(path.join(outside, 'deep'))
+    fs.symlinkSync(outside, path.join(main, 'link'))
+    fs.symlinkSync(path.join(main, 'sub'), path.join(main, 'inner'))
+    const started = { ...ORCA, CLAUDE_PROJECT_DIR: main }
+    for (const command of ['rm -rf link/x', 'rm -rf link/deep', 'rm -rf link/deep/x', 'cd link && rm -rf x', 'rm -rf link/*', `rm -rf ${path.join(main, 'link', 'x')}`]) {
+      assert.match(run(bash(command, main), started).stdout, /rule rm-outside/, command)
+    }
+    for (const command of ['rm -rf link', 'rm -rf inner', 'rm -rf inner/x', 'cd inner && rm -rf x', 'rm -rf sub/x']) assert.equal(run(bash(command, main), started).stdout, '', command)
   })
 
   it('is registered for the Bash tool, beside the task hook and started the same way', () => {
@@ -873,13 +1085,92 @@ describe('the command guard hook as Claude Code runs it', () => {
     assert.equal(entry.hooks[0].timeout, entries[0].hooks[0].timeout)
   })
 
-  it('imports nothing but Node itself and its own rules', () => {
-    const imports = (file: string): string[] => [...fs.readFileSync(path.join(HOOK_DIR, file), 'utf8').matchAll(/^import .* from '([^']+)'$/gm)].map((match) => match[1])
-    assert.deepEqual(imports('command-guard-shell.mjs').filter((name) => !name.startsWith('node:')), [])
-    assert.deepEqual(imports('command-guard-rules.mjs').filter((name) => !name.startsWith('node:')), ['./command-guard-shell.mjs'])
-    for (const file of ['command-guard-shell.mjs', 'command-guard-rules.mjs', 'command-guard.mjs']) {
+  it('imports nothing but Node itself and its own files, each short enough to read', () => {
+    const imports = (file: string): string[] => [...fs.readFileSync(path.join(HOOK_DIR, file), 'utf8').matchAll(/^import .* from '([^']+)'$/gm)].map((match) => match[1]).filter((name) => !name.startsWith('node:'))
+    const files = fs.readdirSync(HOOK_DIR).filter((name) => name.startsWith('command-guard'))
+    assert.deepEqual(files.sort(), ['command-guard-git.mjs', 'command-guard-place.mjs', 'command-guard-rm.mjs', 'command-guard-rules.mjs', 'command-guard-shell.mjs', 'command-guard.mjs'])
+    for (const file of files) {
+      assert.deepEqual(imports(file).filter((name) => !files.includes(name.replace('./', ''))), [], file)
       assert.ok(fs.readFileSync(path.join(HOOK_DIR, file), 'utf8').split('\n').length <= 600, `${file} is short enough to read`)
     }
-    assert.deepEqual(imports('command-guard.mjs').filter((name) => !name.startsWith('node:')), ['./command-guard-rules.mjs'])
+    assert.deepEqual(imports('command-guard-shell.mjs'), [])
+    assert.deepEqual(imports('command-guard.mjs'), ['./command-guard-place.mjs'])
+  })
+
+  it('finds a repository from a path that names a file, or nothing yet', () => {
+    const main = worktree()
+    const other = linked(main)
+    fs.writeFileSync(path.join(other, 'file.txt'), 'x')
+    const started = { ...ORCA, CLAUDE_PROJECT_DIR: main }
+    for (const target of [path.join(other, 'file.txt'), path.join(other, 'file.txt', 'below'), path.join(other, 'none', 'yet'), path.join(main, 'sub', 'none')]) {
+      assert.equal(run(bash(`rm -rf ${target}`, main), started).stdout, '', target)
+    }
+  })
+
+  it('judges a path under the session\'s own worktree by its nearest repository too', () => {
+    const main = worktree()
+    const clone = path.join(main, 'vendor', 'clone')
+    fs.mkdirSync(path.join(clone, '.git'), { recursive: true })
+    fs.writeFileSync(path.join(clone, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    fs.mkdirSync(path.join(main, 'vendor', 'plain'))
+    fs.mkdirSync(path.join(main, 'vendor', 'broken', '.git'), { recursive: true })
+    const started = { ...ORCA, CLAUDE_PROJECT_DIR: main }
+    for (const command of ['rm -rf vendor/clone', 'rm -rf vendor/clone/build', 'cd vendor/clone && rm -rf build', 'rm -rf vendor/*', 'rm -rf vendor/c*', 'rm -rf vendor/broken', 'rm -rf vendor/broken/x', 'rm -rf vendor/b*', 'cd vendor && rm -rf *']) {
+      assert.match(run(bash(command, main), started).stdout, /rule rm-outside/, command)
+    }
+    for (const command of ['rm -rf vendor/plain', 'rm -rf vendor/p*', 'rm -rf vendor/none/*', 'rm -rf sub/*', 'rm -rf vendor']) assert.equal(run(bash(command, main), started).stdout, '', command)
+  })
+
+  it('takes a submodule and a checkout whose git folder is elsewhere for repositories of their own', () => {
+    const main = worktree()
+    const sub = path.join(main, 'libs', 'sub')
+    fs.mkdirSync(path.join(main, '.git', 'modules', 'sub'), { recursive: true })
+    fs.writeFileSync(path.join(main, '.git', 'modules', 'sub', 'HEAD'), 'ref: refs/heads/main\n')
+    fs.mkdirSync(path.join(sub, 'src'), { recursive: true })
+    fs.writeFileSync(path.join(sub, '.git'), 'gitdir: ../../.git/modules/sub\n')
+    const inSub = { ...ORCA, CLAUDE_PROJECT_DIR: sub }
+    assert.equal(run(bash('rm -rf build', sub), inSub).stdout, '')
+    assert.equal(run(bash('rm -rf ../build', path.join(sub, 'src')), inSub).stdout, '')
+    assert.match(run(bash(`rm -rf ${path.join(main, 'build')}`, sub), inSub).stdout, /rule rm-outside/, 'the repository that holds the submodule')
+    assert.match(run(bash(`rm -rf ${sub}`, sub), inSub).stdout, /rule rm-outside/)
+    assert.match(run(bash('rm -rf libs/sub/build', main), { ...ORCA, CLAUDE_PROJECT_DIR: main }).stdout, /rule rm-outside/, 'the submodule, from the repository that holds it')
+    const apart = folder()
+    const gitDir = folder()
+    fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n')
+    fs.writeFileSync(path.join(apart, '.git'), `gitdir: ${gitDir}\n`)
+    assert.equal(run(bash('rm -rf build', apart), { ...ORCA, CLAUDE_PROJECT_DIR: apart }).stdout, '')
+  })
+
+  it('applies the rules about git when it cannot work out where the session is, and then refuses every rm -rf', async () => {
+    const place = (await import(pathToFileURL(path.join(HOOK_DIR, 'command-guard-place.mjs')).href)) as {
+      decide: (input: unknown, env: Record<string, string>, io?: Record<string, unknown>, judge?: unknown) => { hookSpecificOutput: { permissionDecision: string; permissionDecisionReason: string } } | null
+    }
+    const main = worktree()
+    const failing = (code: string) => () => {
+      throw Object.assign(new Error(code), { code })
+    }
+    const input = (command: string) => bash(command, main)
+    for (const code of ['EACCES', 'ELOOP', 'EIO']) {
+      for (const io of [{ kind: failing(code) }, { real: failing(code) }, { read: failing(code) }, { list: failing(code) }, { home: failing(code) }]) {
+        const label = `${code} from ${Object.keys(io)[0]}`
+        assert.match(place.decide(input('git push --force'), ORCA, io)?.hookSpecificOutput.permissionDecisionReason ?? '', /rule force-push/, label)
+        assert.match(place.decide(input('git stash'), ORCA, io)?.hookSpecificOutput.permissionDecisionReason ?? '', /rule stash/, label)
+        assert.equal(place.decide(input('git status && ls'), ORCA, io), null, label)
+        assert.equal(place.decide(input('git push --force'), {}, io), null, `${label}, outside Orca`)
+      }
+      for (const io of [{ kind: failing(code) }, { real: failing(code) }]) {
+        assert.match(place.decide(input('rm -rf build'), ORCA, io)?.hookSpecificOutput.permissionDecisionReason ?? '', /rule rm-(outside|unjudged)/, `${code} from ${Object.keys(io)[0]}`)
+      }
+    }
+    assert.equal(place.decide(input('rm -rf build'), ORCA), null, 'with the real file system')
+    const broken = (): never => {
+      throw new Error('a fault in the guard')
+    }
+    assert.match(place.decide(input('git push --force'), ORCA, {}, broken)?.hookSpecificOutput.permissionDecisionReason ?? '', /rule not-read/)
+    assert.match(place.decide(input('rm -rf /tmp/x'), ORCA, {}, broken)?.hookSpecificOutput.permissionDecisionReason ?? '', /rule not-read/)
+    assert.equal(place.decide(input('git status && ls'), ORCA, {}, broken), null)
+    for (const other of [null, 'text', [], { tool_name: 'Read', tool_input: { command: 'git push --force' } }, { tool_name: 'Bash' }, { tool_name: 'Bash', tool_input: { command: 7 } }]) {
+      assert.equal(place.decide(other, ORCA, {}, broken), null, JSON.stringify(other))
+    }
   })
 })

@@ -1,33 +1,58 @@
 // Reads the text of a shell command for the command guard (docs/agent-plugins.md, "The command guard"): the
-// simple commands in it, their words, and how they are joined. Pure. It reads the ordinary cases the way a
-// shell would and never fails; it is no shell, and what it cannot read it reads as words.
+// simple commands in it, their words, and how they are joined. Pure. It is no shell. What it does not model
+// it does not pass over in silence: the result then says that the text was not read to its end (`unread`),
+// and the rules refuse such a text when it names something they refuse.
 
-/** How deep brackets and substitutions are followed; deeper text is read as words. */
+/** How deep brackets and substitutions are followed. */
 const MAX_NESTING = 200
 
 const isBlank = (ch) => ch === ' ' || ch === '\t' || ch === '\r'
 const isMeta = (ch) => ch === ';' || ch === '&' || ch === '|' || ch === '(' || ch === ')' || ch === '<' || ch === '>' || ch === '\n'
 const isNameChar = (ch) => /[A-Za-z0-9_]/.test(ch)
 const OPERATORS = ['&&', '||', ';;', '|&', ';', '&', '|']
+/** The escapes of `$'...'` that stand for one character; with the numbered ones below they are all that is read. */
+const ANSI_ESCAPES = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' }
+const ANSI_ESCAPE = /\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|[\s\S])/g
+
+/** The text of a `$'...'` string, and whether it holds an escape that is not read. */
+function ansiText(body) {
+  let unknown = false
+  const text = body.replace(ANSI_ESCAPE, (escape, code) => {
+    if (/^[xuU]/.test(code)) return String.fromCodePoint(Math.min(parseInt(code.slice(1), 16), 0x10ffff))
+    if (/^[0-7]/.test(code)) return String.fromCharCode(parseInt(code, 8) & 0xff)
+    unknown = unknown || !Object.hasOwn(ANSI_ESCAPES, code)
+    return ANSI_ESCAPES[code] ?? escape
+  })
+  return { text, unknown }
+}
 
 /**
- * What a text runs, in the order it is written:
+ * What a text runs, in the order it is written, as `{ commands, unread }`. A command is one of:
  * - `{ words, before }`: a simple command. `before` is what joins it to the command in front of it in its
- *   list: `&&`, `||`, `;`, `|`, `&`, a new line, or '' for the first. It stands where the command starts,
- *   so what its own words run (substitutions) comes after it.
+ *   list: `&&`, `||`, `;`, `|`, `|&`, `&`, a new line, or '' for the first. It stands where the command
+ *   starts, so what its own words run (substitutions) comes after it.
  * - `{ scope: 'open', before }` and `{ scope: 'close' }` around what runs in a shell of its own: brackets
  *   (with `before` as for a command) and substitutions (without).
- * A word is `{ text, dynamic, tilde, brace, plain }`: its text with the quoting taken off and every expansion
- * left as written, whether it holds an expansion, whether it starts with an unquoted `~` or holds an unquoted
- * `{`, and how many characters of its start are unquoted (Infinity when nothing is quoted).
+ * A word is `{ text, dynamic, tilde, brace, plain, globs }`: its text with the quoting taken off and every
+ * expansion left as written; whether it holds an expansion; whether it starts with an unquoted `~` or holds
+ * an unquoted `{`; how many characters of its start are unquoted (Infinity when nothing is quoted); and where
+ * in the text an unquoted `*`, `?` or `[` stands.
+ * `unread` is true when the text holds something this reader does not model: a quote, bracket, `${` or
+ * here-document without its end, a bracket that closes nothing or closes the wrong thing (the patterns of
+ * `case`), a bracket written onto a word (`!(x)`), an escape in `$'...'` it does not know (`\cX`), or
+ * brackets deeper than it follows.
  */
 export function readCommands(source) {
-  const state = { src: source, at: 0, out: [], heredocs: [], nesting: 0, closer: null, arithmetic: false }
+  const state = { src: source, at: 0, out: [], heredocs: [], nesting: 0, closer: null, arithmetic: false, flags: { unread: false } }
   while (state.at < state.src.length) {
     readList(state)
-    if (state.at < state.src.length) state.at++ // a closing bracket nothing opened
+    if (state.at < state.src.length) {
+      state.flags.unread = true // a closing bracket nothing opened
+      state.at++
+    }
   }
-  return state.out
+  if (state.heredocs.length > 0) state.flags.unread = true
+  return { commands: state.out, unread: state.flags.unread }
 }
 
 /** Reads commands up to the end of the text or to what closes this list, which is left unread. */
@@ -71,6 +96,9 @@ function readList(state) {
       state.at += join.length
     } else if (ch === '(') {
       const atStart = command === null
+      // A bracket written onto a word is a pattern (`!(x)`), but for an array (`a=(`) and a function (`f()`).
+      const onWord = !atStart && state.at > 0 && !isBlank(src[state.at - 1]) && !isMeta(src[state.at - 1])
+      if (onWord && src[state.at - 1] !== '=' && src[state.at + 1] !== ')') state.flags.unread = true
       end(null)
       state.at++
       // `((` where a command starts is arithmetic, or two brackets written together: read as both.
@@ -95,7 +123,10 @@ function readList(state) {
  * inside: 'arithmetic' a shift, 'command' a here-document, 'inherit' what it meant outside.
  */
 function readNested(state, closer, mode, before) {
-  if (state.nesting >= MAX_NESTING) return
+  if (state.nesting >= MAX_NESTING) {
+    state.flags.unread = true
+    return
+  }
   const outer = { closer: state.closer, arithmetic: state.arithmetic }
   state.nesting++
   state.closer = closer
@@ -107,6 +138,7 @@ function readNested(state, closer, mode, before) {
   state.closer = outer.closer
   state.arithmetic = outer.arithmetic
   if (state.src[state.at] === closer) state.at++
+  else state.flags.unread = true
 }
 
 /** A redirection and its target, which is no word of the command; a here-document is noted for the line's end. */
@@ -139,32 +171,40 @@ function readRedirect(state) {
   if (state.at < src.length && !isMeta(src[state.at])) readWord(state)
 }
 
-/** Steps over the text of the here-documents the line just read announced, and reads what an unquoted one runs. */
+/**
+ * Steps over the text of the here-documents the line just read announced, and reads what an unquoted one
+ * runs. Inside a substitution, a line that starts with the end word and the character that closes the
+ * substitution ends the here-document there.
+ */
 function skipHeredocs(state) {
   const { src } = state
   for (const { end, stripTabs, quoted } of state.heredocs.splice(0)) {
     const from = state.at
-    let to = src.length
-    while (state.at < src.length) {
+    let to = null
+    while (state.at < src.length && to === null) {
       const lineStart = state.at
       const stop = src.indexOf('\n', state.at)
-      const line = src.slice(state.at, stop === -1 ? src.length : stop)
+      const whole = src.slice(state.at, stop === -1 ? src.length : stop)
+      const line = stripTabs ? whole.replace(/^\t+/, '') : whole
       state.at = stop === -1 ? src.length : stop + 1
-      if ((stripTabs ? line.replace(/^\t+/, '') : line) !== end) continue
-      to = lineStart
-      break
+      if (line === end) to = lineStart
+      else if (state.closer !== null && line.startsWith(end + state.closer)) {
+        to = lineStart
+        state.at = lineStart + (whole.length - line.length) + end.length
+      }
     }
-    if (!quoted) readSubstitutions(state, src.slice(from, to))
+    if (to === null) state.flags.unread = true
+    if (!quoted) readSubstitutions(state, src.slice(from, to ?? src.length))
   }
 }
 
 /** Reads the commands that the substitutions of a here-document's text run. */
 function readSubstitutions(state, text) {
-  const inner = { src: text, at: 0, out: state.out, heredocs: [], nesting: state.nesting, closer: null, arithmetic: false }
+  const inner = { src: text, at: 0, out: state.out, heredocs: [], nesting: state.nesting, closer: null, arithmetic: false, flags: state.flags }
   while (inner.at < text.length) {
     const ch = text[inner.at]
     if (ch === '\\') inner.at += 2
-    else if (ch === '`' || (ch === '$' && text[inner.at + 1] === '(')) readExpansion(inner)
+    else if (ch === '`' || (ch === '$' && (text[inner.at + 1] === '(' || text[inner.at + 1] === '{'))) readExpansion(inner, true)
     else inner.at++
   }
 }
@@ -172,15 +212,15 @@ function readSubstitutions(state, text) {
 /** Reads one word. Expansions stay in its text as they were written, and what they run is read as commands. */
 function readWord(state) {
   const { src } = state
-  const word = { text: '', dynamic: false, tilde: false, brace: false, plain: Infinity }
+  const word = { text: '', dynamic: false, tilde: false, brace: false, plain: Infinity, globs: [] }
   const start = state.at
   const endsSubstitution = (ch) => ch === '`' && state.closer === '`'
   const quoting = () => {
     word.plain = Math.min(word.plain, word.text.length)
   }
-  const expansion = () => {
+  const expansion = (inQuotes) => {
     const from = state.at
-    word.dynamic = readExpansion(state) || word.dynamic
+    word.dynamic = readExpansion(state, inQuotes) || word.dynamic
     word.text += src.slice(from, state.at)
   }
   while (state.at < src.length) {
@@ -192,6 +232,7 @@ function readWord(state) {
       state.at += 2
     } else if (ch === "'") {
       const end = src.indexOf("'", state.at + 1)
+      if (end === -1) state.flags.unread = true
       quoting()
       word.text += src.slice(state.at + 1, end === -1 ? src.length : end)
       state.at = end === -1 ? src.length : end + 1
@@ -200,26 +241,34 @@ function readWord(state) {
       state.at++
       while (state.at < src.length && src[state.at] !== '"') {
         const inner = src[state.at]
-        if (endsSubstitution(inner)) return word
+        if (endsSubstitution(inner)) break
         if (inner === '\\' && '$`"\\\n'.includes(src[state.at + 1] ?? ' ')) {
           if (src[state.at + 1] !== '\n') word.text += src[state.at + 1]
           state.at += 2
-        } else if (inner === '$' || inner === '`') expansion()
+        } else if (inner === '$' || inner === '`') expansion(true)
         else {
           word.text += inner
           state.at++
         }
       }
+      if (src[state.at] !== '"') {
+        state.flags.unread = true
+        return word
+      }
       state.at++
     } else if (ch === '$' && src[state.at + 1] === "'") {
-      const end = /^(?:[^'\\]|\\[\s\S])*/.exec(src.slice(state.at + 2))[0].length + state.at + 2
+      const body = /^(?:[^'\\]|\\[\s\S])*/.exec(src.slice(state.at + 2))[0]
+      const end = state.at + 2 + body.length
+      const read = ansiText(body)
+      if (src[end] !== "'" || read.unknown) state.flags.unread = true
       quoting()
-      word.text += src.slice(state.at + 2, end)
+      word.text += read.text
       state.at = end + 1
-    } else if (ch === '$' || ch === '`') expansion()
+    } else if (ch === '$' || ch === '`') expansion(false)
     else {
       if (ch === '~' && state.at === start) word.tilde = true
       if (ch === '{') word.brace = true
+      if (ch === '*' || ch === '?' || ch === '[') word.globs.push(word.text.length)
       word.text += ch
       state.at++
     }
@@ -227,8 +276,11 @@ function readWord(state) {
   return word
 }
 
-/** Steps over one expansion at `$` or a backtick. True when it is one, false for a `$` that stands for itself. */
-function readExpansion(state) {
+/**
+ * Steps over one expansion at `$` or a backtick. True when it is one, false for a `$` that stands for itself.
+ * `inQuotes` says that it stands in double quotes or a here-document, where `'` quotes nothing.
+ */
+function readExpansion(state, inQuotes) {
   const { src } = state
   if (src[state.at] === '`') {
     state.at++
@@ -243,12 +295,8 @@ function readExpansion(state) {
     return true
   }
   if (next === '{') {
-    let depth = 0
-    for (; state.at < src.length; state.at++) {
-      if (src[state.at] === '{') depth++
-      else if (src[state.at] === '}' && --depth === 0) break
-    }
-    state.at++
+    state.at += 2
+    readParameter(state, inQuotes)
     return true
   }
   state.at++
@@ -261,4 +309,86 @@ function readExpansion(state) {
     return true
   }
   return false
+}
+
+/** Steps over the rest of `${ ... }` up to and with its `}`: its quotes and escapes, and what it runs. */
+function readParameter(state, inQuotes) {
+  const { src } = state
+  while (state.at < src.length) {
+    const ch = src[state.at]
+    if (ch === '}') {
+      state.at++
+      return
+    }
+    if (ch === '\\') state.at += 2
+    else if (ch === '`' && state.closer === '`') break
+    else if (ch === '$' || ch === '`') readExpansion(state, inQuotes)
+    else if (ch === '"') {
+      state.at++
+      while (state.at < src.length && src[state.at] !== '"') {
+        if (src[state.at] === '\\') state.at += 2
+        else if (src[state.at] === '$' || (src[state.at] === '`' && state.closer !== '`')) readExpansion(state, true)
+        else state.at++
+      }
+      if (src[state.at] !== '"') break
+      state.at++
+    } else if (ch === "'") {
+      // In double quotes shells differ on whether `'` quotes here: not modelled.
+      const end = inQuotes ? -1 : src.indexOf("'", state.at + 1)
+      if (end === -1) break
+      state.at = end + 1
+    } else state.at++
+  }
+  state.flags.unread = true
+}
+
+/**
+ * The text without what cannot run or name anything: the contents of single-quoted strings and of
+ * here-documents whose end word is quoted. For a text that was not read to its end, where the rules look
+ * for the names they refuse. Never fails; a quote without its end takes the rest.
+ */
+export function outsideQuotedText(source) {
+  let out = ''
+  let inDouble = false
+  const ends = []
+  for (let at = 0; at < source.length; at++) {
+    const ch = source[at]
+    const atWordStart = at === 0 || /[\s;&|(]/.test(source[at - 1])
+    if (ch === '\\') {
+      out += source.slice(at, at + 2)
+      at++
+    } else if (ch === '"') {
+      inDouble = !inDouble
+      out += ch
+    } else if (ch === '$' && source[at + 1] === "'" && !inDouble) {
+      // `$'...'` can spell a name with escapes: its text stays.
+      const body = /^\$'(?:[^'\\]|\\[\s\S])*'?/.exec(source.slice(at))[0]
+      out += body
+      at += body.length - 1
+    } else if (ch === "'" && !inDouble) {
+      const end = source.indexOf("'", at + 1)
+      at = end === -1 ? source.length : end
+      out += ' '
+    } else if (ch === '#' && !inDouble && atWordStart) {
+      const stop = source.indexOf('\n', at)
+      at = stop === -1 ? source.length : stop - 1
+    } else if (ch === '\n' && ends.length > 0) {
+      // The text of each here-document the line announced: left out when its end word is quoted, else kept as it is.
+      for (const { end, quoted } of ends.splice(0)) {
+        const found = new RegExp(`\\n\\t*${end.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\n|$)`).exec(source.slice(at))
+        const stop = found ? at + found.index + found[0].length : source.length
+        if (!quoted) out += source.slice(at, stop)
+        at = stop
+      }
+      at--
+    } else {
+      const heredoc = inDouble ? null : /^<<-?[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\([^\s;&|<>()]+)|([^\s;&|<>()'"\\]+))/.exec(source.slice(at, at + 200))
+      if (heredoc && source[at + 2] !== '<') {
+        ends.push({ end: heredoc[1] ?? heredoc[2] ?? heredoc[3] ?? heredoc[4], quoted: heredoc[4] === undefined })
+        at += heredoc[0].length - 1
+        out += ' '
+      } else out += ch
+    }
+  }
+  return out
 }
