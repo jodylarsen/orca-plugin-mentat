@@ -127,7 +127,7 @@ export const TOOLS: readonly ToolDefinition[] = [
           additionalProperties: false
         },
         context: { type: 'string', maxLength: MAX_CONTEXT_CHARS, description: 'What the change is for and what was tested, as facts: the ticket, the completion criteria, the commands run and what they printed. The reviewers read it as data.' },
-        delta_after_cap: { type: 'boolean', description: 'True only when the owner has chosen "fix it and review once more" for this work, after a result said that the delta reviews of the review process are used up. It lets one head through. Never set it by yourself.' }
+        delta_after_cap: { type: 'boolean', description: 'True only when the owner has allowed one more review of this work, after a result said that the delta reviews of the review process are used up. It lets one head through. Never set it by yourself.' }
       },
       required: ['repo_dir'],
       additionalProperties: false

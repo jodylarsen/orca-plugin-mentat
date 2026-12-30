@@ -158,7 +158,7 @@ describe('work review: rounds', () => {
   it('counts whole rounds like a pull request: distinct reviewed heads, no delta, no error, no other branch', async () => {
     const runs = tempDir()
     const order = line(BASE, sha('1'), sha('2'), sha('3'), sha('4'), sha('5'), HEAD)
-    assert.deepEqual(await history(runs, HEAD, BASE, order), { wholeRound: 1, deltaRound: 1, round: 1, lastHead: null, ignored: 0 })
+    assert.deepEqual(await history(runs, HEAD, BASE, order), { wholeRound: 1, round: 1, lastHead: null, ignored: 0 })
     put(runs, work({ head: sha('1'), finishedAt: at(1) }))
     put(runs, work(found(sha('2'), 2)))
     assert.equal((await history(runs, HEAD, BASE, order)).wholeRound, 3)
@@ -183,11 +183,11 @@ describe('work review: rounds', () => {
     put(runs, work(found(sha('2'), 2)))
     put(runs, work({ head: sha('3'), fromHead: sha('2'), startedAt: at(4), finishedAt: at(5) }))
     // The same names, but the commits now on the branch have nothing to do with those reviewed.
-    assert.deepEqual(await history(runs, HEAD, BASE, line(BASE, sha('8'), HEAD)), { wholeRound: 1, deltaRound: 1, round: 1, lastHead: null, ignored: 3 })
+    assert.deepEqual(await history(runs, HEAD, BASE, line(BASE, sha('8'), HEAD)), { wholeRound: 1, round: 1, lastHead: null, ignored: 3 })
     // Only the first reviewed head is still below this one.
-    assert.deepEqual(await history(runs, HEAD, BASE, line(BASE, sha('1'), HEAD)), { wholeRound: 2, deltaRound: 1, round: 2, lastHead: sha('1'), ignored: 2 })
+    assert.deepEqual(await history(runs, HEAD, BASE, line(BASE, sha('1'), HEAD)), { wholeRound: 2, round: 2, lastHead: sha('1'), ignored: 2 })
     // A question git cannot answer is a no.
-    assert.deepEqual(await history(runs, HEAD, BASE, async () => { throw new Error('git broke') }), { wholeRound: 1, deltaRound: 1, round: 1, lastHead: null, ignored: 3 })
+    assert.deepEqual(await history(runs, HEAD, BASE, async () => { throw new Error('git broke') }), { wholeRound: 1, round: 1, lastHead: null, ignored: 3 })
   })
 
   it('counts no run whose range started above the base of this one', async () => {
@@ -198,11 +198,11 @@ describe('work review: rounds', () => {
     put(runs, work({ head: sha('1'), base: sha('f'), finishedAt: at(1) }))
     put(runs, work({ ...found(sha('2'), 2), base: sha('1') }))
     put(runs, work({ ...found(sha('3'), 4), base: sha('2') }))
-    assert.deepEqual(await history(runs, HEAD, M, order), { wholeRound: 1, deltaRound: 1, round: 1, lastHead: null, ignored: 3 }, 'nobody was shown e and f, so nothing counts against the base M')
-    assert.deepEqual(await history(runs, HEAD, sha('f'), order), { wholeRound: 2, deltaRound: 1, round: 2, lastHead: sha('1'), ignored: 2 }, 'against f, only the run whose range started at f')
+    assert.deepEqual(await history(runs, HEAD, M, order), { wholeRound: 1, round: 1, lastHead: null, ignored: 3 }, 'nobody was shown e and f, so nothing counts against the base M')
+    assert.deepEqual(await history(runs, HEAD, sha('f'), order), { wholeRound: 2, round: 2, lastHead: sha('1'), ignored: 2 }, 'against f, only the run whose range started at f')
     // A range that started further back does not count either: the base moved since, and what a merge of it did to the branch is in no reviewed diff.
     put(runs, work({ ...found(sha('2'), 6), base: sha('0') }))
-    assert.deepEqual(await history(runs, HEAD, M, order), { wholeRound: 1, deltaRound: 1, round: 1, lastHead: null, ignored: 3 })
+    assert.deepEqual(await history(runs, HEAD, M, order), { wholeRound: 1, round: 1, lastHead: null, ignored: 3 })
     assert.deepEqual([(await history(runs, HEAD, sha('0'), order)).wholeRound, (await history(runs, HEAD, sha('0'), order)).lastHead], [2, sha('2')], 'only against the very base it recorded')
   })
 
@@ -227,23 +227,6 @@ describe('work review: rounds', () => {
     put(loose, work({ head: sha('2'), fromHead: sha('1'), finishedAt: at(1) }))
     put(loose, work({ head: sha('3'), fromHead: sha('3'), startedAt: at(2), finishedAt: at(3) }))
     assert.deepEqual([(await history(loose, HEAD, M, order)).wholeRound, (await history(loose, HEAD, M, order)).lastHead], [1, null])
-  })
-
-  it('counts delta reviews like whole rounds: distinct heads whose delta review counts, and this one', async () => {
-    const runs = tempDir()
-    const order = line(BASE, sha('1'), sha('2'), sha('3'), sha('4'), sha('5'), HEAD)
-    put(runs, work({ head: sha('1'), finishedAt: at(1) }))
-    assert.equal((await history(runs, HEAD, BASE, order)).deltaRound, 1, 'a whole review is no delta review')
-    put(runs, work({ ...found(sha('2'), 2), fromHead: sha('1') }))
-    put(runs, work({ head: sha('3'), fromHead: sha('2'), startedAt: at(4), finishedAt: at(5) }))
-    assert.equal((await history(runs, HEAD, BASE, order)).deltaRound, 3)
-    assert.equal((await history(runs, sha('3'), BASE, order)).deltaRound, 2, 'a head already reviewed is the same delta review again')
-    // An errored delta is none, and neither is a delta that started from it.
-    put(runs, work({ head: sha('4'), fromHead: sha('3'), startedAt: at(6), finishedAt: at(7), verdict: 'error', errorKind: 'timeout', providers: [{ name: 'claude', verdict: 'error', errorKind: 'timeout' }] }))
-    put(runs, work({ head: sha('5'), fromHead: sha('4'), startedAt: at(8), finishedAt: at(9) }))
-    assert.equal((await history(runs, HEAD, BASE, order)).deltaRound, 3)
-    // After the base moved, the count starts again with the whole rounds.
-    assert.deepEqual(await history(runs, HEAD, sha('9'), order), { wholeRound: 1, deltaRound: 1, round: 1, lastHead: null, ignored: 5 })
   })
 
   it('reads a run by what its verdict says, not by the folder it lies in', async () => {

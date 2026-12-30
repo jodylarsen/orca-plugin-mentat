@@ -14,8 +14,6 @@ import {
   REVIEW_PROCESS_FILE,
   applyReviewProcess,
   defaultReviewProcess,
-  deltaRound,
-  deltaRoundRefusal,
   lastReviewedHead,
   nextStep,
   parseReviewProcess,
@@ -380,41 +378,6 @@ describe('review process: rounds and the next step', () => {
     assert.equal(wholeRound(runs, 'o/r', 7, '7'.repeat(40)), 4)
   })
 
-  it('counts as delta reviews only heads with a delta review that was done, and the head under review', () => {
-    const runs = tempDir()
-    assert.equal(deltaRound(runs, 'o/r', 7, HEAD), 1)
-    assert.equal(deltaRound(path.join(runs, 'missing'), 'o/r', 7, HEAD), 1)
-    store(runs, verdict('1'.repeat(40), '2026-01-01T00:00:00.000Z'))
-    storeDelta(runs, delta('2'.repeat(40), '1'.repeat(40), '2026-01-02T00:00:00.000Z'))
-    storeDelta(runs, { ...delta('3'.repeat(40), '2'.repeat(40), '2026-01-03T00:00:00.000Z'), verdict: 'clean', providers: [{ name: 'codex', verdict: 'clean', errorKind: null }] })
-    assert.equal(deltaRound(runs, 'o/r', 7, HEAD), 3)
-    // The same head reviewed from two starts is one delta review; an errored one, one that stopped early and one of another pull request are none.
-    storeDelta(runs, delta('3'.repeat(40), '1'.repeat(40), '2026-01-04T00:00:00.000Z'))
-    storeDelta(runs, { ...delta('4'.repeat(40), '3'.repeat(40), '2026-01-05T00:00:00.000Z'), verdict: 'error', errorKind: 'timeout', providers: [{ name: 'codex', verdict: 'error', errorKind: 'timeout' }], round: null })
-    storeDelta(runs, { ...delta('5'.repeat(40), '3'.repeat(40), '2026-01-06T00:00:00.000Z'), verdict: 'error', errorKind: 'secrets', providers: [], round: null })
-    writeVerdictFile(path.join(runs, `o__r-8-${'6'.repeat(12)}-delta-${'3'.repeat(12)}`), { ...delta('6'.repeat(40), '3'.repeat(40), '2026-01-07T00:00:00.000Z'), number: 8 })
-    assert.equal(deltaRound(runs, 'o/r', 7, HEAD), 3)
-    storeDelta(runs, delta(HEAD, '3'.repeat(40), '2026-01-08T00:00:00.000Z'))
-    assert.equal(deltaRound(runs, 'o/r', 7, HEAD), 3, 'a head already reviewed is the same delta review again')
-    assert.equal(deltaRound(runs, 'o/r', 7, '7'.repeat(40)), 4)
-  })
-
-  it('refuses a delta review only past the cap, tells the session to go to the owner, and names what the owner may allow', () => {
-    const p = defaultReviewProcess()
-    assert.equal(deltaRoundRefusal(p, 1, 'pr'), null)
-    assert.equal(deltaRoundRefusal(p, 5, 'pr'), null)
-    const refusal = deltaRoundRefusal(p, 6, 'pr')!
-    assert.match(refusal, /^delta reviews stop at 5 on one pull request, and this would be delta review 6\. /)
-    assert.match(refusal, /Do not fix and review again by yourself/)
-    assert.match(refusal, /merge and file the finding as a follow-up, fix it and review once more, or hold the pull request/)
-    assert.match(refusal, /the finding, its failure scenario and whether it can occur in the shipped program/)
-    assert.match(refusal, /Only when the owner has chosen to fix and review once more, add --delta-after-cap\b/)
-    assert.equal(refusal.includes('delta_after_cap'), false, 'the flow with flags names the flag only')
-    assert.equal(deltaRoundRefusal({ ...p, deltaReviewCap: 6 }, 6, 'pr'), null)
-    assert.match(deltaRoundRefusal({ ...p, deltaReviewCap: 1 }, 2, 'work')!, /^delta reviews stop at 1 on one line of work, and this would be delta review 2\. .*hold the work\..*--delta-after-cap \(review_work: "delta_after_cap": true\)/)
-    assert.match(deltaRoundRefusal(p, 7, 'pr-auto')!, /on one pull request.*--delta-after-cap \(review_work: "delta_after_cap": true\)/)
-  })
-
   it('refuses a whole-PR review only past the cap, and names where the delta starts', () => {
     const p = defaultReviewProcess()
     assert.equal(wholeRoundRefusal(p, 1, null), null)
@@ -460,9 +423,12 @@ describe('review process: rounds and the next step', () => {
       assert.match(last, /merge and file the finding as a follow-up, fix it and review once more, or hold the (pull request|work)/, flow)
       assert.match(last, /Give the owner the finding, its failure scenario and whether it can occur in the shipped program/, flow)
       assert.match(last, /File every other finding, also a Critical or High one on unchanged code, as a follow-up issue/, flow)
-      assert.match(last, /--delta-after-cap/, flow)
-      assert.equal(/Fix each of those|--delta-from/.test(last), false, `${flow}: it does not ask for another review by the session`)
-      assert.equal(last.includes('delta_after_cap'), flow !== 'pr', flow)
+      assert.equal(/Fix each of those/.test(last), false, `${flow}: it does not ask for another review by the session`)
+      // The command it names is one the tool takes, and the tool's argument is named beside it in every flow.
+      assert.ok(last.endsWith(flow === 'pr'
+        ? 'Only when the owner has chosen to fix and review once more: fix it, push, and review with --delta-from aaaaaaaaaaaa --repo-dir DIR --delta-after-cap (review_work: "delta_after_cap": true).'
+        : `Only when the owner has chosen to fix and review once more: fix it, ${flow === 'work' ? 'commit' : 'commit and push'}, and start the review with --delta-after-cap (review_work: "delta_after_cap": true).`), last)
+      assert.equal(last.includes('--delta-from'), flow === 'pr', flow)
       const past = nextStep(p, { kind: 'delta', verdict: 'findings', round: 4, deltaRound: 7, head: HEAD, flow })
       assert.match(past, /^This delta review was past the cap \(delta review 7, cap 5\)\. .*put the decision to the owner/, flow)
       assert.equal(past.includes('7 of 5'), false, flow)
@@ -471,6 +437,24 @@ describe('review process: rounds and the next step', () => {
       assert.match(nextStep(p, { kind: 'delta', verdict: 'error', round: 4, deltaRound: 5, head: HEAD, flow }), /neither clean nor a round/, flow)
     }
     assert.match(nextStep({ ...p, deltaReviewCap: 2, blocking: { ...p.blocking, delta: ['critical'] } }, { kind: 'delta', verdict: 'findings', round: 4, deltaRound: 2, head: HEAD }), /^This was the last delta review \(2 of 2\)\. Only Critical findings in the changed lines block\./)
+  })
+
+  it('a whole review with the delta reviews used up hands the decision to the owner too, and does not send the session on to a review that would be refused', () => {
+    const p = defaultReviewProcess()
+    for (const flow of ['pr', 'pr-auto', 'work'] as const) {
+      const unit = flow === 'work' ? 'line of work' : 'pull request'
+      const whole = nextStep(p, { kind: 'whole', verdict: 'findings', round: 3, deltaRound: 5, head: HEAD, flow })
+      assert.ok(whole.startsWith(`The delta reviews of this ${unit} are used up (5 of 5). Only Critical and High findings block. If there is one, do not fix it and review again by yourself: put the decision to the owner: merge and file the finding as a follow-up, fix it and review once more, or hold the `), whole)
+      assert.match(whole, /File each Medium or Low finding as a follow-up issue/, flow)
+      assert.equal(/the tool then reviews only the changes|Then push and review only the changes|Fix every/.test(whole), false, whole)
+      assert.match(whole, /--delta-after-cap \(review_work: "delta_after_cap": true\)\.$/, flow)
+      assert.ok(nextStep(p, { kind: 'whole', verdict: 'findings', round: 4, deltaRound: 6, head: HEAD, flow }).startsWith(`The delta reviews of this ${unit} are used up (6, cap 5). `), flow)
+      // Before the last whole round every severity blocks, as the process says for that stage.
+      assert.match(nextStep(p, { kind: 'whole', verdict: 'findings', round: 1, deltaRound: 5, head: HEAD, flow }), /are used up \(5 of 5\)\. Only Critical, High, Medium and Low findings block\. /, flow)
+      // With delta reviews left, a whole review is followed as before.
+      assert.equal(/owner/.test(nextStep(p, { kind: 'whole', verdict: 'findings', round: 3, deltaRound: 4, head: HEAD, flow })), false, flow)
+      assert.match(nextStep(p, { kind: 'whole', verdict: 'clean', round: 3, deltaRound: 5, head: HEAD, flow }), /^The review is clean for head a{12} only/, flow)
+    }
   })
 
   it('uses the severities the owner set', () => {
