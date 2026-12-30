@@ -3,7 +3,7 @@
  * who is who, what holds a session back, and the facts about one session's worktree, pull request and
  * review. Nothing is written or sent here. A read that fails is unknown, never "none".
  */
-import { createChatMemory, messageIdOf, needsReading, pruneChats, readChatAgain, readChats, type ChatMemory, type ChatRead } from './driver-chat-message'
+import { createChatMemory, messageIdOf, pruneChats, readChatAgain, readChats, readsConversation, type ChatMemory, type ChatRead } from './driver-chat-message'
 import type { ChatReadCounts } from './driver-chat-types'
 import type { CutMessage } from './session-driver-guards'
 import type { FolderTold } from './driver-folder-health'
@@ -89,7 +89,7 @@ export interface DriverMemory {
   folder: FolderTold
   /** Per session key: takes the marks of news that was withheld out of its record, while that could not be done in the store. */
   untold: Map<string, (record: DriverRecord) => DriverRecord>
-  /** The ends of the chats' messages that were read whole. */
+  /** The ends of the messages that were read from the conversations: the chats' whole last ones, and those before the last one. */
   chats: ChatMemory
 }
 
@@ -170,7 +170,7 @@ export interface World {
   repos: RepoNamesRead
   /** What else is wrong with the lists, for the pass's error. */
   warnings: string[]
-  /** What was read of the chats whose message the list may cut, by session ID. Absent until that was done. */
+  /** What was read of the conversations, by session ID: of the chats whose message the list may cut, and of the others for the messages before the last one. Absent until that was done. */
   chats?: ReadonlyMap<string, ChatRead>
 }
 
@@ -564,18 +564,19 @@ function presentSession(entry: SessionEntry, world: World, memory: DriverMemory,
 }
 
 /**
- * Whether the words of this session decide anything in this pass, and the list may have only the first of them. The conversation
- * of a project or session the owner keeps the driver out of is not read, and none is while nobody knows whom that is.
+ * Whether the words of this session decide anything in this pass, and its conversation has more of them than the list: the
+ * end of a chat's long message, or what the agent said before its last message. The conversation of a project or session the
+ * owner keeps the driver out of is not read, and none is while nobody knows whom that is.
  */
 function isChatToRead({ identity, entry, shadowedBy, noRepository }: Target, world: World, deps: FactDeps): boolean {
-  if (!entry || !needsReading(entry.agent) || entry.hasRole || shadowedBy !== undefined || noRepository || excludedNow(deps, identity.project)) return false
+  if (!entry || !readsConversation(entry.agent) || entry.hasRole || shadowedBy !== undefined || noRepository || excludedNow(deps, identity.project)) return false
   if (!knowsHolds(world)) return false
   const holds = world.holds ?? world.rememberedHolds
   const held = holds && holdFact(identity, holds)
   return !held?.projectPaused && !held?.agentPaused
 }
 
-/** Read the whole messages of the chats among the targets into `world`, before any of them is judged. */
+/** Read the conversations of the targets into `world`, before any of them is judged: the whole messages of the chats, and the messages before the last one. */
 export async function readChatMessages(deps: FactDeps, world: World, targets: readonly Target[], now: number): Promise<ChatReadCounts> {
   const agents = targets.flatMap((target) => (isChatToRead(target, world, deps) ? [target.entry?.agent] : []))
   const { chats, counts } = await readChats(deps.cli, agents, deps.memory.chats, now)
@@ -583,9 +584,9 @@ export async function readChatMessages(deps: FactDeps, world: World, targets: re
   return counts
 }
 
-/** The conversation of this one chat as Orca has it now, as before an action. */
+/** The conversation of this one session as Orca has it now, as before an action. */
 export async function readChatNow({ cli, memory }: FactDeps, { identity, agent }: SessionEntry): Promise<World['chats']> {
-  return needsReading(agent) ? new Map([[identity.sessionId, await readChatAgain(cli, agent, memory.chats)]]) : undefined
+  return readsConversation(agent) ? new Map([[identity.sessionId, await readChatAgain(cli, agent, memory.chats)]]) : undefined
 }
 
 /** What `completeFacts` puts together. */

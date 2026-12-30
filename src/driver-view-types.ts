@@ -182,6 +182,8 @@ export interface DriverView {
   forges?: ForgeHostView[]
   /** How the last pass learned the messages of the chats Orca lists only in part, and why some are held: the line that says so. */
   chats?: string
+  /** For how many sessions whose last message Orca lists whole the last pass read the agent's messages before it: the line that says so. None of them is held. */
+  earlierMessages?: string
   /** Messages of the last pass wait because there is no supervisor session to send them as: the line that says so. */
   noSender?: string
   /** The driver closed its own folder, which others could write in, in the last days: the line that says so. */

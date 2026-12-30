@@ -114,7 +114,7 @@ describe('what a pass sends', () => {
       const { dir, world, pass, journal } = setup([session('s1'), DIRTY])
       let lists = 0
       world.onCli = (args) => {
-        if (args[0] === 'agent' && ++lists === 2) change(world)
+        if (args[0] === 'agent' && args[1] === 'list' && ++lists === 2) change(world)
       }
       const res = await pass()
       assert.deepEqual([res.sent, world.sent.length], [0, 0])
@@ -166,7 +166,7 @@ describe('what a pass sends', () => {
     const { world, pass } = setup([session('s1'), DIRTY])
     let lists = 0
     world.onCli = (args) => {
-      if (args[0] === 'agent' && ++lists === 2) world.policy = policyWith({ example: { base: 'main', criteria: ['pushed'], gates: [] } })
+      if (args[0] === 'agent' && args[1] === 'list' && ++lists === 2) world.policy = policyWith({ example: { base: 'main', criteria: ['pushed'], gates: [] } })
     }
     await pass()
     assert.equal(world.sent.length, 0)
@@ -462,7 +462,7 @@ describe('which sessions are driven', () => {
       const { world, pass } = setup([session('s1', { worktree: shared }), DIRTY], [session('s2', { worktree: shared, updatedAt: T0 - 2 * HOUR }), DIRTY])
       let lists = 0
       world.onCli = (args) => {
-        if (args[0] === 'agent' && ++lists === 2) change(world)
+        if (args[0] === 'agent' && args[1] === 'list' && ++lists === 2) change(world)
       }
       await pass()
       assert.equal(world.sent.length, 0)
@@ -482,7 +482,7 @@ describe('which sessions are driven', () => {
     const mine = readRecord(deps.paths, 'local:s1', T0).record!
     let lists = 0
     world.onCli = (args) => {
-      if (args[0] !== 'agent' || ++lists !== 2) return
+      if (args[0] !== 'agent' || args[1] !== 'list' || ++lists !== 2) return
       world.sessions[1].connected = true
       world.sessions[1].updatedAt = T0 - 30 * MINUTE
       const theirs = readRecord(deps.paths, 'local:s2', T0).record!
@@ -734,7 +734,7 @@ describe('the pull request', () => {
       world.onCli = (args) => {
         world.now += 100
         // Right before the lists of the second look: whatever is read after them must be new too.
-        if (args[0] === 'agent' && ++lists === 2) Object.assign(state, change)
+        if (args[0] === 'agent' && args[1] === 'list' && ++lists === 2) Object.assign(state, change)
       }
       await pass({ prLookup })
       assert.equal(world.sent.length, 0)
@@ -762,7 +762,7 @@ describe('the pull request', () => {
           world.now += 2 * HOUR
           let lists = 0
           world.onCli = (args) => {
-            if (isDirtied && args[0] === 'agent' && ++lists === 2) for (const [place, t] of world.trees) world.trees.set(place, { ...t, dirty: 1 })
+            if (isDirtied && args[0] === 'agent' && args[1] === 'list' && ++lists === 2) for (const [place, t] of world.trees) world.trees.set(place, { ...t, dirty: 1 })
           }
           await pass()
           assert.equal(world.sent.length, isDirtied ? 0 : 1)
@@ -948,7 +948,7 @@ describe('gate runs', () => {
       world.policy = TWO_PROJECTS
       let lists = 0
       world.onCli = (args) => {
-        if (args[0] === 'agent' && ++lists === 2) change(world)
+        if (args[0] === 'agent' && args[1] === 'list' && ++lists === 2) change(world)
       }
       await pass({ settings: actSettings({ driverRunGates: true, driverActProjects: 'example,other' }) })
       assert.deepEqual([world.started.length, recordOf(dir, 's1').intent], [0, null])

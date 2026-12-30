@@ -373,3 +373,9 @@ test('driver tab: says how the long messages of chats were read, escaped, and no
   assert.match(render(view({ chats: '2 read whole; 1 held <b>' })), /Long chat messages<\/span><span class="ins-v">2 read whole; 1 held &lt;b&gt;/)
   assert.doesNotMatch(render(view()), /Long chat messages/)
 })
+
+test('driver tab: says for how many sessions the messages before the last one were read, escaped, and nothing without them', () => {
+  assert.match(render(view({ earlierMessages: 'read for 3 sessions; not read for 1 <b>' })), /Earlier messages<\/span><span class="ins-v">read for 3 sessions; not read for 1 &lt;b&gt;/)
+  assert.doesNotMatch(render(view()), /Earlier messages/)
+  assert.doesNotMatch(render(view({ earlierMessages: 'read for 3 sessions' })), /Long chat messages/)
+})
