@@ -2236,7 +2236,7 @@ async function performWake(
     let body =
       formatPromptTemplate(template, cycle, paths.completedPath, decisionsDir(paths), defaultsDir(paths)) +
       '\n\n' +
-      launchNote(paths)
+      launchNote()
     if (!template.includes(BRIEF_RULES_MARKER)) {
       // Custom prompt versions written before the brief rules still get them.
       body = `${body}\n\n${briefInstructions(decisionsDir(paths))}`

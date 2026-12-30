@@ -622,7 +622,15 @@ describe('Mentat launch settings', () => {
     preferred = 'beta'
     assert.deepEqual(await launchArgs(cli, selection), ['--agent', 'beta'])
     preferred = 'alpha'
-    assert.match(launchNote(paths), /default ID/)
+  })
+
+  it('tells the supervisor to choose agent, model and effort for each task, never to reuse what is saved for Mentat', () => {
+    const note = launchNote()
+    assert.match(note, /for each task/)
+    assert.match(note, /orca agent installed/)
+    assert.match(note, /orca agent models --agent/)
+    assert.match(note, /not a default for task sessions/)
+    assert.doesNotMatch(note, /Omit --model for the Orca default/)
   })
 
   it('persists validated launch flags and supports resetting to Default', async () => {
@@ -631,7 +639,6 @@ describe('Mentat launch settings', () => {
     await saveSelection(paths, cli, selection)
     const flags = ['--agent', 'beta', '--model', 'beta/one', '--effort', 'high']
     assert.deepEqual(await launchArgs(cli, readSelection(paths)), flags)
-    assert.ok(launchNote(paths).includes(flags.join(' ')))
     for (const change of [{ agent: 'alpha' }, { effort: 'unknown' }, { model: '' }, { model: 'one;exit' }]) {
       await assert.rejects(saveSelection(paths, cli, { ...selection, ...change }))
       assert.deepEqual(readSelection(paths), selection)
