@@ -1,0 +1,72 @@
+/**
+ * The Review tab's Agent plugins card, as the snapshot carries it: what is stored of the Mentat
+ * plugin in each agent tool (`agent-plugins.ts`), in the card's terms. Pure.
+ */
+import { AGENT_PLUGIN_AGENTS, stableCopyDir, type AgentPluginAgentId, type AgentPluginState, type AgentPluginStatus, type CurrentTree } from './agent-plugins'
+
+export interface AgentPluginAgentView {
+  id: AgentPluginAgentId
+  label: string
+  /** `unknown`: not looked at yet since Mentat started for the first time. */
+  status: AgentPluginStatus | 'unknown'
+  found: boolean
+  executable: string
+  pluginVersion: string
+  hasTools: boolean
+  /** Installed, but from another tree than this Mentat's: Reinstall brings it up to date. */
+  stale: boolean
+  /** The owner removed it, so start-up leaves it alone. */
+  removedByOwner: boolean
+  /** Its record was lost with the stored state: nothing is known of the plugin in this tool, and both buttons are offered. */
+  recordLost: boolean
+  detail: string
+  at: string
+}
+
+export interface AgentPluginsView {
+  autoInstall: boolean
+  /** Where the copy the agent tools are pointed at lives. */
+  stableDir: string
+  /** The plugin version of this Mentat; '' when the tree was not read. */
+  pluginVersion: string
+  /** This Mentat has the review tool's MCP server, so the plugin carries tools. */
+  hasTools: boolean
+  /** A problem with the tree, the copy or the state, for the owner. */
+  problem: string
+  /** The stored state cannot be read: every tool is unknown, and Install or Remove starts the record again. */
+  stateUnreadable: boolean
+  /** False when the installer is switched off in this worker: the buttons then do nothing. */
+  available: boolean
+  agents: AgentPluginAgentView[]
+}
+
+/** The card's contents, from the stored state. Pure. */
+export function agentPluginsView(input: { state: AgentPluginState; tree: CurrentTree | null; problem: string; stateUnreadable?: boolean; autoInstall: boolean; stateDir: string; available: boolean }): AgentPluginsView {
+  const { state, tree } = input
+  return {
+    autoInstall: input.autoInstall,
+    stableDir: stableCopyDir(input.stateDir),
+    pluginVersion: tree?.version ?? '',
+    hasTools: tree?.hasTools ?? false,
+    problem: input.problem,
+    stateUnreadable: input.stateUnreadable === true,
+    available: input.available,
+    agents: AGENT_PLUGIN_AGENTS.map((agent) => {
+      const record = state[agent.id]
+      return {
+        id: agent.id,
+        label: agent.label,
+        status: record?.status ?? 'unknown',
+        found: record?.found ?? false,
+        executable: record?.executable ?? '',
+        pluginVersion: record?.pluginVersion ?? '',
+        hasTools: record?.hasTools ?? false,
+        stale: Boolean(record && tree && record.status === 'installed' && record.treeHash !== tree.treeHash),
+        removedByOwner: record?.removedByOwner === true,
+        recordLost: record?.recordLost === true,
+        detail: record?.detail ?? '',
+        at: record?.at ?? ''
+      }
+    })
+  }
+}

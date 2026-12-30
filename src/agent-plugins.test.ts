@@ -15,7 +15,6 @@ import {
   AGENT_PLUGIN_STATE_FILE,
   AGENT_PLUGIN_TIMEOUT_MS,
   MAX_DETAIL_CHARS,
-  agentPluginsView,
   installAgentPlugin,
   installSteps,
   isAgentPluginAgentId,
@@ -33,6 +32,7 @@ import {
   type RunResult
 } from './agent-plugins'
 import type { ToolRecord } from './agent-plugin-records'
+import { agentPluginsView } from './agent-plugins-view'
 import { MAX_OUTPUT_BYTES, findExecutable, nodeAgentPluginIo, runProcess, spawnPlan } from './agent-plugins-node'
 
 const tempDirs: string[] = []
