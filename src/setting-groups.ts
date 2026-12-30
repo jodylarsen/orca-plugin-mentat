@@ -31,7 +31,8 @@ export interface SettingGroup {
 
 const RUNS_PROGRAM = 'This is a program Mentat will run.'
 const READS_PATH = 'Mentat will read from this place.'
-const WIDENS = 'This lets the driver do more than it does now.'
+// The text does not say "more": the lookup sees only the key, so it cannot tell a change that narrows what the driver does from one that widens it.
+const CHANGES_DRIVER = 'This changes what the driver may do.'
 
 const plain = (...keys: string[]): SettingEntry[] => keys.map((key) => ({ key }))
 
@@ -91,18 +92,18 @@ export const SETTING_GROUPS: readonly SettingGroup[] = [
     title: 'Session driver',
     about: 'How Mentat watches the sessions of the projects it drives, and what it may do about them.',
     entries: [
-      { key: 'driverMode', control: { kind: 'select', options: ['off', 'observe', 'act'] }, guard: WIDENS },
+      { key: 'driverMode', control: { kind: 'select', options: ['off', 'observe', 'act'] }, guard: CHANGES_DRIVER },
       { key: 'driverIntervalSeconds' },
-      { key: 'driverActProjects', guard: WIDENS },
+      { key: 'driverActProjects', guard: CHANGES_DRIVER },
       { key: 'driverDefaultCriteria' },
       { key: 'driverIdleMinutes' },
       { key: 'driverMaxNudgesPerDay' },
-      { key: 'driverRunGates', guard: WIDENS },
+      { key: 'driverRunGates', guard: CHANGES_DRIVER },
       { key: 'driverPolicyFile', control: { kind: 'path' }, guard: READS_PATH },
       { key: 'driverAnswerNextStep' },
-      { key: 'driverDriveChats', guard: WIDENS },
+      { key: 'driverDriveChats', guard: CHANGES_DRIVER },
       { key: 'driverDisabledRules' },
-      { key: 'driverNudgeMerge', guard: WIDENS }
+      { key: 'driverNudgeMerge', guard: CHANGES_DRIVER }
     ]
   },
   {
@@ -130,8 +131,8 @@ export const SETTING_GROUPS: readonly SettingGroup[] = [
 
 const entries: ReadonlyMap<string, SettingEntry> = new Map(SETTING_GROUPS.flatMap((group) => group.entries.map((entry) => [entry.key, entry] as const)))
 
-/** Every setting that has a place in a group, in the order of the tab. */
-export const groupedKeys = (): string[] => [...entries.keys()]
+/** Every setting entry of every group, in the order of the tab. A key in two groups appears twice: `entries` is the lookup and hides that. */
+export const groupedKeys = (): string[] => SETTING_GROUPS.flatMap((group) => group.entries.map((entry) => entry.key))
 
 /** The control for a setting. `fallback` is the control for its manifest type, for one the tab has no opinion about. */
 export function controlFor(key: string, type?: 'boolean' | 'integer' | 'string'): Control {
@@ -146,7 +147,7 @@ export function controlFor(key: string, type?: 'boolean' | 'integer' | 'string')
 /** The reason the panel confirms a change of this setting, or null. */
 export const guardFor = (key: string): string | null => entries.get(key)?.guard ?? null
 
-// Types of the toggles and numbers, so that `controlFor` needs no type from the caller. Checked against the manifest by the test.
+// Types of the toggles and numbers, so that `controlFor` needs no type from the caller. Checked against each setting's manifest type by the test.
 const BY_NAME_TYPE: ReadonlyMap<string, Control> = new Map<string, Control>([
   ...['clockEnabled', 'askDigestEnabled', 'askPolicyForCustomPrompts', 'agentPluginsAutoInstall', 'includePairedHosts', 'driverRunGates', 'driverAnswerNextStep', 'driverDriveChats', 'driverNudgeMerge'].map((key): [string, Control] => [key, { kind: 'toggle' }]),
   ...['intervalSeconds', 'selfReviewEveryWakes', 'checkTimeoutMinutes', 'supervisorBusyWarnMinutes', 'askDigestIntervalMinutes', 'promptMaxChars', 'briefingEveryHours', 'refreshSeconds', 'driverIntervalSeconds', 'driverIdleMinutes', 'driverMaxNudgesPerDay', 'prReviewSlots', 'prReviewCiWaitMinutes', 'prReviewNoCiGraceMinutes', 'prReviewCiPollSeconds', 'prReviewReviewerTimeoutMinutes', 'prReviewMaxDiffKb'].map((key): [string, Control] => [key, { kind: 'number' }])

@@ -39,10 +39,21 @@ describe('settings tab groups', () => {
     for (const key of ['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverRunGates', 'driverDriveChats']) {
       assert.ok(guardFor(key), key)
     }
-    for (const key of ['refreshSeconds', 'intervalSeconds', 'askDigestEnabled', 'prReviewSlots']) assert.equal(guardFor(key), null, key)
+    const guarded = new Set(['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverRunGates', 'driverDriveChats'])
+    for (const key of declared.filter((k) => !guarded.has(k))) assert.equal(guardFor(key), null, key)
   })
 
-  it('has a control kind for every declared setting', () => {
-    for (const key of declared) assert.ok(controlFor(key).kind, key)
+  it('does not say a change widens what the driver may do, since the key alone cannot tell', () => {
+    assert.doesNotMatch(guardFor('driverMode') ?? '', /more/)
+  })
+
+  it('gives each setting without a control of its own the control of its manifest type', () => {
+    const explicit = new Set(SETTING_GROUPS.flatMap((group) => group.entries.filter((entry) => entry.control).map((entry) => entry.key)))
+    const expected: Record<string, string> = { boolean: 'toggle', integer: 'number', string: 'text' }
+    for (const s of manifest.contributes.settings as { key: string; type: string }[]) {
+      if (explicit.has(s.key)) continue
+      assert.equal(controlFor(s.key).kind, expected[s.type], s.key)
+      assert.deepEqual(controlFor(s.key), controlFor(s.key, s.type as 'boolean' | 'integer' | 'string'), s.key)
+    }
   })
 })
