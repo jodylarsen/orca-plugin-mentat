@@ -2,7 +2,8 @@
  * The review process: the one definition of how an adversarial review is run and what
  * its result means. It holds the stances the reviewers take (lenses), which reviewers
  * take part and how many must, how many whole-PR rounds there are before reviews turn
- * into delta reviews, and which severities block at each stage.
+ * into delta reviews, how many delta reviews there are before the decision goes to the
+ * owner, and which severities block at each stage.
  *
  * The owner edits it in Mentat's Review tab. The worker stores it as
  * `<stateDir>/review-process.json`, beside `pr-review.json`, and the review tool reads it
@@ -14,6 +15,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { deltaCapStep } from './pr-review-delta-cap.ts'
 import { VERDICT_FILE, readVerdictFile, renameWithRetry, sha256Hex, type PrReviewConfig, type ReviewVerdict, type ReviewerName } from './pr-review.ts'
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low'
@@ -47,6 +49,13 @@ export interface ReviewProcess {
   minReviewers: number
   /** Whole-PR rounds on one pull request. Every later head gets a delta review. */
   wholeRoundCap: number
+  /**
+   * Delta reviews of one pull request, or of one line of work. When the last of them is not clean the
+   * session does not fix and review again by itself: the owner decides. No later head is reviewed,
+   * whole or delta, unless the caller says that the owner allowed one more (`--delta-after-cap`).
+   * Counting and wording are in pr-review-delta-cap.ts.
+   */
+  deltaReviewCap: number
   blocking: BlockingRules
   /** Free text for the reviewers, after the lenses. */
   extraInstructions: string
@@ -59,6 +68,7 @@ export const MAX_LENS_TITLE_CHARS = 80
 export const MAX_LENS_INSTRUCTION_CHARS = 1200
 export const MAX_EXTRA_INSTRUCTION_CHARS = 2000
 export const MAX_WHOLE_ROUND_CAP = 10
+export const MAX_DELTA_REVIEW_CAP = 20
 const LENS_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/
 /**
  * Characters the owner could not see in the panel: controls, format characters (zero-width,
@@ -138,6 +148,7 @@ export function defaultReviewProcess(): ReviewProcess {
     reviewers: { codex: true, claude: true, google: true },
     minReviewers: 1,
     wholeRoundCap: 3,
+    deltaReviewCap: 5,
     blocking: { beforeCap: [...SEVERITIES], atCap: ['critical', 'high'], delta: ['critical', 'high'] },
     extraInstructions: ''
   }
@@ -260,6 +271,8 @@ export function parseReviewProcess(raw: unknown): { process: ReviewProcess; erro
     reviewers,
     minReviewers: parseWhole(raw.minReviewers, 'minReviewers', 1, REVIEWERS.length, d.minReviewers, errors),
     wholeRoundCap: parseWhole(raw.wholeRoundCap, 'wholeRoundCap', 1, MAX_WHOLE_ROUND_CAP, d.wholeRoundCap, errors),
+    // A file stored before this limit existed has none: it gets the default, and that is no problem of the file.
+    deltaReviewCap: parseWhole(raw.deltaReviewCap, 'deltaReviewCap', 1, MAX_DELTA_REVIEW_CAP, d.deltaReviewCap, errors),
     blocking: {
       beforeCap: parseSeverities(b.beforeCap, 'blocking.beforeCap', d.blocking.beforeCap, errors),
       atCap: parseSeverities(b.atCap, 'blocking.atCap', d.blocking.atCap, errors),
@@ -340,7 +353,7 @@ export function reviewProcessView(stateDir: string, config: PrReviewConfig): {
   stored: boolean
   revision: string
   reviewers: { name: ReviewerName; label: string; configured: boolean }[]
-  limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; reviewers: number }
+  limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; deltaReviewCap: number; reviewers: number }
 } {
   const read = readReviewProcessFile(stateDir)
   const labels: Record<ReviewerName, string> = { codex: 'Codex', claude: 'Claude', google: 'Google' }
@@ -354,6 +367,7 @@ export function reviewProcessView(stateDir: string, config: PrReviewConfig): {
       lensInstructionChars: MAX_LENS_INSTRUCTION_CHARS,
       extraInstructionChars: MAX_EXTRA_INSTRUCTION_CHARS,
       wholeRoundCap: MAX_WHOLE_ROUND_CAP,
+      deltaReviewCap: MAX_DELTA_REVIEW_CAP,
       reviewers: REVIEWERS.length
     }
   }
@@ -411,11 +425,17 @@ export interface ReviewedRun {
   /** Null for a whole review; for a delta review, the head it started from. */
   fromHead: string | null
   finishedAt: number
+  /** How it ended, where the caller read it. */
+  verdict?: ReviewVerdict
 }
 
-/** The runs of this pull request in which every reviewer gave a review. A run that ended in an error reviewed nothing. */
+/**
+ * The runs of this pull request in which every reviewer gave a review. A run that ended in an error reviewed nothing.
+ * The case of the repository name is not looked at, as the session driver reads them (`reviewFactFor`): a forge takes
+ * `Owner/Repo` and `owner/repo` for one repository, and a round must not start again with the spelling.
+ */
 export function reviewedRuns(runsDir: string, repo: string, number: number): ReviewedRun[] {
-  const prefix = `${repo.replace('/', '__')}-${number}-`
+  const prefix = `${repo.replace('/', '__')}-${number}-`.toLowerCase()
   let entries: string[]
   try {
     entries = fs.readdirSync(runsDir)
@@ -424,12 +444,12 @@ export function reviewedRuns(runsDir: string, repo: string, number: number): Rev
   }
   const runs: ReviewedRun[] = []
   for (const entry of entries) {
-    if (!entry.startsWith(prefix)) continue
+    if (!entry.toLowerCase().startsWith(prefix)) continue
     const read = readVerdictFile(path.join(runsDir, entry, VERDICT_FILE))
     if (!read.ok) continue
     const v = read.verdict
-    if ((v.kind !== 'whole' && v.kind !== 'delta') || v.repo !== repo || v.number !== number || v.verdict === 'error') continue
-    runs.push({ head: v.head, fromHead: v.kind === 'delta' ? v.fromHead : null, finishedAt: Date.parse(v.finishedAt) })
+    if ((v.kind !== 'whole' && v.kind !== 'delta') || v.repo.toLowerCase() !== repo.toLowerCase() || v.number !== number || v.verdict === 'error') continue
+    runs.push({ head: v.head, fromHead: v.kind === 'delta' ? v.fromHead : null, finishedAt: Date.parse(v.finishedAt), verdict: v.verdict })
   }
   return runs
 }
@@ -508,6 +528,8 @@ export interface NextStepInput {
   verdict: ReviewVerdict
   /** The whole-PR round of this run (`wholeRound`). Not read for a delta run. */
   round: number
+  /** The heads that count against the cap on delta reviews after this run (pr-review-delta-cap.ts). Left out, the cap is not looked at. */
+  deltaRound?: number
   head: string
   flow?: ReviewFlow
   /** Work mode: what the head was measured against, named in the line of a clean review. */
@@ -515,6 +537,23 @@ export interface NextStepInput {
 }
 
 const ERROR_STEP = 'A reviewer gave no review, so this run is neither clean nor a round. Run the same review again; if it errors again, report the reviewer error and do not merge on this result.'
+
+/**
+ * The next step after a review with findings when no further head would be reviewed: the cap on
+ * delta reviews is reached, so "fix and review again" would send the session into a refusal. Null
+ * while delta reviews are left, and when the caller did not count them.
+ */
+function cappedStep(process: ReviewProcess, input: NextStepInput, flow: ReviewFlow, linked: string): string | null {
+  const cap = process.deltaReviewCap
+  if (input.deltaRound === undefined || input.deltaRound < cap) return null
+  const base = { kind: input.kind, round: input.deltaRound, cap, head: input.head, flow }
+  if (input.kind === 'delta') {
+    const rest = ` File every other finding, also a ${severityWords(process.blocking.delta, 'or')} one on unchanged code, as a follow-up issue${linked}; it then counts as resolved.`
+    return deltaCapStep({ ...base, blocks: `Only ${severityWords(process.blocking.delta, 'and')} findings in the changed lines block.`, rest })
+  }
+  const stage = input.round >= process.wholeRoundCap ? process.blocking.atCap : process.blocking.beforeCap
+  return deltaCapStep({ ...base, blocks: `Only ${severityWords(stage, 'and')} findings block.`, rest: followUpWords(stage, linked) })
+}
 
 /**
  * The next step when the tool picks the kind of review itself. It never names `--delta-from`:
@@ -535,6 +574,8 @@ function toolChosenStep(process: ReviewProcess, input: NextStepInput, flow: 'pr-
       ? `The review is clean for head ${short} only${against}. Say in the merge note that the merge rests on a delta review.`
       : `The review is clean for head ${short} only${against}. A new commit needs a new review.`
   }
+  const capped = cappedStep(process, input, flow, linked)
+  if (capped) return capped
   if (kind === 'delta') {
     return (
       `Only ${severityWords(process.blocking.delta, 'and')} findings in the changed lines block. Fix each of those, ${deltaNext}.` +
@@ -564,6 +605,8 @@ export function nextStep(process: ReviewProcess, input: NextStepInput): string {
       : `The review is clean for head ${short} only. A new commit needs a new review.`
   }
   const cap = process.wholeRoundCap
+  const capped = cappedStep(process, input, 'pr', ' linked from the pull request')
+  if (capped) return capped
   if (kind === 'delta') {
     return (
       `Only ${severityWords(process.blocking.delta, 'and')} findings in the changed lines block. Fix each of those, push, and review the new changes with ${delta}.` +
@@ -606,6 +649,7 @@ export interface WorkRun {
   fromHead: string | null
   /** False for a run in which a reviewer gave no review. */
   reviewed: boolean
+  verdict: ReviewVerdict
   finishedAt: number
 }
 
@@ -626,7 +670,7 @@ export function workRuns(runsDir: string, repo: string, branch: string): WorkRun
     if (!read.ok) continue
     const v = read.verdict
     if (v.kind !== 'work' || v.repo !== repo || v.branch !== branch || v.providers.length === 0) continue
-    runs.push({ head: v.head, base: v.base, fromHead: v.fromHead, reviewed: v.verdict !== 'error', finishedAt: Date.parse(v.finishedAt) })
+    runs.push({ head: v.head, base: v.base, fromHead: v.fromHead, reviewed: v.verdict !== 'error', verdict: v.verdict, finishedAt: Date.parse(v.finishedAt) })
   }
   return runs
 }

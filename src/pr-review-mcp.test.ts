@@ -173,7 +173,8 @@ describe('mentat MCP server: JSON-RPC', () => {
       for (const required of t.inputSchema.required) assert.ok(required in t.inputSchema.properties)
     }
     assert.deepEqual(tools[0].inputSchema.required, ['repo_dir'])
-    assert.deepEqual(Object.keys(tools[0].inputSchema.properties), ['repo_dir', 'base', 'pr', 'context'])
+    assert.deepEqual(Object.keys(tools[0].inputSchema.properties), ['repo_dir', 'base', 'pr', 'context', 'delta_after_cap'])
+    assert.equal(tools[0].inputSchema.properties.delta_after_cap.type, 'boolean')
     assert.deepEqual(tools[1].inputSchema.required, ['run_id'])
     assert.deepEqual(Object.keys(tools[1].inputSchema.properties), ['run_id', 'wait_seconds'])
     assert.equal(tools[1].inputSchema.properties.wait_seconds.maximum, 50)
@@ -327,6 +328,8 @@ describe('mentat MCP server: review_work', () => {
       [{ repo_dir: dir, pr: { repo: 'o/r', number: 7 }, base: 'main' }, /base does not apply with pr/],
       [{ repo_dir: dir, context: 'x'.repeat(4001) }, /context is 4001 characters; at most 4000/],
       [{ repo_dir: dir, context: { text: 'x' } }, /context must be text/],
+      [{ repo_dir: dir, delta_after_cap: 'yes' }, /delta_after_cap must be true or false/],
+      [{ repo_dir: dir, delta_after_cap: 1 }, /delta_after_cap must be true or false/],
       [{ repo_dir: dir, delta_from: 'a'.repeat(40) }, /review_work has no argument "delta_from"/],
       [{ repo_dir: dir, out: '/tmp/x' }, /has no argument "out"/]
     ]
@@ -375,6 +378,23 @@ describe('mentat MCP server: review_work', () => {
     f.repo.origin = 'owner/repo'
     const id = await startWork(f, server, { pr: { repo: 'owner/repo', number: 7 } }, dir)
     assert.deepEqual(f.started[0].args, ['owner/repo', '7', '--auto-delta', '--repo-dir', dir, '--config', f.io.configPath, '--result-file', path.join(f.runDir(id), 'result.json')])
+  })
+
+  it('passes on that the owner allowed one more delta review past the cap, and only when it is said', async () => {
+    const f = fake()
+    const server = createMcpServer(f.io)
+    const dir = tempDir()
+    const id = await startWork(f, server, { delta_after_cap: true }, dir)
+    assert.deepEqual(f.started[0].args, ['--work', '--repo-dir', dir, '--delta-after-cap', '--config', f.io.configPath, '--result-file', path.join(f.runDir(id), 'result.json')])
+    const g = fake()
+    const other = tempDir()
+    g.repo.origin = 'owner/repo'
+    const pr = await startWork(g, createMcpServer(g.io), { pr: { repo: 'owner/repo', number: 7 }, delta_after_cap: true }, other)
+    assert.deepEqual(g.started[0].args, ['owner/repo', '7', '--auto-delta', '--repo-dir', other, '--delta-after-cap', '--config', g.io.configPath, '--result-file', path.join(g.runDir(pr), 'result.json')])
+    const h = fake()
+    const third = tempDir()
+    await startWork(h, createMcpServer(h.io), { delta_after_cap: false }, third)
+    assert.equal(h.started[0].args.includes('--delta-after-cap'), false)
   })
 
   it('reviews a pull request only of the repository that origin of the folder names', async () => {
@@ -806,7 +826,7 @@ describe('mentat MCP server: the skill that tells agents how to use it', () => {
   it('names only arguments the tools take', () => {
     const start = skill.slice(skill.indexOf('## 2. Start the review'), skill.indexOf('## 3. Wait for the result'))
     const listed = [...start.matchAll(/^- `([a-z_]+)` \(/gm)].map((m) => m[1])
-    assert.deepEqual(listed, ['repo_dir', 'base', 'pr', 'context'], 'the argument list of review_work in the skill')
+    assert.deepEqual(listed, ['repo_dir', 'base', 'pr', 'context', 'delta_after_cap'], 'the argument list of review_work in the skill')
     assert.deepEqual(byName.get('review_work'), listed)
     assert.ok(start.includes('`repo_dir` (required)'))
     assert.deepEqual((TOOLS[0].inputSchema as { required: string[] }).required, ['repo_dir'])
@@ -815,7 +835,7 @@ describe('mentat MCP server: the skill that tells agents how to use it', () => {
     const wait = skill.slice(skill.indexOf('## 3. Wait for the result'), skill.indexOf('## 4. Follow'))
     const snake = [...new Set([...skill.matchAll(/`([a-z]+(?:_[a-z]+)+)`/g)].map((m) => m[1]))].filter((n) => !byName.has(n))
     // Every such name in the skill is an argument of a tool or a field of the result it shows.
-    assert.deepEqual(snake.sort(), ['base_ref', 'from_head', 'repo_dir', 'run_id', 'wait_seconds'])
+    assert.deepEqual(snake.sort(), ['base_ref', 'delta_after_cap', 'from_head', 'repo_dir', 'run_id', 'wait_seconds'])
     const example = JSON.parse(/```json\n([^]*?)\n```/.exec(skill)![1])
     const all = new Set([...[...byName.values()].flat(), ...Object.keys(example)])
     for (const name of snake) assert.ok(all.has(name), name)
