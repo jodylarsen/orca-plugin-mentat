@@ -147,6 +147,14 @@ describe('agent plugin copy: the tree', () => {
     assert.match(text, /^\{"name":"mentat","version":"0\.1\.0-t[0-9a-f]{12}"/)
   })
 
+  it('stamps the top-level version when a nested one of the same value comes first', () => {
+    const source = sourceTree()
+    put(source, 'mentat/plugin.json', '{"name":"mentat","metadata":{"version":"0.1.0"},"version":"0.1.0"}')
+    const manifest = JSON.parse(wantedTree(source, null, nodeTreeFs).files.get('mentat/plugin.json')!.toString('utf8'))
+    assert.match(manifest.version, /^0\.1\.0-t[0-9a-f]{12}$/)
+    assert.equal(manifest.metadata.version, '0.1.0')
+  })
+
   it('refuses a manifest whose version is not a string', () => {
     for (const bad of ['123', 'null']) {
       const source = sourceTree()

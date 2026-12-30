@@ -199,9 +199,13 @@ export function wantedTree(sourceDir: string, mcp: McpEntry | null, tfs: TreeFs)
  * must carry the new version at the top level, else the tree is refused.
  */
 function withVersion(text: string, from: string, to: string, rel: string): string {
-  const out = text.replace(new RegExp(`("version"\\s*:\\s*)"${from.replace(/[.+\\]/g, '\\$&')}"`), `$1"${to}"`)
-  if (JSON.parse(out).version !== to) throw new Error(`the plugin version in ${rel} could not be stamped`)
-  return out
+  const pattern = new RegExp(`("version"\\s*:\\s*)"${from.replace(/[.+\\]/g, '\\$&')}"`, 'g')
+  // A version of the same value can sit in a nested object first: the match that makes the top-level version the new one is the right one.
+  for (const found of text.matchAll(pattern)) {
+    const out = `${text.slice(0, found.index)}${found[1]}"${to}"${text.slice(found.index + found[0].length)}`
+    if (JSON.parse(out).version === to) return out
+  }
+  throw new Error(`the plugin version in ${rel} could not be stamped`)
 }
 
 function stampVersions(files: Map<string, Buffer>): void {
