@@ -227,7 +227,7 @@ describe('agent plugins: Hermes', () => {
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
     const args = JSON.stringify(['--use-system-ca', w.mcpCliPath, '--config', path.join(w.stateDir, 'pr-review.json')])
     assert.deepEqual(w.calls, ['hermes config set mcp_servers.mentat.command node', `hermes config set mcp_servers.mentat.args ${args}`])
-    assert.deepEqual(out.ran, [...w.calls, 'hermes: link skills/mentat to the copy'])
+    assert.deepEqual(out.ran, ['hermes: link skills/mentat to the copy', ...w.calls])
     assert.equal(linked(w), skillsOfCopy(w))
     assert.equal(fs.readFileSync(path.join(linkOf(w), 'tdd', 'SKILL.md'), 'utf8'), '# tdd\n')
     const record = stored(w).hermes!
@@ -254,6 +254,17 @@ describe('agent plugins: Hermes', () => {
     assert.doesNotMatch(record.detail, new RegExp(w.home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'the home folder is taken out')
     assert.equal(out.problem, '')
     assert.equal(fs.readFileSync(path.join(linkOf(w), 'mine.md'), 'utf8'), 'mine')
+    assert.deepEqual(w.calls, [], 'no command after a link that could not be made')
+  })
+
+  it('runs no command of a Hermes that never ran: it has no skills folder yet, and Mentat makes none', async () => {
+    const w = world({ found: ['hermes'] })
+    fs.rmSync(path.join(w.hermesHome, 'skills'), { recursive: true })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.equal(stored(w).hermes?.status, 'failed')
+    assert.match(stored(w).hermes!.detail, /Hermes has no skills folder .* Start Hermes once/)
+    assert.equal(fs.existsSync(path.join(w.hermesHome, 'skills')), false)
   })
 
   it('fails with a reason, and without a throw, where no link can be made at all', async () => {
@@ -268,14 +279,13 @@ describe('agent plugins: Hermes', () => {
     assert.match(stored(thrower).hermes!.detail, /EIO/)
   })
 
-  it('does not take a config set that set nothing for an install, and makes no link then', async () => {
+  it('does not take a config set that set nothing for an install', async () => {
     const w = world({ found: ['hermes'] })
     w.answer.fn = (_exe, args) => (args[0] === 'config' ? ok('  Did you mean: mcp_servers?\n  (Use --force to skip this notice.)\n') : undefined)
     await installAgentPlugin(w.setup, 'hermes')
     assert.equal(stored(w).hermes?.status, 'failed')
     assert.match(stored(w).hermes!.detail, /hermes config set mcp_servers\.mentat\.command node gave an answer Mentat cannot read/)
     assert.equal(w.calls.length, 1)
-    assert.equal(linked(w), null)
   })
 
   it('removes the server with mcp remove and the link, and never a folder of the owner\'s', async () => {
@@ -337,14 +347,20 @@ describe('agent plugins: Hermes', () => {
     assert.deepEqual([stored(w).hermes?.status, stored(w).hermes?.removedByOwner], ['removed', true])
   })
 
-  it('makes no link once Mentat is stopping', async () => {
+  it('makes and removes no link once Mentat is stopping', async () => {
     const w = world({ found: ['hermes'] })
-    w.answer.fn = (_exe, args) => {
-      if (args[2] === 'mcp_servers.mentat.args') w.stop.now = true
-      return undefined
-    }
+    w.stop.now = true
     await installAgentPlugin(w.setup, 'hermes')
     assert.equal(linked(w), null)
+    assert.deepEqual(w.calls, [])
+    w.stop.now = false
+    await installAgentPlugin(w.setup, 'hermes')
+    w.answer.fn = () => {
+      w.stop.now = true
+      return undefined
+    }
+    await removeAgentPlugin(w.setup, 'hermes')
+    assert.equal(linked(w), skillsOfCopy(w))
   })
 
   it('is shown as allowing headless reviews without a rule, when it has the review tools', async () => {

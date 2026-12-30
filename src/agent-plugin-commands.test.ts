@@ -63,11 +63,12 @@ describe('agent plugin commands: Qwen Code', () => {
 })
 
 describe('agent plugin commands: Hermes', () => {
-  it('sets the MCP server with config set, with the node arguments of the MCP entry, then links the skills', () => {
+  it('links the skills first, then sets the MCP server with config set, with the node arguments of the MCP entry', () => {
+    // The link needs the skills folder Hermes makes when it first runs: a Hermes that never ran gets no command.
     assert.deepEqual(plain(installSteps('hermes', stable, path.posix, MCP)), [
+      'link:make',
       ['config', 'set', 'mcp_servers.mentat.command', 'node'],
-      ['config', 'set', 'mcp_servers.mentat.args', '["--use-system-ca","/plugin/src/pr-review-mcp-cli.ts","--config","/state/pr-review.json"]'],
-      'link:make'
+      ['config', 'set', 'mcp_servers.mentat.args', '["--use-system-ca","/plugin/src/pr-review-mcp-cli.ts","--config","/state/pr-review.json"]']
     ])
     assert.deepEqual(refreshSteps('hermes', stable, path.posix, MCP), installSteps('hermes', stable, path.posix, MCP))
   })
@@ -77,9 +78,9 @@ describe('agent plugin commands: Hermes', () => {
     for (const step of all) assert.notDeepEqual(step.args.slice(0, 2), ['mcp', 'add'])
   })
 
-  it('without the review tools takes the server out and links the skills only', () => {
-    assert.deepEqual(plain(installSteps('hermes', stable, path.posix, null)), [['mcp', 'remove', 'mentat'], 'link:make'])
-    assert.deepEqual(plain(installSteps('hermes', stable, path.posix)), [['mcp', 'remove', 'mentat'], 'link:make'])
+  it('without the review tools links the skills and takes the server out', () => {
+    assert.deepEqual(plain(installSteps('hermes', stable, path.posix, null)), ['link:make', ['mcp', 'remove', 'mentat']])
+    assert.deepEqual(plain(installSteps('hermes', stable, path.posix)), ['link:make', ['mcp', 'remove', 'mentat']])
   })
 
   it('removes the server with mcp remove, then the link', () => {
@@ -87,7 +88,7 @@ describe('agent plugin commands: Hermes', () => {
   })
 
   it('takes config set for done only when Hermes says it set that key: an unknown key exits 0 too', () => {
-    const [command, args] = installSteps('hermes', stable, path.posix, MCP)
+    const [, command, args] = installSteps('hermes', stable, path.posix, MCP)
     assert.equal(stepProblem(command, said('✓ Set mcp_servers.mentat.command = node in /home/u/.hermes/config.yaml\n')), '')
     assert.equal(stepProblem(args, said("✓ Set mcp_servers.mentat.args = ['--use-system-ca'] in /home/u/.hermes/config.yaml\n")), '')
     assert.match(stepProblem(command, said('  Did you mean: mcp_servers.mentat.command\n  (Use --force to skip this notice.)\n')), /^gave an answer Mentat cannot read/)

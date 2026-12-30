@@ -88,7 +88,9 @@ const ALREADY_GONE = /not_installed|not_configured|is not installed|is not confi
  * Qwen Code refuses an install over an install, so the extension that is there is taken out first.
  * Hermes has no plugin of this kind: its MCP server is set key by key with `config set` (`mcp add`
  * asks and cancels without a terminal) from `mcp`, or taken out when this Mentat has no review
- * tools, and its skills are a link. The commands come first: Hermes makes its folders at its first.
+ * tools, and its skills are a link. The link comes first: it needs the skills folder Hermes makes
+ * when it first runs, so a Hermes that never ran, or whose `HERMES_HOME` cannot be used, gets no
+ * command at all (its first command would set up its whole runtime, past the time limit).
  */
 export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi: Pick<typeof path, 'join'> = path, mcp: McpArgs = null): CommandStep[] {
   if (id === 'claude') {
@@ -116,7 +118,7 @@ export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
           { args: ['config', 'set', `${HERMES_SERVER}.args`, JSON.stringify(mcp.args)], answer: 'hermes-set' }
         ]
       : [{ args: ['mcp', 'remove', AGENT_PLUGIN_NAME], answer: 'hermes-removed' }]
-    return [...server, { args: [], link: 'make' }]
+    return [{ args: [], link: 'make' }, ...server]
   }
   // Antigravity takes the plugin's own folder, not a marketplace.
   return [{ args: ['plugin', 'install', pathApi.join(stableDir, AGENT_PLUGIN_NAME)] }]
