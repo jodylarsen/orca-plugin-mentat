@@ -30,6 +30,8 @@ import {
   type WorkVerdictFile
 } from './pr-review.ts'
 import { DeltaError, buildDelta, buildDeltaPrompt, drawFence, type DeltaBuild } from './pr-review-delta.ts'
+import { NOT_RECORDED_STEP, notRecorded, pendingMaxAgeMs, takePlace, workCapKey, type FoundReview, type ReviewPlace } from './pr-review-delta-cap.ts'
+import { holdVerdict } from './pr-review-held-verdict.ts'
 import { runGit, toplevel } from './pr-review-git.ts'
 import { buildWorkPrompt } from './pr-review-prompt.ts'
 import {
@@ -44,11 +46,15 @@ import {
 import { WorkError, isAncestor, mergeBaseOf, readTreeState, readWorkHead, repositoryKey, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
 
 export { WorkError }
+/** A review refused for the cap on delta reviews. It reviewed nothing, so the verdict a folder holds is left as it is. */
+class WorkCapRefusal extends WorkError {}
 
 export interface WorkRunArgs {
   repoDir: string
   /** The ref the work is measured against. Unset: the default branch of `origin`. */
   base?: string
+  /** `--delta-after-cap`: the owner allowed one more review past the cap on delta reviews of the review process. */
+  deltaAfterCap?: boolean
   readContext: () => string
   outDir?: string
 }
@@ -79,6 +85,8 @@ export interface WorkRunResult {
   results: ReviewerResult[]
   round: number
   next?: string
+  /** Why a run whose reviewers answered ends as an error all the same. */
+  detail?: string
   /** What the reviewers were shown: the head, the merge base it is measured from, the ref that base came from, and the earlier head of a delta review. */
   head: string
   base: string
@@ -101,6 +109,25 @@ const TREE_NOTES: Record<'dirty' | 'maybe-dirty' | 'unknown', string> = {
 
 /** Run one work review. Throws an `Error` whose message says why the review could not run. */
 export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promise<WorkRunResult> {
+  // The verdict an explicit --out folder holds is moved aside at once, so that a run that fails or is killed leaves none to be taken
+  // for its own. Only a run refused for the cap puts it back: that run reviewed nothing, and the result that was there still stands.
+  const held = args.outDir ? holdVerdict(args.outDir) : null
+  if (held?.problem) deps.print(`warning: could not remove the previous ${VERDICT_FILE}: ${messageOf(held.problem)}`)
+  const holds: { place?: ReviewPlace } = {}
+  let refused = false
+  try {
+    return await runWorkFrom(args, deps, holds)
+  } catch (err) {
+    refused = err instanceof WorkCapRefusal
+    throw err
+  } finally {
+    holds.place?.release()
+    const problem = refused ? held?.restore() : held?.drop()
+    if (problem) deps.print(`warning: could not ${refused ? 'put back' : 'remove'} the previous ${VERDICT_FILE}: ${messageOf(problem)}`)
+  }
+}
+
+async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?: ReviewPlace }): Promise<WorkRunResult> {
   const { config, print } = deps
   const run = deps.git ?? runGit
   const startedAt = new Date(deps.now()).toISOString()
@@ -110,7 +137,6 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
     const err = clearVerdictFile(dir)
     if (err) warn(`could not remove the previous ${VERDICT_FILE}`, err)
   }
-  if (args.outDir) clearOld(args.outDir)
   const shortfall = reviewerShortfall(config)
   if (shortfall) throw new WorkError(`${shortfall}: set a reviewer command in Mentat's settings (prReviewCodexCommand, prReviewClaudeCommand or prReviewGoogleCommand) and see the Review tab`)
   const context = args.readContext()
@@ -134,12 +160,33 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
 
   const runsDir = path.join(deps.stateDir, 'pr-review')
   // Which earlier runs count is told by the commits, never by the branch name alone (pr-review-process.ts, `workHistory`).
-  const history = await workHistory(workRuns(runsDir, repo, branch), head, base, (earlier, later) => isAncestor(run, root, earlier, later))
+  const runs = workRuns(runsDir, repo, branch)
+  const history = await workHistory(runs, head, base, (earlier, later) => isAncestor(run, root, earlier, later))
   if (history.ignored) print(`note: ${history.ignored} earlier review${history.ignored === 1 ? '' : 's'} under this branch name ${history.ignored === 1 ? 'does' : 'do'} not count here: the reviewed head does not lead to this one (another line of work, or the history was rewritten), or the review was measured from another merge base (the base has moved, or another base was named).`)
   const scope = await chooseReviewScope(config.process, history.wholeRound, history.lastHead, async () => true)
   const fromHead = scope.kind === 'delta' ? scope.fromHead : null
   if (scope.kind === 'whole' && scope.note) print(`note: ${scope.note}.`)
   if (fromHead) print(`delta review: only the changes since ${fromHead}, the head reviewed last (whole rounds stop at round ${config.process?.wholeRoundCap}).`)
+  // The cap on delta reviews, before the earlier verdict of this head is cleared and before anything is built. Every review is put on record for
+  // the branch at this merge base, and this run takes its place there: once the cap is reached no further head is reviewed, whole or delta, and a
+  // record that cannot be written stops the run here. The heads are counted whether or not they lead to this head: after an amend, a squash or a
+  // rebase onto the same base the tool picks a whole review, and that must not start the count again.
+  if (config.process) {
+    const found: FoundReview[] = runs.flatMap((r) =>
+      r.base === base && (r.verdict === 'clean' || r.verdict === 'findings') ? [{ head: r.head, kind: r.fromHead === null ? ('whole' as const) : ('delta' as const), verdict: r.verdict, finishedAt: r.finishedAt }] : []
+    )
+    const taken = takePlace(runsDir, workCapKey(repo, branch, base), found, {
+      head,
+      kind: fromHead ? 'delta' : 'whole',
+      limits: { cap: config.process.deltaReviewCap, wholeCap: config.process.wholeRoundCap },
+      allowed: !!args.deltaAfterCap,
+      flow: 'work',
+      now: deps.now(),
+      maxAgeMs: pendingMaxAgeMs(config)
+    })
+    if (taken.refusal !== null) throw new WorkCapRefusal(taken.refusal)
+    holds.place = taken.place
+  }
   const outDir = args.outDir ?? path.join(runsDir, WORK_RUNS_FOLDER, workRunDirName(repo, branch, head, fromHead))
   if (!args.outDir) clearOld(outDir)
 
@@ -191,9 +238,21 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   const results = await deps.review(prompt, runsDir, outDir)
   const verdict = overallVerdict(results)
   const round = history.round
+  // The review goes on record before a verdict is stored: one that cannot be counted must not be there to merge on.
+  let deltaRound: number | undefined
+  if (holds.place && verdict !== 'error') {
+    try {
+      deltaRound = holds.place.settle(verdict, deps.now())
+    } catch (err) {
+      const detail = notRecorded(messageOf(err))
+      print(`cannot count this review: ${detail}`)
+      print(`NEXT: ${NOT_RECORDED_STEP}`)
+      return { verdict: 'error', outDir, results, round, next: NOT_RECORDED_STEP, detail, head, base, baseRef: baseRef.ref, fromHead }
+    }
+  }
   save({ diffHash: built.diffHash, round, verdict, errorKind: overallErrorKind(results), providers: providerVerdicts(results, secrets) })
   print(`\nVERDICT ${verdict.toUpperCase()} ${repo} branch ${branch} ${head}`)
-  const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: history.wholeRound, head, flow: 'work', base: { ref: baseRef.ref, sha: base } }) : undefined
+  const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: history.wholeRound, deltaRound, head, flow: 'work', base: { ref: baseRef.ref, sha: base } }) : undefined
   if (next) print(`NEXT: ${next}`)
   return { verdict, outDir, results, round, ...(next ? { next } : {}), head, base, baseRef: baseRef.ref, fromHead }
 }
