@@ -243,4 +243,75 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     assert.notEqual(result.status, 0)
     assert.match(result.stderr, /primary checkout/)
   })
+  /** A repository whose linked worktree lives at <main>/.worktrees/wt, as the standing workflow makes it. */
+  function nested(ignore: 'gitignore' | 'exclude' | 'none' = 'gitignore'): { main: string; wt: string } {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'cleanup-nested-')))
+    dirs.push(base)
+    const main = join(base, 'main')
+    mkdirSync(main)
+    git(main, 'init', '-q', '-b', 'main')
+    writeFileSync(join(main, 'a.txt'), 'a')
+    git(main, 'add', 'a.txt')
+    if (ignore === 'gitignore') { writeFileSync(join(main, '.gitignore'), '.worktrees/\n'); git(main, 'add', '.gitignore') }
+    git(main, 'commit', '-q', '-m', 'one')
+    if (ignore === 'exclude') writeFileSync(join(main, '.git', 'info', 'exclude'), '.worktrees/\n', { flag: 'a' })
+    const wt = join(main, '.worktrees', 'wt')
+    git(main, 'worktree', 'add', '-q', wt, '-b', 'feature')
+    return { main, wt }
+  }
+
+  it('accepts a worktree under the main checkout that main ignores, and moves a file out of it', () => {
+    for (const how of ['gitignore', 'exclude'] as const) {
+      const { main, wt } = nested(how)
+      writeFileSync(join(wt, 'n.md'), 'note')
+      const inventory = run(wt)
+      assert.equal(inventory.status, 0, inventory.stderr)
+      assert.deepEqual(JSON.parse(inventory.stdout).untracked, ['n.md'])
+      const moved = run(wt, '--move', 'n.md')
+      assert.equal(moved.status, 0, moved.stderr)
+      assert.equal(readFileSync(join(main, 'n.md'), 'utf8'), 'note')
+      assert.equal(existsSync(join(wt, 'n.md')), false)
+    }
+  })
+
+  it('refuses a worktree under the main checkout that main does not ignore', () => {
+    const { wt } = nested('none')
+    const result = run(wt)
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /not ignored/)
+  })
+
+  it('refuses a --move destination that would land inside the worktree being removed', () => {
+    const { main, wt } = nested()
+    mkdirSync(join(wt, '.worktrees', 'wt'), { recursive: true })
+    writeFileSync(join(wt, '.worktrees', 'wt', 'x.txt'), 'x')
+    const result = run(wt, '--move', '.worktrees/wt/x.txt')
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /inside a worktree/)
+    assert.equal(existsSync(join(wt, '.worktrees', 'wt', 'x.txt')), true)
+    assert.equal(existsSync(join(main, '.worktrees', 'wt', 'x.txt')), false)
+  })
+
+  it('refuses a --move destination inside a sibling worktree', () => {
+    const { main, wt } = nested()
+    const sibling = join(main, '.worktrees', 'other')
+    git(main, 'worktree', 'add', '-q', sibling, '-b', 'other')
+    mkdirSync(join(wt, '.worktrees', 'other'), { recursive: true })
+    writeFileSync(join(wt, '.worktrees', 'other', 'x.txt'), 'x')
+    const result = run(wt, '--move', '.worktrees/other/x.txt')
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /inside a worktree/)
+    assert.equal(existsSync(join(sibling, 'x.txt')), false)
+  })
+
+  it('does not inventory sibling worktrees that live beside it under .worktrees', () => {
+    const { main, wt } = nested()
+    const sibling = join(main, '.worktrees', 'other')
+    git(main, 'worktree', 'add', '-q', sibling, '-b', 'other')
+    writeFileSync(join(sibling, 'secret.txt'), 's')
+    writeFileSync(join(wt, 'mine.txt'), 'm')
+    const info = JSON.parse(run(wt).stdout)
+    assert.deepEqual(info.untracked, ['mine.txt'])
+    assert.deepEqual(info.ignored, [])
+  })
 })
