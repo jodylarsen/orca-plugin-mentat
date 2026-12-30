@@ -90,3 +90,16 @@ test('settings tab: parseDraft reads a whole number and refuses the rest, and le
   assert.equal(parseDraft(row({ type: 'boolean' }), 'true').ok, false)
   assert.deepEqual(parseDraft(row({ type: 'string' }), 'abc'), { ok: true, value: 'abc' })
 })
+
+test('settings tab: a row whose stored value breaks the rules counts any edit, even the default, as one to save', () => {
+  const broken = row({ valid: false, isStored: true })
+  assert.equal(isDirty({ drafts: { refreshSeconds: '15' } }, broken), true)
+  assert.equal(isDirty({ drafts: {} }, broken), false)
+  const html = settingsTabHtml(ui([broken], { drafts: { refreshSeconds: '15' } }))
+  assert.ok(!/data-setting-action="save"[^>]* disabled/.test(rowHtml(html, 'refreshSeconds')))
+})
+
+test('settings tab: a toggle\'s On or Off text sits in a part the page can update without a redraw', () => {
+  const html = settingsTabHtml(ui([row({ key: 'clockEnabled', type: 'boolean', default: false, control: { kind: 'toggle' } })]))
+  assert.match(rowHtml(html, 'clockEnabled'), /<span data-setting-part="toggle-label">Off<\/span>/)
+})

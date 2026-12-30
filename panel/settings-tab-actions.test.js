@@ -123,3 +123,86 @@ test('settings actions: a key the view does not have is never sent, and Discard 
   h.controller.discard('refreshSeconds')
   assert.deepEqual(h.controller.ui.drafts, {})
 })
+
+test('settings actions: a stored value that breaks the rules is repaired by saving the default the form shows', async () => {
+  const broken = { ...plain, value: null, isStored: true, valid: false }
+  const h = harness({ view: viewOf([broken]) })
+  await h.controller.load()
+  h.controller.edit('refreshSeconds', '15')
+  assert.deepEqual(h.controller.ui.drafts, { refreshSeconds: '15' }, 'an edit that equals the default stays')
+  await h.controller.save('refreshSeconds')
+  assert.deepEqual(h.sent.at(-1), ['settings.save', { key: 'refreshSeconds', value: 15 }])
+})
+
+test('settings actions: a read that was asked before a save was answered does not replace the saved view', async () => {
+  const stale = viewOf([{ ...plain, value: 15 }])
+  const saved = viewOf([{ ...plain, value: 30, isStored: true }])
+  let releaseRead
+  const api = {
+    plugin: {
+      request: async (method) => {
+        if (method === 'settings.view') return new Promise((resolve) => { releaseRead = () => resolve(stale) })
+        return { answer: { ok: true }, view: saved }
+      }
+    }
+  }
+  const controller = createSettingsController({ api, render: () => {}, showToast: () => {}, now: () => 0, doc: null })
+  controller.ui.view = stale.view
+  const reading = controller.load()
+  controller.edit('refreshSeconds', '30')
+  await controller.save('refreshSeconds')
+  releaseRead()
+  await reading
+  assert.equal(controller.ui.view.groups[0].rows[0].value, 30)
+})
+
+test('settings actions: a save whose view cannot be read again says so, and reads the settings again', async () => {
+  const h = harness({ answer: { ok: true } })
+  const failing = createSettingsController({
+    api: { plugin: { request: async (method) => (method === 'settings.view' ? h.view : { answer: { ok: true }, view: { ok: false, error: 'cannot read' } }) } },
+    render: () => {},
+    showToast: (msg, isError) => h.toasts.push([msg, Boolean(isError)]),
+    now: () => 0,
+    doc: null
+  })
+  failing.ui.view = h.view.view
+  failing.edit('refreshSeconds', '30')
+  await failing.save('refreshSeconds')
+  assert.match(h.toasts.at(-1)[0], /saved, but the settings could not be read again: cannot read/)
+  assert.equal(h.toasts.at(-1)[1], true)
+  assert.equal(failing.ui.loadError, '')
+})
+
+/** Just enough of a page for refreshRow: rows found by `data-setting`, each with the parts the tab draws. */
+function fakePage(keys) {
+  const rows = keys.map((key) => {
+    const parts = {
+      '[data-setting-action="save"]': { disabled: true, textContent: 'Press again to save', classList: { remove() {} } },
+      '[data-setting-action="discard"]': { disabled: true },
+      '[data-setting-part="guard"]': { remove() { rows.guardRemoved.push(key) } },
+      '[data-setting-part="toggle-label"]': { textContent: 'Off' }
+    }
+    return { dataset: { setting: key }, parts, querySelector: (selector) => parts[selector] ?? null }
+  })
+  rows.guardRemoved = []
+  return { rows, querySelectorAll: () => rows }
+}
+
+test('settings actions: an edit brings the row up to date, the toggle text with it, and the row whose second press it cancelled', async () => {
+  const toggle = { ...plain, key: 'clockEnabled', type: 'boolean', default: false, control: { kind: 'toggle' } }
+  const page = fakePage(['driverMode', 'clockEnabled'])
+  const h = harness({ view: viewOf([guarded, toggle]) })
+  const controller = createSettingsController({
+    api: { plugin: { request: async () => h.view } }, render: () => {}, showToast: () => {}, now: () => h.now, doc: page
+  })
+  await controller.load()
+  controller.edit('driverMode', 'act')
+  await controller.save('driverMode')
+  assert.equal(controller.ui.armed, 'driverMode')
+  controller.edit('clockEnabled', true)
+  const [driverRow, toggleRow] = page.rows
+  assert.equal(driverRow.parts['[data-setting-action="save"]'].textContent, 'Save', 'the cancelled row no longer says Press again')
+  assert.ok(page.rows.guardRemoved.includes('driverMode'))
+  assert.equal(toggleRow.parts['[data-setting-part="toggle-label"]'].textContent, 'On')
+  assert.equal(toggleRow.parts['[data-setting-action="save"]'].disabled, false)
+})

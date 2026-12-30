@@ -3,7 +3,7 @@
 // manifest and the setting's own rules, and refuses a setting Mentat manages itself.
 import { createConfirmGate } from './confirm.js'
 import { reportError } from './report-error.js'
-import { currentOf, isDirty, parseDraft } from './settings-tab.js'
+import { currentOf, isDirty, parseDraft, shownOf } from './settings-tab.js'
 
 /** `deps`: `api`, `render(force)` (app.js's renderAll), `showToast(msg, isError)` and, for tests, `now`. */
 export function createSettingsController(deps) {
@@ -11,6 +11,8 @@ export function createSettingsController(deps) {
   /** `view`: the worker's answer; `drafts`: edits not saved yet; `armed`: the key whose Save was pressed once; `busy`: the key being saved. */
   const ui = { view: null, loadError: '', drafts: {}, armed: '', busy: '' }
   const gate = createConfirmGate({ now })
+  /** Counts the answers that replace the view: one that was asked before a newer one arrived is dropped. */
+  let generation = 0
 
   const rowOf = (key) => ui.view?.groups.flatMap((g) => g.rows).find((r) => r.key === key)
 
@@ -20,16 +22,24 @@ export function createSettingsController(deps) {
   }
 
   async function load() {
+    generation += 1
+    const mine = generation
+    let loaded = null
+    let problem = ''
     try {
       const res = await api.plugin.request('settings.view')
-      if (res?.ok) {
-        ui.view = res.view
-        ui.loadError = ''
-      } else ui.loadError = res?.error || 'The settings could not be read.'
+      if (res?.ok) loaded = res.view
+      else problem = res?.error || 'The settings could not be read.'
     } catch (err) {
       reportError('panel:settings-view', err)
-      ui.loadError = `The settings could not be read: ${err?.message || err}`
+      problem = `The settings could not be read: ${err?.message || err}`
     }
+    // A save answered meanwhile, or a newer load, knows more than this read does.
+    if (mine !== generation) return
+    if (loaded) {
+      ui.view = loaded
+      ui.loadError = ''
+    } else ui.loadError = problem
     render(true)
   }
 
@@ -51,15 +61,20 @@ export function createSettingsController(deps) {
     }
     if (discard) discard.disabled = !dirty
     el.querySelector('[data-setting-part="guard"]')?.remove()
+    const label = el.querySelector('[data-setting-part="toggle-label"]')
+    if (label) label.textContent = shownOf(ui, row) === true ? 'On' : 'Off'
   }
 
   function edit(key, value) {
     const row = rowOf(key)
     if (!row || ui.busy) return
     const next = { ...ui.drafts, [key]: value }
-    if (String(value) === String(currentOf(row))) delete next[key]
+    // A stored value that breaks the rules is repaired by saving what the form shows, so that edit stays.
+    if (row.valid && String(value) === String(currentOf(row))) delete next[key]
     ui.drafts = next
+    const wasArmed = ui.armed
     disarm()
+    if (wasArmed && wasArmed !== key) refreshRow(wasArmed)
     refreshRow(key)
   }
 
@@ -88,13 +103,20 @@ export function createSettingsController(deps) {
     disarm()
     ui.busy = key
     render(true)
+    let reload = false
     try {
       const res = await api.plugin.request('settings.save', { key, value: parsed.value })
+      generation += 1
       if (res?.view?.ok) ui.view = res.view.view
       if (res?.answer?.ok) {
         const { [key]: _saved, ...rest } = ui.drafts
         ui.drafts = rest
-        showToast(res.answer.note ? `${row.title}: ${res.answer.note}` : `${row.title} saved`, Boolean(res.answer.note))
+        if (res.view?.ok) showToast(res.answer.note ? `${row.title}: ${res.answer.note}` : `${row.title} saved`, Boolean(res.answer.note))
+        else {
+          // The value is stored; the form still shows the old one until the settings are read again.
+          reload = true
+          showToast(`${row.title} saved, but the settings could not be read again: ${res.view?.error || 'no answer'}`, true)
+        }
       } else showToast(`${row.title} was not saved: ${res?.answer?.error || 'no answer'}`, true)
     } catch (err) {
       reportError('panel:settings-save', err)
@@ -103,6 +125,7 @@ export function createSettingsController(deps) {
       ui.busy = ''
       render(true)
     }
+    if (reload) await load()
   }
 
   function onField(ev) {

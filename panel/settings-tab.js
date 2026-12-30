@@ -9,7 +9,8 @@ export const currentOf = (row) => (row.value === null || row.value === undefined
 /** What a row shows now: the owner's edit when there is one. */
 export const shownOf = (ui, row) => (Object.hasOwn(ui.drafts, row.key) ? ui.drafts[row.key] : currentOf(row))
 
-export const isDirty = (ui, row) => Object.hasOwn(ui.drafts, row.key) && String(ui.drafts[row.key]) !== String(currentOf(row))
+/** An edit counts when it differs from what is shown. For a stored value that breaks the rules the form shows the default, and saving that default is the repair, so any edit counts. */
+export const isDirty = (ui, row) => Object.hasOwn(ui.drafts, row.key) && (!row.valid || String(ui.drafts[row.key]) !== String(currentOf(row)))
 
 /** The value to send for an edit, or why it cannot be sent. The worker judges it again by the manifest and the setting's own rules. */
 export function parseDraft(row, draft) {
@@ -29,7 +30,7 @@ function control(ui, row, disabled) {
   const value = shownOf(ui, row)
   const kind = row.control.kind
   const base = `id="setting-${key}" data-setting-field="${key}"${off}`
-  if (kind === 'toggle') return `<label class="review-row"><input type="checkbox" ${base}${value === true ? ' checked' : ''}> ${value === true ? 'On' : 'Off'}</label>`
+  if (kind === 'toggle') return `<label class="review-row"><input type="checkbox" ${base}${value === true ? ' checked' : ''}> <span data-setting-part="toggle-label">${value === true ? 'On' : 'Off'}</span></label>`
   if (kind === 'select') {
     const options = row.control.options.map((o) => `<option value="${esc(o)}"${String(value) === o ? ' selected' : ''}>${esc(o)}</option>`)
     if (!row.control.options.includes(String(value))) options.unshift(`<option value="${esc(value)}" selected>${esc(value)}</option>`)

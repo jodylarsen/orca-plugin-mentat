@@ -95,14 +95,14 @@ export const SETTING_GROUPS: readonly SettingGroup[] = [
       { key: 'driverMode', control: { kind: 'select', options: ['off', 'observe', 'act'] }, guard: CHANGES_DRIVER },
       { key: 'driverIntervalSeconds' },
       { key: 'driverActProjects', guard: CHANGES_DRIVER },
-      { key: 'driverDefaultCriteria' },
+      { key: 'driverDefaultCriteria', guard: CHANGES_DRIVER },
       { key: 'driverIdleMinutes' },
       { key: 'driverMaxNudgesPerDay' },
       { key: 'driverRunGates', guard: CHANGES_DRIVER },
       { key: 'driverPolicyFile', control: { kind: 'path' }, guard: READS_PATH },
-      { key: 'driverAnswerNextStep' },
+      { key: 'driverAnswerNextStep', guard: CHANGES_DRIVER },
       { key: 'driverDriveChats', guard: CHANGES_DRIVER },
-      { key: 'driverDisabledRules' },
+      { key: 'driverDisabledRules', guard: CHANGES_DRIVER },
       { key: 'driverNudgeMerge', guard: CHANGES_DRIVER }
     ]
   },
