@@ -1,8 +1,8 @@
 # Notice
 
-The skills in `skills/`, except `review-work`, `ask-question` and `cleanup-merged-worktree`, are adapted from
+The skills in `skills/`, except `review-work`, `ask-question`, `cleanup-merged-worktree` and `tasks`, are adapted from
 [mattpocock/skills](https://github.com/mattpocock/skills), read at commit
-`558baad362af1352fb24c7998d758ba15ed8d581`. `review-work`, `ask-question` and `cleanup-merged-worktree` are original to this plugin.
+`558baad362af1352fb24c7998d758ba15ed8d581`. `review-work`, `ask-question`, `cleanup-merged-worktree` and `tasks` are original to this plugin.
 
 Upstream writes its skills for a person at the keyboard. Every skill here was rewritten for an agent
 that works unattended: it states completion criteria as checks that can be run, looks facts up,
@@ -18,7 +18,7 @@ each `agents/openai.yaml` allows implicit invocation.
 | `tdd` | `skills/engineering/tdd` | Seams are chosen and recorded by the agent, no longer confirmed with the user. Added completion criteria, the rules for working unattended, and a close-out that commits and invokes `review-work`. `tests.md` and `mocking.md` are unchanged. |
 | `diagnosing-bugs` | `skills/engineering/diagnosing-bugs` | Removed the human-in-the-loop script and its two mentions. Where upstream asks the user (no loop can be built, redacted output is not enough, the ranked hypotheses), the agent looks for evidence itself and asks only for access or production instrumentation. Added completion criteria and the close-out with `review-work`. |
 | `code-review` | `skills/engineering/code-review` | Named as the agent's own self-review that does not replace `review-work`. A missing fixed point defaults to the merge-base with the default branch; a missing spec skips the Spec axis without asking. Added a step that fixes the findings. Removed the setup pointer. |
-| `implement` | `skills/engineering/implement` | An ambiguous ticket reference is resolved from evidence, not asked about. Added completion criteria, the rules for working unattended, and `review-work` as the last step. |
+| `implement` | `skills/engineering/implement` | An ambiguous ticket reference is resolved from evidence, not asked about. The completion criteria are recorded with the `tasks` skill. Added completion criteria, the rules for working unattended, and `review-work` as the last step. |
 | `pr` | `skills/engineering/pr` | The template gained the completion criteria, the review verdict and a Decisions section. "The user" became the reader. `review-work` runs before the pull request is opened. `CREDITS.md` is unchanged. |
 | `research` | `skills/engineering/research` | Added completion criteria, a fallback when the tool has no background agents, "not established" in place of a guess, and a default place for the file. |
 | `codebase-design` | `skills/engineering/codebase-design` | Added a section on deciding a design unattended. `DESIGN-IT-TWICE.md` now ends with the agent choosing and recording a design, no longer with presenting the options to the user. `DEEPENING.md` is unchanged. |

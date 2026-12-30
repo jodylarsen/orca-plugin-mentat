@@ -13,8 +13,8 @@ import { fileURLToPath } from 'node:url'
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', 'agent-plugin')
 const PLUGIN = join(ROOT, 'mentat')
 const SKILLS = join(PLUGIN, 'skills')
-/** The one skill that is not adapted from upstream. */
-const OWN_SKILL = 'review-work'
+/** The skills that are not adapted from upstream. */
+const OWN_SKILLS = ['review-work', 'tasks']
 const FORBIDDEN = ['/home/', 'aihero.dev', 'setup-matt-pocock-skills']
 
 const read = (path: string): string => readFileSync(path, 'utf8')
@@ -39,8 +39,13 @@ function frontmatter(text: string): Map<string, string> | null {
 describe('agent plugin tree: skills', () => {
   it('has the review-work skill and the adapted ones', () => {
     const names = skillNames()
-    assert.ok(names.includes(OWN_SKILL), `no ${OWN_SKILL} skill`)
+    for (const own of OWN_SKILLS) assert.ok(names.includes(own), `no ${own} skill`)
     assert.ok(names.length > 1, 'no adapted skill')
+  })
+
+  it('tells an implementing agent to keep its completion criteria with the tasks skill, and the tasks skill to name every task tool', () => {
+    assert.match(read(join(SKILLS, 'implement', 'SKILL.md')), /use the `tasks` skill to record them/)
+    for (const tool of ['task_create', 'task_get', 'task_list', 'task_update', 'task_plan']) assert.match(read(join(SKILLS, 'tasks', 'SKILL.md')), new RegExp(tool))
   })
 
   it('has a SKILL.md in every skill folder', () => {
@@ -160,7 +165,7 @@ describe('agent plugin tree: manifests and marketplaces', () => {
 describe('agent plugin tree: attribution and portability', () => {
   it('names every adapted skill in NOTICE.md', () => {
     const notice = read(join(PLUGIN, 'NOTICE.md'))
-    const unnamed = skillNames().filter((name) => name !== OWN_SKILL && !notice.includes(`\`${name}\``))
+    const unnamed = skillNames().filter((name) => !OWN_SKILLS.includes(name) && !notice.includes(`\`${name}\``))
     assert.deepEqual(unnamed, [])
   })
 
