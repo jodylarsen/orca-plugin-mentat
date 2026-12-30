@@ -85,3 +85,60 @@ it('keeps a rewritten PR’s Medium queue at the limit and requires publication 
   assert.equal(await screenChange(req), null)
   assert.equal(linked, true)
 })
+
+it('revisits an ancestor without spending another round or losing a later queue, including at publication', async t => {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'revisit-'))
+  t.after(() => fs.rmSync(runsDir, { recursive: true, force: true }))
+  const [a, b, sibling, c] = ['1', '2', '3', '4'].map(n => n.repeat(40))
+  const seen: string[] = []
+  const req: FastRequest = {
+    config: applyReviewProcess(parsePrReviewSettings({ prReviewClaudeCommand: 'claude' }).config, defaultReviewProcess()),
+    runsDir, key: 'work', head: a, secrets: [], print: () => {},
+    continues: async earlier => earlier === a || (earlier === b && req.head === c),
+    review: async () => {
+      seen.push(req.head)
+      return [result('[Medium] report ' + req.head[0])]
+    }
+  }
+  const dir = fastFolder(runsDir, req.key)
+  for (const head of [a, b, a, b, a, sibling, a]) {
+    req.head = head
+    assert.equal(await screenChange(req), null)
+  }
+  assert.deepEqual(seen, [a, b, sibling])
+  const bodies: string[] = []
+  await publishMediums(dir, 7, [], {
+    head: a, covers: req.continues, link: async () => 'linked',
+    create: async (_, body) => { bodies.push(body); return 42 }
+  })
+  assert.equal(bodies.length, 1)
+  assert.match(bodies[0], /report 1/)
+  assert.doesNotMatch(bodies[0], /report [23]/)
+  req.head = c
+  assert.equal(await screenChange(req), null)
+  const screen = JSON.parse(fs.readFileSync(path.join(dir, 'screen.json'), 'utf8'))
+  assert.deepEqual(screen.medium, ['report 1', 'report 2', 'report 4'])
+  assert.equal(screen.rounds, 3)
+})
+
+it('prefers a screened descendant even if an ancestor was reviewed later or sequence numbers are missing', async t => {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'descendant-'))
+  t.after(() => fs.rmSync(runsDir, { recursive: true, force: true }))
+  const [a, b, sibling, c] = ['1', '2', '3', '4'].map(n => n.repeat(40))
+  for (const legacy of [false, true]) {
+    const dir = fastFolder(runsDir, String(legacy))
+    fs.mkdirSync(dir, { recursive: true })
+    for (const [i, head] of [b, a, sibling].entries()) {
+      const file = head === sibling ? 'screen.json' : 'prior-' + head + '.json'
+      fs.writeFileSync(path.join(dir, file), JSON.stringify({
+        head, blocked: false, medium: [head], rounds: head === b ? 2 : 1, sequence: legacy ? undefined : i + 1
+      }))
+    }
+    const issues = await publishMediums(dir, 8, [], {
+      head: c, covers: async earlier => earlier !== sibling,
+      ancestor: async (earlier, later) => earlier === a && later === b,
+      create: async (_, body) => { assert.ok(body.includes(b)); return 43 }, link: async () => 'linked'
+    })
+    assert.deepEqual(issues, [43])
+  }
+})

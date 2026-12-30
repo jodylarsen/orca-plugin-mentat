@@ -240,6 +240,7 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
     const repository = await originRepository(run, root, () => config.forgeApiUrl) ?? root
     const stop = await screenChange({
       config, runsDir, key: fastWorkKey(repository, branch), head, base, secrets, print,
+      ancestor: (earlier, later) => isAncestor(run, root, earlier, later),
       outDir: args.outDir, continues: earlier => continuesReview(run, root, earlier, head),
       review: (fast, dir) => deps.review(buildWorkPrompt({ repo, branch, base, baseRef: baseRef.ref, head, context, diff: built.diff, fence, fast: true }), runsDir, dir, fast, true)
     })

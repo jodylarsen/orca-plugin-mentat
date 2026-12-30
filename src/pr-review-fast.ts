@@ -52,15 +52,29 @@ function readScreen(dir: string, name = 'screen.json'): Screen | null {
   return s
 }
 
+type Ancestor = (earlier: string, later: string) => Promise<boolean>
+
 /** Keep unrelated lines of work separate even when their branch and merge base match. */
-async function matchingScreen(dir: string, covers?: (head: string) => Promise<boolean>): Promise<Screen | null> {
+async function matchingScreen(dir: string, head?: string, covers?: (head: string) => Promise<boolean>, ancestor?: Ancestor): Promise<Screen | null> {
   const latest = readScreen(dir)
-  if (!latest || !covers || await covers(latest.head)) return latest
-  let match: Screen | null = null
+  if (!latest || !covers || latest.head === head) return latest
+  if (head && /^[0-9a-f]{7,64}$/.test(head)) {
+    const exact = readScreen(dir, 'prior-' + head + '.json')
+    if (exact?.head === head) return exact
+  }
+  // Sequence counts writes of new results, never visits to a cached head.
+  // For records predating sequence numbers prefer the most advanced round.
+  const newer = (a: Screen, b: Screen) =>
+    ((a.sequence ?? 0) - (b.sequence ?? 0) || a.rounds - b.rounds || Number(b.blocked) - Number(a.blocked)) > 0
+  let match = await covers(latest.head) ? latest : null
   for (const file of fs.readdirSync(dir).sort()) {
     if (!/^prior-[0-9a-f]{7,64}\.json$/.test(file)) continue
     const old = readScreen(dir, file)
-    if (old && (!match || (old.sequence ?? 0) > (match.sequence ?? 0)) && await covers(old.head)) match = old
+    if (!old || !(await covers(old.head))) continue
+    // A previously unseen ancestor may have been screened after its descendant.
+    // Use write order only for separate paths, such as successive amends.
+    if (match && ancestor && await ancestor(old.head, match.head)) continue
+    if (!match || newer(old, match) || (ancestor && await ancestor(match.head, old.head))) match = old
   }
   return match
 }
@@ -109,6 +123,7 @@ export interface FastRequest {
   outDir?: string
   base?: string
   continues?: (head: string) => Promise<boolean>
+  ancestor?: Ancestor
   review: (config: PrReviewConfig, outDir: string) => Promise<ReviewerResult[]>
   /** Open PRs file pending Mediums now. Work mode has no forge and uses pr_open. */
   publish?: (dir: string) => Promise<void>
@@ -133,7 +148,7 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
     const saved = readScreen(dir)
     // A PR number owns one budget and queue even after a force-push. Local branch
     // names are reusable, so only carry reports from commits on this line of work.
-    const prev = req.publish ? saved : await matchingScreen(dir, async earlier => earlier === head || !req.continues || req.continues(earlier))
+    const prev = req.publish ? saved : await matchingScreen(dir, head, req.continues, req.ancestor)
     const rounds = prev?.base === req.base ? prev?.rounds ?? 0 : 0
     const outDir = req.outDir ?? path.join(dir, 'answers-' + head)
     const remember = (screen: Screen) => {
@@ -173,7 +188,7 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
       print('NEXT: ' + next)
       return { verdict: 'findings', results, next, outDir, round: current.rounds }
     }
-    if (current.blocked || current.head !== head || (!results.length && current.head !== saved?.head)) remember({ ...current, blocked: false, head, answers: undefined })
+    if (current.blocked || current.head !== head) remember({ ...current, blocked: false, head, answers: undefined })
     if (current.medium.length) {
       if (req.publish) await req.publish(dir)
       else print('Medium findings queued for repository issues when pr_open opens the pull request.')
@@ -198,13 +213,15 @@ export function refusedWrite(status: number | null, unsent: boolean): boolean {
 export interface FollowUpWriter {
   create: (title: string, body: string) => Promise<number | 'refused' | 'unknown'>
   link: (comment: string) => Promise<'linked' | 'refused' | 'unknown'>
+  head?: string
   covers?: (head: string) => Promise<boolean>
+  ancestor?: Ancestor
 }
 
 /** One checklist per batch, a receipt for each write. A lost reply needs reconciliation,
  * never a blind second POST. No reviewer text appears outside an indented code block. */
 export async function publishMediums(dir: string, number: number, secrets: readonly string[], writer: FollowUpWriter): Promise<number[]> {
-  const screen = await matchingScreen(dir, writer.covers)
+  const screen = await matchingScreen(dir, writer.head, writer.covers, writer.ancestor)
   if (!screen || screen.blocked || !screen.medium.length) return []
   const issues: number[] = []
   for (let i = 0; i < screen.medium.length;) {

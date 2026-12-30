@@ -241,7 +241,7 @@ describe('work mode: one review', () => {
 
   it('uses the shared ancestor queue and round when a fix is replaced by a sibling commit', async () => {
     const repo = makeRepo()
-    const s = setup({ reply: prompt => answer('[High] fix\n[Medium] ' + (prompt.includes('discarded') ? 'sibling' : 'ancestor')) })
+    const s = setup({ reply: prompt => answer('[High] fix\n[Medium] ' + (prompt.includes('discarded') ? 'sibling' : prompt.includes('replacement') ? 'replacement' : 'ancestor')) })
     s.deps.config.process!.fastRounds = 10
     repo.put('a.ts', 'original')
     const parent = repo.commitAll('first')
@@ -255,7 +255,7 @@ describe('work mode: one review', () => {
     assert.equal((await s.review(repo)).round, 2)
     const root = path.join(s.stateDir, 'pr-review', 'phase-one')
     const screen = JSON.parse(fs.readFileSync(path.join(root, fs.readdirSync(root)[0], 'screen.json'), 'utf8'))
-    assert.deepEqual(screen.medium, ['ancestor'])
+    assert.deepEqual(screen.medium, ['ancestor', 'replacement'])
   })
 
   it('follows a verified merge immediately after an amend without an intermediate review', async () => {

@@ -210,6 +210,8 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
       let issues: number[]
       try {
         issues = await publishMediums(dir, pr.number, io.knownSecrets(), {
+          head: work.head,
+          ancestor: (earlier, later) => isAncestor(io.git, work.root, earlier, later),
           covers: head => continuesReview(io.git, work.root, head, work.head),
           create: async (title, body) => {
             const posted = await tracker.createIssue(title, body, 45000)
