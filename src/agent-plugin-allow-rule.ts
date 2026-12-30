@@ -29,7 +29,7 @@
 import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading } from './agent-plugin-allow-rule-toml'
+import { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading, type RuleState } from './agent-plugin-allow-rule-toml'
 import { MAX_RECORD_BYTES, toolRecordPath, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
 import { renameWithRetry } from './driver-store'
 
@@ -131,13 +131,15 @@ export function addAntigravityRule(text: string): string {
 }
 
 /**
- * The settings without the allow entry. A list or a `permissions` that this leaves empty goes too
+ * The settings without the allow entry: one entry, the first. A list or a `permissions` that this leaves empty goes too
  * only when Mentat made it (`made`): an empty one the owner had stays.
  */
 export function dropAntigravityRule(text: string, made: readonly MadeContainer[] = []): string {
   const { root, allow, write } = settingsOf(text)
-  if (!allow.includes(ANTIGRAVITY_RULE)) return text
-  const left = allow.filter((entry) => entry !== ANTIGRAVITY_RULE)
+  const at = allow.indexOf(ANTIGRAVITY_RULE)
+  if (at < 0) return text
+  // Mentat wrote one entry: an identical one beside it is the owner's.
+  const left = allow.filter((_entry, index) => index !== at)
   const { allow: _allow, ...others } = (root.permissions ?? {}) as Json
   const permissions = left.length || !made.includes('allow') ? { ...(root.permissions as Json), allow: left } : others
   const { permissions: _permissions, ...rest } = root
@@ -173,6 +175,8 @@ export interface OwnedRule {
   made?: MadeContainer[]
   /** Put on record before the file was changed and not confirmed since: the rule is Mentat's if it is there. */
   pending?: true
+  /** With `pending`: the write failed and Mentat could not see what the file holds. A rule found there later may be the owner's: it is never confirmed and never taken out. */
+  unsure?: true
 }
 
 /**
@@ -267,6 +271,16 @@ const OFF_TEXT = {
 
 const readRule = (id: AllowRuleAgent, text: string): AntigravityReading => (id === 'codex' ? codexRule(text) : antigravityRule(text))
 
+/** What the file holds after a write that failed; `unknown` when it cannot be read or followed. */
+function ruleAfterFailure(id: AllowRuleAgent, io: AllowRuleIo): RuleState | 'unknown' {
+  try {
+    const opened = open(id, io)
+    return 'text' in opened ? readRule(id, opened.text).state : 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
 /**
  * Makes sure the rule is in the tool's settings. It is written only when it is missing, the
  * tool's own record shows the plugin (`plugin`), nothing in the file switches the tool off, and the
@@ -295,7 +309,7 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
     if (read.state === 'unreadable' || read.state === 'foreign') return cannotTell(id, `${opened.file} ${read.reason ?? 'cannot be read'}`, all, read.ownSetting !== true)
     // The file was read: what is on record for it is settled. A rule that is there is Mentat's when Mentat wrote one here; one that is not there is nobody's.
     const { mine, rest } = split(all, opened.file)
-    const kept = read.state === 'present' && mine ? [...rest, confirmed(mine)] : rest
+    const kept = read.state === 'present' && mine ? [...rest, mine.unsure ? mine : confirmed(mine)] : rest
     // The owner's rule against the tool decides, with an allow entry beside it or without.
     if (read.against) return cannot(id, `${opened.file} has ${ANTIGRAVITY_RULE} under permissions.${read.against}`, kept, false)
     if (read.off) return cannot(id, `${opened.file} ${OFF_TEXT[read.off]}`, kept, false)
@@ -326,8 +340,17 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
     try {
       replaceWith(io, opened, next)
     } catch (err: unknown) {
-      // The intent stays: whether the rule got into the file is settled at the next look.
-      return cannot(id, `the settings could not be changed (${errorText(err).slice(0, 240)})`, intent)
+      const why = `the settings could not be changed (${errorText(err).slice(0, 240)})`
+      // The file read again without the rule: nothing was written, and no intent stays that a rule the owner adds by hand could be taken for.
+      const unseen = ruleAfterFailure(id, io) !== 'absent'
+      const after = unseen ? [...kept, { ...entry, pending: true as const, unsure: true as const }] : kept
+      try {
+        ledger?.note(after, false)
+      } catch {
+        // What is stored still says `pending`.
+      }
+      if (!unseen) return cannot(id, why, kept)
+      return { allowed: 'unknown', detail: `Mentat cannot tell whether headless ${LABEL[id]} sessions may start a review: ${why}, and Mentat could not see afterwards that ${opened.file} is without the rule.`, wrote: after }
     }
     const wrote = [...kept, entry]
     try {
@@ -378,6 +401,7 @@ export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: Head
       const unknown = !prev && unknownIsNews
       return answer(rest, unknown ? `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: Mentat has no record that it wrote it, so it left it. Take it out by hand if you do not want it.` : '')
     }
+    if (mine.unsure) return answer(all, `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: a write of Mentat's failed there and Mentat cannot tell whether it wrote this rule, so it may be yours and Mentat left it. Take it out by hand if you do not want it.`)
     const next = id === 'codex' ? dropCodexRule(opened.text) : dropAntigravityRule(opened.text, mine.made ?? [])
     const unsafe = editProblem(id, opened, next, 'absent')
     if (unsafe) return left(unsafe)
@@ -405,7 +429,7 @@ export function settleAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev: Headl
     const { mine, rest } = split(prev.wrote ?? [], opened.file)
     if (!mine?.pending) return prev
     const state = readRule(id, opened.text).state
-    if (state !== 'present' && state !== 'absent') return prev
+    if ((state !== 'present' || mine.unsure) && state !== 'absent') return prev
     const { wrote: _wrote, ...others } = prev
     return { ...others, ...withWrote(state === 'present' ? [...rest, confirmed(mine)] : rest) }
   } catch {
@@ -468,7 +492,7 @@ function ownedFrom(raw: unknown): OwnedRule[] {
   const entries = raw.flatMap((entry): OwnedRule[] => {
     if (!isObject(entry) || typeof entry.file !== 'string' || !entry.file || entry.file.length > MAX_PATH_CHARS) return []
     const made = Array.isArray(entry.made) ? CONTAINERS.filter((name) => (entry.made as unknown[]).includes(name)) : []
-    return [{ file: entry.file, ...(made.length ? { made } : {}), ...(entry.pending === true ? { pending: true as const } : {}) }]
+    return [{ file: entry.file, ...(made.length ? { made } : {}), ...(entry.pending === true ? { pending: true as const, ...(entry.unsure === true ? { unsure: true as const } : {}) } : {}) }]
   })
   return entries.slice(0, MAX_OWNED_RULES)
 }
@@ -565,8 +589,12 @@ export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
         renameWithRetry(tmp, file)
         if (linked && (!sameFile(first, api.lstatSync(backup)) || !view.read(backup).equals(how.was))) {
           // Written in place after the last look: the second name has the other program's save.
-          renameWithRetry(backup, file)
           linked = false
+          try {
+            renameWithRetry(backup, file)
+          } catch (err: unknown) {
+            throw new Error(`${file} was saved by another program while Mentat was writing it, and that version could not be put back (${errorText(err).slice(0, 160)}): Mentat's content is in place, and the other program's save is kept in ${backup}`)
+          }
           throw new Error(`${file} was saved by another program while Mentat was writing it; that version was put back and Mentat's change was not made`)
         }
       } catch (err: unknown) {

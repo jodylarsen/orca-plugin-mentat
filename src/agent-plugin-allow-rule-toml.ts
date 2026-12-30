@@ -224,7 +224,35 @@ const SERVER = TARGET.slice(0, 4)
 const sameKeys = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((key, index) => key === b[index])
 /** A value that is the one string, quoted either way. */
 const isString = (value: string | undefined, wanted: string): boolean => value === `"${wanted}"` || value === `'${wanted}'`
-const NAMES_TOOL = /["']review_work["']/
+const TOOL = TARGET[TARGET.length - 1]
+const TOOL_LIST = "has a list of the plugin's tools (enabled_tools or disabled_tools) in a form Mentat does not read with certainty"
+
+/**
+ * The names in a list of strings as Codex decodes them, or null for anything this does not decode
+ * with certainty: a string over lines, an escape JSON does not have, what is not a string.
+ */
+function toolNames(value: string): string[] | null {
+  const names: string[] = []
+  let pos = /^\s*\[/.exec(value)?.[0].length ?? -1
+  if (pos < 0) return null
+  for (;;) {
+    pos += /^\s*/.exec(value.slice(pos))![0].length
+    if (value[pos] === ']') return value.slice(pos + 1).trim() ? null : names
+    const quote = value[pos]
+    if ((quote !== '"' && quote !== "'") || value.startsWith(quote.repeat(3), pos)) return null
+    let end = pos + 1
+    while (end < value.length && value[end] !== quote && value[end] !== '\n') end += quote === '"' && value[end] === '\\' ? 2 : 1
+    if (value[end] !== quote) return null
+    try {
+      names.push(quote === '"' ? (JSON.parse(value.slice(pos, end + 1)) as string) : value.slice(pos + 1, end))
+    } catch {
+      return null
+    }
+    pos = end + 1 + /^\s*/.exec(value.slice(end + 1))![0].length
+    if (value[pos] === ',') pos += 1
+    else if (value[pos] !== ']') return null
+  }
+}
 
 function lookAtCodex(text: string): CodexLook {
   const scanned = scanToml(text)
@@ -236,7 +264,7 @@ function lookAtCodex(text: string): CodexLook {
   /** The list of tools a key of the server's table began, while its value runs on. */
   let toolList: 'enabled_tools' | 'disabled_tools' | '' = ''
   let enabledTools: string | null = null
-  let disabledTools = ''
+  let disabledTools: string | null = null
   let serverOff = false
   let header = -1
   let key = -1
@@ -260,8 +288,8 @@ function lookAtCodex(text: string): CodexLook {
     }
     if (line.kind === 'more') {
       if (inRule) keysInRule += 1
-      if (toolList === 'enabled_tools') enabledTools = (enabledTools ?? '') + (line.text ?? '')
-      if (toolList === 'disabled_tools') disabledTools += line.text ?? ''
+      if (toolList === 'enabled_tools') enabledTools = `${enabledTools ?? ''}\n${line.text ?? ''}`
+      if (toolList === 'disabled_tools') disabledTools = `${disabledTools ?? ''}\n${line.text ?? ''}`
       return
     }
     if (line.kind !== 'key') return
@@ -282,7 +310,11 @@ function lookAtCodex(text: string): CodexLook {
       else disabledTools = line.text ?? ''
     }
   })
-  const toolOff = NAMES_TOOL.test(disabledTools) || (enabledTools !== null && !NAMES_TOOL.test(enabledTools))
+  const enabled = enabledTools === null ? undefined : toolNames(enabledTools)
+  const disabled = disabledTools === null ? [] : toolNames(disabledTools)
+  // Whether the tool is switched off cannot be told: the file is not changed and nothing is said either way.
+  if (enabled === null || disabled === null) return { state: 'foreign', reason: TOOL_LIST, lines, rule: [], hasPluginTable }
+  const toolOff = disabled.includes(TOOL) || (enabled !== undefined && !enabled.includes(TOOL))
   const off = serverOff ? { off: 'server' as const } : toolOff ? { off: 'tool' as const } : {}
   if (otherForm) return { state: 'foreign', reason: OTHER_FORM, lines, rule: [], hasPluginTable, ...off }
   if (count > 0 && (count > 1 || keysInRule !== 1 || key < header)) {

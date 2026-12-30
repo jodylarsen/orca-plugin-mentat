@@ -765,23 +765,6 @@ describe('allow rule, review round 2: what Mentat wrote is on record before the 
     assert.equal(f.writes.length, 0)
   })
 
-  it('keeps the intent when the replace fails: the next look settles it against the file', () => {
-    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
-    f.fail.replace = 'EIO'
-    const failed = ensureAllowRule('codex', ioOf(f.view), PRESENT)
-    assert.deepEqual(failed.wrote, [{ file: CODEX_FILE, pending: true }])
-    // The rule is not there: the intent goes, and nothing of the owner's is taken for Mentat's later.
-    f.fail.replace = ''
-    const settled = ensureAllowRule('codex', ioOf(f.view), { state: 'disabled', path: '/tool/record' }, failed)
-    assert.deepEqual(settled, { allowed: false, detail: '' })
-    // The rule is there (the write went through before the stop): it is Mentat's, without a write.
-    f.set(CODEX_FILE, CODEX_INSTALLED + CODEX_RULE)
-    assert.deepEqual(ensureAllowRule('codex', ioOf(f.view), PRESENT, failed), MINE)
-    assert.equal(f.writes.length, 0)
-    assert.deepEqual(removeAllowRule('codex', ioOf(f.view), failed), { allowed: false, detail: '' })
-    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED)
-  })
-
   it('tells the ledger when the rule is out', () => {
     const events: string[] = []
     const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED + CODEX_RULE })
@@ -1040,5 +1023,151 @@ describe('allow rule, review round 2: another program saving the file meanwhile'
     files.replace(file, OURS, { mode: 0o600, was })
     assert.equal(fs.readFileSync(file, 'utf8'), '{}\n')
     assert.deepEqual(fs.readdirSync(dir), ['settings.json'])
+  })
+})
+
+describe('allow rule, review round 3', () => {
+  const DIED: HeadlessReview = { allowed: false, detail: '', wrote: [{ file: CODEX_FILE, pending: true }] }
+
+  it('a write that failed and left the file without the rule leaves no intent: a rule the owner adds then is the owner\'s', () => {
+    const notes: string[] = []
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    f.fail.replace = 'EACCES: permission denied'
+    const failed = ensureAllowRule('codex', ioOf(f.view), PRESENT, undefined, { note: (wrote) => void notes.push(wrote.map((entry) => (entry.pending ? 'pending' : 'confirmed')).join(',') || 'none') })
+    assert.equal(failed.allowed, false)
+    assert.match(failed.detail, /EACCES/)
+    assert.equal(failed.wrote, undefined)
+    assert.deepEqual(notes, ['pending', 'none'])
+    // The owner does what the row says, by hand.
+    f.fail.replace = ''
+    f.set(CODEX_FILE, CODEX_INSTALLED + CODEX_RULE)
+    const seen = ensureAllowRule('codex', ioOf(f.view), PRESENT, failed)
+    assert.deepEqual(seen, { allowed: true, detail: '' })
+    assert.deepEqual(removeAllowRule('codex', ioOf(f.view), seen), { allowed: false, detail: '' })
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED + CODEX_RULE)
+    assert.equal(f.writes.length, 0)
+  })
+
+  it('an intent of a worker that died is settled against the file: the rule there is Mentat\'s', () => {
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    assert.deepEqual(ensureAllowRule('codex', ioOf(f.view), { state: 'disabled', path: '/tool/record' }, DIED), { allowed: false, detail: '' })
+    f.set(CODEX_FILE, CODEX_INSTALLED + CODEX_RULE)
+    assert.deepEqual(ensureAllowRule('codex', ioOf(f.view), PRESENT, DIED), MINE)
+    assert.deepEqual(removeAllowRule('codex', ioOf(f.view), DIED), { allowed: false, detail: '' })
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED)
+  })
+
+  it('a failed write whose outcome cannot be seen stays on record as unsure, and such a rule is never taken out', () => {
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    f.view.replace = () => {
+      f.fail.read = 'EIO'
+      throw new Error('EIO: i/o error, rename')
+    }
+    const failed = ensureAllowRule('codex', ioOf(f.view), PRESENT)
+    const unsure = [{ file: CODEX_FILE, pending: true, unsure: true }]
+    assert.equal(failed.allowed, 'unknown')
+    assert.deepEqual(failed.wrote, unsure)
+    assert.doesNotMatch(failed.detail, /left the file as it is/)
+    assert.deepEqual(headlessFrom(JSON.parse(JSON.stringify(failed))).headless?.wrote, unsure)
+    // The rule is found there later: Mentat's write, or the owner's hand. Nothing confirms it and Remove leaves it.
+    f.fail.read = ''
+    f.set(CODEX_FILE, CODEX_INSTALLED + CODEX_RULE)
+    assert.equal(settleAllowRule('codex', ioOf(f.view), failed), failed)
+    const seen = ensureAllowRule('codex', ioOf(f.view), PRESENT, failed)
+    assert.deepEqual(seen, { allowed: true, detail: '', wrote: unsure })
+    const out = removeAllowRule('codex', ioOf(f.view), seen)
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED + CODEX_RULE)
+    assert.deepEqual(out.wrote, unsure)
+    assert.match(out.detail, /may be yours/)
+    assert.ok(out.detail.includes(CODEX_FILE), out.detail)
+    // Once the file is read without the rule, the entry goes.
+    f.set(CODEX_FILE, CODEX_INSTALLED)
+    assert.equal(settleAllowRule('codex', ioOf(f.view), failed).wrote, undefined)
+  })
+
+  it('takes out one allow entry, the one Mentat wrote: an identical one beside it is the owner\'s', () => {
+    const two = `{\n  "permissions": {\n    "allow": [\n      "${ANTIGRAVITY_RULE}",\n      "command(ls)",\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`
+    const one = `{\n  "permissions": {\n    "allow": [\n      "command(ls)",\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`
+    assert.equal(dropAntigravityRule(two, ['permissions', 'allow']), one)
+    const twins = `{\n  "permissions": {\n    "allow": [\n      "${ANTIGRAVITY_RULE}",\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`
+    const f = fakeFiles({ [AGY_FILE]: twins })
+    assert.deepEqual(removeAllowRule('antigravity', ioOf(f.view), MINE_AGY), { allowed: false, detail: '' })
+    assert.equal(f.text(AGY_FILE), `{\n  "permissions": {\n    "allow": [\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`)
+  })
+
+  describe('the lists of tools in Codex\'s file are read as Codex reads them', () => {
+    const SERVER = '\n[plugins."mentat@mentat".mcp_servers.mentat]\n'
+    const ESCAPED = '"review\\u005fwork"'
+
+    it('an escaped spelling of the tool in the deny list switches it off', () => {
+      const text = `${CODEX_INSTALLED}${SERVER}disabled_tools = ["pr_open", ${ESCAPED}]\n`
+      assert.equal(codexRule(text).off, 'tool')
+      const f = fakeFiles({ [CODEX_FILE]: text })
+      assert.equal(ensureAllowRule('codex', ioOf(f.view), PRESENT).allowed, false)
+      assert.equal(f.writes.length, 0)
+    })
+
+    it('an escaped or literal spelling of the tool in the allow list leaves it on', () => {
+      for (const entry of [ESCAPED, "'review_work'"]) {
+        const text = `${CODEX_INSTALLED}${SERVER}enabled_tools = [\n  "review_result",\n  ${entry}, # the review\n]\n`
+        assert.equal(codexRule(text).off, undefined, entry)
+        const f = fakeFiles({ [CODEX_FILE]: text })
+        assert.equal(ensureAllowRule('codex', ioOf(f.view), PRESENT).allowed, true, entry)
+      }
+      // A name that only contains the tool's is another tool.
+      assert.equal(codexRule(`${CODEX_INSTALLED}${SERVER}disabled_tools = ["not review_work", 'x"review_work"']\n`).off, undefined)
+      assert.equal(codexRule(`${CODEX_INSTALLED}${SERVER}enabled_tools = ["x 'review_work'"]\n`).off, 'tool')
+    })
+
+    it('a list it cannot decode with certainty: Mentat cannot tell, and writes nothing', () => {
+      for (const list of ['["""review_work"""]', '["review\\ework"]', '["review\\U0000005Fwork"]', "['''review_work''']", '"review_work"', '[["review_work"]]', '[review_work]', '["a" "b"]']) {
+        for (const key of ['disabled_tools', 'enabled_tools']) {
+          const text = `${CODEX_INSTALLED}${SERVER}${key} = ${list}\n`
+          const read = codexRule(text)
+          assert.equal(read.state, 'foreign', `${key} = ${list}`)
+          assert.match(read.reason ?? '', /list of the plugin's tools/)
+          const f = fakeFiles({ [CODEX_FILE]: text })
+          const out = ensureAllowRule('codex', ioOf(f.view), PRESENT)
+          assert.equal(out.allowed, 'unknown', `${key} = ${list}`)
+          assert.equal(f.writes.length, 0)
+          assert.notEqual(codexEditProblem(text, addCodexRule(text), 'present'), '')
+        }
+      }
+    })
+  })
+
+  it('a save that cannot be put back stays in the backup, and the error says where', { skip: process.platform === 'win32' }, () => {
+    const dir = tempDir()
+    const file = path.join(dir, 'settings.json')
+    const theirs = '{\n  "model": "the other program\'s save"\n}\n'
+    fs.writeFileSync(file, AGY_SETTINGS)
+    let looks = 0
+    let backupLooks = 0
+    const files = makeSettingsFiles({
+      ...fs,
+      lstatSync: ((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+        const stat = fs.lstatSync(target, options)
+        // Saved in place after the last look, before the rename.
+        if (target === file && ++looks === 2) fs.writeFileSync(file, theirs)
+        // After the rename, at the look at what was replaced: the name can no longer be renamed over.
+        if (String(target).endsWith('.bak') && ++backupLooks === 2) {
+          fs.rmSync(file)
+          fs.mkdirSync(file)
+        }
+        return stat
+      }) as typeof fs.lstatSync
+    })
+    let message = ''
+    try {
+      files.replace(file, Buffer.from('{}\n'), { mode: 0o600, was: Buffer.from(AGY_SETTINGS) })
+    } catch (err: unknown) {
+      message = (err as Error).message
+    }
+    const backup = fs.readdirSync(dir).find((name) => name.endsWith('.bak'))
+    assert.ok(backup, 'the backup is kept')
+    assert.equal(fs.readFileSync(path.join(dir, backup), 'utf8'), theirs)
+    assert.match(message, /could not be put back/)
+    assert.match(message, /Mentat's content is in place/)
+    assert.ok(message.includes(path.join(dir, backup)), message)
   })
 })

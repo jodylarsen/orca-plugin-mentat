@@ -1613,9 +1613,14 @@ describe('agent plugins, review round 2: Mentat does not lose track of the rule 
 
   it('a stop before the settings file is written leaves an intent, which the next start drops', async () => {
     const w = ruleWorld()
+    const realWrite = w.setup.io.fs.write
+    w.setup.io.fs = { ...w.setup.io.fs }
     w.setup.io.allowRule!.files.replace = () => {
-      // The worker dies here: nothing after this is stored.
+      // The worker dies here: nothing after this is read or stored.
       w.stop.now = true
+      w.setup.io.fs.write = w.setup.io.allowRule!.files.read = () => {
+        throw new Error('killed')
+      }
       throw new Error('killed')
     }
     await installAgentPlugin(w.setup, 'antigravity')
@@ -1623,10 +1628,29 @@ describe('agent plugins, review round 2: Mentat does not lose track of the rule 
     assert.deepEqual(stored(w).antigravity?.headless?.wrote, [{ file: agyFile(w), made: AGY_MADE, pending: true }])
     // The next start, with nothing to keep current: the intent is settled against the file and goes.
     w.stop.now = false
-    w.setup.io.allowRule!.files.replace = nodeSettingsFiles.replace
+    w.setup.io.fs.write = realWrite
+    w.setup.io.allowRule!.files = { ...nodeSettingsFiles }
     await syncAgentPlugins(w.setup, { autoInstall: false })
     assert.equal(stored(w).antigravity?.headless?.wrote, undefined)
     assert.equal(readText(agyFile(w)), AGY_SETTINGS)
+  })
+
+  it('a write that failed is no intent: the rule the owner then adds by hand stays through a restart and Remove', async () => {
+    const w = ruleWorld()
+    w.setup.io.allowRule!.files.replace = () => {
+      throw new Error('EACCES: permission denied, open the temporary file')
+    }
+    const failed = await installAgentPlugin(w.setup, 'antigravity')
+    assert.match(failed.state.antigravity?.headless?.detail ?? '', /EACCES/)
+    assert.equal(stored(w).antigravity?.headless?.wrote, undefined)
+    // The owner adds the rule as the row says.
+    const byHand = `{\n  "model": "Gemini (Medium)",\n  "permissions": {\n    "allow": [\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`
+    write(agyFile(w), byHand)
+    w.setup.io.allowRule!.files.replace = nodeSettingsFiles.replace
+    const seen = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(seen.state.antigravity?.headless, { allowed: true, detail: '' })
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(agyFile(w)), byHand)
   })
 
   it('a stop between the settings write and the state write still leaves the rule known as Mentat\'s', async () => {

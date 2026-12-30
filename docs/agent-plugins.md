@@ -191,7 +191,10 @@ for Codex's file):
   `[plugins."mentat@mentat".mcp_servers.mentat]`, names `review_work` in that table's
   `disabled_tools`, or has an `enabled_tools` there without it, an approval allows nothing: no
   rule is written, the row says "cannot start a review" with that reason, also with the rule in
-  the file. (Codex 0.180.0 knows the three keys in that table: `codex mcp list` in a throwaway
+  the file. The names in the two lists are decoded as Codex decodes them (`"review\u005fwork"` is
+  the tool); a list Mentat cannot decode with certainty (a string over lines, an escape JSON does
+  not have, anything that is not a string) makes the file one Mentat cannot tell about, and
+  nothing is written. (Codex 0.180.0 knows the three keys in that table: `codex mcp list` in a throwaway
   `CODEX_HOME` refuses a wrong type for each and accepts a key it does not know.)
 - **When Mentat cannot tell.** A file it cannot read or follow, a form it does not write (below),
   another setting in the rule's own table, and a tool's record that cannot be read: the row says
@@ -214,12 +217,17 @@ for Codex's file):
   that carries the owner's Remove; when it cannot be stored, nothing is written. A stop at any
   point therefore leaves either no change, or a rule with an entry for it. An entry that is still
   `pending` is settled at the next look at the file, and at every start: the rule is there, so it
-  is Mentat's; it is not, so the entry goes. No rule is written or taken out while Mentat's own
+  is Mentat's; it is not, so the entry goes. A write that **failed** is another matter, since the
+  row then tells the owner how to add the rule by hand: the file is read again at once, and when
+  it is without the rule the intent is taken back, so a rule added later is the owner's. Only when
+  the file cannot be read then does the entry stay, marked `unsure`: a rule found there later is
+  never confirmed as Mentat's and never taken out; Remove says that it is still there and may be
+  the owner's. No rule is written or taken out while Mentat's own
   record cannot be read. A Remove pressed while the owner's Install runs stays stored when the
   Install ends, whether it went well or failed, so the next start leaves the tool alone.
 - **Taken out** is only a rule Mentat wrote: in Codex the lines from the rule's header to its key
-  (with a comment the owner put between them) and the empty line before them, in Antigravity the
-  one entry, and a list or a `permissions` only when Mentat made it and
+  (with a comment the owner put between them) and the empty line before them, in Antigravity one
+  entry (the first; an identical one beside it is the owner's and stays), and a list or a `permissions` only when Mentat made it and
   the removal leaves it empty. This happens on the owner's **Remove**, after the tool's own
   commands, also when one of them failed and also when the tool is gone from PATH (the rule needs
   no command); and when a start finds the plugin **gone from the tool's own record** (`agy plugin
@@ -253,7 +261,8 @@ for Codex's file):
   the second name still a name of it), renames, and then checks through the second name that
   what it replaced is still what it read. A save made **in place** in that last moment shows there:
   the other program's version is put back under the file's name, Mentat's change is not made, and
-  the row says so. A save found at either look stops the write. **Not found, and so a known
+  the row says so. When it cannot be put back, the second name is kept: it holds the other
+  program's save, Mentat's content is in the file, and the row names the kept file. A save found at either look stops the write. **Not found, and so a known
   limit:** a program that saves by putting a new file in the place (write and rename, as
   many programs do) in the moment between the last look and Mentat's rename, a few system
   calls long, loses that save; and where the file system makes no hard links (FAT, some network
