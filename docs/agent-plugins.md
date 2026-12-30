@@ -127,11 +127,95 @@ the owner.
 The path where the plugin was seen is kept in the tool's record as `toolRecord`, also through a
 run that fails.
 
+## Headless reviews: the allow rule for `review_work`
+
+A headless session cannot be asked for a permission, so Codex and Antigravity refuse the tool that
+starts a review. By the owner's decision (2026-12-30, issue #92) Mentat writes one allow rule, for
+the one tool `review_work`, into the settings of Codex and of Antigravity. No rule for `pr_open`,
+`tickets_publish` or any other tool, none for a whole server, and none for Claude Code.
+
+| | Codex (0.180.0) | Antigravity (1.6.6) |
+| --- | --- | --- |
+| File | `<CODEX_HOME or ~/.codex>/config.toml` | `~/.gemini/antigravity-cli/settings.json` |
+| The rule | the table `[plugins."mentat@mentat".mcp_servers.mentat.tools.review_work]` with the one line `approval_mode = "approve"` | the entry `"mcp(mentat_mentat/review_work)"` in the list `permissions.allow` |
+| Documented in | the configuration reference: `plugins.<plugin>.mcp_servers.<server>.tools.<tool>.approval_mode`, one of `auto`, `prompt`, `writes`, `approve` ("Per-tool approval behavior override for a plugin-provided MCP tool") | the tool's own refusal ("Add an allow-rule under permissions.allow in settings.json (e.g. mcp(<server>/<tool>))") and its changelog; the settings reference only names `permissions` |
+| Without the rule | `mcp: mentat/review_work (failed)`, "MCP tool call requires approval, but approval policy is never" | "a tool required the "mcp" permission that headless mode cannot prompt for, so it was auto-denied" and no output |
+| With the rule | `mcp: mentat/review_work (completed)`, `{"run_id":"…","status":"started"}` | `{"run_id":"…","status":"started"}` |
+| Another tool, with the rule | `pr_open` is still refused with the same words | `pr_open` is still denied with the same words |
+
+How this was found out (2026-12-30, Linux), each tool in a throwaway configuration with a copy of
+the plugin whose MCP entry pointed at a review configuration without reviewers, so that a permitted
+call returns a run id and the run ends `cannot-run`:
+
+- **Codex**, with `CODEX_HOME=<throwaway>` and the plugin installed there by the commands above:
+  `codex exec --sandbox read-only -c 'approval_policy="never"' --skip-git-repo-check "<call review_work once>"`.
+  The server of a plugin is not under `[mcp_servers]`, so `[mcp_servers.mentat.tools.review_work]`
+  is not its rule; the table under `plugins."mentat@mentat"` is. `codex plugin add` over an existing
+  install keeps the table. `codex plugin remove` takes it out together with
+  `[plugins."mentat@mentat"]`. The table alone, without the plugin's own table, does not load the
+  plugin (a session then has no `mentat` tools).
+- **Antigravity**, with `HOME=<throwaway>` and the plugin installed there:
+  `agy --no-server --print-timeout 240s -p "<call review_work once>"`. Tried one after another:
+  the rule in `~/.gemini/settings.json` (not read: still denied), `mcp(mentat/review_work)` in
+  `~/.gemini/antigravity-cli/settings.json` (does not match: still denied), and
+  `mcp(mentat_mentat/review_work)` in that file (permitted). Antigravity names a plugin's server
+  `<plugin>_<server>`. `agy plugin install` over an install and `agy plugin uninstall` both leave
+  `settings.json` as it is, so the rule stays until Mentat takes it out. Its changelog says that
+  project files under `~/.gemini/config/projects/` take precedence over this file; Mentat does not
+  look at them.
+
+Not tried: Windows and macOS, Codex's `[mcp_servers.<name>.tools.<tool>]` form (the plugin does not
+use it), and whether Antigravity creates `settings.json` by itself (a throwaway home had none after
+a headless run).
+
+What Mentat does with it (`src/agent-plugin-allow-rule.ts`):
+
+- **When.** After a tool's install or refresh went well, after the owner's Install, and at every
+  start for a tool that has this Mentat's plugin with the review tools while **Install the Mentat
+  plugin into agent tools** is on. So a rule the owner deleted by hand **comes back at the next
+  start**, the way a changed copy does. To keep the plugin and have no rule, say so in the file,
+  which Mentat then leaves alone: in Codex give the table another value
+  (`approval_mode = "prompt"`), in Antigravity put `mcp(mentat_mentat/review_work)` under
+  `permissions.deny` or `permissions.ask`. Or switch the setting off.
+- **Only for a plugin that is there.** The rule is written only when the tool's own record shows
+  the plugin (see above), in Codex only when the file has the table `[plugins."mentat@mentat"]`
+  itself (a rule cannot be added to an inline table), and never for a plugin installed without the
+  review tools.
+- **Remove** takes out the rule Mentat wrote, and only that: in Codex the two lines and the empty
+  line before them, in Antigravity the one entry (and a list and a `permissions` that the removal
+  leaves empty). It runs after the tool's own removal commands, also when one of them failed. A
+  setting of the owner's own for the tool stays, without a word.
+- **How the file is changed.** Read, changed in that one place, written to a temporary file in the
+  same folder with the file's mode, and renamed over it, only while the file still holds the bytes
+  that were read. Codex's file is edited by line and every other byte stays: the table is added at
+  the end, in the file's line ends. Antigravity's is parsed and written back with the file's
+  indentation, line ends, final newline and escapes (`<`, `>` and `&` as `\u003c`… when the file has
+  them so), and only when writing the unchanged settings that way gives the file back byte for
+  byte. A compact file, a list on one line, a key twice or a number written `1.0` is therefore not
+  changed.
+- **What is left untouched.** A file that is missing (Mentat never creates a settings file; for
+  Antigravity the card says so), a link, a folder, a file of another user, one over 4 MiB or not
+  UTF-8, JSON that cannot be parsed or has another shape, a file that says something else about
+  the tool, and a file that changed while Mentat was writing. Each is a problem on that tool's row,
+  with the rule to add by hand unless the file already holds the owner's own setting; the plugin stays installed, and the other tools are not held up.
+- **A second run writes nothing** while the rule is there.
+
+The same wrapper limit as for the tool's record applies: the file is the one the worker's
+environment names. Where an account wrapper gives Codex another `CODEX_HOME`, the file Mentat sees
+has no plugin table and no rule is written.
+
+**Found on the way, not changed here:** with `approval_policy="never"` Codex 0.180.0 runs `pr_body`
+without any rule (the call reached the server), and refuses `pr_open` and `review_work`. It seems
+to ask only for tools marked open-world; `task_create`, `task_update` and `task_plan` are marked
+like `pr_body` and were not tried.
+
 ## The state file
 
 `<state folder>/agent-plugins.json`, written atomically and readable by the owner only. For each
 agent tool: `found`, `executable`, `status` (`installed`, `failed`, `not-found`, `removed`, `off`),
-`treeHash`, `pluginVersion`, `hasTools`, `detail` (the last problem), `at` and `toolRecord`;
+`treeHash`, `pluginVersion`, `hasTools`, `detail` (the last problem), `at`, `toolRecord` and, for
+Codex and Antigravity, `headless` (`allowed`, and `detail`: why the allow rule could not be written
+or taken out);
 `removedByOwner` is set by the card's Remove, or when the plugin was removed in the tool itself,
 and cleared by the card's Install.
 
@@ -175,7 +259,8 @@ later write wins for the tools it looked at. Within one worker every run goes th
 ## The card
 
 One row per agent tool: its state in words, the installed plugin version, whether it has the
-review tools, the last problem, and **Install** (or **Reinstall**) and **Remove**. Remove asks for
+review tools, for Codex and Antigravity whether headless sessions may start a review, the last
+problem, and **Install** (or **Reinstall**) and **Remove**. Remove asks for
 a second press. Install on a tool that was not found looks for it on PATH again. The handlers
 `agentPlugins.install` and `agentPlugins.remove` take `{ agent }`, one of `claude`, `codex`,
 `antigravity`; `agentPlugins.setAutoInstall` takes `{ enabled }`. None takes a path or a command.
@@ -207,6 +292,9 @@ a second press. Install on a tool that was not found looks for it on PATH again.
 - `src/agent-plugin-copy.ts`: the copy, the hash, the MCP entry.
 - `src/agent-plugins.ts`: the fixed list of agent tools, the command plan, the state, the runner
   with injectable I/O, the view.
+- `src/agent-plugins-view.ts`: the card's view of the stored state.
+- `src/agent-plugin-allow-rule.ts`: the allow rule for `review_work`: the rule, the readers and
+  editors of the two settings files, the file view.
 - `src/agent-plugin-records.ts`: each tool's own record of the plugin: where it is, the parsers.
 - `src/agent-plugins-node.ts`: the real PATH lookup and process runner.
 - `src/agent-plugins-service.ts`: the worker's side: one queue, the log, the snapshot's view.
