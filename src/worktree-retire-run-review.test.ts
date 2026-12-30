@@ -75,7 +75,7 @@ describe('retiring a review worktree', () => {
     const out = await apply(d)
     assert.equal(out.failures, 0)
     assert.deepEqual(calls.moves.map((m) => [...m.entries]), [['out/', 'notes.md', 'cache.bin']])
-    assert.deepEqual(rms(calls), [['worktree', 'rm', '--worktree', `id:r::${REV.path}`, '--delete-branch']])
+    assert.deepEqual(rms(calls), [['worktree', 'rm', '--worktree', `id:r::${REV.path}`, '--delete-branch', '--environment', 'local']])
     assert.deepEqual(calls.order, ['move', 'rm'])
     assert.match(calls.backlog[0], /detached review worktree, by its review record.*3 untracked or ignored path\(s\) moved to \/q\/ocuio-review-1/)
     assert.deepEqual(calls.removed, [REV.path])

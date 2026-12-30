@@ -288,7 +288,7 @@ action is due, subject to the guards in §4.2.
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused; comes before 3, not before 3a or 4 | `paused` | `paused` | none; never in the supervisor's check (§4.5) |
 | 5a | Every criterion met or merged without it (§3), session still open, and this work, work on an earlier branch of the session or work of another session in the same worktree was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list, unless only another session's merge is waited for (§3) |
-| 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 or guard 13 (§4.2) hold it |
+| 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | ask once per tip for the full `cleanup-merged-worktree` skill after the driver and retirement checks (§4.2) |
 | 7 | Every criterion met or merged without it. For a session that is listed and can be reached, rules 9 to 12 come before it; a question in the agent's last messages (14) does not | `done` | `done` | none |
 | 8 | Session not listed or not reachable, and a criterion is known to be unmet, or what is not known can never be read (no forge set up, no CI) | `session_lost` | `session-lost` | escalate |
 | 8a | As 8, no criterion is known to be unmet, and one is not known because its fact was not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
@@ -487,6 +487,17 @@ reason and, once per facts key, the journal gets a `would` entry.
     Else a question at an end nobody saw may be open, so the chat gets no message, whatever the step and also with
     `driverDriveChats` on, and `held` says why the message is not known. The state stays what the facts say. Like the other guards on the session it holds a gate run too, as a question that is
     seen does.
+
+15. Before an `exit-routine` nudge the runner checks [retirement](worktree-retire.md) for that session's
+    worktree, branch and commit (`retirement`). Only the driven session counts as finished. A blocker or
+    unreadable check leaves a held journal entry and the nudge available for a later pass. This happens
+    during the second look (§7), after the forge read and before the final check of the session,
+    draft and settings. Observe mode simulates the same checks without sending.
+
+The single exit nudge asks the owning session to run the full `cleanup-merged-worktree` skill. It asks
+the session to update memories, backlog, and tickets before preserving files and removing the worktree
+and merged branch. The driver sends only the nudge. It never closes the session or retries a possibly
+delivered request. To disable this automatic request, include `exit-routine` in `driverDisabledRules`.
 
 **Merges are off by default.** The kind `merge` has a setting of its own, `driverNudgeMerge`, off until
 the owner turns it on, whatever `driverDisabledRules` says. The default criteria check commits, CI and

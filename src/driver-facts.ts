@@ -103,7 +103,13 @@ function namesOf(a: Json, handle: string | undefined): Pick<SessionIdentity, 'ha
   const agent = str(a.agent)
   const label = str(a.title) ?? str(a.workspace)
   const paneKey = str(a.paneKey)
-  return { ...(handle ? { handle } : {}), ...(agent ? { agent } : {}), ...(label ? { label } : {}), ...(paneKey ? { paneKey } : {}) }
+  return { ...(handle ? { handle } : {}), ...(agent ? { agent } : {}), ...(label ? { label } : {}), ...(paneKey?.trim() ? { paneKey } : {}) }
+}
+
+/** How Orca addresses the session, or null when it has no address. */
+export function addressOf({ kind, handle, sessionId }: SessionIdentity): string | null {
+  if (kind === 'terminal') return handle || null
+  return sessionId ? `orca_session_id:${sessionId}` : null
 }
 
 /**

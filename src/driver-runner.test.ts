@@ -38,6 +38,55 @@ function setup(...list: Array<[FakeSession, FakeTree]>) {
 }
 
 describe('what a pass sends', () => {
+  it('requests full session cleanup once per merged tip, only after retirement and the final driver check', async () => {
+    const { world, pass, journal, dir } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    const checked: string[][] = []
+    const held = await pass({ retirementProblem: async (who, branch, tip) => {
+      checked.push([who.sessionId, who.worktreePath, branch, tip])
+      return 'retirement held: ignored-files'
+    } })
+    assert.deepEqual(checked, [['s1', '/work/s1', 'feat-x', TIP]])
+    assert.equal(journal('nudge').at(-1)?.guard, 'retirement')
+    assert.match(held.view.sessions[0].held ?? '', /ignored-files/)
+    assert.match(journal('nudge').at(-1)?.detail ?? '', /ignored-files/)
+    assert.equal(recordOf(dir, 's1').intent, null)
+    await pass({ retirementProblem: undefined })
+    await pass({ retirementProblem: async () => { throw new Error('unavailable') } })
+    assert.equal(world.sent.length, 0)
+    assert.equal(recordOf(dir, 's1').work?.exitAskedTip, undefined)
+    await pass()
+    world.now += HOUR
+    await pass()
+    assert.equal(world.sent.length, 1)
+    assert.match(world.sent[0].body, /entire Mentat cleanup-merged-worktree skill.*removal/)
+    assert.match(world.sent[0].body, /update memories, backlog, and tickets/)
+    assert.ok(world.sent[0].body.includes(TIP))
+    assert.equal(recordOf(dir, 's1').work?.exitAskedTip, TIP)
+  })
+
+  it('checks driver holds again after the slow retirement read', async () => {
+    const { world, pass } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    await pass({ retirementProblem: async () => {
+      world.settingsNow = actSettings({ driverMode: 'off' })
+      return null
+    } })
+    assert.equal(world.sent.length, 0)
+  })
+
+  it('sees a retirement hold added while the driver was confirming the merge', async () => {
+    const { world, deps, pass, journal } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    let reads = 0
+    await pass({
+      prLookup: async (...args) => { reads++; return deps.prLookup(...args) },
+      retirementProblem: async () => reads >= 2 ? 'retirement held: hold' : null
+    })
+    assert.equal(world.sent.length, 0)
+    assert.equal(journal('nudge').at(-1)?.guard, 'retirement')
+  })
+
   for (const tracks of [null, 'origin/main']) {
     it(`asks for no push of a branch that origin has at the tip, and for one that it lacks: tracks ${tracks ?? 'nothing'}`, async () => {
       const { dir, world, pass } = setup([session('s1'), tree({ tracks })], [session('s2'), tree({ tracks, upstream: null, ahead: null })])

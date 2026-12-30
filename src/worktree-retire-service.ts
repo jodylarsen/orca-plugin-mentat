@@ -9,16 +9,19 @@
  *   orca plugin dev request <plugin-key> mentat.retireWorktrees --data '{"callerPath":"/abs/own/worktree"}'
  *   ... --data '{"callerPath":"...","apply":true,"planHash":"<from the dry run>","finished":["repo/name"]}'
  */
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type { FactDeps } from './driver-pass-facts'
 import { nodeGitRunner, type GitRunner } from './driver-git'
 import { errorText } from './driver-scrub'
 import { callerProblem } from './setting-change'
 import { readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
 import { DEFAULT_QUIET_MS, parseWorktrees } from './worktree-retire'
+import type { WorktreeRow } from './worktree-retire'
 import { readGitView } from './worktree-retire-git'
-import { checkRequest, runRetirement, type RetireDeps, type RetireOutcome, type RetireRequest } from './worktree-retire-run'
+import { checkRequest, retirementProblem, runRetirement, type RetireDeps, type RetireOutcome, type RetireRequest } from './worktree-retire-run'
 import { moveToQueue } from './worktree-review-move'
 import { REVIEW_RECORD_DIR, checkRecordInput, ensureMarker, readReviewRecords, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
 
@@ -29,6 +32,8 @@ export type RetireAnswer = ({ ok: boolean } & RetireOutcome) | { ok: false; erro
 
 export interface RetireServiceDeps {
   cli: CliRunner
+  supervisorHandle?: RetireDeps['supervisorHandle']
+  sessionHolds?: RetireDeps['sessionHolds']
   paths: SupervisorPaths
   /** The user's home folder; the backlog is `<home>/reports/orca-backlog.md`. */
   home?: string
@@ -91,6 +96,8 @@ export interface ScheduledRun {
 }
 
 export type RetireHandler = ((input: unknown, context: unknown) => Promise<RetireAnswer>) & {
+  /** The driver's read-only check of one session, never a batch apply. */
+  retirementProblem: NonNullable<FactDeps['retirementProblem']>
   /** One run of the schedule: plans review worktrees only and applies exactly that plan. No caller and no owner's list. */
   /** `stillEnabled` is asked again before the apply, so a setting turned off while the plan was made stops the run. */
   runScheduled: (stillEnabled?: () => boolean) => Promise<ScheduledRun>
@@ -100,11 +107,28 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
   let running = false
   const home = deps.home ?? os.homedir()
   const recordDir = path.join(deps.paths.stateDir, REVIEW_RECORD_DIR)
+  // The driver has its own durable exitAskedTip. A CLI handoff also needs to survive a restart
+  // and a lost receipt, including when the session had no driver record at the time.
+  const requests = path.join(deps.paths.stateDir, 'cleanup-requests')
+  const requestFile = (row: WorktreeRow, tip: string): string => {
+    const key = JSON.stringify([row.id, row.instanceId, row.branch, tip])
+    return path.join(requests, createHash('sha256').update(key).digest('hex'))
+  }
   let lastRecordTrouble = ''
   let lastUnjudged = ''
   let lastApplyTrouble = ''
   const run: RetireDeps = {
     cli: deps.cli,
+    supervisorHandle: deps.supervisorHandle,
+    sessionHolds: deps.sessionHolds,
+    cleanupRequested: (row, tip) => fs.statSync(requestFile(row, tip), { throwIfNoEntry: false }) !== undefined,
+    claimCleanup: (row, tip) => {
+      fs.mkdirSync(requests, { recursive: true, mode: 0o700 })
+      // Exclusive creation is the entire write. Never repeat a request that may have reached Orca.
+      const file = requestFile(row, tip)
+      fs.writeFileSync(file, '', { flag: 'wx', mode: 0o600 })
+      return () => fs.unlinkSync(file)
+    },
     git: deps.git ?? nodeGitRunner,
     gitView: deps.gitView ?? readGitView,
     realPath: deps.realPath ?? ((p) => fs.realpathSync.native(p)),
@@ -182,7 +206,12 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
       running = false
     }
   }
-  return Object.assign(handler, { runScheduled })
+  const checkSession: RetireHandler['retirementProblem'] = async (who, branch, tip) => {
+    if (running) return 'another retirement run is in progress'
+    const problem = await retirementProblem(run, who, branch, tip)
+    return running ? 'another retirement run is in progress' : problem
+  }
+  return Object.assign(handler, { runScheduled, retirementProblem: checkSession })
 }
 
 export type RecordAnswer = { ok: true; file: string } | { ok: false; error: string }

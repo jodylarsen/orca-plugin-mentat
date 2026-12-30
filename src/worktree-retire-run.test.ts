@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { GitRunner } from './driver-git'
 import type { GitView } from './worktree-retire'
-import { checkRequest, runRetirement, type RetireDeps } from './worktree-retire-run'
+import { checkRequest, retirementProblem, runRetirement, type RetireDeps } from './worktree-retire-run'
 
 const TIP = 'a'.repeat(40)
 const MAIN = 'b'.repeat(40)
@@ -15,6 +15,7 @@ const WT_B = { path: '/w/p/b', repo: 'p', displayName: 'b' }
 const WT_ME = { path: '/w/me', repo: 'p', displayName: 'me' }
 const TERM_A = { handle: 'term_x', worktreePath: '/w/p/a', title: 't', connected: false, orphaned: false }
 const LIVE_A = { handle: 'term_live', worktreePath: '/w/p/a', title: 'agent', connected: true, orphaned: false }
+const OWNER = { address: 'term_live', orcaSessionId: 'owner', state: 'done', hasLivePty: true }
 
 interface Calls {
   cli: string[][]
@@ -37,6 +38,7 @@ function deps(over: Over = {}): { d: RetireDeps; calls: Calls } {
       const key = args.slice(0, 2).join(' ')
       if (over.fail && args.join(' ').includes(over.fail)) throw new Error('refused by Orca')
       if (key === 'worktree ps') return over.ps ?? ps([WT_A, WT_B, WT_ME])
+      if (key === 'terminal read') return { terminal: { source: 'screen' } }
       if (key === 'terminal list') return { terminals: typeof over.terminals === 'function' ? over.terminals() : (over.terminals ?? []) }
       if (key === 'orchestration inbox') {
         if (over.inbox instanceof Error) throw over.inbox
@@ -102,7 +104,268 @@ describe('checkRequest', () => {
   })
 })
 
+describe('the driver retirement check', () => {
+  const who = { key: 'local:owner', host: 'local', sessionId: 'owner', kind: 'terminal' as const, handle: OWNER.address, project: 'p', worktreePath: WT_A.path }
+  const owned = { ...WT_A, agents: [OWNER] }
+  it('reads git only for the named worktree and never sends, closes or removes anything', async () => {
+    const { d, calls } = deps({ ps: ps([owned, WT_B]), terminals: [LIVE_A, TERM_A] })
+    const git = d.gitView
+    const paths: string[] = []
+    d.gitView = (runner, folder) => { paths.push(folder); return git(runner, folder) }
+    assert.equal(await retirementProblem(d, who, 'a', TIP), null)
+    assert.deepEqual(paths, [WT_A.path])
+    assert.deepEqual(calls.cli.map((c) => c.slice(0, 2).join(' ')), ['worktree ps', 'terminal list', 'orchestration inbox'])
+    for (const args of calls.cli) assert.equal(args[args.indexOf('--environment') + 1], 'local')
+    assert.deepEqual(calls.backlog, [])
+    for (const other of [{ sessionId: 'other' }, { handle: 'term_other' }, { worktreePath: WT_B.path }, { host: 'remote' }]) {
+      assert.ok(await retirementProblem(d, { ...who, ...other }, 'a', TIP))
+    }
+    assert.ok(await retirementProblem(d, who, 'b', TIP))
+    assert.ok(await retirementProblem(d, who, 'a', MAIN))
+    d.readHolds = () => ['p/a']
+    assert.match(await retirementProblem(d, who, 'a', TIP) ?? '', /hold/)
+  })
+
+  it('cannot bypass retirement blockers, grant an override or target a shell or a sleeping worker', async () => {
+    for (const over of [
+      { merged: false }, { inbox: new Error('unavailable') }, { ps: ps([{ ...owned, repo: 'ITMC' }]) },
+      { ps: ps([{ ...owned, agents: [{ ...OWNER, state: 'working' }] }]) }, { ps: ps([WT_A]) },
+      { terminals: [LIVE_A, { ...LIVE_A, handle: 'term_other' }] }
+    ]) {
+      const { d } = deps({ ps: ps([owned]), terminals: [LIVE_A], ...over })
+      assert.ok(await retirementProblem(d, who, 'a', TIP))
+    }
+  })
+
+  it('accepts an exact fast-forward merge only for the verified owner of a used branch', async () => {
+    const { d } = deps({ ps: ps([owned]), terminals: [LIVE_A] })
+    const read = d.gitView
+    for (const hasOwnWork of [true, false, null]) {
+      d.gitView = async (git, folder) => ({ ...await read(git, folder), liveBaseTip: TIP, baseRefTip: TIP, hasOwnWork })
+      assert.equal((await retirementProblem(d, who, 'a', TIP)) === null, hasOwnWork === true)
+      assert.ok(await retirementProblem(d, { ...who, sessionId: 'other' }, 'a', TIP))
+    }
+  })
+
+  it('treats an empty pane as absent and checks any non-empty pane', async () => {
+    for (const paneKey of ['', '   ', 'different']) {
+      const { d } = deps({ ps: ps([{ ...WT_A, agents: [{ ...OWNER, paneKey }] }]), terminals: [LIVE_A] })
+      assert.equal(await retirementProblem(d, who, 'a', TIP) === null, paneKey !== 'different')
+    }
+  })
+
+  it('does not use a paired host listing to address a local terminal', async () => {
+    const { d } = deps({ ps: ps([{ ...owned, hostId: 'remote' }]), terminals: [LIVE_A] })
+    await assert.rejects(retirementProblem(d, who, 'a', TIP), /local/)
+  })
+})
+
 describe('runRetirement', () => {
+  it('shows the owning session in the dry run and hands it the entire cleanup skill before any cleanup', async () => {
+    const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [OWNER] }, WT_ME]), terminals: [LIVE_A, TERM_A] })
+    d.supervisorHandle = () => 'term_supervisor'
+    const inner = d.cli
+    const mail: string[] = []
+    d.cli = async (args, options) => {
+      const result = await inner(args, options)
+      if (args[1] !== 'send') return result
+      mail.push(options?.stdin ?? '')
+      return { messageId: 'msg_1' }
+    }
+    const extra = { finished: ['p/a'] }
+    const seen = await dry(d, extra)
+    assert.match(seen.report, /cleanup-merged-worktree.*term_live/)
+    assert.equal(mail.length, 0)
+    const out = await runRetirement(d, checkRequest({ ...req, ...extra, apply: true, planHash: seen.planHash }))
+    assert.equal(out.failures, 0)
+    assert.deepEqual(calls.cli.filter((c) => c[1] === 'send'), [[
+      'orchestration', 'send', '--environment', 'local', '--from', 'term_supervisor', '--to', 'term_live',
+      '--type', 'handoff', '--subject', 'Run cleanup-merged-worktree', '--body-file', '-'
+    ]])
+    assert.equal(mail.length, 1)
+    assert.match(mail[0], /cleanup-merged-worktree/)
+    assert.match(mail[0], /update memories, backlog, and tickets/)
+    assert.ok(mail[0].includes(TIP))
+    assert.match(mail[0], /worktree "\/w\/p\/a".*branch "a".*session "owner"/)
+    assert.match(out.report, /SENT.*term_live/)
+    assert.equal(out.applied[0].removed, undefined)
+    assert.equal(closeCalls(calls).length + rmCalls(calls).length, 0)
+    assert.doesNotMatch(calls.backlog.join(''), /RETIRED/)
+  })
+
+  it('binds the plan to the agent and instance, even at the same path, handle and tip', async () => {
+    for (const replacement of [
+      { agents: [{ ...OWNER, orcaSessionId: 'other' }] }, { agents: [] }, { worktreeInstanceId: 'other' }
+    ]) {
+      const row = { ...WT_A, agents: [OWNER], worktreeInstanceId: 'first' }
+      const { d, calls } = deps({ ps: ps([row, WT_ME]), terminals: [LIVE_A] })
+      d.supervisorHandle = () => 'term_supervisor'
+      const finished = ['p/a']
+      const { planHash } = await dry(d, { finished })
+      const request = checkRequest({ ...req, finished, apply: true, planHash })
+      const inner = d.cli
+      let n = 0
+      d.cli = async (args) => args[1] === 'ps' && ++n > 1 ? ps([{ ...row, ...replacement }, WT_ME]) : inner(args)
+      const result = await runRetirement(d, request)
+      assert.match(result.applied[0].error ?? '', /changed since the plan/)
+      await assert.rejects(runRetirement(d, request), /not the one you were shown/)
+      assert.ok(!calls.cli.some((c) => ['send', 'close', 'rm'].includes(c[1])))
+    }
+  })
+
+  it('never substitutes direct cleanup for missing, ambiguous or unsafe recipients', async () => {
+    for (const agents of [
+      [{ ...OWNER, state: 'working' }], [OWNER, { ...OWNER, address: 'orca_session_id:chat', orcaSessionId: 'chat', hasLivePty: false }],
+      [{ ...OWNER, address: '@all' }], [{ ...OWNER, address: undefined }], [{ ...OWNER, address: 'term_elsewhere' }],
+      [{ state: 'done', orcaSessionId: 'owner' }], [{ state: 'done', orcaSessionId: 'owner', address: null }],
+      [{ state: 'done', address: 'orca_session_id:other', orcaSessionId: 'owner' }]
+    ]) {
+      const { d, calls } = deps({ ps: ps([{ ...WT_A, agents }, WT_ME]), terminals: [LIVE_A] })
+      d.supervisorHandle = () => 'term_supervisor'
+      const out = await apply(d, { finished: ['p/a'] })
+      assert.match(out.report, /KEEP\s+p\/a/)
+      assert.ok(!calls.cli.some((c) => ['send', 'close', 'rm'].includes(c[1])))
+    }
+  })
+
+  it('holds a terminal with a draft or unreadable screen, including a draft added after planning', async () => {
+    for (const screen of [{ source: 'screen', draft: 'unfinished' }, {}]) {
+      const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [OWNER] }, WT_ME]), terminals: [LIVE_A] })
+      const cli = d.cli
+      let reads = 0
+      d.cli = async (args) => args[1] === 'read' && ++reads === 3 ? { terminal: screen } : cli(args)
+      const out = await apply(d, { finished: ['p/a'] })
+      assert.match(out.report, /changed since the plan: draft/)
+      assert.ok(!calls.cli.some((a) => ['send', 'rm', 'close'].includes(a[1])))
+    }
+  })
+
+  it('rechecks the draft after the last slow session read', async () => {
+    const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [OWNER] }, WT_ME]), terminals: [LIVE_A] })
+    d.supervisorHandle = () => 'term_sup'
+    let checked = 0
+    d.sessionHolds = () => { checked++; return undefined }
+    const cli = d.cli
+    d.cli = async (args) => args[1] === 'read' && checked >= 3 ? { terminal: { source: 'screen', draft: 'wait' } } : cli(args)
+    const result = await apply(d, { finished: ['p/a'] })
+    assert.match(result.report, /draft/)
+    assert.ok(!calls.cli.some((a) => a[1] === 'send'))
+  })
+
+  it('refuses malformed host IDs without filtering out potential blockers', async () => {
+    for (const hostId of [null, '', '  ', false, 4, 'local ', 'ssh:', 'runtime:%zz']) {
+      await assert.rejects(dry(deps({ terminals: [{ ...LIVE_A, hostId }] }).d), /host/i)
+      await assert.rejects(dry(deps({ ps: ps([WT_ME, { ...WT_A, hostId }]) }).d), /host/i)
+    }
+  })
+
+  it('directly retires only explicitly finished, proven disconnected terminal sessions', async () => {
+    const gone = { ...OWNER, hasLivePty: false }
+    for (const terminal of [{ ...LIVE_A, connected: false }, LIVE_A, undefined]) {
+      const { d } = deps({ ps: ps([{ ...WT_A, agents: [gone] }, WT_ME]), terminals: terminal ? [terminal] : [] })
+      assert.match((await dry(d)).report, /KEEP.*p\/a/)
+      const named = await dry(d, { finished: ['p/a'] })
+      assert.match(named.report, terminal?.connected === false ? /RETIRE p\/a/ : /KEEP.*p\/a/)
+      const result = await apply(d, { finished: ['p/a'] })
+      assert.equal(result.applied.some((a) => a.removed), terminal?.connected === false)
+    }
+    const unknown = deps({ ps: ps([{ ...WT_A, agents: [{ ...gone, hasLivePty: undefined }] }, WT_ME]), terminals: [{ ...LIVE_A, connected: false }] })
+    assert.match((await dry(unknown.d, { finished: ['p/a'] })).report, /KEEP.*p\/a/)
+  })
+
+  it('keeps proof of the disconnected owner until worktree removal, even when close drops a terminal', async () => {
+    const row = { ...WT_A, agents: [{ ...OWNER, hasLivePty: false, paneKey: 'tab:leaf' }] }
+    const terminals = [{ ...LIVE_A, connected: false }, TERM_A]
+    const { d, calls } = deps({ ps: ps([row, WT_ME]), terminals })
+    const cli = d.cli
+    d.cli = async (args) => {
+      if (args[1] === 'close') terminals.splice(terminals.findIndex((t) => args.includes(t.handle)), 1)
+      return cli(args)
+    }
+    const notice = /disconnected term_live .*session owner.*tab:leaf/
+    assert.match((await dry(d, { finished: ['p/a'] })).report, notice)
+    const out = await apply(d, { finished: ['p/a'] })
+    assert.equal(out.applied[0].removed, true)
+    assert.match(calls.backlog[0], notice)
+    assert.deepEqual(out.applied[0].closed, [TERM_A.handle])
+    assert.equal(rmCalls(calls).length, 1)
+  })
+
+  it('rejects a replaced or reconnected disconnected owner through the final read', async () => {
+    for (const change of ['session', 'pane', 'reconnected']) {
+      const agent = { ...OWNER, hasLivePty: false, paneKey: 'p1' }
+      const terminal = { ...LIVE_A, connected: false }
+      const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [agent] }, WT_ME]), terminals: [terminal] })
+      const finished = ['p/a']
+      const { planHash } = await dry(d, { finished })
+      const request = checkRequest({ ...req, finished, apply: true, planHash })
+      const cli = d.cli
+      let n = 0
+      d.cli = async (args) => {
+        if (args[1] === 'ps' && ++n === 3) {
+          if (change === 'session') agent.orcaSessionId = 'different'
+          if (change === 'pane') agent.paneKey = 'other'
+          if (change === 'reconnected') terminal.connected = true
+        }
+        return cli(args)
+      }
+      const out = await runRetirement(d, request)
+      assert.match(out.applied[0].error ?? '', /changed since the plan/)
+      await assert.rejects(runRetirement(d, request), /not the one you were shown/)
+      assert.equal(closeCalls(calls).length + rmCalls(calls).length, 0)
+    }
+  })
+
+  it('keeps unrelated local work when a listing also contains a paired host', async () => {
+    const { d } = deps({ ps: ps([WT_A, { ...WT_A, hostId: 'runtime:paired' }, WT_ME]), terminals: [{ ...LIVE_A, hostId: 'runtime:paired' }] })
+    assert.match((await dry(d)).report, /RETIRE p\/a/)
+  })
+
+  it('holds a sessionless worktree with a receipt until explicitly named finished', async () => {
+    const { d } = deps({ ps: ps([WT_A, WT_ME]) })
+    d.cleanupRequested = () => true
+    assert.match((await dry(d)).report, /KEEP.*cleanup-requested/)
+    assert.match((await dry(d, { finished: ['p/a'] })).report, /RETIRE p\/a/)
+  })
+
+  it('leaves the session and all terminals alone on an absent sender, self-send, refusal or missing receipt', async () => {
+    for (const from of ['', OWNER.address, 'refused', 'unknown']) {
+      const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [OWNER] }, WT_ME]), terminals: [LIVE_A, TERM_A], fail: from === 'refused' ? 'orchestration send' : undefined })
+      d.supervisorHandle = () => from
+      const out = await apply(d, { finished: ['p/a'] })
+      assert.equal(out.failures, 1)
+      assert.equal(calls.cli.filter((c) => c[1] === 'send').length, from === 'refused' || from === 'unknown' ? 1 : 0)
+      assert.equal(closeCalls(calls).length + rmCalls(calls).length + calls.backlog.length, 0)
+    }
+  })
+
+  it('stops a chat handoff for an open ask, a stale hold check or a new blocker on the last look', async () => {
+    const chat = { state: 'done', address: 'orca_session_id:owner', orcaSessionId: 'owner' }
+    for (const issue of ['question', 'unread', 'held', 'dirty']) {
+      const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [chat] }, WT_ME]) })
+      d.supervisorHandle = () => 'term_supervisor'
+      const { planHash } = await dry(d)
+      const inner = d.gitView
+      let reads = 0
+      d.gitView = async (git, p) => {
+        const view = await inner(git, p)
+        if (p === WT_A.path && ++reads === 2) {
+          if (issue === 'unread') d.sessionHolds = () => ({ error: 'holds unavailable' })
+          if (issue === 'held') d.readHolds = () => ['p/a']
+          if (issue === 'dirty') return { ...view, dirty: 1 }
+          if (issue === 'question') {
+            const cli = d.cli
+            d.cli = async (args) => args[1] === 'inbox' ? { messages: [{ id: 'msg_1', from: chat.address, to: 'term_sup' }] } : cli(args)
+          }
+        }
+        return view
+      }
+      const result = await runRetirement(d, checkRequest({ ...req, apply: true, planHash }))
+      assert.match(result.applied[0].error ?? '', /open-ask|hold|dirty/, issue)
+      assert.ok(!calls.cli.some((c) => ['send', 'close', 'rm'].includes(c[1])))
+    }
+  })
+
   it('is a dry run by default: it changes nothing, says so and prints the plan hash', async () => {
     const { d, calls } = deps()
     const out = await dry(d)
@@ -116,8 +379,8 @@ describe('runRetirement', () => {
   it('on apply closes the disconnected terminals, removes with an exact selector and never forces, then logs', async () => {
     const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: [TERM_A] })
     const out = await apply(d)
-    assert.deepEqual(closeCalls(calls), [['terminal', 'close', '--terminal', 'term_x']])
-    assert.deepEqual(rmCalls(calls), [['worktree', 'rm', '--worktree', 'id:r::/w/p/a', '--delete-branch']])
+    assert.deepEqual(closeCalls(calls), [['terminal', 'close', '--terminal', 'term_x', '--environment', 'local']])
+    assert.deepEqual(rmCalls(calls), [['worktree', 'rm', '--worktree', 'id:r::/w/p/a', '--delete-branch', '--environment', 'local']])
     assert.ok(!calls.cli.flat().includes('--force'))
     assert.equal(out.applied[0].ok, true)
     assert.equal(out.applied[0].removed, true)
@@ -469,7 +732,7 @@ describe('runRetirement', () => {
     assert.equal(closeCalls(dryRun.calls).length, 0)
     const live = deps({ ps: ps([WT_A, WT_ME]), terminals: [orphan] })
     await apply(live.d)
-    assert.ok(live.calls.cli.some((c) => c.join(' ') === 'terminal close --terminal term_o'))
+    assert.ok(live.calls.cli.some((c) => c.join(' ') === 'terminal close --terminal term_o --environment local'))
 
     let reconnected = false
     const racing = deps({ ps: ps([WT_ME]), terminals: () => [{ ...orphan, connected: reconnected }] })
@@ -487,7 +750,7 @@ describe('runRetirement', () => {
     const seen = await dry(d)
     assert.deepEqual(seen.plan.orphans.map((o) => o.handle), ['o_free'])
     await runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash }))
-    assert.deepEqual(closeCalls(calls), [['terminal', 'close', '--terminal', 'o_free']])
+    assert.deepEqual(closeCalls(calls), [['terminal', 'close', '--terminal', 'o_free', '--environment', 'local']])
   })
 
   it('does not close an orphan that reconnected between the plan and the close', async () => {

@@ -72,7 +72,7 @@ import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } 
 import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses } from './driver-held-sessions'
 import { isPausedAsWorker } from './driver-facts'
 import { withProjects } from './coordinator-links'
-import { changeDriverMode, holdsAsStored, registerDriverHandlers, setupDriver } from './driver-wiring'
+import { changeDriverMode, holdsAsStored, readHolds, retirementHolds, registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
@@ -660,13 +660,23 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     void orca.storage.set(WAKE_WARNING_STORAGE_KEY, '').catch(logFailure('Could not clear wake warning'))
   }
 
-  /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */
-  const driver = setupDriver({
+  const sessionSources = {
     settings: () => settings,
     paths: () => paths,
     cli,
-    supervisorHandle: () => (supervisorKnown ? resolvedSupervisorHandle : null),
-    readStored: (key) => orca.storage.get(key),
+    supervisorHandle: () => !disposed && supervisorKnown ? resolvedSupervisorHandle : null,
+    readStored: (key: string) => orca.storage.get(key)
+  }
+  const retireWorktrees = createRetireService({
+    cli, paths: basePaths, logError, quietHours: () => settings.retireReviewQuietHours ?? 24,
+    supervisorHandle: sessionSources.supervisorHandle,
+    sessionHolds: (caller, repos) => caller === 'driver' ? readHolds(sessionSources, undefined, repos) : retirementHolds(sessionSources)
+  })
+
+  /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */
+  const driver = setupDriver({
+    retirementProblem: retireWorktrees.retirementProblem,
+    ...sessionSources,
     notify: (title, body) => void showNotification(title, body),
     logError,
     onView: (changed) => {
@@ -2556,7 +2566,6 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   })
 
   // Retiring finished worker worktrees (docs/worktree-retire.md): dry run unless the request says apply; the command line only.
-  const retireWorktrees = createRetireService({ cli, paths: basePaths, logError, quietHours: () => settings.retireReviewQuietHours ?? 24 })
   orca.panels.handle('mentat.retireWorktrees', async (input: unknown, context: unknown) => (await retireWorktrees(input, context)) as any)
   // What a launcher calls after it made a worktree for a review; the record is what lets the retirement take it later.
   const recordReviewWorktree = createRecordService({ cli, paths: basePaths, logError })

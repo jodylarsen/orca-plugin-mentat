@@ -111,6 +111,8 @@ export function copyOfMemory(memory: DriverMemory): DriverMemory {
 }
 
 export interface FactDeps {
+  /** Read-only retirement checks for one exit routine, before the driver's final look. */
+  retirementProblem?: (who: SessionIdentity, branch: string, tip: string) => Promise<string | null>
   cli: CliRunner
   git: GitRunner
   prLookup: CachedPrLookup

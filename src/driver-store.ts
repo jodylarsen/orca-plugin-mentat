@@ -314,8 +314,9 @@ interface RecordRead {
 }
 
 /** Rename a file that cannot be used to `<name>.corrupt-<now>`, so the next pass rebuilds the record. */
-function setAside(file: string, now: number, problem: string): RecordRead {
+function setAside(file: string, now: number | null, problem: string): RecordRead {
   const error = `${path.basename(file)}: ${problem}`
+  if (now === null) return { record: null, error }
   try {
     renameWithRetry(file, `${file}.corrupt-${now}`)
     return { record: null, error }
@@ -349,7 +350,7 @@ function withoutBadParts(record: DriverRecord): DriverRecord {
   return { ...withGoodHeads(withGoodReading(record)), work: work && withGoodRead(work), ...(pastWork ? { pastWork: pastWork.map(p => ({ ...withGoodHeads(p), work: withGoodRead(p.work) })) } : {}) }
 }
 
-function readRecordFile(file: string, now: number): RecordRead {
+function readRecordFile(file: string, now: number | null): RecordRead {
   let raw: unknown
   try {
     if (fs.statSync(file).size > MAX_RECORD_BYTES) return setAside(file, now, 'too large to be a record')
@@ -375,7 +376,8 @@ export function readRecord(paths: DriverPaths, key: string, now: number): Record
   return readRecordFile(recordPath(paths, key), now)
 }
 
-export function listRecords(paths: DriverPaths, now: number): { records: DriverRecord[]; errors: string[] } {
+/** With no timestamp an inspection reports bad files without moving them. */
+export function listRecords(paths: DriverPaths, now: number | null): { records: DriverRecord[]; errors: string[] } {
   let names: string[]
   try {
     names = fs.readdirSync(paths.sessionsDir)
