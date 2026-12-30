@@ -4,20 +4,19 @@
 // it reads a command the way a shell would in the ordinary cases and knows nothing of aliases, functions,
 // scripts or what a variable holds.
 import { posix, win32 } from 'node:path'
+import { readCommands } from './command-guard-shell.mjs'
 
 /** The most of a refused command that a refusal quotes. */
 export const MAX_EXCERPT_CHARS = 60
 /** How deep `bash -c "bash -c ..."` and `eval` are followed; deeper text is not judged. */
 const MAX_DEPTH = 8
-/** How deep brackets and substitutions are followed while a command is read; deeper text is read as words. */
-const MAX_NESTING = 200
 
 const PREFIX = 'Refused by the Mentat command guard'
 const REASONS = {
   'no-verify':
     '`--no-verify` (`-n` for commit and am) skips the hooks of the repository. Run the command without it and fix what the hook reports. If the hook itself is wrong, say so and ask the owner.',
   'hooks-override':
-    "the command changes where git looks for its hooks, or passes git configuration through the environment (`-c core.hooksPath=`, `--config-env`, `GIT_CONFIG_*`). Run git with the repository's own hooks and fix what they report. If a hook itself is wrong, say so and ask the owner.",
+    "the command changes where git looks for its hooks, or passes git configuration through the environment (`-c core.hooksPath=`, `--config-env`, `git config core.hooksPath <folder>`, `GIT_CONFIG_*`). Run git with the repository's own hooks and fix what they report. If a hook itself is wrong, say so and ask the owner.",
   'force-push':
     'a forced push (`--force`, `-f`, `--force-with-lease`, a `+refspec`) replaces what the remote branch holds. Push normally; when the remote branch has moved, fetch it and merge it into yours first. If the branch really has to be replaced, ask the owner.',
   'reset-hard':
@@ -25,212 +24,9 @@ const REASONS = {
   stash:
     'the stash stack is shared by every worktree of the repository, so an untagged stash, `pop`, `drop`, `clear` and `apply` without a commit can take or lose the work of another session. Prefer a WIP commit. If you must stash: `git stash push -u -m "<unique-tag>"`, find your entry with `git stash list --format=\'%H %gs\'`, and restore it with `git stash apply <sha>`. Leave the entry on the stack and say in your answer that it is there.',
   'rm-outside':
-    "`rm -rf` of a path that is not inside this session's worktree (the worktree folder itself counts as outside). Remove only what is inside the worktree. If something outside it has to go, ask the owner.",
+    "`rm -rf` of a path that is not inside this session's worktree (a worktree folder itself counts as outside, and a session in no repository has none). Remove only what is inside the worktree. If something outside it has to go, ask the owner.",
   'rm-unjudged':
-    'the guard cannot tell where a path of this `rm -rf` leads: it holds a variable, a command substitution, braces or `~user`, comes from `xargs` or `find -exec`, or follows a `cd` the guard could not follow. Run it again with a literal path inside the worktree.'
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Reading a command: words, as a shell would split them, in the simple commands they belong to.
-
-const isBlank = (ch) => ch === ' ' || ch === '\t' || ch === '\r'
-const isMeta = (ch) => ch === ';' || ch === '&' || ch === '|' || ch === '(' || ch === ')' || ch === '<' || ch === '>' || ch === '\n'
-const isNameChar = (ch) => /[A-Za-z0-9_]/.test(ch)
-
-/**
- * The simple commands of a text in the order they are written: `{ words }`, and `{ scope: 'open' | 'close' }`
- * around what runs in a shell of its own (brackets, substitutions). A word is `{ text, dynamic, tilde, brace, plain }`:
- * its text with the quoting taken off and every expansion left as written, whether it holds an expansion,
- * whether it starts with an unquoted `~` or holds an unquoted `{`, and how much of its start is unquoted. Never throws: a text that ends inside a
- * quote or a bracket is read to its end.
- */
-function readCommands(source) {
-  const state = { src: source, at: 0, out: [], heredocs: [], nesting: 0 }
-  while (state.at < state.src.length) {
-    readList(state, null)
-    if (state.at < state.src.length) state.at++ // a closing bracket nothing opened
-  }
-  return state.out
-}
-
-/** Reads commands up to the end of the text or to the closing `)` or backtick, which is left unread. */
-function readList(state, closer) {
-  const { src } = state
-  let words = []
-  const flush = () => {
-    if (words.length > 0) state.out.push({ words })
-    words = []
-  }
-  while (state.at < src.length) {
-    const ch = src[state.at]
-    if (ch === closer || (ch === ')' && closer !== null)) break
-    if (isBlank(ch)) state.at++
-    else if (ch === '\\' && src[state.at + 1] === '\n') state.at += 2
-    else if (ch === '\n') {
-      flush()
-      state.at++
-      skipHeredocs(state)
-    } else if (ch === '#') {
-      while (state.at < src.length && src[state.at] !== '\n') state.at++
-    } else if (ch === '&' && src[state.at + 1] === '>') readRedirect(state)
-    else if (ch === ';' || ch === '&' || ch === '|') {
-      flush()
-      state.at++
-    } else if (ch === '(') {
-      flush()
-      state.at++
-      readNested(state, ')')
-    } else if (ch === ')') {
-      flush()
-      return
-    } else if (ch === '<' || ch === '>') readRedirect(state)
-    else {
-      const word = readWord(state, closer)
-      const isDescriptor = /^[0-9]+$/.test(word.text) && word.plain === Infinity && (src[state.at] === '<' || src[state.at] === '>')
-      if (!isDescriptor) words.push(word)
-    }
-  }
-  flush()
-}
-
-/** Reads what runs in a shell of its own, up to and with its closing character. */
-function readNested(state, closer) {
-  if (state.nesting >= MAX_NESTING) return
-  state.nesting++
-  state.out.push({ scope: 'open' })
-  readList(state, closer)
-  state.out.push({ scope: 'close' })
-  state.nesting--
-  if (state.src[state.at] === closer) state.at++
-}
-
-/** A redirection and its target, which is no word of the command; a here-document is noted for the line's end. */
-function readRedirect(state) {
-  const { src } = state
-  const rest = src.slice(state.at, state.at + 3)
-  if (rest.startsWith('<(') || rest.startsWith('>(')) {
-    state.at += 2
-    readNested(state, ')')
-    return
-  }
-  if (rest === '<<<') state.at += 3
-  else if (rest.startsWith('<<')) {
-    state.at += 2
-    const stripTabs = src[state.at] === '-'
-    if (stripTabs) state.at++
-    while (isBlank(src[state.at])) state.at++
-    state.heredocs.push({ end: readWord(state, null).text, stripTabs })
-    return
-  } else {
-    const operator = /^(&>>|&>|>>|>&|>\||<&|<>|>|<)/.exec(rest)
-    state.at += operator ? operator[0].length : 1
-  }
-  while (isBlank(src[state.at])) state.at++
-  if (state.at < src.length && !isMeta(src[state.at])) readWord(state, null)
-}
-
-/** Skips the text of the here-documents the line just read announced. */
-function skipHeredocs(state) {
-  const { src } = state
-  for (const { end, stripTabs } of state.heredocs.splice(0)) {
-    while (state.at < src.length) {
-      const stop = src.indexOf('\n', state.at)
-      const line = src.slice(state.at, stop === -1 ? src.length : stop)
-      state.at = stop === -1 ? src.length : stop + 1
-      if ((stripTabs ? line.replace(/^\t+/, '') : line) === end) break
-    }
-  }
-}
-
-/** Reads one word. Expansions stay in its text as they were written, and what they run is read as commands. */
-function readWord(state, closer) {
-  const { src } = state
-  const word = { text: '', dynamic: false, tilde: false, brace: false, plain: Infinity }
-  const start = state.at
-  const quoting = () => {
-    word.plain = Math.min(word.plain, word.text.length)
-  }
-  const expansion = () => {
-    const from = state.at
-    word.dynamic = readExpansion(state) || word.dynamic
-    word.text += src.slice(from, state.at)
-  }
-  while (state.at < src.length) {
-    const ch = src[state.at]
-    if (isBlank(ch) || isMeta(ch) || (ch === '`' && closer === '`')) break
-    if (ch === '\\') {
-      quoting()
-      if (src[state.at + 1] !== '\n') word.text += src[state.at + 1] ?? ''
-      state.at += 2
-    } else if (ch === "'") {
-      const end = src.indexOf("'", state.at + 1)
-      quoting()
-      word.text += src.slice(state.at + 1, end === -1 ? src.length : end)
-      state.at = end === -1 ? src.length : end + 1
-    } else if (ch === '"') {
-      quoting()
-      state.at++
-      while (state.at < src.length && src[state.at] !== '"') {
-        const inner = src[state.at]
-        if (inner === '\\' && '$`"\\\n'.includes(src[state.at + 1] ?? ' ')) {
-          if (src[state.at + 1] !== '\n') word.text += src[state.at + 1]
-          state.at += 2
-        } else if (inner === '$' || inner === '`') expansion()
-        else {
-          word.text += inner
-          state.at++
-        }
-      }
-      state.at++
-    } else if (ch === '$' && src[state.at + 1] === "'") {
-      const end = /^(?:[^'\\]|\\[\s\S])*/.exec(src.slice(state.at + 2))[0].length + state.at + 2
-      quoting()
-      word.text += src.slice(state.at + 2, end)
-      state.at = end + 1
-    } else if (ch === '$' || ch === '`') expansion()
-    else {
-      if (ch === '~' && state.at === start) word.tilde = true
-      if (ch === '{') word.brace = true
-      word.text += ch
-      state.at++
-    }
-  }
-  return word
-}
-
-/** Steps over one expansion at `$` or a backtick. True when it is one, false for a `$` that stands for itself. */
-function readExpansion(state) {
-  const { src } = state
-  if (src[state.at] === '`') {
-    state.at++
-    readNested(state, '`')
-    return true
-  }
-  const next = src[state.at + 1] ?? ''
-  if (next === '(') {
-    state.at += 2
-    readNested(state, ')')
-    return true
-  }
-  if (next === '{') {
-    let depth = 0
-    for (; state.at < src.length; state.at++) {
-      if (src[state.at] === '{') depth++
-      else if (src[state.at] === '}' && --depth === 0) break
-    }
-    state.at++
-    return true
-  }
-  state.at++
-  if (isNameChar(next)) {
-    while (state.at < src.length && isNameChar(src[state.at])) state.at++
-    return true
-  }
-  if ('?!#@*$-'.includes(next) && next !== '') {
-    state.at++
-    return true
-  }
-  return false
+    'the guard cannot tell where a path of this `rm -rf` leads: it holds a variable, a command substitution, braces or `~user`, comes from `xargs` or `find -exec`, or the guard cannot be sure which folder the command runs in (a `cd` that is not joined to the `rm` by `&&`, or one it could not follow). Run it again with a literal path inside the worktree: an absolute one, or `cd <folder> && rm -rf <path>`.'
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -240,12 +36,15 @@ function readExpansion(state) {
 const isAbbreviation = (name, full, least) => name.length >= least && full.startsWith(name)
 
 /**
- * The options and operands of a command's words. `valueShort` are the short options that take a value and
- * `valueLong` the long ones: a value is neither an option nor an operand, so that the text of a message is
- * never read as one. Everything after `--` is an operand.
+ * The options and operands of a command's words. `shape.short` are the short options that take a value,
+ * `shape.long` the long ones and `shape.attached` the short ones whose value, if any, is written onto them
+ * (`-uno`): a value is neither an option nor an operand, so that the text of a message is never read as one.
+ * `values` has the value of each option that took one, by its letter or its long name as written; a value
+ * that is missing is absent from it. Everything after `--` is an operand.
  */
-function readOptions(words, valueShort = '', valueLong = []) {
-  const found = { short: new Set(), long: [], operands: [], shortValues: new Map() }
+function readOptions(words, shape = {}) {
+  const { short = '', long = [], attached = '' } = shape
+  const found = { short: new Set(), long: [], operands: [], values: new Map() }
   for (let index = 0; index < words.length; index++) {
     const word = words[index]
     const text = word.text
@@ -256,13 +55,19 @@ function readOptions(words, valueShort = '', valueLong = []) {
     if (text.startsWith('--')) {
       const name = text.split('=')[0]
       found.long.push(name)
-      if (!text.includes('=') && valueLong.some((full) => isAbbreviation(name, `--${full}`, Math.min(full.length + 2, 5)))) index++
+      if (text.includes('=')) found.values.set(name, { ...word, text: text.slice(name.length + 1) })
+      else if (long.some((full) => isAbbreviation(name, `--${full}`, Math.min(full.length + 2, 5)))) {
+        index++
+        if (index < words.length) found.values.set(name, words[index])
+      }
     } else if (text.startsWith('-') && text.length > 1) {
       for (let at = 1; at < text.length; at++) {
-        found.short.add(text[at])
-        if (!valueShort.includes(text[at])) continue
-        if (at === text.length - 1) index++
-        found.shortValues.set(text[at], at === text.length - 1 ? words[index] : { ...word, text: text.slice(at + 1) })
+        const letter = text[at]
+        found.short.add(letter)
+        if (attached.includes(letter)) break
+        if (!short.includes(letter)) continue
+        if (at < text.length - 1) found.values.set(letter, { ...word, text: text.slice(at + 1) })
+        else if (++index < words.length) found.values.set(letter, words[index])
         break
       }
     } else found.operands.push(word)
@@ -275,24 +80,41 @@ function readOptions(words, valueShort = '', valueLong = []) {
 
 /** Git's own options that take the next word as their value. */
 const GIT_VALUE_OPTIONS = ['-C', '-c', '--config-env', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--attr-source']
-/** The git commands that have `--no-verify`, with their options that take a value and whether `-n` means it. */
+/** The git commands that have `--no-verify`: their options that take a value, and whether `-n` means it. */
 const NO_VERIFY_COMMANDS = {
-  commit: { short: 'mFCct', long: ['message', 'file', 'reuse-message', 'reedit-message', 'fixup', 'squash', 'author', 'date', 'template', 'cleanup', 'trailer', 'pathspec-from-file'], shortFlag: true },
+  commit: { short: 'mFCct', attached: 'uS', long: ['message', 'file', 'reuse-message', 'reedit-message', 'fixup', 'squash', 'author', 'date', 'template', 'cleanup', 'trailer', 'pathspec-from-file'], shortFlag: true },
   push: { short: 'o', long: ['push-option', 'repo', 'receive-pack', 'exec', 'recurse-submodules'], shortFlag: false },
-  merge: { short: 'mFsX', long: ['message', 'file', 'strategy', 'strategy-option', 'into-name', 'cleanup'], shortFlag: false },
-  pull: { short: 'sXj', long: ['strategy', 'strategy-option', 'upload-pack', 'depth', 'shallow-since', 'shallow-exclude', 'deepen', 'refmap', 'server-option', 'negotiation-tip', 'jobs'], shortFlag: false },
-  rebase: { short: 'xsX', long: ['onto', 'exec', 'strategy', 'strategy-option', 'whitespace'], shortFlag: false },
-  am: { short: '', long: ['directory', 'exclude', 'include', 'patch-format', 'whitespace'], shortFlag: true }
+  merge: { short: 'mFsX', attached: 'S', long: ['message', 'file', 'strategy', 'strategy-option', 'into-name', 'cleanup'], shortFlag: false },
+  pull: { short: 'sXj', attached: 'S', long: ['strategy', 'strategy-option', 'upload-pack', 'depth', 'shallow-since', 'shallow-exclude', 'deepen', 'refmap', 'server-option', 'negotiation-tip', 'jobs'], shortFlag: false },
+  rebase: { short: 'xsX', attached: 'SC', long: ['onto', 'exec', 'strategy', 'strategy-option', 'whitespace'], shortFlag: false },
+  am: { short: '', attached: 'SCp', long: ['directory', 'exclude', 'include', 'patch-format', 'whitespace'], shortFlag: true }
 }
 /** What `git stash` does without changing or losing an entry of the shared stack. */
 const STASH_HARMLESS = ['list', 'show', 'create', 'store']
-const STASH_PUSH_VALUE_LONG = ['message', 'pathspec-from-file']
+const STASH_PUSH = { short: 'm', long: ['message', 'pathspec-from-file'] }
+const CONFIG_OPTIONS = { short: 'ft', long: ['file', 'blob', 'type', 'default', 'comment', 'value', 'url'] }
+/** The actions of `git config` that set nothing, as words and as options. */
+const CONFIG_READS = ['get', 'unset', 'list', 'rename-section', 'remove-section', 'edit']
+const CONFIG_READ_OPTIONS = ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '--unset', '--unset-all', '--list', '--edit', '--rename-section', '--remove-section']
+const HOOKS_SETTING = 'core.hookspath'
 
 /** Whether a `-c` or `--config-env` setting is one of the hooks folder, or one whose name cannot be read. */
 function overridesHooks(setting) {
   if (!setting) return false
   const name = setting.text.split('=')[0]
-  return name.toLowerCase() === 'core.hookspath' || (setting.dynamic && /[$`]/.test(name))
+  return name.toLowerCase() === HOOKS_SETTING || (setting.dynamic && /[$`]/.test(name))
+}
+
+/** `git config`: setting the hooks folder, or a setting whose name cannot be read, is refused. */
+function judgeConfig(words) {
+  const options = readOptions(words, CONFIG_OPTIONS)
+  const isRead = options.short.has('l') || options.short.has('e') || options.long.some((name) => CONFIG_READ_OPTIONS.includes(name))
+  const action = options.operands[0]?.text
+  if (isRead || CONFIG_READS.includes(action)) return null
+  const isSet = action === 'set'
+  const [name, ...values] = options.operands.slice(isSet ? 1 : 0)
+  const writes = isSet || values.length > 0 || options.long.some((option) => option === '--add' || option === '--replace-all')
+  return name !== undefined && writes && overridesHooks(name) ? 'hooks-override' : null
 }
 
 /** The rule a call of git breaks, or null. `words` are those after `git`. */
@@ -308,10 +130,11 @@ function judgeGit(words) {
   const rest = words.slice(index + 1)
   if (command === undefined) return null
   if (command === 'stash') return judgeStash(rest)
+  if (command === 'config') return judgeConfig(rest)
   if (command === 'reset') return readOptions(rest).long.some((name) => isAbbreviation(name, '--hard', 4)) ? 'reset-hard' : null
   if (!Object.hasOwn(NO_VERIFY_COMMANDS, command)) return null
   const shape = NO_VERIFY_COMMANDS[command]
-  const options = readOptions(rest, shape.short, shape.long)
+  const options = readOptions(rest, shape)
   if (options.long.some((name) => isAbbreviation(name, '--no-verify', 9)) || (shape.shortFlag && options.short.has('n'))) return 'no-verify'
   if (command !== 'push') return null
   const isForced = options.short.has('f') || options.long.some((name) => isAbbreviation(name, '--force', 5) || isAbbreviation(name, '--force-with-lease', 9) || name.startsWith('--force-with-lease'))
@@ -328,9 +151,10 @@ function judgeStash(words) {
     return isCommit ? null : 'stash'
   }
   if (action?.text === 'push' && !action.dynamic) {
-    const options = readOptions(words.slice(1), 'm', STASH_PUSH_VALUE_LONG)
-    const message = options.short.has('m') || options.long.some((name) => isAbbreviation(name, '--message', 5))
-    return message ? null : 'stash'
+    const options = readOptions(words.slice(1), STASH_PUSH)
+    const messages = [...options.values].filter(([name]) => name === 'm' || isAbbreviation(name, '--message', 5)).map(([, value]) => value)
+    // A tag that is a variable is taken to hold one; a tag that is written out must not be empty.
+    return messages.some((value) => value.dynamic || value.text.trim() !== '') ? null : 'stash'
   }
   return 'stash'
 }
@@ -349,22 +173,27 @@ function pathOf(word, place) {
     text = place.paths.join(place.home, text.slice(1))
   }
   // Git Bash on Windows writes drive C as /c.
-  if (place.paths === win32) text = text.replace(/^\/([A-Za-z])(?=\/|$)/, '$1:')
-  if (place.paths.isAbsolute(text)) return place.paths.resolve(place.roots[0], text)
-  return place.cwd === null ? null : place.paths.resolve(place.cwd, text)
+  if (place.paths === win32) text = text.replace(/^\/([A-Za-z])(?=\/|$)/, '$1:/')
+  if (!place.paths.isAbsolute(text)) return place.cwd === null ? null : place.paths.resolve(place.cwd, text)
+  // On Windows a path without a drive is on the drive of the folder the command runs in.
+  return place.paths.resolve(place.cwd ?? place.roots[0] ?? (place.paths === win32 ? 'C:\\' : '/'), text)
 }
 
-/** Whether `path` is below one of the session's worktrees; a worktree folder itself is not. */
+/** Whether `inner` is `outer` or below it. */
+function isAtOrBelow(inner, outer, paths) {
+  const steps = paths.relative(outer, inner)
+  return steps !== '..' && !steps.startsWith(`..${paths.sep}`) && !paths.isAbsolute(steps)
+}
+
+/** Whether `path` may be removed: below one of the session's worktrees, and neither a worktree nor a folder that holds one. */
 function isInsideWorktree(path, place) {
-  return place.roots.some((root) => {
-    const steps = place.paths.relative(root, path)
-    return steps !== '' && steps !== '..' && !steps.startsWith(`..${place.paths.sep}`) && !place.paths.isAbsolute(steps)
-  })
+  if (place.roots.some((root) => isAtOrBelow(root, path, place.paths))) return false
+  return place.roots.some((root) => isAtOrBelow(path, root, place.paths))
 }
 
 /** The rule a call of rm breaks, or null. `fromInput` says that more paths reach it than its words name. */
 function judgeRm(words, place, fromInput) {
-  if (place.roots.length === 0) return null
+  if (place.roots === null) return null
   const options = readOptions(words)
   const isRecursive = options.short.has('r') || options.short.has('R') || options.long.some((name) => isAbbreviation(name, '--recursive', 3))
   const isForced = options.short.has('f') || options.long.some((name) => isAbbreviation(name, '--force', 3))
@@ -373,6 +202,24 @@ function judgeRm(words, place, fromInput) {
   if (paths.some((path) => path !== null && !isInsideWorktree(path, place))) return 'rm-outside'
   return fromInput || paths.includes(null) ? 'rm-unjudged' : null
 }
+
+/**
+ * The folder of the shell, in `place`: `cwd` (null when it is not known), and while a `cd` of the commands
+ * joined by `&&` up to here is only assumed to have worked, `moved` and the folder before it, `origin`.
+ */
+function moveTo(place, folder) {
+  if (!place.moved) place.origin = place.cwd
+  place.moved = true
+  place.cwd = folder
+}
+
+/** Ends a run of commands joined by `&&`: a `cd` in it may have failed, so the folder is known only if it did not change. */
+function endOfChain(place) {
+  if (place.moved && place.cwd !== place.origin) place.cwd = null
+  place.moved = false
+}
+
+const folderState = (place) => ({ cwd: place.cwd, moved: place.moved, origin: place.origin })
 
 /** The folder after `cd` or `pushd` with these words: null when it cannot be told. */
 function folderAfterCd(words, place) {
@@ -389,23 +236,30 @@ const RESERVED = ['{', '}', '!', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done
 const DECLARATIONS = ['export', 'declare', 'typeset', 'local', 'readonly']
 /** Programs that run the command that follows their own options: the short options of each that take a value. */
 const WRAPPERS = { sudo: 'ughpCDRTUrt', doas: 'uC', env: 'uCS', command: '', builtin: '', exec: 'a', time: '', nohup: '', setsid: '', nice: 'n', ionice: 'cnp', stdbuf: 'ioe', timeout: 'sk', xargs: 'InPLsaEd' }
-/** Options of a wrapper that move the command to a folder the guard does not follow. */
+/** The wrappers that run the command in the shell itself, so that its `cd` moves the shell. */
+const IN_SHELL = ['command', 'builtin', 'time', 'exec']
+/** The long options of the wrappers that take the next word as their value. */
+const WRAPPER_VALUE_LONG = ['--user', '--group', '--unset', '--signal', '--kill-after', '--adjustment', '--chdir']
+/** Options of a wrapper that start the command in another folder, which the guard does not follow. */
 const MOVES_FOLDER = { sudo: ['D', '--chdir'], env: ['C', '--chdir'] }
+const FIND_RUNS = ['-exec', '-execdir', '-ok', '-okdir']
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/
-/** The variable a word assigns to, or '' when the word is no assignment: its name and `=` must be unquoted. */
+const isGitConfigName = (name) => name === 'GIT_CONFIG' || name.startsWith('GIT_CONFIG_')
+/** The variable a word of a shell assigns to, or '' when the word is no assignment: its name and `=` must be unquoted. */
 function assignedName(word) {
   const match = ASSIGNMENT.exec(word.text)
   return match && match[0].length <= word.plain ? match[1] : ''
 }
-/** Whether a word sets a variable through which git takes configuration. */
-const setsGitConfig = (word) => assignedName(word) === 'GIT_CONFIG' || assignedName(word).startsWith('GIT_CONFIG_')
+/** The variable an argument of `env` or `export` names, quoted or not, or ''. */
+const namedVariable = (word) => /^([A-Za-z_][A-Za-z0-9_]*)(\+?=|$)/.exec(word.text)?.[1] ?? ''
 
 /** The name a command word runs: the last part of its path, without `.exe`. */
 const programOf = (word) => (word.dynamic ? '' : word.text.split(/[\\/]/).pop().replace(/\.exe$/i, ''))
 
-/** The words after a wrapper's own options, and whether one of them moved the command to another folder. */
+/** A wrapper's own words (`own`), the command after them (`rest`), and whether an option starts it in another folder. */
 function afterWrapper(name, words) {
   const valueShort = WRAPPERS[name]
+  const moves = MOVES_FOLDER[name] ?? []
   let index = 0
   let moved = false
   for (; index < words.length; index++) {
@@ -415,57 +269,88 @@ function afterWrapper(name, words) {
       break
     }
     if (!text.startsWith('-') || text === '-') {
-      if (name === 'env' && (text === '-' || assignedName(words[index]) !== '')) continue
+      if (name === 'env' && (text === '-' || ASSIGNMENT.test(text))) continue
       break
     }
-    const moves = MOVES_FOLDER[name] ?? []
-    if (moves.some((option) => (option.startsWith('--') ? text.split('=')[0] === option : !text.startsWith('--') && text.includes(option)))) moved = true
-    if (!text.startsWith('--') && valueShort.includes(text[text.length - 1])) index++
-    else if (text.startsWith('--') && !text.includes('=') && (moves.includes(text) || ['--user', '--group', '--unset', '--signal', '--kill-after', '--adjustment'].includes(text))) index++
+    if (text.startsWith('--')) {
+      const option = text.split('=')[0]
+      moved = moved || moves.includes(option)
+      if (!text.includes('=') && WRAPPER_VALUE_LONG.includes(option)) index++
+      continue
+    }
+    for (let at = 1; at < text.length; at++) {
+      if (!valueShort.includes(text[at])) continue
+      moved = moved || moves.includes(text[at])
+      if (at === text.length - 1) index++
+      break
+    }
   }
   if (name === 'timeout') index++ // the duration
-  return { rest: words.slice(index), moved }
+  return { own: words.slice(0, index), rest: words.slice(index), moved }
 }
 
-/** The rule one simple command breaks, or null. Follows `cd` in `place`, which it changes. */
-function judgeSimple(words, place, depth) {
+/** The commands `find` is told to run: the words between each `-exec` and its `;` or `+`. */
+function commandsOfFind(words) {
+  const commands = []
+  for (let index = 0; index < words.length; index++) {
+    if (!FIND_RUNS.includes(words[index].text)) continue
+    const end = words.findIndex((word, at) => at > index && (word.text === ';' || word.text === '+'))
+    commands.push(words.slice(index + 1, end === -1 ? words.length : end))
+    index = end === -1 ? words.length : end
+  }
+  return commands
+}
+
+/**
+ * The rule one simple command breaks, or null. A `cd` moves the shell in `place`. `fromInput` says that
+ * the command gets more arguments than its words name.
+ */
+function judgeSimple(words, shell, depth, fromInput = false) {
+  let place = shell
   let rest = words
-  let fromInput = false
+  let negated = false
   for (;;) {
     while (rest.length > 0 && assignedName(rest[0]) !== '') {
-      if (setsGitConfig(rest[0])) return { rule: 'hooks-override', words: rest }
+      if (isGitConfigName(assignedName(rest[0]))) return { rule: 'hooks-override', words: rest }
       rest = rest.slice(1)
     }
     if (rest.length === 0) return null
     const name = programOf(rest[0])
     const args = rest.slice(1)
     const refused = (rule) => (rule ? { rule, words: rest } : null)
-    if (RESERVED.includes(name)) rest = args
-    else if (Object.hasOwn(WRAPPERS, name)) {
+    if (RESERVED.includes(name)) {
+      negated = negated || name === '!'
+      rest = args
+    } else if (Object.hasOwn(WRAPPERS, name)) {
       if (name === 'command' && /^-[vV]+$/.test(args[0]?.text ?? '')) return null
       const wrapped = afterWrapper(name, args)
-      if (name === 'env' && args.slice(0, args.length - wrapped.rest.length).some(setsGitConfig)) return refused('hooks-override')
-      if (wrapped.moved) place.cwd = null
-      if (name === 'xargs') fromInput = true
+      if (name === 'env' && wrapped.own.some((word) => isGitConfigName(namedVariable(word)))) return refused('hooks-override')
+      // What a program starts cannot move the shell, and what it starts elsewhere runs in a folder not followed.
+      if (!IN_SHELL.includes(name)) place = { ...place, cwd: wrapped.moved ? null : place.cwd }
+      fromInput = fromInput || name === 'xargs'
       rest = wrapped.rest
     } else if (DECLARATIONS.includes(name)) {
-      return refused(args.some(setsGitConfig) ? 'hooks-override' : null)
+      return refused(args.some((word) => isGitConfigName(namedVariable(word))) ? 'hooks-override' : null)
     } else if (name === 'git') return refused(judgeGit(args))
     else if (name === 'rm') return refused(judgeRm(args, place, fromInput))
     else if (name === 'cd' || name === 'pushd') {
-      place.cwd = folderAfterCd(args, place)
+      moveTo(place, negated ? null : folderAfterCd(args, place))
       return null
     } else if (name === 'popd') {
-      place.cwd = null
+      moveTo(place, null)
       return null
     } else if (name === 'find') {
-      const at = args.findIndex((word) => ['-exec', '-execdir', '-ok', '-okdir'].includes(word.text))
-      if (at === -1) return null
-      const end = args.findIndex((word, index) => index > at && (word.text === ';' || word.text === '+'))
-      rest = args.slice(at + 1, end === -1 ? args.length : end)
-      fromInput = true
-    } else if (name === 'eval') return judgeText(args.map((word) => word.text).join(' '), { ...place }, depth + 1)
-    else if (SHELLS.includes(name)) {
+      for (const command of commandsOfFind(args)) {
+        const refusal = judgeSimple(command, { ...place }, depth, true)
+        if (refusal) return refusal
+      }
+      return null
+    } else if (name === 'eval') {
+      // eval runs its text in the shell itself: a `cd` in it stays, and text that cannot be read may hold one.
+      const refusal = judgeText(args.map((word) => word.text).join(' '), place, depth + 1)
+      if (args.some((word) => word.dynamic)) moveTo(place, null)
+      return refusal
+    } else if (SHELLS.includes(name)) {
       const flag = args.findIndex((word) => /^-[A-Za-z]*c[A-Za-z]*$/.test(word.text))
       const script = flag === -1 ? undefined : args.slice(flag + 1).find((word) => !/^[-+]/.test(word.text))
       return script ? judgeText(script.text, { ...place }, depth + 1) : null
@@ -473,13 +358,18 @@ function judgeSimple(words, place, depth) {
   }
 }
 
-/** The first refusal among the commands of a text, or null. */
+/** The first refusal among the commands of a text, or null. Leaves the shell's folder after them in `place`. */
 function judgeText(text, place, depth) {
   if (depth > MAX_DEPTH) return null
   const outer = []
   for (const command of readCommands(text)) {
-    if (command.scope === 'open') outer.push(place.cwd)
-    else if (command.scope === 'close') place.cwd = outer.pop() ?? place.cwd
+    if (command.scope === 'close') {
+      Object.assign(place, outer.pop())
+      continue
+    }
+    // Only `&&` runs what follows a `cd` in the folder it names; anything else may run without it.
+    if (command.before !== undefined && command.before !== '' && command.before !== '&&') endOfChain(place)
+    if (command.scope === 'open') outer.push(folderState(place))
     else {
       const refusal = judgeSimple(command.words, place, depth)
       if (refusal) return refusal
@@ -495,17 +385,19 @@ function excerptOf(words) {
 }
 
 /**
- * Judges the command of one Bash call. `place` is `{ cwd, roots, home }`: the folder the command starts in, the
- * session's worktrees (the first decides whether paths are read by Windows rules), and the home folder, each an
- * absolute path; what is not one is left out. Without a worktree there is no rule about `rm -rf`. Returns null to let the call go on, or `{ rule, reason }`: the reason is fixed text for the rule,
- * with a bounded excerpt of the refused command.
+ * Judges the command of one Bash call. `place` is `{ cwd, roots, home }`: the folder the command starts in,
+ * the session's worktrees and the home folder, each an absolute path; what is not one is left out. With
+ * `roots` there is a rule about `rm -rf`, and with an empty list every such removal is refused; without
+ * `roots` there is none. Returns null to let the call go on, or `{ rule, reason }`: the reason is fixed text
+ * for the rule, with a bounded excerpt of the refused command.
  */
 export function judgeCommand(command, place = {}) {
   if (typeof command !== 'string') return null
   const absolute = (path) => (typeof path === 'string' && (posix.isAbsolute(path) || isWindowsPath(path)) ? path : null)
-  const roots = (Array.isArray(place.roots) ? place.roots : []).filter((root) => absolute(root) !== null)
-  const paths = roots.length > 0 && isWindowsPath(roots[0]) ? win32 : posix
-  const refusal = judgeText(command, { cwd: absolute(place.cwd), roots, home: absolute(place.home), paths }, 0)
+  const roots = Array.isArray(place.roots) ? place.roots.filter((root) => absolute(root) !== null) : null
+  const cwd = absolute(place.cwd)
+  const paths = isWindowsPath(roots?.[0] ?? cwd ?? '') ? win32 : posix
+  const refusal = judgeText(command, { cwd, moved: false, origin: cwd, roots, home: absolute(place.home), paths }, 0)
   if (!refusal) return null
   return { rule: refusal.rule, reason: `${PREFIX} (rule ${refusal.rule}), at "${excerptOf(refusal.words)}": ${REASONS[refusal.rule]}` }
 }

@@ -4,9 +4,9 @@
 // guard"). The rules are in command-guard-rules.mjs. It refuses nothing outside Orca: the plugin is installed
 // for the user, and the owner's own sessions are not restricted. It is a guard against an agent's mistakes
 // and shortcuts, not a sandbox.
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { judgeCommand } from './command-guard-rules.mjs'
 
 const ORCA_VARIABLES = ['ORCA_CLI_COMMAND', 'ORCA_USER_DATA_PATH']
@@ -23,23 +23,60 @@ function realFolder(folder) {
   }
 }
 
-/** The worktree a folder is in: the nearest folder at or above it that has a `.git` entry, else the folder. */
-function worktreeOf(folder) {
-  for (let dir = folder; ; dir = dirname(dir)) {
-    if (existsSync(join(dir, '.git'))) return dir
-    if (dirname(dir) === dir) return folder
+/** The most of a `.git` file or a `commondir` file that is read: each holds one path. */
+const MAX_POINTER_BYTES = 8192
+
+/** The one line of a small file, or null when the file is not there, is large or cannot be read. */
+function pointerIn(file) {
+  try {
+    return statSync(file).size <= MAX_POINTER_BYTES ? readFileSync(file, 'utf8').trim() : null
+  } catch {
+    return null
   }
+}
+
+/**
+ * The worktree a folder is in and the repository it belongs to, read from files only: `root` is the nearest
+ * folder at or above it that has a `.git` entry, `common` the git folder that all worktrees of the
+ * repository share. Null when the folder is in no repository or its `.git` entry does not lead to a git
+ * folder (one with a `HEAD`): an empty folder called `.git` makes nothing a worktree.
+ */
+function repositoryOf(folder) {
+  for (let dir = folder; ; dir = dirname(dir)) {
+    const entry = statSync(join(dir, '.git'), { throwIfNoEntry: false })
+    const found = (common) => (common !== null && existsSync(join(common, 'HEAD')) ? { root: dir, common: realFolder(common) } : null)
+    if (entry?.isDirectory()) return found(join(dir, '.git'))
+    if (entry?.isFile()) {
+      // A linked worktree: `.git` names its own git folder, and `commondir` in there the shared one.
+      const named = /^gitdir: (.+)$/.exec(pointerIn(join(dir, '.git')) ?? '')
+      const gitDir = named ? resolve(dir, named[1]) : null
+      const shared = gitDir === null ? null : pointerIn(join(gitDir, 'commondir'))
+      return found(shared === null || shared === '' ? null : resolve(gitDir, shared))
+    }
+    if (entry || dirname(dir) === dir) return null
+  }
+}
+
+/**
+ * The session's worktrees: the one Claude Code was started in, and the one its shell is in when that is a
+ * worktree of the same repository (or when no start folder is known). A folder in no repository gives none.
+ * Undefined when neither folder is known: then there is nothing to judge a removal by.
+ */
+function worktreesOf(cwd, project) {
+  if (cwd === null && project === null) return undefined
+  const started = project === null ? null : repositoryOf(project)
+  const shell = cwd === null ? null : repositoryOf(cwd)
+  const isSameRepository = shell !== null && (project === null || shell.common === started?.common)
+  return [...new Set([started?.root, isSameRepository ? shell.root : undefined].filter((root) => root !== undefined))]
 }
 
 /** The answer to give for one hook input, or null to let the call go on. */
 function decide(input, env) {
   const command = input?.tool_input?.command
   if (input?.tool_name !== 'Bash' || typeof command !== 'string' || !inOrca(env)) return null
-  // The session's worktrees: that of the folder its shell is in, which the input names, and that of the
-  // folder Claude Code was started in. Relative paths are read from the first folder.
+  // The folder the session's shell is in, which the input names, and the one Claude Code was started in.
   const [cwd, project] = [input.cwd, env.CLAUDE_PROJECT_DIR].map((folder) => (typeof folder === 'string' && isAbsolute(folder) ? realFolder(folder) : null))
-  const roots = [cwd, project].filter((folder) => folder !== null).map(worktreeOf)
-  const refusal = judgeCommand(command, { cwd, roots, home: homedir() })
+  const refusal = judgeCommand(command, { cwd, roots: worktreesOf(cwd, project), home: homedir() })
   if (!refusal) return null
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal.reason } }
 }

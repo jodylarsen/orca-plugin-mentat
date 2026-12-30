@@ -57,6 +57,11 @@ describe('command guard rules: skipping hooks', () => {
     )
   })
 
+  it('reads what is written onto -u and -S as their value, not as more options', () => {
+    expectAll(['git commit -uno -m x', 'git commit -unormal -m x', 'git commit -Snobody -m x', 'git commit -auno -m x', 'git merge -Sn topic', 'git commit -u -m x'], null)
+    expectAll(['git commit -u -n -m x', 'git commit -nuno -m x', 'git commit -uno -n', 'git commit -S -n -m x'], 'no-verify')
+  })
+
   it('does not take -n for it where -n means something else', () => {
     expectAll(['git push -n origin main', 'git merge -n topic', 'git pull -n', 'git rebase -n main', 'git commit -m n', 'git commit -m -n'], null)
   })
@@ -78,6 +83,48 @@ describe('command guard rules: skipping hooks', () => {
         'GIT_CONFIG_SYSTEM=/tmp/cfg; git push'
       ],
       'hooks-override'
+    )
+  })
+
+  it('refuses setting the hooks folder with git config, and lets reading and unsetting it through', () => {
+    expectAll(
+      [
+        'git config core.hooksPath /dev/null',
+        'git config --local core.hookspath .none',
+        'git config --global core.hooksPath x',
+        'git config --worktree core.hooksPath x',
+        'git config --file .git/config core.hooksPath x',
+        'git config -f x core.hooksPath y',
+        'git config --file=x CORE.HOOKSPATH y',
+        'git config set core.hooksPath x',
+        'git config set --local core.hooksPath x',
+        'git config --add core.hooksPath x',
+        'git config --replace-all core.hooksPath x',
+        'git -C sub config core.hooksPath x',
+        'git config "$NAME" x',
+        'cd sub && git config core.hooksPath ""'
+      ],
+      'hooks-override'
+    )
+    expectAll(
+      [
+        'git config core.hooksPath',
+        'git config --get core.hooksPath',
+        'git config --get-all core.hooksPath',
+        'git config get core.hooksPath',
+        'git config --unset core.hooksPath',
+        'git config --unset-all core.hooksPath',
+        'git config unset core.hooksPath',
+        'git config --list',
+        'git config list',
+        'git config user.name x',
+        'git config --global user.email a@b',
+        'git config set user.name core.hooksPath',
+        'git config --get-regexp hooks',
+        'git config --default x --get core.hooksPath',
+        'git config user.name "$NAME"'
+      ],
+      null
     )
   })
 
@@ -143,6 +190,11 @@ describe('command guard rules: the shared stash', () => {
     )
   })
 
+  it('refuses a push whose message is empty', () => {
+    expectAll(['git stash push -m ""', "git stash push -m ' '", 'git stash push --message=', 'git stash push --message ""', 'git stash push -m', 'git stash push -u --message', "git stash push -um ''"], 'stash')
+    expectAll(['git stash push -m "$TAG"', 'git stash push --message="$TAG"', 'git stash push -m "session 1"'], null)
+  })
+
   it('lets the tagged recipe through: push with a message, list, show, apply by commit', () => {
     expectAll(
       [
@@ -194,8 +246,7 @@ describe('command guard rules: rm -rf outside the worktree', () => {
         'rm -rf ../*',
         '/bin/rm -rf /tmp/x',
         'cd /tmp && rm -rf x',
-        'cd .. && rm -rf x',
-        'cd build; cd ../..; rm -rf x'
+        'cd .. && rm -rf x'
       ],
       'rm-outside'
     )
@@ -259,8 +310,72 @@ describe('command guard rules: rm -rf outside the worktree', () => {
   })
 
   it('has no rule about removal when it is not told where the worktree is', () => {
-    expectAll(['rm -rf /tmp/x', 'rm -rf $DIR'], null, { cwd: null, roots: [], home: null })
-    expectAll(['rm -rf /tmp/x', 'rm -rf $DIR'], null, { cwd: 'relative', roots: ['relative'], home: null })
+    expectAll(['rm -rf /tmp/x', 'rm -rf $DIR', 'rm -rf build'], null, { cwd: null, home: null })
+  })
+
+  it('refuses every removal for a session that is in no worktree', () => {
+    for (const roots of [[], ['relative']]) {
+      const place = { cwd: '/users/me', roots, home: '/users/me' }
+      expectAll(['rm -rf /tmp/x', 'rm -rf Documents', 'rm -rf /users/me/x', 'rm -rf ~/x', 'cd /tmp && rm -rf x'], 'rm-outside', place)
+      expectAll(['rm -rf $DIR'], 'rm-unjudged', place)
+      expectAll(['rm -r Documents', 'rm -rf'], null, place)
+    }
+    expectAll(['rm -rf /tmp/x'], 'rm-outside', { cwd: null, roots: [], home: null })
+    expectAll(['rm -rf Documents'], 'rm-unjudged', { cwd: null, roots: [], home: null })
+  })
+
+  it('trusts a cd only for what is joined to it by &&: after anything else the folder is not known', () => {
+    expectAll(
+      [
+        'cd missing; rm -rf ../build',
+        'cd sub; rm -rf x',
+        'cd sub\nrm -rf x',
+        'cd sub || rm -rf x',
+        'cd sub | rm -rf x',
+        'cd sub & rm -rf x',
+        'if cd sub; then rm -rf x; fi',
+        'cd sub || (rm -rf x)',
+        'cd sub || echo $(rm -rf x)',
+        '! cd sub && rm -rf x',
+        'cd sub && true; rm -rf x',
+        'cd sub && make\nrm -rf x',
+        'cd sub || exit 1; rm -rf x',
+        'cd build; cd ../..; rm -rf x',
+        'pushd sub; rm -rf x',
+        'cd sub && (true); rm -rf x'
+      ],
+      'rm-unjudged'
+    )
+    expectAll(['cd sub && rm -rf build', 'cd sub && make && rm -rf build', 'cd sub &&\n  rm -rf build', 'cd sub && (rm -rf build)', 'cd sub && { rm -rf build; }', 'cd .; rm -rf build', 'cd /work/tree; rm -rf build', 'cd sub; rm -rf /work/tree/build', 'cd sub; cd /work/tree/sub && rm -rf build'], null)
+  })
+
+  it('keeps the folder unknown through a subshell or a substitution that moves by itself', () => {
+    expectAll(['cd "$DIR" && x=$(cd /work/tree && ls) && rm -rf build', 'cd "$DIR" && (cd /work/tree && ls) && rm -rf build', 'cd "$DIR" && echo `cd /work/tree` && rm -rf build'], 'rm-unjudged')
+    expectAll(['cd sub && x=$(cd /tmp && ls) && rm -rf build'], null)
+  })
+
+  it('leaves the shell where it is after a program was started in another folder', () => {
+    expectAll(['env -C /tmp true; rm -rf build', 'sudo -D /tmp true && rm -rf build', 'env --chdir=/tmp ls && rm -rf build', 'env cd /tmp && rm -rf build', 'sudo cd /tmp; rm -rf build'], null)
+    expectAll(['env -C /tmp rm -rf x', 'sudo -D /tmp rm -rf x', 'env --chdir /tmp rm -rf x', 'sudo --chdir=/tmp rm -rf x'], 'rm-unjudged')
+  })
+
+  it('follows a cd that eval runs in the shell itself, and none that a shell of its own runs', () => {
+    expectAll(['eval "cd /tmp" && rm -rf x', "eval 'cd ..' && rm -rf x", 'command cd /tmp && rm -rf x', 'builtin cd /tmp && rm -rf x'], 'rm-outside')
+    expectAll(['eval "$SETUP" && rm -rf build', 'eval "cd sub; true" && rm -rf build'], 'rm-unjudged')
+    expectAll(['bash -c "cd /tmp" && rm -rf build', 'eval "cd sub" && rm -rf build', 'eval "echo hi" && rm -rf build'], null)
+  })
+
+  it('refuses a worktree folder itself and what holds one, also when another worktree holds it', () => {
+    const place = { cwd: '/work/tree', roots: ['/work/tree/nested', '/work/tree'], home: null }
+    expectAll(['rm -rf /work/tree/nested', 'rm -rf nested', 'rm -rf nested/', 'rm -rf /work/tree', 'rm -rf /work', 'rm -rf .', 'rm -rf /'], 'rm-outside', place)
+    expectAll(['rm -rf /work/tree/nested/x', 'rm -rf nested/x', 'rm -rf build', 'rm -rf nested-other'], null, place)
+    expectAll(['rm -rf /work/tree/nested'], 'rm-outside', { ...place, roots: ['/work/tree', '/work/tree/nested'] })
+  })
+
+  it('reads a bare drive of Git Bash as the drive, from a subfolder too', () => {
+    const place = { cwd: 'C:\\work\\tree\\sub', roots: ['C:\\work\\tree'], home: null }
+    expectAll(['rm -rf /c', 'rm -rf /c/', 'rm -rf /C', 'rm -rf /c/work', 'rm -rf /d'], 'rm-outside', place)
+    expectAll(['rm -rf /c/work/tree/build', 'rm -rf build', 'rm -rf ../build'], null, place)
   })
 
   it('takes a path inside any of the session\'s worktrees, and reads a relative path from the folder the command starts in', () => {
@@ -334,6 +449,41 @@ describe('command guard rules: the ways a command is wrapped', () => {
     )
   })
 
+  it('reads the options of a wrapper from the left, a value written onto its option included', () => {
+    expectAll(['sudo -uroot git push --force', 'sudo -Eubuilder git push --force', 'env -uFOO git push --force', 'nice -n5 git push --force', 'timeout -k5 30 git push --force', "xargs -d'\\n' git push --force", 'xargs -I{} git push --force'], 'force-push')
+    assert.equal(ruleOf('sudo -ubuilder rm -rf /tmp/x'), 'rm-outside')
+    assert.equal(ruleOf("find . | xargs -d'\\n' rm -rf"), 'rm-unjudged')
+    assert.equal(ruleOf('sudo -uD rm -rf build'), null, 'a user called D is no change of folder')
+  })
+
+  it('takes a quoted assignment after env and export for one', () => {
+    assert.equal(ruleOf('env "GIT_SSH_COMMAND=ssh -i k" git push --force'), 'force-push')
+    assert.equal(ruleOf('env "GIT_CONFIG_COUNT=1" git commit -m x'), 'hooks-override')
+    assert.equal(ruleOf('export "GIT_CONFIG_COUNT=1"; git commit -m x'), 'hooks-override')
+    assert.equal(ruleOf("export 'GIT_CONFIG_GLOBAL'=/tmp/x"), 'hooks-override')
+    assert.equal(ruleOf('"GIT_CONFIG_COUNT=1" git commit -m x'), null, 'in front of a command a quoted one is the name of a program')
+  })
+
+  it('ends a quoted backtick substitution at its backtick, after a redirection too', () => {
+    expectAll(['echo "`cat x 2>/dev/null`"; git push --force', 'echo "`cat <x`"; git push --force', 'x=`cat x >out`; git push --force', 'echo "`cat x 2>/dev/null`" && echo "`ls`"; git push --force'], 'force-push')
+    expectAll(['echo "`cat x 2>/dev/null`"; git push', 'echo "`echo git push --force >/dev/null`"'], null)
+    assert.equal(ruleOf('echo "`git push --force 2>/dev/null`"'), 'force-push')
+  })
+
+  it('does not take a shift in arithmetic for a here-document', () => {
+    expectAll(['echo $((1<<4))\ngit push --force', '((x = 1 << 4))\ngit push --force', 'echo $(( (1<<2) + 1 ))\ngit push --force', 'x=$((y<<EOF))\ngit push --force\nEOF'], 'force-push')
+    expectAll(['echo $((1<<4))\ngit push', '((x = 1 << 4)); echo "git push --force"'], null)
+    assert.equal(ruleOf('((git fetch) && git push --force)'), 'force-push', 'two brackets written together are still read')
+    assert.equal(ruleOf('echo $((git push --force) | (cat))'), 'force-push', 'and a substitution that starts with a bracket')
+  })
+
+  it('judges every command find is told to run', () => {
+    assert.equal(ruleOf('find . -exec echo {} \\; -exec rm -rf /tmp/x \\;'), 'rm-outside')
+    assert.equal(ruleOf('find . -exec echo {} \\; -execdir git push --force \\;'), 'force-push')
+    assert.equal(ruleOf('find . -ok echo {} \\; -okdir git stash \\;'), 'stash')
+    assert.equal(ruleOf('find . -exec echo {} + -exec grep -l x {} +'), null)
+  })
+
   it('applies every rule behind a wrapper, not only one', () => {
     assert.equal(ruleOf('cd sub && git commit -n -m x'), 'no-verify')
     assert.equal(ruleOf('bash -c "git reset --hard"'), 'reset-hard')
@@ -390,6 +540,14 @@ describe('command guard rules: text that only mentions a refused command', () =>
       null
     )
     assert.equal(ruleOf('cat <<EOF\nsome text\nEOF\ngit push --force'), 'force-push', 'a command after the here-document is still judged')
+  })
+
+  it('judges what a here-document runs when its end word is not quoted', () => {
+    assert.equal(ruleOf('cat <<EOF\n$(git reset --hard)\nEOF'), 'reset-hard')
+    assert.equal(ruleOf('cat <<EOF\ntext `git push --force` text\nEOF'), 'force-push')
+    assert.equal(ruleOf('cat <<-EOF\n\tnow: $(git stash)\n\tEOF'), 'stash')
+    expectAll(["cat <<'EOF'\n$(git reset --hard)\nEOF", 'cat <<"EOF"\n`git push --force`\nEOF', 'cat <<\\EOF\n$(git reset --hard)\nEOF', 'cat <<EOF\n\\$(git reset --hard) and $HOME and ${x}\nEOF', 'cat <<EOF\n$(date) $((1<<2))\nEOF'], null)
+    assert.equal(ruleOf('cat <<EOF\n$(date)\nEOF\ngit push --force'), 'force-push')
   })
 
   it('takes a command it cannot read to its end for what it could read, without failing', () => {
@@ -452,11 +610,34 @@ describe('the command guard hook as Claude Code runs it', () => {
   after(() => {
     for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
   })
-  /** A worktree on disk: a folder with a `.git` entry and a subfolder. */
+  const folder = (): string => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-guard-')))
+    dirs.push(dir)
+    return dir
+  }
+  /** The main worktree of a repository on disk, as git lays it out: a folder with a `.git` folder, and a subfolder. */
   function worktree(): string {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-guard-')))
-    dirs.push(root)
-    fs.writeFileSync(path.join(root, '.git'), 'gitdir: elsewhere\n')
+    const root = folder()
+    fs.mkdirSync(path.join(root, '.git'))
+    fs.writeFileSync(path.join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    fs.mkdirSync(path.join(root, 'sub'))
+    return root
+  }
+  /** Whether the folders these tests make are inside a repository of the machine's own, which would be theirs too. */
+  const tempIsInRepository = (): boolean => {
+    for (let dir = fs.realpathSync(os.tmpdir()); ; dir = path.dirname(dir)) {
+      if (fs.existsSync(path.join(dir, '.git', 'HEAD')) || fs.statSync(path.join(dir, '.git'), { throwIfNoEntry: false })?.isFile()) return true
+      if (path.dirname(dir) === dir) return false
+    }
+  }
+  /** A second worktree of the repository `main`, as `git worktree add` lays it out; `how` damages it. */
+  function linked(main: string, how: 'whole' | 'no-commondir' | 'no-gitdir' | 'relative' = 'whole'): string {
+    const root = folder()
+    const name = path.basename(root)
+    const gitDir = path.join(main, '.git', 'worktrees', name)
+    if (how !== 'no-gitdir') fs.mkdirSync(gitDir, { recursive: true })
+    if (how === 'whole' || how === 'relative') fs.writeFileSync(path.join(gitDir, 'commondir'), '../..\n')
+    fs.writeFileSync(path.join(root, '.git'), `gitdir: ${how === 'relative' ? path.relative(root, gitDir) : gitDir}\n`)
     fs.mkdirSync(path.join(root, 'sub'))
     return root
   }
@@ -510,16 +691,45 @@ describe('the command guard hook as Claude Code runs it', () => {
     assert.equal(run(bash(`rm -rf ${path.join(root, 'build')}`, sub), ORCA).stdout, '')
   })
 
-  it('also takes the worktree of the folder Claude Code was started in, which it names', () => {
-    const root = worktree()
-    const other = worktree()
-    const third = worktree()
-    const env = { ...ORCA, CLAUDE_PROJECT_DIR: path.join(root, 'sub') }
-    assert.match(run(bash(`rm -rf ${path.join(root, 'build')}`, other), ORCA).stdout, /rule rm-outside/, 'not named: only the worktree the shell is in')
-    assert.equal(run(bash(`rm -rf ${path.join(root, 'build')}`, other), env).stdout, '', 'the worktree the session was started in')
-    assert.equal(run(bash('rm -rf build', other), env).stdout, '', 'the worktree the shell is in')
-    assert.match(run(bash(`rm -rf ${path.join(third, 'build')}`, other), env).stdout, /rule rm-outside/, 'a worktree the session is not in')
-    assert.match(run(bash(`cd ${third} && rm -rf build`, other), env).stdout, /rule rm-outside/, 'nor one the command moves into')
+  it('also takes the worktree Claude Code was started in, and the shell\'s only when it is of the same repository', () => {
+    const main = worktree()
+    const second = linked(main)
+    const stranger = worktree()
+    const started = { ...ORCA, CLAUDE_PROJECT_DIR: path.join(main, 'sub') }
+    assert.equal(run(bash(`rm -rf ${path.join(main, 'build')}`, stranger), started).stdout, '', 'the worktree the session was started in, from anywhere')
+    assert.equal(run(bash('rm -rf build', second), started).stdout, '', 'a second worktree of the same repository that the shell is in')
+    assert.equal(run(bash('rm -rf build', path.join(second, 'sub')), started).stdout, '', 'and a subfolder of it')
+    assert.equal(run(bash('rm -rf build', linked(main, 'relative')), started).stdout, '', 'one whose git folder is named by a relative path')
+    assert.equal(run(bash(`rm -rf ${path.join(second, 'build')}`, main), { ...ORCA, CLAUDE_PROJECT_DIR: path.join(second, 'sub') }).stdout, '', 'started in the second worktree, the shell in the main one')
+    assert.match(run(bash('rm -rf build', stranger), started).stdout, /rule rm-outside/, 'a worktree of another repository that the shell is in')
+    assert.match(run(bash(`rm -rf ${path.join(second, 'build')}`, main), started).stdout, /rule rm-outside/, 'a worktree of the same repository that the session is not in')
+    assert.match(run(bash(`cd ${second} && rm -rf build`, main), started).stdout, /rule rm-outside/, 'nor one the command moves into')
+    assert.match(run(bash(`rm -rf ${second}`, second), started).stdout, /rule rm-outside/, 'the second worktree itself')
+  })
+
+  it('does not take a worktree whose repository it cannot read', () => {
+    const main = worktree()
+    const started = { ...ORCA, CLAUDE_PROJECT_DIR: main }
+    for (const how of ['no-commondir', 'no-gitdir'] as const) assert.match(run(bash('rm -rf build', linked(main, how)), started).stdout, /rule rm-outside/, how)
+    const odd = folder()
+    fs.writeFileSync(path.join(odd, '.git'), 'not a git file\n')
+    assert.match(run(bash('rm -rf build', odd), started).stdout, /rule rm-outside/, 'a .git file of another form')
+    assert.match(run(bash('rm -rf build', odd), ORCA).stdout, /rule rm-outside/, 'and that without a start folder')
+    const empty = folder()
+    fs.mkdirSync(path.join(empty, '.git'))
+    assert.match(run(bash('rm -rf build', empty), ORCA).stdout, /rule rm-outside/, 'an empty folder called .git')
+    assert.match(run(bash('rm -rf build', path.join(worktree(), 'sub')), { ...ORCA, CLAUDE_PROJECT_DIR: empty }).stdout, /rule rm-outside/, 'started in such a folder')
+  })
+
+  it('never takes a folder outside a repository for a worktree', { skip: tempIsInRepository() }, () => {
+    const home = folder()
+    fs.mkdirSync(path.join(home, 'Documents'))
+    const main = worktree()
+    assert.match(run(bash('rm -rf Documents', home), ORCA).stdout, /rule rm-outside/, 'the shell in a folder of no repository')
+    assert.match(run(bash('rm -rf Documents', home), { ...ORCA, CLAUDE_PROJECT_DIR: home }).stdout, /rule rm-outside/, 'started there too')
+    assert.match(run(bash('rm -rf Documents', home), { ...ORCA, CLAUDE_PROJECT_DIR: main }).stdout, /rule rm-outside/, 'started in a repository')
+    assert.match(run(bash('rm -rf build', main), { ...ORCA, CLAUDE_PROJECT_DIR: home }).stdout, /rule rm-outside/, 'started outside one, the shell in one: not the same repository')
+    assert.equal(run(bash(`rm -rf ${path.join(main, 'build')}`, home), { ...ORCA, CLAUDE_PROJECT_DIR: main }).stdout, '')
   })
 
   it('reaches the worktree through a link', { skip: process.platform === 'win32' }, () => {
@@ -571,7 +781,11 @@ describe('the command guard hook as Claude Code runs it', () => {
 
   it('imports nothing but Node itself and its own rules', () => {
     const imports = (file: string): string[] => [...fs.readFileSync(path.join(HOOK_DIR, file), 'utf8').matchAll(/^import .* from '([^']+)'$/gm)].map((match) => match[1])
-    assert.deepEqual(imports('command-guard-rules.mjs').filter((name) => !name.startsWith('node:')), [])
+    assert.deepEqual(imports('command-guard-shell.mjs').filter((name) => !name.startsWith('node:')), [])
+    assert.deepEqual(imports('command-guard-rules.mjs').filter((name) => !name.startsWith('node:')), ['./command-guard-shell.mjs'])
+    for (const file of ['command-guard-shell.mjs', 'command-guard-rules.mjs', 'command-guard.mjs']) {
+      assert.ok(fs.readFileSync(path.join(HOOK_DIR, file), 'utf8').split('\n').length <= 600, `${file} is short enough to read`)
+    }
     assert.deepEqual(imports('command-guard.mjs').filter((name) => !name.startsWith('node:')), ['./command-guard-rules.mjs'])
   })
 })
