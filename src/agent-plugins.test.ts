@@ -952,6 +952,32 @@ describe("agent plugins: the plugin in the tool's own record", () => {
     })
   }
 
+  it('remembers where Claude Code had the plugin through a refresh with an unreadable record, and sees the removal after it', async () => {
+    const w = world({ found: ['claude'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    const seenAt = recordPath(w.home, 'claude')
+    assert.equal(stored(w).claude?.toolRecord, seenAt)
+    put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+    w.records.claude = { state: 'unreadable', path: seenAt, reason: 'EACCES: permission denied' }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([stored(w).claude?.status, stored(w).claude?.toolRecord], ['installed', seenAt])
+    // The record can be read again, and the owner has taken the plugin out with Claude Code's own command.
+    put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed again\n')
+    w.records.claude = { state: 'absent', path: seenAt }
+    w.calls.length = 0
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual([w.calls, stored(w).claude?.status, stored(w).claude?.removedByOwner], [[], 'removed', true])
+  })
+
+  it("remembers where the plugin was seen through the owner's Reinstall with an unreadable record", async () => {
+    const w = world({ found: ['codex'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    const seenAt = recordPath(w.home, 'codex')
+    w.records.codex = { state: 'unreadable', path: seenAt, reason: 'EACCES: permission denied' }
+    await installAgentPlugin(w.setup, 'codex')
+    assert.deepEqual([stored(w).codex?.status, stored(w).codex?.toolRecord], ['installed', seenAt])
+  })
+
   it('does not ask the record when no refresh is due', async () => {
     const w = world()
     await syncAgentPlugins(w.setup, { autoInstall: true })
