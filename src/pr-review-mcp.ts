@@ -126,7 +126,8 @@ export const TOOLS: readonly ToolDefinition[] = [
           required: ['repo', 'number'],
           additionalProperties: false
         },
-        context: { type: 'string', maxLength: MAX_CONTEXT_CHARS, description: 'What the change is for and what was tested, as facts: the ticket, the completion criteria, the commands run and what they printed. The reviewers read it as data.' }
+        context: { type: 'string', maxLength: MAX_CONTEXT_CHARS, description: 'What the change is for and what was tested, as facts: the ticket, the completion criteria, the commands run and what they printed. The reviewers read it as data.' },
+        delta_after_cap: { type: 'boolean', description: 'True only when the owner has chosen "fix it and review once more" for this work, after a result said that the delta reviews of the review process are used up. It lets one head through. Never set it by yourself.' }
       },
       required: ['repo_dir'],
       additionalProperties: false
@@ -172,11 +173,13 @@ export interface ReviewWorkRequest {
   base?: string
   pr?: { repo: string; number: number }
   context?: string
+  /** The owner allowed one more delta review past the cap of the review process. */
+  deltaAfterCap?: boolean
 }
 
 /** Check the arguments of `review_work`. Throws `Refused` with the reason. Touches the file system only to see that `repo_dir` is a folder. */
 export function checkReviewWork(args: Record<string, unknown>): ReviewWorkRequest {
-  onlyKeys(args, ['repo_dir', 'base', 'pr', 'context'], 'review_work')
+  onlyKeys(args, ['repo_dir', 'base', 'pr', 'context', 'delta_after_cap'], 'review_work')
   const dir = args.repo_dir
   if (typeof dir !== 'string' || !dir) throw new Refused('repo_dir is required: the absolute path of the worktree')
   if (dir.length > MAX_PATH_CHARS || dir.includes('\0')) throw new Refused('repo_dir is not a usable path')
@@ -214,6 +217,10 @@ export function checkReviewWork(args: Record<string, unknown>): ReviewWorkReques
     if (typeof args.context !== 'string') throw new Refused('context must be text')
     if (args.context.length > MAX_CONTEXT_CHARS) throw new Refused(`context is ${args.context.length} characters; at most ${MAX_CONTEXT_CHARS} are taken`)
     if (args.context.trim()) out.context = args.context
+  }
+  if (args.delta_after_cap !== undefined) {
+    if (typeof args.delta_after_cap !== 'boolean') throw new Refused('delta_after_cap must be true or false')
+    if (args.delta_after_cap) out.deltaAfterCap = true
   }
   return out
 }
@@ -370,6 +377,7 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
   fs.mkdirSync(runDir, { mode: 0o700 }) // fails if it exists: an id is never used twice
   const resultFile = path.join(runDir, RESULT_FILE)
   const args = request.pr ? [request.pr.repo, String(request.pr.number), '--auto-delta', '--repo-dir', request.repoDir] : ['--work', '--repo-dir', request.repoDir, ...(request.base ? ['--base', request.base] : [])]
+  if (request.deltaAfterCap) args.push('--delta-after-cap')
   if (request.context) {
     const contextFile = path.join(runDir, CONTEXT_FILE)
     fs.writeFileSync(contextFile, request.context, { mode: 0o600 })
