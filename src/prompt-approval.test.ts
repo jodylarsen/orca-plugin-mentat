@@ -596,7 +596,7 @@ describe('approved prompt record', () => {
     assert.equal(clock.activePromptVersion, 'supervisor-prompt-v1')
     assert.equal(clock.activePromptText, V1)
     assert.equal(clock.activePromptChars, V1.length)
-    assert.equal(clock.promptMaxChars, 12000)
+    assert.equal(clock.promptMaxChars, 16384)
     assert.equal(clock.unapprovedPrompt?.found, 'supervisor-prompt-v2.txt')
     assert.equal(clock.unapprovedPrompt?.approved, 'supervisor-prompt-v1.txt')
   })
@@ -762,7 +762,7 @@ describe('self-review proposes, never activates', () => {
     assert.ok(over.includes(`${long.length} characters`))
 
     const under = await reviewBody(approvedV1())
-    assert.match(under, /budget of 12000 characters/)
+    assert.match(under, /budget of 16384 characters/)
     assert.match(under, /remove or replace text rather than append/i)
   })
 

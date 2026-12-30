@@ -219,7 +219,7 @@ folder (for example a `~/scripts` helper) must be updated separately.
   `{completed_path}` is refused. Editing the active version's file raises the
   `current.txt` warning described below.
 - **Size budget.** A proposal is refused when it is empty, lacks `{cycle}` or
-  `{completed_path}`, or is over `promptMaxChars` (default 12000). If the
+  `{completed_path}`, or is over `promptMaxChars` (default 16384). If the
   active prompt is already over the budget, a proposal is accepted only when
   it is smaller than the active prompt. A version the owner wrote can be
   applied over the budget; the confirmation says so. No prompt file over 400 kB is read, and a change

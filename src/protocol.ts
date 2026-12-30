@@ -405,7 +405,7 @@ export interface PluginSettings {
   askDigestIntervalMinutes?: number
   /** Add the ask policy to custom prompt versions that lack it (default true). */
   askPolicyForCustomPrompts?: boolean
-  /** Size budget, in characters, for a new supervisor prompt version (1000-200000, default 12000). */
+  /** Size budget, in characters, for a new supervisor prompt version (1000-200000, default 16384). */
   promptMaxChars?: number
   /** Hours between scheduled briefing runs (1-168); 0, the default, is off. */
   briefingEveryHours?: number
