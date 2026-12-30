@@ -256,6 +256,41 @@ describe('readGitView of a detached review worktree', () => {
     assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
   })
 
+  it('counts the stash a merge --autostash left in MERGE_AUTOSTASH, and not what FETCH_HEAD names', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const made = g(fresh, 'commit-tree', g(fresh, 'rev-parse', 'HEAD^{tree}'), '-p', tip, '-m', 'autostash')
+    const dir = g(fresh, 'rev-parse', '--absolute-git-dir')
+    fs.writeFileSync(path.join(dir, 'MERGE_AUTOSTASH'), `${made}\n`)
+    try {
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+    } finally {
+      fs.rmSync(path.join(dir, 'MERGE_AUTOSTASH'))
+    }
+    // a fetch writes FETCH_HEAD, also with an annotated tag object: a remote has them, so they keep nothing here
+    fs.writeFileSync(path.join(dir, 'FETCH_HEAD'), `${made}\tnot-for-merge\ttag 'v1' of somewhere\n`)
+    try {
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
+    } finally {
+      fs.rmSync(path.join(dir, 'FETCH_HEAD'))
+    }
+  })
+
+  it('cannot tell when the existence check of a private object fails for another reason than a missing object', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: fresh, input: 'a blob\n', encoding: 'utf8' }).trim()
+    g(fresh, 'update-ref', '--create-reflog', 'refs/worktree/flaky', blob)
+    g(fresh, 'update-ref', 'refs/worktree/flaky', tip)
+    const flaky: typeof nodeGitRunner = async (cwd, args, options) => (args[0] === 'cat-file' && args[1] === '-e' ? { code: 128, stdout: '', stderr: 'timed out' } : nodeGitRunner(cwd, args, options))
+    try {
+      assert.equal(await unpreservedWork(flaky, fresh, tip), null)
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true, 'with a working check the blob is found')
+    } finally {
+      g(fresh, 'update-ref', '-d', 'refs/worktree/flaky')
+    }
+  })
+
   it('reads no marker from a link', async () => {
     if (process.platform === 'win32') return
     const fresh = wt('d-fresh')

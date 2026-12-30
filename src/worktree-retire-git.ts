@@ -126,7 +126,8 @@ async function filesBackend(git: GitRunner, cwd: string): Promise<boolean> {
  * and an entry made when logging started late has an old value no other entry shows). Read from the log file, so only for the
  * files backend. Null when it cannot be read whole, is too large, or names more than `MAX_REFLOG` commits.
  */
-const PSEUDO_REFS = ['ORIG_HEAD', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'AUTO_MERGE', 'FETCH_HEAD']
+// FETCH_HEAD is left out on purpose: what it names was fetched from a remote, which has it.
+const PSEUDO_REFS = ['ORIG_HEAD', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'AUTO_MERGE', 'MERGE_AUTOSTASH', 'BISECT_HEAD']
 const MAX_PSEUDO_REF_BYTES = 64 * 1024
 
 /** The objects the worktree's own pseudorefs (ORIG_HEAD and the like, one set for each worktree) name; null when one cannot be read. */
@@ -205,7 +206,9 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
   // (HEAD's own log names commits only.) An object that is not there needs no keeping.
   for (const sha of new Set([...privateRefs.map(([, x]) => x), ...fromPrivateLogs])) {
     const there = await git(cwd, ['cat-file', '-e', sha], { timeoutMs: 30_000 })
-    if (there.code !== 0) continue
+    // Exit 1 is git's answer "no such object"; any other failure (a timeout, an error) tells nothing.
+    if (there.code === 1) continue
+    if (there.code !== 0) return null
     const kind = await git(cwd, ['cat-file', '-t', sha], { timeoutMs: 30_000 })
     if (kind.code !== 0) return null
     if (kind.stdout.trim() !== 'commit') return true

@@ -93,6 +93,14 @@ describe('a detached review worktree', () => {
     assert.equal(judgeWorktree(facts({ quietMs: 24 * HOUR }, git({ lastChangeMs: NOW - 24 * HOUR })), wt()).verdict, 'retire')
   })
 
+  it('keeps a worktree whose queue lies in its private git folder, with or without files to move, or whose git folder is unknown', () => {
+    const inGit = facts({ queueRoot: `${GITDIR}/queue` }, git())
+    assert.ok(codes(inGit).includes('unmovable'))
+    // a worktree named in the request has no record to match, so only the git folder itself can be missing
+    assert.ok(codes(facts({ finished: new Set(['ocuio/review-ocuio-362-claude']) }, git({ gitDir: '' }))).includes('unmovable'))
+    assert.deepEqual(codes(facts({}, git())), [], 'a worktree with nothing against it')
+  })
+
   it('still keeps for every blocker that applies to any worktree', () => {
     assert.ok(codes(facts({ holds: new Set(['ocuio/review-ocuio-362-claude']) })).includes('hold'))
     assert.ok(codes(facts({ callerPath: PATH })).includes('caller'))

@@ -21,15 +21,18 @@ const TIP = 'c'.repeat(40)
 const NOW = new Date('2026-12-30T12:00:00Z')
 const HOUR = 3600 * 1000
 
-function setup(opts: { record?: boolean; quietHours?: () => number; recordedHoursAgo?: number; cliFails?: boolean; unreadable?: boolean } = {}) {
+function setup(opts: { record?: boolean; quietHours?: () => number; recordedHoursAgo?: number; cliFails?: boolean; unreadable?: boolean; rmFails?: boolean; noFiles?: boolean } = {}) {
   const home = temp()
   const paths = defaultPaths(home)
   fs.mkdirSync(paths.stateDir, { recursive: true })
   const wtPath = path.join(home, 'workspaces', 'ocuio', 'review-1')
   const adminDir = path.join(home, 'admin', 'review-1')
   fs.mkdirSync(adminDir, { recursive: true })
-  fs.mkdirSync(path.join(wtPath, 'out'), { recursive: true })
-  fs.writeFileSync(path.join(wtPath, 'out', 'r.json'), '{}')
+  fs.mkdirSync(wtPath, { recursive: true })
+  if (!opts.noFiles) {
+    fs.mkdirSync(path.join(wtPath, 'out'), { recursive: true })
+    fs.writeFileSync(path.join(wtPath, 'out', 'r.json'), '{}')
+  }
   fs.mkdirSync(path.join(home, 'workspaces', 'p', 'me'), { recursive: true })
   const me = path.join(home, 'workspaces', 'p', 'me')
   const recordDir = path.join(paths.stateDir, REVIEW_RECORD_DIR)
@@ -41,6 +44,7 @@ function setup(opts: { record?: boolean; quietHours?: () => number; recordedHour
     cli: async (args) => {
       calls.push(args)
       if (opts.cliFails) throw new Error('Orca is not running')
+      if (opts.rmFails && args[0] === 'worktree' && args[1] === 'rm') throw new Error('refused by Orca')
       if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [row(wtPath, 'review-1', ''), row(me, 'me', 'refs/heads/me')] }
       if (args[0] === 'terminal') return { terminals: [] }
       return { messages: [] }
@@ -91,6 +95,22 @@ describe('the scheduled run', () => {
     await s.handler.runScheduled()
     assert.equal(s.errors.length, 1, 'the same trouble is not told every hour')
     assert.equal(rms(s.calls).length, 0)
+  })
+
+  it('does not apply when the setting was turned off while the plan was made', async () => {
+    const s = setup()
+    const r = await s.handler.runScheduled(() => false)
+    assert.equal(r.ran, false)
+    assert.match(r.message, /turned off while the plan was made/)
+    assert.equal(r.retired, 0)
+    assert.equal(rms(s.calls).length, 0)
+  })
+
+  it('tells a removal that keeps failing once, not at every run', async () => {
+    const s = setup({ rmFails: true, noFiles: true })
+    for (let i = 0; i < 3; i++) assert.equal((await s.handler.runScheduled()).failures, 1)
+    assert.equal(s.errors.length, 1)
+    assert.match(String(s.errors[0]), /refused by Orca/)
   })
 
   it('waits for the quiet time set in the setting', async () => {

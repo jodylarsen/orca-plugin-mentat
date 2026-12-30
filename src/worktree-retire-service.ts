@@ -92,7 +92,8 @@ export interface ScheduledRun {
 
 export type RetireHandler = ((input: unknown, context: unknown) => Promise<RetireAnswer>) & {
   /** One run of the schedule: plans review worktrees only and applies exactly that plan. No caller and no owner's list. */
-  runScheduled: () => Promise<ScheduledRun>
+  /** `stillEnabled` is asked again before the apply, so a setting turned off while the plan was made stops the run. */
+  runScheduled: (stillEnabled?: () => boolean) => Promise<ScheduledRun>
 }
 
 export function createRetireService(deps: RetireServiceDeps): RetireHandler {
@@ -101,6 +102,7 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
   const recordDir = path.join(deps.paths.stateDir, REVIEW_RECORD_DIR)
   let lastRecordTrouble = ''
   let lastUnjudged = ''
+  let lastApplyTrouble = ''
   const run: RetireDeps = {
     cli: deps.cli,
     git: deps.git ?? nodeGitRunner,
@@ -144,7 +146,7 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
     }
   }
   const scheduled: Omit<RetireRequest, 'apply' | 'planHash'> = { callerPath: '', finished: [], holds: [], allowProtected: [], reviewOnly: true }
-  const runScheduled = async (): Promise<ScheduledRun> => {
+  const runScheduled = async (stillEnabled: () => boolean = () => true): Promise<ScheduledRun> => {
     if (running) return { ran: false, retired: 0, failures: 0, message: 'another retirement run is in progress' }
     running = true
     try {
@@ -160,9 +162,16 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
         if (trouble !== '') deps.logError('retireWorktrees', new Error(`recorded review worktrees that could not be judged: ${trouble}`))
       }
       if (!seen.plan.verdicts.some((v) => v.verdict === 'retire')) return { ran: true, retired: 0, failures: 0, message: unjudged.length ? `no review worktree is due; ${unjudged.length} could not be judged (see errors.jsonl)` : 'no review worktree is due' }
+      if (!stillEnabled()) return { ran: false, retired: 0, failures: 0, message: 'the schedule was turned off while the plan was made; nothing was changed' }
       // Only its own dry run's plan: anything that changed since makes the hash differ and the apply is refused.
       const outcome = await runRetirement(run, { ...scheduled, apply: true, planHash: seen.planHash })
-      for (const a of outcome.applied) if (!a.ok || a.warning) deps.logError('retireWorktrees', new Error(`${a.worktree}: ${a.error ?? a.warning}`))
+      // The same failure of the same worktree is told once, not at every hourly run.
+      const failed = outcome.applied.filter((a) => !a.ok || a.warning).map((a) => `${a.worktree}: ${a.error ?? a.warning}`)
+      const failedNow = failed.join(' | ')
+      if (failedNow !== lastApplyTrouble) {
+        lastApplyTrouble = failedNow
+        for (const line of failed) deps.logError('retireWorktrees', new Error(line))
+      }
       const retired = outcome.applied.filter((a) => a.removed === true && !a.worktree.startsWith('orphan ')).length
       return { ran: true, retired, failures: outcome.failures, message: outcome.report }
     } catch (err: unknown) {
@@ -184,7 +193,7 @@ export type RecordAnswer = { ok: true; file: string } | { ok: false; error: stri
  * is the commit named; the command line only. A record is a claim, not a permission: every check of the
  * retirement still applies when it is judged.
  */
-const UNJUDGED_CODES: readonly string[] = ['git-unread', 'origin-unknown', 'tree-unknown', 'unmovable', 'unpreserved-unknown', 'quiet-unknown']
+const UNJUDGED_CODES: readonly string[] = ['git-unread', 'origin-unknown', 'tree-unknown', 'unmovable', 'unpreserved-unknown', 'quiet-unknown', 'not-review']
 
 export function createRecordService(deps: Pick<RetireServiceDeps, 'cli' | 'paths' | 'git' | 'realPath' | 'now' | 'logError'>): (input: unknown, context: unknown) => Promise<RecordAnswer> {
   const recordDir = path.join(deps.paths.stateDir, REVIEW_RECORD_DIR)

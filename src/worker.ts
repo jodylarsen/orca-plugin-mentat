@@ -2566,7 +2566,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     reviewRetireTimer = setInterval(() => {
       if (disposed || !settings.retireReviewEnabled) return
       void retireWorktrees
-        .runScheduled()
+        .runScheduled(() => !disposed && settings.retireReviewEnabled === true)
         .then((res) => {
           if (res.retired > 0 || res.failures > 0) orca.log(`Review worktrees retired: ${res.retired}, failed: ${res.failures}`)
         })

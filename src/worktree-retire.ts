@@ -225,6 +225,9 @@ function reviewReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, record: R
   const out: Reason[] = []
   if (facts.queueRoot === undefined) out.push({ code: 'unmovable', text: 'there is no review queue to move its files to' })
   else if (path.resolve(facts.queueRoot) === path.resolve(w.path) || path.resolve(facts.queueRoot).startsWith(path.resolve(w.path) + path.sep)) out.push({ code: 'unmovable', text: 'the review queue lies inside this worktree' })
+  // The private git folder goes with the worktree: a queue in it is lost with the removal, with files to move or without.
+  if (g.gitDir === undefined || g.gitDir === '') out.push({ code: 'unmovable', text: 'the private git folder of this worktree is not known' })
+  else if (facts.queueRoot !== undefined && (path.resolve(facts.queueRoot) === path.resolve(g.gitDir) || path.resolve(facts.queueRoot).startsWith(path.resolve(g.gitDir) + path.sep))) out.push({ code: 'unmovable', text: 'the review queue lies inside the private git folder of this worktree' })
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
   if (g.headOnOrigin === false) out.push({ code: 'not-on-origin', text: `HEAD ${g.tip.slice(0, 8)} is not on any branch or pull request head of origin` })
   else if (g.headOnOrigin !== true) out.push({ code: 'origin-unknown', text: `whether HEAD ${g.tip.slice(0, 8)} is on origin could not be told (origin did not answer, or no commit of it is known here)` })
