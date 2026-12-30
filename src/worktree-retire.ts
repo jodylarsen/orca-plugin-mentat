@@ -73,6 +73,10 @@ export interface GitView {
   moveProblem?: string | null
   /** The worktree's own git folder (`rev-parse --absolute-git-dir`): what a record is bound to, so a replaced checkout is not the one recorded. */
   gitDir?: string | null
+  /** The id stored inside the worktree's git folder when it was recorded (`mentat-review-id`); it goes with the worktree, so a checkout made later has none. */
+  marker?: string | null
+  /** Whether HEAD's reflog holds a commit that no ref and not HEAD reaches (work done on the detached HEAD and left); null when it could not be told. */
+  unpreservedWork?: boolean | null
 }
 
 /** What a launcher records when it makes a worktree for a review: the only thing that makes a detached worktree a review worktree. */
@@ -85,6 +89,8 @@ export interface ReviewRecord {
   outDir: string
   /** The worktree's git folder when it was recorded. */
   gitDir: string
+  /** The id written into that git folder when it was recorded. */
+  marker: string
   recordedAtMs: number
 }
 
@@ -184,19 +190,29 @@ const keptIgnored = (g: GitView): string[] => keptIgnoredEntries(g.ignoredEntrie
 export function reviewKind(facts: RetireFacts, w: WorktreeRow, g: GitView, finished: boolean): 'record' | 'named' | null {
   if (g.branch !== '' || w.branch !== '') return null
   const record = facts.reviewRecords?.get(w.path)
-  if (record !== undefined && record.head === g.tip && typeof g.gitDir === 'string' && record.gitDir === g.gitDir) return 'record'
+  if (record !== undefined && record.head === g.tip && typeof g.gitDir === 'string' && record.gitDir === g.gitDir && typeof g.marker === 'string' && g.marker !== '' && record.marker === g.marker) return 'record'
   return finished && facts.reviewOnly !== true ? 'named' : null
 }
 
 /** The files a review worktree leaves behind, which are moved out before it is removed. */
 export const moveEntriesOf = (g: GitView): string[] => outermost([...(g.untrackedEntries ?? []), ...keptIgnored(g)])
 
-/** Without an entry that lies under a folder entry, and without a repeat: moving the folder moves what is in it. */
+/** Without an entry that lies under a folder entry, and without a repeat: moving the folder moves what is in it. Linear in the list. */
 export function outermost(entries: readonly string[]): string[] {
-  const clean = [...new Set(entries.map((e) => e.replace(/\/+$/, '')))]
-  const folders = new Set(entries.filter((e) => e.endsWith('/')).map((e) => e.replace(/\/+$/, '')))
-  const kept = clean.filter((e) => ![...folders].some((f) => f !== e && e.startsWith(`${f}/`)))
-  return entries.filter((e) => kept.includes(e.replace(/\/+$/, ''))).filter((e, i, all) => all.findIndex((x) => x.replace(/\/+$/, '') === e.replace(/\/+$/, '')) === i)
+  const bare = (e: string): string => e.replace(/\/+$/, '')
+  const folders = new Set(entries.filter((e) => e.endsWith('/')).map(bare))
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const e of entries) {
+    const b = bare(e)
+    if (seen.has(b)) continue
+    seen.add(b)
+    // Any folder above it, however deep: look at each parent once.
+    let under = false
+    for (let at = b.lastIndexOf('/'); at > 0 && !under; at = b.lastIndexOf('/', at - 1)) under = folders.has(b.slice(0, at))
+    if (!under) out.push(e)
+  }
+  return out
 }
 
 /**
@@ -207,6 +223,7 @@ function reviewReasons(facts: RetireFacts, g: GitView, record: ReviewRecord | un
   const out: Reason[] = []
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
   if (g.headOnOrigin !== true) out.push({ code: 'not-on-origin', text: `HEAD ${g.tip.slice(0, 8)} is not proven to be on a branch or pull request head of origin` })
+  if (g.unpreservedWork !== false) out.push({ code: 'unpreserved-work', text: g.unpreservedWork === true ? 'its HEAD reflog holds a commit that no branch, tag or HEAD reaches; removal would lose it' : 'whether its HEAD reflog holds work nothing else keeps could not be told' })
   if (g.treeUnknown !== undefined) out.push({ code: 'tree-unknown', text: `whether the tree is clean is unknown: ${g.treeUnknown}` })
   if (g.dirty > 0) out.push({ code: 'dirty', text: `${g.dirty} tracked file(s) changed` })
   if (g.untracked > 0 && (g.untrackedEntries === undefined || g.untrackedEntries.length === 0)) out.push({ code: 'unmovable', text: 'untracked files could not be listed, so they cannot be moved out' })
@@ -256,10 +273,11 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
   if (w.isArchived) add('archived', 'already archived')
   if (facts.worktrees.some((o) => o !== w && path.resolve(o.path).startsWith(path.resolve(w.path) + path.sep))) add('contains-worktree', 'another worktree lies inside this folder; removing it would destroy that one')
 
-  const finished = [...facts.finished].some((f) => namesWorktree(f, w))
+  // A run that takes review records only has no owner's list: a name in `finished` changes nothing in it.
+  const finished = facts.reviewOnly !== true && [...facts.finished].some((f) => namesWorktree(f, w))
   const g = facts.git.get(w.path)
   let review: 'record' | 'named' | null = null
-  let moveEntries: string[] = []
+  let reviewGit: GitView | null = null
   if (w.kind !== 'git') {
     // nothing to read: not-git already says it
   } else if (g === undefined || 'error' in g) add('git-unread', g === undefined ? 'git was not read' : `git could not be read: ${g.error}`)
@@ -268,9 +286,9 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
     if (review === null) for (const r of gitReasons(w, g, finished)) add(r.code, r.text)
     else {
       // A recorded worktree the request names too is the owner's decision: no quiet time.
-      const quiet = review === 'record' && !(finished && facts.reviewOnly !== true)
+      const quiet = review === 'record' && !finished
       for (const r of reviewReasons(facts, g, quiet ? facts.reviewRecords?.get(w.path) : undefined)) add(r.code, r.text)
-      moveEntries = moveEntriesOf(g)
+      reviewGit = g
     }
   }
   if (facts.reviewOnly === true && review !== 'record') add('not-review', 'this run retires only worktrees with a review record')
@@ -299,7 +317,7 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
     else connected.push(t.handle)
   }
   const keep = reasons.length > 0
-  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep ? [] : moveEntries }
+  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit) }
 }
 
 /** The folder a terminal title names when it is a workspace folder (`user@host:~/…/workspaces/<repo>/<name>`), as `<repo>/<name>`; null for any other title. */

@@ -5,12 +5,14 @@
  * worktree's real path, written whole or not at all and readable by the owner only. A file that cannot be
  * read or does not fit its own name is no record (the worktree stays a keep).
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ReviewRecord } from './worktree-retire'
 
 export const REVIEW_RECORD_DIR = 'review-worktrees'
+/** The file inside a worktree's own git folder that carries the id of its record; it is deleted with the worktree. */
+export const MARKER_FILE = 'mentat-review-id'
 const SHA_RE = /^[0-9a-f]{40}$/
 const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._#/-]{0,119}$/
 const MAX_PATH = 1000
@@ -29,6 +31,8 @@ export interface ReviewRecordRequest {
 /** What is stored: the request, and the worktree's git folder, which the record is bound to (read by Mentat, never sent). */
 export interface ReviewRecordInput extends ReviewRecordRequest {
   gitDir: string
+  /** The id in `<gitDir>/mentat-review-id`: 32 hex characters. */
+  marker: string
 }
 
 /** The file a worktree's record lives in. */
@@ -42,10 +46,10 @@ export function checkRecordInput(input: unknown, stored: true): ReviewRecordInpu
 export function checkRecordInput(input: unknown, stored?: false): ReviewRecordRequest
 export function checkRecordInput(input: unknown, stored = false): ReviewRecordInput | ReviewRecordRequest {
   if (!isRecord(input)) throw new Error('the request must be an object')
-  const keys = stored ? ['worktreePath', 'repo', 'pr', 'head', 'outDir', 'gitDir'] : ['worktreePath', 'repo', 'pr', 'head', 'outDir']
+  const keys = stored ? ['worktreePath', 'repo', 'pr', 'head', 'outDir', 'gitDir', 'marker'] : ['worktreePath', 'repo', 'pr', 'head', 'outDir']
   const extra = Object.keys(input).find((k) => !keys.includes(k))
   if (extra !== undefined) throw new Error(`no argument ${JSON.stringify(extra.slice(0, 40))}; it takes ${keys.join(', ')}`)
-  const { worktreePath, repo, pr, head, outDir, gitDir } = input as Record<string, unknown>
+  const { worktreePath, repo, pr, head, outDir, gitDir, marker } = input as Record<string, unknown>
   if (!goodPath(worktreePath)) throw new Error('worktreePath must be the absolute path of the review worktree')
   if (typeof repo !== 'string' || !LABEL_RE.test(repo)) throw new Error('repo must be the repository the review is of (letters, digits and . _ # / -)')
   if (typeof pr !== 'string' || !LABEL_RE.test(pr)) throw new Error('pr must name the pull request reviewed (letters, digits and . _ # / -)')
@@ -53,17 +57,23 @@ export function checkRecordInput(input: unknown, stored = false): ReviewRecordIn
   if (!goodPath(outDir)) throw new Error('outDir must be the absolute path of the folder the review writes its output to')
   if (!stored) return { worktreePath, repo, pr, head, outDir }
   if (!goodPath(gitDir)) throw new Error('gitDir must be the absolute git folder of the worktree')
-  return { worktreePath, repo, pr, head, outDir, gitDir }
+  if (typeof marker !== 'string' || !/^[0-9a-f]{32}$/.test(marker)) throw new Error('marker must be 32 hex characters')
+  return { worktreePath, repo, pr, head, outDir, gitDir, marker }
 }
 
 /** Writes the record whole (temporary file, then rename), owner-only. A record for the same worktree is replaced: it is reviewed again. */
 export function writeReviewRecord(dir: string, input: ReviewRecordInput, nowMs: number): string {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const file = path.join(dir, recordFileName(input.worktreePath))
-  const tmp = `${file}.${process.pid}.tmp`
-  const body = { version: 1, purpose: 'review', worktreePath: path.resolve(input.worktreePath), repo: input.repo, pr: input.pr, head: input.head, outDir: input.outDir, gitDir: input.gitDir, recordedAtMs: nowMs }
-  fs.writeFileSync(tmp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
-  fs.renameSync(tmp, file)
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  const body = { version: 1, purpose: 'review', worktreePath: path.resolve(input.worktreePath), repo: input.repo, pr: input.pr, head: input.head, outDir: input.outDir, gitDir: input.gitDir, marker: input.marker, recordedAtMs: nowMs }
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
+    fs.renameSync(tmp, file)
+  } catch (err) {
+    fs.rmSync(tmp, { force: true })
+    throw err
+  }
   return file
 }
 
@@ -91,13 +101,30 @@ export function readReviewRecords(dir: string): { records: Map<string, ReviewRec
     try {
       const raw: unknown = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))
       if (!isRecord(raw) || raw.version !== 1 || raw.purpose !== 'review') throw new Error('not a review record of this version')
-      const input = checkRecordInput({ worktreePath: raw.worktreePath, repo: raw.repo, pr: raw.pr, head: raw.head, outDir: raw.outDir, gitDir: raw.gitDir }, true)
+      const input = checkRecordInput({ worktreePath: raw.worktreePath, repo: raw.repo, pr: raw.pr, head: raw.head, outDir: raw.outDir, gitDir: raw.gitDir, marker: raw.marker }, true)
       if (typeof raw.recordedAtMs !== 'number' || !Number.isFinite(raw.recordedAtMs) || raw.recordedAtMs <= 0) throw new Error('no time of writing')
       if (recordFileName(input.worktreePath) !== name) throw new Error('does not fit its own file name')
-      records.set(path.resolve(input.worktreePath), { purpose: 'review', repo: input.repo, pr: input.pr, head: input.head, outDir: input.outDir, gitDir: input.gitDir, recordedAtMs: raw.recordedAtMs })
+      records.set(path.resolve(input.worktreePath), { purpose: 'review', repo: input.repo, pr: input.pr, head: input.head, outDir: input.outDir, gitDir: input.gitDir, marker: input.marker, recordedAtMs: raw.recordedAtMs })
     } catch (err: any) {
       problems.push(`${name}: ${err?.message ?? err}`)
     }
   }
   return { records, problems }
+}
+
+/**
+ * The id of a worktree's record: written into its own git folder, so that it goes when the worktree does and a
+ * checkout made at the same place later has none. An id that is there already is kept (the worktree is recorded again).
+ */
+export function ensureMarker(gitDir: string): string {
+  const file = path.join(gitDir, MARKER_FILE)
+  try {
+    const have = fs.readFileSync(file, 'utf8').trim()
+    if (/^[0-9a-f]{32}$/.test(have)) return have
+  } catch {
+    // none yet
+  }
+  const id = randomBytes(16).toString('hex')
+  fs.writeFileSync(file, `${id}\n`, { mode: 0o600 })
+  return id
 }

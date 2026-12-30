@@ -10,17 +10,18 @@ const HOUR = 3600 * 1000
 const REV = { path: '/w/ocuio/review-1', repo: 'ocuio', displayName: 'review-1' }
 const ME = { path: '/w/me', repo: 'p', displayName: 'me' }
 const ps = (rows: Array<Record<string, unknown>>) => ({ worktrees: rows.map((r) => ({ worktreeId: `r::${r.path}`, workspaceKind: 'git', isMainWorktree: false, isArchived: false, agents: [], branch: '', ...r })) })
-const record = (over: Partial<ReviewRecord> = {}): ReviewRecord => ({ purpose: 'review', repo: 'ocuio', pr: '1', head: TIP, outDir: '/out', gitDir: '/g/review-1', recordedAtMs: NOW.getTime() - 40 * HOUR, ...over })
+const record = (over: Partial<ReviewRecord> = {}): ReviewRecord => ({ purpose: 'review', repo: 'ocuio', pr: '1', head: TIP, outDir: '/out', gitDir: '/g/review-1', marker: 'a1'.repeat(16), recordedAtMs: NOW.getTime() - 40 * HOUR, ...over })
 
-interface Calls { cli: string[][]; backlog: string[]; moves: Array<{ root: string; entries: readonly string[] }>; removed: string[] }
+interface Calls { order: string[]; cli: string[][]; backlog: string[]; moves: Array<{ root: string; entries: readonly string[] }>; removed: string[] }
 
 function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecord>; move?: 'ok' | 'fail' | 'none'; viewAfter?: () => Partial<GitView> } = {}): { d: RetireDeps; calls: Calls } {
-  const calls: Calls = { cli: [], backlog: [], moves: [], removed: [] }
+  const calls: Calls = { order: [], cli: [], backlog: [], moves: [], removed: [] }
   let reads = 0
   let moved = false
   const d: RetireDeps = {
     cli: async (args) => {
       calls.cli.push(args)
+      if (args[0] === 'worktree' && args[1] === 'rm') calls.order.push('rm')
       const key = args.slice(0, 2).join(' ')
       if (key === 'worktree ps') return ps([REV, ME])
       if (key === 'terminal list') return { terminals: [] }
@@ -33,7 +34,7 @@ function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecor
       const later = reads > 4 && over.viewAfter ? over.viewAfter() : {}
       return {
         tip: TIP, branch: p === REV.path ? '' : 'me', base: 'main', dirty: 0, untracked: moved ? 0 : 2, mergedIntoBase: false, aheadOfBase: 4, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40),
-        ignoredEntries: moved ? [] : ['cache.bin'], hasOwnWork: false, headOnOrigin: true, gitDir: '/g/review-1', untrackedEntries: moved ? [] : ['out/', 'notes.md'], lastChangeMs: NOW.getTime() - 30 * HOUR, moveProblem: null, ...over.view, ...later
+        ignoredEntries: moved ? [] : ['cache.bin'], hasOwnWork: false, headOnOrigin: true, gitDir: '/g/review-1', marker: 'a1'.repeat(16), unpreservedWork: false, untrackedEntries: moved ? [] : ['out/', 'notes.md'], lastChangeMs: NOW.getTime() - 30 * HOUR, moveProblem: null, ...over.view, ...later
       }
     },
     readHolds: () => [],
@@ -43,6 +44,7 @@ function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecor
     ...(over.move === 'none' ? {} : { moveOut: (m) => {
       if (over.move === 'fail') throw new Error('a link is in the way')
       calls.moves.push({ root: m.root, entries: m.entries })
+      calls.order.push('move')
       moved = true
       return { queueDir: '/q/ocuio-review-1', moved: m.entries.length }
     } }),
@@ -72,7 +74,7 @@ describe('retiring a review worktree', () => {
     assert.equal(out.failures, 0)
     assert.deepEqual(calls.moves.map((m) => [...m.entries]), [['out/', 'notes.md', 'cache.bin']])
     assert.deepEqual(rms(calls), [['worktree', 'rm', '--worktree', `id:r::${REV.path}`, '--delete-branch']])
-    assert.ok(calls.cli.findIndex((c) => c[1] === 'rm') > -1)
+    assert.deepEqual(calls.order, ['move', 'rm'])
     assert.match(calls.backlog[0], /detached review worktree, by its review record.*3 untracked or ignored path\(s\) moved to \/q\/ocuio-review-1/)
     assert.deepEqual(calls.removed, [REV.path])
   })
@@ -113,6 +115,26 @@ describe('retiring a review worktree', () => {
     const seen = await dry(d)
     const out = await runRetirement(d, checkRequest({ ...base, apply: true, planHash: seen.planHash }))
     assert.match(out.applied[0].error ?? '', /new files appeared.*already moved to \/q\/ocuio-review-1/)
+    assert.equal(rms(calls).length, 0)
+  })
+
+  it('says where the files are when reading again after the move throws', async () => {
+    const { d, calls } = deps()
+    const cli = d.cli
+    let after = false
+    const inner = d.moveOut!
+    d.moveOut = (m) => {
+      const r = inner(m)
+      after = true
+      return r
+    }
+    d.cli = async (args) => {
+      if (after && args[0] === 'worktree' && args[1] === 'ps') throw new Error('Orca went away')
+      return cli(args)
+    }
+    const seen = await dry(d)
+    const out = await runRetirement(d, checkRequest({ ...base, apply: true, planHash: seen.planHash }))
+    assert.match(out.applied[0].error ?? '', /Orca went away.*already moved to \/q\/ocuio-review-1/)
     assert.equal(rms(calls).length, 0)
   })
 

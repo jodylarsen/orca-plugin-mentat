@@ -72,6 +72,23 @@ describe('moveToQueue', () => {
     assert.deepEqual(fs.readdirSync(t.queue), [])
   })
 
+  it('leaves no folder behind after a put-back of nested entries', () => {
+    const t = tree()
+    const real = fs.renameSync
+    let n = 0
+    ;(fs as any).renameSync = (a: string, b: string) => {
+      if (++n === 2) throw new Error('EIO')
+      return real(a, b)
+    }
+    try {
+      assert.throws(() => moveToQueue(opts(t, ['out/deep/', 'cache.bin'])), /put back/)
+    } finally {
+      ;(fs as any).renameSync = real
+    }
+    assert.equal(fs.existsSync(path.join(t.root, 'out', 'deep', 'b.json')), true)
+    assert.deepEqual(fs.readdirSync(t.queue), [])
+  })
+
   it('says what it could not put back, in the queue folder\'s manifest', () => {
     const t = tree()
     const real = fs.renameSync

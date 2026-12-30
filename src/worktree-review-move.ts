@@ -79,6 +79,20 @@ function newQueueFolder(queueRoot: string, base: string): string {
   throw new Error(`not moved: ${base} and its numbered folders exist already in the review queue; nothing is overwritten`)
 }
 
+/** Removes `dir` and every folder under it, but only while all are empty; false when something else is in it. */
+function removeEmptyTree(dir: string): boolean {
+  try {
+    for (const child of fs.readdirSync(dir)) {
+      const at = path.join(dir, child)
+      if (!fs.lstatSync(at).isDirectory() || !removeEmptyTree(at)) return false
+    }
+    fs.rmdirSync(dir)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** Whether `file` is still inside `root` once every link on the way is resolved. */
 function insideRoot(root: string, file: string): boolean {
   const rel = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(path.dirname(file)))
@@ -147,15 +161,17 @@ export function moveToQueue(options: { root: string; queueRoot: string; repo: st
       }
     }
     if (stuck.length === 0) {
-      for (const dir of [files, queueDir]) {
+      // Everything is back: take away the folders made for it, deepest first. One that is not empty stays, with the manifest.
+      if (removeEmptyTree(files)) {
+        fs.rmSync(manifest, { force: true })
         try {
-          if (dir === queueDir) fs.rmSync(manifest, { force: true })
-          fs.rmdirSync(dir)
+          fs.rmdirSync(queueDir)
         } catch {
-          // a folder that is not empty stays
+          // another file in it: it stays
         }
+        throw new Error(`not moved, and put back: ${err?.message ?? err}`)
       }
-      throw new Error(`not moved, and put back: ${err?.message ?? err}`)
+      throw new Error(`not moved, and put back, but the folder ${queueDir} could not be cleared: ${err?.message ?? err}`)
     }
     try {
       write({ complete: false, failed: String(err?.message ?? err), notPutBack: stuck })

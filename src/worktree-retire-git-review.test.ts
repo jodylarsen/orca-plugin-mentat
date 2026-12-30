@@ -5,7 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { nodeGitRunner } from './driver-git'
-import { headOnOrigin, readGitView } from './worktree-retire-git'
+import { headOnOrigin, readGitView, unpreservedWork } from './worktree-retire-git'
+import { ensureMarker } from './worktree-review-record'
 
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false']
 const g = (cwd: string, ...args: string[]): string => execFileSync('git', [...ID, ...args], { cwd, encoding: 'utf8' }).trim()
@@ -106,6 +107,37 @@ describe('readGitView of a detached review worktree', () => {
     const w = await readGitView(nodeGitRunner, wt('d-two'))
     assert.ok(!('error' in w))
     assert.match(w.moveProblem ?? '', /symbolic link/)
+  })
+
+  it('has no marker until it is recorded, and a worktree made in its place later has none', async () => {
+    const before = await readGitView(nodeGitRunner, wt('d-two'))
+    assert.ok(!('error' in before))
+    assert.equal(before.marker, null)
+    const id = ensureMarker(before.gitDir!)
+    assert.equal(ensureMarker(before.gitDir!), id, 'recording again keeps the id')
+    const after = await readGitView(nodeGitRunner, wt('d-two'))
+    assert.ok(!('error' in after))
+    assert.equal(after.marker, id)
+    // removed, then made again at the same place: git may reuse the folder name, never the file in it
+    g(main, 'worktree', 'remove', '--force', wt('d-two'))
+    g(main, 'worktree', 'add', '--detach', wt('d-two'), commits.two)
+    const again = await readGitView(nodeGitRunner, wt('d-two'))
+    assert.ok(!('error' in again))
+    assert.equal(again.gitDir, before.gitDir, 'the same git folder name')
+    assert.equal(again.marker, null)
+  })
+
+  it('tells work left in the reflog of a detached HEAD from a clean one', async () => {
+    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr')), false)
+    fs.writeFileSync(path.join(wt('d-pr'), 'trial.txt'), 't\n')
+    g(wt('d-pr'), 'add', 'trial.txt')
+    g(wt('d-pr'), 'commit', '-m', 'a trial fix')
+    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr')), false, 'HEAD reaches it')
+    g(wt('d-pr'), 'checkout', '-q', '--detach', commits.pr)
+    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr')), true, 'only the reflog reaches it now')
+    const v = await readGitView(nodeGitRunner, wt('d-pr'))
+    assert.ok(!('error' in v))
+    assert.equal(v.unpreservedWork, true)
   })
 
   it('reads none of this for a worktree with a branch', async () => {

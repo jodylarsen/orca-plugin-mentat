@@ -4,11 +4,13 @@
  * base branch's tip, because `origin/<base>` in the checkout is only as new as the last fetch.
  */
 import { execFile } from 'node:child_process'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { collectGitFact, gitEnvironment, type GitRunner } from './driver-git'
-import { keptIgnoredEntries, type GitView } from './worktree-retire'
+import { keptIgnoredEntries, outermost, type GitView } from './worktree-retire'
 import { moveProblem, newestChangeMs } from './worktree-review-move'
+import { MARKER_FILE } from './worktree-review-record'
 
 const SHA_RE = /^[0-9a-f]{40}$/
 
@@ -97,15 +99,40 @@ export async function headOnOrigin(git: GitRunner, list: RemoteListAsk, cwd: str
   return false
 }
 
-async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: string, tip: string, ignored: string[]): Promise<Pick<GitView, 'gitDir' | 'headOnOrigin' | 'untrackedEntries' | 'lastChangeMs' | 'moveProblem'>> {
+const MAX_REFLOG = 300
+
+/**
+ * Whether the HEAD reflog of this worktree (what a reviewer did on the detached HEAD) holds a commit that no ref reaches and
+ * HEAD does not either: removing the worktree deletes the reflog, and the commit would be lost. Null when it cannot be told.
+ */
+export async function unpreservedWork(git: GitRunner, cwd: string): Promise<boolean | null> {
+  const log = await out(git, cwd, ['reflog', 'show', '--format=%H', 'HEAD', '--'])
+  if (log === null) return null
+  const shas = [...new Set(log.split('\n').map((l) => l.trim()).filter(Boolean))]
+  if (shas.some((x) => !SHA_RE.test(x)) || shas.length > MAX_REFLOG) return null
+  if (shas.length === 0) return false
+  // `--all` includes HEAD itself and every branch, tag and remote-tracking ref of the repository.
+  const r = await git(cwd, ['rev-list', '-n', '1', '--ignore-missing', ...shas, '--not', '--all'], { timeoutMs: 30_000 })
+  return r.code === 0 ? r.stdout.trim() !== '' : null
+}
+
+async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: string, tip: string, ignored: string[]): Promise<Pick<GitView, 'gitDir' | 'marker' | 'unpreservedWork' | 'headOnOrigin' | 'untrackedEntries' | 'lastChangeMs' | 'moveProblem'>> {
   const untracked = await out(git, worktreePath, ['ls-files', '-z', '--others', '--exclude-standard', '--directory'])
   const untrackedEntries = untracked === null ? undefined : untracked.split('\0').filter(Boolean)
   const gitHead = ((await out(git, worktreePath, ['rev-parse', '--git-path', 'HEAD'])) ?? '').trim()
-  const entries = [...(untrackedEntries ?? []), ...ignored]
+  const entries = outermost([...(untrackedEntries ?? []), ...ignored])
   const headFile = gitHead === '' ? null : path.resolve(worktreePath, gitHead)
   const gitDir = ((await out(git, worktreePath, ['rev-parse', '--absolute-git-dir'])) ?? '').trim()
+  let marker: string | null = null
+  try {
+    marker = gitDir === '' ? null : fs.readFileSync(path.join(gitDir, MARKER_FILE), 'utf8').trim() || null
+  } catch {
+    // no marker: never recorded
+  }
   return {
     gitDir: gitDir === '' ? null : gitDir,
+    marker,
+    unpreservedWork: await unpreservedWork(git, worktreePath),
     headOnOrigin: await headOnOrigin(git, list, worktreePath, tip),
     ...(untrackedEntries !== undefined ? { untrackedEntries } : {}),
     lastChangeMs: headFile === null ? null : newestChangeMs(worktreePath, entries, headFile),

@@ -20,7 +20,7 @@ import { DEFAULT_QUIET_MS, parseWorktrees } from './worktree-retire'
 import { readGitView } from './worktree-retire-git'
 import { checkRequest, runRetirement, type RetireDeps, type RetireOutcome, type RetireRequest } from './worktree-retire-run'
 import { moveToQueue } from './worktree-review-move'
-import { REVIEW_RECORD_DIR, checkRecordInput, readReviewRecords, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
+import { REVIEW_RECORD_DIR, checkRecordInput, ensureMarker, readReviewRecords, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
 
 export const RETIRE_HOLDS_FILE = 'retire-holds.json'
 
@@ -197,7 +197,7 @@ export function createRecordService(deps: Pick<RetireServiceDeps, 'cli' | 'paths
       if (head.code !== 0 || head.stdout.trim() !== req.head) return { ok: false, error: 'HEAD of that worktree is not the commit named in head' }
       const gitDir = await git(real, ['rev-parse', '--absolute-git-dir'], { timeoutMs: 30_000 })
       if (gitDir.code !== 0 || gitDir.stdout.trim() === '') return { ok: false, error: 'the git folder of that worktree could not be read' }
-      const file = writeReviewRecord(recordDir, { ...req, worktreePath: real, gitDir: gitDir.stdout.trim() }, (deps.now ?? (() => new Date()))().getTime())
+      const file = writeReviewRecord(recordDir, { ...req, worktreePath: real, gitDir: gitDir.stdout.trim(), marker: ensureMarker(gitDir.stdout.trim()) }, (deps.now ?? (() => new Date()))().getTime())
       return { ok: true, file }
     } catch (err: unknown) {
       deps.logError('recordReviewWorktree', err)

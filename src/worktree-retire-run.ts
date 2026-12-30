@@ -265,6 +265,8 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
 async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Planned): Promise<Applied> {
   const label = planned.row.path
   const closed: string[] = []
+  // Kept outside the try: whatever fails after the move, the answer says where the files are.
+  let moved: { queueDir: string; moved: number } | undefined
   try {
     // Read again right before acting, and once more after the terminals are closed and right before the removal.
     const first = await reread(deps, request, planned)
@@ -276,7 +278,6 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
     const last = await reread(deps, request, planned, closed)
     if (!last.ok) return { worktree: label, ok: false, closed, error: last.error }
     // A review worktree's leftovers go to the review queue first; anything doubtful stops here, before the removal.
-    let moved: { queueDir: string; moved: number } | undefined
     if (last.verdict.moveEntries.length > 0) {
       if (deps.moveOut === undefined) return { worktree: label, ok: false, closed, error: 'not removed: there is nowhere to move its files to' }
       try {
@@ -309,7 +310,7 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
     }
     return { worktree: label, ok: true, removed: true, closed, ...(warnings.length ? { warning: `removed, but ${warnings.join('; ')}` } : {}) }
   } catch (err: unknown) {
-    return { worktree: label, ok: false, closed, error: err instanceof Error ? err.message : String(err) }
+    return { worktree: label, ok: false, closed, error: `${err instanceof Error ? err.message : String(err)}${moved ? ` (its files were already moved to ${moved.queueDir})` : ''}` }
   }
 }
 

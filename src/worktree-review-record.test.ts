@@ -6,20 +6,21 @@ import { describe, it } from 'node:test'
 import { checkRecordInput, readReviewRecords, recordFileName, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
 
 const HEAD = 'a'.repeat(40)
-const input = { worktreePath: '/w/ocuio/review-1', repo: 'ocuio', pr: '362', head: HEAD, outDir: '/home/u/reports/review-1', gitDir: '/repo/.git/worktrees/review-1' }
+const input = { worktreePath: '/w/ocuio/review-1', repo: 'ocuio', pr: '362', head: HEAD, outDir: '/home/u/reports/review-1', gitDir: '/repo/.git/worktrees/review-1', marker: 'a1'.repeat(16) }
 const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'review-records-'))
 
 describe('checkRecordInput', () => {
   it('takes a complete request, with no git folder', () => {
-    const { gitDir, ...request } = input
+    const { gitDir, marker, ...request } = input
     assert.deepEqual(checkRecordInput(request), request)
     assert.throws(() => checkRecordInput(input), /gitDir/)
     assert.deepEqual(checkRecordInput(input, true), input)
-    assert.ok(gitDir)
+    assert.ok(gitDir && marker)
   })
 
   it('refuses what is missing, relative, short or extra', () => {
-    const { gitDir: _g, ...request } = input
+    const { gitDir: _g, marker: _m, ...request } = input
+    for (const [bad, why] of [[{ ...request, worktreePath: 'rel' }, /worktreePath/], [{ ...request, head: 'abc' }, /head/], [{ ...request, repo: '' }, /repo/], [{ ...request, pr: '; rm' }, /pr/], [{ ...request, outDir: 'out' }, /outDir/]] as const) assert.throws(() => checkRecordInput(bad), why)
     for (const bad of [null, [], { ...request, extra: 1 }, { ...input, worktreePath: 'rel' }, { ...input, worktreePath: '/a\nb' }, { ...input, head: 'abc' }, { ...input, head: 'A'.repeat(40) }, { ...input, repo: '' }, { ...input, pr: '; rm' }, { ...request, outDir: 'out' }, { ...request, extra: 1 }, { ...input, repo: 5 }]) {
       assert.throws(() => checkRecordInput(bad))
     }
@@ -34,7 +35,7 @@ describe('review records on disk', () => {
     assert.equal(fs.statSync(dir).mode & 0o077, 0)
     const { records, problems } = readReviewRecords(dir)
     assert.deepEqual(problems, [])
-    assert.deepEqual(records.get('/w/ocuio/review-1'), { purpose: 'review', repo: 'ocuio', pr: '362', head: HEAD, outDir: input.outDir, gitDir: input.gitDir, recordedAtMs: 1_000 })
+    assert.deepEqual(records.get('/w/ocuio/review-1'), { purpose: 'review', repo: 'ocuio', pr: '362', head: HEAD, outDir: input.outDir, gitDir: input.gitDir, marker: input.marker, recordedAtMs: 1_000 })
   })
 
   it('replace the record of a worktree that is reviewed again', () => {
@@ -75,6 +76,26 @@ describe('review records on disk', () => {
       fs.writeFileSync(file, JSON.stringify({ ...good, ...change }))
       assert.equal(readReviewRecords(dir).records.size, 0)
     }
+  })
+
+  it('does not leave a temporary file behind when the write fails, so a retry works', () => {
+    const dir = tmp()
+    const real = fs.renameSync
+    ;(fs as any).renameSync = () => {
+      throw new Error('EIO')
+    }
+    try {
+      assert.throws(() => writeReviewRecord(dir, input, 1_000), /EIO/)
+    } finally {
+      ;(fs as any).renameSync = real
+    }
+    assert.deepEqual(fs.readdirSync(dir), [])
+    writeReviewRecord(dir, input, 2_000)
+    assert.equal(readReviewRecords(dir).records.size, 1)
+  })
+
+  it('refuses a marker that is not 32 hex characters', () => {
+    assert.throws(() => checkRecordInput({ ...input, marker: 'xyz' }, true), /marker/)
   })
 
   it('can be removed, and a missing one is no error', () => {
