@@ -86,7 +86,7 @@ describe('a chat whose last message may be cut', () => {
     const { world, pass, nudges } = setup(text(150))
     let lists = 0
     world.onCli = (args) => {
-      if (args[0] === 'agent' && ++lists === 2) world.sessions[0].message = text(200)
+      if (args[0] === 'agent' && args[1] === 'list' && ++lists === 2) world.sessions[0].message = text(200)
     }
     await pass()
     assert.equal(world.sent.length, 0)
@@ -179,12 +179,21 @@ describe('a chat whose whole message was read', () => {
 
   it('leaves no text of the conversation in the files of the driver but the words of a blocker', async () => {
     const message = `${FILLER}\n\nPurple walrus.\n\nThat is all.`
+    const said = (text: string): object => ({ kind: 'message', role: 'assistant', text })
     const { dir, world, pass } = setup(listed(message))
     world.conversations.set('s1', conversation('s1', message))
     await pass()
     const files = fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => fs.readFileSync(path.join(f.parentPath, f.name), 'utf8'))
     assert.ok(files.length > 2)
     for (const file of files) assert.doesNotMatch(file, /walrus/)
+    // Nor of the messages before the last one, which are read with it.
+    const earlier = setup(listed(message))
+    earlier.world.conversations.set('s1', conversation('s1', message, { entries: [said('Green heron. Which of the two do you want?'), said('The green heron is in the second file.'), said(message)] }))
+    await earlier.pass()
+    assert.equal(recordOf(earlier.dir, 's1').rule, 'asked-owner', 'control: the question before the last message was read')
+    const kept = fs.readdirSync(earlier.dir, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => fs.readFileSync(path.join(f.parentPath, f.name), 'utf8'))
+    assert.ok(kept.length > 2)
+    for (const file of kept) assert.doesNotMatch(file, /walrus|heron/i)
   })
 })
 
@@ -227,7 +236,8 @@ describe('which conversations are read', () => {
     world.conversations.set('s1', conversation('s1', message))
     change(world)
     await pass(settings)
-    return world.chatsAsked.length
+    // Of the chat: a terminal beside it is read for what its agent said before its last message.
+    return world.chatsAsked.filter((id) => id === 's1').length
   }
   it('only of chats whose words are looked at', async () => {
     assert.equal(await asked(() => {}), 1, 'control')

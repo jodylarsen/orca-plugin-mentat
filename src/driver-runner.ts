@@ -6,7 +6,7 @@
  * job can come at any time without being lost.
  */
 import { isDeepStrictEqual } from 'node:util'
-import { chatReadsText } from './driver-chat-message'
+import { chatReadsText, earlierReadsText } from './driver-chat-message'
 import type { ChatReadCounts } from './driver-chat-types'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
@@ -497,7 +497,7 @@ function finish(deps: DriverPassDeps, policy: PolicyState, now: number, work: Wo
     deps.memory.standstill = standstill ?? { passes: 0 }
     errors.push(`the heartbeat: ${errorText(err)}`)
   }
-  const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, folder: folder?.text ?? '', ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.chats ? { chats: chatReadsText(work.chats) } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
+  const view = buildDriverView({ settings: run?.deps.settings ?? deps.settings, policy, now, durationMs, running: true, errors, recent, outcomes, off, folder: folder?.text ?? '', ...(work.forges ? { forges: work.forges.reads } : {}), ...(work.chats ? { chats: chatReadsText(work.chats), earlierMessages: earlierReadsText(work.chats) } : {}), ...(work.projectProblems ? { projectProblems: work.projectProblems } : {}), ...(work.sending ? { noSender: work.sending.health?.text ?? '' } : {}), ...(deps.previousView ? { previous: deps.previousView } : {}) })
   const look = run && work.bench && { ...work.bench, settings: run.deps.settings, outcomes: [...run.outcomes.values()] }
   const rows = look ? checkRows(look, now) : off ? [] : undefined
   return { view, ...(rows ? { rows } : {}), ...(look ? { look } : {}), blocked: run?.blocked ?? null, ...(error ? { error } : {}), changed: (run?.changed ?? false) || (work.folder?.isNews ?? false), sent: run?.sent ?? 0, started: run?.started ?? 0, errors }

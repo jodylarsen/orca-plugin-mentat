@@ -70,7 +70,7 @@ function list(v: unknown): readonly unknown[] | null {
 // Identity
 // ---------------------------------------------------------------------------
 
-function isChat(agent: Json): boolean {
+export function isChat(agent: Json): boolean {
   return agent.kind === 'chat'
 }
 
@@ -158,7 +158,7 @@ export interface SessionSignals {
   permissionWait: boolean | null
   ownerDraft: boolean | null
   lastTurnOutcome?: TurnOutcome
-  /** What was read of a chat's conversation, when the list may have only the start of its message. */
+  /** What was read of the session's conversation: a chat's whole message when the list may have only its start, and the messages before the last one. */
   chat?: ChatRead
 }
 
@@ -203,15 +203,16 @@ export function chatMayBeCut(agent: unknown): boolean {
   return isChat(a) && (str(a.lastAssistantMessage) ?? '').length >= CHAT_MESSAGE_CUT_CHARS
 }
 
-/** The last message: as listed, or as read whole from the conversation of a chat. */
-function messageOf(a: Json, chat: ChatRead | undefined): Pick<SessionFact, 'status' | 'lastMessage'> & OwnStatus & CutMessage {
+/** The last message: as listed, or as read whole from the conversation of a chat. With it the agent's messages before it, when the conversation gave them. */
+function messageOf(a: Json, chat: ChatRead | undefined): Pick<SessionFact, 'status' | 'lastMessage' | 'earlierMessages'> & OwnStatus & CutMessage {
   const listed = str(a.lastAssistantMessage) ?? ''
   const isCut = chatMayBeCut(a)
+  const before = chat && 'earlier' in chat ? { earlierMessages: chat.earlier } : {}
   if (isCut && chat && 'message' in chat) {
     const { tail: lastMessage, ...status } = chat.message
-    return { ...status, lastMessage }
+    return { ...status, lastMessage, ...before }
   }
-  return { ...statusFrom(a, listed), lastMessage: listed.slice(-LAST_MESSAGE_MAX_CHARS), ...(isCut ? { messageMayBeCut: true as const, ...(chat && 'problem' in chat ? { messageProblem: chat.problem } : {}) } : {}) }
+  return { ...statusFrom(a, listed), lastMessage: listed.slice(-LAST_MESSAGE_MAX_CHARS), ...(isCut ? { messageMayBeCut: true as const, ...(chat && 'problem' in chat ? { messageProblem: chat.problem } : {}) } : before) }
 }
 
 /** What a session is doing. The end of a long last message is kept, as that is where an agent asks. */

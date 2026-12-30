@@ -336,6 +336,12 @@ describe('the reading of a chat', () => {
   it('is kept when it is valid', () => {
     for (const good of [read, { ...read, as: 'neither' }, { ...read, as: 'agent-blocked', reason: 'The agent reports a blocker.' }]) assert.deepEqual(stored(good).chatReading, good)
   })
+  it('is kept with the mark that it rests on a message before the last one', () => {
+    for (const good of [{ ...read, earlier: true }, { ...read, as: 'agent-blocked', reason: 'The agent reports a blocker.', earlier: true }]) assert.deepEqual(stored(good).chatReading, good)
+  })
+  it('is dropped when that mark is anything but true, or stands on a reading that holds nothing', () => {
+    for (const over of [{ ...read, earlier: false }, { ...read, earlier: 'true' }, { ...read, earlier: 1 }, { ...read, as: 'neither', earlier: true }]) assert.equal(Object.hasOwn(stored(over), 'chatReading'), false, JSON.stringify(over))
+  })
   it('is dropped alone when it cannot be used', () => {
     const bad = [null, 'x', [], { ...read, message: 'the text' }, { ...read, message: 7 }, { ...read, work: 7 }, { ...read, as: 'toString' }, { ...read, reason: 'x' }, { ...read, as: 'agent-blocked' }, { ...read, as: 'agent-blocked', reason: 'x'.repeat(20_001) }]
     for (const over of bad) {

@@ -87,7 +87,7 @@ export interface DriverIntent {
   binding?: GateBinding
 }
 
-/** What the driver read a chat's last message as, when it had the whole of it. */
+/** What the driver read the agent's last messages as, when it had them from the conversation: a chat's last one whole, and the ones before the last. No text of them but the blocker. */
 export interface ChatReading {
   /** sha256 of the parts of Orca's list row that say which message it was. */
   message: string
@@ -97,6 +97,8 @@ export interface ChatReading {
   as: 'asked-owner' | 'agent-blocked' | 'neither'
   /** The blocker as it is shown, redacted: only for `agent-blocked`. */
   reason?: string
+  /** The rule rests on a message before the last one. Never with `neither`. */
+  earlier?: true
 }
 
 export interface DriverRecord {
@@ -156,7 +158,10 @@ export interface DriverRecord {
   step?: DueStep
   roundCap?: RoundCap // The fix-round cap the work is held at.
   unread?: UnreadStretch
-  /** Chats: the last whole reading. It stands in while that same message cannot be read. */
+  /**
+   * The last reading of the conversation. For a chat it stands in while that same message cannot be read whole; for
+   * any session, what a message before the last one held it for goes on holding while the conversation cannot be read.
+   */
   chatReading?: ChatReading
   /** What the work waits for in its state (the rule, and which of its reasons) and since when. Only in a state that can stall. */
   wait?: { on: string; since: number }

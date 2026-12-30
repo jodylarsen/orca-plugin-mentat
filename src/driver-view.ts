@@ -38,6 +38,8 @@ export interface ViewInput {
   forges?: readonly ForgeHostReads[]
   /** The line about the chats Orca lists only in part, or ''; absent when the pass did not get that far. */
   chats?: string
+  /** The line about the messages before the last one, or ''; absent when the pass did not get that far. */
+  earlierMessages?: string
   /** Why messages wait for a sender, or '' when none does; absent when the pass did not get that far. */
   noSender?: string
   /** That the driver closed its folder, or '' when it did not of late; absent when the pass was skipped. */
@@ -153,10 +155,12 @@ function senderPart({ noSender, off, previous, settings, now }: ViewInput): Pick
   return text ? { noSender: text } : {}
 }
 
-/** The line about the chats, kept in the same way. */
-function chatsPart({ chats, off, previous, settings, now }: ViewInput): Pick<DriverView, 'chats'> {
-  const text = chats ?? (!off && previous && observedLately(previous, settings, now) ? previous.chats : '')
-  return text ? { chats: text } : {}
+/** The lines about the chats and about the messages before the last one, kept in the same way. */
+function chatsPart({ chats, earlierMessages, off, previous, settings, now }: ViewInput): Pick<DriverView, 'chats' | 'earlierMessages'> {
+  const kept = !off && previous && observedLately(previous, settings, now) ? previous : undefined
+  const text = chats ?? kept?.chats
+  const earlier = earlierMessages ?? kept?.earlierMessages
+  return { ...(text ? { chats: text } : {}), ...(earlier ? { earlierMessages: earlier } : {}) }
 }
 
 /** The line about the driver's folder. It is about no session, so it also stays while the driver is off. */

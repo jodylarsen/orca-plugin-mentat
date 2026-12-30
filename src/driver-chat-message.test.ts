@@ -5,7 +5,9 @@ import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import {
   CHAT_MESSAGE_MAX_CHARS,
+  CHAT_PROOF_ENTRIES,
   CHAT_READ_CONCURRENCY,
+  CHAT_READ_ENTRIES,
   CHAT_READ_TIMEOUT_MS,
   MAX_CHATS_KEPT,
   MAX_CHAT_READS_PER_PASS,
@@ -156,7 +158,9 @@ describe('one read', () => {
     const calls: unknown[] = []
     const cli: CliRunner = async (args, options) => (calls.push([args, options]), conversation('s1', LONG))
     await readChat(cli, row('s1'))
-    assert.deepEqual(calls, [[['agent', 'read', 'orca_session_id:s1', '--environment', 'local', '--limit', '20'], { timeoutMs: CHAT_READ_TIMEOUT_MS }]])
+    // Twice what the proof of the last message looks at: the older half is only for the messages before it.
+    assert.deepEqual([CHAT_READ_ENTRIES, CHAT_PROOF_ENTRIES], [40, 20])
+    assert.deepEqual(calls, [[['agent', 'read', 'orca_session_id:s1', '--environment', 'local', '--limit', '40'], { timeoutMs: CHAT_READ_TIMEOUT_MS }]])
   })
 
   it('keeps the end and the status, and nothing else, also with a secret before the end', async () => {
@@ -164,6 +168,7 @@ describe('one read', () => {
     const message = `Cannot proceed without a key. ${'x '.repeat(100)}token ${secret}\n\n${'It goes on here. '.repeat(200)}`
     const { read } = await readChat(async () => conversation('s1', message), row('s1', message))
     assert.ok('message' in read)
+    assert.deepEqual(Object.keys(read).sort(), ['earlier', 'message'])
     assert.deepEqual(Object.keys(read.message).sort(), ['ownStatus', 'status', 'tail'])
     assert.deepEqual([read.message.status, read.message.ownStatus], ['blocked', 'done'])
     assert.equal(read.message.tail, message.slice(-LAST_MESSAGE_MAX_CHARS), 'as it was written, like that of a terminal')

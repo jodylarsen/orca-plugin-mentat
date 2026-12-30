@@ -1,9 +1,10 @@
 /**
- * How the session driver reads the end of an agent's last message (docs/session-driver.md, section
- * 4.3): its class, the agent's words for a blocker, and the one step it offers. Fixed patterns only. A
- * message only ever holds a step back; it proves nothing.
+ * How the session driver reads the end of an agent's message (docs/session-driver.md, section
+ * 4.3): its class, the agent's words for a blocker, the one step it offers, and which of the agent's last
+ * messages decides. Fixed patterns only. A message only ever holds a step back; it proves nothing.
  */
-import type { MessageClass, RuleId } from './driver-types'
+import { MESSAGES_REVIEWED } from './driver-chat-types'
+import type { MessageClass, RuleId, SessionFact } from './driver-types'
 import { HAS_WORD_RE, LINE_BREAK_RE, QUESTION_WINDOW_CHARS, asksForChoice, asksOwner, closedFences, endsInQuestion, isItem, plain, withoutInlineCode } from './session-driver-question'
 import { waitsForOwner } from './session-driver-waits'
 import { isExplicitAgentBlocker } from './session-states'
@@ -83,6 +84,29 @@ export function classifyLastMessage(text: string, { onlyBlockedLine = false } = 
   if (onlyBlockedLine ? lines.some(({ word }) => word.toUpperCase() === 'BLOCKED') : lines.length > 0 || isExplicitAgentBlocker(tail)) return 'blocker'
   if (waitsForOwner(tail)) return 'waiting-owner'
   return ASKING_RE.test(tail) || asksOwner(text) ? 'question' : 'none'
+}
+
+/** The message of the agent that decides what its session is held for. */
+export interface DecidingMessage {
+  /** Its end, as it is. */
+  text: string
+  kind: MessageClass
+  /** Where it stands among the messages that were given: 0 is the last one. */
+  place: number
+}
+
+/** The agent's last message and the ones read before it, newest first. */
+export const messagesOf = ({ lastMessage, earlierMessages = [] }: Pick<SessionFact, 'lastMessage' | 'earlierMessages'>): readonly string[] => [lastMessage, ...earlierMessages]
+
+/**
+ * Which of the agent's last messages decides: the newest one that asks something, waits for the owner or names a
+ * blocker, among the first `MESSAGES_REVIEWED` of `messages`, which are newest first. When none of them does, it
+ * is the last one, which asks nothing. So a message before the last one counts only when every message after it
+ * says nothing of the kind, and then it counts exactly as the last one would with the same words.
+ */
+export function decidingMessage(messages: readonly string[], options: { onlyBlockedLine?: boolean } = {}): DecidingMessage {
+  const read = messages.slice(0, MESSAGES_REVIEWED).map((text, place): DecidingMessage => ({ text, kind: classifyLastMessage(text, options), place }))
+  return read.find(({ kind }) => kind !== 'none') ?? read[0] ?? { text: '', kind: 'none', place: 0 }
 }
 
 /**
