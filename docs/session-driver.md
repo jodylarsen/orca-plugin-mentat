@@ -51,6 +51,7 @@ Per session, each pass (`SessionFacts`):
 |---|---|---|
 | Session status, last message, kind, reachability | `orca agent list`, `orca terminal list --limit 2000` | A truncated list ends the pass with no action. A session Orca reports as working is working, also when its main agent has ended its turn (background agents may still run); the one exception is a session in Orca's monitoring mode, where the main agent's state decides |
 | The whole last message of a chat | `orca agent read` | Only for a chat whose listed message may be cut, and only when the answer proves that it has the listed message (§4.3). Else the message counts as cut |
+| The agent's messages before its last one | `orca agent read` | For every session that is judged by its words, terminals included: up to three, back to what the owner last wrote, and only when the conversation ends with the listed message (§4.3). When they were not read, the last message alone counts and nothing is held for it |
 | Permission wait | `orca worktree ps --agent-wait` | `null` when not looked at |
 | Role | The supervisor target with the pass's own lists (below), question-session handles, briefing handles | If any of these cannot be read, no session is driven that pass |
 | Pauses and exclusions | `paused.json`, `excludedProjects` | Read again just before acting. A pause holds whoever is under the terminal it was made for, and the session it was made for under any handle (§6) |
@@ -226,7 +227,7 @@ criteria" when it has uncommitted or unmerged work.
 
 **Sessions without a work item** get no message and no gate run, in any mode, but their stops are
 counted, because the owner may be moving them along by hand. Each stop gets one journal line (§7) with
-how the last message was read and why there is no work item, as one of these codes: `no-repository`
+how the agent's last messages were read and why there is no work item, as one of these codes: `no-repository`
 (Orca names no repository for the session, so git is not asked), `git-unread`, `main-checkout`,
 `base-branch`, `no-change`, `distance-unknown`, `tree-unknown` (only a git filter could tell, §10), `no-branch`, `no-base`, `no-criteria`,
 `other-session` (another session in the worktree carries the work). When the worktree itself has no
@@ -288,7 +289,7 @@ action is due, subject to the guards in §4.2.
 | 5 | Project or agent paused; comes before 3, not before 3a or 4 | `paused` | `paused` | none; never in the supervisor's check (§4.5) |
 | 5a | Every criterion met or merged without it (§3), session still open, and this work, work on an earlier branch of the session or work of another session in the same worktree was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list, unless only another session's merge is waited for (§3) |
 | 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | nudge once per tip: run the exit routine, unless rules 9 to 11 or 14 or guard 13 (§4.2) hold it |
-| 7 | Every criterion met or merged without it. For a session that is listed and can be reached, rules 9 to 12 come before it; a question in the last message (14) does not | `done` | `done` | none |
+| 7 | Every criterion met or merged without it. For a session that is listed and can be reached, rules 9 to 12 come before it; a question in the agent's last messages (14) does not | `done` | `done` | none |
 | 8 | Session not listed or not reachable, and a criterion is known to be unmet, or what is not known can never be read (no forge set up, no CI) | `session_lost` | `session-lost` | escalate |
 | 8a | As 8, no criterion is known to be unmet, and one is not known because its fact was not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
 | 9 | Permission wait, or status `waiting` | `needs_owner` | `permission-wait` | none; stall alarm |
@@ -296,7 +297,7 @@ action is due, subject to the guards in §4.2.
 | 11 | Status `blocked` | `blocked` | `agent-blocked` | escalate |
 | 12 | Status `working` | `working` | `working` | none; `stuck` alarm after `stuckMinutes` without a new commit |
 | 13 | Turn cut off (§4.1) | `interrupted` | `interrupted` | nudge: resume, with the next step. Not when the work itself is to be escalated, or when its state is `unknown` |
-| 14 | Last message asks the owner something (§4.3) | `needs_owner` | `asked-owner` | none, unless it offers the due step and `driverAnswerNextStep` is on. An offer while it is not known which step is due is neither answered nor listed: the state is `unknown`. Nor is any question over merged work whose tree is not known |
+| 14 | The last message asks the owner something, or it says nothing of the kind and the newest of up to three messages of the agent before it that does asks (§4.3) | `needs_owner` | `asked-owner` | none, unless it offers the due step and `driverAnswerNextStep` is on. An offer while it is not known which step is due is neither answered nor listed: the state is `unknown`. Nor is any question over merged work whose tree is not known |
 | 15 | Tree dirty or untracked files, and `committed` wanted or a gate is due | `needs_commit` | `commit` | nudge |
 | 16 | `gates-pass` wanted, gates not defined, not approved, or gate runs off | `blocked` | `unverifiable` | escalate |
 | 17 | A gate run in progress | `gates_running` | `gates-running` | none |
@@ -524,10 +525,38 @@ pull request's head for CI and review fixes; the request for a whole review afte
 its own). A change in any other fact gives the same step no new
 allowance.
 
-### 4.3 Reading the last message
+### 4.3 Reading the agent's last messages
 
-`classifyLastMessage` reads the end of the message with fixed patterns. It is used only to hold a
+`classifyLastMessage` reads the end of a message with fixed patterns. It is used only to hold a
 nudge back (rule 14), never to count anything as done.
+
+**Four messages, not one.** A turn of an agent usually has several messages, and what it asks may stand in the one
+before a thin closing line ("Notes saved."). So a session is judged by the agent's last four messages
+(`MESSAGES_REVIEWED`, a constant and no setting): its last one and up to three before it.
+
+- **Which one decides** (`decidingMessage` in `src/session-driver-messages.ts`): the newest of them whose class is
+  not `none`. The last message decides whenever it asks, waits or names a blocker, exactly as it did alone. Only when
+  it says none of these do the earlier ones count, newest first. When every message is `none`, the pipeline rules
+  decide. The message that decides is judged as the last one is: the offer that may be answered, the quoted reason
+  of a blocker and the journal's note are all about that one message. Over finished work only the line `BLOCKED: ...`
+  counts as a blocker, in each of them.
+- **The invariant.** A message before the last one only ever holds a session back or leaves the decision as it is.
+  With earlier messages a session gets either the same nudge, by the same rule, that its last message alone would
+  give it, or none. It never gets a message it would not have got, and never another rule's message. One thing
+  differs in the message that goes out: when the message that decides offers the very step that is due, the nudge
+  says that it answers the offer, as it does for an offer in the last message.
+- **The window never crosses what the owner wrote.** The earlier messages are collected by walking back through the
+  conversation from the last message. Tools in any state, questions and approvals that were answered, errors and the
+  owner's quiet commands (`QUIET_COMMANDS`, below) are passed over. The walk ends at the first entry of the owner
+  that says something and at a message of Orca (`system`): what the agent asked before that may be answered. It ends
+  too at an entry of a form that is not known and at a message of the agent that cannot be read as the last one must
+  be (no text, marked `shortened`, more than 200,000 characters, or an end in which the redaction would change
+  something). Nothing older than that counts, because the message that cannot be read may be the one that takes an
+  older one back. Measured on one machine, by class and count only: with the window ending at the owner's entry the
+  verdict of none of 70 idle sessions changed on that day; taken across what the owner wrote, two turned into
+  `blocked`, both for a blocker after which the owner had already written.
+- **Where they come from.** Orca's list has one message per session, so the earlier ones come from the conversation
+  (below). When the conversation was not read, the session is judged by its last message alone, as before.
 
 | Class | Examples | Effect |
 |---|---|---|
@@ -575,7 +604,9 @@ chat's last message, with no mark that there was more; a terminal's is whole. Th
 missing. A chat whose listed message has 195 characters or more counts as cut (`messageMayBeCut`; the limit was observed and
 is not documented) until its conversation is read (`src/driver-chat-message.ts`).
 
-Before the sessions are judged, a pass calls `orca agent read` for each such chat, with the newest 20 entries. The
+Before the sessions are judged, a pass calls `orca agent read` for each such chat, with the newest 40 entries
+(`CHAT_READ_ENTRIES`). The proof looks at the newest 20 of them alone (`CHAT_PROOF_ENTRIES`), as it did when only those
+were asked for; the older ones are there for the messages before the last one and never hold a chat. The
 newest assistant message is taken for the listed one only when all of this holds:
 
 - the answer is for the same session ID;
@@ -592,7 +623,7 @@ newest assistant message is taken for the listed one only when all of this holds
   observed and is not documented. Should Orca change it, no long message is proven and these chats are held.
 
 Then the chat is judged on the end of that message like a terminal, status included, and `messageMayBeCut` is not set.
-In every other case, a failed call included, the message stays cut. What its start says is still read and can hold the
+The same answer gives the messages before it. In every other case, a failed call included, the message stays cut. What its start says is still read and can hold the
 session, but nothing it says leads to a message: the guard `chat-cut` holds every one (§4.2), an answer to an offer
 included. When a message is read whole, the record keeps what it was read as (`chatReading`: a question, a blocker with its
 redacted reason, or neither), the work it was judged for, and a sha256 over the parts of the list row that say which message
@@ -600,15 +631,37 @@ it was, never its text. While that same message cannot be read, as after a resta
 that fails is no news, also after a pause or a prompt. With any other row, `updatedAt` included, or for other work, it
 counts for nothing and the start is judged: a blocker or a question in the start of a new message is told.
 
-The driver reads in every mode but `off`, whatever `driverDriveChats` says, because the state it shows has to be right.
-Excluding or pausing the project stops it, and a pass that cannot tell who is paused reads no conversation. A pass reads at most 40 chats, three at a time, 5 seconds for each call. After three calls that failed it asks no more.
-The chats left over are held, and those that failed or were not proven come last in the next pass. What was read is kept
-in the process's memory while the list row stays the same (session ID, `updatedAt`, listed message, states), so a quiet chat
-is read once. Kept is the end of the one message, in which the redaction found nothing, and never on disk;
-the record has at most the words of a blocker (rule `agent-blocked`), as for a terminal. Chats the driver does
-not judge by their words are not read: those with a role, paused, excluded, in no repository, in a turn, or listed twice.
+**A session whose last message the list has whole** (a terminal, or a chat with a short message) is read too, for the
+messages before the last one alone. Its last message stays the listed one. The earlier messages are taken only when
+the conversation passes the same proof as above with one difference: the newest message of the agent must be exactly
+the listed text, character for character, since the list has all of it; whether its end looks like a secret is not
+asked, because the list has it anyway. Measured on one machine, the two were equal for 22 of 24 terminals that list a
+message and for 3 of 3 chats with a short one. When the call fails, the answer is not understood or the two differ,
+the session is judged by its listed last message alone, as before: it is not held, no guard names it and no problem
+is shown for it. After three answers that did not fit one list row (`MAX_EARLIER_TRIES`) such a session is not asked
+about again until its row is another one, so that a session Orca lists otherwise than its conversation has it costs no
+call in every pass; a call without an answer is not counted. A session that lists no message gets no words from its
+conversation.
 
-Reading the last message is the first line of defence, and it misses some questions (§12, known limits). The second is in
+`chatReading` is kept for these sessions as well, with a mark when the hold rests on a message before the last one
+(`earlier`). **A conversation that was read in one pass and cannot be read in the next** changes nothing while the
+process runs: what was read stays in memory for the same list row. After a restart, or when the look before a message
+found the conversation unreadable, the driver has only the listed last message again. Then, for the same row and the
+same work, a reading with that mark goes on holding the session by the same rule, with the same reason, so nobody is
+told anything twice and no message goes to a session that asked the owner something. It only ever holds: a reading
+that held nothing, and one that rests on the last message itself, are not used, since the list has that message whole
+and it is judged anew in every pass.
+
+The driver reads in every mode but `off`, whatever `driverDriveChats` says, because the state it shows has to be right.
+Excluding or pausing the project stops it, and a pass that cannot tell who is paused reads no conversation. A pass makes at most 40 new reads, three at a time, 5 seconds for each call. The chats whose message may be cut come first, since one that is not read is held; the other sessions get what is left. After three calls for chats that failed it asks no more.
+The chats left over are held, and those that failed or were not proven come last in the next pass. A failed call for one of the other sessions is counted apart: it never keeps a chat from being read and is not shown as a held chat, and after three failed calls of both kinds together no other session is asked in that pass. What was read is kept
+in the process's memory while the list row stays the same (session ID, `updatedAt`, listed message, states), so a quiet session
+is read once. Kept are the ends of at most four messages of the agent (the last 2,000 characters of each, each in a string of its own), in which the redaction found nothing, and never on disk;
+the record has at most the words of a blocker (rule `agent-blocked`). Sessions the driver does
+not judge by their words are not read: those with a role, paused, excluded, in no repository, in a turn, or listed twice,
+and one whose work another session of its worktree carries.
+
+Reading the agent's last messages is the first line of defence, and it misses some questions (§12, known limits). The second is in
 every message itself: an agent with an open question the step depends on answers `BLOCKED:` and repeats it, which
 puts the question on the owner's list (rule `agent-blocked`). The line is found at the start of any line that is kept, so
 long options may follow it, and its reason may stand on the next line with text. A reason that says nothing ("- None",
@@ -987,7 +1040,7 @@ A pass:
    record as it is. If the pauses or questions cannot be read, sessions are judged with what held them
    at the last pass, and nothing is sent or run.
 4. Group sessions by work item and pick the driven one.
-5. Read the long last messages of chats (§4.3). For each session: resolve any `intent`; collect facts with bounded concurrency; `decideSession`.
+5. Read the conversations: the long last messages of chats, and the agent's messages before the last one of every session judged by its words (§4.3). For each session: resolve any `intent`; collect facts with bounded concurrency; `decideSession`.
 6. Write the record; journal state changes.
 7. Carry out actions within the runner caps. Both modes take the same path: one plan, one second look,
    the same draft check, sender check, waits and caps. In `act` mode the driver writes the `intent`,
@@ -998,8 +1051,8 @@ A pass:
 **The second look.** Before each message and each gate run everything is read again, with nothing kept
 from earlier in the pass: the session list, git, the forge past its cache, the review verdict, the
 roles, permission prompts, the owner's draft, pauses, exclusions and questions, the settings, the
-approved rules, and which session carries the worktree's work. The conversation of a chat with a long last message is read
-again too, past the memory of it, which then has what this read found; a chat that said something else since gets nothing. The slow reads come first. The driver
+approved rules, and which session carries the worktree's work. The conversation is read
+again too, past the memory of it, which then has what this read found: that of a chat with a long last message, and that of any other session for the messages before its last one. A chat that said something else since gets nothing, and neither does a session before whose last message a question stands by then. The slow reads come first. The driver
 decides again on these facts and acts only when the same step comes out for the same facts; otherwise
 the action is called off and the journal says why.
 
@@ -1011,7 +1064,7 @@ A wait for time to pass is not written down in `observe` mode.
 written before anything is sent, in both modes (`src/driver-stops.ts`). It has the step that was due and
 its progress key, every guard that kept it back by its name (`idle-time`, `chat`, `dirty`, ...), or the
 rule that came before the step (a question, a prompt, a blocker), the idle time still to pass, and how
-the last message was read: `none`, `question`, `offer`, `waiting-owner`, `blocker` or `not-read` (also when only the start of a chat's message is known). It
+the agent's last messages were read, which is the class of the one that decides (§4.3): `none`, `question`, `offer`, `waiting-owner`, `blocker` or `not-read` (also when only the start of a chat's message is known). It
 quotes no message. A message that is due and has no session to be sent as names the guard `no-sender`. A restart, or a stop that only gets another name, writes no second line. The owner's
 draft and the caps per hour and per pass are looked at only right before sending, so they are not in
 it: the `would` or `nudge` line has them. A stop of paused work names the rule `paused` and no step, because
@@ -1073,7 +1126,7 @@ driver's folder: the owner is told of that at once and by itself (§6), and the 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `driverMode` | `observe` | `off`, `observe` or `act`. In every mode but `off` the long last messages of chats are read (§4.3) |
+| `driverMode` | `observe` | `off`, `observe` or `act`. In every mode but `off` the conversation of each session that is judged by its words is read: for the agent's last four messages, and for the long last message of a chat (§4.3) |
 | `driverIntervalSeconds` | 120 | Seconds between passes |
 | `driverActProjects` | empty | Comma-separated names of the projects the driver may act in (below) |
 | `driverDefaultCriteria` | `committed,pushed,pr-open,ci-green,pr-merged` | Criteria for work with none set; `gates-pass` is added for a project with approved required gates while `driverRunGates` is on |
@@ -1117,7 +1170,7 @@ repository, and the names in the setting and the approved rules that no project 
 
 ## 9. Panel
 
-A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer and one for messages without a session to send them as (§7); how many long chat messages were read whole and how many chats are held (§4.3); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
+A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer and one for messages without a session to send them as (§7); how many long chat messages were read whole and how many chats are held, and in a line of its own for how many other sessions the agent's earlier messages were read, came from memory or were not read (§4.3); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
 the sessions without a work item that stopped in the last day (§3); the escalation list, with
 **Acknowledge the merge** for a merge without its checks; the driven
 sessions with state, reason, next step, criteria marks and why an action is held (a session whose state
@@ -1237,8 +1290,9 @@ and from files in the state folder, and the worker runs as the same user as the 
   worktree.
 - It never nudges the supervisor, a question session or a briefing session, and does nothing
   while it cannot tell which sessions those are.
-- In every mode but `off` the driver reads the newest entries of a chat with a long last message, and keeps only the end of
-  that message, in memory (§4.3). Excluding or pausing the project stops it.
+- In every mode but `off` the driver reads the newest entries of the conversation of each session it judges by its words,
+  terminal or chat, and keeps only the ends of at most four messages of the agent, in memory (§4.3). Nothing of them is in a
+  record, the journal, the view or a message but the words of a blocker. Excluding or pausing the project stops it.
 - A chat's unsent text cannot be read. What is not read is unknown, and unknown never leads to a
   message, so chats are judged and never sent to unless `driverDriveChats` is on. With it on, a chat
   whose whole last message is not proven to be known still gets none (§4.3), and a message can arrive while the owner is
@@ -1420,6 +1474,11 @@ Sessions:
 - **What is held without need.** A yes/no question the agent answers itself, a wh-question answered in a list, "I'll
   hold off until ..." about a person other than the owner, and a cut message of nothing but list items. Such a session
   is listed as waiting for the owner until its next turn.
+- **Messages before the last one.** They count only when the conversation was read and ends with exactly the listed
+  message. A session of which Orca gives no conversation, or one that Orca lists otherwise than its conversation has
+  it, is judged by its last message alone, as before this was built, and the Driver tab counts these. At most three
+  earlier messages are read, none from before the owner last wrote, and none behind a message that cannot be read:
+  a question further back is not seen. A terminal that lists no message gets no words from its conversation.
 - **Chats with long last messages.** One whose conversation does not prove the listed message (§4.3) is not sent to. That
   includes a chat where a slash command was typed after the message: it stays held until its next turn. When no pass read the
   message whole, the state shown can be wrong: a chat that waits for the owner can show as ready to merge.
