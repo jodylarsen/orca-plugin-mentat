@@ -177,6 +177,19 @@ describe('readGitView of a detached review worktree', () => {
     assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
   })
 
+  it('finds a commit that is only the old value of a private ref\'s first reflog entry', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const tree = g(fresh, 'rev-parse', 'HEAD^{tree}')
+    const made = g(fresh, 'commit-tree', tree, '-p', tip, '-m', 'old value only')
+    // the ref is made without a log, then logging starts when it moves back: the log's one entry has the commit as its old value
+    execFileSync('git', ['-c', 'core.logAllRefUpdates=false', ...ID, 'update-ref', 'refs/worktree/late', made], { cwd: fresh })
+    g(fresh, 'update-ref', '--create-reflog', 'refs/worktree/late', tip)
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+    g(fresh, 'update-ref', '-d', 'refs/worktree/late')
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
+  })
+
   it('does not list an empty folder left where an ignored file was', async () => {
     fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '*.log\n')
     fs.mkdirSync(path.join(wt('d-local'), 'logs'))

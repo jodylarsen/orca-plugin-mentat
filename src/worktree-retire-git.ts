@@ -104,6 +104,28 @@ const MAX_REFLOG = 300
 const PRIVATE_REF_NAMESPACES: readonly string[] = ['refs/worktree/', 'refs/bisect/', 'refs/rewritten/']
 
 /**
+ * Every commit a ref's own reflog names, as the old value or the new one of an entry (`git reflog show` gives the new ones only,
+ * and an entry made when logging started late has an old value no other entry shows). Null when the file cannot be read.
+ */
+async function refLogCommits(git: GitRunner, cwd: string, ref: string): Promise<string[] | null> {
+  const rel = ((await out(git, cwd, ['rev-parse', '--git-path', `logs/${ref}`])) ?? '').trim()
+  if (rel === '') return null
+  let text: string
+  try {
+    text = fs.readFileSync(path.resolve(cwd, rel), 'utf8')
+  } catch (err: any) {
+    return err?.code === 'ENOENT' ? [] : null
+  }
+  const found: string[] = []
+  for (const line of text.split('\n').filter(Boolean)) {
+    const [oldSha, newSha] = line.split(' ')
+    if (!SHA_RE.test(oldSha ?? '') || !SHA_RE.test(newSha ?? '')) return null
+    for (const sha of [oldSha, newSha]) if (!/^0+$/.test(sha)) found.push(sha)
+  }
+  return found
+}
+
+/**
  * Whether the HEAD reflog of this worktree (what a reviewer did on the detached HEAD) holds a commit that no ref reaches and
  * HEAD does not either: removing the worktree deletes the reflog, and the commit would be lost. Null when it cannot be told.
  */
@@ -118,9 +140,9 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
   if (privateRefs.some(([name, sha]) => !name || !SHA_RE.test(sha ?? '')) || privateRefs.length > MAX_REFLOG) return null
   const fromReflogs: string[] = []
   for (const [name] of privateRefs) {
-    const rl = await out(git, cwd, ['reflog', 'show', '--format=%H', name, '--'])
+    const rl = await refLogCommits(git, cwd, name)
     if (rl === null) return null
-    fromReflogs.push(...rl.split('\n'))
+    fromReflogs.push(...rl)
   }
   const shas = [...new Set([...log.split('\n'), ...privateRefs.map(([, sha]) => sha), ...fromReflogs].map((l) => l.trim()).filter(Boolean))]
   if (shas.some((x) => !SHA_RE.test(x)) || shas.length > MAX_REFLOG) return null
