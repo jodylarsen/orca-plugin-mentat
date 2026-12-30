@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+import { moveProblem, moveToQueue } from './worktree-review-move'
+
+const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'review-move-'))
+function tree(): { root: string; queue: string } {
+  const base = tmp()
+  const root = path.join(base, 'wt')
+  fs.mkdirSync(path.join(root, 'out', 'deep'), { recursive: true })
+  fs.mkdirSync(path.join(root, '.git'))
+  fs.writeFileSync(path.join(root, 'notes.md'), 'n')
+  fs.writeFileSync(path.join(root, 'out', 'a.json'), 'a')
+  fs.writeFileSync(path.join(root, 'out', 'deep', 'b.json'), 'b')
+  fs.writeFileSync(path.join(root, 'cache.bin'), 'c')
+  const queue = path.join(base, 'queue')
+  fs.mkdirSync(queue, { mode: 0o700 })
+  return { root, queue }
+}
+const opts = (t: { root: string; queue: string }, entries: string[]) => ({ root: t.root, queueRoot: t.queue, repo: 'ocuio', name: 'review-1', entries, note: 'test' })
+
+describe('moveToQueue', () => {
+  it('moves files and folders into a new owner-only folder with a manifest', () => {
+    const t = tree()
+    const r = moveToQueue(opts(t, ['notes.md', 'out/', 'cache.bin']))
+    assert.equal(r.moved, 3)
+    assert.equal(r.queueDir, path.join(t.queue, 'ocuio-review-1'))
+    assert.equal(fs.readFileSync(path.join(r.queueDir, 'files', 'out', 'deep', 'b.json'), 'utf8'), 'b')
+    assert.equal(fs.statSync(r.queueDir).mode & 0o077, 0)
+    assert.equal(fs.statSync(path.join(r.queueDir, 'manifest.json')).mode & 0o077, 0)
+    assert.equal(fs.existsSync(path.join(t.root, 'notes.md')), false)
+    assert.equal(fs.existsSync(path.join(t.root, 'out')), false)
+    assert.equal(fs.existsSync(path.join(t.root, '.git')), true)
+  })
+
+  it('never overwrites: an existing queue folder stops it before anything moves', () => {
+    const t = tree()
+    fs.mkdirSync(path.join(t.queue, 'ocuio-review-1'))
+    assert.throws(() => moveToQueue(opts(t, ['notes.md'])), /exists already/)
+    assert.equal(fs.existsSync(path.join(t.root, 'notes.md')), true)
+  })
+
+  it('refuses a link anywhere in what it would move, and moves nothing', () => {
+    const t = tree()
+    fs.symlinkSync('/etc/passwd', path.join(t.root, 'out', 'deep', 'link'))
+    assert.throws(() => moveToQueue(opts(t, ['notes.md', 'out/'])), /symbolic link/)
+    assert.equal(fs.existsSync(path.join(t.root, 'notes.md')), true)
+    assert.equal(fs.existsSync(path.join(t.queue, 'ocuio-review-1')), false)
+  })
+
+  it('refuses a path behind a linked folder', () => {
+    const t = tree()
+    const outside = tmp()
+    fs.writeFileSync(path.join(outside, 'x'), 'x')
+    fs.symlinkSync(outside, path.join(t.root, 'via'))
+    assert.match(moveProblem(t.root, ['via/x']) ?? '', /symbolic link/)
+  })
+
+  it('refuses paths that leave the worktree or reach .git', () => {
+    const t = tree()
+    for (const bad of ['../x', '/etc/passwd', 'a/../../b', '', '.git/config', 'a//b']) assert.notEqual(moveProblem(t.root, [bad]), null, bad)
+  })
+
+  it('refuses a queue that others can open', () => {
+    const t = tree()
+    fs.chmodSync(t.queue, 0o755)
+    assert.throws(() => moveToQueue(opts(t, ['notes.md'])), /other users/)
+  })
+
+  it('refuses a path that is not there', () => {
+    const t = tree()
+    assert.match(moveProblem(t.root, ['missing.txt']) ?? '', /could not be read/)
+  })
+
+  it('names the queue folder safely whatever the repository or worktree is called', () => {
+    const t = tree()
+    const r = moveToQueue({ ...opts(t, ['notes.md']), repo: '../evil', name: '..' })
+    assert.equal(path.dirname(r.queueDir), t.queue)
+  })
+})

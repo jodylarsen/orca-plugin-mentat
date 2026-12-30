@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+import { checkRecordInput, readReviewRecords, recordFileName, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
+
+const HEAD = 'a'.repeat(40)
+const input = { worktreePath: '/w/ocuio/review-1', repo: 'ocuio', pr: '362', head: HEAD, outDir: '/home/u/reports/review-1' }
+const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'review-records-'))
+
+describe('checkRecordInput', () => {
+  it('takes a complete request', () => assert.deepEqual(checkRecordInput(input), input))
+
+  it('refuses what is missing, relative, short or extra', () => {
+    for (const bad of [null, [], { ...input, extra: 1 }, { ...input, worktreePath: 'rel' }, { ...input, worktreePath: '/a\nb' }, { ...input, head: 'abc' }, { ...input, head: 'A'.repeat(40) }, { ...input, repo: '' }, { ...input, pr: '; rm' }, { ...input, outDir: 'out' }, { ...input, repo: 5 }]) {
+      assert.throws(() => checkRecordInput(bad))
+    }
+  })
+})
+
+describe('review records on disk', () => {
+  it('are written whole, owner-only, and read back by path', () => {
+    const dir = path.join(tmp(), 'records')
+    const file = writeReviewRecord(dir, input, 1_000)
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+    assert.equal(fs.statSync(dir).mode & 0o077, 0)
+    const { records, problems } = readReviewRecords(dir)
+    assert.deepEqual(problems, [])
+    assert.deepEqual(records.get('/w/ocuio/review-1'), { purpose: 'review', repo: 'ocuio', pr: '362', head: HEAD, outDir: input.outDir, recordedAtMs: 1_000 })
+  })
+
+  it('replace the record of a worktree that is reviewed again', () => {
+    const dir = tmp()
+    writeReviewRecord(dir, input, 1_000)
+    writeReviewRecord(dir, { ...input, head: 'b'.repeat(40) }, 2_000)
+    assert.equal(readReviewRecords(dir).records.get('/w/ocuio/review-1')?.head, 'b'.repeat(40))
+    assert.equal(fs.readdirSync(dir).length, 1)
+  })
+
+  it('are no records when the folder is missing, and a broken file is a problem, not a record', () => {
+    assert.equal(readReviewRecords(path.join(tmp(), 'nothing')).records.size, 0)
+    const dir = tmp()
+    fs.writeFileSync(path.join(dir, 'x.json'), '{not json')
+    const r = readReviewRecords(dir)
+    assert.equal(r.records.size, 0)
+    assert.equal(r.problems.length, 1)
+  })
+
+  it('are not trusted when the file does not fit the path it claims', () => {
+    const dir = tmp()
+    writeReviewRecord(dir, input, 1_000)
+    const file = path.join(dir, recordFileName(input.worktreePath))
+    const body = JSON.parse(fs.readFileSync(file, 'utf8'))
+    body.worktreePath = '/w/ocuio/another'
+    fs.writeFileSync(file, JSON.stringify(body))
+    const r = readReviewRecords(dir)
+    assert.equal(r.records.size, 0)
+    assert.match(r.problems[0], /own file name/)
+  })
+
+  it('are refused with a wrong version, purpose or time', () => {
+    const dir = tmp()
+    writeReviewRecord(dir, input, 1_000)
+    const file = path.join(dir, recordFileName(input.worktreePath))
+    const good = JSON.parse(fs.readFileSync(file, 'utf8'))
+    for (const change of [{ version: 2 }, { purpose: 'work' }, { recordedAtMs: 'now' }, { recordedAtMs: 0 }]) {
+      fs.writeFileSync(file, JSON.stringify({ ...good, ...change }))
+      assert.equal(readReviewRecords(dir).records.size, 0)
+    }
+  })
+
+  it('can be removed, and a missing one is no error', () => {
+    const dir = tmp()
+    writeReviewRecord(dir, input, 1_000)
+    removeReviewRecord(dir, input.worktreePath)
+    removeReviewRecord(dir, input.worktreePath)
+    assert.equal(readReviewRecords(dir).records.size, 0)
+  })
+})
