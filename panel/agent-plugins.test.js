@@ -184,3 +184,31 @@ test('agent plugins: a tool whose record was lost says so, not that the owner re
   assert.match(row(html, 'antigravity'), /Removed by you/)
   assert.match(row(html, 'antigravity'), /data-agent-plugins-action="remove" data-agent="antigravity" disabled>Remove</)
 })
+
+test('agent plugins: says for Codex and Antigravity whether headless sessions may start a review', () => {
+  const agents = [
+    agent(),
+    agent({ id: 'codex', label: 'Codex', headless: 'allowed', headlessDetail: '' }),
+    agent({ id: 'antigravity', label: 'Antigravity', headless: 'not-allowed', headlessDetail: `Headless Antigravity sessions cannot start a review: ${XSS}` })
+  ]
+  const html = agentPluginsHtml(view({ agents }), {})
+  assert.match(row(html, 'codex'), /headless sessions may start a review/)
+  assert.doesNotMatch(row(html, 'codex'), /cannot start a review/)
+  assert.match(row(html, 'antigravity'), /headless sessions cannot start a review/)
+  assert.match(row(html, 'antigravity'), /c-error">Headless Antigravity sessions cannot start a review: &lt;img/)
+  assert.doesNotMatch(html, /<img/)
+  // Claude Code gets no rule, so its row says nothing of it.
+  assert.doesNotMatch(row(html, 'claude'), /headless/i)
+})
+
+test('agent plugins: says nothing of headless reviews for a tool without the plugin or without the review tools', () => {
+  const agents = [
+    agent({ id: 'codex', label: 'Codex', status: 'removed', removedByOwner: true, headless: 'not-allowed', headlessDetail: '' }),
+    agent({ id: 'antigravity', label: 'Antigravity', hasTools: false, headless: 'allowed', headlessDetail: '' })
+  ]
+  const html = agentPluginsHtml(view({ agents }), {})
+  assert.doesNotMatch(html, /headless sessions/)
+  // A problem with taking the rule out is still shown after a Remove.
+  const left = agentPluginsHtml(view({ agents: [agent({ id: 'codex', label: 'Codex', status: 'removed', removedByOwner: true, headless: 'not-allowed', headlessDetail: 'Mentat could not look for its allow rule' })] }), {})
+  assert.match(row(left, 'codex'), /c-error">Mentat could not look for its allow rule/)
+})

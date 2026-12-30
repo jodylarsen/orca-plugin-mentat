@@ -8,6 +8,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { nodeTreeFs } from './agent-plugin-copy'
+import { nodeSettingsFiles } from './agent-plugin-allow-rule'
 import { readToolRecord } from './agent-plugin-records'
 import type { AgentPluginIo, RunResult } from './agent-plugins'
 import { envValue, machinePaths, noTrustedFolder, trustedEnvironment, type Environment } from './driver-trusted-path'
@@ -149,6 +150,8 @@ export function runProcess(executable: string, args: string[], options: { timeou
  * found and nothing is run.
  */
 export function nodeAgentPluginIo(env: Environment = process.env, platform: NodeJS.Platform = process.platform): AgentPluginIo {
+  // The home folder the tools themselves will see, which is the worker's own unless the environment says otherwise.
+  const toolHome = (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir()
   const trusted = (): Environment | null => trustedEnvironment(env, { ...machinePaths(env, platform), worktree: null })
   return {
     fs: nodeTreeFs,
@@ -161,8 +164,8 @@ export function nodeAgentPluginIo(env: Environment = process.env, platform: Node
       if (!safe) return { code: null, stdout: '', stderr: '', timedOut: false, error: noTrustedFolder('an agent tool') }
       return runProcess(executable, args, { ...options, env: safe })
     },
-    // The home folder the tools themselves will see, which is the worker's own unless the environment says otherwise.
-    pluginRecord: (id) => readToolRecord(id, { env, home: (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir() }),
+    pluginRecord: (id) => readToolRecord(id, { env, home: toolHome }),
+    allowRule: { files: nodeSettingsFiles, place: { env, home: toolHome } },
     now: () => Date.now(),
     home: os.homedir()
   }

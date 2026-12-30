@@ -21,6 +21,10 @@ export interface AgentPluginAgentView {
   recordLost: boolean
   detail: string
   at: string
+  /** Codex and Antigravity: whether headless sessions may start a review; '' where Mentat writes no rule or has not looked. */
+  headless: 'allowed' | 'not-allowed' | ''
+  /** Why Mentat could not write the rule, or could not take it out. */
+  headlessDetail: string
 }
 
 export interface AgentPluginsView {
@@ -65,7 +69,9 @@ export function agentPluginsView(input: { state: AgentPluginState; tree: Current
         removedByOwner: record?.removedByOwner === true,
         recordLost: record?.recordLost === true,
         detail: record?.detail ?? '',
-        at: record?.at ?? ''
+        at: record?.at ?? '',
+        headless: record?.headless ? (record.headless.allowed ? 'allowed' : 'not-allowed') : '',
+        headlessDetail: record?.headless?.detail ?? ''
       }
     })
   }

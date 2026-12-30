@@ -14,6 +14,17 @@ export function agentStateText(agent) {
   return 'Not checked yet'
 }
 
+/**
+ * Whether headless sessions of the tool may start a review: Mentat writes an allow rule for the
+ * review tool into Codex's and Antigravity's settings. Nothing for a tool that gets no rule, has no
+ * plugin or has it without the review tools.
+ */
+export function headlessText(agent) {
+  if (agent.status !== 'installed' || !agent.hasTools) return ''
+  if (agent.headless === 'allowed') return 'headless sessions may start a review'
+  return agent.headless === 'not-allowed' ? 'headless sessions cannot start a review' : ''
+}
+
 const STATE_CLASS = { installed: 'c-done', failed: 'c-error' }
 
 function agentRow(agent, ui, off, stateUnreadable) {
@@ -27,7 +38,7 @@ function agentRow(agent, ui, off, stateUnreadable) {
   const notKnown = agent.recordLost === true || (stateUnreadable && agent.status === 'unknown')
   const canRemove = installed || agent.status === 'failed' || notKnown
   const facts = installed
-    ? [agent.pluginVersion ? `version ${esc(agent.pluginVersion)}` : '', agent.hasTools ? 'with the review tools' : 'skills only, without the review tools'].filter(Boolean)
+    ? [agent.pluginVersion ? `version ${esc(agent.pluginVersion)}` : '', agent.hasTools ? 'with the review tools' : 'skills only, without the review tools', headlessText(agent)].filter(Boolean)
     : []
   const hints = []
   if (installed && agent.stale) hints.push('This Mentat has a newer plugin. Press Reinstall to bring it up to date.')
@@ -52,6 +63,7 @@ function agentRow(agent, ui, off, stateUnreadable) {
         ${agent.executable ? `<div class="ins-k agent-plugin-path">${esc(agent.executable)}</div>` : ''}
         ${hints.map((h) => `<div class="ins-k">${esc(h)}</div>`).join('')}
         ${agent.detail ? `<div class="ins-k c-error">${esc(agent.detail)}</div>` : ''}
+        ${agent.headlessDetail ? `<div class="ins-k c-error">${esc(agent.headlessDetail)}</div>` : ''}
       </div>`
 }
 

@@ -286,6 +286,8 @@ describe('allow rule: the settings file', () => {
       assert.equal(out.allowed, false, text)
       assert.match(out.detail, why, text)
       assert.ok(out.detail.includes(file), out.detail)
+      // The rule to add by hand is named, but not where the file already holds the owner's own setting.
+      assert.equal(out.detail.includes('To allow it yourself'), !/another setting|permissions\.deny/.test(out.detail), out.detail)
       assert.equal(f.writes.length, 0, text)
       assert.equal(f.text(file), text)
     }

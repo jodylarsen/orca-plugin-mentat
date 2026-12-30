@@ -95,13 +95,13 @@ function lookAtCodex(text: string): CodexLook {
       if (line === CODEX_RULE_TABLE) {
         count += 1
         at = index
-      } else if (TOOL_NAMED.test(line) && PLUGIN_NAMED.test(line)) foreign = 'it sets review_work of the plugin in a form Mentat does not write'
+      } else if (TOOL_NAMED.test(line) && PLUGIN_NAMED.test(line)) foreign = 'sets review_work of the plugin in a form Mentat does not write'
       return
     }
     if (table === CODEX_RULE_TABLE) keysInRule += 1
-    else if (TOOL_NAMED.test(line) && (PLUGIN_NAMED.test(line) || PLUGIN_NAMED.test(table))) foreign = 'it sets review_work of the plugin in a form Mentat does not write'
+    else if (TOOL_NAMED.test(line) && (PLUGIN_NAMED.test(line) || PLUGIN_NAMED.test(table))) foreign = 'sets review_work of the plugin in a form Mentat does not write'
   })
-  if (!foreign && count > 0 && (count > 1 || keysInRule !== 1 || lines[at + 1]?.trim() !== CODEX_RULE_LINE)) foreign = 'it has another setting for review_work of the plugin than the one Mentat writes'
+  if (!foreign && count > 0 && (count > 1 || keysInRule !== 1 || lines[at + 1]?.trim() !== CODEX_RULE_LINE)) foreign = 'has another setting for review_work of the plugin than the one Mentat writes'
   if (foreign) return { state: 'foreign', reason: foreign, at: -1, hasPluginTable }
   return { state: count ? 'present' : 'absent', at, hasPluginTable }
 }
@@ -264,9 +264,10 @@ function open(id: AllowRuleAgent, io: AllowRuleIo): Opened {
   return { file, data, text, mode: seen.mode }
 }
 
-const cannot = (id: AllowRuleAgent, why: string): HeadlessReview => ({
+/** Why the rule is not there. `byHand`: with the rule to add; left out where the file already says what the owner wants. */
+const cannot = (id: AllowRuleAgent, why: string, byHand = true): HeadlessReview => ({
   allowed: false,
-  detail: `Headless ${LABEL[id]} sessions cannot start a review: ${why}. Mentat left the file as it is. To allow it yourself, add ${BY_HAND[id]}.`
+  detail: `Headless ${LABEL[id]} sessions cannot start a review: ${why}. Mentat left the file as it is.${byHand ? ` To allow it yourself, add ${BY_HAND[id]}.` : ''}`
 })
 
 /**
@@ -284,7 +285,7 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, pluginPrese
     }
     const read = RULES[id].read(opened.text)
     if (read.state === 'present') return { allowed: true, detail: '' }
-    if (read.state !== 'absent') return cannot(id, `${opened.file} ${read.reason ?? 'cannot be read'}`)
+    if (read.state !== 'absent') return cannot(id, `${opened.file} ${read.reason ?? 'cannot be read'}`, read.state !== 'foreign')
     // No rule for a plugin that is not there; in Codex its table must be there to stand behind.
     if (!pluginPresent || (id === 'codex' && !lookAtCodex(opened.text).hasPluginTable)) return { allowed: false, detail: '' }
     let next: string
