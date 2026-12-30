@@ -163,7 +163,8 @@ export function moveToQueue(options: { root: string; queueRoot: string; repo: st
     }
     if (stuck.length === 0) {
       // Everything is back: take away the folders made for it, deepest first. One that is not empty stays, with the manifest.
-      if (removeEmptyTree(files)) {
+      // `files` is not made yet when the first write failed: nothing to clear then.
+      if (!fs.existsSync(files) || removeEmptyTree(files)) {
         fs.rmSync(manifest, { force: true })
         try {
           fs.rmdirSync(queueDir)

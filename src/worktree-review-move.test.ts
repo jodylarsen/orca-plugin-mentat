@@ -89,6 +89,26 @@ describe('moveToQueue', () => {
     assert.deepEqual(fs.readdirSync(t.queue), [])
   })
 
+  it('leaves no queue folder behind when even the first manifest cannot be written, and a retry works', () => {
+    const t = tree()
+    const real = fs.writeFileSync
+    let first = true
+    ;(fs as any).writeFileSync = (...args: any[]) => {
+      if (first && String(args[0]).endsWith('manifest.json')) {
+        first = false
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+      }
+      return (real as any)(...args)
+    }
+    try {
+      assert.throws(() => moveToQueue(opts(t, ['notes.md'])), /ENOSPC/)
+    } finally {
+      ;(fs as any).writeFileSync = real
+    }
+    assert.deepEqual(fs.readdirSync(t.queue), [])
+    assert.equal(path.basename(moveToQueue(opts(t, ['notes.md'])).queueDir), 'ocuio-review-1')
+  })
+
   it('says what it could not put back, in the queue folder\'s manifest', () => {
     const t = tree()
     const real = fs.renameSync

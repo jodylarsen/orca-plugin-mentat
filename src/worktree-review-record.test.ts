@@ -3,7 +3,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-import { checkRecordInput, readReviewRecords, recordFileName, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
+import { execFileSync } from 'node:child_process'
+import { checkRecordInput, ensureMarker, readReviewRecords, recordFileName, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
 
 const HEAD = 'a'.repeat(40)
 const input = { worktreePath: '/w/ocuio/review-1', repo: 'ocuio', pr: '362', head: HEAD, outDir: '/home/u/reports/review-1', gitDir: '/repo/.git/worktrees/review-1', marker: 'a1'.repeat(16) }
@@ -96,6 +97,26 @@ describe('review records on disk', () => {
 
   it('refuses a marker that is not 32 hex characters', () => {
     assert.throws(() => checkRecordInput({ ...input, marker: 'xyz' }, true), /marker/)
+  })
+
+  it('does not wait for a record that is a pipe, or a marker that is one', () => {
+    if (process.platform === 'win32') return
+    const dir = tmp()
+    writeReviewRecord(dir, input, 1_000)
+    execFileSync('mkfifo', [path.join(dir, 'pipe.json')])
+    const r = readReviewRecords(dir)
+    assert.equal(r.records.size, 1, 'the real record is still read')
+    assert.equal(r.problems.length, 1)
+    const gitDir = tmp()
+    execFileSync('mkfifo', [path.join(gitDir, 'mentat-review-id')])
+    assert.throws(() => ensureMarker(gitDir), /not a plain file/)
+  })
+
+  it('keeps the id of a marker that is there, and makes one when there is none', () => {
+    const gitDir = tmp()
+    const id = ensureMarker(gitDir)
+    assert.match(id, /^[0-9a-f]{32}$/)
+    assert.equal(ensureMarker(gitDir), id)
   })
 
   it('can be removed, and a missing one is no error', () => {

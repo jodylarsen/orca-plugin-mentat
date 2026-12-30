@@ -9,6 +9,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ReviewRecord } from './worktree-retire'
+import { readRegularText } from './worktree-safe-read'
 
 export const REVIEW_RECORD_DIR = 'review-worktrees'
 /** The file inside a worktree's own git folder that carries the id of its record; it is deleted with the worktree. */
@@ -16,6 +17,7 @@ export const MARKER_FILE = 'mentat-review-id'
 const SHA_RE = /^[0-9a-f]{40}$/
 const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._#/-]{0,119}$/
 const MAX_PATH = 1000
+const MAX_RECORD_BYTES = 64 * 1024
 // eslint-disable-next-line no-control-regex
 const CONTROL_RE = /[\u0000-\u001f\u007f]/
 
@@ -99,7 +101,9 @@ export function readReviewRecords(dir: string): { records: Map<string, ReviewRec
   }
   for (const name of names.filter((n) => n.endsWith('.json'))) {
     try {
-      const raw: unknown = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))
+      const text = readRegularText(path.join(dir, name), MAX_RECORD_BYTES)
+      if (text === null || text === '') throw new Error('not a plain file of a usable size')
+      const raw: unknown = JSON.parse(text)
       if (!isRecord(raw) || raw.version !== 1 || raw.purpose !== 'review') throw new Error('not a review record of this version')
       const input = checkRecordInput({ worktreePath: raw.worktreePath, repo: raw.repo, pr: raw.pr, head: raw.head, outDir: raw.outDir, gitDir: raw.gitDir, marker: raw.marker }, true)
       if (typeof raw.recordedAtMs !== 'number' || !Number.isFinite(raw.recordedAtMs) || raw.recordedAtMs <= 0) throw new Error('no time of writing')
@@ -118,13 +122,16 @@ export function readReviewRecords(dir: string): { records: Map<string, ReviewRec
  */
 export function ensureMarker(gitDir: string): string {
   const file = path.join(gitDir, MARKER_FILE)
-  try {
-    const have = fs.readFileSync(file, 'utf8').trim()
-    if (/^[0-9a-f]{32}$/.test(have)) return have
-  } catch {
-    // none yet
-  }
+  // An id that is there and a plain file is kept; a file that is something else is not read, and writing over it fails.
+  const have = readRegularText(file, 200)?.trim() ?? ''
+  if (/^[0-9a-f]{32}$/.test(have)) return have
   const id = randomBytes(16).toString('hex')
+  // Opening a pipe for writing waits for a reader: only a missing file or a plain one is written.
+  try {
+    if (!fs.lstatSync(file).isFile()) throw new Error(`${file} is not a plain file`)
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') throw err
+  }
   fs.writeFileSync(file, `${id}\n`, { mode: 0o600 })
   return id
 }

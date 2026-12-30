@@ -11,6 +11,7 @@ import { collectGitFact, gitEnvironment, type GitRunner } from './driver-git'
 import { keptIgnoredEntries, outermost, type GitView } from './worktree-retire'
 import { moveProblem, newestChangeMs } from './worktree-review-move'
 import { MARKER_FILE } from './worktree-review-record'
+import { readRegularText } from './worktree-safe-read'
 
 const SHA_RE = /^[0-9a-f]{40}$/
 
@@ -120,26 +121,6 @@ async function filesBackend(git: GitRunner, cwd: string): Promise<boolean> {
   return r.code === 1 && r.stdout.trim() === ''
 }
 
-/** The text of a reflog file, or null when it is not a regular file, is too large, or cannot be read; `''` when there is none. Never blocks on a pipe. */
-function readLogFile(file: string): string | null {
-  let fd: number
-  try {
-    // O_NONBLOCK: opening a pipe nobody writes to must not wait for ever.
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0))
-  } catch (err: any) {
-    return err?.code === 'ENOENT' ? '' : null
-  }
-  try {
-    const st = fs.fstatSync(fd)
-    if (!st.isFile() || st.size > MAX_REFLOG_BYTES) return null
-    return fs.readFileSync(fd, 'utf8')
-  } catch {
-    return null
-  } finally {
-    fs.closeSync(fd)
-  }
-}
-
 /**
  * Every commit a ref's own reflog names, as the old value or the new one of an entry (`git reflog show` gives the new ones only,
  * and an entry made when logging started late has an old value no other entry shows). Read from the log file, so only for the
@@ -151,7 +132,7 @@ async function refLogCommits(git: GitRunner, cwd: string, ref: string): Promise<
   const rel = printed.replace(/\r?\n$/, '')
   if (rel === '') return null
   const found = new Set<string>()
-  const text = readLogFile(path.resolve(cwd, rel))
+  const text = readRegularText(path.resolve(cwd, rel), MAX_REFLOG_BYTES)
   if (text === null) return null
   for (const line of text.split('\n')) {
     if (line === '') continue
@@ -173,10 +154,12 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
   if (head === null) return null
   // What this worktree alone keeps goes with it: its HEAD reflog, the commits its private refs point to (made without ever being
   // checked out) and the reflogs of those refs. Git's per-worktree namespaces are refs/worktree/, refs/bisect/ and refs/rewritten/.
-  const own = await out(git, cwd, ['for-each-ref', '--format=%(refname)%09%(objectname)', ...PRIVATE_REF_NAMESPACES])
+  const own = await out(git, cwd, ['for-each-ref', '--format=%(refname)%09%(objectname)%09%(objecttype)', ...PRIVATE_REF_NAMESPACES])
   if (own === null) return null
   const privateRefs = own.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => l.split('\t'))
-  if (privateRefs.some(([name, sha]) => !name || !SHA_RE.test(sha ?? '')) || privateRefs.length > MAX_REFLOG) return null
+  if (privateRefs.some(([name, sha, kind]) => !name || !SHA_RE.test(sha ?? '') || !kind) || privateRefs.length > MAX_REFLOG) return null
+  // A private ref to a blob, a tree or a tag holds something that nothing else keeps and that no commit walk would show.
+  if (privateRefs.some(([, , kind]) => kind !== 'commit')) return true
   const all = new Set<string>(head)
   for (const [, sha] of privateRefs) all.add(sha)
   for (const [name] of privateRefs) {
@@ -201,11 +184,8 @@ async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: st
   const headFile = gitHead === '' ? null : path.resolve(worktreePath, gitHead)
   const gitDir = ((await out(git, worktreePath, ['rev-parse', '--absolute-git-dir'])) ?? '').trim()
   let marker: string | null = null
-  try {
-    marker = gitDir === '' ? null : fs.readFileSync(path.join(gitDir, MARKER_FILE), 'utf8').trim() || null
-  } catch {
-    // no marker: never recorded
-  }
+  // Never recorded, or not a plain file: no marker.
+  if (gitDir !== '') marker = readRegularText(path.join(gitDir, MARKER_FILE), 200)?.trim() || null
   return {
     gitDir: gitDir === '' ? null : gitDir,
     marker,

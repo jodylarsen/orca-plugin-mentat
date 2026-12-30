@@ -6,7 +6,7 @@ import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { nodeGitRunner } from './driver-git'
 import { headOnOrigin, readGitView, unpreservedWork } from './worktree-retire-git'
-import { ensureMarker } from './worktree-review-record'
+import { MARKER_FILE, ensureMarker } from './worktree-review-record'
 
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false']
 const g = (cwd: string, ...args: string[]): string => execFileSync('git', [...ID, ...args], { cwd, encoding: 'utf8' }).trim()
@@ -215,6 +215,31 @@ describe('readGitView of a detached review worktree', () => {
     assert.equal(await unpreservedWork(asking({ code: 0, stdout: 'reftable\n' }), fresh, tip), null)
     assert.equal(await unpreservedWork(asking({ code: 128, stdout: '' }), fresh, tip), null, 'a failed question is no answer')
     assert.equal(await unpreservedWork(asking({ code: 0, stdout: 'files\n' }), fresh, tip), false)
+  })
+
+  it('counts a private ref to a blob as work nothing else keeps', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: fresh, input: 'only here\n', encoding: 'utf8' }).trim()
+    g(fresh, 'update-ref', 'refs/worktree/blob', blob)
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+    g(fresh, 'update-ref', '-d', 'refs/worktree/blob')
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
+  })
+
+  it('reads no marker from a pipe', async () => {
+    if (process.platform === 'win32') return
+    const fresh = wt('d-fresh')
+    const gitDir = g(fresh, 'rev-parse', '--absolute-git-dir')
+    const file = path.join(gitDir, MARKER_FILE)
+    execFileSync('mkfifo', [file])
+    try {
+      const v = await readGitView(nodeGitRunner, fresh)
+      assert.ok(!('error' in v))
+      assert.equal(v.marker, null)
+    } finally {
+      fs.rmSync(file)
+    }
   })
 
   it('does not wait for a reflog that is a pipe with no writer', async function () {

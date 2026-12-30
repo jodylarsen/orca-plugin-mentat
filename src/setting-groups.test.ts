@@ -31,6 +31,11 @@ describe('settings tab groups', () => {
     }
   })
 
+  it('gives the quiet hours of the review worktrees a number and the schedule a toggle', () => {
+    assert.deepEqual(controlFor('retireReviewQuietHours'), { kind: 'number' })
+    assert.deepEqual(controlFor('retireReviewEnabled'), { kind: 'toggle' })
+  })
+
   it('offers the three driver modes as a choice', () => {
     assert.deepEqual(controlFor('driverMode'), { kind: 'select', options: ['off', 'observe', 'act'] })
   })
