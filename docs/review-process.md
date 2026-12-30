@@ -62,29 +62,59 @@ has its own round count and no `NEXT` line.
 ## The cap on delta reviews
 
 Delta reviews do not go on for ever. The process holds a number of them (`deltaReviewCap`,
-default 5), and the tool counts them as it counts whole-PR rounds: the distinct heads with a
-delta review in which every reviewer gave a review, plus the head under review
-(`deltaRound`; for a work review `WorkHistory.deltaRound`, over the runs that count). A
-second run on a head already reviewed is the same delta review again, and a run that ended
-in an error is none, so both can be repeated. On a pull request every delta review counts,
-also after a whole review in between (`--whole-after-cap`, or a rewritten history). In a
-work review the count starts again with the whole rounds when the base moves.
+default 5). The rules are in `src/pr-review-delta-cap.ts`.
 
-- **At the cap.** When the delta review that just ran is the last one and it is not clean,
-  the `NEXT` line does not say "fix and review again". It says which severities block in
-  the changed lines and, if there is such a finding, to put the decision to the owner:
-  merge and file the finding as a follow-up, fix it and review once more, or hold the pull
-  request. The session gives the owner the finding, its failure scenario and whether it can
-  occur in the shipped program. Other findings are filed as before. A clean review at the
-  cap needs no decision.
-- **Past the cap.** A delta review of a further head is refused before the CI wait and the
-  reviewers (exit 4, verdict `cannot-run` in a result file), in every flow: `--delta-from`,
-  `--auto-delta` and `--work`. The refusal repeats that the decision is the owner's. Nothing
-  is written, so an earlier verdict stands.
-- **The owner's "fix it and review once more".** `--delta-after-cap` (the argument
-  `delta_after_cap` of the MCP tool `review_work`) lets one head through. The count goes by
-  heads, so the next head is refused again, and a review past the cap that is not clean
-  ends with the same `NEXT` line: back to the owner.
+**What counts.** A head counts when a delta review of it was given (every reviewer gave a
+review), and, once the cap is reached, when any review of it was given. The heads are kept
+in a record of their own, `<state dir>/pr-review/delta-cap/<key>/<head>.json`, one file for
+each head, written when the review ends. The run folders are no good for this count: a
+second run on a head replaces the verdict in its folder, also with an error, and `--out`
+writes the verdict somewhere else. So a head that was reviewed stays counted through a later
+run on it that fails, and a review counts wherever its verdict was written. Delta runs still
+in the run folders count too, which is all there is of a review from before the record was
+kept. A record that is there and cannot be listed stops the run (exit 4); it is never taken
+for an empty one.
+
+**For what.** For a pull request the key is the repository (in any case) and the number, and
+every counted head of it counts, whatever became of the history. For a work review the key is
+the repository key, the branch name and the merge base, and the heads are counted without
+asking whether they lead to the head under review. That differs on purpose from the rule for
+where a delta starts (`workHistory`, below): after `git commit --amend`, a squash or a rebase
+onto the same base, no reviewed head leads to the new one, and a count by ancestry would
+start again each time. A branch name is all that names such work, so a name that is used
+again for other work at the same merge base, and every detached head at one merge base (all
+filed under `HEAD`), share a count. That errs to the safe side: the cap is reached early and
+the owner is asked. The count starts again when the merge base changes (the base moved and
+was merged or rebased in, or the caller named another `--base`), as the whole rounds do.
+
+- **At the cap.** When a review with findings leaves as many heads counted as the cap, or
+  more, the `NEXT` line does not say "fix and review again". It says which severities block
+  and, if there is such a finding, to put the decision to the owner: merge and file the
+  finding as a follow-up, fix it and review once more, or hold the pull request. The session
+  gives the owner the finding, its failure scenario and whether it can occur in the shipped
+  program. Other findings are filed as before. This holds for a whole review too (one the
+  owner allowed past the cap, or one of a head that counts already), so the line never sends
+  a session on to a review that would be refused. A clean review needs no decision.
+- **Past the cap.** A review of a further head is refused before the CI wait and the
+  reviewers (exit 4, verdict `cannot-run` in a result file), in every flow and whatever kind
+  of review it would be: `--delta-from`, `--auto-delta`, `--work`, a plain whole review and
+  `--whole-after-cap`. A rewritten history, after which the tool would pick a whole review,
+  is therefore no way round the cap. The refusal is about the head that is not reviewed: the
+  owner may allow one more review, of that head, or hold. Only when the counted review that
+  finished last had findings does it also offer to merge and file the finding as a follow-up,
+  and then the session is to say that the new head is not reviewed. A refused run writes
+  nothing and leaves the verdict that is there, also in an `--out` folder (as a whole review
+  refused for the round cap does); any other failure still removes the verdict of an `--out`
+  folder, so that it is not taken for the result of the failed run.
+- **A head that counts already** is the same review again and is never refused: a second run
+  with evidence against a finding, a run after a reviewer error, a head the owner allowed, or
+  an earlier head after the owner lowered the cap.
+- **The owner's "once more".** `--delta-after-cap` (the argument `delta_after_cap` of the
+  MCP tool `review_work`) lets one head through, with any kind of review. That head then
+  counts, so the next head is refused again, and a review past the cap that is not clean ends
+  with the same `NEXT` line: back to the owner. Every refusal and every such `NEXT` line names
+  both the flag and the argument, and in the flow with flags the `NEXT` line names the whole
+  command (`--delta-from HEAD --repo-dir DIR --delta-after-cap`).
 
 Why a refusal, and not a review with a warning: the whole-round cap can leave the choice to
 the tool, because there is something else to run (a delta review). Past the delta cap there
@@ -152,7 +182,8 @@ pull request to delta reviews that the driver would then not accept.
 The cap on delta reviews is not passed to the driver, and need not be. It changes no fact the
 driver reads: which runs exist, their verdicts, and whether a delta review may stand for a
 whole one (`deltaCounts`) are as before, and a review the owner allowed past the cap counts
-like any other. The driver also does not send a session into the loop the cap ends: it has a
+like any other. The record of counted heads lies in a folder of its own that the driver does
+not list. The driver also does not send a session into the loop the cap ends: it has a
 limit of its own on heads whose review had findings, delta reviews included
 (`maxReviewRounds`, 3), and at that limit it stops asking for fixes and tells the owner.
 
