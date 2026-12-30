@@ -107,7 +107,7 @@ describe('pr_open on a Forgejo forge', () => {
     assert.deepEqual(await s.open(), { url: `http://127.0.0.1:${s.forge.port}/Acme/app/pulls/7`, number: 7, base: 'main', head: s.head, already_open: false })
     const create = s.forge.calls.find(isCreate) as ForgeCall
     assert.deepEqual([create.path, create.body], ['repos/Acme/app/pulls', { title: 'Add b', body, head: 'feat/x', base: 'main' }])
-    assert.deepEqual(s.forge.calls.slice(-1).map((c) => c.path), ['repos/Acme/app/pulls/7'])
+    assert.deepEqual(s.forge.calls.slice(-3).map((c) => c.path), ['repos/Acme/app/pulls/7', 'repos/Acme/app/branches/main', `repos/Acme/app/compare/${s.base}...${s.head}`])
     assert.ok(s.forge.calls.every((c) => c.authorization === `token ${FORGE_TOKEN}` && !c.path.includes('user')), 'no setting asks for the account')
     assert.deepEqual(s.forge.posts(), ['POST pulls'])
   })
@@ -159,6 +159,34 @@ describe('pr_open on a Forgejo forge', () => {
     delete s.forge.branches.main
     await assert.rejects(s.open(), /has no branch main to open it into/)
     assert.deepEqual(s.forge.posts(), ['POST pulls'])
+  })
+
+  it('confirms no pull request whose reviewed range changed while it was opened, and names it', async () => {
+    const s = await ready()
+    s.forge.intercept = (call) => {
+      if (isCreate(call)) s.forge.branches.main = s.between
+      return null
+    }
+    await assert.rejects(s.open(), (err: Error) => {
+      assert.match(err.message, new RegExp(`^pull request #7 \\(http://127\\.0\\.0\\.1:${s.forge.port}/Acme/app/pulls/7\\) was opened`))
+      assert.match(err.message, /Do not report it as done.*main has moved on the forge.*The reviewed range changed.*the owner closes/)
+      return true
+    })
+    assert.deepEqual(s.forge.posts(), ['POST pulls'])
+    await assert.rejects(s.open(), /#7 .* is open already .*main has moved/)
+
+    // Nor one whose range could not be looked at again, also when the call to open it had no answer.
+    const blind = await ready()
+    blind.forge.intercept = (call) => {
+      if (isCreate(call)) {
+        blind.forge.makePull(call.body)
+        return 'hang up'
+      }
+      return blind.forge.pulls.length > 0 && call.path.includes('/compare/') ? { status: 502 } : null
+    }
+    await assert.rejects(blind.open(), /#7 .* was opened.*Do not report it as done.*could not compare main with/)
+    blind.forge.intercept = () => null
+    assert.deepEqual([(await blind.open()).already_open, blind.forge.posts().length], [true, 1])
   })
 
   it('refuses a comparison that is cut off, of an unknown form or of other commits of the same number', async () => {

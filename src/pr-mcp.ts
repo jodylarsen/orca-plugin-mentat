@@ -225,6 +225,13 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     const opened = (made.opened && (await forge.read(work, made.opened.number))) ?? (await listed(forge, work))
     if (opened) {
       checkHead(forge, opened, work)
+      // The base can have moved since it was compared, and then this one shows other changes than the reviewed ones.
+      await checkTarget(
+        forge,
+        work,
+        `pull request #${opened.number} (${opened.url}) was opened, but it is not confirmed that it shows the reviewed changes. Do not report it as done; pr_open called again looks at it again and opens no second one`,
+        'The reviewed range changed while it was opened: the owner closes this pull request or puts its base right. Report that with its address.'
+      )
       return answer(opened, false)
     }
     if (made.opened) throw new TaskRefused(`pull request #${made.opened.number} (${made.opened.url}) was opened, but it could not be read back, so it is not known whether it shows the reviewed commit ${work.head}. Do not report it as done. Call pr_open again with the same arguments: it looks for the open one first and opens no second one.`)
@@ -267,8 +274,8 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     if (sha !== work.head) throw new TaskRefused(`no pull request was opened: ${work.branch} on ${forge.name} is at another commit than your HEAD (${work.head}). Push it first; this tool never pushes.`)
   }
 
-  /** The pull request shows the changes since the merge base with the branch as the forge has it now, which the local copy of that branch may not know. */
-  async function checkTarget(forge: PullForge, work: Work, lead: string): Promise<void> {
+  /** The pull request shows the changes since the merge base with the branch as the forge has it now, which the local copy of that branch may not know. `whenMoved` ends the refusal when that is not the reviewed one. */
+  async function checkTarget(forge: PullForge, work: Work, lead: string, whenMoved = 'Fetch origin, then run review_work, pr_body and this again.'): Promise<void> {
     const tip = await tipOf(forge, work.base, lead)
     if (tip === null) throw new TaskRefused(`${lead}: ${forge.repo} has no branch ${work.base} to open it into.`)
     const compared = await forge.compare(work, tip)
@@ -276,7 +283,7 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     if (compared.value.isReviewed) return
     throw new TaskRefused(
       `${lead}: ${work.base} has moved on ${forge.name}, so a pull request shows the changes since ${compared.value.since}. The review and the body cover those since ${work.mergeBase}. ` +
-        `Fetch origin, then run review_work, pr_body and this again.`
+        whenMoved
     )
   }
 

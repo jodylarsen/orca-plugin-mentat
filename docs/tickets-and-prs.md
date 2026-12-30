@@ -194,7 +194,9 @@ commit and the merge base there is still the reviewed one. Otherwise it is refus
 After the call to open one, the pull request is read back by the number in the printed URL, or found in GitHub's list of
 open ones when the call ended without an answer, and it must be at the reviewed commit: the branch can move between the
 check and the call. One that was opened and cannot be read back is refused as not confirmed, with its URL, and is no
-success; the next call looks for it first.
+success; the next call looks for it first. The base can move between the comparison and the call too, so the merge base is compared
+once more after the pull request was opened. When it is not the reviewed one any more, or cannot be read, the answer is a refusal that names the
+pull request by number and address: it exists, and the owner closes it or puts its base right. This tool does neither.
 
 The steps, conditions and refusals are the same on both forges (`src/pr-mcp.ts`); `src/pr-github.ts` and `src/pr-forgejo.ts` only read and
 make the one call. On **Forgejo**:

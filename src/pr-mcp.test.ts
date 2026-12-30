@@ -511,6 +511,19 @@ describe('pr_open', () => {
     await assert.rejects(t.open(), /#7 .* could not compare main with/)
   })
 
+  it('confirms no pull request whose reviewed range changed while it was opened, and names it', async () => {
+    const s: ReturnType<typeof setup> = setup({
+      intercept: (args) => {
+        if (args[1] === 'create') s.github.base = s.git('rev-parse', 'HEAD~1')
+        return null
+      }
+    })
+    s.reviewed('clean')
+    await s.build()
+    await assert.rejects(s.open(), new RegExp(`pull request #7 \\(${URL}\\) was opened.*Do not report it as done.*main has moved on GitHub.*The reviewed range changed.*the owner closes`))
+    assert.equal(s.creates().length, 1)
+  })
+
   it('reads the pull request it opened back by its number, and reports no success for one it cannot confirm', async () => {
     const run = async (over: { moved?: boolean; pull?: GhOutcome; list?: GhOutcome }): Promise<any> => {
       const s: ReturnType<typeof setup> = setup({
