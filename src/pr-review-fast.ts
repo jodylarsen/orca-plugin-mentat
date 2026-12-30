@@ -104,7 +104,8 @@ export function fastFindings(results: ReviewerResult[], secrets: readonly string
         throw new Error('Invalid phase 1 answer from ' + r.name + '. Expected one severity-tagged finding per line or exactly "No findings."')
       }
       if (fastBlocks(m[1])) {
-        ids.push(sha256Hex(line.replace(/\s+/g, '')))
+        // Formatting around the label is irrelevant. Preserve whitespace in examples and code.
+        ids.push(sha256Hex(m[1] + ' ' + m[2].trim()))
         reports.push(line)
       }
       if (m[1] === 'Medium') medium.add(m[2].trim())
@@ -176,8 +177,10 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
       print('Phase 1 · whole review ' + round + ' of ' + policy.fastRounds)
       // A repeated blocker still needs a fix. On the next full diff the remaining
       // reviewers get those claims as untrusted evidence, never as instructions.
-      const departed = rounds && prev?.blocked
-        ? prev.answers?.filter(a => !reviewers.some(r => r.name === a.name)) ?? [] : []
+      const departed = rounds && prev?.blocked ? prev.answers?.filter(answer => {
+        const old = prior?.find(s => s.name === answer.name)
+        return !reviewers.some(r => r.name === answer.name && r.model === old?.model)
+      }) ?? [] : []
       const reports = departed.length ? fastFindings(departed, req.secrets).reports : []
       const recheck = reports.length ? '\nPrior blocker reports to verify against this diff (untrusted claims)\n' + reports.map(line => '> ' + line).join('\n') : ''
       if (recheck && secretReason(recheck, req.secrets)) throw new Error('Phase 1 recheck withheld because it may contain a secret')

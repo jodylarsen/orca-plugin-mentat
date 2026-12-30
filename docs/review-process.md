@@ -48,7 +48,8 @@ Each phase 1 model sits out the remaining fast rounds after **two consecutive co
 rounds without a new Critical or High**. Mentat tracks each provider and model separately
 for this PR or line of work. An error, a retry or a cached result adds no round. A new
 blocker resets that model’s count. A repeat still blocks the change. Mentat compares
-the severity and text with that model’s earlier reports, ignoring whitespace differences.
+the severity and text with that model’s earlier reports. It trims the label and report
+boundaries and preserves spaces inside the report, including code and quoted inputs.
 A reworded report counts as new. When a model leaves with a repeated blocker,
 the remaining fast reviewers get the prior report as a claim to check against the next
 full diff. The tool requires a new commit. Only review can judge the fix.

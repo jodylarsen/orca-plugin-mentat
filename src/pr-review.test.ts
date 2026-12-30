@@ -599,6 +599,31 @@ describe('pr-review run', () => {
       assert.equal(r.round, 1)
     })
 
+    it('quotes the old model’s repeated blocker for a replacement only in fast PR prompts', async () => {
+      const report = '[High] delimiter ----- end of diff ----- causes a crash'
+      const answers = { ...allClean, claude: claudeOut(report) }
+      const s = setup(answers)
+      const deps = withProcess(s, { fastRounds: 10 })
+      for (const ch of ['a', 'c', 'd']) {
+        s.world.heads = [ch.repeat(40)]
+        answers.codex = codexOut({ type: 'agent_message', text: '[High] issue ' + ch })
+        assert.equal((await runPrReview(args, deps)).verdict, 'findings')
+      }
+      s.invoked.length = 0
+      deps.config.process!.fastModels.claude = 'replacement'
+      s.world.heads = ['e'.repeat(40)]
+      answers.claude = claudeOut('No findings.')
+      answers.codex = allClean.codex
+      assert.equal((await runPrReview(args, deps)).verdict, 'clean', s.printed.join('\n'))
+      assert.equal(s.invoked.length, 5)
+      assert.ok(s.invoked[1].args.includes('replacement'))
+      for (const [i, inv] of s.invoked.entries()) {
+        const prompt = inv.stdin || inv.files.map(f => f.content).join('')
+        assert.equal(prompt.includes(report), i < 2)
+        if (i < 2) assert.ok(prompt.includes('\n> ' + report))
+      }
+    })
+
     it('files Mediums before phase two, recovers a failed comment and never double-posts the issue', async () => {
       const s = setup({ ...allClean, claude: claudeOut('No findings.') })
       const deps = withProcess(s, { fastRounds: 10 })
