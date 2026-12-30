@@ -49,6 +49,7 @@ before(() => {
   commits.local = g(main, 'rev-parse', 'HEAD')
   g(main, 'checkout', '-q', 'main')
   for (const n of ['two', 'pr', 'local']) g(main, 'worktree', 'add', '--detach', wt(`d-${n}`), commits[n])
+  g(main, 'worktree', 'add', '--detach', wt('d-fresh'), commits.two)
   g(main, 'worktree', 'add', '-b', 'branchy', wt('branchy'), 'main')
 })
 after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -150,12 +151,30 @@ describe('readGitView of a detached review worktree', () => {
   })
 
   it('finds a commit that only a private ref of the worktree holds, though HEAD never had it', async () => {
-    const tree = g(wt('d-pr'), 'rev-parse', 'HEAD^{tree}')
-    const made = g(wt('d-pr'), 'commit-tree', tree, '-p', tipOf('d-pr'), '-m', 'never checked out')
-    g(wt('d-pr'), 'update-ref', 'refs/worktree/made', made)
-    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr'), tipOf('d-pr')), true)
-    g(wt('d-pr'), 'update-ref', '-d', 'refs/worktree/made')
-    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr'), tipOf('d-pr')), true, 'the earlier trial is still only in the reflog')
+    // a fresh worktree: nothing in its reflog is unkept, so each answer below comes from the private refs alone
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
+    const tree = g(fresh, 'rev-parse', 'HEAD^{tree}')
+    for (const ns of ['refs/worktree/made', 'refs/rewritten/made', 'refs/bisect/made']) {
+      const made = g(fresh, 'commit-tree', tree, '-p', tip, '-m', `never checked out ${ns}`)
+      g(fresh, 'update-ref', ns, made)
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true, ns)
+      g(fresh, 'update-ref', '-d', ns)
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false, `${ns} deleted`)
+    }
+  })
+
+  it('finds a commit that only the reflog of a private ref still holds', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const tree = g(fresh, 'rev-parse', 'HEAD^{tree}')
+    const made = g(fresh, 'commit-tree', tree, '-p', tip, '-m', 'only in a private reflog')
+    g(fresh, 'update-ref', '--create-reflog', 'refs/worktree/saved', made)
+    g(fresh, 'update-ref', 'refs/worktree/saved', tip)
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+    g(fresh, 'update-ref', '-d', 'refs/worktree/saved')
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
   })
 
   it('does not list an empty folder left where an ignored file was', async () => {

@@ -100,6 +100,8 @@ export async function headOnOrigin(git: GitRunner, list: RemoteListAsk, cwd: str
 }
 
 const MAX_REFLOG = 300
+/** The refs git keeps for one worktree alone (gitrepository-layout, "Per-worktree refs"); they go when it does. */
+const PRIVATE_REF_NAMESPACES: readonly string[] = ['refs/worktree/', 'refs/bisect/', 'refs/rewritten/']
 
 /**
  * Whether the HEAD reflog of this worktree (what a reviewer did on the detached HEAD) holds a commit that no ref reaches and
@@ -108,10 +110,19 @@ const MAX_REFLOG = 300
 export async function unpreservedWork(git: GitRunner, cwd: string, tip: string): Promise<boolean | null> {
   const log = await out(git, cwd, ['reflog', 'show', '--format=%H', 'HEAD', '--'])
   if (log === null) return null
-  // What this worktree alone keeps goes with it: its reflog, and the commits its private refs point to (made without ever being checked out).
-  const own = await out(git, cwd, ['for-each-ref', '--format=%(objectname)', 'refs/worktree/', 'refs/bisect/'])
+  // What this worktree alone keeps goes with it: its HEAD reflog, the commits its private refs point to (made without ever being
+  // checked out) and the reflogs of those refs. Git's per-worktree namespaces are refs/worktree/, refs/bisect/ and refs/rewritten/.
+  const own = await out(git, cwd, ['for-each-ref', '--format=%(refname)%09%(objectname)', ...PRIVATE_REF_NAMESPACES])
   if (own === null) return null
-  const shas = [...new Set([...log.split('\n'), ...own.split('\n')].map((l) => l.trim()).filter(Boolean))]
+  const privateRefs = own.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => l.split('\t'))
+  if (privateRefs.some(([name, sha]) => !name || !SHA_RE.test(sha ?? '')) || privateRefs.length > MAX_REFLOG) return null
+  const fromReflogs: string[] = []
+  for (const [name] of privateRefs) {
+    const rl = await out(git, cwd, ['reflog', 'show', '--format=%H', name, '--'])
+    if (rl === null) return null
+    fromReflogs.push(...rl.split('\n'))
+  }
+  const shas = [...new Set([...log.split('\n'), ...privateRefs.map(([, sha]) => sha), ...fromReflogs].map((l) => l.trim()).filter(Boolean))]
   if (shas.some((x) => !SHA_RE.test(x)) || shas.length > MAX_REFLOG) return null
   if (shas.length === 0) return false
   // Only what outlives this worktree keeps a commit: branches, tags, remote-tracking refs, and HEAD's own commit (on origin). Not `--all`,
