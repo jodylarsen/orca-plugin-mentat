@@ -21,6 +21,7 @@ import {
   createLineReader,
   createMcpServer,
   inspectRepo,
+  readRun,
   randomRunId,
   type McpIo
 } from './pr-review-mcp'
@@ -399,6 +400,13 @@ describe('mentat MCP server: review_work', () => {
     await startWork(f, server)
   })
 
+  it('records what origin named when the review was started', async () => {
+    const f = fake()
+    f.io.inspectRepo = async (dir) => ({ top: dir, origin: 'Acme/app', repository: 'github.com/acme/app' })
+    const id = await startWork(f, createMcpServer(f.io))
+    assert.equal(readRun(f.runDir(id))?.repository, 'github.com/acme/app')
+  })
+
   it('reads the repository of a real folder with no program of the repository run', { skip: process.platform === 'win32' }, async () => {
     const dir = tempDir()
     const marker = path.join(tempDir(), 'ran')
@@ -412,8 +420,8 @@ describe('mentat MCP server: review_work', () => {
     git('config', 'core.pager', script)
     git('config', 'include.path', path.join(tempDir(), 'missing'))
     fs.mkdirSync(path.join(dir, 'src', 'deep'), { recursive: true })
-    assert.deepEqual(await inspectRepo(path.join(dir, 'src', 'deep')), { top: dir, origin: 'Some-Owner/some.repo' })
-    assert.deepEqual(await inspectRepo(dir), { top: dir, origin: 'Some-Owner/some.repo' })
+    assert.deepEqual(await inspectRepo(path.join(dir, 'src', 'deep')), { top: dir, origin: 'Some-Owner/some.repo', repository: 'forge.example/some-owner/some.repo' })
+    assert.deepEqual(await inspectRepo(dir), { top: dir, origin: 'Some-Owner/some.repo', repository: 'forge.example/some-owner/some.repo' })
     assert.equal(await inspectRepo(tempDir()), null, 'a folder in no work tree')
     assert.equal(fs.existsSync(marker), false)
   })

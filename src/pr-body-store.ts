@@ -9,6 +9,8 @@ import { renameWithRetry, sha256Hex } from './pr-review.ts'
 
 export interface StoredBody {
   schema: 1
+  /** The repository `origin` named when the body was built, as `repositoryIdOf` writes it; null when it named none that can be told. */
+  repository: string | null
   worktree: string
   branch: string
   head: string
@@ -58,7 +60,7 @@ export function readBody(stateDir: string, worktree: string, head: string, now: 
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(folderOf(stateDir), `${nameOf(worktree, head)}.json`), 'utf8')) as Partial<StoredBody> | null
     const texts = [raw?.branch, raw?.base, raw?.mergeBase, raw?.body]
-    const isUsable = raw?.schema === 1 && raw.worktree === worktree && raw.head === head && texts.every((t) => typeof t === 'string' && t !== '') && (raw.reviewRun === null || typeof raw.reviewRun === 'string') && typeof raw.createdAt === 'number' && now - raw.createdAt <= KEEP_MS
+    const isUsable = raw?.schema === 1 && raw.worktree === worktree && raw.head === head && texts.every((t) => typeof t === 'string' && t !== '') && (raw.repository === null || typeof raw.repository === 'string') && (raw.reviewRun === null || typeof raw.reviewRun === 'string') && typeof raw.createdAt === 'number' && now - raw.createdAt <= KEEP_MS
     return isUsable && raw.sha256 === sha256Hex(raw.body as string) ? (raw as StoredBody) : null
   } catch {
     return null

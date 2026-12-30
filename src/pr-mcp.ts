@@ -8,7 +8,7 @@ import { ghApi, ghJson, ghProblem, githubOrigin, httpStatus, refuseOutward, with
 import { DOORS, MAX_CRITERIA, MAX_DECISIONS, MAX_LINE_CHARS, MAX_OUTPUT_CHARS, MAX_PROSE_CHARS, MAX_PR_BODY_CHARS, MAX_SUMMARY_CHARS, checkPrBody, parseNameStatus, renderPrBody, type FileChange } from './pr-body.ts'
 import { readBody, storeBody, type StoredBody } from './pr-body-store.ts'
 import { GitError } from './pr-review-git.ts'
-import { WorkError, isAncestor, mergeBaseOf, readWorkHead, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
+import { WorkError, isAncestor, mergeBaseOf, readWorkHead, originRepository, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
 import { WORK_DETACHED_BRANCH, workBaseProblem } from './pr-review.ts'
 import { publicText, refuseSecrets } from './public-text.ts'
 import { reviewOfHead } from './review-of-head.ts'
@@ -71,7 +71,7 @@ export const PR_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     name: 'pr_open',
     title: 'Open the pull request',
     description:
-      'Opens a pull request on github.com for the commit you have checked out, with the body pr_body built last for it. Refuses unless that commit has a clean review_work verdict, the body names it, the branch on GitHub is at that commit (push first, this tool never pushes) and the base on GitHub leaves the reviewed changes as they are. ' +
+      'Opens a pull request on github.com for the commit you have checked out, with the body pr_body built last for it. Refuses unless that commit has a clean review_work verdict made for this repository, the body was built for this repository and names that verdict, the branch on GitHub is at that commit (push first, this tool never pushes) and the base on GitHub leaves the reviewed changes as they are. ' +
       'Never merges. A pull request that is open already at that commit, with the same changes, is returned and not changed. Returns { url, number, already_open }.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     inputSchema: { type: 'object', additionalProperties: false, required: ['title'], properties: { title: { type: 'string', maxLength: MAX_PR_TITLE_CHARS }, base: baseSchema, draft: { type: 'boolean', default: false } } }
@@ -80,6 +80,8 @@ export const PR_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
 
 interface Work {
   root: string
+  /** What `origin` names, with its forge (`repositoryIdOf`): the body and its review are for this repository and no other. */
+  repository: string | null
   head: string
   branch: string
   /** The branch of origin the work goes into. */
@@ -141,11 +143,11 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     if (branch === WORK_DETACHED_BRANCH) throw new TaskRefused('no branch is checked out: a pull request needs one')
     const base = await baseOf(root, named)
     if (branch === base.name) throw new TaskRefused(`the checked-out branch is ${branch}, the base itself: commit the work on a branch of its own`)
-    return { root, head, branch, base: base.name, mergeBase: await mergeBaseOf(io.git, root, base, head) }
+    return { root, repository: await originRepository(io.git, root), head, branch, base: base.name, mergeBase: await mergeBaseOf(io.git, root, base, head) }
   }
 
-  const reviewOf = ({ root, head, mergeBase }: Work) =>
-    reviewOfHead(io.stateDir, head, {
+  const reviewOf = ({ root, repository, head, mergeBase }: Work) =>
+    reviewOfHead(io.stateDir, repository, head, {
       isAncestor: (earlier, later) => isAncestor(io.git, root, earlier, later),
       covers: async (base) => {
         if (base === mergeBase) return true
@@ -177,15 +179,16 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     const body = renderPrBody(check.input, { ...work, changes, tasks: tasks.map(({ subject, status }) => ({ subject: publicText(subject), status })), review })
     refuseSecrets(body, 'The body', io.knownSecrets())
     if (body.length > MAX_PR_BODY_CHARS) throw new TaskRefused(`the body has ${body.length} characters, and GitHub takes ${MAX_PR_BODY_CHARS}: shorten the outputs to the lines that show the result`)
-    const file = storeBody(io.stateDir, { worktree: work.root, branch: work.branch, head: work.head, base: work.base, mergeBase: work.mergeBase, reviewRun: review.state === 'clean' ? review.runId : null, body, createdAt: now })
+    const file = storeBody(io.stateDir, { repository: work.repository, worktree: work.root, branch: work.branch, head: work.head, base: work.base, mergeBase: work.mergeBase, reviewRun: review.state === 'clean' ? review.runId : null, body, createdAt: now })
     return { head: work.head, base: work.base, review: review.state === 'clean' ? 'clean' : `owed: ${review.reason}`, body_file: file, body }
   }
 
   /** The body to open the pull request with, when everything known here allows it. */
   async function approvedBody(work: Work): Promise<StoredBody> {
+    const stored = readBody(io.stateDir, work.root, work.head, io.now())
+    if (stored && stored.repository !== work.repository) throw new TaskRefused(`no pull request was opened: the body was built for ${stored.repository ?? 'a repository that could not be told'}, and origin is ${work.repository} now. Nothing built for one repository is published to another: set origin right, or run review_work and pr_body for this one.`)
     const review = await reviewOf(work)
     if (review.state !== 'clean') throw new TaskRefused(`no pull request was opened: the review of ${work.head} is owed (${review.reason}). Run review_work, then pr_body, then this.`)
-    const stored = readBody(io.stateDir, work.root, work.head, io.now())
     if (!stored) throw new TaskRefused(`no pull request was opened: pr_body has built no body for ${work.head} in the last 30 days. Call pr_body first.`)
     if (stored.branch !== work.branch || stored.base !== work.base || stored.mergeBase !== work.mergeBase) throw new TaskRefused(`no pull request was opened: the body was built for ${stored.branch} into ${stored.base}, and this would be ${work.branch} into ${work.base}, or that branch has moved. Call pr_body again with this base.`)
     if (stored.reviewRun !== review.runId) throw new TaskRefused('no pull request was opened: the body does not name the newest review of this commit. Call pr_body again.')
@@ -202,8 +205,10 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     const title = publicText(args.title as string).trim()
     await refuseOutward(io.outwardProblem, 'pr_open')
     const scope = await io.scope()
-    const work = await readWork(scope, base)
-    const repo = await githubOrigin(io.git, work.root, 'pr_open')
+    const read = await readWork(scope, base)
+    const repo = await githubOrigin(io.git, read.root, 'pr_open')
+    // The repository that gh is sent to is the one the body and the review must be for.
+    const work = { ...read, repository: `github.com/${repo}`.toLowerCase() }
     const stored = await approvedBody(work)
     refuseSecrets(`${title}\n${stored.body}`, 'The pull request', io.knownSecrets())
 

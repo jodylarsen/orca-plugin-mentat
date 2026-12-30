@@ -97,12 +97,13 @@ function setup(options: { origin?: string; foreign?: string; intercept?: (args: 
     return dir
   }
   /** Leaves what a finished review leaves. */
-  const reviewed = (verdict: ResultVerdict, of: { head?: string; base?: string; startedAt?: number; finishedAt?: number | null; fromHead?: string; outDir?: string } = {}): string => {
+  const reviewed = (verdict: ResultVerdict, { repository = 'github.com/acme/app', ...rest }: { head?: string; base?: string; startedAt?: number; finishedAt?: number | null; fromHead?: string; outDir?: string; repository?: string | null } = {}): string => {
+    const of = { ...rest, repository }
     runs += 1
     const runId = String(runs).padStart(32, '0')
     const dir = path.join(runsRoot(stateDir), runId)
     fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId, repoDir: root, pid: 1, startedAt: of.startedAt ?? runs }))
+    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId, repoDir: root, pid: 1, startedAt: of.startedAt ?? runs, repository: of.repository }))
     writeReviewedHead(path.join(dir, 'result.json'), of.head ?? head)
     const finishedAt = of.finishedAt === undefined ? (of.startedAt ?? runs) : of.finishedAt
     writeResultFile(path.join(dir, 'result.json'), { ...(finishedAt === null ? {} : { finishedAt }), ...resultOf({ exitCode: EXIT[verdict], round: 1, outDir: of.outDir, reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: of.fromHead ?? null, scope: of.fromHead ? 'delta' : 'whole' } }) })
@@ -443,6 +444,58 @@ describe('pr_open', () => {
     }
   })
 
+  const setOrigin = (s: ReturnType<typeof setup>, url: string): string => s.git('remote', 'set-url', 'origin', url)
+
+  it('publishes a body only to the repository it was built for, also when origin names a fork with the same commits now', async () => {
+    const s = setup({ origin: 'git@github.com:Acme/private.git' })
+    s.reviewed('clean', { repository: 'github.com/acme/private' })
+    await s.build()
+    for (const url of ['git@github.com:Acme/public.git', 'https://github.com/Other/private.git']) {
+      setOrigin(s, url)
+      // The fork has a review of its own, so only the body is about the other repository.
+      s.reviewed('clean', { repository: url.includes('Other') ? 'github.com/other/private' : 'github.com/acme/public' })
+      await assert.rejects(s.open(), /no pull request was opened: the body was built for github\.com\/acme\/private, and origin is github\.com\/(acme\/public|other\/private) now/)
+    }
+    assert.equal(s.calls.length, 0, 'nothing is sent, and nothing is asked')
+  })
+
+  it('takes another spelling of the same origin for the same repository', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    await s.build()
+    setOrigin(s, 'ssh://git@ssh.github.com:443/acme/App.git')
+    await assert.rejects(s.open(), (err: Error) => !/was built for/.test(err.message), 'the fake GitHub knows only one spelling')
+    assert.ok(s.calls.length > 0, 'it got as far as asking GitHub')
+    setOrigin(s, 'https://github.com/Acme/app')
+    assert.equal((await s.open()).number, 7)
+  })
+
+  it('refuses a body that does not say for which repository it was built', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    const { body_file: file } = await s.build()
+    const json = (file as string).replace(/\.md$/, '.json')
+    const { repository, ...rest } = JSON.parse(fs.readFileSync(json, 'utf8'))
+    assert.equal(repository, 'github.com/acme/app')
+    fs.writeFileSync(json, JSON.stringify(rest))
+    await assert.rejects(s.open(), /pr_body has built no body/)
+  })
+
+  it('counts a clean review only for the repository it was made for, and findings for every one', async () => {
+    const s = setup()
+    s.reviewed('clean', { repository: 'github.com/acme/other' })
+    assert.match((await s.build()).review, /^owed: the clean review of this commit \(run 0+1\) was made for github\.com\/acme\/other, and origin is github\.com\/acme\/app/)
+    await assert.rejects(s.open(), /was made for github\.com\/acme\/other/)
+    const old = setup()
+    old.reviewed('clean', { repository: null })
+    assert.match((await old.build()).review, /^owed: .* was made for a repository it does not name/)
+    s.reviewed('clean')
+    assert.equal((await s.build()).review, 'clean')
+    s.reviewed('findings', { repository: 'github.com/acme/other' })
+    assert.match((await s.build()).review, /ended with findings/)
+    assert.equal(s.calls.length, 0)
+  })
+
   it('refuses a body that was changed on disk or was built for another base', async () => {
     const s = setup()
     s.reviewed('clean')
@@ -467,7 +520,7 @@ describe('pr_open', () => {
 
   it('refuses a forge other than github.com', async () => {
     const s = setup({ origin: 'https://forge.example/Acme/app.git' })
-    s.reviewed('clean')
+    s.reviewed('clean', { repository: 'forge.example/acme/app' })
     await s.build()
     await assert.rejects(s.open(), /pr_open supports repositories on github\.com only, and origin is on forge\.example/)
     assert.equal(s.calls.length, 0)

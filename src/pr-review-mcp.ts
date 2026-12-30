@@ -25,7 +25,7 @@ import path from 'node:path'
 import { renameWithRetry, repoPath, workBaseProblem } from './pr-review.ts'
 import { runGit, toplevel } from './pr-review-git.ts'
 import { HEARTBEAT_MS, lastHeartbeat, readResultFile, secretReason, type ResultAnswer, type ResultVerdict, type ReviewScopeKind } from './pr-review-result.ts'
-import { originKey } from './pr-review-work-git.ts'
+import { originUrl, ownerRepoOf, repositoryIdOf } from './pr-review-work-git.ts'
 import { TaskRefused } from './task-store.ts'
 import type { ToolDefinition, ToolGroup } from './tool-group.ts'
 
@@ -65,6 +65,13 @@ const CONTEXT_FILE = 'context.txt'
 const LOG_FILE = 'output.log'
 export const RESULT_FILE = 'result.json'
 
+export interface InspectedRepo {
+  top: string
+  origin: string | null
+  /** The repository of `origin` with its forge (`repositoryIdOf`), or null when the URL has no such shape. */
+  repository?: string | null
+}
+
 export interface McpIo {
   /** The state folder of Mentat: the folder that holds `pr-review.json`. */
   stateDir: string
@@ -82,7 +89,7 @@ export interface McpIo {
    * URL has no such shape). Null when `dir` is in no work tree or git cannot say. Reads with the
    * hardened git only: the folder is written by the agent that calls.
    */
-  inspectRepo: (dir: string) => Promise<{ top: string; origin: string | null } | null>
+  inspectRepo: (dir: string) => Promise<InspectedRepo | null>
   /** A diagnostic line. Never standard output: that carries protocol messages only. */
   log: (line: string) => void
   /** The tools offered beside the review tools (docs/tasks.md, docs/tickets-and-prs.md); none outside an Orca session. */
@@ -229,6 +236,8 @@ export interface RunRecord {
   repoDir: string
   pid: number
   startedAt: number
+  /** The repository `origin` named when the review was started (`InspectedRepo.repository`). Missing when it named none that can be told, and in the runs of older versions. */
+  repository?: string
 }
 
 export const runsRoot = (stateDir: string): string => path.join(stateDir, 'pr-review', MCP_RUNS_FOLDER)
@@ -248,7 +257,7 @@ export function readRun(runDir: string): RunRecord | null {
   try {
     const raw: unknown = JSON.parse(fs.readFileSync(path.join(runDir, RUN_FILE), 'utf8'))
     if (!isRecord(raw) || typeof raw.runId !== 'string' || typeof raw.repoDir !== 'string' || !Number.isInteger(raw.pid) || (raw.pid as number) <= 0 || typeof raw.startedAt !== 'number') return null
-    return { runId: raw.runId, repoDir: raw.repoDir, pid: raw.pid as number, startedAt: raw.startedAt }
+    return { runId: raw.runId, repoDir: raw.repoDir, pid: raw.pid as number, startedAt: raw.startedAt, ...(typeof raw.repository === 'string' ? { repository: raw.repository } : {}) }
   } catch {
     return null
   }
@@ -368,7 +377,7 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
     fs.rmSync(runDir, { recursive: true, force: true })
     throw new Refused(`the review could not be started: ${(err as Error).message}`)
   }
-  const run: RunRecord = { runId, repoDir, pid, startedAt: io.now() }
+  const run: RunRecord = { runId, repoDir, pid, startedAt: io.now(), ...(seen.repository ? { repository: seen.repository } : {}) }
   writePrivate(path.join(runDir, RUN_FILE), JSON.stringify(run, null, 2) + '\n')
   started.add(runId)
   return { run_id: runId, status: 'started' }
@@ -649,14 +658,15 @@ export function createMcpServer(io: McpIo): McpServer {
 // ---------------------------------------------------------------------------
 
 /** `McpIo.inspectRepo` on the real repository: the hardened git of pr-review-git.ts, and the configuration file read as text. */
-export async function inspectRepo(dir: string): Promise<{ top: string; origin: string | null } | null> {
+export async function inspectRepo(dir: string): Promise<InspectedRepo | null> {
   let top: string
   try {
     top = await toplevel(dir)
   } catch {
     return null
   }
-  return { top, origin: await originKey(runGit, top) }
+  const url = (await originUrl(runGit, top)) ?? ''
+  return { top, origin: ownerRepoOf(url), repository: repositoryIdOf(url) }
 }
 
 /** 128 random bits in lowercase hex. */

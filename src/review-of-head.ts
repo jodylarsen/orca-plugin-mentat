@@ -6,7 +6,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ReviewFact } from './pr-body.ts'
-import { RESULT_FILE, RUN_ID_RE, STALE_MS, runsRoot } from './pr-review-mcp.ts'
+import { RESULT_FILE, RUN_ID_RE, STALE_MS, readRun, runsRoot } from './pr-review-mcp.ts'
 import { deltaCounts, readReviewProcessFile, reviewedRuns, workRuns, type ReviewedRun } from './pr-review-process.ts'
 import { HEAD_SUFFIX, lastHeartbeat, readResultFile, readReviewedHead, type RunResultFile } from './pr-review-result.ts'
 import { VERDICT_FILE, readVerdictFile } from './pr-review.ts'
@@ -34,6 +34,8 @@ interface FinishedReview {
   runId: string
   /** Null when the result does not say, as those of older versions. */
   finishedAt: number | null
+  /** The repository it was made for (`RunRecord.repository`), or null when the run does not say. */
+  repository: string | null
   result: RunResultFile
 }
 
@@ -77,7 +79,7 @@ function reviewsOnRecord(stateDir: string, head: string, now: number): { finishe
     if (read.ok) {
       // A run that broke after its reviewers started leaves a result without a commit.
       const reviewed = read.result.head === null ? readReviewedHead(file) : null
-      if ((reviewed?.ok ? reviewed.head : read.result.head) === head) finished.push({ runId, finishedAt: read.result.finishedAt ?? null, result: read.result })
+      if ((reviewed?.ok ? reviewed.head : read.result.head) === head) finished.push({ runId, finishedAt: read.result.finishedAt ?? null, repository: readRun(path.join(root, runId))?.repository ?? null, result: read.result })
       continue
     }
     const review = unknownReview(runId, file, read.missing, head, now)
@@ -124,12 +126,16 @@ const lastOf = (reviews: readonly FinishedReview[], unknownAt: number): Finished
  * clean delta review counts only when it rests on enough whole ones. A review whose outcome is not known
  * is never left out: a clean one counts only when it finished after it, and none does while such a review
  * cannot be told to be about another commit.
+ *
+ * `repository` is what `origin` names now (`repositoryIdOf`). A clean review counts only when it was made for
+ * the same one: a fork can have the same commits. Every other outcome counts whatever it was made for.
  */
-export async function reviewOfHead(stateDir: string, head: string, commits: CommitFacts, now: number): Promise<ReviewFact> {
+export async function reviewOfHead(stateDir: string, repository: string | null, head: string, commits: CommitFacts, now: number): Promise<ReviewFact> {
   const { finished: all, unknown } = reviewsOnRecord(stateDir, head, now)
   const hasFindings = all.some((r) => r.result.verdict === 'findings')
   const blocking = lastOf(all.filter((r) => r.result.verdict !== 'clean'), Infinity)
-  const clean = all.filter((r) => r.result.verdict === 'clean')
+  const everyClean = all.filter((r) => r.result.verdict === 'clean')
+  const clean = everyClean.filter((r) => r.repository === repository)
   const newest = lastOf(clean.filter((r) => !hasFindings || r.result.scope === 'whole'), -Infinity)
   if (blocking && (!newest || (newest.finishedAt ?? -Infinity) <= (blocking.finishedAt ?? Infinity))) {
     const isOnlyDelta = hasFindings && clean.some((r) => r.result.scope !== 'whole')
@@ -137,6 +143,8 @@ export async function reviewOfHead(stateDir: string, head: string, commits: Comm
   }
   const inDoubt = unknown.find((r) => !r.isOfHead || (newest?.finishedAt ?? -Infinity) <= r.endedAt)
   if (inDoubt) return owed(unknownText(inDoubt))
+  const foreign = lastOf(everyClean, -Infinity)
+  if (!newest && foreign) return owed(`the clean review of this commit (run ${foreign.runId}) was made for ${foreign.repository ?? 'a repository it does not name'}, and origin is ${repository ?? 'no repository that can be told'} now`)
   if (!newest) return owed('no finished review of this commit is on record')
   const { runId, result } = newest
   if (result.base === null || result.scope === null) return owed(`the newest review of this commit (run ${runId}) does not say what it covered`)

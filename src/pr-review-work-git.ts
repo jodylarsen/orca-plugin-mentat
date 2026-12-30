@@ -133,6 +133,25 @@ export function ownerRepoOf(url: string): string | null {
   return [owner, repo].some((p) => p === '.' || p === '..') ? null : `${owner}/${repo}`
 }
 
+/** The host a remote URL names, in small letters, or null. */
+export function hostOf(url: string): string | null {
+  if (!url.includes('://')) return /^(?:[^@/\s]+@)?([A-Za-z0-9][A-Za-z0-9.-]+):/.exec(url.trim())?.[1].toLowerCase() ?? null
+  try {
+    return new URL(url.trim()).hostname.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+/** Hosts that are another name of one forge. */
+const HOST_ALIASES: Readonly<Record<string, string>> = { 'ssh.github.com': 'github.com' }
+
+/** `host/owner/repo` in small letters: one text for every spelling of a repository's URL, or null when the URL has no such shape. */
+export function repositoryIdOf(url: string): string | null {
+  const [host, name] = [hostOf(url), ownerRepoOf(url)]
+  return host && name ? `${HOST_ALIASES[host] ?? host}/${name}`.toLowerCase() : null
+}
+
 /** The `url` of `[remote "origin"]` in the text of a git config file, or null. Reads no include. */
 export function originUrlIn(configText: string): string | null {
   let inOrigin = false
@@ -174,6 +193,11 @@ export async function originUrl(run: GitRunner, root: string): Promise<string | 
 /** `OWNER/REPO` from the URL of `origin`, when it has that shape, else null. */
 export async function originKey(run: GitRunner, root: string): Promise<string | null> {
   return ownerRepoOf((await originUrl(run, root)) ?? '')
+}
+
+/** The repository `origin` names, as `repositoryIdOf` writes it, or null. */
+export async function originRepository(run: GitRunner, root: string): Promise<string | null> {
+  return repositoryIdOf((await originUrl(run, root)) ?? '')
 }
 
 /** The key a work review's rounds are counted under: `originKey`, else `local/<folder name>`. */

@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { hardenedGitEnv, killTree } from './pr-review-git.ts'
-import { originUrl, ownerRepoOf, type GitRunner } from './pr-review-work-git.ts'
+import { hostOf, originUrl, repositoryIdOf, ownerRepoOf, type GitRunner } from './pr-review-work-git.ts'
 import { secretReason } from './pr-review-result.ts'
 import { publicText } from './public-text.ts'
 import { TaskRefused } from './task-store.ts'
@@ -16,7 +16,6 @@ import { TaskRefused } from './task-store.ts'
 export const GH_TIMEOUT_MS = 30_000
 const GH_MAX_BYTES = 8 * 1024 * 1024
 const MESSAGE_CHARS = 300
-const HOSTS: readonly string[] = ['github.com', 'ssh.github.com']
 /** What `gh` exits with when it is not signed in: it has sent nothing then. */
 const AUTH_EXIT_CODE = 4
 
@@ -36,17 +35,8 @@ export type GhRunner = (args: readonly string[], worktree: string, limitMs?: num
 // The repository
 // ---------------------------------------------------------------------------
 
-function hostOf(url: string): string | null {
-  if (!url.includes('://')) return /^(?:[^@/\s]+@)?([A-Za-z0-9][A-Za-z0-9.-]+):/.exec(url.trim())?.[1].toLowerCase() ?? null
-  try {
-    return new URL(url.trim()).hostname.toLowerCase()
-  } catch {
-    return null
-  }
-}
-
 /** `OWNER/REPO` when `url` is a repository on github.com, else null. */
-export const githubRepoOf = (url: string): string | null => (HOSTS.includes(hostOf(url) ?? '') ? ownerRepoOf(url) : null)
+export const githubRepoOf = (url: string): string | null => (repositoryIdOf(url)?.startsWith('github.com/') ? ownerRepoOf(url) : null)
 
 /** The GitHub repository `origin` names. Refuses every other forge, naming its host and never the URL, which may hold a password. */
 export async function githubOrigin(git: GitRunner, root: string, tool: string): Promise<string> {

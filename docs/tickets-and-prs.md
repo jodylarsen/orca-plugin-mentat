@@ -79,7 +79,7 @@ one line they become. Code reads the rest:
   reviews of exactly this commit count. Reviews can overlap, so the time each one **finished** decides (`finishedAt` in
   its result): one that ended with anything but clean blocks, unless a clean one finished strictly later than all of
   those; a result that does not say when it finished counts against the clean verdict. The clean one must be measured
-  from the same merge base. Everything else is "review owed" with the reason.
+  from the same merge base and made for the repository `origin` names now (`pr_open`, below). Everything else is "review owed" with the reason.
   A review whose **outcome is not known** is never left out. The review tool writes the commit into the run folder
   (`result.json.head`) right before the first reviewer starts. So a run whose result is damaged or missing, but that
   has this commit there, counts as an unknown review: a clean one counts only when it finished after it (after the damaged file
@@ -99,8 +99,18 @@ is not used, also when it is still there.
 
 ### `pr_open`
 
+**One repository from review to pull request.** A fork or a public copy can have the same branch and commits, so commits do not
+say where a text may go. The repository is written as `host/owner/repo` in small letters (`repositoryIdOf`; every spelling of
+a URL gives the same text). `review_work` records what `origin` named when it started (`repository` in the run's
+`run.json`), and `pr_body` stores it with the body. `pr_open` compares both with the repository it sends `gh` to, before it asks GitHub
+anything. After `origin` has changed, a new review and a new body are needed; a run or a body that does not say
+its repository counts for none. Findings count against a commit whichever repository they were made for. What
+is not bound: the review tool itself records only `owner/repo` in its verdict files, without the forge. Those are used only to
+count the earlier whole reviews behind a clean delta review, so whole reviews of the same commits in a repository of the same name on
+another forge would count there.
+
 It refuses unless all of this holds: `origin` is on github.com; the checked-out commit has a clean verdict now; the
-last body was built for this commit, branch and base and names that same review; the branch on GitHub is at this
+last body was built for this repository, commit, branch and base and names that same review; the branch on GitHub is at this
 commit; and the merge base that GitHub finds between this commit and the base branch as it is there now is the one the
 review and the body were measured from (the local copy of the base may be old). New commits on the base beside the work
 change nothing; when the merge base has moved, it says to fetch and review again.

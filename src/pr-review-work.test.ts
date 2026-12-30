@@ -14,7 +14,7 @@ import { applyReviewProcess, defaultReviewProcess, WORK_RUNS_FOLDER } from './pr
 import { resultOf } from './pr-review-result'
 import { EXIT, USAGE, buildWorkPrompt, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
 import { buildDeltaPrompt } from './pr-review-delta-prompt'
-import { filterOffOptions, localKey, originUrlIn, ownerRepoOf } from './pr-review-work-git'
+import { filterOffOptions, localKey, originUrlIn, ownerRepoOf, repositoryIdOf } from './pr-review-work-git'
 
 const posix = process.platform !== 'win32'
 const tempDirs: string[] = []
@@ -134,6 +134,12 @@ describe('work mode: the repository key', () => {
     for (const url of ['https://github.com/owner/repo.git', 'https://github.com/owner/repo', 'git@github.com:owner/repo.git', 'ssh://git@forge.example:2222/owner/repo.git', 'https://user:pw@forge.example/owner/repo/', 'forge.example:owner/repo']) {
       assert.equal(ownerRepoOf(url), 'owner/repo', url)
     }
+  })
+
+  it('writes one text with the forge for every spelling of a repository, and none for what cannot be told', () => {
+    for (const url of ['https://github.com/Owner/Repo.git', 'git@github.com:owner/repo.git', 'ssh://git@ssh.github.com:443/owner/repo', 'https://user:pw@GitHub.com/owner/repo/']) assert.equal(repositoryIdOf(url), 'github.com/owner/repo', url)
+    assert.equal(repositoryIdOf('ssh://git@forge.example:2222/owner/repo.git'), 'forge.example/owner/repo')
+    for (const url of ['', '/srv/git/owner/repo.git', 'https://gitlab.example/group/sub/repo.git']) assert.equal(repositoryIdOf(url), null, url)
   })
 
   it('takes nothing else for one', () => {
