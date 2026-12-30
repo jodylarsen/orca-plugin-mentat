@@ -64,28 +64,56 @@ has its own round count and no `NEXT` line.
 Delta reviews do not go on for ever. The process holds a number of them (`deltaReviewCap`,
 default 5). The rules are in `src/pr-review-delta-cap.ts`.
 
-**What counts.** A head counts when a delta review of it was given (every reviewer gave a
-review), and, once the cap is reached, when any review of it was given. The heads are kept
-in a record of their own, `<state dir>/pr-review/delta-cap/<key>/<head>.json`, one file for
-each head, written when the review ends. The run folders are no good for this count: a
-second run on a head replaces the verdict in its folder, also with an error, and `--out`
-writes the verdict somewhere else. So a head that was reviewed stays counted through a later
-run on it that fails, and a review counts wherever its verdict was written. Delta runs still
-in the run folders count too, which is all there is of a review from before the record was
-kept. A record that is there and cannot be listed stops the run (exit 4); it is never taken
-for an empty one.
+**The record.** Every review that was given (every reviewer gave a review) is kept in a
+record of its own, `<state dir>/pr-review/delta-cap/<key>/<head>.json`, one file for each
+head, with the kind of review, its result and when the head was first reviewed. The run
+folders are no good for this count: a second run on a head replaces the verdict in its
+folder, also with an error, and `--out` writes the verdict somewhere else. So a head that was
+reviewed stays on record through a later run on it that fails, and a review is on record
+wherever its verdict was written. At the start of every run, before any verdict is removed,
+the reviews that are only in the run folders (from before the record was kept) are put on
+record too; from then on the count reads the record alone.
 
-**For what.** For a pull request the key is the repository (in any case) and the number, and
-every counted head of it counts, whatever became of the history. For a work review the key is
-the repository key, the branch name and the merge base, and the heads are counted without
-asking whether they lead to the head under review. That differs on purpose from the rule for
-where a delta starts (`workHistory`, below): after `git commit --amend`, a squash or a rebase
-onto the same base, no reviewed head leads to the new one, and a count by ancestry would
-start again each time. A branch name is all that names such work, so a name that is used
-again for other work at the same merge base, and every detached head at one merge base (all
-filed under `HEAD`), share a count. That errs to the safe side: the cap is reached early and
-the owner is asked. The count starts again when the merge base changes (the base moved and
-was merged or rebased in, or the caller named another `--base`), as the whole rounds do.
+**What counts.** A head counts against the cap when it had a delta review, and also when it
+was reviewed after the first whole rounds (`wholeRoundCap` heads, in the order they were
+first reviewed), whatever kind that review was. Without the second part a history that is
+rewritten after every review (an amend, a squash, a force-push) would never use a delta
+review up: no reviewed head leads to the next one, so the tool picks a whole review each
+time. The whole reviews of the first heads do not count; they are the whole rounds. An entry
+that cannot be read counts as a delta review.
+
+**For what.** For a pull request the key is the repository (in any case) and the number.
+Earlier runs are found without regard to the case of the repository name as well, as the
+session driver reads them. For a work review the key is the repository key, the branch name
+and the merge base, and the heads are counted without asking whether they lead to the head
+under review. That differs on purpose from the rule for where a delta starts (`workHistory`,
+below). A branch name is all that names such work, so a name that is used again for other
+work at the same merge base, and every detached head at one merge base (all filed under
+`HEAD`), share a count. That errs to the safe side: the cap is reached early and the owner is
+asked. The count starts again when the merge base changes (the base moved and was merged or
+rebased in, or the caller named another `--base`), as the whole rounds do. A key
+without the merge base would cap a long-lived branch name for good.
+
+**Taking a place.** A run does not only read the record. Before the CI wait and the reviewers
+it writes a pending entry for its head and reads the record again; it goes on only when the
+other heads still leave it room. Each run writes before it looks, so of two runs that start
+together on two heads each sees the other's entry, and at most one takes the last place. A
+run refused only because a run that is still going holds the last place is told to wait and
+start again; that is no decision of the owner's. When the run ends without a review (CI
+failed, a reviewer gave none, the run could not go on) it removes its own pending entry; when
+the review was given the entry becomes the final one. A run that was killed leaves its
+pending entry behind. Such an entry counts for as long as a run of the current settings can
+take (the CI wait and its grace, every reviewer asked twice, and 30 minutes more: 170 minutes
+with the default settings) and is ignored after that, so a dead run holds a place for a
+while and not for ever. A run that outlives that time, for example one that waited very long
+for a free reviewer slot, could for that while be joined by another at the last place; its
+review still goes on record when it ends.
+
+**Failing closed.** A record that is there and cannot be listed, or that cannot be written,
+stops the run before anything is reviewed (exit 4, `cannot-run` in a result file); it is
+never taken for an empty one. When the reviewers answered and the review then cannot be put
+on record, the run ends as an error (exit 3) and stores no verdict, so nothing can be merged
+on a review that does not count; its `detail` and `NEXT` line say so.
 
 - **At the cap.** When a review with findings leaves as many heads counted as the cap, or
   more, the `NEXT` line does not say "fix and review again". It says which severities block
@@ -104,11 +132,13 @@ was merged or rebased in, or the caller named another `--base`), as the whole ro
   finished last had findings does it also offer to merge and file the finding as a follow-up,
   and then the session is to say that the new head is not reviewed. A refused run writes
   nothing and leaves the verdict that is there, also in an `--out` folder (as a whole review
-  refused for the round cap does); any other failure still removes the verdict of an `--out`
-  folder, so that it is not taken for the result of the failed run.
-- **A head that counts already** is the same review again and is never refused: a second run
-  with evidence against a finding, a run after a reviewer error, a head the owner allowed, or
-  an earlier head after the owner lowered the cap.
+  refused for the round cap does). The verdict of an `--out` folder is moved aside
+  (`verdict.json.held`) as soon as a run starts, so that a run that fails or is killed leaves
+  none to be taken for its own; a run refused for a cap puts it back, every other end removes
+  the copy.
+- **A head on record** is the same review again and is never refused: a second run with
+  evidence against a finding, a run after a reviewer error, a head the owner allowed, or an
+  earlier head after the owner lowered the cap.
 - **The owner's "once more".** `--delta-after-cap` (the argument `delta_after_cap` of the
   MCP tool `review_work`) lets one head through, with any kind of review. That head then
   counts, so the next head is refused again, and a review past the cap that is not clean ends
@@ -182,8 +212,10 @@ pull request to delta reviews that the driver would then not accept.
 The cap on delta reviews is not passed to the driver, and need not be. It changes no fact the
 driver reads: which runs exist, their verdicts, and whether a delta review may stand for a
 whole one (`deltaCounts`) are as before, and a review the owner allowed past the cap counts
-like any other. The record of counted heads lies in a folder of its own that the driver does
-not list. The driver also does not send a session into the loop the cap ends: it has a
+like any other. The record of reviews lies in a folder of its own that the driver does not
+list. A head whose review was refused for the cap has no verdict, so the driver asks its
+session to run the review, at most `maxNudgesPerFacts` times (2) for one head; then it stops
+and tells the owner (`nudge-cap`). It never asks for a fix or a new commit there. The driver also does not send a session into the loop the cap ends: it has a
 limit of its own on heads whose review had findings, delta reviews included
 (`maxReviewRounds`, 3), and at that limit it stops asking for fixes and tells the owner.
 
