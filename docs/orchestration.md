@@ -119,8 +119,9 @@ left in the list because Orca cannot remove a Run):
     the pending-resolution entry of step 1 when none does, which carries the same single action, "release".
     "Release" is on the **goal's claim**, offered from any record of the goal, so a claim whose creating
     record is gone is not orphaned; it clears the claim and the next intent writes a new one with a new
-    claim id. The released claim id is kept (step 7), so a Run that appears late for it is alarmed, never
-    adopted as the new one.
+    claim id. A Run that appears late for the released claim id is **never adopted** as the new one (adoption
+    needs the new claim id). It is not searched for or reported: it stays in Orca, and the release dialog
+    says so (step 7).
   - Several PRs of one goal share its Run; the Run is never closed (decision 6).
 - **Task**: title `Mentat <kind> <repo>#<n> @<head8>` (the lifecycle engine's `--task-title` form, with
   the `PRL` prefix replaced). Its spec file is the brief of section 4.2 and carries the step key below on
@@ -270,22 +271,19 @@ left in the list because Orca cannot remove a Run):
      pending-resolution entry of step 1) with the warning that a late object or worker may still appear.
      It offers **only "release"** ("retry" and "leave" wait for a worker to settle, which cannot be seen
      without an id). "Release" ends the reservation, clears the Run claim if there is one, sets the Task
-     `failed` if one exists, keeps the record held `dispatch-failed`, and **retains the released
-     identifiers** on the dispatch record: `released: { claimIds, nonces, taskIds }`. For a reuse `send` it
-     stops nothing: the owner's own session is not ours to stop, and the worktree read below does not count it.
+     `failed` if one exists, and keeps the record held `dispatch-failed`. Mentat keeps **no list of released
+     identifiers and scans for no late object** (each scan needs its own pruning and acknowledgement, and
+     every version of it produced a new way to wedge the record); safety comes from the ids being unique,
+     below. For a reuse `send` it stops nothing: the owner's own session is not ours to stop, so the panel
+     names that session and asks the owner to confirm it is not running the released brief.
    - **After a release, no Task and no claim of the released attempt is reused.** The next series creates a
      **new Task** with a fresh brief, a new nonce and a new dispatch key, so `dispatch-show --task <new id>`
      can only ever show the new Task's dispatches: a late worker of the released attempt is on the old Task
      and cannot be taken for the new one's. (Only when every dispatch of a Task is known and settled is the
      same Task reopened, as in "retry" below.)
-   - **Reading for late objects.** Each pass of a record that has a `released` entry reads for them while the
-     record is held or running and once more when it ends: `run-list` for objectives starting with `Mentat
-     <goal key>` whose claim id is in `released.claimIds` or is unknown to Mentat, `task-list --run` for
-     specs carrying our work key with a nonce in `released.nonces` or unknown to Mentat, and
-     `dispatch-show --task` for each id in `released.taskIds`. A match is alarmed, the record is held, and
-     nothing is adopted from it.
-   - **Clearing the hold.** The owner clears it in the panel; the panel states that **a late worker may
-     still appear and a second worker may result**, and clearing needs the owner's confirmation of that text
+   - **Clearing the hold.** The owner clears it in the panel; the panel states that **a late worker, Run
+     or task may still appear, that Mentat will not look for it, and that a second worker may result**, and
+     clearing needs the owner's confirmation of that text
      and a read of the worktree that shows no worker of ours. Clearing opens the **next series** (counters at
      zero, a fresh reservation under step 2, a new Task as above). If a result is already on the forge, it is
      recorded and shown in the gate text.
@@ -374,13 +372,13 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
 - Two lifecycle records dispatching at once against a cap of 1: exactly one reserves. Two records of one goal
   with no stored Run and caps above 1: one creates, the other waits (`run-creating`).
 - A delayed commit: a mutation that lands after the ambiguity window, and after the owner's "release", is
-  alarmed and never adopted as a newer intent's (its claim id or step-key nonce differs).
+  never adopted as a newer intent's (its claim id or step-key nonce differs) and raises nothing.
 - A pause or head change between `task-create` and `worker-start`: the task is settled `failed`.
 - Attribution: an unrelated descendant push followed by the worker settling with nothing pushed is no result;
   a commit with the `Mentat-Dispatch` trailer is, on the first attempt and on the retry (same dispatch key).
   A worker that hangs after its result is stopped after the settle period and completed, never retried.
 - A lost `worker-start` or `send` is never repeated; a delayed original that commits after the wait leaves
-  one worker, held and alarmed. A terminal `failed` request keeps the slot until `worker-show` shows no worker.
+  one worker, held. A terminal `failed` request keeps the slot until `worker-show` shows no worker.
 - Retry recovery: attempt 1's dispatch id is never adopted as attempt 2, with the retry visible or not.
 - A Run claim: cleared on a pre-call abort and on a failed create; a stale claim is recovered by any record
   by the one rule; a replaced Run is swapped for a claim under the lock; a waiting record writes no
@@ -389,7 +387,7 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
   dispatch key); a worker of the new series is credited for its commits after the new starting head, and
   an earlier series' dispatch ids are never adopted.
 - A pending `worker-start` or `send` request is never replayed; a start with no discoverable dispatch id
-  ends only by the owner's "release", and a dispatch seen later in that worktree holds and alarms again.
+  ends only by the owner's "release"; a dispatch that appears on the released Task later is not adopted.
 - A `run-create` or `task-create` that fails for good on every pass is bounded by the failed-intents-before-start
   counter with zero starts, and ends in an alarm and a pending-resolution entry. A first intent that fails
   and a second whose worker times out leave exactly one start for the retry, then step 7's exhausted path.
@@ -397,12 +395,12 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
   each `task-create` is bounded by the aborts-after-a-create counter.
 - An uncertain `run-create`, `task-create`, `worker-start` or `send` is never repeated, whatever the guards
   say: the reservation is held, every pass reads, and the window ends in the gate that offers only "release".
-- A late Run for an old claim id is alarmed, never adopted by a newer claim. The release gate and the
+- A late Run for an old claim id is never adopted by a newer claim. The release gate and the
   pending-resolution entry (no task yet) both offer "release"; the claim's release is offered from any
   record of the goal, so a claim whose record is gone is released.
 - After a "release" of an uncertain `worker-start` the next series uses a **new Task**: a late dispatch on the
-  released Task is alarmed (`released.taskIds` read each pass) and is never adopted as the new Task's, whatever
-  its start time; a released nonce or claim id found later is alarmed the same way.
+  released Task is never adopted as the new Task's, whatever its start time (`dispatch-show --task` is read on
+  the new Task only), and Mentat reads for it nowhere.
 - A release of an uncertain reuse `send` stops nothing and its worktree read ignores the owner's session.
 - Clearing a held record after "release" needs the owner's confirmation and a worktree read with no worker.
 - The owner's "retry" after the branch head moved: the trailer is matched against the stored dispatch key,
@@ -439,8 +437,8 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
 - Orca gives no server-side uniqueness for a mutation, so no mutation of uncertain outcome is repeated (a
   Run cannot be removed and a second worker would share the worktree). The price is that a lost response
   to `run-create`, `task-create`, `worker-start` or `send` holds its reservation until a read finds the
-  object or the owner answers the gate with "release", and a late object after a release is alarmed, not
-  used. Lost responses are expected to be rare.
+  object or the owner answers the gate with "release", and a late object after a release is neither used nor
+  reported (the owner is told so at the release). Lost responses are expected to be rare.
 - Attribution rests on a trailer the worker must write. A worker that forgets it gets no credit, so its
   dispatch counts as failed and the attempt limit applies: the safe direction, but it costs a retry. The
   brief's fixed line and the engine's commit format (`docs/pr-lifecycle-engine.md` §4.2) must agree.
