@@ -92,6 +92,16 @@ describe('task tools of the mentat MCP server', () => {
     assert.equal(readTaskFile(taskFilePath(stateDir, 'acme/app'), 'acme/app').tasks[0].createdBy, 'claude-code')
   })
 
+  it('records which agent tool made a task, from initialize or from the _meta of a stateless request', async () => {
+    const stateless = serverFor({ agent: '' })
+    await stateless.request('tools/call', { name: 'task_create', arguments: { subject: 'a' }, _meta: { 'io.modelcontextprotocol/clientInfo': { name: 'claude-code' } } })
+    assert.equal(readTaskFile(taskFilePath(stateless.stateDir, 'acme/app'), 'acme/app').tasks[0].createdBy, 'claude-code')
+    const stateful = serverFor({ agent: '' })
+    await stateful.request('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'codex-mcp-client' } })
+    await stateful.call('task_create', { subject: 'b' })
+    assert.equal(readTaskFile(taskFilePath(stateful.stateDir, 'acme/app'), 'acme/app').tasks[0].createdBy, 'codex-mcp-client')
+  })
+
   it('takes the project and the work key from the server, and refuses them as arguments', async () => {
     const { call } = serverFor()
     const refused = await call('task_create', { subject: 'a', workKey: 'local:/elsewhere#main' })

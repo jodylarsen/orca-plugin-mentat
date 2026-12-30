@@ -39,6 +39,7 @@ const META_VERSION = 'io.modelcontextprotocol/protocolVersion'
 /** Results that revision calls cacheable: each must carry `ttlMs` and `cacheScope`, or a strict client refuses the server. */
 const CACHEABLE_METHODS = ['server/discover', 'tools/list']
 const META_SERVER_INFO = 'io.modelcontextprotocol/serverInfo'
+const META_CLIENT_INFO = 'io.modelcontextprotocol/clientInfo'
 
 export const MCP_RUNS_FOLDER = 'mcp-runs'
 export const RUN_ID_RE = /^[0-9a-f]{32}$/
@@ -582,13 +583,19 @@ export function createMcpServer(io: McpIo): McpServer {
     }
   }
 
+  /** The client names itself at `initialize` (stateful protocol) or in the `_meta` of every request (stateless). */
+  function noteClient(params: Record<string, unknown>): void {
+    const meta = isRecord(params._meta) ? params._meta[META_CLIENT_INFO] : undefined
+    const info = isRecord(params.clientInfo) ? params.clientInfo : isRecord(meta) ? meta : null
+    if (info && typeof info.name === 'string' && info.name) io.onClient?.(info.name)
+  }
+
   async function dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
+    noteClient(params)
     switch (method) {
       case 'initialize': {
         const asked = params.protocolVersion
         const protocolVersion = typeof asked === 'string' && HANDSHAKE_VERSIONS.includes(asked) ? asked : HANDSHAKE_VERSIONS[0]
-        const client = isRecord(params.clientInfo) && typeof params.clientInfo.name === 'string' ? params.clientInfo.name : ''
-        if (client) io.onClient?.(client)
         return { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, instructions: instructions() }
       }
       case 'server/discover':
