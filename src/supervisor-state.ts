@@ -1,6 +1,6 @@
 import { slugProject } from './blocker-document'
 import { followSession } from './supervisor-handle'
-import { identityFileStore, readOnlyStore, supervisorIdentityFile } from './supervisor-identity-file'
+import { identityFileStore, supervisorIdentityFile } from './supervisor-identity-file'
 import { computeBlockerState, opScopeMatchesProject } from './blocker-state'
 import { launchArgs, launchNote, readSelection } from './launch'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
@@ -2281,7 +2281,7 @@ async function performWake(
   const target = parseSupervisorTarget(settings.supervisorTarget)
   let projectTarget: ProjectTarget | undefined
   // A picked session is followed across a restart that gave it another handle (see supervisor-handle.ts).
-  const followed = target.kind === 'session' ? followSession(target.handle, agentRes?.truncated || termList.truncated ? readOnlyStore(identityFileStore(supervisorIdentityFile(paths.stateDir))) : identityFileStore(supervisorIdentityFile(paths.stateDir)), agents, terminals, new Set(readAskSessions(paths))) : undefined
+  const followed = target.kind === 'session' ? followSession(target.handle, identityFileStore(supervisorIdentityFile(paths.stateDir)), agents, terminals, new Set(readAskSessions(paths)), !(agentRes?.truncated || termList.truncated)) : undefined
   let supervisor = target.kind === 'session' ? followed?.handle ?? '' : settings.supervisorTerminal
   let term = supervisor ? terminals.find((t) => t.handle === supervisor) : undefined
   if (target.kind === 'project') {

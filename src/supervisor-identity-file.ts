@@ -46,5 +46,3 @@ export function identityFileStore(file: string, report: (message: string) => voi
   }
 }
 
-/** The same store that never writes, for a pass that sees only part of the lists. */
-export const readOnlyStore = (store: SupervisorIdentityStore): SupervisorIdentityStore => ({ read: store.read, write: () => {} })

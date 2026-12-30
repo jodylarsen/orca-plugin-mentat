@@ -192,7 +192,7 @@ describe('a restart that gives the picked session another handle', () => {
     assert.equal(watch.sender(), '')
   })
 
-  it('with two matches does not guess: no sender, a fault that says why', async () => {
+  it('with two lookalikes and no mark of the session does not guess: no sender, a fault that says why', async () => {
     const { world, watch, pass } = setup(PICK, null, [there('sup', { title: 'Supervisor' }), DIRTY])
     await pass()
     world.sessions.splice(world.sessions.findIndex((s) => s.id === 'sup'), 1)
@@ -201,7 +201,7 @@ describe('a restart that gives the picked session another handle', () => {
     world.add(NEW('s1'))
     const res = await pass()
     assert.equal(watch.sender(), '')
-    assert.match(res.view.noSender ?? '', /no supervisor session to send the message as \(2 live sessions match/)
+    assert.match(res.view.noSender ?? '', /no supervisor session to send the message as \(the picked session term_sup is not listed any more/)
   })
 
   it('with none alarms once and clears when the session is back', async () => {

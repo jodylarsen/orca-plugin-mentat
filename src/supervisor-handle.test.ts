@@ -12,8 +12,8 @@ describe('resolveSessionHandle', () => {
   it('a restart with one match follows the session ID', () =>
     assert.deepEqual(resolveSessionHandle(KEPT, [agent('term_new')], [term('term_new', { tabId: 'x' })]), { kind: 'moved', handle: 'term_new', by: 'session' }))
   it('follows the pane when the agent row is missing', () => assert.deepEqual(resolveSessionHandle(KEPT, [], [term('term_new')]), { kind: 'moved', handle: 'term_new', by: 'pane' }))
-  it('follows worktree and title when only they remain', () =>
-    assert.deepEqual(resolveSessionHandle(KEPT, [], [term('term_new', { tabId: 'x' })]), { kind: 'moved', handle: 'term_new', by: 'worktree-title' }))
+  it('follows worktree and title when no session was recorded', () =>
+    assert.deepEqual(resolveSessionHandle({ handle: 'term_old', worktreePath: '/w/sup', title: 'sup' }, [], [term('term_new', { tabId: 'x' })]), { kind: 'moved', handle: 'term_new', by: 'worktree-title' }))
   it('two matches are not chosen between', () =>
     assert.deepEqual(resolveSessionHandle({ handle: 'term_old', worktreePath: '/w/sup', title: 'sup' }, [], [term('a', { tabId: 'x' }), term('b', { tabId: 'y' })]), { kind: 'ambiguous', candidates: 2 }))
   it('a disconnected terminal that a mark identifies is unavailable, not replaced', () =>
@@ -42,6 +42,22 @@ describe('exact marks outrank a recycled handle', () => {
   })
 })
 
+describe('what a lookalike cannot do', () => {
+  it('a terminal with no agent row is not the session by worktree and title once a session is recorded', () =>
+    assert.deepEqual(resolveSessionHandle(KEPT, [], [term('shell', { tabId: 'x' })]), { kind: 'gone' }))
+  it('the recorded session on a terminal with another role withholds sending', () =>
+    assert.deepEqual(resolveSessionHandle(KEPT, [agent('t2')], [term('t2', { tabId: 'x' }), term('w', { tabId: 'y' })], new Set(['t2'])), { kind: 'unavailable', handle: 't2' }))
+  it('with a cut list only the last confirmed handle counts', () => {
+    const store = { read: () => ({ target: 'term_old', identity: KEPT }), write: () => assert.fail('no write') }
+    assert.equal(followSession('term_old', store, [agent('n')], [term('n', { tabId: 'x' })], new Set(), false).handle, '')
+    assert.equal(followSession('term_old', store, [agent('term_old')], [term('term_old')], new Set(), false).handle, 'term_old')
+  })
+  it('the last confirmed handle beats the picked one when that was given to another terminal', () => {
+    const store = { read: () => ({ target: 't1', identity: { ...KEPT, handle: 't2', paneKey: 'p:2' } }), write: () => {} }
+    assert.equal(followSession('t1', store, [], [term('t1', { tabId: 'q' }), term('t2', { tabId: 'p', leafId: '2' })]).handle, 't2')
+  })
+})
+
 describe('followSession', () => {
   const memory = () => {
     const box: { value?: StoredSupervisorIdentity; writes: number } = { writes: 0 }
@@ -62,7 +78,7 @@ describe('followSession', () => {
     followSession('t1', store, [agent('t1')], [term('t1')])
     const w = box.writes
     assert.equal(followSession('t1', store, [agent('w', 'other')], [term('w', { tabId: 'x' })]).handle, '')
-    assert.equal(followSession('t1', store, [], [term('w', { tabId: 'x' }), ]).handle, 'w')
+    assert.equal(followSession('t1', store, [], [term('w', { tabId: 'x' }), ]).handle, '')
     assert.equal(box.writes, w)
   })
   it('says why there is none', () => {
