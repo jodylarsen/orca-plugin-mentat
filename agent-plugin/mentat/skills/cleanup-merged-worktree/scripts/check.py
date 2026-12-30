@@ -30,6 +30,7 @@ def inspect(tip):
     mains = [p for p, fields in entries.items() if b"branch refs/heads/main" in fields]
     require(len(mains) == 1 and mains[0] != root, "Need a distinct main checkout")
     main = mains[0]
+    require(main == next(iter(entries)), "Main must be the primary checkout, not a linked worktree")
     require(root not in main.parents and main not in root.parents, "Nested checkouts")
     for p in (root, main):
         require(p.is_dir() and not any(f.startswith((b"locked", b"prunable")) for f in entries[p]),
@@ -62,8 +63,31 @@ def inspect(tip):
     return dict(root=str(root), main=str(main), branch=branch, head=head, local_main=local,
                 remote_main=tip, untracked=sorted(files), ignored=sorted(ignored))
 
+def open_dir(parent_fd, name, create):
+    """Open one directory component without following a link, creating it when asked."""
+    if create:
+        try:
+            os.mkdir(name, 0o777, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+
+def walk(base, parts, create):
+    """Pinned descriptors for base and every folder under it; the caller closes them."""
+    fds = [os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)]
+    try:
+        for part in parts:
+            fds.append(open_dir(fds[-1], part, create))
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+    return fds
+
 def move(info, names):
-    main = Path(info["main"])
+    require(hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.link in os.supports_dir_fd
+            and os.link in os.supports_follow_symlinks, "This platform cannot move files safely")
+    root, main = Path(info["root"]), Path(info["main"])
     tracked = paths(cwd=main)
     tracked.update(os.fsdecode(x) for x in git("ls-tree", "-rz", "--name-only", "HEAD",
                                                cwd=main).split(b"\0") if x)
@@ -80,31 +104,68 @@ def move(info, names):
             if parent != Path("."):
                 require(not os.path.lexists(parent / ".git") and
                         not os.path.lexists(main / parent / ".git"), "Nested repository")
+        for parent in (main / p for p in reversed(src.parents) if p != Path(".")):
+            require(not os.path.lexists(parent) or parent.is_dir(), f"Destination parent is not a folder: {name!r}")
         require(src.is_file() and not src.is_symlink() and src.stat().st_nlink == 1,
                 f"Unsupported file: {name!r}")
         require(not os.path.lexists(dst) and not any(str(p) in tracked for p in (src,*src.parents))
                 and not any(t.startswith(name + "/") for t in tracked),
                 f"Destination collision: {name!r}")
-        todo.append((src,dst,src.stat()))
-    for src,dst,before in todo:
-        dst.parent.mkdir(parents=True,exist_ok=True)
-        # Atomic no-clobber creation. Cross-device links fail with the source intact.
-        os.link(src,dst,follow_symlinks=False)
-        now = src.lstat()
-        require(stat.S_ISREG(now.st_mode) and os.path.samestat(before, now)
-                and os.path.samestat(now,dst.lstat()) and before.st_mtime_ns == now.st_mtime_ns
-                and before.st_size == now.st_size, "File changed, inspect both copies")
-        src.unlink()
-        print(json.dumps({"preserved":str(dst)}),flush=True)
+        todo.append((src, dst, src.lstat()))
+    for src, dst, before in todo:
+        # Every folder is opened without following links and pinned, so a folder swapped for a link
+        # after the checks above is refused, and the link, the check and the removal all act on the
+        # pinned folders. The source is first renamed to a private name (atomic): what is then
+        # removed is exactly what was linked and checked, never a file that replaced it.
+        src_fds = walk(root, src.parts[:-1], False)
+        try:
+            dst_fds = walk(main, src.parts[:-1], True)
+        except BaseException:
+            for fd in src_fds:
+                os.close(fd)
+            raise
+        try:
+            leaf, staged = src.name, f".preserving-{os.getpid()}-{src.name}"
+            sfd, dfd = src_fds[-1], dst_fds[-1]
+            os.rename(leaf, staged, src_dir_fd=sfd, dst_dir_fd=sfd)
+            try:
+                caught = os.stat(staged, dir_fd=sfd, follow_symlinks=False)
+                require(stat.S_ISREG(caught.st_mode) and os.path.samestat(before, caught)
+                        and before.st_mtime_ns == caught.st_mtime_ns and before.st_size == caught.st_size,
+                        f"File changed during the move, kept as {staged!r} beside the original: {str(src)!r}")
+                os.link(staged, leaf, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False)
+                require(os.path.samestat(caught, os.stat(leaf, dir_fd=dfd, follow_symlinks=False)),
+                        "Destination is not the file that was checked, inspect both copies")
+            except BaseException:
+                try:  # put the original name back unless something else took it
+                    os.link(staged, leaf, src_dir_fd=sfd, dst_dir_fd=sfd, follow_symlinks=False)
+                    os.unlink(staged, dir_fd=sfd)
+                except OSError:
+                    pass
+                raise
+            os.unlink(staged, dir_fd=sfd)
+            print(json.dumps({"preserved": str(dst)}), flush=True)
+        finally:
+            for fd in src_fds + dst_fds:
+                os.close(fd)
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--main-tip")
-parser.add_argument("--move", nargs="+", metavar="PATH")
-args = parser.parse_args()
+parser.add_argument("--move", nargs="*", metavar="PATH",
+                    help="regular files to preserve; put names that start with '-' after a lone --")
+argv = sys.argv[1:]
+literal = []
+if "--" in argv:
+    cut = argv.index("--")
+    argv, literal = argv[:cut], argv[cut + 1:]
+args = parser.parse_args(argv)
+selected = None if args.move is None else args.move + literal
+require(selected is None or selected, "--move needs at least one path")
+require(not literal or args.move is not None, "Paths after -- need --move")
 try:
     info = inspect(args.main_tip)
     print(json.dumps(info,indent=2),flush=True)
-    if args.move:
-        move(info,args.move)
+    if selected:
+        move(info,selected)
 except (OSError,subprocess.CalledProcessError) as error:
     sys.exit(f"Stopped. Recheck both paths before continuing. {error}")

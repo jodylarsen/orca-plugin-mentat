@@ -62,7 +62,7 @@ answered.
 
 If no such tool is available (or it is auto-answered, as in headless runs), ask in
 plain text in the same format, end your turn and wait for the reply. Never answer a
-question yourself or assume a default.
+question yourself or assume a default. In an unattended session the question waits for the owner on purpose: keep doing only the work that no open question can affect, and do not answer it for them.
 
 Each question must stand on its own, because the user may see only the question:
 - **Heading:** "Decision N of M (ticket or plan id, topic)", counting questions that must wait too.
@@ -106,7 +106,7 @@ the work.
 
 ## 6. Record each decision as it is made
 
-Do not wait until the end:
+Do not wait until the end, but a record that another open question could change waits for that answer: note such an answer in your own working notes at once, and write it to a ticket or any shared record only when no question still open can change it (at the latest, step 5's re-check). Record:
 - comment the decision on its ticket and update the ticket's status;
 - update the project note's backlog and any plan or handoff entry;
 - update persistent memory if your agent has it.
