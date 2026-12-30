@@ -4,7 +4,6 @@
  * rules are checked in the order of the table; the first that holds gives the state. A fact that was
  * not read is never taken as met, as "none" or as passed.
  */
-import { createHash } from 'node:crypto'
 import type {
   ChatReading,
   Criterion,
@@ -29,10 +28,9 @@ import type {
 } from './driver-types'
 import { DOUBLE_HOLD_TEXT, type DoubleHold, type SiblingListing } from './driver-listed-twice'
 import type { ForgePart, PinFact } from './driver-forge-types'
-import { isBlockedByText, isPaused, type CutMessage, type Due } from './session-driver-guards'
+import { isPaused } from './session-driver-guards'
 import type { BesideSupervisor } from './driver-supervisor'
 import type { WorktreeMerge } from './session-driver-merge'
-import { blockerReason, classifyLastMessage, offeredStep } from './session-driver-messages'
 import {
   commitStep,
   continueStep,
@@ -49,34 +47,13 @@ import {
   undraftStep,
   type NudgeStep
 } from './session-driver-nudges'
+import { newsAbout, type Verdict } from './session-driver-verdict'
+import { chatReading, wordRules } from './session-driver-words'
 import { blockedMerge, checkUnread, couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
 
-/** What one rule says, before the guards. */
-export interface Verdict {
-  state: WorkState
-  rule: RuleId
-  reason: string
-  next?: string
-  due?: Due
-  /** Alarm kind that goes with the rule. */
-  alarm?: string
-  /** Code has no further step: on the list at once. Other states get there when they stall. */
-  escalate?: true
-  /** An interrupted turn: the rule of the step that follows it. That step's nudge cap holds here too. */
-  then?: RuleId
-  /** The fix-round cap this verdict rests on. */
-  cap?: RoundCap
-  /**
-   * What the news is about: no alarm and no escalation repeats for one key. Every verdict that escalates
-   * sets it, from the work, the tip and what its own rule read (`newsAbout`), so that a forge that stops
-   * answering, or answers again, is no news about it. Without one it is all the facts.
-   */
-  newsKey?: string
-  /** Which of the rule's reasons this is, when it has several: the stall time starts again with another one. */
-  wait?: 'head' | 'ci' | 'blocked' | 'mergeable' | 'whole-review' | 'merge-base'
-  /** The state is `unknown` because this was not read from the forge. */
-  unread?: ForgePart
-}
+export { newsAbout } from './session-driver-verdict'
+export type { Verdict } from './session-driver-verdict'
+export { offersDueStep } from './session-driver-words'
 
 export interface Context {
   input: DecideInput
@@ -101,7 +78,7 @@ export interface Context {
 }
 
 /** The context once git was read and the session has a work item. */
-interface WorkContext extends Context {
+export interface WorkContext extends Context {
   work: WorkItem
   git: GitFact
 }
@@ -146,10 +123,6 @@ const nudge = (state: WorkState, rule: RuleId, reason: string, step: NudgeStep):
   due: { kind: 'nudge', step }
 })
 
-/** The key of news about one tip of one work item. `read`: the facts the verdict rests on besides these two. */
-export function newsAbout(what: string, work: WorkItem | null, git: Pick<GitFact, 'tip'> | null, ...read: readonly unknown[]): string {
-  return `${what}:${createHash('sha256').update(JSON.stringify([work?.key, git?.tip, ...read])).digest('hex').slice(0, 16)}`
-}
 const factsUnknown = (reason: string, unread?: ForgePart): Verdict => ({ state: 'unknown', rule: 'facts-unknown', reason, ...(unread ? { unread } : {}) })
 const unverifiable = (newsKey: string, reason: string, next: string, alarm = 'criterion-unverifiable'): Verdict => ({
   state: 'blocked',
@@ -319,73 +292,6 @@ function finishedRules(ctx: WorkContext): Verdict | null {
   }
   const reason = ctx.unverified.length > 0 ? `The work is merged, without ${ctx.unverified.join(', ')}.` : 'Every completion criterion is met.'
   return { state: 'done', rule: 'done', reason }
-}
-
-/** The agent's question is an offer of the very step that is due, for the pull request that is there. */
-export function offersDueStep(message: string, due: RuleId | null, { pr }: SessionFacts): boolean {
-  const offer = offeredStep(message)
-  if (!offer || !due || !offer.rules.includes(due)) return false
-  return offer.prs.every((n) => pr !== null && pr !== 'none' && pr.number === n)
-}
-
-/** Told of once for a tip, whatever its words: the session chooses them, and can choose others after every turn. */
-const blockedFor = (work: WorkItem, git: GitFact, reason: string): Verdict => ({ state: 'blocked', rule: 'agent-blocked', reason, escalate: true, newsKey: newsAbout('agent-blocked', work, git) })
-const agentBlocked = ({ work, git }: WorkContext, message: string): Verdict => blockedFor(work, git, blockerReason(message))
-
-const ASKED_OWNER: Verdict = { state: 'needs_owner', rule: 'asked-owner', reason: "The agent's last message asks the owner something.", next: "answer the agent's question" }
-
-/** Rule 14, and the answer a nudge asks for ("BLOCKED: ..."), which does not make Orca report the status as blocked. */
-function lastMessageRules(ctx: WorkContext, pipeline: Verdict | null, isFinished: boolean): Verdict | null {
-  const { settings, facts } = ctx.input
-  const { lastMessage, quotable = lastMessage } = facts.session
-  // Finished work often tells of a blocker that is over.
-  const kind = classifyLastMessage(lastMessage, { onlyBlockedLine: isFinished })
-  if (kind === 'blocker') {
-    return agentBlocked(ctx, quotable)
-  }
-  if (kind === 'none') return null
-  // A step whose message is switched off gets no answer, so the question stays with the owner.
-  const isAnswered = (rule: RuleId): boolean => settings.answerNextStep && !settings.disabledRules?.has(rule)
-  const due = pipeline?.due ? pipeline.rule : null
-  if (kind === 'question' && due !== null && isAnswered(due) && offersDueStep(lastMessage, due, facts)) return null
-  // Whether that step is due was not read, so it is neither answered nor made a question for the owner.
-  if (kind === 'question' && pipeline?.unread && offeredStep(lastMessage)?.rules.some(isAnswered)) return null
-  return ASKED_OWNER
-}
-
-/**
- * What this same message of a chat was read as when the driver had the whole of it, while it has only the start:
- * null when it asked nothing and named no blocker. Undefined when nobody read this message whole: then the
- * start is all there is, and it can hold the session. The guard `chat-cut` keeps every action back all the same.
- */
-function readBefore({ input: { record, facts }, work, git }: WorkContext): Verdict | null | undefined {
-  const { messageMayBeCut, messageId }: SessionFact & CutMessage = facts.session
-  const kept = record?.chatReading
-  if (!messageMayBeCut || !kept || messageId === undefined || kept.message !== messageId || kept.work !== work.key) return undefined
-  if (kept.as === 'agent-blocked') return blockedFor(work, git, kept.reason ?? blockerReason(''))
-  return kept.as === 'asked-owner' ? ASKED_OWNER : null
-}
-
-/** What the words of the last message ask for, and Orca's own report of a blocker. */
-function wordRules(ctx: WorkContext, pipeline: Verdict | null, isFinished: boolean): Verdict | null {
-  const { session } = ctx.input.facts
-  const before = readBefore(ctx)
-  // Over finished work the words of the last message are judged below, by the line "BLOCKED: ..." alone.
-  if (session.status === 'blocked' && !((isFinished || before !== undefined) && isBlockedByText(session))) {
-    // The reason is quoted from the end of the message, which this pass may not have.
-    return before?.rule === 'agent-blocked' ? before : agentBlocked(ctx, session.quotable ?? session.lastMessage)
-  }
-  return before !== undefined ? before : lastMessageRules(ctx, pipeline, isFinished)
-}
-
-/** The reading to keep of a chat's message this pass has whole; undefined when it has not, or when the list has all of it. */
-function chatReading(ctx: WorkContext, pipeline: Verdict | null, isFinished: boolean): { chatReading?: ChatReading } {
-  const { messageMayBeCut, messageId }: SessionFact & CutMessage = ctx.input.facts.session
-  if (messageMayBeCut || messageId === undefined) return {}
-  const verdict = wordRules(ctx, pipeline, isFinished)
-  const read = { message: messageId, work: ctx.work.key }
-  if (verdict?.rule === 'agent-blocked') return { chatReading: { ...read, as: 'agent-blocked', reason: verdict.reason } }
-  return { chatReading: { ...read, as: verdict?.rule === 'asked-owner' ? 'asked-owner' : 'neither' } }
 }
 
 /** Nothing is left to do for any criterion. */

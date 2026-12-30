@@ -50,6 +50,7 @@ import { HANDLE_RE, isSupervisorTargetValue, parseSupervisorTarget, supervisorTa
 import { resolvePromptDirSetting, type PromptDirResolution } from './prompt-dir'
 import type { SettingValue } from './setting-change'
 import { createSettingRequests, manifestFile } from './setting-requests'
+import { createRetireService } from './worktree-retire-service'
 import {
   LEGACY_PROMPTS_SUBDIR,
   commitSupervisorHome,
@@ -2531,6 +2532,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   // Panels and the editor can call these as well, so both refuse any caller but the command line.
   orca.panels.handle('mentat.getSettings', async (_input: unknown, context: unknown) => (await settingRequests.get(context)) as any)
   orca.panels.handle('mentat.setSetting', async (input: unknown, context: unknown) => (await settingQueue(() => settingRequests.set(input, context))) as any)
+
+  // Retiring finished worker worktrees (docs/worktree-retire.md): dry run unless the request says apply; the command line only.
+  const retireWorktrees = createRetireService({ cli, paths: basePaths, logError })
+  orca.panels.handle('mentat.retireWorktrees', async (input: unknown, context: unknown) => (await retireWorktrees(input, context)) as any)
 
   orca.commands.register('show', async () => {
     try {

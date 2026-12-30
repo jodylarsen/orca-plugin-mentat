@@ -177,6 +177,7 @@ function applyGuards(ctx: Context, ruled: Verdict, factsKey: string): Guarded {
     reason: verdict.reason,
     criteria: ctx.criteria,
     step: due.step,
+    // Of the last message alone: a message after an earlier offer may have put a condition on it, so the words of a nudge never rest on an earlier one.
     answersOffer: offersDueStep(ctx.input.facts.session.lastMessage, verdict.then ?? verdict.rule, ctx.input.facts),
     count: budget.sent + 1,
     max: budget.max

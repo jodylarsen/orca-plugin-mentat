@@ -285,7 +285,7 @@ describe('the limits over a reload', () => {
     const s = setup({}, [session('s1'), DIRTY])
     let lists = 0
     s.world.onCli = (args) => {
-      if (args[0] === 'agent' && ++lists === 2) s.state.plugin = { ...s.state.plugin, driverMode: 'observe' }
+      if (args[0] === 'agent' && args[1] === 'list' && ++lists === 2) s.state.plugin = { ...s.state.plugin, driverMode: 'observe' }
     }
     await s.service.passNow()
     assert.equal(s.world.sent.length, 0)

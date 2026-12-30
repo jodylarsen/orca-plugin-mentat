@@ -236,10 +236,10 @@ const isWork = shape({
 const isCommands: Check = value => isObject(value) && Object.keys(value).length <= MAX_LIST && Object.values(value).every(isText)
 const isBinding = shape({ project: isText, worktreePath: isText, branch: isText, tip: isText, policySha256: isText, commands: isCommands })
 const isIntent = shape({ action: isText, rule: isText, factsKey: isText, requestKey: isText, startedAt: isNumber, binding: optional(isBinding) })
-/** Not part of the check of a record either: without it the chat is judged by what the list shows. */
+/** Not part of the check of a record either: without it the session is judged by what the list shows. */
 const isChatReading: Check = value =>
-  shape({ message: v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v), work: isText, as: oneOf(['asked-owner', 'agent-blocked', 'neither']), reason: optional(isText) })(value) &&
-  isObject(value) && (value.as === 'agent-blocked') === (value.reason !== undefined)
+  shape({ message: v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v), work: isText, as: oneOf(['asked-owner', 'agent-blocked', 'neither']), reason: optional(isText), earlier: optional(v => v === true) })(value) &&
+  isObject(value) && (value.as === 'agent-blocked') === (value.reason !== undefined) && !(value.as === 'neither' && value.earlier !== undefined)
 /** For `failedReviewHeads` it is asked apart from the check of a record: a bad list is dropped alone (`withoutBadParts`). */
 const isTextList = listOf(isText, MAX_LIST)
 const isRoundCap = shape({ rule: oneOf(['fix-gates', 'fix-ci', 'fix-review']), tip: isText, reason: isText, at: isNumber })

@@ -1,0 +1,523 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import type { GitRunner } from './driver-git'
+import type { GitView } from './worktree-retire'
+import { checkRequest, runRetirement, type RetireDeps } from './worktree-retire-run'
+
+const TIP = 'a'.repeat(40)
+const MAIN = 'b'.repeat(40)
+
+const ps = (rows: Array<Record<string, unknown>>) => ({
+  worktrees: rows.map((r) => ({ worktreeId: `r::${r.path}`, workspaceKind: 'git', isMainWorktree: false, isArchived: false, agents: [], branch: `refs/heads/${r.displayName}`, ...r }))
+})
+const WT_A = { path: '/w/p/a', repo: 'p', displayName: 'a' }
+const WT_B = { path: '/w/p/b', repo: 'p', displayName: 'b' }
+const WT_ME = { path: '/w/me', repo: 'p', displayName: 'me' }
+const TERM_A = { handle: 'term_x', worktreePath: '/w/p/a', title: 't', connected: false, orphaned: false }
+const LIVE_A = { handle: 'term_live', worktreePath: '/w/p/a', title: 'agent', connected: true, orphaned: false }
+
+interface Calls {
+  cli: string[][]
+  backlog: string[]
+}
+
+interface Over {
+  ps?: unknown
+  terminals?: unknown[] | (() => unknown[])
+  inbox?: unknown | Error
+  merged?: boolean
+  fail?: string
+}
+
+function deps(over: Over = {}): { d: RetireDeps; calls: Calls } {
+  const calls: Calls = { cli: [], backlog: [] }
+  const d: RetireDeps = {
+    cli: async (args) => {
+      calls.cli.push(args)
+      const key = args.slice(0, 2).join(' ')
+      if (over.fail && args.join(' ').includes(over.fail)) throw new Error('refused by Orca')
+      if (key === 'worktree ps') return over.ps ?? ps([WT_A, WT_B, WT_ME])
+      if (key === 'terminal list') return { terminals: typeof over.terminals === 'function' ? over.terminals() : (over.terminals ?? []) }
+      if (key === 'orchestration inbox') {
+        if (over.inbox instanceof Error) throw over.inbox
+        return over.inbox ?? { messages: [] }
+      }
+      return {}
+    },
+    git: (async () => ({ code: 0, stdout: '', stderr: '' })) as GitRunner,
+    gitView: async (_git, p) => ({
+      tip: TIP,
+      branch: p.split('/').pop() ?? '',
+      base: 'main',
+      dirty: 0,
+      untracked: 0,
+      mergedIntoBase: over.merged ?? true,
+      aheadOfBase: over.merged === false ? 1 : 0,
+      mainCheckout: false,
+      liveBaseTip: MAIN,
+      baseRefTip: MAIN,
+      ignoredEntries: [],
+      hasOwnWork: true
+    }),
+    readHolds: () => [],
+    appendBacklog: (line) => void calls.backlog.push(line),
+    now: () => new Date('2026-12-30T01:00:00Z')
+  }
+  return { d, calls }
+}
+
+const req = { callerPath: '/w/me' }
+const dry = (d: RetireDeps, extra: Record<string, unknown> = {}) => runRetirement(d, checkRequest({ ...req, ...extra }))
+/** What an owner does: read a dry run, then apply exactly its plan. */
+async function apply(d: RetireDeps, extra: Record<string, unknown> = {}) {
+  const seen = await dry(d, extra)
+  return runRetirement(d, checkRequest({ ...req, ...extra, apply: true, planHash: seen.planHash }))
+}
+const rmCalls = (c: Calls) => c.cli.filter((x) => x[0] === 'worktree' && x[1] === 'rm')
+const closeCalls = (c: Calls) => c.cli.filter((x) => x[0] === 'terminal' && x[1] === 'close')
+
+describe('checkRequest', () => {
+  it('requires the caller\'s worktree and refuses unknown keys and bad types', () => {
+    assert.throws(() => checkRequest({}), /callerPath/)
+    assert.throws(() => checkRequest({ callerPath: 'relative' }), /absolute/)
+    assert.throws(() => checkRequest({ callerPath: '/x', apply: 'yes' }), /apply/)
+    assert.throws(() => checkRequest({ callerPath: '/x', force: true }), /force/)
+    assert.throws(() => checkRequest({ callerPath: '/x', finished: [3] }), /finished/)
+    assert.throws(() => checkRequest({ callerPath: '/x', holds: [' p/a'] }), /holds/)
+    assert.deepEqual(checkRequest({ callerPath: '/x' }), { callerPath: '/x', apply: false, planHash: '', finished: [], holds: [], allowProtected: [] })
+  })
+
+  it('refuses an apply without the hash of a plan, or with a malformed one', () => {
+    assert.throws(() => checkRequest({ callerPath: '/x', apply: true }), /planHash/)
+    assert.throws(() => checkRequest({ callerPath: '/x', apply: true, planHash: 'nope' }), /planHash/)
+    assert.equal(checkRequest({ callerPath: '/x', apply: true, planHash: '0123456789abcdef' }).apply, true)
+  })
+
+  it('refuses a finished entry that does not name one worktree, and an allowProtected that is not protected', () => {
+    for (const bad of ['p', 'a', 'p/a/b/']) assert.throws(() => checkRequest({ callerPath: '/x', finished: [bad] }), /finished/, bad)
+    assert.throws(() => checkRequest({ callerPath: '/x', allowProtected: ['agentic-dev'] }), /not a protected/)
+    assert.deepEqual(checkRequest({ callerPath: '/x', finished: ['p/a', '/w/p/b'], allowProtected: ['itmc'] }).finished, ['p/a', '/w/p/b'])
+  })
+})
+
+describe('runRetirement', () => {
+  it('is a dry run by default: it changes nothing, says so and prints the plan hash', async () => {
+    const { d, calls } = deps()
+    const out = await dry(d)
+    assert.equal(out.applied.length, 0)
+    assert.match(out.report, /RETIRE p\/a/)
+    assert.match(out.report, /Dry run/)
+    assert.match(out.report, new RegExp(`planHash: ${out.planHash}`))
+    assert.equal(rmCalls(calls).length + closeCalls(calls).length + calls.backlog.length, 0)
+  })
+
+  it('on apply closes the disconnected terminals, removes with an exact selector and never forces, then logs', async () => {
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: [TERM_A] })
+    const out = await apply(d)
+    assert.deepEqual(closeCalls(calls), [['terminal', 'close', '--terminal', 'term_x']])
+    assert.deepEqual(rmCalls(calls), [['worktree', 'rm', '--worktree', 'id:r::/w/p/a', '--delete-branch']])
+    assert.ok(!calls.cli.flat().includes('--force'))
+    assert.equal(out.applied[0].ok, true)
+    assert.equal(out.applied[0].removed, true)
+    assert.match(calls.backlog[0], /RETIRED p\/a/)
+  })
+
+  it('does not tell the plan hash it wants in the refusal', async () => {
+    const { d } = deps()
+    const seen = await dry(d)
+    await assert.rejects(runRetirement(d, checkRequest({ ...req, apply: true, planHash: '0000000000000000' })), (e: Error) => !e.message.includes(seen.planHash))
+  })
+
+  it('refuses an apply whose plan is not the one that was shown', async () => {
+    const { d, calls } = deps()
+    await assert.rejects(runRetirement(d, checkRequest({ ...req, apply: true, planHash: '0000000000000000' })), /not the one you were shown/)
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('refuses an apply when the world changed after the dry run', async () => {
+    let terminals: unknown[] = []
+    const { d, calls } = deps({ terminals: () => terminals })
+    const seen = await dry(d)
+    terminals = [LIVE_A]
+    await assert.rejects(runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash })), /not the one you were shown/)
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('closes terminals before removing', async () => {
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: [TERM_A] })
+    await apply(d)
+    const order = calls.cli.map((c) => c.slice(0, 2).join(' '))
+    assert.ok(order.indexOf('terminal close') < order.indexOf('worktree rm'))
+  })
+
+  it('removes nothing that is kept: unmerged work', async () => {
+    const { d, calls } = deps({ merged: false })
+    const out = await apply(d)
+    assert.equal(out.applied.length, 0)
+    assert.equal(rmCalls(calls).length, 0)
+    assert.match(out.report, /KEEP\s+p\/a .*not-merged/)
+  })
+
+  function changing(mutate: (v: GitView) => GitView) {
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]) })
+    let changed = false
+    const first = d.gitView
+    d.gitView = async (g, p) => {
+      const v = await first(g, p)
+      return changed && !('error' in v) ? mutate(v) : v
+    }
+    return { d, calls, change: () => void (changed = true) }
+  }
+
+  it('refuses a plan whose tip moved before the apply even reads the worktree', async () => {
+    const { d, calls, change } = changing((v) => ({ ...v, tip: 'c'.repeat(40) }))
+    const seen = await dry(d)
+    change()
+    await assert.rejects(runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash })), /not the one you were shown/)
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('refuses when the tip moves between the apply\'s plan read and its re-read', async () => {
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]) })
+    const first = d.gitView
+    let reads = 0
+    d.gitView = async (g, p) => {
+      if (p.endsWith('/a')) reads += 1
+      const v = await first(g, p)
+      return reads === 2 && p.endsWith('/a') && !('error' in v) ? { ...v, tip: 'c'.repeat(40) } : v
+    }
+    const seen = await dry(d)
+    reads = 0
+    const out = await runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash }))
+    assert.equal(out.applied[0].ok, false)
+    assert.match(out.applied[0].error ?? '', /tip moved/)
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('does not close a terminal that was not in the plan, and not a Setup shell that appeared', async () => {
+    for (const appeared of [TERM_A, { handle: 'term_setup', worktreePath: '/w/p/a', title: 'Setup', connected: true, orphaned: false }]) {
+      let terminals: unknown[] = []
+      let lists = 0
+      const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: () => (++lists > 2 ? [appeared] : terminals) })
+      const seen = await dry(d, { finished: ['p/a'] }) // list 1
+      const out = await runRetirement(d, checkRequest({ ...req, finished: ['p/a'], apply: true, planHash: seen.planHash })) // list 2 plans, list 3 re-reads
+      assert.equal(out.applied[0].ok, false)
+      assert.match(out.applied[0].error ?? '', /appeared|connected terminals differ|changed its connection/)
+      assert.equal(closeCalls(calls).length, 0)
+      assert.equal(rmCalls(calls).length, 0)
+    }
+  })
+
+  it('refuses the removal when the work became dirty between the first read and the removal', async () => {
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: [TERM_A] })
+    const first = d.gitView
+    let reads = 0
+    d.gitView = async (g, p) => {
+      if (p.endsWith('/a')) reads += 1
+      const v = await first(g, p)
+      // of this worktree: 1 plan, 2 first re-read, 3 last re-read (after the terminal was closed)
+      return reads === 3 && p.endsWith('/a') && !('error' in v) ? { ...v, dirty: 1 } : v
+    }
+    const seen = await dry(d)
+    reads = 0
+    const out = await runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash }))
+    assert.equal(out.applied[0].ok, false)
+    assert.match(out.applied[0].error ?? '', /dirty/)
+    assert.deepEqual(out.applied[0].closed, ['term_x'], 'what was closed is still told')
+    assert.equal(rmCalls(calls).length, 0)
+    assert.equal(calls.backlog.length, 0)
+  })
+
+  it('refuses the removal when an agent connected after the plan', async () => {
+    let terminals: unknown[] = []
+    let reads = 0
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: () => terminals })
+    const seen = await dry(d)
+    const inner = d.cli
+    d.cli = async (args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        reads += 1
+        if (reads === 2) terminals = [LIVE_A]
+      }
+      return inner(args)
+    }
+    // the plan read of the apply is the first list; the first re-read sees the new terminal
+    const out = await runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash }))
+    assert.equal(out.applied[0].ok, false)
+    assert.match(out.applied[0].error ?? '', /live-agent/)
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('refuses a replacement worktree or branch with the same tip', async () => {
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]) })
+    const seen = await dry(d)
+    const inner = d.cli
+    let n = 0
+    d.cli = async (args) => {
+      if (args[0] === 'worktree' && args[1] === 'ps' && ++n === 2) return ps([{ ...WT_A, worktreeId: 'other::/w/p/a' }, WT_ME])
+      return inner(args)
+    }
+    const out = await runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash }))
+    assert.equal(out.applied[0].ok, false)
+    assert.match(out.applied[0].error ?? '', /not the same worktree/)
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('reports an Orca refusal with what was already closed, logs nothing for it, and goes on with the next', async () => {
+    const { d, calls } = deps({ fail: 'id:r::/w/p/a', terminals: [TERM_A] })
+    const out = await apply(d)
+    const a = out.applied.find((x) => x.worktree === '/w/p/a')!
+    assert.equal(a.ok, false)
+    assert.deepEqual(a.closed, ['term_x'])
+    assert.match(a.error ?? '', /refused by Orca/)
+    assert.equal(out.failures, 1)
+    assert.equal(calls.backlog.length, 1)
+    assert.match(calls.backlog[0], /p\/b/)
+  })
+
+  it('a backlog line that cannot be written is a warning, not a failed removal', async () => {
+    const { d } = deps({ ps: ps([WT_A, WT_ME]), terminals: [TERM_A] })
+    d.appendBacklog = () => {
+      throw new Error('EACCES')
+    }
+    const out = await apply(d)
+    assert.equal(out.applied[0].ok, true)
+    assert.equal(out.applied[0].removed, true)
+    assert.deepEqual(out.applied[0].closed, ['term_x'])
+    assert.match(out.applied[0].warning ?? '', /EACCES/)
+    assert.match(out.report, /WARNING/)
+  })
+
+  it('keeps worktrees with connected terminals unless named finished, and reports them', async () => {
+    const { d } = deps({ ps: ps([WT_A, WT_ME]), terminals: [LIVE_A] })
+    assert.match((await dry(d)).report, /KEEP\s+p\/a .*live-agent/)
+    const named = await dry(deps({ ps: ps([WT_A, WT_ME]), terminals: [LIVE_A] }).d, { finished: ['p/a'] })
+    assert.match(named.report, /RETIRE p\/a/)
+    assert.match(named.report, /term_live/)
+  })
+
+  it('a pending ask on a connected terminal keeps the worktree even when named finished', async () => {
+    const { d } = deps({ ps: ps([WT_A, WT_ME]), terminals: [LIVE_A], inbox: { messages: [{ id: 'msg_1', type: 'question', from: 'term_live', to: 'term_sup', body: 'question' }] } })
+    assert.match((await dry(d, { finished: ['p/a'] })).report, /KEEP\s+p\/a .*open-ask/)
+  })
+
+  it('an unreadable, malformed or possibly cut inbox keeps worktrees that have connected terminals', async () => {
+    const cases: unknown[] = [new Error('no run'), {}, { messages: 'x' }, { messages: [null] }, { messages: [{}] }, { messages: [{ id: 'm', from: 'x' }] }, { messages: [], truncated: true }, { messages: Array.from({ length: 500 }, () => ({})) }]
+    for (const inbox of cases) {
+      const { d } = deps({ ps: ps([WT_A, WT_ME]), terminals: [LIVE_A], inbox })
+      assert.match((await dry(d, { finished: ['p/a'] })).report, /KEEP\s+p\/a .*asks-unread/)
+    }
+  })
+
+  it('refuses a disconnected Setup shell that reconnects after the dry run, though it stays in the close list', async () => {
+    const setup = { handle: 'term_setup', worktreePath: '/w/p/a', title: 'Setup', connected: false, orphaned: false }
+    let connected = false
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: () => [{ ...setup, connected }] })
+    const seen = await dry(d, { finished: ['p/a'] })
+    connected = true
+    // the hash covers which planned terminals are connected, so the plan is refused
+    await assert.rejects(runRetirement(d, checkRequest({ ...req, finished: ['p/a'], apply: true, planHash: seen.planHash })), /not the one you were shown/)
+    assert.equal(closeCalls(calls).length, 0)
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('reads git before Orca\'s lists in the re-read, so a worker that started during that git read is seen', async () => {
+    let terminals: unknown[] = [TERM_A]
+    let aReads = 0
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: () => terminals })
+    const inner = d.gitView
+    d.gitView = async (g, p) => {
+      const v = await inner(g, p)
+      if (p.endsWith('/a')) aReads += 1
+      // of this worktree: 1 dry run, 2 the apply's plan, 3 the first re-read: a worker connects while git talks to the remote
+      if (p.endsWith('/a') && aReads === 3) terminals = [TERM_A, LIVE_A]
+      return v
+    }
+    const seen = await dry(d)
+    const out = await runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash }))
+    assert.equal(out.applied[0].ok, false)
+    assert.match(out.applied[0].error ?? '', /live-agent/)
+    assert.equal(closeCalls(calls).length, 0, 'nothing was closed on the old picture')
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('refuses the removal when a disconnected Setup shell that was closed shows as connected again', async () => {
+    const setup = (connected: boolean) => ({ handle: 'term_setup', worktreePath: '/w/p/a', title: 'Setup', connected, orphaned: false })
+    let lists = 0
+    // lists: 1 dry run, 2 the apply's plan (disconnected), 3 first re-read (disconnected), then it comes back connected
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: () => [setup(++lists > 3)] })
+    const seen = await dry(d, { finished: ['p/a'] })
+    const out = await runRetirement(d, checkRequest({ ...req, finished: ['p/a'], apply: true, planHash: seen.planHash }))
+    assert.equal(out.applied[0].ok, false)
+    assert.match(out.applied[0].error ?? '', /changed its connection|live-agent|differ/)
+    assert.deepEqual(out.applied[0].closed, ['term_setup'])
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('removes a finished worktree whose closed Setup shell is still shown as connected for a moment', async () => {
+    const setup = { handle: 'term_setup', worktreePath: '/w/p/a', title: 'Setup', connected: true, orphaned: false }
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: [setup] })
+    const out = await apply(d, { finished: ['p/a'] })
+    assert.equal(out.applied[0].ok, true, JSON.stringify(out.applied))
+    assert.equal(rmCalls(calls).length, 1)
+  })
+
+  it('removes a finished worktree whose connected Setup shell this run closed, though it is gone from the list afterwards', async () => {
+    const closed = new Set<string>()
+    const setup = { handle: 'term_setup', worktreePath: '/w/p/a', title: 'Setup', connected: true, orphaned: false }
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: () => [setup].filter((t) => !closed.has(t.handle)) })
+    const inner = d.cli
+    d.cli = async (args) => {
+      if (args[0] === 'terminal' && args[1] === 'close') closed.add(args[3])
+      return inner(args)
+    }
+    const out = await apply(d, { finished: ['p/a'] })
+    assert.equal(out.applied[0].ok, true, JSON.stringify(out.applied))
+    assert.deepEqual(out.applied[0].closed, ['term_setup'])
+    assert.equal(rmCalls(calls).length, 1)
+  })
+
+  it('keeps a worktree that has another worktree inside its folder', async () => {
+    const { d } = deps({ ps: ps([WT_A, { path: '/w/p/a/build/worker', repo: 'p', displayName: 'inner' }, WT_ME]) })
+    assert.match((await dry(d)).report, /KEEP\s+p\/a .*contains-worktree/)
+  })
+
+  it('judges nothing from a worktree list at its limit or with two rows for one folder', async () => {
+    const many = Array.from({ length: 2000 }, (_, i) => ({ path: `/w/p/w${i}`, repo: 'p', displayName: `w${i}` }))
+    await assert.rejects(dry(deps({ ps: ps(many) }).d), /worktree list may be cut/)
+    await assert.rejects(dry(deps({ ps: ps([WT_A, { ...WT_A, worktreeId: 'old::/w/p/a' }, WT_ME]) }).d), /same folder/)
+  })
+
+  it('judges nothing from a list that may be cut', async () => {
+    const full = Array.from({ length: 2000 }, (_, i) => ({ handle: `t${i}`, worktreePath: '/z', title: '', connected: false, orphaned: false }))
+    await assert.rejects(dry(deps({ terminals: full }).d), /cut at its limit/)
+    await assert.rejects(dry(deps({ ps: { ...ps([WT_A, WT_ME]), truncated: true } }).d), /truncated/)
+  })
+
+  it('stored holds and the request\'s holds both keep a worktree; a stale stored hold is only a note', async () => {
+    const { d } = deps()
+    d.readHolds = () => ['p/a', 'p/gone']
+    const out = await dry(d, { holds: ['p/b'] })
+    assert.match(out.report, /KEEP\s+p\/a .*hold/)
+    assert.match(out.report, /KEEP\s+p\/b .*hold/)
+    assert.deepEqual(out.staleHolds, ['p/gone'])
+  })
+
+  it('refuses the whole run when a hold, a finished entry or the caller matches nothing', async () => {
+    await assert.rejects(dry(deps().d, { holds: ['p/typo'] }), /holds: p\/typo/)
+    await assert.rejects(dry(deps().d, { finished: ['p/typo'] }), /finished: p\/typo/)
+    await assert.rejects(runRetirement(deps().d, checkRequest({ callerPath: '/elsewhere' })), /callerPath/)
+    const { d, calls } = deps()
+    await assert.rejects(apply(d, { holds: ['backlog-next'] }), /holds: backlog-next/)
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('refuses the caller\'s own worktree', async () => {
+    const out = await runRetirement(deps().d, checkRequest({ callerPath: '/w/p/a' }))
+    assert.match(out.report, /KEEP\s+p\/a .*caller/)
+  })
+
+  it('sees through a symlinked caller path and symlinked terminal paths', async () => {
+    const { d } = deps({ ps: ps([WT_A, WT_ME]), terminals: [{ ...LIVE_A, worktreePath: '/alias/a' }] })
+    d.realPath = (p) => (p.startsWith('/alias/') ? p.replace('/alias/', '/w/p/') : p === '/alias/me' ? '/w/me' : p)
+    const named = await runRetirement(d, checkRequest({ callerPath: '/alias/a' }))
+    assert.match(named.report, /KEEP\s+p\/a .*caller/)
+    assert.match(named.report, /KEEP\s+p\/a .*live-agent/, 'the aliased terminal still counts')
+    d.readHolds = () => ['/alias/a']
+    assert.match((await runRetirement(d, checkRequest({ callerPath: '/w/me' }))).report, /KEEP\s+p\/a .*hold/)
+  })
+
+  it('accepts a symlinked path in holds and finished, and does not call such a stored hold stale', async () => {
+    const { d } = deps({ ps: ps([WT_A, WT_ME]), terminals: [LIVE_A] })
+    d.realPath = (p) => (p.startsWith('/alias/') ? p.replace('/alias/', '/w/p/') : p)
+    const out = await dry(d, { finished: ['/alias/a'] })
+    assert.match(out.report, /RETIRE p\/a/)
+    d.readHolds = () => ['/alias/a']
+    const held = await dry(d, { holds: ['/alias/a'] })
+    assert.match(held.report, /KEEP\s+p\/a .*hold/)
+    assert.deepEqual(held.staleHolds, [])
+  })
+
+  it('refuses a finished entry that names two worktrees', async () => {
+    const { d } = deps({ ps: ps([WT_A, { ...WT_B, displayName: 'a' }, WT_ME]) })
+    await assert.rejects(dry(d, { finished: ['p/a'] }), /matches 2 worktrees/)
+  })
+
+  it('reads git for at most four worktrees at a time', async () => {
+    const rows = Array.from({ length: 12 }, (_, i) => ({ path: `/w/p/w${i}`, repo: 'p', displayName: `w${i}` }))
+    const { d } = deps({ ps: ps([...rows, WT_ME]) })
+    const inner = d.gitView
+    let running = 0
+    let peak = 0
+    d.gitView = async (g, p) => {
+      running += 1
+      peak = Math.max(peak, running)
+      await new Promise((r) => setTimeout(r, 2))
+      running -= 1
+      return inner(g, p)
+    }
+    await dry(d)
+    assert.ok(peak <= 4 && peak > 1, `peak ${peak}`)
+  })
+
+  it('closes an orphaned terminal whose worktree is gone, only on apply, and not when it reconnected', async () => {
+    const orphan = { handle: 'term_o', worktreePath: '', title: 'me@h:~/orca/workspaces/p/gone', connected: false, orphaned: true }
+    const dryRun = deps({ ps: ps([WT_A, WT_ME]), terminals: [orphan] })
+    await dry(dryRun.d)
+    assert.equal(closeCalls(dryRun.calls).length, 0)
+    const live = deps({ ps: ps([WT_A, WT_ME]), terminals: [orphan] })
+    await apply(live.d)
+    assert.ok(live.calls.cli.some((c) => c.join(' ') === 'terminal close --terminal term_o'))
+
+    let reconnected = false
+    const racing = deps({ ps: ps([WT_ME]), terminals: () => [{ ...orphan, connected: reconnected }] })
+    const seen = await dry(racing.d)
+    reconnected = true
+    // the plan itself differs now, so the hash refuses; the recheck inside closeOrphan is for a change between plan and act
+    await assert.rejects(runRetirement(racing.d, checkRequest({ ...req, apply: true, planHash: seen.planHash })), /not the one you were shown/)
+    assert.equal(closeCalls(racing.calls).length, 0)
+  })
+
+  it('leaves the orphan terminals of a held or protected repository alone', async () => {
+    const orphan = (handle: string, repo: string) => ({ handle, worktreePath: '', title: `me@h:~/orca/workspaces/${repo}/gone`, connected: false, orphaned: true })
+    const { d, calls } = deps({ ps: ps([WT_ME]), terminals: [orphan('o_held', 'heldrepo'), orphan('o_itmc', 'ITMC'), orphan('o_free', 'free')] })
+    d.readHolds = () => ['heldrepo']
+    const seen = await dry(d)
+    assert.deepEqual(seen.plan.orphans.map((o) => o.handle), ['o_free'])
+    await runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash }))
+    assert.deepEqual(closeCalls(calls), [['terminal', 'close', '--terminal', 'o_free']])
+  })
+
+  it('does not close an orphan that reconnected between the plan and the close', async () => {
+    const orphan = { handle: 'term_o', worktreePath: '', title: 'me@h:~/orca/workspaces/p/gone', connected: false, orphaned: true }
+    let lists = 0
+    const { d, calls } = deps({ ps: ps([WT_ME]), terminals: () => (++lists > 2 ? [{ ...orphan, connected: true }] : [orphan]) })
+    const seen = await dry(d) // list 1
+    const out = await runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash })) // list 2 plans, list 3 rechecks
+    assert.equal(out.applied[0].ok, false)
+    assert.match(out.applied[0].error ?? '', /no longer an orphaned/)
+    assert.equal(closeCalls(calls).length, 0)
+  })
+
+  it('judges nothing when Orca\'s lists cannot be read', async () => {
+    const { d } = deps()
+    d.cli = async () => {
+      throw new Error('Orca is not running')
+    }
+    await assert.rejects(dry(d), /Orca is not running/)
+  })
+
+  it('judges nothing when a safety field is missing from Orca\'s answer', async () => {
+    await assert.rejects(dry(deps({ terminals: [{ handle: 'h', worktreePath: '/w/p/a', title: 't' }] }).d), /connected or orphaned/)
+    await assert.rejects(dry(deps({ ps: { worktrees: [{ worktreeId: 'r::/w/p/a', path: '/w/p/a' }] } }).d), /repository|agents/)
+    await assert.rejects(dry(deps({ terminals: [{ handle: 'h', title: 't', connected: true, orphaned: false }] }).d), /no worktree path/)
+  })
+
+  it('keeps a worktree whose git could not be read', async () => {
+    const { d } = deps()
+    d.gitView = async () => ({ error: 'not the top of a work tree' })
+    const out = await dry(d)
+    assert.equal(out.plan.verdicts.filter((v) => v.verdict === 'retire').length, 0)
+    assert.match(out.report, /git-unread/)
+  })
+})

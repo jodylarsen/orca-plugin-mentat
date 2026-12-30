@@ -1,0 +1,308 @@
+/**
+ * One run of the worktree retirement tool: read the facts (Orca's lists, git, the open asks, the
+ * holds), judge with `src/worktree-retire.ts`, and only with `apply` act. All outside effects are in
+ * `RetireDeps`, so tests run with fixtures. The acts are exactly three kinds of command and nothing
+ * else: `orca terminal close --terminal <handle>`, `orca worktree rm --worktree id:<id> --delete-branch`
+ * (never `--force`) and one appended line in the backlog.
+ */
+import path from 'node:path'
+import type { GitRunner } from './driver-git'
+import type { CliRunner } from './supervisor-state'
+import {
+  PROTECTED_REPOS,
+  backlogLine,
+  entryMatches,
+  judgeWorktree,
+  namesOneWorktree,
+  orphanSkip,
+  orphanTerminals,
+  planFingerprint,
+  parseTerminals,
+  parseWorktrees,
+  planRetirement,
+  renderPlan,
+  type GitView,
+  type Plan,
+  type RetireFacts,
+  type Verdict,
+  type TerminalRow,
+  type WorktreeRow
+} from './worktree-retire'
+
+export interface RetireRequest {
+  callerPath: string
+  apply: boolean
+  /** The fingerprint a dry run printed. An apply acts only on exactly that plan. */
+  planHash: string
+  finished: string[]
+  holds: string[]
+  allowProtected: string[]
+}
+
+export interface RetireDeps {
+  cli: CliRunner
+  git: GitRunner
+  /** Reads one worktree's git facts; the real one is in `src/worktree-retire-git.ts`. */
+  gitView: (git: GitRunner, worktreePath: string) => Promise<GitView | { error: string }>
+  /** The holds stored on this machine (`repo/name` entries and paused projects). Throws when unreadable. */
+  readHolds: () => string[]
+  /** Appends one line to the backlog file. */
+  appendBacklog: (line: string) => void
+  now: () => Date
+  /** The folder a path really is, links resolved; throws when it cannot be. Default: the path as given. */
+  realPath?: (p: string) => string
+}
+
+export interface Applied {
+  worktree: string
+  ok: boolean
+  closed: string[]
+  /** The worktree was removed (also when a later step failed). */
+  removed?: boolean
+  error?: string
+  /** Something after the act went wrong, e.g. the backlog line could not be written. */
+  warning?: string
+}
+
+export interface RetireOutcome {
+  apply: boolean
+  report: string
+  plan: Plan
+  applied: Applied[]
+  /** Fingerprint of this plan; pass it as `planHash` with `apply` to act on exactly it. */
+  planHash: string
+  /** Entries of the stored holds that match no worktree (a stale hold is harmless, but worth knowing). */
+  staleHolds: string[]
+  failures: number
+}
+
+const REQUEST_KEYS = ['callerPath', 'apply', 'planHash', 'finished', 'holds', 'allowProtected']
+const LIST_LIMIT = 2000
+const INBOX_LIMIT = 500
+const GIT_PARALLEL = 4
+const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x)
+
+function stringList(value: unknown, key: string): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.length > 200 || value.some((v) => typeof v !== 'string' || v === '' || v.length > 500 || v !== v.trim())) throw new Error(`${key} must be a list of at most 200 non-empty strings without surrounding spaces`)
+  return value as string[]
+}
+
+/** Checks what the command line sent. Throws with the reason; there is no argument that forces anything. */
+export function checkRequest(input: unknown): RetireRequest {
+  if (!isRecord(input)) throw new Error('the request must be an object')
+  const extra = Object.keys(input).find((k) => !REQUEST_KEYS.includes(k))
+  if (extra !== undefined) throw new Error(`no argument ${JSON.stringify(extra.slice(0, 40))}; it takes ${REQUEST_KEYS.join(', ')}`)
+  const { callerPath, apply, planHash } = input
+  if (typeof callerPath !== 'string' || callerPath === '') throw new Error('callerPath is required: the absolute path of your own worktree, which is never retired')
+  if (!path.isAbsolute(callerPath)) throw new Error('callerPath must be absolute')
+  if (apply !== undefined && typeof apply !== 'boolean') throw new Error('apply must be true or false')
+  if (planHash !== undefined && (typeof planHash !== 'string' || !/^[0-9a-f]{16}$/.test(planHash))) throw new Error('planHash must be the 16 hex characters a dry run printed')
+  if (apply === true && planHash === undefined) throw new Error('apply needs the planHash of a dry run: run without apply first and read its plan')
+  const finished = stringList(input.finished, 'finished')
+  const bad = finished.find((f) => !namesOneWorktree(f))
+  if (bad !== undefined) throw new Error(`finished entry ${JSON.stringify(bad.slice(0, 60))} must be repo/name or an absolute path; a repository or a bare name does not name one worktree`)
+  const allowProtected = stringList(input.allowProtected, 'allowProtected')
+  const notProtected = allowProtected.find((r) => !PROTECTED_REPOS.some((p) => p.toLowerCase() === r.toLowerCase()))
+  if (notProtected !== undefined) throw new Error(`allowProtected entry ${JSON.stringify(notProtected.slice(0, 60))} is not a protected repository (${PROTECTED_REPOS.join(', ')})`)
+  return { callerPath, apply: apply === true, planHash: typeof planHash === 'string' ? planHash : '', finished, holds: stringList(input.holds, 'holds'), allowProtected }
+}
+
+async function readAsks(deps: RetireDeps, terminals: readonly TerminalRow[]): Promise<{ read: boolean; handles: Set<string> }> {
+  try {
+    const inbox = await deps.cli(['orchestration', 'inbox', '--pending-questions', '--limit', String(INBOX_LIMIT)])
+    // A list that is not an array, or is as long as the limit, may be cut: then it is not read.
+    if (!isRecord(inbox) || !Array.isArray(inbox.messages) || inbox.messages.length >= INBOX_LIMIT || inbox.truncated === true) return { read: false, handles: new Set() }
+    // Every message must say who it is from and to: a handle in either marks the terminal as asked.
+    if (inbox.messages.some((m) => !isRecord(m) || typeof m.id !== 'string' || typeof m.from !== 'string' || typeof m.to !== 'string')) return { read: false, handles: new Set() }
+    // Handles named in any open owner question; over-matching only keeps more worktrees.
+    const text = JSON.stringify(inbox)
+    return { read: true, handles: new Set(terminals.map((t) => t.handle).filter((h) => text.includes(h))) }
+  } catch {
+    return { read: false, handles: new Set() }
+  }
+}
+
+/** At most `n` of `jobs` at a time. */
+async function inPool<T, R>(items: readonly T[], n: number, job: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let next = 0
+  await Promise.all(
+    Array.from({ length: Math.min(n, items.length) }, async () => {
+      while (next < items.length) {
+        const i = next++
+        out[i] = await job(items[i])
+      }
+    })
+  )
+  return out
+}
+
+/** The folder a path really is, links resolved; a path that cannot be resolved stays as it is spelled. */
+function makeCanon(deps: RetireDeps): (p: string) => string {
+  return (p) => {
+    if (p === '') return p
+    try {
+      return (deps.realPath ?? ((x: string) => x))(p)
+    } catch {
+      return path.resolve(p)
+    }
+  }
+}
+
+/** An entry as the judgement sees it: an absolute path with its links resolved. */
+const canonEntry = (canon: (p: string) => string, entry: string): string => (path.isAbsolute(entry) ? canon(entry) : entry)
+
+/** Orca's two lists, whole: a list at its limit may be cut, and every row must carry its safety fields. */
+async function readLists(deps: RetireDeps): Promise<{ worktrees: WorktreeRow[]; terminals: TerminalRow[] }> {
+  const canon = makeCanon(deps)
+  const worktreeRows = parseWorktrees(await deps.cli(['worktree', 'ps', '--limit', String(LIST_LIMIT)]))
+  if (worktreeRows.length >= LIST_LIMIT) throw new Error('the worktree list may be cut at its limit: nothing is judged on part of it')
+  const worktrees = worktreeRows.map((w) => ({ ...w, path: canon(w.path) }))
+  const paths = new Set<string>()
+  for (const w of worktrees) {
+    if (paths.has(w.path)) throw new Error(`two worktree rows are the same folder (${w.path}): nothing is judged on an ambiguous list`)
+    paths.add(w.path)
+  }
+  const terminalRows = parseTerminals(await deps.cli(['terminal', 'list', '--limit', String(LIST_LIMIT)]))
+  if (terminalRows.length >= LIST_LIMIT) throw new Error('the terminal list may be cut at its limit: nothing is judged on part of it')
+  return { worktrees, terminals: terminalRows.map((t) => ({ ...t, worktreePath: canon(t.worktreePath) })) }
+}
+
+/** Reads every fact; `only` limits the git reads to one worktree (the re-read before an act). Throws when Orca's lists cannot be read. */
+async function collect(deps: RetireDeps, request: RetireRequest, only?: string): Promise<RetireFacts> {
+  const canon = makeCanon(deps)
+  // For the re-read, git (slow, and it asks the remote) comes first and Orca's volatile lists after, so what
+  // an agent or terminal did meanwhile is seen and not the other way round.
+  const early = only === undefined ? undefined : await deps.gitView(deps.git, canon(only)).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))
+  const { worktrees, terminals } = await readLists(deps)
+  const asks = await readAsks(deps, terminals)
+  const wanted = only === undefined ? worktrees.filter((w) => w.kind === 'git') : []
+  const views = await inPool(wanted, GIT_PARALLEL, async (w) => [w.path, await deps.gitView(deps.git, w.path).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))] as const)
+  const git = new Map(views)
+  if (only !== undefined && early !== undefined) git.set(canon(only), early)
+  const abs = (entry: string): string => canonEntry(canon, entry)
+  return {
+    worktrees,
+    terminals,
+    git,
+    pendingAskHandles: asks.handles,
+    asksRead: asks.read,
+    holds: new Set([...deps.readHolds(), ...request.holds].map(abs)),
+    finished: new Set(request.finished.map(abs)),
+    allowProtected: new Set(request.allowProtected),
+    callerPath: canon(request.callerPath)
+  }
+}
+
+/**
+ * Entries of the request that match no worktree, or a `finished` entry that matches several: refused,
+ * never ignored (a typo would otherwise drop a hold, and a name two worktrees share would finish both).
+ */
+function unmatchedEntries(facts: RetireFacts, request: RetireRequest, canon: (p: string) => string): string[] {
+  const holds = request.holds.map((e) => canonEntry(canon, e)).filter((e) => !entryMatches('holds', e, facts.worktrees)).map((e) => `holds: ${e}`)
+  const finished = request.finished.map((e) => canonEntry(canon, e)).flatMap((e) => {
+    const n = facts.worktrees.filter((w) => entryMatches('finished', e, [w])).length
+    return n === 0 ? [`finished: ${e} (matches nothing)`] : n > 1 ? [`finished: ${e} (matches ${n} worktrees)`] : []
+  })
+  const insideListed = facts.worktrees.some((w) => facts.callerPath === w.path || facts.callerPath.startsWith(w.path + path.sep))
+  return [...holds, ...finished, ...(insideListed ? [] : ['callerPath: not inside any worktree Orca lists'])]
+}
+
+const rmCommand = (row: WorktreeRow): string[] => ['worktree', 'rm', '--worktree', `id:${row.id}`, '--delete-branch']
+const tipOf = (view: GitView | { error: string } | undefined): string => (view && !('error' in view) ? view.tip : '')
+
+interface Planned {
+  row: WorktreeRow
+  tip: string
+  /** The connected terminals and the terminals to close, as planned: nothing else is closed or left. */
+  connected: string[]
+  close: string[]
+  closeConnected: string[]
+}
+
+/** Reads the worktree again and returns its verdict, or why it is no longer what was planned. */
+async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned, closed: readonly string[] = []): Promise<{ ok: true; verdict: Verdict; row: WorktreeRow; view: GitView } | { ok: false; error: string }> {
+  const facts = await collect(deps, request, planned.row.path)
+  const row = facts.worktrees.find((w) => w.path === planned.row.path)
+  const view = facts.git.get(planned.row.path)
+  if (!row || !view || 'error' in view) return { ok: false, error: 'changed since the plan: the worktree or its git state could not be read again' }
+  if (row.id !== planned.row.id || row.branch !== planned.row.branch) return { ok: false, error: 'changed since the plan: not the same worktree or branch' }
+  const verdict = judgeWorktree(facts, row)
+  if (verdict.verdict !== 'retire') return { ok: false, error: `changed since the plan: ${verdict.reasons.map((r) => r.code).join(', ')}` }
+  if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }
+  if ([...verdict.connected].sort().join() !== [...planned.connected].sort().join()) return { ok: false, error: 'changed since the plan: its connected terminals differ' }
+  // A terminal to close that was not in the plan is a new one: it is not closed unseen.
+  // A shell this run closed that was connected when planned may be gone from the list or still shown for a moment: no change.
+  // One that was disconnected when planned and shows as connected now has reconnected, and is not ignored.
+  const closedWhileConnected = closed.filter((h) => planned.closeConnected.includes(h))
+  const without = (hs: readonly string[]): string => hs.filter((h) => !closedWhileConnected.includes(h)).sort().join()
+  if (without(verdict.closeConnected) !== without(planned.closeConnected)) return { ok: false, error: 'changed since the plan: a terminal to close changed its connection' }
+  if (verdict.closeTerminals.some((h) => !planned.close.includes(h))) return { ok: false, error: 'changed since the plan: a terminal appeared that the plan did not list' }
+  return { ok: true, verdict, row, view }
+}
+
+async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Planned): Promise<Applied> {
+  const label = planned.row.path
+  const closed: string[] = []
+  try {
+    // Read again right before acting, and once more after the terminals are closed and right before the removal.
+    const first = await reread(deps, request, planned)
+    if (!first.ok) return { worktree: label, ok: false, closed, error: first.error }
+    for (const handle of first.verdict.closeTerminals) {
+      await deps.cli(['terminal', 'close', '--terminal', handle])
+      closed.push(handle)
+    }
+    const last = await reread(deps, request, planned, closed)
+    if (!last.ok) return { worktree: label, ok: false, closed, error: last.error }
+    await deps.cli(rmCommand(last.row))
+    try {
+      deps.appendBacklog(backlogLine({ at: deps.now(), verdict: last.verdict, row: last.row, git: last.view, closed, command: `orca ${rmCommand(last.row).join(' ')}` }))
+    } catch (err: unknown) {
+      return { worktree: label, ok: true, removed: true, closed, warning: `removed, but the backlog line could not be written: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    return { worktree: label, ok: true, removed: true, closed }
+  } catch (err: unknown) {
+    return { worktree: label, ok: false, closed, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+async function closeOrphan(deps: RetireDeps, handle: string, skip: (folder: string) => boolean): Promise<Applied> {
+  const label = `orphan ${handle}`
+  try {
+    // Look again, at the worktrees too: it may have reconnected, or its folder may be a worktree now.
+    const { worktrees, terminals } = await readLists(deps)
+    if (!orphanTerminals(worktrees, terminals, skip).some((t) => t.handle === handle)) return { worktree: label, ok: false, closed: [], error: 'changed since the plan: no longer an orphaned, disconnected terminal of a folder that is no worktree' }
+    await deps.cli(['terminal', 'close', '--terminal', handle])
+    return { worktree: label, ok: true, closed: [handle] }
+  } catch (err: unknown) {
+    return { worktree: label, ok: false, closed: [], error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/** Plans, and with `request.apply` retires exactly the plan whose fingerprint was given. Throws when the facts or the request are not sound. */
+export async function runRetirement(deps: RetireDeps, request: RetireRequest): Promise<RetireOutcome> {
+  const facts = await collect(deps, request)
+  const canon = makeCanon(deps)
+  const unmatched = unmatchedEntries(facts, request, canon)
+  if (unmatched.length > 0) throw new Error(`these entries match no worktree, so nothing is done: ${unmatched.join('; ')}`)
+  const plan = planRetirement(facts)
+  const planHash = planFingerprint(plan, new Map(facts.worktrees.map((w) => [w.path, { id: w.id, branch: w.branch, tip: tipOf(facts.git.get(w.path)) }])))
+  const staleHolds = deps.readHolds().filter((h) => !entryMatches('holds', canonEntry(canon, h), facts.worktrees))
+  const applied: Applied[] = []
+  if (request.apply) {
+    if (request.planHash !== planHash) throw new Error('the plan is not the one you were shown: run a dry run again and read it')
+    for (const v of plan.verdicts) {
+      if (v.verdict !== 'retire') continue
+      const row = facts.worktrees.find((w) => w.path === v.path)!
+      applied.push(await retireOne(deps, request, { row, tip: tipOf(facts.git.get(v.path)), connected: v.connected, close: v.closeTerminals, closeConnected: v.closeConnected }))
+    }
+    const skip = orphanSkip(facts)
+    for (const o of plan.orphans) applied.push(await closeOrphan(deps, o.handle, skip))
+  }
+  const results = applied.map((a) => `${a.ok ? 'DONE  ' : 'FAILED'} ${a.worktree}${a.error ? ` — ${a.error}` : ''}${a.warning ? ` — WARNING ${a.warning}` : ''}${!a.ok && a.closed.length ? ` (already closed: ${a.closed.join(', ')})` : ''}`)
+  const header = renderPlan(plan, { apply: request.apply })
+  const stale = staleHolds.length ? [`Note: stored holds that match no worktree: ${staleHolds.join(', ')}`] : []
+  const hash = request.apply ? [] : [`planHash: ${planHash}  (pass it with "apply": true to act on exactly this plan)`]
+  return { apply: request.apply, plan, applied, planHash, staleHolds, failures: applied.filter((a) => !a.ok).length, report: [header, ...hash, ...results, ...stale].join('\n') }
+}

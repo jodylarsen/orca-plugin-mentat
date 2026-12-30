@@ -51,7 +51,7 @@ describe('a stop of a session without a work item', () => {
       assert.deepEqual(more, [])
       assert.deepEqual([line.key, line.rule, line.to, line.mode], ['local:s1', 'no-work', 'unmanaged', mode])
       assert.deepEqual(line.stop, { since: T0 - MINUTE, guards: [], idleLeftSeconds: 0, message: 'question', noWork: 'base-branch' })
-      assert.equal(line.detail, 'no work item: its worktree is on the base branch; its last message was read as: question')
+      assert.equal(line.detail, 'no work item: its worktree is on the base branch; its last messages were read as: question')
       assert.doesNotMatch(JSON.stringify(line), /Private/)
       assert.deepEqual([world.sent, world.started], [[], []])
       assert.equal(recordProblem(JSON.parse(JSON.stringify(recordOf(dir, 's1')))), null)
