@@ -148,6 +148,13 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     assert.match(result.stderr, /overwrite ignored files/)
   })
 
+  it('says the live main commit must be fetched when it is not in the repository', () => {
+    const { wt } = setup()
+    const result = run(wt, '--main-tip', 'f'.repeat(40))
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /fetch main/)
+  })
+
   it('says so, without a fast-forward hint, when local main is ahead', () => {
     const { main, wt } = setup()
     const live = git(main, 'rev-parse', 'main')

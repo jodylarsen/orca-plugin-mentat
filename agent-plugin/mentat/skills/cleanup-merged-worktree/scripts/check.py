@@ -59,8 +59,13 @@ def inspect(tip):
         require(tip and len(tip) == len(head) and all(c in "0123456789abcdef" for c in tip),
                 "Supply --main-tip with the verified live main SHA")
     if tip and local != tip:
+        require(subprocess.run(["git", "--no-replace-objects", "cat-file", "-e", f"{tip}^{{commit}}"],
+                               stderr=subprocess.DEVNULL).returncode == 0,
+                "The live main commit is not in this repository: fetch main, then run this again")
         def ancestor(a, b):
-            return subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", a, b]).returncode == 0
+            code = subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", a, b]).returncode
+            require(code in (0, 1), "git could not compare local main with the live main")
+            return code == 0
         if ancestor(local, tip):
             changed = {os.fsdecode(x) for x in git("diff", "--name-only", "-z", local, tip).split(b"\0") if x}
             ignored_in_main = paths("--others", "--ignored", "--exclude-standard", cwd=main)
@@ -164,10 +169,18 @@ def move(info, names):
                     f"File changed while it was preserved: both copies are kept, {str(dst)!r} and {str(src)!r}")
             # 2. Take the source out of its name atomically into a fresh private folder, and remove it
             #    only if it is still the file that was linked, never a file that replaced it.
-            os.mkdir(stage, 0o700, dir_fd=sfd)
-            sdir = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sfd)
             try:
-                os.rename(leaf, "f", src_dir_fd=sfd, dst_dir_fd=sdir)
+                os.mkdir(stage, 0o700, dir_fd=sfd)
+                sdir = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sfd)
+            except OSError:
+                undo_link(sfd, dfd, leaf, linked)
+                raise
+            try:
+                try:
+                    os.rename(leaf, "f", src_dir_fd=sfd, dst_dir_fd=sdir)
+                except OSError:
+                    undo_link(sfd, dfd, leaf, linked)
+                    raise
                 held = os.stat("f", dir_fd=sdir, follow_symlinks=False)
                 if os.path.samestat(linked, held) and held.st_nlink >= 2 and exists_at(dfd, leaf):
                     os.unlink("f", dir_fd=sdir)
@@ -193,6 +206,14 @@ def move(info, names):
         finally:
             for fd in src_fds + dst_fds:
                 os.close(fd)
+
+def undo_link(sfd, dfd, leaf, linked):
+    """After a failure before the source was moved: drop the new destination name, only if it is still the linked file."""
+    try:
+        if os.path.samestat(linked, os.stat(leaf, dir_fd=dfd, follow_symlinks=False)):
+            os.unlink(leaf, dir_fd=dfd)
+    except OSError:
+        pass
 
 def exists_at(dir_fd, name):
     try:
