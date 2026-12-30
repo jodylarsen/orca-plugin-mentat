@@ -210,6 +210,22 @@ export function readReviewedHead(file: string): { ok: true; head: string } | { o
   }
 }
 
+/** Whether `f` is absent or holds exactly what `finishResult` writes there. Never follows a link. */
+function isOurMark(f: string): boolean {
+  let st: fs.Stats
+  try {
+    st = fs.lstatSync(f)
+  } catch {
+    return true
+  }
+  if (!st.isFile() || st.size > 64) return false
+  try {
+    return DONE_RE.test(fs.readFileSync(f, 'utf8'))
+  } catch {
+    return false
+  }
+}
+
 /**
  * Remove what an earlier run left at `file`: its result, its commit, its sign of life and the mark of its end. Called before a run
  * starts, so that a run that is killed leaves no result, never the earlier one to be read as its
@@ -217,6 +233,9 @@ export function readReviewedHead(file: string): { ok: true; head: string } | { o
  */
 export function clearResultFile(file: string): void {
   for (const f of [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX]) {
+    // The completion marker's name is only reserved by this tool, so a file there that is not one of its
+    // marks (a configuration file named `<result>.done`, say) is someone else's: leave it and refuse.
+    if (f === file + DONE_SUFFIX && !isOurMark(f)) throw new Error(`${f} is there and is not a completion mark of a review, so it is not removed: name another --result-file`)
     let why = ''
     try {
       fs.rmSync(f, { force: true })

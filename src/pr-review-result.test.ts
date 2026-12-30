@@ -262,6 +262,32 @@ describe('result file: the shell entry', () => {
     assert.deepEqual(fs.readdirSync(file), ['kept'])
   })
 
+  it("never removes a file at the completion mark's name that is not a mark: a configuration file named <result>.done stays and the run is refused", () => {
+    const dir = tempDir()
+    const file = path.join(dir, 'review')
+    const config = file + DONE_SUFFIX
+    fs.writeFileSync(config, '{"reviewers":["keep me"]}\n')
+    const r = runCli(['--work', '--repo-dir', dir, '--config', config, '--result-file', file])
+    assert.equal(r.status, EXIT.cannotRun)
+    assert.match(r.stderr, /not a completion mark of a review/)
+    assert.equal(fs.readFileSync(config, 'utf8'), '{"reviewers":["keep me"]}\n', 'the file is untouched')
+  })
+
+  it('still removes the mark of an earlier review, and a link at that name is not followed', () => {
+    const dir = tempDir()
+    const file = path.join(dir, 'review')
+    fs.writeFileSync(file + DONE_SUFFIX, `${process.pid} 12345\n`)
+    const target = path.join(dir, 'target')
+    fs.writeFileSync(target, 'precious')
+    const other = path.join(dir, 'other')
+    fs.symlinkSync(target, other + DONE_SUFFIX)
+    const r = runCli(['--work', '--repo-dir', dir, '--config', path.join(dir, 'missing.json'), '--result-file', other])
+    assert.equal(r.status, EXIT.cannotRun)
+    assert.equal(fs.readFileSync(target, 'utf8'), 'precious')
+    runCli(['--work', '--repo-dir', dir, '--config', path.join(dir, 'missing.json'), '--result-file', file])
+    assert.notEqual(readEnd(file), 12345, 'the earlier mark was cleared; the run wrote its own')
+  })
+
   it('exits 4 when the result cannot be written', () => {
     const dir = tempDir()
     fs.writeFileSync(path.join(dir, 'file'), '')
