@@ -150,6 +150,24 @@ describe('a chat whose whole message was read', () => {
     }
   })
 
+  it('gets its message when only a command that tells the agent nothing follows it, and none after any other entry of the owner', async () => {
+    const [, message] = ENDS[5]
+    const said = { kind: 'message', role: 'assistant', text: message }
+    const after = (text: string): object => conversation('s1', message, { entries: [said, { kind: 'message', role: 'user', text }] })
+    const sentAfter = async (text: string) => {
+      const { dir, world, pass } = setup(listed(message))
+      world.conversations.set('s1', after(text))
+      await pass()
+      return { sent: world.sent.length, rule: recordOf(dir, 's1').rule, held: recordOf(dir, 's1').held ?? '' }
+    }
+    assert.deepEqual(await sentAfter('/compact'), { sent: 1, rule: 'commit', held: '' })
+    for (const text of ['/clear', '/compact and then push', 'wait']) {
+      const { sent, rule, held } = await sentAfter(text)
+      assert.deepEqual([sent, rule], [0, 'commit'], text)
+      assert.match(held, /something was written to the chat after that message/, text)
+    }
+  })
+
   it('still gets nothing while chats are not driven', async () => {
     const [, message] = ENDS[5]
     const { dir, world, pass } = setup(listed(message))

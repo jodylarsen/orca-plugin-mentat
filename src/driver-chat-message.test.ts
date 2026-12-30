@@ -10,6 +10,7 @@ import {
   MAX_CHATS_KEPT,
   MAX_CHAT_READS_PER_PASS,
   MAX_FAILED_CHAT_CALLS,
+  QUIET_COMMANDS,
   chatReadsText,
   createChatMemory,
   listedForm,
@@ -54,6 +55,52 @@ describe('the whole message', () => {
   it('may have an answered question, an error or any tool before it, and tools that ended after it', () => {
     const entries = [{ kind: 'question', text: 'a or b?', pending: false }, { kind: 'error', text: 'x' }, { kind: 'tool', name: 'Bash', state: 'running' }, assistant(LONG), { kind: 'tool', name: 'Bash', state: 'completed' }, { kind: 'tool', name: 'Bash', state: 'failed' }]
     assert.deepEqual(wholeMessage(conversation('s1', LONG, { entries }), about()), { text: LONG })
+  })
+
+  describe('with a command of the owner that tells the agent nothing after it', () => {
+    const tool = { kind: 'tool', name: 'Bash', state: 'completed' }
+    it('names the six commands the owner allowed, and neither /clear nor /resume', () => {
+      assert.deepEqual([...QUIET_COMMANDS].sort(), ['/compact', '/context', '/cost', '/help', '/status', '/usage'])
+    })
+
+    for (const command of QUIET_COMMANDS) {
+      it(`is still the last word: ${command}`, () => {
+        assert.deepEqual(wholeMessage(conversation('s1', LONG, { entries: [assistant(LONG), user(command)] }), about()), { text: LONG })
+      })
+    }
+
+    const kept: Array<[string, object[]]> = [
+      ['with white space around it', [assistant(LONG), user(' /compact\n')]],
+      ['several of them', [assistant(LONG), user('/context'), user('/compact'), user('/compact')]],
+      ['between tools that ended', [assistant(LONG), tool, user('/compact'), { ...tool, state: 'failed' }]],
+      ['as Orca lists it, with nothing else in the entry', [user('do it'), assistant(LONG), { kind: 'message', role: 'user', text: '/compact' }]]
+    ]
+    for (const [name, entries] of kept) it(`is still the last word: ${name}`, () => assert.deepEqual(wholeMessage(conversation('s1', LONG, { entries }), about()), { text: LONG }))
+
+    const held: Array<[string, object[], ChatProblem]> = [
+      ['a command with words after it', [assistant(LONG), user('/compact keep the plan')], 'newer-message'],
+      ['a command that empties the conversation', [assistant(LONG), user('/clear')], 'newer-message'],
+      ['a command that brings back another conversation', [assistant(LONG), user('/resume')], 'newer-message'],
+      ['a command nobody listed', [assistant(LONG), user('/loop')], 'newer-message'],
+      ['a command in other letters', [assistant(LONG), user('/COMPACT')], 'newer-message'],
+      ['a command in a message of Orca', [assistant(LONG), { kind: 'message', role: 'system', text: '/compact' }], 'newer-message'],
+      ['a command Orca shortened', [assistant(LONG), { kind: 'message', role: 'user', text: '/compact', shortened: true }], 'newer-message'],
+      ['a command and then words of the owner', [assistant(LONG), user('/compact'), user('and now push')], 'newer-message'],
+      ['words of the owner and then a command', [assistant(LONG), user('wait'), user('/compact')], 'newer-message'],
+      ['a command and then an error', [assistant(LONG), user('/compact'), { kind: 'error', text: 'x' }], 'newer-message'],
+      ['a command and then a tool that runs', [assistant(LONG), user('/compact'), { ...tool, state: 'running' }], 'unfinished'],
+      ['a command and then a question that waits', [assistant(LONG), user('/compact'), { kind: 'question', text: 'a or b?', pending: true }], 'unfinished'],
+      ['a command while a turn runs', [assistant(LONG), user('/compact')], 'unfinished'],
+      ['only commands', [user('/compact'), user('/context')], 'no-message'],
+      ['a command after a message of the owner alone', [user('do it'), user('/compact')], 'no-message'],
+      ['a command after another message than the listed one', [assistant(LONG), assistant('Now it is all done.'), user('/compact')], 'other-message']
+    ]
+    for (const [name, entries, problem] of held) {
+      it(`is not known: ${name}`, () => {
+        const over = name === 'a command while a turn runs' ? { entries, state: 'working' } : { entries }
+        assert.deepEqual(wholeMessage(conversation('s1', LONG, over), about()), { problem })
+      })
+    }
   })
 
   const other = `${LONG.slice(0, 150)} but another end`

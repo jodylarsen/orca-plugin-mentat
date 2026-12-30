@@ -58,6 +58,19 @@ export const listedForm = (message: string): string => message.replace(/\s+/g, '
 const isMessage = (entry: Json): boolean => entry.kind === 'message'
 const isPrompt = (entry: Json): boolean => entry.kind === 'question' || entry.kind === 'approval'
 
+/**
+ * Commands of the owner that tell the agent nothing: they shorten the conversation or show something, and start no
+ * turn. One that stands alone after the agent's last message leaves that message the last word (the owner's decision
+ * of 2026-12-30; on that day `/compact` was all that followed the message of 8 of 36 idle chats). Never `/clear` or
+ * `/resume`, after which the agent no longer has the conversation the message was part of, and never a command that
+ * can start a turn.
+ */
+export const QUIET_COMMANDS: ReadonlySet<string> = new Set(['/compact', '/context', '/cost', '/usage', '/status', '/help'])
+
+/** An entry of the owner that is one of those commands and nothing else, and that Orca gives whole. */
+const isQuietCommand = (entry: Json): boolean =>
+  isMessage(entry) && entry.role === 'user' && typeof entry.text === 'string' && QUIET_COMMANDS.has(entry.text.trim()) && (entry.shortened === undefined || entry.shortened === false)
+
 /** An entry of a form that is known. A prompt has to say whether it waits. */
 function isKnownEntry(entry: unknown): entry is Json {
   const { kind, role, pending } = rec(entry)
@@ -65,7 +78,7 @@ function isKnownEntry(entry: unknown): entry is Json {
   return typeof kind === 'string' && ENTRY_KINDS.has(kind) && (kind !== 'message' || ROLES.has(text(role))) && (!isPrompt(rec(entry)) || pending !== undefined)
 }
 
-/** Why what comes after the newest message does not leave it the last word of an ended turn, or null: only tools that ended may follow. */
+/** Why what comes after the newest message does not leave it the last word of an ended turn, or null: only tools that ended may follow (the caller leaves out the quiet commands). */
 function afterProblem(after: readonly Json[]): ChatProblem | null {
   const states = after.filter((e) => e.kind === 'tool').map((e) => e.state)
   if (states.includes('running')) return 'unfinished'
@@ -81,11 +94,12 @@ export function wholeMessage(answer: unknown, { sessionId, listed }: { sessionId
   if (state === 'working') return { problem: 'unfinished' }
   if ((state !== undefined && state !== 'done') || !entries.every(isKnownEntry)) return { problem: 'not-understood' }
   if (entries.some((e) => e.pending === true)) return { problem: 'unfinished' }
-  const at = entries.map(isMessage).lastIndexOf(true)
+  // The newest message that says something: a quiet command of the owner after it is passed over.
+  const at = entries.map((e) => isMessage(e) && !isQuietCommand(e)).lastIndexOf(true)
   if (at < 0 || !entries.some((e) => isMessage(e) && e.role === 'assistant')) return { problem: 'no-message' }
   const newest = entries[at]
   if (newest.role !== 'assistant') return { problem: 'newer-message' }
-  const after = afterProblem(entries.slice(at + 1))
+  const after = afterProblem(entries.slice(at + 1).filter((e) => !isQuietCommand(e)))
   if (after) return { problem: after }
   if (typeof newest.text !== 'string') return { problem: 'not-understood' }
   if (newest.shortened !== undefined && newest.shortened !== false) return { problem: 'shortened' }
