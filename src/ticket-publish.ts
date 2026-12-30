@@ -15,8 +15,11 @@ import { issueBody, ticketMarker } from './ticket-text.ts'
 
 /** GitHub's own limit for the body of an issue. */
 const MAX_BODY_CHARS = 65_000
-/** After this long a call starts no further issue and says so: an agent tool gives up on a call after about a minute. */
-export const PUBLISH_BUDGET_MS = 25_000
+/** All a call may take, whatever it is waiting for: an agent tool gives up on a call after about a minute. */
+export const PUBLISH_BUDGET_MS = 45_000
+/** An issue is not started with less time than this: one cut off in the middle may or may not exist. */
+const MIN_CREATE_MS = 15_000
+const MIN_CALL_MS = 1_000
 const LOOKUP_LIMIT = 100
 const RECORD_SCHEMA = 1
 
@@ -35,7 +38,10 @@ interface PublishRecord {
 }
 
 export interface GithubPublishIo {
-  gh: (args: readonly string[]) => Promise<GhOutcome>
+  /** Runs `gh` for at most `timeoutMs`. */
+  gh: (args: readonly string[], timeoutMs: number) => Promise<GhOutcome>
+  /** Whether this call still holds the lock of the breakdown. */
+  isMine: () => boolean
   now: () => number
   knownSecrets: () => readonly string[]
   newRun?: () => string
@@ -53,9 +59,13 @@ export interface GithubPublishResult {
   status: 'published' | 'incomplete'
   repo: string
   issues: PublishedIssue[]
-  /** What to do when it is incomplete. */
+  /** When it is incomplete: what to do, and the published tickets whose native blocked-by edges are not all set. */
   next?: string
+  pending_edges?: string[]
 }
+
+/** The time of this call is used up. What it did is on record, and the next call goes on from there. */
+class OutOfTime extends Error {}
 
 const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x)
 const isIssueNumber = (x: unknown): x is number => Number.isInteger(x) && (x as number) > 0
@@ -90,13 +100,29 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
   const { tickets, parent } = cleaned(given)
   const target = ['-R', `github.com/${repo}`]
   const stored = readRecord(folder)
-  let record: PublishRecord = stored === null ? { schema: RECORD_SCHEMA, repo, run: (io.newRun ?? (() => randomBytes(8).toString('hex')))(), tickets: [] } : recordOf(stored, folder)
+  let record: PublishRecord = stored === undefined ? { schema: RECORD_SCHEMA, repo, run: (io.newRun ?? (() => randomBytes(8).toString('hex')))(), tickets: [] } : recordOf(stored, folder)
   const entryOf = (key: string): RecordTicket | undefined => record.tickets.find((t) => t.key === key)
   const createdOf = (key: string): CreatedTicket | undefined => {
     const entry = entryOf(key)
     return entry?.state === 'created' ? entry : undefined
   }
+  const checkLock = (): void => {
+    if (!io.isMine()) throw new TaskRefused('another call has taken over publishing these tickets, so this one stopped. Call again with the same arguments when that one has ended: nothing is published twice.')
+  }
+  /** The time left. Throws when it is less than `needed`. */
+  const timeLeft = (needed: number): number => {
+    const left = deadline - io.now()
+    if (left < needed) throw new OutOfTime()
+    return left
+  }
+  /** Every call to GitHub but the one that makes an issue. */
+  const gh = (args: readonly string[]): Promise<GhOutcome> => {
+    const left = timeLeft(MIN_CALL_MS)
+    checkLock()
+    return io.gh(args, left)
+  }
   const save = (next: RecordTicket[]): void => {
+    checkLock()
     record = { ...record, tickets: next }
     writeRecord(folder, record)
   }
@@ -104,16 +130,15 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
   const bodyOf = (ticket: Ticket, blockers: readonly number[]): string => issueBody(ticket, blockers, ticketMarker(record.run, ticket.key), parent)
 
   checkBeforeSending()
-  await checkRepository()
-  for (const ticket of tickets) if (entryOf(ticket.key)?.state === 'unknown') await settle(ticket)
-  for (const ticket of tickets) {
-    if (!createdOf(ticket.key)) {
-      if (io.now() >= deadline) return result('More tickets are left. Call tickets_publish again with the same arguments: it goes on where this call ended.')
-      await create(ticket)
-    }
+  try {
+    await checkRepository()
+    for (const ticket of tickets) if (entryOf(ticket.key)?.state === 'unknown') await settle(ticket)
+    for (const ticket of tickets) if (!createdOf(ticket.key)) await create(ticket)
+    return result(await setEdges())
+  } catch (err) {
+    if (!(err instanceof OutOfTime)) throw err
+    return result(false)
   }
-  const unsettled = await setEdges()
-  return result(unsettled)
 
   /** Everything that can be refused is refused before the first issue is made. */
   function checkBeforeSending(): void {
@@ -128,7 +153,7 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
   }
 
   async function checkRepository(): Promise<void> {
-    const answer = await io.gh(ghApi(`repos/${repo}`))
+    const answer = await gh(ghApi(`repos/${repo}`))
     const facts = ghJson(answer)
     if (!isRecord(facts)) throw new TaskRefused(`${repo} could not be read on GitHub, so nothing was published: ${ghProblem(answer)}`)
     if (typeof facts.full_name !== 'string' || facts.full_name.toLowerCase() !== repo.toLowerCase()) throw new TaskRefused(`origin names ${repo}, and GitHub answers for another repository name. It was renamed or moved: correct origin first. Nothing was published.`)
@@ -136,16 +161,16 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
   }
 
   /** Looks for the issue of a ticket that may have been made. Finding none proves nothing, so it stays unknown. */
-  async function settle(ticket: Ticket): Promise<void> {
+  async function settle(ticket: Ticket, failure?: string): Promise<void> {
     const marker = ticketMarker(record.run, ticket.key)
-    const answer = await io.gh(['issue', 'list', ...target, '--state', 'all', '--limit', String(LOOKUP_LIMIT), '--json', 'number,url,body'])
+    const answer = await gh(['issue', 'list', ...target, '--state', 'all', '--limit', String(LOOKUP_LIMIT), '--json', 'number,url,body'])
     const listed = ghJson(answer)
     const found = Array.isArray(listed) ? listed.find((i) => isRecord(i) && typeof i.body === 'string' && i.body.includes(marker)) : undefined
     const issue = isRecord(found) ? issueOf(String(found.url), repo) : null
     if (issue) return put(createdEntry(ticket, issue))
     const why = Array.isArray(listed) ? `it is not among the newest ${LOOKUP_LIMIT} issues` : `the issues could not be listed: ${ghProblem(answer)}`
     throw new TaskRefused(
-      `it is not known whether the issue of ticket ${ticket.key} (${JSON.stringify(ticket.title)}) was made, and ${why}. It is not made again. Call again in a minute to look once more. ` +
+      `it is not known whether the issue of ticket ${ticket.key} (${JSON.stringify(ticket.title)}) was made${failure ? ` (the call to make it failed: ${failure})` : ''}, and ${why}. It is not made again. Call again in a minute to look once more. ` +
         `If ${repo} certainly has no such issue, remove the entry with key ${JSON.stringify(ticket.key)} from ${folder}/${RECORD_FILE} and call again.`
     )
   }
@@ -156,36 +181,35 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
 
   async function create(ticket: Ticket): Promise<void> {
     const blockers = ticket.blockedBy.map((key) => (createdOf(key) as CreatedTicket).number)
+    const left = timeLeft(MIN_CREATE_MS)
     // Written first: when this process ends in the middle, the next call knows that an issue may exist.
     put({ key: ticket.key, hash: hashOf(ticket, parent), state: 'unknown' })
-    const answer = await withTextFile(bodyOf(ticket, blockers), (file) => io.gh(['issue', 'create', ...target, `--title=${ticket.title.trim()}`, `--body-file=${file}`]))
+    const answer = await withTextFile(bodyOf(ticket, blockers), (file) => io.gh(['issue', 'create', ...target, `--title=${ticket.title.trim()}`, `--body-file=${file}`], left))
     if (reachedNobody(answer)) {
       save(record.tickets.filter((t) => t.key !== ticket.key))
       throw new TaskRefused(`the issue of ticket ${ticket.key} was not made: ${ghProblem(answer)}. The tickets before it are published; call again with the same arguments to go on.`)
     }
     const issue = issueOf(answer.stdout, repo)
     if (issue) return put(createdEntry(ticket, issue))
-    await settle(ticket)
+    await settle(ticket, answer.code === 0 ? 'gh named no issue' : ghProblem(answer))
   }
 
-  /** Sets GitHub's own edges where the repository has them. The body names the blockers either way. Returns what is left, if anything. */
-  async function setEdges(): Promise<string | undefined> {
-    const later = 'Every issue is published and names its blockers, but not every native blocked-by edge is set. Call tickets_publish again with the same arguments to finish.'
+  /** Sets GitHub's own edges where the repository has them. The body names the blockers either way. Returns whether all are settled. */
+  async function setEdges(): Promise<boolean> {
     const ids = new Map<string, number>()
     for (const ticket of tickets) {
       const entry = createdOf(ticket.key) as CreatedTicket
       if (entry.edges !== 'pending') continue
-      if (io.now() >= deadline) return later
       const edges = await edgesOf(entry, ticket.blockedBy.map((key) => createdOf(key) as CreatedTicket), ids)
       put({ ...entry, edges })
-      if (edges === 'pending') return later
+      if (edges === 'pending') return false
     }
-    return undefined
+    return true
   }
 
   async function edgesOf(entry: CreatedTicket, blockers: readonly CreatedTicket[], ids: Map<string, number>): Promise<Edges> {
     const endpoint = `repos/${repo}/issues/${entry.number}/dependencies/blocked_by`
-    const answer = await io.gh(ghApi(`${endpoint}?per_page=100`))
+    const answer = await gh(ghApi(`${endpoint}?per_page=100`))
     const listed = ghJson(answer)
     // GitHub answers 404 or 410 where the repository, or this account, has no such feature.
     if (!Array.isArray(listed)) return [404, 410].includes(httpStatus(answer) ?? 0) ? 'section' : 'pending'
@@ -194,22 +218,27 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
       const id = ids.get(blocker.key) ?? (await issueId(blocker.number))
       if (id === null) return 'pending'
       ids.set(blocker.key, id)
-      const made = await io.gh(ghApi(endpoint, '--method', 'POST', '-F', `issue_id=${id}`))
+      const made = await gh(ghApi(endpoint, '--method', 'POST', '-F', `issue_id=${id}`))
       if (made.code !== 0) return [403, 404, 410].includes(httpStatus(made) ?? 0) ? 'section' : 'pending'
     }
     return 'native'
   }
 
   async function issueId(number: number): Promise<number | null> {
-    const issue = ghJson(await io.gh(ghApi(`repos/${repo}/issues/${number}`)))
+    const issue = ghJson(await gh(ghApi(`repos/${repo}/issues/${number}`)))
     return isRecord(issue) && isIssueNumber(issue.id) ? issue.id : null
   }
 
-  function result(next: string | undefined): GithubPublishResult {
+  function result(isDone: boolean): GithubPublishResult {
     const issues = tickets.flatMap((t) => {
       const entry = createdOf(t.key)
       return entry ? [{ key: t.key, number: entry.number, url: entry.url, blocked_by: t.blockedBy.flatMap((key) => createdOf(key)?.number ?? []), native_edges: entry.edges === 'native' }] : []
     })
-    return { status: next === undefined ? 'published' : 'incomplete', repo, issues, ...(next === undefined ? {} : { next }) }
+    if (isDone) return { status: 'published', repo, issues }
+    const next =
+      issues.length < tickets.length
+        ? 'More tickets are left. Call tickets_publish again with the same arguments: it goes on where this call ended.'
+        : 'Every issue is published and names its blockers, but not every native blocked-by edge is set. Call tickets_publish again with the same arguments to finish.'
+    return { status: 'incomplete', repo, issues, next, pending_edges: tickets.flatMap((t) => (createdOf(t.key)?.edges === 'pending' ? [t.key] : [])) }
   }
 }

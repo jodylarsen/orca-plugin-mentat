@@ -35,7 +35,7 @@ interface Issue {
 }
 
 /** A GitHub repository as `gh` shows it. `intercept` may answer a call in its place. */
-function fakeGithub(options: { edges?: boolean; facts?: Record<string, unknown>; before?: () => Promise<void>; intercept?: (args: readonly string[], issues: Issue[]) => GhOutcome | null } = {}) {
+function fakeGithub(options: { edges?: boolean; facts?: Record<string, unknown>; before?: () => Promise<void>; onCall?: (args: readonly string[], limitMs?: number) => void; intercept?: (args: readonly string[], issues: Issue[]) => GhOutcome | null } = {}) {
   const issues: Issue[] = []
   const calls: string[][] = []
   const flag = (args: readonly string[], name: string): string => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? ''
@@ -45,8 +45,9 @@ function fakeGithub(options: { edges?: boolean; facts?: Record<string, unknown>;
     issues.push({ number, id: 9000 + number, url, title: flag(args, 'title'), body: fs.readFileSync(flag(args, 'body-file'), 'utf8'), blockedBy: [] })
     return ok(`${url}\n`)
   }
-  const gh = async (args: readonly string[]): Promise<GhOutcome> => {
+  const gh = async (args: readonly string[], _worktree?: string, limitMs?: number): Promise<GhOutcome> => {
     calls.push([...args])
+    options.onCall?.(args, limitMs)
     await options.before?.()
     const answer = options.intercept?.(args, issues)
     if (answer) return answer
@@ -71,10 +72,10 @@ function fakeGithub(options: { edges?: boolean; facts?: Record<string, unknown>;
 function setup(options: Parameters<typeof fakeGithub>[0] & { origin?: string; tick?: number; foreign?: string } = {}) {
   const root = repo(options.origin)
   const github = fakeGithub(options)
-  let clock = 1_000_000
+  const clock = { now: 1_000_000 }
   const tools = createTicketTools({
     scope: async () => ({ host: 'local', project: 'acme/app', worktreePath: root, branch: 'main' }),
-    now: () => (clock += options.tick ?? 1),
+    now: () => (clock.now += options.tick ?? 1),
     git: runGit,
     gh: github.gh,
     knownSecrets: () => ['forge-secret-1'],
@@ -82,7 +83,7 @@ function setup(options: Parameters<typeof fakeGithub>[0] & { origin?: string; ti
   })
   const publish = (more: Record<string, unknown> = {}): Promise<any> => tools.call('tickets_publish', { target: 'github', slug: 'export', tickets, ...more })
   const recordFile = path.join(root, '.scratch', 'export', 'published.json')
-  return { root, github, tools, publish, recordFile, record: () => JSON.parse(fs.readFileSync(recordFile, 'utf8')) }
+  return { root, github, tools, publish, clock, recordFile, record: () => JSON.parse(fs.readFileSync(recordFile, 'utf8')) }
 }
 
 const ticket = (key: string, blockedBy: string[] = []) => ({ key, title: `Ticket ${key}`, whatToBuild: `Build ${key}`, acceptance: [`check ${key}`, 'npm test'], blockedBy })
@@ -257,7 +258,7 @@ describe('tickets_publish to GitHub', () => {
   })
 
   it('ends a long call in time and goes on in the next', async () => {
-    const { publish, github } = setup({ tick: PUBLISH_BUDGET_MS / 3 })
+    const { publish, github } = setup({ tick: PUBLISH_BUDGET_MS / 8 })
     let answer = await publish()
     assert.equal(answer.status, 'incomplete')
     for (let i = 0; i < 10 && answer.status === 'incomplete'; i++) answer = await publish()
@@ -287,7 +288,7 @@ describe('tickets_publish to GitHub', () => {
     const record = s.record()
     fs.writeFileSync(s.recordFile, JSON.stringify({ ...record, repo: 'Acme/old' }))
     await assert.rejects(s.publish(), /is about Acme\/old/)
-    for (const text of ['{', '[]', JSON.stringify({ ...record, tickets: [{ key: 'db' }] })]) {
+    for (const text of ['{', '', 'null', '[]', '{}', '0', '"x"', JSON.stringify({ ...record, tickets: [{ key: 'db' }] })]) {
       fs.writeFileSync(s.recordFile, text)
       await assert.rejects(s.publish(), /cannot be read\. Nothing was published/)
     }
@@ -300,6 +301,54 @@ describe('tickets_publish to GitHub', () => {
     assert.equal(github.calls.length, 0)
     assert.equal(fs.existsSync(path.join(root, '.scratch')), false)
     assert.equal((await publish({ target: 'files' })).status, 'published')
+  })
+
+  it('takes a damaged record for no missing one, also before anything else is on record', async () => {
+    for (const text of ['null', '[]', '0', '"x"', 'false']) {
+      const s = setup()
+      fs.mkdirSync(path.dirname(s.recordFile), { recursive: true })
+      fs.writeFileSync(s.recordFile, text)
+      await assert.rejects(s.publish(), /cannot be read\. Nothing was published/, text)
+      assert.equal(s.github.calls.length, 0)
+      assert.equal(fs.readFileSync(s.recordFile, 'utf8'), text)
+    }
+  })
+
+  it('starts no call to GitHub it has no time for, and gives none more than is left', async () => {
+    const many = [...Array.from({ length: 12 }, (_, i) => ticket(`b${i}`)), ticket('last', Array.from({ length: 12 }, (_, i) => `b${i}`))]
+    let start = 0
+    const late: string[] = []
+    const s: ReturnType<typeof setup> = setup({
+      onCall: (args, limitMs = Infinity) => {
+        const left = start + PUBLISH_BUDGET_MS - s.clock.now
+        if (left <= 0 || limitMs > left + 10) late.push(`${args.join(' ')}: ${limitMs} ms with ${left} left`)
+        s.clock.now += 3_000
+      }
+    })
+    const publish = (): Promise<any> => {
+      start = s.clock.now
+      return s.publish({ tickets: many })
+    }
+    let answer = await publish()
+    const seen: string[][] = []
+    for (let i = 0; i < 20 && answer.status === 'incomplete'; i++) {
+      assert.ok(s.clock.now - start <= PUBLISH_BUDGET_MS + 3_000, `${s.clock.now - start} ms`)
+      seen.push(answer.pending_edges)
+      answer = await publish()
+    }
+    assert.equal(answer.status, 'published')
+    assert.equal('pending_edges' in answer, false)
+    assert.deepEqual(late, [])
+    assert.ok(seen.some((keys) => keys.length === 1 && keys[0] === 'last'), 'it names the ticket whose edges are left')
+    assert.equal(s.github.creates(), 13)
+    assert.equal(s.github.issues[12].blockedBy.length, 12)
+    assert.equal(new Set(s.github.issues[12].blockedBy).size, 12, 'no edge twice')
+  })
+
+  it('says why the call to make an issue failed, without a secret', async () => {
+    const fail = (message: string) => setup({ intercept: (args) => (args[1] === 'create' ? failed(message) : null) })
+    await assert.rejects(fail('GraphQL: was submitted too quickly (createIssue)').publish(), /ticket db .* was made \(the call to make it failed: GraphQL: was submitted too quickly/)
+    await assert.rejects(fail(`bad token ghp_${'d'.repeat(36)}`).publish(), (err: Error) => /its message is withheld/.test(err.message) && !err.message.includes('dddd'))
   })
 
   it('adds a ticket to a published breakdown', async () => {
@@ -327,5 +376,44 @@ describe('tickets_publish to GitHub', () => {
     fs.writeFileSync(lock, `${2 ** 30} 1000000`)
     assert.equal((await publish()).status, 'published')
     assert.equal(fs.existsSync(lock), false)
+  })
+
+  it('keeps the lock of a publisher that is alive however long it takes, and of one that has not written its name yet', async () => {
+    let refused = 0
+    const s: ReturnType<typeof setup> = setup({
+      before: async () => {
+        if (refused > 0) return
+        refused += 1
+        const lock = path.join(s.root, '.scratch', 'export', 'publish.lock')
+        const then = new Date(Date.now() - 45_000)
+        fs.utimesSync(lock, then, then)
+        s.clock.now += 11 * 60_000
+        await assert.rejects(s.publish(), /being published by another call right now/)
+        s.clock.now -= 11 * 60_000
+      }
+    })
+    await s.publish()
+    assert.equal(refused, 1)
+    assert.equal(s.github.creates(), 3)
+    const lock = path.join(s.root, '.scratch', 'export', 'publish.lock')
+    fs.writeFileSync(lock, '')
+    await assert.rejects(s.publish(), /being published by another call right now/)
+    const then = new Date(Date.now() - 15_000)
+    fs.utimesSync(lock, then, then)
+    assert.equal((await s.publish()).status, 'published')
+  })
+
+  it("stops when it has lost its lock, and leaves the new holder's where it is", async () => {
+    const other = `${process.pid}:another holder`
+    const s: ReturnType<typeof setup> = setup({
+      intercept: (args) => {
+        if (args[1] === 'create' && s.github.creates() === 2) fs.writeFileSync(path.join(s.root, '.scratch', 'export', 'publish.lock'), other)
+        return null
+      }
+    })
+    await assert.rejects(s.publish(), /another call has taken over/)
+    assert.equal(s.github.creates(), 2)
+    assert.equal(fs.readFileSync(path.join(s.root, '.scratch', 'export', 'publish.lock'), 'utf8'), other)
+    assert.deepEqual(s.record().tickets.map((t: any) => [t.key, t.state]), [['db', 'created'], ['api', 'unknown']], 'the new holder looks for the second issue and does not make it again')
   })
 })

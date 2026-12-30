@@ -39,13 +39,20 @@ criterion, control characters and sizes over the limits. The order is blockers f
   3. `.scratch/<slug>/published.json` gets the entry `unknown` before the call and `created` with the number after
      it. When a call ends without a usable answer, the newest 100 issues are searched for the marker. Not found
      proves nothing, so the entry stays `unknown`, the tool stops and says so, and never repeats the call.
+     When the call that should have made an issue failed, the refusal gives its reason.
   4. GitHub's own blocked-by edges are set through `gh api` where the endpoint answers. Where it answers 404, 410
      or, for the write, 403, the section in the body stands alone. The section is always written, so a failed edge
      loses nothing.
-  5. A call makes no further issue after 25 seconds and answers `incomplete`; the next call with the same arguments
-     goes on. One call at a time publishes a slug (`publish.lock`).
+  5. A call takes at most 45 seconds. The time left is checked before every call to GitHub and is the limit of that
+     call, and no issue is started with less than 15 seconds left. Then it answers `incomplete`, with the tickets
+     whose edges are still to be set in `pending_edges`; the next call with the same arguments goes on.
+  6. One call at a time publishes a slug (`publish.lock`, `src/lock-file.ts`). A publisher that is alive keeps the lock
+     however long it takes; the lock of a process that has ended is taken over. A publisher whose lock was removed
+     stops before its next step. When the process id in the lock belongs to another program by now, the owner removes
+     the file, which the refusal names.
 
-  A record that cannot be read, that names another repository, or a ticket whose text changed is refused. The
+  A record that is there and cannot be read or has another shape (a file that holds `null`
+  too), that names another repository, or a ticket whose text changed is refused. The
   protection against duplicates is that file: whoever deletes it, or publishes the same breakdown from another work
   tree, gets new issues.
 

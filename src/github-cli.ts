@@ -29,8 +29,8 @@ export interface GhOutcome {
   stderr: string
 }
 
-/** Runs `gh` with these arguments. `worktree` must not supply the program. Never throws. */
-export type GhRunner = (args: readonly string[], worktree: string) => Promise<GhOutcome>
+/** Runs `gh` with these arguments, for at most `limitMs` when that is less than the runner's own limit. `worktree` must not supply the program. Never throws. */
+export type GhRunner = (args: readonly string[], worktree: string, limitMs?: number) => Promise<GhOutcome>
 
 // ---------------------------------------------------------------------------
 // The repository
@@ -122,9 +122,10 @@ export interface GhRunnerOptions {
 }
 
 export function createGhRunner(options: GhRunnerOptions = {}): GhRunner {
-  const { env = process.env, timeoutMs = GH_TIMEOUT_MS, maxBytes = GH_MAX_BYTES } = options
-  return (args, worktree) =>
+  const { env = process.env, timeoutMs: longest = GH_TIMEOUT_MS, maxBytes = GH_MAX_BYTES } = options
+  return (args, worktree, limitMs = longest) =>
     new Promise((resolve) => {
+      const timeoutMs = Math.min(longest, limitMs)
       const pathValue = Object.entries(env).find(([name]) => name.toUpperCase() === 'PATH')?.[1] ?? ''
       const folders = programFolders(pathValue, worktree)
       const program = findGh(folders, worktree)

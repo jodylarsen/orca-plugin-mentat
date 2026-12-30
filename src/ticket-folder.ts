@@ -5,8 +5,8 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { lockHolderText, tryLock, type HeldLock } from './lock-file.ts'
 import { renameWithRetry } from './pr-review.ts'
-import { isProcessAlive } from './pr-review-mcp.ts'
 import { TaskRefused } from './task-store.ts'
 import type { TicketFile } from './ticket-text.ts'
 
@@ -14,8 +14,6 @@ export const SLUG_PATTERN = '^[a-z0-9][a-z0-9-]{0,59}$'
 export const RECORD_FILE = 'published.json'
 const ISSUES_FOLDER = 'issues'
 const LOCK_FILE = 'publish.lock'
-/** Longer than any one call publishes, so a lock of this age belongs to a process that is gone and whose id is another's now. */
-const LOCK_STALE_MS = 10 * 60 * 1000
 const MAX_RECORD_BYTES = 1024 * 1024
 
 const statOf = (file: string): fs.Stats | null => fs.lstatSync(file, { throwIfNoEntry: false }) ?? null
@@ -31,53 +29,27 @@ export function ticketFolder(root: string, slug: unknown): string {
   }, root)
 }
 
-function releaseStaleLock(lock: string, now: number): boolean {
-  let holder: string
+/**
+ * Runs `use` while no other call publishes this breakdown, here or in another session. Refuses at once when
+ * one does. A publisher that is alive keeps the lock however long it takes; `use` asks `isMine` before each
+ * step it cannot take back, in case somebody removed the file.
+ */
+export async function withFolderLock<T>(folder: string, use: (lock: HeldLock) => Promise<T>): Promise<T> {
+  const file = path.join(folder, LOCK_FILE)
+  const lock = tryLock(file)
+  if (!lock) throw new TaskRefused(`these tickets are being published by another call right now. Wait for it to end, then call again with the same arguments: nothing is published twice. (${lockHolderText(file)}.)`)
   try {
-    holder = fs.readFileSync(lock, 'utf8')
-  } catch {
-    return true // released just now
-  }
-  const [pid, since] = holder.split(' ').map(Number)
-  const isHeld = Number.isInteger(pid) && pid > 0 && now - since < LOCK_STALE_MS && isProcessAlive(pid)
-  if (isHeld) return false
-  // Renamed, not removed: of two that find it stale only one can move it. A lock taken in between is put back.
-  const aside = `${lock}.${process.pid}.stale`
-  try {
-    fs.renameSync(lock, aside)
-    if (fs.readFileSync(aside, 'utf8') !== holder) fs.renameSync(aside, lock)
-    else fs.rmSync(aside, { force: true })
-  } catch {
-    // another process moved it first
-  }
-  return true
-}
-
-/** Runs `use` while no other call publishes this breakdown, here or in another session. Refuses at once when one does. */
-export async function withFolderLock<T>(folder: string, now: () => number, use: () => Promise<T>): Promise<T> {
-  const lock = path.join(folder, LOCK_FILE)
-  const take = (): boolean => {
-    try {
-      fs.writeFileSync(lock, `${process.pid} ${now()}`, { flag: 'wx' })
-      return true
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false
-      throw err
-    }
-  }
-  if (!take() && !(releaseStaleLock(lock, now()) && take())) throw new TaskRefused('these tickets are being published by another call right now. Wait for it to end, then call again with the same arguments: nothing is published twice.')
-  try {
-    return await use()
+    return await use(lock)
   } finally {
-    fs.rmSync(lock, { force: true })
+    lock.release()
   }
 }
 
-/** The parsed record, or null when there is none. One that cannot be read is refused: starting over would publish twice. */
+/** The parsed record, or undefined when there is no file: a file that holds `null` is a damaged record, not a missing one. One that cannot be read is refused: starting over would publish twice. */
 export function readRecord(folder: string): unknown {
   const file = path.join(folder, RECORD_FILE)
   const stat = statOf(file)
-  if (!stat) return null
+  if (!stat) return undefined
   try {
     if (!stat.isFile() || stat.size > MAX_RECORD_BYTES) throw new Error('not a plain file of the expected size')
     return JSON.parse(fs.readFileSync(file, 'utf8'))

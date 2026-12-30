@@ -91,13 +91,13 @@ export function createTicketTools(io: TicketToolsIo): ToolGroup {
       const files = localTickets(breakdown.tickets, breakdown.parent).map((f) => ({ ...f, text: publicText(f.text) }))
       for (const file of files) refuseSecrets(file.text, `Ticket ${file.name}`, io.knownSecrets())
       const folder = ticketFolder(root, slug)
-      const written = await withFolderLock(folder, io.now, async () => writeTicketFiles(folder, files))
+      const written = await withFolderLock(folder, async () => writeTicketFiles(folder, files))
       return { status: 'published', files: written.map((file, i) => ({ key: breakdown.tickets[i].key, path: path.relative(root, file).split(path.sep).join('/') })) }
     }
     await refuseOutward(io.outwardProblem, 'tickets_publish')
     const repo = await githubOrigin(io.git, root, 'tickets_publish')
     const folder = ticketFolder(root, slug)
-    return withFolderLock(folder, io.now, () => publishToGithub({ gh: (args) => io.gh(args, root), now: io.now, knownSecrets: io.knownSecrets }, folder, repo, breakdown))
+    return withFolderLock(folder, (lock) => publishToGithub({ gh: (args, timeoutMs) => io.gh(args, root, timeoutMs), now: io.now, knownSecrets: io.knownSecrets, isMine: lock.isMine }, folder, repo, breakdown))
   }
 
   async function call(name: string, args: Record<string, unknown>): Promise<unknown> {

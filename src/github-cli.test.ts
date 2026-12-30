@@ -75,6 +75,8 @@ describe('running gh', () => {
     const slow = await createGhRunner({ env: { PATH: stub('setTimeout(() => {}, 60000)') }, timeoutMs: 200 })(['x'], tmp())
     assert.deepEqual([slow.started, slow.code], [true, null])
     assert.match(slow.stderr, /ran over 200 ms/)
+    const shorter = await createGhRunner({ env: { PATH: stub('setTimeout(() => {}, 60000)') } })(['x'], tmp(), 150)
+    assert.match(shorter.stderr, /ran over 150 ms/, 'the limit of one call')
     const loud = await createGhRunner({ env: { PATH: stub('process.stdout.write("x".repeat(100000)); setTimeout(() => {}, 60000)') }, maxBytes: 1000 })(['x'], tmp())
     assert.equal(loud.code, null)
     assert.match(loud.stderr, /more than 1000 bytes/)
