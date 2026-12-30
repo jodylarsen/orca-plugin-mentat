@@ -84,7 +84,9 @@ describe('checkRequest', () => {
     assert.throws(() => checkRequest({ callerPath: '/x', force: true }), /force/)
     assert.throws(() => checkRequest({ callerPath: '/x', finished: [3] }), /finished/)
     assert.throws(() => checkRequest({ callerPath: '/x', holds: [' p/a'] }), /holds/)
-    assert.deepEqual(checkRequest({ callerPath: '/x' }), { callerPath: '/x', apply: false, planHash: '', finished: [], holds: [], allowProtected: [] })
+    assert.deepEqual(checkRequest({ callerPath: '/x' }), { callerPath: '/x', apply: false, planHash: '', finished: [], holds: [], allowProtected: [], reviewOnly: false })
+    assert.equal(checkRequest({ callerPath: '/x', reviewOnly: true }).reviewOnly, true)
+    assert.throws(() => checkRequest({ callerPath: '/x', reviewOnly: 'yes' }), /reviewOnly/)
   })
 
   it('refuses an apply without the hash of a plan, or with a malformed one', () => {

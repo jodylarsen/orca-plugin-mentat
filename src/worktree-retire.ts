@@ -413,12 +413,21 @@ export interface BacklogEntry {
   git: GitView
   closed: string[]
   command: string
+  /** Where the files of a review worktree were moved to. */
+  moved?: { queueDir: string; moved: number }
 }
 
 /** One line for ~/reports/orca-backlog.md. */
 export function backlogLine(e: BacklogEntry): string {
   const when = e.at.toISOString().slice(0, 16) + 'Z'
   const base = e.git.base ?? 'base'
+  if (e.verdict.review !== null) {
+    return (
+      `- ${when} worktree-retire: RETIRED ${e.row.repo}/${e.row.name} (detached review worktree, ${e.verdict.review === 'record' ? 'by its review record' : 'named in the request'}, HEAD ${e.git.tip.slice(0, 8)} is on origin); ` +
+      `no tracked changes; ${e.moved ? `${e.moved.moved} untracked or ignored path(s) moved to ${e.moved.queueDir}` : 'nothing untracked or ignored to move'}; closed terminals: ${e.closed.length ? e.closed.join(', ') : 'none'}; ` +
+      `connected left to Orca: ${e.verdict.connected.length ? e.verdict.connected.join(', ') : 'none'}; ran: ${e.command}`
+    )
+  }
   return (
     `- ${when} worktree-retire: RETIRED ${e.row.repo}/${e.row.name} (branch ${e.row.branch}, tip ${e.git.tip.slice(0, 8)}) merged into origin/${base} ${e.git.liveBaseTip?.slice(0, 8) ?? '?'}; ` +
     `clean, nothing untracked or unpushed; closed terminals: ${e.closed.length ? e.closed.join(', ') : 'none'}; ` +
