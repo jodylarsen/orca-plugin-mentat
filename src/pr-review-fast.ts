@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { renameWithRetry, sha256Hex, type PrReviewConfig, type ReviewerResult } from './pr-review.ts'
-import { advanceFastStreaks, fastBlocks, fastNext, fastTeam, validFastStreaks, type FastStreak } from './pr-review-process.ts'
+import { advanceFastStreaks, canRunFastRound, fastBlocks, fastNext, fastTeam, validFastStreaks, type FastStreak } from './pr-review-process.ts'
 import { publicText } from './pr-review-public-text.ts'
 import { secretReason } from './pr-review-result.ts'
 import { workCapKey, prCapKey } from './pr-review-delta-cap.ts'
@@ -167,7 +167,7 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
     const team = config.reviewers.map(r => ({ ...r, model: policy.fastModels[r.name] }))
     const prior = rounds ? prev?.streaks : undefined
     const reviewers = fastTeam(team, prior)
-    if (rounds < policy.fastRounds && reviewers.length >= policy.minReviewers && (!prev || prev.head !== head || prev.base !== req.base)) {
+    if (canRunFastRound(policy, rounds, reviewers) && (!prev || prev.head !== head || prev.base !== req.base)) {
       const round = rounds + 1
       print('Phase 1 · whole review ' + round + ' of ' + policy.fastRounds)
       results = await req.review({ ...config, reviewers }, outDir)

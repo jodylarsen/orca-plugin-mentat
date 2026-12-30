@@ -11,7 +11,7 @@ const result = (text: string, verdict: ReviewerResult['verdict'] = 'findings'): 
 
 it('rejects missing, ambiguous, unbounded and secret-bearing fast answers without declaring the screen passed', () => {
   for (const r of [
-    [], [result('failed', 'error'), result('[High] crash')], [result('No findings.\n[High] crash', 'clean')],
+    [], [result('failed', 'error'), { ...result('[High] crash'), name: 'codex' }], [result('No findings.\n[High] crash', 'clean')],
     [result('[Medium] first [High] second')], [result('[Low] ' + 'x'.repeat(3001))],
     [result('High: unstructured')], [result('[Medium] private-example-token')], [result('[Medium] hidden\u200btext')]
   ]) assert.throws(() => fastFindings(r, ['private-example-token']))
@@ -215,4 +215,32 @@ it('moves to the full review after fixes when the remaining team falls below the
   assert.match((await run(2, { claude: '[High] shutdown' }))!.next!, /next commit starts phase 2/)
   assert.equal(await run(3, {}), null)
   assert.equal(calls.length, 2)
+})
+
+it('keeps a retired model out when its provider is temporarily disabled', async t => {
+  const { run, calls, config, cleanup } = rotationFixture()
+  t.after(cleanup)
+  await run(1, { google: '[High] one' })
+  await run(2, { google: '[High] two' })
+  const team = config.reviewers
+  config.reviewers = team.filter(r => r.name !== 'codex')
+  await run(3, { google: '[High] three' })
+  config.reviewers = team
+  await run(4, {})
+  assert.deepEqual(calls.slice(2), [['google'], ['google']])
+})
+
+it('never counts a partial or duplicate set of replies as a completed rotation', async t => {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'incomplete-'))
+  t.after(() => fs.rmSync(runsDir, { recursive: true, force: true }))
+  const config = applyReviewProcess(parsePrReviewSettings({ prReviewCodexCommand: 'codex', prReviewClaudeCommand: 'claude' }).config, defaultReviewProcess())
+  const reply = result('[High] crash')
+  for (const results of [[reply], [reply, reply], [reply, { ...reply, name: 'google' }]]) {
+    const stop = await screenChange({
+      config, runsDir, key: 'rotation', head: 'a'.repeat(40), secrets: [], print: () => {},
+      review: async () => results
+    })
+    assert.equal(stop?.verdict, 'error')
+    assert.equal(fs.existsSync(path.join(fastFolder(runsDir, 'rotation'), 'screen.json')), false)
+  }
 })

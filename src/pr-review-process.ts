@@ -540,7 +540,9 @@ export function fastTeam(team: ReviewerSpec[], streaks: FastStreak[] = []): Revi
 }
 
 export function advanceFastStreaks(team: ReviewerSpec[], previous: FastStreak[] = [], blockers: ReadonlyMap<string, string[]>): FastStreak[] {
-  return team.map(({ name, model }) => {
+  // Switching a provider off is not a run of that model. Preserve its streak.
+  const absent = previous.filter(s => !team.some(r => r.name === s.name))
+  const updated = team.map(({ name, model }) => {
     const prior = previous.find(s => s.name === name && s.model === model)
     const ids = blockers.get(name)
     if (!ids) {
@@ -552,10 +554,15 @@ export function advanceFastStreaks(team: ReviewerSpec[], previous: FastStreak[] 
     for (const id of ids) seen.add(id)
     return { name, model, seen: [...seen], quiet: seen.size > size ? 0 : (prior?.quiet ?? 0) + 1 }
   })
+  return [...updated, ...absent]
+}
+
+export function canRunFastRound(policy: ReviewProcess, completed: number, reviewers: ReviewerSpec[]): boolean {
+  return completed < policy.fastRounds && reviewers.length >= policy.minReviewers
 }
 
 export function fastNext(policy: ReviewProcess, round: number, pr: boolean, fresh: boolean, outDir: string, remaining: ReviewerSpec[]): string {
-  const last = round >= policy.fastRounds || remaining.length < policy.minReviewers
+  const last = !canRunFastRound(policy, round, remaining)
   return 'Phase 1 round ' + round + ' of ' + policy.fastRounds + '. Fix all Critical and High findings, retest, commit' +
     (pr ? ' and push' : '') + ', then review the new head. ' +
     (last ? 'The next commit starts phase 2. ' : 'The next phase 1 review will use ' + remaining.map(r => r.name).join(', ') + '. ') + 'Medium findings are queued for repository issues.' +
