@@ -23,7 +23,7 @@ export const DEFAULT_QUIET_MS = 24 * 3600 * 1000
 
 export interface AgentRow {
   state: string
-  live: boolean
+  live: boolean | undefined
   address?: string
   sessionId?: string
   paneKey?: string
@@ -113,7 +113,7 @@ export interface RetireFacts {
   cleanupRequested?: ReadonlySet<string>
   /** The driver's pauses and owner questions, including those bound to an earlier handle. */
   sessionHolds?: HoldsRead & {
-    problem?: (who: SessionIdentity, branch: string, tip: string) => string | null
+    problem?: (who: SessionIdentity, branch: string, tip: string, disconnected?: boolean) => string | null
     requested?: (folder: string, branch: string, tip: string) => boolean
     sessionlessProblem?: (folder: string) => string | null
   }
@@ -292,7 +292,7 @@ function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
 }
 
 /** Only a session Orca identifies as an agent can receive the skill. A shell title is no evidence. */
-function cleanupSession(facts: RetireFacts, w: WorktreeRow, tip: string, add: (code: string, text: string) => void): CleanupSession | undefined {
+function cleanupSession(facts: RetireFacts, w: WorktreeRow, tip: string, disconnected: boolean, add: (code: string, text: string) => void): CleanupSession | undefined {
   const candidates = w.agents
   if (!candidates.length) return
   const { address, sessionId, paneKey, live } = candidates[0]
@@ -304,7 +304,7 @@ function cleanupSession(facts: RetireFacts, w: WorktreeRow, tip: string, add: (c
   const terminal = terminals.length === 1 ? terminals[0] : undefined
   const valid = address === `orca_session_id:${sessionId}`
     ? !live
-    : /^term_[\w-]+$/.test(address) && live && terminal?.connected && !terminal.orphaned && sameFolder(terminal.worktreePath, w.path)
+    : /^term_[\w-]+$/.test(address) && terminal && (disconnected ? !terminal.connected : live && terminal.connected) && !terminal.orphaned && sameFolder(terminal.worktreePath, w.path)
   if (!valid || facts.worktrees.some((other) => other !== w && other.agents.some((a) => a.address === address || a.sessionId === sessionId))) {
     add('cleanup-session', 'the session address cannot be verified for this worktree')
     return
@@ -313,12 +313,12 @@ function cleanupSession(facts: RetireFacts, w: WorktreeRow, tip: string, add: (c
   else if (facts.pendingAskHandles.has(address)) add('open-ask', 'the cleanup session has an open ask')
   if (facts.drafts?.has(address)) add('draft', 'owner draft present or unreadable')
   if (facts.sessionHolds) {
-    const identity = sessionIdentity({ kind: live ? 'terminal' : 'chat', orcaSessionId: sessionId, paneKey, repo: w.repo }, { handle: address, worktreePath: w.path }, LOCAL_HOST)
+    const identity = sessionIdentity({ kind: address.startsWith('term_') ? 'terminal' : 'chat', orcaSessionId: sessionId, paneKey, repo: w.repo }, { handle: address, worktreePath: w.path }, LOCAL_HOST)
     const problem = !identity || 'error' in facts.sessionHolds ? 'session holds could not be read'
-      : holdReason(holdFact(identity, facts.sessionHolds.sources)) ?? facts.sessionHolds.problem?.(identity, w.branch, tip)
+      : holdReason(holdFact(identity, facts.sessionHolds.sources)) ?? facts.sessionHolds.problem?.(identity, w.branch, tip, disconnected)
     if (problem) add('hold', problem)
   }
-  return { address, sessionId, paneKey }
+  if (!disconnected) return { address, sessionId, paneKey }
 }
 
 /** The driver can attest to one finished session only. It grants none of the owner's other overrides. */
@@ -348,8 +348,12 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddres
   } else if (g === undefined || 'error' in g) add('git-unread', g === undefined ? 'git was not read' : `git could not be read: ${g.error}`)
   else {
     review = reviewKind(facts, w, g, finished)
-    if (review === null) for (const r of gitReasons(w, g, finished)) add(r.code, r.text)
-    else {
+    if (review === null) {
+      // A fast-forward to a verified owner's commit can put the branch exactly at the base tip.
+      const fastForward = !!finishedAddress && w.agents.length === 1 && w.agents[0].address === finishedAddress &&
+        g.hasOwnWork === true && g.tip === g.liveBaseTip
+      for (const r of gitReasons(w, g, finished || fastForward)) add(r.code, r.text)
+    } else {
       // A recorded worktree the request names too is the owner's decision: no quiet time.
       const quiet = review === 'record' && !finished
       for (const r of reviewReasons(facts, w, g, quiet ? facts.reviewRecords?.get(w.path) : undefined)) add(r.code, r.text)
@@ -379,6 +383,9 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddres
     }
     else connected.push(t.handle)
   }
+  // Only the owner can explicitly retire a dead terminal. Its matching row must also prove the disconnect.
+  const disconnected = finished && !mine.some((t) => t.connected) && w.agents.length === 1 &&
+    w.agents[0].live === false && w.agents[0].address?.startsWith('term_') === true
   if (review === null && w.branch) {
     if (facts.sessionHolds && 'error' in facts.sessionHolds) add('hold', `session holds could not be read: ${facts.sessionHolds.error}`)
     if (!w.agents.length) {
@@ -386,11 +393,11 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddres
       if (problem) add('hold', problem)
     }
     // Only an explicit, fresh plan for a now sessionless worktree can retire it after a handoff.
-    if (facts.cleanupRequested?.has(w.path) && !(finished && !w.agents.length && !mine.some((t) => t.connected))) {
+    if (facts.cleanupRequested?.has(w.path) && !disconnected && !(finished && !w.agents.length && !mine.some((t) => t.connected))) {
       add('cleanup-requested', 'cleanup already requested for this tip')
     }
   }
-  const cleanup = review === null && !reasons.length && g && !('error' in g) ? cleanupSession(facts, w, g.tip, add) : undefined
+  const cleanup = review === null && !reasons.length && g && !('error' in g) ? cleanupSession(facts, w, g.tip, disconnected, add) : undefined
   if (cleanup && g && !('error' in g) && g.base !== 'main') add('cleanup-base', 'cleanup-merged-worktree requires a merge into main')
   const keep = reasons.length > 0
   return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit), ...(!keep && cleanup ? { cleanup } : {}) }
@@ -479,7 +486,7 @@ export function parseWorktrees(raw: unknown): WorktreeRow[] {
       isArchived: w.isArchived,
       kind: w.workspaceKind,
       agents: (w.agents as Record<string, unknown>[]).map((a) => ({
-        state: a.state as string, live: a.hasLivePty === true,
+        state: a.state as string, live: typeof a.hasLivePty === 'boolean' ? a.hasLivePty : undefined,
         ...(a.address != null ? { address: text(a.address) } : {}),
         ...(a.orcaSessionId != null ? { sessionId: text(a.orcaSessionId) } : {}),
         ...(text(a.paneKey).trim() ? { paneKey: text(a.paneKey) } : {})

@@ -101,6 +101,7 @@ describe('a message to a session', () => {
   it('failed when Orca refused it, and is unknown after anything that leaves the delivery open', async () => {
     const cases: Array<[unknown, string]> = [
       [new OrcaCliError('No such terminal', 'not_found'), 'failed'],
+      [new OrcaCliError('socket hang up', 'ECONNRESET'), 'unknown'],
       [new OrcaCliError('The runtime timed out', 'runtime_timeout'), 'unknown'],
       [new OrcaCliError('Delivery is unknown', 'send_unknown'), 'unknown'],
       [new Error('Command failed: SIGTERM'), 'unknown'],
@@ -189,6 +190,19 @@ describe('manual retirement between driver passes', () => {
     }
   })
 
+  it('rechecks a proven disconnected terminal and preserves role protection', async () => {
+    const world = new FakeWorld()
+    const deps = wiring({ cli: world.cli })
+    world.sessions = [session('s1', { connected: false })]
+    const check = async () => (await retirementHolds(deps)).problem?.(who, 'feat-x', TIP, true)
+    assert.equal(await check(), null)
+    world.sessions[0].connected = true
+    assert.match(await check() ?? '', /disconnect/)
+    world.sessions[0].connected = false
+    fs.writeFileSync(deps.paths().askSessionsPath, JSON.stringify([who.handle]))
+    assert.match(await check() ?? '', /protected/)
+  })
+
   it('rejects an owner who moved, restarted or resumed since the worktree listing', async () => {
     const world = new FakeWorld()
     const deps = wiring({ cli: world.cli })
@@ -208,7 +222,12 @@ describe('manual retirement between driver passes', () => {
     world.sessions = [session('s1', { kind: 'chat', pane: 'p1' })]
     fs.writeFileSync(deps.paths().pausedPath, JSON.stringify({ agents: ['agent:local:p1'] }))
     const chat = { ...who, handle: undefined, kind: 'chat' as const, paneKey: undefined }
-    assert.ok((await retirementHolds(deps)).problem?.(chat, 'feat-x', TIP))
+    const paused = await retirementHolds(deps)
+    assert.match(paused.problem?.(chat, 'feat-x', TIP) ?? '', /moved/)
+    const current = { ...chat, paneKey: 'p1' }
+    assert.match(paused.problem?.(current, 'feat-x', TIP) ?? '', /paused/)
+    fs.writeFileSync(deps.paths().pausedPath, JSON.stringify({ agents: [] }))
+    assert.equal((await retirementHolds(deps)).problem?.(current, 'feat-x', TIP), null)
   })
 
   it('retains a pause bound to an earlier handle and reads questions without writing hold memory', async () => {
@@ -243,7 +262,20 @@ describe('manual retirement between driver passes', () => {
     const checks = await retirementHolds(deps)
     assert.equal(checks.sessionlessProblem?.(who.worktreePath), null)
     assert.equal(checks.requested?.(who.worktreePath, 'feat-x', TIP), true)
+    assert.equal(checks.requested?.(who.worktreePath + '/', 'feat-x', TIP), true)
     assert.equal(checks.requested?.(who.worktreePath, 'other', TIP), false)
+  })
+
+  it('reports the path and recovery for a bad record and keeps it untouched during a dry run', async () => {
+    const world = new FakeWorld()
+    const deps = wiring({ cli: world.cli })
+    const dir = driverPaths(deps.paths().stateDir).sessionsDir
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, 'broken.json')
+    fs.writeFileSync(file, '{')
+    const res = await retirementHolds(deps)
+    assert.ok('error' in res && res.error.includes(file) && /restore/i.test(res.error))
+    assert.equal(fs.readFileSync(file, 'utf8'), '{')
   })
 
   it('reads a fresh coordinator pause even before a pass, and holds when links are missing', async () => {

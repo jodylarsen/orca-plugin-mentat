@@ -187,7 +187,21 @@ function localRows(raw: unknown, key: 'worktrees' | 'terminals'): unknown {
   if (!isRecord(raw)) return raw
   const rows = raw[key]
   if (!Array.isArray(rows) || rows.length >= LIST_LIMIT) return raw
-  const local = rows.filter((row) => !isRecord(row) || row.hostId === undefined || row.hostId === LOCAL_HOST)
+  const local = rows.filter((row) => {
+    if (!isRecord(row) || !('hostId' in row) || row.hostId === LOCAL_HOST) return true
+    // Only a routable remote host can be ignored. A malformed row might hide a local blocker.
+    const host = row.hostId
+    const remote = typeof host === 'string' && /^(ssh|runtime):([^|\s]+)$/.exec(host)
+    if (remote) {
+      try {
+        const id = decodeURIComponent(remote[2])
+        if (id.trim() && !(remote[1] === 'runtime' && id === 'unresolved-owner')) return false
+      } catch {
+        // Bad percent encoding is an invalid host too.
+      }
+    }
+    throw new Error(`invalid host ID in local ${key} listing`)
+  })
   if (!local.length && rows.length && key === 'worktrees') throw new Error('worktree list is not local')
   return { ...raw, [key]: local }
 }
@@ -225,11 +239,11 @@ async function collect(deps: RetireDeps, request: RetireRequest, only?: string, 
   // Only the CLI needs a screen read here. The driver checks for a draft in its second look.
   const handles = attached.filter((w) => finished.some((f) => entryMatches('finished', f, [w])))
     .flatMap((w) => w.agents.flatMap((a) => a.live && a.address?.startsWith('term_') ? [a.address] : []))
+  const sessionHolds = attached.length ? await deps.sessionHolds?.(caller, [...new Set(worktrees.map((w) => w.repo.toLowerCase()))]) : undefined
   const drafts = new Set<string>()
   await inPool(handles, GIT_PARALLEL, async (handle) => {
     if (await readOwnerDraft(deps.cli, handle) !== false) drafts.add(handle)
   })
-  const sessionHolds = attached.length ? await deps.sessionHolds?.(caller, [...new Set(worktrees.map((w) => w.repo.toLowerCase()))]) : undefined
   return {
     worktrees,
     terminals,

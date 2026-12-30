@@ -134,8 +134,9 @@ export async function retirementHolds(deps: RoleDeps): Promise<NonNullable<Retir
   if ('error' in holds) return holds
   const { sources } = holds
   if (!links && (sources.pausedAgents.size || sources.pausedProjects.size)) return { error: 'pauses changed' }
-  const { records, errors } = listRecords(driverPaths(deps.paths().stateDir), null)
-  if (errors.length) return { error: `unreadable driver record: ${errorText(errors[0]).slice(0, 200)}` }
+  const paths = driverPaths(deps.paths().stateDir)
+  const { records, errors } = listRecords(paths, null)
+  if (errors.length) return { error: `unreadable driver record ${path.join(paths.sessionsDir, errorText(errors[0]).slice(0, 200))}. Restore it from a backup and retry.` }
   const occupied = new Set(sessions.map(({ identity }) => canonicalPath(identity.worktreePath)))
   const unacknowledged = new Set<string>()
   const exits = new Set<string>()
@@ -149,21 +150,26 @@ export async function retirementHolds(deps: RoleDeps): Promise<NonNullable<Retir
   }
   return {
     sources,
-    requested: (folder, branch, tip) => exits.has(exitKey(folder, branch, tip)),
-    sessionlessProblem: (folder) => {
+    requested: (folder, branch, tip) => exits.has(exitKey(canonicalPath(folder), branch, tip)),
+    sessionlessProblem: (worktree) => {
+      const folder = canonicalPath(worktree)
       if (occupied.has(folder)) return 'a session is now listed in the worktree'
       return unacknowledged.has(folder) ? 'a merge awaits acknowledgement' : null
     },
-    problem: (who, branch, tip) => {
-      const role = roleFact(who, roles)
-      if (role.supervisor || role.question || role.briefing || role.unknown) return 'a protected or unknown session role'
-      const own = records.find((r) => r.key === who.key)
-      if ((own && openMerges(own).length) || unacknowledged.has(who.worktreePath)) return 'a merge awaits acknowledgement'
-      if (own?.intent || (own?.work?.branch === branch && own.work.exitAskedTip === tip)) return 'driver action pending or cleanup already requested'
-      const current = sessions.filter((s) => s.identity.key === who.key)
-      if (current.length !== 1 || ownStateOf(current[0].agent) !== 'done') return 'the cleanup session is no longer finished'
-      const { identity } = current[0]
+    problem: (who, branch, tip, disconnected) => {
       const folder = canonicalPath(who.worktreePath)
+      const own = records.find((r) => r.key === who.key)
+      if ((own && openMerges(own).length) || unacknowledged.has(folder)) return 'a merge awaits acknowledgement'
+      if (own?.intent || (!disconnected && own?.work?.branch === branch && own.work.exitAskedTip === tip)) return 'driver action pending or cleanup already requested'
+      const current = sessions.filter((s) => s.identity.key === who.key)
+      if (disconnected) {
+        const terminal = terminalOf({ terminalHandle: who.handle }, listing.terminals)
+        if (!terminal || typeof terminal !== 'object' || !('connected' in terminal) || terminal.connected !== false) return 'terminal disconnect cannot be verified'
+      }
+      if (!(disconnected && !current.length) && (current.length !== 1 || ownStateOf(current[0].agent) !== 'done')) return 'the cleanup session is no longer finished'
+      const identity = current[0]?.identity ?? who
+      const role = roleFact(identity, roles)
+      if (role.supervisor || role.question || role.briefing || role.unknown) return 'a protected or unknown session role'
       if (sessions.some((s) => s.identity.key !== who.key && canonicalPath(s.identity.worktreePath) === folder)) return 'another session is in the worktree'
       if (identity.project !== who.project || addressOf(identity) !== addressOf(who) || who.paneKey !== identity.paneKey ||
           canonicalPath(identity.worktreePath) !== folder) return 'the cleanup session moved'

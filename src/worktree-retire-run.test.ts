@@ -137,6 +137,16 @@ describe('the driver retirement check', () => {
     }
   })
 
+  it('accepts an exact fast-forward merge only for the verified owner of a used branch', async () => {
+    const { d } = deps({ ps: ps([owned]), terminals: [LIVE_A] })
+    const read = d.gitView
+    for (const hasOwnWork of [true, false, null]) {
+      d.gitView = async (git, folder) => ({ ...await read(git, folder), liveBaseTip: TIP, baseRefTip: TIP, hasOwnWork })
+      assert.equal((await retirementProblem(d, who, 'a', TIP)) === null, hasOwnWork === true)
+      assert.ok(await retirementProblem(d, { ...who, sessionId: 'other' }, 'a', TIP))
+    }
+  })
+
   it('treats an empty pane as absent and checks any non-empty pane', async () => {
     for (const paneKey of ['', '   ', 'different']) {
       const { d } = deps({ ps: ps([{ ...WT_A, agents: [{ ...OWNER, paneKey }] }]), terminals: [LIVE_A] })
@@ -230,8 +240,41 @@ describe('runRetirement', () => {
     }
   })
 
+  it('rechecks the draft after the last slow session read', async () => {
+    const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [OWNER] }, WT_ME]), terminals: [LIVE_A] })
+    d.supervisorHandle = () => 'term_sup'
+    let checked = 0
+    d.sessionHolds = () => { checked++; return undefined }
+    const cli = d.cli
+    d.cli = async (args) => args[1] === 'read' && checked >= 3 ? { terminal: { source: 'screen', draft: 'wait' } } : cli(args)
+    const result = await apply(d, { finished: ['p/a'] })
+    assert.match(result.report, /draft/)
+    assert.ok(!calls.cli.some((a) => a[1] === 'send'))
+  })
+
+  it('refuses malformed host IDs without filtering out potential blockers', async () => {
+    for (const hostId of [null, '', '  ', false, 4, 'local ', 'ssh:', 'runtime:%zz']) {
+      await assert.rejects(dry(deps({ terminals: [{ ...LIVE_A, hostId }] }).d), /host/i)
+      await assert.rejects(dry(deps({ ps: ps([WT_ME, { ...WT_A, hostId }]) }).d), /host/i)
+    }
+  })
+
+  it('directly retires only explicitly finished, proven disconnected terminal sessions', async () => {
+    const gone = { ...OWNER, hasLivePty: false }
+    for (const terminal of [{ ...LIVE_A, connected: false }, LIVE_A, undefined]) {
+      const { d } = deps({ ps: ps([{ ...WT_A, agents: [gone] }, WT_ME]), terminals: terminal ? [terminal] : [] })
+      assert.match((await dry(d)).report, /KEEP.*p\/a/)
+      const named = await dry(d, { finished: ['p/a'] })
+      assert.match(named.report, terminal?.connected === false ? /RETIRE p\/a/ : /KEEP.*p\/a/)
+      const result = await apply(d, { finished: ['p/a'] })
+      assert.equal(result.applied.some((a) => a.removed), terminal?.connected === false)
+    }
+    const unknown = deps({ ps: ps([{ ...WT_A, agents: [{ ...gone, hasLivePty: undefined }] }, WT_ME]), terminals: [{ ...LIVE_A, connected: false }] })
+    assert.match((await dry(unknown.d, { finished: ['p/a'] })).report, /KEEP.*p\/a/)
+  })
+
   it('keeps unrelated local work when a listing also contains a paired host', async () => {
-    const { d } = deps({ ps: ps([WT_A, { ...WT_A, hostId: 'paired' }, WT_ME]), terminals: [{ ...LIVE_A, hostId: 'paired' }] })
+    const { d } = deps({ ps: ps([WT_A, { ...WT_A, hostId: 'runtime:paired' }, WT_ME]), terminals: [{ ...LIVE_A, hostId: 'runtime:paired' }] })
     assert.match((await dry(d)).report, /RETIRE p\/a/)
   })
 

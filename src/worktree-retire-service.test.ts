@@ -82,7 +82,7 @@ describe('mentat.retireWorktrees', () => {
   })
 
   it('releases the receipt only for a definite refusal', async () => {
-    for (const error of [new OrcaCliError('refused', 'denied'), new OrcaCliError('timed out', 'timeout'), new Error('no reply')]) {
+    for (const error of [new OrcaCliError('refused', 'denied'), new OrcaCliError('timed out', 'timeout'), new OrcaCliError('socket hang up', 'ECONNRESET'), new OrcaCliError('malformed reply', ''), new Error('no reply')]) {
       const { handler } = service({ chat: true, sendError: error })
       const result = await handler({ callerPath: '/w/me', apply: true, planHash: await hashOf(handler) }, CLI_CONTEXT)
       assert.equal(result.ok, false)

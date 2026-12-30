@@ -352,7 +352,7 @@ describe('parsing orca output', () => {
   it('reads worktree ps rows', () => {
     const rows = parseWorktrees({ worktrees: [row(), row({ worktreeId: 'r::/p/b', path: '/p/b', isMainWorktree: true, branch: '', agents: [] })] })
     assert.equal(rows[0].branch, 'feat/x')
-    assert.deepEqual(rows[0].agents, [{ state: 'done', live: true }, { state: 'working', live: false }])
+    assert.deepEqual(rows[0].agents, [{ state: 'done', live: true }, { state: 'working', live: undefined }])
     assert.equal(rows[1].isMain, true)
   })
 
