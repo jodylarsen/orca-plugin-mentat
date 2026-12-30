@@ -210,30 +210,52 @@ export function readReviewedHead(file: string): { ok: true; head: string } | { o
   }
 }
 
+/** What is at the completion mark's name: nothing, a mark of this tool, something else, or something that cannot be looked at. */
+export type MarkState = { kind: 'absent' | 'ours' | 'foreign' } | { kind: 'unreadable'; code: string }
+
 /**
- * Whether `f` is absent or holds exactly what `finishResult` writes there. Never follows a link, and
- * reads at most a few bytes from one open file, so a swap after the check changes nothing. Any failure
- * to look other than "not there" counts as not ours.
+ * Look at `f`. A link is foreign on every platform (`lstat` first, since `O_NOFOLLOW` does not exist on
+ * Windows), the file is opened once and read to its end through that descriptor (never more than a few
+ * bytes, and a short read is read on), so that what is judged is what was read. Only "not there" is
+ * absent: any other failure to look is `unreadable`, never absent.
  */
-function isOurMark(f: string): boolean {
+export function markState(f: string): MarkState {
+  try {
+    const st = fs.lstatSync(f)
+    if (st.isSymbolicLink() || !st.isFile()) return { kind: 'foreign' }
+  } catch (err: any) {
+    return err?.code === 'ENOENT' || err?.code === 'ENOTDIR' ? { kind: 'absent' } : { kind: 'unreadable', code: String(err?.code || err) }
+  }
   let fd: number
   try {
     fd = fs.openSync(f, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
   } catch (err: any) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return true
-    // A link (ELOOP) or anything else that cannot be looked at is not ours, whether or not it is a link.
-    return false
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return { kind: 'absent' }
+    return err?.code === 'ELOOP' ? { kind: 'foreign' } : { kind: 'unreadable', code: String(err?.code || err) }
   }
   try {
-    if (!fs.fstatSync(fd).isFile()) return false
+    if (!fs.fstatSync(fd).isFile()) return { kind: 'foreign' }
     const buf = Buffer.alloc(65)
-    const n = fs.readSync(fd, buf, 0, 65, 0)
-    return n <= 64 && DONE_RE.test(buf.toString('utf8', 0, n))
-  } catch {
-    return false
+    let n = 0
+    while (n < buf.length) {
+      const got = fs.readSync(fd, buf, n, buf.length - n, n)
+      if (got === 0) break // the end of the file
+      n += got
+    }
+    return n <= 64 && DONE_RE.test(buf.toString('utf8', 0, n)) ? { kind: 'ours' } : { kind: 'foreign' }
+  } catch (err: any) {
+    return { kind: 'unreadable', code: String(err?.code || err) }
   } finally {
     fs.closeSync(fd)
   }
+}
+
+/** Throws unless nothing, or a mark of this tool, is at `f`. */
+function requireOurMark(f: string): void {
+  const state = markState(f)
+  if (state.kind === 'absent' || state.kind === 'ours') return
+  if (state.kind === 'unreadable') throw new Error(`cannot check ${f} (${state.code}), so nothing was removed: name another --result-file`)
+  throw new Error(`${f} is there and is not a completion mark of a review, so nothing was removed: name another --result-file`)
 }
 
 /**
@@ -245,8 +267,12 @@ export function clearResultFile(file: string): void {
   // The completion marker's name is only reserved by this tool, so a file there that is not one of its
   // marks (a configuration file named `<result>.done`, say) is someone else's: refuse BEFORE removing
   // anything, so that a refusal leaves the earlier result and everything else as it was.
-  if (!isOurMark(file + DONE_SUFFIX)) throw new Error(`${file + DONE_SUFFIX} is there and is not a completion mark of a review, so nothing was removed: name another --result-file`)
+  requireOurMark(file + DONE_SUFFIX)
   for (const f of [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX]) {
+    // Look again right before the mark itself goes: whatever was put there since the first look is not ours to remove.
+    // (Another process of the same user that swaps a file in this very moment cannot be told from the owner's own edit: this narrows the
+    // window and removes no boundary, and nothing outside the result file's own folder is ever touched.)
+    if (f === file + DONE_SUFFIX) requireOurMark(f)
     let why = ''
     try {
       fs.rmSync(f, { force: true })

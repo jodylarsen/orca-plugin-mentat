@@ -11,7 +11,7 @@ import { afterEach, describe, it } from 'node:test'
 import * as prReview from './pr-review'
 import type { FetchFn, ProcessOutcome } from './pr-review'
 import { applyReviewProcess, defaultReviewProcess } from './pr-review-process'
-import { clearResultFile, HEAD_SUFFIX, DONE_SUFFIX, HEARTBEAT_MS, HEARTBEAT_SUFFIX, finishResult, readEnd, readReviewedHead, writeReviewedHead, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
+import { clearResultFile, markState, HEAD_SUFFIX, DONE_SUFFIX, HEARTBEAT_MS, HEARTBEAT_SUFFIX, finishResult, readEnd, readReviewedHead, writeReviewedHead, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
 import { EXIT, runPrReview, type RunDeps } from './pr-review-run'
 
 const tempDirs: string[] = []
@@ -296,6 +296,41 @@ describe('result file: the shell entry', () => {
     assert.equal(fs.readFileSync(target, 'utf8'), `${process.pid} 12345\n`)
   })
 
+  it('judges the whole of a mark: a valid-looking first line followed by more data is foreign, and a short read is read on', () => {
+    const dir = tempDir()
+    const f = path.join(dir, 'x.done')
+    fs.writeFileSync(f, `${process.pid} 12345\n{"more":"configuration"}\n`)
+    assert.equal(markState(f).kind, 'foreign')
+    fs.writeFileSync(f, `${process.pid} 12345\n`)
+    assert.equal(markState(f).kind, 'ours')
+    // a read that returns one byte at a time still sees the whole file
+    const real = nodeFs.readSync
+    const spy = (fd: number, buf: NodeJS.ArrayBufferView, off: number, len: number, pos: number | null) => real(fd, buf as Buffer, off, Math.min(1, len), pos)
+    ;(nodeFs as any).readSync = spy
+    try {
+      assert.equal(markState(f).kind, 'ours')
+      fs.writeFileSync(f, `${process.pid} 12345\nextra`)
+      assert.equal(markState(f).kind, 'foreign', 'a short first read does not hide what follows')
+    } finally {
+      ;(nodeFs as any).readSync = real
+    }
+    assert.equal(markState(path.join(dir, 'nothing.done')).kind, 'absent')
+    assert.equal(markState(dir).kind, 'foreign', 'a folder is not a mark')
+  })
+
+  it('says it could not look, and not that a foreign file is there, when the mark cannot be looked at', () => {
+    const dir = tempDir()
+    const sub = path.join(dir, 'sub')
+    fs.mkdirSync(sub)
+    fs.chmodSync(sub, 0o000)
+    try {
+      if (process.getuid?.() === 0) return
+      assert.throws(() => clearResultFile(path.join(sub, 'review')), /cannot check .*review\.done \((EACCES|EPERM)\), so nothing was removed/)
+    } finally {
+      fs.chmodSync(sub, 0o700)
+    }
+  })
+
   it('refuses when the completion mark cannot be looked at, instead of taking that for absence', () => {
     const dir = tempDir()
     const sub = path.join(dir, 'sub')
@@ -304,7 +339,7 @@ describe('result file: the shell entry', () => {
     fs.chmodSync(sub, 0o000)
     try {
       if (process.getuid?.() === 0) return // root can look anyway
-      assert.throws(() => clearResultFile(path.join(sub, 'review')), /not a completion mark|still there/)
+      assert.throws(() => clearResultFile(path.join(sub, 'review')), /cannot check|not a completion mark|still there/)
     } finally {
       fs.chmodSync(sub, 0o700)
     }
