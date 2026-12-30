@@ -492,7 +492,7 @@ variable assignments in front of a command, `sudo`, `doas`, `env`, `command`, `b
 the left, a value written onto its option included), every `-exec`, `-execdir`, `-ok` and `-okdir` of
 `find`, git's own options before the command (`-C dir`, `-c`, `--git-dir`, ...), a path in front of
 the program (`/usr/bin/git`), its name in any case of letters and with a Windows ending (`Git.EXE`,
-`git.cmd`), `coproc`, and the text given to `bash`/`sh`/`zsh`/`dash`/`ksh` `-c` and to `eval` (after `--` or `-` too),
+`git.cmd`), and the text given to `bash`/`sh`/`zsh`/`dash`/`ksh` `-c` and to `eval` (after `--` or `-` too),
 to eight levels. Which word after `-c` is the script depends on the options between, so every word
 after `-c` is judged as a script. Commands inside `$( )`, backticks, `<( )` and `${ }` are judged too, also those in
 the text of a here-document whose end word is not quoted. A `<<` inside `$(( ))` or `(( ))` is a
@@ -510,19 +510,35 @@ syntax of its own. After several reviews that each found another spelling of tha
 `git$(x) push`, `--force$X`, `{git,} push --force`), the guard no longer tries to tell the harmless
 ones from the others. A text counts as not read when:
 
-- it holds a `$`, a backtick or a `{` anywhere, or the word `case` (also across a joined line);
-- a git subcommand, or a word of a git command that starts with `-` or `+`, holds a pattern
-  character (`git push --forc?`: refused at once, without the search; in an option of `rm` it is
-  `rm-unjudged`);
-- the program name of one of its commands holds a pattern (`/usr/bin/gi? push --force`: it may be
-  any program; `[` and `[[` are no pattern);
-- or the reader could not read it to its end: a quote, a bracket, a `${` or a here-document without
+- it holds a `$`, a backtick or a `{` anywhere, or the word `case` or `coproc` (also across a
+  joined line): `coproc` runs what follows in a shell of its own, after an optional name, so what
+  stands behind it is not judged as a command and no folder is certain for a relative `rm -rf`;
+- the program name of one of its commands holds a pattern, braces or an expansion
+  (`/usr/bin/gi? push --force`, `r$()m -rf /tmp/x`: it may be any program; `[` and `[[` are no
+  pattern).
+
+Three shapes are refused at once, without the search, because a name in them is built when the
+command runs and the search could not find it:
+
+- a git subcommand, or a word of a git command that starts with `-` or `+`, with a pattern
+  character, or with an expansion or braces in its name (the part before `=`): `git push --forc?`,
+  `git sta$()sh`, `git reset --$()hard` (`not-read`). In an option of `rm`, in front of `--`, a
+  pattern is `rm-unjudged`;
+- a command whose program name is built and that has another built word (`git$() pu$()sh --force`,
+  `r{m,} -r{f,} /tmp/x`): `not-read`;
+- a setting or a variable whose name is built: `git config core.hooksPat? ...`,
+  `git -c core.hooks$()Path=...`, `export GIT_CON$()FIG_GLOBAL=...`, also after `env` and `declare`
+  (`hooks-override`).
+
+A text also counts as not read when the reader could not read it to its end:
+
+- a quote, a bracket, a `${` or a here-document without
   its end, a bracket that closes nothing or the wrong thing, a bracket written onto a word (`!(x)`),
   an escape in `$'...'` it does not know, or shells nested deeper than it follows.
 
 What the reader did read is judged by the rules as usual, and a refusal there stands. If none comes
 of that, the whole text of a command that is not read is searched for the names the rules refuse:
-`rm` with recursive and force letters (any program, when a program name holds a pattern), `push`
+`rm` in any case of letters and with a Windows ending, with recursive (also `--r`) and force letters (any program, when a program name is built), `push`
 with `-f`, `--for...` or a `+`, `commit` or `am` with `-n`, `--ha...`, `--no-veri...`, `stash`,
 `hooksPath`, `GIT_CONFIG`. The search skips nothing: quoted text, comments and the text of
 here-documents are searched too. Quotes and backslashes are taken out first, a backtick and a
@@ -625,6 +641,9 @@ The opposite also happens: a refusal of a harmless command. Known cases:
     and the commit written out go on (`git stash push -u -m wip-1234`, `git stash apply 0123abc`);
   - an `rm -rf` that the rule itself allows, beside anything with `$` or `{`: `rm -rf build && echo
     $?`, `{ rm -rf build; }`, `x=$(ls) && rm -rf build`. Run the `rm -rf` as a command of its own;
+  - a git option or subcommand with a variable written onto it (`git commit -m"$MSG"`, `git "$@"`;
+    write `-m "$MSG"` with a space), and a program given by a variable with another word that is
+    built (`"$EDITOR" "$file"`, `$CMD "$@"`);
   - a mention in an `echo`, a comment or a here-document: ``echo `date` # then git stash``,
     `echo "${x:-git push --force}"`, `git stash list | awk '{print $1}'`.
 - `bash -c '...' name "<text that names a refused command>"`: every word after `-c` is judged.

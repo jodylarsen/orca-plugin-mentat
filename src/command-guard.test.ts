@@ -1542,16 +1542,75 @@ describe('the command guard hook as Claude Code runs it', () => {
     expectAll(['rm -rf /work/other/*'], null, { ...place, worktreeAt: () => '/work' } as Parameters<Judge>[1])
     expectAll(['rm -rf /work/store/git/objects', 'rm -rf /work/STORE', 'rm -rf /work/store/GIT', 'rm -rf /work/store/*', 'rm -rf /work/store/g?t', 'rm -rf /work/STO*'], 'rm-outside', { ...place, worktreeAt: () => '/work' } as Parameters<Judge>[1])
   })
-  it('takes coproc for a word in front of a command, and a program name in any case and with a Windows ending', () => {
-    expectAll(['coproc git push --force', 'GIT push --force', 'Git.EXE push --force', 'git.cmd push --force', 'git.bat push -f', 'C:/tools/GIT.COM push --force', 'SUDO Git push --force', 'BASH -c "git push --force"'], 'force-push')
-    expectAll(['coproc rm -rf /tmp/x', 'RM -rf /tmp/x', 'Rm.exe -rf /tmp/x', 'ENV rm -rf /tmp/x'], 'rm-outside')
-    expectAll(['Git.exe stash', 'coproc GIT stash'], 'stash')
-    expectAll(['coproc ls', 'GIT status', 'git.cmd push', 'RM -rf build'], null)
+  it('does not read a command behind coproc, and loses the folder there', () => {
+    expectAll(
+      [
+        'coproc P if git push --force; then :; fi',
+        'coproc P while git reset --hard; do :; done',
+        'coproc P until rm -rf /tmp/x; do :; done',
+        'coproc P if git commit --no-verify -m x; then :; fi',
+        'coproc P if git stash; then :; fi',
+        'coproc git push --force',
+        'coproc rm -rf /tmp/x',
+        'coproc GIT stash',
+        'co\\\nproc P if git push --force; then :; fi'
+      ],
+      'not-read'
+    )
+    expectAll(['coproc cd /work/tree && rm -rf build', 'coproc ls; rm -rf build'], 'rm-unjudged', { cwd: '/work/other', roots: ['/work/other'], home: null })
+    // An rm -rf that the rule lets through is still named in a text with coproc.
+    expectAll(['rm -rf build; coproc ls', 'coproc ls; rm -rf /work/other/build'], 'not-read', { cwd: '/work/other', roots: ['/work/other'], home: null })
+    expectAll(['coproc ls', 'coproc P while read line; do echo x; done', 'coproc ls; rm -r build'], null)
+  })
+
+  it('finds an expansion inside a name: in a git subcommand or option, and in a program name', () => {
+    expectAll(['git sta$()sh', 'git pu$()sh --force', 'git reset --$()hard', 'git commit --no-ver$()ify -m x', 'git st$@ash', 'git pu`true`sh --force', 'git pu{s,}h --force', 'git push +$b', 'git $SUB --force'], 'not-read')
+    expectAll(['r$()m -rf /tmp/x', 'r${x}m -rf /tmp/x', '$X -rf /tmp/x', 'sudo r$()m -r -f /tmp/x'], 'not-read')
+    expectAll(['"$EDITOR" file', '$(which node) script.js', 'git commit --message="$MSG"', 'git log --format="%H $x"', "git log -S'$var'", 'git push origin "$BRANCH"', '$RUNNER -r file'], null)
+  })
+
+  it('refuses a command whose program name and another word are both built when it runs', () => {
+    expectAll(
+      ['git$() push --fo$()rce', 'r$()m -r$()f /tmp/x', 'git$() pu$()sh --force', 'git$() sta$()sh', 'gi{t,} pu{s,}h --force', 'r{m,} -r{f,} /tmp/x', 'sudo r$()m -$()rf /tmp/x', 'bash -c "git$() pu$()sh --force"', 'ev$()al "git pu$()sh --force"', '/bin/r? -r$()f /tmp/x'],
+      'not-read'
+    )
+    expectAll(['r{m,} -rf /tmp/x', 'gi{t,} push --force', "ev$()al 'git push --force'"], 'not-read')
+    expectAll(['export GIT_CON$()FIG_GLOBAL=/tmp/x', 'env GIT_CON$()FIG_COUNT=1 git commit -m x', 'declare -x GIT_CON{FIG,}_COUNT=1', 'env -i GIT_CON`true`FIG_COUNT=1 git commit -m x'], 'hooks-override')
+    expectAll(['"$EDITOR" file', '$(which node) script.js', './scripts/*.sh --verbose', 'export PATH="$PATH:/opt/bin"', 'env FOO=$BAR make', 'local x=$1', 'export $(cat .env)'], null)
+  })
+
+  it('finds rm under the names a program has on Windows, options by their short forms, and an option after a variable on two lines', () => {
+    expectAll(['rm.exe {-rf,} /tmp/x', 'rm.exe $X-rf /tmp/x', 'RM$(true) -rf /tmp/x', '{RM,} -rf /tmp/x', 'Rm.CMD {-rf,} /tmp/x'], 'not-read')
+    expectAll(['rm --r {-f,} /tmp/x', 'rm$(true) --r -f /tmp/x', '/bin/r? --r -f /tmp/x', 'git$(true) push -4f', 'git push {-4f,}', 'git push {-6f,}', 'git$(true) am -3n', 'git am {-3n,}', '{git,} PUSH --force', 'git$(true) Stash'], 'not-read')
+    expectAll(['git push origin main $X\\\nY-f', 'git push origin main $\\\nX-f', 'rm $X\\\nY-rf /tmp/x', 'git commit $X\\\nY-n -m x', 'git push origin $X\\\nY+main'], 'not-read')
+  })
+
+  it('follows a cd only as it is written, and no other casing of it', () => {
+    const elsewhere = { cwd: '/work/other', roots: [WORKTREE], home: null }
+    expectAll(['CD /work/tree && rm -rf build', 'Cd /work/tree && rm -rf build', '/usr/bin/cd /work/tree && rm -rf build', 'PUSHD /work/tree && rm -rf build'], 'rm-unjudged', elsewhere)
+    expectAll(['cd /work/tree && rm -rf build'], null, elsewhere)
+  })
+
+  it('refuses a setting name with a pattern or an expansion in it', () => {
+    expectAll(['git config core.hooksPat? /tmp/hooks', 'git -c core.hooksPat?=hooks commit -m x', 'git config core.hooks[P]ath /tmp/h', 'git --config-env=core.hooksPat?=X commit -m x', 'git --config-env core.h*=X commit -m x', 'git config set core.* /tmp/h', 'git -c core.{hooksPath,x}=/tmp/h commit -m x'], 'hooks-override')
+    expectAll(['git config user.name "A B"', 'git -c color.ui=always log', 'git config core.editor "vim *"', "git -c 'user.name=a?b' commit -m x", 'git config --get core.hooksPat?', 'git -c core.pager=les? log', 'git config core.pager les?'], null)
+  })
+
+  it('takes a word behind -- of rm for a path, not for an option', () => {
+    expectAll(['rm -- -backup*', 'rm -rf -- -backup*', 'rm -rf -- -x?'], null)
+    expectAll(['rm -r? -- x'], 'rm-unjudged')
+  })
+
+  it('takes a program name in any case and with a Windows ending', () => {
+    expectAll(['GIT push --force', 'Git.EXE push --force', 'git.cmd push --force', 'git.bat push -f', 'C:/tools/GIT.COM push --force', 'SUDO Git push --force', 'BASH -c "git push --force"'], 'force-push')
+    expectAll(['RM -rf /tmp/x', 'Rm.exe -rf /tmp/x', 'ENV rm -rf /tmp/x'], 'rm-outside')
+    expectAll(['Git.exe stash'], 'stash')
+    expectAll(['GIT status', 'git.cmd push', 'RM -rf build'], null)
   })
 
   it('refuses a pattern character in a git subcommand or option, and in an option of rm', () => {
     expectAll(['git push --forc?', 'git pus? --force', 'git push -?', 'git -C . pus? --force', 'git push origin +mai*', 'git reset --har[d]', 'git stas*', 'git commit -? -m x', 'sudo git push --forc?'], 'not-read')
-    assert.match(rules.judgeCommand('git push --forc?', PLACE)?.reason ?? '', /pattern character in a git subcommand or option/)
+    assert.match(rules.judgeCommand('git push --forc?', PLACE)?.reason ?? '', /pattern character or an expansion in a git subcommand or option/)
     expectAll(['rm -r? /tmp/x', 'rm -r? build', 'rm -[r]f build', 'rm -r -* build'], 'rm-unjudged')
     expectAll(['git add src/*.ts', "git log -- 'docs/*'", 'git log -- docs/*', 'rm -rf build/*', "git push '--forc?'", 'git grep -e "a*" -- src', 'rm -r "-?"'], null)
   })

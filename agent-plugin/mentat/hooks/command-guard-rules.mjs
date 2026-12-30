@@ -31,7 +31,7 @@ const REASONS = {
   'rm-unjudged':
     'the guard cannot be certain from the text what this `rm -rf` removes: a path holds a variable, a command substitution, braces, `~user`, a pattern before its last part or `..` behind a name; an option holds a pattern character; the paths come from `xargs` or `find`; or the folder it runs in is not certain (a `cd` that is not a plain one joined to the `rm` by `&&` alone, a loop, `source`). Run it as a command of its own with a literal path inside the worktree: an absolute one, or `cd <folder> && rm -rf <name>`.',
   'not-read':
-    'this command holds `$`, a backtick, `{` or `case` (or a program name with a pattern, or a pattern character in a git subcommand or option, or something the guard could not read to its end), with which a shell builds words that the guard cannot see, and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run the part that looks refused as a plain command of its own with literal words, so that it can be judged by its rule; put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`); for a stash use a literal tag (`git stash push -u -m wip-1234`) and the commit of the entry written out (`git stash apply <sha>`).'
+    'this command holds `$`, a backtick, `{` or `case` (or `coproc`, a program name with a pattern, a pattern character or an expansion in a git subcommand or option, or something the guard could not read to its end), with which a shell builds words that the guard cannot see, and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run the part that looks refused as a plain command of its own with literal words, so that it can be judged by its rule; put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`); for a stash use a literal tag (`git stash push -u -m wip-1234`) and the commit of the entry written out (`git stash apply <sha>`).'
 }
 
 /**
@@ -52,10 +52,11 @@ const bare = (source) => withJoins(source).replace(/\\/g, '').replace(new RegExp
 
 /**
  * What makes a text unread whatever the reader made of it: a character with which a shell builds words when
- * it runs (`$`, a backtick, `{`), anywhere in the raw text, or the word `case`, looked for on `withJoins`.
+ * it runs (`$`, a backtick, `{`), anywhere in the raw text, or the word `case` or `coproc`, whose syntax is
+ * not read, looked for on `withJoins`.
  */
 const BUILDS_WORDS = /[$`{]/
-const CASE = new RegExp(`(^|[^\\w.-])${spelled('case')}($|[^\\w.-])`)
+const CASE = new RegExp(`(^|[^\\w.-])(${spelled('case')}|${spelled('coproc')})($|[^\\w.-])`)
 const notAsAShell = (text) => BUILDS_WORDS.test(text) || CASE.test(withJoins(text))
 
 /**
@@ -68,11 +69,13 @@ function namesRefused(source, anyProgram = false) {
   const has = (name, flags = '') => new RegExp(spelled(name), flags).test(text)
   // An option or a `+` counts after anything that is not part of a word (`)-f`, `{-f`) and after a variable
   // (`$X-f`), which may be empty; not inside a word (`clean-ff`).
-  const AFTER = '(^|[^\\w-]|\\$\\w*)'
-  const option = (letters) => new RegExp(`${AFTER}-[A-Za-z${JOIN}]*[${letters}]`).test(text)
-  const word = (name) => new RegExp(`(^|[^\\w.-])${spelled(name)}($|[^\\w.-])`).test(text)
-  // `anyProgram`: the program name holds a pattern and may be `rm`.
-  if ((anyProgram || word('rm')) && (option('rR') || has('--rec')) && (option('f') || has('--f'))) return true
+  const AFTER = `(^|[^\\w-]|\\$[\\w${JOIN}]*)`
+  // A group of short options may hold digits (`-4f`, `-3n`).
+  const option = (letters) => new RegExp(`${AFTER}-[A-Za-z0-9${JOIN}]*[${letters}]`).test(text)
+  // A name counts in any case of letters; a wrong match only refuses.
+  const word = (name, ending = '') => new RegExp(`(^|[^\\w.-])${spelled(name)}${ending}($|[^\\w.-])`, 'i').test(text)
+  // `anyProgram`: a program name holds a pattern or an expansion and may be `rm`. `--r` is enough for `--recursive`.
+  if ((anyProgram || word('rm', '(\\.(exe|cmd|bat|com))?')) && (option('rR') || has('--r')) && (option('f') || has('--f'))) return true
   if (word('push') && (option('f') || has('--for') || new RegExp(`${AFTER}\\+[^\\s]`).test(text))) return true
   if ((word('commit') || word('am')) && option('n')) return true
   return has('--ha') || has('--no-veri') || has('GIT_CONFIG') || has('hookspath', 'i') || word('stash')
@@ -83,7 +86,7 @@ const SHELLS = ['bash', 'sh', 'zsh', 'dash', 'ksh']
 const COMPOUND_OPEN = ['if', 'while', 'until', 'for', 'select', 'case', '{']
 const COMPOUND_CLOSE = ['fi', 'done', 'esac', '}']
 /** The words in front of a command that are not its name. */
-const RESERVED = ['{', '!', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'coproc']
+const RESERVED = ['{', '!', 'if', 'then', 'else', 'elif', 'do', 'while', 'until']
 const DECLARATIONS = ['export', 'declare', 'typeset', 'local', 'readonly']
 /** Programs that run the command that follows their own options: the short options of each that take a value. */
 const WRAPPERS = { sudo: 'ughpCDRTUrt', doas: 'uC', env: 'uCS', command: '', builtin: '', exec: 'a', time: '', nohup: '', setsid: '', nice: 'n', ionice: 'cnp', stdbuf: 'ioe', timeout: 'sk', xargs: 'InPLsaEd' }
@@ -106,6 +109,11 @@ function assignedName(word) {
 }
 /** The variable an argument of `env` or `export` names, quoted or not, or ''. */
 const namedVariable = (word) => /^([A-Za-z_][A-Za-z0-9_]*)(\+?=|$)/.exec(word.text)?.[1] ?? ''
+
+/** Whether a shell builds the word when it runs: from an expansion, braces or a pattern. */
+const isBuilt = (word) => word.dynamic || word.brace || word.globs.length > 0
+/** Whether a word assigns to a variable whose name is built when the command runs: it may be one of git's. */
+const hasBuiltName = (word) => word !== undefined && (word.dynamic || word.brace) && word.text.includes('=') && /[$`{]/.test(word.text.split('=')[0])
 
 /** Takes note of a variable the command sets that changes what a path or a `cd` means. */
 function noteVariable(name, place) {
@@ -183,8 +191,12 @@ function judgeSimple(words, shell, depth, fromInput = false) {
       rest = rest.slice(1)
     }
     if (rest.length === 0) return null
-    // A program name with a pattern may be any program: the search of the whole text judges the command.
-    if (rest[0].globs.length > 0 && !['[', '[['].includes(rest[0].text)) place.ledger.anyProgram = true
+    // A program name with a pattern, braces or an expansion may be any program: the search of the whole text
+    // judges the command. With another word that is built as well there is nothing left to search for.
+    if (isBuilt(rest[0]) && !['[', '[['].includes(rest[0].text)) {
+      place.ledger.anyProgram = true
+      if (rest.slice(1).some(isBuilt)) return { rule: 'not-read', words: rest }
+    }
     const name = programOf(rest[0])
     const args = rest.slice(1)
     const refused = (rule) => (rule ? { rule, words: rest } : null)
@@ -205,7 +217,7 @@ function judgeSimple(words, shell, depth, fromInput = false) {
       if (name === 'command' && /^-[vV]+$/.test(args[0]?.text ?? '')) return null
       const wrapped = afterWrapper(name, args)
       const variables = name === 'env' ? wrapped.own.map(namedVariable) : []
-      if (variables.some(isGitConfigName)) return refused('hooks-override')
+      if (variables.some(isGitConfigName) || (name === 'env' && hasBuiltName(wrapped.rest[0]))) return refused('hooks-override')
       // What a program starts cannot move the shell, and what it starts elsewhere runs in a folder not followed.
       if (!IN_SHELL.includes(name)) place = placeOfChild(place, wrapped.moved ? { cwd: null, lost: true } : {})
       for (const variable of variables) noteVariable(variable, place)
@@ -213,7 +225,7 @@ function judgeSimple(words, shell, depth, fromInput = false) {
       rest = wrapped.rest
     } else if (DECLARATIONS.includes(name)) {
       for (const variable of args.map(namedVariable)) noteVariable(variable, place)
-      return refused(args.some((word) => isGitConfigName(namedVariable(word))) ? 'hooks-override' : null)
+      return refused(args.some((word) => isGitConfigName(namedVariable(word)) || hasBuiltName(word)) ? 'hooks-override' : null)
     } else if (name === 'git') return refused(judgeGit(args))
     else if (name === 'rm') {
       const found = judgeRm(args, place, fromInput)
@@ -228,11 +240,16 @@ function judgeSimple(words, shell, depth, fromInput = false) {
     } else if (['cd', 'chdir', 'pushd', 'popd'].includes(name)) {
       const earlier = place.compound > 0 ? place.loopRemoval : null
       // A `cd` with a substitution or a redirection runs that before it moves: not followed.
-      const plain = name === 'cd' && !negated && place.compound === 0 && !place.redirected && !words.some((word) => word.dynamic)
+      // Only `cd` as it is written is the shell's own: another casing may be a program, which moves nothing.
+      const plain = rest[0].text === 'cd' && !negated && place.compound === 0 && !place.redirected && !words.some((word) => word.dynamic)
       if (plain && place.top && place.ledger.leading && (place.before === '' || place.before === '&&')) place.ledger.cds++
       else place.ledger.moves++
       changeFolder(name, args, place, plain && !UNSURE_JOINS.includes(place.before))
       return earlier
+    } else if (name === 'coproc') {
+      // It runs what follows in a shell of its own, after an optional name: not read, and no folder is certain.
+      loseFolder(place)
+      return null
     } else if (['source', '.', 'trap', 'alias'].includes(name)) {
       // What a file runs is not in the text, nor when a trap or an alias runs: each may change folder.
       place.moves++

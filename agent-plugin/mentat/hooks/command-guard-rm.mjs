@@ -133,8 +133,9 @@ function judgePath(word, place) {
  */
 export function judgeRm(words, place, fromInput) {
   if (place.roots === null) return { rule: null, relative: false }
-  // A pattern in an option may become another option when a file has the name.
-  if (words.some((word) => word.text.startsWith('-') && (word.globs ?? []).length > 0)) return { rule: 'rm-unjudged', relative: false }
+  // A pattern in an option (a word in front of `--`) may become another option when a file has the name.
+  const end = words.findIndex((word) => word.text === '--')
+  if (words.slice(0, end === -1 ? words.length : end).some((word) => word.text.startsWith('-') && (word.globs ?? []).length > 0)) return { rule: 'rm-unjudged', relative: false }
   const options = readOptions(words)
   const isRecursive = options.short.has('r') || options.short.has('R') || options.long.some((name) => isAbbreviation(name, '--recursive', 3))
   const isForced = options.short.has('f') || options.long.some((name) => isAbbreviation(name, '--force', 3))

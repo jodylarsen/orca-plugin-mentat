@@ -64,7 +64,9 @@ const HOOKS_SETTING = 'core.hookspath'
 function overridesHooks(setting) {
   if (!setting) return false
   const name = setting.text.split('=')[0]
-  return name.toLowerCase() === HOOKS_SETTING || (setting.dynamic && /[$`]/.test(name))
+  // A name with a pattern or an expansion in it may become that of the hooks folder.
+  const isBuilt = ((setting.dynamic || setting.brace) && /[$`{]/.test(name)) || (setting.globs ?? []).some((at) => at >= 0 && at < name.length)
+  return name.toLowerCase() === HOOKS_SETTING || isBuilt
 }
 
 /** `git config`: setting the hooks folder, or a setting whose name cannot be read, is refused. */
@@ -103,14 +105,16 @@ export function judgeGit(words) {
   for (; index < words.length && words[index].text.startsWith('-'); index++) {
     const text = words[index].text
     if ((text === '-c' || text === '--config-env') && overridesHooks(words[index + 1])) return 'hooks-override'
-    if (text.startsWith('--config-env=') && overridesHooks({ ...words[index], text: text.slice('--config-env='.length) })) return 'hooks-override'
+    if (text.startsWith('--config-env=') && overridesHooks({ ...words[index], text: text.slice('--config-env='.length), globs: (words[index].globs ?? []).map((at) => at - '--config-env='.length) })) return 'hooks-override'
     if (GIT_VALUE_OPTIONS.includes(text)) index++
   }
   const command = words[index]?.text
   const rest = words.slice(index + 1)
   if (command === undefined) return null
-  // A pattern in the subcommand or in an option may become another one when a file has the name: not read.
-  if (words.some((word, at) => (at === index || /^[-+]/.test(word.text)) && (word.globs ?? []).length > 0)) return 'not-read'
+  // A pattern in the subcommand or in an option may become another one when a file has the name, and so
+  // may an expansion in its name (the part before `=`): not read.
+  const isBuilt = (word) => (word.globs ?? []).length > 0 || ((word.dynamic || word.brace) && /[$`{]/.test(word.text.split('=')[0]))
+  if (words.some((word, at) => (at === index || /^[-+]/.test(word.text)) && isBuilt(word))) return 'not-read'
   if (command === 'stash') return judgeStash(rest)
   if (command === 'config') return judgeConfig(rest)
   if (command === 'reset') return readOptions(rest).long.some((name) => isAbbreviation(name, '--hard', 4)) ? 'reset-hard' : null
