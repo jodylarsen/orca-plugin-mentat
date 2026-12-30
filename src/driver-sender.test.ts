@@ -102,6 +102,23 @@ describe('without a session to send as', () => {
     assert.deepEqual(world.notes, [])
   })
 
+  it('is a fault with the count and since when, in the error log once, told once, and cleared by a send', async () => {
+    const { world, pass, beat } = setup(2)
+    world.noSender = NOBODY
+    const first = await pass()
+    const since = world.now - 2 * MINUTE
+    assert.match(first.view.noSender ?? '', new RegExp(`2 messages wait: .* 2 withheld since ${new Date(since).toISOString()}\\.$`))
+    for (let i = 0; i < 5; i++) await pass()
+    assert.deepEqual([beat()?.noSender?.since, beat()?.noSender?.total], [since, 12])
+    assert.equal(world.logged.length, 1)
+    assert.match(world.logged[0], /^Driver fault: 2 messages wait/)
+    assert.equal(world.notes.length, 1)
+    world.noSender = null
+    assert.equal((await pass()).sent, 2)
+    assert.equal(beat()?.noSender, undefined)
+    assert.equal(world.logged.length, 1)
+  })
+
   it('observe mode says nothing about it but the held line', async () => {
     const { world, pass, beat, journal } = setup()
     world.noSender = NOBODY

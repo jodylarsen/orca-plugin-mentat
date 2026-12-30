@@ -247,6 +247,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     gatesGivenUp: gates.gaveUp,
     startGateRun: gates.start,
     notify: deps.notify,
+    logError: deps.logError,
     mayAct,
     requestKey: deps.requestKey,
     carriedErrors,

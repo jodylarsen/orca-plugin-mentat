@@ -69,7 +69,14 @@ lists read there (`src/driver-supervisor.ts`), so a newly picked target is prote
 its session, also with the clock off:
 
 - the supervisor home: the terminal the last snapshot or wake found, and the configured one;
-- a picked session: that terminal and no other;
+- a picked session: that session and no other, followed across a restart (`src/supervisor-handle.ts`).
+  Orca gives every terminal a new handle at each restart; the session ID (`orcaSessionId`) and the pane
+  (`tabId:leafId`) stay (evidence of 2026-12-30: 52 session keys, which are session IDs, have journal entries
+  before and after the restart that stranded the old handle). The driver keeps the session as last seen live in
+  `driver/supervisor-identity.json`, bound to the handle as picked, and in every pass looks for it in this
+  order: the picked handle, if listed, connected and writable; the session ID; the pane; the worktree with the
+  exact title. A step answers only with exactly one live terminal; with two the pass has no sender and the fault
+  line says so. Nothing is guessed and the `supervisorTarget` setting is never rewritten;
 - a picked project: the session in the project's `mentat` worktree, found with the functions the wake uses.
   The one in use wins, else the only one there with an agent; question and briefing sessions are not
   counted. A handle of an earlier target protects nobody.
@@ -1109,9 +1116,10 @@ up is no outage. The count of silent passes and whether the owner was told are k
 does to a decision is in §4. A failed request for the CI state takes nothing from the pull request that was read
 before it: only the CI state is unknown.
 
-**No session to send as.** While messages wait for a supervisor session in `act` mode, the heartbeat
-(`noSender`) and the Driver tab have one line with their number, and no session raises a notification for it
-(`src/driver-sender.ts`). After three passes in a row in which messages waited, one notification goes out; the
+**No session to send as.** This is a fault of the driver, not a "would". While messages wait for a supervisor
+session in `act` mode, the heartbeat (`noSender`) and the Driver tab show a fault line with the number of
+messages withheld and since when (`since`, `total`), and why the picked session was not found. The first
+pass of an outage writes the line to the error log, once (`src/driver-sender.ts`). After three passes in a row in which messages waited, one notification goes out; the
 next needs a sender first. A pass with nothing to send, and one that broke off, neither lengthens the stretch
 nor ends it. The stretch is kept in the heartbeat, so a reload does not repeat what was told.
 

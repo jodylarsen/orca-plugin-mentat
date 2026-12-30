@@ -26,7 +26,7 @@ import { driverSettingsFrom, isDriverMode } from './driver-settings'
 import { errorText } from './driver-scrub'
 import { driverPaths, writeJsonAtomic } from './driver-store'
 import type { DriverMode, SessionIdentity } from './driver-types'
-import { findSupervisor } from './driver-supervisor'
+import { findSupervisor, type StoredSupervisorIdentity, type SupervisorIdentityStore } from './driver-supervisor'
 import { runTestCommand } from './pr-lifecycle-test'
 import { configProblems, PR_REVIEW_CONFIG_FILE, readPrReviewConfig, readTokenFile, type FetchFn, type PrReviewConfig } from './pr-review'
 import type { PluginSettings } from './protocol'
@@ -59,15 +59,41 @@ export interface DriverWiringDeps {
 /** Where the driver remembers which sessions have a role of their own, by session ID. */
 export const protectedSessionsFile = (stateDir: string): string => path.join(driverPaths(stateDir).dir, 'protected-sessions.json')
 
+/** Where the driver keeps the picked supervisor session as last seen live, to find it after a restart changed its handle. */
+export const supervisorIdentityFile = (stateDir: string): string => path.join(driverPaths(stateDir).dir, 'supervisor-identity.json')
+
+/** The record of a picked session. A file that cannot be read is no record; a write that fails costs only the following of the next restart. */
+function identityStore(file: string): SupervisorIdentityStore {
+  return {
+    read: () => {
+      try {
+        const text = readTextIfPresent(file)
+        const value = text === null ? null : (JSON.parse(text) as StoredSupervisorIdentity)
+        return value && typeof value.target === 'string' && typeof value.identity?.handle === 'string' ? value : undefined
+      } catch {
+        return undefined
+      }
+    },
+    write: (value) => {
+      try {
+        writeJsonAtomic(file, value)
+      } catch {
+        // Not stored: the picked handle is looked for by itself and by what is listed now.
+      }
+    }
+  }
+}
+
 /** Who has a role of its own among the sessions of `lists`, a complete listing. `onSupervisor` is told the terminal to send as. */
-export function readRoles(deps: DriverWiringDeps, lists: SessionLists, onSupervisor: (sender: string) => void = () => {}): Promise<RoleSources> {
+export function readRoles(deps: DriverWiringDeps, lists: SessionLists, onSupervisor: (sender: string, why?: string) => void = () => {}): Promise<RoleSources> {
   const file = protectedSessionsFile(deps.paths().stateDir)
+  const identityFile = supervisorIdentityFile(deps.paths().stateDir)
   return collectRoleSources(
     {
       findSupervisor: async (listed, taken) => {
         const { supervisorTarget: target, supervisorTerminal: configured } = deps.settings()
-        const found = await findSupervisor({ target, configured, resolved: deps.supervisorHandle(), home: deps.paths().supervisorHome, cli: deps.cli }, listed, taken)
-        onSupervisor('problem' in found ? '' : found.sender)
+        const found = await findSupervisor({ target, configured, resolved: deps.supervisorHandle(), home: deps.paths().supervisorHome, cli: deps.cli, identity: identityStore(identityFile) }, listed, taken)
+        onSupervisor('problem' in found ? '' : found.sender, 'problem' in found ? undefined : found.why)
         return found
       },
       readAskSessions: () => readTextIfPresent(deps.paths().askSessionsPath),
@@ -83,18 +109,20 @@ export function readRoles(deps: DriverWiringDeps, lists: SessionLists, onSupervi
  * reading of the roles found it for this very target; the supervisor home's session is the one the
  * worker resolved.
  */
-export function createSupervisorWatch(deps: DriverWiringDeps): { roles: (lists: SessionLists) => Promise<RoleSources>; sender: () => string | null } {
-  let last = { target: '', handle: '' }
+export function createSupervisorWatch(deps: DriverWiringDeps): { roles: (lists: SessionLists) => Promise<RoleSources>; sender: () => string | null; why: () => string } {
+  let last = { target: '', handle: '', why: '' }
   const targetNow = (): string => deps.settings().supervisorTarget ?? ''
   return {
     roles: (lists) => {
       const target = targetNow()
-      return readRoles(deps, lists, (handle) => void (last = { target, handle }))
+      return readRoles(deps, lists, (handle, why) => void (last = { target, handle, why: why ?? '' }))
     },
     sender: () => {
       if (parseSupervisorTarget(targetNow()).kind === 'home') return deps.supervisorHandle()
       return last.target === targetNow() ? last.handle : ''
-    }
+    },
+    /** Why the picked session was not found, or ''. */
+    why: () => (last.target === targetNow() ? last.why : '')
   }
 }
 
@@ -282,7 +310,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
     sendNudge: (request) => sendDriverNudge({ cli: deps.cli, supervisorHandle: supervisor.sender }, request),
-    senderProblem: () => (supervisor.sender() ? null : NO_SENDER),
+    senderProblem: () => (supervisor.sender() ? null : supervisor.why() ? `${NO_SENDER} (${supervisor.why()})` : NO_SENDER),
     worktreeExists: (worktreePath) => !isFolderGone(worktreePath),
     runCommand: runTestCommand,
     notify: deps.notify,

@@ -38,7 +38,7 @@ function setup(plugin: Partial<PluginSettings>, handle: string | null, ...list: 
   const watch = createSupervisorWatch(wiring)
   const settings = actSettings({ driverRunGates: true })
   const pass = async (over: Partial<DriverPassDeps> = {}): Promise<DriverPassResult> => {
-    const res = await runDriverPass(passDeps(world, home, { settings, roles: watch.roles, ...over }))
+    const res = await runDriverPass(passDeps(world, home, { settings, roles: watch.roles, senderProblem: () => (watch.sender() ? null : `there is no supervisor session to send the message as${watch.why() ? ` (${watch.why()})` : ''}`), ...over }))
     world.now += 2 * MINUTE
     return res
   }
@@ -167,5 +167,50 @@ describe('the other targets', () => {
     assert.equal(watch.sender(), 'term_sup')
     state.handle = null
     assert.match((await pass()).error ?? '', /the supervisor session/)
+  })
+})
+
+describe('a restart that gives the picked session another handle', () => {
+  const PICK = { supervisorTarget: 'session:term_sup' }
+  const NEW = (id: string): [FakeSession, FakeTree] => [session(id), DIRTY]
+
+  it('with one match is followed and the session is not driven', async () => {
+    const { world, watch, pass } = setup(PICK, null, [session('sup', { title: 'Supervisor' }), DIRTY])
+    await pass()
+    assert.equal(watch.sender(), 'term_sup')
+    world.sessions.find((x) => x.id === 'sup')!.handle = 'term_after_restart'
+    world.add(NEW('s1'))
+    const res = await pass()
+    assert.deepEqual([watch.sender(), world.sent.map((n) => n.identity.sessionId), res.view.noSender], ['term_after_restart', ['s1'], undefined])
+  })
+
+  it('with the session ID changed too, finds it by worktree and title when exactly one session has both', async () => {
+    const { world, watch, pass } = setup(PICK, null, [there('sup', { title: 'Supervisor' }), DIRTY])
+    await pass()
+    world.sessions.splice(world.sessions.findIndex((s) => s.id === 'sup'), 1, there('sup2', { title: 'Supervisor', handle: 'term_new' }))
+    await pass()
+    assert.equal(watch.sender(), 'term_new')
+  })
+
+  it('with two matches does not guess: no sender, a fault that says why', async () => {
+    const { world, watch, pass } = setup(PICK, null, [there('sup', { title: 'Supervisor' }), DIRTY])
+    await pass()
+    world.sessions.splice(world.sessions.findIndex((s) => s.id === 'sup'), 1, there('a', { title: 'Supervisor', handle: 'term_a' }), there('b', { title: 'Supervisor', handle: 'term_b' }))
+    world.add(NEW('s1'))
+    const res = await pass()
+    assert.equal(watch.sender(), '')
+    assert.match(res.view.noSender ?? '', /no supervisor session to send the message as \(2 live sessions match/)
+  })
+
+  it('with none alarms once and clears when the session is back', async () => {
+    const { world, watch, pass } = setup(PICK, null, [session('sup', { title: 'Supervisor' }), DIRTY])
+    await pass()
+    const [gone] = world.sessions.splice(world.sessions.findIndex((s) => s.id === 'sup'), 1)
+    world.add(NEW('s1'))
+    for (let i = 0; i < 6; i++) await pass()
+    assert.deepEqual([watch.sender(), world.notes.length, world.logged.length], ['', 1, 1])
+    world.sessions.push({ ...gone, handle: 'term_back' })
+    const res = await pass()
+    assert.deepEqual([watch.sender(), res.view.noSender], ['term_back', undefined])
   })
 })
