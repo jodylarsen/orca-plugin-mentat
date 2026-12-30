@@ -29,9 +29,9 @@ const REASONS = {
   'rm-outside':
     "`rm -rf` of a path that is not inside a worktree of this session's repository. A worktree folder itself, a folder or pattern that takes one with it, a repository of its own and anything in `.git` count as outside, and a session in no repository has no worktree. Remove only what is inside a worktree (a whole worktree with `git worktree remove`). If something else has to go, ask the owner.",
   'rm-unjudged':
-    'the guard cannot be certain from the text what this `rm -rf` removes: a path holds a variable, a command substitution, braces, `~user`, a pattern before its last part or `..` behind a name; the paths come from `xargs` or `find`; or the folder it runs in is not certain (a `cd` that is not a plain one joined to the `rm` by `&&` alone, a loop, `source`). Run it as a command of its own with a literal path inside the worktree: an absolute one, or `cd <folder> && rm -rf <name>`.',
+    'the guard cannot be certain from the text what this `rm -rf` removes: a path holds a variable, a command substitution, braces, `~user`, a pattern before its last part or `..` behind a name; an option holds a pattern character; the paths come from `xargs` or `find`; or the folder it runs in is not certain (a `cd` that is not a plain one joined to the `rm` by `&&` alone, a loop, `source`). Run it as a command of its own with a literal path inside the worktree: an absolute one, or `cd <folder> && rm -rf <name>`.',
   'not-read':
-    'this command holds `$`, a backtick, `{` or `case` (or a program name with a pattern, or something the guard could not read to its end), with which a shell builds words that the guard cannot see, and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run the part that looks refused as a plain command of its own with literal words, so that it can be judged by its rule; put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`); for a stash use a literal tag (`git stash push -u -m wip-1234`) and the commit of the entry written out (`git stash apply <sha>`).'
+    'this command holds `$`, a backtick, `{` or `case` (or a program name with a pattern, or a pattern character in a git subcommand or option, or something the guard could not read to its end), with which a shell builds words that the guard cannot see, and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run the part that looks refused as a plain command of its own with literal words, so that it can be judged by its rule; put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`); for a stash use a literal tag (`git stash push -u -m wip-1234`) and the commit of the entry written out (`git stash apply <sha>`).'
 }
 
 /**
@@ -83,7 +83,7 @@ const SHELLS = ['bash', 'sh', 'zsh', 'dash', 'ksh']
 const COMPOUND_OPEN = ['if', 'while', 'until', 'for', 'select', 'case', '{']
 const COMPOUND_CLOSE = ['fi', 'done', 'esac', '}']
 /** The words in front of a command that are not its name. */
-const RESERVED = ['{', '!', 'if', 'then', 'else', 'elif', 'do', 'while', 'until']
+const RESERVED = ['{', '!', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'coproc']
 const DECLARATIONS = ['export', 'declare', 'typeset', 'local', 'readonly']
 /** Programs that run the command that follows their own options: the short options of each that take a value. */
 const WRAPPERS = { sudo: 'ughpCDRTUrt', doas: 'uC', env: 'uCS', command: '', builtin: '', exec: 'a', time: '', nohup: '', setsid: '', nice: 'n', ionice: 'cnp', stdbuf: 'ioe', timeout: 'sk', xargs: 'InPLsaEd' }
@@ -117,8 +117,8 @@ function noteVariable(name, place) {
   }
 }
 
-/** The name a command word runs: the last part of its path, without `.exe`. */
-const programOf = (word) => (word.dynamic ? '' : word.text.split(/[\\/]/).pop().replace(/\.exe$/i, ''))
+/** The name a command word runs: the last part of its path, in small letters and without a Windows ending. A wrong match only refuses. */
+const programOf = (word) => (word.dynamic ? '' : word.text.split(/[\\/]/).pop().toLowerCase().replace(/\.(exe|cmd|bat|com)$/, ''))
 
 /** A wrapper's own words (`own`), the command after them (`rest`), and whether an option starts it in another folder. */
 function afterWrapper(name, words) {

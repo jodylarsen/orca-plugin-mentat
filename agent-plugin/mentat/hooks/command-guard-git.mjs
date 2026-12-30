@@ -109,6 +109,8 @@ export function judgeGit(words) {
   const command = words[index]?.text
   const rest = words.slice(index + 1)
   if (command === undefined) return null
+  // A pattern in the subcommand or in an option may become another one when a file has the name: not read.
+  if (words.some((word, at) => (at === index || /^[-+]/.test(word.text)) && (word.globs ?? []).length > 0)) return 'not-read'
   if (command === 'stash') return judgeStash(rest)
   if (command === 'config') return judgeConfig(rest)
   if (command === 'reset') return readOptions(rest).long.some((name) => isAbbreviation(name, '--hard', 4)) ? 'reset-hard' : null

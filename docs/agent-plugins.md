@@ -491,7 +491,8 @@ variable assignments in front of a command, `sudo`, `doas`, `env`, `command`, `b
 `time`, `nohup`, `setsid`, `nice`, `ionice`, `stdbuf`, `timeout`, `xargs` (their options read from
 the left, a value written onto its option included), every `-exec`, `-execdir`, `-ok` and `-okdir` of
 `find`, git's own options before the command (`-C dir`, `-c`, `--git-dir`, ...), a path in front of
-the program (`/usr/bin/git`), and the text given to `bash`/`sh`/`zsh`/`dash`/`ksh` `-c` and to `eval` (after `--` or `-` too),
+the program (`/usr/bin/git`), its name in any case of letters and with a Windows ending (`Git.EXE`,
+`git.cmd`), `coproc`, and the text given to `bash`/`sh`/`zsh`/`dash`/`ksh` `-c` and to `eval` (after `--` or `-` too),
 to eight levels. Which word after `-c` is the script depends on the options between, so every word
 after `-c` is judged as a script. Commands inside `$( )`, backticks, `<( )` and `${ }` are judged too, also those in
 the text of a here-document whose end word is not quoted. A `<<` inside `$(( ))` or `(( ))` is a
@@ -510,6 +511,9 @@ syntax of its own. After several reviews that each found another spelling of tha
 ones from the others. A text counts as not read when:
 
 - it holds a `$`, a backtick or a `{` anywhere, or the word `case` (also across a joined line);
+- a git subcommand, or a word of a git command that starts with `-` or `+`, holds a pattern
+  character (`git push --forc?`: refused at once, without the search; in an option of `rm` it is
+  `rm-unjudged`);
 - the program name of one of its commands holds a pattern (`/usr/bin/gi? push --force`: it may be
   any program; `[` and `[[` are no pattern);
 - or the reader could not read it to its end: a quote, a bracket, a `${` or a here-document without
@@ -566,8 +570,11 @@ is at most 60 characters of the refused part of the command, with everything unp
 ### Ways around it that are known and left open
 
 - A git alias, a shell function or alias, a script or a Makefile target that runs a refused command,
-  and a program that runs git itself (`npm`, `python -c`, `ssh host '...'`, `git rebase -x '...'`,
-  `watch`, `parallel`).
+  and a program that runs a command itself (`npm`, `python -c`, `ssh host '...'`, `git rebase -x '...'`,
+  `watch`, `parallel`, `busybox rm`).
+- A word that starts with a pattern character and matches a file whose name is an option
+  (`git push origin ?f` beside a file called `-f`). A pattern in a git subcommand, in a word that
+  starts with `-` or `+`, and in an option of `rm` is refused.
 - `git config alias.*`, `git config include.path` to a file that sets the hooks folder, editing
   `.git/config` or `.git/hooks` with another tool, `HUSKY=0` and other switches of hook managers.
 - A command that a shell reads from a file or from its input (`bash script.sh`, `bash <<EOF`,

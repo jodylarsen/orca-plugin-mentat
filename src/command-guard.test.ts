@@ -1542,4 +1542,17 @@ describe('the command guard hook as Claude Code runs it', () => {
     expectAll(['rm -rf /work/other/*'], null, { ...place, worktreeAt: () => '/work' } as Parameters<Judge>[1])
     expectAll(['rm -rf /work/store/git/objects', 'rm -rf /work/STORE', 'rm -rf /work/store/GIT', 'rm -rf /work/store/*', 'rm -rf /work/store/g?t', 'rm -rf /work/STO*'], 'rm-outside', { ...place, worktreeAt: () => '/work' } as Parameters<Judge>[1])
   })
+  it('takes coproc for a word in front of a command, and a program name in any case and with a Windows ending', () => {
+    expectAll(['coproc git push --force', 'GIT push --force', 'Git.EXE push --force', 'git.cmd push --force', 'git.bat push -f', 'C:/tools/GIT.COM push --force', 'SUDO Git push --force', 'BASH -c "git push --force"'], 'force-push')
+    expectAll(['coproc rm -rf /tmp/x', 'RM -rf /tmp/x', 'Rm.exe -rf /tmp/x', 'ENV rm -rf /tmp/x'], 'rm-outside')
+    expectAll(['Git.exe stash', 'coproc GIT stash'], 'stash')
+    expectAll(['coproc ls', 'GIT status', 'git.cmd push', 'RM -rf build'], null)
+  })
+
+  it('refuses a pattern character in a git subcommand or option, and in an option of rm', () => {
+    expectAll(['git push --forc?', 'git pus? --force', 'git push -?', 'git -C . pus? --force', 'git push origin +mai*', 'git reset --har[d]', 'git stas*', 'git commit -? -m x', 'sudo git push --forc?'], 'not-read')
+    assert.match(rules.judgeCommand('git push --forc?', PLACE)?.reason ?? '', /pattern character in a git subcommand or option/)
+    expectAll(['rm -r? /tmp/x', 'rm -r? build', 'rm -[r]f build', 'rm -r -* build'], 'rm-unjudged')
+    expectAll(['git add src/*.ts', "git log -- 'docs/*'", 'git log -- docs/*', 'rm -rf build/*', "git push '--forc?'", 'git grep -e "a*" -- src', 'rm -r "-?"'], null)
+  })
 })
