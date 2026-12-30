@@ -39,6 +39,7 @@ export function applyField(process, change) {
   else if (field === 'reviewer' && Object.hasOwn(next.reviewers, change.key ?? '')) next.reviewers[change.key] = Boolean(value)
   else if (field === 'min-reviewers') next.minReviewers = Number(value)
   else if (field === 'round-cap') next.wholeRoundCap = Number(value)
+  else if (field === 'delta-cap') next.deltaReviewCap = Number(value)
   else if (field === 'extra') next.extraInstructions = String(value)
   else if (field === 'blocking' && Object.hasOwn(next.blocking, change.key ?? '') && SEVERITIES.includes(change.severity) && change.severity !== 'critical') {
     const set = new Set(next.blocking[change.key])
@@ -61,6 +62,7 @@ export function draftProblems(process, limits) {
   })
   if (process.extraInstructions.length > limits.extraInstructionChars) problems.push(`The extra instructions are longer than ${limits.extraInstructionChars} characters.`)
   if (!Number.isInteger(process.wholeRoundCap) || process.wholeRoundCap < 1 || process.wholeRoundCap > limits.wholeRoundCap) problems.push(`Whole-PR rounds must be a whole number from 1 to ${limits.wholeRoundCap}.`)
+  if (!Number.isInteger(process.deltaReviewCap) || process.deltaReviewCap < 1 || process.deltaReviewCap > limits.deltaReviewCap) problems.push(`Delta reviews must be a whole number from 1 to ${limits.deltaReviewCap}.`)
   if (!Number.isInteger(process.minReviewers) || process.minReviewers < 1 || process.minReviewers > limits.reviewers) problems.push(`Reviewers needed must be a whole number from 1 to ${limits.reviewers}.`)
   return problems
 }
@@ -164,6 +166,7 @@ export function reviewProcessHtml(view, ui = {}) {
       <div class="review-section">
         <div class="review-h">Rounds</div>
         <label class="review-row">Whole-PR rounds <input type="number" class="theme-input num-input" data-review-field="round-cap" min="1" max="${limits.wholeRoundCap}" step="1" value="${esc(String(process.wholeRoundCap))}"${disabled}> <span class="ins-k">then every new head gets a delta review of only the changes</span></label>
+        <label class="review-row">Delta reviews <input type="number" class="theme-input num-input" data-review-field="delta-cap" min="1" max="${limits.deltaReviewCap}" step="1" value="${esc(String(process.deltaReviewCap))}"${disabled}> <span class="ins-k">when the last one still has findings the owner decides: merge, fix and review once more, or hold; no later head is reviewed before that</span></label>
       </div>
       <div class="review-section">
         <div class="review-h">What blocks</div>

@@ -545,5 +545,5 @@ export interface ReviewProcessView {
   /** Identifies the stored state this view shows; `review.saveProcess` takes it back and refuses when the stored state has changed since. */
   revision: string
   reviewers: { name: string; label: string; configured: boolean }[]
-  limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; reviewers: number }
+  limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; deltaReviewCap: number; reviewers: number }
 }
