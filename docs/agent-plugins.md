@@ -514,12 +514,16 @@ tool; with `enabled: false` on the server, or an entry without a command or with
 says that they cannot, and why; while `config.yaml` cannot be read, or the entry is in a form the
 reader does not decode, it says that Mentat cannot tell. An empty list of arguments counts as none.
 
-For both tools, before a rule is written or anything is said to be allowed, at every start and so
-also when no command is due, what is named `mentat` in the tool must be Mentat's by the test under
-"Only what is Mentat's". When it is another's, Mentat writes no rule, takes out the rule it wrote
-for its own server, and the row says that headless sessions cannot start a review with Mentat's
-tools, and why; while the tool's record cannot be read, nothing is changed and the row says that
-Mentat cannot tell. Mentat edits no settings file of Hermes;
+For both tools, before a rule is written or anything is said to be allowed, at every start with
+automatic installation on (also when no command is due) and at every Install, what is named
+`mentat` in the tool must be Mentat's by the test under "Only what is Mentat's". When it is
+another's, also when an install or refresh was refused for that reason and the record is a failed
+one, Mentat writes no rule, takes out the rule its record says it wrote for its own server, keeps
+no rule on record, and the row says that headless sessions cannot start a review with Mentat's
+tools, and why. A folder, link or file named `extensions/mentat` without Qwen Code's install
+record counts as another's here. While the tool's record cannot be read otherwise, nothing is
+changed and the row says that Mentat cannot tell. With automatic installation off, a start looks
+at nothing. Mentat edits no settings file of Hermes;
 `config.yaml` is changed only by Hermes' own commands.
 
 ## The state file
