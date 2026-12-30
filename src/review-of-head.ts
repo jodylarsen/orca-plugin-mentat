@@ -6,7 +6,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ReviewFact } from './pr-body.ts'
-import { RESULT_FILE, RUN_ID_RE, readRun, runsRoot } from './pr-review-mcp.ts'
+import { RESULT_FILE, RUN_ID_RE, runsRoot } from './pr-review-mcp.ts'
 import { deltaCounts, readReviewProcessFile, reviewedRuns, workRuns, type ReviewedRun } from './pr-review-process.ts'
 import { readResultFile, type RunResultFile } from './pr-review-result.ts'
 import { VERDICT_FILE, readVerdictFile } from './pr-review.ts'
@@ -15,7 +15,7 @@ const owed = (reason: string): ReviewFact => ({ state: 'owed', reason })
 
 function runIds(root: string): string[] {
   try {
-    return fs.readdirSync(root).filter((name) => RUN_ID_RE.test(name))
+    return fs.readdirSync(root).filter((name) => RUN_ID_RE.test(name)).sort()
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
     throw err
@@ -32,17 +32,16 @@ export interface CommitFacts {
 
 interface FinishedReview {
   runId: string
-  startedAt: number
+  /** Null when the result does not say, as those of older versions. */
+  finishedAt: number | null
   result: RunResultFile
 }
 
 function finishedReviews(stateDir: string, head: string): FinishedReview[] {
   const root = runsRoot(stateDir)
   return runIds(root).flatMap((runId) => {
-    const dir = path.join(root, runId)
-    const run = readRun(dir)
-    const read = readResultFile(path.join(dir, RESULT_FILE))
-    return run && read.ok && read.result.head === head ? [{ runId, startedAt: run.startedAt, result: read.result }] : []
+    const read = readResultFile(path.join(root, runId, RESULT_FILE))
+    return read.ok && read.result.head === head ? [{ runId, finishedAt: read.result.finishedAt ?? null, result: read.result }] : []
   })
 }
 
@@ -67,22 +66,30 @@ async function deltaStands(stateDir: string, { outDir, head, fromHead }: RunResu
   return deltaCounts({ head, fromHead, finishedAt: Date.parse(verdict.finishedAt) }, earlier, readReviewProcessFile(stateDir).process.wholeRoundCap)
 }
 
+/** The review that finished last; one that does not say when counts as `unknownAt`. */
+const lastOf = (reviews: readonly FinishedReview[], unknownAt: number): FinishedReview | null =>
+  reviews.reduce<FinishedReview | null>((best, r) => (!best || (r.finishedAt ?? unknownAt) > (best.finishedAt ?? unknownAt) ? r : best), null)
+
 /**
- * The newest finished review of exactly `head` decides; an earlier clean one does not outlive a later
- * run that found something or failed. As the session driver judges it, findings on a commit are
- * outweighed only by a later whole review of it, and a clean delta review counts only when it rests on
- * enough whole ones.
+ * The verdict on exactly `head`. Reviews of one commit can overlap, so the time each finished decides and
+ * not the time it started: a review that ended with anything but clean blocks, unless a clean one finished
+ * strictly later than every one of those. A time that is not known counts against the clean verdict. As the
+ * session driver judges it, findings on a commit are outweighed only by a later whole review of it, and a
+ * clean delta review counts only when it rests on enough whole ones.
  */
 export async function reviewOfHead(stateDir: string, head: string, commits: CommitFacts): Promise<ReviewFact> {
   const all = finishedReviews(stateDir, head)
   const hasFindings = all.some((r) => r.result.verdict === 'findings')
-  const counting = all.filter((r) => !(hasFindings && r.result.verdict === 'clean' && r.result.scope !== 'whole'))
-  const newest = counting.reduce<FinishedReview | null>((best, r) => (!best || r.startedAt > best.startedAt ? r : best), null)
+  const blocking = lastOf(all.filter((r) => r.result.verdict !== 'clean'), Infinity)
+  const clean = all.filter((r) => r.result.verdict === 'clean')
+  const newest = lastOf(clean.filter((r) => !hasFindings || r.result.scope === 'whole'), -Infinity)
+  if (blocking && (!newest || (newest.finishedAt ?? -Infinity) <= (blocking.finishedAt ?? Infinity))) {
+    const isOnlyDelta = hasFindings && clean.some((r) => r.result.scope !== 'whole')
+    return owed(`the newest review of this commit (run ${blocking.runId}) ended with ${blocking.result.verdict}${isOnlyDelta ? '; a clean review of only the later changes does not outweigh findings on the same commit' : ''}`)
+  }
   if (!newest) return owed('no finished review of this commit is on record')
   const { runId, result } = newest
-  if (result.verdict !== 'clean' || result.base === null || result.scope === null) {
-    return owed(`the newest review of this commit (run ${runId}) ended with ${result.verdict}${counting.length < all.length ? '; a clean review of only the later changes does not outweigh findings on the same commit' : ''}`)
-  }
+  if (result.base === null || result.scope === null) return owed(`the newest review of this commit (run ${runId}) does not say what it covered`)
   if (!(await commits.covers(result.base))) return owed(`the newest review of this commit (run ${runId}) is clean, but was measured from another base (${result.base.slice(0, 12)}), so it does not cover everything this pull request would merge`)
   if (result.scope === 'delta' && !(await deltaStands(stateDir, result, commits.isAncestor))) return owed(`the newest review of this commit (run ${runId}) is clean, but it covers only the changes since ${result.fromHead?.slice(0, 12)}, and the whole reviews it needs before it are not on record`)
   return { state: 'clean', runId, head, base: result.base, round: result.round, scope: result.scope }

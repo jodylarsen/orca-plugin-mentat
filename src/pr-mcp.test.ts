@@ -70,6 +70,10 @@ function setup(options: { origin?: string; foreign?: string; intercept?: (args: 
     if (answer) return answer
     if (args[1] === 'list') return ok(github.open)
     if (args[1] === 'create') return make(args)
+    if (args[3] === 'repos/Acme/app/pulls/7') {
+      const pr = github.open.find((p) => p.number === 7)
+      return pr ? ok({ number: 7, state: 'open', html_url: URL, head: { ref: pr.headRefName, sha: pr.headRefOid, repo: { full_name: 'Acme/app' } }, base: { ref: pr.baseRefName } }) : failed('gh: Not Found (HTTP 404)')
+    }
     const ref = (name: string, sha: string) => ({ ref: `refs/heads/${name}`, object: { sha, type: 'commit' } })
     if (args[3] === 'repos/Acme/app/git/ref/heads/feat/x') {
       if (github.prefixed) return ok([ref('feat/x-2', head), ref('feat/xy', head)])
@@ -93,13 +97,14 @@ function setup(options: { origin?: string; foreign?: string; intercept?: (args: 
     return dir
   }
   /** Leaves what a finished review leaves. */
-  const reviewed = (verdict: ResultVerdict, of: { head?: string; base?: string; startedAt?: number; fromHead?: string; outDir?: string } = {}): string => {
+  const reviewed = (verdict: ResultVerdict, of: { head?: string; base?: string; startedAt?: number; finishedAt?: number | null; fromHead?: string; outDir?: string } = {}): string => {
     runs += 1
     const runId = String(runs).padStart(32, '0')
     const dir = path.join(runsRoot(stateDir), runId)
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId, repoDir: root, pid: 1, startedAt: of.startedAt ?? runs }))
-    writeResultFile(path.join(dir, 'result.json'), resultOf({ exitCode: EXIT[verdict], round: 1, outDir: of.outDir, reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: of.fromHead ?? null, scope: of.fromHead ? 'delta' : 'whole' } }))
+    const finishedAt = of.finishedAt === undefined ? (of.startedAt ?? runs) : of.finishedAt
+    writeResultFile(path.join(dir, 'result.json'), { ...(finishedAt === null ? {} : { finishedAt }), ...resultOf({ exitCode: EXIT[verdict], round: 1, outDir: of.outDir, reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: of.fromHead ?? null, scope: of.fromHead ? 'delta' : 'whole' } }) })
     return runId
   }
   const build = (more: Record<string, unknown> = {}): Promise<any> => tools.call('pr_body', sections(more))
@@ -143,6 +148,24 @@ describe('pr_body', () => {
     assert.match((await s.build()).review, /ended with error/)
     s.reviewed('clean', { startedAt: 40 })
     assert.equal((await s.build()).review, 'clean')
+  })
+
+  it('judges reviews that overlap by when they finished: only a clean one that finished after every other counts', async () => {
+    const cases: Array<[string, Array<[ResultVerdict, number, number | null]>, RegExp]> = [
+      ['findings that started first and finished last', [['findings', 10, 40], ['clean', 20, 30]], /^owed: the newest review of this commit \(run 0+1\) ended with findings/],
+      ['an error that started first and finished last', [['error', 10, 40], ['clean', 20, 30]], /^owed: .* ended with error/],
+      ['both at the same time', [['clean', 20, 30], ['findings', 10, 30]], /^owed: .* ended with findings/],
+      ['one of several finished later', [['findings', 1, 10], ['clean', 2, 20], ['error', 3, 30], ['clean', 4, 25]], /^owed: .*\(run 0+3\) ended with error/],
+      ['findings that do not say when', [['findings', 1, null], ['clean', 20, 30]], /^owed: .* ended with findings/],
+      ['a clean one that does not say when', [['findings', 1, 2], ['clean', 20, null]], /^owed: .* ended with findings/],
+      ['a clean one that started first and finished last', [['clean', 10, 50], ['findings', 20, 40]], /^clean$/],
+      ['clean ones only, of an older version', [['clean', 1, null]], /^clean$/]
+    ]
+    for (const [name, runs, what] of cases) {
+      const s = setup()
+      for (const [verdict, startedAt, finishedAt] of runs) s.reviewed(verdict, { startedAt, finishedAt })
+      assert.match((await s.build()).review, what, name)
+    }
   })
 
   it('does not count a clean review measured from another base, or a result that cannot be read', async () => {
@@ -293,6 +316,50 @@ describe('pr_open', () => {
     s.github.base = s.git('rev-parse', 'HEAD~1')
     await assert.rejects(s.open(), new RegExp(`main has moved on GitHub, .* changes since ${s.github.base}\\. The review and the body cover those since ${s.base}`))
     assert.equal(s.creates().length, 0)
+  })
+
+  it('returns no open pull request whose changes are not the reviewed ones any more, because its base has moved', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    await s.build()
+    await s.open()
+    s.github.base = s.git('rev-parse', 'HEAD~1')
+    await assert.rejects(s.open(), (err: Error) => /^pull request #7 .* is open already and was not changed\. Leave its body as it is: main has moved on GitHub/.test(err.message))
+    s.github.base = s.base
+    assert.equal((await s.open()).already_open, true)
+    const blind: { on: boolean } = { on: false }
+    const t = setup({ intercept: (args) => (blind.on && String(args[3]).includes('/compare/') ? failed('gh: Bad Gateway (HTTP 502)') : null) })
+    t.reviewed('clean')
+    await t.build()
+    await t.open()
+    blind.on = true
+    await assert.rejects(t.open(), /#7 .* could not compare main with/)
+  })
+
+  it('reads the pull request it opened back by its number, and reports no success for one it cannot confirm', async () => {
+    const run = async (over: { moved?: boolean; pull?: GhOutcome; list?: GhOutcome }): Promise<any> => {
+      const s: ReturnType<typeof setup> = setup({
+        intercept: (args) => {
+          if (args[1] === 'create' && over.moved) {
+            // The branch moved after the check that it is pushed.
+            s.github.pushed = s.base
+            return s.make(args)
+          }
+          if (s.creates().length === 0) return null
+          return (args[1] === 'list' ? over.list : String(args[3]).includes('/pulls/') ? over.pull : undefined) ?? null
+        }
+      })
+      s.reviewed('clean')
+      await s.build()
+      return s.open()
+    }
+    const down = failed('gh: Bad Gateway (HTTP 502)')
+    for (const list of [down, ok([])]) {
+      await assert.rejects(run({ moved: true, list }), /#7 .* has it at commit/)
+      assert.equal((await run({ list })).number, 7)
+      for (const pull of [down, ok({}), ok({ number: 7, state: 'closed' })]) await assert.rejects(run({ pull, list }), /#7 \(https:.*\) was opened, but it could not be read back, .*Do not report it as done/)
+    }
+    assert.equal((await run({ pull: down })).number, 7, 'the list has it')
   })
 
   it('opens it when the base has only gained commits beside the work', async () => {

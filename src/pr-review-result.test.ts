@@ -31,6 +31,11 @@ const ANSWER = { reviewer: 'claude', verdict: 'clean' as const, text: 'No findin
 const clean: RunResultFile = { exitCode: 0, verdict: 'clean', outDir: '/runs/x', round: 2, next: 'A new commit needs a new review.', detail: null, ...RANGE, answers: [ANSWER] }
 
 describe('result file: what a run leaves', () => {
+  it('carries when the run finished, and refuses a time that is none', () => {
+    assert.deepEqual(validateResult({ ...clean, finishedAt: 5 }), { ok: true, result: { ...clean, finishedAt: 5 } })
+    for (const finishedAt of [null, '5', 0, 1.5]) assert.equal(validateResult({ ...clean, finishedAt }).ok, false, String(finishedAt))
+  })
+
   it('takes the verdict from the exit code, and a detail only for a run that gave no review', () => {
     assert.deepEqual(resultOf({ exitCode: 0, verdict: 'clean', outDir: '/runs/x', round: 2, next: 'A new commit needs a new review.', detail: 'ignored', reviewed: RANGE, answers: [ANSWER] }), clean)
     assert.deepEqual(resultOf({ exitCode: 1, verdict: 'findings', outDir: '/o', round: 1, next: 'Fix.' }), { exitCode: 1, verdict: 'findings', outDir: '/o', round: 1, next: 'Fix.', detail: null, ...NOTHING })
@@ -167,7 +172,9 @@ describe('result file: the shell entry', () => {
     assert.equal(r.status, EXIT.cannotRun, r.stderr)
     const read = readResultFile(file)
     assert.equal(read.ok, true)
-    assert.deepEqual({ ...(read as { result: RunResultFile }).result, detail: '' }, { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: '', ...NOTHING })
+    const { finishedAt = 0, ...rest } = (read as { result: RunResultFile }).result
+    assert.ok(Math.abs(Date.now() - finishedAt) < 60_000, 'it says when it finished')
+    assert.deepEqual({ ...rest, detail: '' }, { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: '', ...NOTHING })
     assert.match((read as { result: RunResultFile }).result.detail ?? '', /--base "--output=\/tmp\/x": the base must be a branch, tag or commit id/)
     assert.equal(fs.existsSync(file + HEARTBEAT_SUFFIX), false, 'the alive file goes when the result is there')
   })

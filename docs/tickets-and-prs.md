@@ -65,9 +65,11 @@ the rest:
 
 - the changed files from the merge base with `origin/<base>` to `HEAD`, by the read-only git of the review tool;
 - the tasks of this work key from the task store, shown as the session's own record;
-- the review verdict from the run folders of `review_work` (`src/review-of-head.ts`). The newest finished review of
-  exactly this commit decides, and it must be measured from the same merge base. Everything else is "review owed" with
-  the reason. A verdict cannot be given as an argument.
+- the review verdict from the run folders of `review_work` (`src/review-of-head.ts`). Only finished
+  reviews of exactly this commit count. Reviews can overlap, so the time each one **finished** decides (`finishedAt` in
+  its result): one that ended with anything but clean blocks, unless a clean one finished strictly later than all of
+  those; a result that does not say when it finished counts against the clean verdict. The clean one must be measured
+  from the same merge base. Everything else is "review owed" with the reason. A verdict cannot be given as an argument.
 
 A clean **delta** review counts by the session driver's rule, which is one function for both (`deltaCounts` in
 `src/pr-review-process.ts`): as many whole reviews on record as the whole-round cap of the review process, and an
@@ -88,8 +90,12 @@ review and the body were measured from (the local copy of the base may be old). 
 change nothing; when the merge base has moved, it says to fetch and review again.
 
 A pull request that is open for the branch and base already is returned, not changed, when GitHub has it at this
-commit. At another commit it is refused, and its body is to be left alone. A call that ended without an answer is
-settled from GitHub's list of open pull requests, by the same rule.
+commit and the merge base there is still the reviewed one. Otherwise it is refused, and its body is to be left alone.
+
+After the call to open one, the pull request is read back by the number in the printed URL, or found in GitHub's list of
+open ones when the call ended without an answer, and it must be at the reviewed commit: the branch can move between the
+check and the call. One that was opened and cannot be read back is refused as not confirmed, with its URL, and is no
+success; the next call looks for it first.
 
 Forgejo is refused on purpose: opening a pull request there needs an identity check and the cap on open pull
 requests, which are not part of this tool. `pr_body` works for any `origin`.

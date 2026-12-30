@@ -80,7 +80,7 @@ async function main(argv: string[]): Promise<number> {
   stopHeartbeat()
   if (!resultFile) return outcome.exitCode
   try {
-    writeResultFile(resultFile, resultOf(outcome))
+    writeResultFile(resultFile, { ...resultOf(outcome), finishedAt: Date.now() })
     fs.rmSync(resultFile + HEARTBEAT_SUFFIX, { force: true })
     return outcome.exitCode
   } catch (err) {

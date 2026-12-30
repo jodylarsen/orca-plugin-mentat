@@ -57,6 +57,8 @@ export interface RunResultFile {
   scope: ReviewScopeKind | null
   /** The reviewers' answers of this run; empty when none ran. */
   answers: ResultAnswer[]
+  /** When the run ended, in ms since the epoch. Missing in the results of older versions. */
+  finishedAt?: number
 }
 
 const EXIT_VERDICTS: Record<number, ResultVerdict> = { 0: 'clean', 1: 'findings', 2: 'ci-failed', 3: 'error', 4: 'cannot-run' }
@@ -189,6 +191,7 @@ export function validateResult(raw: unknown): { ok: true; result: RunResultFile 
   if ((r.scope === null) !== (r.head === null) || (r.scope === null) !== (r.base === null)) return bad('head, base and scope are given together or not at all')
   if ((r.scope === 'delta') !== (r.fromHead !== null)) return bad('fromHead is given for a delta review and for no other')
   if (r.scope === null && r.baseRef !== null) return bad('baseRef needs a reviewed range')
+  if (r.finishedAt !== undefined && (!Number.isSafeInteger(r.finishedAt) || (r.finishedAt as number) <= 0)) return bad('finishedAt must be a time in milliseconds')
   if (!Array.isArray(r.answers)) return bad('answers must be a list')
   const answers: ResultAnswer[] = []
   for (const raw of r.answers as unknown[]) {
@@ -214,7 +217,8 @@ export function validateResult(raw: unknown): { ok: true; result: RunResultFile 
       baseRef: r.baseRef as string | null,
       fromHead: r.fromHead as string | null,
       scope: r.scope as ReviewScopeKind | null,
-      answers
+      answers,
+      ...(r.finishedAt === undefined ? {} : { finishedAt: r.finishedAt as number })
     }
   }
 }
