@@ -157,27 +157,40 @@ replaces or removes only a link whose target, as written, lies inside the stable
 folder, a file, or a link that leads anywhere else is never replaced and never removed: on Install
 that is a failed install with the reason, on Remove it stays and the removal counts as done. On
 Windows the link is a junction, which needs no special right; when a link cannot be made at all,
-the install is a `failed` record that says so.
+the install is a `failed` record that says so. When the new link cannot be made after the old one
+of Mentat's was taken away, the old target is put back and the row says so; when that fails too,
+the row names the target that is gone.
 
 **Only what is Mentat's** (`src/agent-plugin-ownership.ts`). Both tools know the thing by the bare
 name `mentat`, and their commands replace or delete whatever has that name. So before any command
 of an install, a refresh or a removal Mentat reads the tool's record, and goes on only when
 nothing of that name is there or when it is its own:
 
-- Mentat's stored record says it installed it: the tool's record is the one the plugin was seen
-  in after an install of Mentat's (`toolRecord`), whatever it holds now; or
-- it is exactly what Mentat writes: an extension whose install record has `"type": "local"` and
-  the plugin's folder in the stable copy as `source`; a server whose entry has nothing but
-  `command`, `args` and `enabled`, with the arguments of this Mentat's MCP entry and `node` as its
-  command (or no command yet, which is an install that was cut short after its first key).
+- it is what Mentat's last install that went well put there: Mentat stores the identity of what
+  it installs with its record of the tool (`identity`: for Qwen Code the type and source of the
+  install record, for Hermes the command and arguments of the entry), and what is there now has
+  exactly that identity; or
+- it is exactly what this Mentat writes today: an extension whose install record has
+  `"type": "local"` and the plugin's folder in the stable copy as `source`; a server with `node`
+  as its command and the arguments of this Mentat's MCP entry (or those arguments and no command
+  yet, which is an install that was cut short after its first key).
+
+Where the plugin was seen (`toolRecord`) proves nothing here: the owner may have put something
+else under the name in the same place. A new version of Mentat, whose plugin folder and so whose
+arguments differ, still finds its entry by the stored identity and sets it again. An entry the
+reader cannot decode has no identity.
 
 Anything else is the owner's: no command runs, nothing changes, the install is recorded as failed
 with "a server named mentat is already in Hermes' configuration and is not Mentat's" (or the same
 of an extension in Qwen Code), and Remove leaves it and says so, taking out only the skills link,
 which is judged by itself. While the record cannot be read Mentat cannot tell, and runs nothing
 either. The price: after Mentat's own record was lost *and* the plugin folder moved (a new
-version), Hermes' entry is no longer exactly what this Mentat writes and is taken for the
-owner's; `hermes mcp remove mentat`, then Install, sets it again.
+version), Hermes' entry is neither what Mentat stored nor what this Mentat writes and is taken
+for the owner's; `hermes mcp remove mentat`, then Install, sets it again.
+
+**Nothing at a start over what the owner switched off.** An extension that is switched off in
+Qwen Code is not installed over by any start, with or without a record of Mentat's, since the
+install would switch it on again; the row says so, and the owner's Install does both.
 
 **A first install that fails takes back what it made** (`takeBack` in `src/agent-plugin-run.ts`).
 When Hermes had no server `mentat` before the attempt and a step fails, Mentat runs
@@ -207,7 +220,7 @@ runs the tool for this.
 | Codex | `<CODEX_HOME or ~/.codex>/config.toml` | it has the table `[plugins."mentat@mentat"]` (with `enabled = true`). After `codex plugin remove` the table is gone and `[marketplaces.mentat]` stays. With `enabled = false` in the table the plugin is switched off, and `codex plugin add` sets it back to `true`. The file is read by line, not by a TOML parser: the table, a dotted key and an inline table under `[plugins]` are understood, with quoted keys, a comment after the header and a byte order mark. A file that names `mentat@mentat` in any other form outside a comment line is unreadable, never "not there". |
 | Antigravity | the folder `~/.gemini/config/plugins/mentat` | the folder exists. `agy plugin disable mentat` keeps it, and an install over a disabled plugin leaves it disabled. After `agy plugin uninstall mentat` it is gone. |
 | Qwen Code | `<QWEN_HOME or ~/.qwen>/extensions/mentat/.qwen-extension-install.json` | the file is a JSON object (`{"source":"<copy>/mentat","type":"local","originSource":"Claude","externalContent":false}`). After `qwen extensions uninstall mentat` the folder is gone. It is switched off when `extensions/extension-enablement.json` has an entry that starts with `!` under `mentat.overrides`; an enablement file that is there and is not that shape makes the record unreadable. |
-| Hermes | `<HERMES_HOME or ~/.hermes>/config.yaml` | the block `mcp_servers:` at the left margin has the key `mentat:` one level under it, plain or quoted. After `hermes mcp remove mentat` it is gone. A server with `enabled: false` is there (and said to be switched off). The file is read by line, not by a YAML parser (`src/agent-plugin-hermes-record.ts`). Unreadable, never "not there", is whatever may name the mapping or the server in a form the reader does not decode: `mcp_servers` with a value on its own line other than `{}`, `null` or `~` (a flow mapping, an alias, an anchor, a tag); a quoted key with an escape in it, a merge key, a complex key or a flow mapping at the left margin or among the servers; `mentat` with a colon and no space after it (`"mentat":{…}`); the name twice; a tab in the indentation; a dotted `mcp_servers.…` key; a second document. The entry itself is read too: `command`, the list `args` and `enabled`, each plain or in quotes without an escape; anything more or anything else makes the entry "not exactly what Mentat writes". |
+| Hermes | `<HERMES_HOME or ~/.hermes>/config.yaml` | the block `mcp_servers:` at the left margin has the key `mentat:` one level under it, plain or quoted. After `hermes mcp remove mentat` it is gone. A server with `enabled: false` is there (and said to be switched off). The file is read by line, not by a YAML parser (`src/agent-plugin-hermes-record.ts`). Unreadable, never "not there", is whatever may name the mapping or the server in a form the reader does not decode: `mcp_servers` with a value on its own line other than `{}`, `null` or `~` (a flow mapping, an alias, an anchor, a tag); a quoted key with an escape in it, a merge key, a complex key or a flow mapping at the left margin or among the servers; `mentat` with a colon and no space after it (`"mentat":{…}`); the name twice; a tab in the indentation; a dotted `mcp_servers.…` key; a second document (a `---` after the first line); a mapping whose first key does not start at the left margin (the whole file indented); a list item at the left margin that is not under a top-level key with an empty value, or that is under `mcp_servers:` itself. List items at the margin under another key (`toolsets:` followed by `- web`) are followed and skipped. Hermes 0.22.5 itself writes its lists indented under their key and keeps a long path with spaces on one plain line, without folding (seen by hand, throwaway `HERMES_HOME`). The entry itself is read too: `command`, the list `args` and `enabled`, each plain or in quotes without an escape; anything more or anything else makes the entry "not exactly what Mentat writes". |
 
 What follows from the read:
 
@@ -245,10 +258,17 @@ Then:
 
 - the worker dies between the removal and the install, or the install fails behind a removal that
   took the plugin out: the mark stays, the next start finds the plugin gone where it was seen,
-  and installs again;
-- the removal step never ran or found nothing to take out (it could not be started; "Extension
-  not found"), and no earlier run left the mark: the mark is cleared with the failed record, and
-  an absence at the next start is read as the owner's removal, as for every other tool;
+  and installs again. That holds for a start with the same tree too (a Reinstall cut short): a
+  record with the mark is never taken as up to date;
+- a removal step that failed (a time limit, an error code) may have taken effect all the same:
+  Mentat reads the tool's record again, and there before, gone now, is this run's removal;
+- the removal step could not be started or found nothing to take out ("Extension not found"), and
+  no earlier run left the mark: the failed record has no mark, and an absence at the next start is
+  read as the owner's removal, as for every other tool;
+- anything fails before or after (the copy cannot be made, the install fails again): the mark, the
+  place the plugin was seen in and the stored identity are carried into every failed record by one
+  function (`failedWith`), until an install goes well or the owner presses Remove. A Remove that
+  fails keeps the place and the identity and drops the mark: the owner's wish settles it;
 - the install goes well: the new record has no mark.
 
 Not covered: a worker that dies after the mark was stored and before the removal ran leaves the
@@ -256,11 +276,12 @@ mark with the plugin still there. If the owner then removes the plugin in the to
 starts again with something due, that start installs it once more.
 
 Hermes' record is the server's entry, which is there only with the review tools. For a Hermes
-that has the skills only, the absence of the entry therefore says nothing and holds nothing back:
+that has the skills only and no stored place of a server, the absence of the entry therefore says nothing and holds nothing back:
 a changed tree is set again at start, and when the review tools appear the server is set (unless
 a server of that name is there that is not Mentat's). After a run that leaves no server, no place
 is kept where the plugin was seen. A server the owner took out with `hermes mcp remove mentat`
-while the stored record says the plugin has the tools is recorded as removed by the owner; the
+while the stored record says the plugin has the tools, or has the place a server was seen in (a
+failed record says nothing of the tools), is recorded as removed by the owner; the
 skills link stays until the owner presses Remove.
 
 ## Headless reviews: the allow rule for `review_work`
@@ -486,8 +507,9 @@ the server `mentat` with no approval and no setting (Hermes Agent 0.22.5, `HERME
 Whether they may is still told from Hermes' own record, looked at after an install and again at
 every start: with the server there and switched on, the row of an installed Hermes with the review
 tools says that headless sessions may start a review and that Mentat writes no allow rule for this
-tool; with `enabled: false` on the server it says that they cannot, and why; while `config.yaml`
-cannot be read it says that Mentat cannot tell. Mentat edits no settings file of Hermes;
+tool; with `enabled: false` on the server, or an entry without a command or without arguments, it
+says that they cannot, and why; while `config.yaml` cannot be read, or the entry is in a form the
+reader does not decode, it says that Mentat cannot tell. Mentat edits no settings file of Hermes;
 `config.yaml` is changed only by Hermes' own commands.
 
 ## The state file
@@ -495,7 +517,8 @@ cannot be read it says that Mentat cannot tell. Mentat edits no settings file of
 `<state folder>/agent-plugins.json`, written atomically and readable by the owner only. For each
 agent tool: `found`, `executable`, `status` (`installed`, `failed`, `not-found`, `removed`, `off`),
 `treeHash`, `pluginVersion`, `hasTools`, `detail` (the last problem), `at`, `toolRecord`,
-`selfRemoved` (Mentat is taking the plugin out itself to put it in again, see above) and, for
+`identity` (Qwen Code and Hermes: what Mentat's last install that went well put there, see "Only
+what is Mentat's"), `selfRemoved` (Mentat is taking the plugin out itself to put it in again, see above) and, for
 Codex, Antigravity, Qwen Code and Hermes (which has no `wrote`), `headless` (`allowed`: `true`, `false` or `"unknown"`; `detail`: why the
 allow rule could not be written or taken out, or why Mentat cannot tell; `wrote`: the rules Mentat
 wrote, each with its `file`, the containers it `made` there, and `pending` until confirmed);
@@ -582,7 +605,8 @@ a second press. Install on a tool that was not found looks for it on PATH again.
 - `src/agent-plugin-copy.ts`: the copy, the hash, the MCP entry.
 - `src/agent-plugin-commands.ts`: the fixed list of agent tools, the command plan of each, what a
   good answer is.
-- `src/agent-plugins.ts`: the state, the runner with injectable I/O.
+- `src/agent-plugins.ts`: the runner with injectable I/O.
+- `src/agent-plugin-state.ts`: the record of one tool, the state file, `scrubDetail`.
 - `src/agent-plugin-run.ts`: runs a plan step by step, says what was tried, what a removal took
   out and what an install made, and takes back what a failed first install made.
 - `src/agent-plugin-ownership.ts`: whose the extension or server named `mentat` is, and what is
