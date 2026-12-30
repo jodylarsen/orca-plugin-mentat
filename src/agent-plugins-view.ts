@@ -21,8 +21,8 @@ export interface AgentPluginAgentView {
   recordLost: boolean
   detail: string
   at: string
-  /** Codex and Antigravity: whether headless sessions may start a review; '' where Mentat writes no rule or has not looked. */
-  headless: 'allowed' | 'not-allowed' | ''
+  /** Codex and Antigravity: whether headless sessions may start a review, `unknown` when Mentat cannot tell; '' where Mentat writes no rule or has not looked. */
+  headless: 'allowed' | 'not-allowed' | 'unknown' | ''
   /** Why Mentat could not write the rule, or could not take it out. */
   headlessDetail: string
 }
@@ -70,7 +70,7 @@ export function agentPluginsView(input: { state: AgentPluginState; tree: Current
         recordLost: record?.recordLost === true,
         detail: record?.detail ?? '',
         at: record?.at ?? '',
-        headless: record?.headless ? (record.headless.allowed ? 'allowed' : 'not-allowed') : '',
+        headless: record?.headless ? (record.headless.allowed === 'unknown' ? 'unknown' : record.headless.allowed ? 'allowed' : 'not-allowed') : '',
         headlessDetail: record?.headless?.detail ?? ''
       }
     })

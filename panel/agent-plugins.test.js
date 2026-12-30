@@ -212,3 +212,18 @@ test('agent plugins: says nothing of headless reviews for a tool without the plu
   const left = agentPluginsHtml(view({ agents: [agent({ id: 'codex', label: 'Codex', status: 'removed', removedByOwner: true, headless: 'not-allowed', headlessDetail: 'Mentat could not look for its allow rule' })] }), {})
   assert.match(row(left, 'codex'), /c-error">Mentat could not look for its allow rule/)
 })
+
+test('agent plugins: says so when Mentat cannot tell whether headless sessions may start a review', () => {
+  const html = agentPluginsHtml(view({ agents: [agent({ id: 'codex', label: 'Codex', headless: 'unknown', headlessDetail: 'Mentat cannot tell whether headless Codex sessions may start a review: x' })] }), {})
+  assert.match(row(html, 'codex'), /Mentat cannot tell whether headless sessions may start a review/)
+  assert.doesNotMatch(row(html, 'codex'), />headless sessions (may|cannot) start a review</)
+})
+
+test('agent plugins: before the second press of Remove for Codex, says that its own approvals for the plugin go too', () => {
+  const agents = [agent({ id: 'codex', label: 'Codex' }), agent({ id: 'antigravity', label: 'Antigravity' })]
+  const armed = agentPluginsHtml(view({ agents }), { confirmRemove: 'codex' })
+  assert.match(row(armed, 'codex'), /also removes any approval for its tools that you set in Codex/)
+  assert.doesNotMatch(row(armed, 'antigravity'), /also removes any approval/)
+  assert.doesNotMatch(agentPluginsHtml(view({ agents }), {}), /also removes any approval/)
+  assert.doesNotMatch(agentPluginsHtml(view({ agents }), { confirmRemove: 'antigravity' }), /also removes any approval/)
+})

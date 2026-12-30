@@ -7,8 +7,11 @@
  * - `scanToml` knows a table header and a key from text inside a string that runs over lines
  *   (`"""`, `'''`), inside a list or inline table that runs over lines, and inside a comment. A
  *   file whose strings or brackets do not end, or with a key it cannot read, is `unreadable`.
- * - The rule is `present` only as Mentat writes it: the table's header, `approval_mode = "approve"`
- *   on the next line, and no other key in that table.
+ * - The rule is `present` as Mentat writes it, with or without comments on and between its lines:
+ *   the table's header, the one key `approval_mode = "approve"`, and no other key in that table.
+ *   Another value or another key there is the owner's own setting (`foreign`).
+ * - `off` says that the file switches the plugin's MCP server or the tool off: the approval then
+ *   allows nothing.
  * - Anything else that defines a table or a value on the way from the plugin to the tool is
  *   `foreign`: an inline table, a dotted key, an array of tables, another spelling of the header, a
  *   table under the tool's. A table at the end of such a file can be one Codex refuses to load
@@ -41,6 +44,8 @@ export interface RuleReading {
   ownSetting?: boolean
   /** Codex: the plugin has its table `[plugins."mentat@mentat"]`, which a table for the rule can stand behind. */
   hasPluginTable?: boolean
+  /** Codex: what the file switches off, so that the approval allows nothing: the plugin's MCP server (`enabled = false`), or the tool (`disabled_tools`, or an `enabled_tools` without it). */
+  off?: 'server' | 'tool'
 }
 
 // ---------------------------------------------------------------------------
@@ -58,6 +63,8 @@ export interface TomlLine {
   path?: string[]
   /** A header of the `[[array]]` kind. */
   array?: boolean
+  /** A header as written, without indentation and comment. A key's value on this line, or the rest of one, without a comment. */
+  text?: string
 }
 
 class Unreadable extends Error {}
@@ -111,8 +118,8 @@ interface Open {
   depth: number
 }
 
-/** Walks a value, or the rest of one, to the end of the line. */
-function readValue(text: string, pos: number, open: Open): void {
+/** Walks a value, or the rest of one, to the end of the line. Returns where its comment begins, or the line's length. */
+function readValue(text: string, pos: number, open: Open): number {
   while (pos < text.length) {
     if (open.quote) {
       if (open.quote === '"""' && text[pos] === '\\') {
@@ -130,7 +137,7 @@ function readValue(text: string, pos: number, open: Open): void {
       continue
     }
     const ch = text[pos]
-    if (ch === '#') return
+    if (ch === '#') return pos
     if (ch === '"' || ch === "'") {
       const triple = ch.repeat(3)
       if (text.startsWith(triple, pos)) {
@@ -151,6 +158,7 @@ function readValue(text: string, pos: number, open: Open): void {
     }
     pos += 1
   }
+  return text.length
 }
 
 /** The file's lines with their line ends, so that joined they are the file. */
@@ -162,8 +170,7 @@ function scan(text: string): TomlLine[] {
   const lines = rawLines(text).map((raw, index): TomlLine => {
     const content = (index === 0 ? raw.replace(/^\uFEFF/, '') : raw).replace(/\r?\n$/, '')
     if (open.quote || open.depth > 0) {
-      readValue(content, 0, open)
-      return { kind: 'more', raw }
+      return { kind: 'more', raw, text: content.slice(0, readValue(content, 0, open)) }
     }
     const start = skipSpace(content, 0)
     if (start >= content.length) return { kind: 'blank', raw }
@@ -174,12 +181,11 @@ function scan(text: string): TomlLine[] {
       const close = array ? ']]' : ']'
       const rest = content.slice(end + close.length).trim()
       if (!content.startsWith(close, end) || (rest && !rest.startsWith('#'))) throw new Unreadable('a table header is not closed')
-      return { kind: 'header', raw, path, array }
+      return { kind: 'header', raw, path, array, text: content.slice(start, end + close.length) }
     }
     const { path, end } = readPath(content, start)
     if (content[end] !== '=') throw new Unreadable('a key has no value')
-    readValue(content, end + 1, open)
-    return { kind: 'key', raw, path }
+    return { kind: 'key', raw, path, text: content.slice(end + 1, readValue(content, end + 1, open)).trim() }
   })
   if (open.quote || open.depth > 0) throw new Unreadable('a string or a list does not end')
   return lines
@@ -209,19 +215,31 @@ const isTarget = (path: readonly string[]): boolean => path.length === TARGET.le
 
 interface CodexLook extends RuleReading {
   lines: TomlLine[]
-  /** The line of the rule's header; -1 when the rule is not there as Mentat writes it. */
-  at: number
+  /** The lines of the rule Mentat writes, from its header to its key; empty when it is not there in that form. */
+  rule: number[]
 }
 
 const OTHER_FORM = 'sets up the plugin\'s MCP server or its tools in a form Mentat does not write a table behind (an inline table, a dotted key, another spelling)'
+const SERVER = TARGET.slice(0, 4)
+const sameKeys = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((key, index) => key === b[index])
+/** A value that is the one string, quoted either way. */
+const isString = (value: string | undefined, wanted: string): boolean => value === `"${wanted}"` || value === `'${wanted}'`
+const NAMES_TOOL = /["']review_work["']/
 
 function lookAtCodex(text: string): CodexLook {
   const scanned = scanToml(text)
-  if ('problem' in scanned) return { state: 'unreadable', reason: `is not a file Mentat can change: it cannot read it line by line (${scanned.problem})`, lines: [], at: -1 }
+  if ('problem' in scanned) return { state: 'unreadable', reason: `is not a file Mentat can change: it cannot read it line by line (${scanned.problem})`, lines: [], rule: [] }
   const { lines } = scanned
   let table: string[] = []
   let inRule = false
-  let at = -1
+  let inServer = false
+  /** The list of tools a key of the server's table began, while its value runs on. */
+  let toolList: 'enabled_tools' | 'disabled_tools' | '' = ''
+  let enabledTools: string | null = null
+  let disabledTools = ''
+  let serverOff = false
+  let header = -1
+  let key = -1
   let count = 0
   let keysInRule = 0
   let hasPluginTable = false
@@ -231,33 +249,53 @@ function lookAtCodex(text: string): CodexLook {
       table = line.path ?? []
       const way = onTheWay(table)
       inRule = isTarget(table)
+      inServer = !line.array && sameKeys(table, SERVER)
+      toolList = ''
       if (!line.array && table.length === PLUGIN_DEPTH && way === PLUGIN_DEPTH) hasPluginTable = true
-      if (inRule && !line.array && line.raw.trim() === CODEX_RULE_TABLE) {
+      if (inRule && !line.array && line.text === CODEX_RULE_TABLE) {
         count += 1
-        at = index
+        header = index
       } else if (way === TARGET.length || (line.array && way === table.length && way > 0)) otherForm = true // the tool's table in another spelling, a table under it, or an array of tables on the way
       return
     }
-    if (line.kind === 'more' && inRule) keysInRule += 1
+    if (line.kind === 'more') {
+      if (inRule) keysInRule += 1
+      if (toolList === 'enabled_tools') enabledTools = (enabledTools ?? '') + (line.text ?? '')
+      if (toolList === 'disabled_tools') disabledTools += line.text ?? ''
+      return
+    }
     if (line.kind !== 'key') return
+    toolList = ''
+    const name = line.path ?? []
     if (inRule) {
       keysInRule += 1
+      if (name.length === 1 && name[0] === 'approval_mode' && isString(line.text, 'approve')) key = index
       return
     }
     // A key that makes, by its dots or by its value, a table or a value on the way to the tool.
-    const full = [...table, ...(line.path ?? [])]
-    if (onTheWay(full) > table.length) otherForm = true
+    if (onTheWay([...table, ...name]) > table.length) otherForm = true
+    if (!inServer || name.length !== 1) return
+    if (name[0] === 'enabled' && line.text === 'false') serverOff = true
+    if (name[0] === 'enabled_tools' || name[0] === 'disabled_tools') {
+      toolList = name[0]
+      if (toolList === 'enabled_tools') enabledTools = line.text ?? ''
+      else disabledTools = line.text ?? ''
+    }
   })
-  if (otherForm) return { state: 'foreign', reason: OTHER_FORM, lines, at: -1, hasPluginTable }
-  if (count > 0 && (count > 1 || keysInRule !== 1 || lines[at + 1]?.kind !== 'key' || lines[at + 1].raw.trim() !== CODEX_RULE_LINE)) {
-    return { state: 'foreign', reason: 'has another setting for review_work of the plugin than the one Mentat writes', ownSetting: true, lines, at: -1, hasPluginTable }
+  const toolOff = NAMES_TOOL.test(disabledTools) || (enabledTools !== null && !NAMES_TOOL.test(enabledTools))
+  const off = serverOff ? { off: 'server' as const } : toolOff ? { off: 'tool' as const } : {}
+  if (otherForm) return { state: 'foreign', reason: OTHER_FORM, lines, rule: [], hasPluginTable, ...off }
+  if (count > 0 && (count > 1 || keysInRule !== 1 || key < header)) {
+    return { state: 'foreign', reason: 'has another setting for review_work of the plugin than the one Mentat writes', ownSetting: true, lines, rule: [], hasPluginTable, ...off }
   }
-  return { state: count ? 'present' : 'absent', lines, at, hasPluginTable }
+  // The header, what stands between it and the key (comments, empty lines), and the key.
+  const rule = count ? Array.from({ length: key - header + 1 }, (_unused, step) => header + step) : []
+  return { state: count ? 'present' : 'absent', lines, rule, hasPluginTable, ...off }
 }
 
 export function codexRule(text: string): RuleReading {
-  const { state, reason, ownSetting, hasPluginTable } = lookAtCodex(text)
-  return { state, ...(reason ? { reason } : {}), ...(ownSetting ? { ownSetting } : {}), ...(hasPluginTable ? { hasPluginTable } : {}) }
+  const { state, reason, ownSetting, hasPluginTable, off } = lookAtCodex(text)
+  return { state, ...(reason ? { reason } : {}), ...(ownSetting ? { ownSetting } : {}), ...(hasPluginTable ? { hasPluginTable } : {}), ...(off ? { off } : {}) }
 }
 
 const eolOf = (text: string): string => (text.includes('\r\n') ? '\r\n' : '\n')
@@ -270,10 +308,11 @@ export function addCodexRule(text: string): string {
   return `${closed(text)}${eol}${CODEX_RULE_TABLE}${eol}${CODEX_RULE_LINE}${eol}`
 }
 
-/** The lines of the rule Mentat wrote: its two, and the empty line before them. Empty when it is not there. */
+/** The lines to take out: the rule's, from header to key, and the empty line before them. Empty when it is not there. */
 function ruleLines(look: CodexLook): number[] {
   if (look.state !== 'present') return []
-  return look.at > 0 && look.lines[look.at - 1].kind === 'blank' ? [look.at - 1, look.at, look.at + 1] : [look.at, look.at + 1]
+  const first = look.rule[0]
+  return first > 0 && look.lines[first - 1].kind === 'blank' ? [first - 1, ...look.rule] : look.rule
 }
 
 /** The file without the rule Mentat wrote. Whole lines go, with their line ends. */

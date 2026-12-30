@@ -25,11 +25,15 @@ import {
   headlessAfterInstall,
   headlessAfterRemove,
   headlessFrom,
+  keepHeadless,
   makeSettingsFiles,
   nodeSettingsFiles,
   removeAllowRule,
+  settleAllowRule,
+  MAX_OWNED_RULES,
   type AllowRuleIo,
   type HeadlessReview,
+  type OwnedRule,
   type SettingsFiles
 } from './agent-plugin-allow-rule'
 import { codexRecordState, type ToolRecord } from './agent-plugin-records'
@@ -49,8 +53,13 @@ const CODEX_RULE = `\n${CODEX_RULE_TABLE}\n${CODEX_RULE_LINE}\n`
 const PRESENT: ToolRecord = { state: 'present', path: '/tool/record' }
 const ABSENT: ToolRecord = { state: 'absent', path: '/tool/record' }
 /** What a rule Mentat wrote is recorded as. */
-const MINE = { allowed: true, detail: '', mine: true } as const
-const MINE_AGY: HeadlessReview = { ...MINE, made: ['permissions', 'allow'] }
+const HOME = '/home/u'
+const CODEX_FILE = path.join(HOME, '.codex', 'config.toml')
+const AGY_FILE = path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json')
+const MINE: HeadlessReview = { allowed: true, detail: '', wrote: [{ file: CODEX_FILE }] }
+const MINE_AGY: HeadlessReview = { allowed: true, detail: '', wrote: [{ file: AGY_FILE, made: ['permissions', 'allow'] }] }
+/** An entry of Mentat's in Antigravity's settings whose containers were there before. */
+const MINE_AGY_ENTRY: HeadlessReview = { allowed: true, detail: '', wrote: [{ file: AGY_FILE }] }
 const AGY_SETTINGS = '{\n  "altScreenMode": "always",\n  "model": "Gemini (Medium)",\n  "trustedWorkspaces": [\n    "/home/u/work"\n  ]\n}\n'
 
 describe('allow rule: the rule itself', () => {
@@ -103,7 +112,6 @@ describe('allow rule: Codex config.toml, by line', () => {
     const others = [
       `${table}approval_mode = "prompt"\n`,
       `${table}${CODEX_RULE_LINE}\nextra = 1\n`,
-      `${table}# why\n${CODEX_RULE_LINE}\n`,
       table,
       `${table}${CODEX_RULE_LINE}\n${CODEX_RULE_TABLE}\n${CODEX_RULE_LINE}\n`,
       `[plugins."mentat@mentat"]\nenabled = true\n[plugins."mentat@mentat".mcp_servers.mentat.tools]\nreview_work = { approval_mode = "approve" }\n`,
@@ -224,9 +232,6 @@ function fakeFiles(start: Record<string, string | { kind: 'other' } | { text: st
   return { view, writes, fail, text, set: (file: string, value: string) => files.set(file, { data: Buffer.from(value), mode: 0o600 }) }
 }
 
-const HOME = '/home/u'
-const CODEX_FILE = path.join(HOME, '.codex', 'config.toml')
-const AGY_FILE = path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json')
 const ioOf = (files: SettingsFiles): AllowRuleIo => ({ files, place: { env: {}, home: HOME } })
 
 describe('allow rule: the settings file', () => {
@@ -267,7 +272,8 @@ describe('allow rule: the settings file', () => {
     assert.match(agy.detail, /does not create/)
     assert.equal(f.writes.length, 0)
     assert.equal(f.text(AGY_FILE), undefined)
-    assert.deepEqual(removeAllowRule('antigravity', ioOf(f.view), MINE_AGY), { allowed: false, detail: '' })
+    // A file that is not there now says nothing of the rule: what Mentat wrote stays on record.
+    assert.deepEqual(removeAllowRule('antigravity', ioOf(f.view), MINE_AGY), { allowed: false, detail: '', wrote: MINE_AGY.wrote })
   })
 
   it('writes no rule for a plugin that is not in the tool', () => {
@@ -276,7 +282,7 @@ describe('allow rule: the settings file', () => {
     assert.deepEqual(ensureAllowRule('antigravity', ioOf(f.view), ABSENT), { allowed: false, detail: '' })
     // An inline table cannot be added to: the rule would make the file one Codex cannot read.
     f.set(CODEX_FILE, '[plugins]\n"mentat@mentat" = { enabled = true }\n')
-    assert.equal(ensureAllowRule('codex', ioOf(f.view), PRESENT).allowed, false)
+    assert.equal(ensureAllowRule('codex', ioOf(f.view), PRESENT).allowed, 'unknown')
     assert.equal(f.writes.length, 0)
   })
 
@@ -292,7 +298,7 @@ describe('allow rule: the settings file', () => {
       const file = id === 'codex' ? CODEX_FILE : AGY_FILE
       const f = fakeFiles({ [file]: text })
       const out = ensureAllowRule(id, ioOf(f.view), PRESENT)
-      assert.equal(out.allowed, false, text)
+      assert.notEqual(out.allowed, true, text)
       assert.match(out.detail, why, text)
       assert.ok(out.detail.includes(file), out.detail)
       // The rule to add by hand is named, but not where the file already holds the owner's own setting.
@@ -335,7 +341,7 @@ describe('allow rule: the settings file', () => {
   it('on Remove leaves the owner\'s own setting alone without a complaint, and says when it cannot tell', () => {
     const own = `${CODEX_INSTALLED}\n${CODEX_RULE_TABLE}\napproval_mode = "prompt"\n`
     const f = fakeFiles({ [CODEX_FILE]: own, [AGY_FILE]: '{ not json' })
-    assert.deepEqual(removeAllowRule('codex', ioOf(f.view), MINE), { allowed: false, detail: '' })
+    assert.deepEqual(removeAllowRule('codex', ioOf(f.view), { allowed: false, detail: '' }), { allowed: false, detail: '' })
     assert.equal(f.text(CODEX_FILE), own)
     const agy = removeAllowRule('antigravity', ioOf(f.view), MINE_AGY)
     assert.match(agy.detail, /is not JSON/)
@@ -380,14 +386,15 @@ describe('allow rule: what the installer records', () => {
   it('passes a problem through the installer\'s scrubber', () => {
     const f = fakeFiles({ [AGY_FILE]: 'nope' })
     const out = headlessAfterInstall(host(f.view), 'antigravity', scrub)
-    assert.equal(out.headless?.allowed, false)
-    assert.match(out.headless?.detail ?? '', /^Headless Antigravity sessions cannot start a review: ~\/\.gemini\/antigravity-cli\/settings\.json is not JSON/)
+    assert.equal(out.headless?.allowed, 'unknown')
+    assert.match(out.headless?.detail ?? '', /^Mentat cannot tell whether headless Antigravity sessions may start a review: ~\/\.gemini\/antigravity-cli\/settings\.json is not JSON/)
   })
 
   it('reads its own record back and nothing else', () => {
     assert.deepEqual(headlessFrom({ allowed: true, detail: '' }), { headless: { allowed: true, detail: '' } })
-    assert.deepEqual(headlessFrom({ allowed: true, detail: '', mine: true, made: ['permissions', 'allow', 'other', 7] }), { headless: MINE_AGY })
-    assert.deepEqual(headlessFrom({ allowed: true, detail: '', mine: 'yes', made: 'allow' }), { headless: { allowed: true, detail: '' } })
+    assert.deepEqual(headlessFrom({ allowed: true, detail: '', wrote: [{ file: AGY_FILE, made: ['permissions', 'allow', 'other', 7] }] }), { headless: MINE_AGY })
+    assert.deepEqual(headlessFrom({ allowed: 'unknown', detail: 'x', wrote: [{ file: CODEX_FILE, pending: true, made: 'allow' }, { file: 7 }, { file: '' }, 'x', null] }), { headless: { allowed: 'unknown', detail: 'x', wrote: [{ file: CODEX_FILE, pending: true }] } })
+    assert.deepEqual(headlessFrom({ allowed: true, detail: '', wrote: 'all', mine: true }), { headless: { allowed: true, detail: '' } })
     assert.deepEqual(headlessFrom({ allowed: false, detail: 'x'.repeat(900) }), { headless: { allowed: false, detail: 'x'.repeat(400) } })
     assert.deepEqual(headlessFrom({ allowed: 'yes', detail: 7 }), { headless: { allowed: false, detail: '' } })
     for (const bad of [undefined, null, 'allowed', true, []]) assert.deepEqual(headlessFrom(bad), {})
@@ -402,7 +409,7 @@ describe('allow rule: the real file view', () => {
     fs.chmodSync(file, 0o640)
     const seen = nodeSettingsFiles.look(file)
     assert.deepEqual(seen, { kind: 'file', mode: 0o640, size: Buffer.byteLength(CODEX_INSTALLED) })
-    assert.deepEqual(ensureAllowRule('codex', { files: nodeSettingsFiles, place: { env: { CODEX_HOME: dir }, home: dir } }, PRESENT), MINE)
+    assert.deepEqual(ensureAllowRule('codex', { files: nodeSettingsFiles, place: { env: { CODEX_HOME: dir }, home: dir } }, PRESENT), { allowed: true, detail: '', wrote: [{ file }] })
     assert.equal(fs.readFileSync(file, 'utf8'), CODEX_INSTALLED + CODEX_RULE)
     assert.equal(fs.statSync(file).mode & 0o777, 0o640)
     assert.deepEqual(fs.readdirSync(dir), ['config.toml'])
@@ -455,7 +462,7 @@ describe('allow rule, review round 1: Codex forms that a table at the end would 
       assert.equal(codexRule(text).state, 'foreign')
       const f = fakeFiles({ [CODEX_FILE]: text })
       const out = ensureAllowRule('codex', ioOf(f.view), PRESENT)
-      assert.equal(out.allowed, false)
+      assert.equal(out.allowed, 'unknown')
       assert.match(out.detail, /To allow it yourself/)
       assert.equal(f.writes.length, 0)
       assert.equal(f.text(CODEX_FILE), text)
@@ -509,7 +516,7 @@ describe('allow rule, review round 1: what a multi-line string holds is text', (
       assert.equal(codexRule(text).state, 'unreadable', bad)
       const f = fakeFiles({ [CODEX_FILE]: text })
       const out = ensureAllowRule('codex', ioOf(f.view), PRESENT)
-      assert.equal(out.allowed, false, bad)
+      assert.equal(out.allowed, 'unknown', bad)
       assert.match(out.detail, /cannot read it line by line/, bad)
       assert.match(removeAllowRule('codex', ioOf(f.view), MINE).detail, /cannot read it line by line/, bad)
       assert.equal(f.writes.length, 0, bad)
@@ -577,7 +584,7 @@ describe('allow rule, review round 1: only what Mentat wrote is taken out', () =
     for (const [text, made] of cases) {
       const f = fakeFiles({ [AGY_FILE]: text })
       const wrote = ensureAllowRule('antigravity', ioOf(f.view), PRESENT)
-      assert.deepEqual(wrote, made.length ? { ...MINE, made } : MINE, text)
+      assert.deepEqual(wrote, { allowed: true, detail: '', wrote: [made.length ? { file: AGY_FILE, made } : { file: AGY_FILE }] }, text)
       assert.equal(antigravityRule(f.text(AGY_FILE)!).state, 'present')
       removeAllowRule('antigravity', ioOf(f.view), wrote)
       assert.equal(f.text(AGY_FILE), text, text)
@@ -590,9 +597,9 @@ describe('allow rule, review round 1: only what Mentat wrote is taken out', () =
       const before = denied(key, `\n      "${ANTIGRAVITY_RULE}"\n    `)
       const f = fakeFiles({ [AGY_FILE]: before })
       // The entry is there, but the owner's rule decides: not reported as allowed.
-      const seen = ensureAllowRule('antigravity', ioOf(f.view), PRESENT, MINE)
+      const seen = ensureAllowRule('antigravity', ioOf(f.view), PRESENT, MINE_AGY_ENTRY)
       assert.equal(seen.allowed, false, key)
-      assert.equal(seen.mine, true, key)
+      assert.deepEqual(seen.wrote, MINE_AGY_ENTRY.wrote, key)
       assert.match(seen.detail, new RegExp(`permissions\\.${key}`))
       assert.doesNotMatch(seen.detail, /To allow it yourself/)
       // Remove takes Mentat's entry out and keeps the owner's rule.
@@ -613,7 +620,7 @@ describe('allow rule, review round 1: what is known of the plugin', () => {
   it('says may start a review only with the plugin seen in the tool', () => {
     for (const record of [ABSENT, DISABLED, UNREADABLE]) {
       const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED + CODEX_RULE })
-      assert.equal(ensureAllowRule('codex', ioOf(f.view), record).allowed, false, record.state)
+      assert.equal(ensureAllowRule('codex', ioOf(f.view), record).allowed, record.state === 'unreadable' ? 'unknown' : false, record.state)
       assert.equal(f.writes.length, 0)
     }
   })
@@ -621,8 +628,8 @@ describe('allow rule, review round 1: what is known of the plugin', () => {
   it("gives the reason when the tool's record cannot be read, and writes nothing", () => {
     const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED, [AGY_FILE]: AGY_SETTINGS })
     const out = ensureAllowRule('codex', ioOf(f.view), UNREADABLE, MINE)
-    assert.equal(out.allowed, false)
-    assert.equal(out.mine, true)
+    assert.equal(out.allowed, 'unknown')
+    assert.deepEqual(out.wrote, MINE.wrote)
     assert.match(out.detail, /Mentat cannot tell whether headless Codex sessions may start a review/)
     assert.match(out.detail, /EACCES: permission denied/)
     assert.equal(f.writes.length, 0)
@@ -635,7 +642,7 @@ describe('allow rule, review round 1: what is known of the plugin', () => {
       }
     }
     const said = headlessAfterInstall(host, 'antigravity', (raw, home) => raw.replaceAll(home, '~'))
-    assert.equal(said.headless?.allowed, false)
+    assert.equal(said.headless?.allowed, 'unknown')
     assert.match(said.headless?.detail ?? '', /Mentat cannot tell .*EIO at ~\/x/)
     assert.equal(f.writes.length, 0)
   })
@@ -718,5 +725,320 @@ describe('allow rule, review round 1: the temporary file', () => {
     assert.throws(() => racing.replace(file, Buffer.from('{}\n'), { mode: 0o600, was: Buffer.from(AGY_SETTINGS) }), /EEXIST/)
     assert.equal(fs.readFileSync(planted, 'utf8'), 'not ours')
     assert.equal(fs.readFileSync(file, 'utf8'), AGY_SETTINGS)
+  })
+})
+
+describe('allow rule, review round 2: what Mentat wrote is on record before the file changes', () => {
+  /** A ledger that keeps what it was told, in order, beside the file view's writes. */
+  const ledgerOn = (f: ReturnType<typeof fakeFiles>, events: string[]) => {
+    const replace = f.view.replace
+    f.view.replace = (file, data, how) => {
+      events.push('replace')
+      replace(file, data, how)
+    }
+    return {
+      note: (wrote: OwnedRule[]): void => {
+        events.push(`note:${wrote.map((entry) => `${path.basename(entry.file)}${entry.pending ? ':pending' : ''}`).join(',') || 'none'}`)
+      }
+    }
+  }
+
+  it('stores the intent, then replaces the file, then confirms', () => {
+    const events: string[] = []
+    const f = fakeFiles({ [AGY_FILE]: AGY_SETTINGS })
+    const out = ensureAllowRule('antigravity', ioOf(f.view), PRESENT, undefined, ledgerOn(f, events))
+    assert.deepEqual(events, ['note:settings.json:pending', 'replace', 'note:settings.json'])
+    assert.deepEqual(out, MINE_AGY)
+  })
+
+  it('writes nothing when the intent cannot be stored', () => {
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    const out = ensureAllowRule('codex', ioOf(f.view), PRESENT, undefined, {
+      note: () => {
+        throw new Error('ENOSPC: the state file could not be written')
+      }
+    })
+    assert.equal(out.allowed, false)
+    assert.match(out.detail, /ENOSPC/)
+    assert.equal(out.wrote, undefined)
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED)
+    assert.equal(f.writes.length, 0)
+  })
+
+  it('keeps the intent when the replace fails: the next look settles it against the file', () => {
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    f.fail.replace = 'EIO'
+    const failed = ensureAllowRule('codex', ioOf(f.view), PRESENT)
+    assert.deepEqual(failed.wrote, [{ file: CODEX_FILE, pending: true }])
+    // The rule is not there: the intent goes, and nothing of the owner's is taken for Mentat's later.
+    f.fail.replace = ''
+    const settled = ensureAllowRule('codex', ioOf(f.view), { state: 'disabled', path: '/tool/record' }, failed)
+    assert.deepEqual(settled, { allowed: false, detail: '' })
+    // The rule is there (the write went through before the stop): it is Mentat's, without a write.
+    f.set(CODEX_FILE, CODEX_INSTALLED + CODEX_RULE)
+    assert.deepEqual(ensureAllowRule('codex', ioOf(f.view), PRESENT, failed), MINE)
+    assert.equal(f.writes.length, 0)
+    assert.deepEqual(removeAllowRule('codex', ioOf(f.view), failed), { allowed: false, detail: '' })
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED)
+  })
+
+  it('tells the ledger when the rule is out', () => {
+    const events: string[] = []
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED + CODEX_RULE })
+    removeAllowRule('codex', ioOf(f.view), MINE, ledgerOn(f, events))
+    assert.deepEqual(events, ['replace', 'note:none'])
+  })
+})
+
+describe('allow rule, review round 2: what Mentat wrote is bound to its file', () => {
+  const OTHER = path.join('/home/u/accounts/b', 'config.toml')
+  const OTHER_MINE: HeadlessReview = { allowed: true, detail: '', wrote: [{ file: OTHER }] }
+
+  it('never takes a rule in another file for Mentat\'s, and says where its own may remain', () => {
+    // This account's own identical rule, in the file Codex uses now; Mentat wrote one in another account's file.
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED + CODEX_RULE })
+    const seen = ensureAllowRule('codex', ioOf(f.view), PRESENT, OTHER_MINE)
+    assert.deepEqual(seen, { allowed: true, detail: '', wrote: [{ file: OTHER }] })
+    const out = removeAllowRule('codex', ioOf(f.view), seen)
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED + CODEX_RULE)
+    assert.equal(f.writes.length, 0)
+    assert.deepEqual(out.wrote, [{ file: OTHER }])
+    assert.match(out.detail, /A rule Mentat wrote may remain in/)
+    assert.ok(out.detail.includes(OTHER), out.detail)
+  })
+
+  it('keeps both on record when it writes into a second file', () => {
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    const out = ensureAllowRule('codex', ioOf(f.view), PRESENT, OTHER_MINE)
+    assert.deepEqual(out, { allowed: true, detail: '', wrote: [{ file: OTHER }, { file: CODEX_FILE }] })
+    const removed = removeAllowRule('codex', ioOf(f.view), out)
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED)
+    assert.deepEqual(removed.wrote, [{ file: OTHER }])
+  })
+
+  it('a look at a missing or unreadable file does not forget what Mentat wrote there', () => {
+    const gone = fakeFiles({})
+    assert.deepEqual(ensureAllowRule('codex', ioOf(gone.view), PRESENT, MINE).wrote, MINE.wrote)
+    assert.deepEqual(ensureAllowRule('codex', ioOf(gone.view), ABSENT, MINE).wrote, MINE.wrote)
+    const link = fakeFiles({ [CODEX_FILE]: { kind: 'other' } })
+    assert.deepEqual(ensureAllowRule('codex', ioOf(link.view), PRESENT, MINE).wrote, MINE.wrote)
+    const relative: AllowRuleIo = { files: gone.view, place: { env: { CODEX_HOME: 'rel' }, home: HOME } }
+    assert.deepEqual(ensureAllowRule('codex', relative, PRESENT, MINE).wrote, MINE.wrote)
+    assert.deepEqual(removeAllowRule('codex', relative, MINE).wrote, MINE.wrote)
+  })
+
+  it('forgets it only when the file was read and the rule is not in it', () => {
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    assert.deepEqual(removeAllowRule('codex', ioOf(f.view), MINE), { allowed: false, detail: '' })
+  })
+
+  it('settles an intent only against a file it can read and follow, and only for that file', () => {
+    const pending: HeadlessReview = { allowed: false, detail: '', wrote: [{ file: OTHER, pending: true }, { file: CODEX_FILE, pending: true }] }
+    const io = (text?: string): AllowRuleIo => ioOf(fakeFiles(text === undefined ? {} : { [CODEX_FILE]: text }).view)
+    assert.deepEqual(settleAllowRule('codex', io(CODEX_INSTALLED + CODEX_RULE), pending).wrote, [{ file: OTHER, pending: true }, { file: CODEX_FILE }])
+    assert.deepEqual(settleAllowRule('codex', io(CODEX_INSTALLED), pending).wrote, [{ file: OTHER, pending: true }])
+    for (const kept of [io(), io('[plugins\n'), io(`${CODEX_INSTALLED}${CODEX_RULE}x = 1\n`)]) assert.equal(settleAllowRule('codex', kept, pending), pending)
+    assert.equal(settleAllowRule('codex', io(CODEX_INSTALLED), MINE), MINE)
+  })
+
+  it('writes into no further file once it has as many on record as it keeps', () => {
+    const many: HeadlessReview = { allowed: false, detail: '', wrote: Array.from({ length: MAX_OWNED_RULES }, (_unused, n) => ({ file: `/accounts/${n}/config.toml` })) }
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    const out = ensureAllowRule('codex', ioOf(f.view), PRESENT, many)
+    assert.equal(out.allowed, false)
+    assert.match(out.detail, /keeps track of no more/)
+    assert.deepEqual(out.wrote, many.wrote)
+    assert.equal(f.writes.length, 0)
+    assert.deepEqual(headlessFrom(JSON.parse(JSON.stringify(many))).headless, many)
+  })
+
+  it('carries what Mentat wrote, and nothing else, into a record written without it', () => {
+    type Records = Partial<Record<string, { status: string; headless?: HeadlessReview }>>
+    const before: Records = { codex: { status: 'installed', headless: MINE }, antigravity: { status: 'installed', headless: { allowed: true, detail: '' } } }
+    const next: Records = { codex: { status: 'failed' }, antigravity: { status: 'failed' }, claude: { status: 'installed' } }
+    assert.deepEqual(keepHeadless(before, next), { codex: { status: 'failed', headless: { allowed: false, detail: '', wrote: MINE.wrote } }, antigravity: { status: 'failed' }, claude: { status: 'installed' } })
+    const set: Records = { codex: { status: 'removed', headless: { allowed: false, detail: '' } } }
+    assert.deepEqual(keepHeadless(before, set), set)
+  })
+})
+
+describe('allow rule, review round 2: a rule with the owner\'s notes, and a file Mentat cannot judge', () => {
+  const NOTED = `\n${CODEX_RULE_TABLE} # for the nightly review\n# keep: needed in headless runs\n\n${CODEX_RULE_LINE} # needed\n# end of the plugin\n`
+
+  it('reads its rule with comments on and between its lines, and takes those lines out', () => {
+    assert.equal(codexRule(CODEX_INSTALLED + NOTED).state, 'present')
+    assert.equal(codexRule(`${CODEX_INSTALLED}\n${CODEX_RULE_TABLE}\napproval_mode = 'approve'\n`).state, 'present')
+    assert.equal(dropCodexRule(CODEX_INSTALLED + NOTED), `${CODEX_INSTALLED}# end of the plugin\n`)
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED + NOTED })
+    assert.deepEqual(ensureAllowRule('codex', ioOf(f.view), PRESENT, MINE), MINE)
+    assert.deepEqual(removeAllowRule('codex', ioOf(f.view), MINE), { allowed: false, detail: '' })
+    assert.equal(f.text(CODEX_FILE), `${CODEX_INSTALLED}# end of the plugin\n`)
+    // Another tool's approval in a table of its own is nothing of the rule's.
+    assert.equal(codexRule(`${CODEX_INSTALLED}${CODEX_RULE}\n[plugins."mentat@mentat".mcp_servers.mentat.tools.review_result]\napproval_mode = "approve"\n`).state, 'present')
+  })
+
+  it('says it cannot tell, and keeps what it wrote on record, when its rule was changed into another form', () => {
+    const changed = `${CODEX_INSTALLED}\n${CODEX_RULE_TABLE}\n${CODEX_RULE_LINE}\nnote = "x"\n`
+    const f = fakeFiles({ [CODEX_FILE]: changed })
+    const seen = ensureAllowRule('codex', ioOf(f.view), PRESENT, MINE)
+    assert.equal(seen.allowed, 'unknown')
+    assert.match(seen.detail, /^Mentat cannot tell whether headless Codex sessions may start a review/)
+    assert.doesNotMatch(seen.detail, /cannot start a review/)
+    assert.deepEqual(seen.wrote, MINE.wrote)
+    const out = removeAllowRule('codex', ioOf(f.view), seen)
+    assert.deepEqual(out.wrote, MINE.wrote)
+    assert.match(out.detail, /A rule Mentat wrote may still be in/)
+    assert.match(out.detail, /by hand/)
+    assert.equal(f.text(CODEX_FILE), changed)
+    assert.equal(f.writes.length, 0)
+    // Without a record of Mentat's, the same file is the owner's own and Remove says nothing.
+    assert.deepEqual(removeAllowRule('codex', ioOf(f.view), { allowed: false, detail: '' }), { allowed: false, detail: '' })
+  })
+})
+
+describe('allow rule, review round 2: a server or a tool that is switched off', () => {
+  const SERVER = '\n[plugins."mentat@mentat".mcp_servers.mentat]\n'
+  const off: Array<[string, string, 'server' | 'tool']> = [
+    ['the server', 'enabled = false # for now\n', 'server'],
+    ['the tool, by the deny list', 'disabled_tools = ["review_work"]\n', 'tool'],
+    ['the tool, by an allow list without it', 'enabled_tools = [\n  "review_result", # "review_work"\n]\n', 'tool'],
+    ['the tool, by an empty allow list', 'enabled_tools = []\n', 'tool']
+  ]
+  for (const [name, lines, what] of off) {
+    it(`${name}: no rule is written and nothing is called allowed`, () => {
+      const text = CODEX_INSTALLED + SERVER + lines
+      assert.equal(codexRule(text).off, what)
+      const f = fakeFiles({ [CODEX_FILE]: text })
+      const out = ensureAllowRule('codex', ioOf(f.view), PRESENT)
+      assert.equal(out.allowed, false)
+      assert.match(out.detail, /switched off|leaves review_work out/)
+      assert.equal(f.writes.length, 0)
+      // With the rule there too, the approval allows nothing.
+      const both = fakeFiles({ [CODEX_FILE]: text + CODEX_RULE })
+      const seen = ensureAllowRule('codex', ioOf(both.view), PRESENT, MINE)
+      assert.equal(seen.allowed, false)
+      assert.deepEqual(seen.wrote, MINE.wrote)
+    })
+  }
+
+  it('is not read into a server that is on, a comment, or another server', () => {
+    for (const lines of ['enabled = true\n', '# enabled = false\n', 'enabled_tools = ["review_work", "review_result"]\n', 'disabled_tools = ["pr_open"] # "review_work"\n', 'x = 1\n\n[plugins."mentat@mentat".mcp_servers.other]\nenabled = false\ndisabled_tools = ["review_work"]\n']) {
+      assert.equal(codexRule(CODEX_INSTALLED + SERVER + lines).off, undefined, lines)
+    }
+  })
+})
+
+describe('allow rule, review round 2: a file that would grow past what Mentat reads', () => {
+  const LIMIT = 4 * 1024 * 1024
+
+  it('Codex: writes up to the limit and not a byte beyond', () => {
+    const grows = Buffer.byteLength(CODEX_RULE)
+    const pad = (bytes: number): string => `${CODEX_INSTALLED}x = "${'y'.repeat(bytes - Buffer.byteLength(CODEX_INSTALLED) - 7)}"\n`
+    const fits = fakeFiles({ [CODEX_FILE]: pad(LIMIT - grows) })
+    assert.equal(ensureAllowRule('codex', ioOf(fits.view), PRESENT).allowed, true)
+    assert.equal(Buffer.byteLength(fits.text(CODEX_FILE)!), LIMIT)
+    const over = fakeFiles({ [CODEX_FILE]: pad(LIMIT - grows + 1) })
+    const out = ensureAllowRule('codex', ioOf(over.view), PRESENT)
+    assert.equal(out.allowed, false)
+    assert.match(out.detail, /too large/)
+    assert.equal(out.wrote, undefined)
+    assert.equal(over.writes.length, 0)
+  })
+
+  it('Antigravity: writes up to the limit and not a byte beyond', () => {
+    const settings = (bytes: number): string => `{\n  "a": "${'y'.repeat(bytes - 14)}"\n}\n`
+    const grows = Buffer.byteLength(addAntigravityRule(settings(100))) - 100
+    const fits = fakeFiles({ [AGY_FILE]: settings(LIMIT - grows) })
+    assert.equal(ensureAllowRule('antigravity', ioOf(fits.view), PRESENT).allowed, true)
+    assert.equal(Buffer.byteLength(fits.text(AGY_FILE)!), LIMIT)
+    const over = fakeFiles({ [AGY_FILE]: settings(LIMIT - grows + 1) })
+    const out = ensureAllowRule('antigravity', ioOf(over.view), PRESENT)
+    assert.equal(out.allowed, false)
+    assert.match(out.detail, /too large/)
+    assert.equal(over.writes.length, 0)
+  })
+})
+
+describe('allow rule, review round 2: another program saving the file meanwhile', { skip: process.platform === 'win32' }, () => {
+  const OURS = Buffer.from('{}\n')
+  const THEIRS = '{\n  "model": "the other program\'s save"\n}\n'
+  const start = (): { dir: string; file: string; was: Buffer } => {
+    const dir = tempDir()
+    const file = path.join(dir, 'settings.json')
+    fs.writeFileSync(file, AGY_SETTINGS)
+    return { dir, file, was: Buffer.from(AGY_SETTINGS) }
+  }
+  /** Saves as an editor does: a new file renamed over the old one. */
+  const saveByRename = (file: string): void => {
+    fs.writeFileSync(`${file}.editor`, THEIRS)
+    fs.renameSync(`${file}.editor`, file)
+  }
+
+  it('a save in place after the file was compared is not written over', () => {
+    const { dir, file, was } = start()
+    let closes = 0
+    const files = makeSettingsFiles({
+      ...fs,
+      closeSync: ((fd: number) => {
+        fs.closeSync(fd)
+        // The second close is the end of the read that compared the file with what was read before.
+        if (++closes === 2) fs.writeFileSync(file, THEIRS)
+      }) as typeof fs.closeSync
+    })
+    assert.throws(() => files.replace(file, OURS, { mode: 0o600, was }), /changed|saved by another program/)
+    assert.equal(fs.readFileSync(file, 'utf8'), THEIRS)
+    assert.deepEqual(fs.readdirSync(dir), ['settings.json'])
+  })
+
+  it('a save by rename after the file was compared is not written over', () => {
+    const { dir, file, was } = start()
+    const files = makeSettingsFiles({
+      ...fs,
+      linkSync: ((from: fs.PathLike, to: fs.PathLike) => {
+        saveByRename(file)
+        fs.linkSync(from, to)
+      }) as typeof fs.linkSync
+    })
+    assert.throws(() => files.replace(file, OURS, { mode: 0o600, was }), /changed|saved by another program/)
+    assert.equal(fs.readFileSync(file, 'utf8'), THEIRS)
+    assert.deepEqual(fs.readdirSync(dir), ['settings.json'])
+  })
+
+  it('a save in place in the last moment before the rename is put back', () => {
+    const { dir, file, was } = start()
+    let looks = 0
+    const files = makeSettingsFiles({
+      ...fs,
+      lstatSync: ((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+        const stat = fs.lstatSync(target, options)
+        // After the last look at the file, before the rename.
+        if (target === file && ++looks === 2) fs.writeFileSync(file, THEIRS)
+        return stat
+      }) as typeof fs.lstatSync
+    })
+    assert.throws(() => files.replace(file, OURS, { mode: 0o600, was }), /put back/)
+    assert.equal(fs.readFileSync(file, 'utf8'), THEIRS)
+    assert.deepEqual(fs.readdirSync(dir), ['settings.json'])
+  })
+
+  it('replaces the file and leaves nothing beside it when nobody else writes', () => {
+    const { dir, file, was } = start()
+    nodeSettingsFiles.replace(file, OURS, { mode: 0o600, was })
+    assert.equal(fs.readFileSync(file, 'utf8'), '{}\n')
+    assert.equal(fs.statSync(file).nlink, 1)
+    assert.deepEqual(fs.readdirSync(dir), ['settings.json'])
+  })
+
+  it('still replaces the file where hard links cannot be made', () => {
+    const { dir, file, was } = start()
+    const files = makeSettingsFiles({
+      ...fs,
+      linkSync: (() => {
+        throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' })
+      }) as typeof fs.linkSync
+    })
+    files.replace(file, OURS, { mode: 0o600, was })
+    assert.equal(fs.readFileSync(file, 'utf8'), '{}\n')
+    assert.deepEqual(fs.readdirSync(dir), ['settings.json'])
   })
 })

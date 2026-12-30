@@ -16,12 +16,14 @@ export function agentStateText(agent) {
 
 /**
  * Whether headless sessions of the tool may start a review: Mentat writes an allow rule for the
- * review tool into Codex's and Antigravity's settings. Nothing for a tool that gets no rule, has no
- * plugin or has it without the review tools.
+ * review tool into Codex's and Antigravity's settings. `unknown`: Mentat cannot tell (a file or a
+ * record it cannot read). Nothing for a tool that gets no rule, has no plugin or has it without the
+ * review tools.
  */
 export function headlessText(agent) {
   if (agent.status !== 'installed' || !agent.hasTools) return ''
   if (agent.headless === 'allowed') return 'headless sessions may start a review'
+  if (agent.headless === 'unknown') return 'Mentat cannot tell whether headless sessions may start a review'
   return agent.headless === 'not-allowed' ? 'headless sessions cannot start a review' : ''
 }
 
@@ -46,6 +48,8 @@ function agentRow(agent, ui, off, stateUnreadable) {
   if (agent.status === 'not-found') hints.push('Mentat looks for it on PATH when it starts, and when you press Install.')
   if (agent.recordLost) hints.push('Mentat leaves this tool as it is until you press Install or Remove.')
   else if (agent.status === 'removed') hints.push('Mentat leaves it out at every start until you press Install.')
+  // Codex takes the plugin's whole table out of its config.toml, with what the owner set under it.
+  if (armed && agent.id === 'codex') hints.push("Removing the plugin from Codex also removes any approval for its tools that you set in Codex's config.toml.")
   const spinner = '<span class="mm-spinner" aria-hidden="true"></span> '
   const installLabel = busyInstall ? `${spinner}Installing` : installed ? 'Reinstall' : 'Install'
   const removeLabel = busyRemove ? `${spinner}Removing` : armed ? 'Press again to remove' : 'Remove'
