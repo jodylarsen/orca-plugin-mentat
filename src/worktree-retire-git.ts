@@ -108,7 +108,10 @@ const MAX_REFLOG = 300
 export async function unpreservedWork(git: GitRunner, cwd: string, tip: string): Promise<boolean | null> {
   const log = await out(git, cwd, ['reflog', 'show', '--format=%H', 'HEAD', '--'])
   if (log === null) return null
-  const shas = [...new Set(log.split('\n').map((l) => l.trim()).filter(Boolean))]
+  // What this worktree alone keeps goes with it: its reflog, and the commits its private refs point to (made without ever being checked out).
+  const own = await out(git, cwd, ['for-each-ref', '--format=%(objectname)', 'refs/worktree/', 'refs/bisect/'])
+  if (own === null) return null
+  const shas = [...new Set([...log.split('\n'), ...own.split('\n')].map((l) => l.trim()).filter(Boolean))]
   if (shas.some((x) => !SHA_RE.test(x)) || shas.length > MAX_REFLOG) return null
   if (shas.length === 0) return false
   // Only what outlives this worktree keeps a commit: branches, tags, remote-tracking refs, and HEAD's own commit (on origin). Not `--all`,

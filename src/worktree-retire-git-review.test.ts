@@ -149,6 +149,15 @@ describe('readGitView of a detached review worktree', () => {
     assert.equal(v.unpreservedWork, true)
   })
 
+  it('finds a commit that only a private ref of the worktree holds, though HEAD never had it', async () => {
+    const tree = g(wt('d-pr'), 'rev-parse', 'HEAD^{tree}')
+    const made = g(wt('d-pr'), 'commit-tree', tree, '-p', tipOf('d-pr'), '-m', 'never checked out')
+    g(wt('d-pr'), 'update-ref', 'refs/worktree/made', made)
+    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr'), tipOf('d-pr')), true)
+    g(wt('d-pr'), 'update-ref', '-d', 'refs/worktree/made')
+    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr'), tipOf('d-pr')), true, 'the earlier trial is still only in the reflog')
+  })
+
   it('does not list an empty folder left where an ignored file was', async () => {
     fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '*.log\n')
     fs.mkdirSync(path.join(wt('d-local'), 'logs'))
