@@ -341,6 +341,19 @@ describe('runRetirement', () => {
     assert.equal(rmCalls(calls).length, 0)
   })
 
+  it('refuses the removal when a disconnected Setup shell that was closed shows as connected again', async () => {
+    const setup = (connected: boolean) => ({ handle: 'term_setup', worktreePath: '/w/p/a', title: 'Setup', connected, orphaned: false })
+    let lists = 0
+    // lists: 1 dry run, 2 the apply's plan (disconnected), 3 first re-read (disconnected), then it comes back connected
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: () => [setup(++lists > 3)] })
+    const seen = await dry(d, { finished: ['p/a'] })
+    const out = await runRetirement(d, checkRequest({ ...req, finished: ['p/a'], apply: true, planHash: seen.planHash }))
+    assert.equal(out.applied[0].ok, false)
+    assert.match(out.applied[0].error ?? '', /changed its connection|live-agent|differ/)
+    assert.deepEqual(out.applied[0].closed, ['term_setup'])
+    assert.equal(rmCalls(calls).length, 0)
+  })
+
   it('removes a finished worktree whose closed Setup shell is still shown as connected for a moment', async () => {
     const setup = { handle: 'term_setup', worktreePath: '/w/p/a', title: 'Setup', connected: true, orphaned: false }
     const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: [setup] })

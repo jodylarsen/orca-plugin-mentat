@@ -233,9 +233,11 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
   if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }
   if ([...verdict.connected].sort().join() !== [...planned.connected].sort().join()) return { ok: false, error: 'changed since the plan: its connected terminals differ' }
   // A terminal to close that was not in the plan is a new one: it is not closed unseen.
-  // A shell this run closed may be gone from the list or still shown for a moment: either way it is no change.
-  const notClosed = (hs: readonly string[]): string => hs.filter((h) => !closed.includes(h)).sort().join()
-  if (notClosed(verdict.closeConnected) !== notClosed(planned.closeConnected)) return { ok: false, error: 'changed since the plan: a terminal to close changed its connection' }
+  // A shell this run closed that was connected when planned may be gone from the list or still shown for a moment: no change.
+  // One that was disconnected when planned and shows as connected now has reconnected, and is not ignored.
+  const closedWhileConnected = closed.filter((h) => planned.closeConnected.includes(h))
+  const without = (hs: readonly string[]): string => hs.filter((h) => !closedWhileConnected.includes(h)).sort().join()
+  if (without(verdict.closeConnected) !== without(planned.closeConnected)) return { ok: false, error: 'changed since the plan: a terminal to close changed its connection' }
   if (verdict.closeTerminals.some((h) => !planned.close.includes(h))) return { ok: false, error: 'changed since the plan: a terminal appeared that the plan did not list' }
   return { ok: true, verdict, row, view }
 }
