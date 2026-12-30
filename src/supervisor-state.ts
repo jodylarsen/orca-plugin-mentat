@@ -2281,8 +2281,8 @@ async function performWake(
   const target = parseSupervisorTarget(settings.supervisorTarget)
   let projectTarget: ProjectTarget | undefined
   // A picked session is followed across a restart that gave it another handle (see supervisor-handle.ts).
-  const followed = target.kind === 'session' ? followSession(target.handle, identityFileStore(supervisorIdentityFile(paths.stateDir)), agents, terminals, new Set(readAskSessions(paths))) : undefined
-  let supervisor = target.kind === 'session' ? followed?.handle || target.handle : settings.supervisorTerminal
+  const followed = target.kind === 'session' ? followSession(target.handle, agentRes?.truncated || termList.truncated ? undefined : identityFileStore(supervisorIdentityFile(paths.stateDir)), agents, terminals, new Set(readAskSessions(paths))) : undefined
+  let supervisor = target.kind === 'session' ? followed?.handle ?? '' : settings.supervisorTerminal
   let term = supervisor ? terminals.find((t) => t.handle === supervisor) : undefined
   if (target.kind === 'project') {
     const resolved = await resolveProjectTarget(cli, target.project)
@@ -2330,7 +2330,7 @@ async function performWake(
       return {
         action: 'skipped',
         warning: true,
-        message: `The selected supervisor session ${target.handle} is not connected; pick another session or a project in Mentat.`
+        message: `The selected supervisor session ${target.handle} is not connected${followed?.why ? ` (${followed.why})` : ''}; pick another session or a project in Mentat.`
       }
     }
     let targetWorktree = `path:${paths.home}`

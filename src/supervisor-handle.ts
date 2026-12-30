@@ -47,9 +47,9 @@ export function identityOf(handle: string, agents: readonly unknown[], terminals
   const agent = rowsOf(agents).find((a) => a.terminalHandle === handle)
   return {
     handle,
-    ...(typeof agent?.orcaSessionId === 'string' ? { sessionId: agent.orcaSessionId } : {}),
+    ...(typeof agent?.orcaSessionId === 'string' && agent.orcaSessionId !== '' ? { sessionId: agent.orcaSessionId } : {}),
     ...(terminal && terminal.tabId && terminal.leafId ? { paneKey: paneOf(terminal) } : {}),
-    ...(typeof terminal?.worktreePath === 'string' ? { worktreePath: terminal.worktreePath } : {}),
+    ...(typeof terminal?.worktreePath === 'string' && terminal.worktreePath !== '' ? { worktreePath: terminal.worktreePath } : {}),
     ...(typeof terminal?.title === 'string' && terminal.title ? { title: terminal.title } : {})
   }
 }
@@ -64,10 +64,11 @@ export function identityOf(handle: string, agents: readonly unknown[], terminals
  */
 export function resolveSessionHandle(record: SessionIdentityRecord, agents: readonly unknown[], terminals: readonly unknown[], taken: ReadonlySet<string> = new Set()): HandleResolution {
   const listed = rowsOf(terminals).filter((t) => typeof t.handle === 'string' && t.handle !== '' && !taken.has(t.handle))
-  const own = listed.find((t) => t.handle === record.handle)
-  if (own) return isUsable(own) ? { kind: 'live', handle: record.handle } : { kind: 'unavailable', handle: record.handle }
   const sessionOf = new Map(rowsOf(agents).map((a) => [String(a.terminalHandle ?? ''), String(a.orcaSessionId ?? '')]))
   const isOther = (t: Row): boolean => Boolean(record.sessionId) && Boolean(sessionOf.get(String(t.handle))) && sessionOf.get(String(t.handle)) !== record.sessionId
+  // A handle that now belongs to another session is not the recorded one: it was given to another terminal.
+  const own = listed.find((t) => t.handle === record.handle && !isOther(t))
+  if (own) return isUsable(own) ? { kind: 'live', handle: record.handle } : { kind: 'unavailable', handle: record.handle }
   const steps: Array<['session' | 'pane' | 'worktree-title', Row[]]> = []
   if (record.sessionId) steps.push(['session', listed.filter((t) => sessionOf.get(String(t.handle)) === record.sessionId)])
   if (record.paneKey) steps.push(['pane', listed.filter((t) => paneOf(t) === record.paneKey && !isOther(t))])
@@ -94,14 +95,15 @@ export interface FollowedSession {
 export function followSession(target: string, store: SupervisorIdentityStore | undefined, agents: readonly unknown[], terminals: readonly unknown[], taken: ReadonlySet<string> = new Set()): FollowedSession {
   const stored = store?.read()
   const bound = stored?.target === target ? stored.identity : undefined
-  const direct = resolveSessionHandle({ handle: target }, agents, terminals, taken)
-  const resolution = direct.kind === 'live' ? direct : resolveSessionHandle(bound ?? { handle: target }, agents, terminals, taken)
+  const record = bound ?? { handle: target }
+  const direct = resolveSessionHandle({ ...record, handle: target }, agents, terminals, taken)
+  const resolution = direct.kind === 'live' ? direct : resolveSessionHandle(record, agents, terminals, taken)
   if (resolution.kind === 'ambiguous') return { handle: '', why: `${resolution.candidates} live sessions match the picked session ${target}, which Orca no longer lists under that handle` }
   if (resolution.kind === 'gone') return { handle: '', why: `the picked session ${target} is not listed any more and nothing identifies it again` }
   if (resolution.kind === 'unavailable') return { handle: '', why: `the picked session ${target} is listed as ${resolution.handle} but is not connected and writable` }
   if (resolution.kind === 'moved' && resolution.by === 'worktree-title') return { handle: resolution.handle }
   const seen = identityOf(resolution.handle, agents, terminals)
-  const merged = bound?.handle === seen.handle ? { ...bound, ...seen } : seen
+  const merged = bound ? { ...bound, ...seen } : seen
   if (stored?.target !== target || JSON.stringify(merged) !== JSON.stringify(stored.identity)) store?.write({ target, identity: merged })
   return { handle: resolution.handle }
 }

@@ -26,6 +26,11 @@ describe('resolveSessionHandle', () => {
     assert.deepEqual(resolveSessionHandle(KEPT, [agent('w', 'other')], [term('w', { tabId: 'x' })]), { kind: 'gone' }))
 })
 
+describe('a handle that now belongs to another session', () => {
+  it('is not the recorded one: the recorded session is followed by its ID', () =>
+    assert.deepEqual(resolveSessionHandle(KEPT, [agent('term_old', 'B'), agent('term_new')], [term('term_old', { tabId: 'q' }), term('term_new', { tabId: 'x' })]), { kind: 'moved', handle: 'term_new', by: 'session' }))
+})
+
 describe('followSession', () => {
   const memory = () => {
     const box: { value?: StoredSupervisorIdentity; writes: number } = { writes: 0 }
@@ -53,5 +58,17 @@ describe('followSession', () => {
     const { store } = memory()
     assert.match(followSession('t1', store, [], []).why ?? '', /not listed any more/)
     assert.match(followSession('t1', store, [], [term('t1', { connected: false })]).why ?? '', /not connected and writable/)
+  })
+  it('keeps the session ID through a restart that lacks the agent row, and finds the session by it later', () => {
+    const { box, store } = memory()
+    followSession('t1', store, [agent('t1')], [term('t1')])
+    assert.equal(followSession('t1', store, [], [term('t2')]).handle, 't2')
+    assert.equal(box.value?.identity.sessionId, 'sess-1')
+    assert.equal(followSession('t1', store, [agent('t3')], [term('t3', { tabId: 'z', title: 'x' })]).handle, 't3')
+  })
+  it('does not take a handle given to another session', () => {
+    const { store } = memory()
+    followSession('t1', store, [agent('t1')], [term('t1')])
+    assert.equal(followSession('t1', store, [agent('t1', 'B'), agent('t9')], [term('t1', { tabId: 'q' }), term('t9', { tabId: 'z' })]).handle, 't9')
   })
 })
