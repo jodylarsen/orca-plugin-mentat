@@ -38,6 +38,8 @@ export interface ToolRecord {
   path: string
   /** Why it is unreadable. */
   reason?: string
+  /** Qwen Code, `unreadable`: something has the extension's name and no install record. Not a record that could not be read: it is known not to be an install Mentat made. */
+  noRecord?: true
   /** Qwen Code: where the extension was installed from, and the kind of install (`local` for a folder), as its install record says. */
   source?: string
   kind?: string
@@ -239,7 +241,7 @@ export function readToolRecord(id: ToolRecordAgent, place: ToolRecordPlace): Too
   try {
     if (id === 'antigravity') return fs.statSync(file).isDirectory() ? { state: 'present', path: file } : { state: 'unreadable', path: file, reason: 'it is not a folder' }
     const text = boundedText(file)
-    if (text === null && id === 'qwen-code' && isThere(path.dirname(file))) return { state: 'unreadable', path: file, reason: QWEN_NO_RECORD }
+    if (text === null && id === 'qwen-code' && isThere(path.dirname(file))) return { state: 'unreadable', path: file, reason: QWEN_NO_RECORD, noRecord: true }
     // No record at all: the tool has no plugin. Anything else says nothing about the plugin.
     return text === null ? { state: 'absent', path: file } : stateOf(id, file, text)
   } catch (err: unknown) {

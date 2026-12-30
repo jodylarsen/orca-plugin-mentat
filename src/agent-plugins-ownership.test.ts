@@ -720,3 +720,101 @@ describe('review round 3: what Mentat does not understand or did not install sta
     assert.equal(fs.existsSync(path.join(folder, 'qwen-extension.json')), true)
   })
 })
+
+describe('delta review 1: the rule Mentat wrote does not outlive what it was written for', () => {
+  const PLAIN = '{\n  "$version": 3\n}'
+  const BY_HAND = '{\n  "$version": 3,\n  "permissions": {\n    "allow": [\n      "mcp__mentat__review_work"\n    ]\n  }\n}'
+  const settings = (w: World): string => path.join(path.dirname(path.dirname(path.dirname(w.qwenRecord))), 'settings.json')
+  const allowOf = (w: World): unknown => JSON.parse(fs.readFileSync(settings(w), 'utf8')).permissions?.allow
+  const withRule = async (): Promise<World> => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), PLAIN)
+    await start(w)
+    assert.deepEqual(allowOf(w), ['mcp__mentat__review_work'])
+    w.calls.length = 0
+    return w
+  }
+  const headless = (w: World, id = 'qwen-code') => stored(w)[id]?.headless
+  const gone = (w: World): void => {
+    assert.equal(allowOf(w), undefined)
+    assert.deepEqual([headless(w)?.allowed, headless(w)?.wrote], [false, undefined])
+    assert.match(headless(w).detail, /is not Mentat's|not an install Mentat made/)
+    assert.deepEqual(w.calls, [])
+  }
+
+  it('Qwen Code: a refresh that is refused for a foreign extension takes the rule out', async () => {
+    const w = await withRule()
+    foreignExtension(w)
+    changeTree(w)
+    await start(w)
+    assert.equal(stored(w)['qwen-code']?.status, 'failed')
+    gone(w)
+  })
+
+  it('Qwen Code: a Reinstall that is refused for a foreign extension takes the rule out', async () => {
+    const w = await withRule()
+    foreignExtension(w)
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.equal(stored(w)['qwen-code']?.status, 'failed')
+    gone(w)
+  })
+
+  it('Hermes: a changed tree over a replaced server says that headless sessions cannot start a review', async () => {
+    const w = world({ found: ['hermes'] })
+    await start(w)
+    assert.equal(headless(w, 'hermes')?.allowed, true)
+    fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+    changeTree(w)
+    w.calls.length = 0
+    await start(w)
+    assert.deepEqual([w.calls, stored(w).hermes?.status, headless(w, 'hermes')?.allowed], [[], 'failed', false])
+    assert.match(headless(w, 'hermes').detail, /is not Mentat's/)
+  })
+
+  it('Qwen Code: once the rule is out Mentat has no rule on record, leaves one the owner adds, and says its reason once', async () => {
+    const w = await withRule()
+    foreignExtension(w)
+    await start(w)
+    gone(w)
+    const said = headless(w).detail
+    fs.writeFileSync(settings(w), BY_HAND)
+    await start(w)
+    await start(w)
+    assert.equal(fs.readFileSync(settings(w), 'utf8'), BY_HAND)
+    assert.deepEqual([headless(w).detail, headless(w).wrote], [said, undefined])
+  })
+
+  it('Qwen Code: the rule also goes when the record before was a failed one and the start is held back', async () => {
+    const w = await withRule()
+    changeTree(w)
+    w.answer.fn = () => fail('boom')
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, allowOf(w)], ['failed', ['mcp__mentat__review_work']])
+    w.answer.fn = () => undefined
+    w.calls.length = 0
+    fs.rmSync(w.qwenRecord)
+    fs.writeFileSync(path.join(path.dirname(w.qwenRecord), 'qwen-extension.json'), '{"name":"mentat"}')
+    await start(w)
+    gone(w)
+  })
+
+  it('Hermes: what is said of a replaced server is said once, not once more at every start', async () => {
+    const w = world({ found: ['hermes'] })
+    await start(w)
+    fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+    await start(w)
+    const said = headless(w, 'hermes').detail
+    await start(w)
+    assert.equal(headless(w, 'hermes').detail, said)
+    assert.equal(said.match(/is not Mentat's/g)?.length, 1)
+  })
+
+  it('Qwen Code: a folder placed by hand under the name, with no install record, loses the rule and gets no command', async () => {
+    const w = await withRule()
+    fs.rmSync(w.qwenRecord)
+    fs.writeFileSync(path.join(path.dirname(w.qwenRecord), 'qwen-extension.json'), '{"name":"mentat"}')
+    await start(w)
+    gone(w)
+    assert.equal(fs.existsSync(path.join(path.dirname(w.qwenRecord), 'qwen-extension.json')), true)
+  })
+})
