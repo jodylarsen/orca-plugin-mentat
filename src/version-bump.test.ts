@@ -7,6 +7,7 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { applyBump, BumpError, nextVersion, nodeBumpIo, planBump, VERSION_FILES, type BumpIo } from './version-bump.ts'
 import { spawnSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -207,6 +208,25 @@ describe('the real manifests and the workflow', () => {
     assert.match(workflow, /git rev-parse origin\/main\)" = "\$base"/)
     assert.match(workflow, /git push -q --atomic origin "\$sha:refs\/heads\/main" "refs\/tags\/v\$version"/)
     assert.match(workflow, /candidate="version-bump\/run-\$\{GITHUB_RUN_ID\}/)
+  })
+  it('finds the last bump in a long history without dying of SIGPIPE under pipefail', { skip: process.platform === 'win32' }, () => {
+    const line = workflow.split('\n').find((text) => text.trim().startsWith('last_bump="$(git log'))
+    assert.ok(line, 'the lookup line is in the workflow')
+    const dir = mkdtempSync(join(tmpdir(), 'bump-log-'))
+    try {
+      const commit = (n: number, who: string, message: string): string =>
+        `commit refs/heads/main\nmark :${n}\nauthor ${who} <${who}@x> ${1700000000 + n} +0000\ncommitter ${who} <${who}@x> ${1700000000 + n} +0000\ndata ${message.length}\n${message}\n${n > 1 ? `from :${n - 1}\n` : ''}\n`
+      const lines = [commit(1, 'someone', 'a long enough subject line to fill the pipe buffer quickly, as a real merge subject does')]
+      for (let n = 2; n <= 1500; n += 1) lines.push(commit(n, 'someone', `old merge ${n} with a subject line long enough to fill the pipe buffer quickly`))
+      lines.push(commit(1501, 'github-actions[bot]', 'chore: bump version to 0.2.0'))
+      lines.push(commit(1502, 'someone', 'newest merge'))
+      execFileSync('git', ['init', '-q', '-b', 'main', dir])
+      execFileSync('git', ['-C', dir, 'fast-import', '--quiet'], { input: lines.join('') })
+      const head = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD~1'], { encoding: 'utf8' }).trim()
+      const result = spawnSync('bash', ['-c', `set -euo pipefail\nbase=HEAD\n${line}\necho "$last_bump"`], { cwd: dir, encoding: 'utf8' })
+      assert.equal(result.status, 0, result.stderr)
+      assert.equal(result.stdout.trim(), head)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
   })
   it('lets CI run on the bump commit by dispatch', () => {
     assert.match(readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf8'), /^ {2}workflow_dispatch:$/m)

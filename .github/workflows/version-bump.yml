@@ -66,8 +66,9 @@ jobs:
             # the first bump, the count starts at the commit just before the one that added this
             # workflow, so that the merges made before it existed are not counted. None since the last
             # bump (a rerun, or a run whose merge an earlier run covered): nothing to do. A bump
-            # commit is told by its exact author and the start of its subject, never by a search.
-            last_bump="$(git log --first-parent --format='%H%x09%an%x09%s' "$base" | awk -F'\t' '$2 == "github-actions[bot]" && index($3, "chore: bump version to ") == 1 { print $1; exit }')"
+            # commit is told by its exact author and the start of its subject, never by a search. The awk
+            # reads to the end on purpose: leaving early would kill git log with SIGPIPE, which pipefail fails.
+            last_bump="$(git log --first-parent --format='%H%x09%an%x09%s' "$base" | awk -F'\t' '!found && $2 == "github-actions[bot]" && index($3, "chore: bump version to ") == 1 { print $1; found = 1 }')"
             if [ -z "$last_bump" ]; then
               introduced="$(git log --first-parent --diff-filter=A --format=%H "$base" -- .github/workflows/version-bump.yml | tail -n 1)"
               [ -n "$introduced" ] || { echo "::error::cannot tell where counting starts: no commit added this workflow"; exit 1; }
