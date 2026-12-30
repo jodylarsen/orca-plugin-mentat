@@ -59,26 +59,65 @@ export const MAX_TASK_DIGEST_CHARS = 6_000
 /** Text an agent wrote: secrets and the home folder out first, then cut, so that a cut cannot hide a secret from the scrub. */
 const oneLine = (text: string, max: number): string => cleanText(text).replace(/\s+/g, ' ').trim().slice(0, max)
 
-/** The tasks grouped by work, work that needs attention first, as the leader's check shows them. Bounded. */
+/** Room kept for the line that says how many tasks are left out. */
+const OMITTED_LINE_CHARS = 40
+/** What a piece of work gets at least while there is room: its heading and a row or two. */
+const MIN_GROUP_CHARS = 400
+
+const headOf = ([first]: readonly TaskRow[]): string =>
+  `${oneLine(first.branch || first.workKey, 120)}: ${first.session ? `${first.session.state} (${oneLine(first.session.reason, 120)})` : 'no session'}`
+const lineOf = (r: TaskRow): string => `  ${r.id} [${r.status}] ${oneLine(r.subject, 120)}${r.flags.length ? ` <${r.flags.join(', ')}>` : ''}`
+const wholeBlock = (list: readonly TaskRow[]): string => [headOf(list), ...list.map(lineOf)].join('\n')
+
+/** One piece of work in at most `room` characters: its heading and as many rows as fit, open tasks first when not all do. Null when not even one row fits. */
+function groupBlock(list: readonly TaskRow[], room: number): { text: string; shown: number } | null {
+  const whole = wholeBlock(list)
+  if (whole.length <= room) return { text: whole, shown: list.length }
+  const lines = [headOf(list)]
+  let used = lines[0].length
+  for (const row of [...list.filter((r) => isOpen(r.status)), ...list.filter((r) => !isOpen(r.status))]) {
+    const line = lineOf(row)
+    if (used + line.length + 1 > room) break
+    lines.push(line)
+    used += line.length + 1
+  }
+  return lines.length > 1 ? { text: lines.join('\n'), shown: lines.length - 1 } : null
+}
+
+/** How many characters each list may take: a short one what it needs, a long one an equal share of what the short ones leave. */
+function shares(lists: readonly TaskRow[][], total: number): Map<TaskRow[], number> {
+  const needs = lists.map((list) => ({ list, need: wholeBlock(list).length + 1 })).sort((a, b) => a.need - b.need)
+  const out = new Map<TaskRow[], number>()
+  let left = total
+  for (const [i, { list, need }] of needs.entries()) {
+    const room = Math.min(need, Math.max(MIN_GROUP_CHARS, Math.floor(left / (needs.length - i))))
+    out.set(list, room)
+    left = Math.max(0, left - room)
+  }
+  return out
+}
+
+/**
+ * The tasks grouped by work, work that needs attention first, as the leader's check shows them. Bounded:
+ * a long list is cut row by row, so that it hides no other work, and the last line counts every task left out.
+ */
 export function taskDigest(rows: readonly TaskRow[]): string {
+  if (rows.length === 0) return ''
   const groups = new Map<string, TaskRow[]>()
   for (const row of rows) groups.set(row.workKey, [...(groups.get(row.workKey) ?? []), row])
   const attention = (list: TaskRow[]): number => (list.some((r) => r.flags.length > 0) ? 0 : 1)
-  const ordered = [...groups.entries()].sort((a, b) => attention(a[1]) - attention(b[1]))
-  const lines: string[] = []
-  let used = 0
+  const ordered = [...groups.values()].sort((a, b) => attention(a) - attention(b))
+  const blocks: string[] = []
+  let left = MAX_TASK_DIGEST_CHARS - OMITTED_LINE_CHARS
   let shown = 0
-  for (const [, list] of ordered) {
-    const first = list[0]
-    const head = `${first.branch || first.workKey}: ${first.session ? `${first.session.state} (${oneLine(first.session.reason, 120)})` : 'no session'}`
-    const body = list.map((r) => `  ${r.id} [${r.status}] ${oneLine(r.subject, 120)}${r.flags.length ? ` <${r.flags.join(', ')}>` : ''}`)
-    const block = [head, ...body].join('\n')
-    if (used + block.length + 1 > MAX_TASK_DIGEST_CHARS - 40) break
-    lines.push(block)
-    used += block.length + 1
-    shown += 1
+  const rooms = shares(ordered, left)
+  for (const list of ordered) {
+    const block = groupBlock(list, Math.min(left, rooms.get(list) as number) - 1)
+    if (!block) break
+    blocks.push(block.text)
+    left -= block.text.length + 1
+    shown += block.shown
   }
-  if (lines.length === 0) return ''
-  if (shown < ordered.length) lines.push(`${ordered.length - shown} more not shown`)
-  return lines.join('\n')
+  if (shown < rows.length) blocks.push(`${rows.length - shown} more not shown`)
+  return blocks.join('\n')
 }

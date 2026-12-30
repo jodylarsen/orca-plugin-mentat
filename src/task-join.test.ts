@@ -71,6 +71,42 @@ describe('the digest of tasks for a leader', () => {
     assert.match(text, /more not shown/)
   })
 
+  const lineCounts = (text: string): { rows: number; omitted: number } => ({ rows: text.split('\n').filter((l) => /^ {2}\d+ \[/.test(l)).length, omitted: Number(/^(\d+) more not shown$/m.exec(text)?.[1] ?? 0) })
+
+  it('cuts one long list row by row, keeps its flags, and counts what it leaves out', () => {
+    const steps: Array<[string, string]> = Array.from({ length: 100 }, (_, i) => ['feat/a', `${String(i).padStart(3, '0')} ${'x'.repeat(96)}`])
+    const text = taskDigest(joinTasks(tasksOf(...steps), []))
+    assert.ok(text.length <= MAX_TASK_DIGEST_CHARS)
+    assert.match(text, /^feat\/a: no session\n {2}1 \[pending\] 000 x+ <no-session>\n/)
+    const { rows, omitted } = lineCounts(text)
+    assert.ok(rows > 30, String(rows))
+    assert.equal(rows + omitted, 100)
+  })
+
+  it('shows open tasks before completed ones when it has to cut', () => {
+    const steps: Array<[string, string, string?]> = [...Array.from({ length: 99 }, (_, i): [string, string, string] => ['feat/a', `${i} ${'x'.repeat(96)}`, 'completed']), ['feat/a', 'the open one']]
+    assert.match(taskDigest(joinTasks(tasksOf(...steps), [])), /the open one <no-session>/)
+  })
+
+  it('lets a long list hide no other work', () => {
+    const steps: Array<[string, string]> = [...Array.from({ length: 100 }, (_, i): [string, string] => ['feat/a', `${i} ${'x'.repeat(96)}`]), ['feat/b', 'other work'], ['feat/c', 'third work']]
+    const text = taskDigest(joinTasks(tasksOf(...steps), []))
+    assert.match(text, /other work <no-session>/)
+    assert.match(text, /third work <no-session>/)
+    const { rows, omitted } = lineCounts(text)
+    assert.equal(rows + omitted, 102)
+    assert.ok(text.length > MAX_TASK_DIGEST_CHARS / 2, 'the room the others do not need is used')
+  })
+
+  it('counts every task left out of many pieces of work, and scrubs a branch name', () => {
+    const many: Array<[string, string]> = Array.from({ length: 400 }, (_, i) => [`feat/${i}`, `task ${i}`])
+    const text = taskDigest(joinTasks(tasksOf(...many), []))
+    const { rows, omitted } = lineCounts(text)
+    assert.equal(rows + omitted, 400)
+    const secret = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'
+    assert.doesNotMatch(taskDigest(joinTasks(tasksOf([`feat/${secret}`, 'x']), [])), new RegExp(secret))
+  })
+
   it('redacts a secret in a task subject before it reaches the leader', () => {
     const secret = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'
     const tasks = tasksOf(['feat/a', `use token ${secret} to push`])
