@@ -42,7 +42,9 @@ def inspect(tip):
                      "rebase-apply", "sequencer", "BISECT_START", "index.lock"):
             require(not (p / os.fsdecode(git("rev-parse", "--git-path", name, cwd=p)[:-1])).exists(),
                     f"Active operation: {p} {name}")
-    branch = git("symbolic-ref", "--short", "HEAD").decode().strip()
+    ref = git("symbolic-ref", "HEAD").decode().strip()
+    require(ref.startswith("refs/heads/"), "HEAD is not on a local branch")
+    branch = ref[len("refs/heads/"):]
     require(branch != "main" and git("symbolic-ref", "HEAD", cwd=main) == b"refs/heads/main\n",
             "Branch mismatch")
     head = git("rev-parse", "HEAD").decode().strip()
@@ -57,7 +59,7 @@ def inspect(tip):
         require(tip and len(tip) == len(head) and all(c in "0123456789abcdef" for c in tip),
                 "Supply --main-tip with the verified live main SHA")
     if tip:
-        require(local == tip, "Local main is not at the live main: update it (fast-forward) first")
+        require(local == tip, "Local main is not at the live main: fast-forward the main checkout with git merge --ff-only, then run this again")
     for target in {local, tip or local}:
         require(subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
                                 head, target]).returncode == 0, f"{head} not proven merged into {target}")
@@ -66,21 +68,22 @@ def inspect(tip):
     return dict(root=str(root), main=str(main), branch=branch, head=head, local_main=local,
                 remote_main=tip, untracked=sorted(files), ignored=sorted(ignored))
 
-def open_dir(parent_fd, name, create):
-    """Open one directory component without following a link, creating it when asked."""
+def open_dir(parent_fd, name, create, mode=0o700):
+    """Open one directory component without following a link, creating it (with `mode`) when asked."""
     if create:
         try:
-            os.mkdir(name, 0o777, dir_fd=parent_fd)
+            os.mkdir(name, mode, dir_fd=parent_fd)
         except FileExistsError:
             pass
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
 
-def walk(base, parts, create):
-    """Pinned descriptors for base and every folder under it; the caller closes them."""
+def walk(base, parts, create, modes=None):
+    """Pinned descriptors for base and every folder under it; the caller closes them.
+    A folder created here gets the mode of the folder it mirrors, never a wider one."""
     fds = [os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)]
     try:
-        for part in parts:
-            fds.append(open_dir(fds[-1], part, create))
+        for index, part in enumerate(parts):
+            fds.append(open_dir(fds[-1], part, create, modes[index] if modes else 0o700))
     except BaseException:
         for fd in fds:
             os.close(fd)
@@ -122,7 +125,7 @@ def move(info, names):
         # removed is exactly what was linked and checked, never a file that replaced it.
         src_fds = walk(root, src.parts[:-1], False)
         try:
-            dst_fds = walk(main, src.parts[:-1], True)
+            dst_fds = walk(main, src.parts[:-1], True, [stat.S_IMODE(os.fstat(fd).st_mode) for fd in src_fds[1:]])
         except BaseException:
             for fd in src_fds:
                 os.close(fd)
@@ -150,19 +153,17 @@ def move(info, names):
                 staged = False
             except BaseException as error:
                 if staged:
-                    try:  # put the original name back, never over something that took it
-                        require(not exists_at(sfd, leaf), "name taken")
-                        os.rename("f", leaf, src_dir_fd=sdir, dst_dir_fd=sfd)
+                    try:  # link the file back: an existing name raises, so nothing is ever replaced
+                        os.link("f", leaf, src_dir_fd=sdir, dst_dir_fd=sfd, follow_symlinks=False)
+                        os.unlink("f", dir_fd=sdir)
                         staged = False
-                        os.rmdir(stage, dir_fd=sfd)
                     except BaseException as restore:
                         raise SystemExit(f"Stopped. The file is NOT at {str(src)!r}: it is at {str(src.parent / stage / 'f')!r} "
                                          f"(restore failed: {restore}; first error: {error}). Inspect both paths.")
-                if staged is None:
-                    try:
-                        os.rmdir(stage, dir_fd=sfd)
-                    except OSError:
-                        pass
+                try:
+                    os.rmdir(stage, dir_fd=sfd)
+                except OSError:
+                    pass
                 raise
             finally:
                 os.close(sdir)

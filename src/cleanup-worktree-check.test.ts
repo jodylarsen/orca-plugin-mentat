@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, statSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -99,9 +99,9 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     assert.equal(readFileSync(join(main, '--notes'), 'utf8'), 'dash')
   })
 
-  it('moves a file whose name is as long as the filesystem allows, and keeps a file that looks like a staging name', () => {
+  it('moves a file with a long name, and leaves a bystander', () => {
     const { main, wt } = setup()
-    const long = `${'x'.repeat(250)}.md`
+    const long = `${'x'.repeat(251)}.md`
     writeFileSync(join(wt, long), 'long')
     writeFileSync(join(wt, '.preserving-0'), 'bystander')
     const result = run(wt, '--move', long)
@@ -122,6 +122,20 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     const result = run(wt, '--main-tip', live)
     assert.notEqual(result.status, 0)
     assert.match(result.stderr, /Local main is not at the live main/)
+  })
+
+  it('creates the folders it needs no wider than the folder they mirror', () => {
+    const { main, wt } = setup()
+    mkdirSync(join(wt, 'private'), { mode: 0o700 })
+    writeFileSync(join(wt, 'private', 'key.txt'), 'k')
+    assert.equal(run(wt, '--move', 'private/key.txt').status, 0)
+    assert.equal(statSync(join(main, 'private')).mode & 0o077, 0)
+  })
+
+  it('names the branch correctly when a tag has the same name', () => {
+    const { wt } = setup()
+    git(wt, 'tag', 'feature')
+    assert.equal(JSON.parse(run(wt).stdout).branch, 'feature')
   })
 
   it('refuses when main is checked out in a linked worktree, not the primary checkout', () => {
