@@ -6,9 +6,11 @@
  */
 import { cleanText } from './driver-scrub'
 import type { DriverRecord, WorkState } from './driver-types'
-import type { Task, TaskStatus } from './task-store'
+import { TASK_STATUSES, type Task, type TaskStatus } from './task-store'
+import { WORK_STATES } from './work-states'
 
-export type TaskFlag = 'no-session' | 'session-lost' | 'work-landed' | 'needs-owner'
+const TASK_FLAGS = ['no-session', 'session-lost', 'work-landed', 'needs-owner'] as const
+export type TaskFlag = (typeof TASK_FLAGS)[number]
 
 export interface TaskRow {
   id: string
@@ -61,12 +63,22 @@ const oneLine = (text: string, max: number): string => cleanText(text).replace(/
 
 /** Room kept for the line that says how many tasks are left out. */
 const OMITTED_LINE_CHARS = 40
-/** What a piece of work gets at least while there is room: its heading and a row or two. */
-const MIN_GROUP_CHARS = 400
+/** What is shown of a branch, a reason and a subject. */
+const MAX_TEXT_CHARS = 120
 
-const headOf = ([first]: readonly TaskRow[]): string =>
-  `${oneLine(first.branch || first.workKey, 120)}: ${first.session ? `${first.session.state} (${oneLine(first.session.reason, 120)})` : 'no session'}`
-const lineOf = (r: TaskRow): string => `  ${r.id} [${r.status}] ${oneLine(r.subject, 120)}${r.flags.length ? ` <${r.flags.join(', ')}>` : ''}`
+const headText = (work: string, state: string, reason: string): string => `${work}: ${state} (${reason})`
+const lineText = (id: string, status: string, subject: string, flags: string): string => `  ${id} [${status}] ${subject}${flags ? ` <${flags}>` : ''}`
+const headOf = ([first]: readonly TaskRow[]): string => {
+  const work = oneLine(first.branch || first.workKey, MAX_TEXT_CHARS)
+  return first.session ? headText(work, first.session.state, oneLine(first.session.reason, MAX_TEXT_CHARS)) : `${work}: no session`
+}
+const lineOf = (r: TaskRow): string => lineText(r.id, r.status, oneLine(r.subject, MAX_TEXT_CHARS), r.flags.join(', '))
+
+const longest = (texts: readonly string[]): string => texts.reduce((a, b) => (b.length > a.length ? b : a), '')
+const FULL_TEXT = 'x'.repeat(MAX_TEXT_CHARS)
+/** What a piece of work gets at least while there is room: the longest heading and the longest row there can be, each with its line end. A task has one flag at most, and a number of ten digits. */
+const MIN_GROUP_CHARS = headText(FULL_TEXT, longest(WORK_STATES), FULL_TEXT).length + lineText('0123456789', longest(TASK_STATUSES), FULL_TEXT, longest(TASK_FLAGS)).length + 2
+
 const wholeBlock = (list: readonly TaskRow[]): string => [headOf(list), ...list.map(lineOf)].join('\n')
 
 /** One piece of work in at most `room` characters: its heading and as many rows as fit, open tasks first when not all do. Null when not even one row fits. */
@@ -113,7 +125,8 @@ export function taskDigest(rows: readonly TaskRow[]): string {
   const rooms = shares(ordered, left)
   for (const list of ordered) {
     const block = groupBlock(list, Math.min(left, rooms.get(list) as number) - 1)
-    if (!block) break
+    // This one does not fit in what is left; a shorter one after it may.
+    if (!block) continue
     blocks.push(block.text)
     left -= block.text.length + 1
     shown += block.shown

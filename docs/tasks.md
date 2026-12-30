@@ -128,7 +128,8 @@ case the register alone could not detect.
   list then starts again from task 1, so numbers used before come back.
 - The leader's digest is code: `src/task-join.ts` (pure) takes the project's tasks and the driver's
   records and returns the rows by state. No model reads the files. A list too long for the digest is cut row by
-  row, open tasks first, so that it hides no other work, and the last line counts every task left out.
+  row, open tasks first, so that it hides no other work, and the last line counts every task left out. While there is room each piece of work gets its
+  heading and one row at the least, however long they are, and one that does not fit does not end the digest.
 
 ## Switching the built-in tools off
 

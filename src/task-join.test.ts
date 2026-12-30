@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { DriverRecord, WorkState } from './driver-types'
+import { WORK_STATES } from './work-states'
 import { MAX_TASK_DIGEST_CHARS, joinTasks, taskDigest } from './task-join'
 import { createTask, emptyTaskFile, updateTask, type Task, type TaskFile, type TaskScope } from './task-store'
 
@@ -96,6 +97,41 @@ describe('the digest of tasks for a leader', () => {
     const { rows, omitted } = lineCounts(text)
     assert.equal(rows + omitted, 102)
     assert.ok(text.length > MAX_TASK_DIGEST_CHARS / 2, 'the room the others do not need is used')
+  })
+
+  /** Pieces of work with one open task each and every text as long as it is shown; `states` go round. */
+  const wide = (count: number, states: readonly WorkState[], subject = 's'.repeat(120)): string => {
+    const branches = Array.from({ length: count }, (_, i) => `${String(i).padStart(3, '0')}${'b'.repeat(117)}`)
+    const records = branches.map((branch, i) => record(`local:/w/app#${branch}`, states[i % states.length], { reason: 'r'.repeat(120) }))
+    return taskDigest(joinTasks(tasksOf(...branches.map((b): [string, string] => [b, subject])), records))
+  }
+
+  it('shows work with the longest heading and row there can be, instead of nothing', () => {
+    for (const count of [1, 14, 15, 16, 40]) {
+      const text = wide(count, ['needs_owner', 'session_lost', 'merged', ...WORK_STATES])
+      const { rows, omitted } = lineCounts(text)
+      assert.ok(rows >= Math.min(count, 13), `${rows} of ${count}`)
+      assert.equal(rows + omitted, count)
+      assert.ok(text.length <= MAX_TASK_DIGEST_CHARS)
+    }
+  })
+
+  it('gives a list that has to share the room its heading and one row at the least, also with the longest number, state, status and flag', () => {
+    for (const state of WORK_STATES) {
+      const groups = Array.from({ length: 30 }, (_, g) => Array.from({ length: 50 }, (_, i) => ({ id: String(9_000_000_000 + g * 100 + i), subject: 's'.repeat(120), status: 'in_progress' as const, workKey: `k${g}`, branch: `${g}`.padEnd(120, 'b'), session: { state, since: 1, reason: 'r'.repeat(120) }, flags: ['session-lost' as const] })))
+      const { rows, omitted } = lineCounts(taskDigest(groups.flat()))
+      assert.ok(rows >= 12, `${state}: ${rows}`)
+      assert.equal(rows + omitted, 1500)
+    }
+  })
+
+  it('goes on with shorter work after a piece that does not fit in what is left', () => {
+    const short = Array.from({ length: 8 }, (_, i): [string, string] => [`feat/${i}`, `short ${i}`])
+    const long = Array.from({ length: 16 }, (_, i): [string, string] => [`${String(i).padStart(2, '0')}${'b'.repeat(118)}`, 's'.repeat(120)])
+    const records = long.map(([branch]) => record(`local:/w/app#${branch}`, 'needs_owner', { reason: 'r'.repeat(120) }))
+    const text = taskDigest(joinTasks(tasksOf(...long, ...short), records))
+    assert.match(text, /short 0/)
+    assert.equal(lineCounts(text).rows + lineCounts(text).omitted, 24)
   })
 
   it('counts every task left out of many pieces of work, and scrubs a branch name', () => {
