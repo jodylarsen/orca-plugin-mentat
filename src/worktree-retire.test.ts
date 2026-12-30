@@ -8,8 +8,10 @@ import {
   parseWorktrees,
   entryMatches,
   namesOneWorktree,
+  orphanTerminals,
   planFingerprint,
   planRetirement,
+  titleWorkspace,
   renderPlan,
   type GitView,
   type RetireFacts,
@@ -45,6 +47,7 @@ const git = (over: Partial<GitView> = {}): GitView => ({
   liveBaseTip: MAIN_TIP,
   baseRefTip: MAIN_TIP,
   ignoredEntries: [],
+  hasOwnWork: true,
   ...over
 })
 
@@ -235,6 +238,17 @@ describe('judgeWorktree', () => {
     assert.deepEqual(reasonsOf(named), [])
   })
 
+  it('does not take an unused worktree for finished work, even after the base moved past it', () => {
+    const f = facts()
+    f.git.set('/w/agentic-dev/done-one', git({ hasOwnWork: false }))
+    assert.ok(reasonsOf(f).includes('no-own-work'), 'the branch log records no commit of its own')
+    f.git.set('/w/agentic-dev/done-one', git({ hasOwnWork: null }))
+    assert.ok(reasonsOf(f).includes('no-own-work'), 'an unreadable log is no evidence')
+    const named = facts({ finished: new Set(['agentic-dev/done-one']) })
+    named.git.set('/w/agentic-dev/done-one', git({ hasOwnWork: false }))
+    assert.deepEqual(reasonsOf(named), [])
+  })
+
   it('refuses when Orca and git disagree about the branch', () => {
     const f = facts()
     f.git.set('/w/agentic-dev/done-one', git({ branch: 'other' }))
@@ -275,15 +289,20 @@ describe('judgeWorktree', () => {
 })
 
 describe('planRetirement', () => {
-  it('judges every worktree and lists orphan terminals of worktrees that are gone', () => {
+  it('judges every worktree and lists orphan terminals of workspace folders that are gone', () => {
     const rows = [wt(), wt({ id: 'r1::/w/ocuio/live', path: '/w/ocuio/live', repo: 'ocuio', name: 'live' })]
+    const orphan = (handle: string, title: string, over: Partial<TerminalRow> = {}) => term({ handle, worktreePath: '', title, orphaned: true, ...over })
     const f = facts(
       {
         terminals: [
-          term({ handle: 'orph', worktreePath: '', title: 'me@host:~/orca/workspaces/ocuio/gone', orphaned: true }),
-          term({ handle: 'orph2', worktreePath: '', title: 'me@host:~/orca/workspaces/ocuio/live', orphaned: true }),
-          term({ handle: 'sub', worktreePath: '', title: 'me@host:~/orca/workspaces/ocuio/live/packages/app', orphaned: true }),
-          term({ handle: 'conn', worktreePath: '', title: 'x', orphaned: true, connected: true })
+          orphan('orph', 'me@host:~/orca/workspaces/ocuio/gone'),
+          orphan('orph2', 'me@host:~/orca/workspaces/ocuio/live'),
+          orphan('sub', 'me@host:~/orca/workspaces/ocuio/live/packages/app'),
+          orphan('conn', 'me@host:~/orca/workspaces/ocuio/gone2', { connected: true }),
+          orphan('build', 'Build: complete'),
+          orphan('home', 'me@host:~'),
+          orphan('downloads', 'me@host:~/Downloads'),
+          orphan('vim', 'vim: notes.md')
         ]
       },
       rows
@@ -292,6 +311,13 @@ describe('planRetirement', () => {
     const plan = planRetirement(f)
     assert.equal(plan.verdicts.length, 2)
     assert.deepEqual(plan.orphans.map((o) => o.handle), ['orph'])
+  })
+
+  it('names the workspace folder of a title only for a workspaces path', () => {
+    assert.equal(titleWorkspace('me@h:~/orca/workspaces/p/a'), 'p/a')
+    assert.equal(titleWorkspace('me@h:/home/me/orca/workspaces/p/a/src'), 'p/a')
+    for (const t of ['Build: complete', 'me@h:~', 'me@h:~/p', '', 'me@h:~/workspaces/p']) assert.equal(titleWorkspace(t), null, t)
+    assert.deepEqual(orphanTerminals([], []), [])
   })
 })
 
@@ -312,6 +338,8 @@ describe('parsing orca output', () => {
     assert.throws(() => parseWorktrees({ worktrees: [row({ path: '' })] }), /path or id/)
     assert.throws(() => parseWorktrees({ worktrees: [null] }), /path or id/)
     assert.throws(() => parseWorktrees({ worktrees: [row()], truncated: true }), /truncated/)
+    for (const missing of ['repo', 'displayName', 'branch', 'workspaceKind']) assert.throws(() => parseWorktrees({ worktrees: [row({ [missing]: undefined })] }), /missing/, missing)
+    for (const missing of ['isArchived', 'isMainWorktree']) assert.throws(() => parseWorktrees({ worktrees: [row({ [missing]: undefined })] }), /isArchived or isMainWorktree/, missing)
   })
 
   it('reads terminals and throws on a missing flag or handle', () => {
@@ -321,20 +349,26 @@ describe('parsing orca output', () => {
     assert.throws(() => parseTerminals({ terminals: [{ handle: 'h', orphaned: false }] }), /connected/)
     assert.throws(() => parseTerminals({ terminals: [{ handle: 'h', connected: true }] }), /orphaned/)
     assert.throws(() => parseTerminals({ terminals: [null] }), /handle/)
+    assert.throws(() => parseTerminals({ terminals: [], truncated: true }), /truncated/)
+    assert.throws(() => parseTerminals({ terminals: [{ handle: 'h', connected: true, orphaned: false }] }), /no worktree path/)
+    assert.throws(() => parseTerminals({ terminals: [{ handle: 'h', worktreePath: '', connected: true, orphaned: false }] }), /no worktree path/)
+    assert.equal(parseTerminals({ terminals: [{ handle: 'h', worktreePath: '', connected: false, orphaned: true }] }).length, 1)
     assert.throws(() => parseTerminals({}), /terminals/)
   })
 })
 
 describe('planFingerprint', () => {
-  it('changes with the tip, the terminals and the set of retirements, and not with order', () => {
-    const f = facts()
-    const plan = planRetirement(f)
-    const a = planFingerprint(plan, new Map([['/w/agentic-dev/done-one', TIP]]))
+  const who = (over: Record<string, string> = {}) => new Map([['/w/agentic-dev/done-one', { id: 'r1::/w/agentic-dev/done-one', branch: 'done-one', tip: TIP, ...over }]])
+
+  it('changes with the tip, the branch, the worktree id and the terminals', () => {
+    const plan = planRetirement(facts())
+    const a = planFingerprint(plan, who())
     assert.match(a, /^[0-9a-f]{16}$/)
-    assert.equal(a, planFingerprint(plan, new Map([['/w/agentic-dev/done-one', TIP]])))
-    assert.notEqual(a, planFingerprint(plan, new Map([['/w/agentic-dev/done-one', 'c'.repeat(40)]])))
-    const g = facts({ terminals: [term()] })
-    assert.notEqual(a, planFingerprint(planRetirement(g), new Map([['/w/agentic-dev/done-one', TIP]])))
+    assert.equal(a, planFingerprint(plan, who()))
+    assert.notEqual(a, planFingerprint(plan, who({ tip: 'c'.repeat(40) })))
+    assert.notEqual(a, planFingerprint(plan, who({ branch: 'other' })), 'a branch swapped at the same tip')
+    assert.notEqual(a, planFingerprint(plan, who({ id: 'r2::/w/agentic-dev/done-one' })), 'a replacement worktree at the same path')
+    assert.notEqual(a, planFingerprint(planRetirement(facts({ terminals: [term()] })), who()))
   })
 })
 

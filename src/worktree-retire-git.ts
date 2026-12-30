@@ -40,7 +40,8 @@ export async function liveTip(git: GitRunner, ask: RemoteAsk, cwd: string, base:
   const url = ((await out(git, cwd, ['remote', 'get-url', 'origin'])) ?? '').trim()
   if (url === '' || url.startsWith('-') || /^ext:/i.test(url)) return null
   // A relative path is relative to the checkout, and the ask runs elsewhere.
-  const where = url.startsWith('.') ? path.resolve(cwd, url) : url
+  const isUrl = /^[a-z][a-z0-9+.-]*:/i.test(url) // https://, ssh://, file:// and also host:path (scp style)
+  const where = !isUrl && !/^[^/\s]+:/.test(url) && !path.isAbsolute(url) ? path.resolve(cwd, url) : url
   const lines = ((await ask(cwd, where, `refs/heads/${base}`)) ?? '').split('\n').filter(Boolean)
   if (lines.length !== 1) return null
   const [sha, ref] = lines[0].split('\t')
@@ -70,6 +71,9 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
     const count = Number((await out(git, worktreePath, ['rev-list', '--count', `${before}..${f.tip}`]))?.trim())
     ahead = Number.isInteger(count) && count >= 0 ? count : null
   }
+  // The branch's own log: a worker's commit, merge or rebase. A branch only created has none.
+  const log = f.branch === '' ? null : await out(git, worktreePath, ['reflog', 'show', '--format=%gs', `refs/heads/${f.branch}`, '--'])
+  const ownWork = log === null ? null : /^(commit|merge|rebase|cherry-pick|revert|pull|am)\b/m.test(log)
   const live = base === null ? null : await liveTip(git, ask, worktreePath, base)
   const after = await refTip()
   return {
@@ -84,6 +88,7 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
     mainCheckout: f.mainCheckout,
     liveBaseTip: live,
     baseRefTip: before !== null && before === after ? before : null,
-    ignoredEntries: ignored.split('\0').filter(Boolean)
+    ignoredEntries: ignored.split('\0').filter(Boolean),
+    hasOwnWork: ownWork
   }
 }

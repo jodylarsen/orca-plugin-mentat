@@ -59,6 +59,8 @@ export interface GitView {
   baseRefTip: string | null
   /** Top-level ignored paths. */
   ignoredEntries: string[]
+  /** The branch's own log records a commit, merge or rebase of the worker's; null when the log could not say. A new, unused worktree has none. */
+  hasOwnWork: boolean | null
 }
 
 export interface RetireFacts {
@@ -143,7 +145,7 @@ function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
   if (g.liveBaseTip === null) out.push({ code: 'base-unverified', text: 'the live tip of the base branch on origin could not be read' })
   else if (g.baseRefTip !== g.liveBaseTip) out.push({ code: 'base-unverified', text: 'origin has a newer base than this checkout last fetched; fetch first' })
   if (g.mergedIntoBase !== true || g.aheadOfBase !== 0) out.push({ code: 'not-merged', text: `HEAD ${g.tip.slice(0, 8)} is not proven to be in ${g.base ?? 'the base branch'}` })
-  if (!finished && g.liveBaseTip !== null && g.tip === g.liveBaseTip) out.push({ code: 'no-own-work', text: 'HEAD is the base tip itself: a new worktree looks the same; name it in finished to retire it' })
+  if (!finished && (g.hasOwnWork !== true || (g.liveBaseTip !== null && g.tip === g.liveBaseTip))) out.push({ code: 'no-own-work', text: 'no commit of its own is on record (or HEAD is the base tip): a new, unused worktree looks the same as a finished one; name it in finished to retire it' })
   if (g.treeUnknown !== undefined) out.push({ code: 'tree-unknown', text: `whether the tree is clean is unknown: ${g.treeUnknown}` })
   if (g.dirty > 0) out.push({ code: 'dirty', text: `${g.dirty} tracked file(s) changed` })
   if (g.untracked > 0) out.push({ code: 'untracked', text: `${g.untracked} untracked file(s)` })
@@ -197,27 +199,42 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
   return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, connected }
 }
 
+/** The folder a terminal title names when it is a workspace folder (`user@host:~/…/workspaces/<repo>/<name>`), as `<repo>/<name>`; null for any other title. */
+export function titleWorkspace(title: string): string | null {
+  const m = /^[^@\s]+@[^:\s]+:(?:~|\/)[^\s]*\/workspaces\/([^/\s]+)\/([^/\s]+)(?:\/[^\s]*)?$/.exec(title)
+  return m ? `${m[1]}/${m[2]}` : null
+}
+
+/** Disconnected orphaned terminals whose title names a workspace folder that no worktree of Orca's is. */
+export function orphanTerminals(worktrees: readonly WorktreeRow[], terminals: readonly TerminalRow[]): TerminalRow[] {
+  return terminals.filter((t) => {
+    if (!t.orphaned || t.connected || t.worktreePath !== '') return false
+    const folder = titleWorkspace(t.title)
+    return folder !== null && !worktrees.some((w) => w.path.endsWith(`/${folder}`))
+  })
+}
+
 /** Judges every worktree and finds the orphaned terminals whose worktree is gone. */
 export function planRetirement(facts: RetireFacts): Plan {
-  const verdicts = facts.worktrees.map((w) => judgeWorktree(facts, w))
-  const orphans = facts.terminals.filter((t) => {
-    if (!t.orphaned || t.connected || t.worktreePath !== '') return false
-    const m = /:~?([^:]*)$/.exec(t.title)
-    if (!m) return false
-    const where = m[1].replace(/\/+$/, '')
-    // The title names a folder: it belongs to a live worktree when that is the folder or lies inside it.
-    return !facts.worktrees.some((w) => {
-      const tail = `/${path.basename(path.dirname(w.path))}/${path.basename(w.path)}`
-      return where.endsWith(tail) || where.includes(`${tail}/`)
-    })
-  })
-  return { verdicts, orphans }
+  return { verdicts: facts.worktrees.map((w) => judgeWorktree(facts, w)), orphans: orphanTerminals(facts.worktrees, facts.terminals) }
+}
+
+/** What a retirement is bound to besides the verdict: the exact worktree, its branch and the commit. */
+export interface PlannedIdentity {
+  id: string
+  branch: string
+  tip: string
 }
 
 /** A short fingerprint of what a plan would do, so that an apply acts only on the plan the owner saw. */
-export function planFingerprint(plan: Plan, tips: ReadonlyMap<string, string>): string {
+export function planFingerprint(plan: Plan, who: ReadonlyMap<string, PlannedIdentity>): string {
   const lines = [
-    ...plan.verdicts.filter((v) => v.verdict === 'retire').map((v) => `retire ${v.path} ${tips.get(v.path) ?? ''} ${[...v.closeTerminals].sort().join(',')}|${[...v.connected].sort().join(',')}`),
+    ...plan.verdicts
+      .filter((v) => v.verdict === 'retire')
+      .map((v) => {
+        const i = who.get(v.path)
+        return `retire ${v.path} ${i?.id ?? ''} ${i?.branch ?? ''} ${i?.tip ?? ''} ${[...v.closeTerminals].sort().join(',')}|${[...v.connected].sort().join(',')}`
+      }),
     ...plan.orphans.map((o) => `orphan ${o.handle}`)
   ].sort()
   return createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)
@@ -237,16 +254,18 @@ export function parseWorktrees(raw: unknown): WorktreeRow[] {
   if (isRecord(raw) && raw.truncated === true) throw new Error('the worktree list is truncated: nothing is judged on part of it')
   return list.map((w, i) => {
     if (!isRecord(w) || typeof w.path !== 'string' || w.path === '' || typeof w.worktreeId !== 'string' || w.worktreeId === '') throw new Error(`worktree ${i + 1} has no path or id`)
+    if (typeof w.repo !== 'string' || w.repo === '' || typeof w.displayName !== 'string' || typeof w.branch !== 'string' || typeof w.workspaceKind !== 'string') throw new Error(`worktree ${w.path}: repository, name, branch or kind is missing`)
+    if (typeof w.isArchived !== 'boolean' || typeof w.isMainWorktree !== 'boolean') throw new Error(`worktree ${w.path}: isArchived or isMainWorktree is missing`)
     if (!Array.isArray(w.agents) || w.agents.some((a) => !isRecord(a) || typeof a.state !== 'string')) throw new Error(`worktree ${w.path}: agents are missing or have no state`)
     return {
       id: w.worktreeId,
       path: w.path,
-      repo: text(w.repo),
-      name: text(w.displayName),
-      branch: text(w.branch).replace(/^refs\/heads\//, ''),
-      isMain: w.isMainWorktree === true,
-      isArchived: w.isArchived === true,
-      kind: text(w.workspaceKind),
+      repo: w.repo,
+      name: w.displayName,
+      branch: w.branch.replace(/^refs\/heads\//, ''),
+      isMain: w.isMainWorktree,
+      isArchived: w.isArchived,
+      kind: w.workspaceKind,
       agents: (w.agents as Record<string, unknown>[]).map((a) => ({ state: a.state as string, live: a.hasLivePty === true }))
     }
   })
@@ -256,10 +275,13 @@ export function parseWorktrees(raw: unknown): WorktreeRow[] {
 export function parseTerminals(raw: unknown): TerminalRow[] {
   const list = isRecord(raw) ? raw.terminals : undefined
   if (!Array.isArray(list)) throw new Error('terminal list has no terminals array')
+  if (isRecord(raw) && raw.truncated === true) throw new Error('the terminal list is truncated: nothing is judged on part of it')
   return list.map((t, i) => {
     if (!isRecord(t) || typeof t.handle !== 'string' || t.handle === '') throw new Error(`terminal ${i + 1} has no handle`)
     if (typeof t.connected !== 'boolean' || typeof t.orphaned !== 'boolean') throw new Error(`terminal ${t.handle} has no connected or orphaned flag`)
-    return { handle: t.handle, worktreePath: text(t.worktreePath), title: text(t.title), connected: t.connected, orphaned: t.orphaned }
+    // Only an orphan may have no worktree; for any other terminal a missing path would hide it from every check.
+    if (typeof t.worktreePath !== 'string' || (t.worktreePath === '' && !t.orphaned)) throw new Error(`terminal ${t.handle} has no worktree path and is not an orphan`)
+    return { handle: t.handle, worktreePath: t.worktreePath, title: text(t.title), connected: t.connected, orphaned: t.orphaned }
   })
 }
 

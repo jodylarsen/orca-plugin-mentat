@@ -123,6 +123,29 @@ describe('readGitView on real repositories', () => {
     assert.equal(v.liveBaseTip, null)
   })
 
+  it('records whether the branch has commits of its own, so an unused worktree is told from a finished one', async () => {
+    const used = await readGitView(nodeGitRunner, wt('merged'))
+    assert.ok(!('error' in used))
+    assert.equal(used.hasOwnWork, true)
+    const fresh = await readGitView(nodeGitRunner, wt('stale'))
+    assert.ok(!('error' in fresh))
+    assert.equal(fresh.hasOwnWork, false, 'created from main, never committed to')
+  })
+
+  it('asks an origin given as a relative path without a leading dot from the checkout', async () => {
+    const rel = path.join(root, 'relclone2')
+    g(root, 'clone', path.join(root, 'origin.git'), rel)
+    g(rel, 'remote', 'set-url', 'origin', path.join('..', 'origin.git').replace(/^\.\.\//, '../'))
+    fs.mkdirSync(path.join(root, 'sub'), { recursive: true })
+    const deep = path.join(root, 'sub', 'deepclone')
+    g(root, 'clone', path.join(root, 'origin.git'), deep)
+    fs.cpSync(path.join(root, 'origin.git'), path.join(deep, 'remotes', 'origin.git'), { recursive: true })
+    g(deep, 'remote', 'set-url', 'origin', 'remotes/origin.git')
+    const v = await readGitView(nodeGitRunner, deep)
+    assert.ok(!('error' in v))
+    assert.match(v.liveBaseTip ?? '', /^[0-9a-f]{40}$/)
+  })
+
   it('returns an error for a folder that is not a work tree', async () => {
     const v = await readGitView(nodeGitRunner, path.join(root, 'main', 'nope'))
     assert.ok('error' in v)

@@ -21,7 +21,8 @@ import { checkRequest, runRetirement, type RetireDeps, type RetireOutcome } from
 
 export const RETIRE_HOLDS_FILE = 'retire-holds.json'
 
-export type RetireAnswer = ({ ok: true } & RetireOutcome) | { ok: false; error: string }
+/** `ok` is false when anything failed; the complete per-worktree results are in `applied` either way. */
+export type RetireAnswer = ({ ok: boolean } & RetireOutcome) | { ok: false; error: string }
 
 export interface RetireServiceDeps {
   cli: CliRunner
@@ -93,7 +94,7 @@ export function createRetireService(deps: RetireServiceDeps): (input: unknown, c
     try {
       const outcome = await runRetirement(run, checkRequest(input))
       for (const a of outcome.applied) if (!a.ok || a.warning) deps.logError('retireWorktrees', new Error(`${a.worktree}: ${a.error ?? a.warning}`))
-      return { ok: true, ...outcome }
+      return { ok: outcome.failures === 0, ...outcome }
     } catch (err: unknown) {
       deps.logError('retireWorktrees', err)
       return { ok: false, error: errorText(err) }

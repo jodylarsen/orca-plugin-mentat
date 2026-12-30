@@ -31,14 +31,14 @@ function service(opts: { holds?: unknown; paused?: unknown; fail?: boolean } = {
     cli: async (args) => {
       calls.push(args)
       if (opts.fail) throw new Error('Orca is not running')
-      if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [{ worktreeId: 'r::/w/p/a', path: '/w/p/a', repo: 'p', displayName: 'a', branch: 'refs/heads/a', workspaceKind: 'git', agents: [] }, { worktreeId: 'r::/w/me', path: '/w/me', repo: 'p', displayName: 'me', branch: 'refs/heads/me', workspaceKind: 'git', agents: [] }] }
+      if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [{ worktreeId: 'r::/w/p/a', path: '/w/p/a', repo: 'p', displayName: 'a', branch: 'refs/heads/a', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] }, { worktreeId: 'r::/w/me', path: '/w/me', repo: 'p', displayName: 'me', branch: 'refs/heads/me', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] }] }
       if (args[0] === 'terminal') return { terminals: [] }
       return { messages: [] }
     },
     paths,
     home,
     realPath: (p) => p,
-    gitView: async (_g, p) => ({ tip: TIP, branch: p.split('/').pop() ?? '', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: true, aheadOfBase: 0, mainCheckout: false, liveBaseTip: MAIN, baseRefTip: MAIN, ignoredEntries: [] }),
+    gitView: async (_g, p) => ({ tip: TIP, branch: p.split('/').pop() ?? '', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: true, aheadOfBase: 0, mainCheckout: false, liveBaseTip: MAIN, baseRefTip: MAIN, ignoredEntries: [], hasOwnWork: true }),
     now: () => new Date('2026-12-30T02:00:00Z'),
     logError: (_s, e) => void errors.push(e)
   })
@@ -115,6 +115,31 @@ describe('mentat.retireWorktrees', () => {
     const r = await handler({ callerPath: '/w/me', apply: true, planHash: '0123456789abcdef' }, CLI_CONTEXT)
     assert.equal(r.ok, false)
     assert.equal(errors.length, 1)
+  })
+
+  it('answers not ok, with every per-worktree result, when a removal failed', async () => {
+    const { handler, home } = service()
+    const planHash = await hashOf(handler)
+    const failing = createRetireService({
+      cli: async (args) => {
+        if (args[0] === 'worktree' && args[1] === 'rm') throw new Error('refused by Orca')
+        if (args[0] === 'worktree') return { worktrees: [{ worktreeId: 'r::/w/p/a', path: '/w/p/a', repo: 'p', displayName: 'a', branch: 'refs/heads/a', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] }, { worktreeId: 'r::/w/me', path: '/w/me', repo: 'p', displayName: 'me', branch: 'refs/heads/me', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] }] }
+        if (args[0] === 'terminal') return { terminals: [] }
+        return { messages: [] }
+      },
+      paths: defaultPaths(home),
+      home,
+      realPath: (p) => p,
+      gitView: async (_g, p) => ({ tip: TIP, branch: p.split('/').pop() ?? '', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: true, aheadOfBase: 0, mainCheckout: false, liveBaseTip: MAIN, baseRefTip: MAIN, ignoredEntries: [], hasOwnWork: true }),
+      logError: () => {}
+    })
+    const seen = await failing({ callerPath: '/w/me' }, CLI_CONTEXT)
+    assert.ok(seen.ok)
+    const r = await failing({ callerPath: '/w/me', apply: true, planHash: (seen as { planHash: string }).planHash }, CLI_CONTEXT)
+    assert.equal(r.ok, false)
+    assert.equal((r as { failures: number }).failures, 1)
+    assert.equal((r as { applied: unknown[] }).applied.length, 1)
+    assert.ok(planHash)
   })
 
   it('refuses a second run while one is in progress', async () => {
