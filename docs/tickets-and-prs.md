@@ -5,22 +5,49 @@ writes the words; code checks, orders, builds, decides and publishes. The tools 
 Orca session, under the same condition as the task tools (`inOrca`, [tasks.md](tasks.md)).
 
 Status (2026-12-30): built and tested in this repository. **Nothing here has been run against a real GitHub
-repository**; see the last section.
+repository or a real Forgejo forge**; see the last section.
 
 ## The tools
 
 | Tool | What it does | Reaches outside |
 |---|---|---|
 | `tickets_check` | Checks a breakdown and returns the publishing order, or every problem. | Nothing |
-| `tickets_publish` | Checks the same way, then writes ticket files (`target: "files"`) or makes GitHub issues (`target: "github"`). | The work tree; `gh` for `github` |
+| `tickets_publish` | Checks the same way, then writes ticket files (`target: "files"`) or makes issues on GitHub (`target: "github"`) or on the owner's Forgejo forge (`target: "forgejo"`). | The work tree; `gh` for `github`, the forge's API for `forgejo` |
 | `pr_body` | Builds the body of a pull request for the checked-out commit from the agent's prose and facts read by code, and keeps it in the state folder. | Nothing |
-| `pr_open` | Opens a pull request on github.com with the body `pr_body` built last for this commit. | `gh` |
+| `pr_open` | Opens a pull request on github.com or on the owner's Forgejo forge, with the body `pr_body` built last for this commit. | `gh`, or the forge's API |
 
 None of them commits, pushes, merges, closes or edits anything that exists; the one exception is the blocked-by edges
 `tickets_publish` sets between issues it made. All work in the session's own
 work tree as the server finds it (`sessionDir`, [tasks.md](tasks.md)): an agent that works in another work tree than
-its session's cannot use them there. `tickets_publish` to GitHub and `pr_open` refuse when the session works in one
+its session's cannot use them there. `tickets_publish` to a tracker and `pr_open` refuse when the session works in one
 repository and its Orca terminal belongs to a worktree of another.
+
+## Which forge
+
+Code tells the forge from `origin` and the settings (`publishTarget`, `src/forge-origin.ts`); a call cannot name one.
+
+- `origin` on github.com: `gh`, as described below. The forge settings are not even read.
+- Any other `origin` is accepted only as the one Forgejo (or Gitea) forge the owner has set: its host must be the host of
+  `prReviewForgeApiUrl`, the API must be at `/api/v<N>/` of that host, and a web address of `origin` must name the same port. The
+  test is that `repositoryIdOf` (of `origin`) and `forgeRepositoryId` (of the API) give the same text, which is also what
+  a review and a body are bound to. An SSH host name that differs from the API's, and a forge below a path, are refused.
+- Everything else is refused, with the host and the name of the setting, never the URL. A `target` of `tickets_publish` that does not fit `origin` is refused too.
+
+The settings are those of the review tool, read by the same functions from the same file (`pr-review.json`, which the server
+gets with `--config`), at every call.
+
+### Settings
+
+| Setting | Meaning | Not usable or not readable |
+|---|---|---|
+| `prReviewForgeApiUrl` | The API address of the forge, such as `https://forge.example/api/v1`. | Every forge but github.com is refused. |
+| `prReviewTokenFile` | The file with the token. It needs the rights to read the user, read the repository, and write its issues and pull requests. | Refused. |
+| `prOpenForgeUser` | The login the token must belong to; empty is off. `pr_open` and `tickets_publish` ask the forge (`GET /user`) before anything else, at every call, and compare letter by letter. | Refused. |
+| `prOpenMaxOpenPrs` | `pr_open` opens none when the account of the token has this many open pull requests in the repository, drafts included; 0 is off. One that is open already for the branch is still returned. | Refused, also when the list has more than 20 pages or an entry without an author. |
+
+The last two **apply to the Forgejo forge only**. On github.com `gh` works as the account it is signed in with, which is usually another
+login than the one on the forge, so one name could not hold for both. Two calls at the same time can each see room for one more: the cap is
+counted right before the call that opens, and there is no lock on the forge.
 
 ### `tickets_check`
 
@@ -32,7 +59,7 @@ criterion, control characters and sizes over the limits. The order is blockers f
 
 - **Files.** One file per ticket in `.scratch/<slug>/issues/`, all or none: they are written into a draft folder
   that is renamed. A folder that exists is never written over, and no part of the way there may be a link.
-- **GitHub.** Only when `origin` is on github.com. Any other forge is refused by its host name.
+- **GitHub and Forgejo.** One publisher (`src/ticket-publish.ts`) for both; what differs is behind `IssueTracker` (`src/ticket-tracker.ts`): `src/ticket-github.ts` and `src/ticket-forgejo.ts`. The steps are written here for GitHub, and the differences follow them.
   1. Everything that can be refused is refused before the first issue: the graph, a secret in any ticket, the size,
      a repository that takes no issues, is archived or has another name now.
   2. Each issue is made with `gh issue create`, the body in a private temporary file. "Blocked by" names the
@@ -66,6 +93,17 @@ criterion, control characters and sizes over the limits. The order is blockers f
      however long it takes; the claim of a process that has ended is cleared away ([tasks.md](tasks.md)). A publisher whose lock was removed
      stops before its next step. When the process id in the lock belongs to another program by now, the owner removes
      the file, which the refusal names.
+
+  On **Forgejo**:
+  - The record names the repository as `HOST/OWNER/REPO` (with the port, where there is one). The addresses of issues are built from the setting, not taken from an answer.
+  - An answer with status 3xx or 4xx (but 408) to the call that makes an issue means that none was made: the entry is taken back and the
+    next call makes it. Everything else without a usable answer is `unknown`, as on GitHub.
+  - The edges are Forgejo's own dependencies (`/issues/{index}/dependencies`), told by number. 404 to the list means that the repository has them switched off.
+    What a failure means is the same function (`failureKind`). Forgejo answers 500 to every edge it does not take, also to one that exists
+    already or closes a circle with edges somebody else made. The first is found in the list by the next call. The second stays in
+    `pending_edges` for ever, because nothing tells it from a server error: after a few calls, report it.
+  - A dependency on an issue of another repository, a pull request and an issue the account may not see do not count as the edge.
+  - Lists are read in pages of 50, to an empty page or to the forge's own count, so a ticket that has some of its edges needs one or two answers more than on GitHub, and one more when `prOpenForgeUser` is set.
 
   **The record is not trusted.** It lies in the work tree, where an agent can write anything into it, and no second copy is
   kept elsewhere: with the check of the marker, a number that was changed there cannot make this tool change another issue.
@@ -139,9 +177,9 @@ is not bound: the review tool itself records only `owner/repo` in its verdict fi
 count the earlier whole reviews behind a clean delta review, so whole reviews of the same commits in a repository of the same name on
 another forge would count there.
 
-It refuses unless all of this holds: `origin` is on github.com; the checked-out commit has a clean verdict now; the
-last body was built for this repository, commit, branch and base and names that same review; the branch on GitHub is at this
-commit; and the merge base that GitHub finds between this commit and the base branch as it is there now is the one the
+It refuses unless all of this holds: `origin` is on a forge it knows (above); the checked-out commit has a clean verdict now; the
+last body was built for this repository, commit, branch and base and names that same review; the branch on the forge is at this
+commit; and the merge base that the forge finds between this commit and the base branch as it is there now is the one the
 review and the body were measured from (the local copy of the base may be old). New commits on the base beside the work
 change nothing; when the merge base has moved, it says to fetch and review again.
 
@@ -153,8 +191,19 @@ open ones when the call ended without an answer, and it must be at the reviewed 
 check and the call. One that was opened and cannot be read back is refused as not confirmed, with its URL, and is no
 success; the next call looks for it first.
 
-Forgejo is refused on purpose: opening a pull request there needs an identity check and the cap on open pull
-requests, which are not part of this tool. `pr_body` works for any `origin`.
+The steps, conditions and refusals are the same on both forges (`src/pr-mcp.ts`); `src/pr-github.ts` and `src/pr-forgejo.ts` only read and
+make the one call. On **Forgejo**:
+
+- The account is checked first (`prOpenForgeUser`), and the number of open pull requests right before the call that opens one.
+- An open pull request counts as the one of this work only when it is from this repository (`head.repo_id`), from a branch and not from a push to
+  a special ref (`flow`), and for this branch and base. All open ones are looked at, because older versions ignore the filter by branch.
+- Forgejo's comparison names no merge base. It lists the commits of the head since the merge base. The tool compares that list with the
+  commits since the reviewed merge base in the local repository: the two lists are equal only when the merge base is the same.
+  A list that is shorter than the count beside it is refused.
+- A draft gets the title prefix `WIP: `, as Forgejo has no field for it. A forge that is set up with other words opens a plain pull request then, and the answer says so.
+- A call takes at most 45 seconds, and the call that opens is not started with less than 15 left.
+
+`pr_body` works for any `origin`.
 
 ## How `gh` is run
 
@@ -167,6 +216,13 @@ servers (Codex) does not pass `GH_TOKEN` either; there, only a stored sign-in ca
 Text on its way out loses terminal codes and the home folder's path. Text with what looks like a secret, or with the
 configured forge token, is refused and the match is never shown. The rules know the shapes in `scanForSecrets`
 (`src/pr-review.ts`) and no others.
+
+## How the forge is called
+
+`src/forge-api.ts`: Node's own `fetch` to the address in the setting (https, or http on this machine), 30 seconds and 8 MiB for one answer at most, no call
+repeated, no redirect followed. The token is read from its file at each call of a tool and goes into the `Authorization` header only. The forge's own message is
+repeated cut to 300 characters, and withheld when it holds the token or what looks like a secret; an answer that holds the token anywhere is not used at all.
+Of a network error only the code is shown. The process uses the certificates of the system (`--use-system-ca`). Proxy variables are not used.
 
 ## Which steps are an LLM's, and why
 
@@ -186,6 +242,16 @@ No output of the LLM is taken for a fact about the review, the commit or what ha
 Tested in this repository: the graph, the texts, the folder and its lock, every refusal above, the record after
 calls that fail, time out or reach nobody, the body and its sections, and the conditions of `pr_open`, with real git
 in temporary repositories and a fake GitHub. One test runs the server's entry with Node and a stub in place of `gh`.
+The Forgejo side is tested over real HTTP against a local server (`src/fixtures/fake-forgejo.ts`), once with the server's entry as a process of
+its own and the config file Mentat writes. **That server answers as this repository believes Forgejo does; no test, and nobody yet, has called a real forge.**
+
+What the Forgejo side was written from, read on 2026-12-30:
+
+- [API usage](https://forgejo.org/docs/latest/user/api-usage/), the page of v17.0: the `Authorization: token` header, `page`, `limit`, `x-total-count`.
+- The API reference in the source, `templates/swagger/v1_json.tmpl` of the branches `v11.0`, `v12.0`, `v13.0` and `v14.0`, such as
+  <https://codeberg.org/forgejo/forgejo/src/branch/v14.0/forgejo/templates/swagger/v1_json.tmpl>: every endpoint used here is in it. Those of `v15.0` and `v17.0` could be downloaded only in part, and `v16.0` was not read.
+- The source of `v17.0`, for what the reference does not say: `routers/api/v1/repo/compare.go` (also `v11.0`), `pull.go`, `issue.go`, `issue_dependency.go`,
+  `modules/git/repo_compare.go` and `services/convert/pull.go`, `issue.go`, at <https://codeberg.org/forgejo/forgejo/src/branch/v17.0/forgejo>.
 
 **Not verified:**
 
@@ -199,3 +265,11 @@ in temporary repositories and a fake GitHub. One test runs the server's entry wi
 4. `gh`'s stored sign-in inside each agent tool's MCP process (a keyring may need variables Codex does not pass).
 5. Windows and macOS: no run there. The tests with a stub `gh` are skipped on Windows.
 6. A real agent following the two skills with these tools.
+7. Every call to Forgejo. The reference confirms these paths and fields; the following rests on reading the source of one version, or on nothing:
+   - that the list of `GET /compare/{base}...{head}` starts at the merge base (source of v17.0; the reference does not say it);
+   - that `GET /branches/{branch}` takes a name with a slash (source of v17.0);
+   - that `flow` is 0 for a pull request from a branch, that `label` is the branch name, and that `WIP: ` marks a draft (source; the last is a default a forge can change);
+   - that a 4xx to `POST /issues` never leaves an issue behind (source of v17.0), and that a proxy in front of the forge does not answer so after passing the call on;
+   - which rights of a token `GET /user` needs on a given forge; without them the tools refuse when a limit is set;
+   - what a forge or its proxy answers when it limits the rate: 429 is taken for that.
+8. Gitea. It has the same paths, but its reference was not read.

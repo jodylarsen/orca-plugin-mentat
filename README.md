@@ -62,6 +62,8 @@ Each run has a folder `~/.local/state/orca-supervisor/pr-review/mcp-runs/<run_id
 
 Configure it in Mentat's plugin settings (all `prReview*` keys): the Forgejo/Gitea API URL, the path to a token file, and the command (and optional model) of each reviewer CLI you want (Codex, Claude Code, and an agy-compatible Google CLI). Empty reviewer commands are disabled. Concurrency slots, CI wait, no-CI grace, poll interval, reviewer timeout and diff cap have defaults. Mentat mirrors these settings into `~/.local/state/orca-supervisor/pr-review.json` (mode 0600, no secrets) and writes the shim each time its settings load. The token is read inside the review process only. The shim needs Node 22.18+ on `PATH` (or set `MENTAT_NODE`) and runs it with `--use-system-ca`, so a forge behind an internal CA in the OS trust store works.
 
+The same forge URL and token file also let the server's `pr_open` and `tickets_publish` tools work with a repository on that Forgejo forge ([docs/tickets-and-prs.md](docs/tickets-and-prs.md)). Two settings limit them there, and both are off by default: `prOpenForgeUser` (the login the token must belong to) and `prOpenMaxOpenPrs` (how many open pull requests that account may have in a repository). They do not apply to github.com.
+
 ## Agent plugins
 
 Mentat has a plugin for coding agents (`agent-plugin/`): skills for working unattended and the
@@ -478,7 +480,7 @@ told never to write or edit defaults itself, only to propose them in a brief.
 
 ## Settings tab
 
-The **Settings** tab lists every setting in groups (supervisor session, clock, questions, prompts, scope, driver, pull request review), with its text and limits from `orca-plugin.json`. Edit a value and press **Save**; a value the setting's rules refuse is not stored and the reason is shown. A change that names a program to run, a file to read, a host to contact, or what the session driver may do waits for a second press of Save. The session picker settings (`supervisorTarget`, `supervisorTerminal`, `automationId`) are shown but changed where Mentat sets them.
+The **Settings** tab lists every setting in groups (supervisor session, clock, questions, prompts, scope, driver, pull request review), with its text and limits from `orca-plugin.json`. Edit a value and press **Save**; a value the setting's rules refuse is not stored and the reason is shown. A change that names a program to run, a file to read, a host to contact, what the session driver may do, or a limit on opening pull requests waits for a second press of Save. The session picker settings (`supervisorTarget`, `supervisorTerminal`, `automationId`) are shown but changed where Mentat sets them.
 
 ## Settings from the command line
 
