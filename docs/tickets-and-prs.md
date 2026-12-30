@@ -61,14 +61,27 @@ of level 1 or 2, an open code block, an HTML comment). Code reads the rest:
   exactly this commit decides, and it must be measured from the same merge base. Everything else is "review owed" with
   the reason. A verdict cannot be given as an argument.
 
-The body is kept in `<state folder>/pr-bodies/` for 30 days, readable by the owner only, with its sha256.
+A clean **delta** review counts by the session driver's rule, which is one function for both (`deltaCounts` in
+`src/pr-review-process.ts`): as many whole reviews on record as the whole-round cap of the review process, and an
+unbroken chain of delta reviews back to the last of them. `review_work` picks a delta review only past that cap
+(`chooseReviewScope`), so its own runs pass; the check is for a cap that was raised since, records that are gone and
+results that came about in another way. As in the driver, findings on a commit are outweighed only by a later whole
+review of it.
+
+The body is kept in `<state folder>/pr-bodies/` for 30 days, readable by the owner only, with its sha256. An older one
+is not used, also when it is still there.
 
 ### `pr_open`
 
 It refuses unless all of this holds: `origin` is on github.com; the checked-out commit has a clean verdict now; the
-last body was built for this commit, branch and base and names that same review; and the branch on GitHub is at
-this commit. A pull request that is open for the branch and base already is returned, not changed. A call that ended
-without an answer is settled from GitHub's list of open pull requests.
+last body was built for this commit, branch and base and names that same review; the branch on GitHub is at this
+commit; and the merge base that GitHub finds between this commit and the base branch as it is there now is the one the
+review and the body were measured from (the local copy of the base may be old). New commits on the base beside the work
+change nothing; when the merge base has moved, it says to fetch and review again.
+
+A pull request that is open for the branch and base already is returned, not changed, when GitHub has it at this
+commit. At another commit it is refused, and its body is to be left alone. A call that ended without an answer is
+settled from GitHub's list of open pull requests, by the same rule.
 
 Forgejo is refused on purpose: opening a pull request there needs an identity check and the cap on open pull
 requests, which are not part of this tool. `pr_body` works for any `origin`.

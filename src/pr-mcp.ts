@@ -8,7 +8,7 @@ import { ghApi, ghJson, ghProblem, githubOrigin, httpStatus, refuseOutward, with
 import { DOORS, MAX_CRITERIA, MAX_DECISIONS, MAX_LINE_CHARS, MAX_OUTPUT_CHARS, MAX_PROSE_CHARS, MAX_PR_BODY_CHARS, MAX_SUMMARY_CHARS, checkPrBody, parseNameStatus, renderPrBody, type FileChange } from './pr-body.ts'
 import { readBody, storeBody, type StoredBody } from './pr-body-store.ts'
 import { GitError } from './pr-review-git.ts'
-import { WorkError, mergeBaseOf, readWorkHead, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
+import { WorkError, isAncestor, mergeBaseOf, readWorkHead, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
 import { WORK_DETACHED_BRANCH, workBaseProblem } from './pr-review.ts'
 import { publicText, refuseSecrets } from './public-text.ts'
 import { reviewOfHead } from './review-of-head.ts'
@@ -31,6 +31,7 @@ export interface PrToolsIo {
 
 const MAX_PR_TITLE_CHARS = 200
 const ORIGIN_REF = 'refs/remotes/origin/'
+const COMMIT_RE = /^[0-9a-f]{40,64}$/
 
 const line = { type: 'string', maxLength: MAX_LINE_CHARS }
 const output = { type: 'string', maxLength: MAX_OUTPUT_CHARS }
@@ -69,8 +70,8 @@ export const PR_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     name: 'pr_open',
     title: 'Open the pull request',
     description:
-      'Opens a pull request on github.com for the commit you have checked out, with the body pr_body built last for it. Refuses unless that commit has a clean review_work verdict, the body names it, and the branch on GitHub is at that commit: push first, this tool never pushes. ' +
-      'Never merges. A pull request that is open already is returned and not changed. Returns { url, number, already_open }.',
+      'Opens a pull request on github.com for the commit you have checked out, with the body pr_body built last for it. Refuses unless that commit has a clean review_work verdict, the body names it, the branch on GitHub is at that commit (push first, this tool never pushes) and the base on GitHub leaves the reviewed changes as they are. ' +
+      'Never merges. A pull request that is open already at that commit is returned and not changed. Returns { url, number, already_open }.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     inputSchema: { type: 'object', additionalProperties: false, required: ['title'], properties: { title: { type: 'string', maxLength: MAX_PR_TITLE_CHARS }, base: baseSchema, draft: { type: 'boolean', default: false } } }
   }
@@ -114,6 +115,8 @@ function prUrlIn(text: string, repo: string): { url: string; number: number } | 
   return found && found[1].toLowerCase() === repo.toLowerCase() ? { url: found[0], number: Number(found[2]) } : null
 }
 
+type Gh = (args: readonly string[]) => Promise<GhOutcome>
+
 export function createPrTools(io: PrToolsIo): ToolGroup {
   async function baseOf(root: string, named: unknown): Promise<{ name: string; ref: string; sha: string }> {
     if (named === undefined) {
@@ -141,13 +144,16 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
   }
 
   const reviewOf = ({ root, head, mergeBase }: Work) =>
-    reviewOfHead(io.stateDir, head, async (base) => {
-      if (base === mergeBase) return true
-      // A review of an open pull request is measured from the tip of its base branch.
-      try {
-        return (await mergeBaseOf(io.git, root, { ref: base, sha: base }, head)) === mergeBase
-      } catch {
-        return false
+    reviewOfHead(io.stateDir, head, {
+      isAncestor: (earlier, later) => isAncestor(io.git, root, earlier, later),
+      covers: async (base) => {
+        if (base === mergeBase) return true
+        // A review of an open pull request is measured from the tip of its base branch.
+        try {
+          return (await mergeBaseOf(io.git, root, { ref: base, sha: base }, head)) === mergeBase
+        } catch {
+          return false
+        }
       }
     })
 
@@ -178,8 +184,8 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
   async function approvedBody(work: Work): Promise<StoredBody> {
     const review = await reviewOf(work)
     if (review.state !== 'clean') throw new TaskRefused(`no pull request was opened: the review of ${work.head} is owed (${review.reason}). Run review_work, then pr_body, then this.`)
-    const stored = readBody(io.stateDir, work.root, work.head)
-    if (!stored) throw new TaskRefused(`no pull request was opened: pr_body has built no body for ${work.head}. Call pr_body first.`)
+    const stored = readBody(io.stateDir, work.root, work.head, io.now())
+    if (!stored) throw new TaskRefused(`no pull request was opened: pr_body has built no body for ${work.head} in the last 30 days. Call pr_body first.`)
     if (stored.branch !== work.branch || stored.base !== work.base || stored.mergeBase !== work.mergeBase) throw new TaskRefused(`no pull request was opened: the body was built for ${stored.branch} into ${stored.base}, and this would be ${work.branch} into ${work.base}, or that branch has moved. Call pr_body again with this base.`)
     if (stored.reviewRun !== review.runId) throw new TaskRefused('no pull request was opened: the body does not name the newest review of this commit. Call pr_body again.')
     return stored
@@ -200,7 +206,7 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     const stored = await approvedBody(work)
     refuseSecrets(`${title}\n${stored.body}`, 'The pull request', io.knownSecrets())
 
-    const gh = (more: readonly string[]): Promise<GhOutcome> => io.gh(more, work.root)
+    const gh: Gh = (more) => io.gh(more, work.root)
     const answer = (pr: OpenPr, isOld: boolean): unknown => ({
       url: pr.url,
       number: pr.number,
@@ -210,21 +216,28 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
       ...(isOld ? { next: 'It was open already and was not changed. To give it the new body, edit it with the body_file pr_body returned.' } : {})
     })
     const before = await findOpen(gh, repo, work)
-    if (before.pr) return answer(before.pr, true)
+    if (before.pr) {
+      checkHead(before.pr, work)
+      return answer(before.pr, true)
+    }
     if (before.problem) throw new TaskRefused(`no pull request was opened: the open ones could not be listed: ${before.problem}`)
     await checkPushed(gh, repo, work)
+    await checkTarget(gh, repo, work)
 
     const made = await withTextFile(stored.body, (file) => gh(['pr', 'create', '-R', `github.com/${repo}`, `--head=${work.branch}`, `--base=${work.base}`, `--title=${title}`, `--body-file=${file}`, ...(draft ? ['--draft'] : [])]))
     const printed = made.code === 0 ? prUrlIn(made.stdout, repo) : null
-    if (printed) return answer({ ...printed, head: work.head }, false)
-    // A call that ended without a usable answer may have opened it: GitHub's list says so.
+    // GitHub's list says at which commit it was opened, and whether a call without a usable answer opened it.
     const after = await findOpen(gh, repo, work)
-    if (after.pr) return answer(after.pr, false)
+    if (after.pr) {
+      checkHead(after.pr, work)
+      return answer(after.pr, false)
+    }
+    if (printed) return answer({ ...printed, head: work.head }, false)
     if (made.code === 0) throw new TaskRefused('gh says the pull request was opened, but it could not be found in the list. Call pr_open again with the same arguments: it looks first and opens no second one.')
     throw new TaskRefused(`the pull request was not found after the call to open it: ${ghProblem(made)}. Call pr_open again when that is settled: it looks for an open one first.`)
   }
 
-  async function findOpen(gh: (args: readonly string[]) => Promise<GhOutcome>, repo: string, work: Work): Promise<{ pr: OpenPr | null; problem?: string }> {
+  async function findOpen(gh: Gh, repo: string, work: Work): Promise<{ pr: OpenPr | null; problem?: string }> {
     const answer = await gh(['pr', 'list', '-R', `github.com/${repo}`, `--head=${work.branch}`, `--base=${work.base}`, '--state', 'open', '--limit', '50', '--json', 'number,url,headRefName,baseRefName,headRefOid,isCrossRepository'])
     const listed = ghJson(answer)
     if (!Array.isArray(listed)) return { pr: null, problem: ghProblem(answer) }
@@ -233,14 +246,43 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     return { pr: isRecord(found) ? { number: Number(found.number), url: String(found.url), head: String(found.headRefOid) } : null }
   }
 
-  async function checkPushed(gh: (args: readonly string[]) => Promise<GhOutcome>, repo: string, work: Work): Promise<void> {
-    const answer = await gh(ghApi(`repos/${repo}/git/ref/heads/${work.branch.split('/').map(encodeURIComponent).join('/')}`))
+  /** A pull request that shows other commits than the reviewed one is no success, and must not get the evidence of this one. */
+  function checkHead(pr: OpenPr, work: Work): void {
+    if (pr.head === work.head) return
+    throw new TaskRefused(
+      `pull request #${pr.number} (${pr.url}) is open for ${work.branch} into ${work.base}, but GitHub has it at commit ${pr.head} and the reviewed commit is ${work.head}. Leave its body as it is: the new one describes other commits. ` +
+        'Push the reviewed commit, or check out and review the one GitHub has, then call pr_open again.'
+    )
+  }
+
+  /** The commit a branch has on GitHub, or null when there is no such branch. */
+  async function branchOnGithub(gh: Gh, repo: string, branch: string): Promise<string | null> {
+    const answer = await gh(ghApi(`repos/${repo}/git/ref/heads/${branch.split('/').map(encodeURIComponent).join('/')}`))
     const ref = ghJson(answer)
-    const sha = isRecord(ref) && isRecord(ref.object) ? ref.object.sha : null
-    if (sha === work.head) return
-    if (typeof sha === 'string') throw new TaskRefused(`no pull request was opened: ${work.branch} on GitHub is at another commit than your HEAD (${work.head}). Push it first; this tool never pushes.`)
-    if (httpStatus(answer) === 404) throw new TaskRefused(`no pull request was opened: ${repo} has no branch ${work.branch}. Push it first; this tool never pushes.`)
-    throw new TaskRefused(`no pull request was opened: the branch could not be read on GitHub: ${ghProblem(answer)}`)
+    // Where only longer names start like this one, GitHub answers with the list of those.
+    if (Array.isArray(ref) || httpStatus(answer) === 404) return null
+    if (isRecord(ref) && ref.ref === `refs/heads/${branch}` && isRecord(ref.object) && typeof ref.object.sha === 'string') return ref.object.sha
+    throw new TaskRefused(`no pull request was opened: the branch ${branch} could not be read on GitHub: ${answer.code === 0 ? 'the answer has an unknown form' : ghProblem(answer)}`)
+  }
+
+  async function checkPushed(gh: Gh, repo: string, work: Work): Promise<void> {
+    const sha = await branchOnGithub(gh, repo, work.branch)
+    if (sha === null) throw new TaskRefused(`no pull request was opened: ${repo} has no branch ${work.branch}. Push it first; this tool never pushes.`)
+    if (sha !== work.head) throw new TaskRefused(`no pull request was opened: ${work.branch} on GitHub is at another commit than your HEAD (${work.head}). Push it first; this tool never pushes.`)
+  }
+
+  /** The pull request shows the changes since the merge base with the branch as GitHub has it now, which the local copy of that branch may not know. */
+  async function checkTarget(gh: Gh, repo: string, work: Work): Promise<void> {
+    const tip = await branchOnGithub(gh, repo, work.base)
+    if (tip === null) throw new TaskRefused(`no pull request was opened: ${repo} has no branch ${work.base} to open it into.`)
+    const answer = await gh(ghApi(`repos/${repo}/compare/${tip}...${work.head}?per_page=1`, '--jq', '.merge_base_commit.sha'))
+    const mergeBase = answer.stdout.trim()
+    if (answer.code !== 0 || !COMMIT_RE.test(mergeBase)) throw new TaskRefused(`no pull request was opened: GitHub could not compare ${work.base} with ${work.head}: ${ghProblem(answer)}`)
+    if (mergeBase === work.mergeBase) return
+    throw new TaskRefused(
+      `no pull request was opened: ${work.base} has moved on GitHub, and the pull request would show the changes since ${mergeBase}. The review and the body cover those since ${work.mergeBase}. ` +
+        `Fetch origin, then run review_work, pr_body and this again.`
+    )
   }
 
   async function call(name: string, args: Record<string, unknown>): Promise<unknown> {

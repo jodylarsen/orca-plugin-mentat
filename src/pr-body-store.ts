@@ -53,12 +53,12 @@ export function storeBody(stateDir: string, given: Omit<StoredBody, 'schema' | '
   return `${base}.md`
 }
 
-/** The last body built for this commit in this work tree; null when there is none that can be used. */
-export function readBody(stateDir: string, worktree: string, head: string): StoredBody | null {
+/** The last body built for this commit in this work tree; null when there is none that can be used, or only one kept past its time. */
+export function readBody(stateDir: string, worktree: string, head: string, now: number): StoredBody | null {
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(folderOf(stateDir), `${nameOf(worktree, head)}.json`), 'utf8')) as Partial<StoredBody> | null
     const texts = [raw?.branch, raw?.base, raw?.mergeBase, raw?.body]
-    const isUsable = raw?.schema === 1 && raw.worktree === worktree && raw.head === head && texts.every((t) => typeof t === 'string' && t !== '') && (raw.reviewRun === null || typeof raw.reviewRun === 'string')
+    const isUsable = raw?.schema === 1 && raw.worktree === worktree && raw.head === head && texts.every((t) => typeof t === 'string' && t !== '') && (raw.reviewRun === null || typeof raw.reviewRun === 'string') && typeof raw.createdAt === 'number' && now - raw.createdAt <= KEEP_MS
     return isUsable && raw.sha256 === sha256Hex(raw.body as string) ? (raw as StoredBody) : null
   } catch {
     return null

@@ -8,6 +8,8 @@ import type { GhOutcome } from './github-cli'
 import { createPrTools } from './pr-mcp'
 import { runGit } from './pr-review-git'
 import { runsRoot } from './pr-review-mcp'
+import { VERDICT_FILE, VERDICT_SCHEMA, writeVerdictFile } from './pr-review'
+import { WORK_RUNS_FOLDER, workRunDirName } from './pr-review-process'
 import { resultOf, writeResultFile, type ResultVerdict } from './pr-review-result'
 import { createTaskTools } from './task-mcp'
 
@@ -54,8 +56,9 @@ function setup(options: { origin?: string; foreign?: string; intercept?: (args: 
   commit('src/b.ts', '2\n')
   const head = commit('a.ts', '3\n')
 
-  const github: { pushed: string | null; open: Record<string, unknown>[]; bodies: string[] } = { pushed: head, open: [], bodies: [] }
+  const github: { pushed: string | null; base: string; prefixed: boolean; open: Record<string, unknown>[]; bodies: string[] } = { pushed: head, base, prefixed: false, open: [], bodies: [] }
   const calls: string[][] = []
+  const clock = { now: 5_000 }
   const make = (args: readonly string[]): GhOutcome => {
     github.bodies.push(fs.readFileSync((args.find((a) => a.startsWith('--body-file=')) as string).slice(12), 'utf8'))
     github.open.push({ number: 7, url: URL, headRefName: 'feat/x', baseRefName: 'main', headRefOid: github.pushed, isCrossRepository: false })
@@ -67,27 +70,42 @@ function setup(options: { origin?: string; foreign?: string; intercept?: (args: 
     if (answer) return answer
     if (args[1] === 'list') return ok(github.open)
     if (args[1] === 'create') return make(args)
-    if (args[3] === 'repos/Acme/app/git/ref/heads/feat/x') return github.pushed ? ok({ object: { sha: github.pushed } }) : failed('gh: Not Found (HTTP 404)')
+    const ref = (name: string, sha: string) => ({ ref: `refs/heads/${name}`, object: { sha, type: 'commit' } })
+    if (args[3] === 'repos/Acme/app/git/ref/heads/feat/x') {
+      if (github.prefixed) return ok([ref('feat/x-2', head), ref('feat/xy', head)])
+      return github.pushed ? ok(ref('feat/x', github.pushed)) : failed('gh: Not Found (HTTP 404)')
+    }
+    if (args[3] === 'repos/Acme/app/git/ref/heads/main') return ok(ref('main', github.base))
+    const compared = /^repos\/Acme\/app\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})\?per_page=1$/.exec(args[3])
+    if (compared && args[5] === '.merge_base_commit.sha') return ok(`${git('merge-base', compared[1], compared[2])}\n`)
     return failed(`unexpected ${args.join(' ')}`)
   }
   const scope = async () => ({ host: 'local', project: 'acme/app', worktreePath: root, branch: 'feat/x' })
-  const tools = createPrTools({ stateDir, scope, now: () => 5_000, git: runGit, gh, knownSecrets: () => ['forge-secret-1'], outwardProblem: async () => options.foreign ?? null })
+  const tools = createPrTools({ stateDir, scope, now: () => clock.now, git: runGit, gh, knownSecrets: () => ['forge-secret-1'], outwardProblem: async () => options.foreign ?? null })
   const tasks = createTaskTools({ stateDir, scope, now: () => 5_000, agent: () => 'claude' })
   let runs = 0
+  /** Leaves the verdict file of a review of this branch, as the review tool does, and returns its folder. */
+  const verdictOf = (of: { head: string; fromHead?: string; base?: string; verdict?: 'clean' | 'findings'; at: number }): string => {
+    const dir = path.join(stateDir, 'pr-review', WORK_RUNS_FOLDER, workRunDirName('Acme/app', 'feat/x', of.head, of.fromHead ?? null))
+    const at = new Date(of.at * 60_000).toISOString()
+    const verdict = of.verdict ?? 'clean'
+    writeVerdictFile(dir, { schema: VERDICT_SCHEMA, kind: 'work', repo: 'Acme/app', branch: 'feat/x', head: of.head, base: of.base ?? base, baseRef: 'origin/main', fromHead: of.fromHead ?? null, diffHash: 'd'.repeat(64), round: 1, verdict, errorKind: null, providers: [{ name: 'codex', verdict, errorKind: null }], startedAt: at, finishedAt: at })
+    return dir
+  }
   /** Leaves what a finished review leaves. */
-  const reviewed = (verdict: ResultVerdict, of: { head?: string; base?: string; startedAt?: number } = {}): string => {
+  const reviewed = (verdict: ResultVerdict, of: { head?: string; base?: string; startedAt?: number; fromHead?: string; outDir?: string } = {}): string => {
     runs += 1
     const runId = String(runs).padStart(32, '0')
     const dir = path.join(runsRoot(stateDir), runId)
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId, repoDir: root, pid: 1, startedAt: of.startedAt ?? runs }))
-    writeResultFile(path.join(dir, 'result.json'), resultOf({ exitCode: EXIT[verdict], round: 1, reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: null, scope: 'whole' } }))
+    writeResultFile(path.join(dir, 'result.json'), resultOf({ exitCode: EXIT[verdict], round: 1, outDir: of.outDir, reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: of.fromHead ?? null, scope: of.fromHead ? 'delta' : 'whole' } }))
     return runId
   }
   const build = (more: Record<string, unknown> = {}): Promise<any> => tools.call('pr_body', sections(more))
   const open = (more: Record<string, unknown> = {}): Promise<any> => tools.call('pr_open', { title: 'Add b', ...more })
   const creates = (): string[][] => calls.filter((c) => c[1] === 'create')
-  return { root, stateDir, git, commit, base, head, github, calls, make, tasks, reviewed, build, open, creates }
+  return { root, stateDir, git, commit, base, head, github, calls, clock, verdictOf, make, tasks, reviewed, build, open, creates }
 }
 
 describe('pr_body', () => {
@@ -143,6 +161,58 @@ describe('pr_body', () => {
     s.git('update-ref', 'refs/remotes/origin/main', tip)
     s.git('checkout', '-q', 'feat/x')
     s.reviewed('clean', { base: tip })
+    assert.equal((await s.build()).review, 'clean')
+  })
+
+  /** Whole reviews of `whole` commits after `head`, and one commit more that only a delta review has seen. */
+  function deltaAfter(whole: number, base?: string) {
+    const s = setup()
+    const heads = Array.from({ length: whole }, (_, i) => s.commit(`w${i}.ts`, `${i}\n`))
+    heads.forEach((head, i) => s.verdictOf({ head, at: i + 1, base, verdict: 'findings' }))
+    const from = heads.at(-1) as string
+    const head = s.commit('last.ts', 'x\n')
+    const outDir = s.verdictOf({ head, fromHead: from, at: 10, base })
+    s.reviewed('clean', { head, base, fromHead: from, outDir })
+    s.github.pushed = head
+    return { ...s, heads, last: head, outDir }
+  }
+
+  it('counts a clean delta review only after as many whole reviews as the review process asks for', async () => {
+    const enough = deltaAfter(3)
+    assert.equal((await enough.build()).review, 'clean')
+    assert.equal((await enough.open()).number, 7)
+    const few = deltaAfter(2)
+    assert.match((await few.build()).review, /^owed: .* is clean, but it covers only the changes since [0-9a-f]{12}, and the whole reviews it needs/)
+    await assert.rejects(few.open(), /is owed .*whole reviews it needs/)
+    assert.equal(few.creates().length, 0)
+  })
+
+  it('counts no delta review that starts elsewhere, has lost its record, or follows whole reviews of other work or another base', async () => {
+    const lost = deltaAfter(3)
+    fs.rmSync(path.join(lost.outDir, VERDICT_FILE))
+    assert.match((await lost.build()).review, /^owed: .*whole reviews it needs/)
+
+    const gap = deltaAfter(3)
+    const outDir = gap.verdictOf({ head: gap.last, fromHead: gap.heads[0], at: 11 })
+    gap.reviewed('clean', { head: gap.last, fromHead: gap.heads[0], outDir })
+    assert.match((await gap.build()).review, /^owed: .*whole reviews it needs/, 'it does not start at the last whole review')
+
+    const moved = deltaAfter(3)
+    moved.verdictOf({ head: moved.heads[1], at: 2, base: moved.head })
+    assert.match((await moved.build()).review, /^owed: .*whole reviews it needs/, 'one whole review was measured from another merge base')
+
+    const chain = deltaAfter(3)
+    const next = chain.commit('next.ts', 'y\n')
+    chain.reviewed('clean', { head: next, fromHead: chain.last, outDir: chain.verdictOf({ head: next, fromHead: chain.last, at: 12 }) })
+    assert.equal((await chain.build()).review, 'clean', 'a delta review that starts at a delta review')
+  })
+
+  it('lets no clean delta review outweigh findings on the same commit, only a whole one', async () => {
+    const s = deltaAfter(3)
+    s.reviewed('findings', { head: s.last, fromHead: s.heads[2], outDir: s.outDir })
+    s.reviewed('clean', { head: s.last, fromHead: s.heads[2], outDir: s.outDir })
+    assert.match((await s.build()).review, /^owed: .* ended with findings; a clean review of only the later changes/)
+    s.reviewed('clean', { head: s.last })
     assert.equal((await s.build()).review, 'clean')
   })
 
@@ -204,6 +274,47 @@ describe('pr_open', () => {
     assert.equal((await s.open()).head, next)
   })
 
+  it('refuses a body kept for more than 30 days, whether or not another was built since', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    await s.build()
+    s.clock.now += 30 * 24 * 60 * 60_000
+    s.clock.now += 1
+    await assert.rejects(s.open(), /has built no body for [0-9a-f]{40} in the last 30 days/)
+    await s.build()
+    assert.equal((await s.open()).number, 7)
+  })
+
+  it('refuses when the base has moved on GitHub so that the pull request would show other changes', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    await s.build()
+    // The first commit of the branch was merged, which this work tree has not fetched.
+    s.github.base = s.git('rev-parse', 'HEAD~1')
+    await assert.rejects(s.open(), new RegExp(`main has moved on GitHub, .* changes since ${s.github.base}\\. The review and the body cover those since ${s.base}`))
+    assert.equal(s.creates().length, 0)
+  })
+
+  it('opens it when the base has only gained commits beside the work', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    await s.build()
+    s.git('checkout', '-q', 'main')
+    s.github.base = s.commit('other.ts', '9\n')
+    s.git('checkout', '-q', 'feat/x')
+    assert.equal((await s.open()).number, 7)
+  })
+
+  it('refuses when GitHub cannot say what the pull request would show', async () => {
+    for (const answer of [failed('gh: Not Found (HTTP 404)'), ok('null\n'), ok('')]) {
+      const s = setup({ intercept: (args) => (String(args[3]).includes('/compare/') ? answer : null) })
+      s.reviewed('clean')
+      await s.build()
+      await assert.rejects(s.open(), /could not compare main with/)
+      assert.equal(s.creates().length, 0)
+    }
+  })
+
   it('refuses a body that was changed on disk or was built for another base', async () => {
     const s = setup()
     s.reviewed('clean')
@@ -242,7 +353,30 @@ describe('pr_open', () => {
     await assert.rejects(s.open(), /has no branch feat\/x\. Push it first/)
     s.github.pushed = s.base
     await assert.rejects(s.open(), /is at another commit than your HEAD/)
+    s.github.prefixed = true
+    await assert.rejects(s.open(), /has no branch feat\/x\. Push it first/, 'only branches whose names start like it')
     assert.equal(s.creates().length, 0)
+  })
+
+  it('takes no open pull request at another commit for success, before or after the call to open one', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    await s.build()
+    s.github.open.push({ number: 5, url: 'https://github.com/Acme/app/pull/5', headRefName: 'feat/x', baseRefName: 'main', headRefOid: s.base, isCrossRepository: false })
+    await assert.rejects(s.open(), (err: Error) => /#5 .* has it at commit/.test(err.message) && err.message.includes(s.base) && /Leave its body as it is/.test(err.message))
+    assert.equal(s.creates().length, 0)
+
+    const raced: ReturnType<typeof setup> = setup({
+      intercept: (args) => {
+        if (args[1] !== 'create') return null
+        raced.github.pushed = raced.base
+        raced.make(args)
+        return failed('gh ran over 30000 ms', null)
+      }
+    })
+    raced.reviewed('clean')
+    await raced.build()
+    await assert.rejects(raced.open(), /#7 .* has it at commit/)
   })
 
   it('returns the pull request that is open already, and takes one of a fork for another', async () => {
