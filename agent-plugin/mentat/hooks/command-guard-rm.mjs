@@ -115,10 +115,12 @@ function judgePath(word, place) {
   // Whatever it matches lies in `folder`: that place must be inside, and no match may be a worktree, hold
   // one, be a repository of its own, or be `.git`.
   if (!isInsideWorktree(paths.join(folder, SOME_MATCH), place) || matches('.git')) return 'outside'
-  // Compared without case, as the names are matched: a wrong match only refuses.
-  const steps = keptFolders(place).map((root) => paths.relative(folder.toLowerCase(), root.toLowerCase()))
-  const below = steps.filter((step) => step !== '' && step !== '..' && !step.startsWith(`..${paths.sep}`) && !paths.isAbsolute(step))
-  if (below.some((step) => matches(step.split(paths.sep)[0]))) return 'outside'
+  // Which kept folders lie below is decided without case, since a wrong match only refuses. The pattern is
+  // then matched against the name on the way to each, as it is written and in small letters.
+  const parts = (path) => path.split(paths.sep).filter((part) => part !== '')
+  const depth = parts(folder).length
+  const isBelow = (root) => isAtOrBelow(root.toLowerCase(), folder.toLowerCase(), paths) && parts(root).length > depth
+  if (keptFolders(place).some((root) => isBelow(root) && (matches(parts(root)[depth]) || matches(parts(root.toLowerCase())[depth])))) return 'outside'
   if (place.nestedIn === undefined) return 'inside'
   const repositories = ask(place.nestedIn, folder)
   if (!Array.isArray(repositories)) return 'unjudged'

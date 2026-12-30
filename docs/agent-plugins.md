@@ -515,7 +515,9 @@ of that, the whole text is searched for the names the rules refuse: `rm` with re
 letters, `push` with `-f`, `--for...` or a `+`, `commit` or `am` with `-n`, `--ha...`, `--no-veri...`,
 `stash`, `hooksPath`, `GIT_CONFIG`. The search skips nothing: quoted text, comments and the text of
 here-documents are searched too, and every quote, backslash and backtick is taken out first, so that
-nothing a shell would take off can split a name. It replaced, after delta review 2, a search that
+nothing a shell would take off can split a name. A backslash at the end of a line is taken both ways,
+since only a shell knows which it is: as joining the two lines, and, as in a comment, as the end of
+the line. An option counts after anything that is not part of a word. It replaced, after delta review 2, a search that
 tried to leave out what cannot run and was led past a name three times. With a name the command is
 refused as `not-read`; the refusal says to run that part as a plain command of its own, to write
 `$( )` in place of backticks, and to put text that only mentions such a name into a file. Without a
@@ -568,9 +570,12 @@ is at most 60 characters of the refused part of the command, with everything unp
   `vendor/a/clone`): only the folder named, and for a pattern the names in its folder, are looked at.
 - A worktree that the repository's own list does not name (moved by hand) inside a folder that is
   removed, and a link put in place between the hook's look and the command's run.
-- Names that the search of an unread command cannot see because a shell builds them (a variable, an
-  escape in `$'...'` inside a part that was not read), also in shells nested deeper than the eight
-  levels that are read: the search looks at the text, and such a command is no mistake.
+- Names that the search of an unread command cannot see because a shell puts them together from
+  parts when it runs: a variable that holds the name, a substitution inside a name (`sta$()sh`,
+  `--$()hard`, `core.hooks$()Path`), an escape in `$'...'` inside a part that was not read. The search
+  looks at the text as it is written, and this is the same class as a variable that holds the
+  name. Also names in shells nested deeper than the eight levels that are read. Such a command is no
+  mistake.
 - The other tools: only the Bash tool is guarded.
 
 The opposite also happens: a refusal of a harmless command. Known cases:

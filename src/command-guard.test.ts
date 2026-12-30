@@ -1358,6 +1358,19 @@ describe('the command guard hook as Claude Code runs it', () => {
         "echo `git push origin main \\$'-f'`",
         "echo `rm \\$'-rf' /home/u/work`",
         'echo `true #`; git push origin main $"-f"',
+        // A backslash does not continue a comment: what follows the new line is a command, and may be continued itself.
+        'echo "$(# x\\\ncase a in a) git push --force;; esac)"',
+        'echo "$(case a in a) # x\\\nrm -rf /tmp/y;; esac)"',
+        'echo "$(# x\\\nca\\\nse a in a) git pu\\\nsh --fo\\\nrce;; esac)"',
+        'echo "$(case a in a) # x\\\nrm \'#\' -r\\\nf /tmp/y;; esac)"',
+        "echo `true #`; git pu$'s'h --force",
+        "echo `true #`; git pu$\\\n's'h --force",
+        // An empty substitution in front of an option or a + does not hide it.
+        'echo `git push origin main $()-f`',
+        'echo `rm $()-rf /tmp/x`',
+        'echo `git commit $()-n -m msg`',
+        'echo "$(case a in a) git push origin main $()-f;; esac)"',
+        'echo "$(case a in a) git push origin $()+main;; esac)"',
         // Brackets that balance let the reader finish: the word `case` alone makes it unread.
         "case x in (x) echo 'git stash';; esac",
         // What only mentions a name is refused too, in a command with a backtick or `case`.
@@ -1370,7 +1383,7 @@ describe('the command guard hook as Claude Code runs it', () => {
       ],
       'not-read'
     )
-    expectAll(['echo `git status`', `echo \`grep 'a${B}.b' f\``, `echo \`echo ${B}${B}n\``, 'case $x in a) echo hi;; esac', 'echo "$(case a in a) ls;; esac)"', 'echo lowercase; ./case-study', 'echo `true #`; git push'], null)
+    expectAll(['echo `git status`', `echo \`grep 'a${B}.b' f\``, `echo \`echo ${B}${B}n\``, 'case $x in a) echo hi;; esac', 'echo "$(case a in a) ls;; esac)"', 'echo lowercase; ./case-study', 'echo `true #`; git push', 'echo `date`; git push origin clean-ff', 'echo `date`; git push origin a+b'], null)
   })
 
   it('leaves a command it reads to its end alone, whatever its message mentions', () => {
@@ -1388,6 +1401,14 @@ describe('the command guard hook as Claude Code runs it', () => {
   it('says in the refusal of an unread command how to write it instead', () => {
     const reason = rules.judgeCommand('echo `date` # git push --force', PLACE)?.reason ?? ''
     for (const part of [/backtick/, /`case`/, /quoted text, comments and here-documents/, /plain command of its own/, /\$\( \)/, /Write tool/, /git commit -F/]) assert.match(reason, part)
+  })
+
+  it('matches a pattern against a kept folder as it is named and without case', () => {
+    const place = { cwd: '/work/repo', roots: ['/work/repo'], home: null, gitFolder: '/work/İ/Git', worktrees: ['/work/repo', '/work/repo/.worktrees/İx/wt', '/work/repo/sub/İ'], worktreeAt: () => '/' } as Parameters<Judge>[1]
+    expectAll(['rm -rf /work/?', 'rm -rf /work/repo/.worktrees/?x', 'rm -rf /work/repo/sub/?', 'rm -rf /WORK/?', 'rm -rf /work/REPO/sub/*'], 'rm-outside', place)
+    // The small letters of İ are two characters, which ?? matches: a wrong match only refuses.
+    expectAll(['rm -rf /work/repo/sub/??'], 'rm-outside', place)
+    expectAll(['rm -rf /work/repo/sub/???', 'rm -rf /work/repo/build/?'], null, place)
   })
 
   it('compares with the git folder without case', () => {

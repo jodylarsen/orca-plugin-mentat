@@ -34,8 +34,18 @@ const REASONS = {
     'this command holds something the guard does not read as a shell does (a backtick substitution, `case`, a quote, bracket or here-document without its end, a pattern with brackets, an escape in `$\'...\'`, or shells nested too deep), and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run that part as a plain command of its own, so that it can be judged by its rule; write `$( )` in place of backticks; and put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`).'
 }
 
-/** What makes a text unread whatever the reader made of it: a backtick, or the word `case`. */
-const NOT_AS_A_SHELL = /`|(^|[^\w.-])case($|[^\w.-])/
+/**
+ * Stands where the text has a backslash and a new line. A shell takes the two out, but in a comment they
+ * stay and the new line ends the comment. Which of the two a place is, only a shell knows: every textual
+ * check takes the mark both for nothing inside a name and for the end of the name in front of it.
+ */
+const JOIN = '\uE000'
+const withJoins = (text) => text.replace(/\\\n/g, JOIN)
+/** A name as a pattern in which a line may be joined between any two characters. */
+const spelled = (name) => [...name].map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join(`${JOIN}*`)
+
+/** What makes a text unread whatever the reader made of it: a backtick, or the word `case`. Tested on `withJoins`. */
+const NOT_AS_A_SHELL = new RegExp(`\`|(^|[^\\w.-])${spelled('case')}($|[^\\w.-])`)
 
 /**
  * Whether a text names something a rule refuses, anywhere in it: quoted text, comments and here-documents
@@ -44,13 +54,15 @@ const NOT_AS_A_SHELL = /`|(^|[^\w.-])case($|[^\w.-])/
  */
 function namesRefused(source) {
   // A `$` that opens a quote goes with it: left behind it would stand in front of an option.
-  const text = source.replace(/\\\n/g, '').replace(/\\/g, '').replace(/\$(?=['"])/g, '').replace(/['"`]/g, '')
-  const option = (letters) => new RegExp(`(^|[\\s"=])-[A-Za-z]*[${letters}]`).test(text)
-  const word = (name) => new RegExp(`(^|[^\\w.-])${name}($|[^\\w.-])`).test(text)
-  if (word('rm') && (option('rR') || /--rec/.test(text)) && (option('f') || /--f/.test(text))) return true
-  if (word('push') && (option('f') || /--for/.test(text) || /\s["]?\+[^\s]/.test(text))) return true
+  const text = withJoins(source).replace(/\\/g, '').replace(new RegExp(`\\$(?=${JOIN}*['"])`, 'g'), '').replace(/['"`]/g, '')
+  const has = (name, flags = '') => new RegExp(spelled(name), flags).test(text)
+  // An option or a `+` counts after anything that is not part of a word (`)-f` of an empty substitution), not inside one (`clean-ff`).
+  const option = (letters) => new RegExp(`(^|[^\\w-])-[A-Za-z${JOIN}]*[${letters}]`).test(text)
+  const word = (name) => new RegExp(`(^|[^\\w.-])${spelled(name)}($|[^\\w.-])`).test(text)
+  if (word('rm') && (option('rR') || has('--rec')) && (option('f') || has('--f'))) return true
+  if (word('push') && (option('f') || has('--for') || new RegExp(`(^|[^\\w-])\\+[^\\s]`).test(text))) return true
   if ((word('commit') || word('am')) && option('n')) return true
-  return /--ha|--no-veri|GIT_CONFIG/.test(text) || /hookspath/i.test(text) || word('stash')
+  return has('--ha') || has('--no-veri') || has('GIT_CONFIG') || has('hookspath', 'i') || word('stash')
 }
 
 const SHELLS = ['bash', 'sh', 'zsh', 'dash', 'ksh']
@@ -268,7 +280,7 @@ function judgeText(text, place, depth, firstJoin = '') {
     }
     if (place.ledger.cds === cds) place.ledger.leading = false
   }
-  return (read.unread || NOT_AS_A_SHELL.test(text.replace(/\\\n/g, ''))) && namesRefused(text) ? unread : null
+  return (read.unread || NOT_AS_A_SHELL.test(withJoins(text))) && namesRefused(text) ? unread : null
 }
 
 /** At most `MAX_EXCERPT_CHARS` printable characters of the command that was refused. */
