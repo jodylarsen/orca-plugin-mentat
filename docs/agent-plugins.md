@@ -418,7 +418,9 @@ what the refusal recommends first.
 
 **Principle: certain, or refused.** The guard is no shell. The folder a recursive forced `rm` runs in,
 and the names it removes, must be certain from the text of the command. Whatever is not is refused as
-`rm-unjudged`: a false refusal is preferred to a guess.
+`rm-unjudged`: a false refusal is preferred to a guess. Three review rounds each found a new way to
+fool this rule, so after round 3 it was not taught more: what it allows was made narrower. It now
+refuses a good many harmless commands, which are listed at the end of this section.
 
 **The session's repository and its worktrees.** The repository is that of the folder Claude Code was
 started in, which it gives the hook as `CLAUDE_PROJECT_DIR`, or of the folder the shell is in (`cwd`
@@ -435,31 +437,47 @@ no repository at all. The folder a path lies in is resolved with its links: a pa
 out of the worktree is outside (removing the link itself goes on). The list of the repository's
 worktrees is read from `<git folder>/worktrees/*/gitdir`, to refuse a folder that holds one.
 
-**The names.** A path is certain when it is written out. It is not when it holds a variable, a
-command substitution, braces or `~user`; `~` after the command set `HOME`; a `..` behind a name
-(`a/../b`: `a` may be a link) or behind a `cd`; a relative path while the folder is not certain; on
-Windows a path without a drive then; or when the paths come from `xargs` or `find`. An unquoted `*`,
-`?` or `[...]` is a pattern, judged in the last part of a path only (before it: `rm-unjudged`): the
-folder it stands in must be inside, and it is refused when it can match `.git`, a worktree or a
-folder on the way to one (`rm -rf .worktrees/*`, `rm -rf .*`, `rm -rf .g*`), or a name in that folder
-that is a repository of its own, for which the hook reads that one folder (not the tree below it).
-As in a shell without further options a pattern matches a name that starts with a dot only when it
-starts with one; after `shopt`, `setopt` or `GLOBIGNORE=` a pattern is `rm-unjudged`, as are a class
-such as `[[:alpha:]]` and a folder too large or unreadable. `rm -rf build/*` goes on when `build`
-holds no worktree and no repository.
+**Real paths.** Every comparison is made on the real path of what is named: the deepest folder at
+or above it that exists, with its links resolved, and the rest of the path behind it. So a link to
+`.git` or to a folder outside does not hide where a path leads, and neither does a link above the
+repository. The last part of a path is resolved too when the word ends in `/` or `.` (`rm -rf link/`
+removes what the link leads to; `rm -rf link` removes the link, and goes on). A path that cannot be
+resolved is `rm-unjudged`.
 
-**The folder.** A relative path is read from `cwd`. The folder is certain only when no `cd`, `pushd`
-or `popd` stands before the `rm` in the command, or every one that does is a plain `cd` to a path
-that is itself certain, joined to the `rm` by an unbroken chain of `&&` in the same shell. It is not
-certain after a `cd` that is followed by `;`, a new line, `||`, `|`, `|&` or `&`; after a `cd` that
-itself follows `||`, a pipe or `&`, or a `!`; after `pushd`, `popd`, `cd -`, `cd` alone; after a `cd`
-inside `if`, a loop, `case`, `{ }` or a function body (and an `rm` in a loop is refused when a `cd`
-follows it in the loop: the next turn runs elsewhere); after a subshell or substitution that held a
-`cd` has closed; after `source` or `.` of a file, an `eval` of a variable, or `CDPATH=`; for a command
-started with `env -C` or `sudo -D`; and for what `find` runs with `-execdir` or `-okdir`. Once it is
-not certain it stays so for the rest of the command, also after another `cd`. `bash -c`, and a
-program started through `env` or `sudo`, leave the folder of what follows as it was; `eval`,
-`command` and `builtin` move it. An absolute path is judged the same everywhere.
+**The names.** A path is certain when it is written out. It is not when it holds a variable, a
+command substitution, braces or `~user`; `~` after the command set `HOME`; a `..` behind a name or
+`~` (`a/../b`: `a` may be a link; looked for in the word as written), behind a `cd`, or in an
+absolute path; a relative path while the folder is not certain; on Windows a path without a drive
+then; or when the paths come from `xargs` or `find`. Only an unquoted `*` and `?` are patterns that
+are judged, only in the last part of a path, and only in a word of plain ASCII. A word with a
+pattern and an unquoted `[`, a pattern before the last part, a pattern with `/` or `/.` behind it
+(`*/`), and a pattern in a word with any other character are `rm-unjudged`, as is every pattern after
+`shopt`, `setopt` or `GLOBIGNORE=`. For a pattern that is judged, the folder it stands in must be
+inside, and it is refused when it can match `.git`, a worktree or a folder on the way to one
+(`rm -rf .worktrees/*`, `rm -rf .*`, `rm -rf .g*`), or a name in that folder that is a repository of
+its own, for which the hook reads that one folder (not the tree below it; a folder too large or
+unreadable is `rm-unjudged`). Names are compared without case, which refuses all that a comparison
+by case would and more. As in a shell without further options a pattern matches a name that starts
+with a dot only when it starts with one. `rm -rf build/*` goes on when `build` holds no worktree and
+no repository.
+
+**The folder.** A relative path is read from `cwd`. A recursive forced `rm` with a relative path is
+taken only when the whole command has one of two shapes:
+
+- nothing in it can change the shell's folder; or
+- it starts with plain `cd`s, each to a path that is certain and each joined by `&&`, and nothing
+  else in it can change the folder. Then the `rm` must be a command of that first shell itself,
+  joined to the `cd`s by an unbroken chain of `&&`: not in brackets, in `if` or a loop, behind `sudo`
+  or `env`, or in `bash -c`.
+
+What can change the folder is counted wherever it stands, before or after the `rm`, also where it
+could not reach it (inside `bash -c`, behind `env`): any other `cd`, `pushd`, `popd`, `source` or `.`,
+`trap`, `alias`, `CDPATH=`, an `eval` of a variable, and a `cd` that follows `;`, `||`, a pipe or `!`,
+stands in brackets, `if`, a loop, `{ }` or a function body, or carries a substitution or a
+redirection (the shell runs those before it moves, so `cd dir 2>/dev/null` counts too). A command
+started with `env -C` or `sudo -D`, and what `find` runs with `-execdir` or `-okdir`, run in a folder
+that is not followed: a relative `rm -rf` there is `rm-unjudged`. An absolute path is judged the
+same everywhere.
 
 On Windows, paths are judged by Windows rules (drive letters, either slash, no case), and `/c/...`
 of Git Bash is read as drive C.
@@ -472,8 +490,9 @@ variable assignments in front of a command, `sudo`, `doas`, `env`, `command`, `b
 `time`, `nohup`, `setsid`, `nice`, `ionice`, `stdbuf`, `timeout`, `xargs` (their options read from
 the left, a value written onto its option included), every `-exec`, `-execdir`, `-ok` and `-okdir` of
 `find`, git's own options before the command (`-C dir`, `-c`, `--git-dir`, ...), a path in front of
-the program (`/usr/bin/git`), and the text given to `bash`/`sh`/`zsh`/`dash`/`ksh` `-c` and to `eval`,
-to eight levels. Commands inside `$( )`, backticks, `<( )` and `${ }` are judged too, also those in
+the program (`/usr/bin/git`), and the text given to `bash`/`sh`/`zsh`/`dash`/`ksh` `-c` and to `eval` (after `--` too),
+to eight levels. Which word after `-c` is the script depends on the options between, so every word
+after `-c` is judged as a script. Commands inside `$( )`, backticks, `<( )` and `${ }` are judged too, also those in
 the text of a here-document whose end word is not quoted. A `<<` inside `$(( ))` or `(( ))` is a
 shift, not a here-document, and a here-document inside a substitution also ends at `EOF)`.
 
@@ -486,10 +505,11 @@ here-document (the shape Claude Code writes a commit message in).
 **Principle: what the reader does not model, it does not pass over in silence.** The reader marks a
 command as not read to its end when it meets a quote, a bracket, a `${` or a here-document without
 its end; a bracket that closes nothing or the wrong thing (the patterns of `case`); a bracket written
-onto a word (`!(x)`, `@(a|b)`); an escape in `$'...'` it does not know; or shells nested deeper than
-it follows. What it did read is judged by the rules as usual, and a refusal there stands. If none
+onto a word (`!(x)`, `@(a|b)`); an escape in `$'...'` it does not know; a backslash inside backticks (a shell takes some of them
+off before it reads that text); or shells nested deeper than it follows. What it did read is judged by the rules as usual, and a refusal there stands. If none
 comes of that, the text is searched, outside single-quoted strings and here-documents with a quoted
-end word, for the names the rules refuse: `rm` with recursive and force letters, `push` with `-f`,
+end word (a here-document ends there as for the reader, and at a bracket or backtick that could
+close a substitution), for the names the rules refuse: `rm` with recursive and force letters, `push` with `-f`,
 `--for...` or a `+`, `commit` or `am` with `-n`, `--ha...`, `--no-veri...`, `stash`, `hooksPath`,
 `GIT_CONFIG`. With one of them the command is refused as `not-read`, and the refusal says to run
 that part as a plain command of its own. Without one it goes on. A command that was read to its end
@@ -547,15 +567,24 @@ The opposite also happens: a refusal of a harmless command. Known cases:
 
 - `rm -rf` of a scratch folder under `/tmp`, of a path with a variable, in a loop over a variable,
   behind `xargs` or `find`.
-- A relative `rm -rf` after any `cd` that is not joined to it by `&&` alone: `cd sub; rm -rf build`,
-  `cd sub || exit 1; rm -rf build`, `cd sub && make; rm -rf build`, `(cd sub && make); rm -rf build`,
-  `pushd sub && rm -rf build`, a `cd` inside `if` or a loop, and after `source .venv/bin/activate`.
-  Written as `cd sub && rm -rf build`, or with an absolute path, it goes on.
+- A relative `rm -rf` in a command that changes folder anywhere but in plain `cd`s at its start:
+  `cd sub; rm -rf build`, `make && cd sub && rm -rf build`, `rm -rf build && cd sub && make`,
+  `(cd sub && make); rm -rf build`, `pushd sub && rm -rf build`, `cd sub 2>/dev/null && rm -rf build`,
+  `bash -c "cd /tmp"; rm -rf build`, a `cd` inside `if` or a loop, and after `source .venv/bin/activate`.
+  After `cd`s at the start also one that is not a plain command of the shell: `cd sub && sudo rm -rf
+  build`, `cd sub && (rm -rf build)`, `cd sub && if ...; then rm -rf build; fi`. Written as
+  `cd sub && rm -rf build`, as a command of its own, or with an absolute path, it goes on.
 - A path with `..` behind a name or a `cd` (`cd sub && rm -rf ../build`, `rm -rf src/../build`):
   write the path out.
 - A pattern that could match a worktree, a repository or `.git` although nothing there does today
   (`rm -rf .*`, `rm -rf *` in a folder that holds a worktree), a pattern before the last part of a
-  path (`rm -rf */build`), and any pattern after `shopt`.
+  path (`rm -rf */build`), every pattern with a bracket (`rm -rf build/[ab]*`, `rm -rf a[1]`), with a
+  slash behind it (`rm -rf */`), or in a word with a character that is not plain ASCII, and any
+  pattern after `shopt`.
+- `rm -rf` of a path that a link leads to another repository, to `.git` or out of the worktree, also
+  when the session reached its own worktree that way, and of a path that cannot be resolved.
+- A command with a backslash inside backticks that also names something a rule refuses (use `$( )`),
+  and `bash -c '...' name "<text that names a refused command>"`: every word after `-c` is judged.
 - Every `rm -rf` of a session that was started outside a repository, every one in another repository
   than the session's own (a clone under `vendor/` or a submodule of the session's repository
   included), and of anything in a `.git` folder (a stale `.git/worktrees/x`: `git worktree prune`).
