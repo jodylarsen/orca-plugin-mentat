@@ -34,7 +34,7 @@ tool.
 4. **Each agent tool found on PATH** gets the plugin unless its record in
    `<state folder>/agent-plugins.json` says it already has this tree (then no command runs at all)
    or the owner removed it. The copy itself is checked at every start while any tool
-   has the plugin, and put back when it was deleted or changed: Claude Code reads it in place.
+   has the plugin, and put back when it was deleted or changed.
 5. **Before any command for a tool that had the plugin, the tool's own record is read** (see "Is
    the plugin still there?" below): a plugin the owner took out with the tool's own command is not
    brought back, by a refresh or by the install that follows a failed run.
@@ -66,7 +66,7 @@ the user's home stay: an account wrapper there (`claude`, `codex`) is found as b
 | | Claude Code (`claude`) | Codex (`codex`) | Antigravity (`agy`) |
 | --- | --- | --- | --- |
 | Install | `plugin marketplace add <copy> --json`, then `plugin install mentat@mentat --scope user --json` | `plugin marketplace add <copy>`, then `plugin add mentat@mentat --json` | `plugin install <copy>/mentat` |
-| Refresh after the tree changed | none: it reads the plugin from the copy in place | `plugin add mentat@mentat --json` (replaces its cached copy) | `plugin install <copy>/mentat` (replaces its copy) |
+| Refresh after the tree changed | `plugin marketplace update mentat --json`, then `plugin update mentat@mentat --scope user` (Claude Code keeps a versioned copy in its own cache; the update fetches the new version) | `plugin add mentat@mentat --json` (replaces its cached copy) | `plugin install <copy>/mentat` (replaces its copy) |
 | Remove | `plugin uninstall mentat@mentat --scope user --json`, then `plugin marketplace remove mentat --json` | `plugin remove mentat@mentat --json`, then `plugin marketplace remove mentat --json` | `plugin uninstall mentat` |
 | Where it lands | `enabledPlugins` and `extraKnownMarketplaces` in the user `settings.json`, and `plugins/` in the Claude configuration folder | `[marketplaces.mentat]` and `[plugins."mentat@mentat"]` in `config.toml`, and `plugins/cache/mentat/` | `~/.gemini/config/plugins/mentat` and `~/.gemini/config/import_manifest.json` |
 
@@ -110,7 +110,7 @@ What follows from the read:
 - **Unreadable** (no permission, not a file, over 4 MiB, not the expected shape, a relative
   `CLAUDE_CONFIG_DIR` or `CODEX_HOME`): no command runs and the card shows the reason.
 
-Claude Code has no refresh command: it reads the copy in place, and the copy is already current.
+Claude Code is refreshed by `plugin marketplace update` and `plugin update` (found out 2026-12-30: without them its cache stayed at the old version, although the copy was current). Like Codex, it is not refreshed, and the card says so, when its record cannot show the plugin.
 So when no command is due, a record that is unreadable or never showed the plugin holds nothing
 back and gets no note; the new tree hash is stored. A plugin gone from the record it was seen in
 is still recorded as removed by the owner.

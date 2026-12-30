@@ -135,8 +135,11 @@ describe('agent plugins: the command plan', () => {
     ])
   })
 
-  it('refreshes Claude Code with no command: it reads the copy in place', () => {
-    assert.deepEqual(refreshSteps('claude', stable), [])
+  it('refreshes Claude Code by updating the marketplace and then the plugin, which has its own cached copy', () => {
+    assert.deepEqual(refreshSteps('claude', stable).map((s) => s.args), [
+      ['plugin', 'marketplace', 'update', 'mentat', '--json'],
+      ['plugin', 'update', 'mentat@mentat', '--scope', 'user']
+    ])
   })
 
   it('removes the plugin and then the marketplace from Claude Code', () => {
@@ -205,20 +208,20 @@ describe('agent plugins: start-up', () => {
     assert.equal(fs.readFileSync(path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE), 'utf8'), before)
   })
 
-  it('refreshes Codex and Antigravity, and not Claude Code, when the tree changed', async () => {
+  it('refreshes all three agent tools when the tree changed', async () => {
     const w = world()
     const first = await syncAgentPlugins(w.setup, { autoInstall: true })
     w.calls.length = 0
     fs.writeFileSync(path.join(w.sourceDir, 'mentat', 'skills', 'tdd', 'SKILL.md'), '# tdd, changed\n')
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.deepEqual(w.calls, ['codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
+    assert.deepEqual(w.calls, ['claude plugin marketplace update mentat --json', 'claude plugin update mentat@mentat --scope user', 'codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
     assert.notEqual(out.tree?.treeHash, first.tree?.treeHash)
     const state = stored(w)
     for (const id of ['claude', 'codex', 'antigravity'] as const) assert.equal(state[id]?.treeHash, out.tree?.treeHash, id)
     assert.equal(fs.readFileSync(path.join(stableCopyDir(w.stateDir), 'mentat', 'skills', 'tdd', 'SKILL.md'), 'utf8'), '# tdd, changed\n')
   })
 
-  it('puts back a copy that was deleted or changed, with no command, since Claude Code reads it in place', async () => {
+  it('puts back a copy that was deleted or changed, with no command, since the tree has not changed', async () => {
     const w = world({ found: ['claude'] })
     await syncAgentPlugins(w.setup, { autoInstall: true })
     w.calls.length = 0
@@ -250,7 +253,7 @@ describe('agent plugins: start-up', () => {
     fs.mkdirSync(path.dirname(moved), { recursive: true })
     fs.writeFileSync(moved, '// server\n')
     await syncAgentPlugins({ ...w.setup, mcpCliPath: moved }, { autoInstall: true })
-    assert.equal(w.calls.length, 2)
+    assert.equal(w.calls.length, 4)
     const entry = JSON.parse(fs.readFileSync(path.join(stableCopyDir(w.stateDir), ...MCP_FILES[0].split('/')), 'utf8'))
     assert.deepEqual(entry.mcpServers.mentat.args, ['--use-system-ca', moved, '--config', path.join(w.stateDir, 'pr-review.json')])
   })
@@ -770,7 +773,7 @@ describe("agent plugins: the plugin in the tool's own record", () => {
   it('refreshes when the plugin is still in the tool, and reads the record before it', async () => {
     const w = await installedThenChanged()
     await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.deepEqual(w.calls, ['codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
+    assert.deepEqual(w.calls, ['claude plugin marketplace update mentat --json', 'claude plugin update mentat@mentat --scope user', 'codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
     assert.deepEqual(w.recordReads, ['claude', 'claude', 'codex', 'codex', 'antigravity', 'antigravity'], 'asked before each refresh, and seen again after it')
   })
 
@@ -929,12 +932,12 @@ describe("agent plugins: the plugin in the tool's own record", () => {
     assert.deepEqual([stored(w).codex?.status, stored(w).codex?.toolRecord], ['installed', undefined])
   })
 
-  // Claude Code has no refresh command: it reads the copy in place, and the copy is already current.
+  // Claude Code is refreshed like the others: with a record that cannot say the plugin is there, nothing runs and a note says so.
   for (const [name, record] of [
     ['cannot be read', { state: 'unreadable', reason: 'EACCES: permission denied' }],
     ['never showed the plugin', { state: 'absent' }]
   ] as const) {
-    it(`takes Claude Code for up to date, with no note, when its record ${name}`, async () => {
+    it(`runs no refresh for Claude Code, and says so, when its record ${name}`, async () => {
       const w = world({ found: ['claude'] })
       if (record.state === 'absent') w.records.claude = { ...record, path: recordPath(w.home, 'claude') }
       await syncAgentPlugins(w.setup, { autoInstall: true })
@@ -945,10 +948,10 @@ describe("agent plugins: the plugin in the tool's own record", () => {
       const out = await syncAgentPlugins(w.setup, { autoInstall: true })
       const now = stored(w).claude
       assert.deepEqual(w.calls, [])
-      assert.deepEqual([now?.status, now?.detail, now?.removedByOwner], ['installed', '', undefined])
-      assert.equal(now?.treeHash, out.tree?.treeHash)
-      assert.notEqual(now?.treeHash, first?.treeHash)
-      assert.equal(agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents[0].stale, false)
+      assert.deepEqual([now?.status, now?.removedByOwner], ['installed', undefined])
+      assert.match(now?.detail ?? '', /^Not brought up to date: /)
+      assert.equal(now?.treeHash, first?.treeHash, 'the stored tree stays the old one, so the next start tries again')
+      assert.equal(agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents[0].stale, true)
     })
   }
 
