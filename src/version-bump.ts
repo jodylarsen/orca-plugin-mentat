@@ -4,6 +4,7 @@
  * and `.ts` suffixes, because the version-bump workflow runs `version-bump-cli.ts` with Node
  * directly, without Orca's loader.
  */
+import { randomBytes } from 'node:crypto'
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -39,7 +40,17 @@ export function nextVersion(version: string, part: BumpPart): string {
 function versionOf(path: string, text: string): string {
   const found = [...text.matchAll(VERSION_FIELD)]
   if (found.length !== 1) throw new BumpError(`${path}: expected exactly one "version" field, found ${found.length}`)
+  // The line found must be the top-level field, not one nested in an object or one of a compact file.
+  if (topLevelVersion(path, text) !== found[0][2]) throw new BumpError(`${path}: the "version" field found is not the top-level one`)
   return found[0][2]
+}
+
+function topLevelVersion(path: string, text: string): unknown {
+  try {
+    return (JSON.parse(text) as { version?: unknown }).version
+  } catch {
+    throw new BumpError(`${path}: not valid JSON`)
+  }
 }
 
 export interface BumpPlan {
@@ -57,32 +68,68 @@ export function planBump(files: readonly { path: string; text: string }[], part:
     throw new BumpError(`the manifests disagree: ${files.map((file, i) => `${file.path} ${versions[i]}`).join(', ')}`)
   }
   const to = nextVersion(versions[0], part)
-  return {
-    from: versions[0],
-    to,
-    files: files.map((file) => ({ path: file.path, text: file.text.replace(VERSION_FIELD, (_all, pre, _old, post) => `${pre}${to}${post}`) }))
+  const bumped = files.map((file) => ({ path: file.path, text: file.text.replace(VERSION_FIELD, (_all, pre, _old, post) => `${pre}${to}${post}`) }))
+  for (const file of bumped) {
+    if (topLevelVersion(file.path, file.text) !== to) throw new BumpError(`${file.path}: the bump did not reach the top-level version`)
   }
+  return { from: versions[0], to, files: bumped }
+}
+
+/** The file operations of `applyBump`, so that a test can make one of them fail. */
+export interface BumpIo {
+  read(path: string): string
+  /** Creates the file, and refuses to replace one that exists. */
+  create(path: string, text: string): void
+  /** Replaces a file with the given text. */
+  overwrite(path: string, text: string): void
+  rename(from: string, to: string): void
+  remove(path: string): void
+}
+
+export const nodeBumpIo: BumpIo = {
+  read: (path) => readFileSync(path, 'utf8'),
+  create: (path, text) => writeFileSync(path, text, { flag: 'wx' }),
+  overwrite: (path, text) => writeFileSync(path, text),
+  rename: (from, to) => renameSync(from, to),
+  remove: (path) => rmSync(path, { force: true })
 }
 
 /**
  * Bumps every manifest under `root`, all or none: every new text is written to a temporary file
- * first, so a failure there changes nothing; a failed rename puts back the files already renamed.
+ * of its own first, so a failure there changes nothing; a failed rename puts back every file
+ * already renamed. Each undo step is tried on its own, so one that fails neither stops the others
+ * nor hides the first error, and only a temporary file this call created is ever removed.
  */
-export function applyBump(root: string, part: BumpPart, files: readonly string[] = VERSION_FILES): BumpPlan {
-  const before = files.map((path) => ({ path, text: readFileSync(join(root, path), 'utf8') }))
+export function applyBump(root: string, part: BumpPart, files: readonly string[] = VERSION_FILES, io: BumpIo = nodeBumpIo): BumpPlan {
+  const before = files.map((path) => ({ path, text: io.read(join(root, path)) }))
   const plan = planBump(before, part)
-  const temps = plan.files.map((file) => `${join(root, file.path)}.bump-tmp`)
+  const suffix = `.bump-${randomBytes(6).toString('hex')}.tmp`
+  const temps = plan.files.map((file) => `${join(root, file.path)}${suffix}`)
+  const created: string[] = []
   const renamed: number[] = []
   try {
-    plan.files.forEach((file, i) => writeFileSync(temps[i], file.text, { flag: 'wx' }))
     plan.files.forEach((file, i) => {
-      renameSync(temps[i], join(root, file.path))
+      io.create(temps[i], file.text)
+      created.push(temps[i])
+    })
+    plan.files.forEach((file, i) => {
+      io.rename(temps[i], join(root, file.path))
       renamed.push(i)
     })
   } catch (error) {
-    for (const i of renamed) writeFileSync(join(root, before[i].path), before[i].text)
-    for (const temp of temps) rmSync(temp, { force: true })
-    throw error
+    const problems: string[] = []
+    for (const i of renamed) attempt(problems, `restore ${before[i].path}`, () => io.overwrite(join(root, before[i].path), before[i].text))
+    for (const temp of created) attempt(problems, `remove ${temp}`, () => io.remove(temp))
+    const first = error instanceof Error ? error.message : String(error)
+    throw new BumpError(problems.length === 0 ? first : `${first}; and the undo failed: ${problems.join('; ')}`)
   }
   return plan
+}
+
+function attempt(problems: string[], what: string, act: () => void): void {
+  try {
+    act()
+  } catch (error) {
+    problems.push(`${what}: ${error instanceof Error ? error.message : String(error)}`)
+  }
 }

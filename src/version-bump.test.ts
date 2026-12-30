@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { applyBump, BumpError, nextVersion, planBump, VERSION_FILES } from './version-bump.ts'
+import { applyBump, BumpError, nextVersion, nodeBumpIo, planBump, VERSION_FILES, type BumpIo } from './version-bump.ts'
+import { spawnSync } from 'node:child_process'
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -52,7 +53,7 @@ describe('applyBump', () => {
     try {
       assert.equal(applyBump(root, 'minor').to, '0.2.0')
       assert.deepEqual(versionsIn(root), ['0.2.0', '0.2.0', '0.2.0', '0.2.0'])
-      assert.deepEqual(readdirSync(join(root, 'agent-plugin/mentat')).filter((name) => name.endsWith('.bump-tmp')), [])
+      assert.deepEqual(readdirSync(join(root, 'agent-plugin/mentat')).filter((name) => name.endsWith('.tmp')), [])
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
   it('changes nothing when the manifests disagree', () => {
@@ -76,6 +77,80 @@ describe('applyBump', () => {
   })
 })
 
+
+describe('planBump and the top-level field', () => {
+  it('refuses a compact file whose only version line is a nested one', () => {
+    const text = '{"version":"0.1.7","metadata":{\n  "version":"0.1.7"\n}}'
+    assert.throws(() => planBump([{ path: 'a', text }], 'minor'), /top-level/)
+  })
+  it('refuses text that is not JSON', () => {
+    assert.throws(() => planBump([{ path: 'a', text: '{\n"version": "0.1.7",\n' }], 'minor'), /not valid JSON/)
+  })
+})
+
+describe('applyBump under failures', () => {
+  const four = ['0.1.7', '0.1.7', '0.1.7', '0.1.7']
+  const failing = (over: Partial<BumpIo>): BumpIo => ({ ...nodeBumpIo, ...over })
+
+  it('leaves a temporary-looking file that was already there untouched', () => {
+    const root = fixture(four)
+    const stray = join(root, 'orca-plugin.json.bump-tmp')
+    try {
+      writeFileSync(stray, 'precious')
+      applyBump(root, 'minor')
+      assert.equal(readFileSync(stray, 'utf8'), 'precious')
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  it('puts every renamed file back when a later rename fails', () => {
+    const root = fixture(four)
+    let renames = 0
+    try {
+      assert.throws(() => applyBump(root, 'minor', VERSION_FILES, failing({ rename: (a, b) => { if (++renames === 3) throw new Error('disk gone'); nodeBumpIo.rename(a, b) } })), /disk gone/)
+      assert.deepEqual(versionsIn(root), four)
+      assert.deepEqual(readdirSync(join(root, 'agent-plugin/mentat')).filter((name) => name.endsWith('.tmp')), [])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  it('tries every undo step and reports both errors when restoring fails', () => {
+    const root = fixture(four)
+    let renames = 0
+    let restores = 0
+    try {
+      const io = failing({
+        rename: (a, b) => { if (++renames === 3) throw new Error('rename failed'); nodeBumpIo.rename(a, b) },
+        overwrite: (path, text) => { if (++restores === 1) throw new Error('restore failed'); nodeBumpIo.overwrite(path, text) }
+      })
+      assert.throws(() => applyBump(root, 'minor', VERSION_FILES, io), (error: Error) => /rename failed/.test(error.message) && /restore failed/.test(error.message))
+      assert.equal(restores, 2, 'the second restore was still tried')
+      assert.deepEqual(versionsIn(root), ['0.2.0', '0.1.7', '0.1.7', '0.1.7'], 'only the file whose restore failed stays bumped')
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
+describe('the command line', () => {
+  const cli = join(REPO, 'src/version-bump-cli.ts')
+  const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' })
+
+  it('prints the new version and bumps the root it was given', () => {
+    const root = fixture(['0.1.7', '0.1.7', '0.1.7', '0.1.7'])
+    try {
+      const result = run('--part', 'patch', '--root', root)
+      assert.equal(result.status, 0)
+      assert.equal(result.stdout.trim(), '0.1.8')
+      assert.deepEqual(versionsIn(root), ['0.1.8', '0.1.8', '0.1.8', '0.1.8'])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  it('refuses a missing value or a wrong part, and a failed bump exits 1 with the manifests unchanged', () => {
+    assert.equal(run('--part').status, 2)
+    assert.equal(run('--root').status, 2)
+    assert.equal(run('--part', 'nope').status, 2)
+    const root = fixture(['0.1.7', '0.1.6', '0.1.7', '0.1.7'])
+    try {
+      assert.equal(run('--root', root).status, 1)
+      assert.deepEqual(versionsIn(root), ['0.1.7', '0.1.6', '0.1.7', '0.1.7'])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
 describe('the real manifests and the workflow', () => {
   const workflow = readFileSync(join(REPO, '.github/workflows/version-bump.yml'), 'utf8')
 
@@ -85,9 +160,12 @@ describe('the real manifests and the workflow', () => {
     assert.doesNotThrow(() => planBump(VERSION_FILES.map((path) => ({ path, text: readFileSync(join(REPO, path), 'utf8') })), 'minor'))
   })
   it('does not start on its own bump commit, and bumps one at a time', () => {
-    assert.match(workflow, /startsWith\(github\.event\.head_commit\.message, 'chore: bump version'\)/)
+    assert.match(workflow, /startsWith\(github\.event\.head_commit\.message, 'chore: bump version to '\) && github\.event\.head_commit\.author\.name == 'github-actions\[bot\]'/)
     assert.match(workflow, /git commit -q -am "chore: bump version to \$version"/)
     assert.match(workflow, /cancel-in-progress: false/)
+  })
+  it('quotes its condition, since the text holds a colon and a bare one is not YAML', () => {
+    assert.match(workflow, /^ {4}if: "\$\{\{ .*\}\}"$/m)
   })
   it('keeps the part in one line, defaulting to minor', () => {
     assert.match(workflow, /^ {2}BUMP_PART: minor$/m)
@@ -95,8 +173,10 @@ describe('the real manifests and the workflow', () => {
   it('never forces a push or bypasses protection: main only moves by a fast-forward after CI passed on the commit', () => {
     assert.doesNotMatch(workflow, /--force|-f\b|--no-verify/)
     assert.match(workflow, /gh run watch "\$run_id" --exit-status/)
-    assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('git push origin HEAD:main'))
-    assert.match(workflow, /merge-base --is-ancestor origin\/main HEAD/)
+    assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('git push --atomic'))
+    assert.match(workflow, /git rev-parse origin\/main\)" = "\$base"/)
+    assert.match(workflow, /git push --atomic origin "\$sha:refs\/heads\/main" "refs\/tags\/v\$version"/)
+    assert.match(workflow, /candidate="version-bump\/run-\$\{GITHUB_RUN_ID\}/)
   })
   it('lets CI run on the bump commit by dispatch', () => {
     assert.match(readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf8'), /^ {2}workflow_dispatch:$/m)

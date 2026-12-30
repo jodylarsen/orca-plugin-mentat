@@ -5,7 +5,13 @@ import { applyBump, BumpError, isBumpPart } from './version-bump.ts'
 
 function argument(name: string, fallback: string): string {
   const index = process.argv.indexOf(name)
-  return index >= 0 && process.argv[index + 1] !== undefined ? process.argv[index + 1] : fallback
+  if (index < 0) return fallback
+  const value = process.argv[index + 1]
+  if (value === undefined || value.startsWith('--')) {
+    console.error(`${name} needs a value`)
+    process.exit(2)
+  }
+  return value
 }
 
 const part = argument('--part', 'minor')

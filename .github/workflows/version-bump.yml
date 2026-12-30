@@ -2,10 +2,12 @@ name: Version bump
 
 # After every merge to main the plugin's version goes up by one part, in all four manifests
 # together, with a matching annotated v<version> tag. Nothing here bypasses branch protection:
-# the bump commit goes to a branch, the required CI check runs on that exact commit (a
-# workflow_dispatch run, which the GITHUB_TOKEN may start), and only then does main move
-# forward to it, as a fast-forward. A push made with GITHUB_TOKEN starts no workflow, so the bump
-# commit cannot start another bump; the message check below says the same in words.
+# the bump commit goes to a branch of its own, the required CI check runs on that exact commit (a
+# workflow_dispatch run, which the GITHUB_TOKEN may start), and only then does main move forward
+# to it, as a fast-forward, together with the tag in one atomic push. A push made with
+# GITHUB_TOKEN starts no workflow, so the bump commit cannot start another bump; the check on the
+# commit message and author below says the same in words. If another merge lands while CI runs,
+# the attempt is thrown away and made again on the new main, so every merge is one bump.
 
 on:
   push:
@@ -15,7 +17,7 @@ permissions:
   contents: write
   actions: write
 
-# One bump at a time; a merge that lands meanwhile waits and bumps next, never cancels one midway.
+# One bump at a time; a merge that lands meanwhile waits for its turn and never cancels one midway.
 concurrency:
   group: version-bump
   cancel-in-progress: false
@@ -28,62 +30,63 @@ env:
 jobs:
   bump:
     name: Bump version
-    if: ${{ !startsWith(github.event.head_commit.message, 'chore: bump version') }}
+    # Skip only the bump commit this workflow made: its exact message and its author.
+    if: "${{ !(startsWith(github.event.head_commit.message, 'chore: bump version to ') && github.event.head_commit.author.name == 'github-actions[bot]') }}"
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
-          # The head of main now, not the commit that started this run: an earlier run may have bumped since.
           ref: main
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Bump the manifests
-        id: bump
+      - name: Bump, check and publish
         run: |
           set -euo pipefail
-          version="$(node src/version-bump-cli.ts --part "$BUMP_PART")"
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-            echo "::error::tag v$version already exists"; exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Commit on a branch and run CI on that commit
-        run: |
-          set -euo pipefail
-          version='${{ steps.bump.outputs.version }}'
-          branch="version-bump/$version"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git switch -c "$branch"
-          git commit -q -am "chore: bump version to $version"
-          sha="$(git rev-parse HEAD)"
-          git push origin "$branch"
-          gh workflow run ci.yml --ref "$branch"
-          run_id=''
-          for _ in $(seq 1 30); do
-            run_id="$(gh run list --workflow ci.yml --branch "$branch" --event workflow_dispatch --json databaseId,headSha --jq "map(select(.headSha == \"$sha\")) | .[0].databaseId // empty")"
-            [ -n "$run_id" ] && break
-            sleep 10
+          branch=''
+          drop_branch() {
+            if [ -n "$branch" ]; then git push -q origin --delete "$branch" || true; branch=''; fi
+          }
+          trap drop_branch EXIT
+          for attempt in 1 2 3; do
+            # Every attempt starts from the main of this moment, so an earlier bump or merge is part of it.
+            git fetch -q origin main --tags
+            git switch -q --detach origin/main
+            base="$(git rev-parse HEAD)"
+            version="$(node src/version-bump-cli.ts --part "$BUMP_PART")"
+            if [ -n "$(git tag -l "v$version")" ]; then echo "::error::tag v$version already exists"; exit 1; fi
+            git commit -q -am "chore: bump version to $version"
+            sha="$(git rev-parse HEAD)"
+            # A name this run alone uses, so that deleting it can never touch anyone else's branch.
+            candidate="version-bump/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${attempt}"
+            git push -q origin "$sha:refs/heads/$candidate"
+            branch="$candidate"
+            gh workflow run ci.yml --ref "$branch"
+            run_id=''
+            for _ in $(seq 1 30); do
+              run_id="$(gh run list --workflow ci.yml --branch "$branch" --event workflow_dispatch --json databaseId,headSha --jq "map(select(.headSha == \"$sha\")) | .[0].databaseId // empty")"
+              [ -n "$run_id" ] && break
+              sleep 10
+            done
+            [ -n "$run_id" ] || { echo "::error::the CI run for $sha did not start"; exit 1; }
+            gh run watch "$run_id" --exit-status --interval 15
+            git fetch -q origin main
+            if [ "$(git rev-parse origin/main)" = "$base" ]; then
+              git tag -a "v$version" -m "Mentat $version"
+              if git push --atomic origin "$sha:refs/heads/main" "refs/tags/v$version"; then
+                echo "main is at $version"
+                exit 0
+              fi
+              git tag -d "v$version"
+            fi
+            echo "::warning::main moved while CI ran (attempt $attempt); making the bump again on the new main"
+            drop_branch
           done
-          [ -n "$run_id" ] || { echo "::error::the CI run for $sha did not start"; exit 1; }
-          gh run watch "$run_id" --exit-status --interval 15
-      - name: Move main to the bump commit and tag it
-        run: |
-          set -euo pipefail
-          version='${{ steps.bump.outputs.version }}'
-          git fetch -q origin main
-          if ! git merge-base --is-ancestor origin/main HEAD; then
-            # A merge landed while CI ran. Its own run is queued behind this one and bumps then.
-            echo "::warning::main moved while CI ran; leaving main as it is, the next run bumps"
-            exit 0
-          fi
-          git push origin HEAD:main
-          git tag -a "v$version" -m "Mentat $version"
-          git push origin "v$version"
-      - name: Remove the bump branch
-        if: ${{ always() }}
-        run: git push origin --delete "version-bump/${{ steps.bump.outputs.version }}" || true
+          echo "::error::main kept moving; nothing was bumped, main is unchanged"
+          exit 1
