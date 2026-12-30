@@ -15,7 +15,7 @@
  */
 import * as path from 'node:path'
 import { AGENT_PLUGIN_NAME, mcpServerEntry, prepareStableCopy, wantedTree, type StableCopy, type TreeFs, type WantedTree } from './agent-plugin-copy'
-import { headlessAfterInstall, headlessAfterRemove, headlessFrom, type AllowRuleIo, type HeadlessReview } from './agent-plugin-allow-rule'
+import { headlessAfterInstall, headlessAfterRemove, headlessFrom, keepHeadless, type AllowRuleIo, type HeadlessReview } from './agent-plugin-allow-rule'
 import type { ToolRecord } from './agent-plugin-records'
 import { cleanText } from './driver-scrub'
 
@@ -193,7 +193,7 @@ export interface AgentPluginRecord {
   toolRecord?: string
   /** Written when the stored state was lost and the owner started it again for another tool: nothing is known of the plugin here. */
   recordLost?: boolean
-  /** Codex and Antigravity: whether headless sessions may start a review, as last looked at, and why not when Mentat could not write the rule. */
+  /** Codex and Antigravity: whether headless sessions may start a review, as last looked at, why not when Mentat could not write the rule, and whether the rule there is Mentat's (`mine`). Kept through every change (`keepHeadless`). */
   headless?: HeadlessReview
 }
 
@@ -312,7 +312,9 @@ function heldState(setup: AgentPluginSetup, owner: AgentPluginAgentId): AgentPlu
 function changeState(setup: AgentPluginSetup, change: (state: AgentPluginState) => AgentPluginState, owner?: AgentPluginAgentId): StoredAgentPluginState {
   const stored = load(setup)
   if (halted(setup) || (stored.problem && !owner)) return stored
-  const next = change(stored.problem && owner ? heldState(setup, owner) : stored.state)
+  const from = stored.problem && owner ? heldState(setup, owner) : stored.state
+  // Whether Mentat wrote a tool's allow rule stays known through records written without it.
+  const next = keepHeadless(from, change(from))
   writeAgentPluginState(setup.stateDir, next, setup.io.fs)
   return { state: next, problem: '' }
 }
@@ -471,8 +473,14 @@ function withSeen(setup: AgentPluginSetup, id: AgentPluginAgentId, record: Agent
  * while this run was under way, and nothing once the worker is stopping.
  */
 function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord): AgentPluginRecord {
-  if (record.status !== 'installed' || !record.hasTools || record.removedByOwner || halted(setup) || load(setup).state[id]?.removedByOwner) return record
-  return { ...record, ...headlessAfterInstall(setup.io, id, scrubDetail) }
+  if (record.status !== 'installed' || !record.hasTools || record.removedByOwner || halted(setup)) return record
+  const live = load(setup).state[id]
+  return live?.removedByOwner ? record : { ...record, ...headlessAfterInstall(setup.io, id, scrubDetail, live?.headless) }
+}
+
+/** A tool whose plugin is out, by the owner's Remove or in the tool itself: a rule Mentat wrote goes too. Nothing once the worker is stopping. */
+function withoutHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord): AgentPluginRecord {
+  return halted(setup) ? record : { ...record, ...headlessAfterRemove(setup.io, id, scrubDetail, load(setup).state[id]?.headless) }
 }
 
 function toolRecordOf(setup: AgentPluginSetup, id: AgentPluginAgentId): ToolRecord {
@@ -581,7 +589,8 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
       // a refresh, the install after a failed run, and a copy that cannot be made.
       const prev = before[agent.id]
       const held = prev && (decision.refresh || prev.toolRecord) ? heldBack(setup, agent, prev, decision.executable, at, decision.steps.length > 0) : null
-      if (held) results.set(agent.id, held)
+      // Found removed in the tool itself: the rule Mentat wrote for it goes too.
+      if (held) results.set(agent.id, held.status === 'removed' ? withoutHeadless(setup, agent.id, held) : held)
       else if (copied.problem) results.set(agent.id, failed(decision.record, copied.problem))
       else {
         for (const step of decision.steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
@@ -636,6 +645,11 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
       }, id)
       return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
     }
+    // Install takes back an earlier Remove now, before its commands: a Remove stored after this is one pressed while they ran, and wins.
+    changeState(setup, (state) => {
+      const { removedByOwner: _removed, ...kept } = state[id] ?? ({} as Partial<AgentPluginRecord>)
+      return state[id]?.removedByOwner ? { ...state, [id]: kept as AgentPluginRecord } : state
+    }, id)
     const { copy, problem: copyProblem } = copyTree(setup)
     // Where the plugin was seen before stays known when this install fails.
     const before = load(setup).state[id]?.toolRecord
@@ -720,10 +734,13 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
       // Nothing was removed, so what is known of the plugin in this tool stays. The owner's wish is
       // kept all the same: start-up leaves this tool alone when its command is back.
       const detail = `${agent.command} was not found on PATH, so nothing was removed`
+      // The rule needs no command to go: with the tool back, the plugin must not find its approval waiting.
+      const rule = withoutHeadless(setup, id, { ...blank, found: false, executable: '', status: 'not-found', detail, at })
       const stored = changeState(setup, (state) => {
         const prev = state[id]
         const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
-        return { ...state, [id]: known ? { ...known, found: false, executable: '', detail, at, removedByOwner: true } : { ...blank, found: false, executable: '', status: 'not-found', detail, at } }
+        const record: AgentPluginRecord = known ? { ...known, found: false, executable: '', detail, at, removedByOwner: true } : { ...blank, found: false, executable: '', status: 'not-found', detail, at }
+        return { ...state, [id]: { ...record, ...rule.headless ? { headless: rule.headless } : {} } }
       }, id)
       return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
     }
@@ -731,8 +748,7 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
     for (const step of steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
     const problem = await runSteps(setup, agent, executable, steps)
     // The rule goes with the plugin, also when a command failed: the owner wants it out.
-    const rule = halted(setup) ? {} : headlessAfterRemove(setup.io, id, scrubDetail)
-    const record: AgentPluginRecord = { ...blank, found: true, executable, status: problem ? 'failed' : 'removed', detail: problem ? `Not removed: ${problem}`.slice(0, MAX_DETAIL_CHARS) : '', at, ...rule }
+    const record = withoutHeadless(setup, id, { ...blank, found: true, executable, status: problem ? 'failed' : 'removed', detail: problem ? `Not removed: ${problem}`.slice(0, MAX_DETAIL_CHARS) : '', at })
     const stored = changeState(setup, (state) => ({ ...state, [id]: record }), id)
     return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
   } catch (err: unknown) {

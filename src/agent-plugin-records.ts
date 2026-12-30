@@ -57,8 +57,6 @@ const TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\.\\s*${KEY}\\s*\\]$`)
  * not load a plugin for it, and `codex plugin remove` takes it out with the plugin's table.
  */
 const UNDER_TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\.\\s*${KEY}\\s*\\.[^\\]]+\\]$`)
-/** Whether a table header (without a comment behind it) is the plugin's own table. */
-export const isCodexPluginTable = (header: string): boolean => TABLE.test(header)
 const PLUGINS_TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\]$`)
 const IN_PLUGINS = new RegExp(`^${KEY}\\s*[.=]`)
 const AT_ROOT = new RegExp(`^${PLUGINS}\\s*\\.\\s*${KEY}\\s*[.=]`)

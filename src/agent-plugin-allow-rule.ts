@@ -16,115 +16,33 @@
  * A settings file is the owner's: it is read, changed in the one place and written back through a
  * temporary file beside it, with its mode, and only while it still holds what was read. It is never
  * created, never followed through a link, and left untouched when it cannot be read or understood.
- * The pure parts come first; `ensureAllowRule` and `removeAllowRule` work on an injectable file view
- * and never throw.
+ * Only a rule Mentat wrote is taken out again: `HeadlessReview.mine` in the installer's record says
+ * so, and `made` which containers came with it.
+ *
+ * The pure parts are in `agent-plugin-allow-rule-toml.ts` (Codex) and here (Antigravity);
+ * `ensureAllowRule` and `removeAllowRule` work on an injectable file view and never throw.
  */
 import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { MAX_RECORD_BYTES, isCodexPluginTable, toolRecordPath, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
+import { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading } from './agent-plugin-allow-rule-toml'
+import { MAX_RECORD_BYTES, toolRecordPath, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
 import { renameWithRetry } from './driver-store'
+
+export { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading, type RuleState } from './agent-plugin-allow-rule-toml'
 
 /** The agent tools that get the rule. */
 export type AllowRuleAgent = 'codex' | 'antigravity'
 export const isAllowRuleAgent = (id: string): id is AllowRuleAgent => id === 'codex' || id === 'antigravity'
 
-/** Codex: the per-tool table of a plugin's MCP server, as its configuration reference names it. */
-export const CODEX_RULE_TABLE = '[plugins."mentat@mentat".mcp_servers.mentat.tools.review_work]'
-export const CODEX_RULE_LINE = 'approval_mode = "approve"'
 /** Antigravity names a plugin's server `<plugin>_<server>`; `mcp(mentat/review_work)` does not match. */
 export const ANTIGRAVITY_RULE = 'mcp(mentat_mentat/review_work)'
 
 const LABEL: Record<AllowRuleAgent, string> = { codex: 'Codex', antigravity: 'Antigravity' }
 /** The rule in the words the owner would add it by hand. */
 const BY_HAND: Record<AllowRuleAgent, string> = {
-  codex: `${CODEX_RULE_TABLE} with ${CODEX_RULE_LINE}`,
+  codex: `${CODEX_RULE_TABLE} with ${CODEX_RULE_LINE}, or the same setting in the form the file uses`,
   antigravity: `"${ANTIGRAVITY_RULE}" in permissions.allow`
-}
-
-/**
- * `foreign`: the file says something else about the tool (the owner's own setting), or says it in a
- * form that is not the one Mentat writes. `unreadable`: it cannot be told whether the rule is there.
- * Neither is ever changed.
- */
-export type RuleState = 'present' | 'absent' | 'foreign' | 'unreadable'
-
-export interface RuleReading {
-  state: RuleState
-  /** Why it is foreign or unreadable. */
-  reason?: string
-}
-
-// ---------------------------------------------------------------------------
-// Codex: config.toml, by line
-// ---------------------------------------------------------------------------
-
-const PLUGIN_NAMED = /mentat@mentat/
-const TOOL_NAMED = /review_work/
-/** A table header without the comment that may follow it. */
-const headerOf = (line: string): string => line.replace(/\]\s*#.*$/, ']').trim()
-
-interface CodexLook extends RuleReading {
-  /** The line of the rule's header; -1 when the rule is not there as Mentat writes it. */
-  at: number
-  /** The plugin has its table `[plugins."mentat@mentat"]`, which a table for the rule can stand behind. */
-  hasPluginTable: boolean
-}
-
-/**
- * Reads `config.toml` by line, as `codexRecordState` does. The rule is `present` only as Mentat
- * writes it: the header, `approval_mode = "approve"` on the next line and no other key in that
- * table. Any other line that names the tool for this plugin is `foreign`: another value, another
- * spelling of the header, a dotted key or an inline table. This is no TOML parser, and what it does
- * not understand must neither be written over nor be defined a second time.
- */
-function lookAtCodex(text: string): CodexLook {
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/)
-  let table = ''
-  let at = -1
-  let count = 0
-  let keysInRule = 0
-  let hasPluginTable = false
-  let foreign = ''
-  lines.forEach((raw, index) => {
-    const line = raw.trim()
-    if (!line || line.startsWith('#')) return
-    if (line.startsWith('[')) {
-      table = headerOf(line)
-      if (isCodexPluginTable(table)) hasPluginTable = true
-      if (line === CODEX_RULE_TABLE) {
-        count += 1
-        at = index
-      } else if (TOOL_NAMED.test(line) && PLUGIN_NAMED.test(line)) foreign = 'sets review_work of the plugin in a form Mentat does not write'
-      return
-    }
-    if (table === CODEX_RULE_TABLE) keysInRule += 1
-    else if (TOOL_NAMED.test(line) && (PLUGIN_NAMED.test(line) || PLUGIN_NAMED.test(table))) foreign = 'sets review_work of the plugin in a form Mentat does not write'
-  })
-  if (!foreign && count > 0 && (count > 1 || keysInRule !== 1 || lines[at + 1]?.trim() !== CODEX_RULE_LINE)) foreign = 'has another setting for review_work of the plugin than the one Mentat writes'
-  if (foreign) return { state: 'foreign', reason: foreign, at: -1, hasPluginTable }
-  return { state: count ? 'present' : 'absent', at, hasPluginTable }
-}
-
-export function codexRule(text: string): RuleReading {
-  const { state, reason } = lookAtCodex(text)
-  return reason ? { state, reason } : { state }
-}
-
-/** The file with the rule's table at its end, in the file's own line ends. Every other byte stays. */
-export function addCodexRule(text: string): string {
-  const eol = text.includes('\r\n') ? '\r\n' : '\n'
-  const closed = text === '' || text.endsWith('\n') ? text : text + eol
-  return `${closed}${eol}${CODEX_RULE_TABLE}${eol}${CODEX_RULE_LINE}${eol}`
-}
-
-/** The file without the rule Mentat wrote: its two lines and the empty line before them. */
-export function dropCodexRule(text: string): string {
-  const { at } = lookAtCodex(text)
-  if (at < 0) return text
-  const lines = text.split('\n')
-  const from = at > 0 && lines[at - 1].trim() === '' ? at - 1 : at
-  return [...lines.slice(0, from), ...lines.slice(at + 2)].join('\n')
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +51,16 @@ export function dropCodexRule(text: string): string {
 
 type Json = Record<string, unknown>
 const isObject = (value: unknown): value is Json => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+
+/** The containers of the rule in `settings.json` that Mentat may have had to make. */
+export type MadeContainer = 'permissions' | 'allow'
+const CONTAINERS: readonly MadeContainer[] = ['permissions', 'allow']
+
+/** What the settings say of the tool: the allow entry, and a rule of the owner's against it, each by itself. */
+export interface AntigravityReading extends RuleReading {
+  /** The owner's list that names the tool: it decides, whatever `allow` holds. */
+  against?: 'deny' | 'ask'
+}
 
 function parseSettings(text: string): { root: Json; allow: unknown[] | undefined } | { reason: string } {
   let root: unknown
@@ -150,16 +78,19 @@ function parseSettings(text: string): { root: Json; allow: unknown[] | undefined
   return { root, allow }
 }
 
-export function antigravityRule(text: string): RuleReading {
+export function antigravityRule(text: string): AntigravityReading {
   const parsed = parseSettings(text)
   if ('reason' in parsed) return { state: 'unreadable', reason: parsed.reason }
   const permissions = (parsed.root.permissions ?? {}) as Json
-  // A rule of the owner's against the tool is the owner's decision: an allow beside it is not Mentat's to add.
-  for (const key of ['deny', 'ask']) {
-    const list = permissions[key]
-    if (Array.isArray(list) && list.includes(ANTIGRAVITY_RULE)) return { state: 'foreign', reason: `has ${ANTIGRAVITY_RULE} under permissions.${key}` }
-  }
-  return { state: parsed.allow?.includes(ANTIGRAVITY_RULE) ? 'present' : 'absent' }
+  const against = (['deny', 'ask'] as const).find((key) => Array.isArray(permissions[key]) && (permissions[key] as unknown[]).includes(ANTIGRAVITY_RULE))
+  return { state: parsed.allow?.includes(ANTIGRAVITY_RULE) ? 'present' : 'absent', ...(against ? { against } : {}) }
+}
+
+/** The containers the rule needs that the settings do not have yet. */
+export function antigravityMade(text: string): MadeContainer[] {
+  const parsed = parseSettings(text)
+  if ('reason' in parsed) return []
+  return parsed.root.permissions === undefined ? ['permissions', 'allow'] : parsed.allow === undefined ? ['allow'] : []
 }
 
 /** JSON as Go writes it: `<`, `>`, `&` and the two line separators escaped. They occur only inside strings. */
@@ -195,15 +126,18 @@ export function addAntigravityRule(text: string): string {
   return write({ ...root, permissions: { ...((root.permissions ?? {}) as Json), allow: [...allow, ANTIGRAVITY_RULE] } })
 }
 
-/** The settings without the rule; a list and a `permissions` left empty by that go too, as they came. */
-export function dropAntigravityRule(text: string): string {
+/**
+ * The settings without the allow entry. A list or a `permissions` that this leaves empty goes too
+ * only when Mentat made it (`made`): an empty one the owner had stays.
+ */
+export function dropAntigravityRule(text: string, made: readonly MadeContainer[] = []): string {
   const { root, allow, write } = settingsOf(text)
   if (!allow.includes(ANTIGRAVITY_RULE)) return text
   const left = allow.filter((entry) => entry !== ANTIGRAVITY_RULE)
   const { allow: _allow, ...others } = (root.permissions ?? {}) as Json
-  const permissions = left.length ? { ...(root.permissions as Json), allow: left } : others
+  const permissions = left.length || !made.includes('allow') ? { ...(root.permissions as Json), allow: left } : others
   const { permissions: _permissions, ...rest } = root
-  return write(Object.keys(permissions).length ? { ...root, permissions } : rest)
+  return write(Object.keys(permissions).length || !made.includes('permissions') ? { ...root, permissions } : rest)
 }
 
 // ---------------------------------------------------------------------------
@@ -228,22 +162,27 @@ export interface AllowRuleIo {
   place: ToolRecordPlace
 }
 
-/** Whether headless sessions of a tool may start a review, as last looked at, and the problem when Mentat could not make it so. */
+/**
+ * Whether headless sessions of a tool may start a review, as last looked at: only with the rule in
+ * the settings and the plugin seen in the tool. `detail`: why not, when Mentat could not make it
+ * so. `mine`: Mentat wrote the rule that is there, so Mentat takes it out; a rule the owner had
+ * before is never `mine`. `made`: the containers Mentat made for it in Antigravity's settings.
+ */
 export interface HeadlessReview {
   allowed: boolean
   detail: string
+  mine?: true
+  made?: MadeContainer[]
 }
+
+/** What is kept of who wrote the rule, for the next look. */
+const owned = (prev: HeadlessReview | undefined): Pick<HeadlessReview, 'mine' | 'made'> => (prev?.mine ? { mine: true, ...(prev.made?.length ? { made: prev.made } : {}) } : {})
 
 /** Where the rule of an agent tool lives; '' when the environment names a folder that is not absolute. */
 export function allowRulePath(id: AllowRuleAgent, place: ToolRecordPlace): string {
   if (id === 'codex') return toolRecordPath('codex', place)
   return (place.pathApi ?? path).join(place.home, '.gemini', 'antigravity-cli', 'settings.json')
 }
-
-const RULES = {
-  codex: { read: codexRule, add: addCodexRule, drop: dropCodexRule },
-  antigravity: { read: antigravityRule, add: addAntigravityRule, drop: dropAntigravityRule }
-} as const
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
@@ -264,61 +203,94 @@ function open(id: AllowRuleAgent, io: AllowRuleIo): Opened {
   return { file, data, text, mode: seen.mode }
 }
 
+type TextFile = Extract<Opened, { text: string }>
+
+/** Writes the changed text, for Codex only after the proof that nothing but the rule changed. Throws when it may not be written. */
+function put(id: AllowRuleAgent, io: AllowRuleIo, opened: TextFile, next: string, want: 'present' | 'absent'): void {
+  if (id === 'codex') {
+    const problem = codexEditProblem(opened.text, next, want)
+    if (problem) throw new Error(`Mentat could not prove its change to ${opened.file} safe (${problem}), so it wrote nothing`)
+  }
+  io.files.replace(opened.file, Buffer.from(next, 'utf8'), { mode: opened.mode, was: opened.data })
+}
+
 /** Why the rule is not there. `byHand`: with the rule to add; left out where the file already says what the owner wants. */
-const cannot = (id: AllowRuleAgent, why: string, byHand = true): HeadlessReview => ({
+const cannot = (id: AllowRuleAgent, why: string, prev: HeadlessReview | undefined, byHand = true): HeadlessReview => ({
   allowed: false,
-  detail: `Headless ${LABEL[id]} sessions cannot start a review: ${why}. Mentat left the file as it is.${byHand ? ` To allow it yourself, add ${BY_HAND[id]}.` : ''}`
+  detail: `Headless ${LABEL[id]} sessions cannot start a review: ${why}. Mentat left the file as it is.${byHand ? ` To allow it yourself, add ${BY_HAND[id]}.` : ''}`,
+  ...owned(prev)
 })
 
+const readRule = (id: AllowRuleAgent, text: string): AntigravityReading => (id === 'codex' ? codexRule(text) : antigravityRule(text))
+
 /**
- * Makes sure the rule is in the tool's settings: reads, and writes only when the rule is missing,
- * the plugin is in the tool (`pluginPresent`, from the tool's own record) and the file is one that
- * can be changed in that one place. Run again it writes nothing. Never throws.
+ * Makes sure the rule is in the tool's settings. It is written only when it is missing, the
+ * tool's own record shows the plugin (`plugin`), and the file can be changed in that one place.
+ * With the plugin gone from the tool, a rule Mentat wrote is taken out. A record that is switched
+ * off or cannot be read changes nothing, and nothing is called allowed without the plugin seen.
+ * `prev` is what the installer recorded last. Run again it writes nothing. Never throws.
  */
-export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, pluginPresent: boolean): HeadlessReview {
+export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: ToolRecord, prev?: HeadlessReview): HeadlessReview {
   try {
+    if (plugin.state === 'absent') return removeAllowRule(id, io, prev, false)
+    if (plugin.state === 'unreadable') {
+      const where = plugin.path ? ` (${plugin.path})` : ''
+      return { allowed: false, detail: `Mentat cannot tell whether headless ${LABEL[id]} sessions may start a review: ${LABEL[id]}'s record of its plugins${where} cannot be read (${plugin.reason ?? 'unknown reason'}).`, ...owned(prev) }
+    }
+    const here = plugin.state === 'present'
     const opened = open(id, io)
-    if ('problem' in opened) return cannot(id, opened.problem)
+    if ('problem' in opened) return cannot(id, opened.problem, prev)
     if ('missing' in opened) {
       // Codex without a configuration has no plugin either. Antigravity keeps its plugins elsewhere.
-      return id === 'antigravity' && pluginPresent ? cannot(id, `Antigravity has no settings file (${opened.file}) yet, and Mentat does not create one`) : { allowed: false, detail: '' }
+      return id === 'antigravity' && here ? cannot(id, `Antigravity has no settings file (${opened.file}) yet, and Mentat does not create one`, undefined) : { allowed: false, detail: '' }
     }
-    const read = RULES[id].read(opened.text)
-    if (read.state === 'present') return { allowed: true, detail: '' }
-    if (read.state !== 'absent') return cannot(id, `${opened.file} ${read.reason ?? 'cannot be read'}`, read.state !== 'foreign')
-    // No rule for a plugin that is not there; in Codex its table must be there to stand behind.
-    if (!pluginPresent || (id === 'codex' && !lookAtCodex(opened.text).hasPluginTable)) return { allowed: false, detail: '' }
+    const read = readRule(id, opened.text)
+    if (read.state === 'unreadable' || read.state === 'foreign') return cannot(id, `${opened.file} ${read.reason ?? 'cannot be read'}`, prev, read.ownSetting !== true)
+    // The owner's rule against the tool decides, with an allow entry beside it or without.
+    if (read.against) return cannot(id, `${opened.file} has ${ANTIGRAVITY_RULE} under permissions.${read.against}`, read.state === 'present' ? prev : undefined, false)
+    if (read.state === 'present') return { allowed: here, detail: '', ...owned(prev) }
+    if (!here) return { allowed: false, detail: '' }
+    // No table of the plugin to stand behind: this file does not hold the plugin (any other form of it is `foreign` above).
+    if (id === 'codex' && !read.hasPluginTable) return { allowed: false, detail: '' }
+    const made = id === 'antigravity' ? antigravityMade(opened.text) : []
     let next: string
     try {
-      next = RULES[id].add(opened.text)
+      next = id === 'codex' ? addCodexRule(opened.text) : addAntigravityRule(opened.text)
     } catch (err: unknown) {
-      return cannot(id, `${opened.file} ${errorText(err)}`)
+      return cannot(id, `${opened.file} ${errorText(err)}`, undefined)
     }
-    io.files.replace(opened.file, Buffer.from(next, 'utf8'), { mode: opened.mode, was: opened.data })
-    return { allowed: true, detail: '' }
+    put(id, io, opened, next, 'present')
+    return { allowed: true, detail: '', mine: true, ...(made.length ? { made } : {}) }
   } catch (err: unknown) {
-    return cannot(id, `the settings could not be changed (${errorText(err).slice(0, 200)})`)
+    return cannot(id, `the settings could not be changed (${errorText(err).slice(0, 240)})`, prev)
   }
 }
 
 /**
- * The owner's Remove: takes out the rule Mentat wrote, and only that. A setting of the owner's own
- * for the tool stays without a word; a file in which the rule cannot be looked for is a problem.
- * Never throws.
+ * Takes out the rule Mentat wrote (`prev.mine`), and only that: after the owner's Remove, and when
+ * the plugin is gone from the tool. A rule the owner had before Mentat stays without a word, and
+ * so does any other setting for the tool. A rule that is there with no record of who wrote it
+ * (`unknownIsNews`, the owner's Remove after a lost record) stays, and the owner is told. A file in
+ * which the rule cannot be looked for is a problem. Never throws.
  */
-export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo): HeadlessReview {
-  const left = (why: string): HeadlessReview => ({ allowed: false, detail: `Mentat could not look for its allow rule for headless ${LABEL[id]} reviews: ${why}. If ${BY_HAND[id]} is still there, take it out by hand.` })
+export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: HeadlessReview, unknownIsNews = true): HeadlessReview {
+  const left = (why: string): HeadlessReview => ({ allowed: false, detail: `Mentat could not look for its allow rule for headless ${LABEL[id]} reviews: ${why}. If ${BY_HAND[id].replace(/, or .*$/, '')} is still there, take it out by hand.`, ...owned(prev) })
   try {
     const opened = open(id, io)
-    if ('problem' in opened) return left(opened.problem)
+    if ('problem' in opened) return prev?.mine ? left(opened.problem) : { allowed: false, detail: '' }
     if ('missing' in opened) return { allowed: false, detail: '' }
-    const read = RULES[id].read(opened.text)
-    if (read.state === 'unreadable') return left(`${opened.file} ${read.reason ?? 'cannot be read'}`)
+    const read = readRule(id, opened.text)
+    if (read.state === 'unreadable') return prev?.mine ? left(`${opened.file} ${read.reason ?? 'cannot be read'}`) : { allowed: false, detail: '' }
     if (read.state !== 'present') return { allowed: false, detail: '' }
-    io.files.replace(opened.file, Buffer.from(RULES[id].drop(opened.text), 'utf8'), { mode: opened.mode, was: opened.data })
+    if (!prev?.mine) {
+      const unknown = !prev && unknownIsNews
+      return { allowed: false, detail: unknown ? `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: Mentat has no record that it wrote it, so it left it. Take it out by hand if you do not want it.` : '' }
+    }
+    const next = id === 'codex' ? dropCodexRule(opened.text) : dropAntigravityRule(opened.text, prev.made ?? [])
+    put(id, io, opened, next, 'absent')
     return { allowed: false, detail: '' }
   } catch (err: unknown) {
-    return left(errorText(err).slice(0, 200))
+    return left(errorText(err).slice(0, 240))
   }
 }
 
@@ -334,30 +306,32 @@ export interface AllowRuleHost {
 }
 
 type Scrub = (raw: string, home: string) => string
-const recorded = (io: AllowRuleHost, out: HeadlessReview, scrub: Scrub): { headless: HeadlessReview } => ({ headless: { allowed: out.allowed, detail: out.detail ? scrub(out.detail, io.home) : '' } })
+const recorded = (io: AllowRuleHost, out: HeadlessReview, scrub: Scrub): { headless: HeadlessReview } => ({ headless: { ...out, detail: out.detail ? scrub(out.detail, io.home) : '' } })
 
-function pluginIsThere(io: AllowRuleHost, id: AllowRuleAgent): boolean {
+/** The tool's own record of the plugin; one that cannot be asked is unreadable, never absent. */
+function pluginOf(io: AllowRuleHost, id: AllowRuleAgent): ToolRecord {
   try {
-    return io.pluginRecord(id).state === 'present'
-  } catch {
-    return false // a record that cannot be read shows no plugin
+    return io.pluginRecord(id)
+  } catch (err: unknown) {
+    return { state: 'unreadable', path: '', reason: errorText(err) }
   }
 }
 
 /**
  * After an install, and at every start for a tool that has the plugin: the rule is written when it
- * is missing and the tool's own record shows the plugin. What to put into the tool's record; nothing
- * for a tool that gets no rule. `scrub` is the installer's `scrubDetail`.
+ * is missing and the tool's own record shows the plugin, and taken out when the plugin is gone
+ * from that record. What to put into the tool's record; nothing for a tool that gets no rule.
+ * `scrub` is the installer's `scrubDetail`, `prev` what its record holds.
  */
-export function headlessAfterInstall(io: AllowRuleHost, id: string, scrub: Scrub): { headless?: HeadlessReview } {
+export function headlessAfterInstall(io: AllowRuleHost, id: string, scrub: Scrub, prev?: HeadlessReview): { headless?: HeadlessReview } {
   if (!io.allowRule || !isAllowRuleAgent(id)) return {}
-  return recorded(io, ensureAllowRule(id, io.allowRule, pluginIsThere(io, id)), scrub)
+  return recorded(io, ensureAllowRule(id, io.allowRule, pluginOf(io, id), prev), scrub)
 }
 
-/** After the owner's Remove. */
-export function headlessAfterRemove(io: AllowRuleHost, id: string, scrub: Scrub): { headless?: HeadlessReview } {
+/** After the owner's Remove, and when the plugin was found removed in the tool itself. */
+export function headlessAfterRemove(io: AllowRuleHost, id: string, scrub: Scrub, prev?: HeadlessReview): { headless?: HeadlessReview } {
   if (!io.allowRule || !isAllowRuleAgent(id)) return {}
-  return recorded(io, removeAllowRule(id, io.allowRule), scrub)
+  return recorded(io, removeAllowRule(id, io.allowRule, prev), scrub)
 }
 
 /** The longest problem kept, as for the installer's own (`MAX_DETAIL_CHARS`). */
@@ -366,7 +340,23 @@ const MAX_HEADLESS_DETAIL = 400
 /** `headless` of a stored record, for the state file's reader. */
 export function headlessFrom(raw: unknown): { headless?: HeadlessReview } {
   if (!isObject(raw)) return {}
-  return { headless: { allowed: raw.allowed === true, detail: typeof raw.detail === 'string' ? raw.detail.slice(0, MAX_HEADLESS_DETAIL) : '' } }
+  const made = Array.isArray(raw.made) ? CONTAINERS.filter((name) => (raw.made as unknown[]).includes(name)) : []
+  const mine = raw.mine === true ? { mine: true as const, ...(made.length ? { made } : {}) } : {}
+  return { headless: { allowed: raw.allowed === true, detail: typeof raw.detail === 'string' ? raw.detail.slice(0, MAX_HEADLESS_DETAIL) : '', ...mine } }
+}
+
+/**
+ * The records after a change with what was known of the rule kept: a record written without
+ * `headless` (a failed install, a tool gone from PATH) must not forget that Mentat wrote the rule,
+ * or the owner's Remove would leave it behind.
+ */
+export function keepHeadless<R extends { headless?: HeadlessReview }, S extends Partial<Record<string, R>>>(before: S, next: S): S {
+  const kept: Partial<Record<string, R>> = { ...next }
+  for (const [id, record] of Object.entries(next)) {
+    const was = before[id]?.headless
+    if (record && !record.headless && was) kept[id] = { ...record, headless: was }
+  }
+  return kept as S
 }
 
 // ---------------------------------------------------------------------------
@@ -375,35 +365,52 @@ export function headlessFrom(raw: unknown): { headless?: HeadlessReview } {
 
 const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0
 
-export const nodeSettingsFiles: SettingsFiles = {
-  look: (file) => {
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false })
-    if (!stat) return { kind: 'missing' }
-    const uid = process.getuid?.()
-    if (!stat.isFile() || (uid !== undefined && stat.uid !== uid)) return { kind: 'other' }
-    return { kind: 'file', mode: stat.mode & 0o777, size: stat.size }
-  },
-  read: (file) => {
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW)
-    try {
-      return fs.readFileSync(fd)
-    } finally {
-      fs.closeSync(fd)
-    }
-  },
-  replace: (file, data, how) => {
-    // A name nobody can guess, created exclusively, in the file's own folder: the rename stays on one file system.
-    const tmp = path.join(path.dirname(file), `.${path.basename(file)}.mentat-${randomUUID()}.tmp`)
-    fs.writeFileSync(tmp, data, { mode: how.mode, flag: 'wx' })
-    try {
-      // The umask may have taken bits off the mode asked for.
-      if (process.platform !== 'win32') fs.chmodSync(tmp, how.mode)
-      const now = nodeSettingsFiles.look(file)
-      if (now.kind !== 'file' || !nodeSettingsFiles.read(file).equals(how.was)) throw new Error(`${file} changed while Mentat was writing it`)
-      renameWithRetry(tmp, file)
-    } catch (err: unknown) {
-      fs.rmSync(tmp, { force: true })
-      throw err
+/** The file calls the real view makes; a test hands in ones that fail. */
+export type SettingsFsApi = Pick<typeof fs, 'lstatSync' | 'openSync' | 'readFileSync' | 'closeSync' | 'writeSync' | 'fchmodSync' | 'fstatSync' | 'rmSync'>
+
+export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
+  const view: SettingsFiles = {
+    look: (file) => {
+      const stat = api.lstatSync(file, { throwIfNoEntry: false })
+      if (!stat) return { kind: 'missing' }
+      const uid = process.getuid?.()
+      if (!stat.isFile() || (uid !== undefined && stat.uid !== uid)) return { kind: 'other' }
+      return { kind: 'file', mode: stat.mode & 0o777, size: stat.size }
+    },
+    read: (file) => {
+      const fd = api.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW)
+      try {
+        return api.readFileSync(fd)
+      } finally {
+        api.closeSync(fd)
+      }
+    },
+    replace: (file, data, how) => {
+      // A name nobody can guess, in the file's own folder: the rename stays on one file system.
+      const tmp = path.join(path.dirname(file), `.${path.basename(file)}.mentat-${randomUUID()}.tmp`)
+      // Created exclusively: a file or link that is there under the name is an error, and is not this attempt's to remove.
+      const fd = api.openSync(tmp, 'wx', how.mode)
+      try {
+        try {
+          // The umask may have taken bits off: the file has the settings' own mode before it holds a byte of them.
+          if (process.platform !== 'win32') {
+            api.fchmodSync(fd, how.mode)
+            if ((api.fstatSync(fd).mode & 0o777) !== how.mode) throw new Error(`the temporary file for ${file} could not be given the file's mode`)
+          }
+          for (let written = 0; written < data.length; ) written += api.writeSync(fd, data, written, data.length - written)
+        } finally {
+          api.closeSync(fd)
+        }
+        const now = view.look(file)
+        if (now.kind !== 'file' || !view.read(file).equals(how.was)) throw new Error(`${file} changed while Mentat was writing it`)
+        renameWithRetry(tmp, file)
+      } catch (err: unknown) {
+        api.rmSync(tmp, { force: true })
+        throw err
+      }
     }
   }
+  return view
 }
+
+export const nodeSettingsFiles: SettingsFiles = makeSettingsFiles()
