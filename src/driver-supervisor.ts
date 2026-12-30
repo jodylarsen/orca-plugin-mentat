@@ -97,7 +97,7 @@ async function ofProject(key: string, query: SupervisorQuery, lists: SessionList
 /** The picked session, followed across a restart (`followSession`); no sender, with the reason, when it cannot be told from others. */
 function ofSession(handle: string, query: SupervisorQuery, lists: SessionLists, taken: ReadonlySet<string>): SupervisorFound {
   const followed = followSession(handle, query.identity, lists.agents, lists.terminals, taken)
-  return { ...byHandles([followed.handle || handle], [], lists, followed.handle), ...(followed.why ? { why: followed.why } : {}) }
+  return { ...byHandles([followed.handle || followed.identified || handle], [], lists, followed.handle), ...(followed.why ? { why: followed.why } : {}) }
 }
 
 /** The supervisor among the sessions of `lists`, a complete listing. `taken`: handles with another role, which are never it. */

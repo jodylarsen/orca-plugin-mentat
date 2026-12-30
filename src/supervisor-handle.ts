@@ -64,13 +64,25 @@ export function identityOf(handle: string, agents: readonly unknown[], terminals
  */
 export function resolveSessionHandle(record: SessionIdentityRecord, agents: readonly unknown[], terminals: readonly unknown[], taken: ReadonlySet<string> = new Set()): HandleResolution {
   const listed = rowsOf(terminals).filter((t) => typeof t.handle === 'string' && t.handle !== '' && !taken.has(t.handle))
-  const sessionOf = new Map(rowsOf(agents).map((a) => [String(a.terminalHandle ?? ''), String(a.orcaSessionId ?? '')]))
-  const isOther = (t: Row): boolean => Boolean(record.sessionId) && Boolean(sessionOf.get(String(t.handle))) && sessionOf.get(String(t.handle)) !== record.sessionId
-  // A handle that now belongs to another session is not the recorded one: it was given to another terminal.
-  const own = listed.find((t) => t.handle === record.handle && !isOther(t))
+  const sessionsOf = new Map<string, Set<string>>()
+  for (const a of rowsOf(agents)) {
+    const handle = String(a.terminalHandle ?? '')
+    if (handle && typeof a.orcaSessionId === 'string' && a.orcaSessionId) sessionsOf.set(handle, (sessionsOf.get(handle) ?? new Set()).add(a.orcaSessionId))
+  }
+  const hasRecorded = (t: Row): boolean => Boolean(record.sessionId) && Boolean(sessionsOf.get(String(t.handle))?.has(record.sessionId as string))
+  const isOther = (t: Row): boolean => Boolean(record.sessionId) && (sessionsOf.get(String(t.handle))?.size ?? 0) > 0 && !hasRecorded(t)
+  const bySession = record.sessionId ? listed.filter(hasRecorded) : []
+  // A handle that now belongs to another session is not the recorded one. Nor is one that shows no session while the
+  // recorded session is listed elsewhere. A new agent in the very pane that was recorded, with the recorded session
+  // listed nowhere, is the same terminal.
+  const own = listed.find((t) => {
+    if (t.handle !== record.handle) return false
+    if (bySession.length > 0) return bySession.includes(t)
+    return !isOther(t) || (Boolean(record.paneKey) && paneOf(t) === record.paneKey)
+  })
   if (own) return isUsable(own) ? { kind: 'live', handle: record.handle } : { kind: 'unavailable', handle: record.handle }
   const steps: Array<['session' | 'pane' | 'worktree-title', Row[]]> = []
-  if (record.sessionId) steps.push(['session', listed.filter((t) => sessionOf.get(String(t.handle)) === record.sessionId)])
+  if (record.sessionId) steps.push(['session', bySession])
   if (record.paneKey) steps.push(['pane', listed.filter((t) => paneOf(t) === record.paneKey && !isOther(t))])
   if (record.worktreePath && record.title) steps.push(['worktree-title', listed.filter((t) => t.worktreePath === record.worktreePath && t.title === record.title && !isOther(t))])
   for (const [by, found] of steps) {
@@ -85,6 +97,8 @@ export interface FollowedSession {
   handle: string
   /** Why there is none, for the owner. */
   why?: string
+  /** The terminal that is the picked session though it cannot be sent to now; it keeps its role and no other takes it. */
+  identified?: string
 }
 
 /**
@@ -100,7 +114,7 @@ export function followSession(target: string, store: SupervisorIdentityStore | u
   const resolution = direct.kind === 'live' ? direct : resolveSessionHandle(record, agents, terminals, taken)
   if (resolution.kind === 'ambiguous') return { handle: '', why: `${resolution.candidates} live sessions match the picked session ${target}, which Orca no longer lists under that handle` }
   if (resolution.kind === 'gone') return { handle: '', why: `the picked session ${target} is not listed any more and nothing identifies it again` }
-  if (resolution.kind === 'unavailable') return { handle: '', why: `the picked session ${target} is listed as ${resolution.handle} but is not connected and writable` }
+  if (resolution.kind === 'unavailable') return { handle: '', identified: resolution.handle, why: `the picked session ${target} is listed as ${resolution.handle} but is not connected and writable` }
   if (resolution.kind === 'moved' && resolution.by === 'worktree-title') return { handle: resolution.handle }
   const seen = identityOf(resolution.handle, agents, terminals)
   const merged = bound ? { ...bound, ...seen } : seen

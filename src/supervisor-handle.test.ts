@@ -31,6 +31,17 @@ describe('a handle that now belongs to another session', () => {
     assert.deepEqual(resolveSessionHandle(KEPT, [agent('term_old', 'B'), agent('term_new')], [term('term_old', { tabId: 'q' }), term('term_new', { tabId: 'x' })]), { kind: 'moved', handle: 'term_new', by: 'session' }))
 })
 
+describe('exact marks outrank a recycled handle', () => {
+  it('a handle with no agent row loses to the recorded session listed elsewhere', () =>
+    assert.deepEqual(resolveSessionHandle(KEPT, [agent('t2')], [term('term_old', { tabId: 'q' }), term('t2', { tabId: 'x' })]), { kind: 'moved', handle: 't2', by: 'session' }))
+  it('a new agent in the recorded pane, the recorded session listed nowhere, is the same terminal', () =>
+    assert.deepEqual(resolveSessionHandle(KEPT, [agent('term_old', 'B')], [term('term_old')]), { kind: 'live', handle: 'term_old' }))
+  it('an identified supervisor that cannot be sent to is named, whatever else the handle now is', () => {
+    const followed = followSession('term_old', { read: () => ({ target: 'term_old', identity: KEPT }), write: () => {} }, [agent('t2'), agent('term_old', 'B')], [term('t2', { tabId: 'x', writable: false }), term('term_old', { tabId: 'q' })])
+    assert.deepEqual([followed.handle, followed.identified], ['', 't2'])
+  })
+})
+
 describe('followSession', () => {
   const memory = () => {
     const box: { value?: StoredSupervisorIdentity; writes: number } = { writes: 0 }
