@@ -126,9 +126,12 @@ async function filesBackend(git: GitRunner, cwd: string): Promise<boolean> {
  * and an entry made when logging started late has an old value no other entry shows). Read from the log file, so only for the
  * files backend. Null when it cannot be read whole, is too large, or names more than `MAX_REFLOG` commits.
  */
-// FETCH_HEAD is left out on purpose: what it names was fetched from a remote, which has it.
-const PSEUDO_REFS = ['ORIG_HEAD', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'AUTO_MERGE', 'MERGE_AUTOSTASH', 'BISECT_HEAD']
-const MAX_PSEUDO_REF_BYTES = 64 * 1024
+// FETCH_HEAD counts: the remote it came from may be gone. An annotated tag in it is peeled to its commit, and a commit that a branch,
+// tag or remote ref already reaches keeps nothing here.
+const PSEUDO_REFS = ['ORIG_HEAD', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'AUTO_MERGE', 'MERGE_AUTOSTASH', 'BISECT_HEAD', 'FETCH_HEAD']
+const MAX_PSEUDO_OBJECTS = 3000
+const REV_LIST_CHUNK = 300
+const MAX_PSEUDO_REF_BYTES = 512 * 1024
 
 /** The objects the worktree's own pseudorefs (ORIG_HEAD and the like, one set for each worktree) name; null when one cannot be read. */
 async function pseudoRefObjects(git: GitRunner, cwd: string): Promise<Set<string> | null> {
@@ -143,7 +146,7 @@ async function pseudoRefObjects(git: GitRunner, cwd: string): Promise<Set<string
       const sha = /^[0-9a-f]{40,64}(?=$|[\s\t])/.exec(line)?.[0]
       if (sha === undefined) return null
       found.add(sha)
-      if (found.size > MAX_REFLOG) return null
+      if (found.size > MAX_PSEUDO_OBJECTS) return null
     }
   }
   return found
@@ -187,10 +190,7 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
   const fromPrivateLogs = new Set<string>()
   const pseudo = await pseudoRefObjects(git, cwd)
   if (pseudo === null) return null
-  for (const sha of pseudo) {
-    all.add(sha)
-    fromPrivateLogs.add(sha)
-  }
+  for (const sha of pseudo) all.add(sha)
   for (const [, sha] of privateRefs) all.add(sha)
   for (const [name] of privateRefs) {
     const rl = await refLogCommits(git, cwd, name)
@@ -201,7 +201,7 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
     }
   }
   const shas = [...all]
-  if (shas.some((x) => !SHA_RE.test(x)) || shas.length > MAX_REFLOG) return null
+  if (shas.some((x) => !SHA_RE.test(x)) || shas.length > MAX_PSEUDO_OBJECTS + MAX_REFLOG) return null
   // What a private ref or its reflog names may be a blob or a tree: a commit walk would not show it, and the worktree's removal loses it.
   // (HEAD's own log names commits only.) An object that is not there needs no keeping.
   for (const sha of new Set([...privateRefs.map(([, x]) => x), ...fromPrivateLogs])) {
@@ -213,11 +213,32 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
     if (kind.code !== 0) return null
     if (kind.stdout.trim() !== 'commit') return true
   }
-  if (shas.length === 0) return false
+  // An annotated tag in a pseudoref (a fetch writes them) counts through the commit it points to; any other non-commit there is unkept.
+  const walk = new Set<string>(shas)
+  for (const sha of pseudo) {
+    const there = await git(cwd, ['cat-file', '-e', sha], { timeoutMs: 30_000 })
+    if (there.code === 1) continue
+    if (there.code !== 0) return null
+    const kind = await git(cwd, ['cat-file', '-t', sha], { timeoutMs: 30_000 })
+    if (kind.code !== 0) return null
+    const type = kind.stdout.trim()
+    if (type === 'commit') continue
+    if (type !== 'tag') return true
+    const peeled = await git(cwd, ['rev-parse', '--verify', '--quiet', `${sha}^{commit}`], { timeoutMs: 30_000 })
+    if (peeled.code !== 0 || !SHA_RE.test(peeled.stdout.trim())) return true
+    walk.add(peeled.stdout.trim())
+    walk.delete(sha)
+  }
+  if (walk.size === 0) return false
   // Only what outlives this worktree keeps a commit: branches, tags, remote-tracking refs, and HEAD's own commit (on origin). Not `--all`,
   // which also takes this worktree's private refs (`refs/worktree/*`, bisect) and goes away with it.
-  const r = await git(cwd, ['rev-list', '-n', '1', '--ignore-missing', ...shas, '--not', '--branches', '--tags', '--remotes', tip], { timeoutMs: 30_000 })
-  return r.code === 0 ? r.stdout.trim() !== '' : null
+  const list = [...walk]
+  for (let at = 0; at < list.length; at += REV_LIST_CHUNK) {
+    const r = await git(cwd, ['rev-list', '-n', '1', '--ignore-missing', ...list.slice(at, at + REV_LIST_CHUNK), '--not', '--branches', '--tags', '--remotes', tip], { timeoutMs: 30_000 })
+    if (r.code !== 0) return null
+    if (r.stdout.trim() !== '') return true
+  }
+  return false
 }
 
 async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: string, tip: string, ignored: string[]): Promise<Pick<GitView, 'gitDir' | 'marker' | 'unpreservedWork' | 'headOnOrigin' | 'untrackedEntries' | 'lastChangeMs' | 'moveProblem'>> {

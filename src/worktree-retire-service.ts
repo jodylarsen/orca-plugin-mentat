@@ -161,6 +161,7 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
         lastUnjudged = trouble
         if (trouble !== '') deps.logError('retireWorktrees', new Error(`recorded review worktrees that could not be judged: ${trouble}`))
       }
+      if (!seen.plan.verdicts.some((v) => v.verdict === 'retire')) lastApplyTrouble = ''
       if (!seen.plan.verdicts.some((v) => v.verdict === 'retire')) return { ran: true, retired: 0, failures: 0, message: unjudged.length ? `no review worktree is due; ${unjudged.length} could not be judged (see errors.jsonl)` : 'no review worktree is due' }
       if (!stillEnabled()) return { ran: false, retired: 0, failures: 0, message: 'the schedule was turned off while the plan was made; nothing was changed' }
       // Only its own dry run's plan: anything that changed since makes the hash differ and the apply is refused.

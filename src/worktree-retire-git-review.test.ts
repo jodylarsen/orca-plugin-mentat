@@ -256,7 +256,7 @@ describe('readGitView of a detached review worktree', () => {
     assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
   })
 
-  it('counts the stash a merge --autostash left in MERGE_AUTOSTASH, and not what FETCH_HEAD names', async () => {
+  it('counts the stash a merge --autostash left in MERGE_AUTOSTASH, and a commit only FETCH_HEAD names', async () => {
     const fresh = wt('d-fresh')
     const tip = tipOf('d-fresh')
     const made = g(fresh, 'commit-tree', g(fresh, 'rev-parse', 'HEAD^{tree}'), '-p', tip, '-m', 'autostash')
@@ -267,8 +267,22 @@ describe('readGitView of a detached review worktree', () => {
     } finally {
       fs.rmSync(path.join(dir, 'MERGE_AUTOSTASH'))
     }
-    // a fetch writes FETCH_HEAD, also with an annotated tag object: a remote has them, so they keep nothing here
-    fs.writeFileSync(path.join(dir, 'FETCH_HEAD'), `${made}\tnot-for-merge\ttag 'v1' of somewhere\n`)
+    // FETCH_HEAD: a commit only it names is unkept (the remote may be gone)
+    fs.writeFileSync(path.join(dir, 'FETCH_HEAD'), `${made}\t\tbranch 'x' of /gone\n`)
+    try {
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+    } finally {
+      fs.rmSync(path.join(dir, 'FETCH_HEAD'))
+    }
+  })
+
+  it('does not count an annotated tag in FETCH_HEAD whose commit a branch keeps', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const dir = g(fresh, 'rev-parse', '--absolute-git-dir')
+    const tagObject = execFileSync('git', [...ID, 'tag', '-a', '-m', 'v', 'fetched-tag-1', commits.two], { cwd: fresh, stdio: 'pipe' }) && g(fresh, 'rev-parse', 'refs/tags/fetched-tag-1')
+    g(fresh, 'tag', '-d', 'fetched-tag-1')
+    fs.writeFileSync(path.join(dir, 'FETCH_HEAD'), `${tagObject}\tnot-for-merge\ttag 'fetched-tag-1' of /gone\n`)
     try {
       assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
     } finally {

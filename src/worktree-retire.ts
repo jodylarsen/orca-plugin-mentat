@@ -226,7 +226,7 @@ function reviewReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, record: R
   if (facts.queueRoot === undefined) out.push({ code: 'unmovable', text: 'there is no review queue to move its files to' })
   else if (path.resolve(facts.queueRoot) === path.resolve(w.path) || path.resolve(facts.queueRoot).startsWith(path.resolve(w.path) + path.sep)) out.push({ code: 'unmovable', text: 'the review queue lies inside this worktree' })
   // The private git folder goes with the worktree: a queue in it is lost with the removal, with files to move or without.
-  const gitFolder = g.gitDir ?? ''
+  const gitFolder = typeof g.gitDir === 'string' ? g.gitDir : ''
   if (gitFolder === '') out.push({ code: 'unmovable', text: 'the private git folder of this worktree is not known' })
   else if (facts.queueRoot !== undefined && (path.resolve(facts.queueRoot) === path.resolve(gitFolder) || path.resolve(facts.queueRoot).startsWith(path.resolve(gitFolder) + path.sep))) out.push({ code: 'unmovable', text: 'the review queue lies inside the private git folder of this worktree' })
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
