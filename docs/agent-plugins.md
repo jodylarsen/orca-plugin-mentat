@@ -403,7 +403,7 @@ every command goes on.
 | `force-push` | `git push` with `--force`, `-f` (also in a group), `--force-with-lease` with or without a value, their abbreviations from `--for`, or an operand that starts with `+`. | Every other push, `--delete` and `:branch` included. |
 | `reset-hard` | `git reset --hard` (from `--ha`), wherever the option stands. | Every other reset. |
 | `stash` | `git stash` alone or with options, `push` without `-m`/`--message` or with a message that is written out and empty, `save`, `pop`, `drop`, `clear`, `branch`, `apply` without a commit (none, `stash@{n}` or a number), and an action that is a variable. | `git stash push ... -m <tag>`, `list`, `show`, `create`, `store`, and `apply <sha>` (7 to 40 hex digits, or a variable that is taken to hold one). |
-| `rm-outside` | `rm` with both recursive and force, in any spelling (`-rf`, `-fr`, `-r -f`, `-Rf`, `--recursive --force`, options after the paths), when a path is not inside one of the session's worktrees. A worktree folder itself counts as outside, and so does a folder that holds one, also when another worktree of the session holds it. A session in no repository has no worktree: every such removal is refused. | `rm -rf` of paths inside a worktree; `rm` that is not both recursive and forced. |
+| `rm-outside` | `rm` with both recursive and force, in any spelling (`-rf`, `-fr`, `-r -f`, `-Rf`, `--recursive --force`, options after the paths), when a path is not inside a worktree of the session's repository. A worktree folder itself counts as outside (the main checkout included), and so do a folder that holds one, also when another worktree holds it, and a `.git` entry with everything in it. A session in no repository has no worktree: every such removal is refused. | `rm -rf` of paths inside a worktree of the session's repository; `rm` that is not both recursive and forced. |
 | `rm-unjudged` | The same `rm` when a path cannot be judged: it holds a variable, a command substitution, braces or `~user`; the paths come from `xargs` or `find -exec`; or the guard cannot be sure which folder the `rm` runs in (below). | |
 
 **The stash.** The stash stack is one for all worktrees of a repository. The recipe the refusal gives is
@@ -420,13 +420,20 @@ a git folder (one with a `HEAD`). A folder in no repository is never a worktree,
 called `.git` makes none. When the start folder is known, the shell's worktree counts only if it is a
 worktree of the same repository: the hook compares the git folder the two share, which it reads from
 the files alone (`.git`, and `commondir` in a linked worktree's git folder) and never by running git.
-What it cannot read that way is no worktree. So a session that was started in one worktree and whose
-shell stands in a second worktree of the same repository may remove inside both; in a folder of
-another repository, or of none, it may remove only inside the worktree it was started in. Links in the
-two folders are resolved; the paths of the command are judged as written. A worktree the command
-itself moves into with `cd` does not become one of the session's: `cd <other worktree> && rm -rf x`
-is refused when the shell is not in that worktree already. On Windows, paths are judged by Windows
-rules (drive letters, either slash, no case), and `/c/...` of Git Bash is read as drive C.
+What it cannot read that way is no worktree. Links in the two folders are resolved; the paths of the
+command are judged as written. On Windows, paths are judged by Windows rules (drive letters, either
+slash, no case), and `/c/...` of Git Bash is read as drive C.
+
+**Every worktree of the session's repository is inside** (the owner's decision after review round 1:
+a subagent's shell is put back to the start folder for every command, and each subagent works in a
+worktree of its own). The repository is that of the start folder, or of the shell's folder when no
+start folder is known. For a path outside the session's two worktrees the hook finds the nearest
+`.git` entry at or above the path, again from files alone, and takes the path when that entry leads
+to the same shared git folder: so `cd <other worktree> && rm -rf x` and `rm -rf <other worktree>/x`
+go on, in the main checkout too. A path whose repository cannot be read, or is another one (a clone
+inside a worktree included), stays outside. Three things are refused in every worktree: the worktree
+folder itself; a folder that holds a worktree, for which the hook also reads the list of the
+repository's worktrees from `<git folder>/worktrees/*/gitdir`; and a `.git` entry or anything in one.
 
 **The folder an `rm -rf` runs in.** The guard is no shell. A relative path is read from `cwd`, and
 after a `cd` from the folder it names only for the commands joined to that `cd` by `&&`: a `cd` may
@@ -490,6 +497,8 @@ is at most 60 characters of the refused part of the command, with everything unp
   `git clean -fd`, `git branch -D`, `git push --delete`, `git push --mirror`, `git update-ref`,
   `find -delete`, `rm -r` without `-f`, `mv`, `rsync --delete`, `shutil.rmtree`.
 - `rm -rf` through a link inside the worktree that leads out of it: paths are compared as written.
+- A folder that holds a worktree which the repository's own list does not name (one moved by hand)
+  and which is reached under another spelling than the list's (through a link).
 - The other tools: only the Bash tool is guarded.
 
 The opposite also happens: a refusal of a harmless command. Known cases:
@@ -500,12 +509,12 @@ The opposite also happens: a refusal of a harmless command. Known cases:
   `cd sub || exit 1; rm -rf build`, `cd sub && make; rm -rf build`, and one inside
   `if ...; then ...; fi` after a `cd`. Written as `cd sub && rm -rf build`, or with an absolute path,
   it goes on.
-- `rm -rf` in a second worktree of the same repository that the session reaches with
-  `cd <path> && rm -rf x` in one command, or names by an absolute path, while its shell stands in its
-  own worktree. That is how a subagent works whose shell is put back to the start folder for every
-  command. It goes on once the shell itself stands in that worktree.
-- Every `rm -rf` of a session that was started outside a repository, and of one whose shell stands in
-  another repository than the one it was started in (but for paths in the start worktree).
+- Every `rm -rf` of a session that was started outside a repository, and every one in another
+  repository than the session's own, also when its shell stands there.
+- `rm -rf` of a repository of its own inside a worktree other than the session's two (a clone under
+  `vendor/`), and of anything in a `.git` folder (`rm -rf .git/hooks/x`, a stale `.git/worktrees/x`:
+  `git worktree prune` does that).
+- `rm -rf` of a whole worktree folder, also one the session made itself: `git worktree remove` does that.
 - `git stash drop` of the session's own tagged entry.
 - `git config core.hooksPath <folder>` where the repository's own setup asks for it (a hook manager's
   install step run by hand).
@@ -525,8 +534,9 @@ Claude Code does: input on stdin, the answer on stdout. Not run: the hook in a r
 session (the task hook, registered the same way, was), a subagent's Bash calls, and Windows or macOS.
 That Claude Code gives a plugin's hook `CLAUDE_PROJECT_DIR` is taken from its hooks reference as read
 on 2026-12-30 ("your script can read the `CLAUDE_PROJECT_DIR` environment variable"); without it the
-worktree of `cwd` alone counts. The hook file was also run by hand against two real worktrees of this
-repository made by `git worktree add`, with the same answers as for the folders the tests lay out.
+worktree of `cwd` alone counts. The hook file was also run by hand against three real worktrees of this
+repository (the main checkout and two made by `git worktree add`), with the same answers as for the
+folders the tests lay out.
 
 ## Limits
 
