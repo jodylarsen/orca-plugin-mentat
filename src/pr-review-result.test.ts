@@ -26,7 +26,7 @@ afterEach(() => {
 
 const SHA = (c: string) => c.repeat(40)
 const NOTHING = { head: null, base: null, baseRef: null, fromHead: null, scope: null, answers: [] }
-const RANGE = { head: SHA('a'), base: SHA('b'), baseRef: 'origin/main', fromHead: null, scope: 'whole' as const }
+const RANGE = { head: SHA('a'), base: SHA('b'), baseRef: 'origin/main', fromHead: null, scope: 'whole' as const, mode: 'work' as const }
 const ANSWER = { reviewer: 'claude', verdict: 'clean' as const, text: 'No findings.', withheld: null }
 const clean: RunResultFile = { exitCode: 0, verdict: 'clean', outDir: '/runs/x', round: 2, next: 'A new commit needs a new review.', detail: null, ...RANGE, answers: [ANSWER] }
 
@@ -40,6 +40,11 @@ describe('result file: what a run leaves', () => {
     const repository = 'github.com/acme/app'
     assert.deepEqual(validateResult({ ...clean, repository }), { ok: true, result: { ...clean, repository } })
     for (const bad of [null, '', 5]) assert.equal(validateResult({ ...clean, repository: bad }).ok, false, String(bad))
+  })
+
+  it('carries whether committed work or a pull request was reviewed, and refuses anything else', () => {
+    for (const mode of ['work', 'pr'] as const) assert.deepEqual(validateResult({ ...clean, mode }), { ok: true, result: { ...clean, mode } })
+    for (const bad of [null, '', 'branch', 5]) assert.equal(validateResult({ ...clean, mode: bad }).ok, false, String(bad))
   })
 
   it('takes the verdict from the exit code, and a detail only for a run that gave no review', () => {
@@ -321,6 +326,7 @@ describe('pull request flow: what a run reports for the result file', () => {
       baseRef: 'main',
       fromHead: null,
       scope: 'whole',
+      mode: 'pr',
       repository: 'forge.example/o/r',
       answers: [{ reviewer: 'claude', verdict: 'findings', text: '[High] a.ts: wrong. Reproducer: x. Fix: y.', withheld: null }]
     })

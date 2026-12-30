@@ -6,7 +6,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ReviewFact } from './pr-body.ts'
-import { RESULT_FILE, RUN_ID_RE, STALE_MS, readRun, runsRoot } from './pr-review-mcp.ts'
+import { RESULT_FILE, RUN_ID_RE, STALE_MS, readRun, runsRoot, type RunRecord } from './pr-review-mcp.ts'
 import { deltaCounts, readReviewProcessFile, reviewedRuns, workRuns, type ReviewedRun } from './pr-review-process.ts'
 import { HEARTBEAT_MS, lastHeartbeat, readResultFile, readReviewedHead, type RunResultFile } from './pr-review-result.ts'
 import { VERDICT_FILE, readVerdictFile } from './pr-review.ts'
@@ -34,8 +34,8 @@ interface FinishedReview {
   runId: string
   /** Null when the result does not say, as those of older versions. */
   finishedAt: number | null
-  /** The repository it was made for: the one a pull request was read from (`RunResultFile.repository`), else the one origin named (`RunRecord.repository`), or null when the run does not say. */
-  repository: string | null
+  /** `madeFor`. */
+  repository: string | null | undefined
   result: RunResultFile
 }
 
@@ -79,6 +79,18 @@ function readOutcome(file: string): { read: ReturnType<typeof readResultFile>; l
   return { read: !first.ok && first.missing ? readResultFile(file) : first, lastSign }
 }
 
+/**
+ * The repository a review was made for: the one a pull request was read from, or the one origin named when
+ * committed work was reviewed (null when that has no name). Undefined, which equals no repository, when it is
+ * not certain: the run record and the result must both say which of the two was reviewed, and say the same.
+ * Origin's name in the record of a pull request's run is not the forge that pull request was read from.
+ */
+function madeFor(result: RunResultFile, run: RunRecord | null): string | null | undefined {
+  if (!run || run.mode !== result.mode) return undefined
+  if (result.mode === 'pr') return result.repository
+  return result.mode === 'work' ? (run.repository ?? null) : undefined
+}
+
 function reviewsOnRecord(stateDir: string, head: string, now: number): { finished: FinishedReview[]; unknown: UnknownReview[] } {
   const root = runsRoot(stateDir)
   const finished: FinishedReview[] = []
@@ -89,7 +101,7 @@ function reviewsOnRecord(stateDir: string, head: string, now: number): { finishe
     if (read.ok) {
       // A run that broke after its reviewers started leaves a result without a commit.
       const reviewed = read.result.head === null ? readReviewedHead(file) : null
-      if ((reviewed?.ok ? reviewed.head : read.result.head) === head) finished.push({ runId, finishedAt: read.result.finishedAt ?? null, repository: read.result.repository ?? readRun(path.join(root, runId))?.repository ?? null, result: read.result })
+      if ((reviewed?.ok ? reviewed.head : read.result.head) === head) finished.push({ runId, finishedAt: read.result.finishedAt ?? null, repository: madeFor(read.result, readRun(path.join(root, runId))), result: read.result })
       continue
     }
     const review = unknownReview(runId, file, read.missing, lastSign, head, now)
@@ -155,7 +167,8 @@ export async function reviewOfHead(stateDir: string, repository: string | null, 
   const inDoubt = unknown.find((r) => !r.isOfHead || (newest?.finishedAt ?? -Infinity) <= r.endedAt)
   if (inDoubt) return owed(unknownText(inDoubt))
   const foreign = lastOf(everyClean, -Infinity)
-  if (!newest && foreign) return owed(`the clean review of this commit (run ${foreign.runId}) was made for ${foreign.repository ?? 'a repository it does not name'}, and origin is ${repository ?? 'no repository that can be told'} now`)
+  if (!newest && foreign && !foreign.repository) return owed(`the clean review of this commit (run ${foreign.runId}) does not say which repository it was made for, so it counts for none. Review the commit again`)
+  if (!newest && foreign) return owed(`the clean review of this commit (run ${foreign.runId}) was made for ${foreign.repository}, and origin is ${repository ?? 'no repository that can be told'} now`)
   if (!newest) return owed('no finished review of this commit is on record')
   const { runId, result } = newest
   if (result.base === null || result.scope === null) return owed(`the newest review of this commit (run ${runId}) does not say what it covered`)

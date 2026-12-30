@@ -19,6 +19,10 @@ export const RESULT_VERDICTS: readonly ResultVerdict[] = ['clean', 'findings', '
 
 export type ReviewScopeKind = 'whole' | 'delta'
 
+/** What was put under review: committed work of a folder, with no forge read, or a pull request read from a forge. */
+export type ReviewMode = 'work' | 'pr'
+export const isReviewMode = (x: unknown): x is ReviewMode => x === 'work' || x === 'pr'
+
 /** What a run that reached the reviewers showed them. */
 export interface ReviewedRange {
   /** The commit that was reviewed. In work mode the HEAD of the folder; for a pull request the head the forge named. */
@@ -30,6 +34,7 @@ export interface ReviewedRange {
   /** For a delta review, the earlier reviewed head the changes are counted from; null for a whole review. */
   fromHead: string | null
   scope: ReviewScopeKind
+  mode: ReviewMode
   /** For a pull request, the repository it was read from, with its forge (`forgeRepositoryId`). Work mode reads no forge and gives none. */
   repository?: string
 }
@@ -60,6 +65,8 @@ export interface RunResultFile {
   baseRef: string | null
   fromHead: string | null
   scope: ReviewScopeKind | null
+  /** `ReviewedRange.mode`. Missing when the run did not reach the reviewers, and in the results of older versions. */
+  mode?: ReviewMode
   /** `ReviewedRange.repository`. */
   repository?: string
   /** The reviewers' answers of this run; empty when none ran. */
@@ -131,6 +138,7 @@ export function resultOf(run: FinishedRun): RunResultFile {
     baseRef: range?.baseRef ?? null,
     fromHead: range?.fromHead ?? null,
     scope: range?.scope ?? null,
+    ...(range ? { mode: range.mode } : {}),
     ...(range?.repository ? { repository: range.repository } : {}),
     answers: (run.answers ?? []).map((a) => ({ ...a }))
   }
@@ -216,6 +224,7 @@ export function validateResult(raw: unknown): { ok: true; result: RunResultFile 
   if ((r.scope === null) !== (r.head === null) || (r.scope === null) !== (r.base === null)) return bad('head, base and scope are given together or not at all')
   if ((r.scope === 'delta') !== (r.fromHead !== null)) return bad('fromHead is given for a delta review and for no other')
   if (r.scope === null && r.baseRef !== null) return bad('baseRef needs a reviewed range')
+  if (r.mode !== undefined && !isReviewMode(r.mode)) return bad('mode must be work or pr')
   if (r.repository !== undefined && (!isText(r.repository) || !r.repository)) return bad('repository must be text')
   if (r.finishedAt !== undefined && (!Number.isSafeInteger(r.finishedAt) || (r.finishedAt as number) <= 0)) return bad('finishedAt must be a time in milliseconds')
   if (!Array.isArray(r.answers)) return bad('answers must be a list')
@@ -243,6 +252,7 @@ export function validateResult(raw: unknown): { ok: true; result: RunResultFile 
       baseRef: r.baseRef as string | null,
       fromHead: r.fromHead as string | null,
       scope: r.scope as ReviewScopeKind | null,
+      ...(r.mode === undefined ? {} : { mode: r.mode as ReviewMode }),
       ...(r.repository === undefined ? {} : { repository: r.repository as string }),
       answers,
       ...(r.finishedAt === undefined ? {} : { finishedAt: r.finishedAt as number })

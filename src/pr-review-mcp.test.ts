@@ -126,7 +126,7 @@ async function startWork(f: Fake, server: Server, more: Record<string, unknown> 
 
 const HEAD = 'a'.repeat(40)
 const BASE = 'b'.repeat(40)
-const RANGE = { head: HEAD, base: BASE, baseRef: 'origin/main', fromHead: null, scope: 'whole' as const }
+const RANGE = { head: HEAD, base: BASE, baseRef: 'origin/main', fromHead: null, scope: 'whole' as const, mode: 'work' as const }
 const NO_RANGE = { head: null, base: null, base_ref: null, from_head: null, scope: null }
 const clean: RunResultFile = resultOf({ exitCode: 0, verdict: 'clean', round: 1, next: 'A new commit needs a new review.', reviewed: RANGE })
 /** The result of a run in which these reviewers answered; the first one found something. */
@@ -348,7 +348,7 @@ describe('mentat MCP server: review_work', () => {
     const run = f.runDir(id)
     assert.deepEqual(f.started, [{ args: ['--work', '--repo-dir', dir, '--base', 'origin/develop', '--context', path.join(run, 'context.txt'), '--config', f.io.configPath, '--result-file', path.join(run, 'result.json')], logFile: path.join(run, 'output.log'), pid: 4000 }])
     assert.equal(fs.readFileSync(path.join(run, 'context.txt'), 'utf8'), context)
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(run, 'run.json'), 'utf8')), { runId: id, repoDir: dir, pid: 4000, startedAt: START })
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(run, 'run.json'), 'utf8')), { runId: id, repoDir: dir, pid: 4000, startedAt: START, mode: 'work' })
     if (process.platform !== 'win32') {
       assert.equal(fs.statSync(run).mode & 0o777, 0o700)
       assert.equal(fs.statSync(f.runs).mode & 0o777, 0o700)
@@ -400,15 +400,17 @@ describe('mentat MCP server: review_work', () => {
     await startWork(f, server)
   })
 
-  it('records what origin named when the review was started', async () => {
+  it('records whether it reviews committed work or a pull request, and what origin named when it was started', async () => {
     const f = fake()
     f.io.inspectRepo = async (dir) => ({ top: dir, origin: 'Acme/app', repository: 'github.com/acme/app' })
     const server = createMcpServer(f.io)
     const id = await startWork(f, server)
     assert.equal(readRun(f.runDir(id))?.repository, 'github.com/acme/app')
+    assert.equal(readRun(f.runDir(id))?.mode, 'work')
     // A pull request is read from the forge of the settings, which origin does not name: the run itself says which it was.
     const pr = await startWork(f, server, { pr: { repo: 'Acme/app', number: 7 } })
     assert.equal(readRun(f.runDir(pr))?.repository, undefined)
+    assert.equal(readRun(f.runDir(pr))?.mode, 'pr')
   })
 
   it('reads the repository of a real folder with no program of the repository run', { skip: process.platform === 'win32' }, async () => {

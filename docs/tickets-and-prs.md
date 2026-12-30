@@ -128,7 +128,9 @@ say where a text may go. The repository is written as `host/owner/repo` in small
 a URL gives the same text). `review_work` of committed work records what `origin` named when it started (`repository` in the run's
 `run.json`). A review of a **pull request** is read from the forge in the settings (`prReviewForgeApiUrl`), which can be another
 than the one `origin` names and have a repository of the same name with the same commits. So the run itself writes the host and
-repository it read into its result (`repository` in `result.json`, `forgeRepositoryId`), and only that counts. When `origin` is
+repository it read into its result (`repository` in `result.json`, `forgeRepositoryId`), and only that counts. Which of
+the two a run was, it says itself: `run.json` and `result.json` both carry `mode`, `work` or `pr`. A clean review of a run where
+one of them is missing, or the two differ, counts for no repository. When `origin` is
 reached under another host name than the API, such a review counts for none: review the committed work instead. `pr_body` stores the repository of `origin` with the body. `pr_open` compares both with the repository it sends `gh` to, before it asks GitHub
 anything. After `origin` has changed, a new review and a new body are needed; a run or a body that does not say
 its repository counts for none. Findings count against a commit whichever repository they were made for. What

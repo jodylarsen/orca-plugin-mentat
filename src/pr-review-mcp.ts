@@ -24,7 +24,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { renameWithRetry, repoPath, workBaseProblem } from './pr-review.ts'
 import { runGit, toplevel } from './pr-review-git.ts'
-import { HEARTBEAT_MS, lastHeartbeat, readResultFile, secretReason, type ResultAnswer, type ResultVerdict, type ReviewScopeKind } from './pr-review-result.ts'
+import { HEARTBEAT_MS, isReviewMode, lastHeartbeat, readResultFile, secretReason, type ResultAnswer, type ResultVerdict, type ReviewMode, type ReviewScopeKind } from './pr-review-result.ts'
 import { originUrl, ownerRepoOf, repositoryIdOf } from './pr-review-work-git.ts'
 import { TaskRefused } from './task-store.ts'
 import type { ToolDefinition, ToolGroup } from './tool-group.ts'
@@ -236,6 +236,8 @@ export interface RunRecord {
   repoDir: string
   pid: number
   startedAt: number
+  /** What it was started to review. Missing in the runs of older versions: then it is not known whose `repository` is. */
+  mode?: ReviewMode
   /**
    * The repository `origin` named when a review of committed work was started (`InspectedRepo.repository`). Missing when it
    * named none that can be told, in the runs of older versions, and for a pull request: that one is read from the forge of
@@ -261,7 +263,7 @@ export function readRun(runDir: string): RunRecord | null {
   try {
     const raw: unknown = JSON.parse(fs.readFileSync(path.join(runDir, RUN_FILE), 'utf8'))
     if (!isRecord(raw) || typeof raw.runId !== 'string' || typeof raw.repoDir !== 'string' || !Number.isInteger(raw.pid) || (raw.pid as number) <= 0 || typeof raw.startedAt !== 'number') return null
-    return { runId: raw.runId, repoDir: raw.repoDir, pid: raw.pid as number, startedAt: raw.startedAt, ...(typeof raw.repository === 'string' ? { repository: raw.repository } : {}) }
+    return { runId: raw.runId, repoDir: raw.repoDir, pid: raw.pid as number, startedAt: raw.startedAt, ...(isReviewMode(raw.mode) ? { mode: raw.mode } : {}), ...(typeof raw.repository === 'string' ? { repository: raw.repository } : {}) }
   } catch {
     return null
   }
@@ -381,7 +383,7 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
     fs.rmSync(runDir, { recursive: true, force: true })
     throw new Refused(`the review could not be started: ${(err as Error).message}`)
   }
-  const run: RunRecord = { runId, repoDir, pid, startedAt: io.now(), ...(seen.repository && !request.pr ? { repository: seen.repository } : {}) }
+  const run: RunRecord = { runId, repoDir, pid, startedAt: io.now(), mode: request.pr ? 'pr' : 'work', ...(seen.repository && !request.pr ? { repository: seen.repository } : {}) }
   writePrivate(path.join(runDir, RUN_FILE), JSON.stringify(run, null, 2) + '\n')
   started.add(runId)
   return { run_id: runId, status: 'started' }

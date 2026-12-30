@@ -10,7 +10,7 @@ import { runGit } from './pr-review-git'
 import { runsRoot } from './pr-review-mcp'
 import { VERDICT_FILE, VERDICT_SCHEMA, writeVerdictFile } from './pr-review'
 import { WORK_RUNS_FOLDER, workRunDirName } from './pr-review-process'
-import { cannotRunResult, resultOf, writeResultFile, writeReviewedHead, type ResultVerdict } from './pr-review-result'
+import { cannotRunResult, resultOf, writeResultFile, writeReviewedHead, type ResultVerdict, type ReviewMode } from './pr-review-result'
 import { createTaskTools } from './task-mcp'
 
 const dirs: string[] = []
@@ -97,16 +97,16 @@ function setup(options: { origin?: string; foreign?: string; intercept?: (args: 
     return dir
   }
   /** Leaves what a finished review leaves. */
-  const reviewed = (verdict: ResultVerdict, { repository = 'github.com/acme/app', ...rest }: { head?: string; base?: string; startedAt?: number; finishedAt?: number | null; fromHead?: string; outDir?: string; repository?: string | null } = {}): string => {
+  const reviewed = (verdict: ResultVerdict, { repository = 'github.com/acme/app', mode = 'work', ...rest }: { mode?: ReviewMode;  head?: string; base?: string; startedAt?: number; finishedAt?: number | null; fromHead?: string; outDir?: string; repository?: string | null } = {}): string => {
     const of = { ...rest, repository }
     runs += 1
     const runId = String(runs).padStart(32, '0')
     const dir = path.join(runsRoot(stateDir), runId)
     fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId, repoDir: root, pid: 1, startedAt: of.startedAt ?? runs, repository: of.repository }))
+    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId, repoDir: root, pid: 1, startedAt: of.startedAt ?? runs, mode, repository: of.repository }))
     writeReviewedHead(path.join(dir, 'result.json'), of.head ?? head)
     const finishedAt = of.finishedAt === undefined ? (of.startedAt ?? runs) : of.finishedAt
-    writeResultFile(path.join(dir, 'result.json'), { ...(finishedAt === null ? {} : { finishedAt }), ...resultOf({ exitCode: EXIT[verdict], round: 1, outDir: of.outDir, reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: of.fromHead ?? null, scope: of.fromHead ? 'delta' : 'whole' } }) })
+    writeResultFile(path.join(dir, 'result.json'), { ...(finishedAt === null ? {} : { finishedAt }), ...resultOf({ exitCode: EXIT[verdict], round: 1, outDir: of.outDir, reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: of.fromHead ?? null, scope: of.fromHead ? 'delta' : 'whole', mode } }) })
     return runId
   }
   const build = (more: Record<string, unknown> = {}): Promise<any> => tools.call('pr_body', sections(more))
@@ -522,7 +522,7 @@ describe('pr_open', () => {
     await assert.rejects(s.open(), /was made for github\.com\/acme\/other/)
     const old = setup()
     old.reviewed('clean', { repository: null })
-    assert.match((await old.build()).review, /^owed: .* was made for a repository it does not name/)
+    assert.match((await old.build()).review, /^owed: .* does not say which repository it was made for/)
     s.reviewed('clean')
     assert.equal((await s.build()).review, 'clean')
     s.reviewed('findings', { repository: 'github.com/acme/other' })
@@ -532,13 +532,47 @@ describe('pr_open', () => {
 
   it('counts a clean review of a pull request for the forge it was read from, whatever origin was', async () => {
     const s = setup()
-    const file = path.join(runsRoot(s.stateDir), s.reviewed('clean'), 'result.json')
+    const file = path.join(runsRoot(s.stateDir), s.reviewed('clean', { mode: 'pr' }), 'result.json')
     const result = JSON.parse(fs.readFileSync(file, 'utf8'))
     writeResultFile(file, { ...result, repository: 'forge.example/acme/app' })
     assert.match((await s.build()).review, /^owed: the clean review of this commit \(run 0+1\) was made for forge\.example\/acme\/app, and origin is github\.com\/acme\/app/)
     await assert.rejects(s.open(), /was made for forge\.example\/acme\/app/)
     writeResultFile(file, { ...result, repository: 'github.com/acme/app' })
     assert.equal((await s.build()).review, 'clean')
+  })
+
+  it('never takes the repository of origin for the one a pull request was read from', async () => {
+    const s = setup()
+    // run.json names origin's repository, as an older run of a pull request does, and the result names none.
+    s.reviewed('clean', { mode: 'pr' })
+    assert.match((await s.build()).review, /^owed: the clean review of this commit \(run 0+1\) does not say which repository it was made for/)
+    await assert.rejects(s.open(), /does not say which repository it was made for/)
+    assert.equal(s.calls.length, 0)
+    s.reviewed('clean')
+    assert.equal((await s.build()).review, 'clean', 'a review of committed work is made for the repository of origin')
+  })
+
+  it('counts no clean review whose run does not say whether it reviewed committed work or a pull request', async () => {
+    const cases: Array<[string, 'run.json' | 'result.json', unknown]> = [
+      ['the run record does not say', 'run.json', undefined],
+      ['the result does not say', 'result.json', undefined],
+      ['the two contradict each other', 'run.json', 'pr'],
+      ['the run record says something else', 'run.json', 'branch']
+    ]
+    for (const [name, which, mode] of cases) {
+      // Without a repository on either side nothing may match by both being unknown.
+      for (const origin of [undefined, '/srv/app.git']) {
+        const s = setup({ origin })
+        const file = path.join(runsRoot(s.stateDir), s.reviewed('clean', origin ? { repository: null } : {}), which)
+        assert.equal((await s.build()).review, 'clean', name)
+        fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), mode }))
+        assert.match((await s.build()).review, /^owed: the clean review of this commit \(run 0+1\) does not say which repository it was made for/, name)
+        // What it found counts all the same.
+        const found = path.join(runsRoot(s.stateDir), s.reviewed('findings'), which)
+        fs.writeFileSync(found, JSON.stringify({ ...JSON.parse(fs.readFileSync(found, 'utf8')), mode }))
+        assert.match((await s.build()).review, /ended with findings/, name)
+      }
+    }
   })
 
   it('refuses a body that was changed on disk or was built for another base', async () => {
