@@ -135,7 +135,7 @@ Real runs of 2026-12-30, each in a throwaway configuration folder (`CLAUDE_CONFI
   `permissions.deny` (`update_steps`, `UpdateSteps`) via `--settings` does **not** stop it. A
   `PreToolUse` hook with matcher `update_steps` in `~/.gemini/config/hooks.json` (the file Orca writes
   its own status hook into) does: the call was refused with the hook's text. A plugin install does not
-  carry a hook there, so switching it off means writing that user-level file; that is not built.
+  carry a hook there, so switching it off means writing that user-level file. The owner decided on 2026-12-30 not to build that: Antigravity sessions keep `update_steps` and rely on the `tasks` skill.
 
 Not verified:
 
