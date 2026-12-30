@@ -20,15 +20,7 @@ import {
   type Task,
   type TaskScope
 } from './task-store.ts'
-
-/** Mirrors `ToolDefinition` of pr-review-mcp.ts, which imports this module, so the type is not shared. */
-export interface TaskToolDefinition {
-  name: string
-  title: string
-  description: string
-  annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean }
-  inputSchema: Record<string, unknown>
-}
+import type { ToolDefinition, ToolGroup } from './tool-group.ts'
 
 export interface TaskToolsIo {
   stateDir: string
@@ -39,16 +31,11 @@ export interface TaskToolsIo {
   agent: () => string
 }
 
-export interface TaskTools {
-  definitions: readonly TaskToolDefinition[]
-  /** Whether `name` is one of these tools. */
-  has: (name: string) => boolean
-  /** Runs a call. Throws `TaskRefused` with the reason the agent reads. */
-  call: (name: string, args: Record<string, unknown>) => Promise<unknown>
-}
-
 const REPLACES =
   'Use this instead of the task or todo tool built into your agent: Mentat keeps these tasks where the project leader and the owner can see them. '
+
+const INSTRUCTIONS =
+  'Keep your task list with the task_* tools, not with a task or todo tool of your own: Mentat shares these tasks with the project leader and the owner.'
 
 const read = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
 const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
@@ -57,7 +44,7 @@ const writeAgain = { ...write, idempotentHint: true }
 const statusSchema = { type: 'string', enum: [...TASK_STATUSES] }
 const idList = { type: 'array', items: { type: 'string' }, description: 'Task numbers, as text.' }
 
-export const TASK_TOOL_DEFINITIONS: readonly TaskToolDefinition[] = [
+export const TASK_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: 'task_create',
     title: 'Create a task',
@@ -143,9 +130,7 @@ function shown(task: Task, blocked: boolean): Record<string, unknown> {
   return { ...rest, branch: scope.branch, blocked }
 }
 
-export function createTaskTools(io: TaskToolsIo): TaskTools {
-  const names = new Set(TASK_TOOL_DEFINITIONS.map((t) => t.name))
-
+export function createTaskTools(io: TaskToolsIo): ToolGroup {
   async function call(name: string, args: Record<string, unknown>): Promise<unknown> {
     const scope = await io.scope()
     const key = workKeyOf(scope)
@@ -186,7 +171,7 @@ export function createTaskTools(io: TaskToolsIo): TaskTools {
     }
   }
 
-  return { definitions: TASK_TOOL_DEFINITIONS, has: (name) => names.has(name), call }
+  return { definitions: TASK_TOOL_DEFINITIONS, instructions: INSTRUCTIONS, call }
 }
 
 /**

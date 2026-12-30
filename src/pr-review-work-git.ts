@@ -157,18 +157,23 @@ export function localKey(folder: string): string {
 }
 
 /**
- * `OWNER/REPO` from the URL of `origin`, when it has that shape, else null. The configuration
- * file is read as text, so nothing in it is followed or run.
+ * The URL of `origin` as the configuration of the repository gives it, or null. The file is read as
+ * text, so nothing in it is followed or run. The URL may carry a password: never show it.
  */
-export async function originKey(run: GitRunner, root: string): Promise<string | null> {
+export async function originUrl(run: GitRunner, root: string): Promise<string | null> {
   try {
     const r = await run(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
     const file = path.join(r.stdout.trim(), 'config')
-    if (r.code === 0 && r.stdout.trim() && fs.statSync(file).size <= MAX_CONFIG_BYTES) return ownerRepoOf(originUrlIn(fs.readFileSync(file, 'utf8')) ?? '')
+    if (r.code === 0 && r.stdout.trim() && fs.statSync(file).size <= MAX_CONFIG_BYTES) return originUrlIn(fs.readFileSync(file, 'utf8'))
   } catch {
     // No readable configuration.
   }
   return null
+}
+
+/** `OWNER/REPO` from the URL of `origin`, when it has that shape, else null. */
+export async function originKey(run: GitRunner, root: string): Promise<string | null> {
+  return ownerRepoOf((await originUrl(run, root)) ?? '')
 }
 
 /** The key a work review's rounds are counted under: `originKey`, else `local/<folder name>`. */

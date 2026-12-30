@@ -38,10 +38,7 @@ function serverFor(options: { tasks?: boolean; scope?: TaskScope; agent?: string
     onClient: (name) => {
       named.value = name
     },
-    tasks:
-      options.tasks === false
-        ? null
-        : createTaskTools({ stateDir, scope: async () => options.scope ?? scope, now: () => clock++, agent: () => named.value })
+    groups: options.tasks === false ? [] : [createTaskTools({ stateDir, scope: async () => options.scope ?? scope, now: () => clock++, agent: () => named.value })]
   }
   const server = createMcpServer(io)
   let id = 0
