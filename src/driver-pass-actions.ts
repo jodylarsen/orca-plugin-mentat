@@ -11,7 +11,7 @@ import { sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts
 import { canonicalPath } from './driver-place'
 import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, type Plan, type SecondLook } from './driver-pass-look'
 import { entryFor, errorText, journal, updateOutcome, type GateRunRequest, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
-import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, NoWorkCode, NudgeRecord } from './driver-types'
+import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, GuardId, NoWorkCode, NudgeRecord } from './driver-types'
 import { dueAdvisoryGates, gateCommandHash, isDiffGuardsGate } from './quality-gates'
 import { currentStop, hasOpenWork, noWorkCode, noWorkNote, stopNote, stopText, withStop } from './driver-stops'
 import { recordNudge, withAdvisoryRun, withIntent } from './session-driver'
@@ -56,15 +56,15 @@ function rememberOnce(run: PassRun, plan: Plan, event: Doing, held = false): boo
   return true
 }
 
-function noteNotDone(run: PassRun, { o, decision }: Plan, event: Doing, why: string, held: boolean): void {
+function noteNotDone(run: PassRun, { o, decision }: Plan, event: Doing, why: string, held: boolean, guard?: GuardId): void {
   const gates = event === 'run-gates' ? gateRunOf(decision) : undefined
   const next = gates?.advisory ? `; ${namesOf(gates.gates, true)}` : decision.next ? `; next: ${decision.next}` : ''
-  journal(run, [entryFor(run, { target: o.target, decision }, { event, result: 'would', ...(gates ? { rule: gates.rule } : {}), detail: `${why}${next}`, ...(held ? { held } : {}) })])
+  journal(run, [entryFor(run, { target: o.target, decision }, { event, result: 'would', ...(gates ? { rule: gates.rule } : {}), detail: `${why}${next}`, ...(held ? { held } : {}), ...(guard ? { guard } : {}) })])
 }
 
 /** What is due and was held back, and why: one line per session and facts key. */
-function noteHold(run: PassRun, plan: Plan, event: Doing, why: string): void {
-  if (rememberOnce(run, plan, event, true)) noteNotDone(run, plan, event, why, true)
+function noteHold(run: PassRun, plan: Plan, event: Doing, why: string, guard?: GuardId): void {
+  if (rememberOnce(run, plan, event, true)) noteNotDone(run, plan, event, why, true, guard)
 }
 
 /** It would have been done now, were the driver allowed to act here; the decision made with the real settings says why it is not. */
@@ -215,6 +215,19 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
 /** What really goes out comes first, so that nothing that is only noted takes its place; then the longest idle. */
 const inOrder = (a: Plan, b: Plan): number => Number(b.real) - Number(a.real) || a.o.facts.session.statusSince - b.o.facts.session.statusSince
 
+/** The retirement check reads the live remote. Let the driver's final look catch activity during that read. */
+async function exitProblem(run: PassRun, { o, decision }: Plan): Promise<string | null> {
+  if (nudgeOf(decision)?.rule !== 'exit-routine') return null
+  const { git } = o.facts
+  const { retirementProblem } = run.deps
+  if (!git || !retirementProblem) return 'the retirement checks are unavailable'
+  try {
+    return await retirementProblem(o.target.identity, git.branch, git.tip)
+  } catch (err: unknown) {
+    return `the retirement checks failed: ${errorText(err)}`
+  }
+}
+
 /** Send the messages that are due, within the caps of the pass and the hour. */
 async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
   for (const plan of plans.filter((p) => nudgeOf(p.decision) && !p.o.recovered)) {
@@ -225,7 +238,12 @@ async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
     }
     // The draft is looked for first: while there is one, the longer look is not worth its reads.
     const stopped = sendingStopped(run, plan) ?? (await draftProblem(run, plan.o.target.identity))
-    if (stopped) noteHold(run, plan, 'nudge', stopped)
+    if (stopped) {
+      noteHold(run, plan, 'nudge', stopped)
+      continue
+    }
+    const retirement = await exitProblem(run, plan)
+    if (retirement !== null) noteHold(run, plan, 'nudge', retirement, 'retirement')
     else await (plan.real ? sendOne : simulateSend)(run, plan)
   }
 }

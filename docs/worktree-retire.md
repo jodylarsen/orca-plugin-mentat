@@ -1,6 +1,6 @@
 # Retiring finished worker worktrees
 
-`mentat.retireWorktrees` retires worktrees whose work is finished, by code only: no LLM decides, reads or writes anything. It is the `cleanup-merged-worktree` skill's checks as a tool that runs across all worktrees.
+`mentat.retireWorktrees` checks which worktrees are safe to retire. For a merged branch with an owning session, Mentat asks that session to run the full `cleanup-merged-worktree` skill. A worktree without a session and a detached review worktree use direct retirement.
 
 Only the command line may call it (the caller check of `mentat.setSetting`, which keeps panels out). That check cannot tell a person from an agent that has a shell, so an apply is also bound to what was read: it must carry the `planHash` of a dry run and acts only on exactly that plan. Anything that changes between the dry run and the apply (a tip, a terminal, a hold) changes the hash and the apply is refused.
 
@@ -10,7 +10,19 @@ orca plugin dev request <plugin-key> mentat.retireWorktrees --data '{"callerPath
 orca plugin dev request <plugin-key> mentat.retireWorktrees --data '{"callerPath":"...","apply":true,"planHash":"<from the dry run>"}'
 ```
 
-Without `"apply": true` it is a dry run: one `RETIRE` or `KEEP` line per worktree with every reason, the `planHash`, and nothing changes. `callerPath` is required, must lie inside a worktree Orca lists, and that worktree is never retired. `finished` takes only `repo/name` or an absolute path (never a repository or a bare name: several repositories have a `backlog-next`); `holds` also takes a repository name; `allowProtected` only a protected repository. An entry that matches no worktree (or, for `finished`, more than one) refuses the whole run, so a typo cannot drop a hold. Paths are compared after links are resolved.
+Without `"apply": true` a dry run shows `SEND`, `RETIRE` or `KEEP` per worktree and the `planHash`. It sends no messages and changes nothing. `callerPath` is required, must lie inside a worktree Orca lists, and that worktree is never retired. `finished` takes only `repo/name` or an absolute path (never a repository or a bare name: several repositories have a `backlog-next`); `holds` also takes a repository name; `allowProtected` only a protected repository. An entry that matches no worktree (or, for `finished`, more than one) refuses the whole run, so a typo cannot drop a hold. Paths are compared after links are resolved.
+
+## Automatic retirement of a merged session
+
+The [session driver](session-driver.md) checks a merged session while it is still open. When an
+`exit-routine` nudge is due, the driver reads retirement facts for that worktree alone. Only the
+driven session's own terminal may remain connected. The driver supplies no `finished` or
+`allowProtected` overrides. A different owner, branch or HEAD, a failed check, or a verdict
+without a skill recipient holds the nudge. The journal records the reason.
+
+After the driver's final check it sends its usual single nudge asking for the full skill, including
+removal. This runs once per work item and tip. It never applies a batch plan or closes an orphan.
+The separate hourly job still handles only recorded detached reviews.
 
 ## A worktree is retired only if all of these hold (`src/worktree-retire.ts`)
 
@@ -27,12 +39,24 @@ Without `"apply": true` it is a dry run: one `RETIRE` or `KEEP` line per worktre
 | `no-own-work` | the branch's own log records no commit, cherry-pick, revert, patch or non-fast-forward merge (bringing a branch up to date is no work), or HEAD is the base tip: an unused worktree looks the same as a finished one however far the base has moved, so it is retired only when named in `finished` |
 | `dirty`, `tree-unknown`, `untracked` | tracked changes; a git filter makes the tree unknown; untracked files |
 | `ignored-files` | ignored paths other than build-output directories (`node_modules/`, `target/`, `dist/`, ..., at any depth); a file with such a name is not build output |
-| `live-agent` | an agent whose state is not `done` (working, waiting, blocked, unknown); or any connected terminal, unless the worktree is named in `finished` |
+| `live-agent` | an agent whose state is not `done` (working, waiting, blocked, unknown), or a connected terminal except the driver's verified recipient or one in a worktree named in `finished` |
 | `open-ask`, `asks-unread` | a connected terminal is named in an open owner question (`orchestration inbox --pending-questions`), or those could not be read, are malformed, or may be cut at the limit |
+| `cleanup-session` | a merged worktree has multiple addressable sessions, or Orca cannot verify the agent's address in that worktree |
+| `cleanup-base` | the skill requires a merge into `main` and the verified base differs |
 
 Orca's lists must be whole and well formed: a missing repository, name, branch, kind, `isArchived`, `isMainWorktree`, `connected`, `orphaned`, worktree path (except of an orphan), `agents` or state field, a truncated worktree or terminal list, or one at its limit, stops the run, because a missing field is no evidence that nothing is running.
 
 ## What it does on apply
+
+### SEND to an owning session
+
+The dry run identifies the recipient from `worktree ps`. A terminal agent needs a matching connected terminal and the worktree must be named in `finished`. A chat has its own `orca_session_id:` address. The plan binds the address, session ID and pane to the worktree, branch and commit. The driver’s session holds and open questions also block a handoff.
+
+On apply, Mentat checks the plan hash, reads git and Orca again, and sends one Orca handoff from the supervisor to that session. The [shared cleanup skill](../agent-plugin/mentat/skills/cleanup-merged-worktree/SKILL.md) verifies the merge and ownership, updates memories, backlog, and tickets, preserves local files and performs the final removal. A readiness check stays read-only. A required update that fails stops cleanup. Ticket closure needs separate authorization.
+
+`SENT` means Orca accepted the message. The result includes `sent.to` and `sent.messageId`. Only a confirmed direct removal sets `removed`. Mentat leaves the terminals and worktree to the session even if the send fails or its receipt is lost. Check the session and the live worktree list before retrying. A session can decline or fail the skill after a successful send.
+
+### RETIRE directly
 
 For each `RETIRE` verdict it reads the worktree again twice, once before closing terminals and once right before the removal (a changed id, branch, tip, connected terminal, a terminal to close that was not planned or changed its connection, or any new blocker refuses it). The re-read asks git first and Orca's terminal and agent lists after, so a worker that started meanwhile is seen; Orca itself refuses to remove a worktree it cannot prove idle unless forced, and this tool never forces, then:
 

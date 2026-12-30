@@ -1,13 +1,14 @@
 /**
  * Retiring finished worker worktrees: the one deterministic judgement (the checks of the
  * `cleanup-merged-worktree` skill, as code) and the words of its report. Pure: every fact comes in as
- * data, and `src/worktree-retire-run.ts` does the reading and the acts. No LLM is involved anywhere.
+ * data, and `src/worktree-retire-run.ts` does the reading and the acts.
  *
  * A worktree is retired only when nothing blocks it. Every blocker is reported with a code, never
  * only the first, and a fact that was not read blocks (`git-unread`, `base-unverified`, `asks-unread`).
  */
 import { createHash } from 'node:crypto'
 import path from 'node:path'
+import { holdFact, holdReason, type HoldsRead } from './driver-facts'
 
 /** Repositories never retired without an explicit override (Jody's list). Compared without regard to case. */
 export const PROTECTED_REPOS: readonly string[] = ['ITMC', 'ITMCOld', 'NASDTEC', 'mars_demo']
@@ -21,11 +22,22 @@ export const DEFAULT_QUIET_MS = 24 * 3600 * 1000
 export interface AgentRow {
   state: string
   live: boolean
+  address?: string
+  sessionId?: string
+  paneKey?: string
+}
+
+/** The session asked to run cleanup-merged-worktree. A terminal handle alone can be reused. */
+export interface CleanupSession {
+  address: string
+  sessionId: string
+  paneKey?: string
 }
 
 export interface WorktreeRow {
   /** Orca's full instance id (`repoId::path`): the exact selector for removal. */
   id: string
+  instanceId?: string
   path: string
   repo: string
   name: string
@@ -95,6 +107,8 @@ export interface ReviewRecord {
 }
 
 export interface RetireFacts {
+  /** The driver's pauses and owner questions, including those bound to an earlier handle. */
+  sessionHolds?: HoldsRead
   worktrees: WorktreeRow[]
   terminals: TerminalRow[]
   /** By worktree path: the git view, or why there is none. */
@@ -139,6 +153,8 @@ export interface Verdict {
   closeConnected: string[]
   /** Connected terminals left alone; Orca stops them with the worktree. */
   connected: string[]
+  /** The skill owns the whole cleanup in this case. Mentat sends one message and removes nothing. */
+  cleanup?: CleanupSession
   /** How a detached worktree counts as finished review work: by its record, or because the request names it. Null for any other. */
   review: 'record' | 'named' | null
   /** Untracked and ignored paths to move out before removal (a review worktree only); empty for a keep. */
@@ -266,8 +282,39 @@ function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
   return out
 }
 
-/** Judges one worktree. Never throws. */
-export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
+/** Only a session Orca identifies as an agent can receive the skill. A shell title is no evidence. */
+function cleanupSession(facts: RetireFacts, w: WorktreeRow, add: (code: string, text: string) => void): CleanupSession | undefined {
+  const candidates = w.agents.filter((a) => a.live || a.address !== undefined)
+  if (!candidates.length) return
+  const { address, sessionId, paneKey, live } = candidates[0]
+  if (candidates.length !== 1 || !address || !sessionId || !/^[\w-]+$/.test(sessionId)) {
+    add('cleanup-session', 'cannot identify exactly one session to run cleanup-merged-worktree')
+    return
+  }
+  const terminals = facts.terminals.filter((t) => t.handle === address)
+  const terminal = terminals.length === 1 ? terminals[0] : undefined
+  const valid = address === `orca_session_id:${sessionId}`
+    ? !live
+    : /^term_[\w-]+$/.test(address) && live && terminal?.connected && !terminal.orphaned && sameFolder(terminal.worktreePath, w.path)
+  if (!valid || facts.worktrees.some((other) => other !== w && other.agents.some((a) => a.address === address || a.sessionId === sessionId))) {
+    add('cleanup-session', 'the session address cannot be verified for this worktree')
+    return
+  }
+  if (!facts.asksRead) add('asks-unread', 'open asks could not be read')
+  else if (facts.pendingAskHandles.has(address)) add('open-ask', 'the cleanup session has an open ask')
+  if (facts.sessionHolds) {
+    const identity = {
+      key: `local:${sessionId}`, host: 'local', sessionId, paneKey, project: w.repo, worktreePath: w.path,
+      ...(live ? { kind: 'terminal' as const, handle: address } : { kind: 'chat' as const })
+    }
+    const problem = 'error' in facts.sessionHolds ? 'session holds could not be read' : holdReason(holdFact(identity, facts.sessionHolds.sources))
+    if (problem) add('hold', problem)
+  }
+  return { address, sessionId, paneKey }
+}
+
+/** The driver can attest to one finished session only. It grants none of the owner's other overrides. */
+export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddress?: string): Verdict {
   const reasons: Reason[] = []
   const add = (code: string, text: string): void => {
     if (!reasons.some((r) => r.code === code)) reasons.push({ code, text })
@@ -313,9 +360,7 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
       close.push(t.handle)
       continue
     }
-    // A connected terminal, whatever its title or its orphan flag: only a worktree named finished may lose it,
-    // and a review worktree with a record only its Setup shell.
-    const mayClose = finished || (review === 'record' && t.title === SETUP_TITLE)
+    const mayClose = finished || (review === null && t.handle === finishedAddress) || (review === 'record' && t.title === SETUP_TITLE)
     if (!mayClose) add('live-agent', `connected terminal ${t.handle} (name the worktree in finished to retire it)`)
     else if (!facts.asksRead) add('asks-unread', 'open asks could not be read')
     else if (facts.pendingAskHandles.has(t.handle)) add('open-ask', `terminal ${t.handle} has an open ask`)
@@ -326,8 +371,10 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
     }
     else connected.push(t.handle)
   }
+  const cleanup = review === null && !reasons.length ? cleanupSession(facts, w, add) : undefined
+  if (cleanup && g && !('error' in g) && g.base !== 'main') add('cleanup-base', 'cleanup-merged-worktree requires a merge into main')
   const keep = reasons.length > 0
-  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit) }
+  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit), ...(!keep && cleanup ? { cleanup } : {}) }
 }
 
 /** The folder a terminal title names when it is a workspace folder (`user@host:~/…/workspaces/<repo>/<name>`), as `<repo>/<name>`; null for any other title. */
@@ -366,6 +413,7 @@ export function planRetirement(facts: RetireFacts): Plan {
 /** What a retirement is bound to besides the verdict: the exact worktree, its branch and the commit. */
 export interface PlannedIdentity {
   id: string
+  instanceId?: string
   branch: string
   tip: string
 }
@@ -377,7 +425,7 @@ export function planFingerprint(plan: Plan, who: ReadonlyMap<string, PlannedIden
       .filter((v) => v.verdict === 'retire')
       .map((v) => {
         const i = who.get(v.path)
-        return `retire ${v.path} ${i?.id ?? ''} ${i?.branch ?? ''} ${i?.tip ?? ''} ${[...v.closeTerminals].sort().join(',')}|${[...v.closeConnected].sort().join(',')}|${[...v.connected].sort().join(',')}|${v.review ?? ''}|${createHash('sha256').update([...v.moveEntries].sort().join('\0')).digest('hex').slice(0, 12)}`
+        return JSON.stringify(['retire', v.path, i?.id, i?.instanceId, i?.branch, i?.tip, [...v.closeTerminals].sort(), [...v.closeConnected].sort(), [...v.connected].sort(), v.review, [...v.moveEntries].sort(), v.cleanup])
       }),
     ...plan.orphans.map((o) => `orphan ${o.handle}`)
   ].sort()
@@ -403,6 +451,7 @@ export function parseWorktrees(raw: unknown): WorktreeRow[] {
     if (!Array.isArray(w.agents) || w.agents.some((a) => !isRecord(a) || typeof a.state !== 'string')) throw new Error(`worktree ${w.path}: agents are missing or have no state`)
     return {
       id: w.worktreeId,
+      instanceId: text(w.worktreeInstanceId) || undefined,
       path: w.path,
       repo: w.repo,
       name: w.displayName,
@@ -410,7 +459,12 @@ export function parseWorktrees(raw: unknown): WorktreeRow[] {
       isMain: w.isMainWorktree,
       isArchived: w.isArchived,
       kind: w.workspaceKind,
-      agents: (w.agents as Record<string, unknown>[]).map((a) => ({ state: a.state as string, live: a.hasLivePty === true }))
+      agents: (w.agents as Record<string, unknown>[]).map((a) => ({
+        state: a.state as string, live: a.hasLivePty === true,
+        ...(a.address != null ? { address: text(a.address) } : {}),
+        ...(a.orcaSessionId != null ? { sessionId: text(a.orcaSessionId) } : {}),
+        ...(a.paneKey != null ? { paneKey: text(a.paneKey) } : {})
+      }))
     }
   })
 }
@@ -437,6 +491,7 @@ export function renderPlan(plan: Plan, options: { apply: boolean }): string {
   const lines = plan.verdicts.map((v) => {
     const key = `${v.repo}/${v.name}`
     if (v.verdict === 'retire') {
+      if (v.cleanup) return `SEND   ${key} (${v.branch}) — run cleanup-merged-worktree in ${v.cleanup.address}`
       const extra = [v.closeTerminals.length ? `close ${v.closeTerminals.length} terminal(s)` : '', v.connected.length ? `Orca will stop connected ${v.connected.join(', ')}` : ''].filter(Boolean)
       if (v.moveEntries.length) extra.push(`move ${v.moveEntries.length} untracked/ignored path(s) to the review queue first`)
       return `RETIRE ${key} (${v.branch || (v.review === 'record' ? 'detached, review record' : 'detached, named')})${extra.length ? ' — ' + extra.join('; ') : ''}`
@@ -444,8 +499,10 @@ export function renderPlan(plan: Plan, options: { apply: boolean }): string {
     return `KEEP   ${key} — ${v.reasons.map((r) => `${r.code}: ${r.text}`).join('; ')}`
   })
   for (const o of plan.orphans) lines.push(`ORPHAN ${o.handle} — ${o.title} (its worktree is gone; closed on apply)`)
-  const n = plan.verdicts.filter((v) => v.verdict === 'retire').length
-  lines.push(options.apply ? `Applying: ${n} worktree(s) to retire.` : `Dry run: nothing was changed. ${n} worktree(s) would be retired; run again with apply to do it.`)
+  const n = plan.verdicts.filter((v) => v.verdict === 'retire' && !v.cleanup).length
+  const sends = plan.verdicts.filter((v) => v.cleanup).length
+  const actions = `${n} worktree(s) to retire directly, ${sends} cleanup request(s) to send`
+  lines.push(options.apply ? `Applying: ${actions}.` : `Dry run: nothing was changed. ${actions}. Run again with apply to proceed.`)
   return lines.join('\n')
 }
 

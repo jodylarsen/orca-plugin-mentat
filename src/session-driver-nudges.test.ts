@@ -123,7 +123,7 @@ describe('nudge text', () => {
   it('continues an interrupted turn, with the pipeline step when there is one', () => {
     assert.match(interruptedStep(null).instruction, /cut off \(restart, error or limit\)\. Continue from where you stopped$/)
     assert.match(interruptedStep(pushStep('fix-x')).instruction, /After that: push/)
-    assert.match(exitRoutineStep().instruction, /exit routine/)
+    assert.match(exitRoutineStep('a'.repeat(40)).instruction, /exit routine/)
   })
 })
 

@@ -106,6 +106,12 @@ function namesOf(a: Json, handle: string | undefined): Pick<SessionIdentity, 'ha
   return { ...(handle ? { handle } : {}), ...(agent ? { agent } : {}), ...(label ? { label } : {}), ...(paneKey ? { paneKey } : {}) }
 }
 
+/** How Orca addresses the session, or null when it has no address. */
+export function addressOf({ kind, handle, sessionId }: SessionIdentity): string | null {
+  if (kind === 'terminal') return handle || null
+  return sessionId ? `orca_session_id:${sessionId}` : null
+}
+
 /**
  * Who a session is. Null when Orca gives no session ID (a terminal agent before its first report),
  * no worktree path or no project.

@@ -12,12 +12,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
 import { coordinatorLinks, readPages, RUN_LIST_ARGS, WORKER_LIST_ARGS, type CoordinatorLinks } from './coordinator-links'
-import { collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
+import { addressOf, collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
 import { createPrFactCache, reviewFactFor, type CachedPrLookup } from './driver-forge'
 import { createForgeMeter, type ForgeMeter } from './driver-forge-reads'
 import { nodeGitRunner } from './driver-git'
 import { heldWithoutMemory, withHeldSessions, type HeldNow } from './driver-held-sessions'
 import { collectHoldSources } from './driver-hold-sources'
+import type { FactDeps } from './driver-pass-facts'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import { isRepoExcluded } from './driver-project-names'
 import { splitExclusions } from './driver-shared-names'
@@ -25,7 +26,7 @@ import { createDriverService, type DriverService, type OwnerResult } from './dri
 import { driverSettingsFrom, isDriverMode } from './driver-settings'
 import { errorText } from './driver-scrub'
 import { driverPaths, writeJsonAtomic } from './driver-store'
-import type { DriverMode, SessionIdentity } from './driver-types'
+import type { DriverMode } from './driver-types'
 import { findSupervisor } from './driver-supervisor'
 import { runTestCommand } from './pr-lifecycle-test'
 import { configProblems, PR_REVIEW_CONFIG_FILE, readPrReviewConfig, readTokenFile, type FetchFn, type PrReviewConfig } from './pr-review'
@@ -38,6 +39,7 @@ const REVIEW_RUNS_DIR = 'pr-review'
 const MAX_DETAIL_CHARS = 200
 
 export interface DriverWiringDeps {
+  retirementProblem?: FactDeps['retirementProblem']
   settings: () => PluginSettings
   paths: () => SupervisorPaths
   cli: CliRunner
@@ -205,12 +207,6 @@ export function reviewRunsDir(stateDir: string): string | null {
 
 const NO_SENDER = 'there is no supervisor session to send the message as'
 
-/** How Orca addresses the session, or null when it has no address. */
-function addressOf({ kind, handle, sessionId }: SessionIdentity): string | null {
-  if (kind === 'terminal') return handle || null
-  return sessionId ? `orca_session_id:${sessionId}` : null
-}
-
 /** An answer from Orca that still leaves open whether the message was delivered. */
 const OPEN_ANSWER_RE = /time[d_ -]*out|unknown|pending|in[_ -]progress|unreachable|unavailable|disconnected|connection|interrupted/i
 
@@ -279,6 +275,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       roles: supervisor.roles,
       coordinators: () => readCoordinators(deps),
       holds: (lists, repoNames) => readHolds(deps, lists, repoNames),
+      retirementProblem: deps.retirementProblem,
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
     sendNudge: (request) => sendDriverNudge({ cli: deps.cli, supervisorHandle: supervisor.sender }, request),

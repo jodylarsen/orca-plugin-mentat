@@ -12,13 +12,14 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type { FactDeps } from './driver-pass-facts'
 import { nodeGitRunner, type GitRunner } from './driver-git'
 import { errorText } from './driver-scrub'
 import { callerProblem } from './setting-change'
 import { readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
 import { DEFAULT_QUIET_MS, parseWorktrees } from './worktree-retire'
 import { readGitView } from './worktree-retire-git'
-import { checkRequest, runRetirement, type RetireDeps, type RetireOutcome, type RetireRequest } from './worktree-retire-run'
+import { checkRequest, retirementProblem, runRetirement, type RetireDeps, type RetireOutcome, type RetireRequest } from './worktree-retire-run'
 import { moveToQueue } from './worktree-review-move'
 import { REVIEW_RECORD_DIR, checkRecordInput, ensureMarker, readReviewRecords, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
 
@@ -29,6 +30,8 @@ export type RetireAnswer = ({ ok: boolean } & RetireOutcome) | { ok: false; erro
 
 export interface RetireServiceDeps {
   cli: CliRunner
+  supervisorHandle?: RetireDeps['supervisorHandle']
+  sessionHolds?: RetireDeps['sessionHolds']
   paths: SupervisorPaths
   /** The user's home folder; the backlog is `<home>/reports/orca-backlog.md`. */
   home?: string
@@ -91,6 +94,8 @@ export interface ScheduledRun {
 }
 
 export type RetireHandler = ((input: unknown, context: unknown) => Promise<RetireAnswer>) & {
+  /** The driver's read-only check of one session, never a batch apply. */
+  retirementProblem: NonNullable<FactDeps['retirementProblem']>
   /** One run of the schedule: plans review worktrees only and applies exactly that plan. No caller and no owner's list. */
   /** `stillEnabled` is asked again before the apply, so a setting turned off while the plan was made stops the run. */
   runScheduled: (stillEnabled?: () => boolean) => Promise<ScheduledRun>
@@ -105,6 +110,8 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
   let lastApplyTrouble = ''
   const run: RetireDeps = {
     cli: deps.cli,
+    supervisorHandle: deps.supervisorHandle,
+    sessionHolds: deps.sessionHolds,
     git: deps.git ?? nodeGitRunner,
     gitView: deps.gitView ?? readGitView,
     realPath: deps.realPath ?? ((p) => fs.realpathSync.native(p)),
@@ -182,7 +189,16 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
       running = false
     }
   }
-  return Object.assign(handler, { runScheduled })
+  const checkSession: RetireHandler['retirementProblem'] = async (who, branch, tip) => {
+    if (running) return 'another retirement run is in progress'
+    running = true
+    try {
+      return await retirementProblem(run, who, branch, tip)
+    } finally {
+      running = false
+    }
+  }
+  return Object.assign(handler, { runScheduled, retirementProblem: checkSession })
 }
 
 export type RecordAnswer = { ok: true; file: string } | { ok: false; error: string }
