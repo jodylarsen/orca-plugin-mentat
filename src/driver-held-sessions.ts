@@ -202,7 +202,7 @@ function boundHolds(sources: HoldSources, known: HeldSessions, seen: readonly Se
 }
 
 /** The project of the session at a handle, as a pause of it is stored. One in no repository is under a node the mind map made up. */
-export function projectsByHandle({ agents, terminals }: SessionLists): (handle: string) => string[] {
+function projectsByHandle({ agents, terminals }: SessionLists): (handle: string) => string[] {
   const listed = new Map(
     agents.flatMap((agent): Array<[string, string[]]> => {
       const terminal = terminalOf(agent, terminals)
@@ -216,7 +216,7 @@ export function projectsByHandle({ agents, terminals }: SessionLists): (handle: 
 }
 
 /** What is remembered, brought in line with the holds that are stored now. */
-function remember(stateDir: string, sources: HoldSources, lists: SessionLists): HeldMemory {
+function remember(stateDir: string, sources: HoldSources, lists: SessionLists, preview: boolean): HeldMemory {
   const before = readMemory(stateDir)
   const { whole, holds: known } = before
   const projects = [...sources.pausedProjects].map((slug): [string, HeldEntry] => [PROJECT_PREFIX + slug, PROJECT_ENTRY])
@@ -225,7 +225,7 @@ function remember(stateDir: string, sources: HoldSources, lists: SessionLists): 
   // Also when nothing is held: a memory that is not whole means that nobody knows.
   const coordinators = lists.coordinators ? withProjects(lists.coordinators, projectsByHandle(lists)) : before.coordinators
   const memory = { whole: whole || !sources.unread, holds: next, coordinators }
-  if (!isSame || memory.whole !== whole || !isDeepStrictEqual(coordinators, before.coordinators)) writeMemory(stateDir, memory)
+  if (!preview && (!isSame || memory.whole !== whole || !isDeepStrictEqual(coordinators, before.coordinators))) writeMemory(stateDir, memory)
   return memory
 }
 
@@ -259,8 +259,8 @@ export interface HeldNow {
  * were lifted are forgotten; without it what is remembered is used. A source that was not read counts as
  * it is remembered. Throws when the memory cannot be read or written.
  */
-export function withHeldSessions(stateDir: string, sources: HoldSources, lists?: SessionLists): HeldNow {
-  const memory = lists ? remember(stateDir, sources, lists) : readMemory(stateDir)
+export function withHeldSessions(stateDir: string, sources: HoldSources, lists?: SessionLists, preview = false): HeldNow {
+  const memory = lists ? remember(stateDir, sources, lists, preview) : readMemory(stateDir)
   return { sources: joined(sources, memory), whole: memory.whole || !sources.unread }
 }
 

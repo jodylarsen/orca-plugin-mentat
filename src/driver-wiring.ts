@@ -11,17 +11,17 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
-import { withProjects, coordinatorLinks, readPages, RUN_LIST_ARGS, WORKER_LIST_ARGS, type CoordinatorLinks } from './coordinator-links'
-import { addressOf, collectRoleSources, createProtectedMemory, listSessions, ownStateOf, readOpenDrafts, readTextIfPresent, roleFact, sessionIdentity, terminalOf, type HoldSources, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
+import { coordinatorLinks, readPages, RUN_LIST_ARGS, WORKER_LIST_ARGS, type CoordinatorLinks } from './coordinator-links'
+import { addressOf, holdFact, holdReason, collectRoleSources, createProtectedMemory, listSessions, ownStateOf, readOpenDrafts, readTextIfPresent, roleFact, sessionIdentity, terminalOf, type HoldSources, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
 import { createPrFactCache, reviewFactFor, type CachedPrLookup } from './driver-forge'
 import { createForgeMeter, type ForgeMeter } from './driver-forge-reads'
 import { nodeGitRunner } from './driver-git'
-import { projectsByHandle, heldWithoutMemory, withHeldSessions, type HeldNow } from './driver-held-sessions'
+import { heldWithoutMemory, withHeldSessions, type HeldNow } from './driver-held-sessions'
 import { collectHoldSources } from './driver-hold-sources'
-import { mergesOfOthers, type FactDeps } from './driver-pass-facts'
+import type { FactDeps } from './driver-pass-facts'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import { canonicalPath, LOCAL_HOST } from './driver-place'
-import { isRepoExcluded } from './driver-project-names'
+import { isRepoExcluded, readRepoNames } from './driver-project-names'
 import { splitExclusions } from './driver-shared-names'
 import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
 import { driverSettingsFrom, isDriverMode } from './driver-settings'
@@ -35,7 +35,7 @@ import { runTestCommand } from './pr-lifecycle-test'
 import { configProblems, PR_REVIEW_CONFIG_FILE, readPrReviewConfig, readTokenFile, type FetchFn, type PrReviewConfig } from './pr-review'
 import type { PluginSettings } from './protocol'
 import { parseSupervisorTarget } from './supervisor-target'
-import { getBriefingStatuses, OrcaCliError, readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
+import { getBriefingStatuses, sendRefused, readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
 
 /** Where `mentat-pr-review` writes its runs, inside the state folder. */
 const REVIEW_RUNS_DIR = 'pr-review'
@@ -122,32 +122,52 @@ function checkProjectList(paths: SupervisorPaths): void {
 export async function retirementHolds(deps: RoleDeps): Promise<NonNullable<RetireFacts['sessionHolds']>> {
   const listing = await listSessions(deps.cli)
   if (!listing.ok) return { error: listing.reason }
-  const [roles, links] = await Promise.all([readRoles(deps, listing, undefined, true), readCoordinators(deps)])
-  if (links === null) return { error: 'unknown coordinators' }
-  const holds = readHolds(deps)
-  if ('error' in holds) return holds
-  if (!links && (holds.sources.pausedAgents.size || holds.sources.pausedProjects.size)) return { error: 'pauses changed' }
-  const { records, errors } = listRecords(driverPaths(deps.paths().stateDir), null)
-  if (errors.length) return { error: 'unreadable driver records' }
   const sessions = listing.agents.flatMap((agent) => {
     const identity = sessionIdentity(agent, terminalOf(agent, listing.terminals), LOCAL_HOST)
     return identity ? [{ identity, agent }] : []
   })
-  const sources = links ? { ...holds.sources, coordinators: withProjects(links, projectsByHandle(listing)) } : holds.sources
+  const [roles, links, repos] = await Promise.all([
+    readRoles(deps, listing, undefined, true), readCoordinators(deps), readRepoNames(deps.cli, sessions.map((s) => s.identity.project))
+  ])
+  if (!repos.ok) return { error: repos.reason }
+  const holds = readHolds(deps, { ...listing, coordinators: links }, repos.names, true)
+  if ('error' in holds) return holds
+  const { sources } = holds
+  if (!links && (sources.pausedAgents.size || sources.pausedProjects.size)) return { error: 'pauses changed' }
+  const { records, errors } = listRecords(driverPaths(deps.paths().stateDir), null)
+  if (errors.length) return { error: `unreadable driver record: ${errorText(errors[0]).slice(0, 200)}` }
+  const occupied = new Set(sessions.map(({ identity }) => canonicalPath(identity.worktreePath)))
+  const unacknowledged = new Set<string>()
+  const exits = new Set<string>()
+  const exitKey = (folder: string, branch: string, tip: string) => JSON.stringify([folder, branch, tip])
+  for (const record of records) {
+    const waiting = new Set(openMerges(record).map((m) => m.workKey))
+    for (const work of [record.work, ...(record.pastWork ?? []).map((p) => p?.work)]) {
+      if (work?.exitAskedTip) exits.add(exitKey(canonicalPath(work.worktreePath), work.branch, work.exitAskedTip))
+      if (work && waiting.has(work.key)) unacknowledged.add(canonicalPath(work.worktreePath))
+    }
+  }
   return {
     sources,
+    requested: (folder, branch, tip) => exits.has(exitKey(folder, branch, tip)),
+    sessionlessProblem: (folder) => {
+      if (occupied.has(folder)) return 'a session is now listed in the worktree'
+      return unacknowledged.has(folder) ? 'a merge awaits acknowledgement' : null
+    },
     problem: (who, branch, tip) => {
       const role = roleFact(who, roles)
       if (role.supervisor || role.question || role.briefing || role.unknown) return 'a protected or unknown session role'
       const own = records.find((r) => r.key === who.key)
-      if ((own && openMerges(own).length) || mergesOfOthers(who, records).length) return 'a merge awaits acknowledgement'
+      if ((own && openMerges(own).length) || unacknowledged.has(who.worktreePath)) return 'a merge awaits acknowledgement'
       if (own?.intent || (own?.work?.branch === branch && own.work.exitAskedTip === tip)) return 'driver action pending or cleanup already requested'
       const current = sessions.filter((s) => s.identity.key === who.key)
       if (current.length !== 1 || ownStateOf(current[0].agent) !== 'done') return 'the cleanup session is no longer finished'
       const { identity } = current[0]
-      if (identity.project !== who.project || addressOf(identity) !== addressOf(who) || (who.paneKey && who.paneKey !== identity.paneKey) ||
-          canonicalPath(identity.worktreePath) !== canonicalPath(who.worktreePath)) return 'the cleanup session moved'
-      return null
+      const folder = canonicalPath(who.worktreePath)
+      if (sessions.some((s) => s.identity.key !== who.key && canonicalPath(s.identity.worktreePath) === folder)) return 'another session is in the worktree'
+      if (identity.project !== who.project || addressOf(identity) !== addressOf(who) || who.paneKey !== identity.paneKey ||
+          canonicalPath(identity.worktreePath) !== folder) return 'the cleanup session moved'
+      return holdReason(holdFact(identity, sources))
     }
   }
 }
@@ -188,14 +208,14 @@ export function holdsAsStored(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>
  * Every hold, bound to the sessions it is for. `lists`: a complete listing, from which holds learn that.
  * `repoNames`: of a group with one left, that one's questions are read, though its name is like an excluded one's.
  */
-export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, lists?: SessionLists, repoNames?: readonly string[]): HoldsRead {
+export function readHolds(deps: Pick<DriverWiringDeps, 'settings' | 'paths'>, lists?: SessionLists, repoNames?: readonly string[], preview = false): HoldsRead {
   const { stateDir } = deps.paths()
   const stored = readStoredHolds(deps, repoNames)
   const problem = 'error' in stored ? stored.error : undefined
   const found = 'error' in stored ? stored.read : stored.sources
   const notKnown = (error: string, { sources, whole }: HeldNow): HoldsRead => ({ error, remembered: sources, ...(whole ? {} : { partly: true as const }) })
   try {
-    const held = withHeldSessions(stateDir, found, lists)
+    const held = withHeldSessions(stateDir, found, lists, preview)
     // A paused session may have workers nobody knows of: they are held too.
     if (lists?.coordinators === null) return notKnown(problem ?? 'whose workers the paused sessions have: Orca did not say', { ...held, whole: false })
     return problem === undefined ? { sources: held.sources } : notKnown(problem, held)
@@ -248,9 +268,6 @@ export function reviewRunsDir(stateDir: string): string | null {
 
 const NO_SENDER = 'there is no supervisor session to send the message as'
 
-/** An answer from Orca that still leaves open whether the message was delivered. */
-const OPEN_ANSWER_RE = /time[d_ -]*out|unknown|pending|in[_ -]progress|unreachable|unavailable|disconnected|connection|interrupted/i
-
 const shortText = (err: unknown): string => errorText(err).replace(/\s+/g, ' ').slice(0, MAX_DETAIL_CHARS)
 
 const requestIdOf = (reply: unknown): string | undefined => {
@@ -276,7 +293,7 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
     const requestId = requestIdOf(await deps.cli(args, { stdin: request.body }))
     return { result: 'sent', ...(requestId ? { requestId } : {}) }
   } catch (err: unknown) {
-    const refused = err instanceof OrcaCliError && !OPEN_ANSWER_RE.test(`${err.code} ${err.message}`)
+    const refused = sendRefused(err)
     return { result: refused ? 'failed' : 'unknown', detail: shortText(err) }
   }
 }

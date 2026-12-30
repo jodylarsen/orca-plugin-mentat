@@ -38,6 +38,7 @@ function deps(over: Over = {}): { d: RetireDeps; calls: Calls } {
       const key = args.slice(0, 2).join(' ')
       if (over.fail && args.join(' ').includes(over.fail)) throw new Error('refused by Orca')
       if (key === 'worktree ps') return over.ps ?? ps([WT_A, WT_B, WT_ME])
+      if (key === 'terminal read') return { terminal: { source: 'screen' } }
       if (key === 'terminal list') return { terminals: typeof over.terminals === 'function' ? over.terminals() : (over.terminals ?? []) }
       if (key === 'orchestration inbox') {
         if (over.inbox instanceof Error) throw over.inbox
@@ -136,6 +137,13 @@ describe('the driver retirement check', () => {
     }
   })
 
+  it('treats an empty pane as absent and checks any non-empty pane', async () => {
+    for (const paneKey of ['', '   ', 'different']) {
+      const { d } = deps({ ps: ps([{ ...WT_A, agents: [{ ...OWNER, paneKey }] }]), terminals: [LIVE_A] })
+      assert.equal(await retirementProblem(d, who, 'a', TIP) === null, paneKey !== 'different')
+    }
+  })
+
   it('does not use a paired host listing to address a local terminal', async () => {
     const { d } = deps({ ps: ps([{ ...owned, hostId: 'remote' }]), terminals: [LIVE_A] })
     await assert.rejects(retirementProblem(d, who, 'a', TIP), /local/)
@@ -208,6 +216,30 @@ describe('runRetirement', () => {
       assert.match(out.report, /KEEP\s+p\/a/)
       assert.ok(!calls.cli.some((c) => ['send', 'close', 'rm'].includes(c[1])))
     }
+  })
+
+  it('holds a terminal with a draft or unreadable screen, including a draft added after planning', async () => {
+    for (const screen of [{ source: 'screen', draft: 'unfinished' }, {}]) {
+      const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [OWNER] }, WT_ME]), terminals: [LIVE_A] })
+      const cli = d.cli
+      let reads = 0
+      d.cli = async (args) => args[1] === 'read' && ++reads === 3 ? { terminal: screen } : cli(args)
+      const out = await apply(d, { finished: ['p/a'] })
+      assert.match(out.report, /changed since the plan: draft/)
+      assert.ok(!calls.cli.some((a) => ['send', 'rm', 'close'].includes(a[1])))
+    }
+  })
+
+  it('keeps unrelated local work when a listing also contains a paired host', async () => {
+    const { d } = deps({ ps: ps([WT_A, { ...WT_A, hostId: 'paired' }, WT_ME]), terminals: [{ ...LIVE_A, hostId: 'paired' }] })
+    assert.match((await dry(d)).report, /RETIRE p\/a/)
+  })
+
+  it('holds a sessionless worktree with a receipt until explicitly named finished', async () => {
+    const { d } = deps({ ps: ps([WT_A, WT_ME]) })
+    d.cleanupRequested = () => true
+    assert.match((await dry(d)).report, /KEEP.*cleanup-requested/)
+    assert.match((await dry(d, { finished: ['p/a'] })).report, /RETIRE p\/a/)
   })
 
   it('leaves the session and all terminals alone on an absent sender, self-send, refusal or missing receipt', async () => {

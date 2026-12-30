@@ -43,9 +43,9 @@ The separate hourly job still handles only recorded detached reviews.
 | `open-ask`, `asks-unread` | a connected terminal is named in an open owner question (`orchestration inbox --pending-questions`), or those could not be read, are malformed, or may be cut at the limit |
 | `cleanup-session` | a merged worktree has multiple sessions, or Orca cannot verify the agent's address in that worktree |
 | `cleanup-base` | the skill requires a merge into `main` and the verified base differs |
-| `cleanup-requested` | the command already requested cleanup for this worktree instance, branch and tip, or delivery is uncertain |
+| `cleanup-requested` | Mentat already requested cleanup for this worktree instance, branch and tip, or delivery is uncertain |
 
-Orca's lists must be whole and well formed: a missing repository, name, branch, kind, `isArchived`, `isMainWorktree`, `connected`, `orphaned`, worktree path (except of an orphan), `agents` or state field, a truncated worktree or terminal list, or one at its limit, stops the run, because a missing field is no evidence that nothing is running.
+Mentat requests local lists and ignores rows explicitly marked as belonging to another host. Orca's lists must be whole and well formed: a missing repository, name, branch, kind, `isArchived`, `isMainWorktree`, `connected`, `orphaned`, worktree path (except of an orphan), `agents` or state field, a truncated worktree or terminal list, or one at its limit, stops the run, because a missing field is no evidence that nothing is running.
 
 ## What it does on apply
 
@@ -53,13 +53,13 @@ Orca's lists must be whole and well formed: a missing repository, name, branch, 
 
 The dry run identifies the local recipient from `worktree ps`. A terminal agent needs a matching connected terminal and the worktree must be named in `finished`. A chat has its own `orca_session_id:` address. The plan binds the address, session ID and pane to the worktree instance, branch and commit. A session without a usable address stays put.
 
-The command checks for protected roles, pauses (including a coordinator's pause), open questions, and merges awaiting acknowledgement in the session or its worktree. A pending driver action or a recorded exit request for this tip also holds the handoff. An explicit apply works when the driver is off. Only automatic nudges depend on driver mode, idle time and mail budgets.
+The command checks for other sessions, unsent terminal drafts, protected roles, pauses (including a coordinator's pause), open questions, and merges awaiting acknowledgement in the session or its worktree. A pending driver action or a recorded exit request for this tip also holds the handoff. An explicit apply works when the driver is off. Only automatic nudges depend on driver mode, idle time and mail budgets.
 
 On apply, Mentat checks the plan hash, reads git and Orca again, and sends one Orca handoff from the supervisor to that session. The [shared cleanup skill](../agent-plugin/mentat/skills/cleanup-merged-worktree/SKILL.md) verifies the merge and ownership, updates memories, backlog, and tickets, preserves local files and performs the final removal. A readiness check stays read-only. A required update that fails stops cleanup. Ticket closure needs separate authorization.
 
 `SENT` means Orca accepted the message. The result includes `sent.to` and `sent.messageId`. Only a confirmed direct removal sets `removed`. A session can decline or fail the skill after a successful send.
 
-Just before a command sends, it creates an empty file under `<stateDir>/cleanup-requests/` keyed by worktree ID, instance, branch and tip. This holds further requests from either path even after a restart or a lost receipt. On send failure, check the session and live worktree list. Resolve any blocker and finish the skill in that session. Mentat leaves the terminals and worktree intact.
+Just before a command sends, it creates an empty file under `<stateDir>/cleanup-requests/` keyed by worktree ID, instance, branch and tip. A definite refusal releases the claim. A lost receipt keeps it. The command also checks the driver’s recorded exit requests, even after the session disappears. If delivery is uncertain, check the session and live worktree list. Resolve any blocker and finish the skill in that session. When no agent or connected terminal remains, explicitly naming the worktree in `finished` allows a new direct retirement plan after the other checks pass.
 
 ### RETIRE directly
 

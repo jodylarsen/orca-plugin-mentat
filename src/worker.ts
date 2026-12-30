@@ -670,7 +670,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   const retireWorktrees = createRetireService({
     cli, paths: basePaths, logError, quietHours: () => settings.retireReviewQuietHours ?? 24,
     supervisorHandle: sessionSources.supervisorHandle,
-    sessionHolds: (caller) => caller === 'driver' ? readHolds(sessionSources) : retirementHolds(sessionSources)
+    sessionHolds: (caller, repos) => caller === 'driver' ? readHolds(sessionSources, undefined, repos) : retirementHolds(sessionSources)
   })
 
   /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */

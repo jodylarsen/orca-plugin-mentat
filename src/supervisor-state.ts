@@ -200,6 +200,13 @@ export class OrcaCliError extends Error {
   }
 }
 
+/** An answer from Orca that still leaves open whether the message was delivered. */
+const OPEN_ANSWER_RE = /time[d_ -]*out|unknown|pending|in[_ -]progress|unreachable|unavailable|disconnected|connection|interrupted/i
+
+export function sendRefused(err: unknown): boolean {
+  return err instanceof OrcaCliError && !OPEN_ANSWER_RE.test(`${err.code} ${err.message}`)
+}
+
 export const defaultCliRunner: CliRunner = async (args, options = {}) => {
   const cli = resolveOrcaCli()
   const timeoutMs = options.timeoutMs ?? 20000

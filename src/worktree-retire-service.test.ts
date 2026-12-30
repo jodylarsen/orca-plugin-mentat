@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { defaultPaths, readPausedState } from './supervisor-state'
+import { defaultPaths, OrcaCliError, readPausedState } from './supervisor-state'
 import { appendBacklogLine, createRetireService, readStoredHolds, RETIRE_HOLDS_FILE } from './worktree-retire-service'
 
 const dirs: string[] = []
@@ -19,7 +19,7 @@ const CLI_CONTEXT = { panel: { id: 'orca-cli', surface: 'panel' } }
 const TIP = 'a'.repeat(40)
 const MAIN = 'b'.repeat(40)
 
-function service(opts: { holds?: unknown; paused?: unknown; fail?: boolean; chat?: boolean } = {}) {
+function service(opts: { holds?: unknown; paused?: unknown; fail?: boolean; chat?: boolean; sendError?: Error } = {}) {
   const home = temp()
   const paths = defaultPaths(home)
   fs.mkdirSync(paths.stateDir, { recursive: true })
@@ -37,6 +37,7 @@ function service(opts: { holds?: unknown; paused?: unknown; fail?: boolean; chat
     cli: async (args) => {
       calls.push(args)
       if (opts.fail) throw new Error('Orca is not running')
+      if (args[1] === 'send' && opts.sendError) throw opts.sendError
       if (args[1] === 'send') return { messageId: 'msg_chat' }
       if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [{ worktreeId: 'r::/w/p/a', path: '/w/p/a', repo: 'p', displayName: 'a', branch: 'refs/heads/a', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents }, { worktreeId: 'r::/w/me', path: '/w/me', repo: 'p', displayName: 'me', branch: 'refs/heads/me', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] }] }
       if (args[0] === 'terminal') return { terminals: [] }
@@ -77,6 +78,17 @@ describe('mentat.retireWorktrees', () => {
         const next = await handler({ callerPath: '/w/me' }, CLI_CONTEXT)
         assert.ok(next.ok && /KEEP.*already requested/.test(next.report))
       }
+    }
+  })
+
+  it('releases the receipt only for a definite refusal', async () => {
+    for (const error of [new OrcaCliError('refused', 'denied'), new OrcaCliError('timed out', 'timeout'), new Error('no reply')]) {
+      const { handler } = service({ chat: true, sendError: error })
+      const result = await handler({ callerPath: '/w/me', apply: true, planHash: await hashOf(handler) }, CLI_CONTEXT)
+      assert.equal(result.ok, false)
+      const plan = await handler({ callerPath: '/w/me' }, CLI_CONTEXT)
+      assert.ok(plan.ok)
+      assert.match(plan.report, error.message === 'refused' ? /SEND.*session1/ : /KEEP.*cleanup-requested/)
     }
   })
 

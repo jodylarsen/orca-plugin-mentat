@@ -169,7 +169,7 @@ describe('roles', () => {
 })
 
 describe('manual retirement between driver passes', () => {
-  const who = { ...TERMINAL, host: 'local', project: 'example', worktreePath: '/work/s1' }
+  const who = { ...TERMINAL, paneKey: 'tab-s1:leaf-s1', host: 'local', project: 'example', worktreePath: '/work/s1' }
   it('protects pending merges of this session and others, and does not repeat a delivered exit', async () => {
     for (const ci of ['failure', 'success'] as const) {
       const world = new FakeWorld()
@@ -181,6 +181,9 @@ describe('manual retirement between driver passes', () => {
       assert.ok('sources' in checks)
       assert.match(checks.problem?.(who, 'feat-x', TIP) ?? '', ci === 'failure' ? /awaits acknowledgement/ : /already requested/)
       if (ci === 'failure') {
+        world.sessions = []
+        const gone = await retirementHolds(deps)
+        assert.match(gone.sessionlessProblem?.(who.worktreePath) ?? '', /acknowledgement/)
         assert.match(checks.problem?.({ ...who, key: 'local:s2', sessionId: 's2' }, 'other', TIP) ?? '', /awaits acknowledgement/)
       }
     }
@@ -195,6 +198,52 @@ describe('manual retirement between driver passes', () => {
       const checks = await retirementHolds(deps)
       assert.equal(checks.problem?.(who, 'feat-x', TIP) === null, !Object.keys(over).length)
     }
+  })
+
+  it('stops when another session appears or a chat pane pause was missing from worktree ps', async () => {
+    const world = new FakeWorld()
+    world.add([session('s1'), tree()], [session('s2', { kind: 'chat', worktree: who.worktreePath, state: 'working' }), tree()])
+    const deps = wiring({ cli: world.cli })
+    assert.match((await retirementHolds(deps)).problem?.(who, 'feat-x', TIP) ?? '', /another session/)
+    world.sessions = [session('s1', { kind: 'chat', pane: 'p1' })]
+    fs.writeFileSync(deps.paths().pausedPath, JSON.stringify({ agents: ['agent:local:p1'] }))
+    const chat = { ...who, handle: undefined, kind: 'chat' as const, paneKey: undefined }
+    assert.ok((await retirementHolds(deps)).problem?.(chat, 'feat-x', TIP))
+  })
+
+  it('retains a pause bound to an earlier handle and reads questions without writing hold memory', async () => {
+    const world = new FakeWorld()
+    world.add([session('s1'), tree()])
+    const deps = wiring({ cli: world.cli })
+    const { pausedPath, plansDir } = deps.paths()
+    fs.writeFileSync(pausedPath, JSON.stringify({ agents: ['term_s1'] }))
+    fs.mkdirSync(path.join(plansDir, 'decisions'), { recursive: true })
+    fs.writeFileSync(path.join(plansDir, 'projects'), 'example\n')
+    fs.writeFileSync(path.join(plansDir, 'decisions', 'example.json'), '[]')
+    const { agents } = await world.cli(['agent', 'list'])
+    const { terminals } = await world.cli(['terminal', 'list'])
+    assert.ok('sources' in readHolds(deps, { agents, terminals }))
+    world.sessions = [session('s1', { handle: 'term_new' })]
+    const checks = await retirementHolds(deps)
+    assert.ok('sources' in checks)
+    assert.ok(holdFact({ ...who, handle: 'term_new' }, checks.sources).agentPaused)
+    const original = readHolds(deps)
+    assert.ok('sources' in original && !original.sources.pausedAgents.has('term_new'))
+  })
+
+  it('keeps the driver exit receipt after the recipient disappears', async () => {
+    const world = new FakeWorld()
+    world.add([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    const deps = wiring({ cli: world.cli })
+    await runDriverPass(passDeps(world, deps.paths().stateDir))
+    const occupied = await retirementHolds(deps)
+    assert.match(occupied.sessionlessProblem?.(who.worktreePath) ?? '', /session/)
+    world.sessions = []
+    const checks = await retirementHolds(deps)
+    assert.equal(checks.sessionlessProblem?.(who.worktreePath), null)
+    assert.equal(checks.requested?.(who.worktreePath, 'feat-x', TIP), true)
+    assert.equal(checks.requested?.(who.worktreePath, 'other', TIP), false)
   })
 
   it('reads a fresh coordinator pause even before a pass, and holds when links are missing', async () => {

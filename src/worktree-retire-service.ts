@@ -125,7 +125,9 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
     claimCleanup: (row, tip) => {
       fs.mkdirSync(requests, { recursive: true, mode: 0o700 })
       // Exclusive creation is the entire write. Never repeat a request that may have reached Orca.
-      fs.writeFileSync(requestFile(row, tip), '', { flag: 'wx', mode: 0o600 })
+      const file = requestFile(row, tip)
+      fs.writeFileSync(file, '', { flag: 'wx', mode: 0o600 })
+      return () => fs.unlinkSync(file)
     },
     git: deps.git ?? nodeGitRunner,
     gitView: deps.gitView ?? readGitView,
@@ -206,12 +208,8 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
   }
   const checkSession: RetireHandler['retirementProblem'] = async (who, branch, tip) => {
     if (running) return 'another retirement run is in progress'
-    running = true
-    try {
-      return await retirementProblem(run, who, branch, tip)
-    } finally {
-      running = false
-    }
+    const problem = await retirementProblem(run, who, branch, tip)
+    return running ? 'another retirement run is in progress' : problem
   }
   return Object.assign(handler, { runScheduled, retirementProblem: checkSession })
 }
