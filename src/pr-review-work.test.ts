@@ -220,7 +220,7 @@ describe('work mode: filters of the repository', () => {
 describe('work mode: one review', () => {
   it('never spends another fast round on the same blocked commit or carries Mediums to a reused branch', async () => {
     const repo = makeRepo()
-    const s = setup({ reply: () => answer('[High] startup fails\n[Medium] old code') })
+    const s = setup({ reply: prompt => answer('[High] startup fails\n[Medium] ' + (prompt.includes('independent work') ? 'new code' : 'old code')) })
     s.deps.config.process!.fastRounds = 2
     repo.put('a.ts', 'old work')
     repo.commitAll('original work')
@@ -232,6 +232,37 @@ describe('work mode: one review', () => {
     repo.commitAll('other work')
     assert.equal((await s.review(repo)).round, 1)
     assert.equal(s.prompts.length, 2)
+    const parent = path.join(s.stateDir, 'pr-review', 'phase-one')
+    const folder = path.join(parent, fs.readdirSync(parent)[0])
+    const stored = (name: string) => JSON.parse(fs.readFileSync(path.join(folder, name), 'utf8')).medium
+    assert.deepEqual(stored('screen.json'), ['new code'])
+    assert.deepEqual(stored(fs.readdirSync(folder).find(f => f.startsWith('prior-'))!), ['old code'])
+  })
+
+  it('keeps a Medium across an amend followed by a normal commit and a merge of the base', async () => {
+    const repo = makeRepo()
+    const s = setup({ reply: prompt => answer(prompt.includes('Phase 1 format') && !prompt.includes('new work') ? '[Medium] first report' : 'No findings.') })
+    s.deps.config.process!.fastRounds = 10
+    repo.put('a.ts', 'old')
+    repo.commitAll('first')
+    assert.equal((await s.review(repo)).verdict, 'clean')
+    repo.put('a.ts', 'new work')
+    repo.git('add', 'a.ts')
+    repo.git('commit', '--amend', '--no-edit', '-q')
+    repo.put('b.ts', 'change')
+    repo.commitAll('second')
+    assert.equal((await s.review(repo)).verdict, 'clean')
+    repo.git('checkout', '-q', 'main')
+    repo.put('c.ts', 'base change')
+    repo.git('update-ref', 'refs/remotes/origin/main', repo.commitAll('base advance'))
+    repo.git('checkout', '-q', 'feat/x')
+    repo.git('merge', '-q', '--no-edit', 'origin/main')
+    assert.equal((await s.review(repo)).verdict, 'clean')
+    const parent = path.join(s.stateDir, 'pr-review', 'phase-one')
+    assert.equal(fs.readdirSync(parent).length, 1)
+    const screen = JSON.parse(fs.readFileSync(path.join(parent, fs.readdirSync(parent)[0], 'screen.json'), 'utf8'))
+    assert.deepEqual(screen.medium, ['first report'])
+    assert.equal(screen.head, repo.git('rev-parse', 'HEAD'))
   })
 
   it('counts amended fixes and retains the original answers on a repeat', async () => {

@@ -443,7 +443,7 @@ describe('pr_open', () => {
       if (args[3] === 'repos/Acme/app/issues/7/comments') return ok({ id: 66 })
       return null
     } })
-    const dir = fastFolder(path.join(s.stateDir, 'pr-review'), fastWorkKey('github.com/acme/app', 'feat/x', s.base))
+    const dir = fastFolder(path.join(s.stateDir, 'pr-review'), fastWorkKey('github.com/acme/app', 'feat/x'))
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(path.join(dir, 'screen.json'), JSON.stringify({ head: s.head, blocked: false, rounds: 2, medium: ['a.ts edge case'] }))
     s.reviewed('clean')

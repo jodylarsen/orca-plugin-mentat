@@ -571,7 +571,10 @@ describe('pr-review run', () => {
       const r = await runPrReview(args, deps)
       assert.equal(r.verdict, 'clean', s.printed.join('\n'))
       assert.equal(r.round, 1)
-      assert.ok(s.invoked[0].stdin.startsWith(stanceSection(defaultReviewProcess())))
+      for (const inv of s.invoked) {
+        const prompt = inv.stdin || inv.files.map(file => file.content).join('')
+        assert.ok(prompt.startsWith(stanceSection(defaultReviewProcess())))
+      }
       const models = () => s.invoked.map(i => i.args.includes('--model') ? i.args[i.args.indexOf('--model') + 1] : '')
       assert.deepEqual(models(), ['gpt-6.2-sol', 'sonnet', 'gemini-helium-low', '', 'opus', ''])
       await runPrReview(args, deps)

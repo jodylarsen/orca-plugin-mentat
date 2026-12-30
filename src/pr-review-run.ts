@@ -73,7 +73,7 @@ import { chooseReviewScope, lastReviewedHead, nextStep, reviewedRuns, reviewerSh
 import { runGit } from './pr-review-git.ts'
 import { runWorkReview } from './pr-review-work.ts'
 import { answersOf, type ResultAnswer, type ReviewedRange } from './pr-review-result.ts'
-import { continuesReview, forgeRepositoryId, isAncestor, originRepository } from './pr-review-work-git.ts'
+import { forgeRepositoryId, isAncestor, originRepository } from './pr-review-work-git.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
 
@@ -621,17 +621,12 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
   }
 
   deps.onReview?.(head)
-  if (config.process?.fastRounds && !reviewedRuns(runsDir, args.repo, args.number).length) {
+  if (config.process && !reviewedRuns(runsDir, args.repo, args.number).length && (!delta || config.process.fastRounds)) {
     if (delta) throw new CannotRun('Phase 1 requires the whole PR before any delta review')
     const repository = forgeRepositoryId(config.forgeApiUrl, args.repo)
     const stop = await screenChange({
       config, runsDir, key: fastPrKey(repository, args.number), head, secrets: [token], print,
       outDir: args.outDir,
-      continues: async earlier => {
-        if (args.repoDir) return continuesReview(deps.git ?? runGit, args.repoDir, earlier, head)
-        const commits = await forge.json(pullPath + '/commits?limit=100')
-        return Array.isArray(commits) && commits.some(c => c?.sha === earlier)
-      },
       review: (fast, dir) => runReviewers(buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: authorContext, diff, tddSection, tddFence, fast: true }), { ...deps, config: fast, fast: true }, runsDir, dir, [token]),
       publish: async (dir) => {
         if (config.prOpen.problems.length) throw new CannotRun('Check the forge publication settings before filing Medium findings')

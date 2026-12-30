@@ -54,10 +54,9 @@ the open PR and posts them on GitHub or Forgejo. Call `pr_open` also for a PR op
 other means to publish that queue. The two kinds of review have separate histories.
 
 The record under `pr-review/phase-one/<key>/` holds the screen, answers and publication
-receipts for a PR or a repository, branch and merge base. It cannot award a clean verdict. Earlier queues remain separate when a branch name
+receipts for a PR or a repository and branch. It cannot award a clean verdict. Earlier queues remain separate when a branch name
 is reused. A local amend recorded in the HEAD reflog can carry the queue and count
-forward. A new merge base starts another line of work. A rewritten PR still spends
-its original allowance.
+forward. A changed merge base restarts rounds and retains ancestor reports. A rewritten PR keeps both its queue and its original allowance.
 An existing phase 2 review continues with its own counters. The normal path goes straight
 from the last screen into whole round 1 in the same call. A failed comment can be retried
 without recreating the issue. If issue creation lost its response, look for the marker

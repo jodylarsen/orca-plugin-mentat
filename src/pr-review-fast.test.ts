@@ -60,3 +60,28 @@ it('stops at ten, requires a different head after the tenth blocker and carries 
   fs.writeFileSync(path.join(fastFolder(runsDir, key), 'screen.json'), 'bad')
   await assert.rejects(screenChange(req))
 })
+
+it('keeps a rewritten PR’s Medium queue at the limit and requires publication before phase two', async t => {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fast-rewrite-'))
+  t.after(() => fs.rmSync(runsDir, { recursive: true, force: true }))
+  const req: FastRequest = {
+    config: applyReviewProcess(parsePrReviewSettings({ prReviewClaudeCommand: 'claude' }).config, { ...defaultReviewProcess(), fastRounds: 1 }),
+    runsDir, key: fastPrKey('forge/a/b', 9), head: 'a'.repeat(40), secrets: [], print: () => {},
+    review: async () => [result('[High] blocker\n[Medium] keep this')],
+    publish: async () => { throw new Error('publication denied') }
+  }
+  assert.equal((await screenChange(req))?.verdict, 'findings')
+  req.head = 'b'.repeat(40)
+  req.review = async () => assert.fail('all fast rounds have been spent')
+  await assert.rejects(screenChange(req), /publication denied/)
+  req.config.process!.fastRounds = 0
+  let linked = false
+  req.publish = async dir => {
+    await publishMediums(dir, 9, [], {
+      create: async (_, body) => { assert.match(body, /keep this/); return 12 },
+      link: async () => { linked = true; return 'linked' }
+    })
+  }
+  assert.equal(await screenChange(req), null)
+  assert.equal(linked, true)
+})

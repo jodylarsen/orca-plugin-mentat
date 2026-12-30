@@ -9,13 +9,14 @@ import { publicText } from './pr-review-public-text.ts'
 import { secretReason } from './pr-review-result.ts'
 import { workCapKey, prCapKey } from './pr-review-delta-cap.ts'
 
-export const fastWorkKey = (repository: string, branch: string, base: string) => workCapKey(repository, branch, base)
+// A branch's merge base can advance without changing the repository that owns its backlog.
+export const fastWorkKey = (repository: string, branch: string) => workCapKey(repository, branch, 'phase-one')
 export const fastPrKey = (repository: string, number: number) => prCapKey(repository, number)
 export const fastFolder = (runsDir: string, key: string) => path.join(runsDir, 'phase-one', key)
 
 interface Screen {
   rounds: number
-  spent?: number
+  base?: string
   head: string
   blocked: boolean
   medium: string[]
@@ -41,7 +42,7 @@ function readScreen(dir: string, name = 'screen.json'): Screen | null {
     throw e
   }
   const s = JSON.parse(raw)
-  if (!s || !Number.isInteger(s.rounds) || s.rounds < 1 || s.rounds > 10 || (s.spent !== undefined && (!Number.isInteger(s.spent) || s.spent < s.rounds || s.spent > 10)) || typeof s.blocked !== 'boolean' ||
+  if (!s || !Number.isInteger(s.rounds) || s.rounds < 1 || s.rounds > 10 || (s.base !== undefined && typeof s.base !== 'string') || typeof s.blocked !== 'boolean' ||
     typeof s.head !== 'string' || !/^[0-9a-f]{7,64}$/.test(s.head) || !Array.isArray(s.medium) ||
     !s.medium.every((m: unknown) => typeof m === 'string' && validLine(m))) throw new Error('Invalid phase 1 review record')
   if (s.answers !== undefined && (!Array.isArray(s.answers) || s.answers.length > 3 ||
@@ -54,12 +55,13 @@ function readScreen(dir: string, name = 'screen.json'): Screen | null {
 async function matchingScreen(dir: string, covers?: (head: string) => Promise<boolean>): Promise<Screen | null> {
   const latest = readScreen(dir)
   if (!latest || !covers || await covers(latest.head)) return latest
-  for (const file of fs.readdirSync(dir)) {
+  let match: Screen | null = null
+  for (const file of fs.readdirSync(dir).sort()) {
     if (!/^prior-[0-9a-f]{7,64}\.json$/.test(file)) continue
     const old = readScreen(dir, file)
-    if (old && await covers(old.head)) return old
+    if (old && await covers(old.head) && (!match || old.rounds > match.rounds || (old.rounds === match.rounds && match.blocked && !old.blocked))) match = old
   }
-  return null
+  return match
 }
 
 const validLine = (s: string) => s.length <= 3000 && !!s.trim() && !/[\p{C}\p{Zl}\p{Zp}]/u.test(s)
@@ -104,6 +106,7 @@ export interface FastRequest {
   secrets: readonly string[]
   print: (s: string) => void
   outDir?: string
+  base?: string
   continues?: (head: string) => Promise<boolean>
   review: (config: PrReviewConfig, outDir: string) => Promise<ReviewerResult[]>
   /** Open PRs file pending Mediums now. Work mode has no forge and uses pr_open. */
@@ -113,8 +116,9 @@ export interface FastRequest {
 export async function screenChange(req: FastRequest): Promise<FastStop | null> {
   const { config, head, print } = req
   const policy = config.process
-  if (!policy?.fastRounds) return null
+  if (!policy) return null
   const dir = fastFolder(req.runsDir, req.key)
+  if (!policy.fastRounds && !readScreen(dir)) return null
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   // Only one caller may spend this round. Never take over a live or ambiguous claim.
   const claim = path.join(dir, 'active')
@@ -126,20 +130,20 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
   }
   try {
     const saved = readScreen(dir)
-    const prev = await matchingScreen(dir, async earlier => earlier === head || !req.continues || req.continues(earlier))
-    // An unrelated rewrite of an open PR discards that lineage's reports, never
-    // its spend. The next phase always starts with a full review of the new head.
-    const spent = req.publish ? (saved?.spent ?? saved?.rounds ?? 0) : 0
-    if (spent >= policy.fastRounds && !prev) return null
+    // A PR number owns one budget and queue even after a force-push. Local branch
+    // names are reusable, so only carry reports from commits on this line of work.
+    const prev = req.publish ? saved : await matchingScreen(dir, async earlier => earlier === head || !req.continues || req.continues(earlier))
+    const rounds = prev?.base === req.base ? prev?.rounds ?? 0 : 0
     const outDir = req.outDir ?? path.join(dir, 'answers-' + head)
     const remember = (screen: Screen) => {
       if (saved && saved.head !== prev?.head) save(path.join(dir, 'prior-' + saved.head + '.json'), saved)
-      save(path.join(dir, 'screen.json'), { ...screen, spent: Math.max(spent, screen.rounds) })
+      save(path.join(dir, 'screen.json'), { ...screen, base: req.base })
+      if (prev && prev.head !== saved?.head) fs.rmSync(path.join(dir, 'prior-' + prev.head + '.json'), { force: true })
     }
     let current = prev
     let results: ReviewerResult[] = []
-    if (!prev || (prev.blocked && prev.head !== head && Math.max(spent, prev.rounds) < policy.fastRounds)) {
-      const round = Math.max(spent, prev?.rounds ?? 0) + 1
+    if (rounds < policy.fastRounds && (!prev || prev.head !== head || prev.base !== req.base)) {
+      const round = rounds + 1
       print('Phase 1 · whole review ' + round + ' of ' + policy.fastRounds)
       const reviewers = config.reviewers.map(r => ({ ...r, model: policy.fastModels[r.name] }))
       results = await req.review({ ...config, reviewers }, outDir)
@@ -156,7 +160,7 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
       remember(current)
     }
     if (!current) throw new Error('Missing phase 1 record')
-    if (current.blocked && current.head === head) {
+    if (policy.fastRounds && current.blocked && current.head === head) {
       if (!results.length && current.answers) {
         results = current.answers
         fastFindings(results, req.secrets)
@@ -167,7 +171,7 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
       print('NEXT: ' + next)
       return { verdict: 'findings', results, next, outDir, round: current.rounds }
     }
-    if (current.blocked || current.head !== saved?.head) remember({ ...current, blocked: false, head, answers: undefined })
+    if (current.blocked || current.head !== head || current.head !== saved?.head) remember({ ...current, blocked: false, head, answers: undefined })
     if (current.medium.length) {
       if (req.publish) await req.publish(dir)
       else print('Medium findings queued for repository issues when pr_open opens the pull request.')

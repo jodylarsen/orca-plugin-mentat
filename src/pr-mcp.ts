@@ -7,7 +7,6 @@
 import { publishTarget, type ForgeIo, type PublishTarget } from './forge-origin.ts'
 import path from 'node:path'
 import { fastFolder, fastWorkKey, publishMediums, refusedWrite } from './pr-review-fast.ts'
-import { readReviewProcessFile } from './pr-review-process.ts'
 import { githubTracker } from './ticket-github.ts'
 import { forgejoTracker } from './ticket-forgejo.ts'
 import { ghApi, httpStatus, reachedNobody, refuseOutward, type GhRunner } from './github-cli.ts'
@@ -206,13 +205,11 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     // Work reviews never contact a forge. Only pr_open, after verifying the PR and
     // the account, has a destination for follow-ups from this repository and base.
     const answer = async (pr: OpenPr, isOld: boolean) => {
-      const dir = fastFolder(path.join(io.stateDir, 'pr-review'), fastWorkKey(target.repository, work.branch, work.mergeBase))
+      const dir = fastFolder(path.join(io.stateDir, 'pr-review'), fastWorkKey(target.repository, work.branch))
       const tracker = target.forge === 'github' ? githubTracker(target.repo, (args, ms) => io.gh(args, work.root, ms)) : forgejoTracker(target)
       let issues: number[]
       try {
-        const process = readReviewProcessFile(io.stateDir)
-        if (process.errors.length) throw new Error('Check the Review tab before publishing follow-ups')
-        issues = !process.process.fastRounds ? [] : await publishMediums(dir, pr.number, io.knownSecrets(), {
+        issues = await publishMediums(dir, pr.number, io.knownSecrets(), {
           covers: head => continuesReview(io.git, work.root, head, work.head),
           create: async (title, body) => {
             const posted = await tracker.createIssue(title, body, 45000)

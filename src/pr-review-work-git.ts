@@ -94,18 +94,18 @@ export async function mergeBaseOf(run: GitRunner, root: string, base: WorkBase, 
   throw new WorkError(`git merge-base failed (exit ${r.code})${lastLines(r) ? `: ${lastLines(r)}` : ''}`)
 }
 
-/** Whether `earlier` is an ancestor of `head`. False also when the repository lacks either commit or git cannot say. */
+/** Screening history can also follow amended commits. This never establishes phase-two coverage. */
 export async function continuesReview(run: GitRunner, root: string, earlier: string, head: string): Promise<boolean> {
   if (earlier === head || await isAncestor(run, root, earlier, head)) return true
-  // An amend does not keep its predecessor as a parent. Only use a consecutive
-  // amend chain to carry screening history. Phase-two coverage still requires ancestry.
+  // Follow the checked-out history through ordinary commits and amends. Stop at
+  // a checkout, reset or other discontinuity, including a reused branch name.
   const log = await run(root, ['log', '-g', '-n', '64', '--format=%H%x09%gs', 'HEAD', '--'])
   if (log.code !== 0) return false
   const entries = log.stdout.split('\n')
   if (!entries[0].startsWith(head + '\t')) return false
   for (const entry of entries) {
     if (entry.startsWith(earlier + '\t')) return true
-    if (!/^[a-f0-9]{40,64}\tcommit \(amend\):/.test(entry)) return false
+    if (!/^[a-f0-9]{40,64}\tcommit(?: \(amend\))?:/.test(entry)) return false
   }
   return false
 }
