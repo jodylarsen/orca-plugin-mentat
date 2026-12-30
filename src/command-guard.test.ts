@@ -1209,7 +1209,6 @@ describe('the command guard hook as Claude Code runs it', () => {
         "trap 'cd /' DEBUG; rm -rf build",
         'rm -rf build; source ./env.sh',
         'rm -rf build && CDPATH=/x',
-        'rm -rf build; eval "$X"',
         "alias ls='cd /'; rm -rf build",
         // These were taken before review round 3.
         'cd sub && (rm -rf build)',
@@ -1233,6 +1232,8 @@ describe('the command guard hook as Claude Code runs it', () => {
       ],
       'rm-unjudged'
     )
+    // What eval runs from a variable has a program name that is not in the text: refused as not read.
+    assert.equal(ruleOf('rm -rf build; eval "$X"'), 'not-read')
     expectAll(['cd src && rm -rf build', 'cd src && make && rm -rf build', 'if [ -d build ]; then rm -rf build; fi', 'sudo rm -rf build', 'make clean && rm -rf build; mkdir build', 'rm -rf /work/tree/build && cd src && make'], null)
   })
 
@@ -1387,6 +1388,26 @@ describe('the command guard hook as Claude Code runs it', () => {
         "git push origin main $(true)''-f",
         'git push origin main $(true)\\-f',
         "git $(true)$'stash'",
+        // A program name that holds a substitution or a variable is not read: the whole text is searched.
+        'git$(true) push --force',
+        'git$(true) reset --hard',
+        'git$(true) stash',
+        'git$(true) commit --no-verify -m x',
+        'rm$(true) -rf /tmp/x',
+        '$(true)/bin/rm -rf /tmp/x',
+        '$(true)/usr/bin/git push --force',
+        '$(true)/usr/bin/git stash',
+        "$(true)/bin/sh -c 'rm -rf /tmp/x'",
+        '$X/bin/rm -rf /tmp/x',
+        '${GIT:-git} push --force',
+        'sudo $GIT stash',
+        'FOO=1 env $(true)git reset --hard',
+        // Braces behind a substitution make words of their own.
+        'git push origin main $(true){-f,}',
+        'git $(true){stash,}',
+        'rm $(true){-rf,} /tmp/x',
+        'git $(true),stash',
+        'echo $(pwd)/x && git stash list',
         // An empty substitution in front of an option or a + does not hide it.
         'echo `git push origin main $()-f`',
         'echo `rm $()-rf /tmp/x`',
@@ -1405,7 +1426,7 @@ describe('the command guard hook as Claude Code runs it', () => {
       ],
       'not-read'
     )
-    expectAll(['echo `git status`', `echo \`grep 'a${B}.b' f\``, `echo \`echo ${B}${B}n\``, 'case $x in a) echo hi;; esac', 'echo "$(case a in a) ls;; esac)"', 'echo lowercase; ./case-study', 'echo `true #`; git push', 'echo `date`; git push origin clean-ff', 'echo `date`; git push origin a+b'], null)
+    expectAll(['echo `git status`', `echo \`grep 'a${B}.b' f\``, `echo \`echo ${B}${B}n\``, 'case $x in a) echo hi;; esac', 'echo "$(case a in a) ls;; esac)"', 'echo lowercase; ./case-study', 'echo `true #`; git push', 'echo `date`; git push origin clean-ff', 'echo `date`; git push origin a+b', '$(which node) script.js', '"$EDITOR" file', '$(true)/bin/ls -l', 'ls $(pwd)/build', '$CC -o out main.c && ls'], null)
   })
 
   it('leaves a command it reads to its end alone, whatever its message mentions', () => {
@@ -1426,7 +1447,7 @@ describe('the command guard hook as Claude Code runs it', () => {
 
   it('says in the refusal of an unread command how to write it instead', () => {
     const reason = rules.judgeCommand('echo `date` # git push --force', PLACE)?.reason ?? ''
-    for (const part of [/backtick/, /`case`/, /quoted text, comments and here-documents/, /plain command of its own/, /\$\( \)/, /Write tool/, /git commit -F/]) assert.match(reason, part)
+    for (const part of [/backtick/, /`case`/, /quoted text, comments and here-documents/, /plain command of its own/, /\$\( \)/, /Write tool/, /git commit -F/, /written onto a word, an option or a program name/, /at the end of the word/, /wip-\$\(date \+%s\)/]) assert.match(reason, part)
   })
 
   it('matches a pattern against a kept folder as it is named and without case', () => {

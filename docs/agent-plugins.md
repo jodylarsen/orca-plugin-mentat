@@ -508,9 +508,11 @@ not read when the reader meets a quote, a bracket, a `${` or a here-document wit
 bracket that closes nothing or the wrong thing; a bracket written onto a word (`!(x)`, `@(a|b)`); an
 escape in `$'...'` it does not know; or shells nested deeper than it follows. It also counts as not
 read, whatever the reader made of it, when its text holds a backtick or the word `case` anywhere, or
-the end of a substitution written onto what follows (`$(x)-f`, `$(x)stash`, also with a quote or a
-backslash between, which a shell takes off): the shell makes one word of the two, which the reader
-does not. These are decided on the text, so that no path of the reader can miss them.
+the end of a substitution written onto what follows (`$(x)-f`, `$(x)stash`, `$(x){-f,}`,
+`$(x)/bin/rm`: a `)` or backtick with `-`, `+`, `{`, `,`, `/` or a letter, digit or `_` behind it,
+also with a quote or a backslash between, which a shell takes off): the shell makes one word of the
+two, which the reader does not. A command whose program name holds a substitution or a variable
+(`git$(x) push`, `$X/bin/rm`, `${GIT:-git}`) is not read either. These are decided on the text, so that no path of the reader can miss them.
 
 What the reader did read is judged by the rules as usual, and a refusal there stands. If none comes
 of that, the whole text is searched for the names the rules refuse: `rm` with recursive and force
@@ -577,7 +579,7 @@ is at most 60 characters of the refused part of the command, with everything unp
   parts when it runs: a variable that holds the name, a variable that is empty in front of an option
   (`git push origin main $X-f`, `${X}-f`), a substitution inside a name (`sta$()sh`, `--$()hard`,
   `core.hooks$()Path`). A substitution in front of a name or an option is found (`$(x)-f`,
-  `` `x`stash ``); one inside it is not. Likewise an escape in `$'...'` inside a part that was not read. The search
+  `` `x`stash ``, `git$(x) push`); one inside it is not. Likewise an escape in `$'...'` inside a part that was not read. The search
   looks at the text as it is written, and this is the same class as a variable that holds the
   name. Also names in shells nested deeper than the eight levels that are read. Such a command is no
   mistake.
@@ -609,10 +611,16 @@ The opposite also happens: a refusal of a harmless command. Known cases:
   ``echo `date` # then git stash``, `case $x in a) echo "use --hard";; esac`. Write `$( )` in place
   of backticks, run the parts apart, or put the text into a file with the Write tool and pass the
   file (`git commit -F <file>`). The same message without a backtick goes on.
-- A command in which a substitution is written onto what follows and that names something a rule
-  refuses anywhere: `git stash push -u -m "$(date +%s)-wip"`, `echo "$(date)-backup" && git stash
-  list`, a commit message in a here-document with `f(x)dx` and the words `git push --force`. Put the
-  substitution last (`-m "wip-$(date +%s)"`), or run the parts apart.
+- A command in which a substitution is written onto what follows, or whose program name is a
+  variable or a substitution, and that names something a rule refuses anywhere:
+  `git stash push -u -m "$(date +%s)-wip"`, `echo "$(date)-backup" && git stash list`,
+  `cd "$(git rev-parse --show-toplevel)/sub" && git stash list`, `"$(pwd)/node_modules/.bin/tsc" -p .
+  && git stash list`, `if $ok; then git stash list; fi`. Put the substitution at the end of the
+  word (`-m "wip-$(date +%s)"`), or run the parts apart.
+- A commit message in a here-document that has a closing bracket with a comma, a slash or a letter
+  behind it and also mentions a refused name: `(see the docs), never git push --force`. The search
+  cannot tell that bracket from the end of a substitution. Write the message into a file and use
+  `git commit -F <file>`. A message that mentions no refused name, or has no such bracket, goes on.
 - `bash -c '...' name "<text that names a refused command>"`: every word after `-c` is judged.
 - Every `rm -rf` of a session that was started outside a repository, every one in another repository
   than the session's own (a clone under `vendor/` or a submodule of the session's repository

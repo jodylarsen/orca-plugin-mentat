@@ -31,7 +31,7 @@ const REASONS = {
   'rm-unjudged':
     'the guard cannot be certain from the text what this `rm -rf` removes: a path holds a variable, a command substitution, braces, `~user`, a pattern before its last part or `..` behind a name; the paths come from `xargs` or `find`; or the folder it runs in is not certain (a `cd` that is not a plain one joined to the `rm` by `&&` alone, a loop, `source`). Run it as a command of its own with a literal path inside the worktree: an absolute one, or `cd <folder> && rm -rf <name>`.',
   'not-read':
-    'this command holds something the guard does not read as a shell does (a backtick substitution, `case`, a quote, bracket or here-document without its end, a pattern with brackets, an escape in `$\'...\'`, or shells nested too deep), and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run that part as a plain command of its own, so that it can be judged by its rule; write `$( )` in place of backticks; and put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`).'
+    'this command holds something the guard does not read as a shell does (a backtick substitution, `case`, a substitution written onto a word, an option or a program name, a program name that is a variable, a quote, bracket or here-document without its end, a pattern with brackets, an escape in `$\'...\'`, or shells nested too deep), and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run that part as a plain command of its own, so that it can be judged by its rule; write `$( )` in place of backticks; put a substitution at the end of the word (`-m "wip-$(date +%s)"`), since `$( )` written onto what follows is not read either; and put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`).'
 }
 
 /**
@@ -52,9 +52,9 @@ const bare = (source) => withJoins(source).replace(/\\/g, '').replace(new RegExp
 
 /**
  * What makes a text unread whatever the reader made of it: a backtick, the word `case`, or the end of a
- * substitution written onto what follows (`$(x)-f`, `$(x)stash`), which makes one word of the two. Tested on `bare`.
+ * substitution written onto what follows (`$(x)-f`, `$(x)stash`, `$(x){-f,}`, `$(x)/bin/rm`), which makes one word of the two. Tested on `bare`.
  */
-const NOT_AS_A_SHELL = new RegExp(`\`|\\)${JOIN}*[-+\\w]|(^|[^\\w.-])${spelled('case')}($|[^\\w.-])`)
+const NOT_AS_A_SHELL = new RegExp(`\`|\\)${JOIN}*[-+\\w{,/]|(^|[^\\w.-])${spelled('case')}($|[^\\w.-])`)
 
 /**
  * Whether a text names something a rule refuses, anywhere in it: quoted text, comments and here-documents
@@ -178,6 +178,8 @@ function judgeSimple(words, shell, depth, fromInput = false) {
       rest = rest.slice(1)
     }
     if (rest.length === 0) return null
+    // A program name with a substitution or a variable is not read: the search of the whole text judges it.
+    if (rest[0].dynamic) place.ledger.unread = true
     const name = programOf(rest[0])
     const args = rest.slice(1)
     const refused = (rule) => (rule ? { rule, words: rest } : null)
@@ -288,7 +290,7 @@ function judgeText(text, place, depth, firstJoin = '') {
     }
     if (place.ledger.cds === cds) place.ledger.leading = false
   }
-  return (read.unread || NOT_AS_A_SHELL.test(bare(text))) && namesRefused(text) ? unread : null
+  return (read.unread || place.ledger.unread || NOT_AS_A_SHELL.test(bare(text))) && namesRefused(text) ? unread : null
 }
 
 /** At most `MAX_EXCERPT_CHARS` printable characters of the command that was refused. */
@@ -329,7 +331,7 @@ export function judgeCommand(command, place = {}) {
   const lookUps = { gitFolder, worktreeAt: lookUp('worktreeAt'), nestedIn: lookUp('nestedIn'), realOf: lookUp('realOf') }
   // What the whole command does to the shell's folder: the plain `cd`s in front, every other change, and the
   // first removal by a relative path. Such a removal is taken only when there is no other change anywhere.
-  const ledger = { leading: true, cds: 0, moves: 0, relative: null }
+  const ledger = { leading: true, cds: 0, moves: 0, relative: null, unread: false }
   const shell = { cwd, lost: false, cwdFromCd: false, moves: 0, compound: 0, loopRemoval: null, before: '', homeChanged: false, patternsUnknown: false }
   const paths = isWindowsPath(roots?.[0] ?? cwd ?? '') ? win32 : posix
   const read = judgeText(command, { ...shell, ...lookUps, ledger, roots, worktrees, home: absolute(place.home), paths }, 0)
