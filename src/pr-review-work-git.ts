@@ -97,15 +97,22 @@ export async function mergeBaseOf(run: GitRunner, root: string, base: WorkBase, 
 /** Screening history can also follow amended commits. This never establishes phase-two coverage. */
 export async function continuesReview(run: GitRunner, root: string, earlier: string, head: string): Promise<boolean> {
   if (earlier === head || await isAncestor(run, root, earlier, head)) return true
-  // Follow the checked-out history through ordinary commits and amends. Stop at
-  // a checkout, reset or other discontinuity, including a reused branch name.
-  const log = await run(root, ['log', '-g', '-n', '64', '--format=%H%x09%gs', 'HEAD', '--'])
+  // A branch reflog also spans time spent on another checkout. Verify each
+  // first-parent step (including merges), or equal parent lists for an amend.
+  const branch = (await readWorkHead(run, root)).branch
+  const ref = branch === WORK_DETACHED_BRANCH ? 'HEAD' : 'refs/heads/' + branch
+  const log = await run(root, ['log', '-g', '-n', '64', '--format=%H%x09%P%x09%gs', ref, '--'])
   if (log.code !== 0) return false
-  const entries = log.stdout.split('\n')
-  if (!entries[0].startsWith(head + '\t')) return false
-  for (const entry of entries) {
-    if (entry.startsWith(earlier + '\t')) return true
-    if (!/^[a-f0-9]{40,64}\tcommit(?: \(amend\))?:/.test(entry)) return false
+  const entries = log.stdout.trimEnd().split('\n').map(line => line.split('\t'))
+  if (entries[0]?.[0] !== head) return false
+  for (let i = 0; i + 1 < entries.length; i++) {
+    const [, parents, action] = entries[i]
+    const [prior, priorParents] = entries[i + 1]
+    if (!action || !parents || !COMMIT_RE.test(prior)) return false
+    if (action.startsWith('commit (amend):')) {
+      if (parents !== priorParents) return false
+    } else if (parents.split(' ')[0] !== prior) return false
+    if (prior === earlier) return true
   }
   return false
 }

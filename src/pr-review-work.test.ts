@@ -239,6 +239,46 @@ describe('work mode: one review', () => {
     assert.deepEqual(stored(fs.readdirSync(folder).find(f => f.startsWith('prior-'))!), ['old code'])
   })
 
+  it('uses the shared ancestor queue and round when a fix is replaced by a sibling commit', async () => {
+    const repo = makeRepo()
+    const s = setup({ reply: prompt => answer('[High] fix\n[Medium] ' + (prompt.includes('discarded') ? 'sibling' : 'ancestor')) })
+    s.deps.config.process!.fastRounds = 10
+    repo.put('a.ts', 'original')
+    const parent = repo.commitAll('first')
+    assert.equal((await s.review(repo)).round, 1)
+    repo.put('b.ts', 'discarded')
+    repo.commitAll('first attempt')
+    assert.equal((await s.review(repo)).round, 2)
+    repo.git('checkout', '-q', '-B', 'feat/x', parent)
+    repo.put('c.ts', 'replacement')
+    repo.commitAll('second attempt')
+    assert.equal((await s.review(repo)).round, 2)
+    const root = path.join(s.stateDir, 'pr-review', 'phase-one')
+    const screen = JSON.parse(fs.readFileSync(path.join(root, fs.readdirSync(root)[0], 'screen.json'), 'utf8'))
+    assert.deepEqual(screen.medium, ['ancestor'])
+  })
+
+  it('follows a verified merge immediately after an amend without an intermediate review', async () => {
+    const repo = makeRepo()
+    const s = setup({ reply: prompt => answer(prompt.includes('Phase 1 format') && !prompt.includes('amended') ? '[Medium] first report' : 'No findings.') })
+    s.deps.config.process!.fastRounds = 10
+    repo.put('a.ts', 'initial')
+    repo.commitAll('first')
+    assert.equal((await s.review(repo)).verdict, 'clean')
+    repo.put('a.ts', 'amended')
+    repo.git('add', 'a.ts')
+    repo.git('commit', '--amend', '--no-edit', '-q')
+    repo.git('checkout', '-q', 'main')
+    repo.put('c.ts', 'base change')
+    repo.git('update-ref', 'refs/remotes/origin/main', repo.commitAll('advance base'))
+    repo.git('checkout', '-q', 'feat/x')
+    repo.git('merge', '-q', '--no-edit', 'origin/main')
+    assert.equal((await s.review(repo)).verdict, 'clean')
+    const root = path.join(s.stateDir, 'pr-review', 'phase-one')
+    const screen = JSON.parse(fs.readFileSync(path.join(root, fs.readdirSync(root)[0], 'screen.json'), 'utf8'))
+    assert.deepEqual(screen.medium, ['first report'])
+  })
+
   it('keeps a Medium across an amend followed by a normal commit and a merge of the base', async () => {
     const repo = makeRepo()
     const s = setup({ reply: prompt => answer(prompt.includes('Phase 1 format') && !prompt.includes('new work') ? '[Medium] first report' : 'No findings.') })

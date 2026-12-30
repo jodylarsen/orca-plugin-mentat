@@ -55,7 +55,7 @@ other means to publish that queue. The two kinds of review have separate histori
 
 The record under `pr-review/phase-one/<key>/` holds the screen, answers and publication
 receipts for a PR or a repository and branch. It cannot award a clean verdict. Earlier queues remain separate when a branch name
-is reused. A local amend recorded in the HEAD reflog can carry the queue and count
+is reused. A local amend recorded in the branch reflog can carry the queue and count
 forward. A changed merge base restarts rounds and retains ancestor reports. A rewritten PR keeps both its queue and its original allowance.
 An existing phase 2 review continues with its own counters. The normal path goes straight
 from the last screen into whole round 1 in the same call. A failed comment can be retried

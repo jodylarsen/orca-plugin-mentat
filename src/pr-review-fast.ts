@@ -16,6 +16,7 @@ export const fastFolder = (runsDir: string, key: string) => path.join(runsDir, '
 
 interface Screen {
   rounds: number
+  sequence?: number
   base?: string
   head: string
   blocked: boolean
@@ -42,7 +43,7 @@ function readScreen(dir: string, name = 'screen.json'): Screen | null {
     throw e
   }
   const s = JSON.parse(raw)
-  if (!s || !Number.isInteger(s.rounds) || s.rounds < 1 || s.rounds > 10 || (s.base !== undefined && typeof s.base !== 'string') || typeof s.blocked !== 'boolean' ||
+  if (!s || !Number.isInteger(s.rounds) || s.rounds < 1 || s.rounds > 10 || (s.sequence !== undefined && (!Number.isSafeInteger(s.sequence) || s.sequence < 1)) || (s.base !== undefined && typeof s.base !== 'string') || typeof s.blocked !== 'boolean' ||
     typeof s.head !== 'string' || !/^[0-9a-f]{7,64}$/.test(s.head) || !Array.isArray(s.medium) ||
     !s.medium.every((m: unknown) => typeof m === 'string' && validLine(m))) throw new Error('Invalid phase 1 review record')
   if (s.answers !== undefined && (!Array.isArray(s.answers) || s.answers.length > 3 ||
@@ -59,7 +60,7 @@ async function matchingScreen(dir: string, covers?: (head: string) => Promise<bo
   for (const file of fs.readdirSync(dir).sort()) {
     if (!/^prior-[0-9a-f]{7,64}\.json$/.test(file)) continue
     const old = readScreen(dir, file)
-    if (old && await covers(old.head) && (!match || old.rounds > match.rounds || (old.rounds === match.rounds && match.blocked && !old.blocked))) match = old
+    if (old && (!match || (old.sequence ?? 0) > (match.sequence ?? 0)) && await covers(old.head)) match = old
   }
   return match
 }
@@ -136,9 +137,10 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
     const rounds = prev?.base === req.base ? prev?.rounds ?? 0 : 0
     const outDir = req.outDir ?? path.join(dir, 'answers-' + head)
     const remember = (screen: Screen) => {
-      if (saved && saved.head !== prev?.head) save(path.join(dir, 'prior-' + saved.head + '.json'), saved)
-      save(path.join(dir, 'screen.json'), { ...screen, base: req.base })
-      if (prev && prev.head !== saved?.head) fs.rmSync(path.join(dir, 'prior-' + prev.head + '.json'), { force: true })
+      // Preserve even the matching predecessor. A later sibling may start there.
+      if (!req.publish && saved && saved.head !== screen.head) save(path.join(dir, 'prior-' + saved.head + '.json'), saved)
+      save(path.join(dir, 'screen.json'), { ...screen, base: req.base, sequence: (saved?.sequence ?? 0) + 1 })
+      fs.rmSync(path.join(dir, 'prior-' + screen.head + '.json'), { force: true })
     }
     let current = prev
     let results: ReviewerResult[] = []
@@ -171,7 +173,7 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
       print('NEXT: ' + next)
       return { verdict: 'findings', results, next, outDir, round: current.rounds }
     }
-    if (current.blocked || current.head !== head || current.head !== saved?.head) remember({ ...current, blocked: false, head, answers: undefined })
+    if (current.blocked || current.head !== head || (!results.length && current.head !== saved?.head)) remember({ ...current, blocked: false, head, answers: undefined })
     if (current.medium.length) {
       if (req.publish) await req.publish(dir)
       else print('Medium findings queued for repository issues when pr_open opens the pull request.')
