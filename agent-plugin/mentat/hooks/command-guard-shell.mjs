@@ -27,8 +27,7 @@ function ansiText(body) {
 }
 
 /**
- * What a text runs, in the order it is written, as `{ commands, unread, opaque }`; `opaque` when a backtick
- * substitution holds a backslash, so that not even the names in the text can be relied on. A command is one of:
+ * What a text runs, in the order it is written, as `{ commands, unread }`. A command is one of:
  * - `{ words, before, redirected }`: a simple command; `redirected` when it has a redirection. `before` is what joins it to the command in front of it in its
  *   list: `&&`, `||`, `;`, `|`, `|&`, `&`, a new line, or '' for the first. It stands where the command
  *   starts, so what its own words run (substitutions) comes after it.
@@ -40,9 +39,9 @@ function ansiText(body) {
  * in the text an unquoted `*`, `?` or `[` stands.
  * `unread` is true when the text holds something this reader does not model: a quote, bracket, `${` or
  * here-document without its end, a bracket that closes nothing or closes the wrong thing (the patterns of
- * `case`), a bracket written onto a word (`!(x)`), an escape in `$'...'` it does not know (`\cX`), a
- * backslash inside backticks (a shell takes some of them off before it reads the text), or brackets deeper
- * than it follows.
+ * `case`), a bracket written onto a word (`!(x)`), an escape in `$'...'` it does not know (`\cX`), or
+ * brackets deeper than it follows. The rules take every text with a backtick or the word `case` for unread
+ * as well, whatever was made of it here.
  */
 export function readCommands(source) {
   const state = { src: source, at: 0, out: [], heredocs: [], nesting: 0, closer: null, arithmetic: false, flags: { unread: false } }
@@ -54,7 +53,7 @@ export function readCommands(source) {
     }
   }
   if (state.heredocs.length > 0) state.flags.unread = true
-  return { commands: state.out, unread: state.flags.unread, opaque: state.flags.opaque === true }
+  return { commands: state.out, unread: state.flags.unread }
 }
 
 /** Reads commands up to the end of the text or to what closes this list, which is left unread. */
@@ -287,11 +286,8 @@ function readWord(state) {
 function readExpansion(state, inQuotes) {
   const { src } = state
   if (src[state.at] === '`') {
-    const from = state.at++
+    state.at++
     readNested(state, '`', 'command')
-    // A shell takes some backslashes off the text between backticks before it reads it: not modelled, and
-    // what the text then names cannot be looked for either (`opaque`).
-    if (src.slice(from, state.at).includes('\\')) state.flags.unread = state.flags.opaque = true
     return true
   }
   const next = src[state.at + 1] ?? ''
@@ -347,59 +343,4 @@ function readParameter(state, inQuotes) {
     } else state.at++
   }
   state.flags.unread = true
-}
-
-/**
- * The text without what cannot run or name anything: the contents of single-quoted strings and of
- * here-documents whose end word is quoted. For a text that was not read to its end, where the rules look
- * for the names they refuse. Never fails; a quote without its end takes the rest. It does not know whether a
- * here-document stands inside a substitution, where a bracket or backtick behind the end word ends it:
- * `inSubstitution` says which of the two to take, and the caller looks at both.
- */
-export function outsideQuotedText(source, inSubstitution) {
-  let out = ''
-  let inDouble = false
-  const ends = []
-  for (let at = 0; at < source.length; at++) {
-    const ch = source[at]
-    const atWordStart = at === 0 || /[\s;&|(]/.test(source[at - 1])
-    if (ch === '\\') {
-      out += source.slice(at, at + 2)
-      at++
-    } else if (ch === '"') {
-      inDouble = !inDouble
-      out += ch
-    } else if (ch === '$' && source[at + 1] === "'" && !inDouble) {
-      // `$'...'` can spell a name with escapes: its text stays.
-      const body = /^\$'(?:[^'\\]|\\[\s\S])*'?/.exec(source.slice(at))[0]
-      out += body
-      at += body.length - 1
-    } else if (ch === "'" && !inDouble) {
-      const end = source.indexOf("'", at + 1)
-      at = end === -1 ? source.length : end
-      out += ' '
-    } else if (ch === '#' && !inDouble && atWordStart) {
-      const stop = source.indexOf('\n', at)
-      at = stop === -1 ? source.length : stop - 1
-    } else if (ch === '\n' && ends.length > 0) {
-      // The text of each here-document the line announced: left out when its end word is quoted, else kept
-      // as it is. It ends as for the reader.
-      let from = at + 1
-      for (const { end, quoted, stripTabs } of ends.splice(0)) {
-        const { next } = heredocEnd(source, from, end, stripTabs, inSubstitution ? [')', '`'] : [])
-        if (!quoted) out += source.slice(from, next)
-        from = next
-      }
-      out += '\n'
-      at = from - 1
-    } else {
-      const heredoc = inDouble ? null : /^<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\([^\s;&|<>()]+)|([^\s;&|<>()'"\\]+))/.exec(source.slice(at, at + 200))
-      if (heredoc && source[at + 2] !== '<') {
-        ends.push({ end: heredoc[2] ?? heredoc[3] ?? heredoc[4] ?? heredoc[5], quoted: heredoc[5] === undefined, stripTabs: heredoc[1] === '-' })
-        at += heredoc[0].length - 1
-        out += ' '
-      } else out += ch
-    }
-  }
-  return out
 }

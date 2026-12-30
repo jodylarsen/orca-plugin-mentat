@@ -76,7 +76,9 @@ const keptFolders = (place) => [...place.roots, ...place.worktrees, ...(place.gi
 function isInsideWorktree(path, place) {
   const { paths } = place
   if (hasGitPart(path, paths)) return false
-  if (place.gitFolder && isAtOrBelow(path, place.gitFolder, paths)) return false
+  // The git folder is compared without case, both ways: a wrong match only refuses.
+  const [low, git] = [path.toLowerCase(), (place.gitFolder ?? '').toLowerCase()]
+  if (git !== '' && (isAtOrBelow(low, git, paths) || isAtOrBelow(git, low, paths))) return false
   if (keptFolders(place).some((root) => isAtOrBelow(root, path, paths))) return false
   if (place.worktreeAt === undefined) return place.roots.some((root) => isAtOrBelow(path, root, paths))
   const worktree = ask(place.worktreeAt, path)

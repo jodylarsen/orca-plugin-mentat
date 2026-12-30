@@ -405,7 +405,7 @@ every command goes on.
 | `stash` | `git stash` alone or with options, `push` without `-m`/`--message` or whose last message (the one git takes) is written out and empty, `save`, `pop`, `drop`, `clear`, `branch`, `apply` without a commit (none, `stash@{n}` or a number), and an action that is a variable. | `git stash push ... -m <tag>`, `list`, `show`, `create`, `store`, and `apply <sha>` (7 to 40 hex digits, or a variable that is taken to hold one). |
 | `rm-outside` | `rm` with both recursive and force, in any spelling (`-rf`, `-fr`, `-r -f`, `-Rf`, `--recursive --force`, options after the paths), when a path is certain and is not inside a worktree of the session's repository. Outside are also: a worktree folder itself (the main checkout included), a folder that holds one, a folder that is a repository of its own and everything in it, a `.git` entry with everything in it (in any case of letters), what a link leads to outside the worktree, and a pattern that can match any of these. A session in no repository has no worktree: every such removal is refused. | `rm -rf` of paths inside a worktree of the session's repository; `rm` that is not both recursive and forced. |
 | `rm-unjudged` | The same `rm` when it is not certain from the text what it removes or which folder it runs in (below). | |
-| `not-read` | A command the guard could not read to its end, when its text names something a rule refuses (below). | A command it could not read to its end that names none of it. |
+| `not-read` | A command the guard does not read as a shell does (not read to its end, or holding a backtick or `case`), when its text names something a rule refuses anywhere, quoted text, comments and here-documents included (below). | Such a command that names none of it. |
 
 **The stash.** The stash stack is one for all worktrees of a repository. The recipe the refusal gives is
 `git stash push -u -m "<unique-tag>"`, then `git stash list --format='%H %gs'`, then
@@ -501,23 +501,28 @@ Text that only names a refused command goes on: an argument of `echo`, `grep` or
 `-m`, `--message`, `--author`, `-F` and the other options that take one, a comment, and the text of a
 here-document (the shape Claude Code writes a commit message in).
 
-### A command that was not read to its end (`not-read`)
+### A command that is not read as a shell reads it (`not-read`)
 
-**Principle: what the reader does not model, it does not pass over in silence.** The reader marks a
-command as not read to its end when it meets a quote, a bracket, a `${` or a here-document without
-its end; a bracket that closes nothing or the wrong thing (the patterns of `case`); a bracket written
-onto a word (`!(x)`, `@(a|b)`); an escape in `$'...'` it does not know; a backslash inside backticks (a shell takes some of them
-off before it reads that text); or shells nested deeper than it follows. What it did read is judged by the rules as usual, and a refusal there stands. If none
-comes of that, the text is searched, outside single-quoted strings and here-documents with a quoted
-end word (a here-document ends there as for the reader, and at a bracket or backtick that could
-close a substitution), for the names the rules refuse: `rm` with recursive and force letters, `push` with `-f`,
-`--for...` or a `+`, `commit` or `am` with `-n`, `--ha...`, `--no-veri...`, `stash`, `hooksPath`,
-`GIT_CONFIG`. With one of them the command is refused as `not-read`, and the refusal says to run
-that part as a plain command of its own. Without one it goes on. One case is refused whatever it names: a backtick substitution that holds a
-backslash, because the shell takes backslashes off that text before it reads it, and then not even
-the names in it can be relied on. The search does not know whether a here-document stands inside a
-substitution, so it takes both readings and refuses when either names something. A command that was read to its end
-is never searched this way, so `echo "git push --force"` goes on.
+**Principle: what the reader does not model, it does not pass over in silence.** A command counts as
+not read when the reader meets a quote, a bracket, a `${` or a here-document without its end; a
+bracket that closes nothing or the wrong thing; a bracket written onto a word (`!(x)`, `@(a|b)`); an
+escape in `$'...'` it does not know; or shells nested deeper than it follows. It also counts as not
+read, whatever the reader made of it, when its text holds a backtick or the word `case` anywhere:
+those two are decided on the raw text, so that no path of the reader can miss them.
+
+What the reader did read is judged by the rules as usual, and a refusal there stands. If none comes
+of that, the whole text is searched for the names the rules refuse: `rm` with recursive and force
+letters, `push` with `-f`, `--for...` or a `+`, `commit` or `am` with `-n`, `--ha...`, `--no-veri...`,
+`stash`, `hooksPath`, `GIT_CONFIG`. The search skips nothing: quoted text, comments and the text of
+here-documents are searched too, and every quote, backslash and backtick is taken out first, so that
+nothing a shell would take off can split a name. It replaced, after delta review 2, a search that
+tried to leave out what cannot run and was led past a name three times. With a name the command is
+refused as `not-read`; the refusal says to run that part as a plain command of its own, to write
+`$( )` in place of backticks, and to put text that only mentions such a name into a file. Without a
+name it goes on.
+
+A command that is read to its end, without a backtick or `case`, is never searched this way: there
+`echo "git push --force"` and a commit message in a quoted here-document go on whatever they say.
 
 ### When it cannot tell
 
@@ -563,9 +568,9 @@ is at most 60 characters of the refused part of the command, with everything unp
   `vendor/a/clone`): only the folder named, and for a pattern the names in its folder, are looked at.
 - A worktree that the repository's own list does not name (moved by hand) inside a folder that is
   removed, and a link put in place between the hook's look and the command's run.
-- Names spelled so that the search of an unread command does not see them (`r""m`), also in shells
-  nested deeper than the eight levels that are read: the search is coarse, and such a command is no
-  mistake.
+- Names that the search of an unread command cannot see because a shell builds them (a variable, an
+  escape in `$'...'` inside a part that was not read), also in shells nested deeper than the eight
+  levels that are read: the search looks at the text, and such a command is no mistake.
 - The other tools: only the Bash tool is guarded.
 
 The opposite also happens: a refusal of a harmless command. Known cases:
@@ -588,8 +593,13 @@ The opposite also happens: a refusal of a harmless command. Known cases:
   pattern after `shopt`.
 - `rm -rf` of a path that a link leads to another repository, to `.git` or out of the worktree, also
   when the session reached its own worktree that way, and of a path that cannot be resolved.
-- Every command with a backslash inside backticks, whatever it runs: ``echo `grep 'a\.b' f` `` is
-  refused. Write it with `$( )`: `echo $(grep 'a\.b' f)` goes on. And `bash -c '...' name "<text that names a refused command>"`: every word after `-c` is judged.
+- A command with a backtick or `case`, or one not read to its end, whose quoted text, comment or
+  here-document only mentions a refused name: ``git commit -m "fix `rm -rf` handling"``, a commit
+  message in a here-document that holds a backtick and the words `git push --force`,
+  ``echo `date` # then git stash``, `case $x in a) echo "use --hard";; esac`. Write `$( )` in place
+  of backticks, run the parts apart, or put the text into a file with the Write tool and pass the
+  file (`git commit -F <file>`). The same message without a backtick goes on.
+- `bash -c '...' name "<text that names a refused command>"`: every word after `-c` is judged.
 - Every `rm -rf` of a session that was started outside a repository, every one in another repository
   than the session's own (a clone under `vendor/` or a submodule of the session's repository
   included), and of anything in a `.git` folder (a stale `.git/worktrees/x`: `git worktree prune`).
@@ -597,8 +607,8 @@ The opposite also happens: a refusal of a harmless command. Known cases:
 - `git stash drop` of the session's own tagged entry.
 - `git config core.hooksPath <folder>` where the repository's own setup asks for it (a hook manager's
   install step run by hand).
-- A command with `case`, an extended pattern (`!(x)`) or a quote left open that also names something
-  a rule refuses, for instance in an `echo`: run the two apart.
+- A command with an extended pattern (`!(x)`) or a quote left open that also names something a rule
+  refuses, for instance in an `echo`: run the two apart.
 
 ### Codex and Antigravity
 

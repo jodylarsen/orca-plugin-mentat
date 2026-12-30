@@ -616,7 +616,9 @@ describe('command guard rules: the ways a command is wrapped', () => {
 
   it('ends a quoted backtick substitution at its backtick, after a redirection too', () => {
     expectAll(['echo "`cat x 2>/dev/null`"; git push --force', 'echo "`cat <x`"; git push --force', 'x=`cat x >out`; git push --force', 'echo "`cat x 2>/dev/null`" && echo "`ls`"; git push --force'], 'force-push')
-    expectAll(['echo "`cat x 2>/dev/null`"; git push', 'echo "`echo git push --force >/dev/null`"'], null)
+    expectAll(['echo "`cat x 2>/dev/null`"; git push', 'echo "`echo git push >/dev/null`"'], null)
+    // Refused since delta review 2: a text with a backtick or `case`, or not read to its end, counts every name in it.
+    expectAll(['echo "`echo git push --force >/dev/null`"'], 'not-read')
     assert.equal(ruleOf('echo "`git push --force 2>/dev/null`"'), 'force-push')
   })
 
@@ -682,7 +684,7 @@ describe('command guard rules: text that only mentions a refused command', () =>
   it('lets the text of a here-document through, in the shape Claude Code writes a commit message', () => {
     expectAll(
       [
-        'git commit -m "$(cat <<\'EOF\'\nfix: don\'t allow `git push --force`\n\ngit reset --hard and rm -rf / are refused (see the guard).\nEOF\n)"',
+        'git commit -m "$(cat <<\'EOF\'\nfix: don\'t allow git push --force\n\ngit reset --hard and rm -rf / are refused (see the guard).\nEOF\n)"',
         'cat > notes.md <<EOF\ngit push --force\ngit stash\nEOF',
         'git commit -F - <<-EOF\n\tgit push --force\n\tEOF',
         'cat <<"END" | tee out.txt\nrm -rf /tmp/x\nEND'
@@ -690,14 +692,18 @@ describe('command guard rules: text that only mentions a refused command', () =>
       null
     )
     assert.equal(ruleOf('cat <<EOF\nsome text\nEOF\ngit push --force'), 'force-push', 'a command after the here-document is still judged')
+    // Refused since delta review 2: a text with a backtick or `case`, or not read to its end, counts every name in it.
+    assert.equal(ruleOf('git commit -m "$(cat <<\'EOF\'\nfix: don\'t allow `git push --force`\nEOF\n)"'), 'not-read', 'a message with a backtick that names a refused command')
   })
 
   it('judges what a here-document runs when its end word is not quoted', () => {
     assert.equal(ruleOf('cat <<EOF\n$(git reset --hard)\nEOF'), 'reset-hard')
     assert.equal(ruleOf('cat <<EOF\ntext `git push --force` text\nEOF'), 'force-push')
     assert.equal(ruleOf('cat <<-EOF\n\tnow: $(git stash)\n\tEOF'), 'stash')
-    expectAll(["cat <<'EOF'\n$(git reset --hard)\nEOF", 'cat <<"EOF"\n`git push --force`\nEOF', 'cat <<\\EOF\n$(git reset --hard)\nEOF', 'cat <<EOF\n\\$(git reset --hard) and $HOME and ${x}\nEOF', 'cat <<EOF\n$(date) $((1<<2))\nEOF'], null)
+    expectAll(["cat <<'EOF'\n$(git reset --hard)\nEOF", 'cat <<"EOF"\n`git status`\nEOF', 'cat <<\\EOF\n$(git reset --hard)\nEOF', 'cat <<EOF\n\\$(git reset --hard) and $HOME and ${x}\nEOF', 'cat <<EOF\n$(date) $((1<<2))\nEOF'], null)
     assert.equal(ruleOf('cat <<EOF\n$(date)\nEOF\ngit push --force'), 'force-push')
+    // Refused since delta review 2: a text with a backtick or `case`, or not read to its end, counts every name in it.
+    assert.equal(ruleOf('cat <<"EOF"\n`git push --force`\nEOF'), 'not-read')
   })
 
   it('takes a command it cannot read to its end for what it could read, without failing', () => {
@@ -760,16 +766,15 @@ describe('command guard rules: a command that could not be read to its end', () 
     assert.equal(ruleOf("rm $'\\x2drf' $'\\057tmp\\u002fx'"), 'rm-outside')
   })
 
-  it('lets one through that names nothing a rule refuses, or names it only inside single quotes or a quoted here-document', () => {
+  it('lets one through that names nothing a rule refuses, and refuses one that names it anywhere, quoted text included', () => {
+    // Refused since delta review 2: a text with a backtick or `case`, or not read to its end, counts every name in it.
+    expectAll(["echo 'git push --force' \"unfinished", "echo 'rm -rf /' $(ls", "cat <<'EOF'\ngit push --force\nEOF\necho \"unfinished", 'echo "unfinished # git stash'], 'not-read')
     expectAll(
       [
         'echo "unfinished',
         'case x in a) echo hi;; esac',
         "echo $'\\cA'",
         'ls build/!(keep)',
-        "echo 'git push --force' \"unfinished",
-        "echo 'rm -rf /' $(ls",
-        "cat <<'EOF'\ngit push --force\nEOF\necho \"unfinished",
         'git commit -m "unfinished',
         'git push origin main "unfinished',
         'rm build "unfinished'
@@ -1237,34 +1242,31 @@ describe('the command guard hook as Claude Code runs it', () => {
     expectAll(['echo "`git status`"', "echo $(grep 'a\\.b' f)", 'echo "$(echo \\"x\\")"'], null)
   })
 
-  it('refuses every backtick substitution that holds a backslash, whatever it names', () => {
+  it('is not led past a name by a backslash or a quote inside backticks', () => {
     const B = '\\'
     expectAll(
       [
-        `echo \`rm -${B}${B}rf /tmp/x\``,
         `echo \`git push --${B}${B}force\``,
         `echo "\`git push --${B}"for${B}"ce\`"`,
-        `echo "\`rm -${B}"r${B}"f /tmp/x\`"`,
         `echo \`git reset --${B}${B}hard\``,
         `echo \`git st${B}${B}ash\``,
         `echo \`git commit --${B}${B}no-verify -m x\``,
-        `echo \`git -c core.hooks${B}${B}Path=/x commit\``,
-        `echo \`grep 'a${B}.b' f\``,
-        `echo \`echo ${B}${B}n\``,
-        `bash -c "echo \`ls ${B}${B}x\`"`,
-        `cat <<EOF\n\`ls ${B}${B}x\`\nEOF`
+        `echo \`git -c core.hooks${B}${B}Path=/x commit\``
       ],
       'not-read'
     )
-    expectAll([`echo '\`ls ${B}${B}x\`'`, `cat <<'EOF'\n\`ls ${B}${B}x\`\nEOF`, `echo ${B}${B} \`ls\``], null)
+    // What the reader itself sees an `rm -rf` in is refused by that rule first.
+    expectAll([`echo \`rm -${B}${B}rf /tmp/x\``, `echo "\`rm -${B}"r${B}"f /tmp/x\`"`], 'rm-outside')
+    // Allowed again since delta review 2: a backslash inside backticks that names nothing.
+    expectAll([`echo \`grep 'a${B}.b' f\``, `echo \`echo ${B}${B}n\``, `bash -c "echo \`ls ${B}${B}x\`"`, `cat <<EOF\n\`ls ${B}${B}x\`\nEOF`, `echo '\`ls ${B}${B}x\`'`, `cat <<'EOF'\n\`ls ${B}${B}x\`\nEOF`, `echo ${B}${B} \`ls\``], null)
   })
 
-  it('ends a here-document outside a substitution only at its end word when it looks for names', () => {
+  it('counts the text of every here-document when it looks for names, wherever the document ends', () => {
     const tail = '\necho $(case a in a) git push --force;; esac)'
-    expectAll([`cat > notes.md <<'EOF'\nEOF) is how it ends, don't indent it\nEOF${tail}`, `cat <<'EOF'\nEOF\` don't\nEOF${tail}`, `cat <<'EOF'\n\tEOF\nit's\nEOF${tail}`], 'not-read')
-    // The search does not know where a substitution is: it takes both readings, and either one refuses.
-    expectAll([`cat <<'EOF'\nEOF) git push --force, don't\nEOF\necho $(case a in a) ls;; esac)`], 'not-read')
-    expectAll([`cat <<'EOF'\ngit push --force, don't\nEOF\necho $(case a in a) ls;; esac)`, `cat <<'EOF'\nEOF) is how it ends, don't\nEOF\necho $(case a in a) ls;; esac)`], null)
+    expectAll([`cat > notes.md <<'EOF'\nEOF) is how it ends, don't indent it\nEOF${tail}`, `cat <<'EOF'\nEOF\` don't\nEOF${tail}`, `cat <<'EOF'\n\tEOF\nit's\nEOF${tail}`, `x=$(cat <<'EOF'\nhi\nEOF)${tail}`, `x=\`cat <<'EOF'\nhi\nEOF\`${tail}`, `x=$(cat <<-'EOF'\n\thi\n\tEOF)${tail}`], 'not-read')
+    // Refused since delta review 2: a text with a backtick or `case`, or not read to its end, counts every name in it.
+    expectAll([`cat <<'EOF'\nEOF) git push --force, don't\nEOF\necho $(case a in a) ls;; esac)`, `cat <<'EOF'\ngit push --force, don't\nEOF\necho $(case a in a) ls;; esac)`, `x=$(cat <<'EOF'\ngit push --force\nEOF)\necho $(case a in a) ls;; esac)`], 'not-read')
+    expectAll([`cat <<'EOF'\nEOF) is how it ends, don't\nEOF\necho $(case a in a) ls;; esac)`], null)
   })
 
   it('counts chdir as a change of folder, and drops a single - after eval', () => {
@@ -1291,12 +1293,6 @@ describe('the command guard hook as Claude Code runs it', () => {
     const realOf = (target: string): string => target.replace('/.git', '/store')
     expectAll(['rm -rf .git/objects', 'rm -rf sub/.GIT/x', 'rm -rf .git/*'], 'rm-outside', { cwd: WORKTREE, roots: [WORKTREE], home: null, realOf } as Parameters<Judge>[1])
     expectAll(['rm -rf sub/x'], null, { cwd: WORKTREE, roots: [WORKTREE], home: null, realOf } as Parameters<Judge>[1])
-  })
-
-  it('ends a here-document at the bracket or backtick of its substitution when it looks for names too', () => {
-    const tail = '\necho $(case a in a) git push --force;; esac)'
-    expectAll([`x=$(cat <<'EOF'\nhi\nEOF)${tail}`, `x=\`cat <<'EOF'\nhi\nEOF\`${tail}`, `x=$(cat <<-'EOF'\n\thi\n\tEOF)${tail}`], 'not-read')
-    expectAll([`x=$(cat <<'EOF'\ngit push --force\nEOF)\necho $(case a in a) ls;; esac)`], null)
   })
 
   it('drops -- after eval, and takes every word after -c of a shell for a script', () => {
@@ -1336,5 +1332,57 @@ describe('the command guard hook as Claude Code runs it', () => {
     assert.match(place.decide(bash('rm -rf sub/x', main), { ...ORCA, CLAUDE_PROJECT_DIR: main }, { real })?.hookSpecificOutput.permissionDecisionReason ?? '', /rule rm-unjudged/)
     assert.ok(failed > 0)
     assert.equal(place.decide(bash('rm -rf other/x', main), { ...ORCA, CLAUDE_PROJECT_DIR: main }, { real }), null)
+  })
+  // Delta review 2: a text with a backtick or `case` is not read as a shell reads it, and then every name in it counts.
+  it('looks for the names a rule refuses in the whole text of a command it does not read as a shell does', () => {
+    const B = '\\'
+    const deep = (text: string): string => `${'('.repeat(200)}${text}${')'.repeat(200)}`
+    expectAll(
+      [
+        'echo `true #`; git push --force',
+        'x=`date #`; rm -rf ~/work',
+        `echo "\`case a in a) git push --${B}"for${B}"ce;; esac\`"`,
+        `echo "\`case a in a) rm -${B}"r${B}"f /tmp/x;; esac\`"`,
+        deep(`echo "\`git push --${B}"for${B}"ce\`"`),
+        "x=$(cat <<'A'\nhello\nA)\ncat <<'B'\nB) don't\nB\necho $(case a in a) git push --force;; esac)",
+        "cat <<'A'\nA) isn't\nA\nx=$(cat <<'B'\nit\nB)\necho $(case a in a) git push --force;; esac)",
+        'echo "$(case a in a) git push --force;; esac)"',
+        'echo "$(case a in a) rm -rf /tmp/x;; esac)"',
+        // Nothing a shell takes off can split a name: a quote, an empty substitution, a line continuation.
+        "echo `true #`; git pu's'h --for'ce'",
+        'git pu``sh origin main --fo``rce',
+        'echo `true #`; git push --fo\\\nrce',
+        // What only mentions a name is refused too, in a command with a backtick or `case`.
+        'echo `date` # then git push --force',
+        "echo `date`; echo 'git stash'",
+        "case $x in a) echo 'use --hard';; esac",
+        "cat <<'EOF'\ngit push --force\nEOF\necho `date`",
+        'git commit -m "fix `rm -rf` handling"'
+      ],
+      'not-read'
+    )
+    expectAll(['echo `git status`', `echo \`grep 'a${B}.b' f\``, `echo \`echo ${B}${B}n\``, 'case $x in a) echo hi;; esac', 'echo "$(case a in a) ls;; esac)"', 'echo lowercase; ./case-study', 'echo `true #`; git push'], null)
+  })
+
+  it('leaves a command it reads to its end alone, whatever its message mentions', () => {
+    expectAll(
+      [
+        `git commit -m "$(cat <<'EOF'\nfix: do not git push --force, and leave the stash alone\n\nrm -rf is refused; --hard and --no-verify too.\nEOF\n)"`,
+        'git commit -m "never git push --force or git stash"',
+        "echo 'git reset --hard' # git push --force",
+        "cat <<'EOF'\ngit push --force\nEOF"
+      ],
+      null
+    )
+  })
+
+  it('says in the refusal of an unread command how to write it instead', () => {
+    const reason = rules.judgeCommand('echo `date` # git push --force', PLACE)?.reason ?? ''
+    for (const part of [/backtick/, /`case`/, /quoted text, comments and here-documents/, /plain command of its own/, /\$\( \)/, /Write tool/, /git commit -F/]) assert.match(reason, part)
+  })
+
+  it('compares with the git folder without case', () => {
+    const place = { cwd: WORKTREE, roots: [WORKTREE], home: null, gitFolder: '/work/Store/Git' } as Parameters<Judge>[1]
+    expectAll(['rm -rf /work/store/git/objects', 'rm -rf /work/STORE', 'rm -rf /work/store/GIT'], 'rm-outside', { ...place, worktreeAt: () => '/work' } as Parameters<Judge>[1])
   })
 })

@@ -7,7 +7,7 @@
 import { posix, win32 } from 'node:path'
 import { judgeGit } from './command-guard-git.mjs'
 import { changeFolder, folderState, judgeRm, loseFolder, restoreFolder } from './command-guard-rm.mjs'
-import { outsideQuotedText, readCommands } from './command-guard-shell.mjs'
+import { readCommands } from './command-guard-shell.mjs'
 
 /** The most of a refused command that a refusal quotes. */
 export const MAX_EXCERPT_CHARS = 60
@@ -31,15 +31,19 @@ const REASONS = {
   'rm-unjudged':
     'the guard cannot be certain from the text what this `rm -rf` removes: a path holds a variable, a command substitution, braces, `~user`, a pattern before its last part or `..` behind a name; the paths come from `xargs` or `find`; or the folder it runs in is not certain (a `cd` that is not a plain one joined to the `rm` by `&&` alone, a loop, `source`). Run it as a command of its own with a literal path inside the worktree: an absolute one, or `cd <folder> && rm -rf <name>`.',
   'not-read':
-    'the guard could not read this command to its end (a quote, bracket or here-document without its end, `case`, a pattern with brackets, an escape in `$\'...\'`, or shells nested too deep), and it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run that part as a plain command of its own, so that it can be judged by its rule.'
+    'this command holds something the guard does not read as a shell does (a backtick substitution, `case`, a quote, bracket or here-document without its end, a pattern with brackets, an escape in `$\'...\'`, or shells nested too deep), and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run that part as a plain command of its own, so that it can be judged by its rule; write `$( )` in place of backticks; and put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`).'
 }
 
-/** Whether a text names something a rule refuses, outside single quotes and quoted here-documents. Coarse on purpose. */
+/** What makes a text unread whatever the reader made of it: a backtick, or the word `case`. */
+const NOT_AS_A_SHELL = /`|(^|[^\w.-])case($|[^\w.-])/
+
+/**
+ * Whether a text names something a rule refuses, anywhere in it: quoted text, comments and here-documents
+ * are looked at too, and quotes, backslashes and backticks are taken out first, so that nothing a shell
+ * would take off can split a name. It skips nothing, and so cannot be led past a name. Coarse on purpose.
+ */
 function namesRefused(source) {
-  return [false, true].some((inSubstitution) => namesRefusedIn(outsideQuotedText(source, inSubstitution)))
-}
-
-function namesRefusedIn(text) {
+  const text = source.replace(/\\\n/g, '').replace(/['"\\`]/g, '')
   const option = (letters) => new RegExp(`(^|[\\s"=])-[A-Za-z]*[${letters}]`).test(text)
   const word = (name) => new RegExp(`(^|[^\\w.-])${name}($|[^\\w.-])`).test(text)
   if (word('rm') && (option('rR') || /--rec/.test(text)) && (option('f') || /--f/.test(text))) return true
@@ -244,7 +248,6 @@ function judgeText(text, place, depth, firstJoin = '') {
   const unread = { rule: 'not-read', words: [{ text }] }
   if (depth > MAX_DEPTH) return namesRefused(text) ? unread : null
   const read = readCommands(text)
-  if (read.opaque) return unread
   const outer = []
   for (const command of read.commands) {
     if (command.scope === 'close') {
@@ -264,7 +267,7 @@ function judgeText(text, place, depth, firstJoin = '') {
     }
     if (place.ledger.cds === cds) place.ledger.leading = false
   }
-  return read.unread && namesRefused(text) ? unread : null
+  return (read.unread || NOT_AS_A_SHELL.test(text)) && namesRefused(text) ? unread : null
 }
 
 /** At most `MAX_EXCERPT_CHARS` printable characters of the command that was refused. */
