@@ -5,8 +5,11 @@ tools' built-in task tools are switched off and the Mentat MCP server takes thei
 leader (see the deterministic supervisor plan) joins tasks to the session driver's work items by code,
 without asking a model what a session is doing.
 
-Status: design and parity matrix. The store, the MCP tools and the switch-off are built in that order;
-what is verified and what is not is listed at the end. Research was done on 2026-12-30 against
+Status (2026-12-30): built and tested in this repository: the store (`src/task-store.ts`), the five MCP
+tools (`src/task-mcp.ts`, served by the existing `mentat` server), the join to the driver
+(`src/task-join.ts`) and the Claude hook. Not built: wiring the digest into the leader's check, the
+Antigravity switch-off, and any run against a real agent tool. What is verified and what is not is listed
+at the end. Research was done on 2026-12-30 against
 Claude Code (docs.claude.com pages named below), Codex 0.180.0 (source and a local run) and Antigravity
 `agy` 1.6.5 (docs and its own transcripts).
 
@@ -44,8 +47,10 @@ Antigravity use and Claude's `TodoWrite` also is: the whole list is sent and rep
 | Hooks on create and complete (`TaskCreated`, `TaskCompleted`) | yes | | | none; the store is the single place, a hook can be added later |
 | Share a list between sessions (`CLAUDE_CODE_TASK_LIST_ID`) | yes | | | every session in a project shares the project's list; a session's own tasks are those with its work key |
 
-`task_plan` mapping: `content`, `step` or `title` become `subject`; `activeForm` is kept when sent;
-`explanation` is stored on the list. A plan call only touches the calling session's own tasks (its work
+`task_plan` mapping: a step has `subject`, `status` and an optional `activeForm`; `explanation` is stored
+on the list. The agent tools' own names for the subject (`content`, `step`, `title`) are not accepted:
+the tools they belonged to are switched off, and a name the model has to guess is refused with the list
+of what the tool takes. A plan call only touches the calling session's own tasks (its work
 key, below), never another session's. Tasks the plan no longer lists are marked `deleted`, as the old
 list was replaced.
 
@@ -74,8 +79,14 @@ case the register alone could not detect.
 
 ## Reading and writing
 
-- The MCP server (`src/task-mcp-cli.ts`) is a second entry in the plugin's `.mcp.json` and
-  `mcp_config.json`, next to the review tool's. It is a separate process per agent session.
+- The task tools are served by the existing `mentat` MCP server (`src/pr-review-mcp-cli.ts`), so no
+  second entry is needed in the plugin's `.mcp.json` and `mcp_config.json`. The server is a separate
+  process for each agent session. It lists the task tools only when `ORCA_CLI_COMMAND` and
+  `ORCA_USER_DATA_PATH` are set, which Orca does for every terminal and chat session it starts (checked
+  on this machine; the review tools are unchanged and still listed everywhere). The server works out the
+  session's repository, worktree and branch from its own working directory, which it reads from the git
+  folder without running git. Whether Codex and Antigravity start the server in the session's directory
+  is not verified.
 - The store (`src/task-store.ts`) is plain Node (`node:` imports only, `.ts` suffixes), like the
   `pr-review*` files, because Node runs it without Orca's loader.
 - Writes take a lock file created exclusively (the same method as `src/briefing-agent.ts`), read the
@@ -93,7 +104,7 @@ plugin the agent already has installed, or reported when it is off already.
 
 | Agent tool | Mechanism | Status |
 |---|---|---|
-| Claude Code | A `PreToolUse` hook in the plugin (`hooks/hooks.json`) with matcher `TaskCreate\|TaskGet\|TaskList\|TaskUpdate\|TodoWrite` that refuses the call and names the Mentat tool. `permissions.deny` and `--disallowedTools` would also work, but they live in the owner's settings or on a command line Mentat does not control. | **Not yet verified.** Needs a real run (below). |
+| Claude Code | A `PreToolUse` hook in the plugin (`hooks/hooks.json`, script `hooks/block-builtin-tasks.mjs`) with matcher `TaskCreate\|TaskGet\|TaskList\|TaskUpdate\|TodoWrite`. It refuses the call and names the Mentat tool, only when `ORCA_CLI_COMMAND` and `ORCA_USER_DATA_PATH` are set and the plugin's MCP entry points at a server that has the task tools; otherwise it lets the call go on, so no session is left without a task tool. `permissions.deny` and `--disallowedTools` would also work, but they live in the owner's settings or on a command line Mentat does not control. | Script and registration tested here (`src/task-hook.test.ts`). **That Claude Code runs the hook and honours the refusal is not verified.** Needs a real run (below). |
 | Codex | Nothing to write: `update_plan` is off unless `[tools.update_plan] enabled = true`. Mentat reports the setting when it can read it. | Verified for 0.180.0 with `codex debug prompt-input`. |
 | Antigravity | Unknown. The documented `permissions.deny` rules name `read_file`, `write_file`, `command`, `mcp` and a few more, not `update_steps`. A plugin hook is possible, since plugins can bundle hooks. | **Not verified.** Needs a real run. |
 
