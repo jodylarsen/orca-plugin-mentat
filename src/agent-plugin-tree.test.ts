@@ -62,6 +62,10 @@ describe('agent plugin tree: skills', () => {
     assert.deepEqual(off, [])
   })
 
+  it('ships no compiled bytecode', () => {
+    assert.deepEqual(filesUnder(PLUGIN).filter((path) => /(^|[\\/])__pycache__[\\/]|\.pyc$/.test(path)).map(shown), [])
+  })
+
   it('has a Codex policy file in every skill folder, and none forbids implicit invocation', () => {
     for (const name of skillNames()) {
       const path = join(SKILLS, name, 'agents', 'openai.yaml')

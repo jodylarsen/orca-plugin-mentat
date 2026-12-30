@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
 import subprocess
 import sys
@@ -55,6 +56,8 @@ def inspect(tip):
     if git("remote").strip():
         require(tip and len(tip) == len(head) and all(c in "0123456789abcdef" for c in tip),
                 "Supply --main-tip with the verified live main SHA")
+    if tip:
+        require(local == tip, "Local main is not at the live main: update it (fast-forward) first")
     for target in {local, tip or local}:
         require(subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
                                 head, target]).returncode == 0, f"{head} not proven merged into {target}")
@@ -124,30 +127,57 @@ def move(info, names):
             for fd in src_fds:
                 os.close(fd)
             raise
+        stage = f".preserving-{secrets.token_hex(8)}"
+        sfd, dfd = src_fds[-1], dst_fds[-1]
+        leaf = src.name
+        staged = None
         try:
-            leaf, staged = src.name, f".preserving-{os.getpid()}-{src.name}"
-            sfd, dfd = src_fds[-1], dst_fds[-1]
-            os.rename(leaf, staged, src_dir_fd=sfd, dst_dir_fd=sfd)
+            # An empty private folder of a fresh name (mkdir never reuses one), so the rename below
+            # cannot replace anything, and no name is longer than the file's own.
+            os.mkdir(stage, 0o700, dir_fd=sfd)
+            sdir = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sfd)
             try:
-                caught = os.stat(staged, dir_fd=sfd, follow_symlinks=False)
+                os.rename(leaf, "f", src_dir_fd=sfd, dst_dir_fd=sdir)
+                staged = True
+                caught = os.stat("f", dir_fd=sdir, follow_symlinks=False)
                 require(stat.S_ISREG(caught.st_mode) and os.path.samestat(before, caught)
                         and before.st_mtime_ns == caught.st_mtime_ns and before.st_size == caught.st_size,
-                        f"File changed during the move, kept as {staged!r} beside the original: {str(src)!r}")
-                os.link(staged, leaf, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False)
+                        "File changed during the move")
+                os.link("f", leaf, src_dir_fd=sdir, dst_dir_fd=dfd, follow_symlinks=False)
                 require(os.path.samestat(caught, os.stat(leaf, dir_fd=dfd, follow_symlinks=False)),
-                        "Destination is not the file that was checked, inspect both copies")
-            except BaseException:
-                try:  # put the original name back unless something else took it
-                    os.link(staged, leaf, src_dir_fd=sfd, dst_dir_fd=sfd, follow_symlinks=False)
-                    os.unlink(staged, dir_fd=sfd)
-                except OSError:
-                    pass
+                        "Destination is not the file that was checked")
+                os.unlink("f", dir_fd=sdir)
+                staged = False
+            except BaseException as error:
+                if staged:
+                    try:  # put the original name back, never over something that took it
+                        require(not exists_at(sfd, leaf), "name taken")
+                        os.rename("f", leaf, src_dir_fd=sdir, dst_dir_fd=sfd)
+                        staged = False
+                        os.rmdir(stage, dir_fd=sfd)
+                    except BaseException as restore:
+                        raise SystemExit(f"Stopped. The file is NOT at {str(src)!r}: it is at {str(src.parent / stage / 'f')!r} "
+                                         f"(restore failed: {restore}; first error: {error}). Inspect both paths.")
+                if staged is None:
+                    try:
+                        os.rmdir(stage, dir_fd=sfd)
+                    except OSError:
+                        pass
                 raise
-            os.unlink(staged, dir_fd=sfd)
+            finally:
+                os.close(sdir)
+            os.rmdir(stage, dir_fd=sfd)
             print(json.dumps({"preserved": str(dst)}), flush=True)
         finally:
             for fd in src_fds + dst_fds:
                 os.close(fd)
+
+def exists_at(dir_fd, name):
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--main-tip")

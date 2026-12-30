@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -60,7 +60,7 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     assert.equal(moved.status, 0, moved.stderr)
     assert.equal(readFileSync(join(main, 'notes', 'n.md'), 'utf8'), 'note')
     assert.equal(existsSync(join(wt, 'notes', 'n.md')), false)
-    assert.equal(existsSync(join(wt, 'notes', '.preserving-0-n.md')), false)
+    assert.deepEqual(readdirSync(join(wt, 'notes')), [])
   })
 
   it('refuses a destination that already exists', () => {
@@ -97,6 +97,31 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     const result = run(wt, '--move', '--', '--notes')
     assert.equal(result.status, 0, result.stderr)
     assert.equal(readFileSync(join(main, '--notes'), 'utf8'), 'dash')
+  })
+
+  it('moves a file whose name is as long as the filesystem allows, and keeps a file that looks like a staging name', () => {
+    const { main, wt } = setup()
+    const long = `${'x'.repeat(250)}.md`
+    writeFileSync(join(wt, long), 'long')
+    writeFileSync(join(wt, '.preserving-0'), 'bystander')
+    const result = run(wt, '--move', long)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(readFileSync(join(main, long), 'utf8'), 'long')
+    assert.equal(readFileSync(join(wt, '.preserving-0'), 'utf8'), 'bystander')
+    assert.deepEqual(readdirSync(wt).filter((name) => name !== '.git' && name !== 'a.txt').sort(), ['.preserving-0'])
+  })
+
+  it('refuses a stale local main when the live main is supplied', () => {
+    const { main, wt } = setup()
+    writeFileSync(join(main, 'later.txt'), 'later')
+    git(main, 'add', 'later.txt')
+    git(main, 'commit', '-q', '-m', 'later')
+    const live = git(main, 'rev-parse', 'main')
+    git(main, 'remote', 'add', 'origin', main)
+    git(main, 'reset', '-q', '--hard', 'HEAD~1')
+    const result = run(wt, '--main-tip', live)
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /Local main is not at the live main/)
   })
 
   it('refuses when main is checked out in a linked worktree, not the primary checkout', () => {
