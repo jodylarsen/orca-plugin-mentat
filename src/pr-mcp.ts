@@ -6,17 +6,18 @@
  */
 import { publishTarget, type ForgeIo, type PublishTarget } from './forge-origin.ts'
 import path from 'node:path'
-import { fastFolder, fastWorkKey, publishMediums } from './pr-review-fast.ts'
+import { fastFolder, fastWorkKey, publishMediums, refusedWrite } from './pr-review-fast.ts'
+import { readReviewProcessFile } from './pr-review-process.ts'
 import { githubTracker } from './ticket-github.ts'
 import { forgejoTracker } from './ticket-forgejo.ts'
-import { ghApi, refuseOutward, type GhRunner } from './github-cli.ts'
+import { ghApi, httpStatus, reachedNobody, refuseOutward, type GhRunner } from './github-cli.ts'
 import { DOORS, MAX_CRITERIA, MAX_DECISIONS, MAX_LINE_CHARS, MAX_OUTPUT_CHARS, MAX_PROSE_CHARS, MAX_PR_BODY_CHARS, MAX_SUMMARY_CHARS, checkPrBody, parseNameStatus, renderPrBody, type FileChange } from './pr-body.ts'
 import { readBody, storeBody, type StoredBody } from './pr-body-store.ts'
 import type { OpenPr, PullForge, PullWork } from './pr-forge.ts'
 import { forgejoPulls } from './pr-forgejo.ts'
 import { githubPulls } from './pr-github.ts'
 import { GitError } from './pr-review-git.ts'
-import { WorkError, isAncestor, mergeBaseOf, readWorkHead, originRepository, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
+import { WorkError, continuesReview, isAncestor, mergeBaseOf, readWorkHead, originRepository, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
 import { WORK_DETACHED_BRANCH, workBaseProblem } from './pr-review.ts'
 import { publicText, refuseSecrets } from './public-text.ts'
 import { reviewOfHead } from './review-of-head.ts'
@@ -209,19 +210,23 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
       const tracker = target.forge === 'github' ? githubTracker(target.repo, (args, ms) => io.gh(args, work.root, ms)) : forgejoTracker(target)
       let issues: number[]
       try {
-        issues = await publishMediums(dir, pr.number, io.knownSecrets(), {
-          covers: head => isAncestor(io.git, work.root, head, work.head),
+        const process = readReviewProcessFile(io.stateDir)
+        if (process.errors.length) throw new Error('Check the Review tab before publishing follow-ups')
+        issues = !process.process.fastRounds ? [] : await publishMediums(dir, pr.number, io.knownSecrets(), {
+          covers: head => continuesReview(io.git, work.root, head, work.head),
           create: async (title, body) => {
             const posted = await tracker.createIssue(title, body, 45000)
-            if (!posted.ok || !posted.value) throw new Error('Issue creation was not confirmed')
-            return posted.value.number
+            if (!posted.ok) return refusedWrite(posted.status, posted.madeNothing) ? 'refused' : 'unknown'
+            return posted.value?.number ?? 'unknown'
           },
           link: async (body) => {
             const endpoint = 'repos/' + target.repo + '/issues/' + pr.number + '/comments'
-            const failed = target.forge === 'github'
-              ? (await io.gh(ghApi(endpoint, '--method', 'POST', '-f', 'body=' + body), work.root, 45000)).code !== 0
-              : (await target.api.call('POST', endpoint, 45000, { body })).problem
-            return failed ? 'unknown' : 'linked'
+            if (target.forge === 'github') {
+              const res = await io.gh(ghApi(endpoint, '--method', 'POST', '-f', 'body=' + body), work.root, 45000)
+              return res.code === 0 ? 'linked' : refusedWrite(httpStatus(res), reachedNobody(res)) ? 'refused' : 'unknown'
+            }
+            const res = await target.api.call('POST', endpoint, 45000, { body })
+            return !res.problem ? 'linked' : refusedWrite(res.status, !res.sent) ? 'refused' : 'unknown'
           }
         })
       } catch (err) {

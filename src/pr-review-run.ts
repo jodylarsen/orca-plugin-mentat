@@ -62,7 +62,7 @@ import {
 } from './pr-review-delta.ts'
 import { duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, type ArtifactSpec } from './pr-review-branch.ts'
 import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFlags, renderTdd, type TddArgs, type TddChecked, type TddFlags } from './pr-review-tdd.ts'
-import { fastPrKey, phaseTwo, publishMediums, screenChange } from './pr-review-fast.ts'
+import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange } from './pr-review-fast.ts'
 import { buildPrompt } from './pr-review-prompt.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
@@ -73,7 +73,7 @@ import { chooseReviewScope, lastReviewedHead, nextStep, reviewedRuns, reviewerSh
 import { runGit } from './pr-review-git.ts'
 import { runWorkReview } from './pr-review-work.ts'
 import { answersOf, type ResultAnswer, type ReviewedRange } from './pr-review-result.ts'
-import { forgeRepositoryId, isAncestor, originRepository } from './pr-review-work-git.ts'
+import { continuesReview, forgeRepositoryId, isAncestor, originRepository } from './pr-review-work-git.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
 
@@ -111,6 +111,7 @@ export interface RunArgs {
 
 export interface RunDeps {
   config: PrReviewConfig
+  fast?: boolean
   readToken: () => string
   fetch: FetchFn
   /** Only the CLI or a server that checked the session can enable outward writes. */
@@ -318,6 +319,14 @@ async function attemptReview(spec: ReviewerSpec, prompt: string, deps: RunDeps, 
  */
 async function runOneReviewer(spec: ReviewerSpec, prompt: string, deps: RunDeps, workRoot: string, secrets: readonly string[]): Promise<ReviewerResult> {
   const first = await attemptReview(spec, prompt, deps, workRoot)
+  if (deps.fast && first.result.verdict !== 'error') {
+    try {
+      fastFindings([first.result], secrets)
+    } catch {
+      deps.print(spec.name + ' did not return a valid phase 1 reply. Retrying once.')
+      return (await attemptReview(spec, prompt, deps, workRoot)).result
+    }
+  }
   if (first.result.verdict !== 'error' || !first.retryable) return first.result
   deps.print(`${withoutSecrets(first.result.detail ?? '', secrets)}; retrying once`)
   return (await attemptReview(spec, prompt, deps, workRoot)).result
@@ -617,14 +626,20 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
     const repository = forgeRepositoryId(config.forgeApiUrl, args.repo)
     const stop = await screenChange({
       config, runsDir, key: fastPrKey(repository, args.number), head, secrets: [token], print,
-      review: (fast, dir) => runReviewers(buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: authorContext, diff, tddSection, tddFence, fast: true }), { ...deps, config: fast }, runsDir, dir, [token]),
+      outDir: args.outDir,
+      continues: async earlier => {
+        if (args.repoDir) return continuesReview(deps.git ?? runGit, args.repoDir, earlier, head)
+        const commits = await forge.json(pullPath + '/commits?limit=100')
+        return Array.isArray(commits) && commits.some(c => c?.sha === earlier)
+      },
+      review: (fast, dir) => runReviewers(buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: authorContext, diff, tddSection, tddFence, fast: true }), { ...deps, config: fast, fast: true }, runsDir, dir, [token]),
       publish: async (dir) => {
         if (config.prOpen.problems.length) throw new CannotRun('Check the forge publication settings before filing Medium findings')
         if ((await headNow()) !== head) throw new CannotRun('PR head changed during phase 1. Rerun before filing issues.')
         if (args.repoDir && await originRepository(deps.git ?? runGit, args.repoDir, () => config.forgeApiUrl) !== repository) {
           throw new CannotRun('The local origin does not match the PR forge and repository. No follow-ups were sent.')
         }
-        if (!deps.followUpApi) throw new CannotRun('Run the review in the matching Orca worktree to publish phase 1 follow-ups')
+        if (!deps.followUpApi) throw new CannotRun('Phase 1 Mediums are queued. Review from the matching Orca worktree or explicitly enable publication with MENTAT_REVIEW_PUBLISH=yes in the CLI')
         const api = deps.followUpApi(config.forgeApiUrl, token)
         const account = await api.call('GET', 'user')
         const login = (account.json as { login?: unknown } | null)?.login
@@ -633,12 +648,12 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
         const ids = await publishMediums(dir, args.number, [token], {
           create: async (title, body) => {
             const posted = await api.call('POST', issuesPath, undefined, { title, body })
-            if (posted.problem) throw new CannotRun(posted.problem)
-            return (posted.json as { number: number }).number
+            if (posted.problem) return refusedWrite(posted.status, !posted.sent) ? 'refused' : 'unknown'
+            return (posted.json as { number?: number } | null)?.number ?? 'unknown'
           },
           link: async body => {
             const posted = await api.call('POST', issuesPath + '/' + args.number + '/comments', undefined, { body })
-            return posted.problem ? (!posted.sent || (posted.status === 403) ? 'refused' : 'unknown') : 'linked'
+            return posted.problem ? (refusedWrite(posted.status, !posted.sent) ? 'refused' : 'unknown') : 'linked'
           }
         })
         print('Phase 1 Medium issues: ' + ids.join(', '))
@@ -731,7 +746,7 @@ async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const secrets = knownSecretsOf(deps)
   const r = await runWorkReview(
     { repoDir: args.repoDir ?? '', base: args.base, deltaAfterCap: args.deltaAfterCap, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
-    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, onReview: deps.onReview, review: (prompt, runsDir, outDir, config) => runReviewers(prompt, { ...deps, config }, runsDir, outDir, secrets) }
+    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, onReview: deps.onReview, review: (prompt, runsDir, outDir, config, fast) => runReviewers(prompt, { ...deps, config, fast }, runsDir, outDir, secrets) }
   )
   const reviewed: ReviewedRange = { head: r.head, base: r.base, baseRef: r.baseRef, fromHead: r.fromHead, scope: r.fromHead ? 'delta' : 'whole', mode: 'work' }
   return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...(r.detail ? { detail: r.detail } : errorDetail(r.results, secrets)), reviewed, answers: answersOf(r.results, secrets) }

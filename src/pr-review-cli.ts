@@ -44,7 +44,7 @@ async function run(argv: string[], resultFile: string | undefined): Promise<Outc
   const config = applyReviewProcess(loaded.config, stored.process)
   return runPrReview(args, {
     config,
-    followUpApi: process.env.MENTAT_REVIEW_PUBLISH === 'no' ? undefined : createForgeApi,
+    followUpApi: process.env.MENTAT_REVIEW_PUBLISH === 'yes' ? createForgeApi : undefined,
     readToken: () => readTokenFile(config.tokenFile),
     fetch: (url, init) => fetch(url, init),
     now: Date.now,

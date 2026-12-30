@@ -15,9 +15,11 @@ export const fastFolder = (runsDir: string, key: string) => path.join(runsDir, '
 
 interface Screen {
   rounds: number
+  spent?: number
   head: string
   blocked: boolean
   medium: string[]
+  answers?: ReviewerResult[]
 }
 
 function save(file: string, data: unknown): void {
@@ -30,19 +32,34 @@ function save(file: string, data: unknown): void {
   }
 }
 
-function readScreen(dir: string): Screen | null {
+function readScreen(dir: string, name = 'screen.json'): Screen | null {
   let raw: string
   try {
-    raw = fs.readFileSync(path.join(dir, 'screen.json'), 'utf8')
+    raw = fs.readFileSync(path.join(dir, name), 'utf8')
   } catch (e: any) {
     if (e.code === 'ENOENT') return null
     throw e
   }
   const s = JSON.parse(raw)
-  if (!s || !Number.isInteger(s.rounds) || s.rounds < 1 || s.rounds > 10 || typeof s.blocked !== 'boolean' ||
+  if (!s || !Number.isInteger(s.rounds) || s.rounds < 1 || s.rounds > 10 || (s.spent !== undefined && (!Number.isInteger(s.spent) || s.spent < s.rounds || s.spent > 10)) || typeof s.blocked !== 'boolean' ||
     typeof s.head !== 'string' || !/^[0-9a-f]{7,64}$/.test(s.head) || !Array.isArray(s.medium) ||
     !s.medium.every((m: unknown) => typeof m === 'string' && validLine(m))) throw new Error('Invalid phase 1 review record')
+  if (s.answers !== undefined && (!Array.isArray(s.answers) || s.answers.length > 3 ||
+    !s.answers.every((a: ReviewerResult) => a && ['codex', 'claude', 'google'].includes(a.name) &&
+      ['clean', 'findings'].includes(a.verdict) && typeof a.text === 'string' && a.text.length <= 32000))) throw new Error('Invalid phase 1 answers')
   return s
+}
+
+/** Keep unrelated lines of work separate even when their branch and merge base match. */
+async function matchingScreen(dir: string, covers?: (head: string) => Promise<boolean>): Promise<Screen | null> {
+  const latest = readScreen(dir)
+  if (!latest || !covers || await covers(latest.head)) return latest
+  for (const file of fs.readdirSync(dir)) {
+    if (!/^prior-[0-9a-f]{7,64}\.json$/.test(file)) continue
+    const old = readScreen(dir, file)
+    if (old && await covers(old.head)) return old
+  }
+  return null
 }
 
 const validLine = (s: string) => s.length <= 3000 && !!s.trim() && !/[\p{C}\p{Zl}\p{Zp}]/u.test(s)
@@ -56,7 +73,9 @@ export function fastFindings(results: ReviewerResult[], secrets: readonly string
     if (r.verdict === 'error') throw new Error('Phase 1 reviewer failed: ' + r.name)
     if (r.text.length > 32000 || secretReason(r.text, secrets)) throw new Error('Phase 1 answer too long or withheld: ' + r.name)
     if (r.verdict === 'clean' && r.text.trim() === 'No findings.') continue
-    for (const line of r.text.trim().split(/\r?\n/)) {
+    const lines = r.text.replace(/\t/g, ' ').split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+    if (!lines.length) throw new Error('Empty phase 1 answer')
+    for (const line of lines) {
       const m = /^\[(Critical|High|Medium|Low)\] (.+)$/.exec(line)
       if (r.verdict !== 'findings' || !m || !validLine(m[2]) || /\[(Critical|High|Medium|Low)\]/i.test(m[2])) {
         throw new Error('Invalid phase 1 answer from ' + r.name + '. Expected one severity-tagged finding per line or exactly "No findings."')
@@ -84,6 +103,7 @@ export interface FastRequest {
   head: string
   secrets: readonly string[]
   print: (s: string) => void
+  outDir?: string
   continues?: (head: string) => Promise<boolean>
   review: (config: PrReviewConfig, outDir: string) => Promise<ReviewerResult[]>
   /** Open PRs file pending Mediums now. Work mode has no forge and uses pr_open. */
@@ -106,12 +126,20 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
   }
   try {
     const saved = readScreen(dir)
-    const prev = saved && req.continues && saved.head !== head && !(await req.continues(saved.head)) ? null : saved
-    const outDir = path.join(dir, 'answers')
+    const prev = await matchingScreen(dir, async earlier => earlier === head || !req.continues || req.continues(earlier))
+    // An unrelated rewrite of an open PR discards that lineage's reports, never
+    // its spend. The next phase always starts with a full review of the new head.
+    const spent = req.publish ? (saved?.spent ?? saved?.rounds ?? 0) : 0
+    if (spent >= policy.fastRounds && !prev) return null
+    const outDir = req.outDir ?? path.join(dir, 'answers-' + head)
+    const remember = (screen: Screen) => {
+      if (saved && saved.head !== prev?.head) save(path.join(dir, 'prior-' + saved.head + '.json'), saved)
+      save(path.join(dir, 'screen.json'), { ...screen, spent: Math.max(spent, screen.rounds) })
+    }
     let current = prev
     let results: ReviewerResult[] = []
-    if (!prev || (prev.blocked && prev.head !== head && prev.rounds < policy.fastRounds)) {
-      const round = (prev?.rounds ?? 0) + 1
+    if (!prev || (prev.blocked && prev.head !== head && Math.max(spent, prev.rounds) < policy.fastRounds)) {
+      const round = Math.max(spent, prev?.rounds ?? 0) + 1
       print('Phase 1 · whole review ' + round + ' of ' + policy.fastRounds)
       const reviewers = config.reviewers.map(r => ({ ...r, model: policy.fastModels[r.name] }))
       results = await req.review({ ...config, reviewers }, outDir)
@@ -124,15 +152,22 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
         return { verdict: 'error', round, results, outDir, detail }
       }
       current = { head, rounds: round, blocked: findings.blocked, medium: [...new Set([...(prev?.medium ?? []), ...findings.medium])] }
-      save(path.join(dir, 'screen.json'), current)
+      current.answers = results.map(({ name, verdict, text }) => ({ name, verdict, text }))
+      remember(current)
     }
     if (!current) throw new Error('Missing phase 1 record')
     if (current.blocked && current.head === head) {
+      if (!results.length && current.answers) {
+        results = current.answers
+        fastFindings(results, req.secrets)
+        fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
+        for (const r of results) fs.writeFileSync(path.join(outDir, r.name + '.md'), r.text, { mode: 0o600 })
+      }
       const next = fastNext(policy, current.rounds, !!req.publish, !!results.length, outDir)
       print('NEXT: ' + next)
       return { verdict: 'findings', results, next, outDir, round: current.rounds }
     }
-    if (current.blocked) save(path.join(dir, 'screen.json'), { ...current, blocked: false, head })
+    if (current.blocked || current.head !== saved?.head) remember({ ...current, blocked: false, head, answers: undefined })
     if (current.medium.length) {
       if (req.publish) await req.publish(dir)
       else print('Medium findings queued for repository issues when pr_open opens the pull request.')
@@ -150,8 +185,12 @@ export function phaseTwo(config: PrReviewConfig): PrReviewConfig {
   return { ...config, reviewers: config.reviewers.map(r => r.name === 'claude' ? { ...r, model: policy.phaseTwoClaude } : r) }
 }
 
+export function refusedWrite(status: number | null, unsent: boolean): boolean {
+  return unsent || (status !== null && [400, 401, 403, 404, 405, 422, 429].includes(status))
+}
+
 export interface FollowUpWriter {
-  create: (title: string, body: string) => Promise<number>
+  create: (title: string, body: string) => Promise<number | 'refused' | 'unknown'>
   link: (comment: string) => Promise<'linked' | 'refused' | 'unknown'>
   covers?: (head: string) => Promise<boolean>
 }
@@ -159,9 +198,8 @@ export interface FollowUpWriter {
 /** One checklist per batch, a receipt for each write. A lost reply needs reconciliation,
  * never a blind second POST. No reviewer text appears outside an indented code block. */
 export async function publishMediums(dir: string, number: number, secrets: readonly string[], writer: FollowUpWriter): Promise<number[]> {
-  const screen = readScreen(dir)
+  const screen = await matchingScreen(dir, writer.covers)
   if (!screen || screen.blocked || !screen.medium.length) return []
-  if (writer.covers && !(await writer.covers(screen.head))) throw new Error('The phase 1 findings belong to another line of work')
   const issues: number[] = []
   for (let i = 0; i < screen.medium.length;) {
     let body = 'Medium findings from phase 1 review for #' + number + '. Verify each report before acting.\n'
@@ -177,7 +215,12 @@ export async function publishMediums(dir: string, number: number, secrets: reado
       issue = JSON.parse(fs.readFileSync(file, 'utf8')).issue
     } else {
       fs.writeFileSync(file, JSON.stringify({ pending: marker }), { mode: 0o600, flag: 'wx' })
-      issue = await writer.create('Medium review findings for #' + number, body + '\n' + marker)
+      const made = await writer.create('Medium review findings for #' + number, body + '\n' + marker)
+      if (made === 'refused') {
+        fs.unlinkSync(file)
+        throw new Error('Issue creation refused. Correct the permission or request and retry.')
+      }
+      issue = typeof made === 'number' ? made : 0
       if (Number.isSafeInteger(issue) && issue > 0) save(file, { issue })
     }
     if (!Number.isSafeInteger(issue) || issue <= 0) throw new Error('Check the issue tracker for ' + marker + ' before reconciling ' + file)

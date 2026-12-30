@@ -234,6 +234,26 @@ describe('work mode: one review', () => {
     assert.equal(s.prompts.length, 2)
   })
 
+  it('counts amended fixes and retains the original answers on a repeat', async () => {
+    const repo = makeRepo()
+    const s = setup({ reply: prompt => answer(prompt.includes('Phase 1 format') ? '[High] defect\n\n[Medium] edge\tcase' : 'No findings.') })
+    s.deps.config.process!.fastRounds = 2
+    repo.put('a.ts', 'first')
+    repo.commitAll('original work')
+    const initial = await s.review(repo)
+    const repeated = await s.review(repo, { outDir: tempDir() })
+    assert.deepEqual(repeated.answers, initial.answers)
+    assert.equal(s.prompts.length, 1)
+    for (const next of ['second', 'third']) {
+      repo.put('a.ts', next)
+      repo.git('add', 'a.ts')
+      repo.git('commit', '--amend', '--no-edit', '-q')
+      const r = await s.review(repo)
+      assert.equal(r.round, next === 'second' ? 2 : 1, s.out())
+      assert.equal(r.verdict, next === 'second' ? 'findings' : 'clean')
+    }
+  })
+
   it('keeps fast blockers out of whole history and starts phase two after the last fix', async () => {
     const repo = makeRepo()
     const s = setup({ reply: prompt => answer(prompt.includes('Phase 1 format') ? '[High] a.ts breaks startup' : 'No findings.') })

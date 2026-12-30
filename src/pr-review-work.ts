@@ -44,7 +44,7 @@ import {
   workRunDirName,
   workRuns
 } from './pr-review-process.ts'
-import { WorkError, isAncestor, mergeBaseOf, readTreeState, readWorkHead, originRepository, repositoryKey, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
+import { WorkError, continuesReview, isAncestor, mergeBaseOf, readTreeState, readWorkHead, originRepository, repositoryKey, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
 
 export { WorkError }
 /** A review refused for the cap on delta reviews. It reviewed nothing, so the verdict a folder holds is left as it is. */
@@ -77,7 +77,7 @@ export interface WorkRunDeps {
   /** Told the commit under review right before the reviewers start. */
   onReview?: (head: string) => void
   /** Runs the reviewers on the prompt and writes their answers into `outDir`. */
-  review: (prompt: string, runsDir: string, outDir: string, config: PrReviewConfig) => Promise<ReviewerResult[]>
+  review: (prompt: string, runsDir: string, outDir: string, config: PrReviewConfig, fast?: boolean) => Promise<ReviewerResult[]>
 }
 
 export interface WorkRunResult {
@@ -240,8 +240,8 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
     const repository = await originRepository(run, root, () => config.forgeApiUrl) ?? root
     const stop = await screenChange({
       config, runsDir, key: fastWorkKey(repository, branch, base), head, secrets, print,
-      continues: earlier => isAncestor(run, root, earlier, head),
-      review: (fast, dir) => deps.review(buildWorkPrompt({ repo, branch, base, baseRef: baseRef.ref, head, context, diff: built.diff, fence, fast: true }), runsDir, dir, fast)
+      outDir: args.outDir, continues: earlier => continuesReview(run, root, earlier, head),
+      review: (fast, dir) => deps.review(buildWorkPrompt({ repo, branch, base, baseRef: baseRef.ref, head, context, diff: built.diff, fence, fast: true }), runsDir, dir, fast, true)
     })
     if (stop) return { ...stop, head, base, baseRef: baseRef.ref, fromHead }
   }

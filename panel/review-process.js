@@ -40,7 +40,7 @@ export function applyField(process, change) {
   else if (field === 'reviewer' && Object.hasOwn(next.reviewers, change.key ?? '')) next.reviewers[change.key] = Boolean(value)
   else if (field === 'min-reviewers') next.minReviewers = Number(value)
   else if (field === 'fast-rounds') next.fastRounds = Number(value)
-  else if (field === 'fast-model' && Object.hasOwn(next.fastModels, change.key ?? '')) next.fastModels[change.key] = String(value)
+  else if (field === 'fast-model' && next.fastModels && Object.hasOwn(next.fastModels, change.key ?? '')) next.fastModels[change.key] = String(value)
   else if (field === 'phase-two-claude') next.phaseTwoClaude = String(value)
   else if (field === 'round-cap') next.wholeRoundCap = Number(value)
   else if (field === 'delta-cap') next.deltaReviewCap = Number(value)
@@ -59,7 +59,7 @@ export function draftProblems(process, limits) {
   const problems = []
   if (process.fastModels) {
     if (!Number.isInteger(process.fastRounds) || process.fastRounds < 0 || process.fastRounds > 10) problems.push('Phase 1 rounds must be a whole number from 0 to 10.')
-    if ([...Object.values(process.fastModels), process.phaseTwoClaude].some(m => !m || m.startsWith('-') || m.length > 100)) problems.push('Enter a model for each phase.')
+    if ([...Object.values(process.fastModels), process.phaseTwoClaude].some(m => typeof m !== 'string' || m.startsWith('-') || !/^[A-Za-z0-9_.:@+\-/]{1,100}$/.test(m))) problems.push('Enter a model for each phase.')
   }
   process.lenses.forEach((l, i) => {
     const n = `Stance ${i + 1}`

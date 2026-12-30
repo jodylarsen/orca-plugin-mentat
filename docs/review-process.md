@@ -47,12 +47,17 @@ prove that the new commit fixed the defects. Phase 2 independently reviews the f
 Phase 1 collects distinct Medium reports across rounds. Low reports stay out of the
 backlog. For an open PR, Mentat creates repository issues with checklists and links them
 in a PR comment before starting phase 2. The forge token needs issue and comment write
-access. Local review contacts no forge. It queues the reports until `pr_open` verifies
+access. The review server enables writes only in the matching Orca worktree. To
+publish from the standalone CLI, explicitly set `MENTAT_REVIEW_PUBLISH=yes`. Without
+permission a PR review with pending Mediums stops before phase 2. Local review contacts no forge. It queues the reports until `pr_open` verifies
 the open PR and posts them on GitHub or Forgejo. Call `pr_open` also for a PR opened by
 other means to publish that queue. The two kinds of review have separate histories.
 
 The record under `pr-review/phase-one/<key>/` holds the screen, answers and publication
-receipts for a PR or a repository, branch and merge base. It cannot award a clean verdict.
+receipts for a PR or a repository, branch and merge base. It cannot award a clean verdict. Earlier queues remain separate when a branch name
+is reused. A local amend recorded in the HEAD reflog can carry the queue and count
+forward. A new merge base starts another line of work. A rewritten PR still spends
+its original allowance.
 An existing phase 2 review continues with its own counters. The normal path goes straight
 from the last screen into whole round 1 in the same call. A failed comment can be retried
 without recreating the issue. If issue creation lost its response, look for the marker
