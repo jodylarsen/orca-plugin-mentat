@@ -25,6 +25,8 @@ import { renameWithRetry, repoPath, workBaseProblem } from './pr-review.ts'
 import { runGit, toplevel } from './pr-review-git.ts'
 import { HEARTBEAT_MS, lastHeartbeat, readResultFile, secretReason, type ResultAnswer, type ResultVerdict, type ReviewScopeKind } from './pr-review-result.ts'
 import { originKey } from './pr-review-work-git.ts'
+import { TaskRefused } from './task-store.ts'
+import type { TaskTools } from './task-mcp.ts'
 
 export const MCP_SERVER_NAME = 'mentat'
 export const MCP_SERVER_VERSION = '1.0.0'
@@ -81,6 +83,10 @@ export interface McpIo {
   inspectRepo: (dir: string) => Promise<{ top: string; origin: string | null } | null>
   /** A diagnostic line. Never standard output: that carries protocol messages only. */
   log: (line: string) => void
+  /** The task tools, when this server offers them (docs/tasks.md); none outside an Orca session. */
+  tasks?: TaskTools | null
+  /** Told the name the calling agent tool gave itself at `initialize`. */
+  onClient?: (name: string) => void
 }
 
 // ---------------------------------------------------------------------------
@@ -145,9 +151,11 @@ export const TOOLS: readonly ToolDefinition[] = [
   }
 ]
 
-const INSTRUCTIONS =
+const REVIEW_INSTRUCTIONS =
   'Reviews of committed work by several reviewer models. Call review_work with the absolute path of the worktree, then review_result with the run_id until status is "done". ' +
   'Follow the "next" line of the result: it is the review process the owner set.'
+const TASK_INSTRUCTIONS =
+  ' Keep your task list with the task_* tools, not with a task or todo tool of your own: Mentat shares these tasks with the project leader and the owner.'
 
 /** A call that is refused: the reason is what the agent reads. */
 export class Refused extends Error {}
@@ -554,18 +562,22 @@ export function createMcpServer(io: McpIo): McpServer {
     io.log(`could not clear old runs: ${(err as Error).message}`)
   }
 
+  const instructions = (): string => REVIEW_INSTRUCTIONS + (io.tasks ? TASK_INSTRUCTIONS : '')
+
   async function callTool(params: Record<string, unknown>): Promise<unknown> {
     const { name } = params
     if (typeof name !== 'string') throw new RpcError(RPC.invalidParams, 'tools/call needs the name of a tool')
-    if (!TOOLS.some((t) => t.name === name)) throw new RpcError(RPC.invalidParams, `Unknown tool: ${name.slice(0, 80)}`)
+    const isTask = io.tasks?.has(name) === true
+    if (!isTask && !TOOLS.some((t) => t.name === name)) throw new RpcError(RPC.invalidParams, `Unknown tool: ${name.slice(0, 80)}`)
     const args = params.arguments ?? {}
     if (!isRecord(args)) throw new RpcError(RPC.invalidParams, 'the arguments of a tool call must be an object')
     try {
+      if (isTask) return toolText(await (io.tasks as TaskTools).call(name, args))
       if (name === 'review_work') return toolText(await startRun(io, started, checkReviewWork(args)))
       const { runId, waitSeconds } = checkReviewResult(args)
       return toolText(await reviewResult(io, runId, waitSeconds))
     } catch (err) {
-      if (err instanceof Refused) return toolText(err.message, true)
+      if (err instanceof Refused || err instanceof TaskRefused) return toolText(err.message, true)
       throw err
     }
   }
@@ -575,14 +587,16 @@ export function createMcpServer(io: McpIo): McpServer {
       case 'initialize': {
         const asked = params.protocolVersion
         const protocolVersion = typeof asked === 'string' && HANDSHAKE_VERSIONS.includes(asked) ? asked : HANDSHAKE_VERSIONS[0]
-        return { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, instructions: INSTRUCTIONS }
+        const client = isRecord(params.clientInfo) && typeof params.clientInfo.name === 'string' ? params.clientInfo.name : ''
+        if (client) io.onClient?.(client)
+        return { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, instructions: instructions() }
       }
       case 'server/discover':
-        return { supportedVersions: SUPPORTED_VERSIONS, capabilities: { tools: {} }, _meta: { [META_SERVER_INFO]: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION } }, instructions: INSTRUCTIONS }
+        return { supportedVersions: SUPPORTED_VERSIONS, capabilities: { tools: {} }, _meta: { [META_SERVER_INFO]: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION } }, instructions: instructions() }
       case 'ping':
         return {}
       case 'tools/list':
-        return { tools: TOOLS }
+        return { tools: [...TOOLS, ...(io.tasks?.definitions ?? [])] }
       case 'tools/call':
         return callTool(params)
       default:
