@@ -273,6 +273,46 @@ describe('runRetirement', () => {
     assert.match((await dry(unknown.d, { finished: ['p/a'] })).report, /KEEP.*p\/a/)
   })
 
+  it('keeps proof of the disconnected owner until worktree removal, even when close drops a terminal', async () => {
+    const row = { ...WT_A, agents: [{ ...OWNER, hasLivePty: false }] }
+    const terminals = [{ ...LIVE_A, connected: false }, TERM_A]
+    const { d, calls } = deps({ ps: ps([row, WT_ME]), terminals })
+    const cli = d.cli
+    d.cli = async (args) => {
+      if (args[1] === 'close') terminals.splice(terminals.findIndex((t) => args.includes(t.handle)), 1)
+      return cli(args)
+    }
+    const out = await apply(d, { finished: ['p/a'] })
+    assert.equal(out.applied[0].removed, true)
+    assert.deepEqual(out.applied[0].closed, [TERM_A.handle])
+    assert.equal(rmCalls(calls).length, 1)
+  })
+
+  it('rejects a replaced or reconnected disconnected owner through the final read', async () => {
+    for (const change of ['session', 'pane', 'reconnected']) {
+      const agent = { ...OWNER, hasLivePty: false, paneKey: 'p1' }
+      const terminal = { ...LIVE_A, connected: false }
+      const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [agent] }, WT_ME]), terminals: [terminal] })
+      const finished = ['p/a']
+      const { planHash } = await dry(d, { finished })
+      const request = checkRequest({ ...req, finished, apply: true, planHash })
+      const cli = d.cli
+      let n = 0
+      d.cli = async (args) => {
+        if (args[1] === 'ps' && ++n === 3) {
+          if (change === 'session') agent.orcaSessionId = 'different'
+          if (change === 'pane') agent.paneKey = 'other'
+          if (change === 'reconnected') terminal.connected = true
+        }
+        return cli(args)
+      }
+      const out = await runRetirement(d, request)
+      assert.match(out.applied[0].error ?? '', /changed since the plan/)
+      await assert.rejects(runRetirement(d, request), /not the one you were shown/)
+      assert.equal(closeCalls(calls).length + rmCalls(calls).length, 0)
+    }
+  })
+
   it('keeps unrelated local work when a listing also contains a paired host', async () => {
     const { d } = deps({ ps: ps([WT_A, { ...WT_A, hostId: 'runtime:paired' }, WT_ME]), terminals: [{ ...LIVE_A, hostId: 'runtime:paired' }] })
     assert.match((await dry(d)).report, /RETIRE p\/a/)

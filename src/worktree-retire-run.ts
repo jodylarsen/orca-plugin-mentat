@@ -305,7 +305,7 @@ export async function retirementProblem(deps: RetireDeps, who: SessionIdentity, 
   return null
 }
 
-interface Planned extends Pick<Verdict, 'cleanup' | 'connected' | 'closeTerminals' | 'closeConnected' | 'moveEntries'> {
+interface Planned extends Pick<Verdict, 'cleanup' | 'disconnectedOwner' | 'connected' | 'closeTerminals' | 'closeConnected' | 'moveEntries'> {
   row: WorktreeRow
   tip: string
 }
@@ -320,7 +320,7 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
   const verdict = judgeWorktree(facts, row)
   if (verdict.verdict !== 'retire') return { ok: false, error: `changed since the plan: ${verdict.reasons.map((r) => r.code).join(', ')}` }
   if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }
-  if (!isDeepStrictEqual(verdict.cleanup, planned.cleanup)) return { ok: false, error: 'changed since the plan: not the same cleanup session' }
+  if (!isDeepStrictEqual(verdict.cleanup, planned.cleanup) || !isDeepStrictEqual(verdict.disconnectedOwner, planned.disconnectedOwner)) return { ok: false, error: 'changed since the plan: not the same cleanup session' }
   // After the move nothing may be left to move: a file that came meanwhile would be discarded with the worktree.
   if (afterMove ? verdict.moveEntries.length > 0 : [...verdict.moveEntries].sort().join('\0') !== [...planned.moveEntries].sort().join('\0')) return { ok: false, error: afterMove ? `new files appeared while its files were moved (${verdict.moveEntries.slice(0, 3).join(', ')}); not removed` : 'changed since the plan: the files to move out changed' }
   if ([...verdict.connected].sort().join() !== [...planned.connected].sort().join()) return { ok: false, error: 'changed since the plan: its connected terminals differ' }

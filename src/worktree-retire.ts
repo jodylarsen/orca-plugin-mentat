@@ -164,6 +164,8 @@ export interface Verdict {
   connected: string[]
   /** The skill owns the whole cleanup in this case. Mentat sends one message and removes nothing. */
   cleanup?: CleanupSession
+  /** Keep this terminal as evidence through the last read. Orca removes it with the worktree. */
+  disconnectedOwner?: CleanupSession
   /** How a detached worktree counts as finished review work: by its record, or because the request names it. Null for any other. */
   review: 'record' | 'named' | null
   /** Untracked and ignored paths to move out before removal (a review worktree only); empty for a keep. */
@@ -318,7 +320,7 @@ function cleanupSession(facts: RetireFacts, w: WorktreeRow, tip: string, disconn
       : holdReason(holdFact(identity, facts.sessionHolds.sources)) ?? facts.sessionHolds.problem?.(identity, w.branch, tip, disconnected)
     if (problem) add('hold', problem)
   }
-  if (!disconnected) return { address, sessionId, paneKey }
+  return { address, sessionId, paneKey }
 }
 
 /** The driver can attest to one finished session only. It grants none of the owner's other overrides. */
@@ -397,10 +399,12 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddres
       add('cleanup-requested', 'cleanup already requested for this tip')
     }
   }
-  const cleanup = review === null && !reasons.length && g && !('error' in g) ? cleanupSession(facts, w, g.tip, disconnected, add) : undefined
+  const owner = review === null && !reasons.length && g && !('error' in g) ? cleanupSession(facts, w, g.tip, disconnected, add) : undefined
+  const cleanup = disconnected ? undefined : owner
+  const disconnectedOwner = disconnected ? owner : undefined
   if (cleanup && g && !('error' in g) && g.base !== 'main') add('cleanup-base', 'cleanup-merged-worktree requires a merge into main')
   const keep = reasons.length > 0
-  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit), ...(!keep && cleanup ? { cleanup } : {}) }
+  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close.filter((h) => h !== disconnectedOwner?.address), closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit), ...(!keep && cleanup ? { cleanup } : {}), ...(!keep && disconnectedOwner ? { disconnectedOwner } : {}) }
 }
 
 /** The folder a terminal title names when it is a workspace folder (`user@host:~/…/workspaces/<repo>/<name>`), as `<repo>/<name>`; null for any other title. */
@@ -451,7 +455,7 @@ export function planFingerprint(plan: Plan, who: ReadonlyMap<string, PlannedIden
       .filter((v) => v.verdict === 'retire')
       .map((v) => {
         const i = who.get(v.path)
-        return JSON.stringify(['retire', v.path, i?.id, i?.instanceId, i?.branch, i?.tip, [...v.closeTerminals].sort(), [...v.closeConnected].sort(), [...v.connected].sort(), v.review, [...v.moveEntries].sort(), v.cleanup])
+        return JSON.stringify(['retire', v.path, i?.id, i?.instanceId, i?.branch, i?.tip, [...v.closeTerminals].sort(), [...v.closeConnected].sort(), [...v.connected].sort(), v.review, [...v.moveEntries].sort(), v.cleanup, v.disconnectedOwner])
       }),
     ...plan.orphans.map((o) => `orphan ${o.handle}`)
   ].sort()
