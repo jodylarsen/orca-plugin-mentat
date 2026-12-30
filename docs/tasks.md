@@ -7,9 +7,10 @@ without asking a model what a session is doing.
 
 Status (2026-12-30): built and tested in this repository: the store (`src/task-store.ts`), the five MCP
 tools (`src/task-mcp.ts`, served by the existing `mentat` server), the join to the driver
-(`src/task-join.ts`) and the Claude hook. Not built: wiring the digest into the leader's check, the
-Antigravity switch-off, and any run against a real agent tool. What is verified and what is not is listed
-at the end. Research was done on 2026-12-30 against
+(`src/task-join.ts`) and the Claude hook. The tools were run with each real agent tool
+(Claude Code, Codex, Antigravity) and the hook with Claude Code on 2026-12-30, before the fixes of the first review
+round. Not built: wiring the digest into the leader's check, and an Antigravity switch-off (decided against). What
+is verified and what is not is listed at the end. Research was done on 2026-12-30 against
 Claude Code (docs.claude.com pages named below), Codex 0.180.0 (source and a local run) and Antigravity
 `agy` 1.6.5 (docs and its own transcripts).
 
@@ -108,7 +109,8 @@ case the register alone could not detect.
   repair the JSON, or restore the file from a backup. Moving the file away also ends the refusals, but the
   list then starts again from task 1, so numbers used before come back.
 - The leader's digest is code: `src/task-join.ts` (pure) takes the project's tasks and the driver's
-  records and returns the rows by state. No model reads the files.
+  records and returns the rows by state. No model reads the files. A list too long for the digest is cut row by
+  row, open tasks first, so that it hides no other work, and the last line counts every task left out.
 
 ## Switching the built-in tools off
 
@@ -117,9 +119,26 @@ plugin the agent already has installed, or reported when it is off already.
 
 | Agent tool | Mechanism | Status |
 |---|---|---|
-| Claude Code | A `PreToolUse` hook in the plugin (`hooks/hooks.json`, script `hooks/block-builtin-tasks.mjs`) with matcher `TaskCreate\|TaskGet\|TaskList\|TaskUpdate\|TodoWrite`. It refuses the call and names the Mentat tool, only when `ORCA_CLI_COMMAND` and `ORCA_USER_DATA_PATH` are set and the plugin's MCP entry points at a server that has the task tools; otherwise it lets the call go on, so no session is left without a task tool. `permissions.deny` and `--disallowedTools` would also work, but they live in the owner's settings or on a command line Mentat does not control. | Script and registration tested here (`src/task-hook.test.ts`). Verified in a real `claude -p` run (below). |
+| Claude Code | A `PreToolUse` hook in the plugin (`hooks/hooks.json`, script `hooks/block-builtin-tasks.mjs`) with matcher `TaskCreate\|TaskGet\|TaskList\|TaskUpdate\|TodoWrite`. It refuses the call and names the Mentat tool, only when `ORCA_CLI_COMMAND` and `ORCA_USER_DATA_PATH` are set and the plugin's MCP entry could start a server that has the task tools (its command resolves, its files exist); otherwise it lets the call go on. The same call made again within 10 minutes of its refusal is let through once (below). `permissions.deny` and `--disallowedTools` would also work, but they live in the owner's settings or on a command line Mentat does not control. | Script and registration tested here (`src/task-hook.test.ts`). Verified in a real `claude -p` run (below). |
 | Codex | Nothing to write: `update_plan` is off unless `[tools.update_plan] enabled = true`. Mentat reports the setting when it can read it. | Verified for 0.180.0 with `codex debug prompt-input`. |
 | Antigravity | Unknown. The documented `permissions.deny` rules name `read_file`, `write_file`, `command`, `mcp` and a few more, not `update_steps`. A plugin hook is possible, since plugins can bundle hooks. | Verified: only a user-level hook in `~/.gemini/config/hooks.json` blocks it (below). Not built. |
+
+### What the Claude hook cannot know
+
+A command hook is not told whether an MCP server is connected. Its input has the session id, the folder, the
+tool and its arguments, and the path of the transcript; its environment names the plugin's folders. None of them
+lists servers or tools, by Claude Code's hooks reference as read on 2026-12-30. The transcript of Claude Code
+2.1.358 does record tool lists, but that format is not documented and is written late, so nothing here reads it.
+
+So when the owner has switched the `mentat` server off, or it fails to start, the hook still refuses the built-in
+tools. The refusal then says what to do: say that the Mentat tools are missing and make the same call again. The
+hook lets that exact call through once, by a note in `<state folder>/builtin-task-refusals/`, and refuses the next
+new call first again. Such a session keeps a task tool at the price of one extra call each time. The other side: an
+agent that has the Mentat tools and repeats a refused call all the same gets the built-in tool for that call.
+
+The same reference describes hooks of `type: "mcp_tool"`, which call a tool of a named server and fail without
+blocking when it is not connected. The server itself would then give the refusal, which closes this gap. That is
+not built: it needs a run in a real session first.
 
 Disabling is global for the agent tool, as installing the plugin already is. That includes sessions the
 owner starts by hand outside Mentat.
@@ -152,7 +171,9 @@ Real runs of 2026-12-30, each in a throwaway configuration folder (`CLAUDE_CONFI
 
 Not verified:
 
-1. The Claude hook in an interactive session and in a subagent, and `permissions.deny` as a fallback.
+1. The Claude hook in an interactive session and in a subagent, and `permissions.deny` as a fallback. The repeat of
+   a refused call is tested with the script alone: that a model follows the refusal text when the server is off
+   has not been seen.
 2. That a model prefers the Mentat tools when the prompt does not mention them and its own tool is not
    refused (Codex and Antigravity). The tool descriptions, the server instructions and the `tasks` skill
    are the only steering.

@@ -5,7 +5,7 @@ description: "Keep your task list with the Mentat task tools (task_create, task_
 
 Inside an Orca session the `mentat` MCP server offers five task tools. They replace the task or todo tool built into your agent: Mentat keeps these tasks where the project leader and the owner can see them, tied to your repository, worktree and branch. Use them for every list of steps you keep; use no other task tool, even where it is still listed.
 
-If the five tools are not listed, you are not in an Orca session: use your agent's own tool.
+If the five tools are not listed, you are not in an Orca session, or the `mentat` server is not running: use your agent's own tool. If that tool is refused with a message that names the Mentat tools, do what the message says.
 
 | You want to | Call |
 | --- | --- |
