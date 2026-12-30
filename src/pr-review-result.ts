@@ -246,7 +246,11 @@ export function markState(f: string): MarkState {
   } catch (err: any) {
     return { kind: 'unreadable', code: String(err?.code || err) }
   } finally {
-    fs.closeSync(fd)
+    try {
+      fs.closeSync(fd)
+    } catch {
+      // a failed close after the read says nothing more about the file
+    }
   }
 }
 
@@ -267,11 +271,12 @@ export function clearResultFile(file: string): void {
   // The completion marker's name is only reserved by this tool, so a file there that is not one of its
   // marks (a configuration file named `<result>.done`, say) is someone else's: refuse BEFORE removing
   // anything, so that a refusal leaves the earlier result and everything else as it was.
+  // The mark goes FIRST, and is looked at twice before it does (once here, once right before its removal), so that every
+  // refusal comes before anything else is touched. (Another process of the same user that swaps a file in that moment cannot
+  // be told from the owner's own edit: this narrows the window and removes no boundary; nothing outside the result file's own
+  // folder is ever touched.)
   requireOurMark(file + DONE_SUFFIX)
-  for (const f of [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX]) {
-    // Look again right before the mark itself goes: whatever was put there since the first look is not ours to remove.
-    // (Another process of the same user that swaps a file in this very moment cannot be told from the owner's own edit: this narrows the
-    // window and removes no boundary, and nothing outside the result file's own folder is ever touched.)
+  for (const f of [file + DONE_SUFFIX, file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX]) {
     if (f === file + DONE_SUFFIX) requireOurMark(f)
     let why = ''
     try {

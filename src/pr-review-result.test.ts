@@ -296,6 +296,48 @@ describe('result file: the shell entry', () => {
     assert.equal(fs.readFileSync(target, 'utf8'), `${process.pid} 12345\n`)
   })
 
+  it('when the mark turns out not to be ours at the second look, nothing else has been removed yet: the earlier result, head and heartbeat stay', () => {
+    const dir = tempDir()
+    const file = path.join(dir, 'review')
+    fs.writeFileSync(file, 'earlier result')
+    fs.writeFileSync(file + HEAD_SUFFIX, 'abcdef1\n')
+    fs.writeFileSync(file + HEARTBEAT_SUFFIX, '1 1000\n')
+    fs.writeFileSync(file + DONE_SUFFIX, `${process.pid} 12345\n`)
+    const real = nodeFs.lstatSync
+    let looks = 0
+    ;(nodeFs as any).lstatSync = (f: string, ...rest: unknown[]) => {
+      if (String(f) === file + DONE_SUFFIX && ++looks === 2) throw Object.assign(new Error('injected'), { code: 'EIO' })
+      return (real as any)(f, ...rest)
+    }
+    try {
+      assert.throws(() => clearResultFile(file), /cannot check .*review\.done \(EIO\), so nothing was removed/)
+    } finally {
+      ;(nodeFs as any).lstatSync = real
+    }
+    assert.deepEqual(
+      [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX].map((f) => fs.readFileSync(f, 'utf8')),
+      ['earlier result', 'abcdef1\n', '1 1000\n', `${process.pid} 12345\n`]
+    )
+    clearResultFile(file)
+    assert.deepEqual([file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX].map((f) => fs.existsSync(f)), [false, false, false, false])
+  })
+
+  it('does not throw from markState when closing the file fails after a good read', () => {
+    const dir = tempDir()
+    const f = path.join(dir, 'x.done')
+    fs.writeFileSync(f, `${process.pid} 12345\n`)
+    const real = nodeFs.closeSync
+    ;(nodeFs as any).closeSync = (fd: number) => {
+      real(fd)
+      throw Object.assign(new Error('injected'), { code: 'EIO' })
+    }
+    try {
+      assert.equal(markState(f).kind, 'ours')
+    } finally {
+      ;(nodeFs as any).closeSync = real
+    }
+  })
+
   it('judges the whole of a mark: a valid-looking first line followed by more data is foreign, and a short read is read on', () => {
     const dir = tempDir()
     const f = path.join(dir, 'x.done')
