@@ -62,7 +62,7 @@ export const MAX_LINE_BYTES = 1024 * 1024
 const RUN_FILE = 'run.json'
 const CONTEXT_FILE = 'context.txt'
 const LOG_FILE = 'output.log'
-const RESULT_FILE = 'result.json'
+export const RESULT_FILE = 'result.json'
 
 export interface McpIo {
   /** The state folder of Mentat: the folder that holds `pr-review.json`. */
@@ -222,7 +222,7 @@ export function checkReviewResult(args: Record<string, unknown>): { runId: strin
 // Runs
 // ---------------------------------------------------------------------------
 
-interface RunRecord {
+export interface RunRecord {
   runId: string
   /** The top folder of the work tree under review, links resolved: what "the same work tree" is told by, whichever folder of it was named. */
   repoDir: string
@@ -243,7 +243,7 @@ function writePrivate(file: string, text: string): void {
   renameWithRetry(tmp, file)
 }
 
-function readRun(runDir: string): RunRecord | null {
+export function readRun(runDir: string): RunRecord | null {
   try {
     const raw: unknown = JSON.parse(fs.readFileSync(path.join(runDir, RUN_FILE), 'utf8'))
     if (!isRecord(raw) || typeof raw.runId !== 'string' || typeof raw.repoDir !== 'string' || !Number.isInteger(raw.pid) || (raw.pid as number) <= 0 || typeof raw.startedAt !== 'number') return null

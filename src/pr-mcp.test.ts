@@ -1,0 +1,286 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import type { GhOutcome } from './github-cli'
+import { createPrTools } from './pr-mcp'
+import { runGit } from './pr-review-git'
+import { runsRoot } from './pr-review-mcp'
+import { resultOf, writeResultFile, type ResultVerdict } from './pr-review-result'
+import { createTaskTools } from './task-mcp'
+
+const dirs: string[] = []
+const tmp = (): string => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-')))
+  dirs.push(dir)
+  return dir
+}
+afterEach(() => {
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+})
+
+const ok = (value: unknown): GhOutcome => ({ started: true, code: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' })
+const failed = (stderr: string, code: number | null = 1): GhOutcome => ({ started: true, code, stdout: '', stderr })
+const EXIT: Record<string, number> = { clean: 0, findings: 1, error: 3 }
+const URL = 'https://github.com/Acme/app/pull/7'
+
+const sections = (more: Record<string, unknown> = {}) => ({
+  summary: 'One change.\n\n```text\na -> b\n```',
+  criteria: [{ criterion: 'npm test passes', output: '\u001b[32mpass 12\u001b[0m' }],
+  decisions: [],
+  mergeDanger: { door: 'two-way', blastRadius: 'small' },
+  ...more
+})
+
+/** A work tree on `feat/x`, two commits ahead of `origin/main`, with a fake GitHub that has the branch pushed. */
+function setup(options: { origin?: string; intercept?: (args: readonly string[]) => GhOutcome | null } = {}) {
+  const root = tmp()
+  const stateDir = tmp()
+  const git = (...args: string[]): string => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8' }).trim()
+  const commit = (file: string, text: string): string => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
+    fs.writeFileSync(path.join(root, file), text)
+    git('add', '--all')
+    git('commit', '-q', '-m', file)
+    return git('rev-parse', 'HEAD')
+  }
+  git('init', '-q', '-b', 'main')
+  git('remote', 'add', 'origin', options.origin ?? 'git@github.com:Acme/app.git')
+  const base = commit('a.ts', '1\n')
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+  git('checkout', '-q', '-b', 'feat/x')
+  commit('src/b.ts', '2\n')
+  const head = commit('a.ts', '3\n')
+
+  const github: { pushed: string | null; open: Record<string, unknown>[]; bodies: string[] } = { pushed: head, open: [], bodies: [] }
+  const calls: string[][] = []
+  const make = (args: readonly string[]): GhOutcome => {
+    github.bodies.push(fs.readFileSync((args.find((a) => a.startsWith('--body-file=')) as string).slice(12), 'utf8'))
+    github.open.push({ number: 7, url: URL, headRefName: 'feat/x', baseRefName: 'main', headRefOid: github.pushed, isCrossRepository: false })
+    return ok(`${URL}\n`)
+  }
+  const gh = async (args: readonly string[]): Promise<GhOutcome> => {
+    calls.push([...args])
+    const answer = options.intercept?.(args)
+    if (answer) return answer
+    if (args[1] === 'list') return ok(github.open)
+    if (args[1] === 'create') return make(args)
+    if (args[3] === 'repos/Acme/app/git/ref/heads/feat/x') return github.pushed ? ok({ object: { sha: github.pushed } }) : failed('gh: Not Found (HTTP 404)')
+    return failed(`unexpected ${args.join(' ')}`)
+  }
+  const scope = async () => ({ host: 'local', project: 'acme/app', worktreePath: root, branch: 'feat/x' })
+  const tools = createPrTools({ stateDir, scope, now: () => 5_000, git: runGit, gh, knownSecrets: () => ['forge-secret-1'] })
+  const tasks = createTaskTools({ stateDir, scope, now: () => 5_000, agent: () => 'claude' })
+  let runs = 0
+  /** Leaves what a finished review leaves. */
+  const reviewed = (verdict: ResultVerdict, of: { head?: string; base?: string; startedAt?: number } = {}): string => {
+    runs += 1
+    const runId = String(runs).padStart(32, '0')
+    const dir = path.join(runsRoot(stateDir), runId)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId, repoDir: root, pid: 1, startedAt: of.startedAt ?? runs }))
+    writeResultFile(path.join(dir, 'result.json'), resultOf({ exitCode: EXIT[verdict], round: 1, reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: null, scope: 'whole' } }))
+    return runId
+  }
+  const build = (more: Record<string, unknown> = {}): Promise<any> => tools.call('pr_body', sections(more))
+  const open = (more: Record<string, unknown> = {}): Promise<any> => tools.call('pr_open', { title: 'Add b', ...more })
+  const creates = (): string[][] => calls.filter((c) => c[1] === 'create')
+  return { root, stateDir, git, commit, base, head, github, calls, make, tasks, reviewed, build, open, creates }
+}
+
+describe('pr_body', () => {
+  it('reads the changed files, the tasks and the commits itself, and says the review is owed', async () => {
+    const s = setup()
+    await s.tasks.call('task_plan', { steps: [{ subject: 'Write b', status: 'done' }] })
+    const made = await s.build()
+    assert.equal(made.head, s.head)
+    assert.equal(made.base, 'main')
+    assert.equal(made.review, 'owed: no finished review of this commit is on record')
+    assert.match(made.body, /```text\nM a\.ts\nsrc\/\n {2}A b\.ts\n```/)
+    assert.match(made.body, / {4}pass 12\n/, 'terminal codes are out')
+    assert.match(made.body, / {2}- `Write b`: completed\n/)
+    assert.match(made.body, /\*\*Review:\*\* review owed: no finished review/)
+    assert.equal(fs.readFileSync(made.body_file, 'utf8'), made.body)
+    assert.equal(s.calls.length, 0, 'it reaches no forge')
+  })
+
+  it('names the clean verdict for exactly this commit', async () => {
+    const s = setup()
+    const runId = s.reviewed('clean')
+    const made = await s.build()
+    assert.equal(made.review, 'clean')
+    assert.match(made.body, new RegExp(`verdict clean for commit ${s.head}, measured from ${s.base} \\(whole review, round 1, run ${runId}\\)`))
+    s.commit('c.ts', '4\n')
+    assert.match((await s.build()).review, /^owed: no finished review/, 'a new commit is unreviewed')
+  })
+
+  it('takes the newest review of the commit, whatever came before', async () => {
+    const s = setup()
+    s.reviewed('clean', { startedAt: 10 })
+    s.reviewed('findings', { startedAt: 20 })
+    assert.match((await s.build()).review, /^owed: the newest review of this commit \(run 0+2\) ended with findings/)
+    s.reviewed('error', { startedAt: 30 })
+    assert.match((await s.build()).review, /ended with error/)
+    s.reviewed('clean', { startedAt: 40 })
+    assert.equal((await s.build()).review, 'clean')
+  })
+
+  it('does not count a clean review measured from another base, or a result that cannot be read', async () => {
+    const s = setup()
+    const between = s.git('rev-parse', 'HEAD~1')
+    const runId = s.reviewed('clean', { base: between })
+    assert.match((await s.build()).review, /^owed: .* measured from another base/)
+    fs.writeFileSync(path.join(runsRoot(s.stateDir), runId, 'result.json'), '{"verdict":"clean"}')
+    assert.match((await s.build()).review, /^owed: no finished review/)
+  })
+
+  it('counts a review measured from the tip of the base branch, as one of a pull request is', async () => {
+    const s = setup()
+    s.git('checkout', '-q', 'main')
+    const tip = s.commit('other.ts', '9\n')
+    s.git('update-ref', 'refs/remotes/origin/main', tip)
+    s.git('checkout', '-q', 'feat/x')
+    s.reviewed('clean', { base: tip })
+    assert.equal((await s.build()).review, 'clean')
+  })
+
+  it('refuses a missing section, a claim about the review, a secret and an unknown base, and stores nothing', async () => {
+    const s = setup()
+    await assert.rejects(s.build({ criteria: undefined }), /No body was built:\n- criteria must be a list/)
+    await assert.rejects(s.build({ review: 'clean' }), /takes no field "review"/)
+    await assert.rejects(s.build({ criteria: [{ criterion: 'x', output: 'token forge-secret-1' }] }), (err: Error) => /forge token/.test(err.message) && !err.message.includes('forge-secret-1'))
+    await assert.rejects(s.build({ base: 'release' }), /knows no branch release of origin/)
+    for (const base of ['--output=x', 'a..b', 3, '']) await assert.rejects(s.build({ base }), /base must be the name of a branch/)
+    assert.equal(fs.existsSync(path.join(s.stateDir, 'pr-bodies')), false)
+  })
+
+  it('refuses the base branch itself, a detached head and work without a change', async () => {
+    const s = setup()
+    s.git('checkout', '-q', 'main')
+    await assert.rejects(s.build(), /is main, the base itself/)
+    s.git('checkout', '-q', '-b', 'empty')
+    await assert.rejects(s.build(), /changes nothing that main lacks/)
+    s.git('checkout', '-q', '--detach')
+    await assert.rejects(s.build(), /no branch is checked out/)
+  })
+})
+
+describe('pr_open', () => {
+  it('opens the pull request with the body that was built, and never pushes or merges', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    const { body } = await s.build()
+    assert.deepEqual(await s.open({ draft: true }), { url: URL, number: 7, base: 'main', head: s.head, already_open: false })
+    assert.deepEqual(s.github.bodies, [body])
+    const [call] = s.creates()
+    assert.deepEqual([...call.slice(0, 7), call[8]], ['pr', 'create', '-R', 'github.com/Acme/app', '--head=feat/x', '--base=main', '--title=Add b', '--draft'])
+    assert.equal(s.calls.some((c) => c.includes('merge') || c.includes('push') || c.includes('POST')), false)
+  })
+
+  it('refuses without a clean review of this commit, before it asks GitHub anything', async () => {
+    const s = setup()
+    await s.build()
+    await assert.rejects(s.open(), /the review of [0-9a-f]{40} is owed \(no finished review/)
+    s.reviewed('findings')
+    await s.build()
+    await assert.rejects(s.open(), /ended with findings/)
+    assert.equal(s.calls.length, 0)
+  })
+
+  it('refuses without a body for this commit, and with one that says the review is owed', async () => {
+    const s = setup()
+    await s.build()
+    s.reviewed('clean')
+    await assert.rejects(s.open(), /does not name the newest review.*Call pr_body again/)
+    await s.build()
+    const next = s.commit('c.ts', '4\n')
+    s.reviewed('clean', { head: next })
+    s.github.pushed = next
+    await assert.rejects(s.open(), /pr_body has built no body for/)
+    assert.equal(s.calls.length, 0)
+    await s.build()
+    assert.equal((await s.open()).head, next)
+  })
+
+  it('refuses a body that was changed on disk or was built for another base', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    const { body_file: file } = await s.build()
+    const json = (file as string).replace(/\.md$/, '.json')
+    const stored = fs.readFileSync(json, 'utf8')
+    fs.writeFileSync(json, stored.replace('two-way', 'one-way'))
+    await assert.rejects(s.open(), /pr_body has built no body/)
+    fs.writeFileSync(json, stored)
+    s.git('update-ref', 'refs/remotes/origin/release', s.base)
+    await assert.rejects(s.open({ base: 'release' }), /built for feat\/x into main, and this would be feat\/x into release/)
+    assert.equal(s.creates().length, 0)
+  })
+
+  it('refuses a forge other than github.com', async () => {
+    const s = setup({ origin: 'https://forge.example/Acme/app.git' })
+    s.reviewed('clean')
+    await s.build()
+    await assert.rejects(s.open(), /pr_open supports repositories on github\.com only, and origin is on forge\.example/)
+    assert.equal(s.calls.length, 0)
+  })
+
+  it('refuses a branch that is not pushed, or is at another commit on GitHub', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    await s.build()
+    s.github.pushed = null
+    await assert.rejects(s.open(), /has no branch feat\/x\. Push it first/)
+    s.github.pushed = s.base
+    await assert.rejects(s.open(), /is at another commit than your HEAD/)
+    assert.equal(s.creates().length, 0)
+  })
+
+  it('returns the pull request that is open already, and takes one of a fork for another', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    await s.build()
+    s.github.open.push({ number: 3, url: 'https://github.com/Acme/app/pull/3', headRefName: 'feat/x', baseRefName: 'main', headRefOid: s.head, isCrossRepository: true })
+    assert.equal((await s.open()).number, 7)
+    const again = await s.open()
+    assert.deepEqual([again.number, again.already_open], [7, true])
+    assert.equal(s.creates().length, 1)
+  })
+
+  it('finds the pull request of a call that ended without an answer', async () => {
+    const late: { make?: (args: readonly string[]) => GhOutcome } = {}
+    const s = setup({
+      intercept: (args) => {
+        if (args[1] !== 'create') return null
+        late.make?.(args)
+        return failed('gh ran over 30000 ms', null)
+      }
+    })
+    s.reviewed('clean')
+    await s.build()
+    await assert.rejects(s.open(), /was not found after the call to open it: gh ran over/)
+    late.make = s.make
+    assert.deepEqual([(await s.open()).number, (await s.open()).already_open], [7, true])
+  })
+
+  it('opens nothing when the open ones cannot be listed', async () => {
+    const s = setup({ intercept: (args) => (args[1] === 'list' ? failed('', 4) : null) })
+    s.reviewed('clean')
+    await s.build()
+    await assert.rejects(s.open(), /could not be listed: gh is not signed in/)
+    assert.equal(s.creates().length, 0)
+  })
+
+  it('refuses a bad title, a body or another argument in the call, and a secret in the title', async () => {
+    const s = setup()
+    s.reviewed('clean')
+    await s.build()
+    await assert.rejects(s.open({ title: '' }), /title is required/)
+    await assert.rejects(s.open({ title: 'a\nb' }), /title must be one line/)
+    await assert.rejects(s.open({ body: 'x' }), /no argument "body".*comes from pr_body/)
+    await assert.rejects(s.open({ draft: 'yes' }), /draft must be/)
+    await assert.rejects(s.open({ title: 'forge-secret-1' }), /forge token/)
+    assert.equal(s.creates().length, 0)
+  })
+})

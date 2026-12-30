@@ -12,6 +12,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createGhRunner } from './github-cli.ts'
+import { createPrTools } from './pr-mcp.ts'
 import { runGit } from './pr-review-git.ts'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { forgeTokenOf } from './public-text.ts'
@@ -37,11 +38,9 @@ const agentName = (): string => clientName.toLowerCase().replace(/[^a-z0-9._-]+/
 const scope = () => scopeFor(sessionDir(process.env, process.cwd()), inspectRepo)
 const knownSecrets = () => forgeTokenOf(configPath)
 // These tools are offered only inside an Orca session (docs/tasks.md); elsewhere they are not listed.
+const shared = { stateDir: path.dirname(configPath), scope, now: Date.now, git: runGit, gh: createGhRunner(), knownSecrets }
 const groups = inOrca(process.env)
-  ? [
-      createTaskTools({ stateDir: path.dirname(configPath), scope, now: Date.now, agent: agentName }),
-      createTicketTools({ scope, now: Date.now, git: runGit, gh: createGhRunner(), knownSecrets })
-    ]
+  ? [createTaskTools({ stateDir: shared.stateDir, scope, now: Date.now, agent: agentName }), createTicketTools(shared), createPrTools(shared)]
   : []
 const server = createMcpServer({
   groups,
