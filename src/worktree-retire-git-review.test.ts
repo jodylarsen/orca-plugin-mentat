@@ -57,6 +57,7 @@ describe('readGitView of a detached review worktree', () => {
     assert.ok(!('error' in v), JSON.stringify(v))
     assert.equal(v.branch, '')
     assert.equal(v.headOnOrigin, true)
+    assert.equal(v.gitDir, g(wt('d-two'), 'rev-parse', '--absolute-git-dir'))
   })
 
   it('finds HEAD on the head of a pull request that no branch has', async () => {
@@ -69,6 +70,15 @@ describe('readGitView of a detached review worktree', () => {
     const v = await readGitView(nodeGitRunner, wt('d-local'))
     assert.ok(!('error' in v))
     assert.equal(v.headOnOrigin, false)
+  })
+
+  it('counts only a branch or a pull request head, and the whole answer must read well', async () => {
+    const tip = commits.local
+    assert.equal(await headOnOrigin(nodeGitRunner, async () => `${tip}\trefs/tags/only\n`, wt('d-local'), tip), null)
+    assert.equal(await headOnOrigin(nodeGitRunner, async () => `${tip}\n`, wt('d-local'), tip), null)
+    assert.equal(await headOnOrigin(nodeGitRunner, async () => `${tip}\trefs/tags/only\n${commits.two}\trefs/heads/main\n`, wt('d-local'), tip), false)
+    assert.equal(await headOnOrigin(nodeGitRunner, async () => `${tip}\trefs/pull/9/head\n`, wt('d-local'), tip), true)
+    assert.equal(await headOnOrigin(nodeGitRunner, async () => `${tip}\trefs/pull/x/head\n`, wt('d-local'), tip), null)
   })
 
   it('cannot tell when origin cannot be asked, or gives no refs or a garbled answer', async () => {

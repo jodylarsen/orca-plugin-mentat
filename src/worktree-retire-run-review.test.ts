@@ -10,13 +10,14 @@ const HOUR = 3600 * 1000
 const REV = { path: '/w/ocuio/review-1', repo: 'ocuio', displayName: 'review-1' }
 const ME = { path: '/w/me', repo: 'p', displayName: 'me' }
 const ps = (rows: Array<Record<string, unknown>>) => ({ worktrees: rows.map((r) => ({ worktreeId: `r::${r.path}`, workspaceKind: 'git', isMainWorktree: false, isArchived: false, agents: [], branch: '', ...r })) })
-const record = (over: Partial<ReviewRecord> = {}): ReviewRecord => ({ purpose: 'review', repo: 'ocuio', pr: '1', head: TIP, outDir: '/out', recordedAtMs: NOW.getTime() - 40 * HOUR, ...over })
+const record = (over: Partial<ReviewRecord> = {}): ReviewRecord => ({ purpose: 'review', repo: 'ocuio', pr: '1', head: TIP, outDir: '/out', gitDir: '/g/review-1', recordedAtMs: NOW.getTime() - 40 * HOUR, ...over })
 
 interface Calls { cli: string[][]; backlog: string[]; moves: Array<{ root: string; entries: readonly string[] }>; removed: string[] }
 
 function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecord>; move?: 'ok' | 'fail' | 'none'; viewAfter?: () => Partial<GitView> } = {}): { d: RetireDeps; calls: Calls } {
   const calls: Calls = { cli: [], backlog: [], moves: [], removed: [] }
   let reads = 0
+  let moved = false
   const d: RetireDeps = {
     cli: async (args) => {
       calls.cli.push(args)
@@ -31,8 +32,8 @@ function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecor
       reads++
       const later = reads > 4 && over.viewAfter ? over.viewAfter() : {}
       return {
-        tip: TIP, branch: p === REV.path ? '' : 'me', base: 'main', dirty: 0, untracked: 2, mergedIntoBase: false, aheadOfBase: 4, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40),
-        ignoredEntries: ['cache.bin'], hasOwnWork: false, headOnOrigin: true, untrackedEntries: ['out/', 'notes.md'], lastChangeMs: NOW.getTime() - 30 * HOUR, moveProblem: null, ...over.view, ...later
+        tip: TIP, branch: p === REV.path ? '' : 'me', base: 'main', dirty: 0, untracked: moved ? 0 : 2, mergedIntoBase: false, aheadOfBase: 4, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40),
+        ignoredEntries: moved ? [] : ['cache.bin'], hasOwnWork: false, headOnOrigin: true, gitDir: '/g/review-1', untrackedEntries: moved ? [] : ['out/', 'notes.md'], lastChangeMs: NOW.getTime() - 30 * HOUR, moveProblem: null, ...over.view, ...later
       }
     },
     readHolds: () => [],
@@ -42,6 +43,7 @@ function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecor
     ...(over.move === 'none' ? {} : { moveOut: (m) => {
       if (over.move === 'fail') throw new Error('a link is in the way')
       calls.moves.push({ root: m.root, entries: m.entries })
+      moved = true
       return { queueDir: '/q/ocuio-review-1', moved: m.entries.length }
     } }),
     removeRecord: (p) => void calls.removed.push(p)
@@ -96,6 +98,22 @@ describe('retiring a review worktree', () => {
     const out = await apply(d)
     assert.match(out.applied[0].error ?? '', /changed since the plan/)
     assert.equal(calls.moves.length + rms(calls).length, 0)
+  })
+
+  it('does not remove it when a file appeared while its files were moved, and says where the others are', async () => {
+    let late = false
+    const { d, calls } = deps({ viewAfter: () => (late ? { untrackedEntries: ['late.txt'], untracked: 1 } : {}) })
+    const inner = d.moveOut!
+    d.moveOut = (m) => {
+      const r = inner(m)
+      late = true
+      return r
+    }
+    // the plan's reads come first; only the read after the move sees the new file
+    const seen = await dry(d)
+    const out = await runRetirement(d, checkRequest({ ...base, apply: true, planHash: seen.planHash }))
+    assert.match(out.applied[0].error ?? '', /new files appeared.*already moved to \/q\/ocuio-review-1/)
+    assert.equal(rms(calls).length, 0)
   })
 
   it('does not remove it when it gained a tracked change meanwhile', async () => {

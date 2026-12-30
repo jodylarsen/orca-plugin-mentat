@@ -77,12 +77,15 @@ export async function headOnOrigin(git: GitRunner, list: RemoteListAsk, cwd: str
   const text = await list(cwd, where, [...ORIGIN_REF_PATTERNS])
   if (text === null) return null
   const shas = new Set<string>()
-  for (const line of text.split('\n').filter(Boolean)) {
-    const [sha] = line.split('\t')
-    if (!SHA_RE.test(sha ?? '')) return null
-    shas.add(sha)
+  const lines = text.split('\n').filter(Boolean)
+  if (lines.length > MAX_ORIGIN_REFS) return null
+  for (const line of lines) {
+    const [sha, ref] = line.split('\t')
+    if (!SHA_RE.test(sha ?? '') || ref === undefined) return null
+    // Patterns match the end of a name, so only a branch or a pull request head counts.
+    if (/^refs\/heads\/.+$/.test(ref) || /^refs\/pull\/\d+\/head$/.test(ref)) shas.add(sha)
   }
-  if (shas.size === 0 || shas.size > MAX_ORIGIN_REFS) return null
+  if (shas.size === 0) return null
   if (shas.has(tip)) return true
   const all = [...shas]
   for (let i = 0; i < all.length; i += REACH_CHUNK) {
@@ -94,13 +97,15 @@ export async function headOnOrigin(git: GitRunner, list: RemoteListAsk, cwd: str
   return false
 }
 
-async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: string, tip: string, ignored: string[]): Promise<Pick<GitView, 'headOnOrigin' | 'untrackedEntries' | 'lastChangeMs' | 'moveProblem'>> {
+async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: string, tip: string, ignored: string[]): Promise<Pick<GitView, 'gitDir' | 'headOnOrigin' | 'untrackedEntries' | 'lastChangeMs' | 'moveProblem'>> {
   const untracked = await out(git, worktreePath, ['ls-files', '-z', '--others', '--exclude-standard', '--directory'])
   const untrackedEntries = untracked === null ? undefined : untracked.split('\0').filter(Boolean)
   const gitHead = ((await out(git, worktreePath, ['rev-parse', '--git-path', 'HEAD'])) ?? '').trim()
   const entries = [...(untrackedEntries ?? []), ...ignored]
   const headFile = gitHead === '' ? null : path.resolve(worktreePath, gitHead)
+  const gitDir = ((await out(git, worktreePath, ['rev-parse', '--absolute-git-dir'])) ?? '').trim()
   return {
+    gitDir: gitDir === '' ? null : gitDir,
     headOnOrigin: await headOnOrigin(git, list, worktreePath, tip),
     ...(untrackedEntries !== undefined ? { untrackedEntries } : {}),
     lastChangeMs: headFile === null ? null : newestChangeMs(worktreePath, entries, headFile),

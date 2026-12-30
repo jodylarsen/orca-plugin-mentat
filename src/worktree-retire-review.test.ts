@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { judgeWorktree, planFingerprint, planRetirement, renderPlan, type GitView, type RetireFacts, type ReviewRecord, type TerminalRow, type WorktreeRow } from './worktree-retire'
+import { judgeWorktree, outermost, planFingerprint, planRetirement, renderPlan, type GitView, type RetireFacts, type ReviewRecord, type TerminalRow, type WorktreeRow } from './worktree-retire'
 
 const TIP = 'c'.repeat(40)
 const PATH = '/w/ocuio/review-ocuio-362-claude'
 const NOW = Date.UTC(2026, 11, 30, 12, 0, 0)
 const HOUR = 3600 * 1000
+const GITDIR = '/repo/.git/worktrees/review-ocuio-362-claude'
 
 const wt = (over: Partial<WorktreeRow> = {}): WorktreeRow => ({ id: `r::${PATH}`, path: PATH, repo: 'ocuio', name: 'review-ocuio-362-claude', branch: '', isMain: false, isArchived: false, kind: 'git', agents: [], ...over })
 const git = (over: Partial<GitView> = {}): GitView => ({
   tip: TIP, branch: '', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: false, aheadOfBase: 3, mainCheckout: false,
   liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40), ignoredEntries: [], hasOwnWork: false,
-  headOnOrigin: true, untrackedEntries: [], lastChangeMs: NOW - 30 * HOUR, moveProblem: null, ...over
+  headOnOrigin: true, gitDir: GITDIR, untrackedEntries: [], lastChangeMs: NOW - 30 * HOUR, moveProblem: null, ...over
 })
-const record = (over: Partial<ReviewRecord> = {}): ReviewRecord => ({ purpose: 'review', repo: 'ocuio', pr: '362', head: TIP, outDir: `${PATH}/out`, recordedAtMs: NOW - 40 * HOUR, ...over })
+const record = (over: Partial<ReviewRecord> = {}): ReviewRecord => ({ purpose: 'review', repo: 'ocuio', pr: '362', head: TIP, outDir: `${PATH}/out`, gitDir: GITDIR, recordedAtMs: NOW - 40 * HOUR, ...over })
 const term = (over: Partial<TerminalRow> = {}): TerminalRow => ({ handle: 'term_1', worktreePath: PATH, title: 'Setup', connected: false, orphaned: false, ...over })
 
 function facts(over: Partial<RetireFacts> = {}, g: GitView = git(), rec: ReviewRecord | null = record()): RetireFacts {
@@ -33,6 +34,11 @@ describe('a detached review worktree', () => {
 
   it('stays a keep without a record, with the detached reasons it always had', () => {
     assert.ok(codes(facts({}, git(), null)).includes('no-branch'))
+  })
+
+  it('does not trust a record written for another checkout, as when a link was put in the old place', () => {
+    assert.ok(codes(facts({}, git(), record({ gitDir: '/repo/.git/worktrees/other' }))).includes('no-branch'))
+    assert.ok(codes(facts({}, git({ gitDir: null }))).includes('no-branch'))
   })
 
   it('does not trust a record whose head is not the worktree\'s HEAD', () => {
@@ -96,6 +102,32 @@ describe('a detached review worktree', () => {
     f.worktrees = [wt({ branch: 'x' })]
     f.git = new Map([[PATH, git({ branch: 'x' })]])
     assert.equal(judgeWorktree(f, f.worktrees[0]).review, null)
+  })
+})
+
+describe('a recorded worktree that the request names too', () => {
+  it('is retired without the quiet time, but a record-only run keeps the quiet time', () => {
+    const recent = git({ lastChangeMs: NOW - HOUR })
+    const named = facts({ finished: new Set(['ocuio/review-ocuio-362-claude']) }, recent)
+    assert.equal(judgeWorktree(named, named.worktrees[0]).verdict, 'retire')
+    const only = facts({ finished: new Set(['ocuio/review-ocuio-362-claude']), reviewOnly: true }, recent)
+    assert.ok(codes(only).includes('not-quiet'))
+  })
+})
+
+describe('outermost', () => {
+  it('drops what lies under a folder entry, and repeats', () => {
+    assert.deepEqual(outermost(['out/', 'out/debug.log', 'notes.md', 'notes.md', 'outer.txt']), ['out/', 'notes.md', 'outer.txt'])
+    assert.deepEqual(outermost(['a/b/', 'a/', 'a/b/c']), ['a/'])
+  })
+})
+
+describe('a record-only run and other terminals', () => {
+  it('plans no orphan terminal to close', () => {
+    const f = facts({ reviewOnly: true, terminals: [term({ handle: 'term_o', worktreePath: '', title: 'u@h:~/x/workspaces/other/feature-x', orphaned: true })] })
+    assert.equal(planRetirement(f).orphans.length, 0)
+    const full = facts({ terminals: [term({ handle: 'term_o', worktreePath: '', title: 'u@h:~/x/workspaces/other/feature-x', orphaned: true })] })
+    assert.equal(planRetirement(full).orphans.length, 1)
   })
 })
 

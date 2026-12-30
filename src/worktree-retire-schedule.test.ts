@@ -31,7 +31,7 @@ function setup(opts: { record?: boolean; quietHours?: () => number; recordedHour
   fs.mkdirSync(path.join(home, 'workspaces', 'p', 'me'), { recursive: true })
   const me = path.join(home, 'workspaces', 'p', 'me')
   const recordDir = path.join(paths.stateDir, REVIEW_RECORD_DIR)
-  if (opts.record !== false) writeReviewRecord(recordDir, { worktreePath: wtPath, repo: 'ocuio', pr: '1', head: TIP, outDir: '/out' }, NOW.getTime() - (opts.recordedHoursAgo ?? 40) * HOUR)
+  if (opts.record !== false) writeReviewRecord(recordDir, { worktreePath: wtPath, repo: 'ocuio', pr: '1', head: TIP, outDir: '/out', gitDir: '/g/review-1' }, NOW.getTime() - (opts.recordedHoursAgo ?? 40) * HOUR)
   const calls: string[][] = []
   const errors: unknown[] = []
   const row = (p: string, name: string, branch: string) => ({ worktreeId: `r::${p}`, path: p, repo: p === wtPath ? 'ocuio' : 'p', displayName: name, branch, workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] })
@@ -47,7 +47,7 @@ function setup(opts: { record?: boolean; quietHours?: () => number; recordedHour
     home,
     realPath: (p) => p,
     gitView: async (_g, p) => (p === wtPath
-      ? { tip: TIP, branch: '', base: 'main', dirty: 0, untracked: 1, mergedIntoBase: false, aheadOfBase: 2, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40), ignoredEntries: [], hasOwnWork: false, headOnOrigin: true, untrackedEntries: ['out/'], lastChangeMs: NOW.getTime() - 30 * HOUR, moveProblem: null }
+      ? { tip: TIP, branch: '', base: 'main', dirty: 0, untracked: fs.existsSync(path.join(wtPath, 'out')) ? 1 : 0, mergedIntoBase: false, aheadOfBase: 2, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40), ignoredEntries: [], hasOwnWork: false, headOnOrigin: true, gitDir: '/g/review-1', untrackedEntries: fs.existsSync(path.join(wtPath, 'out')) ? ['out/'] : [], lastChangeMs: NOW.getTime() - 30 * HOUR, moveProblem: null }
       : { tip: 'd'.repeat(40), branch: 'me', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: false, aheadOfBase: 1, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40), ignoredEntries: [], hasOwnWork: true }),
     now: () => NOW,
     ...(opts.quietHours ? { quietHours: opts.quietHours } : {}),
@@ -98,6 +98,15 @@ describe('the scheduled run', () => {
     assert.equal(down.errors.length, 1)
   })
 
+  it('closes no terminal of anything else, and says when a record cannot be read', async () => {
+    const s = setup()
+    fs.writeFileSync(path.join(s.recordDir, 'broken.json'), '{nope')
+    const r = await s.handler.runScheduled()
+    assert.equal(r.retired, 1)
+    assert.ok(s.errors.some((e) => /review records/.test(String(e))))
+    assert.equal(s.calls.filter((c) => c[0] === 'terminal' && c[1] === 'close').length, 0)
+  })
+
   it('refuses to apply a plan that is not its own', async () => {
     const s = setup()
     const out = await s.handler({ callerPath: path.join(s.home, 'workspaces', 'p', 'me'), apply: true, planHash: '0123456789abcdef', reviewOnly: true }, CLI)
@@ -118,7 +127,7 @@ describe('mentat.recordReviewWorktree', () => {
       cli: async () => ({ worktrees: [{ worktreeId: `r::${wt}`, path: wt, repo: 'ocuio', displayName: 'wt', branch: over.branch ?? '', workspaceKind: 'git', isArchived: false, isMainWorktree: over.main ?? false, agents: [] }] }),
       paths,
       realPath: (p) => p,
-      git: (async () => ({ code: 0, stdout: `${over.head ?? TIP}\n`, stderr: '' })) as any,
+      git: (async (_cwd: string, args: string[]) => ({ code: 0, stdout: args.includes('--absolute-git-dir') ? '/g/wt\n' : `${over.head ?? TIP}\n`, stderr: '' })) as any,
       now: () => NOW,
       logError: (_s, e) => void errors.push(e)
     })
@@ -131,6 +140,22 @@ describe('mentat.recordReviewWorktree', () => {
     const r = await handler(body(wt), CLI)
     assert.ok(r.ok, JSON.stringify(r))
     assert.equal(readReviewRecords(path.join(paths.stateDir, REVIEW_RECORD_DIR)).records.get(wt)?.head, TIP)
+  })
+
+  it('keeps the gitDir of the checkout in the record, and a missing folder listed first does not stop it', async () => {
+    const { handler, wt, paths } = recorder()
+    const r = await handler(body(wt), CLI)
+    assert.ok(r.ok)
+    assert.equal(readReviewRecords(path.join(paths.stateDir, REVIEW_RECORD_DIR)).records.get(wt)?.gitDir, '/g/wt')
+    // the default resolver throws for a folder that is gone; only that row is passed over
+    const home = temp()
+    const p2 = defaultPaths(home)
+    fs.mkdirSync(p2.stateDir, { recursive: true })
+    const real = path.join(home, 'wt')
+    fs.mkdirSync(real)
+    const row = (p: string) => ({ worktreeId: `r::${p}`, path: p, repo: 'ocuio', displayName: path.basename(p), branch: '', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] })
+    const h2 = createRecordService({ cli: async () => ({ worktrees: [row(path.join(home, 'gone')), row(real)] }), paths: p2, git: (async (_c: string, args: string[]) => ({ code: 0, stdout: args.includes('--absolute-git-dir') ? '/g/x\n' : `${TIP}\n`, stderr: '' })) as any, now: () => NOW, logError: () => {} })
+    assert.ok((await h2({ worktreePath: real, repo: 'ocuio', pr: '1', head: TIP, outDir: '/o' }, CLI)).ok)
   })
 
   it('answers only the command line', async () => {

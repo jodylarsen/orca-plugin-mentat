@@ -203,8 +203,9 @@ async function collect(deps: RetireDeps, request: RetireRequest, only?: string):
     holds: new Set([...deps.readHolds(), ...request.holds].map(abs)),
     finished: new Set(request.finished.map(abs)),
     allowProtected: new Set(request.allowProtected),
-    callerPath: canon(request.callerPath),
-    reviewRecords: new Map([...(deps.readReviewRecords?.() ?? [])].map(([p, r]) => [canon(p), r] as const)),
+    callerPath: request.callerPath === '' ? '' : canon(request.callerPath),
+    // A record keeps the real path it was written for; it is never resolved again, so a link put in that place does not carry it to another worktree.
+    reviewRecords: new Map(deps.readReviewRecords?.() ?? []),
     nowMs: deps.now().getTime(),
     ...(deps.quietMs !== undefined ? { quietMs: deps.quietMs } : {}),
     reviewOnly: request.reviewOnly
@@ -239,7 +240,7 @@ interface Planned {
 }
 
 /** Reads the worktree again and returns its verdict, or why it is no longer what was planned. */
-async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned, closed: readonly string[] = []): Promise<{ ok: true; verdict: Verdict; row: WorktreeRow; view: GitView } | { ok: false; error: string }> {
+async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned, closed: readonly string[] = [], afterMove = false): Promise<{ ok: true; verdict: Verdict; row: WorktreeRow; view: GitView } | { ok: false; error: string }> {
   const facts = await collect(deps, request, planned.row.path)
   const row = facts.worktrees.find((w) => w.path === planned.row.path)
   const view = facts.git.get(planned.row.path)
@@ -248,7 +249,8 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
   const verdict = judgeWorktree(facts, row)
   if (verdict.verdict !== 'retire') return { ok: false, error: `changed since the plan: ${verdict.reasons.map((r) => r.code).join(', ')}` }
   if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }
-  if ([...verdict.moveEntries].sort().join('\0') !== [...planned.moveEntries].sort().join('\0')) return { ok: false, error: 'changed since the plan: the files to move out changed' }
+  // After the move nothing may be left to move: a file that came meanwhile would be discarded with the worktree.
+  if (afterMove ? verdict.moveEntries.length > 0 : [...verdict.moveEntries].sort().join('\0') !== [...planned.moveEntries].sort().join('\0')) return { ok: false, error: afterMove ? `new files appeared while its files were moved (${verdict.moveEntries.slice(0, 3).join(', ')}); not removed` : 'changed since the plan: the files to move out changed' }
   if ([...verdict.connected].sort().join() !== [...planned.connected].sort().join()) return { ok: false, error: 'changed since the plan: its connected terminals differ' }
   // A terminal to close that was not in the plan is a new one: it is not closed unseen.
   // A shell this run closed that was connected when planned may be gone from the list or still shown for a moment: no change.
@@ -282,6 +284,10 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
       } catch (err: unknown) {
         return { worktree: label, ok: false, closed, error: `not removed: ${err instanceof Error ? err.message : String(err)}` }
       }
+    }
+    if (moved) {
+      const after = await reread(deps, request, planned, closed, true)
+      if (!after.ok) return { worktree: label, ok: false, closed, error: `${after.error} (its files were already moved to ${moved.queueDir})` }
     }
     try {
       await deps.cli(rmCommand(last.row))

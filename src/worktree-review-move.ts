@@ -7,6 +7,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { outermost } from './worktree-retire'
 
 const MAX_PATHS = 20000
 
@@ -64,9 +65,36 @@ export interface MoveResult {
   moved: number
 }
 
-/** Moves `entries` of `root` into a new queue folder; throws, with nothing overwritten, on any doubt. */
+/** A new queue folder for this worktree: the plain name, or the first of `-2`, `-3`, ... that does not exist; never an existing one. */
+function newQueueFolder(queueRoot: string, base: string): string {
+  for (let n = 1; n <= 50; n++) {
+    const dir = path.join(queueRoot, n === 1 ? base : `${base}-${n}`)
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 })
+      return dir
+    } catch (err: any) {
+      if (err?.code !== 'EEXIST') throw new Error(`not moved: ${err?.message ?? err}`)
+    }
+  }
+  throw new Error(`not moved: ${base} and its numbered folders exist already in the review queue; nothing is overwritten`)
+}
+
+/** Whether `file` is still inside `root` once every link on the way is resolved. */
+function insideRoot(root: string, file: string): boolean {
+  const rel = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(path.dirname(file)))
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+}
+
+/**
+ * Moves `entries` of `root` into a new queue folder. On any doubt it throws with nothing overwritten, and a
+ * move that fails halfway is put back (an entry whose old place is taken again stays in the queue, and the
+ * manifest, written first, says which). The checks guard against links and clashes that are there, not
+ * against another process of the same user that changes the worktree during the move: the plan is re-read
+ * after the move for new files, and Orca's own removal refuses a worktree it cannot prove idle.
+ */
 export function moveToQueue(options: { root: string; queueRoot: string; repo: string; name: string; entries: readonly string[]; note: string }): MoveResult {
-  const { root, queueRoot, entries } = options
+  const { root, queueRoot } = options
+  const entries = outermost(options.entries)
   const problem = moveProblem(root, entries)
   if (problem !== null) throw new Error(`not moved: ${problem}`)
   fs.mkdirSync(queueRoot, { recursive: true, mode: 0o700 })
@@ -76,40 +104,67 @@ export function moveToQueue(options: { root: string; queueRoot: string; repo: st
     if (typeof process.getuid === 'function' && rootStat.uid !== process.getuid()) throw new Error('not moved: the review queue belongs to another user')
     if ((rootStat.mode & 0o077) !== 0) throw new Error('not moved: the review queue can be opened by other users')
   }
-  const queueDir = path.join(queueRoot, `${safeName(options.repo)}-${safeName(options.name)}`)
-  try {
-    fs.mkdirSync(queueDir, { mode: 0o700 })
-  } catch (err: any) {
-    throw new Error(err?.code === 'EEXIST' ? `not moved: ${queueDir} exists already; nothing is overwritten` : `not moved: ${err?.message ?? err}`)
-  }
-  const files = path.join(queueDir, 'files')
-  fs.mkdirSync(files, { mode: 0o700 })
-  let moved = 0
+  const queueDir = newQueueFolder(queueRoot, `${safeName(options.repo)}-${safeName(options.name)}`)
+  const manifest = path.join(queueDir, 'manifest.json')
+  const rels = entries.map((e) => relativeOf(e) as string)
   const done: string[] = []
-  const seen = new Set<string>()
-  for (const entry of entries) {
-    const rel = relativeOf(entry) as string
-    if (seen.has(rel)) continue
-    seen.add(rel)
-    const to = path.join(files, rel)
-    fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 })
-    let exists = true
+  const write = (extra: Record<string, unknown>): void => fs.writeFileSync(manifest, `${JSON.stringify({ note: options.note, from: root, planned: rels, moved: done, ...extra }, null, 2)}\n`, { mode: 0o600 })
+  const files = path.join(queueDir, 'files')
+  try {
+    // The manifest comes first: whatever happens next, the queue says where the files came from.
+    write({ complete: false })
+    fs.mkdirSync(files, { mode: 0o700 })
+    for (const rel of rels) {
+      const from = path.join(root, rel)
+      const to = path.join(files, rel)
+      if (!insideRoot(root, from)) throw new Error(`${rel} lies behind a symbolic link`)
+      fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 })
+      let exists = true
+      try {
+        fs.lstatSync(to)
+      } catch {
+        exists = false
+      }
+      if (exists) throw new Error(`${rel} is in the queue already; nothing is overwritten`)
+      try {
+        fs.renameSync(from, to)
+      } catch (err: any) {
+        throw new Error(err?.code === 'EXDEV' ? `${rel}: the queue is on another file system, so it is not moved` : `${rel}: ${err?.message ?? err}`)
+      }
+      done.push(rel)
+    }
+    write({ complete: true })
+  } catch (err: any) {
+    // Put back what moved, newest first; what cannot go back stays, and the manifest says so.
+    const stuck: string[] = []
+    for (const rel of [...done].reverse()) {
+      try {
+        if (fs.existsSync(path.join(root, rel))) throw new Error('the place is taken')
+        fs.renameSync(path.join(files, rel), path.join(root, rel))
+        done.splice(done.indexOf(rel), 1)
+      } catch {
+        stuck.push(rel)
+      }
+    }
+    if (stuck.length === 0) {
+      for (const dir of [files, queueDir]) {
+        try {
+          if (dir === queueDir) fs.rmSync(manifest, { force: true })
+          fs.rmdirSync(dir)
+        } catch {
+          // a folder that is not empty stays
+        }
+      }
+      throw new Error(`not moved, and put back: ${err?.message ?? err}`)
+    }
     try {
-      fs.lstatSync(to)
+      write({ complete: false, failed: String(err?.message ?? err), notPutBack: stuck })
     } catch {
-      exists = false
+      // the folder itself says what it holds
     }
-    if (exists) throw new Error(`stopped: ${rel} is in the queue already; nothing is overwritten (moved so far: ${done.join(', ') || 'none'})`)
-    try {
-      fs.renameSync(path.join(root, rel), to)
-    } catch (err: any) {
-      throw new Error(`stopped at ${rel}: ${err?.code === 'EXDEV' ? 'the queue is on another file system, so it is not moved' : (err?.message ?? err)} (moved so far: ${done.join(', ') || 'none'})`)
-    }
-    done.push(rel)
-    moved++
+    throw new Error(`stopped (${err?.message ?? err}); these could not be put back and are in ${queueDir}: ${stuck.join(', ')}`)
   }
-  fs.writeFileSync(path.join(queueDir, 'manifest.json'), `${JSON.stringify({ note: options.note, from: root, moved: done }, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
-  return { queueDir, moved }
+  return { queueDir, moved: done.length }
 }
 
 /**

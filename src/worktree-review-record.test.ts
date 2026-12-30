@@ -6,14 +6,21 @@ import { describe, it } from 'node:test'
 import { checkRecordInput, readReviewRecords, recordFileName, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
 
 const HEAD = 'a'.repeat(40)
-const input = { worktreePath: '/w/ocuio/review-1', repo: 'ocuio', pr: '362', head: HEAD, outDir: '/home/u/reports/review-1' }
+const input = { worktreePath: '/w/ocuio/review-1', repo: 'ocuio', pr: '362', head: HEAD, outDir: '/home/u/reports/review-1', gitDir: '/repo/.git/worktrees/review-1' }
 const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'review-records-'))
 
 describe('checkRecordInput', () => {
-  it('takes a complete request', () => assert.deepEqual(checkRecordInput(input), input))
+  it('takes a complete request, with no git folder', () => {
+    const { gitDir, ...request } = input
+    assert.deepEqual(checkRecordInput(request), request)
+    assert.throws(() => checkRecordInput(input), /gitDir/)
+    assert.deepEqual(checkRecordInput(input, true), input)
+    assert.ok(gitDir)
+  })
 
   it('refuses what is missing, relative, short or extra', () => {
-    for (const bad of [null, [], { ...input, extra: 1 }, { ...input, worktreePath: 'rel' }, { ...input, worktreePath: '/a\nb' }, { ...input, head: 'abc' }, { ...input, head: 'A'.repeat(40) }, { ...input, repo: '' }, { ...input, pr: '; rm' }, { ...input, outDir: 'out' }, { ...input, repo: 5 }]) {
+    const { gitDir: _g, ...request } = input
+    for (const bad of [null, [], { ...request, extra: 1 }, { ...input, worktreePath: 'rel' }, { ...input, worktreePath: '/a\nb' }, { ...input, head: 'abc' }, { ...input, head: 'A'.repeat(40) }, { ...input, repo: '' }, { ...input, pr: '; rm' }, { ...request, outDir: 'out' }, { ...request, extra: 1 }, { ...input, repo: 5 }]) {
       assert.throws(() => checkRecordInput(bad))
     }
   })
@@ -27,7 +34,7 @@ describe('review records on disk', () => {
     assert.equal(fs.statSync(dir).mode & 0o077, 0)
     const { records, problems } = readReviewRecords(dir)
     assert.deepEqual(problems, [])
-    assert.deepEqual(records.get('/w/ocuio/review-1'), { purpose: 'review', repo: 'ocuio', pr: '362', head: HEAD, outDir: input.outDir, recordedAtMs: 1_000 })
+    assert.deepEqual(records.get('/w/ocuio/review-1'), { purpose: 'review', repo: 'ocuio', pr: '362', head: HEAD, outDir: input.outDir, gitDir: input.gitDir, recordedAtMs: 1_000 })
   })
 
   it('replace the record of a worktree that is reviewed again', () => {

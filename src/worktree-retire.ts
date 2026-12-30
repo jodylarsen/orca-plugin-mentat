@@ -71,6 +71,8 @@ export interface GitView {
   lastChangeMs?: number | null
   /** Why the untracked and ignored files cannot be moved safely (a link, a special file, a path out of the folder); null when they can. */
   moveProblem?: string | null
+  /** The worktree's own git folder (`rev-parse --absolute-git-dir`): what a record is bound to, so a replaced checkout is not the one recorded. */
+  gitDir?: string | null
 }
 
 /** What a launcher records when it makes a worktree for a review: the only thing that makes a detached worktree a review worktree. */
@@ -81,6 +83,8 @@ export interface ReviewRecord {
   /** The commit the review looked at; the record counts only while the worktree is still at it. */
   head: string
   outDir: string
+  /** The worktree's git folder when it was recorded. */
+  gitDir: string
   recordedAtMs: number
 }
 
@@ -180,12 +184,20 @@ const keptIgnored = (g: GitView): string[] => keptIgnoredEntries(g.ignoredEntrie
 export function reviewKind(facts: RetireFacts, w: WorktreeRow, g: GitView, finished: boolean): 'record' | 'named' | null {
   if (g.branch !== '' || w.branch !== '') return null
   const record = facts.reviewRecords?.get(w.path)
-  if (record !== undefined && record.head === g.tip) return 'record'
+  if (record !== undefined && record.head === g.tip && typeof g.gitDir === 'string' && record.gitDir === g.gitDir) return 'record'
   return finished && facts.reviewOnly !== true ? 'named' : null
 }
 
 /** The files a review worktree leaves behind, which are moved out before it is removed. */
-export const moveEntriesOf = (g: GitView): string[] => [...(g.untrackedEntries ?? []), ...keptIgnored(g)]
+export const moveEntriesOf = (g: GitView): string[] => outermost([...(g.untrackedEntries ?? []), ...keptIgnored(g)])
+
+/** Without an entry that lies under a folder entry, and without a repeat: moving the folder moves what is in it. */
+export function outermost(entries: readonly string[]): string[] {
+  const clean = [...new Set(entries.map((e) => e.replace(/\/+$/, '')))]
+  const folders = new Set(entries.filter((e) => e.endsWith('/')).map((e) => e.replace(/\/+$/, '')))
+  const kept = clean.filter((e) => ![...folders].some((f) => f !== e && e.startsWith(`${f}/`)))
+  return entries.filter((e) => kept.includes(e.replace(/\/+$/, ''))).filter((e, i, all) => all.findIndex((x) => x.replace(/\/+$/, '') === e.replace(/\/+$/, '')) === i)
+}
 
 /**
  * A review worktree has no branch to merge. It is done when its HEAD is on a ref of origin (so no commit is
@@ -255,7 +267,9 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
     review = reviewKind(facts, w, g, finished)
     if (review === null) for (const r of gitReasons(w, g, finished)) add(r.code, r.text)
     else {
-      for (const r of reviewReasons(facts, g, review === 'record' ? facts.reviewRecords?.get(w.path) : undefined)) add(r.code, r.text)
+      // A recorded worktree the request names too is the owner's decision: no quiet time.
+      const quiet = review === 'record' && !(finished && facts.reviewOnly !== true)
+      for (const r of reviewReasons(facts, g, quiet ? facts.reviewRecords?.get(w.path) : undefined)) add(r.code, r.text)
       moveEntries = moveEntriesOf(g)
     }
   }
@@ -317,7 +331,8 @@ export function orphanSkip(facts: Pick<RetireFacts, 'holds' | 'allowProtected'>)
 
 /** Judges every worktree and finds the orphaned terminals whose worktree is gone. */
 export function planRetirement(facts: RetireFacts): Plan {
-  return { verdicts: facts.worktrees.map((w) => judgeWorktree(facts, w)), orphans: orphanTerminals(facts.worktrees, facts.terminals, orphanSkip(facts)) }
+  // A run that takes review records only closes no terminal of anything else.
+  return { verdicts: facts.worktrees.map((w) => judgeWorktree(facts, w)), orphans: facts.reviewOnly === true ? [] : orphanTerminals(facts.worktrees, facts.terminals, orphanSkip(facts)) }
 }
 
 /** What a retirement is bound to besides the verdict: the exact worktree, its branch and the commit. */

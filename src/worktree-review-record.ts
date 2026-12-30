@@ -17,12 +17,18 @@ const MAX_PATH = 1000
 // eslint-disable-next-line no-control-regex
 const CONTROL_RE = /[\u0000-\u001f\u007f]/
 
-export interface ReviewRecordInput {
+/** What a launcher sends. */
+export interface ReviewRecordRequest {
   worktreePath: string
   repo: string
   pr: string
   head: string
   outDir: string
+}
+
+/** What is stored: the request, and the worktree's git folder, which the record is bound to (read by Mentat, never sent). */
+export interface ReviewRecordInput extends ReviewRecordRequest {
+  gitDir: string
 }
 
 /** The file a worktree's record lives in. */
@@ -31,19 +37,23 @@ export const recordFileName = (worktreePath: string): string => `${createHash('s
 const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x)
 const goodPath = (p: unknown): p is string => typeof p === 'string' && p.length <= MAX_PATH && path.isAbsolute(p) && !CONTROL_RE.test(p)
 
-/** Checks what a launcher sent. Throws with the reason. */
-export function checkRecordInput(input: unknown): ReviewRecordInput {
+/** Checks what a launcher sent (or, with `stored`, what is on file). Throws with the reason. */
+export function checkRecordInput(input: unknown, stored: true): ReviewRecordInput
+export function checkRecordInput(input: unknown, stored?: false): ReviewRecordRequest
+export function checkRecordInput(input: unknown, stored = false): ReviewRecordInput | ReviewRecordRequest {
   if (!isRecord(input)) throw new Error('the request must be an object')
-  const keys = ['worktreePath', 'repo', 'pr', 'head', 'outDir']
+  const keys = stored ? ['worktreePath', 'repo', 'pr', 'head', 'outDir', 'gitDir'] : ['worktreePath', 'repo', 'pr', 'head', 'outDir']
   const extra = Object.keys(input).find((k) => !keys.includes(k))
   if (extra !== undefined) throw new Error(`no argument ${JSON.stringify(extra.slice(0, 40))}; it takes ${keys.join(', ')}`)
-  const { worktreePath, repo, pr, head, outDir } = input
+  const { worktreePath, repo, pr, head, outDir, gitDir } = input as Record<string, unknown>
   if (!goodPath(worktreePath)) throw new Error('worktreePath must be the absolute path of the review worktree')
   if (typeof repo !== 'string' || !LABEL_RE.test(repo)) throw new Error('repo must be the repository the review is of (letters, digits and . _ # / -)')
   if (typeof pr !== 'string' || !LABEL_RE.test(pr)) throw new Error('pr must name the pull request reviewed (letters, digits and . _ # / -)')
   if (typeof head !== 'string' || !SHA_RE.test(head)) throw new Error('head must be the full 40-character commit the review looked at')
   if (!goodPath(outDir)) throw new Error('outDir must be the absolute path of the folder the review writes its output to')
-  return { worktreePath, repo, pr, head, outDir }
+  if (!stored) return { worktreePath, repo, pr, head, outDir }
+  if (!goodPath(gitDir)) throw new Error('gitDir must be the absolute git folder of the worktree')
+  return { worktreePath, repo, pr, head, outDir, gitDir }
 }
 
 /** Writes the record whole (temporary file, then rename), owner-only. A record for the same worktree is replaced: it is reviewed again. */
@@ -51,7 +61,7 @@ export function writeReviewRecord(dir: string, input: ReviewRecordInput, nowMs: 
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const file = path.join(dir, recordFileName(input.worktreePath))
   const tmp = `${file}.${process.pid}.tmp`
-  const body = { version: 1, purpose: 'review', worktreePath: path.resolve(input.worktreePath), repo: input.repo, pr: input.pr, head: input.head, outDir: input.outDir, recordedAtMs: nowMs }
+  const body = { version: 1, purpose: 'review', worktreePath: path.resolve(input.worktreePath), repo: input.repo, pr: input.pr, head: input.head, outDir: input.outDir, gitDir: input.gitDir, recordedAtMs: nowMs }
   fs.writeFileSync(tmp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
   fs.renameSync(tmp, file)
   return file
@@ -81,10 +91,10 @@ export function readReviewRecords(dir: string): { records: Map<string, ReviewRec
     try {
       const raw: unknown = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))
       if (!isRecord(raw) || raw.version !== 1 || raw.purpose !== 'review') throw new Error('not a review record of this version')
-      const input = checkRecordInput({ worktreePath: raw.worktreePath, repo: raw.repo, pr: raw.pr, head: raw.head, outDir: raw.outDir })
+      const input = checkRecordInput({ worktreePath: raw.worktreePath, repo: raw.repo, pr: raw.pr, head: raw.head, outDir: raw.outDir, gitDir: raw.gitDir }, true)
       if (typeof raw.recordedAtMs !== 'number' || !Number.isFinite(raw.recordedAtMs) || raw.recordedAtMs <= 0) throw new Error('no time of writing')
       if (recordFileName(input.worktreePath) !== name) throw new Error('does not fit its own file name')
-      records.set(path.resolve(input.worktreePath), { purpose: 'review', repo: input.repo, pr: input.pr, head: input.head, outDir: input.outDir, recordedAtMs: raw.recordedAtMs })
+      records.set(path.resolve(input.worktreePath), { purpose: 'review', repo: input.repo, pr: input.pr, head: input.head, outDir: input.outDir, gitDir: input.gitDir, recordedAtMs: raw.recordedAtMs })
     } catch (err: any) {
       problems.push(`${name}: ${err?.message ?? err}`)
     }

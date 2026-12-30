@@ -35,11 +35,60 @@ describe('moveToQueue', () => {
     assert.equal(fs.existsSync(path.join(t.root, '.git')), true)
   })
 
-  it('never overwrites: an existing queue folder stops it before anything moves', () => {
+  it('never overwrites: an existing queue folder is left alone and a numbered one is made', () => {
     const t = tree()
     fs.mkdirSync(path.join(t.queue, 'ocuio-review-1'))
-    assert.throws(() => moveToQueue(opts(t, ['notes.md'])), /exists already/)
+    fs.writeFileSync(path.join(t.queue, 'ocuio-review-1', 'keep'), 'k')
+    const r = moveToQueue(opts(t, ['notes.md']))
+    assert.equal(path.basename(r.queueDir), 'ocuio-review-1-2')
+    assert.equal(fs.readFileSync(path.join(t.queue, 'ocuio-review-1', 'keep'), 'utf8'), 'k')
+  })
+
+  it('moves a folder once when an ignored file inside it is listed too', () => {
+    const t = tree()
+    fs.writeFileSync(path.join(t.root, 'out', 'debug.log'), 'l')
+    const r = moveToQueue(opts(t, ['out/', 'out/debug.log']))
+    assert.equal(r.moved, 1)
+    assert.equal(fs.readFileSync(path.join(r.queueDir, 'files', 'out', 'debug.log'), 'utf8'), 'l')
+    assert.equal(JSON.parse(fs.readFileSync(path.join(r.queueDir, 'manifest.json'), 'utf8')).complete, true)
+  })
+
+  it('puts back what it moved when a later move fails, and leaves no queue folder', () => {
+    const t = tree()
+    // the second entry cannot be moved because its place in the queue is taken after the first moved
+    const real = fs.renameSync
+    let n = 0
+    ;(fs as any).renameSync = (a: string, b: string) => {
+      if (++n === 2) throw Object.assign(new Error('EACCES: denied'), { code: 'EACCES' })
+      return real(a, b)
+    }
+    try {
+      assert.throws(() => moveToQueue(opts(t, ['notes.md', 'cache.bin'])), /not moved, and put back: cache.bin: EACCES/)
+    } finally {
+      ;(fs as any).renameSync = real
+    }
     assert.equal(fs.existsSync(path.join(t.root, 'notes.md')), true)
+    assert.equal(fs.existsSync(path.join(t.root, 'cache.bin')), true)
+    assert.deepEqual(fs.readdirSync(t.queue), [])
+  })
+
+  it('says what it could not put back, in the queue folder\'s manifest', () => {
+    const t = tree()
+    const real = fs.renameSync
+    let n = 0
+    ;(fs as any).renameSync = (a: string, b: string) => {
+      n++
+      if (n === 2) throw Object.assign(new Error('EACCES: denied'), { code: 'EACCES' })
+      if (n === 3) throw new Error('cannot go back')
+      return real(a, b)
+    }
+    try {
+      assert.throws(() => moveToQueue(opts(t, ['notes.md', 'cache.bin'])), /could not be put back and are in .*notes.md/)
+    } finally {
+      ;(fs as any).renameSync = real
+    }
+    const dir = path.join(t.queue, 'ocuio-review-1')
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).notPutBack, ['notes.md'])
   })
 
   it('refuses a link anywhere in what it would move, and moves nothing', () => {

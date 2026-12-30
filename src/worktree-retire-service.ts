@@ -99,6 +99,7 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
   let running = false
   const home = deps.home ?? os.homedir()
   const recordDir = path.join(deps.paths.stateDir, REVIEW_RECORD_DIR)
+  let lastRecordTrouble = ''
   const run: RetireDeps = {
     cli: deps.cli,
     git: deps.git ?? nodeGitRunner,
@@ -107,7 +108,16 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
     readHolds: () => readStoredHolds(deps.paths),
     appendBacklog: (line) => appendBacklogLine(path.join(home, 'reports', 'orca-backlog.md'), line),
     now: deps.now ?? (() => new Date()),
-    readReviewRecords: () => readReviewRecords(recordDir).records,
+    readReviewRecords: () => {
+      const { records, problems } = readReviewRecords(recordDir)
+      // A record that cannot be read leaves its worktree a keep; say so, once for each distinct trouble.
+      const trouble = problems.join('; ')
+      if (trouble !== lastRecordTrouble) {
+        lastRecordTrouble = trouble
+        if (trouble !== '') deps.logError('retireWorktrees', new Error(`review records: ${trouble}`))
+      }
+      return records
+    },
     get quietMs() {
       const hours = deps.quietHours?.()
       return typeof hours === 'number' && Number.isFinite(hours) && hours >= 1 ? hours * 3600 * 1000 : DEFAULT_QUIET_MS
@@ -172,12 +182,22 @@ export function createRecordService(deps: Pick<RetireServiceDeps, 'cli' | 'paths
     try {
       const req = checkRecordInput(input)
       const real = canon(req.worktreePath)
-      const listed = parseWorktrees(await deps.cli(['worktree', 'ps', '--limit', '2000'])).find((w) => canon(w.path) === real)
+      // A listed row whose folder is gone must not stop the request for another one.
+      const sameFolder = (p: string): boolean => {
+        try {
+          return canon(p) === real
+        } catch {
+          return false
+        }
+      }
+      const listed = parseWorktrees(await deps.cli(['worktree', 'ps', '--limit', '2000'])).find((w) => sameFolder(w.path))
       if (listed === undefined) return { ok: false, error: 'Orca lists no worktree at that path' }
       if (listed.kind !== 'git' || listed.isMain || listed.branch !== '') return { ok: false, error: 'only a detached worktree that is not a main checkout can be a review worktree' }
       const head = await git(real, ['rev-parse', '--verify', 'HEAD'], { timeoutMs: 30_000 })
       if (head.code !== 0 || head.stdout.trim() !== req.head) return { ok: false, error: 'HEAD of that worktree is not the commit named in head' }
-      const file = writeReviewRecord(recordDir, { ...req, worktreePath: real }, (deps.now ?? (() => new Date()))().getTime())
+      const gitDir = await git(real, ['rev-parse', '--absolute-git-dir'], { timeoutMs: 30_000 })
+      if (gitDir.code !== 0 || gitDir.stdout.trim() === '') return { ok: false, error: 'the git folder of that worktree could not be read' }
+      const file = writeReviewRecord(recordDir, { ...req, worktreePath: real, gitDir: gitDir.stdout.trim() }, (deps.now ?? (() => new Date()))().getTime())
       return { ok: true, file }
     } catch (err: unknown) {
       deps.logError('recordReviewWorktree', err)
