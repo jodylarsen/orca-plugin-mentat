@@ -704,7 +704,8 @@ the reason for the last three. head is the commit reviewed, base the commit it w
 scope whole or delta, fromHead the earlier head of a delta review, mode work or pr; answers are this run's reviewer
 answers, one withheld when it holds the forge token or what looks like a secret. A file an earlier run
 left at FILE is removed before the run starts (exit 4 when it cannot be). While the run goes on,
-FILE.alive is rewritten every few seconds and stays; FILE.head names the commit once the reviewers start.
+FILE.alive is rewritten every few seconds and stays; FILE.head names the commit once the reviewers start;
+FILE.done holds the time the run ended, written right before FILE.
 
 Besides the answer files, the run folder gets a verdict.json with the PR, head, diff hash,
 overall and per-provider verdicts and error kinds, so other tools need not read the prose.

@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { applyReviewProcess, readReviewProcessFile } from './pr-review-process.ts'
-import { clearResultFile, resultFileArg, resultOf, startHeartbeat, writeResultFile, writeReviewedHead, type FinishedRun } from './pr-review-result.ts'
+import { clearResultFile, finishResult, resultFileArg, resultOf, startHeartbeat, writeReviewedHead, type FinishedRun } from './pr-review-result.ts'
 import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
 
 /** How a run ended, for the exit code and the result file. */
@@ -79,11 +79,10 @@ async function main(argv: string[]): Promise<number> {
     process.stderr.write(`cannot review: ${describeError(err)}\n`)
     outcome = { exitCode: EXIT.cannotRun, detail: describeError(err) }
   }
-  // The last sign of life stays: it says when this run ended should its result be lost.
   stopHeartbeat()
   if (!resultFile) return outcome.exitCode
   try {
-    writeResultFile(resultFile, { ...resultOf(outcome), finishedAt: Date.now() })
+    finishResult(resultFile, resultOf(outcome), Date.now(), (text) => process.stderr.write(`${text}\n`))
     return outcome.exitCode
   } catch (err) {
     process.stderr.write(`cannot write --result-file ${resultFile}: ${describeError(err)}\n`)

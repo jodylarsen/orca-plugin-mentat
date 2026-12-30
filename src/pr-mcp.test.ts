@@ -3,14 +3,14 @@ import { execFileSync } from 'node:child_process'
 import nodeFs, * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { afterEach, describe, it } from 'node:test'
+import { afterEach, describe, it, type TestContext } from 'node:test'
 import type { GhOutcome } from './github-cli'
 import { createPrTools } from './pr-mcp'
 import { runGit } from './pr-review-git'
 import { runsRoot } from './pr-review-mcp'
 import { VERDICT_FILE, VERDICT_SCHEMA, writeVerdictFile } from './pr-review'
 import { WORK_RUNS_FOLDER, workRunDirName } from './pr-review-process'
-import { cannotRunResult, resultOf, writeResultFile, writeReviewedHead, type ResultVerdict, type ReviewMode } from './pr-review-result'
+import { HEARTBEAT_MS, cannotRunResult, finishResult, lastHeartbeat, readResultFile, resultOf, startHeartbeat, writeResultFile, writeReviewedHead, type ResultVerdict, type ReviewMode } from './pr-review-result'
 import { createTaskTools } from './task-mcp'
 
 const dirs: string[] = []
@@ -230,29 +230,108 @@ describe('pr_body', () => {
     assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+2\) has left no result: it is still running, or it was stopped/)
     s.reviewed('clean', { startedAt: 30_000 })
     assert.match((await s.build()).review, /has left no result/, 'it may still be running')
-    s.clock.now += 60 * 60_000
-    assert.equal((await s.build()).review, 'clean')
-    fs.writeFileSync(path.join(dir, 'result.json.alive'), '1 30000\n')
-    assert.match((await s.build()).review, /has left no result/, 'the clean one must have finished later')
+    fs.writeFileSync(path.join(dir, 'result.json.done'), '1 20000\n')
+    assert.equal((await s.build()).review, 'clean', 'it says itself that it ended, and when')
+    fs.writeFileSync(path.join(dir, 'result.json.done'), '1 30000\n')
+    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+2\) has left no result: it ended/, 'the clean one must have finished later')
     // One that ended before it had a commit reviewed nothing.
     fs.rmSync(path.join(dir, 'result.json.head'))
     assert.equal((await s.build()).review, 'clean')
   })
 
-  it('never dates a review whose result is lost to its start: without a sign of when it ended it blocks every clean one', async () => {
+  it('takes nothing but the mark a run leaves at its end for the time it ended: without one it blocks every clean one', async () => {
     const s = setup()
     const dir = path.join(runsRoot(s.stateDir), s.reviewed('findings', { startedAt: 10_000 }))
     fs.rmSync(path.join(dir, 'result.json'))
-    fs.utimesSync(path.join(dir, 'result.json.head'), new Date(10_000), new Date(10_000))
     s.reviewed('clean', { startedAt: 20_000 })
     s.clock.now = 60 * 60_000
-    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+1\) has left no result, and nothing says when it ended.* removes it/)
-    fs.writeFileSync(path.join(dir, 'result.json.alive'), 'garbage')
-    assert.match((await s.build()).review, /nothing says when it ended/)
-    // The last sign of life can be one interval older than the end.
-    fs.writeFileSync(path.join(dir, 'result.json.alive'), '1 16000\n')
-    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+1\) has left no result/)
-    fs.writeFileSync(path.join(dir, 'result.json.alive'), '1 14000\n')
+    const noEnd = /^owed: a review of this commit \(run 0+1\) has left no result, and nothing says when it ended.* removes it/
+    assert.match((await s.build()).review, noEnd)
+    for (const alive of ['garbage', '1 10000\n', '1 14000\n']) {
+      fs.writeFileSync(path.join(dir, 'result.json.alive'), alive)
+      assert.match((await s.build()).review, noEnd, `a sign of life is no end: ${alive}`)
+    }
+    for (const done of ['', 'garbage', '1 1', '1 19999', '1 -5\n', '1 1.5\n']) {
+      fs.writeFileSync(path.join(dir, 'result.json.done'), done)
+      assert.match((await s.build()).review, noEnd, `a mark that is cut off or damaged is none: ${JSON.stringify(done)}`)
+    }
+    fs.writeFileSync(path.join(dir, 'result.json.done'), '1 20000\n')
+    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+1\) has left no result: it ended/)
+    fs.writeFileSync(path.join(dir, 'result.json.done'), '1 19999\n')
+    assert.equal((await s.build()).review, 'clean')
+  })
+
+  /** A review that starts at 10:00:00 and gives its signs of life with the real code; `at` moves the clock, `failWrites` makes every later write of it fail. */
+  const running = (t: TestContext) => {
+    const s = setup()
+    const start = Date.parse('2026-01-05T10:00:00Z')
+    const file = path.join(runsRoot(s.stateDir), s.reviewed('findings', { startedAt: start }), 'result.json')
+    const result = readResultFile(file)
+    assert.ok(result.ok)
+    fs.rmSync(file)
+    t.mock.timers.enable({ apis: ['setInterval'] })
+    s.clock.now = start
+    const stop = startHeartbeat(file, () => s.clock.now)
+    const at = (minutes: number): number => {
+      while (s.clock.now < start + minutes * 60_000) {
+        s.clock.now += HEARTBEAT_MS
+        t.mock.timers.tick(HEARTBEAT_MS)
+      }
+      return s.clock.now
+    }
+    const failWrites = (fails: (name: string) => boolean): void => {
+      const write = nodeFs.writeFileSync
+      t.mock.method(nodeFs, 'writeFileSync', ((name: string, ...rest: [string]) => {
+        if (String(name).startsWith(file) && fails(String(name))) throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
+        return write(name, ...rest)
+      }) as typeof write)
+    }
+    return { s, file, start, stop, at, failWrites, result: result.result }
+  }
+
+  it('lets no clean review count over one whose signs of life stopped before it ended and whose result is lost', async (t) => {
+    const { s, file, start, stop, at, failWrites, result } = running(t)
+    failWrites(() => true)
+    const clean = at(1)
+    s.reviewed('clean', { startedAt: start, finishedAt: clean })
+    const ended = at(2)
+    stop()
+    assert.equal(lastHeartbeat(file), start, 'the last sign that was written is that of 10:00:00')
+    s.clock.now = start + 11 * 60_000
+    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+1\) has left no result, and nothing says when it ended/)
+    const warnings: string[] = []
+    assert.throws(() => finishResult(file, result, ended, (text) => warnings.push(text)), /ENOSPC/)
+    assert.match(warnings.join('\n'), /ENOSPC/, 'a mark that cannot be written is said')
+    s.reviewed('clean', { startedAt: start, finishedAt: start + 10 * 60_000 })
+    assert.match((await s.build()).review, /nothing says when it ended/, 'no later clean one can be told to be later')
+    await assert.rejects(s.open(), /nothing says when it ended/)
+    assert.equal(s.calls.length, 0)
+  })
+
+  it('dates a review whose result could not be written by the mark it left at its end', async (t) => {
+    const { s, file, start, stop, at, failWrites, result } = running(t)
+    failWrites((name) => !name.startsWith(`${file}.done`))
+    s.reviewed('clean', { startedAt: start, finishedAt: at(1) })
+    const ended = at(2)
+    stop()
+    assert.throws(() => finishResult(file, result, ended, assert.fail), /ENOSPC/)
+    s.clock.now = start + 11 * 60_000
+    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+1\) has left no result: it ended/)
+    s.reviewed('clean', { startedAt: start, finishedAt: ended + 1 })
+    assert.equal((await s.build()).review, 'clean', 'one that finished after a proven end counts')
+  })
+
+  it('needs no mark of the end when the result is there', async (t) => {
+    const { s, file, start, stop, at, failWrites, result } = running(t)
+    failWrites((name) => name.startsWith(`${file}.done`))
+    const ended = at(2)
+    stop()
+    const warnings: string[] = []
+    finishResult(file, result, ended, (text) => warnings.push(text))
+    assert.equal(warnings.length, 1)
+    s.reviewed('clean', { startedAt: start, finishedAt: ended })
+    assert.match((await s.build()).review, /ended with findings/)
+    s.reviewed('clean', { startedAt: start, finishedAt: ended + 1 })
     assert.equal((await s.build()).review, 'clean')
   })
 

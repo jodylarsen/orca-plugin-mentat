@@ -4,14 +4,14 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import * as fs from 'node:fs'
+import nodeFs, * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import * as prReview from './pr-review'
 import type { FetchFn, ProcessOutcome } from './pr-review'
 import { applyReviewProcess, defaultReviewProcess } from './pr-review-process'
-import { HEARTBEAT_SUFFIX, readReviewedHead, writeReviewedHead, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
+import { DONE_SUFFIX, HEARTBEAT_MS, HEARTBEAT_SUFFIX, finishResult, readEnd, readReviewedHead, writeReviewedHead, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
 import { EXIT, runPrReview, type RunDeps } from './pr-review-run'
 
 const tempDirs: string[] = []
@@ -161,7 +161,8 @@ describe('result file: what a run leaves', () => {
     assert.equal(resultFileArg(['--result-file', '--work']), undefined)
   })
 
-  it('says it is alive beside the result file, with the time it said so', () => {
+  it('says it is alive beside the result file, with the time it said so', (t) => {
+    t.mock.timers.enable({ apis: ['setInterval'] })
     const file = path.join(tempDir(), 'result.json')
     assert.equal(lastHeartbeat(file), null)
     const stop = startHeartbeat(file, () => 1_700_000_000_000)
@@ -169,10 +170,29 @@ describe('result file: what a run leaves', () => {
     assert.equal(lastHeartbeat(file), 1_700_000_000_000)
     assert.match(fs.readFileSync(file + HEARTBEAT_SUFFIX, 'utf8'), new RegExp(`^${process.pid} 1700000000000\n$`))
     let now = 1_700_000_004_000
-    startHeartbeat(file, () => now++)()
-    assert.equal(lastHeartbeat(file), 1_700_000_004_001, 'it says so once more when it stops')
+    const stopAgain = startHeartbeat(file, () => now++)
+    t.mock.timers.tick(HEARTBEAT_MS)
+    assert.equal(lastHeartbeat(file), 1_700_000_004_001)
+    stopAgain()
+    t.mock.timers.tick(HEARTBEAT_MS)
+    assert.equal(lastHeartbeat(file), 1_700_000_004_001, 'a sign of life says nothing about the end')
     fs.writeFileSync(file + HEARTBEAT_SUFFIX, 'garbage')
     assert.equal(lastHeartbeat(file), null)
+  })
+
+  it('marks its end beside the result, with the time the result has, and before it', (t) => {
+    const file = path.join(tempDir(), 'result.json')
+    assert.equal(readEnd(file), null)
+    const rename = nodeFs.renameSync
+    const written: string[] = []
+    t.mock.method(nodeFs, 'renameSync', ((from: string, to: string) => {
+      written.push(path.basename(to))
+      rename(from, to)
+    }) as typeof rename)
+    finishResult(file, clean, 1_700_000_000_000, assert.fail)
+    assert.deepEqual(written, ['result.json.done', 'result.json'], 'each by a rename, so that neither is ever there in part')
+    assert.equal(readEnd(file), 1_700_000_000_000)
+    assert.deepEqual(readResultFile(file), { ok: true, result: { ...clean, finishedAt: 1_700_000_000_000 } })
   })
 })
 
@@ -190,7 +210,7 @@ describe('result file: the shell entry', () => {
     assert.ok(Math.abs(Date.now() - finishedAt) < 60_000, 'it says when it finished')
     assert.deepEqual({ ...rest, detail: '' }, { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: '', ...NOTHING })
     assert.match((read as { result: RunResultFile }).result.detail ?? '', /--base "--output=\/tmp\/x": the base must be a branch, tag or commit id/)
-    assert.ok(Math.abs((lastHeartbeat(file) ?? 0) - finishedAt) < 2_000, 'the alive file stays and says when the run ended, for a result that is lost later')
+    assert.equal(readEnd(file), finishedAt, 'the mark of its end says when that was, for a result that is lost later')
   })
 
   it('leaves a result when the settings cannot be read, and none when no result file is asked for', () => {
@@ -201,7 +221,7 @@ describe('result file: the shell entry', () => {
     assert.match((readResultFile(file) as { result: RunResultFile }).result.detail ?? '', /cannot read .*missing\.json/)
     const plain = runCli(['--work', '--repo-dir', dir, '--config', path.join(dir, 'missing.json')])
     assert.equal(plain.status, EXIT.cannotRun)
-    assert.deepEqual(fs.readdirSync(dir), ['result.json', 'result.json.alive'])
+    assert.deepEqual(fs.readdirSync(dir), ['result.json', 'result.json.alive', 'result.json.done'])
   })
 
   it('removes the result of an earlier run before it starts, so that a run that is killed leaves none', { skip: process.platform === 'win32' ? 'needs a named pipe' : false, timeout: 60_000 }, async () => {
@@ -209,6 +229,7 @@ describe('result file: the shell entry', () => {
     const file = path.join(dir, 'result.json')
     writeResultFile(file, resultOf({ exitCode: 0, verdict: 'clean', outDir: '/earlier', round: 1 }))
     fs.writeFileSync(file + HEARTBEAT_SUFFIX, `1 1\n`)
+    fs.writeFileSync(file + DONE_SUFFIX, `1 1\n`)
     writeReviewedHead(file, 'a'.repeat(40))
     // Settings that are never read to the end: the run hangs before it reviews anything.
     const config = path.join(dir, 'pr-review.json')
@@ -220,6 +241,7 @@ describe('result file: the shell entry', () => {
       assert.ok(alive() > 1_000_000, 'the run said that it is alive')
       assert.equal(readResultFile(file).ok, false, 'the earlier result is gone while the run goes on')
       assert.deepEqual(readReviewedHead(file), { ok: false, missing: true }, 'and so is the commit it was for')
+      assert.equal(fs.existsSync(file + DONE_SUFFIX), false, 'and the mark of its end')
     } finally {
       child.kill('SIGKILL')
       await new Promise((r) => child.once('exit', r))

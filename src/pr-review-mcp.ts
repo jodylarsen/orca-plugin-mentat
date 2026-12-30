@@ -10,8 +10,8 @@
  * A run lives in `<stateDir>/pr-review/mcp-runs/<run_id>/` (owner only): `run.json` (what was
  * started), `context.txt`, `output.log` (everything the review printed), `result.json` (written
  * by the review tool, `--result-file`, with the reviewers' answers of this run in it) and
- * `result.json.alive` (rewritten by it while it runs, and left with the time it ended) and `result.json.head` (the commit, written
- * by it right before the reviewers start). `review_result` works from that folder
+ * `result.json.alive` (rewritten by it while it runs), `result.json.done` (written by it when it ends, right before
+ * the result) and `result.json.head` (the commit, written by it right before the reviewers start). `review_result` works from that folder
  * alone, so a run outlives the server that started it, and what it returns is this run's own:
  * the folder the tool keeps its verdict in is shared by every run on the same head.
  *

@@ -4,7 +4,8 @@
  * reviewed anything. It is what another program reads (the MCP server of pr-review-mcp.ts), so
  * that nothing has to parse the printed text. While the run goes on, `FILE.alive` is rewritten
  * every few seconds: a reader that finds no result tells a run that still works from one that died.
- * It is written once more when the run ends, and stays: it says when that was, whatever becomes of the result.
+ * It says only that the run was alive then, never when it ended. That is said by `FILE.done`, written once, right
+ * before the result, and staying: a run that left neither has no known end, so its result may be lost.
  * `FILE.head` is written once, before the first reviewer starts, and stays: it names the commit under
  * review, so that a result that is lost or damaged can still be told to be about that commit.
  *
@@ -81,6 +82,8 @@ export const HEARTBEAT_SUFFIX = '.alive'
 /** The file beside the result that names the commit under review. */
 export const HEAD_SUFFIX = '.head'
 export const HEARTBEAT_MS = 5000
+/** The file beside the result that says that the run ended, and when. */
+export const DONE_SUFFIX = '.done'
 
 const SECRET_REASON_RE = /-shaped string|forge token/
 /** Characters of one answer kept in the result file. */
@@ -167,6 +170,33 @@ function writeOwnerOnly(file: string, text: string): void {
 
 export const writeResultFile = (file: string, result: RunResultFile): void => writeOwnerOnly(file, JSON.stringify(result, null, 2) + '\n')
 
+/**
+ * Leave the result of a run that ended at `finishedAt`, and before it the mark of that end (`FILE.done`): a
+ * result that cannot be written, or is lost later, can then still be told to be of that time. A mark that
+ * cannot be written is told to `warn` and does not stop the result, which has the time itself. Throws when
+ * the result cannot be written.
+ */
+export function finishResult(file: string, result: RunResultFile, finishedAt: number, warn: (text: string) => void): void {
+  try {
+    writeOwnerOnly(file + DONE_SUFFIX, `${process.pid} ${finishedAt}\n`)
+  } catch (err) {
+    warn(`cannot write ${file + DONE_SUFFIX}: ${(err as Error)?.message || err}`)
+  }
+  writeResultFile(file, { ...result, finishedAt })
+}
+
+const DONE_RE = /^\d+ ([1-9]\d{0,15})\n$/
+
+/** When the run ended by its own mark (ms since the epoch), or null when it left none that is whole: then nothing says that it ended. */
+export function readEnd(file: string): number | null {
+  try {
+    const at = DONE_RE.exec(fs.readFileSync(file + DONE_SUFFIX, 'utf8'))?.[1]
+    return at === undefined ? null : Number(at)
+  } catch {
+    return null
+  }
+}
+
 /** Names the commit a run is about to show its reviewers. Throws when it cannot: without it, a result that is lost later could not be told to be about this commit. */
 export const writeReviewedHead = (file: string, head: string): void => writeOwnerOnly(file + HEAD_SUFFIX, `${head}\n`)
 
@@ -181,12 +211,12 @@ export function readReviewedHead(file: string): { ok: true; head: string } | { o
 }
 
 /**
- * Remove what an earlier run left at `file`: its result, its commit and its sign of life. Called before a run
+ * Remove what an earlier run left at `file`: its result, its commit, its sign of life and the mark of its end. Called before a run
  * starts, so that a run that is killed leaves no result, never the earlier one to be read as its
  * own. Throws when one cannot be removed.
  */
 export function clearResultFile(file: string): void {
-  for (const f of [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX]) {
+  for (const f of [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX]) {
     let why = ''
     try {
       fs.rmSync(f, { force: true })
@@ -286,8 +316,9 @@ export function resultFileArg(argv: readonly string[]): string | undefined {
 }
 
 /**
- * Rewrite `<file>.alive` now and every `HEARTBEAT_MS` until the returned function is called, which writes it a last time.
- * Failures are ignored: a reader that finds no time there takes the end of the run for unknown.
+ * Rewrite `<file>.alive` now and every `HEARTBEAT_MS` until the returned function is called.
+ * Failures are ignored: it is a sign of life and nothing else. That it stops, for whatever reason, is no
+ * proof that the run ended; only `finishResult` leaves one.
  */
 export function startHeartbeat(file: string, now: () => number = Date.now): () => void {
   const alive = file + HEARTBEAT_SUFFIX
@@ -302,10 +333,7 @@ export function startHeartbeat(file: string, now: () => number = Date.now): () =
   beat()
   const timer = setInterval(beat, HEARTBEAT_MS)
   timer.unref()
-  return () => {
-    clearInterval(timer)
-    beat()
-  }
+  return () => clearInterval(timer)
 }
 
 /** When the run last said it was alive (ms since the epoch), or null when it never did. */
