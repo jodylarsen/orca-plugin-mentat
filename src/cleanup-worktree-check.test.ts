@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, statSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -111,31 +111,86 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     assert.deepEqual(readdirSync(wt).filter((name) => name !== '.git' && name !== 'a.txt').sort(), ['.preserving-0'])
   })
 
-  it('refuses a stale local main when the live main is supplied', () => {
+  /** A repository with a remote called origin whose main is one commit ahead of local main, which stays where it was. */
+  function lagging(extra?: (main: string) => void): { main: string; wt: string; live: string } {
     const { main, wt } = setup()
     writeFileSync(join(main, 'later.txt'), 'later')
-    git(main, 'add', 'later.txt')
+    extra?.(main)
+    git(main, 'add', '-A')
     git(main, 'commit', '-q', '-m', 'later')
     const live = git(main, 'rev-parse', 'main')
-    git(main, 'remote', 'add', 'origin', main)
     git(main, 'reset', '-q', '--hard', 'HEAD~1')
+    return { main, wt, live }
+  }
+
+  it('says a lagging local main must be fast-forwarded', () => {
+    const { wt, live } = lagging()
     const result = run(wt, '--main-tip', live)
     assert.notEqual(result.status, 0)
-    assert.match(result.stderr, /Local main is not at the live main/)
+    assert.match(result.stderr, /Local main lags the live main: fast-forward/)
   })
 
-  it('creates the folders it needs no wider than the folder they mirror', () => {
+  it('refuses the fast-forward when it would overwrite an ignored file of the main checkout', () => {
     const { main, wt } = setup()
+    writeFileSync(join(main, '.gitignore'), 'local.json\n')
+    git(main, 'add', '.gitignore')
+    git(main, 'commit', '-q', '-m', 'ignore')
+    git(wt, 'merge', '-q', '--ff-only', 'main')
+    writeFileSync(join(main, 'local.json'), 'mine')
+    git(main, 'checkout', '-q', '-b', 'tmp')
+    git(main, 'add', '-f', 'local.json')
+    git(main, 'commit', '-q', '-m', 'tracked later')
+    const live = git(main, 'rev-parse', 'tmp')
+    git(main, 'checkout', '-q', 'main')
+    writeFileSync(join(main, 'local.json'), 'mine')
+    const result = run(wt, '--main-tip', live)
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /overwrite ignored files/)
+  })
+
+  it('says so, without a fast-forward hint, when local main is ahead', () => {
+    const { main, wt } = setup()
+    const live = git(main, 'rev-parse', 'main')
+    writeFileSync(join(main, 'ahead.txt'), 'x')
+    git(main, 'add', 'ahead.txt')
+    git(main, 'commit', '-q', '-m', 'ahead')
+    const result = run(wt, '--main-tip', live)
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /ahead of or has diverged/)
+  })
+
+  it('refuses an existing destination folder that gives others more access than the source folder', () => {
+    const { main, wt } = setup()
+    mkdirSync(join(main, 'private'), { mode: 0o755 })
     mkdirSync(join(wt, 'private'), { mode: 0o700 })
     writeFileSync(join(wt, 'private', 'key.txt'), 'k')
-    assert.equal(run(wt, '--move', 'private/key.txt').status, 0)
-    assert.equal(statSync(join(main, 'private')).mode & 0o077, 0)
+    const result = run(wt, '--move', 'private/key.txt')
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /more access than the source folder/)
+    assert.equal(existsSync(join(wt, 'private', 'key.txt')), true)
   })
 
-  it('names the branch correctly when a tag has the same name', () => {
+  it('creates folders under a read-only parent and gives them the source modes at the end', () => {
+    const { main, wt } = setup()
+    mkdirSync(join(wt, 'ro', 'sub'), { recursive: true })
+    writeFileSync(join(wt, 'ro', 'sub', 'f.txt'), 'f')
+    chmodSync(join(wt, 'ro'), 0o500)
+    try {
+      const result = run(wt, '--move', 'ro/sub/f.txt')
+      assert.equal(result.status, 0, result.stderr)
+      assert.equal(statSync(join(main, 'ro')).mode & 0o777, 0o500)
+      assert.equal(readFileSync(join(main, 'ro', 'sub', 'f.txt'), 'utf8'), 'f')
+    } finally {
+      chmodSync(join(main, 'ro'), 0o700)
+      chmodSync(join(wt, 'ro'), 0o700)
+    }
+  })
+
+  it('names a branch exactly, also with a trailing no-break space', () => {
     const { wt } = setup()
-    git(wt, 'tag', 'feature')
-    assert.equal(JSON.parse(run(wt).stdout).branch, 'feature')
+    git(wt, 'branch', 'feature\u00a0')
+    git(wt, 'checkout', '-q', 'feature\u00a0')
+    assert.equal(JSON.parse(run(wt).stdout).branch, 'feature\u00a0')
   })
 
   it('refuses when main is checked out in a linked worktree, not the primary checkout', () => {

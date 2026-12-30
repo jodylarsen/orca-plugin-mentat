@@ -42,7 +42,7 @@ def inspect(tip):
                      "rebase-apply", "sequencer", "BISECT_START", "index.lock"):
             require(not (p / os.fsdecode(git("rev-parse", "--git-path", name, cwd=p)[:-1])).exists(),
                     f"Active operation: {p} {name}")
-    ref = git("symbolic-ref", "HEAD").decode().strip()
+    ref = os.fsdecode(git("symbolic-ref", "HEAD")).removesuffix("\n")
     require(ref.startswith("refs/heads/"), "HEAD is not on a local branch")
     branch = ref[len("refs/heads/"):]
     require(branch != "main" and git("symbolic-ref", "HEAD", cwd=main) == b"refs/heads/main\n",
@@ -58,8 +58,16 @@ def inspect(tip):
     if git("remote").strip():
         require(tip and len(tip) == len(head) and all(c in "0123456789abcdef" for c in tip),
                 "Supply --main-tip with the verified live main SHA")
-    if tip:
-        require(local == tip, "Local main is not at the live main: fast-forward the main checkout with git merge --ff-only, then run this again")
+    if tip and local != tip:
+        def ancestor(a, b):
+            return subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", a, b]).returncode == 0
+        if ancestor(local, tip):
+            changed = {os.fsdecode(x) for x in git("diff", "--name-only", "-z", local, tip).split(b"\0") if x}
+            ignored_in_main = paths("--others", "--ignored", "--exclude-standard", cwd=main)
+            clash = sorted(changed & ignored_in_main)
+            require(not clash, f"Local main lags the live main, but a fast-forward would overwrite ignored files in the main checkout: {clash[:5]}")
+            require(False, "Local main lags the live main: fast-forward the main checkout with git merge --ff-only, then run this again")
+        require(False, "Local main is ahead of or has diverged from the live main: stop and report it")
     for target in {local, tip or local}:
         require(subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
                                 head, target]).returncode == 0, f"{head} not proven merged into {target}")
@@ -68,27 +76,43 @@ def inspect(tip):
     return dict(root=str(root), main=str(main), branch=branch, head=head, local_main=local,
                 remote_main=tip, untracked=sorted(files), ignored=sorted(ignored))
 
-def open_dir(parent_fd, name, create, mode=0o700):
-    """Open one directory component without following a link, creating it (with `mode`) when asked."""
+def open_dir(parent_fd, name, create, mode):
+    """Open one folder without following a link; create it (owner-writable for now) when asked.
+    Returns the descriptor and whether this call made the folder."""
+    made = False
     if create:
         try:
-            os.mkdir(name, mode, dir_fd=parent_fd)
+            os.mkdir(name, mode | 0o700, dir_fd=parent_fd)
+            made = True
         except FileExistsError:
             pass
-    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd), made
 
-def walk(base, parts, create, modes=None):
-    """Pinned descriptors for base and every folder under it; the caller closes them.
-    A folder created here gets the mode of the folder it mirrors, never a wider one."""
-    fds = [os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)]
+def walk(base, parts, create, source_fds=None):
+    """Pinned descriptors for base and every folder under it, and which of them this call made; the
+    caller closes the descriptors. A folder that already exists must not give group or others more
+    access than the folder it mirrors, since the file keeps its own mode."""
+    fds, made = [os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)], []
     try:
         for index, part in enumerate(parts):
-            fds.append(open_dir(fds[-1], part, create, modes[index] if modes else 0o700))
+            wanted = stat.S_IMODE(os.fstat(source_fds[index + 1]).st_mode) if source_fds else 0o700
+            fd, new = open_dir(fds[-1], part, create, wanted)
+            fds.append(fd)
+            made.append(new)
+            if source_fds and not new:
+                extra = stat.S_IMODE(os.fstat(fd).st_mode) & ~wanted & 0o077
+                require(not extra, f"Destination folder {part!r} gives more access than the source folder")
     except BaseException:
         for fd in fds:
             os.close(fd)
         raise
-    return fds
+    return fds, made
+
+def finish_modes(dst_fds, made, src_fds):
+    """Give each folder this run made the mode of the folder it mirrors, innermost first."""
+    for index in range(len(made) - 1, -1, -1):
+        if made[index]:
+            os.fchmod(dst_fds[index + 1], stat.S_IMODE(os.fstat(src_fds[index + 1]).st_mode))
 
 def move(info, names):
     require(hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.link in os.supports_dir_fd
@@ -123,9 +147,9 @@ def move(info, names):
         # after the checks above is refused, and the link, the check and the removal all act on the
         # pinned folders. The source is first renamed to a private name (atomic): what is then
         # removed is exactly what was linked and checked, never a file that replaced it.
-        src_fds = walk(root, src.parts[:-1], False)
+        src_fds, _ = walk(root, src.parts[:-1], False)
         try:
-            dst_fds = walk(main, src.parts[:-1], True, [stat.S_IMODE(os.fstat(fd).st_mode) for fd in src_fds[1:]])
+            dst_fds, made = walk(main, src.parts[:-1], True, src_fds)
         except BaseException:
             for fd in src_fds:
                 os.close(fd)
@@ -133,42 +157,38 @@ def move(info, names):
         stage = f".preserving-{secrets.token_hex(8)}"
         sfd, dfd = src_fds[-1], dst_fds[-1]
         leaf = src.name
-        staged = None
         try:
-            # An empty private folder of a fresh name (mkdir never reuses one), so the rename below
-            # cannot replace anything, and no name is longer than the file's own.
+            # 1. Link first: a refusal (no hard links, another device, a taken name) moves nothing.
+            os.link(leaf, leaf, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False)
+            linked = os.stat(leaf, dir_fd=dfd, follow_symlinks=False)
+            require(stat.S_ISREG(linked.st_mode) and os.path.samestat(before, linked)
+                    and before.st_mtime_ns == linked.st_mtime_ns and before.st_size == linked.st_size,
+                    f"File changed while it was preserved: both copies are kept, {str(dst)!r} and {str(src)!r}")
+            # 2. Take the source out of its name atomically into a fresh private folder, and remove it
+            #    only if it is still the file that was linked, never a file that replaced it.
             os.mkdir(stage, 0o700, dir_fd=sfd)
             sdir = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sfd)
             try:
                 os.rename(leaf, "f", src_dir_fd=sfd, dst_dir_fd=sdir)
-                staged = True
-                caught = os.stat("f", dir_fd=sdir, follow_symlinks=False)
-                require(stat.S_ISREG(caught.st_mode) and os.path.samestat(before, caught)
-                        and before.st_mtime_ns == caught.st_mtime_ns and before.st_size == caught.st_size,
-                        "File changed during the move")
-                os.link("f", leaf, src_dir_fd=sdir, dst_dir_fd=dfd, follow_symlinks=False)
-                require(os.path.samestat(caught, os.stat(leaf, dir_fd=dfd, follow_symlinks=False)),
-                        "Destination is not the file that was checked")
-                os.unlink("f", dir_fd=sdir)
-                staged = False
-            except BaseException as error:
-                if staged:
-                    try:  # link the file back: an existing name raises, so nothing is ever replaced
+                if os.path.samestat(linked, os.stat("f", dir_fd=sdir, follow_symlinks=False)):
+                    os.unlink("f", dir_fd=sdir)
+                else:  # something replaced the source: put it back, never over a name that was taken
+                    try:
                         os.link("f", leaf, src_dir_fd=sdir, dst_dir_fd=sfd, follow_symlinks=False)
                         os.unlink("f", dir_fd=sdir)
-                        staged = False
-                    except BaseException as restore:
-                        raise SystemExit(f"Stopped. The file is NOT at {str(src)!r}: it is at {str(src.parent / stage / 'f')!r} "
-                                         f"(restore failed: {restore}; first error: {error}). Inspect both paths.")
-                try:
-                    os.rmdir(stage, dir_fd=sfd)
-                except OSError:
-                    pass
-                raise
+                    except OSError as restore:
+                        raise SystemExit(f"Stopped. A newer file is at {str(src.parent / stage / 'f')!r} ({restore}); "
+                                         f"the preserved copy is {str(dst)!r}. Inspect both.")
+                    raise SystemExit(f"Stopped. {str(src)!r} was replaced while it was preserved: the new file is back in place, "
+                                     f"the preserved copy of the old one is {str(dst)!r}.")
             finally:
                 os.close(sdir)
-            os.rmdir(stage, dir_fd=sfd)
+            finish_modes(dst_fds, made, src_fds)
             print(json.dumps({"preserved": str(dst)}), flush=True)
+            try:
+                os.rmdir(stage, dir_fd=sfd)
+            except OSError as left:
+                print(json.dumps({"warning": f"{stage} was left in {src.parent}: {left}"}), flush=True)
         finally:
             for fd in src_fds + dst_fds:
                 os.close(fd)
