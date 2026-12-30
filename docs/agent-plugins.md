@@ -442,7 +442,8 @@ or above it that exists, with its links resolved, and the rest of the path behin
 `.git` or to a folder outside does not hide where a path leads, and neither does a link above the
 repository. The last part of a path is resolved too when the word ends in `/` or `.` (`rm -rf link/`
 removes what the link leads to; `rm -rf link` removes the link, and goes on). A path that cannot be
-resolved is `rm-unjudged`.
+resolved is `rm-unjudged`. A part called `.git` is refused in the path as written and in the real
+path, and so is everything at or below the repository's real git folder, whatever it is called.
 
 **The names.** A path is certain when it is written out. It is not when it holds a variable, a
 command substitution, braces or `~user`; `~` after the command set `HOME`; a `..` behind a name or
@@ -471,7 +472,7 @@ taken only when the whole command has one of two shapes:
   or `env`, or in `bash -c`.
 
 What can change the folder is counted wherever it stands, before or after the `rm`, also where it
-could not reach it (inside `bash -c`, behind `env`): any other `cd`, `pushd`, `popd`, `source` or `.`,
+could not reach it (inside `bash -c`, behind `env`): any other `cd`, `chdir`, `pushd`, `popd`, `source` or `.`,
 `trap`, `alias`, `CDPATH=`, an `eval` of a variable, and a `cd` that follows `;`, `||`, a pipe or `!`,
 stands in brackets, `if`, a loop, `{ }` or a function body, or carries a substitution or a
 redirection (the shell runs those before it moves, so `cd dir 2>/dev/null` counts too). A command
@@ -490,7 +491,7 @@ variable assignments in front of a command, `sudo`, `doas`, `env`, `command`, `b
 `time`, `nohup`, `setsid`, `nice`, `ionice`, `stdbuf`, `timeout`, `xargs` (their options read from
 the left, a value written onto its option included), every `-exec`, `-execdir`, `-ok` and `-okdir` of
 `find`, git's own options before the command (`-C dir`, `-c`, `--git-dir`, ...), a path in front of
-the program (`/usr/bin/git`), and the text given to `bash`/`sh`/`zsh`/`dash`/`ksh` `-c` and to `eval` (after `--` too),
+the program (`/usr/bin/git`), and the text given to `bash`/`sh`/`zsh`/`dash`/`ksh` `-c` and to `eval` (after `--` or `-` too),
 to eight levels. Which word after `-c` is the script depends on the options between, so every word
 after `-c` is judged as a script. Commands inside `$( )`, backticks, `<( )` and `${ }` are judged too, also those in
 the text of a here-document whose end word is not quoted. A `<<` inside `$(( ))` or `(( ))` is a
@@ -512,7 +513,10 @@ end word (a here-document ends there as for the reader, and at a bracket or back
 close a substitution), for the names the rules refuse: `rm` with recursive and force letters, `push` with `-f`,
 `--for...` or a `+`, `commit` or `am` with `-n`, `--ha...`, `--no-veri...`, `stash`, `hooksPath`,
 `GIT_CONFIG`. With one of them the command is refused as `not-read`, and the refusal says to run
-that part as a plain command of its own. Without one it goes on. A command that was read to its end
+that part as a plain command of its own. Without one it goes on. One case is refused whatever it names: a backtick substitution that holds a
+backslash, because the shell takes backslashes off that text before it reads it, and then not even
+the names in it can be relied on. The search does not know whether a here-document stands inside a
+substitution, so it takes both readings and refuses when either names something. A command that was read to its end
 is never searched this way, so `echo "git push --force"` goes on.
 
 ### When it cannot tell
@@ -559,8 +563,9 @@ is at most 60 characters of the refused part of the command, with everything unp
   `vendor/a/clone`): only the folder named, and for a pattern the names in its folder, are looked at.
 - A worktree that the repository's own list does not name (moved by hand) inside a folder that is
   removed, and a link put in place between the hook's look and the command's run.
-- Names spelled so that the search of an unread command does not see them (`r""m`): the search is
-  coarse, and such a command is no mistake.
+- Names spelled so that the search of an unread command does not see them (`r""m`), also in shells
+  nested deeper than the eight levels that are read: the search is coarse, and such a command is no
+  mistake.
 - The other tools: only the Bash tool is guarded.
 
 The opposite also happens: a refusal of a harmless command. Known cases:
@@ -583,8 +588,8 @@ The opposite also happens: a refusal of a harmless command. Known cases:
   pattern after `shopt`.
 - `rm -rf` of a path that a link leads to another repository, to `.git` or out of the worktree, also
   when the session reached its own worktree that way, and of a path that cannot be resolved.
-- A command with a backslash inside backticks that also names something a rule refuses (use `$( )`),
-  and `bash -c '...' name "<text that names a refused command>"`: every word after `-c` is judged.
+- Every command with a backslash inside backticks, whatever it runs: ``echo `grep 'a\.b' f` `` is
+  refused. Write it with `$( )`: `echo $(grep 'a\.b' f)` goes on. And `bash -c '...' name "<text that names a refused command>"`: every word after `-c` is judged.
 - Every `rm -rf` of a session that was started outside a repository, every one in another repository
   than the session's own (a clone under `vendor/` or a submodule of the session's repository
   included), and of anything in a `.git` folder (a stale `.git/worktrees/x`: `git worktree prune`).

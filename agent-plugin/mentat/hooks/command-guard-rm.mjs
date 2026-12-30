@@ -61,6 +61,12 @@ function isAtOrBelow(inner, outer, paths) {
   return steps !== '..' && !steps.startsWith(`..${paths.sep}`) && !paths.isAbsolute(steps)
 }
 
+/** Whether a part of the path is called `.git`, in any case of letters. */
+const hasGitPart = (path, paths) => path.split(paths.sep).some((part) => part.toLowerCase() === '.git')
+
+/** The folders that may not be removed, alone or with what holds them: every worktree and the repository's git folder. */
+const keptFolders = (place) => [...place.roots, ...place.worktrees, ...(place.gitFolder ? [place.gitFolder] : [])]
+
 /**
  * Whether `path` may be removed: below a worktree of the session's repository, and neither a worktree, nor a
  * folder that holds one, nor a `.git` entry or anything in one. With the look-up `worktreeAt` the worktree is
@@ -69,8 +75,9 @@ function isAtOrBelow(inner, outer, paths) {
  */
 function isInsideWorktree(path, place) {
   const { paths } = place
-  if (path.split(paths.sep).some((part) => part.toLowerCase() === '.git')) return false
-  if ([...place.roots, ...place.worktrees].some((root) => isAtOrBelow(root, path, paths))) return false
+  if (hasGitPart(path, paths)) return false
+  if (place.gitFolder && isAtOrBelow(path, place.gitFolder, paths)) return false
+  if (keptFolders(place).some((root) => isAtOrBelow(root, path, paths))) return false
   if (place.worktreeAt === undefined) return place.roots.some((root) => isAtOrBelow(path, root, paths))
   const worktree = ask(place.worktreeAt, path)
   return typeof worktree === 'string' && worktree !== '' && isAtOrBelow(path, worktree, paths) && paths.relative(worktree, path) !== ''
@@ -82,8 +89,9 @@ function isInsideWorktree(path, place) {
  * all that a match by case does and more: a wrong match only refuses.
  */
 function matcherOf(pattern) {
+  // With `u` a `?` is one whole character of a name, also one outside the BMP; only syntax characters are escaped.
   const source = [...pattern].map((ch) => (ch === PATTERN['*'] ? '.*' : ch === PATTERN['?'] ? '.' : ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))).join('')
-  const matcher = new RegExp(`^${pattern[0] === '.' ? '' : '(?!\\.)'}${source}$`, 'is')
+  const matcher = new RegExp(`^${pattern[0] === '.' ? '' : '(?!\\.)'}${source}$`, 'isu')
   return (name) => matcher.test(name)
 }
 
@@ -94,6 +102,8 @@ function judgePath(word, place) {
   if (named === null || (named.pattern && (named.whole || place.patternsUnknown))) return 'unjudged'
   // Everything is compared on the real path: that of the deepest folder that exists, links resolved, and
   // the rest behind it. What cannot be resolved is not judged.
+  // `.git` is refused as written too: it may be a link to a folder of another name.
+  if (hasGitPart(named.path, place.paths)) return 'outside'
   const real = place.realOf === undefined ? named.path : ask(place.realOf, named.path, named.whole)
   if (typeof real !== 'string' || real === '') return 'unjudged'
   if (!named.pattern) return isInsideWorktree(real, place) ? 'inside' : 'outside'
@@ -103,7 +113,7 @@ function judgePath(word, place) {
   // Whatever it matches lies in `folder`: that place must be inside, and no match may be a worktree, hold
   // one, be a repository of its own, or be `.git`.
   if (!isInsideWorktree(paths.join(folder, SOME_MATCH), place) || matches('.git')) return 'outside'
-  const below = [...place.roots, ...place.worktrees].filter((root) => isAtOrBelow(root, folder, paths) && paths.relative(folder, root) !== '')
+  const below = keptFolders(place).filter((root) => isAtOrBelow(root, folder, paths) && paths.relative(folder, root) !== '')
   if (below.some((root) => matches(paths.relative(folder, root).split(paths.sep)[0]))) return 'outside'
   if (place.nestedIn === undefined) return 'inside'
   const repositories = ask(place.nestedIn, folder)

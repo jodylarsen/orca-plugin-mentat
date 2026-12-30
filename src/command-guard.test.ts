@@ -1178,7 +1178,10 @@ describe('the command guard hook as Claude Code runs it', () => {
   it('takes only * and ? for a pattern, in a word of plain ASCII with nothing behind it', () => {
     expectAll(['rm -rf .[!G]it', 'rm -rf build/[ab]*', 'rm -rf a[1]', 'rm -rf 📁*/target', 'rm -rf 📁*', 'rm -rf build/é*', 'rm -rf */', 'rm -rf d*/', 'rm -rf build/*/', 'rm -rf build/?/.'], 'rm-unjudged')
     expectAll(['rm -rf build/*', 'rm -rf build/?.o', 'rm -rf "📁"/x', 'rm -rf build/"[ab]"'], null)
+    // Kept coverage: these two were refused before review round 3 as well.
     expectAll(['rm -rf .GI*', 'rm -rf .gi?'], 'rm-outside')
+    // `?` stands for one whole character of a name, also one outside the BMP.
+    expectAll(['rm -rf .worktrees/?', 'rm -rf .worktrees/*'], 'rm-outside', { cwd: WORKTREE, roots: [WORKTREE], home: null, worktrees: [WORKTREE, `${WORKTREE}/.worktrees/📁`] })
   })
 
   it('takes the folder of a relative rm -rf only from plain cds in front, with no other change of folder in the whole command', () => {
@@ -1231,7 +1234,63 @@ describe('the command guard hook as Claude Code runs it', () => {
   it('does not read a backslash inside backticks as a shell does, and says so', () => {
     expectAll(['echo "`git push \\"--force\\"`"', 'echo "`git commit \\"-n\\"`"'], 'not-read')
     for (const command of ['echo `git reset \\--hard`', 'x=`rm \\-rf /`']) assert.notEqual(ruleOf(command), null, command)
-    expectAll(['echo "`git status`"', 'echo `echo \\\\n`'], null)
+    expectAll(['echo "`git status`"', "echo $(grep 'a\\.b' f)", 'echo "$(echo \\"x\\")"'], null)
+  })
+
+  it('refuses every backtick substitution that holds a backslash, whatever it names', () => {
+    const B = '\\'
+    expectAll(
+      [
+        `echo \`rm -${B}${B}rf /tmp/x\``,
+        `echo \`git push --${B}${B}force\``,
+        `echo "\`git push --${B}"for${B}"ce\`"`,
+        `echo "\`rm -${B}"r${B}"f /tmp/x\`"`,
+        `echo \`git reset --${B}${B}hard\``,
+        `echo \`git st${B}${B}ash\``,
+        `echo \`git commit --${B}${B}no-verify -m x\``,
+        `echo \`git -c core.hooks${B}${B}Path=/x commit\``,
+        `echo \`grep 'a${B}.b' f\``,
+        `echo \`echo ${B}${B}n\``,
+        `bash -c "echo \`ls ${B}${B}x\`"`,
+        `cat <<EOF\n\`ls ${B}${B}x\`\nEOF`
+      ],
+      'not-read'
+    )
+    expectAll([`echo '\`ls ${B}${B}x\`'`, `cat <<'EOF'\n\`ls ${B}${B}x\`\nEOF`, `echo ${B}${B} \`ls\``], null)
+  })
+
+  it('ends a here-document outside a substitution only at its end word when it looks for names', () => {
+    const tail = '\necho $(case a in a) git push --force;; esac)'
+    expectAll([`cat > notes.md <<'EOF'\nEOF) is how it ends, don't indent it\nEOF${tail}`, `cat <<'EOF'\nEOF\` don't\nEOF${tail}`, `cat <<'EOF'\n\tEOF\nit's\nEOF${tail}`], 'not-read')
+    // The search does not know where a substitution is: it takes both readings, and either one refuses.
+    expectAll([`cat <<'EOF'\nEOF) git push --force, don't\nEOF\necho $(case a in a) ls;; esac)`], 'not-read')
+    expectAll([`cat <<'EOF'\ngit push --force, don't\nEOF\necho $(case a in a) ls;; esac)`, `cat <<'EOF'\nEOF) is how it ends, don't\nEOF\necho $(case a in a) ls;; esac)`], null)
+  })
+
+  it('counts chdir as a change of folder, and drops a single - after eval', () => {
+    expectAll(['chdir src && rm -rf build', 'rm -rf build; chdir src'], 'rm-unjudged')
+    expectAll(['eval - "git push --force"'], 'force-push')
+    expectAll(['eval - "git status"'], null)
+  })
+
+  it('refuses the git folder under whatever name leads to it', { skip: process.platform === 'win32' ? 'making a symlink needs a privilege on Windows' : false }, () => {
+    const main = folder()
+    const store = path.join(main, '.gitstore')
+    fs.mkdirSync(path.join(store, 'objects'), { recursive: true })
+    fs.writeFileSync(path.join(store, 'HEAD'), 'ref: refs/heads/main\n')
+    fs.symlinkSync(store, path.join(main, '.git'))
+    fs.mkdirSync(path.join(main, 'sub'))
+    const started = { ...ORCA, CLAUDE_PROJECT_DIR: main }
+    for (const command of ['rm -rf .git/objects', 'rm -rf .git/', 'rm -rf .git/*', 'rm -rf .gitstore/objects', 'rm -rf .gitstore', 'rm -rf .gits*', 'rm -rf .gitstore/*', `rm -rf ${store}/objects`]) {
+      assert.match(run(bash(command, main), started).stdout, /rule rm-outside/, command)
+    }
+    for (const command of ['rm -rf sub/x', 'rm -rf build']) assert.equal(run(bash(command, main), started).stdout, '', command)
+  })
+
+  it('refuses a part called .git as it is written, wherever it really leads', () => {
+    const realOf = (target: string): string => target.replace('/.git', '/store')
+    expectAll(['rm -rf .git/objects', 'rm -rf sub/.GIT/x', 'rm -rf .git/*'], 'rm-outside', { cwd: WORKTREE, roots: [WORKTREE], home: null, realOf } as Parameters<Judge>[1])
+    expectAll(['rm -rf sub/x'], null, { cwd: WORKTREE, roots: [WORKTREE], home: null, realOf } as Parameters<Judge>[1])
   })
 
   it('ends a here-document at the bracket or backtick of its substitution when it looks for names too', () => {

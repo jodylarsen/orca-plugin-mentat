@@ -36,7 +36,10 @@ const REASONS = {
 
 /** Whether a text names something a rule refuses, outside single quotes and quoted here-documents. Coarse on purpose. */
 function namesRefused(source) {
-  const text = outsideQuotedText(source)
+  return [false, true].some((inSubstitution) => namesRefusedIn(outsideQuotedText(source, inSubstitution)))
+}
+
+function namesRefusedIn(text) {
   const option = (letters) => new RegExp(`(^|[\\s"=])-[A-Za-z]*[${letters}]`).test(text)
   const word = (name) => new RegExp(`(^|[^\\w.-])${name}($|[^\\w.-])`).test(text)
   if (word('rm') && (option('rR') || /--rec/.test(text)) && (option('f') || /--f/.test(text))) return true
@@ -190,7 +193,7 @@ function judgeSimple(words, shell, depth, fromInput = false) {
       // In a loop a later `cd` moves the next turn of this removal: remembered until the loop is over.
       if (found.rule === null && found.relative && place.compound > 0) place.loopRemoval = { rule: 'rm-unjudged', words: rest }
       return refused(found.rule)
-    } else if (name === 'cd' || name === 'pushd' || name === 'popd') {
+    } else if (['cd', 'chdir', 'pushd', 'popd'].includes(name)) {
       const earlier = place.compound > 0 ? place.loopRemoval : null
       // A `cd` with a substitution or a redirection runs that before it moves: not followed.
       const plain = name === 'cd' && !negated && place.compound === 0 && !place.redirected && !words.some((word) => word.dynamic)
@@ -214,7 +217,7 @@ function judgeSimple(words, shell, depth, fromInput = false) {
       return null
     } else if (name === 'eval') {
       // eval runs its text in the shell itself: a `cd` in it stays, and text that cannot be read may hold one.
-      const text = args.slice(args[0]?.text === '--' ? 1 : 0)
+      const text = args.slice(['-', '--'].includes(args[0]?.text) ? 1 : 0)
       const refusal = judgeText(text.map((word) => word.text).join(' '), place, depth + 1, place.before)
       if (args.some((word) => word.dynamic)) {
         place.moves++
@@ -241,6 +244,7 @@ function judgeText(text, place, depth, firstJoin = '') {
   const unread = { rule: 'not-read', words: [{ text }] }
   if (depth > MAX_DEPTH) return namesRefused(text) ? unread : null
   const read = readCommands(text)
+  if (read.opaque) return unread
   const outer = []
   for (const command of read.commands) {
     if (command.scope === 'close') {
@@ -297,7 +301,8 @@ export function judgeCommand(command, place = {}) {
   const worktrees = (Array.isArray(place.worktrees) ? place.worktrees : []).filter((root) => absolute(root) !== null)
   const cwd = absolute(place.cwd)
   const lookUp = (name) => (typeof place[name] === 'function' ? place[name] : undefined)
-  const lookUps = { worktreeAt: lookUp('worktreeAt'), nestedIn: lookUp('nestedIn'), realOf: lookUp('realOf') }
+  const gitFolder = absolute(place.gitFolder)
+  const lookUps = { gitFolder, worktreeAt: lookUp('worktreeAt'), nestedIn: lookUp('nestedIn'), realOf: lookUp('realOf') }
   // What the whole command does to the shell's folder: the plain `cd`s in front, every other change, and the
   // first removal by a relative path. Such a removal is taken only when there is no other change anywhere.
   const ledger = { leading: true, cds: 0, moves: 0, relative: null }
