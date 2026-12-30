@@ -2,7 +2,8 @@
 
 Status: implementation plan, 2026-12-29, third draft: after a five-lens review and a review by three
 models from three providers (§12). Nothing in it is built. Written against `main` at `8872efa`. It
-applies the rule "Determinism first" in `AGENTS.md` to the supervisor.
+applies the rule "Determinism first" in `AGENTS.md` to the supervisor. The owner's answers to its
+decisions are in §10.
 
 ## 1. Summary
 
@@ -108,7 +109,7 @@ Each is fixed in the step named.
    command groups the deny list does not name, among them `agent launch`, `agent send`,
    `automations edit` and `run`, `workspace cleanup run`, `gmail` and `slack`. It is also a Claude
    Code settings file: it binds no other agent tool, and only a session started in the supervisor
-   home. (Decision D17.)
+   home. (Decision D17: left as it is.)
 10. **A question that was handed out and never answered stays open with nobody told.** A `sent`
     draft is never handed out again, the driver holds its session for the open question, and the
     hand-out keeps no record of whom it went to beyond free text. A launch of the question session
@@ -128,9 +129,10 @@ plan; a step that needs one reworded says so and is a decision in §10.
   checked it, and it sets off an act only through the table in §4.6 and that table's guards.
 - **Observed sessions.** A session the driver only observes gets no message, gate run or
   notification from the driver and is not in the supervisor's check (`isObserved`, which also
-  covers a repository whose name two repositories share). Every phase before decision D1 keeps
-  that as it is. The driver's judgement of such a session is never shown to a model and never sets
-  off an act; it may only take an option away (§4.6).
+  covers a repository whose name two repositories share). Step 2.1 changes the last part, by the
+  owner's decision D1: plain facts about such a session are shown to the model, and the sentence in
+  `AGENTS.md` is reworded. The driver's judgement of such a session is never shown to a model and
+  never sets off an act; it may only take an option away (§4.6).
 - **The driver's own acts** stay a mail to a session and a gate command. It does not launch or
   close a session, merge or push. It asks for no merge while `driverNudgeMerge` is off and does not
   say yes when a session offers one; no path of this plan does either (§4.2, §4.6).
@@ -274,6 +276,7 @@ step.
 | `settles` | A pending draft has something that may settle it: an earlier answer of the owner's own (`findPriorAnswers`, never an answer a model settled), or a standing default of that project | Whether that one answer or default covers the new question | `settled`, `not-settled` | "An answer covers what it names" is a judgement over two texts. | 3.8 |
 | `capacity` | A project has a candidate ticket and either no session or a session idle with no work item; the load is under the limit | The task text for the ticket code picked; or that the ticket cannot be worked as written | `task`, `not-workable` | Code picks the ticket (first in order), the worker (the idle session, else a new one) and whether the guards pass. Turning a ticket into a task for an agent is prose. | 4.2 |
 | `trunk-red` | CI is `failure` on the head of a pinned repository's default branch (`pending`, `none` and `unknown` are not red) | The cause, from the end of the failed step's log | `cause`, `unclear` | Code picks who is told. Reading a log for a cause is a judgement over free text. | 4.3 |
+| `task-target` (D16) | The owner sent a task without naming its target, and code has at least one candidate: an idle worker session that could take a message and has no work of its own, or a project in which a worker may be started | Which candidate fits the task | `target`, `no-fit` | Today the supervisor model picks who gets such a task, and the owner chose to leave that with a model, inside a list that code makes. Matching a task's text to what a session or a project is for is a judgement over free text. | 3.4 |
 | `survey` | A forced check, or the one `maxQuietMinutes` sets off | Whether anything in the facts needs someone and has no case | `missing`, `nothing` | The safety net against a fault in `listCases`. Its answer is shown to the owner and never sets off an act. It is the only call that sees more than one project. | 3.8 |
 
 A `wait` is not a time the model chooses: each kind has a fixed rest time, and a change of
@@ -340,7 +343,7 @@ Rules over data, with fixed texts that quote the data. Each goes to the panel an
 | draft not written by Mentat | In `cases` mode a draft's hash is not one Mentat recorded (§4.6) | Shown to the owner, who may adopt it; it is not handed out before that. |
 | `stack` | The lowest unmerged pull request of a stack has no live session; or a child's parent merged | With starts allowed in that project: a new worker on that branch with a fixed task text. Otherwise a line for the owner. A merged parent is the driver's `retarget` nudge (step 4.4). |
 | `no-progress` | A project has open pull requests, and for `noProgressHours` no merge and no change in its blockers | One line per project, once a day. |
-| owner task | The owner sent a task with its target (step 3.4) | Delivers the stored text, quoted and with a statement of who wrote it, to the session picked, or starts a worker in the project picked, under the start guards. |
+| owner task | The owner sent a task and named its target, or a model picked one from code's list (`task-target`, D16) | Delivers the stored text, quoted and with a statement of who wrote it, to that session, or starts a worker in that project, through the assignment function and its guards. A task with no candidate at all is shown to the owner. |
 | refused standing default | `readStandingDefaults` refused an entry | Tells the owner; today this goes through the model. |
 | a setting changed from the command line | `supervisorMode`, `supervisorStartProjects`, `supervisorDisabledCases`, the caller settings or `loadLimitPercent` was changed through `mentat.setSetting` | Tells the owner the old and the new value: the command line cannot show who is at it. |
 | skipped mail | Mail of type `status` | Counted per sender and shown. It is never a case, but its text is evidence of the next `survey`, so a question sent with the wrong type is not lost for good. |
@@ -445,8 +448,10 @@ only when every due item went out; what failed is due again at the next wake.
 **One request holds one project.** A model that sees the mail and the owner's answers of several
 projects in one call can carry text from one into a reply for another, and no check on the answer
 would see it. So the facts and cases of a request are those of one project, and the text of a call
-can only go to sessions of that project. The `survey` call sees every project and produces no text
-that is sent.
+can only go to sessions of that project. Two calls see more than one
+project, and neither produces text that is sent: the `survey` call, and a `task-target` call, whose
+request holds the owner's task and the candidate list only (name, project, branch, state and one
+line on its last work), with no mail and no message text.
 
 | Part | Content | Budget |
 |---|---|---|
@@ -523,6 +528,8 @@ other answers stand.
   reference, the tip commit of its branch is the source. A test writes a brief for each kind of case
   and reads it back as complete.
 - **`settled`**: `by` names one of the candidates code listed for that draft.
+- **`target`**: `to` names one of the candidates code listed for that task. The answer has no text
+  that is sent anywhere; its reason is shown in the panel.
 - **`needs-evidence`**: `source` is one of a closed list code can fetch (`pr`, `ci-log`, `ticket`,
   `session-message`, `ledger`).
 - **`urgent`**: `reason` is one of the four the ask policy names (a security exposure, a risk of
@@ -559,6 +566,8 @@ whole list: what is not in it cannot happen.
 | `not-settled` | Store the pair (draft, candidate); the hand-out no longer waits for it | `planAskHandoff`'s inputs |
 | `task` | Give the ticket to the worker code picked: a message to the idle session, or `orca worktree create` and `orca agent launch`. The text is built by code: the ticket's id, link and quoted title, then the model's text as a quoted block. | The assignment function, below |
 | `cause` | Code's fixed "the trunk is red" message to the session code picked, or a start of the kind "trunk", with the model's cause as a quoted block marked as a model's reading of the log. With neither a session nor a start allowed: a notice to the owner, with the cause. | send path; the assignment function; notice |
+| `target` | Deliver the owner's task to the candidate picked | The assignment function, kind `owner` |
+| `no-fit` | The task is shown to the owner, who names the target | notice |
 | `refused` | No act. No further message for this case until its facts change; the case then offers `ask-owner`, `wait` and `nothing` only. | case memory |
 | `missing` | Shown to the owner in the panel, with one notification a day | notice |
 | `unclear` | A notice to the owner that the trunk is red, with the end of the log | notice |
@@ -573,8 +582,10 @@ the brief has the hash it had when it was handed out; the reporting session is t
 went to; for a settlement, the candidate is still what it was. A changed brief, an unknown
 recipient or a sender that could be forged (spike S2) turns the write into a line for the owner to
 confirm. `LedgerEvent` gains the fields that say where an answer came from (`by`, `reportedBy`,
-`mailId`, `settledBy`); today `appendLedger` keeps only `action` and `scope`. Under decision D8 it
-also asks for proof that the owner answered in that session.
+`mailId`, `settledBy`); today `appendLedger` keeps only `action` and `scope`. By decision D8 it also
+requires proof from the session's own record that the owner answered there after the hand-out,
+where spike S2 shows that code can read that; an entry without the proof waits for the owner's
+click.
 
 **What may settle a question** (decision D9). A model's judgement closes a question only when all
 of these hold, and otherwise the question goes to the owner with the candidate beside it:
@@ -623,7 +634,7 @@ shared test cannot fit them all:
 | ticket | A ticket code picked | The ticket, from the tracker itself and never from the index file: open, assigned to the account the tracker is read as (by id), not blocked | No live session, branch or pull request names it, and no assignment is recorded |
 | branch | The branch of a stack's lowest pull request, when its head is in the pinned repository itself and not a fork, and a worktree of this installation has carried that branch. Nobody else's pull request makes Mentat check out code and start an agent on it. | The pull request: open, its head still in the pinned repository | No live session is on that branch in any worktree |
 | trunk | The red commit of a pinned repository's default branch | The trunk's CI: still `failure` on that commit | No assignment for that commit |
-| owner | A task the owner sent to a project | The stored task and its hash | It was not delivered before |
+| owner | A task the owner sent, for the project or session the owner named or a model picked from code's list (D16) | The stored task and its hash; the target is still a candidate | It was not delivered before |
 
 For every kind: the project is not held and `holds` is known; the load is under
 `loadLimitPercent`; a new worker needs the project in `supervisorStartProjects` (empty by default:
@@ -648,7 +659,7 @@ driver's fixed step texts.
 | `holds` is known | yes | yes |
 | What holds a nudge back, without the observed test: reachable, idle, no prompt open, no unsent text of the owner's, no earlier act unconfirmed, the last message read whole. `heldGuards` itself starts with the observed test and would refuse every session outside the driven projects, so the supervisor side gets a function of its own built from the same findings. Its facts come from the driver's last pass where there is one. The driver reads the local host only, and nothing while it is off, so step 3.3 gives its readers a host and lets the supervisor side read them for one session at the second look. While they cannot be read for a host, a `message` to a session there is refused and its case goes to the owner. | yes | no: the session wrote first |
 | The driver has no step due for that session | yes | no |
-| Observed by the driver | Under D1 (a) refused, and the case is shown to the owner instead. Under D1 (b) allowed. | allowed (D11) |
+| Observed by the driver | allowed, by decision D1. The driver's judgement of such a session is used only to take an option away. | allowed (D11) |
 | A chat session | only while `driverDriveChats` is on: whether chats are sent work unasked is the owner's setting | allowed: the session wrote first |
 | Per recipient, `message` and `reply` together: 2 an hour, 6 a day | yes | yes |
 | Per mail thread: 3 replies a day | — | yes |
@@ -764,8 +775,8 @@ reaches it through the approved guidance (§4.9), which code bounds and records.
   `supervisorTarget` setting keeps its meaning for `prompt` mode.
 - While there is no sender, acts wait as `held` with the reason `no-sender`, as the driver's do.
 
-**`session`** (optional, decision D3). The request is mailed to the supervisor session as a check
-is today. The answer comes back through a tool on a stdio MCP server of its own, registered only in
+**`session`** (step 3.10; by decision D3 both callers are built). The request is mailed to the
+supervisor session as a check is today. The answer comes back through a tool on a stdio MCP server of its own, registered only in
 the supervisor home's settings and not in the server every agent session gets. The tool does one
 thing: it writes the raw answer into a private folder. The worker runs `readAnswers`, so the server
 needs none of the worker's modules and can follow the rules of the `pr-review-*.ts` files. The
@@ -1022,7 +1033,7 @@ has work to do is changed by the function that does the work: `supervisorMode` r
 |---|---|---|---|
 | `supervisorMode` * | `prompt` \| `cases` | `prompt` | Who decides what a check does; `cases` is refused until its parts are in place (§4.8) |
 | `checkWhenNeeded` | boolean | false | Skip a wake with no need (`prompt` mode; `cases` mode always does) |
-| `maxQuietMinutes` | 60–1440 | 240 | Longest time without a check |
+| `maxQuietMinutes` | 60–1440 | 60 | Longest time without a check (D2) |
 | `standingReaskMinutes` | 15–720 | 60 | How often a lasting condition is put before the supervisor again (`prompt` mode) |
 | `outageAfterMinutes` | 10–1440 | 30 | How long a part may be unknown before the owner is told |
 | `supervisorCaller` | `headless` \| `session` | `headless` | How the model is called in `cases` mode |
@@ -1053,7 +1064,9 @@ has work to do is changed by the function that does the work: `supervisorMode` r
   D9); what a `survey` reported missing; skipped mail.
 - A mode switch with the shadow counts beside it (§8) and, when it is refused, the reason. The
   counts are advice: the setting can also be changed from the command line.
-- A task box: the owner's text and a target (a project, or one session).
+- A task box: the owner's text and, if the owner wants to name it, a target (a project, or one
+  session). Without one a model picks from code's list (D16), and the panel shows whom the task
+  went to and why.
 - The caller: the program, its version, the model, the result of its containment test, and what a
   call sends (§4.7).
 
@@ -1069,7 +1082,7 @@ the conventions of `AGENTS.md` in the same pull request, not later.
 |---|---|---|
 | 0.1 | A precheck that blocks dispatch returns `warning: true` with the reason. | `src/worker.test.ts` (where the notify-once logic lives): a missing backlog report notifies once. |
 | 0.2 | The ledger and clock locks move to the Node lock, as a migration (below). | Two processes; a stale holder; an older version holding the old lock; a downgrade. |
-| 0.3 | `supervisor-facts.ts` and its types, from reads that exist, each in a form that reports failure (defect 7). `driver.escalations()` returns rows, counts and driven projects as data, or unknown with its reason; `driverNote` is built from it, text unchanged. Sessions of projects the driver does not act in are not in it (D1 is not decided yet). | Table tests per part: known, each kind of unknown, held, observed, a repository name two repositories share. A golden test that `driverNote` did not change. An unreadable decisions file is unknown, not empty. |
+| 0.3 | `supervisor-facts.ts` and its types, from reads that exist, each in a form that reports failure (defect 7). `driver.escalations()` returns rows, counts and driven projects as data, or unknown with its reason; `driverNote` is built from it, text unchanged. The driver's rows for sessions it only observes are not in it (D1). | Table tests per part: known, each kind of unknown, held, observed, a repository name two repositories share. A golden test that `driverNote` did not change. An unreadable decisions file is unknown, not empty. |
 | 0.4 | New reads: supervisor mail by handle and id; open pull requests and trunk CI per pinned repository; `machine-load.ts`; the ticket index on a timer for the trackers read through Orca's CLI, with priority, position, blocked-by, "assigned to this account" and the time of each tracker's last good read; a list as long as its limit is read on, or marked incomplete. Spike S2 first. | Fakes in `src/fixtures/driver-fakes.ts` extended; a failed read is unknown; a full page is told, not taken as complete; no forge read for a project without a pin; a tracker that fails keeps its old age. |
 | 0.5 | The hand-out record: the intent (item, the brief's hash, target, host) is written before the send or the launch, the outcome after it, with the mail's id or the launched session's handle and id. Items handed out before this step are entered once from the `sent` events and the record of question sessions; one whose recipient cannot be told is marked so. The `unanswered-question` notice. | `src/worker.test.ts`: the record after a mail hand-out and after a launch; a launch that timed out and started all the same; a send whose record write failed; the one-time entry of old items. |
 | 0.6 | `supervisor-cases.ts`, `case-life.ts` and `check-need.ts` with the phase 3 kinds, computed at every wake and written to the wake log with the wake's duration; the Clock card shows the last wakes and gets a "check now" button. Nothing is skipped. The owner's tasks are an empty list until step 3.4. | Table tests for every kind, every "never a case" line and every transition; every state can be left; a clock-only change moves no `changeKey`; a worker test that a wake sends exactly what it sent before. |
@@ -1109,12 +1122,12 @@ Depends on 0.6 and 0.7. The owner turns `checkWhenNeeded` on after looking at th
 
 ### Phase 2: reads
 
-Step 2.1 needs decision D1. Until it is taken, and under its option (a), the block lists no session
-of a project the driver does not act in, and step 1 of the prompt stays as it is for those.
+By decision D1 the block lists the plain facts of sessions in projects the driver does not act in,
+and nothing of the driver's judgement of them. Step 2.1 rewords the sentence in `AGENTS.md`.
 
 | Step | Change | Tests |
 |---|---|---|
-| 2.1 | The facts block is appended to every check, with what is held filtered out. Step 1 of the built-in prompt becomes one line: "The facts below were read by Mentat at the time shown; read a source yourself only to judge an item." | Golden text; size cap; scrub and quote order; nothing of a paused project in it; the observed test in both of D1's options. |
+| 2.1 | The facts block is appended to every check, with what is held filtered out. Step 1 of the built-in prompt becomes one line: "The facts below were read by Mentat at the time shown; read a source yourself only to judge an item." | Golden text; size cap; scrub and quote order; nothing of a paused project in it; an observed session's plain facts are in the block and the driver's judgement of it is not. |
 | 2.2 | The "since the last completed check" block of 0.7 is appended. | Golden text. |
 | 2.3 | Coverage in the block: projects with no session and projects with only idle sessions, told apart. | Table tests; the panel's count follows the same function. |
 
@@ -1125,13 +1138,13 @@ of a project the driver does not act in, and step 1 of the prompt stays as it is
 | 3.1 | `check-request.ts` and `check-answer.ts`. In `prompt` mode the case list is appended as "what needs you". | Golden request for one project; the budget with guidance at its limit; a refusal test for every check in §4.5; fuzzed answers never throw; an unknown field is refused; the short list of reserved steps passes the driver's nudge texts and sample ticket titles. |
 | 3.2 | `model-call.ts` and `model-invocation.ts`: the headless caller as a job, its settings, its containment test, and the panel's lines about it. Spike S3 first. No call is made while the caller settings are empty. | Fake process: time limit, empty output, output that is not JSON, a secret in the output, a worker replaced during a call, a changed version that fails the containment test. A real call is a manual step in the pull request, as for the review tool. |
 | 3.3 | `supervisor-acts.ts`: the answer function with its second look, the brief writer, the envelope, the send path with its record and caps, the journal; the provenance fields of a ledger event; `findPriorAnswers` widened (§5.2); the driver's guard readers take a host, so that the supervisor side can read them for one session. In shadow, with `supervisorShadowCalls` on: `supervisorMode` stays `prompt`, a call runs beside the check at most once an hour, every act is `would`, and shadow memory is a file of its own so that it marks nothing as dealt with. | Guard tables for `message` and `reply`; the caps; a pass and a send in the service's queue; intent, second look, outcome; a crash at each step of the order of work; a brief written beside existing ones and read back through the hand-out; a `block` done twice. |
-| 3.4 | The owner's task store and the task box with its target. The briefing card's Send gets the same choice of target, and `briefing.sendTask` takes it. In `cases` mode `briefing.sendTask` needs no supervisor handle (today it refuses without one) and writes to the store, with the same hash check, the same claim before use, the same count and the same statement of who wrote the text; the claim holds the approved text and the target, so that an undelivered task survives a switch of modes. | A task is delivered once; text with invisible characters is refused as today; a record without a matching stored hash is ignored; a task claimed and not yet delivered across a switch. |
+| 3.4 | The owner's task store and the task box, with a target the owner may name; the `task-target` case for a task without one (D16). The briefing card's Send gets the same optional target, and `briefing.sendTask` takes it. In `cases` mode `briefing.sendTask` needs no supervisor handle (today it refuses without one) and writes to the store, with the same hash check, the same claim before use, the same count and the same statement of who wrote the text; the claim holds the approved text and the target, so that an undelivered task survives a switch of modes. | A task is delivered once; text with invisible characters is refused as today; a record without a matching stored hash is ignored; a task claimed and not yet delivered across a switch. |
 | 3.5 | The guidance text with its own check and approval; `checks.json`. | Approval bound to the bytes shown; too long is refused on every route; a text without placeholders is accepted as guidance and still refused as a prompt. |
 | 3.6 | Answer reports: the cutting into entries, the `owner-answer` case, the notices for unmatched reports and unanswered questions. | A report of eight entries, longer than any evidence item; two entries whose answers a model would swap; "keep this on hold" is a hold; a sender that matches no hand-out; a report to an old supervisor handle. |
 | 3.7 | The mailbox, in the form spike S1 gives: the plain terminal, or the agent session in its own folder with the checked settings file. | The hash check; a changed settings file stops the mode; a question session in the supervisor home can still mail its report. |
 | 3.8 | `cases` mode: `decideCasesWake`; the wake starts model calls instead of mailing a check; the acts of §4.6 run except new workers; the switch procedure in both directions. The setting is refused until this step, the caller and the mailbox are in place. `AGENTS.md` is reworded where it says the supervisor hands out urgent items and where `askDelegationLine` is "in every check". | The scenario tests below. |
 | 3.9 | Panel: Cases card, mode switch with shadow counts, the entries that wait for confirmation. | `panel/*.test.js` for the HTML builders. |
-| 3.10 | The `session` caller and its MCP server, only if the owner wants the terminal session to stay the thinker (D3). | As for `src/pr-review-mcp.test.ts`; a second use of a nonce is refused. |
+| 3.10 | The `session` caller and its MCP server (D3: both callers are built, the headless one first). | As for `src/pr-review-mcp.test.ts`; a second use of a nonce is refused. |
 
 **Scenario tests** (`src/supervisor-scenarios.test.ts`), over whole wakes in simulated time with a
 fake model, Orca, ledger and forge. The table tests cannot catch faults that span several wakes:
@@ -1153,6 +1166,9 @@ fake model, Orca, ledger and forge. The table tests cannot catch faults that spa
   session that writes `completed` late;
 - a flood of mail from one session does not keep an older escalation out of the request;
 - 60 wakes in `cases` mode: no self-review, no `/compact`, no stall;
+- the owner sends a task without a target: a candidate is picked and the task is delivered once;
+  with `no-fit`, or with no candidate, it goes back to the owner; the candidate list holds no mail
+  and no message text;
 - a property over random histories: no open case stays both unasked and unreported for longer than
   a set time, and every state of a case can be left.
 
@@ -1176,7 +1192,7 @@ In the order given; each needs phase 3.
 
 | Step | Change | Tests |
 |---|---|---|
-| 5.1 | The supervisor session's launch in `prompt` mode is narrowed through the `agent.launch.before` hook. The event names no launcher, so just before its own launch the worker notes what it expects (workspace, agent, the hash of the command, a short expiry) and the hook narrows only a launch that matches. After the launch the worker checks that the session was narrowed and does not use it as the supervisor otherwise. A session Orca restored is treated as not narrowed. Needs a hook in the manifest, so the owner approves the plugin again. Spike S4 first. | Hook unit tests; a launch that is not Mentat's passes untouched; a copied command without the expectation is not narrowed. |
+| 5.1 | The supervisor session's launch in `prompt` mode is narrowed through the `agent.launch.before` hook. The event names no launcher, so just before its own launch the worker notes what it expects (workspace, agent, the hash of the command, a short expiry) and the hook narrows only a launch that matches. After the launch the worker checks that the session was narrowed and does not use it as the supervisor otherwise. A session Orca restored is treated as not narrowed. The hook is declared to let a launch pass when the hook itself fails (D6). Needs a hook in the manifest, so the owner approves the plugin again. Spike S4 first. | Hook unit tests; a launch that is not Mentat's passes untouched; a copied command without the expectation is not narrowed. |
 | 5.2 | Self-review in `cases` mode: counts from the journals as facts, a model call for the proposal's text, the file written by code. A standing default the model proposes is a field of its answer: code refuses one that names a reserved step and puts the rest into the proposal for the owner. No code writes a default. Until this step no self-review is decided in that mode. | Table tests; a proposed default with a reserved term is refused. |
 
 ### Phase 6: shrink
@@ -1210,7 +1226,7 @@ As for the driver: look first, then act, one switch at a time.
    completion. A check that would have been skipped and yet did one of these is a missing signal or
    case kind; add it before going on.
 2. **Quiet wakes** (`checkWhenNeeded`). The model, prompt and acts are as before.
-3. **Facts in the check** (phase 2), once D1 is decided.
+3. **Facts in the check** (phase 2).
 4. **Shadow acts** (step 3.3), once the owner has named the caller and switched shadow calls on.
    Compare each `would` with the same observable effects in the same hour.
 5. **`cases` mode**, with new workers off.
@@ -1261,30 +1277,36 @@ under this plan:
 
 **Where a model's word now sets something off that it did not before, or does by another route.**
 Each is a decision in §10 with its own switch or cap: answers recorded from a session's report
-(D8), a question closed as settled (D9), an urgent hand-out (D10), and work given to a worker (D4).
+(D8), a question closed as settled (D9), an urgent hand-out (D10), work given to a worker (D4), and
+the choice of who gets a task the owner sent without a target (D16). For the last one the pick is
+one of code's candidates, the delivery passes the same guards, and the owner can name the target
+and take the model out of it.
 
-## 10. Decisions for the owner
+## 10. Decisions
 
-| | Decision | Options | Recommended |
+The owner answered these on 2026-12-29. Where an answer differs from what the plan had recommended,
+the row says so and the plan was changed to match.
+
+| | Decision | Answer | What follows |
 |---|---|---|---|
-| D1 | Worker sessions in projects the driver only observes. Today the model reads and mails them itself, and `AGENTS.md` keeps them out of the supervisor's check. Two places need the answer: the facts block of phase 2, and the `idle-session` case. | (a) They are in neither; a project is pushed only once the driver acts in it. (b) Their plain facts (Orca's lists, pull request state, tree state) are in the facts block and the `idle-session` case exists, with `message` allowed; nothing of the driver's verdict is shown. This rewords the sentence in `AGENTS.md` to "the driver's judgement of it is not in the supervisor's check". Sessions of a repository whose name two repositories share stay out in both. | (b), as a bridge: it keeps today's reach inside the act table. Switch the kind off once every project is driven. |
-| D2 | Default of `maxQuietMinutes` | 60, 240, 720 | 240 |
-| D3 | Where the model thinks in `cases` mode | (a) Headless, one call per project. (b) The supervisor session, through an answer tool. | (a): bounded input, no tools, no menu to hang in. (b) is step 3.10 and can be left out. |
-| D4 | May code start workers? | (a) No: `capacity` cases are shown to the owner only. (b) Yes, in the projects of `supervisorStartProjects`, after shadow. | (b) |
-| D5 | Stacks in the driver (`driverStacks`) | (a) As now: a pull request into another branch is `blocked`. (b) Wait for the parent. | (b) once a project that works in stacks is one the driver acts in |
-| D6 | The hook of step 5.1 means approving the plugin again. Should a fault in the hook stop launches (`onError: deny`, which would stop every agent launch) or let them pass? | Accept the hook or leave 5.1 out; pass or deny on a fault | Accept once S4 says it works; pass on a fault, with the check after the launch as the guard |
-| D7 | What the built-in prompt says in `prompt` mode after phase 6 | Keep its rules, or shrink it to what the facts block and case list leave | Keep: `prompt` mode is the fallback, and the place where a model still drives projects the driver does not act in |
-| D8 | A session reports the owner's answer by mail. Who records it? Today the supervisor model does, with no check at all. | (a) Code, for an entry it cut out itself, from the session the item went to, for an unchanged brief, when a model has judged it a real answer; marked as reported by that session. (b) As (a), and only with proof from the session's own record that the owner answered there after the hand-out, if spike S2 shows that code can read that; an entry without the proof waits for the owner's click. (c) Only the owner: every entry waits in the panel for one click. | (b) where S2 allows it, else (a); (c) if S2 shows that a sender can be forged. A wrong record is corrected by asking again under a new id. |
-| D9 | A model judges that an earlier answer or a standing default settles a new question. | (a) Code records it as settled within the limits of §4.6 and tells the session, which can object. (b) The question goes to the owner all the same, with the candidate beside it. | (a): today's prompt tells the model to do this with none of those limits. (b) asks the owner again, which the ask policy exists to avoid. |
-| D10 | Urgent questions. `AGENTS.md` says the supervisor hands them out itself. | (a) Code hands out on the model's stated reason, one of the four, through `planAskHandoff` with every hold kept, at most 3 a day. (b) Urgent items wait for the next batch in `cases` mode. | (a) |
-| D11 | May Mentat reply to a session in an observed project that wrote to the supervisor first? | Yes, or no | Yes: it is today's behaviour, and the session asked |
-| D12 | The supervisor side's send cap | Shared with the driver's 12 an hour, or its own 8 | Its own, so that a talkative session cannot starve the driver's nudges |
-| D13 | Merges. Today's prompt lets the supervisor merge where the owner's rules allow. `cases` mode has no merge act, and a session waiting for a merge gets no model text. | (a) Merges stay with the working session (the driver's merge nudge, the owner's setting `driverNudgeMerge`) or with the owner. (b) Stay in `prompt` mode while the supervisor is to merge. | Not for this plan to choose: decide before switching the mode |
-| D14 | Removing worktrees and branches after a merge leaves the prompt | Accept, or keep the sentences | Accept: the shipped profile refuses the command already, and the cleanup has its own tools |
-| D15 | The ticket index is refreshed on a timer: at once for the trackers read through Orca's CLI, from step 0.9 for OpenProject | Default 60 minutes, or off until switched on | 60: a stale index is worse than the calls |
-| D16 | A task for the supervisor needs a target (a project or a session), also one the briefing agent proposed | Accept, or let a model pick the target from a list code offers | Accept: who gets the work is then the owner's choice, not a model's |
-| D17 | The `prompt`-mode profile allows every `orca` command its deny list does not name (defect 9) | Narrow it to an allow-list now, or leave it | Narrow it, as a pull request of its own |
-| D18 | What a model call sends without a session the owner watches: among other things the ends of sessions' last messages, which the driver's rule keeps in memory only on this machine, and the text of mail and answer reports | Accept for the caller the owner names; or leave message ends out, and the model judges an escalation from facts alone | Accept, shown in the panel before the first call. Without the ends, most escalations can only be answered `ask-owner`. |
+| D1 | Worker sessions in projects the driver only observes | Their plain facts (Orca's lists, pull request state, tree state) are shown to the model, and the `idle-session` case exists with `message` allowed. Nothing of the driver's verdict is shown. Sessions of a repository whose name two repositories share stay out. | Step 2.1 rewords the sentence in `AGENTS.md` to "the driver's judgement of it is not in the supervisor's check". The kind is switched off once every project is driven. |
+| D2 | Default of `maxQuietMinutes` | 60. The plan had recommended 240. | In `cases` mode a quiet hour ends with a `survey` call, so a quiet day still makes at least 24 calls. The shadow counts of §8 show what a longer time would save, and the setting can be raised. |
+| D3 | Where the model thinks in `cases` mode | Both callers are built: the headless one first, the session caller as step 3.10 | `supervisorCaller` defaults to `headless`. The mailbox conditions of §4.7 cannot hold for the session caller, and the panel says so where it is chosen. |
+| D4 | May code start workers? | Yes, in the projects of `supervisorStartProjects` (empty by default), after shadow | Step 4.9. |
+| D5 | Stacks in the driver | The driver waits for the parent, behind `driverStacks` (off by default) | Step 4.4. Closes open decision 6 of `docs/session-driver.md`. |
+| D6 | The launch hook of step 5.1 | Built once S4 shows that it works; a fault in the hook lets the launch pass | The check after the launch is the guard. The owner approves the plugin again when the hook is added. |
+| D7 | The built-in prompt after phase 6 | Keeps its rules | Step 6.1 removes only the reading list and the texts the facts block replaces. |
+| D8 | Who records an answer that a session reports | Code: for an entry it cut out itself, from the session the item went to, for an unchanged brief, judged a real answer by a model, and with proof from the session's own record that the owner answered there after the hand-out. An entry without the proof waits for the owner's click. | If S2 shows that the owner's turn cannot be read, code records without the proof and marks the answer as reported by that session. If S2 shows that a sender can be forged, every entry waits for the owner's click. |
+| D9 | A model judges that an earlier answer or a standing default settles a new question | Code records it as settled within the limits of §4.6 and tells the session, which can object | Step 3.8. |
+| D10 | Urgent questions | Code hands out on the model's stated reason, one of the four, with every hold kept, at most 3 a day | Step 3.8 rewords `AGENTS.md` where it says the supervisor hands out urgent items itself. |
+| D11 | Replies to a session in an observed project that wrote first | Allowed | The reply guards and caps of §4.6. |
+| D12 | The supervisor side's send cap | Its own: 8 an hour, counted apart from the driver's 12 | §4.6. |
+| D13 | Merges | They stay with the working session, under the owner's merge rules, or with the owner. `cases` mode has no merge act. | `driverNudgeMerge` stays the owner's switch for asking a session to merge. |
+| D14 | The sentences on removing worktrees and branches | They leave the built-in prompt | Step 4.8. |
+| D15 | The ticket index on a timer | On, every 60 minutes | Steps 0.4 and 0.9. |
+| D16 | The target of a task for the supervisor | A model picks it from a list that code offers. The plan had recommended that the owner picks. | The `task-target` case of §4.2: the candidates are code's, the answer is one of them or `no-fit`, and delivery goes through the assignment function. The owner may still name the target, and then no model is asked. A model makes this choice today; the owner chose to leave it with a model, inside a closed list. |
+| D17 | The broad `orca` rule of the `prompt`-mode profile (defect 9) | Left as it is. The plan had recommended narrowing it. | Defect 9 stays a known gap of `prompt` mode. The mailbox of `cases` mode does not rest on that profile (§4.7). |
+| D18 | What a headless call sends | Accepted, with the list shown in the panel before the first call | §4.7. |
 
 ## 11. Not in this plan
 
@@ -1398,3 +1420,8 @@ was taken up. Three suggestions were not taken up:
 - working out in code whether a review round's findings are "in the same logic" as the last
   round's. The findings are reviewers' free text. Step 4.7 keeps the sentence as advice to the
   agent that reads them; when it is said is code's.
+
+**Decisions.** The owner answered D1 to D18 on 2026-12-29 (§10). Three answers differ from what the
+plan had recommended: a quiet time of 60 minutes (D2), a model that picks the target of an owner's
+task from code's list (D16), and the `prompt`-mode profile left as it is (D17). D3 makes the session
+caller a step to build. The text was changed to match; the `task-target` case is new with D16.
