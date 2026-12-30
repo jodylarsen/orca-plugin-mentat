@@ -11,8 +11,6 @@ function prUrlIn(text: string, repo: string): { url: string; number: number } | 
 }
 
 export function githubPulls(repo: string, gh: (args: readonly string[]) => Promise<GhOutcome>): PullForge {
-  const nothing = async (): Promise<void> => undefined
-
   async function findOpen(work: PullWork): ReturnType<PullForge['findOpen']> {
     const answer = await gh(['pr', 'list', '-R', `github.com/${repo}`, `--head=${work.branch}`, `--base=${work.base}`, '--state', 'open', '--limit', '50', '--json', 'number,url,headRefName,baseRefName,headRefOid,isCrossRepository'])
     const listed = ghJson(answer)
@@ -52,5 +50,5 @@ export function githubPulls(repo: string, gh: (args: readonly string[]) => Promi
   }
 
   // The settings about the account and the number of open pull requests are for the Forgejo forge only.
-  return { name: 'GitHub', repo, requireAccount: nothing, requireRoom: nothing, findOpen, read, branchTip, compare, open }
+  return { name: 'GitHub', repo, requireAccount: async () => undefined, withRoom: (open) => open(), findOpen, read, branchTip, compare, open }
 }

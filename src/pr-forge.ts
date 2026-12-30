@@ -36,8 +36,8 @@ export interface PullForge {
   repo: string
   /** Throws `TaskRefused` when the account may not be used. Asked before everything else. */
   requireAccount: () => Promise<void>
-  /** Throws `TaskRefused` when no other pull request may be opened. Asked right before one is. */
-  requireRoom: () => Promise<void>
+  /** Runs `open`, which opens one and reads it back. Throws `TaskRefused` instead when no other pull request may be opened; no other call of this tool opens one between the look and the end of `open`. */
+  withRoom: <T>(open: () => Promise<T>) => Promise<T>
   /** The open pull request of the work's branch into its base, from this repository and not from a fork; null when there is none. */
   findOpen: (work: PullWork) => Promise<Read<OpenPr | null>>
   /** The pull request with this number, or null when it cannot be read or is not the open one of this work. */

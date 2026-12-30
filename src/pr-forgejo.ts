@@ -6,6 +6,7 @@
 import { FORGE_TIMEOUT_MS, forgeProblem, readLogin, readPages, type ForgeOutcome } from './forge-api.ts'
 import { requireAccount, type ForgejoTarget } from './forge-origin.ts'
 import { COMMIT_RE, type OpenPr, type PullForge, type PullWork } from './pr-forge.ts'
+import { inOpenTurn } from './pr-open-lock.ts'
 import { repoPath } from './pr-review.ts'
 import { TaskRefused } from './task-store.ts'
 
@@ -22,6 +23,7 @@ const DRAFT_PREFIX = 'WIP: '
 const NOT_OPENED = 'no pull request was opened'
 
 export interface ForgejoPullsIo {
+  stateDir: string
   now: () => number
   /** The commits that HEAD has and the reviewed merge base lacks, by the git of the work tree; null when git cannot say. */
   reviewedCommits: (work: PullWork) => Promise<ReadonlySet<string> | null>
@@ -32,7 +34,7 @@ const isNumber = (x: unknown): x is number => Number.isSafeInteger(x) && (x as n
 const rec = (x: unknown): Record<string, unknown> => (isRecord(x) ? x : {})
 
 export function forgejoPulls(target: ForgejoTarget, io: ForgejoPullsIo): PullForge {
-  const { repo, api, limits, webUrl } = target
+  const { repo, repository, api, limits, webUrl } = target
   const at = repoPath(repo)
   const deadline = io.now() + OPEN_BUDGET_MS
   const left = (): number => deadline - io.now()
@@ -101,9 +103,14 @@ export function forgejoPulls(target: ForgejoTarget, io: ForgejoPullsIo): PullFor
     return { ok: true, value: isSame ? { isReviewed: true } : { isReviewed: false, since: 'another merge base' } }
   }
 
-  async function requireRoom(): Promise<void> {
-    if (limits.maxOpenPrs === 0) return
-    const login = await readLogin(readUser, `${NOT_OPENED}, because the open ones cannot be counted`)
+  /** Forgejo has no cap of its own: other clients, and this tool on another machine, can still go over the number. */
+  async function withRoom<T>(open: () => Promise<T>): Promise<T> {
+    if (limits.maxOpenPrs === 0) return open()
+    const account = await readLogin(readUser, `${NOT_OPENED}, because the open ones cannot be counted`)
+    return inOpenTurn({ stateDir: io.stateDir, repository, account, mayWait: () => left() > MIN_OPEN_MS }, () => requireRoom(account), open)
+  }
+
+  async function requireRoom(login: string): Promise<void> {
     let count = 0
     let unreadable = false
     const read = await readPages((page) => get(`${at}/pulls?state=open&sort=oldest&poster=${encodeURIComponent(login)}&${page}`), MAX_PAGES, (entries) => {
@@ -124,5 +131,5 @@ export function forgejoPulls(target: ForgejoTarget, io: ForgejoPullsIo): PullFor
     return { opened: ended && isNumber(number) ? { number, url: `${webUrl}${repo}/pulls/${number}` } : null, ended, problem: ended ? '' : forgeProblem(made) }
   }
 
-  return { name: 'the forge', repo, requireAccount: () => requireAccount(target, readUser, NOT_OPENED), requireRoom, findOpen, read, branchTip, compare, open }
+  return { name: 'the forge', repo, requireAccount: () => requireAccount(target, readUser, NOT_OPENED), withRoom, findOpen, read, branchTip, compare, open }
 }

@@ -218,11 +218,12 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     }
     await checkPushed(forge, work)
     await checkTarget(forge, work, NOT_OPENED)
-    await forge.requireRoom()
 
-    const made = await forge.open(work, { title, body: stored.body, draft })
-    // What the forge has says at which commit it was opened, and whether a call without a usable answer opened it.
-    const opened = (made.opened && (await forge.read(work, made.opened.number))) ?? (await listed(forge, work))
+    const { made, opened } = await forge.withRoom(async () => {
+      const made = await forge.open(work, { title, body: stored.body, draft })
+      // What the forge has says at which commit it was opened, and whether a call without a usable answer opened it.
+      return { made, opened: (made.opened && (await forge.read(work, made.opened.number))) ?? (await listed(forge, work)) }
+    })
     if (opened) {
       checkHead(forge, opened, work)
       // The base can have moved since it was compared, and then this one shows other changes than the reviewed ones.
@@ -240,7 +241,7 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
   }
 
   const forgeOf = (target: PublishTarget, root: string): PullForge =>
-    target.forge === 'github' ? githubPulls(target.repo, (args) => io.gh(args, root)) : forgejoPulls(target, { now: io.now, reviewedCommits })
+    target.forge === 'github' ? githubPulls(target.repo, (args) => io.gh(args, root)) : forgejoPulls(target, { stateDir: io.stateDir, now: io.now, reviewedCommits })
 
   async function reviewedCommits({ root, mergeBase, head }: PullWork): Promise<ReadonlySet<string> | null> {
     const r = await io.git(root, ['rev-list', `${mergeBase}..${head}`, '--'])

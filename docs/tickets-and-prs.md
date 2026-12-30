@@ -48,8 +48,11 @@ gets with `--config`), at every call.
 | `prOpenMaxOpenPrs` | `pr_open` opens none when the account of the token has this many open pull requests in the repository, drafts included; 0 is off. One that is open already for the branch is still returned. | Refused, also when the list has more than 20 pages or an entry without an author. |
 
 The last two **apply to the Forgejo forge only**. On github.com `gh` works as the account it is signed in with, which is usually another
-login than the one on the forge, so one name could not hold for both. Two calls at the same time can each see room for one more: the cap is
-counted right before the call that opens, and there is no lock on the forge.
+login than the one on the forge, so one name could not hold for both. Counting and opening
+are one step under a lock in the state folder (`<state folder>/pr-open/`, `src/pr-open-lock.ts`), one for each forge, repository and account: a second call
+waits up to 20 seconds, counts for itself then, and is refused when the lock cannot be had. The claim of a process that has ended is cleared away.
+**The forge itself knows no such number.** Whatever opens pull requests outside this tool (the forge's pages, another client, this tool on another
+machine or with another state folder) takes no part in the lock, so the account can still end up with more than the setting allows.
 
 ### `tickets_check`
 
@@ -201,7 +204,7 @@ pull request by number and address: it exists, and the owner closes it or puts i
 The steps, conditions and refusals are the same on both forges (`src/pr-mcp.ts`); `src/pr-github.ts` and `src/pr-forgejo.ts` only read and
 make the one call. On **Forgejo**:
 
-- The account is checked first (`prOpenForgeUser`), and the number of open pull requests right before the call that opens one.
+- The account is checked first (`prOpenForgeUser`), and the number of open pull requests right before the call that opens one, under the lock described with the settings.
 - An open pull request counts as the one of this work only when it is from this repository (`head.repo_id`), from a branch and not from a push to
   a special ref (`flow`), and for this branch and base. All open ones are looked at, because older versions ignore the filter by branch.
 - Forgejo's comparison names no merge base. It lists the commits of the head since the merge base. The tool compares that list with the

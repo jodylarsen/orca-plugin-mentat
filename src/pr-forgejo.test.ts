@@ -1,6 +1,6 @@
 /** `pr_body` and `pr_open` on a Forgejo forge: real git, a local HTTP server in the place of the forge. */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -52,9 +52,9 @@ async function setup(options: { origin?: string; limits?: Partial<PrOpenSettings
   /** What the owner has set; a test changes it. */
   const place = { apiUrl: forge.apiUrl }
   const limits: PrOpenSettings = { forgeUser: '', maxOpenPrs: 0, problems: [], ...options.limits }
-  const tools = createPrTools({
+  const toolsIn = (worktreePath: string, branch: string) => createPrTools({
     stateDir,
-    scope: async () => ({ host: 'local', project: 'acme/app', worktreePath: root, branch: 'feat/x' }),
+    scope: async () => ({ host: 'local', project: 'acme/app', worktreePath, branch }),
     now: () => clock.now,
     git: runGit,
     gh: async () => assert.fail('gh is not for this forge'),
@@ -62,12 +62,14 @@ async function setup(options: { origin?: string; limits?: Partial<PrOpenSettings
     knownSecrets: () => [FORGE_TOKEN],
     outwardProblem: async () => null
   })
-  const review = (repository = `127.0.0.1:${forge.port}/acme/app`): void => {
-    const dir = path.join(runsRoot(stateDir), '1'.padStart(32, '0'))
+  const tools = toolsIn(root, 'feat/x')
+  const review = (repository = `127.0.0.1:${forge.port}/acme/app`, of = { folder: root, head, id: '1' }): void => {
+    const runId = of.id.padStart(32, '0')
+    const dir = path.join(runsRoot(stateDir), runId)
     fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId: '1'.padStart(32, '0'), repoDir: root, pid: 1, startedAt: 1, mode: 'work', repository }))
-    writeReviewedHead(path.join(dir, 'result.json'), head)
-    writeResultFile(path.join(dir, 'result.json'), { finishedAt: 1, ...resultOf({ exitCode: 0, round: 1, reviewed: { head, base, baseRef: 'origin/main', fromHead: null, scope: 'whole', mode: 'work' } }) })
+    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId, repoDir: of.folder, pid: 1, startedAt: 1, mode: 'work', repository }))
+    writeReviewedHead(path.join(dir, 'result.json'), of.head)
+    writeResultFile(path.join(dir, 'result.json'), { finishedAt: 1, ...resultOf({ exitCode: 0, round: 1, reviewed: { head: of.head, base, baseRef: 'origin/main', fromHead: null, scope: 'whole', mode: 'work' } }) })
   }
   /** Every answer and every refusal is looked through for the token. */
   const checked = async (call: Promise<unknown>): Promise<any> => {
@@ -82,7 +84,21 @@ async function setup(options: { origin?: string; limits?: Partial<PrOpenSettings
   }
   const build = (): Promise<any> => checked(tools.call('pr_body', sections))
   const open = (more: Record<string, unknown> = {}): Promise<any> => checked(tools.call('pr_open', { title: 'Add b', ...more }))
-  return { forge, place, root, stateDir, git, commit, base, between, head, clock, limits, review, build, open }
+  /** Another work tree of the repository, on a branch of its own that is pushed, reviewed and has its body. */
+  const beside = async (branch: string) => {
+    const folder = path.join(tmp(), 'work')
+    git('worktree', 'add', '-q', '-b', branch, folder, base)
+    fs.writeFileSync(path.join(folder, 'c.ts'), '4\n')
+    git('-C', folder, 'add', '--all')
+    git('-C', folder, 'commit', '-q', '-m', 'c.ts')
+    const tip = git('-C', folder, 'rev-parse', 'HEAD')
+    forge.branches[branch] = tip
+    review(undefined, { folder, head: tip, id: '2' })
+    const other = toolsIn(folder, branch)
+    await checked(other.call('pr_body', sections))
+    return { open: (): Promise<any> => checked(other.call('pr_open', { title: 'Add c' })) }
+  }
+  return { beside, forge, place, root, stateDir, git, commit, base, between, head, clock, limits, review, build, open }
 }
 
 const ready = async (options?: Parameters<typeof setup>[0]) => {
@@ -344,9 +360,83 @@ describe('the limits of the owner on a Forgejo forge', () => {
     assert.equal(s.forge.posts().length, 1)
   })
 
+  /** Two open ones of the account where three are allowed. */
+  const almostFull = async () => {
+    const s = await ready({ limits: { maxOpenPrs: 3 } })
+    s.forge.pulls = [1, 2].map((number) => pull({ number, sha: s.head, branch: `b${number}` }))
+    return s
+  }
+  const isCount = (c: ForgeCall): boolean => c.query.has('poster')
+  const lockFolder = (stateDir: string): string => path.join(stateDir, 'pr-open')
+  const claims = (stateDir: string): string[] => fs.readdirSync(lockFolder(stateDir)).map((name) => path.join(lockFolder(stateDir), name))
+
+  it('counts and opens one call at a time, so that two at once do not both take the last place', async () => {
+    const s = await almostFull()
+    const other = await s.beside('feat/y')
+    s.forge.intercept = async (call) => {
+      if (isCount(call) || isCreate(call)) await new Promise((resolve) => setTimeout(resolve, 100))
+      return null
+    }
+    const ended = await Promise.allSettled([s.open(), other.open()])
+    assert.deepEqual(ended.map((e) => e.status).sort(), ['fulfilled', 'rejected'])
+    const refused = ended.find((e) => e.status === 'rejected') as PromiseRejectedResult
+    assert.match(String(refused.reason), /no pull request was opened: the account has 3 or more open ones/)
+    assert.deepEqual([s.forge.posts(), s.forge.pulls.length], [['POST pulls'], 3])
+    assert.deepEqual(claims(s.stateDir), [], 'the lock is given back')
+  })
+
+  it('opens none while another process holds the lock, and takes over from one that has ended', async () => {
+    const s = await almostFull()
+    let claim = ''
+    s.forge.intercept = (call) => {
+      if (isCount(call)) claim = claims(s.stateDir)[0]
+      return isCreate(call) ? { status: 422 } : null
+    }
+    await assert.rejects(s.open(), /was not found after the call to open it/)
+    assert.equal(fs.existsSync(claim), false, 'a call that failed gives the lock back')
+    const claimOf = (pid: number): string => claim.replace(`.${process.pid}.`, `.${pid}.`)
+
+    fs.writeFileSync(claimOf(process.ppid), '')
+    const posts = s.forge.posts().length
+    // Too little time is left to wait for the other one.
+    s.forge.intercept = (call) => {
+      if (call.path === 'user') s.clock.now += OPEN_BUDGET_MS - 14_000
+      return null
+    }
+    await assert.rejects(s.open(), new RegExp(`no pull request was opened: another call of pr_open .*process ${process.ppid} holds`))
+    assert.equal(s.forge.posts().length, posts)
+    assert.equal(fs.existsSync(claimOf(process.ppid)), true, 'the lock of a live process stays')
+    fs.rmSync(claimOf(process.ppid))
+
+    s.forge.intercept = () => null
+    fs.writeFileSync(claimOf(spawnSync(process.execPath, ['-e', '']).pid), '')
+    assert.equal((await s.open()).already_open, false)
+    assert.deepEqual(claims(s.stateDir), [])
+  })
+
+  it('opens none when the lock cannot be taken or was removed, and needs none without a cap', async () => {
+    const s = await almostFull()
+    fs.writeFileSync(lockFolder(s.stateDir), '')
+    s.forge.intercept = (call) => {
+      if (call.path === 'user') s.clock.now += OPEN_BUDGET_MS - 14_000
+      return null
+    }
+    await assert.rejects(s.open(), /no pull request was opened: the lock .* could not be taken \((EEXIST|ENOTDIR)\)/)
+    fs.rmSync(lockFolder(s.stateDir))
+    s.forge.intercept = (call) => {
+      if (isCount(call)) for (const claim of claims(s.stateDir)) fs.rmSync(claim)
+      return null
+    }
+    await assert.rejects(s.open(), /no pull request was opened: the lock .* was removed/)
+    assert.deepEqual(s.forge.posts(), [])
+
+    const free = await ready()
+    await free.open()
+    assert.equal(fs.existsSync(lockFolder(free.stateDir)), false)
+  })
+
   it('opens none when the open ones cannot be counted', async () => {
     const s = await ready({ limits: { maxOpenPrs: 3 } })
-    const isCount = (c: ForgeCall): boolean => c.query.has('poster')
     for (const answer of [{ status: 500 }, { status: 400, body: { message: 'Poster not found' } }, { status: 200, body: {} }, { status: 200, body: [null], headers: { 'x-total-count': '1' } }, { status: 200, body: [{ user: null }], headers: { 'x-total-count': '1' } }] as const) {
       at(s.forge, isCount, answer)
       await assert.rejects(s.open(), /no pull request was opened: the open ones of the account in Acme\/app could not be counted/)
