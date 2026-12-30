@@ -139,6 +139,14 @@ describe('agent plugin copy: the tree', () => {
     assert.throws(() => wantedTree(source, null, nodeTreeFs), /is not 1 to 24 characters/)
   })
 
+  it('refuses a manifest whose version is not a string', () => {
+    for (const bad of ['123', 'null']) {
+      const source = sourceTree()
+      put(source, 'mentat/.claude-plugin/plugin.json', `{"name":"mentat","version":${bad}}`)
+      assert.throws(() => wantedTree(source, null, nodeTreeFs), /is not a string/, bad)
+    }
+  })
+
   it('removes a file and a folder that are gone from the source', () => {
     const source = sourceTree()
     const stable = path.join(tempDir(), 'agent-plugin')
