@@ -74,8 +74,11 @@ its session, also with the clock off:
   (`tabId:leafId`) stay (evidence of 2026-12-30: 52 session keys, which are session IDs, have journal entries
   before and after the restart that stranded the old handle). The driver keeps the session as last seen live in
   `driver/supervisor-identity.json`, bound to the handle as picked, and in every pass looks for it in this
-  order: the picked handle, if listed, connected and writable; the session ID; the pane; the worktree with the
-  exact title. A step answers only with exactly one live terminal; with two the pass has no sender and the fault
+  order: the handle last confirmed (the picked one when none is on record), which counts only if its agent shows
+  the recorded session or, with no agent row, it sits in the recorded pane; the session ID; the pane; and, only
+  when no session ID is on record, the worktree with the exact title, a match that is used and never stored. A
+  record that exists and cannot be read withholds sending. With a cut or failed list only the handle last
+  confirmed counts and nothing is written. A step answers only with exactly one listed terminal; with two the pass has no sender and the fault
   line says so. Nothing is guessed and the `supervisorTarget` setting is never rewritten;
 - a picked project: the session in the project's `mentat` worktree, found with the functions the wake uses.
   The one in use wins, else the only one there with an agent; question and briefing sessions are not

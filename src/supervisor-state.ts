@@ -2281,7 +2281,7 @@ async function performWake(
   const target = parseSupervisorTarget(settings.supervisorTarget)
   let projectTarget: ProjectTarget | undefined
   // A picked session is followed across a restart that gave it another handle (see supervisor-handle.ts).
-  const followed = target.kind === 'session' ? followSession(target.handle, identityFileStore(supervisorIdentityFile(paths.stateDir)), agents, terminals, new Set(readAskSessions(paths)), !(agentRes?.truncated || termList.truncated)) : undefined
+  const followed = target.kind === 'session' ? followSession(target.handle, identityFileStore(supervisorIdentityFile(paths.stateDir)), agents, terminals, new Set(readAskSessions(paths)), Boolean(agentRes) && !(agentRes?.truncated || termList.truncated)) : undefined
   let supervisor = target.kind === 'session' ? followed?.handle ?? '' : settings.supervisorTerminal
   let term = supervisor ? terminals.find((t) => t.handle === supervisor) : undefined
   if (target.kind === 'project') {

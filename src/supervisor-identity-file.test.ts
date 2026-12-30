@@ -26,13 +26,13 @@ describe('identityFileStore', () => {
     assert.deepEqual(store.read(), VALUE)
     assert.deepEqual(told, [])
   })
-  it('tells of a file that cannot be read, and of one in another form', () => {
+  it('tells of a file that cannot be read, and of one in another form, and throws', () => {
     const { file, told, report } = setup()
     fs.mkdirSync(path.dirname(file))
     fs.writeFileSync(file, '{not json')
-    assert.equal(identityFileStore(file, report).read(), undefined)
+    assert.throws(() => identityFileStore(file, report).read())
     fs.writeFileSync(file, '{"a":1}')
-    assert.equal(identityFileStore(file, report).read(), undefined)
+    assert.throws(() => identityFileStore(file, report).read())
     assert.equal(told.length, 2)
   })
   it('tells of a write that fails and leaves no temporary file', () => {

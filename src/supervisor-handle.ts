@@ -21,7 +21,7 @@ export type HandleResolution =
   /** Found again under another handle; `by` says which mark matched. */
   | { kind: 'moved'; handle: string; by: 'session' | 'pane' | 'worktree-title' }
   /** Identified, and listed, but not connected and writable now: it is not replaced by a weaker match. */
-  | { kind: 'unavailable'; handle: string }
+  | { kind: 'unavailable'; handle: string; /** True when the terminal is the session but has another role. */ reserved?: true }
   | { kind: 'ambiguous'; candidates: number }
   | { kind: 'gone' }
 
@@ -75,14 +75,16 @@ export function resolveSessionHandle(record: SessionIdentityRecord, agents: read
   const bySession = record.sessionId ? listed.filter(hasRecorded) : []
   // The recorded session is listed, but only on a terminal with another role: nothing weaker may stand in for it.
   const reserved = record.sessionId && bySession.length === 0 ? everyone.find(hasRecorded) : undefined
-  if (reserved) return { kind: 'unavailable', handle: String(reserved.handle) }
+  if (reserved) return { kind: 'unavailable', handle: String(reserved.handle), reserved: true }
   // A handle that now belongs to another session is not the recorded one. Nor is one that shows no session while the
   // recorded session is listed elsewhere. A new agent in the very pane that was recorded, with the recorded session
   // listed nowhere, is the same terminal.
   const own = listed.find((t) => {
     if (t.handle !== record.handle) return false
     if (bySession.length > 0) return bySession.includes(t)
-    return !isOther(t) || (Boolean(record.paneKey) && paneOf(t) === record.paneKey)
+    const samePane = !record.paneKey || paneOf(t) === record.paneKey
+    // A handle with no agent row to confirm it must sit in the recorded pane; a new agent in that pane is the same terminal.
+    return samePane && (!isOther(t) || Boolean(record.paneKey))
   })
   if (own) return isUsable(own) ? { kind: 'live', handle: record.handle } : { kind: 'unavailable', handle: record.handle }
   const steps: Array<['session' | 'pane' | 'worktree-title', Row[]]> = []
@@ -119,16 +121,28 @@ export function followSession(
   /** False when a list was cut: only the handle last confirmed counts then, since a lookalike cannot be told from the session. */
   complete = true
 ): FollowedSession {
-  const stored = store?.read()
+  let stored: StoredSupervisorIdentity | undefined
+  try {
+    stored = store?.read()
+  } catch (err: unknown) {
+    // A record that is there and cannot be read says who the session is: without it a recycled handle could be taken for it.
+    return { handle: '', why: `the record of the picked session ${target} cannot be read (${err instanceof Error ? err.message : String(err)}); remove driver/supervisor-identity.json to start it again` }
+  }
   const bound = stored?.target === target ? stored.identity : undefined
   // The last confirmed handle comes first: the picked one may have been given to another terminal since.
   const resolution = resolveSessionHandle(bound ?? { handle: target }, agents, terminals, taken)
   if (!complete && resolution.kind !== 'live') return { handle: '', why: `the terminal or agent list is cut, so the picked session ${target} cannot be told from a lookalike` }
   if (resolution.kind === 'ambiguous') return { handle: '', why: `${resolution.candidates} live sessions match the picked session ${target}, which Orca no longer lists under that handle` }
   if (resolution.kind === 'gone') return { handle: '', why: `the picked session ${target} is not listed any more and nothing identifies it again` }
+  if (resolution.kind === 'unavailable' && resolution.reserved) return { handle: '', why: `the picked session ${target} runs in ${resolution.handle}, which has another role (a question or briefing session)` }
   if (resolution.kind === 'unavailable') return { handle: '', identified: resolution.handle, why: `the picked session ${target} is listed as ${resolution.handle} but is not connected and writable` }
   const seen = identityOf(resolution.handle, agents, terminals)
   const merged = bound ? { ...bound, ...seen } : seen
-  if (complete && (stored?.target !== target || JSON.stringify(merged) !== JSON.stringify(stored.identity))) store?.write({ target, identity: merged })
+  // Several agent rows for one terminal: the recorded session stays while it is among them.
+  const rows = rowsOf(agents).filter((a) => a.terminalHandle === resolution.handle)
+  if (bound?.sessionId && rows.some((a) => a.orcaSessionId === bound.sessionId)) merged.sessionId = bound.sessionId
+  // A match by worktree and title alone is used, never stored: it is a guess that happens to be unique.
+  const isGuess = resolution.kind === 'moved' && resolution.by === 'worktree-title'
+  if (complete && !isGuess && (stored?.target !== target || JSON.stringify(merged) !== JSON.stringify(stored.identity))) store?.write({ target, identity: merged })
   return { handle: resolution.handle }
 }

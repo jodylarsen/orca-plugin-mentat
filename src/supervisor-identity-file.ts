@@ -19,14 +19,24 @@ function isStored(value: unknown): value is StoredSupervisorIdentity {
 export function identityFileStore(file: string, report: (message: string) => void = () => {}): SupervisorIdentityStore {
   return {
     read: () => {
+      let text: string
       try {
-        const value: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
-        if (isStored(value)) return value
-        report(`The record of the supervisor session (${file}) is not in the expected form.`)
+        text = fs.readFileSync(file, 'utf8')
       } catch (err: unknown) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') report(`The record of the supervisor session could not be read: ${errorText(err)}`)
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+        report(`The record of the supervisor session could not be read: ${errorText(err)}`)
+        throw err
       }
-      return undefined
+      let value: unknown
+      try {
+        value = JSON.parse(text)
+      } catch (err: unknown) {
+        report(`The record of the supervisor session is damaged: ${errorText(err)}`)
+        throw err
+      }
+      if (isStored(value)) return value
+      report(`The record of the supervisor session (${file}) is not in the expected form.`)
+      throw new Error('not in the expected form')
     },
     write: (value) => {
       const temp = `${file}.${process.pid}.tmp`
