@@ -168,41 +168,82 @@ Not tried: Windows and macOS, Codex's `[mcp_servers.<name>.tools.<tool>]` form (
 use it), and whether Antigravity creates `settings.json` by itself (a throwaway home had none after
 a headless run).
 
-What Mentat does with it (`src/agent-plugin-allow-rule.ts`):
+What Mentat does with it (`src/agent-plugin-allow-rule.ts`, and `src/agent-plugin-allow-rule-toml.ts`
+for Codex's file):
 
-- **When.** After a tool's install or refresh went well, after the owner's Install, and at every
-  start for a tool that has this Mentat's plugin with the review tools while **Install the Mentat
-  plugin into agent tools** is on. So a rule the owner deleted by hand **comes back at the next
-  start**, the way a changed copy does. To keep the plugin and have no rule, say so in the file,
-  which Mentat then leaves alone: in Codex give the table another value
-  (`approval_mode = "prompt"`), in Antigravity put `mcp(mentat_mentat/review_work)` under
-  `permissions.deny` or `permissions.ask`. Or switch the setting off.
+- **When.** After a tool's install or refresh went well, after the owner's Install (also the one
+  that follows a Remove, and with the setting off), and at every start for a tool that has this
+  Mentat's plugin with the review tools while **Install the Mentat plugin into agent tools** is on.
+  So a rule the owner deleted by hand **comes back at the next start**, the way a changed copy
+  does. To keep the plugin and have no rule, say so in the file, which Mentat then leaves alone:
+  in Codex give the table another value (`approval_mode = "prompt"`), in Antigravity put
+  `mcp(mentat_mentat/review_work)` under `permissions.deny` or `permissions.ask`. Or switch the
+  setting off. A Remove pressed while an Install runs wins: no rule is written.
 - **Only for a plugin that is there.** The rule is written only when the tool's own record shows
   the plugin (see above), in Codex only when the file has the table `[plugins."mentat@mentat"]`
-  itself (a rule cannot be added to an inline table), and never for a plugin installed without the
-  review tools.
-- **Remove** takes out the rule Mentat wrote, and only that: in Codex the two lines and the empty
-  line before them, in Antigravity the one entry (and a list and a `permissions` that the removal
-  leaves empty). It runs after the tool's own removal commands, also when one of them failed. A
-  setting of the owner's own for the tool stays, without a word.
+  itself, and never for a plugin installed without the review tools. The card says "may start a
+  review" only with the rule in the file **and** the plugin seen in the tool. A record that cannot
+  be read is said on the row with its reason, and nothing is written or taken out; a plugin that
+  is switched off gets no rule.
+- **Whose rule it is.** Mentat's record of the tool keeps whether Mentat wrote the rule that is
+  there (`headless.mine`) and, for Antigravity, which of `permissions` and `permissions.allow` it
+  had to make (`headless.made`). A rule that was there before Mentat (the install found it and
+  wrote nothing) is the owner's, in Codex's file as in Antigravity's: it is never taken out. That
+  knowledge is kept through records written without it (a failed install, a tool gone from PATH).
+- **Taken out** is only a rule Mentat wrote: in Codex its two lines and the empty line before
+  them, in Antigravity the one entry, and a list or a `permissions` only when Mentat made it and
+  the removal leaves it empty. This happens on the owner's **Remove**, after the tool's own
+  commands, also when one of them failed and also when the tool is gone from PATH (the rule needs
+  no command); and when a start finds the plugin **gone from the tool's own record** (`agy plugin
+  uninstall` leaves the settings as they are, so a later plugin of the same names would find its
+  approval waiting). A rule of the owner's against the tool (`permissions.deny`, `permissions.ask`)
+  and the allow entry are judged each by itself: the owner's rule stays, Mentat's entry goes, and
+  while both are there the card says "cannot start a review". When Remove finds the rule with no
+  record of who wrote it (the record was lost), it leaves it and says that it is still there.
 - **How the file is changed.** Read, changed in that one place, written to a temporary file in the
-  same folder with the file's mode, and renamed over it, only while the file still holds the bytes
-  that were read. Codex's file is edited by line and every other byte stays: the table is added at
-  the end, in the file's line ends. Antigravity's is parsed and written back with the file's
-  indentation, line ends, final newline and escapes (`<`, `>` and `&` as `\u003c`… when the file has
-  them so), and only when writing the unchanged settings that way gives the file back byte for
-  byte. A compact file, a list on one line, a key twice or a number written `1.0` is therefore not
-  changed.
+  same folder and renamed over it, only while the file still holds the bytes that were read. The
+  temporary file is created exclusively and given the file's mode before a byte of the settings
+  is written to it; when anything fails it is removed, and a file that was already there under
+  its name is not. Antigravity's file is parsed and written back with the file's indentation, line
+  ends, final newline and escapes (`<`, `>` and `&` as `\u003c`… when the file has them so), and
+  only when writing the unchanged settings that way gives the file back byte for byte. A compact
+  file, a list on one line, a key twice or a number written `1.0` is therefore not changed.
+- **Codex's `config.toml`** is the dangerous one: a file Codex cannot parse stops every Codex
+  session. There is no TOML parser here, so the file is read line by line by a reader that knows
+  what each line is: a table header, a key, a comment, or the rest of a value that began earlier
+  (a string in `"""` or `'''`, a list or an inline table over several lines). A header or a rule
+  quoted inside such a string is text, and no line of it is ever taken out. A file whose strings
+  or brackets do not end, or with a key the reader does not follow, is not changed. The rule's
+  table is added at the end, in the file's line ends, and only when nothing else in the file makes
+  a table or a value on the way from the plugin to the tool. Not changed, with the setting to make
+  by hand named on the row: an inline table (`mcp_servers = { … }` in the plugin's table,
+  `tools = { … }` in the server's), a dotted key (`mcp_servers.mentat.enabled = true`), the plugin
+  itself as an inline table or a dotted key, an array of tables on the way, another spelling of
+  the rule's header, a table under the tool's. Codex 0.180.0 refuses the first two with the table
+  behind them (`codex mcp list` in a throwaway `CODEX_HOME`: "cannot extend value of type inline
+  table with a dotted key", exit 1) and accepts the dotted-key form; Mentat leaves all of them
+  alone. **Before the file is replaced the change is proven**: the new text is read again by the
+  same reader and must show the rule there (or gone), and every other line must be byte for byte
+  the line it was and be read as what it was. A change that fails the proof is not written. What
+  Mentat writes, and what its Remove leaves, was loaded by Codex 0.180.0 for a plain file, one with
+  a table of the server, one with the rule quoted inside a `"""` string, and one with Windows line
+  ends and no last line end (exit 0 each).
 - **What is left untouched.** A file that is missing (Mentat never creates a settings file; for
   Antigravity the card says so), a link, a folder, a file of another user, one over 4 MiB or not
   UTF-8, JSON that cannot be parsed or has another shape, a file that says something else about
   the tool, and a file that changed while Mentat was writing. Each is a problem on that tool's row,
-  with the rule to add by hand unless the file already holds the owner's own setting; the plugin stays installed, and the other tools are not held up.
+  with the rule to add by hand unless the file already holds the owner's own setting; the plugin
+  stays installed, and the other tools are not held up.
 - **A second run writes nothing** while the rule is there.
 
 The same wrapper limit as for the tool's record applies: the file is the one the worker's
 environment names. Where an account wrapper gives Codex another `CODEX_HOME`, the file Mentat sees
 has no plugin table and no rule is written.
+
+Known limits: the reader of the tool's record (`codexRecordState`) is the older by-line one and
+does not know multi-line strings; it decides only whether the plugin is seen, never what is
+written. A plugin removed in the tool itself is still shown as installed until a refresh is due
+(see "Limits"), though its rule is taken out at the next start.
 
 **Found on the way, not changed here:** with `approval_policy="never"` Codex 0.180.0 runs `pr_body`
 without any rule (the call reached the server), and refuses `pr_open` and `review_work`. It seems
@@ -214,8 +255,8 @@ like `pr_body` and were not tried.
 `<state folder>/agent-plugins.json`, written atomically and readable by the owner only. For each
 agent tool: `found`, `executable`, `status` (`installed`, `failed`, `not-found`, `removed`, `off`),
 `treeHash`, `pluginVersion`, `hasTools`, `detail` (the last problem), `at`, `toolRecord` and, for
-Codex and Antigravity, `headless` (`allowed`, and `detail`: why the allow rule could not be written
-or taken out);
+Codex and Antigravity, `headless` (`allowed`, `detail`: why the allow rule could not be written
+or taken out, `mine`: Mentat wrote the rule that is there, and `made`: the containers it made for it);
 `removedByOwner` is set by the card's Remove, or when the plugin was removed in the tool itself,
 and cleared by the card's Install.
 
@@ -293,8 +334,10 @@ a second press. Install on a tool that was not found looks for it on PATH again.
 - `src/agent-plugins.ts`: the fixed list of agent tools, the command plan, the state, the runner
   with injectable I/O, the view.
 - `src/agent-plugins-view.ts`: the card's view of the stored state.
-- `src/agent-plugin-allow-rule.ts`: the allow rule for `review_work`: the rule, the readers and
-  editors of the two settings files, the file view.
+- `src/agent-plugin-allow-rule.ts`: the allow rule for `review_work`: the rule, Antigravity's
+  `settings.json`, whose rule it is, the file view.
+- `src/agent-plugin-allow-rule-toml.ts`: Codex's `config.toml`: the line reader, the rule's forms,
+  the proof of an edit.
 - `src/agent-plugin-records.ts`: each tool's own record of the plugin: where it is, the parsers.
 - `src/agent-plugins-node.ts`: the real PATH lookup and process runner.
 - `src/agent-plugins-service.ts`: the worker's side: one queue, the log, the snapshot's view.
