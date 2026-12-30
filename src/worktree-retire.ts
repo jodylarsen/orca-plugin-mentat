@@ -10,7 +10,9 @@ import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { holdFact, holdReason, sessionIdentity, type HoldsRead } from './driver-facts'
 import { LOCAL_HOST } from './driver-place'
+import { cleanText } from './driver-scrub'
 import type { SessionIdentity } from './driver-types'
+import { quoteName } from './work-item'
 
 /** Repositories never retired without an explicit override (Jody's list). Compared without regard to case. */
 export const PROTECTED_REPOS: readonly string[] = ['ITMC', 'ITMCOld', 'NASDTEC', 'mars_demo']
@@ -517,12 +519,18 @@ export function parseTerminals(raw: unknown): TerminalRow[] {
 // Reports
 // ---------------------------------------------------------------------------
 
+function disconnectedLabel(owner: CleanupSession): string {
+  const pane = owner.paneKey ? `, pane ${quoteName(cleanText(owner.paneKey), 200)}` : ''
+  return `disconnected ${cleanText(owner.address)} (session ${cleanText(owner.sessionId)}${pane})`
+}
+
 export function renderPlan(plan: Plan, options: { apply: boolean }): string {
   const lines = plan.verdicts.map((v) => {
     const key = `${v.repo}/${v.name}`
     if (v.verdict === 'retire') {
       if (v.cleanup) return `SEND   ${key} (${v.branch}) — run cleanup-merged-worktree in ${v.cleanup.address}`
       const extra = [v.closeTerminals.length ? `close ${v.closeTerminals.length} terminal(s)` : '', v.connected.length ? `Orca will stop connected ${v.connected.join(', ')}` : ''].filter(Boolean)
+      if (v.disconnectedOwner) extra.push(`Orca will remove ${disconnectedLabel(v.disconnectedOwner)} with the worktree`)
       if (v.moveEntries.length) extra.push(`move ${v.moveEntries.length} untracked/ignored path(s) to the review queue first`)
       return `RETIRE ${key} (${v.branch || (v.review === 'record' ? 'detached, review record' : 'detached, named')})${extra.length ? ' — ' + extra.join('; ') : ''}`
     }
@@ -561,6 +569,7 @@ export function backlogLine(e: BacklogEntry): string {
   return (
     `- ${when} worktree-retire: RETIRED ${e.row.repo}/${e.row.name} (branch ${e.row.branch}, tip ${e.git.tip.slice(0, 8)}) merged into origin/${base} ${e.git.liveBaseTip?.slice(0, 8) ?? '?'}; ` +
     `clean, nothing untracked or unpushed; closed terminals: ${e.closed.length ? e.closed.join(', ') : 'none'}; ` +
+    (e.verdict.disconnectedOwner ? `left to Orca: ${disconnectedLabel(e.verdict.disconnectedOwner)}; ` : '') +
     `connected left to Orca: ${e.verdict.connected.length ? e.verdict.connected.join(', ') : 'none'}; ran: ${e.command}`
   )
 }

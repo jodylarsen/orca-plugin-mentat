@@ -274,7 +274,7 @@ describe('runRetirement', () => {
   })
 
   it('keeps proof of the disconnected owner until worktree removal, even when close drops a terminal', async () => {
-    const row = { ...WT_A, agents: [{ ...OWNER, hasLivePty: false }] }
+    const row = { ...WT_A, agents: [{ ...OWNER, hasLivePty: false, paneKey: 'tab:leaf' }] }
     const terminals = [{ ...LIVE_A, connected: false }, TERM_A]
     const { d, calls } = deps({ ps: ps([row, WT_ME]), terminals })
     const cli = d.cli
@@ -282,8 +282,11 @@ describe('runRetirement', () => {
       if (args[1] === 'close') terminals.splice(terminals.findIndex((t) => args.includes(t.handle)), 1)
       return cli(args)
     }
+    const notice = /disconnected term_live .*session owner.*tab:leaf/
+    assert.match((await dry(d, { finished: ['p/a'] })).report, notice)
     const out = await apply(d, { finished: ['p/a'] })
     assert.equal(out.applied[0].removed, true)
+    assert.match(calls.backlog[0], notice)
     assert.deepEqual(out.applied[0].closed, [TERM_A.handle])
     assert.equal(rmCalls(calls).length, 1)
   })
