@@ -1,0 +1,5 @@
+interface:
+  display_name: "Ask Question"
+  short_description: "Put all open owner questions up front, then work"
+policy:
+  allow_implicit_invocation: true

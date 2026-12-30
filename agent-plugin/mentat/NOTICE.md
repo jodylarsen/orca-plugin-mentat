@@ -1,8 +1,8 @@
 # Notice
 
-The skills in `skills/`, except `review-work`, are adapted from
+The skills in `skills/`, except `review-work`, `ask-question` and `cleanup-merged-worktree`, are adapted from
 [mattpocock/skills](https://github.com/mattpocock/skills), read at commit
-`558baad362af1352fb24c7998d758ba15ed8d581`. `review-work` is original to this plugin.
+`558baad362af1352fb24c7998d758ba15ed8d581`. `review-work`, `ask-question` and `cleanup-merged-worktree` are original to this plugin.
 
 Upstream writes its skills for a person at the keyboard. Every skill here was rewritten for an agent
 that works unattended: it states completion criteria as checks that can be run, looks facts up,
