@@ -31,7 +31,7 @@ const REASONS = {
   'rm-unjudged':
     'the guard cannot be certain from the text what this `rm -rf` removes: a path holds a variable, a command substitution, braces, `~user`, a pattern before its last part or `..` behind a name; the paths come from `xargs` or `find`; or the folder it runs in is not certain (a `cd` that is not a plain one joined to the `rm` by `&&` alone, a loop, `source`). Run it as a command of its own with a literal path inside the worktree: an absolute one, or `cd <folder> && rm -rf <name>`.',
   'not-read':
-    'this command holds something the guard does not read as a shell does (a backtick substitution, `case`, a substitution written onto a word, an option or a program name, a program name that is a variable, a quote, bracket or here-document without its end, a pattern with brackets, an escape in `$\'...\'`, or shells nested too deep), and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run that part as a plain command of its own, so that it can be judged by its rule; write `$( )` in place of backticks; put a substitution at the end of the word (`-m "wip-$(date +%s)"`), since `$( )` written onto what follows is not read either; and put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`).'
+    'this command holds `$`, a backtick, `{` or `case` (or a program name with a pattern, or something the guard could not read to its end), with which a shell builds words that the guard cannot see, and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run the part that looks refused as a plain command of its own with literal words, so that it can be judged by its rule; put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`); for a stash use a literal tag (`git stash push -u -m wip-1234`) and the commit of the entry written out (`git stash apply <sha>`).'
 }
 
 /**
@@ -51,24 +51,29 @@ const spelled = (name) => [...name].map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g
 const bare = (source) => withJoins(source).replace(/\\/g, '').replace(new RegExp(`\\$(?=${JOIN}*['"])`, 'g'), '').replace(/['"]/g, '')
 
 /**
- * What makes a text unread whatever the reader made of it: a backtick, the word `case`, or the end of a
- * substitution written onto what follows (`$(x)-f`, `$(x)stash`, `$(x){-f,}`, `$(x)/bin/rm`), which makes one word of the two. Tested on `bare`.
+ * What makes a text unread whatever the reader made of it: a character with which a shell builds words when
+ * it runs (`$`, a backtick, `{`), anywhere in the raw text, or the word `case`, looked for on `withJoins`.
  */
-const NOT_AS_A_SHELL = new RegExp(`\`|\\)${JOIN}*[-+\\w{,/]|(^|[^\\w.-])${spelled('case')}($|[^\\w.-])`)
+const BUILDS_WORDS = /[$`{]/
+const CASE = new RegExp(`(^|[^\\w.-])${spelled('case')}($|[^\\w.-])`)
+const notAsAShell = (text) => BUILDS_WORDS.test(text) || CASE.test(withJoins(text))
 
 /**
  * Whether a text names something a rule refuses, anywhere in it: quoted text, comments and here-documents
  * are looked at too, and quotes and backslashes are taken out first, so that nothing a shell would take
  * off can split a name; a backtick becomes the mark, which ends the name in front of it as well. It skips nothing, and so cannot be led past a name. Coarse on purpose.
  */
-function namesRefused(source) {
+function namesRefused(source, anyProgram = false) {
   const text = bare(source).replace(/`/g, JOIN)
   const has = (name, flags = '') => new RegExp(spelled(name), flags).test(text)
-  // An option or a `+` counts after anything that is not part of a word (`)-f` of an empty substitution), not inside one (`clean-ff`).
-  const option = (letters) => new RegExp(`(^|[^\\w-])-[A-Za-z${JOIN}]*[${letters}]`).test(text)
+  // An option or a `+` counts after anything that is not part of a word (`)-f`, `{-f`) and after a variable
+  // (`$X-f`), which may be empty; not inside a word (`clean-ff`).
+  const AFTER = '(^|[^\\w-]|\\$\\w*)'
+  const option = (letters) => new RegExp(`${AFTER}-[A-Za-z${JOIN}]*[${letters}]`).test(text)
   const word = (name) => new RegExp(`(^|[^\\w.-])${spelled(name)}($|[^\\w.-])`).test(text)
-  if (word('rm') && (option('rR') || has('--rec')) && (option('f') || has('--f'))) return true
-  if (word('push') && (option('f') || has('--for') || new RegExp(`(^|[^\\w-])\\+[^\\s]`).test(text))) return true
+  // `anyProgram`: the program name holds a pattern and may be `rm`.
+  if ((anyProgram || word('rm')) && (option('rR') || has('--rec')) && (option('f') || has('--f'))) return true
+  if (word('push') && (option('f') || has('--for') || new RegExp(`${AFTER}\\+[^\\s]`).test(text))) return true
   if ((word('commit') || word('am')) && option('n')) return true
   return has('--ha') || has('--no-veri') || has('GIT_CONFIG') || has('hookspath', 'i') || word('stash')
 }
@@ -178,8 +183,8 @@ function judgeSimple(words, shell, depth, fromInput = false) {
       rest = rest.slice(1)
     }
     if (rest.length === 0) return null
-    // A program name with a substitution or a variable is not read: the search of the whole text judges it.
-    if (rest[0].dynamic) place.ledger.unread = true
+    // A program name with a pattern may be any program: the search of the whole text judges the command.
+    if (rest[0].globs.length > 0 && !['[', '[['].includes(rest[0].text)) place.ledger.anyProgram = true
     const name = programOf(rest[0])
     const args = rest.slice(1)
     const refused = (rule) => (rule ? { rule, words: rest } : null)
@@ -290,7 +295,7 @@ function judgeText(text, place, depth, firstJoin = '') {
     }
     if (place.ledger.cds === cds) place.ledger.leading = false
   }
-  return (read.unread || place.ledger.unread || NOT_AS_A_SHELL.test(bare(text))) && namesRefused(text) ? unread : null
+  return (read.unread || place.ledger.anyProgram || notAsAShell(text)) && namesRefused(text, place.ledger.anyProgram) ? unread : null
 }
 
 /** At most `MAX_EXCERPT_CHARS` printable characters of the command that was refused. */
@@ -331,7 +336,7 @@ export function judgeCommand(command, place = {}) {
   const lookUps = { gitFolder, worktreeAt: lookUp('worktreeAt'), nestedIn: lookUp('nestedIn'), realOf: lookUp('realOf') }
   // What the whole command does to the shell's folder: the plain `cd`s in front, every other change, and the
   // first removal by a relative path. Such a removal is taken only when there is no other change anywhere.
-  const ledger = { leading: true, cds: 0, moves: 0, relative: null, unread: false }
+  const ledger = { leading: true, cds: 0, moves: 0, relative: null, anyProgram: false }
   const shell = { cwd, lost: false, cwdFromCd: false, moves: 0, compound: 0, loopRemoval: null, before: '', homeChanged: false, patternsUnknown: false }
   const paths = isWindowsPath(roots?.[0] ?? cwd ?? '') ? win32 : posix
   const read = judgeText(command, { ...shell, ...lookUps, ledger, roots, worktrees, home: absolute(place.home), paths }, 0)

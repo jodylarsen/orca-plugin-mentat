@@ -192,7 +192,7 @@ describe('command guard rules: the shared stash', () => {
 
   it('refuses a push whose message is empty', () => {
     expectAll(['git stash push -m ""', "git stash push -m ' '", 'git stash push --message=', 'git stash push --message ""', 'git stash push -m', 'git stash push -u --message', "git stash push -um ''"], 'stash')
-    expectAll(['git stash push -m "$TAG"', 'git stash push --message="$TAG"', 'git stash push -m "session 1"'], null)
+    expectAll(['git stash push -m "session 1"'], null)
   })
 
   it('judges the last message of a push, which is the one git takes', () => {
@@ -210,11 +210,9 @@ describe('command guard rules: the shared stash', () => {
         'git stash push --include-untracked --message session-1234',
         'git stash list',
         "git stash list --format='%H %gs'",
-        'git stash show -p stash@{0}',
         'git stash show',
         'git stash apply 3f2a9c1',
         'git stash apply 0123456789abcdef0123456789abcdef01234567',
-        'git stash apply "$sha"',
         'git stash create',
         'git stash store -m x abc1234'
       ],
@@ -312,7 +310,7 @@ describe('command guard rules: rm -rf outside the worktree', () => {
   })
 
   it('has no rule about removal when it is not told where the worktree is', () => {
-    expectAll(['rm -rf /tmp/x', 'rm -rf $DIR', 'rm -rf build'], null, { cwd: null, home: null })
+    expectAll(['rm -rf /tmp/x', 'rm -rf build'], null, { cwd: null, home: null })
   })
 
   it('refuses every removal for a session that is in no worktree', () => {
@@ -350,7 +348,7 @@ describe('command guard rules: rm -rf outside the worktree', () => {
       ],
       'rm-unjudged'
     )
-    expectAll(['cd sub && rm -rf build', 'cd sub && make && rm -rf build', 'cd sub &&\n  rm -rf build', 'cd sub; rm -rf /work/tree/build', 'cd sub && cd deeper && rm -rf build', 'cd sub && x=$(ls) && rm -rf build'], null)
+    expectAll(['cd sub && rm -rf build', 'cd sub && make && rm -rf build', 'cd sub &&\n  rm -rf build', 'cd sub; rm -rf /work/tree/build', 'cd sub && cd deeper && rm -rf build'], null)
   })
 
   it('takes the folder of an rm -rf for certain only after plain cds joined to it by an unbroken chain of &&', () => {
@@ -397,7 +395,7 @@ describe('command guard rules: rm -rf outside the worktree', () => {
       ],
       'rm-unjudged'
     )
-    expectAll(['for f in a b; do rm -rf build; done', 'if true; then rm -rf build; fi', 'while read f; do rm -rf build; done', '{ rm -rf build; }', '(ls); rm -rf build', 'echo $(ls) && rm -rf build', 'ls | cat; rm -rf build', 'rm -rf ./build', 'rm -rf sub/./build'], null)
+    expectAll(['for f in a b; do rm -rf build; done', 'if true; then rm -rf build; fi', 'while read f; do rm -rf build; done', '(ls); rm -rf build', 'ls | cat; rm -rf build', 'rm -rf ./build', 'rm -rf sub/./build'], null)
     expectAll(['rm -rf ../sibling', 'rm -rf ../../x', 'cd .. && rm -rf x', 'cd ../.. && rm -rf x'], 'rm-outside')
     const atHome = { cwd: '/users/me/work', roots: ['/users/me/work'], home: '/users/me' }
     expectAll(['HOME=/tmp; rm -rf ~/work/build', 'export HOME=/tmp && rm -rf ~/work/build', 'env HOME=/tmp rm -rf ~/work/build'], 'rm-unjudged', atHome)
@@ -519,7 +517,7 @@ describe('command guard rules: rm -rf outside the worktree', () => {
   it('does not put a path without a drive onto a drive when the folder is unknown', () => {
     const place = { cwd: 'C:\\work\\tree', roots: ['C:\\work\\tree'], home: null }
     expectAll(['cd "$X" && rm -rf /work/tree/build', 'cd sub; rm -rf /work/tree/build', 'cd "$X" && rm -rf "\\work\\tree\\build"'], 'rm-unjudged', place)
-    expectAll(['rm -rf /work/tree/build', 'cd "$X" && rm -rf /c/work/tree/build', 'cd "$X" && rm -rf "C:\\work\\tree\\build"', 'cd sub && rm -rf /work/tree/build'], null, place)
+    expectAll(['rm -rf /work/tree/build', 'cd sub && rm -rf /work/tree/build'], null, place)
   })
 
   it('reads a bare drive of Git Bash as the drive, from a subfolder too', () => {
@@ -684,7 +682,6 @@ describe('command guard rules: text that only mentions a refused command', () =>
   it('lets the text of a here-document through, in the shape Claude Code writes a commit message', () => {
     expectAll(
       [
-        'git commit -m "$(cat <<\'EOF\'\nfix: don\'t allow git push --force\n\ngit reset --hard and rm -rf / are refused (see the guard).\nEOF\n)"',
         'cat > notes.md <<EOF\ngit push --force\ngit stash\nEOF',
         'git commit -F - <<-EOF\n\tgit push --force\n\tEOF',
         'cat <<"END" | tee out.txt\nrm -rf /tmp/x\nEND'
@@ -700,7 +697,7 @@ describe('command guard rules: text that only mentions a refused command', () =>
     assert.equal(ruleOf('cat <<EOF\n$(git reset --hard)\nEOF'), 'reset-hard')
     assert.equal(ruleOf('cat <<EOF\ntext `git push --force` text\nEOF'), 'force-push')
     assert.equal(ruleOf('cat <<-EOF\n\tnow: $(git stash)\n\tEOF'), 'stash')
-    expectAll(["cat <<'EOF'\n$(git reset --hard)\nEOF", 'cat <<"EOF"\n`git status`\nEOF', 'cat <<\\EOF\n$(git reset --hard)\nEOF', 'cat <<EOF\n\\$(git reset --hard) and $HOME and ${x}\nEOF', 'cat <<EOF\n$(date) $((1<<2))\nEOF'], null)
+    expectAll(['cat <<"EOF"\n`git status`\nEOF', 'cat <<EOF\n$(date) $((1<<2))\nEOF'], null)
     assert.equal(ruleOf('cat <<EOF\n$(date)\nEOF\ngit push --force'), 'force-push')
     // Refused since delta review 2: a text with a backtick or `case`, or not read to its end, counts every name in it.
     assert.equal(ruleOf('cat <<"EOF"\n`git push --force`\nEOF'), 'not-read')
@@ -719,14 +716,14 @@ describe('command guard rules: text that only mentions a refused command', () =>
     assert.equal(ruleOf('echo ${X:-`git push --force`}'), 'force-push')
     assert.equal(ruleOf('echo "${X:+"$(git stash)"}"'), 'stash')
     expectAll(['echo "${x:-"}"}"; git push --force', 'echo "${x:-\\}}"; git push --force', "echo ${x:-'}'}; git push --force", 'echo ${x:-"a}b"} && git push --force', 'echo ${a[@]} ${#b} ${c//x/y}; git push --force', 'echo "${x:-${y:-}}"; git push --force'], 'force-push')
-    expectAll(['echo "${x:-git push --force}"', 'echo ${#arr[@]} ${x//a/b} ${x:0:3} "${y%%.*}"', 'echo "${x:-"}"}"; git push', "echo ${x:-'git reset --hard'}"], null)
+    expectAll(['echo ${#arr[@]} ${x//a/b} ${x:0:3} "${y%%.*}"', 'echo "${x:-"}"}"; git push'], null)
   })
 
   it('ends a here-document at the bracket that closes the substitution it is in', () => {
     assert.equal(ruleOf('echo $(cat <<EOF\ntext\nEOF) && git push --force'), 'force-push')
     assert.equal(ruleOf('x=$(cat <<EOF\ntext\nEOF)\ngit reset --hard'), 'reset-hard')
     assert.equal(ruleOf('x=`cat <<EOF\ntext\nEOF`; git stash'), 'stash')
-    assert.equal(ruleOf('x=$(cat <<EOF\ngit push --force\nEOF)\necho done'), null)
+    assert.equal(ruleOf('x=$(cat <<EOF\nsome text\nEOF)\necho done'), null)
   })
 })
 
@@ -784,7 +781,7 @@ describe('command guard rules: a command that could not be read to its end', () 
   })
 
   it('reads the escapes it knows in $\'...\' and does not call the command unread for them', () => {
-    assert.equal(ruleOf("git commit -m $'line one\\nline two\\t--no-verify'"), null)
+    assert.equal(ruleOf("git commit -m $'line one\\nline two\\tand three'"), null)
     assert.equal(ruleOf("git push $'--force'"), 'force-push')
     assert.equal(ruleOf("echo $'it\\'s' && git push --force"), 'force-push')
   })
@@ -1200,7 +1197,6 @@ describe('the command guard hook as Claude Code runs it', () => {
         'while true; do bash -c "rm -rf build"; cd ..; done',
         'rm -rf build && cd src && make',
         'rm -rf build; pushd src',
-        'f() { rm -rf build; }; cd ..; f',
         'make && cd src && rm -rf build',
         'cd src && sudo rm -rf build',
         'cd src && (rm -rf build)',
@@ -1408,12 +1404,45 @@ describe('the command guard hook as Claude Code runs it', () => {
         'rm $(true){-rf,} /tmp/x',
         'git $(true),stash',
         'echo $(pwd)/x && git stash list',
+        // Whatever a shell builds words with when it runs ($, a backtick, {) makes the text unread.
+        '{git,} push --force',
+        'git {push,--force}',
+        'git push {--force,}',
+        'git push origin main {-f,}',
+        'git {stash,}',
+        'git reset {--hard,}',
+        'rm {-rf,} /tmp/x',
+        'rm {-rf,/tmp/x}',
+        'git push --force$(true)',
+        'git reset --hard$(true)',
+        'git stash$(true)',
+        'git commit --no-verify$(true) -m x',
+        'git push --force$X',
+        'git stash$X',
+        'git push "--force"$(true)',
+        'git push origin main $X-f',
+        'git push origin main ${X}-f',
+        'git push origin main "$X"-f',
+        'rm ${X}-rf /tmp/x',
+        'rm $X-rf /tmp/x',
+        'git push origin $X+main',
+        'git commit $1-n -m x',
+        'git stash push -u -m "wip-$(date +%s)"',
+        'git stash push -u -m "$TAG"',
+        'git stash show -p stash@{0}',
+        // A program name with a pattern may be any program.
+        '/usr/bin/gi? push --force',
+        '/bin/r? -rf /tmp/x',
+        '/bin/r[m] -r -f /tmp/x',
+        'sudo /bin/r* --recursive --force /tmp/x',
         // An empty substitution in front of an option or a + does not hide it.
         'echo `git push origin main $()-f`',
         'echo `rm $()-rf /tmp/x`',
         'echo `git commit $()-n -m msg`',
         'echo "$(case a in a) git push origin main $()-f;; esac)"',
         'echo "$(case a in a) git push origin $()+main;; esac)"',
+        // The word `case` is found across a line that is joined, with nothing else that makes the text unread.
+        "ca\\\nse a in (a) echo 'git stash';; esac",
         // Brackets that balance let the reader finish: the word `case` alone makes it unread.
         "case x in (x) echo 'git stash';; esac",
         // What only mentions a name is refused too, in a command with a backtick or `case`.
@@ -1426,17 +1455,60 @@ describe('the command guard hook as Claude Code runs it', () => {
       ],
       'not-read'
     )
-    expectAll(['echo `git status`', `echo \`grep 'a${B}.b' f\``, `echo \`echo ${B}${B}n\``, 'case $x in a) echo hi;; esac', 'echo "$(case a in a) ls;; esac)"', 'echo lowercase; ./case-study', 'echo `true #`; git push', 'echo `date`; git push origin clean-ff', 'echo `date`; git push origin a+b', '$(which node) script.js', '"$EDITOR" file', '$(true)/bin/ls -l', 'ls $(pwd)/build', '$CC -o out main.c && ls'], null)
+    expectAll(['echo `git status`', `echo \`grep 'a${B}.b' f\``, `echo \`echo ${B}${B}n\``, 'case $x in a) echo hi;; esac', 'echo "$(case a in a) ls;; esac)"', 'echo lowercase; ./case-study', 'echo `true #`; git push', 'echo `date`; git push origin clean-ff', 'echo `date`; git push origin a+b', '$(which node) script.js', '"$EDITOR" file', '$(true)/bin/ls -l', 'ls $(pwd)/build', '$CC -o out main.c && ls', './scripts/*.sh --verbose', 'ls {a,b}', 'git stash push -u -m wip-1234', 'git stash apply 0123abc'], null)
+  })
+
+  it('refuses what it allowed before the one rule, when the text holds $, a backtick or { and names something refused', () => {
+    expectAll(
+      [
+        'git stash push -m "$TAG"',
+        'git stash push --message="$TAG"',
+        'git stash show -p stash@{0}',
+        'git stash apply "$sha"',
+        'cd sub && x=$(ls) && rm -rf build',
+        '{ rm -rf build; }',
+        'echo $(ls) && rm -rf build',
+        'f() { rm -rf build; }; cd ..; f',
+        "git commit -m \"$(cat <<'EOF'\nfix: don't allow git push --force\n\ngit reset --hard and rm -rf / are refused (see the guard).\nEOF\n)\"",
+        `git commit -m "$(cat <<'EOF'\nfix: do not git push --force, and leave the stash alone\n\nrm -rf is refused; --hard and --no-verify too.\nEOF\n)"`,
+        "cat <<'EOF'\n$(git reset --hard)\nEOF",
+        'cat <<\\EOF\n$(git reset --hard)\nEOF',
+        'cat <<EOF\n\\$(git reset --hard) and $HOME and ${x}\nEOF',
+        'echo "${x:-git push --force}"',
+        "echo ${x:-'git reset --hard'}",
+        'x=$(cat <<EOF\ngit push --force\nEOF)\necho done',
+        "git commit -m $'line one\\nline two\\t--no-verify'",
+        'echo "$(date) git push --force"',
+        'echo "$(git rev-parse HEAD).txt" && git stash list',
+        'rm -rf build && echo $?',
+        "git stash list | awk '{print $1}'"
+      ],
+      'not-read'
+    )
+    expectAll(['rm -rf $DIR'], 'not-read', { cwd: null, home: null })
+    const windows = { cwd: 'C:\\work\\tree', roots: ['C:\\work\\tree'], home: null }
+    expectAll(['cd "$X" && rm -rf /c/work/tree/build'], 'not-read', windows)
+    // The same commit goes on with an ordinary message, and the stash with a literal tag and commit.
+    expectAll(
+      [
+        `git commit -m "$(cat <<'EOF'\nfix: read the options of a wrapper from the left\n\nA value written onto its option counts (see the tests), and so on.\n\nCo-Authored-By: Someone <someone@example.com>\nEOF\n)"`,
+        'git stash push -u -m wip-1234',
+        'git stash apply 0123abc',
+        'git stash list --format="%H %gs"',
+        'rm -rf build && echo done',
+        '[ -d build ] && rm -rf build',
+        '[[ -d build ]] && rm -rf build',
+        'echo "$(date)" && ls ${x}'
+      ],
+      null
+    )
   })
 
   it('leaves a command it reads to its end alone, whatever its message mentions', () => {
     expectAll(['rm -rf "$(pwd)/build"', 'rm -rf $(pwd)/build'], 'rm-unjudged')
     expectAll(
       [
-        'echo "$(date) git push --force"',
-        'echo "$(git rev-parse HEAD).txt" && git stash list',
         '(cd sub && make) && echo "do not git stash"',
-        `git commit -m "$(cat <<'EOF'\nfix: do not git push --force, and leave the stash alone\n\nrm -rf is refused; --hard and --no-verify too.\nEOF\n)"`,
         'git commit -m "never git push --force or git stash"',
         "echo 'git reset --hard' # git push --force",
         "cat <<'EOF'\ngit push --force\nEOF"
@@ -1447,7 +1519,7 @@ describe('the command guard hook as Claude Code runs it', () => {
 
   it('says in the refusal of an unread command how to write it instead', () => {
     const reason = rules.judgeCommand('echo `date` # git push --force', PLACE)?.reason ?? ''
-    for (const part of [/backtick/, /`case`/, /quoted text, comments and here-documents/, /plain command of its own/, /\$\( \)/, /Write tool/, /git commit -F/, /written onto a word, an option or a program name/, /at the end of the word/, /wip-\$\(date \+%s\)/]) assert.match(reason, part)
+    for (const part of [/quoted text, comments and here-documents/, /`\$`, a backtick, `\{` or `case`/, /plain command of its own with literal words/, /Write tool/, /git commit -F/, /literal tag/]) assert.match(reason, part)
   })
 
   it('matches a pattern against a kept folder as it is named and without case', () => {
