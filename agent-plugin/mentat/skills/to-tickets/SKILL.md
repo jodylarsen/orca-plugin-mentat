@@ -43,23 +43,42 @@ Write the breakdown as a numbered list: for each ticket its **title**, what it i
 - Is each ticket verifiable on its own, by acceptance criteria that are checks that can be run (a test, a command, a file that exists)?
 - Does each ticket fit one fresh context window? If not, split it.
 - Do two tickets always change together? If so, merge them.
-- Does each ticket depend only on tickets that genuinely gate it, and is the graph free of cycles?
+- Does each ticket depend only on tickets that genuinely gate it?
 - Does every requirement of the source land in some ticket, and no ticket add scope the source did not ask for?
+
+Then call `tickets_check` of the `mentat` MCP server with the breakdown. It finds what code can find (a key used twice, a blocker that does not exist, a circle, a ticket without a criterion, a text that is too long) and returns either every problem or the publishing order. Fix the breakdown until it answers `ok: true`.
+
+Give it `tickets`, a list of:
+
+- `key`: your own short name for the ticket, used by the `blockedBy` of others
+- `title`: one line
+- `whatToBuild`: the end-to-end behaviour this ticket makes work, from the user's perspective, not a layer-by-layer implementation list
+- `acceptance`: a list of criteria, each one line and a check that can be run
+- `blockedBy`: the keys of the tickets that gate this one; an empty list when it can start immediately
+
+and, when the breakdown comes from an issue or a spec, `parent`: its title and reference on one line.
 
 Do not ask anyone to approve the list. Where a choice stayed open (granularity, an edge, an order), decide by the smallest slices that still land green and the repo's existing conventions, and record the decision and its reason in the parent issue or the spec's `## Decisions` section. A ticket that needs an owner-only decision (irreversible or destructive, spending money, credentials or access, a change of scope) is still published: name the question in it, ask it once with options and a recommendation the way this session's instructions give for asking the owner, and make that ticket the only thing the question blocks.
 
 ### 5. Publish the tickets
 
-Publish the tickets where the repo's own instructions say the project tracks work; the tickets are the same either way, only the shape of the blocking edges changes:
+Publish the tickets where the repo's own instructions say the project tracks work. Call `tickets_publish` with the same `tickets` and `parent`, a `slug` (the short name of the feature) and a `target`:
 
-- **The project's issue tracker** → publish one issue per ticket in dependency order (blockers first) so each ticket's blocking edges can reference real identifiers. Use the tracker's native blocking relationship where it has one; otherwise set each ticket's "Blocked by" to the blocking issues. If the source was an existing issue, make each ticket its sub-issue where the tracker supports that. If the project marks issues as ready for an agent, apply that mark.
-- **No tracker named** → write one file per ticket under `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01` in dependency order (blockers first). Each file's "Blocked by" lists the numbers/titles it depends on. One ticket per file, never a single combined file.
+- **The project's tracker is GitHub Issues** → `target: "github"`. It makes one issue per ticket in the repository `origin` names, blockers first, with references to the real issue numbers and GitHub's own blocked-by edges where the repository has them.
+- **No tracker named** → `target: "files"`. It writes one file per ticket, `.scratch/<slug>/issues/<NN>-<title>.md`, numbered with blockers first, and never writes over one.
+- **Another tracker** (Forgejo, Jira, Linear and others) → `tickets_publish` does not support it. Publish one issue per ticket yourself in the order `tickets_check` returned, with the issue template below, so that each "Blocked by" names a real identifier. Use the tracker's own blocking relationship where it has one.
+
+When it answers `status: "incomplete"`, call it again with the same arguments; it goes on where it ended. It keeps what it published in `.scratch/<slug>/published.json` and makes no issue twice, so do not delete that file. When it says that it is not known whether an issue was made, do what the message says and do not make the issue by hand. It does not change published issues: for a new breakdown use a new slug.
+
+If the project marks issues as ready for an agent, or the source was an issue and the tracker has sub-issues, apply the mark and the link yourself afterwards.
 
 Work the **frontier**: any ticket whose blockers are all done. For a purely linear chain that means top to bottom.
 
 Do NOT close or modify any parent issue, beyond a comment that records your decisions.
 
-Done means every ticket is published: list their identifiers or paths, in dependency order.
+Done means every ticket is published (`status: "published"`): list the identifiers or paths it returned, in dependency order.
+
+The tools are listed only inside an Orca session. Without them, check the breakdown for circles and unknown blockers by hand, and publish it with these templates, which are the ones the tools use:
 
 <local-ticket-template>
 
@@ -93,8 +112,8 @@ The end-to-end behaviour this ticket makes work, from the user's perspective, no
 
 ## Blocked by
 
-- A reference to each blocking ticket, or "None (can start immediately)". Omit this section when blockers were set as native edges.
+- A reference to each blocking ticket, or "None (can start immediately)".
 
 </issue-template>
 
-In either form, avoid specific file paths or code snippets: they go stale fast. Exception: if a prototype produced a snippet that encodes a decision more precisely than prose can (state machine, reducer, schema, type shape), inline it and note briefly that it came from a prototype. Trim to the decision-rich parts, not a working demo, just the important bits.
+In every form, avoid specific file paths or code snippets: they go stale fast. Exception: if a prototype produced a snippet that encodes a decision more precisely than prose can (state machine, reducer, schema, type shape), inline it and note briefly that it came from a prototype. Trim to the decision-rich parts, not a working demo, just the important bits. Do not write a bare `@name`: a tracker notifies whoever has that name.
