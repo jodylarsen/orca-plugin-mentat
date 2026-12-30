@@ -1,6 +1,6 @@
 /**
  * Installs the Mentat agent plugin (`agent-plugin/`) into the agent tools found on this machine:
- * Claude Code, Codex and Antigravity. The list of agent tools and every command line is fixed
+ * Claude Code, Codex, Antigravity, Qwen Code and Hermes. The list of agent tools and every command line is fixed
  * in code; nothing from the panel or from a settings value becomes a path or a command.
  *
  * The command plan of each tool (`installSteps`, `refreshSteps`, `removeSteps`, and what a good
@@ -18,7 +18,8 @@ import * as path from 'node:path'
 import { mcpServerEntry, prepareStableCopy, wantedTree, type StableCopy, type TreeFs, type WantedTree } from './agent-plugin-copy'
 import { headlessAfterInstall, headlessAfterRemove, headlessFrom, headlessSettled, keepHeadless, type AllowRuleIo, type HeadlessReview, type RuleLedger } from './agent-plugin-allow-rule'
 import type { ToolRecord } from './agent-plugin-records'
-import { AGENT_PLUGIN_AGENTS, AGENT_PLUGIN_TIMEOUT_MS, agentDef, installSteps, refreshSteps, removeSteps, stepProblem, type AgentDef, type AgentPluginAgentId, type CommandStep, type RunResult } from './agent-plugin-commands'
+import { AGENT_PLUGIN_AGENTS, AGENT_PLUGIN_TIMEOUT_MS, agentDef, installSteps, refreshSteps, removeSteps, stepLine, stepProblem, type AgentDef, type AgentPluginAgentId, type CommandStep, type McpArgs, type RunResult } from './agent-plugin-commands'
+import { makeSkillLink, removeSkillLink, type SkillLinkIo } from './agent-plugin-skill-link'
 import { cleanText } from './driver-scrub'
 
 export { AGENT_PLUGIN_AGENTS, AGENT_PLUGIN_TIMEOUT_MS, installSteps, isAgentPluginAgentId, refreshSteps, removeSteps, type AgentPluginAgentId, type CommandStep, type RunResult } from './agent-plugin-commands'
@@ -42,8 +43,10 @@ export interface AgentPluginIo {
   run(executable: string, args: string[], options: { timeoutMs: number; cwd: string }): Promise<RunResult>
   /** Whether the plugin is in the agent tool, read from the tool's own local record and never by running the tool. */
   pluginRecord(id: AgentPluginAgentId): ToolRecord
-  /** The settings files of Codex and Antigravity, for the allow rule of `review_work` (`agent-plugin-allow-rule.ts`). Without it no settings file is read or written. */
+  /** The settings files of Codex, Antigravity and Qwen Code, for the allow rule of `review_work` (`agent-plugin-allow-rule.ts`). Without it no settings file is read or written. */
   allowRule?: AllowRuleIo
+  /** Hermes' skills folder, for the link to the copy's skills (`agent-plugin-skill-link.ts`). Without it no link is made or removed, and an install that needs one fails. */
+  links?: SkillLinkIo
   /** Milliseconds since the epoch. */
   now(): number
   /** The user's home folder, taken out of every problem text that is stored or shown. */
@@ -89,7 +92,7 @@ export interface AgentPluginRecord {
   toolRecord?: string
   /** Written when the stored state was lost and the owner started it again for another tool: nothing is known of the plugin here. */
   recordLost?: boolean
-  /** Codex and Antigravity: whether headless sessions may start a review, as last looked at, why not when Mentat could not write the rule, and which rules Mentat wrote, by file (`wrote`). What it wrote is kept through every change (`keepHeadless`). */
+  /** Codex, Antigravity and Qwen Code: whether headless sessions may start a review, as last looked at, why not when Mentat could not write the rule, and which rules Mentat wrote, by file (`wrote`). What it wrote is kept through every change (`keepHeadless`). */
   headless?: HeadlessReview
 }
 
@@ -240,6 +243,11 @@ export function scrubDetail(raw: string, home: string): string {
 async function runSteps(setup: AgentPluginSetup, agent: AgentDef, executable: string, steps: CommandStep[]): Promise<string> {
   for (const step of steps) {
     if (halted(setup)) return 'Mentat is stopping, so the command was not run'
+    if (step.link) {
+      const problem = linkStep(setup, step.link)
+      if (problem) return scrubDetail(`${stepLine(agent.command, step)} failed: ${problem}`, setup.io.home)
+      continue
+    }
     let res: RunResult
     try {
       res = await setup.io.run(executable, step.args, { timeoutMs: AGENT_PLUGIN_TIMEOUT_MS, cwd: setup.stateDir })
@@ -247,9 +255,21 @@ async function runSteps(setup: AgentPluginSetup, agent: AgentDef, executable: st
       res = { code: null, stdout: '', stderr: '', timedOut: false, error: err instanceof Error ? err.message : String(err) }
     }
     const problem = stepProblem(step, res)
-    if (problem) return scrubDetail(`${agent.command} ${step.args.join(' ')} ${problem}`, setup.io.home)
+    if (problem) return scrubDetail(`${stepLine(agent.command, step)} ${problem}`, setup.io.home)
   }
   return ''
+}
+
+/** A step that is no command: the link to the copy's skills, made or removed. Returns '' or why not. Never throws. */
+function linkStep(setup: AgentPluginSetup, what: 'make' | 'remove'): string {
+  const links = setup.io.links
+  if (!links) return 'this Mentat cannot make links'
+  try {
+    const stableDir = stableCopyDir(setup.stateDir)
+    return what === 'make' ? makeSkillLink(links, stableDir) : removeSkillLink(links, stableDir)
+  } catch (err: unknown) {
+    return err instanceof Error ? err.message : String(err)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -306,7 +326,7 @@ export interface AgentPluginOutcome {
 type Decision = { record: AgentPluginRecord; steps?: CommandStep[]; executable?: string; refresh?: boolean }
 
 /** What start-up does about one agent tool, before any command runs. */
-function decideAtStart(prev: AgentPluginRecord | undefined, executable: string | null, tree: CurrentTree, autoInstall: boolean, stableDir: string, at: string, id: AgentPluginAgentId): Decision {
+function decideAtStart(prev: AgentPluginRecord | undefined, executable: string | null, tree: CurrentTree, autoInstall: boolean, stableDir: string, at: string, id: AgentPluginAgentId, mcp: McpArgs = null): Decision {
   const none = { treeHash: '', pluginVersion: '', hasTools: false, detail: '' }
   /** What is known of the plugin in this tool, which a tool gone from PATH for a while does not lose. */
   const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
@@ -319,7 +339,9 @@ function decideAtStart(prev: AgentPluginRecord | undefined, executable: string |
   if (!autoInstall) return { record: known ? { ...known, found: true, executable } : { ...none, found: true, executable, status: 'off', at } }
   if (prev?.status === 'installed' && prev.treeHash === tree.treeHash) return { record: { ...prev, found: true, executable } }
   const refresh = prev?.status === 'installed'
-  const steps = refresh ? refreshSteps(id, stableDir) : installSteps(id, stableDir)
+  // The server's arguments go to a tool only with a tree that carries the server.
+  const server = tree.hasTools ? mcp : null
+  const steps = refresh ? refreshSteps(id, stableDir, path, server) : installSteps(id, stableDir, path, server)
   // Where the plugin was seen stays known through a run that fails: the next start asks there before it installs.
   const seen = prev?.toolRecord ? { toolRecord: prev.toolRecord } : {}
   const record: AgentPluginRecord = { found: true, executable, status: 'installed', treeHash: tree.treeHash, pluginVersion: tree.version, hasTools: tree.hasTools, detail: '', at, ...seen }
@@ -445,6 +467,20 @@ function heldBack(setup: AgentPluginSetup, agent: AgentDef, prev: AgentPluginRec
 const failed = (record: AgentPluginRecord, detail: string): AgentPluginRecord => ({ ...record, status: 'failed', treeHash: '', detail })
 
 /**
+ * The record of a run that failed, for a plan that takes the plugin out before it puts it in (Qwen
+ * Code): when the plugin is now gone from where it was seen, that was this run, not the owner. The
+ * place is then forgotten, so that the next start installs again and does not take the absence for
+ * the owner's removal. Any other failed run keeps where the plugin was seen.
+ */
+function afterOwnRemoval(setup: AgentPluginSetup, id: AgentPluginAgentId, steps: readonly CommandStep[], record: AgentPluginRecord): AgentPluginRecord {
+  if (!record.toolRecord || !steps.some((step) => step.removal)) return record
+  const seen = toolRecordOf(setup, id)
+  if (seen.state !== 'absent' || seen.path !== record.toolRecord) return record
+  const { toolRecord: _gone, ...rest } = record
+  return rest
+}
+
+/**
  * Start-up. With `autoInstall`, every agent tool found gets the plugin, or the changed tree, unless
  * its record says it has this tree already (then no command runs at all) or the owner removed it.
  * Without, nothing is copied, installed or refreshed; the records only say what was found.
@@ -475,7 +511,8 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
       return { state: stored.state, tree: null, problem: read.problem, stateProblem: stored.problem, ran }
     }
     const tree = read.tree
-    const decisions = new Map(AGENT_PLUGIN_AGENTS.map((agent) => [agent.id, decideAtStart(before[agent.id], found.get(agent.id) ?? null, tree, options.autoInstall, stableDir, at, agent.id)]))
+    const mcp = mcpFor(setup)
+    const decisions = new Map(AGENT_PLUGIN_AGENTS.map((agent) => [agent.id, decideAtStart(before[agent.id], found.get(agent.id) ?? null, tree, options.autoInstall, stableDir, at, agent.id, mcp)]))
     // The copy is checked at every start for every tool that has the plugin, also when no command is
     // due: the tools read or refresh from it, so a copy that was deleted or changed must come back. An
     // intact copy costs only reads.
@@ -502,9 +539,9 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
       if (held) results.set(agent.id, held.status === 'removed' ? withoutHeadless(setup, agent.id, held) : withHeadless(setup, agent.id, held))
       else if (copied.problem) results.set(agent.id, failed(decision.record, copied.problem))
       else {
-        for (const step of decision.steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
+        for (const step of decision.steps) ran.push(stepLine(agent.command, step))
         const problem = await runSteps(setup, agent, decision.executable, decision.steps)
-        results.set(agent.id, problem ? failed(decision.record, problem) : withHeadless(setup, agent.id, withSeen(setup, agent.id, decision.record)))
+        results.set(agent.id, problem ? failed(afterOwnRemoval(setup, agent.id, decision.steps, decision.record), problem) : withHeadless(setup, agent.id, withSeen(setup, agent.id, decision.record)))
       }
     }
     // The commands took time: write only the agent tools this run looked at, over whatever is stored
@@ -566,11 +603,11 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
     let record: AgentPluginRecord
     if (!copy) record = { ...blank, found: true, executable, status: 'failed', detail: copyProblem, at, ...seen }
     else {
-      const steps = installSteps(id, stableCopyDir(setup.stateDir))
-      for (const step of steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
+      const steps = installSteps(id, stableCopyDir(setup.stateDir), path, copy.hasTools ? mcpFor(setup) : null)
+      for (const step of steps) ran.push(stepLine(agent.command, step))
       const problem = await runSteps(setup, agent, executable, steps)
       record = problem
-        ? { ...blank, found: true, executable, status: 'failed', detail: problem, at, ...seen }
+        ? afterOwnRemoval(setup, id, steps, { ...blank, found: true, executable, status: 'failed', detail: problem, at, ...seen })
         : withHeadless(setup, id, { found: true, executable, status: 'installed', treeHash: copy.treeHash, pluginVersion: copy.version, hasTools: copy.hasTools, detail: '', at, ...seenIn(setup, id, before) })
     }
     // The earlier Remove was taken back above. One stored now was pressed while the commands ran, and stays.
@@ -654,7 +691,7 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
       return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
     }
     const steps = removeSteps(id)
-    for (const step of steps) ran.push(`${agent.command} ${step.args.join(' ')}`)
+    for (const step of steps) ran.push(stepLine(agent.command, step))
     const problem = await runSteps(setup, agent, executable, steps)
     // The rule goes with the plugin, also when a command failed: the owner wants it out.
     const record = withoutHeadless(setup, id, { ...blank, found: true, executable, status: problem ? 'failed' : 'removed', detail: problem ? `Not removed: ${problem}`.slice(0, MAX_DETAIL_CHARS) : '', at })

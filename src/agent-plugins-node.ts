@@ -9,6 +9,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { nodeTreeFs } from './agent-plugin-copy'
 import { nodeSettingsFiles } from './agent-plugin-allow-rule'
+import { nodeLinkFs } from './agent-plugin-skill-link'
 import { readToolRecord } from './agent-plugin-records'
 import type { AgentPluginIo, RunResult } from './agent-plugins'
 import { envValue, machinePaths, noTrustedFolder, trustedEnvironment, type Environment } from './driver-trusted-path'
@@ -166,6 +167,7 @@ export function nodeAgentPluginIo(env: Environment = process.env, platform: Node
     },
     pluginRecord: (id) => readToolRecord(id, { env, home: toolHome }),
     allowRule: { files: nodeSettingsFiles, place: { env, home: toolHome } },
+    links: { fs: nodeLinkFs, place: { env, home: toolHome } },
     now: () => Date.now(),
     home: os.homedir()
   }

@@ -18,7 +18,8 @@ export const CONTAINERS: readonly MadeContainer[] = ['permissions', 'allow']
 /** The allow entry of one agent tool, and the entries under `permissions.deny` or `permissions.ask` that decide against it. */
 export interface JsonRuleSpec {
   rule: string
-  against: readonly string[]
+  /** Whether an entry of `permissions.deny` or `permissions.ask` covers the tool. */
+  against(entry: string): boolean
 }
 
 /** What the settings say of the tool: the allow entry, and a rule of the owner's against it, each by itself. */
@@ -49,7 +50,10 @@ export function jsonRule(text: string, spec: JsonRuleSpec): JsonRuleReading {
   const parsed = parseSettings(text)
   if ('reason' in parsed) return { state: 'unreadable', reason: parsed.reason }
   const permissions = (parsed.root.permissions ?? {}) as Json
-  const entryIn = (key: 'deny' | 'ask'): string | undefined => (Array.isArray(permissions[key]) ? spec.against.find((entry) => (permissions[key] as unknown[]).includes(entry)) : undefined)
+  const entryIn = (key: 'deny' | 'ask'): string | undefined => {
+    const list: unknown = permissions[key]
+    return Array.isArray(list) ? list.find((entry): entry is string => typeof entry === 'string' && spec.against(entry)) : undefined
+  }
   const against = (['deny', 'ask'] as const).find((key) => entryIn(key) !== undefined)
   return { state: parsed.allow?.includes(spec.rule) ? 'present' : 'absent', ...(against ? { against, againstEntry: entryIn(against) } : {}) }
 }

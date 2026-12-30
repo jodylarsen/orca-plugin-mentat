@@ -14,8 +14,16 @@ import { AGENT_PLUGIN_NAME } from './agent-plugin-copy'
 export const AGENT_PLUGIN_AGENTS = [
   { id: 'claude', label: 'Claude Code', command: 'claude' },
   { id: 'codex', label: 'Codex', command: 'codex' },
-  { id: 'antigravity', label: 'Antigravity', command: 'agy' }
+  { id: 'antigravity', label: 'Antigravity', command: 'agy' },
+  { id: 'qwen-code', label: 'Qwen Code', command: 'qwen' },
+  { id: 'hermes', label: 'Hermes', command: 'hermes' }
 ] as const
+
+/**
+ * The tools whose headless sessions call an MCP tool without asking: Mentat writes no allow rule
+ * for them, and the card says so (Hermes 0.22.5, `docs/agent-plugins.md`).
+ */
+export const HEADLESS_BY_DEFAULT: readonly AgentPluginAgentId[] = ['hermes']
 
 export type AgentPluginAgentId = (typeof AGENT_PLUGIN_AGENTS)[number]['id']
 export type AgentDef = (typeof AGENT_PLUGIN_AGENTS)[number]
@@ -28,6 +36,8 @@ export const agentDef = (id: AgentPluginAgentId): AgentDef => AGENT_PLUGIN_AGENT
 /** The marketplace of the plugin tree, and the plugin's id in it. */
 const MARKETPLACE = 'mentat'
 const PLUGIN_ID = `${AGENT_PLUGIN_NAME}@${MARKETPLACE}`
+/** The key of the MCP server in Hermes' `config.yaml`. */
+const HERMES_SERVER = `mcp_servers.${AGENT_PLUGIN_NAME}`
 
 /** How long one command of an agent tool may take. */
 export const AGENT_PLUGIN_TIMEOUT_MS = 60_000
@@ -39,25 +49,48 @@ export const AGENT_PLUGIN_TIMEOUT_MS = 60_000
 export interface CommandStep {
   /** The arguments after the agent tool's command. */
   args: string[]
-  /** What a good answer is besides exit 0: a JSON result of Claude Code (`outcome: ok`) or of Codex (`pluginId`). */
-  answer?: 'claude-json' | 'codex-plugin-json'
+  /**
+   * What a good answer is besides exit 0: a JSON result of Claude Code (`outcome: ok`) or of Codex
+   * (`pluginId`), or the words of a tool that exits 0 without having done it: Qwen Code's
+   * "installed successfully" (without consent it asks, installs nothing and exits 0), Hermes'
+   * "Set <key>" (an unknown key exits 0) and "Removed 'mentat'" or "'mentat' not found".
+   */
+  answer?: 'claude-json' | 'codex-plugin-json' | 'qwen-installed' | 'hermes-set' | 'hermes-removed'
   /** A removal step: a failure that says the thing is not there counts as done. */
   removal?: boolean
+  /**
+   * No command: the link from the tool's skills folder to the copy's `skills` folder is made or
+   * removed (`agent-plugin-skill-link.ts`). `args` is empty.
+   */
+  link?: 'make' | 'remove'
+}
+
+/** The node arguments of the review tool's MCP server (`mcpServerEntry`), or null when this Mentat has none. */
+export type McpArgs = { readonly args: readonly string[] } | null
+
+/** A step as the log and a problem name it: the command line, or what a link step does. */
+export function stepLine(command: string, step: CommandStep): string {
+  if (step.link) return step.link === 'make' ? `${command}: link skills/${AGENT_PLUGIN_NAME} to the copy` : `${command}: remove the link skills/${AGENT_PLUGIN_NAME}`
+  return `${command} ${step.args.join(' ')}`
 }
 
 /**
  * A failed removal that only says there was nothing to remove, in the words each agent tool uses:
  * Claude Code's `failureCode` (`not_installed`, `not_configured`) and messages, Codex's "is not
- * configured or installed", Antigravity's "is not installed". Narrow on purpose: a launcher that
+ * configured or installed", Antigravity's "is not installed", Qwen Code's "Extension not found". Narrow on purpose: a launcher that
  * fails with "node: not found" has removed nothing.
  */
-const ALREADY_GONE = /not_installed|not_configured|is not installed|is not configured or installed|not found in installed plugins|marketplace '[^']*' not found/i
+const ALREADY_GONE = /not_installed|not_configured|is not installed|is not configured or installed|not found in installed plugins|marketplace '[^']*' not found|extension not found/i
 
 /**
  * The commands of a first install, and of the owner's Install or Reinstall. Every one may be run
  * again over an existing install: each tool answers exit 0 and leaves or replaces what is there.
+ * Qwen Code refuses an install over an install, so the extension that is there is taken out first.
+ * Hermes has no plugin of this kind: its MCP server is set key by key with `config set` (`mcp add`
+ * asks and cancels without a terminal) from `mcp`, or taken out when this Mentat has no review
+ * tools, and its skills are a link. The commands come first: Hermes makes its folders at its first.
  */
-export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi: Pick<typeof path, 'join'> = path): CommandStep[] {
+export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi: Pick<typeof path, 'join'> = path, mcp: McpArgs = null): CommandStep[] {
   if (id === 'claude') {
     return [
       { args: ['plugin', 'marketplace', 'add', stableDir, '--json'], answer: 'claude-json' },
@@ -70,6 +103,21 @@ export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
   if (id === 'codex') {
     return [{ args: ['plugin', 'marketplace', 'add', stableDir] }, { args: ['plugin', 'add', PLUGIN_ID, '--json'], answer: 'codex-plugin-json' }]
   }
+  if (id === 'qwen-code') {
+    return [
+      { args: ['extensions', 'uninstall', AGENT_PLUGIN_NAME], removal: true },
+      { args: ['extensions', 'install', pathApi.join(stableDir, AGENT_PLUGIN_NAME), '--consent'], answer: 'qwen-installed' }
+    ]
+  }
+  if (id === 'hermes') {
+    const server: CommandStep[] = mcp
+      ? [
+          { args: ['config', 'set', `${HERMES_SERVER}.command`, 'node'], answer: 'hermes-set' },
+          { args: ['config', 'set', `${HERMES_SERVER}.args`, JSON.stringify(mcp.args)], answer: 'hermes-set' }
+        ]
+      : [{ args: ['mcp', 'remove', AGENT_PLUGIN_NAME], answer: 'hermes-removed' }]
+    return [...server, { args: [], link: 'make' }]
+  }
   // Antigravity takes the plugin's own folder, not a marketplace.
   return [{ args: ['plugin', 'install', pathApi.join(stableDir, AGENT_PLUGIN_NAME)] }]
 }
@@ -78,9 +126,11 @@ export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
  * The commands that make an installed plugin current after the tree changed. Claude Code keeps a
  * versioned copy in its own cache, so it is pointed at the copy again, told to read the marketplace and then to update
  * the plugin (the copy's version carries a stamp of the tree, so every changed tree is a new version, see `stampVersions`). Codex and Antigravity keep their own copy:
- * installing again replaces it.
+ * installing again replaces it. Qwen Code keeps its own copy too, and its `extensions update` does
+ * not refresh an extension installed from a folder ("already up to date"): it is taken out and
+ * installed again. Hermes reads the skills through the link; its server entry is set again.
  */
-export function refreshSteps(id: AgentPluginAgentId, stableDir: string, pathApi: Pick<typeof path, 'join'> = path): CommandStep[] {
+export function refreshSteps(id: AgentPluginAgentId, stableDir: string, pathApi: Pick<typeof path, 'join'> = path, mcp: McpArgs = null): CommandStep[] {
   if (id === 'claude') {
     return [
       // Adding again points a marketplace of this name at the copy, whatever it pointed at before.
@@ -90,7 +140,7 @@ export function refreshSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
     ]
   }
   if (id === 'codex') return [{ args: ['plugin', 'add', PLUGIN_ID, '--json'], answer: 'codex-plugin-json' }]
-  return installSteps(id, stableDir, pathApi)
+  return installSteps(id, stableDir, pathApi, mcp)
 }
 
 export function removeSteps(id: AgentPluginAgentId): CommandStep[] {
@@ -106,6 +156,8 @@ export function removeSteps(id: AgentPluginAgentId): CommandStep[] {
       { args: ['plugin', 'marketplace', 'remove', MARKETPLACE, '--json'], removal: true }
     ]
   }
+  if (id === 'qwen-code') return [{ args: ['extensions', 'uninstall', AGENT_PLUGIN_NAME], removal: true }]
+  if (id === 'hermes') return [{ args: ['mcp', 'remove', AGENT_PLUGIN_NAME], answer: 'hermes-removed' }, { args: [], link: 'remove' }]
   return [{ args: ['plugin', 'uninstall', AGENT_PLUGIN_NAME], removal: true }]
 }
 
@@ -133,6 +185,13 @@ function jsonAnswer(stdout: string): Record<string, unknown> | null {
   return null
 }
 
+/** Whether a tool that exits 0 either way printed that it did what the step is for. */
+function saysDone(step: CommandStep, stdout: string): boolean {
+  if (step.answer === 'qwen-installed') return stdout.includes(`Extension "${AGENT_PLUGIN_NAME}" installed successfully`)
+  if (step.answer === 'hermes-set') return stdout.includes(`Set ${step.args[2]} = `)
+  return stdout.includes(`Removed '${AGENT_PLUGIN_NAME}'`) || stdout.includes(`Server '${AGENT_PLUGIN_NAME}' not found`)
+}
+
 /** Why a step failed, or '' when it did what it was run for. */
 export function stepProblem(step: CommandStep, res: RunResult): string {
   const said = (res.stderr.trim() || res.stdout.trim() || 'no output').slice(0, 4096)
@@ -143,6 +202,9 @@ export function stepProblem(step: CommandStep, res: RunResult): string {
     return `failed (exit ${res.code ?? 'none'}): ${said}`
   }
   if (!step.answer) return ''
+  if (step.answer === 'qwen-installed' || step.answer === 'hermes-set' || step.answer === 'hermes-removed') {
+    return saysDone(step, res.stdout) ? '' : `gave an answer Mentat cannot read: ${said}`
+  }
   const answer = jsonAnswer(res.stdout)
   const good = step.answer === 'claude-json' ? answer?.outcome === 'ok' : answer?.pluginId === PLUGIN_ID
   if (good) return ''

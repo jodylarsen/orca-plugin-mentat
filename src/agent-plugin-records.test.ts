@@ -7,7 +7,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { MAX_RECORD_BYTES, claudeRecordState, codexRecordState, readToolRecord, toolRecordPath } from './agent-plugin-records'
+import { MAX_RECORD_BYTES, claudeRecordState, codexRecordState, hermesRecordState, qwenRecordState, readToolRecord, toolRecordPath } from './agent-plugin-records'
 
 const tempDirs: string[] = []
 const tempDir = (): string => {
@@ -150,5 +150,119 @@ describe('agent tool records: reading them', () => {
     put(file, CODEX_INSTALLED)
     fs.chmodSync(file, 0o000)
     assert.equal(readToolRecord('codex', { env: {}, home }).state, 'unreadable')
+  })
+})
+
+// The shapes Qwen Code 0.35.0 and Hermes Agent 0.22.5 wrote under a throwaway QWEN_HOME and HERMES_HOME.
+const QWEN_INSTALLED = '{\n  "source": "/state/agent-plugin/mentat",\n  "type": "local",\n  "originSource": "Claude",\n  "externalContent": false\n}'
+const QWEN_OFF = '{\n  "mentat": {\n    "overrides": [\n      "!/home/u/*"\n    ]\n  }\n}'
+const QWEN_ON = '{\n  "mentat": {\n    "overrides": [\n      "/home/u/*"\n    ]\n  }\n}'
+const HERMES_SET = 'mcp_servers:\n  mentat:\n    command: node\n    args:\n      - --use-system-ca\n      - /x/src/pr-review-mcp-cli.ts\n_config_version: 52\n\n# ── Security ──\n# security:\n#   redact_secrets: true\n'
+
+describe('agent tool records: Qwen Code', () => {
+  it('finds the extension by its install record, and whether it is switched off', () => {
+    assert.equal(qwenRecordState(QWEN_INSTALLED, null), 'present')
+    assert.equal(qwenRecordState(QWEN_INSTALLED, '{}'), 'present')
+    assert.equal(qwenRecordState(QWEN_INSTALLED, QWEN_ON), 'present')
+    assert.equal(qwenRecordState(QWEN_INSTALLED, QWEN_OFF), 'disabled')
+    assert.equal(qwenRecordState(QWEN_INSTALLED, '{"other":{"overrides":["!/home/u/*"]}}'), 'present')
+  })
+
+  it('does not take a file of another shape for a record', () => {
+    for (const bad of ['', 'not json', '[]', 'null', '"x"']) assert.throws(() => qwenRecordState(bad, null), Error, bad)
+    for (const bad of ['', 'not json', '[]', '{"mentat":[]}', '{"mentat":{"overrides":"!x"}}']) assert.throws(() => qwenRecordState(QWEN_INSTALLED, bad), Error, bad)
+  })
+
+  it('lives in the extensions folder of QWEN_HOME, or of ~/.qwen', () => {
+    const p = path.posix
+    assert.equal(toolRecordPath('qwen-code', { env: {}, home: '/home/u', pathApi: p }), '/home/u/.qwen/extensions/mentat/.qwen-extension-install.json')
+    assert.equal(toolRecordPath('qwen-code', { env: { QWEN_HOME: '/acct/qwen' }, home: '/home/u', pathApi: p }), '/acct/qwen/extensions/mentat/.qwen-extension-install.json')
+    assert.equal(toolRecordPath('qwen-code', { env: { QWEN_HOME: 'relative' }, home: '/home/u', pathApi: p }), '')
+  })
+
+  it('reads the files: absent without the record, disabled by the enablement file, unreadable for what it cannot follow', () => {
+    const home = tempDir()
+    const place = { env: {}, home }
+    const record = path.join(home, '.qwen', 'extensions', 'mentat', '.qwen-extension-install.json')
+    const enablement = path.join(home, '.qwen', 'extensions', 'extension-enablement.json')
+    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'absent', path: record })
+    put(enablement, '{}')
+    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'absent', path: record }, 'as after qwen extensions uninstall')
+    put(record, QWEN_INSTALLED)
+    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'present', path: record })
+    put(enablement, QWEN_OFF)
+    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'disabled', path: record })
+    put(enablement, '{ cut off')
+    assert.equal(readToolRecord('qwen-code', place).state, 'unreadable')
+    fs.rmSync(enablement)
+    put(record, 'not json')
+    const bad = readToolRecord('qwen-code', place)
+    assert.deepEqual([bad.state, bad.path], ['unreadable', record])
+    fs.rmSync(record)
+    fs.mkdirSync(record)
+    assert.equal(readToolRecord('qwen-code', place).state, 'unreadable', 'a folder is no record')
+    assert.equal(readToolRecord('qwen-code', { env: { QWEN_HOME: 'relative' }, home }).state, 'unreadable')
+    assert.match(readToolRecord('qwen-code', { env: { QWEN_HOME: 'relative' }, home }).reason ?? '', /QWEN_HOME is not an absolute path/)
+  })
+})
+
+describe('agent tool records: Hermes', () => {
+  it('finds the server under mcp_servers as hermes config set writes it, and its absence', () => {
+    assert.equal(hermesRecordState(HERMES_SET), 'present')
+    assert.equal(hermesRecordState('_config_version: 52\nmodel:\n  provider: custom\n'), 'absent', 'as after hermes mcp remove: the key is gone')
+    assert.equal(hermesRecordState(''), 'absent')
+    assert.equal(hermesRecordState('mcp_servers:\n  github:\n    command: npx\n  mentat-old:\n    command: node\nskills:\n  mentat:\n    x: 1\n'), 'absent')
+    assert.equal(hermesRecordState('# mcp_servers:\n#   mentat:\n#     command: node\n'), 'absent')
+    assert.equal(hermesRecordState('mcp_servers: {}\n'), 'absent')
+    assert.equal(hermesRecordState('mcp_servers:\nmodel:\n  mentat:\n    a: 1\n'), 'absent', 'a mentat under another key')
+  })
+
+  it('reads the other plain ways YAML can say the same', () => {
+    assert.equal(hermesRecordState('\uFEFFmcp_servers:   # mine\n    github:\n        command: npx\n    mentat:   # the review tools\n        command: node\n'), 'present')
+    assert.equal(hermesRecordState('"mcp_servers":\r\n  "mentat":\r\n    command: node\r\n'), 'present')
+    assert.equal(hermesRecordState("mcp_servers:\n  'mentat':\n    enabled: false\n"), 'present', 'switched off is still there: config set does not switch it on')
+    assert.equal(hermesRecordState('mcp_servers:\n  github:\n    env:\n      mentat: x\n'), 'absent', 'deeper than a server name')
+  })
+
+  it('says unreadable, never absent, for a form it does not follow', () => {
+    const forms = [
+      'mcp_servers: {mentat: {command: node}}\n',
+      'mcp_servers: {"mentat": {command: node}}\n',
+      'mcp_servers: *servers\n',
+      'mcp_servers: &servers\n  mentat:\n    command: node\n',
+      'mcp_servers:\n  <<: *base\n  github:\n    command: npx\n',
+      'mcp_servers:\n  ? mentat\n  : command: node\n',
+      'mcp_servers:\n\tmentat:\n\t\tcommand: node\n',
+      'mcp_servers.mentat.command: node\n',
+      '{"mcp_servers": {"mentat": {"command": "node"}}}\n',
+      'mcp_servers: !!map\n  mentat:\n    command: node\n'
+    ]
+    for (const text of forms) assert.equal(hermesRecordState(text), 'unreadable', text)
+  })
+
+  it('lives in config.yaml of HERMES_HOME, or of ~/.hermes', () => {
+    const p = path.posix
+    assert.equal(toolRecordPath('hermes', { env: {}, home: '/home/u', pathApi: p }), '/home/u/.hermes/config.yaml')
+    assert.equal(toolRecordPath('hermes', { env: { HERMES_HOME: '/acct/hermes' }, home: '/home/u', pathApi: p }), '/acct/hermes/config.yaml')
+    assert.equal(toolRecordPath('hermes', { env: { HERMES_HOME: 'relative' }, home: '/home/u', pathApi: p }), '')
+  })
+
+  it('reads the file: absent without it, unreadable for a folder, a huge file and an unknown form', () => {
+    const home = tempDir()
+    const place = { env: { HERMES_HOME: path.join(home, 'hh') }, home }
+    const file = path.join(home, 'hh', 'config.yaml')
+    assert.deepEqual(readToolRecord('hermes', place), { state: 'absent', path: file })
+    put(file, HERMES_SET)
+    assert.deepEqual(readToolRecord('hermes', place), { state: 'present', path: file })
+    put(file, 'mcp_servers: {mentat: {command: node}}\n')
+    const odd = readToolRecord('hermes', place)
+    assert.deepEqual([odd.state, odd.path], ['unreadable', file])
+    assert.match(odd.reason ?? '', /form Mentat does not know/)
+    put(file, `${HERMES_SET}#${'x'.repeat(MAX_RECORD_BYTES)}\n`)
+    assert.equal(readToolRecord('hermes', place).state, 'unreadable')
+    fs.rmSync(file)
+    fs.mkdirSync(file)
+    assert.equal(readToolRecord('hermes', place).state, 'unreadable')
+    assert.match(readToolRecord('hermes', { env: { HERMES_HOME: 'relative' }, home }).reason ?? '', /HERMES_HOME is not an absolute path/)
   })
 })

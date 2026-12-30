@@ -123,8 +123,8 @@ const stored = (w: World) => readAgentPluginState(w.stateDir, nodeTreeFs)
 describe('agent plugins: the command plan', () => {
   const stable = '/state/agent-plugin'
 
-  it('knows three agent tools and no other', () => {
-    assert.deepEqual(AGENT_PLUGIN_AGENTS.map((a) => [a.id, a.command]), [['claude', 'claude'], ['codex', 'codex'], ['antigravity', 'agy']])
+  it('knows five agent tools and no other', () => {
+    assert.deepEqual(AGENT_PLUGIN_AGENTS.map((a) => [a.id, a.command]), [['claude', 'claude'], ['codex', 'codex'], ['antigravity', 'agy'], ['qwen-code', 'qwen'], ['hermes', 'hermes']])
     assert.equal(isAgentPluginAgentId('codex'), true)
     for (const bad of ['', 'Claude', 'claude ', '../claude', '/usr/bin/claude', 'gemini', 7, null, undefined, {}, ['claude']]) assert.equal(isAgentPluginAgentId(bad), false, String(bad))
   })
@@ -502,7 +502,7 @@ describe('agent plugins: start-up', () => {
     assert.equal(state.codex?.status, 'installed')
     assert.equal(state.codex?.recordLost, undefined)
     const shown = agentPluginsView({ state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
-    assert.deepEqual(shown.agents.map((a) => a.recordLost), [true, false, true])
+    assert.deepEqual(shown.agents.map((a) => a.recordLost), [true, false, true, true, true])
     assert.equal(shown.stateUnreadable, false)
     assert.equal(agentPluginsView({ state: {}, tree: null, problem: 'x', stateUnreadable: true, autoInstall: true, stateDir: w.stateDir, available: true }).stateUnreadable, true)
     for (const id of ['claude', 'antigravity'] as const) {
@@ -1113,7 +1113,9 @@ describe('agent plugins: the view', () => {
     assert.deepEqual(view.agents.map((a) => [a.id, a.label, a.status, a.stale]), [
       ['claude', 'Claude Code', 'unknown', false],
       ['codex', 'Codex', 'unknown', false],
-      ['antigravity', 'Antigravity', 'unknown', false]
+      ['antigravity', 'Antigravity', 'unknown', false],
+      ['qwen-code', 'Qwen Code', 'unknown', false],
+      ['hermes', 'Hermes', 'unknown', false]
     ])
     assert.equal(view.stableDir, path.join('/s', 'agent-plugin'))
   })
@@ -1347,7 +1349,7 @@ describe('agent plugins: the allow rule for headless reviews', () => {
     assert.equal(out.state.claude?.headless, undefined)
     assert.deepEqual(stored(w).codex?.headless, { allowed: true, detail: '', wrote: [{ file: codexFile(w) }] })
     const view = agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
-    assert.deepEqual(view.agents.map((a) => [a.id, a.headless, a.headlessDetail]), [['claude', '', ''], ['codex', 'allowed', ''], ['antigravity', 'allowed', '']])
+    assert.deepEqual(view.agents.map((a) => [a.id, a.headless, a.headlessDetail]), [['claude', '', ''], ['codex', 'allowed', ''], ['antigravity', 'allowed', ''], ['qwen-code', '', ''], ['hermes', '', '']])
   })
 
   it('is written by the owner\'s Install, and not when the install failed', async () => {

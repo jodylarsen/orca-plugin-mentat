@@ -1,8 +1,8 @@
 /**
- * The allow rule that lets a headless session of Codex or Antigravity start a review: one rule for
+ * The allow rule that lets a headless session of Codex, Antigravity or Qwen Code start a review: one rule for
  * the one tool `review_work` of the plugin's MCP server, in the tool's own settings file. No rule
- * for another tool, none for a whole server, and none for Claude Code (the owner's decision,
- * 2026-12-30). The rule text, the file and the key are constants here; nothing comes from the
+ * for another tool, none for a whole server, none for Claude Code (the owner's decision,
+ * 2026-12-30) and none for Hermes, whose headless sessions ask for no approval. The rule text, the file and the key are constants here; nothing comes from the
  * panel or from a setting.
  *
  * What each tool reads was found out by running it in a throwaway configuration
@@ -12,6 +12,8 @@
  *                      `approval_mode = "approve"`
  *   Antigravity 1.6.6  `~/.gemini/antigravity-cli/settings.json`, the entry
  *                      `mcp(mentat_mentat/review_work)` in `permissions.allow`
+ *   Qwen Code 0.35.0   `<QWEN_HOME or ~/.qwen>/settings.json`, the entry
+ *                      `mcp__mentat__review_work` in `permissions.allow`
  *
  * A settings file is the owner's: it is read, changed in the one place and written back through a
  * temporary file beside it, with its mode, and only while it still holds what was read. It is never
@@ -23,7 +25,7 @@
  * that is `pending`), confirmed after, and settled against the file at the next look. An entry is
  * never applied to another file, and goes only when its own file was read and the rule is not in it.
  *
- * The pure parts are in `agent-plugin-allow-rule-toml.ts` (Codex) and `agent-plugin-allow-rule-json.ts` (Antigravity);
+ * The pure parts are in `agent-plugin-allow-rule-toml.ts` (Codex) and `agent-plugin-allow-rule-json.ts` (Antigravity, Qwen Code);
  * `ensureAllowRule` and `removeAllowRule` work on an injectable file view and never throw.
  */
 import { randomUUID } from 'node:crypto'
@@ -31,33 +33,51 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading, type RuleState } from './agent-plugin-allow-rule-toml'
 import { CONTAINERS, addJsonRule, dropJsonRule, isObject, jsonMade, jsonRule, type JsonRuleReading, type JsonRuleSpec, type MadeContainer } from './agent-plugin-allow-rule-json'
-import { MAX_RECORD_BYTES, toolRecordPath, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
+import { MAX_RECORD_BYTES, configHomeProblem, toolConfigHome, toolRecordPath, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
 import { renameWithRetry } from './driver-store'
 
 export type { MadeContainer } from './agent-plugin-allow-rule-json'
 export { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading, type RuleState } from './agent-plugin-allow-rule-toml'
 
 /** The agent tools that get the rule. */
-export type AllowRuleAgent = 'codex' | 'antigravity'
-export const isAllowRuleAgent = (id: string): id is AllowRuleAgent => id === 'codex' || id === 'antigravity'
+export type AllowRuleAgent = 'codex' | 'antigravity' | 'qwen-code'
+export const isAllowRuleAgent = (id: string): id is AllowRuleAgent => id === 'codex' || id === 'antigravity' || id === 'qwen-code'
 
 /** Antigravity names a plugin's server `<plugin>_<server>`; `mcp(mentat/review_work)` does not match. */
 export const ANTIGRAVITY_RULE = 'mcp(mentat_mentat/review_work)'
 
-const LABEL: Record<AllowRuleAgent, string> = { codex: 'Codex', antigravity: 'Antigravity' }
+/** Qwen Code names a tool of an MCP server `mcp__<server>__<tool>`, also for an extension's server. */
+export const QWEN_RULE = 'mcp__mentat__review_work'
+/** The whole server, as Qwen Code takes it in a permission list. */
+const QWEN_SERVER = 'mcp__mentat'
+
+const LABEL: Record<AllowRuleAgent, string> = { codex: 'Codex', antigravity: 'Antigravity', 'qwen-code': 'Qwen Code' }
 /** The rule in the words the owner would add it by hand. */
 const BY_HAND: Record<AllowRuleAgent, string> = {
   codex: `${CODEX_RULE_TABLE} with ${CODEX_RULE_LINE}, or the same setting in the form the file uses`,
-  antigravity: `"${ANTIGRAVITY_RULE}" in permissions.allow`
+  antigravity: `"${ANTIGRAVITY_RULE}" in permissions.allow`,
+  'qwen-code': `"${QWEN_RULE}" in permissions.allow`
 }
 
 // ---------------------------------------------------------------------------
-// Antigravity: settings.json (the JSON forms are in `agent-plugin-allow-rule-json.ts`)
+// Antigravity and Qwen Code: settings.json (the JSON forms are in `agent-plugin-allow-rule-json.ts`)
 // ---------------------------------------------------------------------------
+
+/**
+ * An entry of Qwen Code that covers `review_work`: the tool, the whole server, or a pattern whose
+ * part before the first `*` both begin with. Which patterns Qwen Code follows was not tried: an
+ * entry that may cover the tool is taken as the owner's word against it.
+ */
+function qwenCovers(entry: string): boolean {
+  if (entry === QWEN_RULE || entry === QWEN_SERVER) return true
+  const star = entry.indexOf('*')
+  return star >= 0 && QWEN_RULE.startsWith(entry.slice(0, star))
+}
 
 /** The allow entry of each tool whose settings are JSON, and what in `permissions.deny` or `permissions.ask` decides against it. */
 const JSON_RULES: Record<Exclude<AllowRuleAgent, 'codex'>, JsonRuleSpec> = {
-  antigravity: { rule: ANTIGRAVITY_RULE, against: [ANTIGRAVITY_RULE] }
+  antigravity: { rule: ANTIGRAVITY_RULE, against: (entry) => entry === ANTIGRAVITY_RULE },
+  'qwen-code': { rule: QWEN_RULE, against: qwenCovers }
 }
 
 export type AntigravityReading = Omit<JsonRuleReading, 'againstEntry'>
@@ -163,8 +183,11 @@ function keptText(id: AllowRuleAgent, err: SettingsReplaceError, did: string): s
 
 /** Where the rule of an agent tool lives; '' when the environment names a folder that is not absolute. */
 export function allowRulePath(id: AllowRuleAgent, place: ToolRecordPlace): string {
+  const p = place.pathApi ?? path
   if (id === 'codex') return toolRecordPath('codex', place)
-  return (place.pathApi ?? path).join(place.home, '.gemini', 'antigravity-cli', 'settings.json')
+  if (id === 'antigravity') return p.join(place.home, '.gemini', 'antigravity-cli', 'settings.json')
+  const dir = toolConfigHome(id, place)
+  return dir ? p.join(dir, 'settings.json') : ''
 }
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
@@ -174,7 +197,7 @@ type Opened = { file: string; data: Buffer; text: string; mode: number } | { fil
 /** The file's text, or why there is none. What is not a regular file of the user's own, too large or not UTF-8 is not read as text. */
 function open(id: AllowRuleAgent, io: AllowRuleIo): Opened {
   const file = allowRulePath(id, io.place)
-  if (!file) return { file, problem: 'CODEX_HOME is not an absolute path' }
+  if (!file) return { file, problem: id === 'antigravity' ? 'its place is unknown' : configHomeProblem(id) }
   const seen = io.files.look(file)
   if (seen.kind === 'missing') return { file, missing: true }
   if (seen.kind !== 'file') return { file, problem: `${file} is not a regular file of yours` }
