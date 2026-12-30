@@ -249,7 +249,8 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
       await deps.cli(['terminal', 'close', '--terminal', handle])
       closed.push(handle)
     }
-    const last = await reread(deps, request, planned)
+    // What this run closed is gone from the list now, and expected to be.
+    const last = await reread(deps, request, { ...planned, closeConnected: planned.closeConnected.filter((h) => !closed.includes(h)) })
     if (!last.ok) return { worktree: label, ok: false, closed, error: last.error }
     await deps.cli(rmCommand(last.row))
     try {

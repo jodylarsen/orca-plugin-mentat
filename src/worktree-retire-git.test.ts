@@ -140,6 +140,23 @@ describe('readGitView on real repositories', () => {
     assert.equal(v.hasOwnWork, false, 'a fast-forward is synchronization, not work')
   })
 
+  it('counts a real merge as work even when the merged branch is called fix-fast-forward', async () => {
+    g(main, 'worktree', 'add', '-b', 'mergey', wt('mergey'), 'HEAD~1')
+    g(main, 'branch', 'fix-fast-forward', 'HEAD~1')
+    g(main, 'worktree', 'add', wt('ffsrc'), 'fix-fast-forward')
+    fs.writeFileSync(path.join(wt('ffsrc'), 'ff.txt'), 'x\n')
+    g(wt('ffsrc'), 'add', '.')
+    g(wt('ffsrc'), 'commit', '-m', 'ff source')
+    fs.writeFileSync(path.join(wt('mergey'), 'm.txt'), 'y\n')
+    g(wt('mergey'), 'add', '.')
+    // merge subject is "merge fix-fast-forward: Merge made by the 'ort' strategy." with no commit of its own made on top
+    g(wt('mergey'), 'commit', '-q', '-m', 'wip')
+    g(wt('mergey'), 'merge', '--no-ff', '-m', 'merge it', 'fix-fast-forward')
+    const v = await readGitView(nodeGitRunner, wt('mergey'))
+    assert.ok(!('error' in v))
+    assert.equal(v.hasOwnWork, true)
+  })
+
   it('asks an origin given as a relative path without a leading dot from the checkout', async () => {
     const rel = path.join(root, 'relclone2')
     g(root, 'clone', path.join(root, 'origin.git'), rel)

@@ -321,21 +321,39 @@ describe('runRetirement', () => {
     assert.equal(rmCalls(calls).length, 0)
   })
 
-  it('reads git before Orca\'s lists in the re-read, so a worker that started meanwhile is seen', async () => {
-    let terminals: unknown[] = []
-    let slow = false
+  it('reads git before Orca\'s lists in the re-read, so a worker that started during that git read is seen', async () => {
+    let terminals: unknown[] = [TERM_A]
+    let aReads = 0
     const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: () => terminals })
     const inner = d.gitView
     d.gitView = async (g, p) => {
       const v = await inner(g, p)
-      if (slow && p.endsWith('/a')) terminals = [LIVE_A] // a worker connects while git talks to the remote
+      if (p.endsWith('/a')) aReads += 1
+      // of this worktree: 1 dry run, 2 the apply's plan, 3 the first re-read: a worker connects while git talks to the remote
+      if (p.endsWith('/a') && aReads === 3) terminals = [TERM_A, LIVE_A]
       return v
     }
     const seen = await dry(d)
-    slow = true
     const out = await runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash }))
-    assert.notEqual(out.applied[0]?.ok, true, 'the apply plan itself already sees it, or the re-read does')
+    assert.equal(out.applied[0].ok, false)
+    assert.match(out.applied[0].error ?? '', /live-agent/)
+    assert.equal(closeCalls(calls).length, 0, 'nothing was closed on the old picture')
     assert.equal(rmCalls(calls).length, 0)
+  })
+
+  it('removes a finished worktree whose connected Setup shell this run closed, though it is gone from the list afterwards', async () => {
+    const closed = new Set<string>()
+    const setup = { handle: 'term_setup', worktreePath: '/w/p/a', title: 'Setup', connected: true, orphaned: false }
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: () => [setup].filter((t) => !closed.has(t.handle)) })
+    const inner = d.cli
+    d.cli = async (args) => {
+      if (args[0] === 'terminal' && args[1] === 'close') closed.add(args[3])
+      return inner(args)
+    }
+    const out = await apply(d, { finished: ['p/a'] })
+    assert.equal(out.applied[0].ok, true, JSON.stringify(out.applied))
+    assert.deepEqual(out.applied[0].closed, ['term_setup'])
+    assert.equal(rmCalls(calls).length, 1)
   })
 
   it('keeps a worktree that has another worktree inside its folder', async () => {

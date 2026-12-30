@@ -8,6 +8,7 @@ import {
   parseWorktrees,
   entryMatches,
   namesOneWorktree,
+  orphanSkip,
   orphanTerminals,
   planFingerprint,
   planRetirement,
@@ -249,7 +250,15 @@ describe('judgeWorktree', () => {
     assert.deepEqual(reasonsOf(named), [])
   })
 
-  it('matches a hold by the folder\'s name as well as Orca\'s display name', () => {
+  it('leaves the orphans of a folder with an absolute-path hold alone', () => {
+    const skip = orphanSkip({ holds: new Set(['/home/me/orca/workspaces/p/gone']), allowProtected: new Set() })
+    assert.equal(skip('p/gone'), true)
+    assert.equal(skip('p/other'), false)
+  })
+
+  it('matches a hold, but not a finished entry, by the folder\'s name as well as Orca\'s display name', () => {
+    const rows2 = [wt({ name: 'Display Name', path: '/w/agentic-dev/folder-name' })]
+    assert.equal(entryMatches('finished', 'agentic-dev/folder-name', rows2), false)
     const rows = [wt({ name: 'Display Name', path: '/w/agentic-dev/folder-name' })]
     for (const entry of ['agentic-dev/Display Name', 'agentic-dev/folder-name']) {
       const f = facts({ holds: new Set([entry]) }, rows)

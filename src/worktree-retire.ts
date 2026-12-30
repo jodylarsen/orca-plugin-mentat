@@ -117,14 +117,14 @@ export const namesOneWorktree = (entry: string): boolean => path.isAbsolute(entr
 
 /** Whether `entry` names this worktree exactly: `repo/name`, or its path. */
 function namesWorktree(entry: string, w: WorktreeRow): boolean {
-  if (path.isAbsolute(entry)) return path.resolve(entry) === path.resolve(w.path)
-  // By Orca's display name or by the folder's name: a hold must not stop matching when the two differ.
-  return lower(entry) === lower(keyOf(w)) || lower(entry) === lower(`${w.repo}/${path.basename(w.path)}`)
+  return path.isAbsolute(entry) ? path.resolve(entry) === path.resolve(w.path) : lower(entry) === lower(keyOf(w))
 }
 
 /** Holds also take a whole repository, by its name or by the slug a paused project has. */
 function holdsWorktree(entry: string, w: WorktreeRow): boolean {
   if (namesWorktree(entry, w)) return true
+  // A hold must not stop matching when Orca's display name and the folder's name differ.
+  if (!path.isAbsolute(entry) && lower(entry) === lower(`${w.repo}/${path.basename(w.path)}`)) return true
   return !entry.includes('/') && !path.isAbsolute(entry) && (lower(entry) === lower(w.repo) || slug(entry) === slug(w.repo))
 }
 
@@ -229,7 +229,9 @@ export function orphanSkip(facts: Pick<RetireFacts, 'holds' | 'allowProtected'>)
   return (folder) => {
     const [repo, name] = folder.split('/')
     const stub = { repo, name, path: `/${folder}` } as WorktreeRow
-    return [...facts.holds].some((h) => holdsWorktree(h, stub)) || (PROTECTED_REPOS.some((p) => lower(p) === lower(repo)) && !allowed.has(lower(repo)))
+    // An absolute hold names the full folder; the title shows the same folder under a home or workspaces root.
+    const heldByPath = (h: string): boolean => path.isAbsolute(h) && lower(path.resolve(h)).endsWith(lower(`/${folder}`))
+    return [...facts.holds].some((h) => holdsWorktree(h, stub) || heldByPath(h)) || (PROTECTED_REPOS.some((p) => lower(p) === lower(repo)) && !allowed.has(lower(repo)))
   }
 }
 
