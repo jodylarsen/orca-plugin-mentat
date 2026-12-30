@@ -200,10 +200,12 @@ function stampVersions(files: Map<string, Buffer>): void {
     if (!raw) continue
     try {
       const manifest = JSON.parse(raw.toString('utf8'))
-      if (typeof manifest?.version !== 'string' || !/^[\w.+-]{1,24}$/.test(manifest.version)) continue
+      if (typeof manifest?.version !== 'string') continue
+      if (!/^[\w.+-]{1,24}$/.test(manifest.version)) throw new Error(`the plugin version ${JSON.stringify(manifest.version.slice(0, 40))} in ${rel} is not 1 to 24 characters of letters, digits, . + - _`)
       files.set(rel, Buffer.from(`${JSON.stringify({ ...manifest, version: `${manifest.version}-${suffix}` }, null, 2)}\n`))
-    } catch {
-      // not JSON: the agent tool will say what is wrong with it
+    } catch (err: unknown) {
+      if (err instanceof SyntaxError) continue // not JSON: the agent tool will say what is wrong with it
+      throw err
     }
   }
 }

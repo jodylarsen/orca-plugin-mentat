@@ -133,6 +133,12 @@ describe('agent plugin copy: the tree', () => {
     assert.match(res.version, /^0\.10\.123-t[0-9a-f]{12}$/)
   })
 
+  it('refuses a source version it cannot stamp, with a message, instead of leaving the copy unstamped', () => {
+    const source = sourceTree()
+    put(source, 'mentat/plugin.json', `{"name":"mentat","version":"1.2.3-${'a'.repeat(30)}"}`)
+    assert.throws(() => wantedTree(source, null, nodeTreeFs), /is not 1 to 24 characters/)
+  })
+
   it('removes a file and a folder that are gone from the source', () => {
     const source = sourceTree()
     const stable = path.join(tempDir(), 'agent-plugin')

@@ -304,6 +304,24 @@ describe('agent plugins: start-up', () => {
     assert.equal(state.antigravity?.status, 'installed')
   })
 
+  it('after a failed Claude refresh, the next start runs the whole install and then holds the new tree', async () => {
+    const w = world({ found: ['claude'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    const before = stored(w).claude?.treeHash
+    put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+    w.answer.fn = (_executable, args) => (args[1] === 'update' ? fail('lock held') : undefined)
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(stored(w).claude?.status, 'failed')
+    assert.equal(stored(w).claude?.treeHash, '', 'a failed run keeps no hash, so the next start tries again')
+    w.calls.length = 0
+    w.answer.fn = () => undefined
+    const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(w.calls.length, 4, 'the whole install, which also updates')
+    assert.equal(stored(w).claude?.status, 'installed')
+    assert.notEqual(stored(w).claude?.treeHash, before)
+    assert.equal(stored(w).claude?.treeHash, out.tree?.treeHash)
+  })
+
   it('tries a failed install again on the next start, with the whole install', async () => {
     const w = world({ found: ['codex'] })
     w.answer.fn = (_executable, args) => (args[1] === 'add' ? fail('boom') : undefined)
