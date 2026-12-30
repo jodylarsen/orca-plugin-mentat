@@ -440,10 +440,10 @@ function decideAtStart(prev: AgentPluginRecord | undefined, executable: string |
   return { record, steps, executable, refresh }
 }
 
-/** A record after commands that went well: where the plugin is seen now, and nowhere when it is not seen. */
+/** A record after commands that went well, with where the plugin is seen now (`seenIn`). */
 function withSeen(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord): AgentPluginRecord {
-  const { toolRecord: _before, ...rest } = record
-  return { ...rest, ...seenIn(setup, id) }
+  const { toolRecord: before, ...rest } = record
+  return { ...rest, ...seenIn(setup, id, before) }
 }
 
 function toolRecordOf(setup: AgentPluginSetup, id: AgentPluginAgentId): ToolRecord {
@@ -454,9 +454,15 @@ function toolRecordOf(setup: AgentPluginSetup, id: AgentPluginAgentId): ToolReco
   }
 }
 
-/** Where the plugin was seen in the tool's own record after an install, for the next refresh to compare with. */
-function seenIn(setup: AgentPluginSetup, id: AgentPluginAgentId): { toolRecord?: string } {
+/**
+ * Where the plugin is seen in the tool's own record after an install, for the next refresh to
+ * compare with: nowhere when it is not seen. A record that cannot be read says neither, so where
+ * the plugin was seen `before` stays known and a removal there is still noticed once the record can
+ * be read again.
+ */
+function seenIn(setup: AgentPluginSetup, id: AgentPluginAgentId, before: string | undefined): { toolRecord?: string } {
   const seen = toolRecordOf(setup, id)
+  if (seen.state === 'unreadable') return before ? { toolRecord: before } : {}
   return seen.path && (seen.state === 'present' || seen.state === 'disabled') ? { toolRecord: seen.path } : {}
 }
 
@@ -611,7 +617,7 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
       const problem = await runSteps(setup, agent, executable, steps)
       record = problem
         ? { ...blank, found: true, executable, status: 'failed', detail: problem, at, ...seen }
-        : { found: true, executable, status: 'installed', treeHash: copy.treeHash, pluginVersion: copy.version, hasTools: copy.hasTools, detail: '', at, ...seenIn(setup, id) }
+        : { found: true, executable, status: 'installed', treeHash: copy.treeHash, pluginVersion: copy.version, hasTools: copy.hasTools, detail: '', at, ...seenIn(setup, id, before) }
     }
     // Pressing Install takes back an earlier Remove, also when the install failed: the next start tries again.
     const stored = changeState(setup, (state) => ({ ...state, [id]: record }), id)
