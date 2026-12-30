@@ -15,6 +15,7 @@ No agent needs the rules in its own instructions: the tool states the next step.
 | Stances | Up to 8 named instructions. Each one that is on is put in front of the reviewers' prompt. | Break it; Claims against evidence; Attacker; What it broke; Silent failure; The other path |
 | Extra instructions | Free text for every reviewer, after the stances. | empty |
 | Whole-PR rounds | Rounds that review the whole pull request. Every later head gets a delta review. | 3 |
+| Delta reviews | Delta reviews of one pull request, or of one line of work (1 to 20). When the last one still has findings, the owner decides; no later head is reviewed before that. | 5 |
 | What blocks | Severities that must be fixed, for three stages: rounds before the last, the last whole-PR round, delta reviews. | all; Critical and High; Critical and High |
 
 Critical blocks at every stage and cannot be switched off. A finding that does not block is
@@ -48,7 +49,8 @@ delta review a finding blocks only when it is in the changed lines.
 4. **The next step.** After the verdict the tool prints one line starting `NEXT: `, built
    from the process's own numbers and severities: fix everything and review the new head;
    or this was the last whole-PR round, fix the blocking severities, file the rest, then
-   run a delta review from this head; or, after a delta review, what blocks there. A clean
+   run a delta review from this head; or, after a delta review, what blocks there; or,
+   after the last delta review, that the decision is the owner's (see below). A clean
    verdict counts for the reviewed head only, and a clean delta review is to be named in
    the merge note.
 
@@ -56,6 +58,45 @@ The tool does not sort findings by severity itself. The reviewers' answers are p
 merge must not rest on parsing them: the session that asked reads the findings and follows
 the `NEXT` line. A design review (`--branch`) gets the stances and the reviewer rules but
 has its own round count and no `NEXT` line.
+
+## The cap on delta reviews
+
+Delta reviews do not go on for ever. The process holds a number of them (`deltaReviewCap`,
+default 5), and the tool counts them as it counts whole-PR rounds: the distinct heads with a
+delta review in which every reviewer gave a review, plus the head under review
+(`deltaRound`; for a work review `WorkHistory.deltaRound`, over the runs that count). A
+second run on a head already reviewed is the same delta review again, and a run that ended
+in an error is none, so both can be repeated. On a pull request every delta review counts,
+also after a whole review in between (`--whole-after-cap`, or a rewritten history). In a
+work review the count starts again with the whole rounds when the base moves.
+
+- **At the cap.** When the delta review that just ran is the last one and it is not clean,
+  the `NEXT` line does not say "fix and review again". It says which severities block in
+  the changed lines and, if there is such a finding, to put the decision to the owner:
+  merge and file the finding as a follow-up, fix it and review once more, or hold the pull
+  request. The session gives the owner the finding, its failure scenario and whether it can
+  occur in the shipped program. Other findings are filed as before. A clean review at the
+  cap needs no decision.
+- **Past the cap.** A delta review of a further head is refused before the CI wait and the
+  reviewers (exit 4, verdict `cannot-run` in a result file), in every flow: `--delta-from`,
+  `--auto-delta` and `--work`. The refusal repeats that the decision is the owner's. Nothing
+  is written, so an earlier verdict stands.
+- **The owner's "fix it and review once more".** `--delta-after-cap` (the argument
+  `delta_after_cap` of the MCP tool `review_work`) lets one head through. The count goes by
+  heads, so the next head is refused again, and a review past the cap that is not clean
+  ends with the same `NEXT` line: back to the owner.
+
+Why a refusal, and not a review with a warning: the whole-round cap can leave the choice to
+the tool, because there is something else to run (a delta review). Past the delta cap there
+is nothing else to run, only a decision that is not the session's. A tool that went on
+reviewing would let a session that reads no `NEXT` line fix and review without end, and
+merge on the first clean result without the owner. Refusing costs no reviewer call and gives
+such a session nothing to merge on. The flag is what the session says about the owner's
+choice; the tool cannot check it, as it cannot check `--whole-after-cap`. What it does
+ensure is that one statement buys one review of one head.
+
+The limit is read part by part like the others: a stored file from before it existed has no
+`deltaReviewCap`, gets the default and is not a file with a problem.
 
 ## Work reviews and reviews the tool picks itself
 
@@ -84,7 +125,8 @@ exists. The same process applies, with two differences.
   whole diff from the merge base to the head. Past the cap it reviews only the changes since
   the head reviewed last among the runs that count. With none (the history was rewritten,
   the base moved, another base was named, another line of work) it reviews the whole diff, under the rules of
-  the round it is then on. It never stops and asks for a flag.
+  the round it is then on. For that choice it never stops and asks for a flag; the one
+  thing it stops for is the cap on delta reviews, above.
 - **A clean result names what it covers.** The `NEXT` line of a clean work review names
   the base ref and the merge base, and the result (`--result-file`, `review_result`) carries
   `head`, `base`, `baseRef`, `fromHead` and `scope`, so that a clean review against one base
@@ -106,6 +148,13 @@ rounds and an unbroken chain of delta reviews back to the last of them (`deltaCo
 `src/pr-review-process.ts`; the tool `pr_open` asks the same function). "Enough" is the process's round cap, passed in by
 `src/driver-wiring.ts`, and both sides count the same rounds. So the tool never sends a
 pull request to delta reviews that the driver would then not accept.
+
+The cap on delta reviews is not passed to the driver, and need not be. It changes no fact the
+driver reads: which runs exist, their verdicts, and whether a delta review may stand for a
+whole one (`deltaCounts`) are as before, and a review the owner allowed past the cap counts
+like any other. The driver also does not send a session into the loop the cap ends: it has a
+limit of its own on heads whose review had findings, delta reviews included
+(`maxReviewRounds`, 3), and at that limit it stops asking for fixes and tells the owner.
 
 ## Storage and trust
 
