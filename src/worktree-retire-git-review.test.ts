@@ -290,6 +290,33 @@ describe('readGitView of a detached review worktree', () => {
     }
   })
 
+  it('keeps an annotated tag that a pseudoref other than FETCH_HEAD names, and counts one that only FETCH_HEAD names through its commit only', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const dir = g(fresh, 'rev-parse', '--absolute-git-dir')
+    execFileSync('git', [...ID, 'tag', '-a', '-m', 'v', 'pseudo-tag-1', commits.two], { cwd: fresh, stdio: 'pipe' })
+    const tagObject = g(fresh, 'rev-parse', 'refs/tags/pseudo-tag-1')
+    g(fresh, 'tag', '-d', 'pseudo-tag-1')
+    // a tag object only ORIG_HEAD holds is lost with the worktree
+    fs.writeFileSync(path.join(dir, 'ORIG_HEAD'), `${tagObject}\n`)
+    try {
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+    } finally {
+      fs.rmSync(path.join(dir, 'ORIG_HEAD'))
+    }
+    // a tag of a commit that only the fetch names is unkept too
+    const lone = g(fresh, 'commit-tree', g(fresh, 'rev-parse', 'HEAD^{tree}'), '-p', tip, '-m', 'only fetched')
+    execFileSync('git', [...ID, 'tag', '-a', '-m', 'v', 'pseudo-tag-2', lone], { cwd: fresh, stdio: 'pipe' })
+    const loneTag = g(fresh, 'rev-parse', 'refs/tags/pseudo-tag-2')
+    g(fresh, 'tag', '-d', 'pseudo-tag-2')
+    fs.writeFileSync(path.join(dir, 'FETCH_HEAD'), `${loneTag}\tnot-for-merge\ttag 'pseudo-tag-2' of /gone\n`)
+    try {
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+    } finally {
+      fs.rmSync(path.join(dir, 'FETCH_HEAD'))
+    }
+  })
+
   it('cannot tell when the existence check of a private object fails for another reason than a missing object', async () => {
     const fresh = wt('d-fresh')
     const tip = tipOf('d-fresh')

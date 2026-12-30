@@ -134,8 +134,10 @@ const REV_LIST_CHUNK = 300
 const MAX_PSEUDO_REF_BYTES = 512 * 1024
 
 /** The objects the worktree's own pseudorefs (ORIG_HEAD and the like, one set for each worktree) name; null when one cannot be read. */
-async function pseudoRefObjects(git: GitRunner, cwd: string): Promise<Set<string> | null> {
+async function pseudoRefObjects(git: GitRunner, cwd: string): Promise<{ all: Set<string>; fetchedOnly: Set<string> } | null> {
   const found = new Set<string>()
+  const fetched = new Set<string>()
+  const others = new Set<string>()
   for (const name of PSEUDO_REFS) {
     const printed = await out(git, cwd, ['rev-parse', '--git-path', name])
     if (printed === null || printed.replace(/\r?\n$/, '') === '') return null
@@ -146,10 +148,11 @@ async function pseudoRefObjects(git: GitRunner, cwd: string): Promise<Set<string
       const sha = /^[0-9a-f]{40,64}(?=$|[\s\t])/.exec(line)?.[0]
       if (sha === undefined) return null
       found.add(sha)
+      ;(name === 'FETCH_HEAD' ? fetched : others).add(sha)
       if (found.size > MAX_PSEUDO_OBJECTS) return null
     }
   }
-  return found
+  return { all: found, fetchedOnly: new Set([...fetched].filter((x) => !others.has(x))) }
 }
 
 async function refLogCommits(git: GitRunner, cwd: string, ref: string): Promise<Set<string> | null> {
@@ -190,7 +193,7 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
   const fromPrivateLogs = new Set<string>()
   const pseudo = await pseudoRefObjects(git, cwd)
   if (pseudo === null) return null
-  for (const sha of pseudo) all.add(sha)
+  for (const sha of pseudo.all) all.add(sha)
   for (const [, sha] of privateRefs) all.add(sha)
   for (const [name] of privateRefs) {
     const rl = await refLogCommits(git, cwd, name)
@@ -215,7 +218,7 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
   }
   // An annotated tag in a pseudoref (a fetch writes them) counts through the commit it points to; any other non-commit there is unkept.
   const walk = new Set<string>(shas)
-  for (const sha of pseudo) {
+  for (const sha of pseudo.all) {
     const there = await git(cwd, ['cat-file', '-e', sha], { timeoutMs: 30_000 })
     if (there.code === 1) continue
     if (there.code !== 0) return null
@@ -223,10 +226,14 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
     if (kind.code !== 0) return null
     const type = kind.stdout.trim()
     if (type === 'commit') continue
-    if (type !== 'tag') return true
-    const peeled = await git(cwd, ['rev-parse', '--verify', '--quiet', `${sha}^{commit}`], { timeoutMs: 30_000 })
-    if (peeled.code !== 0 || !SHA_RE.test(peeled.stdout.trim())) return true
-    walk.add(peeled.stdout.trim())
+    // Only what a fetch wrote, and nothing else names, may count through its commit: another pseudoref holding a tag keeps the tag itself.
+    if (type !== 'tag' || !pseudo.fetchedOnly.has(sha)) return true
+    const target = await git(cwd, ['rev-parse', '--verify', '--quiet', `${sha}^{}`], { timeoutMs: 30_000 })
+    if (target.code !== 0 || !SHA_RE.test(target.stdout.trim())) return null
+    const targetType = await git(cwd, ['cat-file', '-t', target.stdout.trim()], { timeoutMs: 30_000 })
+    if (targetType.code !== 0) return null
+    if (targetType.stdout.trim() !== 'commit') return true
+    walk.add(target.stdout.trim())
     walk.delete(sha)
   }
   if (walk.size === 0) return false

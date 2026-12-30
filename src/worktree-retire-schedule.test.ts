@@ -113,6 +113,17 @@ describe('the scheduled run', () => {
     assert.match(String(s.errors[0]), /refused by Orca/)
   })
 
+  it('tells a failure again when it comes back after a run with nothing due', async () => {
+    const s = setup({ rmFails: true, noFiles: true })
+    await s.handler.runScheduled()
+    assert.equal(s.errors.length, 1)
+    fs.rmSync(s.recordDir, { recursive: true, force: true })
+    assert.match((await s.handler.runScheduled()).message, /no review worktree is due/)
+    writeReviewRecord(s.recordDir, { worktreePath: s.wtPath, repo: 'ocuio', pr: '1', head: TIP, outDir: '/out', gitDir: path.join(s.home, 'admin', 'review-1'), marker: 'a1'.repeat(16) }, NOW.getTime() - 40 * HOUR)
+    await s.handler.runScheduled()
+    assert.equal(s.errors.length, 2)
+  })
+
   it('waits for the quiet time set in the setting', async () => {
     const quiet = setup({ quietHours: () => 72 })
     assert.equal((await quiet.handler.runScheduled()).retired, 0)
