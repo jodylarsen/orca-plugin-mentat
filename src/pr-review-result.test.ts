@@ -163,6 +163,9 @@ describe('result file: what a run leaves', () => {
     stop()
     assert.equal(lastHeartbeat(file), 1_700_000_000_000)
     assert.match(fs.readFileSync(file + HEARTBEAT_SUFFIX, 'utf8'), new RegExp(`^${process.pid} 1700000000000\n$`))
+    let now = 1_700_000_004_000
+    startHeartbeat(file, () => now++)()
+    assert.equal(lastHeartbeat(file), 1_700_000_004_001, 'it says so once more when it stops')
     fs.writeFileSync(file + HEARTBEAT_SUFFIX, 'garbage')
     assert.equal(lastHeartbeat(file), null)
   })
@@ -182,7 +185,7 @@ describe('result file: the shell entry', () => {
     assert.ok(Math.abs(Date.now() - finishedAt) < 60_000, 'it says when it finished')
     assert.deepEqual({ ...rest, detail: '' }, { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: '', ...NOTHING })
     assert.match((read as { result: RunResultFile }).result.detail ?? '', /--base "--output=\/tmp\/x": the base must be a branch, tag or commit id/)
-    assert.equal(fs.existsSync(file + HEARTBEAT_SUFFIX), false, 'the alive file goes when the result is there')
+    assert.ok(Math.abs((lastHeartbeat(file) ?? 0) - finishedAt) < 2_000, 'the alive file stays and says when the run ended, for a result that is lost later')
   })
 
   it('leaves a result when the settings cannot be read, and none when no result file is asked for', () => {
@@ -193,7 +196,7 @@ describe('result file: the shell entry', () => {
     assert.match((readResultFile(file) as { result: RunResultFile }).result.detail ?? '', /cannot read .*missing\.json/)
     const plain = runCli(['--work', '--repo-dir', dir, '--config', path.join(dir, 'missing.json')])
     assert.equal(plain.status, EXIT.cannotRun)
-    assert.deepEqual(fs.readdirSync(dir), ['result.json'])
+    assert.deepEqual(fs.readdirSync(dir), ['result.json', 'result.json.alive'])
   })
 
   it('removes the result of an earlier run before it starts, so that a run that is killed leaves none', { skip: process.platform === 'win32' ? 'needs a named pipe' : false, timeout: 60_000 }, async () => {

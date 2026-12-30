@@ -8,7 +8,7 @@ import path from 'node:path'
 import type { ReviewFact } from './pr-body.ts'
 import { RESULT_FILE, RUN_ID_RE, STALE_MS, readRun, runsRoot } from './pr-review-mcp.ts'
 import { deltaCounts, readReviewProcessFile, reviewedRuns, workRuns, type ReviewedRun } from './pr-review-process.ts'
-import { HEAD_SUFFIX, lastHeartbeat, readResultFile, readReviewedHead, type RunResultFile } from './pr-review-result.ts'
+import { HEARTBEAT_MS, lastHeartbeat, readResultFile, readReviewedHead, type RunResultFile } from './pr-review-result.ts'
 import { VERDICT_FILE, readVerdictFile } from './pr-review.ts'
 
 const owed = (reason: string): ReviewFact => ({ state: 'owed', reason })
@@ -44,8 +44,9 @@ interface UnknownReview {
   runId: string
   /** Whether it is certain that it is a review of this commit; false when its folder does not say of which. */
   isOfHead: boolean
-  hasResult: boolean
-  /** The latest it can have ended; Infinity while it may still be running. */
+  /** Why its outcome is not known. `no-end`: it left no result and nothing says when it ended. */
+  why: 'unreadable' | 'no-result' | 'no-end'
+  /** The latest it can have ended; Infinity while it may still be running, and when nothing says. */
   endedAt: number
 }
 
@@ -60,13 +61,22 @@ const modifiedAt = (file: string): number => {
 /**
  * The run in this folder when it reached the reviewers and has no result that can be read, unless it
  * reviewed another commit. A run without a result that names no commit never had a reviewer start.
+ * One without a result is never dated to its start: only its last sign of life says when it ended.
  */
-function unknownReview(runId: string, file: string, isMissing: boolean, head: string, now: number): UnknownReview | null {
+function unknownReview(runId: string, file: string, isMissing: boolean, lastSign: number | null, head: string, now: number): UnknownReview | null {
   const reviewed = readReviewedHead(file)
   if (reviewed.ok ? reviewed.head !== head : isMissing && reviewed.missing) return null
-  if (!isMissing) return { runId, isOfHead: reviewed.ok, hasResult: true, endedAt: modifiedAt(file) }
-  const lastSign = lastHeartbeat(file) ?? modifiedAt(file + HEAD_SUFFIX)
-  return { runId, isOfHead: reviewed.ok, hasResult: false, endedAt: now - lastSign <= STALE_MS ? Infinity : lastSign }
+  const isOfHead = reviewed.ok
+  if (!isMissing) return { runId, isOfHead, why: 'unreadable', endedAt: modifiedAt(file) }
+  if (lastSign === null) return { runId, isOfHead, why: 'no-end', endedAt: Infinity }
+  return { runId, isOfHead, why: 'no-result', endedAt: now - lastSign <= STALE_MS ? Infinity : lastSign + HEARTBEAT_MS }
+}
+
+/** The result of a run and its last sign of life. A result that is missing is looked for again after the sign was read: the run can end between the two. */
+function readOutcome(file: string): { read: ReturnType<typeof readResultFile>; lastSign: number | null } {
+  const first = readResultFile(file)
+  const lastSign = lastHeartbeat(file)
+  return { read: !first.ok && first.missing ? readResultFile(file) : first, lastSign }
 }
 
 function reviewsOnRecord(stateDir: string, head: string, now: number): { finished: FinishedReview[]; unknown: UnknownReview[] } {
@@ -75,22 +85,23 @@ function reviewsOnRecord(stateDir: string, head: string, now: number): { finishe
   const unknown: UnknownReview[] = []
   for (const runId of runIds(root)) {
     const file = path.join(root, runId, RESULT_FILE)
-    const read = readResultFile(file)
+    const { read, lastSign } = readOutcome(file)
     if (read.ok) {
       // A run that broke after its reviewers started leaves a result without a commit.
       const reviewed = read.result.head === null ? readReviewedHead(file) : null
       if ((reviewed?.ok ? reviewed.head : read.result.head) === head) finished.push({ runId, finishedAt: read.result.finishedAt ?? null, repository: read.result.repository ?? readRun(path.join(root, runId))?.repository ?? null, result: read.result })
       continue
     }
-    const review = unknownReview(runId, file, read.missing, head, now)
+    const review = unknownReview(runId, file, read.missing, lastSign, head, now)
     if (review) unknown.push(review)
   }
   return { finished, unknown }
 }
 
-function unknownText({ runId, isOfHead, hasResult }: UnknownReview): string {
+function unknownText({ runId, isOfHead, why }: UnknownReview): string {
   if (!isOfHead) return `the result of review run ${runId} cannot be read, and its folder does not say which commit it reviewed, so it may be a review of this one. The owner looks at that folder below pr-review/mcp-runs in the state folder and removes it`
-  return `a review of this commit (run ${runId}) has ${hasResult ? 'a result that cannot be read' : 'left no result: it is still running, or it was stopped'}, so what it found is not known. Only a clean review that finishes after it counts`
+  if (why === 'no-end') return `a review of this commit (run ${runId}) has left no result, and nothing says when it ended, so what it found is not known and no other review can be told to be later. The owner looks at that folder below pr-review/mcp-runs in the state folder and removes it`
+  return `a review of this commit (run ${runId}) has ${why === 'unreadable' ? 'a result that cannot be read' : 'left no result: it is still running, or it was stopped, or its result was removed'}, so what it found is not known. Only a clean review that finishes after it counts`
 }
 
 /**

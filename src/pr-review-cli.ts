@@ -4,12 +4,11 @@
  * Node (22.18+ / 23.6+, which strips types natively) with --use-system-ca, so
  * forges behind an internal CA in the OS trust store work, and passes --config.
  */
-import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { applyReviewProcess, readReviewProcessFile } from './pr-review-process.ts'
-import { HEARTBEAT_SUFFIX, clearResultFile, resultFileArg, resultOf, startHeartbeat, writeResultFile, writeReviewedHead, type FinishedRun } from './pr-review-result.ts'
+import { clearResultFile, resultFileArg, resultOf, startHeartbeat, writeResultFile, writeReviewedHead, type FinishedRun } from './pr-review-result.ts'
 import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
 
 /** How a run ended, for the exit code and the result file. */
@@ -80,11 +79,11 @@ async function main(argv: string[]): Promise<number> {
     process.stderr.write(`cannot review: ${describeError(err)}\n`)
     outcome = { exitCode: EXIT.cannotRun, detail: describeError(err) }
   }
+  // The last sign of life stays: it says when this run ended should its result be lost.
   stopHeartbeat()
   if (!resultFile) return outcome.exitCode
   try {
     writeResultFile(resultFile, { ...resultOf(outcome), finishedAt: Date.now() })
-    fs.rmSync(resultFile + HEARTBEAT_SUFFIX, { force: true })
     return outcome.exitCode
   } catch (err) {
     process.stderr.write(`cannot write --result-file ${resultFile}: ${describeError(err)}\n`)

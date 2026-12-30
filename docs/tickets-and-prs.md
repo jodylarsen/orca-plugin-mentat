@@ -99,7 +99,10 @@ one line they become. Code reads the rest:
   A review whose **outcome is not known** is never left out. The review tool writes the commit into the run folder
   (`result.json.head`) right before the first reviewer starts. So a run whose result is damaged or missing, but that
   has this commit there, counts as an unknown review: a clean one counts only when it finished after it (after the damaged file
-  was last written, or after the run's last sign of life; a run that gave one in the last ten minutes may still be running). A damaged
+  was last written, or after the run's last sign of life (`result.json.alive`) and the five seconds between two of them; a run that
+  gave one in the last ten minutes may still be running). The review tool gives a last sign when it ends and leaves the file there. A run
+  without a result is never dated to its start: when that sign is missing too, nothing says when it ended, and no commit it
+  reviewed counts as reviewed until the owner has removed that folder or it is seven days old. A damaged
   result in a folder that names no commit may be about any, so no commit counts as reviewed until the owner has removed that
   folder or it is seven days old. A run that has neither a result nor a commit reached no reviewer and is no review. A verdict cannot be given as an argument.
 

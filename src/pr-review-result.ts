@@ -4,6 +4,7 @@
  * reviewed anything. It is what another program reads (the MCP server of pr-review-mcp.ts), so
  * that nothing has to parse the printed text. While the run goes on, `FILE.alive` is rewritten
  * every few seconds: a reader that finds no result tells a run that still works from one that died.
+ * It is written once more when the run ends, and stays: it says when that was, whatever becomes of the result.
  * `FILE.head` is written once, before the first reviewer starts, and stays: it names the commit under
  * review, so that a result that is lost or damaged can still be told to be about that commit.
  *
@@ -274,7 +275,10 @@ export function resultFileArg(argv: readonly string[]): string | undefined {
   return value !== undefined && value !== '' && !value.startsWith('--') ? value : undefined
 }
 
-/** Rewrite `<file>.alive` now and every `HEARTBEAT_MS` until the returned function is called. Failures are ignored: the file is a hint. */
+/**
+ * Rewrite `<file>.alive` now and every `HEARTBEAT_MS` until the returned function is called, which writes it a last time.
+ * Failures are ignored: a reader that finds no time there takes the end of the run for unknown.
+ */
 export function startHeartbeat(file: string, now: () => number = Date.now): () => void {
   const alive = file + HEARTBEAT_SUFFIX
   const beat = () => {
@@ -288,7 +292,10 @@ export function startHeartbeat(file: string, now: () => number = Date.now): () =
   beat()
   const timer = setInterval(beat, HEARTBEAT_MS)
   timer.unref()
-  return () => clearInterval(timer)
+  return () => {
+    clearInterval(timer)
+    beat()
+  }
 }
 
 /** When the run last said it was alive (ms since the epoch), or null when it never did. */

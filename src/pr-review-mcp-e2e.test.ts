@@ -200,7 +200,7 @@ describe('mentat MCP server: end to end with real processes', { skip: process.pl
     // One folder per head: the newest run on the second head, the clean one, is what it holds now.
     assert.deepEqual(heads, [`${head1} clean feat/x origin/main`, `${head2} clean feat/x origin/main`].sort())
     const runDir = path.join(stateDir, 'pr-review', 'mcp-runs', second.runId)
-    assert.deepEqual(fs.readdirSync(runDir).sort(), ['context.txt', 'output.log', 'result.json', 'result.json.head', 'run.json'])
+    assert.deepEqual(fs.readdirSync(runDir).sort(), ['context.txt', 'output.log', 'result.json', 'result.json.alive', 'result.json.head', 'run.json'])
     assert.equal(fs.readFileSync(path.join(runDir, 'result.json.head'), 'utf8'), `${head2}\n`, 'the commit is on record beside the result')
     assert.match(fs.readFileSync(path.join(runDir, 'output.log'), 'utf8'), /VERDICT FINDINGS local\/repo branch feat\/x /)
     assert.equal(fs.statSync(runDir).mode & 0o777, 0o700)
@@ -303,5 +303,53 @@ describe('mentat MCP server: end to end with real processes', { skip: process.pl
       forge.closeAllConnections()
       forge.close()
     }
+  })
+
+  it('lets no clean review that ended before it stand for a finished review whose result is lost', { timeout: 240_000 }, async () => {
+    const root = tempDir()
+    const stateDir = path.join(root, 'state')
+    const repoDir = path.join(root, 'repo')
+    fs.mkdirSync(stateDir)
+    fs.mkdirSync(repoDir)
+    // A reviewer that takes a while, so that another review can end while this one runs.
+    const stub = path.join(root, 'claude-stub')
+    fs.writeFileSync(stub, STUB.replace("process.stdin.on('end', () => {", "process.stdin.on('end', async () => {\n  await new Promise((r) => setTimeout(r, 2000))"), { mode: 0o755 })
+    const configPath = path.join(stateDir, 'pr-review.json')
+    fs.writeFileSync(configPath, JSON.stringify({ version: 1, cli: null, settings: { prReviewClaudeCommand: stub } }))
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repoDir, env, encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    git('remote', 'add', 'origin', 'git@github.com:Acme/app.git')
+    fs.writeFileSync(path.join(repoDir, 'a.ts'), 'export const a = 1\n')
+    git('add', '--all')
+    git('commit', '-q', '-m', 'base')
+    git('checkout', '-q', '-b', 'feat/z')
+    fs.writeFileSync(path.join(repoDir, 'a.ts'), 'export const a = 0 // BUG_MARKER\n')
+    git('commit', '-q', '-am', 'change')
+
+    const client = startServer(configPath)
+    const done = await review(client, repoDir, 'Sets a to 0.', { base: 'main' })
+    assert.equal(done.verdict, 'findings', JSON.stringify(done))
+    assert.equal(await client.close(), 0)
+
+    const runsDir = path.join(stateDir, 'pr-review', 'mcp-runs')
+    const file = path.join(runsDir, done.runId, 'result.json')
+    const lost = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const began = fs.statSync(`${file}.head`).mtimeMs
+    const between = Math.round((began + lost.finishedAt) / 2)
+    /** Another review of the same commit, clean, that ended at this time. */
+    const cleanAt = (runId: string, finishedAt: number): void => {
+      fs.mkdirSync(path.join(runsDir, runId))
+      fs.copyFileSync(path.join(runsDir, done.runId, 'run.json'), path.join(runsDir, runId, 'run.json'))
+      fs.writeFileSync(path.join(runsDir, runId, 'result.json'), JSON.stringify({ ...lost, exitCode: 0, verdict: 'clean', answers: [], finishedAt }))
+    }
+    const later = lost.finishedAt + 20 * 60_000
+    const fact = () => reviewOfHead(stateDir, 'github.com/acme/app', done.head, { covers: async () => true, isAncestor: async () => true }, later)
+    cleanAt('1'.repeat(32), between)
+    assert.match(((await fact()) as { reason: string }).reason, /ended with findings/)
+    fs.rmSync(file)
+    assert.match(((await fact()) as { reason?: string }).reason ?? 'clean', new RegExp(`run ${done.runId}\\) has left no result`))
+    cleanAt('2'.repeat(32), lost.finishedAt + 60_000)
+    assert.equal((await fact()).state, 'clean', 'one that ended after it counts')
   })
 })

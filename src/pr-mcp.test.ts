@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import * as fs from 'node:fs'
+import nodeFs, * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -237,6 +237,40 @@ describe('pr_body', () => {
     // One that ended before it had a commit reviewed nothing.
     fs.rmSync(path.join(dir, 'result.json.head'))
     assert.equal((await s.build()).review, 'clean')
+  })
+
+  it('never dates a review whose result is lost to its start: without a sign of when it ended it blocks every clean one', async () => {
+    const s = setup()
+    const dir = path.join(runsRoot(s.stateDir), s.reviewed('findings', { startedAt: 10_000 }))
+    fs.rmSync(path.join(dir, 'result.json'))
+    fs.utimesSync(path.join(dir, 'result.json.head'), new Date(10_000), new Date(10_000))
+    s.reviewed('clean', { startedAt: 20_000 })
+    s.clock.now = 60 * 60_000
+    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+1\) has left no result, and nothing says when it ended.* removes it/)
+    fs.writeFileSync(path.join(dir, 'result.json.alive'), 'garbage')
+    assert.match((await s.build()).review, /nothing says when it ended/)
+    // The last sign of life can be one interval older than the end.
+    fs.writeFileSync(path.join(dir, 'result.json.alive'), '1 16000\n')
+    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+1\) has left no result/)
+    fs.writeFileSync(path.join(dir, 'result.json.alive'), '1 14000\n')
+    assert.equal((await s.build()).review, 'clean')
+  })
+
+  it('looks for a missing result once more after the sign of life, because the review can end between the two', async (t) => {
+    const s = setup()
+    const file = path.join(runsRoot(s.stateDir), s.reviewed('findings', { startedAt: 10_000, finishedAt: 40_000 }), 'result.json')
+    fs.writeFileSync(`${file}.alive`, '1 20000\n')
+    s.reviewed('clean', { startedAt: 30_000 })
+    s.clock.now = 60 * 60_000
+    const result = fs.readFileSync(file, 'utf8')
+    fs.rmSync(file)
+    const read = nodeFs.readFileSync
+    t.mock.method(nodeFs, 'readFileSync', ((name: string, ...rest: [BufferEncoding]) => {
+      const text = read(name, ...rest)
+      if (name === `${file}.alive`) nodeFs.writeFileSync(file, result)
+      return text
+    }) as typeof read)
+    assert.match((await s.build()).review, /^owed: the newest review of this commit \(run 0+1\) ended with findings/)
   })
 
   it('counts a review measured from the tip of the base branch, as one of a pull request is', async () => {
