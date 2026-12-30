@@ -13,8 +13,8 @@ import { fileURLToPath } from 'node:url'
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', 'agent-plugin')
 const PLUGIN = join(ROOT, 'mentat')
 const SKILLS = join(PLUGIN, 'skills')
-/** The skills that are not adapted from upstream. */
-const OWN_SKILLS = ['review-work', 'tasks']
+/** The skills that are original to this plugin, as NOTICE.md names them; every other one is adapted from upstream. */
+const OWN_SKILLS = ['review-work', 'ask-question', 'cleanup-merged-worktree', 'tasks']
 const FORBIDDEN = ['/home/', 'aihero.dev', 'setup-matt-pocock-skills']
 
 const read = (path: string): string => readFileSync(path, 'utf8')
@@ -37,10 +37,12 @@ function frontmatter(text: string): Map<string, string> | null {
 }
 
 describe('agent plugin tree: skills', () => {
-  it('has the review-work skill and the adapted ones', () => {
+  it('has the original skills and adapted ones', () => {
     const names = skillNames()
     for (const own of OWN_SKILLS) assert.ok(names.includes(own), `no ${own} skill`)
-    assert.ok(names.length > 1, 'no adapted skill')
+    assert.ok(names.some((name) => !OWN_SKILLS.includes(name)), 'no adapted skill')
+    const named = /except ([^]*?), are adapted from/.exec(read(join(PLUGIN, 'NOTICE.md')))?.[1] ?? ''
+    assert.deepEqual([...named.matchAll(/`([\w-]+)`/g)].map((m) => m[1]), OWN_SKILLS)
   })
 
   it('tells an implementing agent to keep its completion criteria with the tasks skill, and the tasks skill to name every task tool', () => {
