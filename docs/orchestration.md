@@ -28,8 +28,10 @@ from Orca's `worker-show`). A result does not free the cap slot or the worktree;
 | 5 | Worker agent and model | The **same launch selection** as the supervisor (`src/launch.ts`, `mentat-launch.json`). |
 | 6 | Run lifetime | **No close.** Orca has no `run-close`; the only related command is `reset` (`--all`, `--tasks` or `--messages`), which Mentat does not use. A Run ends when its tasks settle and stays in Orca's list. |
 | 7 | The goal link | A **goal field in the task store** of `feat/mentat-tasks`: typed, set by the owner, never taken from an agent's `metadata`. The link from a work key to its goal is read from there. The dispatcher therefore depends on that branch landing. |
-| 8 | The Run's coordinator | The **supervisor session** (`findSupervisor`). Mentat passes its handle as `--from` on every orchestration call, so it is the coordinator of every Run Mentat creates. |
-| 9 | Dispatches of one goal | **Any number**, ordered with `--deps` between their tasks, no per-goal cap; the overall and per-repository caps of section 6 still apply. **Under review:** the first design review showed that `--deps` cannot carry an order across PRs (section 6, open question 4). Until the owner confirms the change, the dispatcher creates no cross-task `--deps`. |
+| 8 | The Run's coordinator | The **supervisor session** (`findSupervisor`). Mentat passes its handle as `--from` on every call that takes it, so it is the coordinator of every Run Mentat creates. It is bound to one Run at a time (section 3, binding rule). |
+| 9 | Dispatches of one goal | **Any number**, no per-goal cap; the overall and per-repository caps of section 6 still apply. **No cross-task `--deps`** (owner, 2026-12-30, replacing "ordered with `--deps`"): Orca unblocks a dependent only when its dependency succeeds, so a failed or cancelled task would strand the next one. Order comes from Mentat's own records (a lifecycle record has one dispatch at a time). |
+| 10 | The goal's key | `<tracker>:<id>`, for example `openproject:1309`, `jira:ABC-12`, `linear:ENG-34`; set by the owner in the panel. Work with no goal is shown as unlinked and gets no Run (owner, 2026-12-30). The Run objective carries the key and the title. |
+| 11 | Constants | `prLifecycleSettleMinutes` 15, `DISPATCH_ADOPT_SKEW_SECONDS` 5, `AMBIGUITY_WINDOW_MINUTES` = the dispatch timeout, and the `Mentat-Dispatch:` trailer in every brief: confirmed as proposed (owner, 2026-12-30). They still go into the lifecycle engine's settings table (`docs/pr-lifecycle-engine.md` §11). |
 
 ## 3. What Orca provides, and what Mentat does with it
 
@@ -54,9 +56,17 @@ are version-matched, so an unknown shape fails closed (no dispatch).
 What Orca says a Run is (its orchestration guide and `run-create --help`): a namespace and a home inbox that
 never schedules or places workers. A later `run-create` keeps the earlier Runs, and a command without
 `--run` uses the newest one. A Run has one bound coordinator: `run-create` binds the caller and `run-use`
-binds the named Run and unbinds the caller from every other, so the dispatcher never calls `run-use`. Only
-the coordinating chat can send a follow-up to a finished worker of the Run; any other chat is refused with
-`consumer_fenced`.
+binds the named Run and unbinds the caller from every other. **Binding rule (verified 2026-12-30):** a
+caller bound to Run A that mutates Run B is refused with `consumer_fenced` ("This caller is bound to Run A,
+not Run B. Nothing changed"), and `--run` does not get round it. With one Run per goal and one coordinator,
+the dispatcher therefore calls `run-use --id <goal's Run>` before every group of mutating calls on that Run
+(`task-create`, `task-update`, `worker-start`, `worker-stop`, `send`, `reply`, `gate-*`), and holds a
+**binding lock** (a Node lock file, separate from the dispatch-wide lock of section 5 step 2) from that
+`run-use` to the last mutating call of the group, so two goals' calls never interleave. Reads (`run-show`,
+`task-list`, `worker-list`, `dispatch-show`) need no binding. Every `run-use` unbinds the supervisor from its
+other Runs and raises the Run's `consumer_generation`; a worker's `ask` for such a Run has no bound coordinator
+until the next `run-use` (open question 1). Only the coordinating chat can send a follow-up to a finished
+worker of the Run; any other chat is refused with `consumer_fenced`.
 
 **Which flags each call takes** (checked against `--help` on 2026-12-30). The runner holds this as a table
 and refuses a call it does not list or builds a listed one wrongly:
@@ -67,10 +77,11 @@ and refuses a call it does not list or builds a listed one wrongly:
 | Named by their own id | `run-show --id` (add `--full` to read `coordinator_handle`), `request-show --request`, `dispatch-show --task`, `worker-show` / `worker-read` / `worker-stop --dispatch`, `gate-create --task`, `gate-resolve --id` | No `--run`; the id names the object |
 | Lists | `run-list` (`--limit`, `--cursor`; no `--run`), `gate-list` (`--run` or `--task`) | As listed in `--help`; every list is read to its end through its cursor |
 | Creates a Run | `run-create --objective` | No `--run`; serialized per goal (section 5) |
-| Every call | all of the above | `--from <supervisor handle>` (decision 8) |
+| Mutations and messages | `run-create`, `run-use`, `task-create`, `task-update`, `worker-start`, `worker-stop`, `send`, `reply`, `gate-*` | `--from <supervisor handle>` (decision 8). `run-list` and `run-show` reject `--from` (verified); the runner passes it only to calls whose `--help` lists it |
 
-Whether Orca refuses a call of the second group from a handle that is not the Run's coordinator is not
-verified (open question 1).
+Whether Orca refuses a call of the second group from a handle bound to another Run is covered by the binding
+rule above for `task-update`; the other mutating calls are assumed to behave the same and the first build
+checks each (open question 1).
 
 Verified on the owner's Orca, 2026-12-30, with one throwaway Run (`run_3912a680e31f`, "Mentat design test",
 left in the list because Orca cannot remove a Run):
@@ -82,12 +93,18 @@ left in the list because Orca cannot remove a Run):
   `consumer_generation`; the concise view shows neither.
 - `task-create`, `task-list` and `task-update` accept `--run <id>`, and `task-update --status completed`
   settles a task.
+- Two more throwaway Runs, `run_bdfdc180341d` (A) and `run_60de3ee525b6` (B), were created for the binding
+  test. `run-current` answers the newest Run (B after creating A then B). `run-use --id A` made A current,
+  left A's `coordinator_handle` the caller's and removed it from B (B's `consumer_generation` rose to 2).
+  `task-update` on B from a caller bound to A failed with `consumer_fenced`; after `run-use --id B` it
+  succeeded. `task-list --run B` and `run-show --id B` worked while the caller was bound to A. A
+  `task-create` with no `--run` went to the caller's current Run (B).
 - Orca assigns request ids (the CLI's `--full` output carries one). `--retry-request` takes an id that Orca
   reported with an error. No flag lets the caller choose a request id.
 
 ## 4. Naming and the join to Mentat's records
 
-- **Goal**: the ticket or backlog goal a dispatch serves. Its key is the ticket's id in the tracker that
+- **Goal**: the ticket or backlog goal a dispatch serves. Its key is `<tracker>:<id>` (decision 10) for the ticket in the tracker that
   holds it (OpenProject, Jira or Linear, as `src/supervisor-state.ts` already indexes them). A dispatch with
   no goal is not made (section 5, step 1). No record holds the link from a work key to its goal today: the
   lifecycle record has no ticket field, the lifecycle engine accepts a ticket URL only as unchecked evidence
@@ -136,7 +153,7 @@ left in the list because Orca cannot remove a Run):
   on its first line (the spec is written once, so it names the first attempt); it is **not** an Orca request
   id, because Orca assigns those (section 3) and the CLI offers no way to choose one.
   `docs/pr-lifecycle-engine.md` §6.4 says the key is passed as Orca's request id: that needs the same
-  correction (open question 6).
+  correction (section 11, corrected elsewhere).
 - **Dispatch key**: `prl:<recordKey>:<kind>:<head12>` with `head12` the head **when the Task was created**,
   without series, attempt or step. It is **frozen**: it is stored once, with the Task id, in the dispatch
   record, and it is the one value a worker writes in its commit trailer `Mentat-Dispatch:` (the brief is
@@ -324,7 +341,7 @@ back to decide anything.
   `reserved`, `running`, or terminal `failed` with a worker not yet shown gone or settled (section 5 step 5),
   and one that waits only on a pending display call does not (step 9). It is read from Mentat's own records under the dispatch-wide lock of section 5 step 2, never from
   `worker-list`, so two records becoming eligible together cannot both take the last slot.
-- No cap per goal (decision 9), and **no cross-task `--deps`** until the owner confirms otherwise. A lifecycle
+- No cap per goal and **no cross-task `--deps`** (decision 9). A lifecycle
   record has at most one dispatch at a time (its `dispatch` field), so two dispatches never edit one work key's
   worktree together. Orca unblocks a dependent only when its dependency **succeeds**, so a `--deps` on a task
   that later fails or is cancelled would strand the dependent for good, and a task created while its
@@ -363,6 +380,10 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
 - The runner's flag table (section 3): each listed call is built with the flags of its group, a Run-scoped
   call built without `--run` is refused, a call not in the table is refused, and every call the dispatcher
   module makes (a test over its call sites) is in the table.
+- The binding rule (section 3): every mutating call is preceded by `run-use` for its goal's Run under the
+  binding lock; two goals' groups never interleave; a `consumer_fenced` answer is a pass with no dispatch
+  (never a retry loop, never a second Run); reads are made without `run-use`; `run-list` and `run-show` are
+  built without `--from`.
 - The whole first dispatch for a goal with no stored Run: `run-create`, store, `task-create`, `worker-start`.
 - A fake Orca for the runner, in `src/fixtures/driver-fakes.ts` style: an interruption after each successful
   mutation (Run, task, start) with the response lost, each adopted by reading, never repeated (section 5 step 4);
@@ -445,12 +466,13 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
 - The task store branch is unmerged and its agent-tool behaviour is unverified (`docs/tasks.md` there).
   This design depends on it through `workKeyOf` and, by decision 7, through a new owner-set `goal` field.
   Until that branch lands with the field, no dispatch can name a goal.
-- The supervisor session is every Run's coordinator (decision 8). When it is restarted or replaced, finished
-  workers of the earlier Runs refuse follow-ups (`consumer_fenced`), and it is not known whether Orca also
-  fences `task-update`, `worker-start`, `worker-stop` or `gate-create` from another handle. If it does,
-  every existing Run is stuck until rebound. The way back, `run-use`, binds the named Run and unbinds the
-  caller from every other, so it would give up the other Runs. Unverified (open question 1); the
-  dispatcher starts a new worker in place of a refused follow-up and rebinds nothing.
+- The supervisor session is every Run's coordinator (decision 8) but is bound to one Run at a time, so every
+  mutating group starts with `run-use` under the binding lock (section 3) and each `run-use` unbinds the
+  supervisor from its other Runs. Risks: a worker's `ask` for an unbound Run may wait or be lost; any other
+  orchestration the supervisor does (the owner's own Runs, the driver's `orchestration send`) loses its
+  binding whenever Mentat dispatches; and a restarted supervisor has a new handle, so every older Run is
+  fenced until rebound. Unverified beyond `task-update` (open question 1). The dispatcher starts a new
+  worker in place of a refused follow-up.
 - Orca's own guidance does not authorize an autonomous stop on silence alone. Mentat's stop is a code
   decision on a timeout the owner configured and on the lifecycle engine's facts, and it is followed only
   by what a confirmed stop allows (section 5 step 7).
@@ -459,29 +481,21 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
 
 Answered by the owner on 2026-12-30 and written into section 2: who may dispatch (decision 4), the Run's
 scope and lifetime (decisions 1 and 6), the worker's agent and model (decision 5), the goal link (decision
-7), the coordinator (decision 8) and dispatches per goal (decision 9, now under review).
+7), the coordinator (decision 8), dispatches per goal and no cross-task `--deps` (decision 9), the goal's
+key and what happens to work with no goal (decision 10) and the constants and trailer (decision 11).
 
-Open, because the answers need a choice or a check the owner has not asked for:
+Still open:
 
-1. **Fencing and rebinding.** Which calls Orca refuses from a handle that is not the Run's coordinator
-   (`task-update`, `worker-start`, `worker-stop`, `gate-create`), and whether `run-use` after a supervisor
-   restart unbinds the other Runs, or `--takeover-legacy` moves one Run alone. Needs a test with two
-   throwaway Runs, which cannot be removed afterwards, so ask first.
-2. **Who sets the goal.** How the owner sets a task's `goal` (a panel field, the `tasks` skill, or the CLI)
-   through a path the agent tool cannot use, and whether work with no goal waits for the owner or is shown
-   as unlinked. Decided with the task store's own design on `feat/mentat-tasks`.
-3. **The goal's key.** The tracker id format the `goal` field holds when the three trackers differ
-   (OpenProject numbers, Jira keys, Linear identifiers), and whether the Run objective carries the title.
-4. **Decision 9 and `--deps`.** The owner chose any number of dispatches per goal ordered with `--deps`.
-   Orca unblocks a dependent only when its dependency succeeds, so a failed or cancelled task would strand
-   the next one, and a task created behind an open one cannot start. Recommendation: keep "any number"
-   (a record already has one dispatch at a time), drop the cross-task `--deps`, and order by Mentat's own
-   records. The design follows that until the owner decides.
-5. **The settle period, the trailer and two constants.** `prLifecycleSettleMinutes` (proposed 15) is a new
-   setting, `DISPATCH_ADOPT_SKEW_SECONDS` (proposed 5) and `AMBIGUITY_WINDOW_MINUTES` (proposed: the
-   dispatch timeout) two new constants, and the `Mentat-Dispatch` commit trailer is
-   a new rule in every brief. Both need the owner's confirmation and an
-   entry in the lifecycle engine's settings table (`docs/pr-lifecycle-engine.md` §11).
-6. **Request ids.** `docs/pr-lifecycle-engine.md` §6.4 and the earlier text of this design assumed a
-   deterministic key can be passed as Orca's request id. The CLI has no such flag. The lifecycle design needs
-   the same correction as section 4 here (step keys plus adoption by reading).
+1. **Binding and fencing.** The binding rule (section 3) is verified for `task-update` only. To check in the
+   first build: that `worker-start`, `worker-stop`, `send`, `reply` and `gate-*` are fenced the same way; what
+   a worker's `ask` does while its Run is unbound (is it queued until the next `run-use`, or lost); whether
+   unbinding the supervisor from its other Runs breaks any other orchestration the supervisor does (the owner's
+   own Runs and the driver's `orchestration send` use one handle); and whether a supervisor restart (new
+   terminal handle) needs `run-use --takeover-legacy` for each Run. Not tested: a second caller handle, which
+   would need a second live session.
+2. **Who sets the goal.** The panel is the owner's choice (decision 10). Still to settle with the task store's
+   design on `feat/mentat-tasks`: the exact field name, the owner-only handler, and its validation of the
+   `<tracker>:<id>` form.
+
+Corrected elsewhere: `docs/pr-lifecycle-engine.md` §6.4 assumes a deterministic key can be passed as Orca's
+request id; the CLI has no such flag. The owner chose a separate small docs PR for that correction.
