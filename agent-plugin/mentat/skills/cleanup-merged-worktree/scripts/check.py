@@ -1,0 +1,258 @@
+"""Inspect the current linked checkout. Move only explicitly selected regular files."""
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import stat
+import subprocess
+import sys
+
+def require(condition, reason):
+    if not condition:
+        raise SystemExit(reason)
+
+def git(*args, cwd=None):
+    return subprocess.check_output(["git", "--no-optional-locks", *args], cwd=cwd,
+                                   env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
+
+def paths(*args, cwd=None):
+    return {os.fsdecode(p) for p in git("ls-files", "-z", *args, cwd=cwd).split(b"\0") if p}
+
+def inspect(tip):
+    require(not any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                                              "GIT_COMMON_DIR")), "Unset Git path overrides")
+    root = Path(os.fsdecode(git("rev-parse", "--show-toplevel")[:-1])).resolve()
+    os.chdir(root)
+    records = git("worktree", "list", "--porcelain", "-z").split(b"\0\0")
+    entries = {Path(os.fsdecode(r.split(b"\0")[0][9:])).resolve(): r.split(b"\0")
+               for r in records if r}
+    require(root in entries and root != next(iter(entries)), "Need a linked worktree")
+    mains = [p for p, fields in entries.items() if b"branch refs/heads/main" in fields]
+    require(len(mains) == 1 and mains[0] != root, "Need a distinct main checkout")
+    main = mains[0]
+    require(main == next(iter(entries)), "Main must be the primary checkout, not a linked worktree")
+    require(root not in main.parents and main not in root.parents, "Nested checkouts")
+    for p in (root, main):
+        require(p.is_dir() and not any(f.startswith((b"locked", b"prunable")) for f in entries[p]),
+                f"Unavailable or locked checkout: {p}")
+        require(Path(os.fsdecode(git("rev-parse", "--show-toplevel", cwd=p)[:-1])).resolve() == p,
+                "Checkout mismatch")
+        for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+                     "rebase-apply", "sequencer", "BISECT_START", "index.lock"):
+            require(not (p / os.fsdecode(git("rev-parse", "--git-path", name, cwd=p)[:-1])).exists(),
+                    f"Active operation: {p} {name}")
+    ref = os.fsdecode(git("symbolic-ref", "HEAD")).removesuffix("\n")
+    require(ref.startswith("refs/heads/"), "HEAD is not on a local branch")
+    branch = ref[len("refs/heads/"):]
+    require(branch != "main" and git("symbolic-ref", "HEAD", cwd=main) == b"refs/heads/main\n",
+            "Branch mismatch")
+    head = git("rev-parse", "HEAD").decode().strip()
+    require(not git("status", "--porcelain=v1", "-uno", "--ignore-submodules=none"),
+            "Tracked changes or dirty submodules")
+    require(not any(x[:1].islower() or x.startswith(b"S ") for x in
+                    git("ls-files", "-v", "-z").split(b"\0")), "Hidden index flags")
+    require(not any(x.startswith(b"160000 ") for x in git("ls-files", "-s", "-z").split(b"\0")),
+            "Inspect submodules separately")
+    local = git("rev-parse", "refs/heads/main").decode().strip()
+    if git("remote").strip():
+        require(tip and len(tip) == len(head) and all(c in "0123456789abcdef" for c in tip),
+                "Supply --main-tip with the verified live main SHA")
+    if tip and local != tip:
+        require(subprocess.run(["git", "--no-replace-objects", "cat-file", "-e", f"{tip}^{{commit}}"],
+                               stderr=subprocess.DEVNULL).returncode == 0,
+                "The live main commit is not in this repository: fetch main, then run this again")
+        def ancestor(a, b):
+            code = subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", a, b]).returncode
+            require(code in (0, 1), "git could not compare local main with the live main")
+            return code == 0
+        if ancestor(local, tip):
+            changed = {os.fsdecode(x) for x in git("diff", "--name-only", "-z", local, tip).split(b"\0") if x}
+            ignored_in_main = paths("--others", "--ignored", "--exclude-standard", cwd=main)
+            clash = sorted(changed & ignored_in_main)
+            require(not clash, f"Local main lags the live main, but a fast-forward would overwrite ignored files in the main checkout: {clash[:5]}")
+            require(False, "Local main lags the live main: fast-forward the main checkout with git merge --ff-only, then run this again")
+        require(False, "Local main is ahead of or has diverged from the live main: stop and report it")
+    for target in {local, tip or local}:
+        require(subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
+                                head, target]).returncode == 0, f"{head} not proven merged into {target}")
+    files = paths("--others", "--exclude-standard")
+    ignored = paths("--others", "--ignored", "--exclude-standard")
+    return dict(root=str(root), main=str(main), branch=branch, head=head, local_main=local,
+                remote_main=tip, untracked=sorted(files), ignored=sorted(ignored))
+
+def open_dir(parent_fd, name, create, mode):
+    """Open one folder without following a link; create it (owner-writable for now) when asked.
+    Returns the descriptor and whether this call made the folder."""
+    made = False
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+            made = True
+        except FileExistsError:
+            pass
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd), made
+
+def walk(base, parts, create, source_fds=None):
+    """Pinned descriptors for base and every folder under it, and which of them this call made; the
+    caller closes the descriptors. A folder that already exists must not give group or others more
+    access than the folder it mirrors, since the file keeps its own mode."""
+    fds, made = [os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)], []
+    try:
+        if source_fds:
+            extra = stat.S_IMODE(os.fstat(fds[0]).st_mode) & ~stat.S_IMODE(os.fstat(source_fds[0]).st_mode) & 0o077
+            require(not extra, "The main checkout gives group or others more access than this checkout")
+        for index, part in enumerate(parts):
+            wanted = stat.S_IMODE(os.fstat(source_fds[index + 1]).st_mode) if source_fds else 0o700
+            fd, new = open_dir(fds[-1], part, create, wanted)
+            fds.append(fd)
+            made.append(new)
+            if source_fds and not new:
+                extra = stat.S_IMODE(os.fstat(fd).st_mode) & ~wanted & 0o077
+                require(not extra, f"Destination folder {part!r} gives more access than the source folder")
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+    return fds, made
+
+def move(info, names):
+    require(hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.link in os.supports_dir_fd
+            and os.link in os.supports_follow_symlinks, "This platform cannot move files safely")
+    root, main = Path(info["root"]), Path(info["main"])
+    tracked = paths(cwd=main)
+    tracked.update(os.fsdecode(x) for x in git("ls-tree", "-rz", "--name-only", "HEAD",
+                                               cwd=main).split(b"\0") if x)
+    available = set(info["untracked"] + info["ignored"])
+    todo = []
+    for name in dict.fromkeys(names):
+        src = Path(name)
+        require(name in available and not src.is_absolute() and ".." not in src.parts
+                and ".git" not in src.parts, f"Unexpected path: {name!r}")
+        dst = main / src
+        for parent in src.parents:
+            require(not parent.is_symlink() and not (main / parent).is_symlink(),
+                    f"Symlink parent: {name!r}")
+            if parent != Path("."):
+                require(not os.path.lexists(parent / ".git") and
+                        not os.path.lexists(main / parent / ".git"), "Nested repository")
+        for parent in (main / p for p in reversed(src.parents) if p != Path(".")):
+            require(not os.path.lexists(parent) or parent.is_dir(), f"Destination parent is not a folder: {name!r}")
+        require(os.access(src.parent, os.W_OK | os.X_OK), f"Source folder is not writable: {str(src.parent)!r}")
+        require(src.is_file() and not src.is_symlink() and src.stat().st_nlink == 1,
+                f"Unsupported file: {name!r}")
+        require(not os.path.lexists(dst) and not any(str(p) in tracked for p in (src,*src.parents))
+                and not any(t.startswith(name + "/") for t in tracked),
+                f"Destination collision: {name!r}")
+        todo.append((src, dst, src.lstat()))
+    for src, dst, before in todo:
+        # Every folder is opened without following links and pinned, so a folder swapped for a link
+        # after the checks above is refused, and the link, the check and the removal all act on the
+        # pinned folders. The source is first renamed to a private name (atomic): what is then
+        # removed is exactly what was linked and checked, never a file that replaced it.
+        src_fds, _ = walk(root, src.parts[:-1], False)
+        try:
+            dst_fds, made = walk(main, src.parts[:-1], True, src_fds)
+        except BaseException:
+            for fd in src_fds:
+                os.close(fd)
+            raise
+        stage = f".preserving-{secrets.token_hex(8)}"
+        sfd, dfd = src_fds[-1], dst_fds[-1]
+        leaf = src.name
+        try:
+            # 1. Link first: a refusal (no hard links, another device, a taken name) moves nothing.
+            os.link(leaf, leaf, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False)
+            # The file now has two names and the source is about to go: make it owner-only, so no
+            # folder, group or ACL on the way to it can expose a file that was private before.
+            dfile = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+            try:
+                os.fchmod(dfile, stat.S_IMODE(os.fstat(dfile).st_mode) & 0o700)
+            finally:
+                os.close(dfile)
+            linked = os.stat(leaf, dir_fd=dfd, follow_symlinks=False)
+            require(stat.S_ISREG(linked.st_mode) and os.path.samestat(before, linked)
+                    and before.st_mtime_ns == linked.st_mtime_ns and before.st_size == linked.st_size,
+                    f"File changed while it was preserved: both copies are kept, {str(dst)!r} and {str(src)!r}")
+            # 2. Take the source out of its name atomically into a fresh private folder, and remove it
+            #    only if it is still the file that was linked, never a file that replaced it.
+            try:
+                os.mkdir(stage, 0o700, dir_fd=sfd)
+                sdir = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sfd)
+            except OSError:
+                undo_link(sfd, dfd, leaf, linked)
+                raise
+            try:
+                try:
+                    os.rename(leaf, "f", src_dir_fd=sfd, dst_dir_fd=sdir)
+                except OSError:
+                    undo_link(sfd, dfd, leaf, linked)
+                    raise
+                held = os.stat("f", dir_fd=sdir, follow_symlinks=False)
+                if os.path.samestat(linked, held) and held.st_nlink >= 2 and same_at(dfd, leaf, held):
+                    os.unlink("f", dir_fd=sdir)
+                elif os.path.samestat(linked, held):
+                    raise SystemExit(f"Stopped. The preserved copy {str(dst)!r} disappeared or was replaced: the file is kept at "
+                                     f"{str(src.parent / stage / 'f')!r}.")
+                else:  # something replaced the source: put it back, never over a name that was taken
+                    try:
+                        os.link("f", leaf, src_dir_fd=sdir, dst_dir_fd=sfd, follow_symlinks=False)
+                        os.unlink("f", dir_fd=sdir)
+                    except OSError as restore:
+                        raise SystemExit(f"Stopped. A newer file is at {str(src.parent / stage / 'f')!r} ({restore}); "
+                                         f"the preserved copy is {str(dst)!r}. Inspect both.")
+                    raise SystemExit(f"Stopped. {str(src)!r} was replaced while it was preserved: the new file is back in place, "
+                                     f"the preserved copy of the old one is {str(dst)!r}.")
+            finally:
+                os.close(sdir)
+            print(json.dumps({"preserved": str(dst)}), flush=True)
+            try:
+                os.rmdir(stage, dir_fd=sfd)
+            except OSError as left:
+                print(json.dumps({"warning": f"{stage} was left in {src.parent}: {left}"}), flush=True)
+        finally:
+            for fd in src_fds + dst_fds:
+                os.close(fd)
+
+def undo_link(sfd, dfd, leaf, linked):
+    """After a failure before the source was moved: drop the new destination name, only if it is still the linked file."""
+    try:
+        if os.path.samestat(linked, os.stat(leaf, dir_fd=dfd, follow_symlinks=False)):
+            os.unlink(leaf, dir_fd=dfd)
+    except OSError:
+        pass
+
+def same_at(dir_fd, name, other):
+    """Is `name` still the very file `other` describes?"""
+    try:
+        return os.path.samestat(other, os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
+    except FileNotFoundError:
+        return False
+
+def exists_at(dir_fd, name):
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--main-tip")
+parser.add_argument("--move", nargs="*", metavar="PATH",
+                    help="regular files to preserve; put names that start with '-' after a lone --")
+argv = sys.argv[1:]
+literal = []
+if "--" in argv:
+    cut = argv.index("--")
+    argv, literal = argv[:cut], argv[cut + 1:]
+args = parser.parse_args(argv)
+selected = None if args.move is None else args.move + literal
+require(selected is None or selected, "--move needs at least one path")
+require(not literal or args.move is not None, "Paths after -- need --move")
+try:
+    info = inspect(args.main_tip)
+    print(json.dumps(info,indent=2),flush=True)
+    if selected:
+        move(info,selected)
+except (OSError,subprocess.CalledProcessError) as error:
+    sys.exit(f"Stopped. Recheck both paths before continuing. {error}")

@@ -1,0 +1,5 @@
+interface:
+  display_name: "Clean Up Merged Worktree"
+  short_description: "Verify a merge, preserve local files and retire a worktree"
+policy:
+  allow_implicit_invocation: true

@@ -62,6 +62,10 @@ describe('agent plugin tree: skills', () => {
     assert.deepEqual(off, [])
   })
 
+  it('ships no compiled bytecode', () => {
+    assert.deepEqual(filesUnder(PLUGIN).filter((path) => /(^|[\\/])__pycache__[\\/]|\.pyc$/.test(path)).map(shown), [])
+  })
+
   it('has a Codex policy file in every skill folder, and none forbids implicit invocation', () => {
     for (const name of skillNames()) {
       const path = join(SKILLS, name, 'agents', 'openai.yaml')
@@ -118,6 +122,11 @@ describe('agent plugin tree: manifests and marketplaces', () => {
       assert.match(String(manifest.version), /^\d+\.\d+\.\d+$/, `${manifests[index]}: version`)
     }
     assert.deepEqual(read3.map((manifest) => manifest.version), read3.map(() => read3[0].version))
+  })
+
+  it('has manifests whose version is the Orca plugin version, so a release updates the installed agent plugins', () => {
+    const orcaVersion = json(join(ROOT, '..', 'orca-plugin.json')).version
+    assert.deepEqual(manifests.map((path) => `${path}: ${json(join(PLUGIN, path)).version}`), manifests.map((path) => `${path}: ${orcaVersion}`))
   })
 
   it('lists plugin mentat at ./mentat in the Claude Code marketplace', () => {
