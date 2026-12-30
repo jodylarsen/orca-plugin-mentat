@@ -32,7 +32,14 @@ def inspect(tip):
     require(len(mains) == 1 and mains[0] != root, "Need a distinct main checkout")
     main = mains[0]
     require(main == next(iter(entries)), "Main must be the primary checkout, not a linked worktree")
-    require(root not in main.parents and main not in root.parents, "Nested checkouts")
+    require(root not in main.parents, "Nested checkouts: this worktree contains the main checkout")
+    if main in root.parents:
+        # A worktree under the main checkout (<main>/.worktrees/<slug>) is fine only while main ignores
+        # it: otherwise main's untracked inventory silently includes the folder about to be removed.
+        require(subprocess.run(["git", "--no-optional-locks", "check-ignore", "-q", "--no-index", "--",
+                                os.fsdecode(root.relative_to(main)) + "/"], cwd=main,
+                               env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1")).returncode == 0,
+                f"Nested checkout is not ignored by the main checkout: add {root.relative_to(main)} to its .gitignore or .git/info/exclude")
     for p in (root, main):
         require(p.is_dir() and not any(f.startswith((b"locked", b"prunable")) for f in entries[p]),
                 f"Unavailable or locked checkout: {p}")
@@ -80,6 +87,11 @@ def inspect(tip):
     ignored = paths("--others", "--ignored", "--exclude-standard")
     return dict(root=str(root), main=str(main), branch=branch, head=head, local_main=local,
                 remote_main=tip, untracked=sorted(files), ignored=sorted(ignored))
+
+def worktree_roots():
+    """Every registered worktree folder, main's included."""
+    return [Path(os.fsdecode(r.split(b"\0")[0][9:])).resolve()
+            for r in git("worktree", "list", "--porcelain", "-z").split(b"\0\0") if r]
 
 def open_dir(parent_fd, name, create, mode):
     """Open one folder without following a link; create it (owner-writable for now) when asked.
@@ -130,6 +142,9 @@ def move(info, names):
         require(name in available and not src.is_absolute() and ".." not in src.parts
                 and ".git" not in src.parts, f"Unexpected path: {name!r}")
         dst = main / src
+        # A worktree may live under main, so a path can lead into this worktree or a sibling.
+        require(not any(w != main and (dst == w or w in dst.parents) for w in worktree_roots()),
+                f"Destination is inside a worktree: {name!r}")
         for parent in src.parents:
             require(not parent.is_symlink() and not (main / parent).is_symlink(),
                     f"Symlink parent: {name!r}")
