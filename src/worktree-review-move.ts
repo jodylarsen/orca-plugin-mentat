@@ -111,6 +111,7 @@ export function moveToQueue(options: { root: string; queueRoot: string; repo: st
   const entries = outermost(options.entries)
   const problem = moveProblem(root, entries)
   if (problem !== null) throw new Error(`not moved: ${problem}`)
+  if (path.resolve(queueRoot) === path.resolve(root) || path.resolve(queueRoot).startsWith(path.resolve(root) + path.sep)) throw new Error('not moved: the review queue lies inside the worktree')
   fs.mkdirSync(queueRoot, { recursive: true, mode: 0o700 })
   const rootStat = fs.lstatSync(queueRoot)
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('not moved: the review queue is not a plain folder')

@@ -122,6 +122,7 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
       const hours = deps.quietHours?.()
       return typeof hours === 'number' && Number.isFinite(hours) && hours >= 1 ? hours * 3600 * 1000 : DEFAULT_QUIET_MS
     },
+    queueRoot: reviewQueueDir(home),
     moveOut: (move) => moveToQueue({ ...move, queueRoot: reviewQueueDir(home) }),
     removeRecord: (p) => removeReviewRecord(recordDir, p)
   }

@@ -34,7 +34,8 @@ const READS_PATH = 'Mentat will read from this place.'
 // The text does not say "more": the lookup sees only the key, so it cannot tell a change that narrows what the driver does from one that widens it.
 const CHANGES_DRIVER = 'This changes what the driver may do.'
 
-const REMOVES_WORKTREES = 'Mentat will remove finished review worktrees by itself, every hour.'
+// Neutral: the lookup sees only the key, so the text is shown whichever way the toggle goes.
+const REMOVES_WORKTREES = 'This is whether Mentat removes finished review worktrees by itself, every hour.'
 
 const plain = (...keys: string[]): SettingEntry[] => keys.map((key) => ({ key }))
 

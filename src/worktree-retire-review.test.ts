@@ -21,7 +21,7 @@ const term = (over: Partial<TerminalRow> = {}): TerminalRow => ({ handle: 'term_
 function facts(over: Partial<RetireFacts> = {}, g: GitView = git(), rec: ReviewRecord | null = record()): RetireFacts {
   return {
     worktrees: [wt()], terminals: [], git: new Map([[PATH, g]]), pendingAskHandles: new Set(), asksRead: true, holds: new Set(), finished: new Set(),
-    allowProtected: new Set(), callerPath: '/w/me', reviewRecords: new Map(rec === null ? [] : [[PATH, rec]]), nowMs: NOW, quietMs: 24 * HOUR, ...over
+    allowProtected: new Set(), callerPath: '/w/me', queueRoot: '/home/u/reports/orca-review-queue', reviewRecords: new Map(rec === null ? [] : [[PATH, rec]]), nowMs: NOW, quietMs: 24 * HOUR, ...over
   }
 }
 const codes = (f: RetireFacts): string[] => judgeWorktree(f, f.worktrees[0]).reasons.map((r) => r.code)
@@ -74,6 +74,13 @@ describe('a detached review worktree', () => {
   it('keeps it when the files cannot be listed or cannot be moved safely', () => {
     assert.ok(codes(facts({}, git({ untracked: 2, untrackedEntries: [] }))).includes('unmovable'))
     assert.ok(codes(facts({}, git({ moveProblem: 'out/link is a symbolic link' }))).includes('unmovable'))
+  })
+
+  it('keeps a worktree that holds the review queue, or when there is none', () => {
+    assert.ok(codes(facts({ queueRoot: '/w/ocuio/review-ocuio-362-claude/reports/orca-review-queue' })).includes('unmovable'))
+    assert.ok(codes(facts({ queueRoot: PATH })).includes('unmovable'))
+    assert.ok(codes(facts({ queueRoot: undefined })).includes('unmovable'))
+    assert.ok(!codes(facts({ queueRoot: '/w/ocuio/review-ocuio-362-claude-2/q' })).includes('unmovable'))
   })
 
   it('waits for the quiet time, counted from the later of the last change and the record', () => {

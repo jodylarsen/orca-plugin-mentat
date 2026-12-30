@@ -129,6 +129,13 @@ describe('moveToQueue', () => {
     for (const bad of ['../x', '/etc/passwd', 'a/../../b', '', '.git/config', 'a//b']) assert.notEqual(moveProblem(t.root, [bad]), null, bad)
   })
 
+  it('refuses a queue that lies inside the worktree it empties', () => {
+    const t = tree()
+    fs.mkdirSync(path.join(t.root, 'reports'), { mode: 0o700 })
+    assert.throws(() => moveToQueue({ ...opts(t, ['notes.md']), queueRoot: path.join(t.root, 'reports') }), /inside the worktree/)
+    assert.equal(fs.existsSync(path.join(t.root, 'notes.md')), true)
+  })
+
   it('refuses a queue that others can open', () => {
     const t = tree()
     fs.chmodSync(t.queue, 0o755)

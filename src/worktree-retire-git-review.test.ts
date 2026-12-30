@@ -15,6 +15,7 @@ let root = ''
 let main = ''
 let origin = ''
 const wt = (n: string): string => path.join(root, n)
+const tipOf = (n: string): string => g(wt(n), 'rev-parse', 'HEAD')
 const commits: Record<string, string> = {}
 
 before(() => {
@@ -128,16 +129,37 @@ describe('readGitView of a detached review worktree', () => {
   })
 
   it('tells work left in the reflog of a detached HEAD from a clean one', async () => {
-    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr')), false)
+    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr'), tipOf('d-pr')), false)
     fs.writeFileSync(path.join(wt('d-pr'), 'trial.txt'), 't\n')
     g(wt('d-pr'), 'add', 'trial.txt')
     g(wt('d-pr'), 'commit', '-m', 'a trial fix')
-    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr')), false, 'HEAD reaches it')
+    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr'), tipOf('d-pr')), false, 'HEAD reaches it')
     g(wt('d-pr'), 'checkout', '-q', '--detach', commits.pr)
-    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr')), true, 'only the reflog reaches it now')
+    const trial = g(wt('d-pr'), 'rev-parse', 'HEAD@{1}')
+    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr'), tipOf('d-pr')), true, 'only the reflog reaches it now')
+    // a ref of this worktree alone goes with it: it keeps nothing
+    g(wt('d-pr'), 'update-ref', 'refs/worktree/trial', trial)
+    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr'), tipOf('d-pr')), true, 'a private ref does not count')
+    g(main, 'branch', 'keep-trial', trial)
+    assert.equal(await unpreservedWork(nodeGitRunner, wt('d-pr'), tipOf('d-pr')), false, 'a branch does')
+    g(main, 'branch', '-D', 'keep-trial')
+    g(wt('d-pr'), 'update-ref', '-d', 'refs/worktree/trial')
     const v = await readGitView(nodeGitRunner, wt('d-pr'))
     assert.ok(!('error' in v))
     assert.equal(v.unpreservedWork, true)
+  })
+
+  it('does not list an empty folder left where an ignored file was', async () => {
+    fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '*.log\n')
+    fs.mkdirSync(path.join(wt('d-local'), 'logs'))
+    fs.writeFileSync(path.join(wt('d-local'), 'logs', 'debug.log'), 'l')
+    const before = await readGitView(nodeGitRunner, wt('d-local'))
+    assert.ok(!('error' in before))
+    assert.ok(before.ignoredEntries.includes('logs/debug.log'))
+    fs.rmSync(path.join(wt('d-local'), 'logs', 'debug.log'))
+    const after = await readGitView(nodeGitRunner, wt('d-local'))
+    assert.ok(!('error' in after))
+    assert.deepEqual(after.untrackedEntries, [])
   })
 
   it('reads none of this for a worktree with a branch', async () => {

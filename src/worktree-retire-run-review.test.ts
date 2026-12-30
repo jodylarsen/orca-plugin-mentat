@@ -40,6 +40,7 @@ function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecor
     readHolds: () => [],
     appendBacklog: (line) => void calls.backlog.push(line),
     now: () => NOW,
+    queueRoot: '/q',
     readReviewRecords: () => over.records ?? new Map([[REV.path, record()]]),
     ...(over.move === 'none' ? {} : { moveOut: (m) => {
       if (over.move === 'fail') throw new Error('a link is in the way')

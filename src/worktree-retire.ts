@@ -117,6 +117,8 @@ export interface RetireFacts {
   quietMs?: number
   /** Retire only a worktree with a review record (the scheduled run); a named one is not enough. */
   reviewOnly?: boolean
+  /** Where a review worktree's files are moved to. A worktree that holds it cannot be retired: the move would put them back into it. */
+  queueRoot?: string
 }
 
 export interface Reason {
@@ -219,8 +221,10 @@ export function outermost(entries: readonly string[]): string[] {
  * A review worktree has no branch to merge. It is done when its HEAD is on a ref of origin (so no commit is
  * only here), nothing tracked changed, it has been quiet, and what it holds besides can be moved out safely.
  */
-function reviewReasons(facts: RetireFacts, g: GitView, record: ReviewRecord | undefined): Reason[] {
+function reviewReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, record: ReviewRecord | undefined): Reason[] {
   const out: Reason[] = []
+  if (facts.queueRoot === undefined) out.push({ code: 'unmovable', text: 'there is no review queue to move its files to' })
+  else if (path.resolve(facts.queueRoot) === path.resolve(w.path) || path.resolve(facts.queueRoot).startsWith(path.resolve(w.path) + path.sep)) out.push({ code: 'unmovable', text: 'the review queue lies inside this worktree' })
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
   if (g.headOnOrigin !== true) out.push({ code: 'not-on-origin', text: `HEAD ${g.tip.slice(0, 8)} is not proven to be on a branch or pull request head of origin` })
   if (g.unpreservedWork !== false) out.push({ code: 'unpreserved-work', text: g.unpreservedWork === true ? 'its HEAD reflog holds a commit that no branch, tag or HEAD reaches; removal would lose it' : 'whether its HEAD reflog holds work nothing else keeps could not be told' })
@@ -287,7 +291,7 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
     else {
       // A recorded worktree the request names too is the owner's decision: no quiet time.
       const quiet = review === 'record' && !finished
-      for (const r of reviewReasons(facts, g, quiet ? facts.reviewRecords?.get(w.path) : undefined)) add(r.code, r.text)
+      for (const r of reviewReasons(facts, w, g, quiet ? facts.reviewRecords?.get(w.path) : undefined)) add(r.code, r.text)
       reviewGit = g
     }
   }

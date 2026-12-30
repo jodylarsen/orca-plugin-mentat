@@ -60,6 +60,8 @@ export interface RetireDeps {
   quietMs?: number
   /** Moves a review worktree's untracked and ignored files into the review queue; throws, with nothing overwritten, on any doubt. Without it such a worktree is not removed. */
   moveOut?: (move: { root: string; repo: string; name: string; entries: readonly string[]; note: string }) => { queueDir: string; moved: number }
+  /** Where review worktrees' files are moved to (the real path when it exists). Without it no review worktree is retired. */
+  queueRoot?: string
   /** Drops the record of a worktree that is gone. A failure is only a warning. */
   removeRecord?: (worktreePath: string) => void
 }
@@ -208,7 +210,8 @@ async function collect(deps: RetireDeps, request: RetireRequest, only?: string):
     reviewRecords: new Map(deps.readReviewRecords?.() ?? []),
     nowMs: deps.now().getTime(),
     ...(deps.quietMs !== undefined ? { quietMs: deps.quietMs } : {}),
-    reviewOnly: request.reviewOnly
+    reviewOnly: request.reviewOnly,
+    ...(deps.queueRoot !== undefined ? { queueRoot: canon(deps.queueRoot) } : {})
   }
 }
 
