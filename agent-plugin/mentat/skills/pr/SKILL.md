@@ -15,7 +15,7 @@ Write the prose of the PR body yourself and open the pull request; do not ask an
 
 1. Run the completion criteria and keep their output. Commit, then run the `review-work` skill until its verdict is `clean` for the commit you have checked out.
 2. Call `pr_body` with:
-   - `summary` (required): markdown with at least one visual in a code block, or an image. See Summary below.
+   - `summary` (required): markdown with at least one visual in a code block, or an image. See Summary below. Here and in every other prose field: no HTML outside code, and a code block starts at the beginning of its line, not inside a list.
    - `evidence` (optional): `{ before, after }`, what a run printed before and after the change, or one markdown image each.
    - `criteria` (required): a list of `{ criterion, output }`, each completion criterion with the output that shows it passing.
    - `decisions` (required): a list of `{ decision, reason }`; an empty list when there were none.

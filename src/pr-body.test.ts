@@ -88,11 +88,37 @@ describe('pull request body: refusals', () => {
     refuses({ summary: `${VISUAL}\n\nEvidence\n---` }, /heading of level 1 or 2/)
     refuses({ summary: '```text\nnever closed' }, /not closed/)
     refuses({ summary: '```text\nx\n~~~\n``\n' }, /not closed/)
-    refuses({ summary: `${VISUAL}\n<!-- hide` }, /HTML comment/)
+    refuses({ summary: `${VISUAL}\n<!-- hide` }, /HTML tag or comment/)
     refuses({ decisions: [{ decision: 'a\n## b', reason: 'c' }] }, /decision must be one line/)
-    refuses({ decisions: [{ decision: 'a <!--', reason: 'c' }] }, /HTML comment/)
+    refuses({ decisions: [{ decision: 'a <!--', reason: 'c' }] }, /HTML tag or comment/)
     refuses({ mergeDanger: { door: 'two-way', blastRadius: 'small', ramifications: '# x' } }, /ramifications has a heading/)
     checked(input({ summary: '### Flow\n\n---\n\n```diff\n## not a heading\n<!-- shown -->\n```\n---' }))
+  })
+
+  it('refuses raw HTML in every prose field, however it is dressed up', () => {
+    const html = /HTML tag or comment/
+    for (const text of ['<details>', '<details open>', '</details>', '<summary>x', '<h2>Evidence</h2>', '<H1 >x', '<script>', '<style', '<br/>', '<?php', '<!DOCTYPE html>', '<my-tag>', 'text <b>bold</b>']) {
+      refuses({ summary: `${VISUAL}\n\n${text}` }, html)
+      refuses({ criteria: [{ criterion: `x ${text}`, output: 'ok' }] }, html)
+      refuses({ decisions: [{ decision: 'a', reason: `x ${text}` }] }, html)
+      refuses({ mergeDanger: { door: 'two-way', blastRadius: 'small', doorDescription: text } }, html)
+      refuses({ mergeDanger: { door: 'two-way', blastRadius: 'small', ramifications: text } }, html)
+    }
+    // Text that looks like inline code and is none: an escaped backtick, a partner on another line, a longer run, a link that holds one.
+    for (const text of ['\\`<details>\\`', 'a ` b\nc ` <details> ` d', '`` ` <details> `', '<https://x.example/`> <details> `', '`a\n<details>\n`']) refuses({ summary: `${VISUAL}\n\n${text}` }, html)
+  })
+
+  it('takes tags in code, links and comparisons for what they are', () => {
+    checked(input({ summary: `${VISUAL}\n\nThe \`<details>\` tag and \`\`Map<string> \` x\`\` stay, a < b, x <3, <https://x.example/a> and Map<string, X>.\n\n\`\`\`html\n<details>\n\`\`\`` }))
+    checked(input({ decisions: [{ decision: 'Kept `Array<string>`', reason: 'a <= b' }] }))
+  })
+
+  it('refuses a code block inside a list or quote, whose end cannot be told, so that nothing hides in one', () => {
+    const inner = /does not start at the beginning/
+    refuses({ summary: '- a\n\n  ```\n<details>\n```\n' }, inner)
+    for (const start of ['- ```', '  ```', '> ```text', '1. ~~~', '\t```', '    ```']) refuses({ summary: `${VISUAL}\n\n${start}\nx` }, inner)
+    refuses({ criteria: [{ criterion: '```', output: 'ok' }] }, /not closed/)
+    checked(input({ summary: '```text\n  ```x\n- ~~~\n```' }))
   })
 
   it('refuses another door, a blast radius of several words, unknown fields and long output', () => {

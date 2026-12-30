@@ -70,7 +70,7 @@ function outsideFences(text: string): { lines: string[]; blocks: number; isOpen:
       if (mark && mark[0] === open[0] && mark.length >= open.length && rest.trim() === '') open = null
       continue
     }
-    if (mark && !(mark[0] === '`' && rest.includes('`'))) {
+    if (mark && !line.startsWith(' ') && !(mark[0] === '`' && rest.includes('`'))) {
       open = mark
       blocks += 1
       // An empty line in its place, so that what stands above a block is not read as a heading.
@@ -80,23 +80,46 @@ function outsideFences(text: string): { lines: string[]; blocks: number; isOpen:
   return { lines, blocks, isOpen: open !== null }
 }
 
+/** A code fence after spaces or the mark of a list or quote: where such a block ends depends on what is around it. */
+const INNER_FENCE_RE = /^(?:\s|>|[-*+]\s|\d{1,9}[.)]\s)+(?:`{3,}[^`]*$|~{3,})/
+/** What can start HTML: a tag, a comment, a declaration or an instruction. A link in angle brackets is none of them. */
+const HTML_RE = /<(?:[!?]|\/?[A-Za-z][A-Za-z0-9-]*(?:[\s/>]|$))/
+const CODE_SPAN_RE = /(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)/g
+
+/**
+ * The lines without their inline code, as far as it is certain what is code: a line keeps it all when a
+ * backtick is left without a partner, is escaped or follows a `<`, and so does the rest of that paragraph.
+ */
+function withoutCodeSpans(lines: readonly string[]): string[] {
+  let isCertain = true
+  return lines.map((line) => {
+    if (line.trim() === '') isCertain = true
+    const rest = line.replace(CODE_SPAN_RE, ' ')
+    isCertain = isCertain && !rest.includes('`') && !line.includes('\\`') && !/<[^\s>]*`/.test(line)
+    return isCertain ? rest : line
+  })
+}
+
 /** Prose must not end, hide or imitate a section that this module writes. */
-function proseProblems(value: unknown, name: string, max: number): string[] {
-  const basic = textProblem(value, name, max, false)
-  if (basic) return [basic]
-  const { lines, isOpen } = outsideFences(value as string)
+function markupProblems(text: string, name: string): string[] {
+  const { lines, isOpen } = outsideFences(text)
   const isHeading = (line: string, i: number): boolean => /^ {0,3}#{1,2}(\s|$)/.test(line) || (/^ {0,3}(=+|-+)\s*$/.test(line) && (lines[i - 1] ?? '').trim() !== '')
   return [
     ...(isOpen ? [`${name} has a code block that is not closed`] : []),
+    ...(lines.some((line) => INNER_FENCE_RE.test(line)) ? [`${name} has a code block that does not start at the beginning of its line`] : []),
     ...(lines.some(isHeading) ? [`${name} has a heading of level 1 or 2; the sections are written by the tool, so use level 3 or deeper`] : []),
-    ...(lines.some((line) => line.includes('<!--')) ? [`${name} has an HTML comment, which could hide what follows it`] : [])
+    ...(withoutCodeSpans(lines).some((line) => HTML_RE.test(line)) ? [`${name} has an HTML tag or comment, which could hide or imitate a section; write it in backticks when it is meant as text`] : [])
   ]
+}
+
+function proseProblems(value: unknown, name: string, max: number): string[] {
+  const basic = textProblem(value, name, max, false)
+  return basic ? [basic] : markupProblems(value as string, name)
 }
 
 function lineProblems(value: unknown, name: string): string[] {
   const basic = textProblem(value, name, MAX_LINE_CHARS, true)
-  if (basic) return [basic]
-  return (value as string).includes('<!--') ? [`${name} has an HTML comment, which could hide what follows it`] : []
+  return basic ? [basic] : markupProblems(value as string, name)
 }
 
 const fieldProblems = (value: Record<string, unknown>, allowed: readonly string[], name: string): string[] =>
