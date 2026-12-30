@@ -375,6 +375,124 @@ a second press. Install on a tool that was not found looks for it on PATH again.
 `agentPlugins.install` and `agentPlugins.remove` take `{ agent }`, one of `claude`, `codex`,
 `antigravity`; `agentPlugins.setAutoInstall` takes `{ enabled }`. None takes a path or a command.
 
+## The command guard
+
+The plugin carries a second Claude Code hook beside the one for the task tools (`docs/tasks.md`): a
+`PreToolUse` hook with matcher `Bash`, `hooks/command-guard.mjs`, started like the first one as
+`node "${CLAUDE_PLUGIN_ROOT}/hooks/command-guard.mjs"`. The owner decided on 2026-12-30 (issue #89) to
+build it for sessions inside Orca only.
+
+**It is a guard against an agent's mistakes and shortcuts, not a sandbox.** It reads the command text
+the way a shell would in the ordinary cases. An agent that wants to get around it can (the ways that
+are known are listed below), so it protects nothing against a hostile command and replaces neither
+branch protection nor the review.
+
+### Where it applies
+
+Only inside an Orca session: `ORCA_CLI_COMMAND` and `ORCA_USER_DATA_PATH` are both set, the same test
+as the task hook's (`inOrca`; a test holds the two files to the same lines). The plugin is installed
+for the user, so the hook also runs in sessions the owner starts by hand: there it prints nothing and
+every command goes on.
+
+### What it refuses
+
+| Rule | Refused | Goes on |
+|---|---|---|
+| `no-verify` | `--no-verify` on `git commit`, `push`, `merge`, `pull`, `rebase`, `am` (also abbreviated, from `--no-veri`); `-n` on `commit` and `am`, alone or in a group such as `-anm`. | `-n` on `push`, `merge`, `pull`, `rebase`, where it means something else. |
+| `hooks-override` | `git -c core.hooksPath=...` (any case), `--config-env` for it, a `-c` or `--config-env` whose setting name is a variable, and any assignment of `GIT_CONFIG` or `GIT_CONFIG_*` in the command: in front of a command, after `env`, with `export`/`declare`/`local`/`readonly`/`typeset`, or alone. | Every other `-c` setting and every other variable. `git config core.hooksPath ...` (see the ways around). |
+| `force-push` | `git push` with `--force`, `-f` (also in a group), `--force-with-lease` with or without a value, their abbreviations from `--for`, or an operand that starts with `+`. | Every other push, `--delete` and `:branch` included. |
+| `reset-hard` | `git reset --hard` (from `--ha`), wherever the option stands. | Every other reset. |
+| `stash` | `git stash` alone or with options, `push` without `-m`/`--message`, `save`, `pop`, `drop`, `clear`, `branch`, `apply` without a commit (none, `stash@{n}` or a number), and an action that is a variable. | `git stash push ... -m <tag>`, `list`, `show`, `create`, `store`, and `apply <sha>` (7 to 40 hex digits, or a variable that is taken to hold one). |
+| `rm-outside` | `rm` with both recursive and force, in any spelling (`-rf`, `-fr`, `-r -f`, `-Rf`, `--recursive --force`, options after the paths), when a path is not inside one of the session's worktrees. A worktree folder itself counts as outside. | `rm -rf` of paths inside a worktree; `rm` that is not both recursive and forced. |
+| `rm-unjudged` | The same `rm` when a path cannot be judged: it holds a variable, a command substitution, braces or `~user`; the paths come from `xargs` or `find -exec`; or the command changed folder with a `cd` that cannot be followed (`cd` alone, `cd -`, `cd "$DIR"`, `popd`, `env -C`, `sudo -D`). | |
+
+**The stash.** The stash stack is one for all worktrees of a repository. The recipe the refusal gives is
+`git stash push -u -m "<unique-tag>"`, then `git stash list --format='%H %gs'`, then
+`git stash apply <sha>`. `drop` is refused in every form, as the owner listed it, because it takes an
+entry by its position, which another session can change at any moment. So an entry stays on the stack
+after it was applied, and the refusal tells the agent to say so. A WIP commit avoids all of it and is
+what the refusal recommends first.
+
+**The session's worktrees.** Two folders count: the one the session's shell is in, which the hook input
+gives as `cwd`, and the one Claude Code was started in, which it gives the hook as `CLAUDE_PROJECT_DIR`.
+For each, the worktree is the nearest folder at or above it that has a `.git` entry, or the folder
+itself when there is none. Links in the two folders are resolved; the paths of the command are judged
+as written, and a relative one is read from `cwd`, or from where a `cd` in the command leads. A worktree
+the command moves into with `cd` does not become one of the session's. On Windows, paths are judged by
+Windows rules (drive letters, either slash, no case), and `/c/...` of Git Bash is read as drive C.
+
+### What it sees through
+
+Chains and lists (`&&`, `||`, `;`, `&`, new lines), pipes, brackets and `{ }`, `if`/`then`/`do` and
+`!`, line continuations, comments, redirections, quoting, variable assignments in front of a command,
+`sudo`, `doas`, `env`, `command`, `builtin`, `exec`, `time`, `nohup`, `setsid`, `nice`, `ionice`,
+`stdbuf`, `timeout`, `xargs`, `find -exec`, git's own options before the command (`-C dir`, `-c`,
+`--git-dir`, ...), a path in front of the program (`/usr/bin/git`), and the text given to
+`bash`/`sh`/`zsh`/`dash`/`ksh` `-c` and to `eval`, to eight levels. Commands inside `$( )`, backticks
+and `<( )` are judged too.
+
+Text that only names a refused command goes on: an argument of `echo`, `grep` or `gh`, the value of
+`-m`, `--message`, `--author`, `-F` and the other options that take one, a comment, and the text of a
+here-document (the shape Claude Code writes a commit message in).
+
+### When it cannot tell
+
+- **The hook input cannot be read** (no JSON, no command, another tool), or the hook fails in any way:
+  it exits 0 and prints nothing, and the command goes on. A broken hook must not stop every Bash call
+  of every session. Claude Code treats any exit code but 2 the same way.
+- **A command in one of the refused shapes that cannot be judged** is refused with a reason: the paths
+  of `rm -rf` (rule `rm-unjudged`), a `-c` setting whose name is a variable, a stash action that is a
+  variable.
+- **A command that is not in a refused shape as written** goes on, also when a variable could make it
+  one (`git push "$FLAGS"`, `bash -c "$CMD"`, `$GIT push`). The guard does not guess what a variable
+  holds, except for the paths of `rm -rf`.
+- **No `cwd` and no `CLAUDE_PROJECT_DIR`**: there is no rule about `rm -rf`; the git rules still apply.
+- A command that ends inside a quote or a bracket is read to its end and judged by what was read.
+
+### The refusal
+
+The hook answers with `permissionDecision: "deny"` and a reason: `Refused by the Mentat command guard
+(rule <rule>), at "<excerpt>": <fixed text>`. The fixed text names what the rule protects and the way
+to go on (for a push: push normally, merge the remote branch in first, or ask the owner). The excerpt
+is at most 60 characters of the refused part of the command, with everything unprintable replaced.
+
+### Ways around it that are known and left open
+
+- A git alias, a shell function or alias, a script or a Makefile target that runs a refused command,
+  and a program that runs git itself (`npm`, `python -c`, `ssh host '...'`, `git rebase -x '...'`,
+  `watch`, `parallel`).
+- `git config core.hooksPath <folder>` (the hooks folder set in the repository's configuration),
+  `git config alias.*`, editing `.git/hooks`, `HUSKY=0` and other switches of hook managers.
+- A command whose refused part is in a variable, or is read by a shell from a file or from its input
+  (`bash script.sh`, `bash <<EOF`, `... | sh`, `source`).
+- Other ways to lose work or to remove files: `git checkout -f`, `git checkout -- .`, `git restore .`,
+  `git clean -fd`, `git branch -D`, `git push --delete`, `git push --mirror`, `git update-ref`,
+  `find -delete`, `rm -r` without `-f`, `mv`, `rsync --delete`, `shutil.rmtree`.
+- `rm -rf` through a link inside the worktree that leads out of it: paths are compared as written.
+- The other tools: only the Bash tool is guarded.
+
+The opposite also happens: a refusal of a harmless command. Known cases: `rm -rf` of a scratch folder
+under `/tmp`, of a path with a variable, in a loop or behind `xargs`; `rm -rf` in a second worktree
+that a session made beside its own and reaches with `cd <path> && ...` in one command; `git stash drop`
+of the session's own tagged entry.
+
+### Codex and Antigravity
+
+Not built, and not in the plugin tree: the Codex manifest (`.codex-plugin/plugin.json`) names only the
+skills, and no file of the tree is a hook for either tool. What was found for the task tools
+(`docs/tasks.md`) holds here too: Antigravity runs a `PreToolUse` hook only from the user's
+`~/.gemini/config/hooks.json`, which a plugin install does not write, and Codex was not looked at for
+a hook of this kind. Sessions of those two tools are not guarded.
+
+### What is verified
+
+The rules by tables in `src/command-guard.test.ts`, and the hook file by running it there with Node as
+Claude Code does: input on stdin, the answer on stdout. Not run: the hook in a real Claude Code
+session (the task hook, registered the same way, was), a subagent's Bash calls, and Windows or macOS.
+That Claude Code gives a plugin's hook `CLAUDE_PROJECT_DIR` is taken from its hooks reference as read
+on 2026-12-30 ("your script can read the `CLAUDE_PROJECT_DIR` environment variable"); without it the
+worktree of `cwd` alone counts.
+
 ## Limits
 
 - Not run on Windows or macOS yet. On Windows a `.cmd` or `.bat` launcher is started through
@@ -410,4 +528,6 @@ a second press. Install on a tool that was not found looks for it on PATH again.
 - `src/agent-plugin-records.ts`: each tool's own record of the plugin: where it is, the parsers.
 - `src/agent-plugins-node.ts`: the real PATH lookup and process runner.
 - `src/agent-plugins-service.ts`: the worker's side: one queue, the log, the snapshot's view.
+- `agent-plugin/mentat/hooks/command-guard-rules.mjs` (the rules, pure) and `command-guard.mjs` (the hook
+  Claude Code runs); tests in `src/command-guard.test.ts`.
 - `panel/agent-plugins.js` and `panel/agent-plugins-actions.js`: the card and its controller.
