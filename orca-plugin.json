@@ -200,7 +200,7 @@
         "title": "Supervisor prompt size budget (characters)",
         "description": "Largest supervisor prompt, in characters, that can be approved from a self-review proposal. If the active prompt is already larger than this, a proposal is accepted only when it is smaller than the active prompt, so the prompt can shrink but not grow. A prompt you paste yourself is applied with a warning.",
         "type": "integer",
-        "default": 12000,
+        "default": 16384,
         "minimum": 1000,
         "maximum": 200000
       },

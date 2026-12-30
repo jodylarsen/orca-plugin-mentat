@@ -17,7 +17,7 @@ export const BUILTIN_PROMPT_NAME = '__builtin__'
 export const BUILTIN_PROMPT_LABEL = 'supervisor-prompt-default (built-in)'
 export const APPROVED_RECORD_FILE = 'prompt-approved.json'
 export const APPROVED_COPY_FILE = 'prompt-approved.txt'
-export const DEFAULT_PROMPT_MAX_CHARS = 12000
+export const DEFAULT_PROMPT_MAX_CHARS = 16384
 export const PROMPT_MAX_CHARS_MIN = 1000
 export const PROMPT_MAX_CHARS_MAX = 200000
 
