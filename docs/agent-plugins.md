@@ -184,14 +184,42 @@ for Codex's file):
   itself, and never for a plugin installed without the review tools. The card says "may start a
   review" only with the rule in the file **and** the plugin seen in the tool. A record that cannot
   be read is said on the row with its reason, and nothing is written or taken out; a plugin that
-  is switched off gets no rule.
-- **Whose rule it is.** Mentat's record of the tool keeps whether Mentat wrote the rule that is
-  there (`headless.mine`) and, for Antigravity, which of `permissions` and `permissions.allow` it
-  had to make (`headless.made`). A rule that was there before Mentat (the install found it and
-  wrote nothing) is the owner's, in Codex's file as in Antigravity's: it is never taken out. That
-  knowledge is kept through records written without it (a failed install, a tool gone from PATH).
-- **Taken out** is only a rule Mentat wrote: in Codex its two lines and the empty line before
-  them, in Antigravity the one entry, and a list or a `permissions` only when Mentat made it and
+  is switched off gets no rule. A refresh that is held back (the plugin switched off, or a record
+  that cannot be read) looks at the rule again without writing, so the row never goes on saying
+  "may start a review" for a plugin that is not seen.
+- **Not for a server or a tool that is switched off.** When Codex's file has `enabled = false` in
+  `[plugins."mentat@mentat".mcp_servers.mentat]`, names `review_work` in that table's
+  `disabled_tools`, or has an `enabled_tools` there without it, an approval allows nothing: no
+  rule is written, the row says "cannot start a review" with that reason, also with the rule in
+  the file. (Codex 0.180.0 knows the three keys in that table: `codex mcp list` in a throwaway
+  `CODEX_HOME` refuses a wrong type for each and accepts a key it does not know.)
+- **When Mentat cannot tell.** A file it cannot read or follow, a form it does not write (below),
+  another setting in the rule's own table, and a tool's record that cannot be read: the row says
+  "Mentat cannot tell whether headless sessions may start a review", never "cannot", since the
+  approval may well be in effect. Nothing is written.
+- **Whose rule it is.** Mentat's record of the tool lists the rules Mentat wrote, each **bound to
+  the settings file it is in** (`headless.wrote`: `file`, and for Antigravity `made`, which of
+  `permissions` and `permissions.allow` it had to make). A rule that was there before Mentat (the
+  install found it and wrote nothing) is the owner's, in Codex's file as in Antigravity's, and is
+  never on that list. An entry is never applied to another file: with the same state folder and
+  another `CODEX_HOME`, the other account's own identical rule is not Mentat's. An entry goes
+  only when its own file was read and the rule is not in it. A file that is missing, cannot be
+  read, or is not the one the tool uses now leaves the entry as it is, and Remove then says on
+  the row that a rule Mentat wrote may remain in that file. The list is carried through records
+  written without it (a failed install, a tool gone from PATH, a Remove wish). At most 8 files are
+  kept; with that many on record Mentat writes into no further one.
+- **On record before the file changes.** The order of a write is: the intent is stored in the
+  state file (the entry with `pending`), the settings file is replaced, the entry is confirmed.
+  The intent is stored at once and by itself, also while the worker is stopping and into a record
+  that carries the owner's Remove; when it cannot be stored, nothing is written. A stop at any
+  point therefore leaves either no change, or a rule with an entry for it. An entry that is still
+  `pending` is settled at the next look at the file, and at every start: the rule is there, so it
+  is Mentat's; it is not, so the entry goes. No rule is written or taken out while Mentat's own
+  record cannot be read. A Remove pressed while the owner's Install runs stays stored when the
+  Install ends, whether it went well or failed, so the next start leaves the tool alone.
+- **Taken out** is only a rule Mentat wrote: in Codex the lines from the rule's header to its key
+  (with a comment the owner put between them) and the empty line before them, in Antigravity the
+  one entry, and a list or a `permissions` only when Mentat made it and
   the removal leaves it empty. This happens on the owner's **Remove**, after the tool's own
   commands, also when one of them failed and also when the tool is gone from PATH (the rule needs
   no command); and when a start finds the plugin **gone from the tool's own record** (`agy plugin
@@ -200,14 +228,41 @@ for Codex's file):
   and the allow entry are judged each by itself: the owner's rule stays, Mentat's entry goes, and
   while both are there the card says "cannot start a review". When Remove finds the rule with no
   record of who wrote it (the record was lost), it leaves it and says that it is still there.
+  When the rule Mentat wrote was changed into a form Mentat does not follow (another key added to
+  its table), Mentat leaves it, keeps the entry and says that the rule may still be there and has
+  to be taken out by hand.
+- **Codex removes more than Mentat does.** `codex plugin remove` deletes the plugin's whole table
+  from `config.toml`, with every table under it: Mentat's rule, and **any approval for the
+  plugin's tools that the owner set there**. Mentat does not put such a rule back for a plugin
+  that is gone. So "a rule the owner had stays through Remove" holds for Antigravity, and for
+  Codex only while Codex is not on PATH (no command runs). The card says so before the second
+  press of Remove for Codex.
 - **How the file is changed.** Read, changed in that one place, written to a temporary file in the
-  same folder and renamed over it, only while the file still holds the bytes that were read. The
+  same folder and renamed over it, only while the file still holds the bytes that were read. A
+  change that would make the file larger than Mentat reads (4 MiB) is not made. The
   temporary file is created exclusively and given the file's mode before a byte of the settings
   is written to it; when anything fails it is removed, and a file that was already there under
   its name is not. Antigravity's file is parsed and written back with the file's indentation, line
   ends, final newline and escapes (`<`, `>` and `&` as `\u003c`… when the file has them so), and
   only when writing the unchanged settings that way gives the file back byte for byte. A compact
   file, a list on one line, a key twice or a number written `1.0` is therefore not changed.
+- **Another program saving the file meanwhile.** A rename cannot be made to depend on what it
+  replaces, and the tools take no lock of Mentat's. What Mentat does: it compares the file's
+  bytes with what it read, takes a second name for the file (a hard link, kept until the end),
+  looks once more in the last moment (the same file by inode, size and modification time, and
+  the second name still a name of it), renames, and then checks through the second name that
+  what it replaced is still what it read. A save made **in place** in that last moment shows there:
+  the other program's version is put back under the file's name, Mentat's change is not made, and
+  the row says so. A save found at either look stops the write. **Not found, and so a known
+  limit:** a program that saves by putting a new file in the place (write and rename, as
+  many programs do) in the moment between the last look and Mentat's rename, a few system
+  calls long, loses that save; and where the file system makes no hard links (FAT, some network
+  shares) the two looks are all there is, so an in-place save in that moment is lost too. Whatever
+  happens, the intent on record is settled against the file at the next look.
+- **The rule with the owner's notes.** Mentat's rule is read as its own also with a comment on
+  the header's line, on the key's line or between them, with empty lines between them, and with
+  the value in single quotes; another tool's approval in a table of its own is nothing of the
+  rule's. Another key in the rule's table is the owner's own setting.
 - **Codex's `config.toml`** is the dangerous one: a file Codex cannot parse stops every Codex
   session. There is no TOML parser here, so the file is read line by line by a reader that knows
   what each line is: a table header, a key, a comment, or the rest of a value that began earlier
@@ -255,8 +310,9 @@ like `pr_body` and were not tried.
 `<state folder>/agent-plugins.json`, written atomically and readable by the owner only. For each
 agent tool: `found`, `executable`, `status` (`installed`, `failed`, `not-found`, `removed`, `off`),
 `treeHash`, `pluginVersion`, `hasTools`, `detail` (the last problem), `at`, `toolRecord` and, for
-Codex and Antigravity, `headless` (`allowed`, `detail`: why the allow rule could not be written
-or taken out, `mine`: Mentat wrote the rule that is there, and `made`: the containers it made for it);
+Codex and Antigravity, `headless` (`allowed`: `true`, `false` or `"unknown"`; `detail`: why the
+allow rule could not be written or taken out, or why Mentat cannot tell; `wrote`: the rules Mentat
+wrote, each with its `file`, the containers it `made` there, and `pending` until confirmed);
 `removedByOwner` is set by the card's Remove, or when the plugin was removed in the tool itself,
 and cleared by the card's Install.
 
