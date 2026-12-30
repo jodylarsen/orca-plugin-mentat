@@ -40,8 +40,8 @@ function ansiText(body) {
  * `unread` is true when the text holds something this reader does not model: a quote, bracket, `${` or
  * here-document without its end, a bracket that closes nothing or closes the wrong thing (the patterns of
  * `case`), a bracket written onto a word (`!(x)`), an escape in `$'...'` it does not know (`\cX`), or
- * brackets deeper than it follows. The rules take every text with a backtick or the word `case` for unread
- * as well, whatever was made of it here.
+ * brackets deeper than it follows. The rules take every text with the word `case` or a backslash between
+ * backticks for not read as well, whatever was made of it here.
  */
 export function readCommands(source) {
   const state = { src: source, at: 0, out: [], heredocs: [], nesting: 0, closer: null, arithmetic: false, flags: { unread: false } }

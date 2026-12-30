@@ -29,9 +29,9 @@ const REASONS = {
   'rm-outside':
     "`rm -rf` of a path that is not inside a worktree of this session's repository. A worktree folder itself, a folder or pattern that takes one with it, a repository of its own and anything in `.git` count as outside, and a session in no repository has no worktree. Remove only what is inside a worktree (a whole worktree with `git worktree remove`). If something else has to go, ask the owner.",
   'rm-unjudged':
-    'the guard cannot be certain from the text what this `rm -rf` removes: a path holds a variable, a command substitution, braces, `~user`, a pattern before its last part or `..` behind a name; an option holds a pattern character; the paths come from `xargs` or `find`; or the folder it runs in is not certain (a `cd` that is not a plain one joined to the `rm` by `&&` alone, a loop, `source`). Run it as a command of its own with a literal path inside the worktree: an absolute one, or `cd <folder> && rm -rf <name>`.',
+    'the guard cannot be certain from the text what this `rm` removes. An rm command must be written in literal words: no variable, substitution or brace expansion in any of them, with or without `-rf`. For an `rm -rf` it is also uncertain when a path holds `~user`, a pattern before its last part or `..` behind a name; an option holds a pattern character; the paths come from `xargs` or `find`; or the folder it runs in is not certain (a `cd` that is not a plain one joined to the `rm` by `&&` alone, a loop, `source`). Put the value into the command yourself and run it as a command of its own with a literal path inside the worktree: an absolute one, or `cd <folder> && rm -rf <name>`.',
   'not-read':
-    'this command holds `$`, a backtick, `{` or `case` (or `coproc`, a program name with a pattern, a pattern character or an expansion in a git subcommand or option, or something the guard could not read to its end), with which a shell builds words that the guard cannot see, and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run the part that looks refused as a plain command of its own with literal words, so that it can be judged by its rule; put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`); for a stash use a literal tag (`git stash push -u -m wip-1234`) and the commit of the entry written out (`git stash apply <sha>`).'
+    'write git and rm commands in literal words: no variable, substitution or brace expansion in them, except the message after -m or -F; put a value into the command yourself. This command is not read for one of these reasons: a word of a git command is built when the command runs (a commit, merge or tag may have a built message as the word of its own after `-m`, `--message`, `-F` or `--file`, or behind `--message=` or `--file=`), or its subcommand or an option holds a pattern character; it uses `coproc`, which nobody needs in an agent\'s command and the guard does not read; the guard could not read the text as a shell does (`case`, a backslash between backticks, a program name that is built or holds a pattern, a quote or bracket without its end) and the text mentions git or rm at all; or a shell builds words in it (`$`, a backtick, `{`) and somewhere in its text, quoted text, comments and here-documents included, it names something a rule refuses (`rm` with recursive and force, a forced push, `--hard`, `--no-verify`, `stash`, `hooksPath`, `GIT_CONFIG`). Run the git or rm command as a plain command of its own with literal words; put text that only mentions such a name (a commit message, a note) into a file with the Write tool and pass the file (`git commit -F <file>`); for a stash use a literal tag (`git stash push -u -m wip-1234`) and the commit of the entry written out (`git stash apply <sha>`).'
 }
 
 /**
@@ -51,31 +51,46 @@ const spelled = (name) => [...name].map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g
 const bare = (source) => withJoins(source).replace(/\\/g, '').replace(new RegExp(`\\$(?=${JOIN}*['"])`, 'g'), '').replace(/['"]/g, '')
 
 /**
- * What makes a text unread whatever the reader made of it: a character with which a shell builds words when
- * it runs (`$`, a backtick, `{`), anywhere in the raw text, or the word `case` or `coproc`, whose syntax is
- * not read, looked for on `withJoins`.
+ * A character with which a shell builds words when it runs (`$`, a backtick, `{`). A text with one that was
+ * read to its end is searched for the names the rules refuse, as a second net behind the rules.
  */
 const BUILDS_WORDS = /[$`{]/
-const CASE = new RegExp(`(^|[^\\w.-])(${spelled('case')}|${spelled('coproc')})($|[^\\w.-])`)
-const notAsAShell = (text) => BUILDS_WORDS.test(text) || CASE.test(withJoins(text))
+/**
+ * What the reader does not read as a shell does, whatever it made of it: the word `case`, whose syntax is
+ * not read (looked for on `withJoins`), and a backslash between backticks, which a shell takes off there.
+ */
+const CASE = new RegExp(`(^|[^\\w.-])${spelled('case')}($|[^\\w.-])`)
+const BACKSLASH_IN_BACKTICKS = /`[^]*\\[^]*`/
+const notAsAShell = (text) => CASE.test(withJoins(text)) || BACKSLASH_IN_BACKTICKS.test(text)
+
+/** A text as the searches look at it: without what a shell takes off, and a backtick as the mark, which ends the name in front of it as well. */
+const searched = (source) => bare(source).replace(/`/g, JOIN)
+/** The endings a program may have on Windows, in which a line may be joined as in the name (a join in front of one ends the name anyway). */
+const WINDOWS_ENDING = `(${['.exe', '.cmd', '.bat', '.com'].map(spelled).join('|')})?`
+/** Whether a searched text has the name as a word, in any case of letters; a wrong match only refuses. */
+const hasWord = (text, name, ending = '') => new RegExp(`(^|[^\\w.-])${spelled(name)}${ending}($|[^\\w.-])`, 'i').test(text)
+/** Whether a text mentions git or rm as a word at all. */
+function mentionsGitOrRm(source) {
+  const text = searched(source)
+  return hasWord(text, 'git', WINDOWS_ENDING) || hasWord(text, 'rm', WINDOWS_ENDING)
+}
 
 /**
  * Whether a text names something a rule refuses, anywhere in it: quoted text, comments and here-documents
  * are looked at too, and quotes and backslashes are taken out first, so that nothing a shell would take
- * off can split a name; a backtick becomes the mark, which ends the name in front of it as well. It skips nothing, and so cannot be led past a name. Coarse on purpose.
+ * off can split a name. It skips nothing, and so cannot be led past a name. Coarse on purpose.
  */
 function namesRefused(source, anyProgram = false) {
-  const text = bare(source).replace(/`/g, JOIN)
+  const text = searched(source)
   const has = (name, flags = '') => new RegExp(spelled(name), flags).test(text)
   // An option or a `+` counts after anything that is not part of a word (`)-f`, `{-f`) and after a variable
   // (`$X-f`), which may be empty; not inside a word (`clean-ff`).
   const AFTER = `(^|[^\\w-]|\\$[\\w${JOIN}]*)`
   // A group of short options may hold digits (`-4f`, `-3n`).
   const option = (letters) => new RegExp(`${AFTER}-[A-Za-z0-9${JOIN}]*[${letters}]`).test(text)
-  // A name counts in any case of letters; a wrong match only refuses.
-  const word = (name, ending = '') => new RegExp(`(^|[^\\w.-])${spelled(name)}${ending}($|[^\\w.-])`, 'i').test(text)
+  const word = (name, ending = '') => hasWord(text, name, ending)
   // `anyProgram`: a program name holds a pattern or an expansion and may be `rm`. `--r` is enough for `--recursive`.
-  if ((anyProgram || word('rm', '(\\.(exe|cmd|bat|com))?')) && (option('rR') || has('--r')) && (option('f') || has('--f'))) return true
+  if ((anyProgram || word('rm', WINDOWS_ENDING)) && (option('rR') || has('--r')) && (option('f') || has('--f'))) return true
   if (word('push') && (option('f') || has('--for') || new RegExp(`${AFTER}\\+[^\\s]`).test(text))) return true
   if ((word('commit') || word('am')) && option('n')) return true
   return has('--ha') || has('--no-veri') || has('GIT_CONFIG') || has('hookspath', 'i') || word('stash')
@@ -246,11 +261,8 @@ function judgeSimple(words, shell, depth, fromInput = false) {
       else place.ledger.moves++
       changeFolder(name, args, place, plain && !UNSURE_JOINS.includes(place.before))
       return earlier
-    } else if (name === 'coproc') {
-      // It runs what follows in a shell of its own, after an optional name: not read, and no folder is certain.
-      loseFolder(place)
-      return null
-    } else if (['source', '.', 'trap', 'alias'].includes(name)) {
+    } else if (name === 'coproc') return refused('not-read') // what follows it, after an optional name, is not read
+    else if (['source', '.', 'trap', 'alias'].includes(name)) {
       // What a file runs is not in the text, nor when a trap or an alias runs: each may change folder.
       place.moves++
       loseFolder(place)
@@ -312,7 +324,11 @@ function judgeText(text, place, depth, firstJoin = '') {
     }
     if (place.ledger.cds === cds) place.ledger.leading = false
   }
-  return (read.unread || place.ledger.anyProgram || notAsAShell(text)) && namesRefused(text, place.ledger.anyProgram) ? unread : null
+  // A text that was not read as a shell reads it is refused when it mentions git or rm at all; one that was,
+  // and in which a shell builds words, when it names something a rule refuses.
+  const isRead = !read.unread && !place.ledger.anyProgram && !notAsAShell(text)
+  if (isRead) return BUILDS_WORDS.test(text) && namesRefused(text) ? unread : null
+  return namesRefused(text, place.ledger.anyProgram) || mentionsGitOrRm(text) ? unread : null
 }
 
 /** At most `MAX_EXCERPT_CHARS` printable characters of the command that was refused. */

@@ -5,7 +5,7 @@
 // The rule is no shell. The folder an `rm -rf` runs in and the names it removes must be certain from the
 // text; whatever is not is refused as `rm-unjudged`, never guessed.
 import { win32 } from 'node:path'
-import { isAbbreviation, readOptions } from './command-guard-git.mjs'
+import { isAbbreviation, isBuiltWord, readOptions } from './command-guard-git.mjs'
 
 /** Stand-ins for an unquoted `*` and `?` in a path, so that a quoted one stays a plain character. */
 const PATTERN = { '*': '\uE000', '?': '\uE001' }
@@ -133,6 +133,8 @@ function judgePath(word, place) {
  */
 export function judgeRm(words, place, fromInput) {
   if (place.roots === null) return { rule: null, relative: false }
+  // An rm command is written in literal words: one that is built when it runs may be an option or any path.
+  if (words.some(isBuiltWord)) return { rule: 'rm-unjudged', relative: false }
   // A pattern in an option (a word in front of `--`) may become another option when a file has the name.
   const end = words.findIndex((word) => word.text === '--')
   if (words.slice(0, end === -1 ? words.length : end).some((word) => word.text.startsWith('-') && (word.globs ?? []).length > 0)) return { rule: 'rm-unjudged', relative: false }

@@ -1,6 +1,12 @@
 // The command guard's rules about git (docs/agent-plugins.md, "The command guard"), and how the options of
 // a command are read. Pure.
 
+/**
+ * Whether a shell builds the word when it runs: it holds a variable, a substitution or a brace expansion.
+ * (`{}` and `HEAD@{1}` are no expansion: one needs a comma or `..`.)
+ */
+export const isBuiltWord = (word) => word.dynamic === true || (word.brace === true && /,|\.\./.test(word.text))
+
 /** Whether `name` is `full` or an abbreviation of it of at least `least` characters, as git and GNU tools take them. */
 export const isAbbreviation = (name, full, least) => name.length >= least && full.startsWith(name)
 
@@ -60,13 +66,31 @@ const CONFIG_READS = ['get', 'unset', 'list', 'rename-section', 'remove-section'
 const CONFIG_READ_OPTIONS = ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '--unset', '--unset-all', '--list', '--edit', '--rename-section', '--remove-section']
 const HOOKS_SETTING = 'core.hookspath'
 
-/** Whether a `-c` or `--config-env` setting is one of the hooks folder, or one whose name cannot be read. */
+/** The commands that take a message, and the options of each that take a value. */
+const MESSAGE_COMMANDS = {
+  commit: NO_VERIFY_COMMANDS.commit,
+  merge: NO_VERIFY_COMMANDS.merge,
+  tag: { short: 'mFu', long: ['message', 'file', 'local-user', 'cleanup', 'sort', 'format', 'contains', 'no-contains', 'merged', 'no-merged', 'points-at'] }
+}
+const MESSAGE_OPTIONS = ['-m', '--message', '-F', '--file']
+
+/** Whether a `-c` or `--config-env` setting is one of the hooks folder, or one whose name holds a pattern. */
 function overridesHooks(setting) {
   if (!setting) return false
   const name = setting.text.split('=')[0]
-  // A name with a pattern or an expansion in it may become that of the hooks folder.
-  const isBuilt = ((setting.dynamic || setting.brace) && /[$`{]/.test(name)) || (setting.globs ?? []).some((at) => at >= 0 && at < name.length)
-  return name.toLowerCase() === HOOKS_SETTING || isBuilt
+  // A name with a pattern in it may become that of the hooks folder when a file has the name.
+  return name.toLowerCase() === HOOKS_SETTING || (setting.globs ?? []).some((at) => at >= 0 && at < name.length)
+}
+
+/**
+ * The words of a git command that may be built when it runs: the message or message file of a command that
+ * takes one, written as the word of its own after `-m`, `--message`, `-F` or `--file`, or behind `=` of
+ * `--message=` and `--file=`. Which word is that value is asked of `readOptions`, so that `-m -m "$X"` has one.
+ */
+function messagesOf(command, rest) {
+  if (!Object.hasOwn(MESSAGE_COMMANDS, command)) return () => false
+  const values = readOptions(rest, MESSAGE_COMMANDS[command]).values.map(([, value]) => value)
+  return (word, at) => (values.includes(word) && MESSAGE_OPTIONS.includes(rest[at - 1]?.text)) || /^--(message|file)=/.test(word.text)
 }
 
 /** `git config`: setting the hooks folder, or a setting whose name cannot be read, is refused. */
@@ -84,22 +108,24 @@ function judgeConfig(words) {
 /** `git stash`: only a tagged push, a look at the stack and an apply of a named commit go on. */
 function judgeStash(words) {
   const action = words[0]
-  if (action && STASH_HARMLESS.includes(action.text) && !action.dynamic) return null
-  if (action?.text === 'apply' && !action.dynamic) {
+  if (action && STASH_HARMLESS.includes(action.text)) return null
+  if (action?.text === 'apply') {
     const entry = readOptions(words.slice(1)).operands[0]
-    const isCommit = entry !== undefined && (entry.dynamic || (/^[0-9a-f]{7,40}$/i.test(entry.text) && !/^[0-9]+$/.test(entry.text)))
-    return isCommit ? null : 'stash'
+    return entry !== undefined && /^[0-9a-f]{7,40}$/i.test(entry.text) && !/^[0-9]+$/.test(entry.text) ? null : 'stash'
   }
-  if (action?.text === 'push' && !action.dynamic) {
+  if (action?.text === 'push') {
     const options = readOptions(words.slice(1), STASH_PUSH)
-    // Git takes the last message. A tag that is a variable is taken to hold one; one written out must not be empty.
+    // Git takes the last message, which must not be empty.
     const tag = options.values.filter(([name]) => name === 'm' || isAbbreviation(name, '--message', 5)).at(-1)?.[1]
-    return tag !== undefined && (tag.dynamic || tag.text.trim() !== '') ? null : 'stash'
+    return tag !== undefined && tag.text.trim() !== '' ? null : 'stash'
   }
   return 'stash'
 }
 
-/** The rule a call of git breaks, or null. `words` are those after `git`. */
+/**
+ * The rule a call of git breaks, or null. `words` are those after `git`. A git command is written in literal
+ * words: one that is built when the command runs is not read, wherever it stands, but for a message.
+ */
 export function judgeGit(words) {
   let index = 0
   for (; index < words.length && words[index].text.startsWith('-'); index++) {
@@ -110,11 +136,11 @@ export function judgeGit(words) {
   }
   const command = words[index]?.text
   const rest = words.slice(index + 1)
+  const isMessage = messagesOf(command, rest)
+  if (words.some((word, at) => isBuiltWord(word) && !(at > index && isMessage(word, at - index - 1)))) return 'not-read'
   if (command === undefined) return null
-  // A pattern in the subcommand or in an option may become another one when a file has the name, and so
-  // may an expansion in its name (the part before `=`): not read.
-  const isBuilt = (word) => (word.globs ?? []).length > 0 || ((word.dynamic || word.brace) && /[$`{]/.test(word.text.split('=')[0]))
-  if (words.some((word, at) => (at === index || /^[-+]/.test(word.text)) && isBuilt(word))) return 'not-read'
+  // A pattern in the subcommand or in an option may become another one when a file has the name: not read.
+  if (words.some((word, at) => (at === index || /^[-+]/.test(word.text)) && (word.globs ?? []).length > 0)) return 'not-read'
   if (command === 'stash') return judgeStash(rest)
   if (command === 'config') return judgeConfig(rest)
   if (command === 'reset') return readOptions(rest).long.some((name) => isAbbreviation(name, '--hard', 4)) ? 'reset-hard' : null

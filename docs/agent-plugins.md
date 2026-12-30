@@ -399,13 +399,13 @@ every command goes on.
 | Rule | Refused | Goes on |
 |---|---|---|
 | `no-verify` | `--no-verify` on `git commit`, `push`, `merge`, `pull`, `rebase`, `am` (also abbreviated, from `--no-veri`); `-n` on `commit` and `am`, alone or in a group such as `-anm`. | `-n` on `push`, `merge`, `pull`, `rebase`, where it means something else; what is written onto `-u` and `-S` (`git commit -uno`). |
-| `hooks-override` | `git -c core.hooksPath=...` (any case), `--config-env` for it, a `-c` or `--config-env` whose setting name is a variable, and any assignment of `GIT_CONFIG` or `GIT_CONFIG_*` in the command: in front of a command, after `env`, with `export`/`declare`/`local`/`readonly`/`typeset`, or alone (after `env` and `export` also when it is quoted). Setting the hooks folder with `git config`: `git config [--local\|--global\|--worktree\|--file ...] core.hooksPath <value>`, `git config set ...`, `--add`, `--replace-all`, and a setting whose name is a variable. | Every other `-c` setting and every other variable. Reading or unsetting the hooks folder (`git config core.hooksPath`, `--get`, `get`, `--unset`, `unset`). |
+| `hooks-override` | `git -c core.hooksPath=...` (any case), `--config-env` for it, a `-c` or `--config-env` whose setting name holds a pattern character, and any assignment of `GIT_CONFIG` or `GIT_CONFIG_*` in the command: in front of a command, after `env`, with `export`/`declare`/`local`/`readonly`/`typeset`, or alone (after `env` and `export` also when it is quoted). Setting the hooks folder with `git config`: `git config [--local\|--global\|--worktree\|--file ...] core.hooksPath <value>`, `git config set ...`, `--add`, `--replace-all`, and a setting whose name holds a pattern character (one with a variable is `not-read`). | Every other `-c` setting and every other variable. Reading or unsetting the hooks folder (`git config core.hooksPath`, `--get`, `get`, `--unset`, `unset`). |
 | `force-push` | `git push` with `--force`, `-f` (also in a group), `--force-with-lease` with or without a value, their abbreviations from `--for`, or an operand that starts with `+`. | Every other push, `--delete` and `:branch` included. |
 | `reset-hard` | `git reset --hard` (from `--ha`), wherever the option stands. | Every other reset. |
-| `stash` | `git stash` alone or with options, `push` without `-m`/`--message` or whose last message (the one git takes) is written out and empty, `save`, `pop`, `drop`, `clear`, `branch`, `apply` without a commit (none, `stash@{n}` or a number), and an action that is a variable. | `git stash push ... -m <tag>`, `list`, `show`, `create`, `store`, and `apply <sha>` (7 to 40 hex digits, a variable there makes the command `not-read`). |
+| `stash` | `git stash` alone or with options, `push` without `-m`/`--message` or whose last message (the one git takes) is written out and empty, `save`, `pop`, `drop`, `clear`, `branch`, `apply` without a commit (none, `stash@{n}` or a number). A variable anywhere in it is `not-read`. | `git stash push ... -m <tag>`, `list`, `show`, `create`, `store`, and `apply <sha>` (7 to 40 hex digits). |
 | `rm-outside` | `rm` with both recursive and force, in any spelling (`-rf`, `-fr`, `-r -f`, `-Rf`, `--recursive --force`, options after the paths), when a path is certain and is not inside a worktree of the session's repository. Outside are also: a worktree folder itself (the main checkout included), a folder that holds one, a folder that is a repository of its own and everything in it, a `.git` entry with everything in it (in any case of letters), what a link leads to outside the worktree, and a pattern that can match any of these. A session in no repository has no worktree: every such removal is refused. | `rm -rf` of paths inside a worktree of the session's repository; `rm` that is not both recursive and forced. |
-| `rm-unjudged` | The same `rm` when it is not certain from the text what it removes or which folder it runs in (below). | |
-| `not-read` | A command that holds `$`, a backtick, `{` or the word `case`, or has a pattern in a program name, or was not read to its end, when its text names something a rule refuses anywhere, quoted text, comments and here-documents included (below). | Such a command that names none of it. |
+| `rm-unjudged` | The same `rm` when it is not certain from the text what it removes or which folder it runs in (below), and every `rm`, recursive and forced or not, with a word that holds a variable, a substitution or a brace expansion. | |
+| `not-read` | A git command with a word that is built when it runs (a variable, a substitution, a brace expansion), but for the message after `-m` or `-F`; `coproc`; a text the reader did not read as a shell does that mentions `git` or `rm` at all; a text with `$`, a backtick or `{` that names something a rule refuses anywhere, quoted text, comments and here-documents included (below). | `git commit -m "$MSG"`; a command without git or rm in it that names nothing refused. |
 
 **The stash.** The stash stack is one for all worktrees of a repository. The recipe the refusal gives is
 `git stash push -u -m "<unique-tag>"`, then `git stash list --format='%H %gs'`, then
@@ -502,61 +502,84 @@ Text that only names a refused command goes on: an argument of `echo`, `grep` or
 `-m`, `--message`, `--author`, `-F` and the other options that take one, a comment, and the text of a
 here-document (the shape Claude Code writes a commit message in).
 
-### A command that is not read as a shell reads it (`not-read`)
+### Literal words, and a command that is not read (`not-read`)
 
-**One rule.** The reader reads the words a command is written in. A shell builds further words when
-it runs: from a variable or a substitution (`$`, a backtick) and from braces (`{`), and `case` has a
-syntax of its own. After several reviews that each found another spelling of that kind (`$(x)-f`,
-`git$(x) push`, `--force$X`, `{git,} push --force`), the guard no longer tries to tell the harmless
-ones from the others. A text counts as not read when:
+**The owner's rule: git and rm commands are written in literal words.** A shell builds words when a
+command runs: from a variable or a substitution (`$`, a backtick) and from a brace expansion
+(`{a,b}`, `{1..3}`). Eight reviews each found another spelling in which such a word turned into a
+refused option, subcommand or program name (`$(x)-f`, `git$(x) push`, `{--f,--f}orce`,
+`$()--fo$()rce`). The guard does not tell the harmless ones from the others, and the rule must not
+be loosened into a list of spellings: a word of a git or rm command that is built when the command
+runs is refused, wherever it stands and whatever it would become. Four rules follow.
 
-- it holds a `$`, a backtick or a `{` anywhere, or the word `case` or `coproc` (also across a
-  joined line): `coproc` runs what follows in a shell of its own, after an optional name, so what
-  stands behind it is not judged as a command and no folder is certain for a relative `rm -rf`;
-- the program name of one of its commands holds a pattern, braces or an expansion
-  (`/usr/bin/gi? push --force`, `r$()m -rf /tmp/x`: it may be any program; `[` and `[[` are no
-  pattern).
+**1. A git command** (the program is `git` in any case, with a Windows ending, behind a path or a
+wrapper). Every word of it that holds a variable, a substitution or a brace expansion is refused
+as `not-read`: `git push origin "$BRANCH"`, `git -C "$dir" status`, `git checkout "$b"`,
+`git commit -m"$MSG"`, `git add {a,b}.ts`. One exception, the message: in `git commit`, `git merge`
+and `git tag`, the word of its own directly after `-m`, `--message`, `-F` or `--file`, when it is
+that option's value, and the part behind `=` of `--message=` and `--file=`. So
+`git commit -m "$(cat <<'EOF' ... EOF)"`, `git commit -m "$MSG"` and `git commit -F "$FILE"` go on.
+The exception is narrower than its words in three ways, each of which closes a hole: only those
+three commands take a message (`git rebase -m "$X"` and `git am -m "$X"` are refused, where `-m` is
+a switch and `$X` could be `--no-verify`); the word must be the value as git reads the options
+(`git commit -m -m "$X"` is refused: the second `-m` is the message and `$X` is free); and `-m`
+must be a word of its own (`git commit -am "$MSG"` is refused: write `-a -m "$MSG"`). A pattern
+character (`*`, `?`, `[`) in the subcommand or in a word that starts with `-` or `+` is refused
+as well (`git push --forc?`); in another word it goes on (`git add src/*.ts`). `HEAD@{1}` is no
+brace expansion.
 
-Three shapes are refused at once, without the search, because a name in them is built when the
-command runs and the search could not find it:
+**2. An rm command.** Every word of it that holds a variable, a substitution or a brace expansion,
+before or after `--`, with or without `-rf`, is refused as `rm-unjudged`: `rm "$TMP"`,
+`rm -rf "$TMP/x"`, `rm $()-$()rf /tmp/x`, `rm -r {-,-}f /tmp/x`. A pattern in a word in front of
+`--` that starts with `-` is refused too. `{}` behind `find -exec` is no brace expansion. (A
+session whose place has no rule about rm at all, see above, has none of this either.)
 
-- a git subcommand, or a word of a git command that starts with `-` or `+`, with a pattern
-  character, or with an expansion or braces in its name (the part before `=`): `git push --forc?`,
-  `git sta$()sh`, `git reset --$()hard` (`not-read`). In an option of `rm`, in front of `--`, a
-  pattern is `rm-unjudged`;
-- a command whose program name is built and that has another built word (`git$() pu$()sh --force`,
-  `r{m,} -r{f,} /tmp/x`): `not-read`;
-- a setting or a variable whose name is built: `git config core.hooksPat? ...`,
-  `git -c core.hooks$()Path=...`, `export GIT_CON$()FIG_GLOBAL=...`, also after `env` and `declare`
-  (`hooks-override`).
+**3. `coproc`** as a command word is refused outright as `not-read`, with or without a name,
+whatever follows: it runs what follows in a shell of its own after an optional name, the reader
+does not read that, and nobody needs it in an agent's command.
 
-A text also counts as not read when the reader could not read it to its end:
+**4. A text the reader did not read as a shell does** is refused as `not-read` when it mentions
+`git` or `rm` as a word at all (in any case of letters, with a Windows ending, also across a joined
+line; `.gitignore` and `git-hooks` are no such word), or names anything of the search below. These
+count as "the reader did not read":
 
-- a quote, a bracket, a `${` or a here-document without
-  its end, a bracket that closes nothing or the wrong thing, a bracket written onto a word (`!(x)`),
-  an escape in `$'...'` it does not know, or shells nested deeper than it follows.
+- what the reader itself reports: a quote, a bracket, a `${` or a here-document without its end, a
+  bracket that closes nothing or the wrong thing, a bracket written onto a word (`!(x)`), an escape
+  in `$'...'` it does not know, or shells nested deeper than it follows;
+- the word `case` anywhere in the text (also across a joined line): its syntax is not read;
+- a backslash between two backticks: a shell takes it off there, the reader does not;
+- a program name that holds a pattern, braces or an expansion (`*/git status`, `r$()m x`,
+  `$CMD git`; `[` and `[[` are no pattern): it may be any program. When another word of that command
+  is built as well, it is refused at once (`$CMD "$@"`, `r{m,} -r{f,} /tmp/x`), since nothing is
+  left to search for.
 
-What the reader did read is judged by the rules as usual, and a refusal there stands. If none comes
-of that, the whole text of a command that is not read is searched for the names the rules refuse:
-`rm` in any case of letters and with a Windows ending, with recursive (also `--r`) and force letters (any program, when a program name is built), `push`
-with `-f`, `--for...` or a `+`, `commit` or `am` with `-n`, `--ha...`, `--no-veri...`, `stash`,
-`hooksPath`, `GIT_CONFIG`. The search skips nothing: quoted text, comments and the text of
-here-documents are searched too. Quotes and backslashes are taken out first, a backtick and a
-backslash at the end of a line count both as nothing and as the end of a name, and an option counts
-after anything that is not part of a word and after a variable (`$X-f`), so that nothing a shell
-would take off or leave empty can split a name from its place. With a name the command is refused
-as `not-read`. Without one it goes on.
+**The search, a second net.** The plain presence of `$`, a backtick or `{` in a text that the
+reader read to its end does not make rule 4 apply. Such a text is only searched, as before, for the
+names the rules refuse: `rm` (any program, when a program name is built) with recursive (also
+`--r`) and force letters, `push` with `-f`, `--for...` or a `+`, `commit` or `am` with `-n`,
+`--ha...`, `--no-veri...`, `stash`, `hooksPath`, `GIT_CONFIG`. The search skips nothing: quoted
+text, comments and the text of here-documents are searched too. Quotes and backslashes are taken
+out first, a backtick and a backslash at the end of a line count both as nothing and as the end of
+a name (inside a Windows ending too: `rm.e\`+new line+`xe`), and an option counts after anything
+that is not part of a word and after a variable (`$X-f`). With a name the command is refused as
+`not-read`; without one it goes on: `echo "$(git rev-parse HEAD)"`,
+`cd "$(git rev-parse --show-toplevel)" && npm test`, `"$EDITOR" file`.
 
-**The cost, which the owner accepted.** Any command that holds `$`, a backtick or `{` and names
-something a rule refuses anywhere in its text is refused, also when the rules themselves had let it
-through: a commit whose message in a here-document mentions `git push --force` or the stash, a stash
-with a computed tag, an `rm -rf build` beside `echo $?`. The refusal names the ways out: run the
-part that looks refused as a plain command of its own with literal words; put text that only
-mentions such a name into a file with the Write tool and pass the file (`git commit -F <file>`); for
-a stash use a literal tag and the commit of the entry written out.
+What the reader did read is judged by the rules first, and a refusal there stands; rules 1 to 3
+are part of that. A setting or variable whose name is built outside a git command
+(`export GIT_CON$()FIG_GLOBAL=...`, also after `env` and `declare`) is `hooks-override`.
 
-A command with none of these, read to its end, is never searched this way: there
-`echo "git push --force"` and `git commit -m "never use the stash"` go on.
+**The cost, which the owner accepted.** Git and rm commands with a variable in them are refused,
+however harmless, and so is every command that holds `$`, a backtick or `{` and names something a
+rule refuses anywhere in its text: a commit whose message in a here-document mentions
+`git push --force` or the stash, an `rm -rf build` beside `echo $?`. The refusal names the ways
+out: put the value into the command yourself and run the git or rm command as a plain command of
+its own with literal words; put text that only mentions a refused name into a file with the Write
+tool and pass the file (`git commit -F <file>`); for a stash use a literal tag and the commit of
+the entry written out.
+
+A command with none of `$`, a backtick and `{`, read to its end, is never searched:
+there `echo "git push --force"` and `git commit -m "never use the stash"` go on.
 
 ### When it cannot tell
 
@@ -568,13 +591,12 @@ A command with none of these, read to its end, is never searched this way: there
 - **The judging itself fails** (a fault in the guard): a command that names something a rule refuses
   is refused as `not-read`; any other goes on. A broken guard must not stop every Bash call of every
   session, and must not let the refused ones through either.
-- **A command in one of the refused shapes that cannot be judged** is refused with a reason: an
-  `rm -rf` that is not certain (`rm-unjudged`), a `-c` or `git config` setting whose name is a
-  variable, a stash action that is a variable.
-- **A git command that is not in a refused shape as written** goes on, also when a variable could
-  make it one (`git push "$FLAGS"`, `bash -c "$CMD"`, `$GIT push`). The guard does not guess what a
-  variable holds: such a command is refused only when its text itself names something a rule
-  refuses (`not-read`), and for `rm -rf` everything has to be certain.
+- **A git or rm command that is not written in literal words** is refused with a reason
+  (`not-read`, `rm-unjudged`), as is an `rm -rf` whose folder or paths are not certain.
+- **A command that is not git or rm as written** goes on, also when a variable could make it one
+  (`bash -c "$CMD"`, `$GIT status`, `"$RUNNER" file`). The guard does not guess what a variable
+  holds: such a command is refused only by the search of its text, or when a built program name
+  stands beside another built word.
 
 ### The refusal
 
@@ -589,13 +611,17 @@ is at most 60 characters of the refused part of the command, with everything unp
   and a program that runs a command itself (`npm`, `python -c`, `ssh host '...'`, `git rebase -x '...'`,
   `watch`, `parallel`, `busybox rm`).
 - A word that starts with a pattern character and matches a file whose name is an option
-  (`git push origin ?f` beside a file called `-f`). A pattern in a git subcommand, in a word that
-  starts with `-` or `+`, and in an option of `rm` is refused.
-- `git config alias.*`, `git config include.path` to a file that sets the hooks folder, editing
-  `.git/config` or `.git/hooks` with another tool, `HUSKY=0` and other switches of hook managers.
+  (`git push origin ?f` beside a file called `-f`, `git push *` beside one called `--force`). A
+  pattern in a git subcommand, in a word that starts with `-` or `+`, and in an option of `rm` is
+  refused.
+- Git told in literal words to do something else than its words say: an alias given on the
+  command line or set before (`git -c alias.p='push --force' p`, `git config alias.*`), a
+  configuration file that sets the hooks folder (`git -c include.path=<file>`,
+  `git config include.path`), and git's own programs called by their file
+  (`/usr/lib/git-core/git-push --force`: the program is not `git`). Editing `.git/config` or
+  `.git/hooks` with another tool, `HUSKY=0` and other switches of hook managers.
 - A command that a shell reads from a file or from its input (`bash script.sh`, `bash <<EOF`,
-  `... | sh`), and a program that is told what to run by other means (the input of `xargs`,
-  `git -c alias.x=... x`).
+  `... | sh`), and a program that is told what to run by other means (the input of `xargs`).
 - A shell function or alias that was defined before this command and changes folder, and `CDPATH`,
   `HOME` or a shell option (`dotglob`, `extglob`) that the session's environment already has: the
   guard sees one command, not the shell's state.
@@ -606,15 +632,29 @@ is at most 60 characters of the refused part of the command, with everything unp
   `vendor/a/clone`): only the folder named, and for a pattern the names in its folder, are looked at.
 - A worktree that the repository's own list does not name (moved by hand) inside a folder that is
   removed, and a link put in place between the hook's look and the command's run.
-- An escape inside `$'...'` that spells a refused name in a part the reader does not read (behind
-  the pattern of a `case` inside double quotes), and names in shells nested deeper than the eight
-  levels that are read: the search looks at the text as it is written.
+- An escape inside `$'...'` that spells `git`, `rm` or a refused name in a part the reader does not
+  read (behind the pattern of a `case` inside double quotes), and names in shells nested deeper than
+  the eight levels that are read: the searches look at the text as it is written.
+- A variable that holds a whole command, where no other word is built and the text names nothing
+  (`$CMD` alone, `bash -c "$CMD"`), and a variable given to a program that is neither git nor rm.
 - The other tools: only the Bash tool is guarded.
 
 The opposite also happens: a refusal of a harmless command. Known cases:
 
-- `rm -rf` of a scratch folder under `/tmp`, of a path with a variable, in a loop over a variable,
-  behind `xargs` or `find`.
+- Every git command with a variable, a substitution or a brace expansion that is not a message:
+  `git push origin "$BRANCH"`, `git push -u origin "$(git branch --show-current)"`,
+  `git -C "$dir" status`, `git checkout "$b"`, `git log --format="%H $x"`, `git add {a,b}.ts`,
+  `git config user.name "$NAME"`, `git "$@"`, and a message that is not the word of its own after
+  its option (`git commit -am "$MSG"`, `git commit -m"$MSG"`: write `-a -m "$MSG"`), or of another
+  command than commit, merge and tag (`git stash push -m "$TAG"`, `git notes add -m "$NOTE"`). Put
+  the value into the command yourself.
+- Every rm with a variable, a substitution or a brace expansion, recursive and forced or not:
+  `rm "$tmpfile"`, `rm -f "$TMP/x"`, `rm -rf "$TMP/x"`, `rm -- {a,b}`, `for f in *.o; do rm "$f"; done`.
+- Every `coproc`.
+- A command the reader did not read as a shell does that mentions git or rm at all, whatever it
+  does: `case $x in a) git status;; esac`, ``echo `true #`; git push``, `git commit -m "unfinished`
+  (a quote left open), `ls !(x); git status`, `$TOOL --help | grep git`.
+- `rm -rf` of a scratch folder under `/tmp`, in a loop, behind `xargs` or `find`.
 - A relative `rm -rf` in a command that changes folder anywhere but in plain `cd`s at its start:
   `cd sub; rm -rf build`, `make && cd sub && rm -rf build`, `rm -rf build && cd sub && make`,
   `(cd sub && make); rm -rf build`, `pushd sub && rm -rf build`, `cd sub 2>/dev/null && rm -rf build`,
@@ -636,16 +676,15 @@ The opposite also happens: a refusal of a harmless command. Known cases:
   - a commit whose message, in the usual `git commit -m "$(cat <<'EOF' ... EOF)"`, mentions
     `git push --force`, `--hard`, `--no-verify`, `rm -rf` or the stash: write the message into a file
     and use `git commit -F <file>`. The same commit with a message that names none of them goes on;
-  - a stash with a tag or a commit that is not written out: `git stash push -u -m "wip-$(date +%s)"`,
-    `git stash push -m "$TAG"`, `git stash apply "$sha"`, `git stash show -p stash@{0}`. A literal tag
-    and the commit written out go on (`git stash push -u -m wip-1234`, `git stash apply 0123abc`);
+  - a stash beside anything with `$` or `{`: `git stash show -p stash@{0}`,
+    `git stash list | awk '{print $1}'`. A literal tag and the commit written out go on
+    (`git stash push -u -m wip-1234`, `git stash apply 0123abc`);
   - an `rm -rf` that the rule itself allows, beside anything with `$` or `{`: `rm -rf build && echo
     $?`, `{ rm -rf build; }`, `x=$(ls) && rm -rf build`. Run the `rm -rf` as a command of its own;
-  - a git option or subcommand with a variable written onto it (`git commit -m"$MSG"`, `git "$@"`;
-    write `-m "$MSG"` with a space), and a program given by a variable with another word that is
-    built (`"$EDITOR" "$file"`, `$CMD "$@"`);
+  - a program given by a variable with another word that is built (`"$EDITOR" "$file"`,
+    `$CMD "$@"`);
   - a mention in an `echo`, a comment or a here-document: ``echo `date` # then git stash``,
-    `echo "${x:-git push --force}"`, `git stash list | awk '{print $1}'`.
+    `echo "${x:-git push --force}"`.
 - `bash -c '...' name "<text that names a refused command>"`: every word after `-c` is judged.
 - Every `rm -rf` of a session that was started outside a repository, every one in another repository
   than the session's own (a clone under `vendor/` or a submodule of the session's repository
@@ -654,8 +693,6 @@ The opposite also happens: a refusal of a harmless command. Known cases:
 - `git stash drop` of the session's own tagged entry.
 - `git config core.hooksPath <folder>` where the repository's own setup asks for it (a hook manager's
   install step run by hand).
-- A command with an extended pattern (`!(x)`) or a quote left open that also names something a rule
-  refuses, for instance in an `echo`: run the two apart.
 
 ### Codex and Antigravity
 
