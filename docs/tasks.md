@@ -1,0 +1,123 @@
+# Mentat tasks
+
+Mentat keeps the task list that agent sessions use, in one store that its own code can read. The agent
+tools' built-in task tools are switched off and the Mentat MCP server takes their place, so a project's
+leader (see the deterministic supervisor plan) joins tasks to the session driver's work items by code,
+without asking a model what a session is doing.
+
+Status: design and parity matrix. The store, the MCP tools and the switch-off are built in that order;
+what is verified and what is not is listed at the end. Research was done on 2026-12-30 against
+Claude Code (docs.claude.com pages named below), Codex 0.180.0 (source and a local run) and Antigravity
+`agy` 1.6.5 (docs and its own transcripts).
+
+## What is replaced, and what is not
+
+Only tools that keep a **task list** are replaced. Tools that control processes or sessions stay: a task
+store cannot do their work, and switching them off would remove a function.
+
+| Agent tool | Task-list tools (replaced) | Kept (not task lists) |
+|---|---|---|
+| Claude Code | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TodoWrite` | `TaskStop` (stops a background shell, agent or teammate) |
+| Codex | `update_plan` (off by default since 0.180, PR #41744) | subagent tools, goal tools, `exec_command`, `write_stdin` |
+| Antigravity | `update_steps` | `manage_task` (background shell), `invoke_subagent`, `manage_subagents`, `schedule` |
+
+`TaskOutput` no longer exists in Claude Code (removed in v2.1.277). Gemini CLI's `write_todos` and
+tracker tools are not covered: Antigravity replaced the Gemini CLI on 2026-06-18 and Mentat installs into
+neither.
+
+## Parity matrix
+
+Every field or behaviour of a replaced tool needs a counterpart. "Plan" is the bulk call that Codex and
+Antigravity use and Claude's `TodoWrite` also is: the whole list is sent and replaces the old one.
+
+| Behaviour | Claude Code | Codex | Antigravity | Mentat tool |
+|---|---|---|---|---|
+| Add one task | `TaskCreate` (`subject`, `description`, `activeForm`, `metadata`) | | | `task_create` |
+| Read one task, with `blocks` and `blockedBy` | `TaskGet` | | | `task_get` |
+| List tasks (id, subject, status, owner, blockedBy) | `TaskList` | | | `task_list` |
+| Change status, text, `activeForm`, owner, metadata | `TaskUpdate` | | | `task_update` |
+| Delete a task | `TaskUpdate` status `deleted` | | | `task_update` status `deleted` (kept as a hidden record) |
+| Dependencies | `addBlocks`, `addBlockedBy` | | | `task_update` `addBlocks`, `addBlockedBy` (both sides kept in step) |
+| Replace the whole list | `TodoWrite` `todos[{content,status,activeForm}]` | `update_plan` `plan[{step,status}]`, `explanation` | `update_steps` `steps[{title,status}]` | `task_plan` (see mapping) |
+| Statuses | `pending`, `in_progress`, `completed`, `deleted` | `pending`, `in_progress`, `completed` | `pending`, `in_progress`, `done` | `pending`, `in_progress`, `completed`, `deleted`; `done` is read as `completed` |
+| Unblock dependents when a task completes | automatic | | | automatic in `task_list` and `task_get` (a blocker is open or not) |
+| Hooks on create and complete (`TaskCreated`, `TaskCompleted`) | yes | | | none; the store is the single place, a hook can be added later |
+| Share a list between sessions (`CLAUDE_CODE_TASK_LIST_ID`) | yes | | | every session in a project shares the project's list; a session's own tasks are those with its work key |
+
+`task_plan` mapping: `content`, `step` or `title` become `subject`; `activeForm` is kept when sent;
+`explanation` is stored on the list. A plan call only touches the calling session's own tasks (its work
+key, below), never another session's. Tasks the plan no longer lists are marked `deleted`, as the old
+list was replaced.
+
+## What a task holds
+
+One record per task, in `<state folder>/tasks/<project>.json`:
+
+- `id`: a number as text, counted per project and never reused (a deleted task keeps its id).
+- `subject`, `description`, `activeForm`, `status`, `owner`, `metadata`, `blocks`, `blockedBy`,
+  `createdAt`, `updatedAt`: as in the agent tools.
+- `scope`: where the task was made, worked out by the server and never taken from the caller:
+  `host` (`local`), `project` (the repository's canonical name, as in `excludedProjects`),
+  `worktreePath` (links resolved, as `canonicalPath` does) and `branch`.
+- `workKey`: `${host}:${worktreePath}#${branch}`, the key of the session driver's work item for that
+  branch (`src/driver-types.ts`, `WorkItem.key`). This is the join. A leader reads the tasks of a
+  project, groups them by `workKey` and looks each up in `<state folder>/driver/sessions/` through
+  `listRecords`: the session's state, PR and checks come from the driver, never from the task.
+- `createdBy`: the agent tool that made it (`claude`, `codex`, `agy`), for the owner's audit.
+
+A task's status says what the agent *claims*; the driver's state for its `workKey` says what the facts
+are. They are shown side by side and never merged: an agent's "completed" changes nothing the driver
+decides.
+
+A task whose `workKey` has no driver record is shown as having no live session. That is the "lost task"
+case the register alone could not detect.
+
+## Reading and writing
+
+- The MCP server (`src/task-mcp-cli.ts`) is a second entry in the plugin's `.mcp.json` and
+  `mcp_config.json`, next to the review tool's. It is a separate process per agent session.
+- The store (`src/task-store.ts`) is plain Node (`node:` imports only, `.ts` suffixes), like the
+  `pr-review*` files, because Node runs it without Orca's loader.
+- Writes take a lock file created exclusively (the same method as `src/briefing-agent.ts`), read the
+  file again inside the lock, change it and write it by temporary file and rename. Processes of several
+  sessions write the same project's file, so every change is a read-modify-write inside the lock.
+- A file that cannot be read is moved aside and never silently replaced by an empty list. The tool
+  answers with the problem; the leader's digest names the file.
+- The leader's digest is code: `src/task-join.ts` (pure) takes the project's tasks and the driver's
+  records and returns the rows by state. No model reads the files.
+
+## Switching the built-in tools off
+
+Mentat does not edit the owner's agent configuration files. Each tool is switched off by the Mentat
+plugin the agent already has installed, or reported when it is off already.
+
+| Agent tool | Mechanism | Status |
+|---|---|---|
+| Claude Code | A `PreToolUse` hook in the plugin (`hooks/hooks.json`) with matcher `TaskCreate\|TaskGet\|TaskList\|TaskUpdate\|TodoWrite` that refuses the call and names the Mentat tool. `permissions.deny` and `--disallowedTools` would also work, but they live in the owner's settings or on a command line Mentat does not control. | **Not yet verified.** Needs a real run (below). |
+| Codex | Nothing to write: `update_plan` is off unless `[tools.update_plan] enabled = true`. Mentat reports the setting when it can read it. | Verified for 0.180.0 with `codex debug prompt-input`. |
+| Antigravity | Unknown. The documented `permissions.deny` rules name `read_file`, `write_file`, `command`, `mcp` and a few more, not `update_steps`. A plugin hook is possible, since plugins can bundle hooks. | **Not verified.** Needs a real run. |
+
+Disabling is global for the agent tool, as installing the plugin already is. That includes sessions the
+owner starts by hand outside Mentat.
+
+## What is verified and what is not
+
+Verified: the tool names and parameters of Claude Code and Codex (documentation and source); Codex's
+default; where Codex and Claude Code keep their lists; the MCP server's structure and install path in
+this repository.
+
+Not verified, to be tested before the switch-off is installed:
+
+1. That a plugin `PreToolUse` hook blocks `TaskCreate` and the others in an interactive session, in
+   `claude -p`, and in a subagent.
+2. That `permissions.deny` for these tools works the same way (the fallback).
+3. Whether Antigravity can block `update_steps` at all, by a plugin hook, by `--settings`, or by
+   `disabled_tools`, in interactive and `-p` runs.
+4. That the model, with the built-in tools gone, finds and uses the Mentat tools: the tool
+   descriptions and a skill (`agent-plugin/mentat/skills/tasks/SKILL.md`) are the only steering
+   documented anywhere.
+5. Claude Code's task files under `~/.claude/tasks/` and Antigravity's transcripts are observed, not
+   documented formats. Nothing here depends on reading them.
+
+Real runs need an authenticated agent tool, so they are done by the owner or with the owner's say-so,
+with a throwaway `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `HOME` as `docs/agent-plugins.md` describes.
