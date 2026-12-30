@@ -72,7 +72,7 @@ import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } 
 import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses } from './driver-held-sessions'
 import { isPausedAsWorker } from './driver-facts'
 import { withProjects } from './coordinator-links'
-import { changeDriverMode, holdsAsStored, readHolds, registerDriverHandlers, setupDriver } from './driver-wiring'
+import { changeDriverMode, holdsAsStored, readHolds, retirementHolds, registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
@@ -660,20 +660,23 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     void orca.storage.set(WAKE_WARNING_STORAGE_KEY, '').catch(logFailure('Could not clear wake warning'))
   }
 
+  const sessionSources = {
+    settings: () => settings,
+    paths: () => paths,
+    cli,
+    supervisorHandle: () => !disposed && supervisorKnown ? resolvedSupervisorHandle : null,
+    readStored: (key: string) => orca.storage.get(key)
+  }
   const retireWorktrees = createRetireService({
     cli, paths: basePaths, logError, quietHours: () => settings.retireReviewQuietHours ?? 24,
-    supervisorHandle: () => !disposed && supervisorKnown ? resolvedSupervisorHandle : null,
-    sessionHolds: () => readHolds({ settings: () => settings, paths: () => paths })
+    supervisorHandle: sessionSources.supervisorHandle,
+    sessionHolds: (caller) => caller === 'driver' ? readHolds(sessionSources) : retirementHolds(sessionSources)
   })
 
   /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */
   const driver = setupDriver({
     retirementProblem: retireWorktrees.retirementProblem,
-    settings: () => settings,
-    paths: () => paths,
-    cli,
-    supervisorHandle: () => (supervisorKnown ? resolvedSupervisorHandle : null),
-    readStored: (key) => orca.storage.get(key),
+    ...sessionSources,
     notify: (title, body) => void showNotification(title, body),
     logError,
     onView: (changed) => {

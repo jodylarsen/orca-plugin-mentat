@@ -202,7 +202,7 @@ function boundHolds(sources: HoldSources, known: HeldSessions, seen: readonly Se
 }
 
 /** The project of the session at a handle, as a pause of it is stored. One in no repository is under a node the mind map made up. */
-function projectsByHandle({ agents, terminals }: SessionLists): (handle: string) => string[] {
+export function projectsByHandle({ agents, terminals }: SessionLists): (handle: string) => string[] {
   const listed = new Map(
     agents.flatMap((agent): Array<[string, string[]]> => {
       const terminal = terminalOf(agent, terminals)

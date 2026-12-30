@@ -11,21 +11,24 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
-import { coordinatorLinks, readPages, RUN_LIST_ARGS, WORKER_LIST_ARGS, type CoordinatorLinks } from './coordinator-links'
-import { addressOf, collectRoleSources, createProtectedMemory, readOpenDrafts, readTextIfPresent, type HoldSources, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
+import { withProjects, coordinatorLinks, readPages, RUN_LIST_ARGS, WORKER_LIST_ARGS, type CoordinatorLinks } from './coordinator-links'
+import { addressOf, collectRoleSources, createProtectedMemory, listSessions, ownStateOf, readOpenDrafts, readTextIfPresent, roleFact, sessionIdentity, terminalOf, type HoldSources, type HoldsRead, type RoleSources, type SessionLists } from './driver-facts'
 import { createPrFactCache, reviewFactFor, type CachedPrLookup } from './driver-forge'
 import { createForgeMeter, type ForgeMeter } from './driver-forge-reads'
 import { nodeGitRunner } from './driver-git'
-import { heldWithoutMemory, withHeldSessions, type HeldNow } from './driver-held-sessions'
+import { projectsByHandle, heldWithoutMemory, withHeldSessions, type HeldNow } from './driver-held-sessions'
 import { collectHoldSources } from './driver-hold-sources'
-import type { FactDeps } from './driver-pass-facts'
+import { mergesOfOthers, type FactDeps } from './driver-pass-facts'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
+import { canonicalPath, LOCAL_HOST } from './driver-place'
 import { isRepoExcluded } from './driver-project-names'
 import { splitExclusions } from './driver-shared-names'
 import { createDriverService, type DriverService, type OwnerResult } from './driver-service'
 import { driverSettingsFrom, isDriverMode } from './driver-settings'
 import { errorText } from './driver-scrub'
-import { driverPaths, writeJsonAtomic } from './driver-store'
+import { driverPaths, listRecords, writeJsonAtomic } from './driver-store'
+import { openMerges } from './session-driver-merge'
+import type { RetireFacts } from './worktree-retire'
 import type { DriverMode } from './driver-types'
 import { findSupervisor } from './driver-supervisor'
 import { runTestCommand } from './pr-lifecycle-test'
@@ -62,7 +65,8 @@ export interface DriverWiringDeps {
 export const protectedSessionsFile = (stateDir: string): string => path.join(driverPaths(stateDir).dir, 'protected-sessions.json')
 
 /** Who has a role of its own among the sessions of `lists`, a complete listing. `onSupervisor` is told the terminal to send as. */
-export function readRoles(deps: DriverWiringDeps, lists: SessionLists, onSupervisor: (sender: string) => void = () => {}): Promise<RoleSources> {
+type RoleDeps = Pick<DriverWiringDeps, 'paths' | 'settings' | 'supervisorHandle' | 'cli' | 'readStored'>
+export function readRoles(deps: RoleDeps, lists: SessionLists, onSupervisor: (sender: string) => void = () => {}, preview = false): Promise<RoleSources> {
   const file = protectedSessionsFile(deps.paths().stateDir)
   return collectRoleSources(
     {
@@ -74,7 +78,7 @@ export function readRoles(deps: DriverWiringDeps, lists: SessionLists, onSupervi
       },
       readAskSessions: () => readTextIfPresent(deps.paths().askSessionsPath),
       readBriefingRecord: () => deps.readStored(BRIEFING_LEDGER_KEY),
-      protectedMemory: createProtectedMemory({ read: () => readTextIfPresent(file), write: (text) => writeJsonAtomic(file, JSON.parse(text)), now: Date.now })
+      protectedMemory: createProtectedMemory({ read: () => readTextIfPresent(file), write: (text) => { if (!preview) writeJsonAtomic(file, JSON.parse(text)) }, now: Date.now })
     },
     lists
   )
@@ -109,6 +113,43 @@ function checkProjectList(paths: SupervisorPaths): void {
   }
   const decisions = path.join(paths.plansDir, 'decisions')
   if (fs.existsSync(decisions) && fs.readdirSync(decisions).some((f) => f.endsWith('.json'))) throw new Error('there are owner questions, but the project list is missing')
+}
+
+/**
+ * The CLI can run between driver passes or with the driver off. Inspect the live roles and pauses,
+ * plus the driver's outstanding merge marks and exit receipts. A dry run writes no driver state.
+ */
+export async function retirementHolds(deps: RoleDeps): Promise<NonNullable<RetireFacts['sessionHolds']>> {
+  const listing = await listSessions(deps.cli)
+  if (!listing.ok) return { error: listing.reason }
+  const [roles, links] = await Promise.all([readRoles(deps, listing, undefined, true), readCoordinators(deps)])
+  if (links === null) return { error: 'unknown coordinators' }
+  const holds = readHolds(deps)
+  if ('error' in holds) return holds
+  if (!links && (holds.sources.pausedAgents.size || holds.sources.pausedProjects.size)) return { error: 'pauses changed' }
+  const { records, errors } = listRecords(driverPaths(deps.paths().stateDir), null)
+  if (errors.length) return { error: 'unreadable driver records' }
+  const sessions = listing.agents.flatMap((agent) => {
+    const identity = sessionIdentity(agent, terminalOf(agent, listing.terminals), LOCAL_HOST)
+    return identity ? [{ identity, agent }] : []
+  })
+  const sources = links ? { ...holds.sources, coordinators: withProjects(links, projectsByHandle(listing)) } : holds.sources
+  return {
+    sources,
+    problem: (who, branch, tip) => {
+      const role = roleFact(who, roles)
+      if (role.supervisor || role.question || role.briefing || role.unknown) return 'a protected or unknown session role'
+      const own = records.find((r) => r.key === who.key)
+      if ((own && openMerges(own).length) || mergesOfOthers(who, records).length) return 'a merge awaits acknowledgement'
+      if (own?.intent || (own?.work?.branch === branch && own.work.exitAskedTip === tip)) return 'driver action pending or cleanup already requested'
+      const current = sessions.filter((s) => s.identity.key === who.key)
+      if (current.length !== 1 || ownStateOf(current[0].agent) !== 'done') return 'the cleanup session is no longer finished'
+      const { identity } = current[0]
+      if (identity.project !== who.project || addressOf(identity) !== addressOf(who) || (who.paneKey && who.paneKey !== identity.paneKey) ||
+          canonicalPath(identity.worktreePath) !== canonicalPath(who.worktreePath)) return 'the cleanup session moved'
+      return null
+    }
+  }
 }
 
 /** The holds as they are stored now, each source by itself. `repoNames` as for `readHolds`. */

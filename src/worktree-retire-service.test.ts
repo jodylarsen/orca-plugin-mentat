@@ -72,6 +72,11 @@ describe('mentat.retireWorktrees', () => {
       assert.match(r.report, paused ? /KEEP.*paused/ : /SENT.*orca_session_id:session1/)
       assert.equal(calls.filter((c) => c[1] === 'send').length, paused ? 0 : 1)
       assert.ok(!calls.some((c) => c[1] === 'rm'))
+      if (!paused) {
+        assert.match(await handler.retirementProblem(who, 'a', TIP) ?? '', /cleanup-requested/)
+        const next = await handler({ callerPath: '/w/me' }, CLI_CONTEXT)
+        assert.ok(next.ok && /KEEP.*already requested/.test(next.report))
+      }
     }
   })
 
@@ -113,7 +118,7 @@ describe('mentat.retireWorktrees', () => {
     const planHash = await hashOf(handler)
     const r = await handler({ callerPath: '/w/me', apply: true, planHash }, CLI_CONTEXT)
     assert.ok(r.ok && r.applied[0].ok, JSON.stringify(r))
-    assert.ok(calls.some((c) => c.join(' ') === 'worktree rm --worktree id:r::/w/p/a --delete-branch'))
+    assert.ok(calls.some((c) => c.join(' ') === 'worktree rm --worktree id:r::/w/p/a --delete-branch --environment local'))
     assert.match(fs.readFileSync(path.join(home, 'reports', 'orca-backlog.md'), 'utf8'), /^- 2026-12-30T02:00Z worktree-retire: RETIRED p\/a/)
   })
 

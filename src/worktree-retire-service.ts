@@ -9,6 +9,7 @@
  *   orca plugin dev request <plugin-key> mentat.retireWorktrees --data '{"callerPath":"/abs/own/worktree"}'
  *   ... --data '{"callerPath":"...","apply":true,"planHash":"<from the dry run>","finished":["repo/name"]}'
  */
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -18,6 +19,7 @@ import { errorText } from './driver-scrub'
 import { callerProblem } from './setting-change'
 import { readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
 import { DEFAULT_QUIET_MS, parseWorktrees } from './worktree-retire'
+import type { WorktreeRow } from './worktree-retire'
 import { readGitView } from './worktree-retire-git'
 import { checkRequest, retirementProblem, runRetirement, type RetireDeps, type RetireOutcome, type RetireRequest } from './worktree-retire-run'
 import { moveToQueue } from './worktree-review-move'
@@ -105,6 +107,13 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
   let running = false
   const home = deps.home ?? os.homedir()
   const recordDir = path.join(deps.paths.stateDir, REVIEW_RECORD_DIR)
+  // The driver has its own durable exitAskedTip. A CLI handoff also needs to survive a restart
+  // and a lost receipt, including when the session had no driver record at the time.
+  const requests = path.join(deps.paths.stateDir, 'cleanup-requests')
+  const requestFile = (row: WorktreeRow, tip: string): string => {
+    const key = JSON.stringify([row.id, row.instanceId, row.branch, tip])
+    return path.join(requests, createHash('sha256').update(key).digest('hex'))
+  }
   let lastRecordTrouble = ''
   let lastUnjudged = ''
   let lastApplyTrouble = ''
@@ -112,6 +121,12 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
     cli: deps.cli,
     supervisorHandle: deps.supervisorHandle,
     sessionHolds: deps.sessionHolds,
+    cleanupRequested: (row, tip) => fs.statSync(requestFile(row, tip), { throwIfNoEntry: false }) !== undefined,
+    claimCleanup: (row, tip) => {
+      fs.mkdirSync(requests, { recursive: true, mode: 0o700 })
+      // Exclusive creation is the entire write. Never repeat a request that may have reached Orca.
+      fs.writeFileSync(requestFile(row, tip), '', { flag: 'wx', mode: 0o600 })
+    },
     git: deps.git ?? nodeGitRunner,
     gitView: deps.gitView ?? readGitView,
     realPath: deps.realPath ?? ((p) => fs.realpathSync.native(p)),

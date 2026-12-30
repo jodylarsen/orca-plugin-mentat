@@ -8,7 +8,9 @@
  */
 import { createHash } from 'node:crypto'
 import path from 'node:path'
-import { holdFact, holdReason, type HoldsRead } from './driver-facts'
+import { holdFact, holdReason, sessionIdentity, type HoldsRead } from './driver-facts'
+import { LOCAL_HOST } from './driver-place'
+import type { SessionIdentity } from './driver-types'
 
 /** Repositories never retired without an explicit override (Jody's list). Compared without regard to case. */
 export const PROTECTED_REPOS: readonly string[] = ['ITMC', 'ITMCOld', 'NASDTEC', 'mars_demo']
@@ -107,8 +109,10 @@ export interface ReviewRecord {
 }
 
 export interface RetireFacts {
+  /** Worktrees with a command-line handoff already sent or of unknown delivery at this tip. */
+  cleanupRequested?: ReadonlySet<string>
   /** The driver's pauses and owner questions, including those bound to an earlier handle. */
-  sessionHolds?: HoldsRead
+  sessionHolds?: HoldsRead & { problem?: (who: SessionIdentity, branch: string, tip: string) => string | null }
   worktrees: WorktreeRow[]
   terminals: TerminalRow[]
   /** By worktree path: the git view, or why there is none. */
@@ -283,8 +287,8 @@ function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
 }
 
 /** Only a session Orca identifies as an agent can receive the skill. A shell title is no evidence. */
-function cleanupSession(facts: RetireFacts, w: WorktreeRow, add: (code: string, text: string) => void): CleanupSession | undefined {
-  const candidates = w.agents.filter((a) => a.live || a.address !== undefined)
+function cleanupSession(facts: RetireFacts, w: WorktreeRow, tip: string, add: (code: string, text: string) => void): CleanupSession | undefined {
+  const candidates = w.agents
   if (!candidates.length) return
   const { address, sessionId, paneKey, live } = candidates[0]
   if (candidates.length !== 1 || !address || !sessionId || !/^[\w-]+$/.test(sessionId)) {
@@ -303,11 +307,9 @@ function cleanupSession(facts: RetireFacts, w: WorktreeRow, add: (code: string, 
   if (!facts.asksRead) add('asks-unread', 'open asks could not be read')
   else if (facts.pendingAskHandles.has(address)) add('open-ask', 'the cleanup session has an open ask')
   if (facts.sessionHolds) {
-    const identity = {
-      key: `local:${sessionId}`, host: 'local', sessionId, paneKey, project: w.repo, worktreePath: w.path,
-      ...(live ? { kind: 'terminal' as const, handle: address } : { kind: 'chat' as const })
-    }
-    const problem = 'error' in facts.sessionHolds ? 'session holds could not be read' : holdReason(holdFact(identity, facts.sessionHolds.sources))
+    const identity = sessionIdentity({ kind: live ? 'terminal' : 'chat', orcaSessionId: sessionId, paneKey, repo: w.repo }, { handle: address, worktreePath: w.path }, LOCAL_HOST)
+    const problem = !identity || 'error' in facts.sessionHolds ? 'session holds could not be read'
+      : holdReason(holdFact(identity, facts.sessionHolds.sources)) ?? facts.sessionHolds.problem?.(identity, w.branch, tip)
     if (problem) add('hold', problem)
   }
   return { address, sessionId, paneKey }
@@ -319,6 +321,7 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddres
   const add = (code: string, text: string): void => {
     if (!reasons.some((r) => r.code === code)) reasons.push({ code, text })
   }
+  if (facts.cleanupRequested?.has(w.path)) add('cleanup-requested', 'cleanup already requested for this tip')
   if (w.isMain) add('main-checkout', 'the repository\'s main checkout')
   const caller = path.resolve(facts.callerPath)
   const here = path.resolve(w.path)
@@ -371,7 +374,7 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddres
     }
     else connected.push(t.handle)
   }
-  const cleanup = review === null && !reasons.length ? cleanupSession(facts, w, add) : undefined
+  const cleanup = review === null && !reasons.length && g && !('error' in g) ? cleanupSession(facts, w, g.tip, add) : undefined
   if (cleanup && g && !('error' in g) && g.base !== 'main') add('cleanup-base', 'cleanup-merged-worktree requires a merge into main')
   const keep = reasons.length > 0
   return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit), ...(!keep && cleanup ? { cleanup } : {}) }
@@ -446,6 +449,7 @@ export function parseWorktrees(raw: unknown): WorktreeRow[] {
   if (isRecord(raw) && raw.truncated === true) throw new Error('the worktree list is truncated: nothing is judged on part of it')
   return list.map((w, i) => {
     if (!isRecord(w) || typeof w.path !== 'string' || w.path === '' || typeof w.worktreeId !== 'string' || w.worktreeId === '') throw new Error(`worktree ${i + 1} has no path or id`)
+    if (w.hostId !== undefined && w.hostId !== LOCAL_HOST) throw new Error('worktree list is not local')
     if (typeof w.repo !== 'string' || w.repo === '' || typeof w.displayName !== 'string' || typeof w.branch !== 'string' || typeof w.workspaceKind !== 'string') throw new Error(`worktree ${w.path}: repository, name, branch or kind is missing`)
     if (typeof w.isArchived !== 'boolean' || typeof w.isMainWorktree !== 'boolean') throw new Error(`worktree ${w.path}: isArchived or isMainWorktree is missing`)
     if (!Array.isArray(w.agents) || w.agents.some((a) => !isRecord(a) || typeof a.state !== 'string')) throw new Error(`worktree ${w.path}: agents are missing or have no state`)
@@ -476,6 +480,7 @@ export function parseTerminals(raw: unknown): TerminalRow[] {
   if (isRecord(raw) && raw.truncated === true) throw new Error('the terminal list is truncated: nothing is judged on part of it')
   return list.map((t, i) => {
     if (!isRecord(t) || typeof t.handle !== 'string' || t.handle === '') throw new Error(`terminal ${i + 1} has no handle`)
+    if (t.hostId !== undefined && t.hostId !== LOCAL_HOST) throw new Error('terminal list is not local')
     if (typeof t.connected !== 'boolean' || typeof t.orphaned !== 'boolean') throw new Error(`terminal ${t.handle} has no connected or orphaned flag`)
     // Only an orphan may have no worktree; for any other terminal a missing path would hide it from every check.
     if (typeof t.worktreePath !== 'string' || (t.worktreePath === '' && !t.orphaned)) throw new Error(`terminal ${t.handle} has no worktree path and is not an orphan`)

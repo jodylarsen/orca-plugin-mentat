@@ -41,8 +41,9 @@ The separate hourly job still handles only recorded detached reviews.
 | `ignored-files` | ignored paths other than build-output directories (`node_modules/`, `target/`, `dist/`, ..., at any depth); a file with such a name is not build output |
 | `live-agent` | an agent whose state is not `done` (working, waiting, blocked, unknown), or a connected terminal except the driver's verified recipient or one in a worktree named in `finished` |
 | `open-ask`, `asks-unread` | a connected terminal is named in an open owner question (`orchestration inbox --pending-questions`), or those could not be read, are malformed, or may be cut at the limit |
-| `cleanup-session` | a merged worktree has multiple addressable sessions, or Orca cannot verify the agent's address in that worktree |
+| `cleanup-session` | a merged worktree has multiple sessions, or Orca cannot verify the agent's address in that worktree |
 | `cleanup-base` | the skill requires a merge into `main` and the verified base differs |
+| `cleanup-requested` | the command already requested cleanup for this worktree instance, branch and tip, or delivery is uncertain |
 
 Orca's lists must be whole and well formed: a missing repository, name, branch, kind, `isArchived`, `isMainWorktree`, `connected`, `orphaned`, worktree path (except of an orphan), `agents` or state field, a truncated worktree or terminal list, or one at its limit, stops the run, because a missing field is no evidence that nothing is running.
 
@@ -50,18 +51,22 @@ Orca's lists must be whole and well formed: a missing repository, name, branch, 
 
 ### SEND to an owning session
 
-The dry run identifies the recipient from `worktree ps`. A terminal agent needs a matching connected terminal and the worktree must be named in `finished`. A chat has its own `orca_session_id:` address. The plan binds the address, session ID and pane to the worktree, branch and commit. The driver’s session holds and open questions also block a handoff.
+The dry run identifies the local recipient from `worktree ps`. A terminal agent needs a matching connected terminal and the worktree must be named in `finished`. A chat has its own `orca_session_id:` address. The plan binds the address, session ID and pane to the worktree instance, branch and commit. A session without a usable address stays put.
+
+The command checks for protected roles, pauses (including a coordinator's pause), open questions, and merges awaiting acknowledgement in the session or its worktree. A pending driver action or a recorded exit request for this tip also holds the handoff. An explicit apply works when the driver is off. Only automatic nudges depend on driver mode, idle time and mail budgets.
 
 On apply, Mentat checks the plan hash, reads git and Orca again, and sends one Orca handoff from the supervisor to that session. The [shared cleanup skill](../agent-plugin/mentat/skills/cleanup-merged-worktree/SKILL.md) verifies the merge and ownership, updates memories, backlog, and tickets, preserves local files and performs the final removal. A readiness check stays read-only. A required update that fails stops cleanup. Ticket closure needs separate authorization.
 
-`SENT` means Orca accepted the message. The result includes `sent.to` and `sent.messageId`. Only a confirmed direct removal sets `removed`. Mentat leaves the terminals and worktree to the session even if the send fails or its receipt is lost. Check the session and the live worktree list before retrying. A session can decline or fail the skill after a successful send.
+`SENT` means Orca accepted the message. The result includes `sent.to` and `sent.messageId`. Only a confirmed direct removal sets `removed`. A session can decline or fail the skill after a successful send.
+
+Just before a command sends, it creates an empty file under `<stateDir>/cleanup-requests/` keyed by worktree ID, instance, branch and tip. This holds further requests from either path even after a restart or a lost receipt. On send failure, check the session and live worktree list. Resolve any blocker and finish the skill in that session. Mentat leaves the terminals and worktree intact.
 
 ### RETIRE directly
 
 For each `RETIRE` verdict it reads the worktree again twice, once before closing terminals and once right before the removal (a changed id, branch, tip, connected terminal, a terminal to close that was not planned or changed its connection, or any new blocker refuses it). The re-read asks git first and Orca's terminal and agent lists after, so a worker that started meanwhile is seen; Orca itself refuses to remove a worktree it cannot prove idle unless forced, and this tool never forces, then:
 
 1. `orca terminal close --terminal <handle>` for disconnected terminals, and for a connected `Setup` shell of a worktree named `finished` (never beside a live agent). A connected agent is never closed here; it is listed in the report, and Orca stops it when the worktree goes.
-2. `orca worktree rm --worktree id:<exact instance id> --delete-branch`, never `--force`. Orca deletes the branch only if it proves it merged.
+2. `orca worktree rm --worktree id:<exact instance id> --delete-branch --environment local`, never `--force`. Orca deletes the branch only if it proves it merged.
 3. One line in `~/reports/orca-backlog.md`. If that write fails after the removal, the result says `removed` with a warning, and what was closed is still listed.
 
 Orphaned terminals (no worktree) are closed too when their title is `user@host:<path>/workspaces/<repo>/<name>` and Orca lists no worktree there, after a fresh look at both lists. Any other title is left alone, and so is an orphan of a held or protected repository's folder. The answer's `ok` is false when any act failed; every per-worktree result is in `applied`.

@@ -5,7 +5,7 @@ description: Verify the current linked Git or Orca worktree is fully merged into
 
 # Clean up a merged worktree
 
-Limit the operation to the current linked checkout and its local feature branch. For a status request, perform only read-only checks. Before moving files or removing anything, ensure the user has authorized cleanup. Stop on uncertainty and report the specific blocker. Never merge (the one exception is fast-forwarding the main checkout's local main to the verified live main with `git merge --ff-only`, in step 3), push, change protections, remove remote branches, force deletion, stash, reset, or run git clean.
+Limit the operation to the current linked checkout and its local feature branch. For a readiness or status request, perform only read-only checks. Leave any required fetch or fast-forward for authorized cleanup and report it as pending. Before moving files or removing anything, ensure the user has authorized cleanup. Stop on uncertainty and report the specific blocker. Never merge (the one exception is fast-forwarding the main checkout's local main to the verified live main with `git merge --ff-only`, in step 3), push, change protections, remove remote branches, force deletion, stash, reset, or run git clean.
 
 ## Verify ownership and history
 

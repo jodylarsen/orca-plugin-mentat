@@ -58,6 +58,7 @@ describe('agent plugin tree: skills', () => {
   it('keeps inspection read-only and updates the session records before preserving files or retiring', () => {
     const cleanup = read(join(SKILLS, 'cleanup-merged-worktree', 'SKILL.md'))
     assert.match(cleanup, /status request, perform only read-only checks/)
+    assert.match(cleanup, /Leave any required fetch or fast-forward for authorized cleanup/)
     const updates = cleanup.indexOf('update memories, backlog, and tickets')
     assert.ok(updates > cleanup.indexOf('## Verify ownership and history'))
     assert.ok(updates < cleanup.indexOf('## Preserve files'))

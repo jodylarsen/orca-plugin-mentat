@@ -13,7 +13,7 @@ import { moveProblem, newestChangeMs } from './worktree-review-move'
 import { MARKER_FILE } from './worktree-review-record'
 import { readRegularText } from './worktree-safe-read'
 
-const SHA_RE = /^[0-9a-f]{40}$/
+export const SHA_RE = /^[0-9a-f]{40}$/
 
 async function out(git: GitRunner, cwd: string, args: string[]): Promise<string | null> {
   const r = await git(cwd, args, { timeoutMs: 30_000 })

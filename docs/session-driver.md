@@ -490,8 +490,9 @@ reason and, once per facts key, the journal gets a `would` entry.
 
 15. Before an `exit-routine` nudge the runner checks [retirement](worktree-retire.md) for that session's
     worktree, branch and commit (`retirement`). Only the driven session counts as finished. A blocker or
-    unreadable check leaves a held journal entry and the nudge available for a later pass. The usual second
-    look (§7) follows the live remote read. Observe mode simulates the same checks without sending.
+    unreadable check leaves a held journal entry and the nudge available for a later pass. This happens
+    during the second look (§7), after the forge read and before the final check of the session,
+    draft and settings. Observe mode simulates the same checks without sending.
 
 The single exit nudge asks the owning session to run the full `cleanup-merged-worktree` skill. It asks
 the session to update memories, backlog, and tickets before preserving files and removing the worktree

@@ -114,6 +114,7 @@ describe('the driver retirement check', () => {
     assert.equal(await retirementProblem(d, who, 'a', TIP), null)
     assert.deepEqual(paths, [WT_A.path])
     assert.deepEqual(calls.cli.map((c) => c.slice(0, 2).join(' ')), ['worktree ps', 'terminal list', 'orchestration inbox'])
+    for (const args of calls.cli) assert.equal(args[args.indexOf('--environment') + 1], 'local')
     assert.deepEqual(calls.backlog, [])
     for (const other of [{ sessionId: 'other' }, { handle: 'term_other' }, { worktreePath: WT_B.path }, { host: 'remote' }]) {
       assert.ok(await retirementProblem(d, { ...who, ...other }, 'a', TIP))
@@ -133,6 +134,11 @@ describe('the driver retirement check', () => {
       const { d } = deps({ ps: ps([owned]), terminals: [LIVE_A], ...over })
       assert.ok(await retirementProblem(d, who, 'a', TIP))
     }
+  })
+
+  it('does not use a paired host listing to address a local terminal', async () => {
+    const { d } = deps({ ps: ps([{ ...owned, hostId: 'remote' }]), terminals: [LIVE_A] })
+    await assert.rejects(retirementProblem(d, who, 'a', TIP), /local/)
   })
 })
 
@@ -193,6 +199,7 @@ describe('runRetirement', () => {
     for (const agents of [
       [{ ...OWNER, state: 'working' }], [OWNER, { ...OWNER, address: 'orca_session_id:chat', orcaSessionId: 'chat', hasLivePty: false }],
       [{ ...OWNER, address: '@all' }], [{ ...OWNER, address: undefined }], [{ ...OWNER, address: 'term_elsewhere' }],
+      [{ state: 'done', orcaSessionId: 'owner' }], [{ state: 'done', orcaSessionId: 'owner', address: null }],
       [{ state: 'done', address: 'orca_session_id:other', orcaSessionId: 'owner' }]
     ]) {
       const { d, calls } = deps({ ps: ps([{ ...WT_A, agents }, WT_ME]), terminals: [LIVE_A] })
@@ -254,8 +261,8 @@ describe('runRetirement', () => {
   it('on apply closes the disconnected terminals, removes with an exact selector and never forces, then logs', async () => {
     const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: [TERM_A] })
     const out = await apply(d)
-    assert.deepEqual(closeCalls(calls), [['terminal', 'close', '--terminal', 'term_x']])
-    assert.deepEqual(rmCalls(calls), [['worktree', 'rm', '--worktree', 'id:r::/w/p/a', '--delete-branch']])
+    assert.deepEqual(closeCalls(calls), [['terminal', 'close', '--terminal', 'term_x', '--environment', 'local']])
+    assert.deepEqual(rmCalls(calls), [['worktree', 'rm', '--worktree', 'id:r::/w/p/a', '--delete-branch', '--environment', 'local']])
     assert.ok(!calls.cli.flat().includes('--force'))
     assert.equal(out.applied[0].ok, true)
     assert.equal(out.applied[0].removed, true)
@@ -607,7 +614,7 @@ describe('runRetirement', () => {
     assert.equal(closeCalls(dryRun.calls).length, 0)
     const live = deps({ ps: ps([WT_A, WT_ME]), terminals: [orphan] })
     await apply(live.d)
-    assert.ok(live.calls.cli.some((c) => c.join(' ') === 'terminal close --terminal term_o'))
+    assert.ok(live.calls.cli.some((c) => c.join(' ') === 'terminal close --terminal term_o --environment local'))
 
     let reconnected = false
     const racing = deps({ ps: ps([WT_ME]), terminals: () => [{ ...orphan, connected: reconnected }] })
@@ -625,7 +632,7 @@ describe('runRetirement', () => {
     const seen = await dry(d)
     assert.deepEqual(seen.plan.orphans.map((o) => o.handle), ['o_free'])
     await runRetirement(d, checkRequest({ ...req, apply: true, planHash: seen.planHash }))
-    assert.deepEqual(closeCalls(calls), [['terminal', 'close', '--terminal', 'o_free']])
+    assert.deepEqual(closeCalls(calls), [['terminal', 'close', '--terminal', 'o_free', '--environment', 'local']])
   })
 
   it('does not close an orphan that reconnected between the plan and the close', async () => {

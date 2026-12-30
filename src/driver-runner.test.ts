@@ -42,12 +42,13 @@ describe('what a pass sends', () => {
     const { world, pass, journal, dir } = setup([session('s1'), tree()])
     world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
     const checked: string[][] = []
-    await pass({ retirementProblem: async (who, branch, tip) => {
+    const held = await pass({ retirementProblem: async (who, branch, tip) => {
       checked.push([who.sessionId, who.worktreePath, branch, tip])
       return 'retirement held: ignored-files'
     } })
     assert.deepEqual(checked, [['s1', '/work/s1', 'feat-x', TIP]])
     assert.equal(journal('nudge').at(-1)?.guard, 'retirement')
+    assert.match(held.view.sessions[0].held ?? '', /ignored-files/)
     assert.match(journal('nudge').at(-1)?.detail ?? '', /ignored-files/)
     assert.equal(recordOf(dir, 's1').intent, null)
     await pass({ retirementProblem: undefined })
@@ -72,6 +73,18 @@ describe('what a pass sends', () => {
       return null
     } })
     assert.equal(world.sent.length, 0)
+  })
+
+  it('sees a retirement hold added while the driver was confirming the merge', async () => {
+    const { world, deps, pass, journal } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    let reads = 0
+    await pass({
+      prLookup: async (...args) => { reads++; return deps.prLookup(...args) },
+      retirementProblem: async () => reads >= 2 ? 'retirement held: hold' : null
+    })
+    assert.equal(world.sent.length, 0)
+    assert.equal(journal('nudge').at(-1)?.guard, 'retirement')
   })
 
   for (const tracks of [null, 'origin/main']) {

@@ -43,16 +43,17 @@ function subjectOf(decision: DriverDecision, event: Doing): string {
   return run?.advisory ? `advisory ${run.tip} ${run.gates.join()}` : decision.factsKey
 }
 
-const onceKey = ({ o, decision }: Plan, event: Doing, held: boolean): string => JSON.stringify([o.target.identity.key, subjectOf(decision, event), `${held ? 'held ' : ''}${event}`])
+const onceKey = ({ o, decision }: Plan, event: Doing, held: boolean, guard?: GuardId): string => JSON.stringify([o.target.identity.key, guard, subjectOf(decision, event), `${held ? 'held ' : ''}${event}`])
 
 const wasRemembered = (run: PassRun, plan: Plan, event: Doing, held = false): boolean => run.deps.memory.wouldSeen.has(onceKey(plan, event, held))
 
 /** False when it was remembered already. */
-function rememberOnce(run: PassRun, plan: Plan, event: Doing, held = false): boolean {
+function rememberOnce(run: PassRun, plan: Plan, event: Doing, held = false, guard?: GuardId): boolean {
   const { wouldSeen } = run.deps.memory
-  if (wasRemembered(run, plan, event, held)) return false
+  const key = onceKey(plan, event, held, guard)
+  if (wouldSeen.has(key)) return false
   if (wouldSeen.size >= MAX_WOULD_SEEN) wouldSeen.clear()
-  wouldSeen.add(onceKey(plan, event, held))
+  wouldSeen.add(key)
   return true
 }
 
@@ -64,7 +65,7 @@ function noteNotDone(run: PassRun, { o, decision }: Plan, event: Doing, why: str
 
 /** What is due and was held back, and why: one line per session and facts key. */
 function noteHold(run: PassRun, plan: Plan, event: Doing, why: string, guard?: GuardId): void {
-  if (rememberOnce(run, plan, event, true)) noteNotDone(run, plan, event, why, true, guard)
+  if (rememberOnce(run, plan, event, true, guard)) noteNotDone(run, plan, event, why, true, guard)
 }
 
 /** It would have been done now, were the driver allowed to act here; the decision made with the real settings says why it is not. */
@@ -178,7 +179,7 @@ function waitForSender(run: PassRun, plan: Plan, why: string): void {
 /** Everything but the message: observe mode, or a project the driver may not act in. */
 async function simulateSend(run: PassRun, plan: Plan): Promise<void> {
   const confirmed = await confirmNudge(run, plan)
-  if (typeof confirmed === 'string') return noteHold(run, plan, 'nudge', `called off: ${confirmed}`)
+  if (typeof confirmed === 'string') return noteHold(run, plan, 'nudge', `called off: ${confirmed}`, plan.o.retirementHold ? 'retirement' : undefined)
   const nobody = run.deps.senderProblem()
   if (nobody) return waitForSender(run, plan, nobody)
   rememberSimulated(run, plan.record, nudgeRecord(plan, confirmed.nudge.rule, run.deps.now(), 'sent'))
@@ -192,6 +193,10 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
   const requestKey = writeIntent(run, o, planned)
   if (!requestKey) return
   const confirmed = await confirmNudge(run, plan)
+  if (o.retirementHold) {
+    updateOutcome(run, o, (r) => withIntent(r, null))
+    return noteHold(run, plan, 'nudge', o.retirementHold, 'retirement')
+  }
   if (typeof confirmed === 'string') return cancel(run, o, planned, confirmed)
   const { look, nudge } = confirmed
   // Asked again, with nothing awaited from here to the sending: without a sender Orca is not asked, so it is no refusal.
@@ -215,19 +220,6 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
 /** What really goes out comes first, so that nothing that is only noted takes its place; then the longest idle. */
 const inOrder = (a: Plan, b: Plan): number => Number(b.real) - Number(a.real) || a.o.facts.session.statusSince - b.o.facts.session.statusSince
 
-/** The retirement check reads the live remote. Let the driver's final look catch activity during that read. */
-async function exitProblem(run: PassRun, { o, decision }: Plan): Promise<string | null> {
-  if (nudgeOf(decision)?.rule !== 'exit-routine') return null
-  const { git } = o.facts
-  const { retirementProblem } = run.deps
-  if (!git || !retirementProblem) return 'the retirement checks are unavailable'
-  try {
-    return await retirementProblem(o.target.identity, git.branch, git.tip)
-  } catch (err: unknown) {
-    return `the retirement checks failed: ${errorText(err)}`
-  }
-}
-
 /** Send the messages that are due, within the caps of the pass and the hour. */
 async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
   for (const plan of plans.filter((p) => nudgeOf(p.decision) && !p.o.recovered)) {
@@ -238,12 +230,7 @@ async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
     }
     // The draft is looked for first: while there is one, the longer look is not worth its reads.
     const stopped = sendingStopped(run, plan) ?? (await draftProblem(run, plan.o.target.identity))
-    if (stopped) {
-      noteHold(run, plan, 'nudge', stopped)
-      continue
-    }
-    const retirement = await exitProblem(run, plan)
-    if (retirement !== null) noteHold(run, plan, 'nudge', retirement, 'retirement')
+    if (stopped) noteHold(run, plan, 'nudge', stopped)
     else await (plan.real ? sendOne : simulateSend)(run, plan)
   }
 }

@@ -6,11 +6,13 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
+import { holdFact } from './driver-facts'
+import { runDriverPass } from './driver-runner'
 import type { NudgeRequest } from './driver-pass-run'
 import { driverPaths, readJournalTail } from './driver-store'
 import type { SessionIdentity } from './driver-types'
-import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, reviewRunsDir, sendDriverNudge, setupDriver, type DriverWiringDeps } from './driver-wiring'
-import { FakeWorld, pluginSettings, session, tree } from './fixtures/driver-fakes'
+import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, retirementHolds, reviewRunsDir, sendDriverNudge, setupDriver, type DriverWiringDeps } from './driver-wiring'
+import { FakeWorld, passDeps, pluginSettings, pullRequest, TIP, session, tree, type FakeSession } from './fixtures/driver-fakes'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review'
 import { policySha256 } from './quality-gates'
 import { defaultPaths, OrcaCliError, type SupervisorPaths } from './supervisor-state'
@@ -163,6 +165,49 @@ describe('roles', () => {
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, '{')
     assert.equal((await readRoles(deps, NOBODY)).protectedSessions, null)
+  })
+})
+
+describe('manual retirement between driver passes', () => {
+  const who = { ...TERMINAL, host: 'local', project: 'example', worktreePath: '/work/s1' }
+  it('protects pending merges of this session and others, and does not repeat a delivered exit', async () => {
+    for (const ci of ['failure', 'success'] as const) {
+      const world = new FakeWorld()
+      world.add([session('s1'), tree()])
+      world.pr = pullRequest({ merged: true, closed: true, ci })
+      const deps = wiring({ cli: world.cli })
+      await runDriverPass(passDeps(world, deps.paths().stateDir))
+      const checks = await retirementHolds(deps)
+      assert.ok('sources' in checks)
+      assert.match(checks.problem?.(who, 'feat-x', TIP) ?? '', ci === 'failure' ? /awaits acknowledgement/ : /already requested/)
+      if (ci === 'failure') {
+        assert.match(checks.problem?.({ ...who, key: 'local:s2', sessionId: 's2' }, 'other', TIP) ?? '', /awaits acknowledgement/)
+      }
+    }
+  })
+
+  it('rejects an owner who moved, restarted or resumed since the worktree listing', async () => {
+    const world = new FakeWorld()
+    const deps = wiring({ cli: world.cli })
+    const changes: Partial<FakeSession>[] = [{}, { worktree: '/work/other' }, { handle: 'term_new' }, { state: 'working' }]
+    for (const over of changes) {
+      world.sessions = [session('s1', over)]
+      const checks = await retirementHolds(deps)
+      assert.equal(checks.problem?.(who, 'feat-x', TIP) === null, !Object.keys(over).length)
+    }
+  })
+
+  it('reads a fresh coordinator pause even before a pass, and holds when links are missing', async () => {
+    const world = new FakeWorld()
+    world.add([session('s1'), tree()])
+    const deps = wiring({ cli: world.cli })
+    fs.writeFileSync(deps.paths().pausedPath, JSON.stringify({ agents: ['term_parent'] }))
+    world.orchestration = () => ({ workers: [{ terminal: 'term_s1', coordinatedFrom: 'term_parent' }], runs: [] })
+    const checks = await retirementHolds(deps)
+    assert.ok('sources' in checks)
+    assert.ok(holdFact(who, checks.sources).agentPaused)
+    world.orchestration = () => ({})
+    assert.ok('error' in await retirementHolds(deps))
   })
 })
 
