@@ -186,6 +186,21 @@ export function httpStatus(o: GhOutcome): number | null {
   return found ? Number(found[1]) : null
 }
 
+/** What GitHub says when it limits how fast calls are made, which it also answers with 403. */
+const RATE_LIMIT_RE = /rate.?limit|abuse|retry.?after|too quickly/i
+
+/**
+ * What a failed `gh api` call means for making it again: GitHub is limiting calls, so nothing more is to be
+ * sent for now; it may work later (no answer, a server error); or GitHub has refused it and will do so again.
+ */
+export function ghFailure(o: GhOutcome): 'rate-limit' | 'transient' | 'permanent' {
+  const status = httpStatus(o)
+  if (status === 429 || ((status === 403 || status === null) && RATE_LIMIT_RE.test(`${o.stderr}\n${o.stdout}`))) return 'rate-limit'
+  // A call that succeeded and printed something unusable will print it again.
+  if (status === null) return o.code === 0 ? 'permanent' : 'transient'
+  return status === 408 || status >= 500 ? 'transient' : 'permanent'
+}
+
 /** The JSON a successful call printed, or undefined. */
 export function ghJson(o: GhOutcome): unknown {
   if (o.code !== 0) return undefined

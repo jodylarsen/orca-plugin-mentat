@@ -40,19 +40,27 @@ criterion, control characters and sizes over the limits. The order is blockers f
      it. When a call ends without a usable answer, the newest 100 issues are searched for the marker. Not found
      proves nothing, so the entry stays `unknown`, the tool stops and says so, and never repeats the call.
      When the call that should have made an issue failed, the refusal gives its reason.
-  4. GitHub's own blocked-by edges are set through `gh api` where the endpoint answers. Where it answers 404, 410
-     or, for the write, 403, the section in the body stands alone. The section is always written, so a failed edge
-     loses nothing.
+  4. GitHub's own blocked-by edges are set through `gh api`. Where the list of a ticket's edges answers 404 or 410, the
+     repository has no such feature and the section in the body stands alone. The section is always written, so a failed
+     edge loses nothing. A ticket whose edges fail holds up no other. What a failure means is one function (`ghFailure`):
+     - *May work later* (no answer, 408, a server error): the edge stays in `pending_edges` with the reason, and the
+       answer is `incomplete`.
+     - *Rate limit* (429, or a 403 whose message says so): the same, and nothing more is sent in this call.
+     - *Refused* (every other 4xx, such as 422 or a plain 403): the edge is recorded as failed with the reason and not
+       tried again. When only such edges are left the answer is `published_with_problems` with `failed_edges`, which is
+       an end: calling again changes nothing.
   5. A call takes at most 45 seconds. The time left is checked before every call to GitHub and is the limit of that
-     call, and no issue is started with less than 15 seconds left. Then it answers `incomplete`, with the tickets
-     whose edges are still to be set in `pending_edges`; the next call with the same arguments goes on.
+     call, and no issue is started with less than 15 seconds left. Then it answers `incomplete`, with the
+     edges still to be set in `pending_edges`; the next call with the same arguments goes on.
   6. One call at a time publishes a slug (`publish.lock`, `src/lock-file.ts`). A publisher that is alive keeps the lock
-     however long it takes; the lock of a process that has ended is taken over. A publisher whose lock was removed
+     however long it takes; the claim of a process that has ended is cleared away ([tasks.md](tasks.md)). A publisher whose lock was removed
      stops before its next step. When the process id in the lock belongs to another program by now, the owner removes
      the file, which the refusal names.
 
   A record that is there and cannot be read or has another shape (a file that holds `null`
-  too), that names another repository, or a ticket whose text changed is refused. The
+  too), that names another repository, or a ticket whose text changed is refused. So is one that has a ticket and not all that block it: a ticket is published
+  after its blockers, so the record has lost an entry, and going on would make a second issue. The refusal names the
+  file, the missing key and the marker to find its issue by. The
   protection against duplicates is that file: whoever deletes it, or publishes the same breakdown from another work
   tree, gets new issues.
 
@@ -138,7 +146,8 @@ in temporary repositories and a fake GitHub. One test runs the server's entry wi
    with these tools, in any repository.
 2. That GitHub lists an issue soon enough for the search after a call without an answer. When it does not, the tool
    stops with `unknown`, as designed.
-3. GitHub's limits on how fast issues may be made. A refusal for that reason is treated like any failed call.
+3. GitHub's limits on how fast issues may be made. A refusal for that reason when an issue is made is treated like any
+   failed call; for an edge it is told by the words of GitHub's documentation, which was not seen in a real answer.
 4. `gh`'s stored sign-in inside each agent tool's MCP process (a keyring may need variables Codex does not pass).
 5. Windows and macOS: no run there. The tests with a stub `gh` are skipped on Windows.
 6. A real agent following the two skills with these tools.

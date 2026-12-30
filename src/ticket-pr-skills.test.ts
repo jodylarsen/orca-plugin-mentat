@@ -45,6 +45,12 @@ describe('the to-tickets skill', () => {
     for (const target of properties.target.enum) assert.ok(publish.includes(`target: "${target}"`), target)
   })
 
+  it('says what to do with every status of tickets_publish that is no plain success', () => {
+    const publish = part(text, '### 5. Publish', 'Work the **frontier**')
+    assert.match(publish, /`status: "incomplete"`, do what its `next` says: call it again/)
+    assert.match(publish, /`status: "published_with_problems"`.*`failed_edges` for good: do not call it again/)
+  })
+
   it('shows the templates the tools write', () => {
     const ticket = { key: 'a', title: 'T', whatToBuild: 'W', acceptance: ['C'], blockedBy: [] }
     const labels = (s: string): string[] => [...s.matchAll(/^(\*\*[^*]+:\*\*|## [A-Z][a-z ]+)/gm)].map((m) => m[1].trim())

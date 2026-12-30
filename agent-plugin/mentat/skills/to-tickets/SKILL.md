@@ -68,7 +68,7 @@ Publish the tickets where the repo's own instructions say the project tracks wor
 - **No tracker named** → `target: "files"`. It writes one file per ticket, `.scratch/<slug>/issues/<NN>-<title>.md`, numbered with blockers first, and never writes over one.
 - **Another tracker** (Forgejo, Jira, Linear and others) → `tickets_publish` does not support it. Publish one issue per ticket yourself in the order `tickets_check` returned, with the issue template below, so that each "Blocked by" names a real identifier. Use the tracker's own blocking relationship where it has one.
 
-When it answers `status: "incomplete"`, call it again with the same arguments; it goes on where it ended. It keeps what it published in `.scratch/<slug>/published.json` and makes no issue twice, so do not delete that file. When it says that it is not known whether an issue was made, do what the message says and do not make the issue by hand. It does not change published issues: for a new breakdown use a new slug.
+When it answers `status: "incomplete"`, do what its `next` says: call it again with the same arguments (after a few minutes when GitHub limits the rate); it goes on where it ended. `pending_edges` gives the reason for each blocked-by edge that is not set yet. When it answers `status: "published_with_problems"`, every ticket is published and names its blockers in its text, and GitHub refused the native edges in `failed_edges` for good: do not call it again for them, and report each with its reason. It keeps what it published in `.scratch/<slug>/published.json` and makes no issue twice, so do not delete that file, and edit it only as an answer of the tool says. When it says that the record does not fit together, restore the entry it names; do not publish under another slug. When it says that it is not known whether an issue was made, do what the message says and do not make the issue by hand. It does not change published issues: for a new breakdown use a new slug.
 
 If the project marks issues as ready for an agent, or the source was an issue and the tracker has sub-issues, apply the mark and the link yourself afterwards.
 
@@ -76,7 +76,7 @@ Work the **frontier**: any ticket whose blockers are all done. For a purely line
 
 Do NOT close or modify any parent issue, beyond a comment that records your decisions.
 
-Done means every ticket is published (`status: "published"`): list the identifiers or paths it returned, in dependency order.
+Done means every ticket is published (`status: "published"` or `"published_with_problems"`): list the identifiers or paths it returned, in dependency order, and any `failed_edges`.
 
 The tools are listed only inside an Orca session. Without them, check the breakdown for circles and unknown blockers by hand, and publish it with these templates, which are the ones the tools use:
 

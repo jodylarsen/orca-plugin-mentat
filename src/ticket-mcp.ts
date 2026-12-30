@@ -63,7 +63,7 @@ export const TICKET_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     description:
       'Checks the breakdown as tickets_check does and publishes it, blockers first. target "files" writes one file per ticket under .scratch/<slug>/issues/ of your worktree and never writes over one. ' +
       'target "github" makes one issue per ticket in the repository that origin names, which must be on github.com. ' +
-      'Calling it again with the same arguments makes nothing twice; when the answer is status "incomplete", do that. Published issues are not changed.',
+      'Calling it again with the same arguments makes nothing twice; when the answer is status "incomplete", do that. Status "published_with_problems" means every issue is made and names its blockers, and GitHub refused some of its own blocked-by edges for good: report failed_edges and do not call again. Published issues are not changed.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     inputSchema: {
       type: 'object',
