@@ -74,7 +74,10 @@ export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
   if (id === 'claude') {
     return [
       { args: ['plugin', 'marketplace', 'add', stableDir, '--json'], answer: 'claude-json' },
-      { args: ['plugin', 'install', PLUGIN_ID, '--scope', 'user', '--json'], answer: 'claude-json' }
+      { args: ['plugin', 'marketplace', 'update', MARKETPLACE, '--json'], answer: 'claude-json' },
+      { args: ['plugin', 'install', PLUGIN_ID, '--scope', 'user', '--json'], answer: 'claude-json' },
+      // An install over an install that is older changes nothing; the update takes the new version.
+      { args: ['plugin', 'update', PLUGIN_ID, '--scope', 'user'] }
     ]
   }
   if (id === 'codex') {
@@ -85,12 +88,20 @@ export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
 }
 
 /**
- * The commands that make an installed plugin current after the tree changed. Claude Code reads a
- * local marketplace's plugin in place, so it needs none. Codex and Antigravity keep their own copy:
+ * The commands that make an installed plugin current after the tree changed. Claude Code keeps a
+ * versioned copy in its own cache, so it is pointed at the copy again, told to read the marketplace and then to update
+ * the plugin (the copy's version carries a stamp of the tree, so every changed tree is a new version, see `stampVersions`). Codex and Antigravity keep their own copy:
  * installing again replaces it.
  */
 export function refreshSteps(id: AgentPluginAgentId, stableDir: string, pathApi: Pick<typeof path, 'join'> = path): CommandStep[] {
-  if (id === 'claude') return []
+  if (id === 'claude') {
+    return [
+      // Adding again points a marketplace of this name at the copy, whatever it pointed at before.
+      { args: ['plugin', 'marketplace', 'add', stableDir, '--json'], answer: 'claude-json' },
+      { args: ['plugin', 'marketplace', 'update', MARKETPLACE, '--json'], answer: 'claude-json' },
+      { args: ['plugin', 'update', PLUGIN_ID, '--scope', 'user'] }
+    ]
+  }
   if (id === 'codex') return [{ args: ['plugin', 'add', PLUGIN_ID, '--json'], answer: 'codex-plugin-json' }]
   return installSteps(id, stableDir, pathApi)
 }
@@ -478,7 +489,7 @@ function heldBack(setup: AgentPluginSetup, agent: AgentDef, prev: AgentPluginRec
   const seen = toolRecordOf(setup, agent.id)
   if (seen.state === 'present') return null
   const removedWhereSeen = seen.state === 'absent' && Boolean(prev.toolRecord) && prev.toolRecord === seen.path
-  // No command is due (Claude Code reads the copy in place, and the copy is current): there is
+  // No command is due (the tool has this tree): there is
   // nothing to hold back, so nothing to warn of. Only a plain removal is still recorded.
   if (!commandsDue && !removedWhereSeen) return null
   const where = seen.path ? ` (${seen.path})` : ''
@@ -531,7 +542,7 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
     const tree = read.tree
     const decisions = new Map(AGENT_PLUGIN_AGENTS.map((agent) => [agent.id, decideAtStart(before[agent.id], found.get(agent.id) ?? null, tree, options.autoInstall, stableDir, at, agent.id)]))
     // The copy is checked at every start for every tool that has the plugin, also when no command is
-    // due: Claude Code reads it in place, so a copy that was deleted or changed must come back. An
+    // due: the tools read or refresh from it, so a copy that was deleted or changed must come back. An
     // intact copy costs only reads.
     const wantsCopy = options.autoInstall && [...decisions.values()].some((decision) => decision.steps || (decision.record.status === 'installed' && !decision.record.removedByOwner))
     const copied = wantsCopy ? copyTree(setup) : { copy: null, problem: '' }

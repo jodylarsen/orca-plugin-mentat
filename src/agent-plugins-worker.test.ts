@@ -111,7 +111,7 @@ describe('worker: agent plugins at start-up', () => {
     const fake = fakeDeps(paths)
     const first = await mount(paths, fake.deps)
     await settled(paths)
-    assert.equal(fake.calls.length, 5)
+    assert.equal(fake.calls.length, 7)
     assert.deepEqual([stored(paths).claude?.status, stored(paths).codex?.status, stored(paths).antigravity?.status], ['installed', 'installed', 'installed'])
     assert.ok(first.w.logs.some((l: string) => l.includes('Agent plugins: ran claude plugin install mentat@mentat --scope user --json')), first.w.logs.join('\n'))
     await first.w.deactivate()
@@ -329,7 +329,8 @@ describe('worker: the Agent plugins card', () => {
     await settled(paths)
     const snap: any = await w.request('supervisor.snapshot')
     assert.equal(snap.agentPlugins.stableDir, stableCopyDir(paths.stateDir))
-    assert.deepEqual([snap.agentPlugins.autoInstall, snap.agentPlugins.available, snap.agentPlugins.pluginVersion, snap.agentPlugins.hasTools, snap.agentPlugins.problem], [true, true, '0.1.0', false, ''])
+    assert.deepEqual([snap.agentPlugins.autoInstall, snap.agentPlugins.available, snap.agentPlugins.hasTools, snap.agentPlugins.problem], [true, true, false, ''])
+    assert.match(snap.agentPlugins.pluginVersion, /^0\.1\.0-t[0-9a-f]{12}$/)
     assert.deepEqual(
       snap.agentPlugins.agents.map((a: any) => [a.id, a.label, a.status, a.found]),
       [['claude', 'Claude Code', 'installed', true], ['codex', 'Codex', 'not-found', false], ['antigravity', 'Antigravity', 'not-found', false]]
@@ -394,7 +395,7 @@ describe('worker: the Agent plugins card', () => {
     // Every snapshot reads the settings again from the host, so what it shows is what was stored.
     const on: any = await w.request('agentPlugins.setAutoInstall', { enabled: true } as any)
     assert.equal(on.agentPlugins.autoInstall, true)
-    assert.equal(fake.calls.length, 2)
+    assert.equal(fake.calls.length, 4)
     assert.equal(on.agentPlugins.agents[0].status, 'installed')
     fake.calls.length = 0
     const off: any = await w.request('agentPlugins.setAutoInstall', { enabled: false } as any)

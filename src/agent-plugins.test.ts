@@ -131,12 +131,18 @@ describe('agent plugins: the command plan', () => {
   it('installs into Claude Code through the marketplace of the copy, at user scope', () => {
     assert.deepEqual(installSteps('claude', stable).map((s) => s.args), [
       ['plugin', 'marketplace', 'add', stable, '--json'],
-      ['plugin', 'install', 'mentat@mentat', '--scope', 'user', '--json']
+      ['plugin', 'marketplace', 'update', 'mentat', '--json'],
+      ['plugin', 'install', 'mentat@mentat', '--scope', 'user', '--json'],
+      ['plugin', 'update', 'mentat@mentat', '--scope', 'user']
     ])
   })
 
-  it('refreshes Claude Code with no command: it reads the copy in place', () => {
-    assert.deepEqual(refreshSteps('claude', stable), [])
+  it('refreshes Claude Code by updating the marketplace and then the plugin, which has its own cached copy', () => {
+    assert.deepEqual(refreshSteps('claude', stable).map((s) => s.args), [
+      ['plugin', 'marketplace', 'add', stable, '--json'],
+      ['plugin', 'marketplace', 'update', 'mentat', '--json'],
+      ['plugin', 'update', 'mentat@mentat', '--scope', 'user']
+    ])
   })
 
   it('removes the plugin and then the marketplace from Claude Code', () => {
@@ -174,7 +180,9 @@ describe('agent plugins: start-up', () => {
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
     assert.deepEqual(w.calls, [
       `claude plugin marketplace add ${stable} --json`,
+      'claude plugin marketplace update mentat --json',
       'claude plugin install mentat@mentat --scope user --json',
+      'claude plugin update mentat@mentat --scope user',
       `codex plugin marketplace add ${stable}`,
       'codex plugin add mentat@mentat --json',
       `agy plugin install ${path.join(stable, 'mentat')}`
@@ -186,7 +194,7 @@ describe('agent plugins: start-up', () => {
       assert.equal(state[id]?.status, 'installed', id)
       assert.equal(state[id]?.found, true)
       assert.equal(state[id]?.treeHash, out.tree?.treeHash)
-      assert.equal(state[id]?.pluginVersion, '0.1.0')
+      assert.match(state[id]?.pluginVersion ?? '', /^0\.1\.0-t[0-9a-f]{12}$/)
       assert.equal(state[id]?.hasTools, true)
       assert.equal(state[id]?.detail, '')
       assert.equal(state[id]?.at, '2026-12-29T12:00:00.000Z')
@@ -205,20 +213,20 @@ describe('agent plugins: start-up', () => {
     assert.equal(fs.readFileSync(path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE), 'utf8'), before)
   })
 
-  it('refreshes Codex and Antigravity, and not Claude Code, when the tree changed', async () => {
+  it('refreshes all three agent tools when the tree changed', async () => {
     const w = world()
     const first = await syncAgentPlugins(w.setup, { autoInstall: true })
     w.calls.length = 0
     fs.writeFileSync(path.join(w.sourceDir, 'mentat', 'skills', 'tdd', 'SKILL.md'), '# tdd, changed\n')
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.deepEqual(w.calls, ['codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
+    assert.deepEqual(w.calls, [`claude plugin marketplace add ${stableCopyDir(w.stateDir)} --json`, 'claude plugin marketplace update mentat --json', 'claude plugin update mentat@mentat --scope user', 'codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
     assert.notEqual(out.tree?.treeHash, first.tree?.treeHash)
     const state = stored(w)
     for (const id of ['claude', 'codex', 'antigravity'] as const) assert.equal(state[id]?.treeHash, out.tree?.treeHash, id)
     assert.equal(fs.readFileSync(path.join(stableCopyDir(w.stateDir), 'mentat', 'skills', 'tdd', 'SKILL.md'), 'utf8'), '# tdd, changed\n')
   })
 
-  it('puts back a copy that was deleted or changed, with no command, since Claude Code reads it in place', async () => {
+  it('puts back a copy that was deleted or changed, with no command, since the tree has not changed', async () => {
     const w = world({ found: ['claude'] })
     await syncAgentPlugins(w.setup, { autoInstall: true })
     w.calls.length = 0
@@ -250,7 +258,7 @@ describe('agent plugins: start-up', () => {
     fs.mkdirSync(path.dirname(moved), { recursive: true })
     fs.writeFileSync(moved, '// server\n')
     await syncAgentPlugins({ ...w.setup, mcpCliPath: moved }, { autoInstall: true })
-    assert.equal(w.calls.length, 2)
+    assert.equal(w.calls.length, 5)
     const entry = JSON.parse(fs.readFileSync(path.join(stableCopyDir(w.stateDir), ...MCP_FILES[0].split('/')), 'utf8'))
     assert.deepEqual(entry.mcpServers.mentat.args, ['--use-system-ca', moved, '--config', path.join(w.stateDir, 'pr-review.json')])
   })
@@ -295,6 +303,24 @@ describe('agent plugins: start-up', () => {
     assert.equal(w.calls.filter((call) => call.startsWith('claude ')).length, 1, 'stops at the first failed step')
     assert.equal(state.codex?.status, 'installed')
     assert.equal(state.antigravity?.status, 'installed')
+  })
+
+  it('after a failed Claude refresh, the next start runs the whole install and then holds the new tree', async () => {
+    const w = world({ found: ['claude'] })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    const before = stored(w).claude?.treeHash
+    put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+    w.answer.fn = (_executable, args) => (args[1] === 'update' ? fail('lock held') : undefined)
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(stored(w).claude?.status, 'failed')
+    assert.equal(stored(w).claude?.treeHash, '', 'a failed run keeps no hash, so the next start tries again')
+    w.calls.length = 0
+    w.answer.fn = () => undefined
+    const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(w.calls.length, 4, 'the whole install, which also updates')
+    assert.equal(stored(w).claude?.status, 'installed')
+    assert.notEqual(stored(w).claude?.treeHash, before)
+    assert.equal(stored(w).claude?.treeHash, out.tree?.treeHash)
   })
 
   it('tries a failed install again on the next start, with the whole install', async () => {
@@ -380,7 +406,9 @@ describe('agent plugins: start-up', () => {
     assert.equal(stored(w).codex?.status, 'installed')
     const view = agentPluginsView({ state: out.state, tree: out.tree, problem: out.problem, autoInstall: false, stateDir: w.stateDir, available: true })
     const codex = view.agents.find((a) => a.id === 'codex')
-    assert.deepEqual([codex?.stale, codex?.pluginVersion, view.pluginVersion], [true, '0.1.0', '0.2.0'])
+    assert.equal(codex?.stale, true)
+    assert.match(codex?.pluginVersion ?? '', /^0\.1\.0-t[0-9a-f]{12}$/)
+    assert.match(view.pluginVersion, /^0\.2\.0-t[0-9a-f]{12}$/)
   })
 
   it('records the reason on every agent tool when the plugin tree cannot be read, and runs nothing', async () => {
@@ -709,7 +737,7 @@ describe('agent plugins: the owner installs and removes', () => {
     await syncAgentPlugins(w.setup, { autoInstall: true })
     w.calls.length = 0
     const out = await installAgentPlugin(w.setup, 'claude')
-    assert.equal(w.calls.length, 2)
+    assert.equal(w.calls.length, 4)
     assert.deepEqual(out.ran, w.calls)
   })
 
@@ -770,7 +798,7 @@ describe("agent plugins: the plugin in the tool's own record", () => {
   it('refreshes when the plugin is still in the tool, and reads the record before it', async () => {
     const w = await installedThenChanged()
     await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.deepEqual(w.calls, ['codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
+    assert.deepEqual(w.calls, [`claude plugin marketplace add ${stableCopyDir(w.stateDir)} --json`, 'claude plugin marketplace update mentat --json', 'claude plugin update mentat@mentat --scope user', 'codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
     assert.deepEqual(w.recordReads, ['claude', 'claude', 'codex', 'codex', 'antigravity', 'antigravity'], 'asked before each refresh, and seen again after it')
   })
 
@@ -929,12 +957,12 @@ describe("agent plugins: the plugin in the tool's own record", () => {
     assert.deepEqual([stored(w).codex?.status, stored(w).codex?.toolRecord], ['installed', undefined])
   })
 
-  // Claude Code has no refresh command: it reads the copy in place, and the copy is already current.
+  // Claude Code is refreshed like the others: with a record that cannot say the plugin is there, nothing runs and a note says so.
   for (const [name, record] of [
     ['cannot be read', { state: 'unreadable', reason: 'EACCES: permission denied' }],
     ['never showed the plugin', { state: 'absent' }]
   ] as const) {
-    it(`takes Claude Code for up to date, with no note, when its record ${name}`, async () => {
+    it(`runs no refresh for Claude Code, and says so, when its record ${name}`, async () => {
       const w = world({ found: ['claude'] })
       if (record.state === 'absent') w.records.claude = { ...record, path: recordPath(w.home, 'claude') }
       await syncAgentPlugins(w.setup, { autoInstall: true })
@@ -945,10 +973,10 @@ describe("agent plugins: the plugin in the tool's own record", () => {
       const out = await syncAgentPlugins(w.setup, { autoInstall: true })
       const now = stored(w).claude
       assert.deepEqual(w.calls, [])
-      assert.deepEqual([now?.status, now?.detail, now?.removedByOwner], ['installed', '', undefined])
-      assert.equal(now?.treeHash, out.tree?.treeHash)
-      assert.notEqual(now?.treeHash, first?.treeHash)
-      assert.equal(agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents[0].stale, false)
+      assert.deepEqual([now?.status, now?.removedByOwner], ['installed', undefined])
+      assert.match(now?.detail ?? '', /^Not brought up to date: /)
+      assert.equal(now?.treeHash, first?.treeHash, 'the stored tree stays the old one, so the next start tries again')
+      assert.equal(agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents[0].stale, true)
     })
   }
 
@@ -1093,7 +1121,8 @@ describe('agent plugins: the view', () => {
     const w = world({ found: ['claude'], mcp: true })
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
     const view = agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
-    assert.deepEqual([view.hasTools, view.pluginVersion, view.autoInstall, view.available], [true, '0.1.0', true, true])
+    assert.deepEqual([view.hasTools, view.autoInstall, view.available], [true, true, true])
+    assert.match(view.pluginVersion, /^0\.1\.0-t[0-9a-f]{12}$/)
     const claude = view.agents[0]
     assert.deepEqual([claude.status, claude.stale, claude.hasTools, claude.executable, claude.at], ['installed', false, true, BIN.claude, '2026-12-29T12:00:00.000Z'])
   })
