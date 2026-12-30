@@ -81,13 +81,16 @@ export async function saveSelection(paths: SupervisorPaths, cli: CliRunner, inpu
   return selection
 }
 
-export function launchNote(paths: SupervisorPaths): string {
-  const { agent, model, effort } = readSelection(paths)
+/**
+ * What a check tells the supervisor about agent tools, models and reasoning effort. The saved selection is
+ * for the sessions Mentat launches itself (the supervisor, question sessions, the briefing agent and blocker
+ * evaluators). It is never a default for the tasks the supervisor starts: it picks those for each task.
+ */
+export function launchNote(): string {
   return [
-    'Mentat preferences for new agent launches only. Preserve project constraints and provider fallback rules.',
-    agent ? '--agent ' + agent : 'Use --agent with the default ID from orca agent installed on the target host.',
-    model ? '--model ' + model : 'Omit --model for the Orca default.',
-    effort ? '--effort ' + effort : 'Omit --effort for the Orca default.',
-    'Verify availability on the target host before launch. Leave existing sessions in place.'
+    'Choose the agent tool, model and reasoning effort for each task yourself when you launch a session; the choice Mentat saved is for its own sessions and is not a default for task sessions.',
+    'List what the target host offers with `orca agent installed` and `orca agent models --agent <id>`, and pass --agent, --model and --effort only for values it lists.',
+    'Match the task: the strongest model at high effort for design, hard debugging and long multi-step work; a smaller, faster model at low effort for mechanical edits, formatting and triage; a different provider from the author for a review.',
+    'Preserve project constraints and provider fallback rules. Leave existing sessions in place.'
   ].join(' ')
 }

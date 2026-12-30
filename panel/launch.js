@@ -12,7 +12,7 @@ export function launchCard() {
   card.className = 'card launch-card'
   card.innerHTML = `
     <div class="card-title">
-      <span>New agents</span>
+      <span>Supervisor agent</span>
       <div class="ins-actions">
         <button class="mm-btn" type="button" data-save disabled>Save</button>
       </div>
@@ -22,7 +22,7 @@ export function launchCard() {
       <label>Model<select class="theme-select" disabled></select></label>
       <label>Reasoning effort<select class="theme-select" disabled></select></label>
     </div>
-    <div class="launch-help">Default follows Orca. Choose a model to set reasoning effort. Running sessions stay unchanged.</div>
+    <div class="launch-help">The agent Mentat runs its own sessions as: the supervisor, question sessions, the briefing agent and blocker evaluators. The supervisor chooses agent, model and effort for each task session itself. Default follows Orca. Choose a model to set reasoning effort. Running sessions stay unchanged.</div>
     <div role="status"></div>`
   const [agent, model, effort] = card.querySelectorAll('select')
   const save = card.querySelector('[data-save]')
@@ -106,7 +106,7 @@ export function launchCard() {
     emitStatus('Saving…')
     try {
       await request('saveLaunch', { agent: agent.value, model: model.value, effort: effort.value })
-      emitStatus('Saved for new agents.')
+      emitStatus('Saved for Mentat sessions.')
     } catch (err) {
       reportError('launch:save', err)
       emitStatus('Could not save. ' + err.message, true)

@@ -4,11 +4,13 @@ Self-contained Orca plugin that handles all backlog supervisor workflows and vis
 
 ![Mentat Orca Plugin UI](docs/screenshot.png)
 
-## New agents
+## Supervisor agent
 
-On the Mentat tab, select an agent tool, model and reasoning effort, then choose **Save**. **Default** follows Orca at launch. Custom effort requires an explicit model. Changing tools resets both dependent choices. The header refresh button discards unsaved changes and refreshes the installed tools and models.
+On the Mentat tab, select the agent tool, model and reasoning effort that Mentat's own sessions run as (the supervisor, question sessions, the briefing agent and blocker evaluators), then choose **Save**. **Default** follows Orca at launch. Custom effort requires an explicit model. Changing tools resets both dependent choices. The header refresh button discards unsaved changes and refreshes the installed tools and models.
 
-Mentat saves these choices in `~/.local/state/orca-supervisor/mentat-launch.json`. It passes the flags directly to new local blocker evaluators and includes them in built-in clock dispatches for the supervisor to apply on the target host. Existing sessions and independent schedulers keep their settings.
+This choice is not a default for task sessions. Every check tells the supervisor to pick the agent tool, model and reasoning effort for each task itself, from what `orca agent installed` and `orca agent models` list on the target host.
+
+Mentat saves the choice in `~/.local/state/orca-supervisor/mentat-launch.json` and passes it directly to the sessions it launches. Existing sessions and independent schedulers keep their settings.
 
 ## Self-serve PR review (`mentat-pr-review`)
 
@@ -473,6 +475,10 @@ credentials, permissions, deleting, closing, restarting and similar) is
 **refused** and reported, never applied: that authority belongs in the owner's
 own rules, not in a file any agent on the machine can write. The supervisor is
 told never to write or edit defaults itself, only to propose them in a brief.
+
+## Settings tab
+
+The **Settings** tab lists every setting in groups (supervisor session, clock, questions, prompts, scope, driver, pull request review), with its text and limits from `orca-plugin.json`. Edit a value and press **Save**; a value the setting's rules refuse is not stored and the reason is shown. A change that names a program to run, a file to read, a host to contact, or what the session driver may do waits for a second press of Save. The session picker settings (`supervisorTarget`, `supervisorTerminal`, `automationId`) are shown but changed where Mentat sets them.
 
 ## Settings from the command line
 

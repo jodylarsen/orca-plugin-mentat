@@ -23,6 +23,8 @@ import { createReviewProcessController } from './review-process-actions.js'
 import { reviewProcessHtml } from './review-process.js'
 import { createAgentPluginsController } from './agent-plugins-actions.js'
 import { agentPluginsHtml } from './agent-plugins.js'
+import { createSettingsController } from './settings-tab-actions.js'
+import { settingsTabHtml } from './settings-tab.js'
 import { createDetailController } from './session-detail.js'
 import { renderBriefingsView, renderCoverageView, renderSupervisorView, renderTicketsView } from './views.js'
 
@@ -106,6 +108,14 @@ const agentPlugins = createAgentPluginsController({
   showToast
 })
 agentPlugins.init(document)
+
+// The Settings tab: the worker's view of the settings, the edits not saved yet and its own listeners.
+const settings = createSettingsController({
+  api,
+  render: (force) => renderAll(force),
+  showToast
+})
+settings.init(document)
 
 // The Driver tab: its state (open criteria editor, confirmation waiting) and its own listeners.
 const driver = createDriverController({
@@ -258,7 +268,8 @@ function renderTabs(snap) {
     { id: 'tickets', label: 'Tickets', count: (snap.tickets || []).length },
     { id: 'briefings', label: 'Briefings', count: s.pendingDecisions + s.activeBlockers, warn: s.activeBlockers > 0 },
     { id: 'review', label: 'Review', count: null, warn: Boolean(snap.review?.errors?.length) },
-    { id: 'coverage', label: 'Coverage', count: `${s.projectsCovered}/${s.projectsTotal}` }
+    { id: 'coverage', label: 'Coverage', count: `${s.projectsCovered}/${s.projectsTotal}` },
+    { id: 'settings', label: 'Settings', count: null }
   ]
   $('tabs').innerHTML = tabs
     .map(
@@ -323,6 +334,7 @@ function renderAll(force = false) {
     else if (activeTab === 'briefings') renderBriefingsView(main, snapshot, ownerBriefing.ui)
     else if (activeTab === 'review') main.innerHTML = reviewProcessHtml(snapshot.review, reviewProcess.ui) + agentPluginsHtml(snapshot.agentPlugins, agentPlugins.ui)
     else if (activeTab === 'coverage') renderCoverageView(main, snapshot)
+    else if (activeTab === 'settings') main.innerHTML = settingsTabHtml(settings.ui)
 
     if (activeWakeMode) {
       const wakeBtn = main.querySelector(`button[data-wake="${CSS.escape(activeWakeMode)}"]`)
@@ -379,6 +391,7 @@ document.addEventListener('click', async (ev) => {
     activeTab = target.dataset.tab
     saveUiState()
     renderAll(true)
+    if (activeTab === 'settings') void settings.load()
     return
   }
 
@@ -998,6 +1011,7 @@ async function boot() {
     const savedUi = await api?.storage?.get(STORAGE_STATE)
     const ui = sanitizeUiState(savedUi)
     if (ui.activeTab) activeTab = ui.activeTab
+    if (activeTab === 'settings') void settings.load()
     if (ui.showActive !== undefined) mmState.showActive = ui.showActive
     if (ui.showRelationships !== undefined) mmState.showRelationships = ui.showRelationships
     if (ui.layoutMode) mmState.layoutMode = ui.layoutMode

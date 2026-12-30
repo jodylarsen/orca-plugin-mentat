@@ -622,7 +622,15 @@ describe('Mentat launch settings', () => {
     preferred = 'beta'
     assert.deepEqual(await launchArgs(cli, selection), ['--agent', 'beta'])
     preferred = 'alpha'
-    assert.match(launchNote(paths), /default ID/)
+  })
+
+  it('tells the supervisor to choose agent, model and effort for each task, never to reuse what is saved for Mentat', () => {
+    const note = launchNote()
+    assert.match(note, /for each task/)
+    assert.match(note, /orca agent installed/)
+    assert.match(note, /orca agent models --agent/)
+    assert.match(note, /not a default for task sessions/)
+    assert.doesNotMatch(note, /Omit --model for the Orca default/)
   })
 
   it('persists validated launch flags and supports resetting to Default', async () => {
@@ -631,7 +639,6 @@ describe('Mentat launch settings', () => {
     await saveSelection(paths, cli, selection)
     const flags = ['--agent', 'beta', '--model', 'beta/one', '--effort', 'high']
     assert.deepEqual(await launchArgs(cli, readSelection(paths)), flags)
-    assert.ok(launchNote(paths).includes(flags.join(' ')))
     for (const change of [{ agent: 'alpha' }, { effort: 'unknown' }, { model: '' }, { model: 'one;exit' }]) {
       await assert.rejects(saveSelection(paths, cli, { ...selection, ...change }))
       assert.deepEqual(readSelection(paths), selection)
@@ -1242,6 +1249,29 @@ describe('Supervisor home as the default launch folder', () => {
     assert.equal(launched.length, 1)
     assert.ok(launched[0].includes(`path:${paths.supervisorHome}`), launched[0].join(' '))
     assert.equal(launched[0].includes(`path:${paths.home}`), false)
+  })
+
+  it('launches Mentat\'s own session with the saved selection and keeps it out of what it tells the supervisor about task sessions', async () => {
+    const paths = makeTempPaths()
+    fs.mkdirSync(paths.supervisorHome, { recursive: true })
+    const launched: string[][] = []
+    const base = launchCli([{ repoId: 'sv', isMainWorktree: true, path: paths.supervisorHome }], launched)
+    const cli = async (args: string[]) => {
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }, { id: 'zeta', default: false }] }
+      if (args[0] === 'agent' && args[1] === 'models') return { models: [{ id: 'zeta/one', efforts: [{ value: 'high' }] }] }
+      return base(args)
+    }
+    await saveSelection(paths, cli, { agent: 'zeta', model: 'zeta/one', effort: 'high' })
+    const res = await executeWake(unset, 'auto', { paths, cli, skipLockCheck: true })
+    assert.equal(res.action, 'check', res.message)
+    assert.equal(launched.length, 1)
+    const args = launched[0]
+    // Mentat's own launch carries the saved selection.
+    assert.deepEqual(args.slice(args.indexOf('--agent'), args.indexOf('--agent') + 6), ['--agent', 'zeta', '--model', 'zeta/one', '--effort', 'high'])
+    // What the check tells the supervisor about the sessions it starts does not.
+    const prompt = args[args.indexOf('--prompt') + 1]
+    assert.match(prompt, /for each task/)
+    assert.doesNotMatch(prompt, /zeta/)
   })
 
   it('finds it through a link, matching real paths and not names', async () => {

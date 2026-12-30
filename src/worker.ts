@@ -2532,6 +2532,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   // Panels and the editor can call these as well, so both refuse any caller but the command line.
   orca.panels.handle('mentat.getSettings', async (_input: unknown, context: unknown) => (await settingRequests.get(context)) as any)
   orca.panels.handle('mentat.setSetting', async (input: unknown, context: unknown) => (await settingQueue(() => settingRequests.set(input, context))) as any)
+  // The Settings tab. It reads and changes settings through the same judging as the command line, and answers only Mentat's own panel.
+  orca.panels.handle('settings.view', async (_input: unknown, context: unknown) => {
+    lastPanelPing = Date.now()
+    return (await settingRequests.view(context)) as any
+  })
+  orca.panels.handle('settings.save', async (input: unknown, context: unknown) => {
+    lastPanelPing = Date.now()
+    const answer = await settingQueue(() => settingRequests.setFromPanel(input, context))
+    return { answer, view: await settingRequests.view(context) } as any
+  })
 
   // Retiring finished worker worktrees (docs/worktree-retire.md): dry run unless the request says apply; the command line only.
   const retireWorktrees = createRetireService({ cli, paths: basePaths, logError })
