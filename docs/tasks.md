@@ -85,8 +85,8 @@ case the register alone could not detect.
   `ORCA_USER_DATA_PATH` are set, which Orca does for every terminal and chat session it starts (checked
   on this machine; the review tools are unchanged and still listed everywhere). The server works out the
   session's repository, worktree and branch from its own working directory, which it reads from the git
-  folder without running git. Whether Codex and Antigravity start the server in the session's directory
-  is not verified.
+  folder without running git. Codex and Claude Code start it in the session's directory; Antigravity in the
+  plugin's folder, so `ORCA_WORKTREE_ID` names the session's worktree first.
 - The store (`src/task-store.ts`) is plain Node (`node:` imports only, `.ts` suffixes), like the
   `pr-review*` files, because Node runs it without Orca's loader.
 - Writes take a lock file created exclusively (the same method as `src/briefing-agent.ts`), read the
@@ -104,30 +104,46 @@ plugin the agent already has installed, or reported when it is off already.
 
 | Agent tool | Mechanism | Status |
 |---|---|---|
-| Claude Code | A `PreToolUse` hook in the plugin (`hooks/hooks.json`, script `hooks/block-builtin-tasks.mjs`) with matcher `TaskCreate\|TaskGet\|TaskList\|TaskUpdate\|TodoWrite`. It refuses the call and names the Mentat tool, only when `ORCA_CLI_COMMAND` and `ORCA_USER_DATA_PATH` are set and the plugin's MCP entry points at a server that has the task tools; otherwise it lets the call go on, so no session is left without a task tool. `permissions.deny` and `--disallowedTools` would also work, but they live in the owner's settings or on a command line Mentat does not control. | Script and registration tested here (`src/task-hook.test.ts`). **That Claude Code runs the hook and honours the refusal is not verified.** Needs a real run (below). |
+| Claude Code | A `PreToolUse` hook in the plugin (`hooks/hooks.json`, script `hooks/block-builtin-tasks.mjs`) with matcher `TaskCreate\|TaskGet\|TaskList\|TaskUpdate\|TodoWrite`. It refuses the call and names the Mentat tool, only when `ORCA_CLI_COMMAND` and `ORCA_USER_DATA_PATH` are set and the plugin's MCP entry points at a server that has the task tools; otherwise it lets the call go on, so no session is left without a task tool. `permissions.deny` and `--disallowedTools` would also work, but they live in the owner's settings or on a command line Mentat does not control. | Script and registration tested here (`src/task-hook.test.ts`). Verified in a real `claude -p` run (below). |
 | Codex | Nothing to write: `update_plan` is off unless `[tools.update_plan] enabled = true`. Mentat reports the setting when it can read it. | Verified for 0.180.0 with `codex debug prompt-input`. |
-| Antigravity | Unknown. The documented `permissions.deny` rules name `read_file`, `write_file`, `command`, `mcp` and a few more, not `update_steps`. A plugin hook is possible, since plugins can bundle hooks. | **Not verified.** Needs a real run. |
+| Antigravity | Unknown. The documented `permissions.deny` rules name `read_file`, `write_file`, `command`, `mcp` and a few more, not `update_steps`. A plugin hook is possible, since plugins can bundle hooks. | Verified: only a user-level hook in `~/.gemini/config/hooks.json` blocks it (below). Not built. |
 
 Disabling is global for the agent tool, as installing the plugin already is. That includes sessions the
 owner starts by hand outside Mentat.
 
 ## What is verified and what is not
 
-Verified: the tool names and parameters of Claude Code and Codex (documentation and source); Codex's
-default; where Codex and Claude Code keep their lists; the MCP server's structure and install path in
-this repository.
+Real runs of 2026-12-30, each in a throwaway configuration folder (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+`HOME`) with only the login copied in and deleted afterwards, on Claude Code 2.1.358 (haiku), Codex
+0.180.0 and Antigravity 1.6.5, with `ORCA_*` set as Orca sets it:
 
-Not verified, to be tested before the switch-off is installed:
+- **Claude Code.** The plugin hook refuses `TaskCreate` in `claude -p` and the refusal text, which names
+  the Mentat tool, reaches the model. Outside Orca (no `ORCA_*`) the server lists only the review tools
+  and `TaskCreate` works. Inside Orca, asked to plan, the model called `task_plan` and not a built-in;
+  the tasks were stored under the repository with the work key `local:<worktree>#<branch>`. Not run:
+  an interactive session and a subagent. Claude Code 2.1 speaks the stateless MCP protocol, so it names
+  itself in the `_meta` of every request and not at `initialize` (the server reads both).
+- **Codex.** The server starts in the session's directory. Codex passes **none** of the environment to an
+  MCP server unless the entry names it in `env_vars`, so without that the task tools would never be
+  listed; the generated entry now carries `env_vars` (`MCP_ENV_VARS`), and a plugin `.mcp.json` with the
+  key was installed with `codex plugin add` and worked: the model called `task_plan`. `update_plan`
+  was not offered to the model.
+- **Antigravity.** It passes the whole environment, but starts a plugin's server in the plugin's own
+  folder, so the session's worktree is read from `ORCA_WORKTREE_ID` (`<repository id>::<path>`,
+  `sessionDir`); with that the work key was right. The model chose `task_plan` over its built-in
+  `update_steps` once told the Mentat tools exist, but `update_steps` still works when called, and
+  `permissions.deny` (`update_steps`, `UpdateSteps`) via `--settings` does **not** stop it. A
+  `PreToolUse` hook with matcher `update_steps` in `~/.gemini/config/hooks.json` (the file Orca writes
+  its own status hook into) does: the call was refused with the hook's text. A plugin install does not
+  carry a hook there, so switching it off means writing that user-level file; that is not built.
 
-1. That a plugin `PreToolUse` hook blocks `TaskCreate` and the others in an interactive session, in
-   `claude -p`, and in a subagent.
-2. That `permissions.deny` for these tools works the same way (the fallback).
-3. Whether Antigravity can block `update_steps` at all, by a plugin hook, by `--settings`, or by
-   `disabled_tools`, in interactive and `-p` runs.
-4. That the model, with the built-in tools gone, finds and uses the Mentat tools: the tool
-   descriptions and a skill (`agent-plugin/mentat/skills/tasks/SKILL.md`) are the only steering
-   documented anywhere.
-5. Claude Code's task files under `~/.claude/tasks/` and Antigravity's transcripts are observed, not
+Not verified:
+
+1. The Claude hook in an interactive session and in a subagent, and `permissions.deny` as a fallback.
+2. That a model prefers the Mentat tools when the prompt does not mention them and its own tool is not
+   refused (Codex and Antigravity). The tool descriptions, the server instructions and the `tasks` skill
+   are the only steering.
+3. Claude Code's task files under `~/.claude/tasks/` and Antigravity's transcripts are observed, not
    documented formats. Nothing here depends on reading them.
 
 Real runs need an authenticated agent tool, so they are done by the owner or with the owner's say-so,

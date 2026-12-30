@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { createMcpServer, TOOLS, type McpIo } from './pr-review-mcp'
-import { TASK_TOOL_DEFINITIONS, branchOf, createTaskTools, inOrca, projectOf, scopeFor } from './task-mcp'
+import { TASK_TOOL_DEFINITIONS, branchOf, createTaskTools, inOrca, projectOf, scopeFor, sessionDir } from './task-mcp'
 import { readTaskFile, taskFilePath, workKeyOf, type TaskScope } from './task-store'
 
 const dirs: string[] = []
@@ -172,6 +172,15 @@ describe('where a session works', () => {
     fs.writeFileSync(path.join(top, '.git', 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n')
     assert.equal(branchOf(top), '', 'a detached head has no branch')
     assert.equal(branchOf(path.join(top, 'missing')), '')
+  })
+
+  it("takes the session's worktree from ORCA_WORKTREE_ID, since Antigravity starts the server in the plugin's folder", () => {
+    const dir = tmp()
+    assert.equal(sessionDir({ ORCA_WORKTREE_ID: `0000::${dir}` }, '/plugin'), dir)
+    assert.equal(sessionDir({ ORCA_WORKTREE_ID: '0000::/no/such/folder' }, '/plugin'), '/plugin', 'a path that is not a folder here')
+    assert.equal(sessionDir({ ORCA_WORKTREE_ID: 'no-separator' }, '/plugin'), '/plugin')
+    assert.equal(sessionDir({ ORCA_WORKTREE_ID: '0000::relative/path' }, '/plugin'), '/plugin')
+    assert.equal(sessionDir({}, '/plugin'), '/plugin')
   })
 
   it('names the project by its origin, else its folder, else (none)', () => {

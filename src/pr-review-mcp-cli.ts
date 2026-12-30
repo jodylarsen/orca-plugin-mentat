@@ -12,7 +12,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
-import { createTaskTools, inOrca, scopeFor } from './task-mcp.ts'
+import { createTaskTools, inOrca, scopeFor, sessionDir } from './task-mcp.ts'
 import { MAX_LINE_BYTES, createLineReader, createMcpServer, inspectRepo, isProcessAlive, randomRunId, startDetachedReview } from './pr-review-mcp.ts'
 
 function configPathOf(argv: readonly string[]): string {
@@ -32,7 +32,7 @@ let clientName = ''
 const agentName = (): string => clientName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 40) || 'agent'
 // The task tools are offered only inside an Orca session (docs/tasks.md); elsewhere they are not listed.
 const tasks = inOrca(process.env)
-  ? createTaskTools({ stateDir: path.dirname(configPath), scope: () => scopeFor(process.cwd(), inspectRepo), now: Date.now, agent: agentName })
+  ? createTaskTools({ stateDir: path.dirname(configPath), scope: () => scopeFor(sessionDir(process.env, process.cwd()), inspectRepo), now: Date.now, agent: agentName })
   : null
 const server = createMcpServer({
   tasks,

@@ -198,6 +198,26 @@ export function inOrca(env: Readonly<Record<string, string | undefined>>): boole
   return ['ORCA_CLI_COMMAND', 'ORCA_USER_DATA_PATH'].every((name) => typeof env[name] === 'string' && env[name] !== '')
 }
 
+/**
+ * The folder the session works in. Antigravity starts a plugin's server in the plugin's own folder and
+ * Codex and Claude Code in the session's, so the session's worktree is taken from `ORCA_WORKTREE_ID`
+ * (`<repository id>::<path>`) when that names a folder that exists, else the server's working directory.
+ */
+export function sessionDir(env: Readonly<Record<string, string | undefined>>, cwd: string, isDir: (dir: string) => boolean = defaultIsDir): string {
+  const id = env.ORCA_WORKTREE_ID
+  const at = typeof id === 'string' ? id.indexOf('::') : -1
+  const named = at >= 0 && id ? id.slice(at + 2) : ''
+  return named !== '' && path.isAbsolute(named) && isDir(named) ? named : cwd
+}
+
+function defaultIsDir(dir: string): boolean {
+  try {
+    return fs.statSync(dir).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 /** The branch a work tree has checked out, read from its git folder without running git; '' when detached or unknown. */
 export function branchOf(top: string): string {
   try {
