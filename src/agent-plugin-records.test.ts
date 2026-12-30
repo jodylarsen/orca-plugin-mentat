@@ -189,9 +189,9 @@ describe('agent tool records: Qwen Code', () => {
     put(enablement, '{}')
     assert.deepEqual(readToolRecord('qwen-code', place), { state: 'absent', path: record }, 'as after qwen extensions uninstall')
     put(record, QWEN_INSTALLED)
-    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'present', path: record, source: '/state/agent-plugin/mentat' })
+    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'present', path: record, source: '/state/agent-plugin/mentat', kind: 'local' })
     put(enablement, QWEN_OFF)
-    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'disabled', path: record, source: '/state/agent-plugin/mentat' })
+    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'disabled', path: record, source: '/state/agent-plugin/mentat', kind: 'local' })
     put(enablement, '{ cut off')
     assert.equal(readToolRecord('qwen-code', place).state, 'unreadable')
     fs.rmSync(enablement)
@@ -273,9 +273,7 @@ describe('agent tool records, review round 1', () => {
     const home = tempDir()
     const record = path.join(home, '.qwen', 'extensions', 'mentat', '.qwen-extension-install.json')
     put(record, '{"source":"/state/agent-plugin/mentat","type":"local"}')
-    assert.deepEqual(readToolRecord('qwen-code', { env: {}, home }), { state: 'present', path: record, source: '/state/agent-plugin/mentat' })
-    put(record, '{"source":"https://github.com/x/mentat","type":"git"}')
-    assert.deepEqual(readToolRecord('qwen-code', { env: {}, home }), { state: 'present', path: record })
+    assert.deepEqual(readToolRecord('qwen-code', { env: {}, home }), { state: 'present', path: record, source: '/state/agent-plugin/mentat', kind: 'local' })
     put(record, '{}')
     assert.equal(readToolRecord('qwen-code', { env: {}, home }).state, 'unreadable')
   })
@@ -329,5 +327,28 @@ describe('agent tool records, review round 1', () => {
       assert.equal(entryOf(text)?.plain, false, text)
     }
     assert.equal(entryOf('_config_version: 52\n'), undefined)
+  })
+})
+
+describe('agent tool records, review round 2', () => {
+  it('Hermes: a root that does not start at the left margin is unreadable, never absent', () => {
+    for (const text of ['  mcp_servers:\n    mentat:\n      command: node\n', '  model: x\n  mcp_servers:\n    mentat:\n      command: node\n', '---\n  mcp_servers:\n    mentat:\n      command: node\n', '  model: x\n']) {
+      assert.equal(hermesRecordState(text), 'unreadable', text)
+    }
+  })
+
+  it('Hermes: lists at the left margin under a key, as PyYAML writes them, are followed', () => {
+    assert.equal(hermesRecordState('toolsets:\n- web\n- terminal\n-\nmodel:\n  default: x\n'), 'absent')
+    assert.equal(hermesRecordState('toolsets:   # mine\n- web\nmcp_servers:\n  mentat:\n    command: node\n"skills":\n- name: a\n  path: b\n'), 'present')
+    // As Hermes Agent 0.22.5 itself writes a list: indented.
+    assert.equal(hermesRecordState('mcp_servers:\n  mentat:\n    args:\n      - --use-system-ca\n      - /home/some user/a rather long folder name with spaces that goes on past eighty columns of the line/src/pr-review-mcp-cli.ts\n    command: node\ntoolsets:\n  - web\n  - terminal\nmodel:\n  default: some-model\n'), 'present')
+    for (const text of ['mcp_servers:\n- mentat\n', '- web\n', 'model: x\n- web\n', 'toolsets:\n- web\n---\nmodel: x\n', 'toolsets:\n- web\n--- \n']) assert.equal(hermesRecordState(text), 'unreadable', text)
+  })
+
+  it('Qwen Code: tells the source and the kind of every install', () => {
+    const home = tempDir()
+    const record = path.join(home, '.qwen', 'extensions', 'mentat', '.qwen-extension-install.json')
+    put(record, '{"source":"https://github.com/x/mentat","type":"git"}')
+    assert.deepEqual(readToolRecord('qwen-code', { env: {}, home }), { state: 'present', path: record, source: 'https://github.com/x/mentat', kind: 'git' })
   })
 })

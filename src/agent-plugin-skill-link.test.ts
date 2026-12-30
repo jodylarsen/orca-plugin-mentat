@@ -16,7 +16,7 @@ const TARGET = '/state/agent-plugin/mentat/skills'
 const LINK = '/home/u/.hermes/skills/mentat'
 type Entry = { kind: 'link'; to: string } | { kind: 'folder' } | { kind: 'other' }
 
-function fake(start: Record<string, Entry>, fails: { link?: string; unlink?: string } = {}) {
+function fake(start: Record<string, Entry>, fails: { link?: string; unlink?: string; linkTo?: string } = {}) {
   const entries = new Map(Object.entries(start))
   const acts: string[] = []
   const view: LinkFs = {
@@ -27,6 +27,7 @@ function fake(start: Record<string, Entry>, fails: { link?: string; unlink?: str
     },
     link: (to, at) => {
       if (fails.link) throw new Error(fails.link)
+      if (fails.linkTo === to) throw new Error('EPERM: operation not permitted, symlink')
       if (entries.has(at)) throw new Error(`EEXIST: ${at}`)
       acts.push(`link ${at} -> ${to}`)
       entries.set(at, { kind: 'link', to })
@@ -93,6 +94,23 @@ describe('skill link: made', () => {
     assert.match(makeSkillLink(moved, STABLE).problem, /HERMES_HOME is not an absolute path/)
     const blind: SkillLinkIo = { ...f.io, fs: { ...f.io.fs, look: () => { throw new Error('EACCES') } } }
     assert.match(makeSkillLink(blind, STABLE).problem, /EACCES/)
+  })
+})
+
+describe('skill link: a replacement that cannot be made', () => {
+  const OLD = '/state/agent-plugin/old/skills'
+
+  it('puts the link that was there back, and says so', () => {
+    const f = fake({ ...HOME_READY, [LINK]: { kind: 'link', to: OLD } }, { linkTo: TARGET })
+    const { problem, made } = makeSkillLink(f.io, STABLE)
+    assert.match(problem, /could not be made \(EPERM: operation not permitted, symlink\); the link that was there is back/)
+    assert.equal(made, false)
+    assert.deepEqual(f.entries.get(LINK), { kind: 'link', to: OLD })
+  })
+
+  it('says both when the old link cannot be put back either', () => {
+    const f = fake({ ...HOME_READY, [LINK]: { kind: 'link', to: OLD } }, { link: 'EPERM' })
+    assert.match(makeSkillLink(f.io, STABLE).problem, /could not be made \(EPERM\), and the link that was there \(to \/state\/agent-plugin\/old\/skills\) could not be put back \(EPERM\)/)
   })
 })
 

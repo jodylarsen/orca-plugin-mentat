@@ -72,7 +72,7 @@ function world(options: { found?: string[]; mcp?: boolean; links?: boolean; real
   // Without real records every tool shows what Mentat itself would have put there.
   const seenAsMentats = (id: AgentPluginAgentId): ToolRecord => {
     const at = path.join(home, 'tool-config', id)
-    if (id === 'qwen-code') return { state: 'present', path: at, source: path.join(stableCopyDir(stateDir), 'mentat') }
+    if (id === 'qwen-code') return { state: 'present', path: at, source: path.join(stableCopyDir(stateDir), 'mentat'), kind: 'local' }
     if (id !== 'hermes') return { state: 'present', path: at }
     if (options.mcp === false) return { state: 'absent', path: at }
     return { state: 'present', path: at, entry: { command: 'node', args: ['--use-system-ca', mcpCliPath, '--config', path.join(stateDir, 'pr-review.json')], off: false, plain: true } }

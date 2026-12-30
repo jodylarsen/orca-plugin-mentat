@@ -25,6 +25,8 @@ export interface PlanResult {
   ran: string[]
   /** A removal step of this run took the plugin out of the tool. */
   removed: boolean
+  /** A removal step was started and failed (a time limit, an exit code): whether it took the plugin out is told by the tool's record. */
+  removalFailed: boolean
   /** A step that writes the tool's server entry was tried: the entry may be there now. */
   serverTouched: boolean
   /** This run put the skills link where nothing was. */
@@ -53,7 +55,7 @@ async function command(host: PlanHost, executable: string, step: CommandStep): P
 }
 
 export async function runPlan(host: PlanHost, agent: AgentDef, executable: string, steps: readonly CommandStep[]): Promise<PlanResult> {
-  let result: PlanResult = { problem: '', ran: [], removed: false, serverTouched: false, linkMade: false }
+  let result: PlanResult = { problem: '', ran: [], removed: false, removalFailed: false, serverTouched: false, linkMade: false }
   for (const step of steps) {
     if (host.stopped()) return { ...result, problem: STOPPING }
     const line = stepLine(agent.command, step)
@@ -67,7 +69,7 @@ export async function runPlan(host: PlanHost, agent: AgentDef, executable: strin
     if (step.answer === 'hermes-set') result = { ...result, serverTouched: true }
     const res = await command(host, executable, step)
     const problem = stepProblem(step, res)
-    if (problem) return { ...result, problem: host.scrub(`${line} ${problem}`) }
+    if (problem) return { ...result, removalFailed: step.removal === true && !res.error, problem: host.scrub(`${line} ${problem}`) }
     result = { ...result, removed: result.removed || tookOut(step, res) }
   }
   return result

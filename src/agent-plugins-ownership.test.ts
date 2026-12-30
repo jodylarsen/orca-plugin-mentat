@@ -186,15 +186,17 @@ describe('review round 1: a server named mentat in Hermes that is not Mentat\'s'
     assert.doesNotMatch(config(w), /mcp_servers/)
   })
 
-  it('is Mentat\'s when Mentat\'s record says it installed it, whatever it holds now', async () => {
+  it('is not Mentat\'s once it holds something else, also where Mentat\'s record saw its own', async () => {
     const w = world({ found: ['hermes'] })
     await start(w)
-    fs.writeFileSync(w.hermesConfig, config(w).replace('command: node', 'command: nodejs'))
+    const changed = config(w).replace('command: node', 'command: nodejs')
+    fs.writeFileSync(w.hermesConfig, changed)
     changeTree(w)
     w.calls.length = 0
     await start(w)
-    assert.equal(w.calls.length, 2)
-    assert.match(config(w), /command: node\n/)
+    assert.deepEqual(w.calls, [])
+    assert.equal(config(w), changed)
+    assert.match(stored(w).hermes!.detail, /is not Mentat's/)
   })
 
   it('is left alone while config.yaml cannot be followed', async () => {
@@ -443,5 +445,178 @@ describe('review round 1: what the card says of headless reviews in Hermes', () 
     fs.writeFileSync(w.hermesConfig, on)
     assert.equal(hermesRow(w, await start(w)).headless, 'allowed')
     assert.equal(w.calls.length, 2, 'looking again runs no command')
+  })
+})
+
+describe('review round 2: what Mentat installed is told by what it is, not by where it was', () => {
+  it('Hermes: an entry the owner put in the place of Mentat\'s is not overwritten and not removed', async () => {
+    const w = world({ found: ['hermes'] })
+    await start(w)
+    fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+    changeTree(w)
+    w.calls.length = 0
+    await start(w)
+    await removeAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual(w.calls, [])
+    assert.equal(config(w), FOREIGN_SERVER)
+  })
+
+  it('Qwen Code: an extension the owner installed in the place of Mentat\'s is not uninstalled', async () => {
+    const w = world({ found: ['qwen'] })
+    await start(w)
+    foreignExtension(w)
+    const theirs = fs.readFileSync(w.qwenRecord, 'utf8')
+    changeTree(w)
+    w.calls.length = 0
+    await start(w)
+    await removeAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual(w.calls, [])
+    assert.equal(fs.readFileSync(w.qwenRecord, 'utf8'), theirs)
+  })
+
+  it('Hermes: the entry Mentat wrote for an older plugin folder is still Mentat\'s, and is set again', async () => {
+    const w = world({ found: ['hermes'] })
+    await start(w)
+    const old = config(w)
+    // A new version of the plugin lives in another folder.
+    const moved = path.join(w.home, 'plugin-next', 'src', 'pr-review-mcp-cli.ts')
+    fs.mkdirSync(path.dirname(moved), { recursive: true })
+    fs.writeFileSync(moved, '// server\n')
+    w.setup.mcpCliPath = moved
+    w.calls.length = 0
+    await start(w)
+    assert.equal(w.calls.length, 2)
+    assert.notEqual(config(w), old)
+    assert.ok(config(w).includes(moved))
+    assert.deepEqual(stored(w).hermes?.identity, ['node', '--use-system-ca', moved, '--config', path.join(w.stateDir, 'pr-review.json')])
+  })
+})
+
+describe('review round 2: an outstanding removal of Mentat\'s own', () => {
+  const dieAfterFirst = (w: World): void => {
+    w.answer.fn = (exe, args) => {
+      const done = w.tool(exe, args)
+      w.stop.now = true
+      return done
+    }
+  }
+  const alive = (w: World): void => {
+    w.stop.now = false
+    w.answer.fn = () => undefined
+    w.calls.length = 0
+  }
+
+  it('is made good at the next start also when the tree is the same: a Reinstall cut short after its uninstall', async () => {
+    const w = world({ found: ['qwen'] })
+    await start(w)
+    dieAfterFirst(w)
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.equal(fs.existsSync(w.qwenRecord), false)
+    alive(w)
+    await start(w)
+    assert.equal(fs.existsSync(w.qwenRecord), true)
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.selfRemoved], ['installed', undefined])
+  })
+
+  it('is on record when the uninstall took the extension out and then failed', async () => {
+    const w = world({ found: ['qwen'] })
+    await start(w)
+    changeTree(w)
+    w.answer.fn = (exe, args) => {
+      if (args[1] !== 'uninstall') return undefined
+      w.tool(exe, args)
+      return { code: null, stdout: '', stderr: '', timedOut: true }
+    }
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.selfRemoved], ['failed', true])
+    alive(w)
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.removedByOwner], ['installed', undefined])
+  })
+
+  it('stays on record through a copy that cannot be made, at start and on Install', async () => {
+    const w = world({ found: ['qwen'] })
+    await start(w)
+    changeTree(w)
+    dieAfterFirst(w)
+    await start(w)
+    alive(w)
+    const stable = stableCopyDir(w.stateDir)
+    const real = w.setup.io.fs
+    w.setup.io.fs = { ...real, write: (file, data, how) => (file.startsWith(stable + path.sep) ? (() => { throw new Error('ENOSPC: no space left') })() : real.write(file, data, how)) }
+    changeTree(w)
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.selfRemoved, stored(w)['qwen-code']?.toolRecord], ['failed', true, w.qwenRecord])
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.selfRemoved, stored(w)['qwen-code']?.toolRecord], ['failed', true, w.qwenRecord])
+    assert.deepEqual(w.calls, [])
+    w.setup.io.fs = real
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.removedByOwner, stored(w)['qwen-code']?.selfRemoved], ['installed', undefined, undefined])
+  })
+})
+
+describe('review round 2: what a failed record keeps', () => {
+  it('a Remove that fails keeps where the plugin was seen and what Mentat installed', async () => {
+    const w = world({ found: ['qwen'] })
+    await start(w)
+    const identity = stored(w)['qwen-code']?.identity
+    assert.deepEqual(identity, ['local', path.join(stableCopyDir(w.stateDir), 'mentat')])
+    w.answer.fn = () => fail('boom', 2)
+    await removeAgentPlugin(w.setup, 'qwen-code')
+    const record = stored(w)['qwen-code']!
+    assert.deepEqual([record.status, record.removedByOwner, record.toolRecord, record.identity, record.selfRemoved], ['failed', true, w.qwenRecord, identity, undefined])
+  })
+
+  it('a Hermes server the owner took out after a failed Reinstall is not set again at the next start', async () => {
+    const w = world({ found: ['hermes'] })
+    await start(w)
+    w.answer.fn = () => fail('boom')
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual([stored(w).hermes?.status, stored(w).hermes?.toolRecord], ['failed', w.hermesConfig])
+    // The owner runs `hermes mcp remove mentat`.
+    fs.writeFileSync(w.hermesConfig, yamlOf(null))
+    w.answer.fn = () => undefined
+    w.calls.length = 0
+    await start(w)
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual([stored(w).hermes?.status, stored(w).hermes?.removedByOwner], ['removed', true])
+  })
+
+  it('a switched-off extension of Mentat\'s is not switched on at start when Mentat\'s record is gone; Install does it', async () => {
+    const w = world({ found: ['qwen'] })
+    await start(w)
+    fs.rmSync(path.join(w.stateDir, 'agent-plugins.json'))
+    fs.writeFileSync(path.join(path.dirname(path.dirname(w.qwenRecord)), 'extension-enablement.json'), '{"mentat":{"overrides":["!/home/u/*"]}}')
+    w.calls.length = 0
+    await start(w)
+    assert.deepEqual(w.calls, [])
+    assert.match(stored(w)['qwen-code']!.detail, /switched off in Qwen Code/)
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.equal(w.calls.length, 2)
+    assert.equal(stored(w)['qwen-code']?.status, 'installed')
+  })
+})
+
+describe('review round 2: headless reviews in Hermes are said only of an entry Mentat can follow', () => {
+  const rowAfter = async (w: World, text: string) => {
+    fs.writeFileSync(w.hermesConfig, text)
+    const out = await start(w)
+    return agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents.find((a) => a.id === 'hermes')!
+  }
+
+  it('unknown for a form it does not decode, not allowed for an entry without a command', async () => {
+    const w = world({ found: ['hermes'] })
+    await start(w)
+    const whole = config(w)
+    assert.equal((await rowAfter(w, whole)).headless, 'allowed')
+    const flow = await rowAfter(w, 'mcp_servers:\n  mentat: {command: node, enabled: false}\n')
+    assert.equal(flow.headless, 'unknown')
+    assert.match(flow.headlessDetail, /in a form Mentat does not follow/)
+    const folded = await rowAfter(w, whole.replace('    command: node\n', '    command: >-\n      node\n'))
+    assert.equal(folded.headless, 'unknown')
+    const argsOnly = await rowAfter(w, whole.replace('    command: node\n', ''))
+    assert.equal(argsOnly.headless, 'not-allowed')
+    assert.match(argsOnly.headlessDetail, /has no command/)
   })
 })

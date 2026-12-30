@@ -75,10 +75,22 @@ function make(io: SkillLinkIo, stableDir: string): MadeLink {
   if (seen.kind !== 'missing' && !(seen.kind === 'link' && leadsIntoCopy(p, at, seen.to, stableDir))) return notMade(notMine(at))
   try {
     if (seen.kind === 'link') io.fs.unlink(at)
+  } catch (err: unknown) {
+    return notMade(`the link ${at} could not be made (${errorText(err)})`)
+  }
+  try {
     io.fs.link(to, at)
     return { problem: '', made: seen.kind === 'missing' }
   } catch (err: unknown) {
-    return notMade(`the link ${at} could not be made (${errorText(err)})`)
+    const why = `the link ${at} could not be made (${errorText(err)})`
+    if (seen.kind !== 'link') return notMade(why)
+    // The link of Mentat's that was taken out for the new one goes back: the skills stay as they were.
+    try {
+      io.fs.link(seen.to, at)
+      return notMade(`${why}; the link that was there is back`)
+    } catch (again: unknown) {
+      return notMade(`${why}, and the link that was there (to ${seen.to}) could not be put back (${errorText(again)})`)
+    }
   }
 }
 

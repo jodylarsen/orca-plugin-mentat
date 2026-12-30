@@ -11,7 +11,9 @@
  *       command: node
  *       enabled: false
  *
- * Whatever may name the mapping or the server in a form it does not decode is `unreadable`, never
+ * A list at the left margin under a key (`toolsets:` / `- web`, as PyYAML writes it by default) is
+ * followed too. A root that does not start at the left margin, and whatever may name the mapping
+ * or the server in a form the reader does not decode, is `unreadable`, never
  * `absent`: what it does not understand must not read as "the owner removed it", and must not read
  * as "nothing of that name is there" either, since Mentat installs only where nothing is.
  */
@@ -104,19 +106,30 @@ function entryOf(inline: string, lines: readonly Line[]): HermesEntry {
   return entry
 }
 
-/** What a line at the left margin says of `mcp_servers`: the block opens, it is not there, or a form that is not followed. */
-function marginLine(text: string): 'block' | 'none' | 'other' | 'unknown' {
+/** Another key at the left margin with nothing after its colon: what follows is its value, which may be a list at the margin. */
+const OPEN_KEY = /^(?:[^\s"'#:-][^:]*|"[^"\\]*"|'[^']*')\s*:\s*(?:#.*)?$/
+/** An item of such a list: `- value`, or a bare `-`. Never the document mark `---`. */
+const MARGIN_ITEM = /^-(?:\s|$)/
+
+/** What a line at the left margin says of `mcp_servers`: the block opens, it is not there, another key opens, or a form that is not followed. */
+function marginLine(text: string): 'block' | 'none' | 'open' | 'other' | 'unknown' {
   const servers = SERVERS.exec(text)
   if (servers) {
     const value = withoutComment(servers[1] ?? '')
     return value === '' ? 'block' : ['{}', 'null', '~'].includes(value) ? 'none' : 'unknown'
   }
-  return text.startsWith('{') || ODD.test(text) || ESCAPED_KEY.test(text) || /^["']?mcp_servers\b/.test(text) ? 'unknown' : 'other'
+  if (text.startsWith('{') || ODD.test(text) || ESCAPED_KEY.test(text) || /^["']?mcp_servers\b/.test(text)) return 'unknown'
+  return OPEN_KEY.test(text) ? 'open' : 'other'
 }
 
 export function hermesRecord(text: string): HermesReading {
-  const lines = linesOf(text)
+  const all = linesOf(text)
+  // The mark that opens the one document; a later one starts a document this reader does not follow.
+  const lines = all[0]?.indent === 0 && all[0].text === '---' ? all.slice(1) : all
+  // A root that is indented as a whole has no line at the left margin to read it by.
+  if (lines.length && (lines[0].indent > 0 || lines[0].tab)) return { state: 'unreadable' }
   let inServers = false
+  let underOpenKey = false
   let childIndent = -1
   let unknownForm = false
   const found: HermesEntry[] = []
@@ -126,11 +139,12 @@ export function hermesRecord(text: string): HermesReading {
       if (inServers) unknownForm = true
       continue
     }
-    // The mark that opens the one document; a second one starts a document this reader does not follow.
-    if (at === 0 && line.indent === 0 && line.text === '---') continue
     if (line.indent === 0) {
+      // The items of another key's list, at the margin: nothing of the servers.
+      if (underOpenKey && MARGIN_ITEM.test(line.text)) continue
       const says = marginLine(line.text)
       inServers = says === 'block'
+      underOpenKey = says === 'open'
       childIndent = -1
       if (says === 'unknown') unknownForm = true
       continue

@@ -38,8 +38,9 @@ export interface ToolRecord {
   path: string
   /** Why it is unreadable. */
   reason?: string
-  /** Qwen Code: the folder the extension was installed from, when its record says it came from a folder. */
+  /** Qwen Code: where the extension was installed from, and the kind of install (`local` for a folder), as its install record says. */
   source?: string
+  kind?: string
   /** Hermes: what the server's entry holds. */
   entry?: HermesEntry
 }
@@ -113,14 +114,14 @@ const isObject = (value: unknown): value is Record<string, unknown> => Boolean(v
 const NAME = 'mentat'
 
 /**
- * Where Qwen Code's install record says the extension came from: the folder of a `local` install,
- * '' for any other kind. Throws when the record has not the fields Qwen Code writes (`source` and
- * `type`, both text): what Mentat cannot place is not taken for an extension it knows.
+ * Where Qwen Code's install record says the extension came from, and the kind of install. Throws
+ * when the record has not the fields Qwen Code writes (`source` and `type`, both text): what
+ * Mentat cannot place is not taken for an extension it knows.
  */
-export function qwenRecordSource(record: string): string {
+export function qwenRecordOrigin(record: string): { source: string; kind: string } {
   const parsed: unknown = JSON.parse(record)
-  if (!isObject(parsed) || typeof parsed.source !== 'string' || !parsed.source || typeof parsed.type !== 'string') throw new Error('the install record has not the "source" and "type" Qwen Code writes')
-  return parsed.type === 'local' ? parsed.source : ''
+  if (!isObject(parsed) || typeof parsed.source !== 'string' || !parsed.source || typeof parsed.type !== 'string' || !parsed.type) throw new Error('the install record has not the "source" and "type" Qwen Code writes')
+  return { source: parsed.source, kind: parsed.type }
 }
 
 /**
@@ -129,7 +130,7 @@ export function qwenRecordSource(record: string): string {
  * an install after an uninstall switches the extension on again. Throws when either is not that file.
  */
 export function qwenRecordState(record: string, enablement: string | null): 'present' | 'disabled' {
-  qwenRecordSource(record)
+  qwenRecordOrigin(record)
   if (enablement === null) return 'present'
   const parsed: unknown = JSON.parse(enablement)
   if (!isObject(parsed)) throw new Error('extension-enablement.json is not an object')
@@ -203,8 +204,7 @@ function stateOf(id: Exclude<ToolRecordAgent, 'antigravity'>, file: string, text
     } catch (err: unknown) {
       return { state: 'unreadable', path: file, reason: `${enablement}: ${reasonOf(err)}` }
     }
-    const source = qwenRecordSource(text)
-    return { state: qwenRecordState(text, switches), path: file, ...(source ? { source } : {}) }
+    return { state: qwenRecordState(text, switches), path: file, ...qwenRecordOrigin(text) }
   }
   if (id === 'hermes') {
     const read = hermesRecord(text)
