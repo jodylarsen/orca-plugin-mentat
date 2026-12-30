@@ -3625,13 +3625,16 @@ describe('worker: review process', () => {
   it('saves what the owner set, where the review tool reads it, and shows it', async () => {
     const paths = makeTempPaths()
     const { w } = await mountWith(paths, worldCli(world(), []))
-    const wanted = { ...defaultReviewProcess(), wholeRoundCap: 2, minReviewers: 2, reviewers: { codex: true, claude: true, google: false } }
+    const wanted = { ...defaultReviewProcess(), wholeRoundCap: 2, deltaReviewCap: 7, minReviewers: 2, reviewers: { codex: true, claude: true, google: false } }
     const shown: any = await w.request('supervisor.snapshot')
     const snap: any = await w.request('review.saveProcess', { process: wanted, revision: shown.review.revision } as any)
     assert.notEqual(snap.review.revision, shown.review.revision)
     assert.deepEqual(snap.review.process, wanted)
     assert.equal(snap.review.stored, true)
     assert.deepEqual(readReviewProcessFile(paths.stateDir).process, wanted)
+    assert.equal(snap.review.limits.deltaReviewCap, 20)
+    await assert.rejects(w.request('review.saveProcess', { process: { ...wanted, deltaReviewCap: 21 }, revision: snap.review.revision } as any), /not saved: deltaReviewCap/)
+    assert.equal(readReviewProcessFile(paths.stateDir).process.deltaReviewCap, 7)
     await w.deactivate()
   })
 
