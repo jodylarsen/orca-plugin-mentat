@@ -220,13 +220,25 @@ describe('mentat MCP server: JSON-RPC', () => {
     assert.deepEqual(discover.supportedVersions, ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'])
     assert.deepEqual(discover.capabilities, { tools: {} })
     assert.equal(discover._meta['io.modelcontextprotocol/serverInfo'].name, 'mentat')
+    // The revision requires both on a result a client may cache; Codex refuses to start a server whose discover result lacks them.
+    assert.deepEqual([discover.ttlMs, discover.cacheScope], [0, 'private'])
     const list = (await rpc(server, 'tools/list', meta('2026-07-28'))).result
     assert.equal(list.resultType, 'complete')
     assert.equal(list.tools.length, 2)
+    assert.deepEqual([list.ttlMs, list.cacheScope], [0, 'private'])
+    // A client decides from these whether to ask its user before a call: reading a result changes nothing.
+    assert.deepEqual(
+      list.tools.map((tool: any) => [tool.name, tool.annotations]),
+      [
+        ['review_work', { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }],
+        ['review_result', { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }]
+      ]
+    )
     const refused = await rpc(server, 'tools/call', { name: 'review_result', arguments: { run_id: 'x' }, ...meta('2026-07-28') })
     assert.equal(refused.result.resultType, 'complete')
     assert.equal(refused.result.isError, true)
     assert.equal('resultType' in (await rpc(server, 'tools/list', {})).result, false, 'a handshake client gets the result it knows')
+    assert.equal('ttlMs' in (await rpc(server, 'tools/list', {})).result, false)
 
     for (const version of ['1900-01-01', 7]) {
       const res = await rpc(server, 'tools/list', meta(version))

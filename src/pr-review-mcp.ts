@@ -34,6 +34,8 @@ export const HANDSHAKE_VERSIONS: readonly string[] = ['2025-11-25', '2025-06-18'
 export const STATELESS_VERSIONS: readonly string[] = ['2026-07-28']
 export const SUPPORTED_VERSIONS: readonly string[] = [...STATELESS_VERSIONS, ...HANDSHAKE_VERSIONS]
 const META_VERSION = 'io.modelcontextprotocol/protocolVersion'
+/** Results that revision calls cacheable: each must carry `ttlMs` and `cacheScope`, or a strict client refuses the server. */
+const CACHEABLE_METHODS = ['server/discover', 'tools/list']
 const META_SERVER_INFO = 'io.modelcontextprotocol/serverInfo'
 
 export const MCP_RUNS_FOLDER = 'mcp-runs'
@@ -89,6 +91,8 @@ export interface ToolDefinition {
   name: string
   title: string
   description: string
+  /** What a call may do, for a client that decides from it whether to ask its user first. */
+  annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean }
   inputSchema: Record<string, unknown>
 }
 
@@ -96,6 +100,8 @@ export const TOOLS: readonly ToolDefinition[] = [
   {
     name: 'review_work',
     title: 'Start a review of committed work',
+    // Writes a run folder and starts the reviewers, which reach their models; the work tree and the forge are only read.
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description:
       'Start an independent adversarial review of committed work by several reviewer models. Only commits are reviewed: commit first. ' +
       'Returns at once with { run_id, status: "started" }; call review_result with the run_id until it is done (a review takes minutes). ' +
@@ -121,6 +127,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   {
     name: 'review_result',
     title: 'Result of a review',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description:
       'The state of a review started with review_work: { status: "running" }, or { status: "done", verdict, round, next, head, base, base_ref, from_head, scope, answers, detail }. ' +
       'verdict is clean, findings, error, ci-failed or cannot-run; only clean means reviewed, and only for the commit in head, measured from the commit in base: compare head with git rev-parse HEAD before calling anything reviewed. ' +
@@ -608,7 +615,11 @@ export function createMcpServer(io: McpIo): McpServer {
       }
       const result = await dispatch(method, params)
       const stateless = typeof meta === 'string' && STATELESS_VERSIONS.includes(meta)
-      return JSON.stringify({ jsonrpc: '2.0', id, result: stateless || method === 'server/discover' ? { resultType: 'complete', ...(result as object) } : result })
+      if (!stateless && method !== 'server/discover') return JSON.stringify({ jsonrpc: '2.0', id, result })
+      // The revision without a handshake requires a cache hint on these two results. Nothing is to be
+      // cached: the answer is cheap, and a newer Mentat may list other versions and tools.
+      const cache = CACHEABLE_METHODS.includes(method) ? { ttlMs: 0, cacheScope: 'private' } : {}
+      return JSON.stringify({ jsonrpc: '2.0', id, result: { resultType: 'complete', ...cache, ...(result as object) } })
     } catch (err) {
       if (err instanceof RpcError) return errorLine(id as RpcId, err.code, err.message, err.data)
       io.log(`${method} failed: ${(err as Error)?.stack || err}`)
