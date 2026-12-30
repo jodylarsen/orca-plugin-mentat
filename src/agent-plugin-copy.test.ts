@@ -139,6 +139,14 @@ describe('agent plugin copy: the tree', () => {
     assert.throws(() => wantedTree(source, null, nodeTreeFs), /is not 1 to 24 characters/)
   })
 
+  it('stamps in place: nothing else in the manifest changes, not even a number JavaScript cannot hold', () => {
+    const source = sourceTree()
+    put(source, 'mentat/plugin.json', '{"name":"mentat","version":"0.1.0","metadata":{"id":9007199254740993},"description":"a  b"}')
+    const text = wantedTree(source, null, nodeTreeFs).files.get('mentat/plugin.json')!.toString('utf8')
+    assert.match(text, /"metadata":\{"id":9007199254740993\},"description":"a  b"\}$/)
+    assert.match(text, /^\{"name":"mentat","version":"0\.1\.0-t[0-9a-f]{12}"/)
+  })
+
   it('refuses a manifest whose version is not a string', () => {
     for (const bad of ['123', 'null']) {
       const source = sourceTree()

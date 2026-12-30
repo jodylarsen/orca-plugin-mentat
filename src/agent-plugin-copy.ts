@@ -193,6 +193,17 @@ export function wantedTree(sourceDir: string, mcp: McpEntry | null, tfs: TreeFs)
  * source version alone (a moved entry file, an edit before a release) would otherwise never reach it.
  * A manifest that is not JSON or has no version is left as it is.
  */
+/**
+ * The manifest text with its version replaced in place, so that nothing else in it is touched (a
+ * whole parse and write would round a number JavaScript cannot hold). The result is parsed again and
+ * must carry the new version at the top level, else the tree is refused.
+ */
+function withVersion(text: string, from: string, to: string, rel: string): string {
+  const out = text.replace(new RegExp(`("version"\\s*:\\s*)"${from.replace(/[.+\\]/g, '\\$&')}"`), `$1"${to}"`)
+  if (JSON.parse(out).version !== to) throw new Error(`the plugin version in ${rel} could not be stamped`)
+  return out
+}
+
 function stampVersions(files: Map<string, Buffer>): void {
   const suffix = `t${hashTree(files).slice(0, STAMP_DIGITS)}`
   for (const rel of MANIFESTS) {
@@ -203,7 +214,7 @@ function stampVersions(files: Map<string, Buffer>): void {
       if (manifest === null || typeof manifest !== 'object' || !('version' in manifest)) continue // no version to stamp
       if (typeof manifest.version !== 'string') throw new Error(`the plugin version in ${rel} is not a string`)
       if (!/^[\w.+-]{1,24}$/.test(manifest.version)) throw new Error(`the plugin version ${JSON.stringify(manifest.version.slice(0, 40))} in ${rel} is not 1 to 24 characters of letters, digits, . + - _`)
-      files.set(rel, Buffer.from(`${JSON.stringify({ ...manifest, version: `${manifest.version}-${suffix}` }, null, 2)}\n`))
+      files.set(rel, Buffer.from(withVersion(raw.toString('utf8'), manifest.version, `${manifest.version}-${suffix}`, rel)))
     } catch (err: unknown) {
       if (err instanceof SyntaxError) continue // not JSON: the agent tool will say what is wrong with it
       throw err

@@ -139,6 +139,7 @@ describe('agent plugins: the command plan', () => {
 
   it('refreshes Claude Code by updating the marketplace and then the plugin, which has its own cached copy', () => {
     assert.deepEqual(refreshSteps('claude', stable).map((s) => s.args), [
+      ['plugin', 'marketplace', 'add', stable, '--json'],
       ['plugin', 'marketplace', 'update', 'mentat', '--json'],
       ['plugin', 'update', 'mentat@mentat', '--scope', 'user']
     ])
@@ -218,7 +219,7 @@ describe('agent plugins: start-up', () => {
     w.calls.length = 0
     fs.writeFileSync(path.join(w.sourceDir, 'mentat', 'skills', 'tdd', 'SKILL.md'), '# tdd, changed\n')
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.deepEqual(w.calls, ['claude plugin marketplace update mentat --json', 'claude plugin update mentat@mentat --scope user', 'codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
+    assert.deepEqual(w.calls, [`claude plugin marketplace add ${stableCopyDir(w.stateDir)} --json`, 'claude plugin marketplace update mentat --json', 'claude plugin update mentat@mentat --scope user', 'codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
     assert.notEqual(out.tree?.treeHash, first.tree?.treeHash)
     const state = stored(w)
     for (const id of ['claude', 'codex', 'antigravity'] as const) assert.equal(state[id]?.treeHash, out.tree?.treeHash, id)
@@ -257,7 +258,7 @@ describe('agent plugins: start-up', () => {
     fs.mkdirSync(path.dirname(moved), { recursive: true })
     fs.writeFileSync(moved, '// server\n')
     await syncAgentPlugins({ ...w.setup, mcpCliPath: moved }, { autoInstall: true })
-    assert.equal(w.calls.length, 4)
+    assert.equal(w.calls.length, 5)
     const entry = JSON.parse(fs.readFileSync(path.join(stableCopyDir(w.stateDir), ...MCP_FILES[0].split('/')), 'utf8'))
     assert.deepEqual(entry.mcpServers.mentat.args, ['--use-system-ca', moved, '--config', path.join(w.stateDir, 'pr-review.json')])
   })
@@ -797,7 +798,7 @@ describe("agent plugins: the plugin in the tool's own record", () => {
   it('refreshes when the plugin is still in the tool, and reads the record before it', async () => {
     const w = await installedThenChanged()
     await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.deepEqual(w.calls, ['claude plugin marketplace update mentat --json', 'claude plugin update mentat@mentat --scope user', 'codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
+    assert.deepEqual(w.calls, [`claude plugin marketplace add ${stableCopyDir(w.stateDir)} --json`, 'claude plugin marketplace update mentat --json', 'claude plugin update mentat@mentat --scope user', 'codex plugin add mentat@mentat --json', `agy plugin install ${path.join(stableCopyDir(w.stateDir), 'mentat')}`])
     assert.deepEqual(w.recordReads, ['claude', 'claude', 'codex', 'codex', 'antigravity', 'antigravity'], 'asked before each refresh, and seen again after it')
   })
 

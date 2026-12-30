@@ -89,13 +89,15 @@ export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
 
 /**
  * The commands that make an installed plugin current after the tree changed. Claude Code keeps a
- * versioned copy in its own cache, so it is told to read the marketplace again and then to update
+ * versioned copy in its own cache, so it is pointed at the copy again, told to read the marketplace and then to update
  * the plugin (the copy's version carries a stamp of the tree, so every changed tree is a new version, see `stampVersions`). Codex and Antigravity keep their own copy:
  * installing again replaces it.
  */
 export function refreshSteps(id: AgentPluginAgentId, stableDir: string, pathApi: Pick<typeof path, 'join'> = path): CommandStep[] {
   if (id === 'claude') {
     return [
+      // Adding again points a marketplace of this name at the copy, whatever it pointed at before.
+      { args: ['plugin', 'marketplace', 'add', stableDir, '--json'], answer: 'claude-json' },
       { args: ['plugin', 'marketplace', 'update', MARKETPLACE, '--json'], answer: 'claude-json' },
       { args: ['plugin', 'update', PLUGIN_ID, '--scope', 'user'] }
     ]

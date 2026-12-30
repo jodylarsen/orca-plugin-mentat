@@ -73,7 +73,7 @@ the user's home stay: an account wrapper there (`claude`, `codex`) is found as b
 | | Claude Code (`claude`) | Codex (`codex`) | Antigravity (`agy`) |
 | --- | --- | --- | --- |
 | Install | `plugin marketplace add <copy> --json`, `plugin marketplace update mentat --json`, `plugin install mentat@mentat --scope user --json`, then `plugin update mentat@mentat --scope user` (an install over an older install changes nothing; the update takes the new version) | `plugin marketplace add <copy>`, then `plugin add mentat@mentat --json` | `plugin install <copy>/mentat` |
-| Refresh after the tree changed | `plugin marketplace update mentat --json`, then `plugin update mentat@mentat --scope user` (Claude Code keeps a versioned copy in its own cache; the update fetches the new version) | `plugin add mentat@mentat --json` (replaces its cached copy) | `plugin install <copy>/mentat` (replaces its copy) |
+| Refresh after the tree changed | `plugin marketplace add <copy> --json` (points a marketplace named mentat at the copy again), `plugin marketplace update mentat --json`, then `plugin update mentat@mentat --scope user` (Claude Code keeps a versioned copy in its own cache; the update fetches the new version) | `plugin add mentat@mentat --json` (replaces its cached copy) | `plugin install <copy>/mentat` (replaces its copy) |
 | Remove | `plugin uninstall mentat@mentat --scope user --json`, then `plugin marketplace remove mentat --json` | `plugin remove mentat@mentat --json`, then `plugin marketplace remove mentat --json` | `plugin uninstall mentat` |
 | Where it lands | `enabledPlugins` and `extraKnownMarketplaces` in the user `settings.json`, and `plugins/` in the Claude configuration folder | `[marketplaces.mentat]` and `[plugins."mentat@mentat"]` in `config.toml`, and `plugins/cache/mentat/` | `~/.gemini/config/plugins/mentat` and `~/.gemini/config/import_manifest.json` |
 
@@ -117,7 +117,7 @@ What follows from the read:
 - **Unreadable** (no permission, not a file, over 4 MiB, not the expected shape, a relative
   `CLAUDE_CONFIG_DIR` or `CODEX_HOME`): no command runs and the card shows the reason.
 
-Claude Code is refreshed by `plugin marketplace update` and `plugin update` (found out 2026-12-30: without them its cache stayed at the old version, although the copy was current). Like Codex, it is not refreshed, and the card says so, when its record cannot show the plugin.
+Claude Code is refreshed by `plugin marketplace add`, `plugin marketplace update` and `plugin update` (found out 2026-12-30: without them its cache stayed at the old version, although the copy was current). Like Codex, it is not refreshed, and the card says so, when its record cannot show the plugin.
 A changed tree always has a command due for every tool, so a record that is unreadable or never
 showed the plugin holds the refresh back: the old tree hash stays stored, the card says so, and
 the next start tries again. When the tool already has this tree no command is due and nothing is
