@@ -28,7 +28,7 @@ function ansiText(body) {
 
 /**
  * What a text runs, in the order it is written, as `{ commands, unread }`. A command is one of:
- * - `{ words, before }`: a simple command. `before` is what joins it to the command in front of it in its
+ * - `{ words, before, redirected }`: a simple command; `redirected` when it has a redirection. `before` is what joins it to the command in front of it in its
  *   list: `&&`, `||`, `;`, `|`, `|&`, `&`, a new line, or '' for the first. It stands where the command
  *   starts, so what its own words run (substitutions) comes after it.
  * - `{ scope: 'open', before }` and `{ scope: 'close' }` around what runs in a shell of its own: brackets
@@ -39,8 +39,9 @@ function ansiText(body) {
  * in the text an unquoted `*`, `?` or `[` stands.
  * `unread` is true when the text holds something this reader does not model: a quote, bracket, `${` or
  * here-document without its end, a bracket that closes nothing or closes the wrong thing (the patterns of
- * `case`), a bracket written onto a word (`!(x)`), an escape in `$'...'` it does not know (`\cX`), or
- * brackets deeper than it follows.
+ * `case`), a bracket written onto a word (`!(x)`), an escape in `$'...'` it does not know (`\cX`), a
+ * backslash inside backticks (a shell takes some of them off before it reads the text), or brackets deeper
+ * than it follows.
  */
 export function readCommands(source) {
   const state = { src: source, at: 0, out: [], heredocs: [], nesting: 0, closer: null, arithmetic: false, flags: { unread: false } }
@@ -88,7 +89,7 @@ function readList(state) {
     } else if (ch === '#') {
       while (state.at < src.length && src[state.at] !== '\n') state.at++
     } else if (ch === '&' && src[state.at + 1] === '>') {
-      begin()
+      begin().redirected = true
       readRedirect(state)
     } else if (ch === ';' || ch === '&' || ch === '|') {
       const join = OPERATORS.find((operator) => src.startsWith(operator, state.at))
@@ -107,7 +108,7 @@ function readList(state) {
     } else if (ch === ')') {
       return
     } else if (ch === '<' || ch === '>') {
-      begin()
+      begin().redirected = true
       readRedirect(state)
     } else {
       const words = begin().words
@@ -172,27 +173,29 @@ function readRedirect(state) {
 }
 
 /**
- * Steps over the text of the here-documents the line just read announced, and reads what an unquoted one
- * runs. Inside a substitution, a line that starts with the end word and the character that closes the
- * substitution ends the here-document there.
+ * Where the text of a here-document that starts at `from` ends, as `{ to, next }`: `to` is where its end
+ * line starts (null when there is none) and `next` where reading goes on. A line that starts with the end
+ * word and one of `closers`, the characters that close a substitution, ends it at that character.
  */
+function heredocEnd(src, from, end, stripTabs, closers) {
+  for (let at = from; at < src.length; ) {
+    const stop = src.indexOf('\n', at)
+    const whole = src.slice(at, stop === -1 ? src.length : stop)
+    const line = stripTabs ? whole.replace(/^\t+/, '') : whole
+    if (line === end) return { to: at, next: stop === -1 ? src.length : stop + 1 }
+    if (closers.some((closer) => line.startsWith(end + closer))) return { to: at, next: at + (whole.length - line.length) + end.length }
+    at = stop === -1 ? src.length : stop + 1
+  }
+  return { to: null, next: src.length }
+}
+
+/** Steps over the text of the here-documents the line just read announced, and reads what an unquoted one runs. */
 function skipHeredocs(state) {
   const { src } = state
   for (const { end, stripTabs, quoted } of state.heredocs.splice(0)) {
     const from = state.at
-    let to = null
-    while (state.at < src.length && to === null) {
-      const lineStart = state.at
-      const stop = src.indexOf('\n', state.at)
-      const whole = src.slice(state.at, stop === -1 ? src.length : stop)
-      const line = stripTabs ? whole.replace(/^\t+/, '') : whole
-      state.at = stop === -1 ? src.length : stop + 1
-      if (line === end) to = lineStart
-      else if (state.closer !== null && line.startsWith(end + state.closer)) {
-        to = lineStart
-        state.at = lineStart + (whole.length - line.length) + end.length
-      }
-    }
+    const { to, next } = heredocEnd(src, from, end, stripTabs, state.closer === null ? [] : [state.closer])
+    state.at = next
     if (to === null) state.flags.unread = true
     if (!quoted) readSubstitutions(state, src.slice(from, to ?? src.length))
   }
@@ -283,8 +286,10 @@ function readWord(state) {
 function readExpansion(state, inQuotes) {
   const { src } = state
   if (src[state.at] === '`') {
-    state.at++
+    const from = state.at++
     readNested(state, '`', 'command')
+    // A shell takes some backslashes off the text between backticks before it reads it: not modelled.
+    if (src.slice(from, state.at).includes('\\')) state.flags.unread = true
     return true
   }
   const next = src[state.at + 1] ?? ''
@@ -373,14 +378,16 @@ export function outsideQuotedText(source) {
       const stop = source.indexOf('\n', at)
       at = stop === -1 ? source.length : stop - 1
     } else if (ch === '\n' && ends.length > 0) {
-      // The text of each here-document the line announced: left out when its end word is quoted, else kept as it is.
+      // The text of each here-document the line announced: left out when its end word is quoted, else kept
+      // as it is. It ends as for the reader, and at any character that could close a substitution.
+      let from = at + 1
       for (const { end, quoted } of ends.splice(0)) {
-        const found = new RegExp(`\\n\\t*${end.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\n|$)`).exec(source.slice(at))
-        const stop = found ? at + found.index + found[0].length : source.length
-        if (!quoted) out += source.slice(at, stop)
-        at = stop
+        const { next } = heredocEnd(source, from, end, true, [')', '`'])
+        if (!quoted) out += source.slice(from, next)
+        from = next
       }
-      at--
+      out += '\n'
+      at = from - 1
     } else {
       const heredoc = inDouble ? null : /^<<-?[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\([^\s;&|<>()]+)|([^\s;&|<>()'"\\]+))/.exec(source.slice(at, at + 200))
       if (heredoc && source[at + 2] !== '<') {

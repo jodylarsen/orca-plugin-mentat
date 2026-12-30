@@ -133,7 +133,7 @@ function commandsOfFind(words) {
 }
 
 /** A place for a program or a shell of its own: what it does to its folder does not reach the shell. */
-const placeOfChild = (place, more = {}) => ({ ...place, moves: 0, compound: 0, loopRemoval: null, before: '', ...more })
+const placeOfChild = (place, more = {}) => ({ ...place, moves: 0, compound: 0, loopRemoval: null, before: '', top: false, ...more })
 
 /**
  * The rule one simple command breaks, or null. `shell` is the place of the shell that runs it, which a `cd`
@@ -182,15 +182,24 @@ function judgeSimple(words, shell, depth, fromInput = false) {
     } else if (name === 'git') return refused(judgeGit(args))
     else if (name === 'rm') {
       const found = judgeRm(args, place, fromInput)
+      if (found.rule === null && found.relative) {
+        // After a `cd` a relative removal is taken only as a command of the first shell itself.
+        if (place.ledger.cds > 0 && !(place.top && place.compound === 0)) return refused('rm-unjudged')
+        place.ledger.relative ??= rest
+      }
       // In a loop a later `cd` moves the next turn of this removal: remembered until the loop is over.
       if (found.rule === null && found.relative && place.compound > 0) place.loopRemoval = { rule: 'rm-unjudged', words: rest }
       return refused(found.rule)
     } else if (name === 'cd' || name === 'pushd' || name === 'popd') {
       const earlier = place.compound > 0 ? place.loopRemoval : null
-      changeFolder(name, args, place, !negated && place.compound === 0 && !UNSURE_JOINS.includes(place.before))
+      // A `cd` with a substitution or a redirection runs that before it moves: not followed.
+      const plain = name === 'cd' && !negated && place.compound === 0 && !place.redirected && !words.some((word) => word.dynamic)
+      if (plain && place.top && place.ledger.leading && (place.before === '' || place.before === '&&')) place.ledger.cds++
+      else place.ledger.moves++
+      changeFolder(name, args, place, plain && !UNSURE_JOINS.includes(place.before))
       return earlier
-    } else if (name === 'source' || name === '.') {
-      // What a file runs is not in the text: it may change folder.
+    } else if (['source', '.', 'trap', 'alias'].includes(name)) {
+      // What a file runs is not in the text, nor when a trap or an alias runs: each may change folder.
       place.moves++
       loseFolder(place)
       return null
@@ -205,16 +214,21 @@ function judgeSimple(words, shell, depth, fromInput = false) {
       return null
     } else if (name === 'eval') {
       // eval runs its text in the shell itself: a `cd` in it stays, and text that cannot be read may hold one.
-      const refusal = judgeText(args.map((word) => word.text).join(' '), place, depth + 1, place.before)
+      const text = args.slice(args[0]?.text === '--' ? 1 : 0)
+      const refusal = judgeText(text.map((word) => word.text).join(' '), place, depth + 1, place.before)
       if (args.some((word) => word.dynamic)) {
         place.moves++
         loseFolder(place)
       }
       return refusal
     } else if (SHELLS.includes(name)) {
+      // Which word after `-c` is the script depends on the options between: every one is judged as a script.
       const flag = args.findIndex((word) => /^-[A-Za-z]*c[A-Za-z]*$/.test(word.text))
-      const script = flag === -1 ? undefined : args.slice(flag + 1).find((word) => !/^[-+]/.test(word.text))
-      return script ? judgeText(script.text, placeOfChild(place), depth + 1) : null
+      for (const script of flag === -1 ? [] : args.slice(flag + 1)) {
+        const refusal = judgeText(script.text, placeOfChild(place), depth + 1)
+        if (refusal) return refusal
+      }
+      return null
     } else return null
   }
 }
@@ -236,12 +250,15 @@ function judgeText(text, place, depth, firstJoin = '') {
     const join = command.before === '' ? firstJoin : command.before
     // Only `&&` is sure to run what follows a `cd` in the folder it names.
     if (join !== undefined && join !== '' && join !== '&&' && place.moves > 0) loseFolder(place)
+    // Only plain `cd`s in front of everything else, in the first shell itself, are followed (`ledger.leading`).
+    const cds = place.ledger.cds
     if (command.scope === 'open') outer.push(folderState(place))
     else {
-      place.before = join ?? ''
+      Object.assign(place, { before: join ?? '', top: depth === 0 && outer.length === 0, redirected: command.redirected === true })
       const refusal = judgeSimple(command.words, place, depth)
       if (refusal) return refusal
     }
+    if (place.ledger.cds === cds) place.ledger.leading = false
   }
   return read.unread && namesRefused(text) ? unread : null
 }
@@ -279,10 +296,15 @@ export function judgeCommand(command, place = {}) {
   const roots = Array.isArray(place.roots) ? place.roots.filter((root) => absolute(root) !== null) : null
   const worktrees = (Array.isArray(place.worktrees) ? place.worktrees : []).filter((root) => absolute(root) !== null)
   const cwd = absolute(place.cwd)
-  const lookUps = { worktreeAt: typeof place.worktreeAt === 'function' ? place.worktreeAt : undefined, nestedIn: typeof place.nestedIn === 'function' ? place.nestedIn : undefined }
+  const lookUp = (name) => (typeof place[name] === 'function' ? place[name] : undefined)
+  const lookUps = { worktreeAt: lookUp('worktreeAt'), nestedIn: lookUp('nestedIn'), realOf: lookUp('realOf') }
+  // What the whole command does to the shell's folder: the plain `cd`s in front, every other change, and the
+  // first removal by a relative path. Such a removal is taken only when there is no other change anywhere.
+  const ledger = { leading: true, cds: 0, moves: 0, relative: null }
   const shell = { cwd, lost: false, cwdFromCd: false, moves: 0, compound: 0, loopRemoval: null, before: '', homeChanged: false, patternsUnknown: false }
   const paths = isWindowsPath(roots?.[0] ?? cwd ?? '') ? win32 : posix
-  const refusal = judgeText(command, { ...shell, ...lookUps, roots, worktrees, home: absolute(place.home), paths }, 0)
+  const read = judgeText(command, { ...shell, ...lookUps, ledger, roots, worktrees, home: absolute(place.home), paths }, 0)
+  const refusal = read ?? (ledger.relative !== null && ledger.moves > 0 ? { rule: 'rm-unjudged', words: ledger.relative } : null)
   return refusal ? refusalOf(refusal.rule, refusal.words) : null
 }
 

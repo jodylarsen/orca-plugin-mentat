@@ -350,7 +350,7 @@ describe('command guard rules: rm -rf outside the worktree', () => {
       ],
       'rm-unjudged'
     )
-    expectAll(['cd sub && rm -rf build', 'cd sub && make && rm -rf build', 'cd sub &&\n  rm -rf build', 'cd sub && (rm -rf build)', 'cd sub && { rm -rf build; }', 'cd sub; rm -rf /work/tree/build', 'true; cd sub && rm -rf build', 'true && cd sub && rm -rf build', 'make || true; cd sub && rm -rf build', '(cd sub && rm -rf build)', 'cd sub && cd deeper && rm -rf build', 'cd sub && x=$(ls) && rm -rf build'], null)
+    expectAll(['cd sub && rm -rf build', 'cd sub && make && rm -rf build', 'cd sub &&\n  rm -rf build', 'cd sub; rm -rf /work/tree/build', 'cd sub && cd deeper && rm -rf build', 'cd sub && x=$(ls) && rm -rf build'], null)
   })
 
   it('takes the folder of an rm -rf for certain only after plain cds joined to it by an unbroken chain of &&', () => {
@@ -397,7 +397,7 @@ describe('command guard rules: rm -rf outside the worktree', () => {
       ],
       'rm-unjudged'
     )
-    expectAll(['for f in a b; do rm -rf build; done', 'if true; then rm -rf build; fi', 'while read f; do rm -rf build; done', '{ rm -rf build; }', '(ls); rm -rf build', 'echo $(ls) && rm -rf build', 'ls | cat; rm -rf build', 'rm -rf ./build', 'rm -rf sub/./build', 'bash -c "cd /tmp; true"; rm -rf build'], null)
+    expectAll(['for f in a b; do rm -rf build; done', 'if true; then rm -rf build; fi', 'while read f; do rm -rf build; done', '{ rm -rf build; }', '(ls); rm -rf build', 'echo $(ls) && rm -rf build', 'ls | cat; rm -rf build', 'rm -rf ./build', 'rm -rf sub/./build'], null)
     expectAll(['rm -rf ../sibling', 'rm -rf ../../x', 'cd .. && rm -rf x', 'cd ../.. && rm -rf x'], 'rm-outside')
     const atHome = { cwd: '/users/me/work', roots: ['/users/me/work'], home: '/users/me' }
     expectAll(['HOME=/tmp; rm -rf ~/work/build', 'export HOME=/tmp && rm -rf ~/work/build', 'env HOME=/tmp rm -rf ~/work/build'], 'rm-unjudged', atHome)
@@ -414,14 +414,14 @@ describe('command guard rules: rm -rf outside the worktree', () => {
   })
 
   it('leaves the shell where it is after a program was started in another folder', () => {
-    expectAll(['env -C /tmp true; rm -rf build', 'sudo -D /tmp true && rm -rf build', 'env --chdir=/tmp ls && rm -rf build', 'env cd /tmp && rm -rf build', 'sudo cd /tmp; rm -rf build'], null)
+    expectAll(['env -C /tmp true; rm -rf build', 'sudo -D /tmp true && rm -rf build', 'env --chdir=/tmp ls && rm -rf build'], null)
     expectAll(['env -C /tmp rm -rf x', 'sudo -D /tmp rm -rf x', 'env --chdir /tmp rm -rf x', 'sudo --chdir=/tmp rm -rf x'], 'rm-unjudged')
   })
 
   it('follows a cd that eval runs in the shell itself, and none that a shell of its own runs', () => {
     expectAll(['eval "cd /tmp" && rm -rf x', "eval 'cd ..' && rm -rf x", 'command cd /tmp && rm -rf x', 'builtin cd /tmp && rm -rf x'], 'rm-outside')
     expectAll(['eval "$SETUP" && rm -rf build', 'eval "cd sub; true" && rm -rf build'], 'rm-unjudged')
-    expectAll(['bash -c "cd /tmp" && rm -rf build', 'eval "cd sub" && rm -rf build', 'eval "echo hi" && rm -rf build'], null)
+    expectAll(['eval "echo hi" && rm -rf build'], null)
   })
 
   it('refuses a worktree folder itself and what holds one, also when another worktree holds it', () => {
@@ -479,21 +479,17 @@ describe('command guard rules: rm -rf outside the worktree', () => {
         'rm -rf .worktrees/*',
         'rm -rf .worktrees/a*',
         'rm -rf .worktrees/?',
-        'rm -rf .worktrees/[a-c]',
-        'rm -rf .worktrees/[!b]',
         'rm -rf /work/tree/.worktrees/*',
         'cd .worktrees && rm -rf *',
         'rm -rf .*',
         'rm -rf .g*',
         'rm -rf .gi?',
-        'rm -rf .[a-z]it',
         'rm -rf .G*',
         'rm -rf sub/.g*',
         'rm -rf sub/.*',
         'rm -rf d*',
         'rm -rf *',
         'rm -rf ./*',
-        'rm -rf dee[p]',
         'rm -rf vendor/*',
         'rm -rf vendor/c*',
         'rm -rf vendor/clon?',
@@ -507,7 +503,7 @@ describe('command guard rules: rm -rf outside the worktree', () => {
     )
     expectAll(['rm -rf */build', 'rm -rf .worktrees/*/build', 'rm -rf sub*/x', 'rm -rf unreadable/*', 'rm -rf build/[[:alpha:]]*', 'rm -rf build/{a,b}', 'shopt -s dotglob; rm -rf build/*', 'shopt -s dotglob && rm -rf build/*', 'GLOBIGNORE=x; rm -rf build/*', 'cd sub && rm -rf ../b*'], 'rm-unjudged', place)
     expectAll(
-      ['rm -rf build/*', 'rm -rf *.log', 'rm -rf build/*.o dist/?', 'rm -rf "build/*"', "rm -rf '.g*'", 'rm -rf \\*', 'rm -rf vendor/x*', 'rm -rf vendor/[a-b]*', 'rm -rf .worktrees/a/*', 'rm -rf .worktrees/b*', 'rm -rf b[a-z]ild', 'rm -rf build/[', 'cd sub && rm -rf *', 'rm -rf deep/x/wt/*', 'rm -rf g*', 'rm -rf *git'],
+      ['rm -rf build/*', 'rm -rf *.log', 'rm -rf build/*.o dist/?', 'rm -rf "build/*"', "rm -rf '.g*'", 'rm -rf \\*', 'rm -rf vendor/x*', 'rm -rf .worktrees/a/*', 'rm -rf .worktrees/b*', 'cd sub && rm -rf *', 'rm -rf deep/x/wt/*', 'rm -rf g*', 'rm -rf *git'],
       null,
       place
     )
@@ -644,7 +640,7 @@ describe('command guard rules: the ways a command is wrapped', () => {
     assert.equal(ruleOf("sh -c 'git stash'"), 'stash')
     assert.equal(ruleOf('sudo rm -rf /tmp/x'), 'rm-outside')
     assert.equal(ruleOf('bash -c "cd /tmp && rm -rf x"'), 'rm-outside')
-    assert.equal(ruleOf('bash -c "cd /tmp"; rm -rf build'), null)
+    assert.equal(ruleOf('bash -c "cd /tmp"; rm -rf build'), 'rm-unjudged')
     assert.equal(ruleOf('env -C /tmp rm -rf x'), 'rm-unjudged')
     assert.equal(ruleOf('sudo -D /tmp rm -rf x'), 'rm-unjudged')
   })
@@ -1172,5 +1168,114 @@ describe('the command guard hook as Claude Code runs it', () => {
     for (const other of [null, 'text', [], { tool_name: 'Read', tool_input: { command: 'git push --force' } }, { tool_name: 'Bash' }, { tool_name: 'Bash', tool_input: { command: 7 } }]) {
       assert.equal(place.decide(other, ORCA, {}, broken), null, JSON.stringify(other))
     }
+  })
+  // Review round 3: the rule about rm -rf allows less. Each command here was allowed before.
+  it('checks .. on the word as written, before ~ stands for the home folder', () => {
+    expectAll(['rm -rf ~/link/../build', 'rm -rf ~/a/..', 'rm -rf ~/../tree/h/x'], 'rm-unjudged', { cwd: WORKTREE, roots: [WORKTREE], home: `${WORKTREE}/h` })
+    expectAll(['rm -rf ~/build', 'rm -rf ~/a/b/'], null, { cwd: WORKTREE, roots: [WORKTREE], home: `${WORKTREE}/h` })
+  })
+
+  it('takes only * and ? for a pattern, in a word of plain ASCII with nothing behind it', () => {
+    expectAll(['rm -rf .[!G]it', 'rm -rf build/[ab]*', 'rm -rf a[1]', 'rm -rf 📁*/target', 'rm -rf 📁*', 'rm -rf build/é*', 'rm -rf */', 'rm -rf d*/', 'rm -rf build/*/', 'rm -rf build/?/.'], 'rm-unjudged')
+    expectAll(['rm -rf build/*', 'rm -rf build/?.o', 'rm -rf "📁"/x', 'rm -rf build/"[ab]"'], null)
+    expectAll(['rm -rf .GI*', 'rm -rf .gi?'], 'rm-outside')
+  })
+
+  it('takes the folder of a relative rm -rf only from plain cds in front, with no other change of folder in the whole command', () => {
+    const elsewhere = { cwd: '/work/other', roots: [WORKTREE], home: '/users/me' }
+    expectAll(['cd /work/tree <<< "$(rm -rf build)"', 'X=$(rm -rf build) cd /work/tree', 'cd /work/tree > "$(rm -rf build)"', 'cd /work/tree 2>/dev/null && rm -rf build', 'X=$(echo hi) cd /work/tree && rm -rf build'], 'rm-unjudged', elsewhere)
+    expectAll(['cd /work/tree && rm -rf build', 'cd /work && cd tree && rm -rf build'], null, elsewhere)
+    expectAll(
+      [
+        'for i in 1 2; do env rm -rf build; cd ..; done',
+        'for i in 1 2; do sudo rm -rf build; cd ..; done',
+        'while true; do bash -c "rm -rf build"; cd ..; done',
+        'rm -rf build && cd src && make',
+        'rm -rf build; pushd src',
+        'f() { rm -rf build; }; cd ..; f',
+        'make && cd src && rm -rf build',
+        'cd src && sudo rm -rf build',
+        'cd src && (rm -rf build)',
+        'cd src && if true; then rm -rf build; fi',
+        'cd src && bash -c "rm -rf build"',
+        "trap 'cd /' DEBUG; rm -rf build",
+        'rm -rf build; source ./env.sh',
+        'rm -rf build && CDPATH=/x',
+        'rm -rf build; eval "$X"',
+        "alias ls='cd /'; rm -rf build",
+        // These were taken before review round 3.
+        'cd sub && (rm -rf build)',
+        'cd sub && { rm -rf build; }',
+        'true; cd sub && rm -rf build',
+        'true && cd sub && rm -rf build',
+        'make || true; cd sub && rm -rf build',
+        '(cd sub && rm -rf build)',
+        'bash -c "cd /tmp; true"; rm -rf build',
+        'env cd /tmp && rm -rf build',
+        'sudo cd /tmp; rm -rf build',
+        'bash -c "cd /tmp" && rm -rf build',
+        'eval "cd sub" && rm -rf build',
+        'rm -rf .worktrees/[a-c]',
+        'rm -rf .worktrees/[!b]',
+        'rm -rf .[a-z]it',
+        'rm -rf dee[p]',
+        'rm -rf vendor/[a-b]*',
+        'rm -rf b[a-z]ild',
+        'rm -rf build/['
+      ],
+      'rm-unjudged'
+    )
+    expectAll(['cd src && rm -rf build', 'cd src && make && rm -rf build', 'if [ -d build ]; then rm -rf build; fi', 'sudo rm -rf build', 'make clean && rm -rf build; mkdir build', 'rm -rf /work/tree/build && cd src && make'], null)
+  })
+
+  it('does not read a backslash inside backticks as a shell does, and says so', () => {
+    expectAll(['echo "`git push \\"--force\\"`"', 'echo "`git commit \\"-n\\"`"'], 'not-read')
+    for (const command of ['echo `git reset \\--hard`', 'x=`rm \\-rf /`']) assert.notEqual(ruleOf(command), null, command)
+    expectAll(['echo "`git status`"', 'echo `echo \\\\n`'], null)
+  })
+
+  it('ends a here-document at the bracket or backtick of its substitution when it looks for names too', () => {
+    const tail = '\necho $(case a in a) git push --force;; esac)'
+    expectAll([`x=$(cat <<'EOF'\nhi\nEOF)${tail}`, `x=\`cat <<'EOF'\nhi\nEOF\`${tail}`, `x=$(cat <<-'EOF'\n\thi\n\tEOF)${tail}`], 'not-read')
+    expectAll([`x=$(cat <<'EOF'\ngit push --force\nEOF)\necho $(case a in a) ls;; esac)`], null)
+  })
+
+  it('drops -- after eval, and takes every word after -c of a shell for a script', () => {
+    expectAll(['eval -- "git push --force"', 'bash -c -o errexit "git push --force"', 'sh -c -e "git push --force"', 'bash -c -- "git push --force"', 'zsh -ec -o x -o y "git push -f"'], 'force-push')
+    expectAll(['eval -- "git status"', 'bash -c -o errexit "git status"'], null)
+  })
+
+  it('judges the real path of what rm -rf names, links resolved', { skip: process.platform === 'win32' ? 'making a symlink needs a privilege on Windows' : false }, () => {
+    const main = worktree()
+    const outside = folder()
+    const second = linked(main, 'whole', path.join(main, '.worktrees', 'second'))
+    fs.mkdirSync(path.join(main, '.git', 'objects'))
+    fs.mkdirSync(path.join(main, '.git', 'hooks'))
+    fs.mkdirSync(path.join(main, 'dir'))
+    fs.symlinkSync(path.join(main, '.git'), path.join(main, 'metadata'))
+    fs.symlinkSync(path.join(main, '.git', 'hooks'), path.join(main, 'hooks-link'))
+    fs.symlinkSync(outside, path.join(main, 'link'))
+    fs.symlinkSync(main, path.join(main, 'self'))
+    const alias = path.join(folder(), 'alias')
+    fs.symlinkSync(main, alias)
+    const started = { ...ORCA, CLAUDE_PROJECT_DIR: main }
+    const outsideNow = ['rm -rf metadata/objects', 'rm -rf hooks-link/pre-commit', 'rm -rf link/', 'rm -rf link/.', 'rm -rf link//', 'rm -rf metadata/', 'rm -rf self/', 'rm -rf self/.worktrees', `rm -rf ${alias}/.worktrees`, `rm -rf ${alias}/.git/objects`, `rm -rf ${alias}/`, 'rm -rf self/.worktrees/*']
+    for (const command of outsideNow) assert.match(run(bash(command, main), started).stdout, /rule rm-outside/, command)
+    for (const command of ['rm -rf */', 'rm -rf d*/', 'rm -rf l*/.']) assert.match(run(bash(command, main), started).stdout, /rule rm-unjudged/, command)
+    for (const command of ['rm -rf link', 'rm -rf metadata', 'rm -rf dir/', 'rm -rf dir/.', 'rm -rf self/dir', `rm -rf ${alias}/dir/x`, 'rm -rf dir/*', `rm -rf ${path.join(second, 'build')}`]) assert.equal(run(bash(command, main), started).stdout, '', command)
+  })
+
+  it('refuses an rm -rf whose real path cannot be worked out', async () => {
+    const place = (await import(pathToFileURL(path.join(HOOK_DIR, 'command-guard-place.mjs')).href)) as { decide: (input: unknown, env: Record<string, string>, io?: Record<string, unknown>) => { hookSpecificOutput: { permissionDecisionReason: string } } | null }
+    const main = worktree()
+    let failed = 0
+    const real = (target: string): string => {
+      if (!target.endsWith('sub')) return target
+      failed++
+      throw Object.assign(new Error('ELOOP'), { code: 'ELOOP' })
+    }
+    assert.match(place.decide(bash('rm -rf sub/x', main), { ...ORCA, CLAUDE_PROJECT_DIR: main }, { real })?.hookSpecificOutput.permissionDecisionReason ?? '', /rule rm-unjudged/)
+    assert.ok(failed > 0)
+    assert.equal(place.decide(bash('rm -rf other/x', main), { ...ORCA, CLAUDE_PROJECT_DIR: main }, { real }), null)
   })
 })

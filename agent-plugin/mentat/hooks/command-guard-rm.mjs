@@ -7,48 +7,52 @@
 import { win32 } from 'node:path'
 import { isAbbreviation, readOptions } from './command-guard-git.mjs'
 
-/** Stand-ins for an unquoted `*`, `?` and `[` in a path, so that a quoted one stays a plain character. */
-const PATTERN = { '*': '\uE000', '?': '\uE001', '[': '\uE002' }
-const HAS_PATTERN = /[\uE000-\uE002]/
+/** Stand-ins for an unquoted `*` and `?` in a path, so that a quoted one stays a plain character. */
+const PATTERN = { '*': '\uE000', '?': '\uE001' }
+const HAS_PATTERN = /[\uE000\uE001]/
 /** A name no folder has: stands for any match of a pattern when its place is judged. */
 const SOME_MATCH = '\uE003'
 
 /** What a look-up of `place` answers, or undefined when there is none or it fails. */
-function ask(lookUp, argument) {
+function ask(lookUp, ...given) {
   try {
-    return typeof lookUp === 'function' ? lookUp(argument) : undefined
+    return typeof lookUp === 'function' ? lookUp(...given) : undefined
   } catch {
     return undefined
   }
 }
 
 /**
- * The absolute path a word names in `place`, as `{ path, pattern }`: `pattern` when its last part holds an
- * unquoted `*`, `?` or `[`. Null when the path is not certain from the text: an expansion, braces, `~user`,
- * `~` after `HOME` was set, a pattern before the last part, `..` behind a name or behind a `cd` (the name may
- * be a link), a relative path while the folder is unknown, or on Windows a path without a drive then.
+ * The absolute path a word names in `place`, as `{ path, pattern, whole }`: `pattern` when its last part holds
+ * an unquoted `*` or `?`, `whole` when the word ends in `/` or `.` and so names what a link leads to. Null
+ * when the path is not certain from the text: an expansion, braces, `~user`, `~` after `HOME` was set, a word
+ * with a pattern that also holds an unquoted `[` or a character that is not plain ASCII, a pattern before
+ * the last part, `..` behind a name (`~` is one), behind a `cd` or in an absolute path (the name may be a
+ * link), a relative path while the folder is unknown, or on Windows a path without a drive then.
  */
 export function pathOf(word, place) {
   if (word.dynamic || word.brace) return null
   const { paths } = place
+  // Only `*` and `?` are patterns that are judged, and only in plain ASCII, where a place in the text is a character.
+  if (word.globs.length > 0 && (/[^\x20-\x7e]/.test(word.text) || word.globs.some((index) => word.text[index] === '['))) return null
   let text = [...word.text].map((ch, index) => (word.globs.includes(index) ? PATTERN[ch] : ch)).join('')
-  if (word.tilde) {
-    if (!place.home || place.homeChanged || !(text === '~' || text.startsWith('~/'))) return null
-    text = paths.join(place.home, text.slice(1))
-  }
+  if (word.tilde && (!place.home || place.homeChanged || !(text === '~' || text.startsWith('~/')))) return null
   // Git Bash on Windows writes drive C as /c.
   if (paths === win32) text = text.replace(/^\/([A-Za-z])(?=\/|$)/, '$1:/')
+  // `..` is looked for in the word as it is written: joining paths would take it away.
   const parts = text.split(paths === win32 ? /[\\/]/ : '/')
   const firstName = parts.findIndex((part) => part !== '' && part !== '.' && part !== '..')
+  const whole = ['', '.', '..'].includes(parts.at(-1))
+  if (parts.some((part, index) => part === '..' && (paths.isAbsolute(text) || place.cwdFromCd || (firstName !== -1 && index > firstName)))) return null
+  if (word.tilde) text = paths.join(place.home, text.slice(1))
   const isAbsolute = paths.isAbsolute(text)
-  if (parts.some((part, index) => part === '..' && (isAbsolute || place.cwdFromCd || (firstName !== -1 && index > firstName)))) return null
   if (!isAbsolute && place.cwd === null) return null
   const hasDrive = paths !== win32 || /^[A-Za-z]:/.test(text) || /^[\\/]{2}/.test(text)
   if (isAbsolute && !hasDrive && place.cwd === null) return null
   const path = paths.resolve(place.cwd ?? (paths === win32 ? 'C:\\' : '/'), text)
   const resolved = path.split(paths.sep)
   if (resolved.slice(0, -1).some((part) => HAS_PATTERN.test(part))) return null
-  return { path, pattern: HAS_PATTERN.test(resolved.at(-1)) }
+  return { path, pattern: HAS_PATTERN.test(resolved.at(-1)), whole }
 }
 
 /** Whether `inner` is `outer` or below it. */
@@ -73,46 +77,29 @@ function isInsideWorktree(path, place) {
 }
 
 /**
- * The names a pattern matches, as a test; null for a pattern that is not judged (a class such as `[[:alpha:]]`).
- * As in a shell without further options, a pattern matches a name that starts with a dot only when it
- * starts with one itself. Case is ignored: a wrong match only refuses.
+ * The names a pattern of `*` and `?` matches, as a test. As in a shell without further options, a pattern
+ * matches a name that starts with a dot only when it starts with one itself. Case is ignored, which matches
+ * all that a match by case does and more: a wrong match only refuses.
  */
 function matcherOf(pattern) {
-  let source = pattern[0] === '.' ? '' : '(?!\\.)'
-  for (let at = 0; at < pattern.length; at++) {
-    const ch = pattern[at]
-    if (ch === PATTERN['*']) source += '.*'
-    else if (ch === PATTERN['?']) source += '.'
-    else if (ch === PATTERN['[']) {
-      const end = pattern.indexOf(']', at + 2)
-      if (end === -1) source += '\\['
-      else {
-        const body = pattern.slice(at + 1, end)
-        if (/\[[:.=]/.test(body) || HAS_PATTERN.test(body)) return null
-        const negated = body[0] === '!' || body[0] === '^'
-        source += `[${negated ? '^' : ''}${(negated ? body.slice(1) : body).replace(/[\\\]^]/g, '\\$&')}]`
-        at = end
-      }
-    } else source += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  }
-  try {
-    const matcher = new RegExp(`^${source}$`, 'is')
-    return (name) => matcher.test(name)
-  } catch {
-    return null
-  }
+  const source = [...pattern].map((ch) => (ch === PATTERN['*'] ? '.*' : ch === PATTERN['?'] ? '.' : ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))).join('')
+  const matcher = new RegExp(`^${pattern[0] === '.' ? '' : '(?!\\.)'}${source}$`, 'is')
+  return (name) => matcher.test(name)
 }
 
 /** One path of an `rm -rf`: 'inside', 'outside', or 'unjudged' when it is not certain what it names. */
 function judgePath(word, place) {
   const named = pathOf(word, place)
-  if (named === null) return 'unjudged'
-  if (!named.pattern) return isInsideWorktree(named.path, place) ? 'inside' : 'outside'
-  if (place.patternsUnknown) return 'unjudged'
+  // A pattern with something behind it (`*/`) names what its matches lead to: not judged.
+  if (named === null || (named.pattern && (named.whole || place.patternsUnknown))) return 'unjudged'
+  // Everything is compared on the real path: that of the deepest folder that exists, links resolved, and
+  // the rest behind it. What cannot be resolved is not judged.
+  const real = place.realOf === undefined ? named.path : ask(place.realOf, named.path, named.whole)
+  if (typeof real !== 'string' || real === '') return 'unjudged'
+  if (!named.pattern) return isInsideWorktree(real, place) ? 'inside' : 'outside'
   const { paths } = place
-  const folder = paths.dirname(named.path)
-  const matches = matcherOf(paths.basename(named.path))
-  if (matches === null) return 'unjudged'
+  const folder = paths.dirname(real)
+  const matches = matcherOf(paths.basename(real))
   // Whatever it matches lies in `folder`: that place must be inside, and no match may be a worktree, hold
   // one, be a repository of its own, or be `.git`.
   if (!isInsideWorktree(paths.join(folder, SOME_MATCH), place) || matches('.git')) return 'outside'
@@ -143,6 +130,7 @@ export function judgeRm(words, place, fromInput) {
 export function loseFolder(place) {
   place.cwd = null
   place.lost = true
+  if (place.ledger) place.ledger.moves++
 }
 
 /**

@@ -92,11 +92,21 @@ function staysIn(path, root, io) {
 }
 
 /**
+ * The real path of `path`: that of the deepest folder at or above its parent that exists, links resolved,
+ * with the rest behind it; with `whole`, of the path itself when it exists. Fails when it cannot be resolved.
+ */
+function realPath(path, whole, io) {
+  let existing = whole ? path : dirname(path)
+  while (io.kind(existing) === null && dirname(existing) !== existing) existing = dirname(existing)
+  return join(io.real(existing), relative(existing, path))
+}
+
+/**
  * Where the session may remove folders, for `judgeCommand`. The session's repository is that of the folder
  * Claude Code was started in, or of the folder its shell is in when no start folder is known. `roots` is its
  * worktree there; `worktrees`, every worktree of that repository; `worktreeAt`, the look-up that names the
  * worktree of that repository a path is in, and none when a link leads the path out of it; `nestedIn`, the
- * look-up of the repositories in a folder. A folder in no
+ * look-up of the repositories in a folder; `realOf`, the look-up of a path's real path. A folder in no
  * repository gives no worktree, and so does having no folder at all. May fail when a file cannot be read.
  */
 export function sessionPlace(cwd, project, io = NODE_IO) {
@@ -107,7 +117,8 @@ export function sessionPlace(cwd, project, io = NODE_IO) {
     const found = repositoryOf(path, io)
     return found?.common === session.common && staysIn(path, found.root, io) ? found.root : null
   }
-  return { roots: [session.root], worktrees: worktreesOfRepository(session.common, io), worktreeAt, nestedIn: (folder) => repositoriesIn(folder, io) }
+  const realOf = (path, whole) => realPath(path, whole, io)
+  return { roots: [session.root], worktrees: worktreesOfRepository(session.common, io), worktreeAt, nestedIn: (folder) => repositoriesIn(folder, io), realOf }
 }
 
 /**
